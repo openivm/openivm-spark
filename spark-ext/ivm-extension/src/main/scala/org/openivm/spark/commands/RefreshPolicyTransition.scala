@@ -430,27 +430,55 @@ private[commands] object RefreshPolicyTransition {
       if (needsIncremental && classification.refreshType == RefreshTypeCode.FullRefresh)
         reject(meta, policy, classificationReason(classification, publicationHaving.swap.toOption))
       val incremental = classification.refreshType != RefreshTypeCode.FullRefresh
-      if (incremental && MvDeterminism.varyingExpressions(plan).nonEmpty && !FeatureGate.allowNonDeterministic(spark))
+      // Spark cannot run every program the compiler emits. One it cannot run is handled as at CREATE.
+      val verdict =
+        if (!incremental) classification
+        else
+          MvDryCompile
+            .validatedProgram(
+              spark,
+              meta.name,
+              classification,
+              refuse = if (needsIncremental) Some((detail: String) => reject(meta, policy, detail)) else None,
+              program = candidate =>
+                MvDryCompile.dryRewrite(
+                  spark,
+                  meta.name,
+                  meta.location,
+                  compiled,
+                  candidate,
+                  topK,
+                  meta.querySql,
+                  schemas,
+                  binding.friendlyByShort,
+                  binding.resolvedPins,
+                  bridge,
+                  pathBindUserFullQuery(meta.name, meta.querySql, binding, sources, binding.resolvedPins)
+                )
+            )
+            ._1
+      val maintained = verdict.refreshType != RefreshTypeCode.FullRefresh
+      if (maintained && MvDeterminism.varyingExpressions(plan).nonEmpty && !FeatureGate.allowNonDeterministic(spark))
         reject(meta, policy, "definition contains random or time-dependent expressions")
-      val havingPred = having.filter(_ => incremental)
-      val suffix     = topK.suffixSql.filter(_ => incremental)
+      val havingPred = having.filter(_ => maintained)
+      val suffix     = topK.suffixSql.filter(_ => maintained)
       if ((suffix.nonEmpty || havingPred.nonEmpty) && !meta.usesBackingDataTable)
         reject(meta, policy, "this incremental strategy requires a public view over a backing table")
-      val initial = if (incremental && compiled.initialLoadSql.nonEmpty) {
+      val initial = if (maintained && compiled.initialLoadSql.nonEmpty) {
         Map(
           MvMetadata.CompiledInitialLoadSqlKey               -> compiled.initialLoadSql,
           SparkExpressionPrepass.RestoredInitialLoadProperty -> sparkInitialLoadSql
         )
       } else Map.empty[String, String]
       val properties = meta.properties ++ requested ++ initial ++
-        MvMetadata.cascadeViewDeltaProperties(classification.emitsCascadeViewDelta) ++
-        MvMetadata.refreshClassificationProperties(classification.compileRefreshTypeName, classification.reason) ++
+        MvMetadata.cascadeViewDeltaProperties(verdict.emitsCascadeViewDelta) ++
+        MvMetadata.refreshClassificationProperties(verdict.compileRefreshTypeName, verdict.reason) ++
         Map("_ivm_group_keys" -> extractGroupKeys(plan).mkString(",")) ++
         extractCountStarAlias(plan).map("_ivm_count_col" -> _) ++ havingPred.map("_ivm_having_pred" -> _) ++
         suffix.map(MvMetadata.BackingViewSuffixKey -> _)
       meta.copy(
-        refreshType = classification.refreshType,
-        refreshTypeName = classification.refreshTypeName,
+        refreshType = verdict.refreshType,
+        refreshTypeName = verdict.refreshTypeName,
         properties = properties
       )
     }

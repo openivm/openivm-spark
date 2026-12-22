@@ -646,6 +646,22 @@ private[spark] object RefreshFailureInjection {
       throw new RuntimeException("injected failure after WINDOW_PARTITION target delete")
     }
 
+  private val InvalidRefreshProgramKey = "spark.openivm.test.invalidRefreshProgram"
+
+  /** Runs `body` with a statement that Spark cannot parse added to every incremental program that CREATE, EXPLAIN and
+    * a refresh-policy change validate.
+    */
+  def withInvalidRefreshProgram[A](spark: SparkSession)(body: => A): A = {
+    val previous = spark.sparkContext.getLocalProperty(InvalidRefreshProgramKey)
+    spark.sparkContext.setLocalProperty(InvalidRefreshProgramKey, "true")
+    try body
+    finally spark.sparkContext.setLocalProperty(InvalidRefreshProgramKey, previous)
+  }
+
+  private[commands] def invalidRefreshStatements(spark: SparkSession): Seq[String] =
+    if (spark.sparkContext.getLocalProperty(InvalidRefreshProgramKey) != "true") Nil
+    else Seq("SELECT injected.k FROM (openivm_delta_injected AS injected LATERAL VIEW explode(array(1)) w AS n)")
+
   def failNextSourceVersionAdvanceBeforeCommit(spark: SparkSession): Unit =
     spark.sparkContext.setLocalProperty(FailSourceVersionAdvanceBeforeCommitKey, "true")
 
@@ -4878,7 +4894,7 @@ case class CreateMaterializedViewCommand(
     // INFO-level for "kept" so the per-MV decision is always visible during
     // normal operation; ERROR-level for any demotion so even
     // production-tuned log filters surface it.
-    val classification = authoritativeClassification.getOrElse(
+    val candidateClassification = authoritativeClassification.getOrElse(
       classifyEffectiveRefreshType(
         compiled = compiled,
         viewShortName = name.table,
@@ -4890,6 +4906,51 @@ case class CreateMaterializedViewCommand(
         unboundGroupHaving = publicationHaving.swap.toOption
       )
     )
+    lazy val fullQuery = MvCommandHelper.pathBindUserFullQuery(
+      name,
+      originalQueryText,
+      pinBinding,
+      qualNames,
+      pinBinding.resolvedPins
+    )
+    val incrementalRequired =
+      refreshPolicy == RefreshPolicy.Incremental || refreshPolicy == RefreshPolicy.IncrementalStrict
+    // Spark cannot run every program the compiler emits. One it cannot run is handled like a failed compile.
+    val (classification, refreshSqlFailure) =
+      if (incrementalRequired && candidateClassification.refreshType == RefreshTypeCode.FullRefresh)
+        (candidateClassification, None)
+      else
+        profile.timeStep("create_validate_refresh_sql") {
+          val (verdict, _, failure) = MvDryCompile.validatedProgram(
+            spark,
+            name,
+            candidateClassification,
+            refuse = if (incrementalRequired) Some(MvDryCompile.refuseIncremental(name, refreshPolicy) _) else None,
+            program = candidate =>
+              MvDryCompile.dryRewrite(
+                spark,
+                name,
+                location,
+                compiled,
+                candidate,
+                topKViewSpec,
+                originalQueryText,
+                qualSchemas,
+                pinBinding.friendlyByShort,
+                pinBinding.resolvedPins,
+                expressionBridge,
+                fullQuery
+              )
+          )
+          (verdict, failure)
+        }
+    refreshSqlFailure.foreach { cause =>
+      profile.timeStep("create_refresh_sql_invalid", s"cause=$cause") { () }
+      logError(
+        s"[openivm-mv] view='${sqlIdent(name)}' compiled_refresh_type='${candidateClassification.compileRefreshTypeName}' " +
+          s"effective_refresh_type='FULL_REFRESH' reason='${MvDryCompile.RefreshSqlInvalidReason}' cause=$cause"
+      )
+    }
     if (
       (refreshPolicy == RefreshPolicy.Incremental || refreshPolicy == RefreshPolicy.IncrementalStrict) &&
       classification.refreshType == RefreshTypeCode.FullRefresh
@@ -4963,31 +5024,6 @@ case class CreateMaterializedViewCommand(
             )
           )
       }
-    }
-
-    lazy val fullQuery = MvCommandHelper.pathBindUserFullQuery(
-      name,
-      originalQueryText,
-      pinBinding,
-      qualNames,
-      pinBinding.resolvedPins
-    )
-    profile.timeStep("create_validate_refresh_sql") {
-      val program = MvDryCompile.dryRewrite(
-        spark,
-        name,
-        location,
-        compiled,
-        classification,
-        topKViewSpec,
-        originalQueryText,
-        qualSchemas,
-        pinBinding.friendlyByShort,
-        pinBinding.resolvedPins,
-        expressionBridge,
-        fullQuery
-      )
-      MvDryCompile.validateRefreshStatements(spark, name, program)
     }
 
     // Analyze the physical initial load, not column-name prefixes: user projections

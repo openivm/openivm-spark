@@ -67,6 +67,15 @@ see [Guarded refresh](GUARDED_REFRESH.md). `EXPLAIN CREATE MATERIALIZED VIEW` an
 `SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW` describe the default compiler
 strategy and do not accept an explicit policy clause or `OR REPLACE`.
 
+CREATE, `EXPLAIN CREATE MATERIALIZED VIEW` and `ALTER ... SET REFRESH POLICY`
+away from `FULL` also check that Spark can run the incremental refresh program
+that the compiler emits. A program that Spark cannot run is handled like a
+definition that does not compile: `AUTO` recomputes the view in full and
+records the reason `refresh_sql_invalid`, while `INCREMENTAL` and
+`INCREMENTAL STRICT` refuse it with `MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE`
+and name the statement that Spark rejects. A refused CREATE leaves no view
+behind.
+
 A queued ordinary `REFRESH MATERIALIZED VIEW` can pick up newer changes for
 the same view. If the view was recreated or its direct managed dependencies
 changed while the command waited for locks, the command fails before applying

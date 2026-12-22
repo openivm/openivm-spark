@@ -78,7 +78,9 @@ object RewriteLineage {
 
   private[common] val publishedSnapshotReuseRule = RewriteRule("reuse-published-snapshot-in-cascade", "1", Unknown)
 
-  /** Default pre/post rewrite passes and the opaque caller hook applied to each output. */
+  private[common] val callerPostProcessRule = RewriteRule("caller-post-process", "unidentified", Unknown)
+
+  /** Default pre/post rewrite passes, the opaque caller hook and the passes after it, applied to each output. */
   val outputPipelineRules: Vector[RewriteRule] = Vector(
     RewriteRule("expand-source-select-star-except", "1", Unknown),
     RewriteRule("expand-output-select-star-except", "1", Unknown),
@@ -86,7 +88,8 @@ object RewriteLineage {
     RewriteRule("deduplicate-null-safe-merge-source", "1", Unknown),
     RewriteRule("rewrite-recompute-exists-as-affected-keys-join", "1", Unknown),
     publishedSnapshotReuseRule,
-    RewriteRule("caller-post-process", "unidentified", Unknown)
+    callerPostProcessRule,
+    RewriteRule("translate-star-exclusions", "1", Unknown)
   )
 
   final class Capture private[RewriteLineage] (
@@ -1521,7 +1524,10 @@ object SparkRefreshRewriter {
         if (reusePublishedSnapshotForCascade)
           reuseFullyReplacedTargetInCascade(withSemiJoinRewrite, mvName, viewLogicalName)
         else withSemiJoinRewrite
-      val finalStatements = withPublishedSnapshotReuse.map(postProcess)
+      // Spark parses the statements only after the caller's dialect pass, so star exclusions expand last.
+      val finalStatements = withPublishedSnapshotReuse
+        .map(postProcess)
+        .map(StarExclusionSql.translate(_, sourceSchemas, sourceQualifiedNames, caseSensitive))
       lineageCapture match {
         case None =>
           RewrittenRefresh(
@@ -1530,9 +1536,12 @@ object SparkRefreshRewriter {
             aggregateInputPath = aggregateInputPath
           )
         case Some(_) =>
-          val pipelineRules = RewriteLineage.outputPipelineRules.dropRight(1).filter { rule =>
+          val (passes, hooked) = RewriteLineage.outputPipelineRules.splitAt(
+            RewriteLineage.outputPipelineRules.indexOf(RewriteLineage.callerPostProcessRule)
+          )
+          val pipelineRules = passes.filter { rule =>
             reusePublishedSnapshotForCascade || rule != RewriteLineage.publishedSnapshotReuseRule
-          } ++ lineagePostProcessRules.getOrElse(RewriteLineage.outputPipelineRules.takeRight(1))
+          } ++ lineagePostProcessRules.getOrElse(hooked.take(1)) ++ hooked.drop(1)
           val outputs = pendingLineage.get.zipWithIndex.map { case (pending, outputIndex) =>
             RewriteLineage.OutputStatement(
               outputIndex,
