@@ -929,6 +929,39 @@ class OpenIvmStateSyncCheckpointCanarySpec extends AnyFunSpec with BeforeAndAfte
       }
     }
 
+    it("keeps a disjoint sink disjoint while its directory is created and removed concurrently") {
+      val fixtureRoot = newDir("telemetry-sink-race")
+      val state       = new File(fixtureRoot, "state")
+      val sink        = new File(fixtureRoot, "sink")
+      state.mkdirs()
+      val root    = state.toPath.toRealPath()
+      val uri     = sink.getAbsoluteFile.toURI.toString
+      val conf    = new org.apache.hadoop.conf.Configuration()
+      val stop    = new AtomicBoolean(false)
+      val toggles = new AtomicInteger()
+      val toggler = new Thread(new Runnable {
+        override def run(): Unit =
+          while (!stop.get()) if (sink.mkdir() || sink.delete()) toggles.incrementAndGet()
+      })
+      toggler.start()
+      val rejected =
+        try {
+          val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60)
+          var checks   = 0
+          var misses   = 0
+          while ((checks < 20000 || toggles.get() < 2000) && System.nanoTime() < deadline) {
+            if (!OpenIvmStateBarrier.telemetrySinkDisjoint(uri, conf, root)) misses += 1
+            checks += 1
+          }
+          misses
+        } finally {
+          stop.set(true)
+          toggler.join()
+        }
+      toggles.get() should be >= 2000
+      rejected shouldBe 0
+    }
+
     it("captures afresh for telemetry inside state and rejects ambiguous or aliased sinks") {
       val fixtureRoot = newDir("telemetry-overlap")
       val remote      = new File(fixtureRoot, "remote")

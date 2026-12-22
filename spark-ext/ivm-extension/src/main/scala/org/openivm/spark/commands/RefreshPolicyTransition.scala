@@ -3,6 +3,7 @@ package org.openivm.spark.commands
 import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.delta.Snapshot
 import org.apache.spark.sql.types.StructType
 import org.openivm.spark.common._
 import org.openivm.spark.compiler.{
@@ -36,7 +37,7 @@ private[commands] object RefreshPolicyTransition {
   private def wrapperCrossed(upstream: MvMetadata, b: CdfChangeBatch): Boolean =
     upstream.properties.get(WrapperVersionKey).exists(v => crosses(b, v.toLong))
 
-  private def isWrapped(upstream: MvMetadata): Boolean =
+  def isWrapped(upstream: MvMetadata): Boolean =
     upstream.usesBackingDataTable && wrapper(upstream) != ((None, None))
 
   private def feeds(spark: SparkSession, b: CdfChangeBatch, upstream: MvMetadata): Boolean =
@@ -225,6 +226,28 @@ private[commands] object RefreshPolicyTransition {
       having.fold("")(p => s" WHERE ($p)") + suffix.fold("")(s => s" $s")
   }
 
+  /** A quiet HAVING/Top-K source supplies no change rows, but its name must still be the wrapper
+    * `upstream` renders over the whole live backing table collected at `end`. Neither a substituted
+    * body nor a projection marker stands in for that definition.
+    */
+  def verifyQuietWrapper(
+      spark: SparkSession,
+      name: String,
+      rows: DataFrame,
+      end: Snapshot,
+      upstream: MvMetadata
+  ): Unit = {
+    val identity = (normalizeDeltaPath(end.deltaLog.dataPath), end.metadata.id)
+    val bound = isWrapped(upstream) &&
+      upstream.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(end.metadata.id) &&
+      mvBackingIdentity(spark, upstream).contains(identity) &&
+      scala.util
+        .Try(spark.sql(viewSql(spark, upstream.name, upstream, rows.schema, None)))
+        .toOption
+        .exists(expected => CdfCreateSnapshots.sameWrapper(rows, expected, end))
+    require(bound, s"CDF source '$name' must be the registered HAVING/Top-K view over its whole Delta backing table")
+  }
+
   /** Freezes the public view in `meta`'s shape over the backing table at `version`, so readers keep the
     * committed result while the backing table and the view's filter or limit change. */
   def pinView(spark: SparkSession, name: TableIdentifier, meta: MvMetadata, schema: StructType, version: Long): Unit = {
@@ -328,6 +351,7 @@ private[commands] object RefreshPolicyTransition {
     } else {
       val (sources, schemas, compileSchemas, shortToQual) = collectSourceSchemas(plan)
       require(sources.toSet == meta.sourceTables.toSet, "Source bindings changed since CREATE")
+      requireDistinctCdfSourceNames(spark, sources)
       ChangePropagationFactory.forSession(spark).validateSources(spark, sources)
       val binding = requirePinBinding(
         spark,

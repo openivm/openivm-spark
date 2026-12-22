@@ -7,6 +7,22 @@ A qualified source can share the MV's unqualified name when it lives in a
 different schema. OpenIVM keeps the input and MV separate without changing the
 view definition or its Spark table names.
 
+In CDF mode, the native incremental plan uses the unqualified table name for
+each source's change feed. For example, `east.orders` and `west.orders` would
+both use `openivm_delta_orders`. `CREATE` rejects the conflicting sources
+before writing the view. Rename one table, for example to `west.west_orders`;
+SQL aliases do not change the feed names. A self-join of a single source
+does not conflict. `EXPLAIN CREATE` and `SHOW REFRESH SQL` check the same
+rule. An explicit `REFRESH POLICY FULL` uses the defining query, but switching
+to a policy that needs the native plan requires distinct source names.
+
+A projection refresh reads a collected CDF range only through a whole Delta
+table or an OpenIVM public projection of its backing columns. Replacing a
+source table with a filtered view over the same log is not equivalent, even
+if its schema and table ID match. Refresh refuses before writing or consuming
+the range, including when the changes cancel. Restore the original binding
+and retry, or recreate the materialized view for the new definition.
+
 ## Per-view refresh policy
 
 A refresh policy applies to one materialized view, not to its sources or its
@@ -101,7 +117,10 @@ complete affected partitions **before** evaluating each window, then compares
 only the selected output bags. Composite and large key sets stay distributed.
 Replacement preserves every copy in a changed output key. Its Delta feed can
 contain cancelling delete/insert pairs within that key; consumers apply the
-signed change, not a distinct set of values.
+signed change, not a distinct set of values. For a keyed `replaceWhere`
+write, refresh enables Delta's `spark.databricks.delta.replaceWhere.dataColumnsWithCDF.enabled`
+on the isolated writer so downstream views receive inserts as well as deletes.
+The caller's setting is unchanged.
 
 Lookup changes are traced to candidate partitions before ranking. When
 reconstructing composite keys from both source cuts, Spark includes every
@@ -262,6 +281,18 @@ snapshot instead of files removed by maintenance. It still consumes all
 signed changes and evaluates the clock. Missing history or a change to
 table identity, schema, partitions, protocol or CDF is not a maintenance
 proof.
+
+A clock-dependent refresh classifies and reads each unlocked CDF input through
+the version collected for it, including quiet inputs. Later commits wait for
+the next refresh, so a data-only overwrite cannot turn an already collected
+append into a replacement. The refresh first verifies that those commits
+preserve the table identity, schema, protocol and CDF. Otherwise it refuses
+without moving the target or the cursors.
+
+If two catalog names point to the same Delta path, a clock-dependent CDF
+refresh requires the same table ID and end version for both, even if one
+input had no changes. If they disagree, retry `REFRESH`: the target, clock
+and source cursors have not advanced.
 
 ### Relation-local Delta inputs
 
@@ -620,6 +651,16 @@ ALTER MATERIALIZED VIEW historical_sales
 -- Drop
 DROP MATERIALIZED VIEW IF EXISTS sales_summary;
 ```
+
+Run `REFRESH MATERIALIZED VIEW`, `ALTER ... SET REFRESH POLICY` and
+`ALTER ... ADVANCE SOURCE VERSIONS` with both `spark.databricks.delta.write.txnAppId`
+and `spark.databricks.delta.write.txnVersion` unset. Delta skips a view or
+catalog write when it has already committed that transaction. If either setting
+is present, refresh fails before recovery, leaves the session settings unchanged
+and does not advance source cursors. Unset both and retry. In `foreachBatch`,
+pass `txnAppId` and `txnVersion` as options on the intended writer instead.
+[Relation-local Delta inputs](#relation-local-delta-inputs) still use their
+own transactions internally.
 
 `ADVANCE SOURCE VERSIONS` requires an exact map covering all and only pinned
 sources. It never resolves "latest": each supplied Delta version is validated,

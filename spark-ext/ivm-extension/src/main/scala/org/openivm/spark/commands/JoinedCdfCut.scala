@@ -6,14 +6,11 @@ import org.apache.spark.sql.delta.Snapshot
 import org.apache.spark.sql.delta.files.TahoeLogFileIndex
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.openivm.spark.common.DeltaTableVersion
 
 /** Execution-only current images. Keep the analyzed aliases, column IDs and public view
   * projections intact; only replace the underlying unversioned Delta scans.
   */
 private[commands] final class JoinedCdfCut(spark: SparkSession, val snapshots: Map[String, Snapshot]) {
-  import MvCommandHelper.normalizeDeltaPath
-
   private lazy val sources = snapshots.map { case (name, snapshot) =>
     name -> CdfCreateSnapshots.Source(
       name,
@@ -23,21 +20,6 @@ private[commands] final class JoinedCdfCut(spark: SparkSession, val snapshots: M
       snapshot.schema,
       tracked = true
     )
-  }
-
-  def verify(): Unit = {
-    val logs = DeltaTableVersion.catalogLogs(spark, snapshots.keys.toSeq)
-    snapshots.foreach { case (name, end) =>
-      val log = logs.get(name).orElse(DeltaTableVersion.deltaLogOption(spark, name)).getOrElse {
-        throw new IllegalStateException(s"Joined CDF input '$name' is no longer a Delta table")
-      }
-      val head = log.update()
-      require(
-        normalizeDeltaPath(log.dataPath) == normalizeDeltaPath(end.deltaLog.dataPath) &&
-          head.metadata.id == end.metadata.id && head.version >= end.version,
-        s"Joined CDF input '$name' changed physical identity after collection"
-      )
-    }
   }
 
   private lazy val scans = sources.values.groupBy(_.dataPath).map { case (path, inputs) =>

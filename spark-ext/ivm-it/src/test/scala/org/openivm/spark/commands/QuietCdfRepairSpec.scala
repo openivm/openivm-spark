@@ -138,6 +138,10 @@ class QuietCdfRepairSpec extends IvmParitySpecBase("quiet-cdf-repair") with CdfM
     mvDataVersion(mv) should be > meta(mv).lastVersion
   }
 
+  // The captured-input binding refuses a substituted source before the quiet-peer proof runs.
+  private def unbound(peer: String): String =
+    s"CDF source 'default.$peer' must be a whole Delta relation or a verified public MV projection"
+
   private def state(mv: String) = (
     meta(mv),
     mvDataVersion(mv),
@@ -165,14 +169,16 @@ class QuietCdfRepairSpec extends IvmParitySpecBase("quiet-cdf-repair") with CdfM
 
   Seq[(String, String => Unit)]("ambiguous" -> ambiguousPeer, "uncastable" -> uncastablePeer).foreach {
     case (shape, replace) =>
-      it(s"keeps a committed skip receipt when a replacement view is $shape") {
+      it(s"refuses a skip receipt before any write when a replacement view is $shape") {
         val mv = s"qcr_$shape"
         cancellingPeer(mv)
-        val before = mvDataVersion(mv)
         sql(s"ALTER TABLE ${mv}_c SET TBLPROPERTIES ('note'='ok')")
-        val result = CommandConcurrencyInjection.withBeforeRefreshFinalize(replace(mv))(guarded(mv))
-        assertReceipt(mv, "noop_fast_exit", before, result)
-        cursors(mv) shouldBe Map(s"default.${mv}_a" -> 0L, s"default.${mv}_b" -> 3L, s"default.${mv}_c" -> 2L)
+        val before = state(mv)
+        val failure = intercept[IllegalArgumentException] {
+          CommandConcurrencyInjection.withBeforeRefreshFinalize(replace(mv))(guarded(mv))
+        }
+        failure.getMessage should include(unbound(s"${mv}_b"))
+        state(mv) shouldBe before
         assertMvCorrect(mv, "SELECT 1 AS id UNION ALL SELECT 3 AS id")
       }
 
@@ -184,7 +190,8 @@ class QuietCdfRepairSpec extends IvmParitySpecBase("quiet-cdf-repair") with CdfM
         val failure = intercept[IllegalArgumentException] {
           CommandConcurrencyInjection.withBeforeRefreshFinalize(replace(mv))(guarded(mv))
         }
-        failure.getMessage should include(s"Cannot verify the committed CDF source default.${mv}_b")
+        failure.getMessage should (include(s"Cannot verify the committed CDF source default.${mv}_b") or
+          include(unbound(s"${mv}_b")))
         state(mv) shouldBe before
       }
   }
@@ -224,18 +231,20 @@ class QuietCdfRepairSpec extends IvmParitySpecBase("quiet-cdf-repair") with CdfM
   Seq(true, false).foreach { generated =>
     val shape = if (generated) "generated" else "direct"
 
-    it(s"keeps a committed receipt when a locked $shape peer view stops analyzing") {
+    it(s"refuses a skip receipt before any write when a locked $shape peer view stops analyzing") {
       val mv   = s"qcr_lookup_$shape"
       val peer = s"${mv}_p"
       peerOverMv(mv, generated)
       val cut = mvDataVersion(peer)
       CdfWatermarkCatalog.put(spark, mv, s"default.$peer", cut - 1L)
       sql(s"ALTER TABLE ${mv}_dim SET TBLPROPERTIES ('note'='ok')")
-      val before = mvDataVersion(mv)
-      val result =
+      val before = state(mv)
+      val failure = intercept[IllegalArgumentException] {
         CommandConcurrencyInjection.withBeforeRefreshFinalize(unanalyzablePeerView(mv, generated))(guarded(mv))
-      assertReceipt(mv, "noop_fast_exit", before, result)
-      cursors(mv) shouldBe Map(s"default.${mv}_dim" -> 2L, s"default.$peer" -> (cut - 1L))
+      }
+      failure.getMessage should include(unbound(peer))
+      state(mv) shouldBe before
+      cursors(mv) shouldBe Map(s"default.$peer" -> (cut - 1L))
     }
 
     it(s"refuses to promote maintenance when a locked $shape peer view stops analyzing") {
@@ -247,7 +256,8 @@ class QuietCdfRepairSpec extends IvmParitySpecBase("quiet-cdf-repair") with CdfM
       val failure = intercept[IllegalArgumentException] {
         CommandConcurrencyInjection.withBeforeRefreshFinalize(unanalyzablePeerView(mv, generated))(guarded(mv))
       }
-      failure.getMessage should include(s"Cannot verify the committed CDF source default.$peer")
+      failure.getMessage should (include(s"Cannot verify the committed CDF source default.$peer") or
+        include(unbound(peer)))
       state(mv) shouldBe before
     }
   }
@@ -272,7 +282,7 @@ class QuietCdfRepairSpec extends IvmParitySpecBase("quiet-cdf-repair") with CdfM
         sql(s"CREATE VIEW ${mv}_b AS SELECT id FROM delta.`${peerPath(mv)}` WHERE id > 0")
       }(guarded(mv))
     }
-    failure.getMessage should include("Cannot verify the committed CDF source")
+    failure.getMessage should (include("Cannot verify the committed CDF source") or include(unbound(s"${mv}_b")))
     state(mv) shouldBe before
 
     sql(s"DROP VIEW ${mv}_b")

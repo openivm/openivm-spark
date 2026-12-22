@@ -524,7 +524,7 @@ private[commands] object DeltaInputs {
     val signature = state.get("definition").asText()
     val old       = points.map(p => p.name -> p).toMap
     val logs = captured.sources.map { s =>
-      val log  = DeltaTableVersion.deltaLogOption(spark, s.name).get
+      val log  = captured.verifiedLog(spark, s)
       val rule = old(s.name).rule
       require(
         DeltaSourcePolicy.isManaged(spark, s.dataPath, s.tableId) == rule.managed,

@@ -170,15 +170,23 @@ class PinnedProjectionPeerSpec extends IvmParitySpecBase("pinned-projection-peer
     maintain(mv)
     val before  = state(mv)
     val failure = intercept[IllegalArgumentException](refresh(mv, guarded = true, pinned = false))
-    failure.getMessage should include(s"Cannot verify the committed CDF source default.$peer")
+    failure.getMessage should (include(s"Cannot verify the committed CDF source default.$peer") or include(
+      unbound(peer)
+    ))
     state(mv) shouldBe before
   }
+
+  // The captured-input binding refuses a substituted source before the quiet-peer proof runs.
+  private def unbound(peer: String, db: String = "default"): String =
+    s"CDF source '$db.$peer' must be a whole Delta relation or a verified public MV projection"
 
   private def refuses(mv: String, peer: String, guarded: Boolean, db: String = "default"): Unit = {
     val before = state(mv)
     Seq(1, 2).foreach { _ =>
       val failure = intercept[IllegalArgumentException](refresh(mv, guarded))
-      failure.getMessage should include(s"Cannot verify the committed CDF source $db.$peer")
+      failure.getMessage should (include(s"Cannot verify the committed CDF source $db.$peer") or include(
+        unbound(peer, db)
+      ))
       state(mv) shouldBe before
     }
   }

@@ -538,12 +538,12 @@ private[openivm] object OpenIvmStateBarrier {
             else {
               val lexical = Paths.get(uri).toAbsolutePath.normalize()
               // Resolve existing ancestor symlinks even when the output directory does not yet exist.
-              // Decide from one toRealPath attempt: separate exists/notExists probes both fail while
-              // a telemetry worker creates the directory, which would mark a disjoint sink untracked.
+              // Probe each path once: a sink directory that a queue worker creates or removes between
+              // separate existence probes must not read as unresolvable and permanently disable reuse.
               def resolve(path: NioPath): NioPath =
                 try path.toRealPath()
                 catch {
-                  case _: NoSuchFileException if path.getParent != null && !Files.isSymbolicLink(path) =>
+                  case _: NoSuchFileException if !Files.isSymbolicLink(path) && path.getParent != null =>
                     resolve(path.getParent).resolve(path.getFileName)
                 }
               disjoint(stateRoot, lexical) && disjoint(stateRoot, resolve(lexical))
