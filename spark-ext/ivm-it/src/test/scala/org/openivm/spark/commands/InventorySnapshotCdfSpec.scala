@@ -12,6 +12,7 @@ import org.openivm.spark.common.{
   DeltaTableVersion,
   FeatureGate,
   MvCatalog,
+  MvMetadata,
   RefreshProfileCatalog,
   RefreshTypeCode,
   RetainedDeltaRows
@@ -505,40 +506,38 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
 
     // Drive the same typed update across explicit instants without sleeping or
     // changing the session clock. No source commits occur during this sequence.
-    var meta     = metadata
-    val analyzed = sql(meta.querySql).queryExecution.analyzed
-    val schemas  = meta.sourceTables.map(t => t -> spark.table(t).schema).toMap
-    def move(to: Instant, local: Boolean = false): Unit = {
-      val program = ClockedCdf.prepare(spark, meta.querySql, analyzed, meta.sourceTables, to).get
+    val schemas = metadata.sourceTables.map(t => t -> spark.table(t).schema).toMap
+    def move(meta: MvMetadata, to: Instant, local: Boolean = false): MvMetadata = {
+      val name     = MvCommandHelper.metaName(meta.name)
+      val analyzed = sql(meta.querySql).queryExecution.analyzed
+      val program  = ClockedCdf.prepare(spark, meta.querySql, analyzed, meta.sourceTables, to).get
       val update = program
         .refresh(spark, meta, schemas, Nil, Map.empty, insertOnly = false)
         .collect { case u: ClockedCdf.Update => u }
         .get
       update.step shouldBe (if (local) "clocked_window_local_calendar" else "clocked_window_partition")
       CommandLocalState.withDmlBypass(update.write())
-      val reference = query.replace("current_timestamp()", s"timestamp_seconds(${to.getEpochSecond})")
-      assertMvCorrect("inventory_days", reference)
-      meta = meta.copy(lastVersion = mvDataVersion("inventory_days"), properties = meta.properties ++ program.state)
+      val reference = meta.querySql.replace("current_timestamp()", s"timestamp_seconds(${to.getEpochSecond})")
+      assertMvCorrect(name, reference)
+      meta.copy(lastVersion = mvDataVersion(name), properties = meta.properties ++ program.state)
     }
-    move(future.atTime(11, 0).toInstant(ZoneOffset.UTC))
-    move(future.atTime(12, 0).toInstant(ZoneOffset.UTC), local = true)
-    move(future.plusDays(1).atStartOfDay().toInstant(ZoneOffset.UTC))
-    move(future.atTime(11, 59).toInstant(ZoneOffset.UTC))
+    val morning  = move(metadata, future.atTime(11, 0).toInstant(ZoneOffset.UTC))
+    val noon     = move(morning, future.atTime(12, 0).toInstant(ZoneOffset.UTC), local = true)
+    val midnight = move(noon, future.plusDays(1).atStartOfDay().toInstant(ZoneOffset.UTC))
+    move(midnight, future.atTime(11, 59).toInstant(ZoneOffset.UTC))
 
     // Neither a sparse calendar nor one starting after the first event
     // permits removal of the calendar join, even within the same day.
     for (
-      other <- Seq(
-        query.replace("lo,to_date(hi),interval 1 day", "lo,to_date(hi),interval 2 days"),
-        query.replace("min(to_date(occurred))", "min(date_add(to_date(occurred),1))")
+      (name, other) <- Seq(
+        "inventory_sparse_days"  -> query.replace("lo,to_date(hi),interval 1 day", "lo,to_date(hi),interval 2 days"),
+        "inventory_shifted_days" -> query.replace("min(to_date(occurred))", "min(date_add(to_date(occurred),1))")
       )
     ) {
-      val now      = future.atTime(12, 1).toInstant(ZoneOffset.UTC)
-      val program  = ClockedCdf.prepare(spark, other, sql(other).queryExecution.analyzed, meta.sourceTables, now).get
-      val previous = program.copy(now = now.minusSeconds(60))
-      val retained = meta.copy(querySql = other, properties = meta.properties ++ previous.state)
-      val update   = program.refresh(spark, retained, schemas, Nil, Map.empty, insertOnly = false)
-      update.collect { case u: ClockedCdf.Update => u.step } shouldBe Some("clocked_window_partition")
+      sql(s"CREATE MATERIALIZED VIEW $name $policy AS $other")
+      val baseline = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(name)).get
+      val atNoon   = move(baseline, future.atTime(12, 0).toInstant(ZoneOffset.UTC))
+      move(atNoon, future.atTime(12, 1).toInstant(ZoneOffset.UTC))
     }
   }
 }
