@@ -311,6 +311,15 @@ refresh requires the same table ID and end version for both, even if one
 input had no changes. If they disagree, retry `REFRESH`: the target, clock
 and source cursors have not advanced.
 
+For ordinary, non-clocked CDF views, supported `INNER JOIN` and `LEFT JOIN`
+projections, joined aggregates grouped by a direct `STRING` column, and
+`UNION ALL` of direct text projections preserve the original bytes in both
+change images. A text join key need not appear in the output. For example,
+`CAST(X'80' AS STRING)` and `CAST(X'EFBFBD' AS STRING)` remain distinct.
+Before extending an unverified historical cut, refresh compares the stored
+bag with the query at **all** prior input versions, including quiet lookups.
+A mismatch stops refresh before writing or advancing any cursor.
+
 ### Relation-local Delta inputs
 
 Attach options to a raw Delta table or stored view **before** its alias:

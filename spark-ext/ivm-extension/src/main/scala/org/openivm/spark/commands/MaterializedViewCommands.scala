@@ -7391,14 +7391,22 @@ case class RefreshMaterializedViewCommand(
 
       lazy val directTextCut = {
         val schemas = collectSourceSchemas(scopeQuery)._2
+        // Even a locked lookup may have a newer physical head after collection.
+        val held =
+          if (meta.sourceTables.size == 1) resolvedCdf
+          else {
+            require(inputCut.keySet == meta.sourceTables.toSet, "Incomplete CDF text input snapshots")
+            ClockedCdf.verifyCollectedAliases(inputCut)
+            Map.empty[String, CdfChangePropagation.ResolvedSource]
+          }
         val captured = CdfCreateSnapshots.capture(
           spark,
           meta.sourceTables,
           schemas,
           Nil,
           scopeQuery,
-          resolvedCdf,
-          inputCut -- resolvedCdf.keySet
+          held,
+          inputCut -- held.keySet
         )
         new ExactTextCdf.Cut(meta, captured)
       }
@@ -7406,8 +7414,8 @@ case class RefreshMaterializedViewCommand(
       // A quiet exit can record target maintenance before it repairs a cursor. Guard both writes up front.
       if (quietCdfRepair.nonEmpty) {
         requireStrictFileReads()
-        if (exactText)
-          directTextCut.verify(spark, scopeQuery, meta.lastVersion, quietCdfRepair(directTextCut.source.name))
+        if (exactText && cdfChangeBatches.isEmpty)
+          directTextCut.verifyBatches(spark, scopeQuery, viewNameStr, Nil)
       }
 
       // The receipt uses max(saved, secondary). A higher offset alone isn't proof
@@ -7803,21 +7811,17 @@ case class RefreshMaterializedViewCommand(
       )
       val textCut =
         if (
-          exactText && cdfChangeBatches.size == 1 && cdfChangeBatches.head.hasBaseline &&
+          exactText && cdfChangeBatches.nonEmpty && cdfChangeBatches.forall(_.hasBaseline) &&
           layoutBatches.isEmpty && wrapperResets.isEmpty
         ) {
-          directTextCut.verify(spark, scopeQuery, meta.lastVersion, cdfChangeBatches.head.startVersionExclusive)
+          directTextCut.verifyBatches(spark, scopeQuery, viewNameStr, cdfChangeBatches)
           if (cdfRebaselineReasons.isEmpty) Some(directTextCut) else None
         } else None
       def exactChanges(batch: CdfChangeBatch): Option[DataFrame] = textCut.map { cut =>
-        require(
-          cut.source.name == batch.baseTable && cut.source.version == batch.endVersionInclusive,
-          "CDF text feed differs from the collected cut"
-        )
-        ClockedCdf.readChanges(spark, cut.source, batch, resolvedCdf, byteExact = true, includeTimestamp = true)
+        ClockedCdf.readChanges(spark, cut.source(batch), batch, resolvedCdf, byteExact = true, includeTimestamp = true)
       }
       def rememberText(version: Long): Unit =
-        textCut.foreach(c => c.remember(version, c.source.version))
+        textCut.foreach(_.remember(version))
       val canConsumeCdfWithoutWrite =
         !initializingPolicy && !forcedFull && stateLag.isEmpty && layoutBatches.isEmpty && wrapperResets.isEmpty &&
           meta.refreshType != RefreshTypeCode.FullRefresh && !clocked &&
@@ -9660,7 +9664,8 @@ case class RefreshMaterializedViewCommand(
           changedInputs.get(source),
           cdfBatchVerdicts.get(source),
           bindSnapshotFiles,
-          projectionInputs.get(source)
+          projectionInputs.get(source),
+          changedInputs.get(source).flatMap(exactChanges)
         )
         if (fact.filesBound) profile.appendStep("pinned_snapshot_files", "", 0L)
         fact
@@ -10056,7 +10061,8 @@ case class RefreshMaterializedViewCommand(
                               freshSchemas(source),
                               Seq(batch),
                               feedInput(source),
-                              joinedCut.snapshots.get(source)
+                              joinedCut.snapshots.get(source),
+                              exactChanges(batch)
                             )
                           case _ => propagation.registerSourceDeltaView(spark, source, freshSchemas(source), Seq(batch))
                         }

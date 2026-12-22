@@ -348,7 +348,7 @@ private[commands] object DeltaInputRefresh {
       ) {
         require(committed.versions == positions, "Delta input cursor differs from the committed cut")
         val cut = new ExactTextCdf.Cut(meta, pinned)
-        cut.verify(spark, query, meta.lastVersion, positions(cut.source.name))
+        cut.verify(spark, query, meta.lastVersion, positions)
         Some(cut)
       } else None
     lazy val checkChild = LatestDistinctSnapshot.textOutput(program.plan) &&
@@ -399,7 +399,7 @@ private[commands] object DeltaInputRefresh {
         // Only its own transaction wrote the target, so the target must match that cut.
         val preparedExact = DeltaInputs.unmarkedExact(encoded, winner)
         val restored      = validate(encoded, preparedExact)()
-        exact.foreach(c => c.verify(spark, query, base, restored.versions(c.source.name)))
+        exact.foreach(c => c.verify(spark, query, base, restored.versions))
         if (preparedExact && program.proofQuery.isEmpty) {
           requireStrictReads()
           ClockedCdf.verifyBaseline(spark, DeltaInputs.expanded(query), preparedAt, restored, snapshot, base)
@@ -582,7 +582,7 @@ private[commands] object DeltaInputRefresh {
           else "incremental_executed" -> Some(update.step)
         result(meta, cut.pinned, after.version, cut.encoded, clock, outcome, reason)
     }
-    exact.foreach(c => c.remember(completed.meta.lastVersion, c.source.version))
+    exact.foreach(_.remember(completed.meta.lastVersion))
     completed.copy(exactText = exact.nonEmpty)
   }
 }
