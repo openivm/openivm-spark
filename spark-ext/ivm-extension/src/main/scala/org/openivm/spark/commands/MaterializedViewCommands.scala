@@ -8258,6 +8258,15 @@ case class RefreshMaterializedViewCommand(
           }
           checkStateLag()
         } else lagBeforeCollection
+      // A refresh that did not restore its view's commits after the recorded version recomputes or replays that interval,
+      // so the stages their refreshes left for downstream views go first. STRICT refuses a state lag below, unchanged.
+      if (
+        propagation.requiresDmlInterception && (advanced eq loadedMeta) && sourceVersionAdvance.isEmpty &&
+        (stateLag.isEmpty || meta.refreshPolicy != RefreshPolicy.IncrementalStrict || initializingPolicy)
+      )
+        profile.timeObservedStep("unrecovered_refresh_stages") {
+          UnpublishedRefreshRecovery.withdrawUnrecoveredStages(spark, name, meta)
+        }
       // The lag check classified the target up to this snapshot. Any later commit must be this refresh's.
       val publicationBase = initialTarget
       stateLag.foreach { lag =>

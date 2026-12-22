@@ -702,6 +702,16 @@ view's consumed records unchanged. This includes staging that garbage collection
 has since deleted, also behind a state snapshot that predates an earlier refresh
 of the view, and a source change that only an `OVERWRITE` record can describe.
 
+A refresh that does not restore such commits still recomputes or replays the
+interval after the recorded version, for example after a policy change, which
+publishes a new recorded state, after a foreign commit, or after a `RESTORE`
+back to the recorded version, which is not a lag. In DML-intercept mode it
+first withdraws the changes that the refreshes behind the view's own commits
+after the recorded version staged for downstream views, so those views apply
+them once. It refuses without changes while one of them was already consumed
+or a pending change for those views names no refresh. An `INCREMENTAL STRICT`
+refresh that refuses a state lag leaves them pending.
+
 A clocked refresh checks the collected snapshots of aliases of the same
 Delta path before restoring an unpublished write. If their IDs or versions
 differ, retry `REFRESH`; the refused attempt leaves the target unchanged.

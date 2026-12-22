@@ -100,6 +100,42 @@ private[commands] object UnpublishedRefreshRecovery extends Logging {
       )
   }
 
+  /** Withdraw the stages of refreshes whose commits follow `meta`'s recorded version, before a refresh that did not
+    * restore those commits recomputes or replays the interval after that version and stages it again. A policy change
+    * publishes a new recorded state and another writer's commit breaks the chain a restore needs, so their commits can
+    * outlast a recovery. Refuses, without changes, pending stages it cannot attribute or stages of those refreshes that
+    * a view already consumed.
+    *
+    * @param spark per-refresh session holding the view's refresh lock
+    * @param name  view identifier
+    * @param meta  recorded view state the refresh starts from
+    */
+  def withdrawUnrecoveredStages(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Unit = {
+    val tableId = meta.properties.get(MvMetadata.TargetDeltaTableIdKey).filter(_.nonEmpty)
+    if (tableId.isEmpty || meta.lastVersion < 0L || meta.properties.contains(DeltaSourcePolicy.Property)) return
+    val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
+    if (head.version <= meta.lastVersion || head.metadata.id != tableId.get) return
+    val label = MvCommandHelper.sqlIdent(name)
+    val refreshes =
+      try DeltaCommitClassifier.refreshesAfter(head.deltaLog, tableId.get, meta.lastVersion, head.version)
+      catch { case NonFatal(_) => None }
+    refreshes.filter(found => found.ids.nonEmpty || found.unattributed).foreach { stopped =>
+      // As for a restore: a stage naming another refresh is published unless one of these commits names none.
+      val unattributed = pendingStages(spark, meta).collect {
+        case (consumer, producer) if !producer.exists(id => stopped.ids.contains(id) || !stopped.unattributed) =>
+          consumer
+      }.distinct
+      if (unattributed.nonEmpty) refuse(label, meta, unattributed)
+      requireUnconsumed(spark, label, meta, stopped.ids, "refresh over")
+      val withdrawn = StagingCatalog.withdrawProducedBy(spark, stopped.ids)
+      if (withdrawn.nonEmpty)
+        logWarning(
+          s"[openivm-mv] refresh view='$label' outcome='unrecovered_refresh_stages_withdrawn' " +
+            s"recorded_version=${meta.lastVersion} live_version=${head.version} withdrawn_stages=${withdrawn.size}"
+        )
+    }
+  }
+
   // Unpublished refresh commits after the recorded version, the binding they were attributed under, the ids of the
   // refreshes that wrote them, and the changes pending from the view with the refresh that staged each.
   private final case class Stopped(

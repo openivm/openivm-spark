@@ -6,7 +6,9 @@ import java.nio.file.{Files, Path, Paths}
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
+import org.apache.hadoop.fs.{FileUtil, Path => HadoopPath}
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.openivm.spark.common.{
   CdfWatermarkCatalog,
@@ -161,9 +163,13 @@ private[commands] object UnpublishedRefreshDriver {
       }
       val parentRows = s"SELECT id, label FROM $parent"
       val childRows  = s"SELECT id, label FROM $child"
-      require(bag(body, parentRows) == ((0L, 0L)), s"$at: $parent differs from its query")
-      require(bag(body, childRows) == ((0L, 0L)), s"$at: $child differs from its query")
-      require(bag(parentRows, childRows) == ((0L, 0L)), s"$at: $child differs from $parent")
+      def differs(left: String, right: String, what: String): Unit = {
+        val (missing, extra) = bag(left, right)
+        require(missing == 0L && extra == 0L, s"$at: $what (missing $missing rows, extra $extra rows)")
+      }
+      differs(body, parentRows, s"$parent differs from its query")
+      differs(body, childRows, s"$child differs from its query")
+      differs(parentRows, childRows, s"$child differs from $parent")
     }
 
     private def create(mv: String, query: String): Unit = {
@@ -234,18 +240,38 @@ private[commands] object UnpublishedRefreshDriver {
             refuseChild(written)
           }
           require(!history(parent, start.parentLast).exists(_._2 == "RESTORE"), "A foreign change was rolled back")
-        case "unattributed" =>
+        case "unattributed" | "restore-unattributed" =>
           // A stage recorded before producers were stored names none. Recording stamps a new key, so drop the
           // attributed record first.
           orphans.map(_.stagingPath).distinct.foreach(StagingCatalog.removeStagingPathEverywhere(spark, _))
           orphans.foreach(stage => StagingCatalog.record(spark, stage.copy(producerRefreshId = None)))
           require(stages(child).forall(_.producerRefreshId.isEmpty), "The stage still names its producer")
+          if (c.scenario == "restore-unattributed")
+            sql(s"RESTORE TABLE delta.`${meta(parent).location}` TO VERSION AS OF ${start.parentLast}")
+          val expected = if (c.scenario == "unattributed") start else state()
           for (_ <- 1 to 2) {
             val retry = refresh(parent)
             require(refused(retry, "pending changes"), s"Unattributed stage was ignored: $retry")
-            require(state() == start, s"A refused parent refresh made progress: ${state()} vs $start")
-            refuseChild(start)
+            require(state() == expected, s"A refused parent refresh made progress: ${state()} vs $expected")
+            refuseChild(expected)
           }
+        case "policy" =>
+          // The policy change publishes a new recorded state, which the stopped refresh's commits do not name.
+          sql(s"ALTER MATERIALIZED VIEW $parent SET REFRESH POLICY INCREMENTAL")
+          refreshOverStopped(start)
+        case "strict-foreign" =>
+          // Another writer's commit leaves STRICT nothing to restore, so it refuses and the view switches to AUTO.
+          foreignCommit(parent)
+          val written = state()
+          val retry   = refresh(parent)
+          require(refused(retry, "refuses a full refresh"), s"Foreign target change accepted: $retry")
+          require(state() == written, s"A refused parent refresh made progress: ${state()} vs $written")
+          sql(s"ALTER MATERIALIZED VIEW $parent SET REFRESH POLICY AUTO")
+          refreshOverStopped(start)
+        case "restore" =>
+          // A RESTORE back to the recorded version is no lag, so the next refresh replays the stopped one's input.
+          sql(s"RESTORE TABLE delta.`${meta(parent).location}` TO VERSION AS OF ${start.parentLast}")
+          refreshOverStopped(start)
         case "witness" =>
           // The intercept witness recovers through a recompute that stages the interval from the recorded version.
           val retry = refresh(parent)
@@ -259,7 +285,8 @@ private[commands] object UnpublishedRefreshDriver {
           require(orphans.forall(stage => !live.contains(stage.stagingPath)), s"An orphan stage survived: $orphans")
           outcomes.clear()
           quietAndNext(start)
-        case "consumed" =>
+        case "consumed" | "policy-consumed" =>
+          if (c.scenario == "policy-consumed") sql(s"ALTER MATERIALIZED VIEW $parent SET REFRESH POLICY INCREMENTAL")
           // A consumer that read the stage past the fence and stopped before pruning it.
           StagingCatalog.markConsumed(spark, MvCommandHelper.metaName(meta(child).name), orphans.map(_.stagingPath))
           val consumed = state()
@@ -272,6 +299,39 @@ private[commands] object UnpublishedRefreshDriver {
           }
           require(!history(parent, start.parentLast).exists(_._2 == "RESTORE"), "A consumed refresh was rolled back")
       }
+    }
+
+    // Adds a copy of one target file directly through Delta, as another writer would.
+    private def foreignCommit(mv: String): Unit = {
+      val log  = DeltaLog.forTable(spark, meta(mv).location)
+      val file = log.update().allFiles.head()
+      val copy = s"foreign-${UUID.randomUUID()}.parquet"
+      val conf = spark.sessionState.newHadoopConf()
+      val fs   = log.dataPath.getFileSystem(conf)
+      FileUtil.copy(fs, new HadoopPath(log.dataPath, file.path), fs, new HadoopPath(log.dataPath, copy), false, conf)
+      log
+        .startTransaction(None, None)
+        .commit(Seq(file.copy(path = copy, dataChange = true)), DeltaOperations.ManualUpdate)
+      ()
+    }
+
+    // The parent refreshes without restoring the stopped refresh's commits. Its consumer applies its changes once.
+    private def refreshOverStopped(start: State): Unit = {
+      val retry = refresh(parent)
+      require(retry.isRight, s"Parent retry: $retry; ${history(parent, start.parentLast)}")
+      require(meta(parent).lastVersion == head(parent), s"The parent retry did not publish its target: ${state()}")
+      requireExactParent()
+      val live     = StagingCatalog.referencedStagingPaths(spark)
+      val survived = orphans.count(stage => live.contains(stage.stagingPath))
+      val read     = refresh(child)
+      require(read.isRight, s"Child after the parent retry: $read")
+      val exact = Try(requireExact("after the parent retry"))
+      require(
+        exact.isSuccess && survived == 0,
+        s"${exact.failed.map(_.getMessage).getOrElse("exact")}; stopped refresh stages still pending: $survived"
+      )
+      outcomes.clear()
+      quietAndNext(start)
     }
 
     private def refuseChild(expected: State): Unit = {
@@ -488,5 +548,37 @@ class UnpublishedRefreshWitnessSpec extends UnpublishedRefreshCrashBase {
 
   it("restores a STRICT witnessed producer once a fresh driver restores the last published state") {
     crashAndRecover("intercept", "k2", "strict", sync = true, "retry", catalog = "delta")
+  }
+}
+
+class UnpublishedRefreshUnrecoveredStageSpec extends UnpublishedRefreshCrashBase {
+  protected val prefix = "uru"
+
+  it("withdraws a stopped refresh's stage before the refresh after a policy change recomputes its interval") {
+    crashAndRecover("intercept", "k2", "auto", sync = false, "policy")
+  }
+
+  it("withdraws it when STRICT refused another writer's commit and the view switched to AUTO") {
+    crashAndRecover("intercept", "k2", "strict", sync = false, "strict-foreign")
+  }
+
+  it("refuses, without changes, a refresh after a policy change once a consumer read the stopped refresh's stage") {
+    crashAndRecover("intercept", "k2", "auto", sync = false, "policy-consumed")
+  }
+}
+
+class UnpublishedRefreshRestoredTargetSpec extends UnpublishedRefreshCrashBase {
+  protected val prefix = "urr"
+
+  it("withdraws a stopped AUTO refresh's stage once a RESTORE returns its target to the recorded version") {
+    crashAndRecover("intercept", "k2", "auto", sync = false, "restore")
+  }
+
+  it("withdraws a stopped STRICT refresh's stage once a RESTORE returns its target to the recorded version") {
+    crashAndRecover("intercept", "k2", "strict", sync = false, "restore")
+  }
+
+  it("refuses, without changes, a refresh after a RESTORE while a pending stage names no refresh") {
+    crashAndRecover("intercept", "k2", "auto", sync = false, "restore-unattributed")
   }
 }

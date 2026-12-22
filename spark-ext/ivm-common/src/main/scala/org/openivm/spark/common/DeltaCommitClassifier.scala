@@ -240,6 +240,25 @@ object DeltaCommitClassifier {
     attributeRefreshCommits(deltaLog, targetTableId, version, latest, None)
       .map(_.collect { case commit if commit.own && commit.rows => commit.version })
 
+  /** The refreshes of the target with Delta id `targetTableId` that changed its rows, metadata or protocol after
+    * `version` through `latest`, whatever other writers did in between. `None` when the history is not contiguous.
+    *
+    * @param deltaLog      target log
+    * @param targetTableId the target's Delta table id
+    * @param version       recorded version
+    * @param latest        newest version to attribute
+    */
+  private[spark] def refreshesAfter(
+      deltaLog: DeltaLog,
+      targetTableId: String,
+      version: Long,
+      latest: Long
+  ): Option[UnpublishedRefreshes] =
+    attributeRefreshCommits(deltaLog, targetTableId, version, latest, None).map { commits =>
+      val own = commits.filter(commit => commit.own && (commit.rows || commit.table))
+      UnpublishedRefreshes(own.flatMap(_.id).toSet, own.exists(_.id.isEmpty))
+    }
+
   private def restoresTo(actions: Seq[Action], version: Long): Boolean =
     actions.collectFirst { case info: CommitInfo => info }.exists { info =>
       info.operation.trim.equalsIgnoreCase("RESTORE") &&
