@@ -13,7 +13,13 @@ import org.apache.spark.sql.openivm.{SparkSessionAccess, StreamingDatasetAccess}
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOptions, Snapshot}
 import org.apache.spark.sql.streaming.{StreamingQuery, StreamingQueryException, StreamingQueryListener}
 import org.apache.spark.sql.types.{TimestampNTZType, TimestampType}
-import org.openivm.spark.commands.{DeltaInputPlan, MaterializedCascadeSources, MaterializedViewLifecycle, RefreshMutex}
+import org.openivm.spark.commands.{
+  DeltaInputPlan,
+  MaterializedCascadeSources,
+  MaterializedViewLifecycle,
+  MaterializedViewReplacement,
+  RefreshMutex
+}
 import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 import org.openivm.spark.common.{
   LifecycleDeadline,
@@ -2719,11 +2725,22 @@ object StreamingTableManager {
       deltaTableId: String
   ): Option[StreamingDependencySource] = {
     val normalized = StreamingTableMetadata.normalizePath(spark, path)
-    val matches = MvCatalog
-      .list(spark)
-      .filter(meta => StreamingTableMetadata.normalizePath(spark, meta.location) == normalized)
+    val catalog    = MvCatalog.list(spark)
+    val matches    = catalog.filter(meta => StreamingTableMetadata.normalizePath(spark, meta.location) == normalized)
     matches match {
       case Seq() =>
+        catalog
+          .find(meta =>
+            MaterializedViewReplacement
+              .unpublishedPaths(meta)
+              .exists(StreamingTableMetadata.normalizePath(spark, _) == normalized)
+          )
+          .foreach(meta =>
+            StreamingTableErrors.invalid(
+              s"Delta source '$path' is a generation of materialized view ${materializedName(meta.name)} that an " +
+                "unfinished CREATE OR REPLACE has not published"
+            )
+          )
         if (StreamingDependencyWitness.hasOwnerWitness(spark, normalized, deltaTableId))
           StreamingTableErrors.invalid(
             s"Managed materialized source '$path' is missing its restored OpenIVM catalog row"

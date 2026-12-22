@@ -3709,9 +3709,16 @@ case class CreateMaterializedViewCommand(
               if (replacing.isEmpty && MvCatalog.lookupForRelation(isolated, name).isDefined)
                 (Seq.empty[String], Seq.empty[String], Seq.empty[StreamingDependencySource])
               else {
-                val analyzed     = isolated.sql(originalQueryText).queryExecution.analyzed
+                val first       = isolated.sql(originalQueryText).queryExecution.analyzed
+                lazy val listed = MvCatalog.list(isolated)
+                // A redefinition holds its view's locks until it publishes or rolls back the generation it registered
+                // under the name; wait for it, then read whichever generation it leaves.
+                val pending = MaterializedViewReplacement.unpublishedReads(isolated, first, listed)
+                if (pending.nonEmpty)
+                  RefreshMutex.withLocks(pending.flatMap(meta => mvLockKeys(isolated, meta.name, Some(meta))), Nil)(())
+                val analyzed = if (pending.isEmpty) first else isolated.sql(originalQueryText).queryExecution.analyzed
                 val sourceNames  = collectSourceSchemas(analyzed)._1
-                lazy val catalog = MvCatalog.list(isolated)
+                lazy val catalog = if (pending.isEmpty) listed else MvCatalog.list(isolated)
                 (
                   computeUpstreamMvByQual(isolated, sourceNames).values
                     .map(meta => metaName(meta.name))
@@ -3943,6 +3950,7 @@ case class CreateMaterializedViewCommand(
         "_LEGACY_ERROR_TEMP_2273",
         Map("message" -> s"Delta sources for '${metaName(name)}' changed during CREATE admission")
       )
+    MaterializedViewReplacement.requirePublishedSources(spark, name, analyzed, managedCatalog)
 
     lazy val clockedCdf = ClockedCdf.admit(spark, refreshPolicy, originalQueryText, analyzed, qualNames)
     if (sourceOptions.isEmpty && refreshPolicy != RefreshPolicy.Full)

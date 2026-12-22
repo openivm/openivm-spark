@@ -53,6 +53,19 @@ abstract class RefreshPolicyReplaceScenarios extends IvmParitySpecBase("refresh-
       .toSeq
   }
 
+  private def start(result: Promise[Unit])(body: => Unit): Thread = {
+    val thread = new Thread(() => { result.complete(Try(body)); () })
+    thread.start()
+    thread
+  }
+
+  /** Whether `thread` waits for a command lock. */
+  private def parked(thread: Thread): Boolean =
+    thread.getState == Thread.State.WAITING &&
+      thread.getStackTrace
+        .find(_.getClassName.startsWith("org.openivm"))
+        .exists(_.getClassName.contains("RefreshMutex"))
+
   it("creates an absent view exactly like CREATE") {
     val source = s"rpr_${modeLabel}_absent_src"
     val view   = s"rpr_${modeLabel}_absent"
@@ -242,16 +255,6 @@ abstract class RefreshPolicyReplaceScenarios extends IvmParitySpecBase("refresh-
     val retired             = metadata(up).location
     val (paused, resume)    = (new CountDownLatch(1), new CountDownLatch(1))
     val (replaced, created) = (Promise[Unit](), Promise[Unit]())
-    def start(result: Promise[Unit])(body: => Unit): Thread = {
-      val thread = new Thread(() => { result.complete(Try(body)); () })
-      thread.start()
-      thread
-    }
-    def parked(thread: Thread): Boolean =
-      thread.getState == Thread.State.WAITING &&
-        thread.getStackTrace
-          .find(_.getClassName.startsWith("org.openivm"))
-          .exists(_.getClassName.contains("RefreshMutex"))
     start(replaced) {
       CommandConcurrencyInjection.withBeforeReplacePublication {
         paused.countDown()
@@ -271,6 +274,54 @@ abstract class RefreshPolicyReplaceScenarios extends IvmParitySpecBase("refresh-
     exists(retired) shouldBe false
     MvCatalog.lookup(spark, id(late)) shouldBe None
     assertMvCorrect(up, s"$upBody AND k > 1")
+  }
+
+  it("makes a CREATE over a view whose redefinition is in flight bind the generation that redefinition leaves") {
+    val source = s"rpr_${modeLabel}_inflight_src"
+    val first  = s"SELECT k, v FROM $source WHERE v > 0"
+    val second = s"SELECT k, v FROM $source WHERE v > 5"
+    table(source, "(1, 4, 'a'), (1, 7, 'b'), (2, 3, 'a'), (2, 9, 'c')")
+    for ((outcome, step) <- Seq("rollback", "publish").zipWithIndex) {
+      val up                  = s"rpr_${modeLabel}_inflight_$outcome"
+      val down                = s"${up}_child"
+      val published           = if (outcome == "publish") second else first
+      val expected            = s"SELECT k, SUM(v) AS total FROM ($published) u GROUP BY k"
+      val (paused, resume)    = (new CountDownLatch(1), new CountDownLatch(1))
+      val (replaced, created) = (Promise[Unit](), Promise[Unit]())
+      sql(s"CREATE MATERIALIZED VIEW $up REFRESH POLICY INCREMENTAL AS $first").collect()
+      val before = metadata(up)
+      start(replaced) {
+        CommandConcurrencyInjection.withBeforeReplacePublication {
+          paused.countDown()
+          resume.await(120, TimeUnit.SECONDS)
+          if (outcome == "rollback") throw new IllegalStateException("replace fails before publication")
+        }(replace(up, "REFRESH POLICY INCREMENTAL", second))
+      }
+      try {
+        paused.await(120, TimeUnit.SECONDS) shouldBe true
+        // The name already resolves to the unpublished generation.
+        val stream = intercept[Exception](
+          spark.sql(s"CREATE STREAMING TABLE ${up}_stream AS SELECT k, v FROM STREAM $up").collect()
+        )
+        causes(stream).map(_.getMessage).mkString("\n") should include("has not published")
+        val creator = start(created) {
+          spark.sql(s"CREATE MATERIALIZED VIEW $down AS SELECT k, SUM(v) AS total FROM $up GROUP BY k").collect()
+        }
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(120)
+        while (!created.isCompleted && !parked(creator) && System.nanoTime() < deadline) Thread.sleep(50)
+        created.isCompleted shouldBe false
+      } finally resume.countDown()
+      Try(Await.result(replaced.future, 300.seconds)).isSuccess shouldBe (outcome == "publish")
+      Await.result(created.future, 300.seconds)
+      if (outcome == "rollback") metadata(up) shouldBe before
+      metadata(down).properties("_ivm_direct_mv_dependency_map") should include(up)
+      assertMvCorrect(down, expected)
+      sql(s"INSERT INTO $source VALUES (3, ${6 + step}, 'd')")
+      refreshMv(up)
+      refreshMv(down)
+      assertMvCorrect(up, published)
+      assertMvCorrect(down, expected)
+    }
   }
 
   it("leaves a failed in-place policy change retryable") {
@@ -344,6 +395,11 @@ abstract class RefreshPolicyReplaceScenarios extends IvmParitySpecBase("refresh-
     }
     causes(failure).exists(_.isInstanceOf[SimulatedReplaceCrash]) shouldBe true
     MvCatalog.list(spark).find(_.name.table == view).exists(_.properties.contains(journal)) shouldBe true
+    // A CREATE must not bind the generation the crash left registered under the name.
+    val child   = s"${view}_child"
+    val refused = intercept[Exception](sql(s"CREATE MATERIALIZED VIEW $child AS SELECT k, n FROM $view").collect())
+    causes(refused).map(_.getMessage).mkString("\n") should include("has not published")
+    MvCatalog.lookup(spark, id(child)) shouldBe None
     sql(s"INSERT INTO $source VALUES (2, 8, 'c')")
     refreshMv(view)
     metadata(view).location shouldBe before.location

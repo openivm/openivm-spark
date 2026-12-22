@@ -10,6 +10,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{AnalysisException, Row, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTableType}
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{DeltaSourcePolicy, MvCatalog, MvMetadata, PublicOutputNames}
 import org.openivm.spark.streaming.StreamingTableManager
@@ -205,6 +206,47 @@ private[spark] object MaterializedViewReplacement {
         !MvCatalog.list(spark).exists(meta => samePath(spark, meta.location, path))
       ) deletePath(spark, path)
     } catch { case NonFatal(_) => () }
+
+  /** Paths of the generation an unfinished replacement registered under `meta`'s name and has neither published nor
+    * rolled back.
+    */
+  def unpublishedPaths(meta: MvMetadata): Seq[String] =
+    meta.properties.get(JournalKey).toSeq.flatMap(journal => decode(journal).newPaths)
+
+  /** Views whose unpublished replacement generation `plan` reads. */
+  def unpublishedReads(spark: SparkSession, plan: LogicalPlan, catalog: => Seq[MvMetadata]): Seq[MvMetadata] = {
+    val reads = analyzedDeltaPaths(plan)
+    if (reads.isEmpty) Nil
+    else {
+      val hconf = spark.sessionState.newHadoopConf()
+      def qualified(location: String): String = {
+        val path = new Path(location)
+        normalizeDeltaPath(path.getFileSystem(hconf).makeQualified(path))
+      }
+      catalog.filter(meta => unpublishedPaths(meta).exists(path => reads.contains(qualified(path))))
+    }
+  }
+
+  /** Refuses a CREATE that reads an unpublished replacement generation. CREATE first waits for a replacement running
+    * in this driver, so one still pending under its locks crashed, started again or runs in another driver.
+    */
+  def requirePublishedSources(
+      spark: SparkSession,
+      name: TableIdentifier,
+      plan: LogicalPlan,
+      catalog: => Seq[MvMetadata]
+  ): Unit =
+    unpublishedReads(spark, plan, catalog).headOption.foreach { meta =>
+      throw new AnalysisException(
+        "_LEGACY_ERROR_TEMP_2273",
+        Map(
+          "message" ->
+            (s"CREATE MATERIALIZED VIEW ${sqlIdent(name)} reads a generation of materialized view " +
+              s"${sqlIdent(meta.name)} that an unfinished CREATE OR REPLACE has not published. Retry after it " +
+              s"finishes, or run REFRESH MATERIALIZED VIEW ${sqlIdent(meta.name)} to recover an interrupted one.")
+        )
+      )
+    }
 
   /** Restores a journaled view found by a command that does not hold its locks. */
   def recoverInterrupted(spark: SparkSession, name: TableIdentifier, found: Option[MvMetadata]): Option[MvMetadata] =
