@@ -457,10 +457,39 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           else None
         }
 
+      // A shared rank may be staged for the tie check before Catalyst can
+      // prune a SELECT *. Keep every field used for membership, including
+      // exclusions, predicates and ordering. Never cross a set operation.
+      def memberInput(n: LogicalPlan, needed: AttributeSet): Option[LogicalPlan] = {
+        if (sources.containsKey(n) || !needed.subsetOf(n.outputSet) || !stableInput(n)) return None
+        n match {
+          case a: SubqueryAlias => memberInput(a.child, needed).map(c => a.copy(child = c))
+          case f: Filter        => memberInput(f.child, needed ++ f.references).map(c => f.copy(child = c))
+          case j @ Join(l, _, LeftAnti | LeftSemi, _, _) =>
+            memberInput(l, needed ++ j.references.intersect(l.outputSet)).map(c => j.copy(left = c))
+          case p: Project if p.outputSet.size == p.output.size =>
+            val keep = p.projectList.filter(e => needed.contains(e.toAttribute))
+            val refs = AttributeSet(keep.flatMap(_.references))
+            memberInput(p.child, refs).map(c => p.copy(projectList = keep, child = c))
+          case w: Window if w.windowExpressions.exists(_.exists(_.isInstanceOf[RowNumber])) =>
+            val refs = needed ++ w.references
+            val cols = w.child.output.filter(refs.contains)
+            if (cols.isEmpty || cols.size == w.child.output.size) return None
+            val child = w.child match {
+              case p: Project if !sources.containsKey(p) && stableInput(p) && p.outputSet.size == p.output.size =>
+                p.copy(projectList = p.projectList.filter(e => refs.contains(e.toAttribute)))
+              case _ => Project(cols, w.child)
+            }
+            profile.appendStep("window_member_columns_pruned", s"kept=${cols.size};total=${w.child.output.size}", 0L)
+            Some(w.copy(child = child))
+          case _ => None
+        }
+      }
+
       // Only membership matters below the final DISTINCT. Omit a lower
       // deduplication if its output is used solely through its own keys.
       def members(n: LogicalPlan, cols: Seq[Attribute]): LogicalPlan = {
-        def hold = Project(cols, n)
+        def hold = Project(cols, memberInput(n, AttributeSet(cols)).getOrElse(n))
         if (sources.containsKey(n) || !stableInput(n)) hold
         else
           n match {
