@@ -102,6 +102,21 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     }
   }
 
+  it("preserves exact statistics for small staged keys without estimating a truncated measurement") {
+    val input = spark.range(5).selectExpr("CAST(id AS INT) k")
+    val keys = org.apache.spark.sql.openivm.StreamingDatasetAccess.fromInternalRows(
+      spark,
+      input.queryExecution.toRdd.map(_.copy()),
+      input.schema
+    )
+    val bounded = WindowPartitionKeys.measuredKeys(keys, 5L, 80L, 81L)
+    bounded.queryExecution.optimizedPlan.stats.sizeInBytes shouldBe BigInt(80)
+    bounded.queryExecution.optimizedPlan.stats.rowCount shouldBe Some(BigInt(5))
+    bounded.collect().map(_.getInt(0)).sorted.toList shouldBe List(0, 1, 2, 3, 4)
+    WindowPartitionKeys.measuredKeys(keys, 5L, 80L, 80L) should be theSameInstanceAs keys
+    WindowPartitionKeys.measuredKeys(keys, 5L, 0L, 0L) should be theSameInstanceAs keys
+  }
+
   it("finds historical status keys through the preserved side of ranked lookups") {
     sql("CREATE TABLE sw_events(sensor INT,host INT,ts INT,kind STRING,active BOOLEAN) USING DELTA")
     sql("CREATE TABLE sw_sensors(sensor INT,label STRING,live BOOLEAN) USING DELTA")

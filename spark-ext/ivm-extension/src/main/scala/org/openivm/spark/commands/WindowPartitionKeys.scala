@@ -31,7 +31,7 @@ import org.apache.spark.sql.catalyst.plans.{
   RightOuter
 }
 import org.apache.spark.sql.catalyst.plans.logical._
-import org.apache.spark.sql.execution.SQLExecution
+import org.apache.spark.sql.execution.{LogicalRDD, SQLExecution}
 import org.apache.spark.sql.functions.{max, min}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{
@@ -305,6 +305,19 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       AppendOnlyProjection.rowLocal(e) &&
         !e.exists(FullSourceSnapshot.changesWithoutCommit) && !e.exists(MvDeterminism.isTimeDependent)
     )
+
+  // A fresh LogicalRDD normally loses the statistics of its producer. Give only
+  // a fully measured key set back to Catalyst. No hints or session overrides.
+  private[commands] def measuredKeys(frame: DataFrame, count: Long, bytes: Long, limit: Long): DataFrame = {
+    if (count <= 0L || bytes <= 0L || bytes >= limit) return frame
+    val plan = frame.queryExecution
+    plan.analyzed match {
+      case leaf: LogicalRDD =>
+        val stats = Statistics(sizeInBytes = BigInt(bytes), rowCount = Some(BigInt(count)))
+        StreamingDatasetAccess.ofRows(plan.sparkSession, leaf.copy()(plan.sparkSession, Some(stats), None))
+      case _ => frame
+    }
+  }
 
   private final case class Staged(rows: DataFrame, size: Long, singleWriter: Boolean)
   private final case class Slice(keys: DataFrame, current: DataFrame, writeFields: Seq[String])
@@ -585,7 +598,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     // An SQL cache still embeds its producer in every physical plan and AQE event.
     // Stage the bounded data once, with its own observable SQL execution. Keep
     // recoverable RDD lineage, but never inline both copies at each lookup fork.
-    def stage(frame: DataFrame, name: String, forWrite: Boolean = false): Staged = {
+    def stage(frame: DataFrame, name: String, forWrite: Boolean = false, forKeys: Boolean = false): Staged = {
       val start     = System.nanoTime()
       val execution = frame.queryExecution
       SQLExecution.withNewExecutionId(execution, Some(name)) {
@@ -595,7 +608,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         // actual output during the existing count, before any further filtering.
         val conf = spark.sessionState.conf
         val budget =
-          if (forWrite && spark.sparkContext.isLocal && conf.numShufflePartitions > 1)
+          if (
+            (forWrite || (forKeys && conf.autoBroadcastJoinThreshold > 0L)) && spark.sparkContext.isLocal && conf.numShufflePartitions > 1
+          )
             math.min(conf.filesOpenCostInBytes, conf.filesMaxPartitionBytes).min(Int.MaxValue.toLong)
           else 0L
         val (size, bytes) =
@@ -616,7 +631,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               }
               .fold(0L -> 0L)((a, b) => (a._1 + b._1) -> math.min(budget, a._2 + b._2))
         profile.appendStep(s"${name}_stage", s"rows=$size", (System.nanoTime() - start) / 1000000L)
-        Staged(StreamingDatasetAccess.fromInternalRows(spark, data, frame.schema), size, bytes < budget)
+        val result   = StreamingDatasetAccess.fromInternalRows(spark, data, frame.schema)
+        val relation = if (forKeys) measuredKeys(result, size, bytes, budget) else result
+        Staged(relation, size, forWrite && bytes < budget)
       }
     }
 
@@ -625,7 +642,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       if (plan.maxRows.contains(0L)) return LocalRelation(plan.output)
       val reused = shared.getOrElseUpdate(
         plan.canonicalized, {
-          val Staged(frame, size, _) = stage(rows(plan), s"${kind}_domain")
+          val Staged(frame, size, _) = stage(rows(plan), s"${kind}_domain", forKeys = true)
           if (size == 0L) LocalRelation(plan.output) else frame.queryExecution.analyzed
         }
       )
