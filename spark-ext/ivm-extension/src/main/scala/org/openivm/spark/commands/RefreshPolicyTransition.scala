@@ -178,17 +178,19 @@ private[commands] object RefreshPolicyTransition {
     )
   }
 
+  /** `bind` rewrites the generated read, for example to a snapshot the refresh recorded. */
   def publicSnapshot(
       spark: SparkSession,
       meta: MvMetadata,
       schema: StructType,
       names: PublicOutputNames,
-      version: Long
+      version: Long,
+      bind: String => String = identity
   ): DataFrame = {
     val path   = meta.location.replace("`", "``")
     val filter = meta.properties.get("_ivm_having_pred").map(p => s" WHERE ($p)").getOrElse("")
     val suffix = meta.backingViewSuffix.getOrElse("")
-    val raw    = spark.sql(s"SELECT * FROM delta.`$path` VERSION AS OF $version$filter $suffix")
+    val raw    = spark.sql(bind(s"SELECT * FROM delta.`$path` VERSION AS OF $version$filter $suffix"))
     MvProjectionSource.project(raw, schema, names = names)
   }
 

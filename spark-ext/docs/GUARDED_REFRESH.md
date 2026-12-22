@@ -67,6 +67,18 @@ projection with pending retractions counts duplicate rows in the compacted
 target the same way, with no intervening no-op refresh. The read pin does not
 advance the catalog or consume any input ahead of the write.
 
+A refresh also reads the view's rows from when it started after it writes newer
+versions: the old side of the signed change set a downstream view consumes, and
+the pre-refresh pins in its own program. A version the refresh recorded as the
+latest of the view's table is read from that snapshot directly, not through
+time travel, so these reads keep working once the view's last commit is older
+than that retention, with or without maintenance. The refresh first checks that
+every file later commits retired from that version still exists. If VACUUM
+removed one, the refresh fails with `RefreshStartUnavailableException`.
+Refreshing again under `REFRESH POLICY AUTO` rebuilds the view if the failed
+refresh already wrote it; `INCREMENTAL STRICT` refuses that rebuild. Any other
+version keeps Delta's time travel and its checks.
+
 A `RESTORE` to the exact recorded version permits a quiet refresh or a
 projection read if the target still has the same identity and compatible
 metadata and every later commit is proven maintenance. It keeps the original

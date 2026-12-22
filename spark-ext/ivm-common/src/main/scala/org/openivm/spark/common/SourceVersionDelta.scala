@@ -23,7 +23,8 @@ object SourceVersionDelta {
       spark: SparkSession,
       batch: SourceVersionChangeBatch,
       expectedSchema: StructType,
-      read: Option[Set[String]] = None
+      read: Option[Set[String]] = None,
+      startRows: Option[DataFrame] = None
   ): StructType = {
     val latest = DeltaTableVersion.requireLatest(spark, batch.baseTable)
     if (batch.startVersionInclusive < 0L || batch.endVersionInclusive < 0L)
@@ -39,7 +40,7 @@ object SourceVersionDelta {
           s"so requested version ${batch.endVersionInclusive} does not exist"
       )
 
-    val oldSchema = schemaAt(spark, batch.baseTable, batch.startVersionInclusive)
+    val oldSchema = startRows.fold(schemaAt(spark, batch.baseTable, batch.startVersionInclusive))(_.schema)
     val newSchema = schemaAt(spark, batch.baseTable, batch.endVersionInclusive)
     if (!MvCatalog.sameReadStructure(oldSchema, newSchema, read))
       throw new IllegalStateException(
@@ -63,13 +64,15 @@ object SourceVersionDelta {
       .registeredDeltaLogOption(spark, source)
       .fold(snapshot(spark, source, version).schema)(log => DeltaTableVersion.schemaAt(spark, log, version))
 
+  /** `startRows`, when given, are the source's rows at the start version, which the caller read itself. */
   def registerSourceDeltaView(
       spark: SparkSession,
       batch: SourceVersionChangeBatch,
       sourceSchema: StructType,
-      read: Option[Set[String]] = None
+      read: Option[Set[String]] = None,
+      startRows: Option[DataFrame] = None
   ): String = {
-    validate(spark, batch, sourceSchema, read)
+    validate(spark, batch, sourceSchema, read, startRows)
     // The bounded CDF has no rows for the values a dropped and re-added column now reads. A column no view reads
     // keeps the bounded CDF.
     val remapped = remappedColumns(spark, batch).filter(name => read.forall(_.exists(_.equalsIgnoreCase(name))))
@@ -88,7 +91,7 @@ object SourceVersionDelta {
               s"${batch.startVersionInclusive}->${batch.endVersionInclusive}; using exact EXCEPT ALL bag diff " +
               s"(${cdfError.getClass.getSimpleName}: $detail)"
           )
-          registerBagDiffView(spark, batch, sourceSchema)
+          registerBagDiffView(spark, batch, sourceSchema, startRows)
         case NonFatal(cdfError) =>
           throw new IllegalStateException(
             s"Cannot advance '${batch.baseTable}' from version ${batch.startVersionInclusive} to " +
@@ -98,7 +101,7 @@ object SourceVersionDelta {
           )
       }
     } else if (supportsBagDiff(sourceSchema)) {
-      registerBagDiffView(spark, batch, sourceSchema)
+      registerBagDiffView(spark, batch, sourceSchema, startRows)
     } else if (remapped.nonEmpty) {
       throw new IllegalStateException(
         s"Cannot advance '${batch.baseTable}' from version ${batch.startVersionInclusive} to " +
@@ -213,10 +216,11 @@ object SourceVersionDelta {
   private def registerBagDiffView(
       spark: SparkSession,
       batch: SourceVersionChangeBatch,
-      sourceSchema: StructType
+      sourceSchema: StructType,
+      startRows: Option[DataFrame]
   ): String = {
-    if (MvProjectionSource.isProjection(spark, batch.baseTable)) {
-      val oldRows = snapshot(spark, batch.baseTable, batch.startVersionInclusive)
+    if (startRows.nonEmpty || MvProjectionSource.isProjection(spark, batch.baseTable)) {
+      val oldRows = startRows.getOrElse(snapshot(spark, batch.baseTable, batch.startVersionInclusive))
       val newRows = snapshot(spark, batch.baseTable, batch.endVersionInclusive)
       def signed(rows: DataFrame, sign: Int): DataFrame =
         rows

@@ -1332,10 +1332,10 @@ private[commands] object MvStateLag {
   /** The target version whose rows a refresh reads as its state before writing. Commits after the last refresh that
     * only maintain the table (OPTIMIZE, REORG PURGE, VACUUM, read-neutral properties) keep those rows, but Delta 4.2
     * refuses to time-travel to a version older than `delta.deletedFileRetentionDuration` once newer commits exist.
-    * Read the proven head then. Any other suffix keeps the recorded version and the caller's existing checks.
+    * Read the proven `head`, the target's latest snapshot, then. Any other suffix keeps the recorded version and
+    * the caller's existing checks.
     */
-  def readVersion(spark: SparkSession, meta: MvMetadata): Long = {
-    val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
+  def readVersion(meta: MvMetadata, head: Snapshot): Long = {
     val maintained =
       head.version > meta.lastVersion && meta.lastVersion >= 0L &&
         meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(head.metadata.id) &&
@@ -6998,7 +6998,8 @@ case class RefreshMaterializedViewCommand(
   private def prepareSourceVersionAdvance(
       spark: SparkSession,
       meta: MvMetadata,
-      request: SourceVersionAdvanceRequest
+      request: SourceVersionAdvanceRequest,
+      heads: RefreshStartHeads
   ): PreparedSourceVersionAdvance = {
     if (meta.refreshType == RefreshTypeCode.FullRefresh && meta.refreshPolicy != RefreshPolicy.Full)
       throw new AnalysisException(
@@ -7069,7 +7070,7 @@ case class RefreshMaterializedViewCommand(
           ),
         identity
       )
-    val preRefreshMvVersion = DeltaTableVersion.requireLatest(spark, meta.location)
+    val preRefreshMvVersion = heads.latest(meta.location)
     if (preRefreshMvVersion != meta.lastVersion)
       throw new IllegalStateException(
         s"Cannot advance source versions for ${MvCommandHelper.sqlIdent(name)}: " +
@@ -7352,6 +7353,8 @@ case class RefreshMaterializedViewCommand(
     var refreshTypeForFailure                                       = "UNKNOWN"
     var pendingDeltasForFailure                                     = 0
     var preparedSourceAdvance: Option[PreparedSourceVersionAdvance] = None
+    // Heads of the view's own table, recorded before this refresh writes it, for its reads after the write.
+    val refreshStartHeads = new RefreshStartHeads(spark, viewLabel)
     var refreshInsightClassification =
       Option.empty[OpenIvmMaterializedViewInsightEvents.Classification]
 
@@ -7670,7 +7673,7 @@ case class RefreshMaterializedViewCommand(
         !clocked && !initializingPolicy
       ) checkSqlSettings(WindowPartitionKeys.requireWindowBaseline(meta))
 
-      preparedSourceAdvance = sourceVersionAdvance.map(prepareSourceVersionAdvance(spark, meta, _))
+      preparedSourceAdvance = sourceVersionAdvance.map(prepareSourceVersionAdvance(spark, meta, _, refreshStartHeads))
       // A view's schema never widens: a query that now reads columns it did not read when its fingerprint was
       // recorded, e.g. `SELECT *` over a source that gained one, refuses before anything is written.
       def widenedSchema(widened: SourceFingerprint.Widened): AnalysisException = {
@@ -7819,7 +7822,7 @@ case class RefreshMaterializedViewCommand(
           // capability.
           try {
             CommandConcurrencyInjection.maybeFailPreApplyVersionCapture()
-            DeltaTableVersion.requireLatest(spark, meta.location)
+            refreshStartHeads.latest(meta.location)
           } catch {
             case NonFatal(captureFailure) =>
               throw new IllegalStateException(
@@ -10772,7 +10775,8 @@ case class RefreshMaterializedViewCommand(
           (meta.queryHasJoin || !batchInsertOnly)
         ) Some(new MvStateLag.ProjectionTarget(spark, name, meta))
         else None
-      lazy val preApplyVersion = projectionTarget.fold(MvStateLag.readVersion(spark, meta))(_.readVersion)
+      lazy val preApplyVersion =
+        projectionTarget.fold(MvStateLag.readVersion(meta, refreshStartHeads.head(meta.location)))(_.readVersion)
 
       // The CDF can contain retractions even when the projected bag only grows.
       lazy val changedInputs = cdfChangeBatches.map(batch => batch.baseTable -> batch).toMap
@@ -11933,7 +11937,7 @@ case class RefreshMaterializedViewCommand(
             )
               Some(
                 profile.timeStep("pin_simple_aggregate_version", "source=delta_history") {
-                  DeltaTableVersion.requireLatest(spark, meta.location)
+                  refreshStartHeads.latest(meta.location)
                 }
               )
             else None
@@ -11942,7 +11946,7 @@ case class RefreshMaterializedViewCommand(
           // old/new public rows. A logical projection boundary needs actual row
           // changes from the backing table, just as CDF consumers receive.
           val publicAggregateVersionBeforeRefresh: Option[Long] =
-            if (publicAggregateCascade) Some(DeltaTableVersion.requireLatest(spark, meta.location))
+            if (publicAggregateCascade) Some(refreshStartHeads.latest(meta.location))
             else None
           // A consumer of a filtered or limited public view sees only the rows the wrapper keeps, so
           // it needs the public diff instead of the backing table's maintenance delta.
@@ -11951,7 +11955,7 @@ case class RefreshMaterializedViewCommand(
               !distinctPresence && propagation.requiresDmlInterception && meta.emitsCascadeViewDelta && filteredBackingCascade &&
               downstreamSourceKeysForThisMv.nonEmpty
             )
-              Some(DeltaTableVersion.requireLatest(spark, meta.location))
+              Some(refreshStartHeads.latest(meta.location))
             else None
 
           // Workload-aware insert-only fast path. For a SIMPLE_PROJECTION on the
@@ -12524,7 +12528,9 @@ case class RefreshMaterializedViewCommand(
                         s"$origin;credit_ns=0$lineage"
                     ) {
                       val result = profile.timeObservedStep("spark_sql", s"query_log_order=$qOrder;attempt=0") {
-                        GeneratedActionOwnership.withTrace(spark, traceAction, "sql")(TempViewSql.execute(spark, sql))
+                        GeneratedActionOwnership.withTrace(spark, traceAction, "sql")(
+                          TempViewSql.execute(spark, refreshStartHeads.bind(sql))
+                        )
                       }
                       val rows = profile.timeObservedStep("spark_collect", s"query_log_order=$qOrder;attempt=0") {
                         GeneratedActionOwnership.withTrace(spark, traceAction, "collect")(result.collect())
@@ -15520,8 +15526,9 @@ case class RefreshMaterializedViewCommand(
                       if (filteredBackingCascade) "public_wrapper_cascade" else "pinned_lookup_cascade",
                       s"pre_version=$oldVersion;consumers=${triggerKeys.size}"
                     ) {
-                      val names   = PublicOutputNames.of(meta.properties)
-                      val oldRows = RefreshPolicyTransition.publicSnapshot(spark, meta, userSchema, names, oldVersion)
+                      val names = PublicOutputNames.of(meta.properties)
+                      val oldRows = RefreshPolicyTransition
+                        .publicSnapshot(spark, meta, userSchema, names, oldVersion, refreshStartHeads.bind)
                       val signedRows = RefreshPolicyTransition.signedRows(oldRows, spark.table(sqlIdent(name)))
                       writeDeltaStage(signedRows, viewDeltaPath, overwriteSchema = true)
                     }
@@ -15537,7 +15544,10 @@ case class RefreshMaterializedViewCommand(
                       SourceVersionDelta.registerSourceDeltaView(
                         spark,
                         SourceVersionChangeBatch(source, oldVersion, endVersion),
-                        userSchema
+                        userSchema,
+                        startRows = refreshStartHeads
+                          .rows(meta.location, oldVersion)
+                          .map(MvProjectionSource.projectRows(spark, source, _))
                       )
                       writeDeltaStage(spark.table(deltaView), viewDeltaPath, overwriteSchema = true)
                     }
@@ -15554,7 +15564,7 @@ case class RefreshMaterializedViewCommand(
                       "source_version_advance_cascade",
                       s"pre_version=$oldVersion;exact_diff=$exactDiff;consumers=${triggerKeys.size}"
                     ) {
-                      writeDeltaStage(spark.sql(cascadeSelect), viewDeltaPath)
+                      writeDeltaStage(spark.sql(refreshStartHeads.bind(cascadeSelect)), viewDeltaPath)
                     }
                   }
                   val txnTs = new Timestamp(System.currentTimeMillis())
@@ -15583,6 +15593,11 @@ case class RefreshMaterializedViewCommand(
               discardViewDelta(r)
               emitEnd("incremental_failed", meta.refreshTypeName, changeBatches.size)
               throw r
+            // An unreadable refresh-start snapshot carries its own retry guidance.
+            case refused: RefreshStartUnavailableException =>
+              if (!preserveViewDeltaOnFailure) deletePathIfExists(viewDeltaPath)
+              emitEnd("incremental_failed", meta.refreshTypeName, changeBatches.size)
+              throw refused
             case t: Throwable =>
               // An unrecorded partial view-delta goes now; the orphan sweep is the long-tail safety net.
               discardViewDelta(t)
@@ -15628,6 +15643,7 @@ case class RefreshMaterializedViewCommand(
             catch { case NonFatal(_) => () }
           }
           forgetDeltaLog(viewDeltaPath)
+          refreshStartHeads.release()
           sourceSnapshotTempViews.foreach { tempName =>
             try spark.catalog.dropTempView(tempName)
             catch { case _: Throwable => () }

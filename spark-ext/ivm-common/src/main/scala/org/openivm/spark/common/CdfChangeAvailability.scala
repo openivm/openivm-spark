@@ -340,7 +340,7 @@ object CdfChangeAvailability {
       key.equalsIgnoreCase(ChangeDataFeedKey) && value.trim.equalsIgnoreCase("true")
     }
 
-  private def missingFiles(paths: Seq[Path], conf: Configuration): Seq[Path] = {
+  private[spark] def missingFiles(paths: Seq[Path], conf: Configuration): Seq[Path] = {
     if (paths.size <= 1) paths.filter(path => !path.getFileSystem(conf).exists(path))
     else collectMissing(submitFileChecks(paths, conf))
   }
