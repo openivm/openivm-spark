@@ -759,7 +759,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           if refreshType == RefreshTypeCode.WindowPartition &&
             a.child.exists(_.isInstanceOf[Window]) && a.child.exists(_.isInstanceOf[Join]) =>
         a.aggregateExpressions.forall {
-          case Alias(AggregateExpression(Count(Seq(_: Literal)), Complete, false, None, _), _) => true
+          // The compiler also counts rows carrying a negative zero in each
+          // floating grouping field. Keep these counts in the replay, but
+          // identify each group by the same inherited owner as COUNT(*).
+          case Alias(AggregateExpression(Count(Seq(value)), Complete, false, None, _), _) =>
+            AppendOnlyProjection.rowLocal(value)
           case e => !e.exists(_.isInstanceOf[AggregateExpression])
         }
       case _ => false

@@ -563,12 +563,12 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
 
 
   it("uses surviving raw keys from a normalized partition when a winner changes spelling") {
-    sql("CREATE TABLE sw_urls(url STRING, ts INT, v INT, alive BOOLEAN) USING DELTA")
+    sql("CREATE TABLE sw_urls(url STRING, ts INT, v DOUBLE, alive BOOLEAN) USING DELTA")
     sql("CREATE TABLE sw_flags(k STRING, n INT) USING DELTA")
     sql(
-      "INSERT INTO sw_urls VALUES ('X',1,5,true),('x/',2,7,true),('Y/',3,4,true),('y',4,1,false),('z',1,1,true),(NULL,0,9,true)"
+      "INSERT INTO sw_urls VALUES ('X',1,CAST('-0.0' AS DOUBLE),true),('x/',2,7,true),('Y/',3,4,true),('y',4,1,false),('z',1,1,true),(NULL,0,9,true)"
     )
-    sql("INSERT INTO sw_flags VALUES ('x',1),('z',3)")
+    sql("INSERT INTO sw_flags VALUES ('x',1),('x',1),('z',3)")
     val q = """WITH r AS (
       | SELECT *,ROW_NUMBER() OVER (PARTITION BY REGEXP_REPLACE(LOWER(url),'/$','') ORDER BY ts DESC) rn
       | FROM sw_urls WHERE alive
@@ -576,8 +576,20 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       | SELECT DISTINCT r.url,r.ts,r.v,f.n
       | FROM r LEFT JOIN sw_flags f ON REGEXP_REPLACE(LOWER(r.url),'/$','')=f.k WHERE rn=1""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW sw_winners $strict AS $q")
+    def negativeCount: Long = {
+      val stored  = spark.read.format("delta").load(mvDataLocation("sw_winners"))
+      val counter = stored.columns.filter(_.startsWith("openivm_group_sign_count_"))
+      counter.length shouldBe 1
+      stored.where("url='X'").head().getAs[Long](counter.head)
+    }
     sql("DELETE FROM sw_urls WHERE url='x/'")
     refresh("sw_winners", q, "url='z'")
+    negativeCount shouldBe 2L
+    // Changing only the sign also updates the physical count produced
+    // by the DISTINCT compiler for this group, including both matches.
+    sql("UPDATE sw_urls SET v=0.0 WHERE url='X'")
+    refresh("sw_winners", q, "url='z'")
+    negativeCount shouldBe 0L
     sql("UPDATE sw_urls SET alive=true WHERE url='y'")
     sql("INSERT INTO sw_urls VALUES ('X/',6,8,true),(NULL,7,10,true)")
     refresh("sw_winners", q, "url='z'", limit = 6)
