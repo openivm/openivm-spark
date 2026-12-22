@@ -9291,7 +9291,12 @@ case class RefreshMaterializedViewCommand(
               clocked,
               fullRefreshPlan,
               projectedUnion = distinctUnion,
-              repairQuery = Some(originalAnalyzed)
+              // A rebaseline may have captured a replacement table. Inspect the public
+              // query's casts without binding it to the old incremental input identities.
+              repairQuery = if (reason == "cdf_rebaseline") {
+                val parsed = spark.sessionState.sqlParser.parseQuery(meta.querySql)
+                Some(spark.sessionState.executePlan(parsed).analyzed)
+              } else Some(originalAnalyzed)
             )
           policyBaselineProperties ++= staticSettings.map(settings =>
             FullSourceSnapshot.StaticSettingsKey -> settings.head
