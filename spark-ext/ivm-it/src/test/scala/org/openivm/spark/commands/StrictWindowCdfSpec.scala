@@ -887,4 +887,36 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     sql("DELETE FROM sw_first_events WHERE n=3")
     check()
   }
+
+  it("cancels unused changes across a shared window source but retains filters, distinct keys and aggregates") {
+    sql("CREATE TABLE sw_shared_items (k INT, v INT, tag STRING, visible BOOLEAN, stamp INT) USING DELTA")
+    sql("INSERT INTO sw_shared_items VALUES (1,5,'a',true,1),(1,5,'b',true,1),(2,6,'c',true,1)")
+    val q = """WITH owners AS (
+      | SELECT k,v,tag,visible, k + 1 AS bucket FROM sw_shared_items
+      |), tags AS (
+      | SELECT DISTINCT bucket,tag FROM owners WHERE visible
+      |), levels AS (
+      | SELECT bucket,ROW_NUMBER() OVER (PARTITION BY bucket ORDER BY tag) AS pos FROM tags
+      |), summary AS (
+      | SELECT bucket, COUNT(*) AS n FROM levels GROUP BY bucket
+      |) SELECT l.k,l.v,s.n FROM owners l LEFT JOIN summary s ON l.bucket=s.bucket""".stripMargin
+    val view = "sw_shared_levels"
+    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $q")
+    def check(change: String, unchanged: Boolean): Unit = {
+      val start = mvDataVersion(view)
+      sql(change)
+      val id =
+        sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head().getAs[String]("refresh_id")
+      val steps = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == id)
+      steps.exists(s =>
+        s.stepName == "window_execution_scope" && s.detail.contains("scope=unchanged_projection")
+      ) shouldBe unchanged
+      (mvDataVersion(view) == start) shouldBe unchanged
+      assertMvCorrect(view, q)
+    }
+    check("UPDATE sw_shared_items SET stamp=2", unchanged = true)
+    check("UPDATE sw_shared_items SET tag='a' WHERE tag='b'", unchanged = false)
+    check("UPDATE sw_shared_items SET visible=false WHERE k=1", unchanged = false)
+    check("INSERT INTO sw_shared_items VALUES (2,6,'c',true,3)", unchanged = false)
+  }
 }

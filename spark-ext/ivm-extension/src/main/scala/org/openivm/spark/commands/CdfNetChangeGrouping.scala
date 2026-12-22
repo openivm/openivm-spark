@@ -4,6 +4,7 @@ import org.apache.spark.sql.{Column, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.expressions.AttributeSet
 import org.apache.spark.sql.catalyst.plans.logical.{
+  Aggregate,
   Distinct,
   Filter,
   Join,
@@ -78,7 +79,8 @@ private[spark] object CdfNetChangeGrouping {
           case p: Project =>
             val refs = p.projectList.filter(c => required.contains(c.toAttribute)).flatMap(_.references)
             read(p.child, AttributeSet(refs))
-          case f: Filter => read(f.child, required ++ f.condition.references)
+          case f: Filter    => read(f.child, required ++ f.condition.references)
+          case a: Aggregate => read(a.child, a.references)
           case j: Join =>
             val refs = required ++ j.condition.map(_.references).getOrElse(AttributeSet.empty)
             read(j.left, refs.intersect(j.left.outputSet)) ++ read(j.right, refs.intersect(j.right.outputSet))

@@ -2035,6 +2035,31 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       scoped(target, Some("openivm_left_key"))
     }
 
+    // A shared input can feed both the driving rows and an aggregated
+    // window lookup. If the bag of every column read by either occurrence
+    // is unchanged, it cannot move any owner on either side of the join.
+    def sameWindowInputs(): Boolean = {
+      if (
+        feeds.size != 1 || rawChanges.size != 1 || extrema.nonEmpty ||
+        !root.exists(_.isInstanceOf[Aggregate]) || !root.exists(_.isInstanceOf[Join])
+      ) return false
+      val name = rawChanges.head._1
+      if (root.collect { case n if name == sources.get(n) => n }.size < 2) return false
+      val schema = cut.sources.find(_.name == name).get.schema
+      val sign   = CdfChangePropagation.SignColumn
+      if (schema.exists(f => f.name.equalsIgnoreCase("_change_type") || f.name.equalsIgnoreCase(sign))) return false
+      validateRoot
+      val used = scala.util
+        .Try(CdfNetChangeGrouping.readColumns(root, n => Option(sources.get(n)), Set(name)))
+        .toOption
+        .flatMap(_.get(name))
+        .filter(names => names.nonEmpty && names.size < schema.size)
+      used.exists { columns =>
+        val changes = rawChanges(name)().withColumn(sign, NetProjection.changeWeight)
+        CdfNetChangeGrouping.projectionUnchanged(changes, columns)
+      }
+    }
+
     // A constant leading member plus one rank-one dedupe over a single
     // changing table. Multiplicity alone cannot change any displayed rank.
     def sameRankMembers(): Boolean = {
@@ -2489,6 +2514,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       lazy val emptyOrdinal = ordinal.exists(o => !o.hasConstant && o.clock.isEmpty) &&
         (head.numOfFiles == 0L || (EmptyWindowInputs.mayBeEmpty(head) &&
           head.sizeInBytes <= spark.sessionState.conf.filesOpenCostInBytes && stored.isEmpty))
+      if (window && ordinal.isEmpty && planner.sameWindowInputs()) {
+        verifyTarget()
+        profile.appendStep("window_execution_scope", "scope=unchanged_projection;changed_keys=0;selected_rows=0", 0L)
+        return
+      }
       if (ordinal.exists(o => o.fixedRanks == 1L && o.clock.isEmpty) && planner.sameRankMembers()) {
         verifyTarget()
         profile.appendStep("window_execution_scope", "scope=stable_membership;changed_keys=0;selected_rows=0", 0L)
