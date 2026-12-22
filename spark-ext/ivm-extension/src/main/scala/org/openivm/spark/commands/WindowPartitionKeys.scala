@@ -318,7 +318,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       refreshType: Int,
       rawChanges: Map[String, () => DataFrame] = Map.empty,
       strictLookup: Boolean = false,
-      profile: RefreshProfile = RefreshProfile.NoOp
+      profile: RefreshProfile = RefreshProfile.NoOp,
+      joinedOwner: Option[String] = None
   ) {
     val kind: String         = WindowPartitionKeys.kind(refreshType)
     private val groupedInput = refreshType == RefreshTypeCode.GroupRecompute && cut.hasLogicalInputs
@@ -1899,6 +1900,18 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               // original LEFT JOIN already restricts it to the selected rows.
               val filtered = windowJoin && j.joinType == LeftOuter && complete && linked.contains(-1)
               val extreme  = if (windowJoin && j.joinType == LeftOuter) rankLookup(j.right) else None
+              // A direct owner can bound both ranked and aggregate inputs
+              // before the remaining equality predicates are applied.
+              lazy val indexes =
+                if (linked.forall(_ >= 0)) linked.indices
+                else if (complete && bound.terms.size == 1 && rankedGroup(j))
+                  linked.indices
+                    .find(i =>
+                      linked(i) == 0 &&
+                        owner(j.right, pair.right(i), allowPeer = false, inherited = true)
+                    )
+                    .toList
+                else Nil
               val joined =
                 if (extreme.nonEmpty) j.copy(left = selected, right = extreme.get)
                 else if (
@@ -1908,11 +1921,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
                   // Original join predicates already restrict the lookup to the bounded prefix.
                   // Avoid a second semi join and materializing the same prefix twice.
                   j.copy(left = selected, right = snapshot(j.right, old))
-                } else if (linked.forall(_ >= 0)) {
-                  val carried = bound.subset(linked)
+                } else if (indexes.nonEmpty) {
+                  val carried = bound.subset(indexes.map(linked))
                   val keys = carried.copy(
-                    terms = pair.right,
-                    nonNull = carried.nonNull ++ pair.ordinary,
+                    terms = indexes.map(pair.right),
+                    nonNull = carried.nonNull ++ indexes.indices.filter(i => pair.ordinary(indexes(i))),
                     sharedLookup = sharedRight
                   )
                   j.copy(left = selected, right = read(j.right, keys, old))
@@ -2088,6 +2101,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       step(root, fields, Nil).map(fields)
     }
 
+    // The rank and its grouped companion can share a coarser owner than
+    // their complete join tuple. The original join still matches every field.
+    private def rankedGroup(j: Join): Boolean =
+      joinedOwner.nonEmpty && j.joinType == Inner && j.left.exists(_.isInstanceOf[Window]) &&
+        j.right.exists(_.isInstanceOf[Aggregate]) && !j.right.exists(_.isInstanceOf[Window])
+
     private lazy val validateRoot: Unit = validate(root, root.outputSet)
 
     private def ownerKeys(leading: Option[String], emptyOrdinal: => Boolean): (Domain, Seq[String]) = {
@@ -2126,7 +2145,17 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       // winners. Include both images and retain the existing peer checks.
       lazy val peers =
         if (rankedProjection) localKeys.filter(owner(root, _, allowPeer = true, inherited = true)) else Nil
-      val primary = if (strictLookup) lookupTuple(localKeys) else Nil
+      val primary =
+        if (strictLookup) lookupTuple(localKeys)
+        else if (
+          joinedOwner.nonEmpty && leading.isEmpty && localKeys.size > 1 &&
+          !root.exists(n => n.isInstanceOf[Generate] || n.isInstanceOf[Union]) &&
+          root.exists { case j: Join => rankedGroup(j); case _ => false }
+        ) {
+          // Recheck the suggested column against the pinned plan. Use signed
+          // images to derive its domain, never the outer filter on the result.
+          localKeys.filter(a => joinedOwner.contains(a.name) && owner(root, a, allowPeer = false, inherited = true))
+        } else Nil
       val fields =
         if (primary.nonEmpty) primary
         // A literal arm label narrows a real key. Never key a repair on labels alone.
@@ -2531,7 +2560,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       feeds: Map[String, DataFrame],
       layouts: Map[String, RefreshPolicyTransition.LayoutBatch],
       lookupInserts: Boolean,
-      profile: RefreshProfile
+      profile: RefreshProfile,
+      joinedOwner: Option[String]
   )(replace: (DataFrame, DataFrame, Boolean) => Unit): Unit = {
     val query = WindowActiveKeys.decorrelateLookup(InlineCTE(alwaysInline = true)(analyzed), membership = true)
     // Outer projections already checked their baseline before choosing a writer.
@@ -2599,7 +2629,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       meta.refreshType,
       rawChanges = signed.collect { case (name, (_, Some(read))) => name -> read },
       strictLookup = strictLookup,
-      profile = profile
+      profile = profile,
+      joinedOwner = joinedOwner.filter(_ => ordinal.isEmpty && meta.refreshType == RefreshTypeCode.WindowPartition)
     )
     publish(planner, meta, target, ordinal, profile, lookupInserts = lookupInserts)(replace)
   }

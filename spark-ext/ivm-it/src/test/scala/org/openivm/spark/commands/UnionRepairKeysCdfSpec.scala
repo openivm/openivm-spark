@@ -493,6 +493,37 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
       .count(r => r.viewName.endsWith("latest_edit") && r.stepName == "joined_window_keys") shouldBe 3
   }
 
+  it("bounds a rank and its grouped companion by their shared parent without dropping join keys") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE task_src(k INT, part INT, attempt INT) USING DELTA")
+    sql("CREATE TABLE labels_src(k INT, label STRING) USING DELTA")
+    sql("INSERT INTO task_src VALUES (1,1,1),(1,1,2),(1,2,1),(1,NULL,4),(2,1,1),(3,2,3)")
+    sql("INSERT INTO labels_src VALUES (1,'one'),(2,'two')")
+    sql(s"CREATE MATERIALIZED VIEW task_feed $policy AS SELECT * FROM task_src")
+    sql(s"CREATE MATERIALIZED VIEW labels_feed $policy AS SELECT * FROM labels_src")
+    val query = """WITH items AS (
+       | SELECT a.k, a.part, a.attempt, l.label FROM task_feed a LEFT JOIN labels_feed l ON a.k=l.k
+       |), winners AS (
+       | SELECT *,ROW_NUMBER() OVER (PARTITION BY k,part ORDER BY attempt DESC) AS rn FROM items
+       |), counts AS (
+       | SELECT k,part,COUNT(*) AS n FROM items GROUP BY k,part
+       |)
+       |SELECT w.k,w.part,w.attempt,w.label,g.n FROM winners w
+       |JOIN counts g ON w.k=g.k AND w.part=g.part WHERE w.rn=1""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW task_summary $policy AS $query")
+    def check(): Unit = {
+      val start = mvDataVersion("task_summary")
+      Seq("task_feed", "labels_feed", "task_summary").foreach(refreshMv)
+      assertMvCorrect("task_summary", query)
+      changesSince("task_summary", start).filter("k=3").count() shouldBe 0L
+    }
+    sql("DELETE FROM labels_src WHERE k=1")
+    check()
+    sql("UPDATE task_src SET k=2 WHERE k=1 AND attempt=2")
+    sql("INSERT INTO labels_src VALUES (1,'new')")
+    check()
+  }
+
   it("repairs aggregate windows by product or mapping key and falls back when both sources change") {
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
     sql("CREATE TABLE rollups_src(product STRING, k INT, part INT, v INT) USING DELTA")

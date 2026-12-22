@@ -9447,7 +9447,12 @@ case class RefreshMaterializedViewCommand(
         cdfRebaselineReasons.isEmpty && !SparkTimeTravelSql.hasSnapshotPin(meta.querySql) &&
         meta.usesBackingDataTable && meta.properties.contains(SparkExpressionPrepass.RestoredInitialLoadProperty) &&
         spark.read.format("delta").load(meta.location).schema.fieldNames.contains("openivm_left_key")
-      def applyScopedKeys(target: String, feeds: Map[String, DataFrame], strategy: Option[String] = None): Seq[Row] = {
+      def applyScopedKeys(
+          target: String,
+          feeds: Map[String, DataFrame],
+          strategy: Option[String] = None,
+          joinedOwner: Option[String] = None
+      ): Seq[Row] = {
         val kind = WindowPartitionKeys.kind(meta.refreshType)
         // Top-K limits the public view, not the keyed table the compiler maintains.
         def scopedTargetHasCdf =
@@ -9497,7 +9502,8 @@ case class RefreshMaterializedViewCommand(
               feeds,
               layoutBatches,
               compositeLookup && layoutBatches.isEmpty && batchInsertOnly,
-              profile
+              profile,
+              joinedOwner
             ) { (keys, rows, singleWriter) =>
               // A tuple of independent IN lists is a Cartesian superset, not the exact
               // keys used to select these rows. Keep composite or wide sets relational.
@@ -9656,9 +9662,11 @@ case class RefreshMaterializedViewCommand(
         repair match {
           case Left(reason) => profile.appendStep(strategy + "_rejected", reason, 0L)
           // A filter on the result need not constrain the input to a window or aggregate.
-          case Right(_) if (strictWindow && grid.isEmpty) || (groupedLookup && strictGroup) =>
+          case Right((keys, _)) if (strictWindow && grid.isEmpty) || (groupedLookup && strictGroup) =>
             val feeds = changedInputs.keysIterator.map(s => s -> changedRows(s)).toMap
-            return applyScopedKeys(groupTarget, feeds, Some(strategy))
+            val owner =
+              if (strategy == "joined_window_keys" && keys.schema.length == 1) keys.columns.headOption else None
+            return applyScopedKeys(groupTarget, feeds, Some(strategy), owner)
           case Right((keys, candidate)) =>
             val oneArm = if (unionLookup) UnionKeyLookups.singleArm(candidate.queryExecution.analyzed) else None
             val shared =
