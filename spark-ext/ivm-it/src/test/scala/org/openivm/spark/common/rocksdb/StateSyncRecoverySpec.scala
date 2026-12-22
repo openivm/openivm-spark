@@ -3,12 +3,13 @@ package org.openivm.spark.common.rocksdb
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileSystem, Path, RawLocalFileSystem}
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.openivm.spark.commands.MaterializedViewLifecycle
+import org.openivm.spark.commands.{CommandConcurrencyInjection, MaterializedViewLifecycle}
 import org.openivm.spark.common.{
   CdfWatermarkCatalog,
   DeltaTableVersion,
   FeatureGate,
   MvCatalog,
+  StagingCatalog,
   OpenIvmStatePaths,
   RefreshTypeCode
 }
@@ -48,6 +49,40 @@ class StateSyncRecoverySpec extends IvmParitySpecBase("state-sync-recovery") wit
     OpenIvmRocksDBRegistry.closeAll()
     deleteDir(new File(warehouseDir, "_openivm"))
     OpenIvmStateSync.resetForTesting()
+  }
+
+  it("refuses an unprotected intercept load after restoring the snapshot from before its CTAS") {
+    val source = "default.ssr_intercept_src"
+    val query  = s"SELECT id FROM $source"
+    val reader = "ssr_intercept_pending"
+    val ddl    = s"CREATE MATERIALIZED VIEW $reader AS $query"
+    sql(s"CREATE TABLE $source USING DELTA AS SELECT 1 AS id")
+    sql(s"CREATE MATERIALIZED VIEW ssr_intercept_fast AS $query")
+    // Keep the actual committed CTAS apart from the in-process rollback, as on a lost driver.
+    val location = new File(warehouseDir, s"_ivm/views/$reader").toPath
+    val saved    = location.resolveSibling("ssr_saved")
+    val stop     = new IllegalStateException("after CTAS")
+    val failure = intercept[Exception] {
+      CommandConcurrencyInjection.withAfterCreateDataWrite {
+        Files.move(location, saved)
+        throw stop
+      }(sql(ddl).collect())
+    }
+    Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null).toList should contain(stop)
+    Files.move(saved, location)
+    restoreFromRemote()
+    MvCatalog.viewsForSource(spark, source).map(_.name.table) shouldBe Seq("ssr_intercept_fast")
+    sql(s"INSERT INTO $source VALUES (2)")
+    val stage = StagingCatalog.collectFor(spark, "ssr_intercept_fast", Seq(source)).head
+    sql(s"CREATE MATERIALIZED VIEW ssr_intercept_late AS $query")
+    refreshMv("ssr_intercept_fast")
+    StagingCatalog.referencedStagingPaths(spark) should not contain stage.stagingPath
+    (1 to 2).foreach { _ =>
+      intercept[IllegalStateException](sql(ddl).collect()).getMessage should include("unprotected intercept")
+      MvCatalog.lookup(spark, TableIdentifier(reader)) shouldBe empty
+      spark.catalog.tableExists(reader) shouldBe false
+      Files.exists(location) shouldBe true
+    }
   }
 
   private def expectFailure(error: IOException)(statement: => Unit): Unit = {

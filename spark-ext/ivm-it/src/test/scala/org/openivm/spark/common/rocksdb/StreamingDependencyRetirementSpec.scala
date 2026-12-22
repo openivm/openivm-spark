@@ -567,6 +567,7 @@ class StreamingDependencyBindingSpec extends StreamingDependencySpecBase("stream
     val saved   = new Path(path.getParent, "saved-ctas")
     val failure = new IOException("interrupted after CTAS")
     CommandConcurrencyInjection.withAfterCreateDataWrite {
+      OpenIvmStateSync.backupNow(spark)
       fs.rename(path, saved) shouldBe true
       throw failure
     } {
@@ -584,41 +585,37 @@ class StreamingDependencyBindingSpec extends StreamingDependencySpecBase("stream
       val thrown = intercept[Exception](sql(create).collect())
       Iterator.iterate[Throwable](thrown)(_.getCause).takeWhile(_ != null).toList should contain(sealFailure)
     } finally StreamingTableMetadata.setBeforeReplaceHookForTesting(_ => ())
-    intercept[AnalysisException](
+    intercept[IllegalStateException](
       sql(create.replace("SELECT id", "SELECT id AS id")).collect()
-    ).getMessage should include("Cannot certify")
+    ).getMessage should include("unprotected intercept")
     spark.catalog.tableExists("srt_ctas_m") shouldBe false
     sql(create).collect()
     DeltaLog.forTable(spark, path).update().metadata.id shouldBe original
     assertMvCorrect("srt_ctas_m", "SELECT 1 AS id")
     MvCatalog.removeStored(spark, TableIdentifier("srt_ctas_m"))
     fs.rename(new Path(path, "_openivm-streaming-children-v1"), saved) shouldBe true
-    intercept[AnalysisException](sql(create).collect()).getMessage should include("Cannot certify")
+    intercept[IllegalStateException](sql(create).collect()).getMessage should include("unprotected intercept")
     MvCatalog.lookup(spark, TableIdentifier("srt_ctas_m")) shouldBe empty
   }
 
-  it("reuses only the sealed declaration when an MV publication is lost") {
+  it("refuses every declaration of a sealed intercept load whose MV publication is lost") {
     parent("srt_seal_p")
     val create = "CREATE MATERIALIZED VIEW srt_seal_m AS SELECT id FROM srt_seal_p"
     val name   = TableIdentifier("srt_seal_m")
-    val before = loseAsyncPublications {
-      sql(create).collect()
-      MvCatalog.lookupStored(spark, name).get
-    }
+    val path   = new Path(spark.conf.get("spark.sql.warehouse.dir"), "_ivm/views/srt_seal_m")
+    loseAsyncPublications(sql(create).collect())
+    val original = DeltaLog.forTable(spark, path).update().metadata.id
     restore()
     MvCatalog.lookupStored(spark, name) shouldBe empty
-    intercept[AnalysisException](
-      sql(create.replace(" AS SELECT", " TBLPROPERTIES ('_ivm_definition_identity'='second') AS SELECT")).collect()
-    ).getMessage should include("Cannot certify")
-    intercept[AnalysisException](
-      sql(create.replace("SELECT id", "SELECT id AS id")).collect()
-    ).getMessage should include("Cannot certify")
+    Seq(
+      create.replace(" AS SELECT", " TBLPROPERTIES ('_ivm_definition_identity'='second') AS SELECT"),
+      create.replace("SELECT id", "SELECT id AS id"),
+      create
+    ).foreach { statement =>
+      intercept[IllegalStateException](sql(statement).collect()).getMessage should include("unprotected intercept")
+    }
     MvCatalog.lookupStored(spark, name) shouldBe empty
-    sql(create).collect()
-    MvCatalog.mvIdentity(MvCatalog.lookupStored(spark, name).get) shouldBe MvCatalog.mvIdentity(before)
-    assertMvCorrect("srt_seal_m", "SELECT 1 AS id")
-    sql("DROP STREAMING TABLE srt_seal_p").collect()
-    spark.catalog.tableExists("srt_seal_m") shouldBe false
+    DeltaLog.forTable(spark, path).update().metadata.id shouldBe original
   }
 
   Seq(false, true).foreach { failCleanup =>
@@ -640,7 +637,8 @@ class StreamingDependencyBindingSpec extends StreamingDependencySpecBase("stream
         StreamingDependencyWitness.setBeforeMarkerRetirementHookForTesting(null)
       }
       MvCatalog.lookupStored(spark, TableIdentifier(m)) shouldBe empty
-      if (!failCleanup) spark.catalog.tableExists(m) shouldBe false
+      if (failCleanup) OpenIvmStateSync.backupNow(spark)
+      else spark.catalog.tableExists(m) shouldBe false
       restore()
       sql(create).collect()
       assertMvCorrect(m, "SELECT 1 AS id")

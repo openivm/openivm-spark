@@ -68,26 +68,29 @@ final case class MvMetadata(
     * created downstream MV would double-apply upstream view-deltas it has
     * already absorbed via its initial CTAS).
     *
-    * Only `TxnTs`-encoded values (the intercept-mode default) round-trip to
-    * `Timestamp`.  CDF-mode `DeltaVersion` values are silently skipped here
+    * This compatibility view includes legacy local times and is not pruning evidence.
+    * CDF-mode `DeltaVersion` values are silently skipped here
     * because nothing inside the intercept path consumes them.  Use
     * [[changeWatermarks]] for the mode-agnostic form.
     */
   def sourceWatermarks: Map[String, Timestamp] =
-    properties.iterator
-      .filter(_._1.startsWith(MvMetadata.WatermarkKeyPrefix))
-      .flatMap { case (k, v) =>
-        val src = k.stripPrefix(MvMetadata.WatermarkKeyPrefix)
-        scala.util.Try(Timestamp.valueOf(v)).toOption.map(ts => src -> ts)
-      }
-      .toMap
+    changeWatermarks.collect { case (source, txn: ChangeWatermark.TransactionTime) => source -> txn.timestamp }
+
+  // Previous versions allowed arbitrary t: text in TBLPROPERTIES. Only the publishing engine knows the new Delta id.
+  private def transactionTime(raw: String): Option[ChangeWatermark.TransactionTime] =
+    if (!raw.startsWith("t:")) ChangeWatermark.decodeTxnTs(raw)
+    else
+      properties
+        .get(MvMetadata.TargetDeltaTableIdKey)
+        .filter(id => id.nonEmpty && raw.endsWith("@" + id))
+        .flatMap(id => ChangeWatermark.decodeTxnTs(raw.stripSuffix("@" + id)))
 
   /** Decode `_ivm_watermark:<src>=<value>` properties into a mode-agnostic
     * per-source watermark map.  Each value is dispatched to
     * [[ChangeWatermark.decodeDeltaVersion]] first (recognises the `v:` prefix
     * emitted by `CdfChangePropagation`) and then falls back to
-    * [[ChangeWatermark.decodeTxnTs]] (the historical `Timestamp.toString`
-    * shape emitted by the intercept path).  Values that decode to neither are
+    * [[ChangeWatermark.decodeTxnTs]] (explicit epoch-millisecond values and
+    * the historical `Timestamp.toString` shape). Values that decode to neither are
     * dropped — that is the safe default because the consumer
     * (`ChangePropagation`) handles a missing watermark by treating the source
     * as fully unconsumed.
@@ -99,7 +102,7 @@ final case class MvMetadata(
         val src = k.stripPrefix(MvMetadata.WatermarkKeyPrefix)
         ChangeWatermark
           .decodeDeltaVersion(v)
-          .orElse(ChangeWatermark.decodeTxnTs(v))
+          .orElse(transactionTime(v))
           .map(src -> _)
       }
       .toMap
@@ -195,10 +198,7 @@ object MvMetadata {
 
   def refreshPolicyProperties(policy: RefreshPolicy): Map[String, String] = Map(RefreshPolicyKey -> policy.sql)
 
-  /** Property-key prefix for per-source low-water-mark timestamps. The
-    * full key is `<WatermarkKeyPrefix><qualified-source-name>`, value is
-    * the timestamp's `Timestamp.toString` form (`yyyy-MM-dd HH:mm:ss[.fff]`).
-    */
+  /** Per-source Delta version, target-bound intercept cut, or legacy wall clock. */
   val WatermarkKeyPrefix: String = "_ivm_watermark:"
 
   /** Property key recording whether this concrete MV emits a persisted
@@ -284,17 +284,25 @@ object MvMetadata {
   private val CompileCacheRefreshTypeSuffix: String     = "refresh_type"
   private val CompileCacheRefreshTypeNameSuffix: String = "refresh_type_name"
 
-  /** Build the property-map entries for the given source-watermarks. */
+  /** Untyped timestamps may be decoded legacy values. Only fresh typed cuts can establish pruning evidence. */
   def watermarkProperties(watermarks: Map[String, Timestamp]): Map[String, String] =
     watermarks.map { case (src, ts) => s"$WatermarkKeyPrefix$src" -> ts.toString }
 
-  /** Build the property-map entries from a mode-agnostic
-    * [[ChangeWatermark]] map.  Encodes the watermark per
-    * [[ChangeWatermark.encode]] so the active [[ChangePropagation]] can
-    * decode it back without inspecting any other persisted property.
-    */
+  /** Encode the captured cut for the initial load, before Delta assigns its target id. */
   def changeWatermarkProperties(watermarks: Map[String, ChangeWatermark]): Map[String, String] =
     watermarks.map { case (src, wm) => s"$WatermarkKeyPrefix$src" -> wm.encode }
+
+  /** Bind only the cuts captured by this operation, never the existing user property map. */
+  private[spark] def committedWatermarks(
+      captured: Map[String, String],
+      targetId: String
+  ): Map[String, String] = {
+    val bound = captured.collect {
+      case (key, value) if key.startsWith(WatermarkKeyPrefix) && value.startsWith("t:") => key -> s"$value@$targetId"
+    }
+    if (bound.isEmpty) captured
+    else captured ++ bound + (TargetDeltaTableIdKey -> targetId)
+  }
 
   /** Build the property entry capturing this MV instance's cascade-delta capability. */
   def cascadeViewDeltaProperties(enabled: Boolean): Map[String, String] =
@@ -442,6 +450,82 @@ object MvMetadata {
     s"$CompileCachePrefix:$sourceSchemaFingerprint:$tier:$suffix"
 }
 
+/** Reverse-edge value of an intercept CREATE that protects its initial load before reading its sources. */
+private[spark] object InterceptLoadEdge {
+  val RecoveryMarkerKey: String = "_ivm_create_watermarks_v1"
+  val LoadKey: String           = "_ivm_create_intercept_load_v1"
+  private val Version           = "intercept-load:v2"
+
+  /** @param adoptable whether a CREATE retry may adopt the load; never for a replacement's unique path */
+  final case class Load(proof: String, loadId: String, sources: Seq[String], adoptable: Boolean, location: String)
+
+  def encode(proof: String, loadId: String, location: String, sources: Seq[String], adoptable: Boolean): String = {
+    val names = sources.distinct.sorted.map(source =>
+      java.util.Base64.getUrlEncoder.withoutPadding.encodeToString(RocksDBCodec.utf8(source))
+    )
+    Seq(Version, if (adoptable) "create" else "replace", proof, loadId, names.mkString(","), location).mkString("\n")
+  }
+
+  def decode(value: String): Option[Load] =
+    value.split("\n", 6) match {
+      case Array(Version, kind @ ("create" | "replace"), proof, loadId, names, location)
+          if proof.nonEmpty && loadId.nonEmpty && location.nonEmpty =>
+        Try(
+          names
+            .split(',')
+            .filter(_.nonEmpty)
+            .map(name => RocksDBCodec.fromUtf8(java.util.Base64.getUrlDecoder.decode(name)))
+        ).toOption.map(sources => Load(proof, loadId, sources.toSeq, kind == "create", location))
+      case _ => None
+    }
+
+  /** Whether a committed Delta table at the load's location carries its id. Unreadable state counts as committed. */
+  def committed(spark: SparkSession, load: Load): Boolean =
+    try {
+      val path = new org.apache.hadoop.fs.Path(load.location)
+      val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
+      fs.exists(new org.apache.hadoop.fs.Path(path, "_delta_log")) && {
+        val configuration = DeltaLog.forTable(spark, path).update().metadata.configuration
+        configuration.get(RecoveryMarkerKey).exists(_.equalsIgnoreCase("true")) &&
+        configuration.get(LoadKey).contains(load.loadId)
+      }
+    } catch { case scala.util.control.NonFatal(_) => true }
+}
+
+/** Test hook run while a prune holds a load edge's lease, just before it retires the edge. */
+private[spark] object LoadEdgeRetirementInjection {
+  @volatile private var hook: String => Unit = null
+
+  def withBeforeRetire[A](run: String => Unit)(body: => A): A = synchronized {
+    val previous = hook
+    hook = run
+    try body
+    finally hook = previous
+  }
+
+  private[common] def beforeRetire(reader: String): Unit = {
+    val run = hook
+    if (run != null) run(reader)
+  }
+}
+
+/** Test hook run before a reverse-index write decides what to write to a source shard. */
+private[spark] object ReverseIndexWriteInjection {
+  @volatile private var hook: () => Unit = null
+
+  def withBeforeWrite[A](run: () => Unit)(body: => A): A = synchronized {
+    val previous = hook
+    hook = run
+    try body
+    finally hook = previous
+  }
+
+  private[common] def beforeWrite(): Unit = {
+    val run = hook
+    if (run != null) run()
+  }
+}
+
 /** RocksDB-backed catalog for materialized-view metadata. */
 private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
 
@@ -492,7 +576,7 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     }
   }
 
-  private def serializeName(id: TableIdentifier): String =
+  private[common] def serializeName(id: TableIdentifier): String =
     id.database.fold(id.identifier)(db => s"$db.${id.identifier}")
 
   private def deserializeName(s: String): TableIdentifier =
@@ -610,24 +694,26 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     read(attemptsRemaining = 3)
   }
 
+  /** Includes reverse edges prepared by CREATE before its metadata is visible to viewsForSource. */
+  private[common] def indexedDependents(spark: SparkSession, sourceTable: String): Seq[String] =
+    if (!OpenIvmStatePaths.isExistingDb(OpenIvmStatePaths.sourceDependencyDbPath(spark, sourceTable))) Nil
+    else
+      collectPrefix(openSourceDependencyDb(spark, sourceTable), DependentMvsCf, EmptyBytes).map { case (key, _) =>
+        RocksDBCodec.fromUtf8(key)
+      }
+
   private def dependentViewNames(spark: SparkSession, sourceTable: String): Seq[String] = {
     val path = OpenIvmStatePaths.sourceDependencyDbPath(spark, sourceTable)
     if (OpenIvmStatePaths.isExistingDb(path)) {
-      collectPrefix(openSourceDependencyDb(spark, sourceTable), DependentMvsCf, EmptyBytes).map { case (key, _) =>
-        RocksDBCodec.fromUtf8(key)
-      }.sorted
+      indexedDependents(spark, sourceTable).sorted
     } else {
       val names = list(spark)
         .filter(_.sourceTables.contains(sourceTable))
         .map(meta => serializeName(meta.name))
         .distinct
         .sorted
-      if (names.nonEmpty) {
-        val db = openSourceDependencyDb(spark, sourceTable)
-        db.withBatch { batch =>
-          names.foreach(name => OpenIvmRocksDBBatchOps.put(db, batch, DependentMvsCf, dependentMvKey(name), EmptyBytes))
-        }
-      }
+      // Another command can create the shard and write its load edge after the check above.
+      if (names.nonEmpty) putDependents(openSourceDependencyDb(spark, sourceTable), names)
       names
     }
   }
@@ -705,26 +791,161 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     * here first adopts every dependent the legacy scan in [[dependentViewNames]]
     * would discover, so creating it early never hides an unindexed view.
     */
-  override def publishDependencies(spark: SparkSession, name: TableIdentifier, sources: Seq[String]): Unit = {
+  override def publishDependencies(
+      spark: SparkSession,
+      name: TableIdentifier,
+      sources: Seq[String],
+      proof: String
+  ): Unit = {
     val serializedName = serializeName(name)
     sources.distinct.sorted.foreach { sourceTable =>
       val legacy =
         if (OpenIvmStatePaths.isExistingDb(OpenIvmStatePaths.sourceDependencyDbPath(spark, sourceTable))) Seq.empty
         else list(spark).filter(_.sourceTables.contains(sourceTable)).map(meta => serializeName(meta.name))
-      putDependents(openSourceDependencyDb(spark, sourceTable), legacy :+ serializedName)
+      putDependents(openSourceDependencyDb(spark, sourceTable), legacy :+ serializedName, Some(serializedName -> proof))
     }
   }
 
-  /** Each write is a synced RocksDB commit, so entries already present are not rewritten. */
-  private def putDependents(db: OpenIvmRocksDB, serializedNames: Seq[String]): Unit = {
-    val missing = serializedNames.distinct.filter(name => db.get(DependentMvsCf, dependentMvKey(name)).isEmpty)
-    if (missing.nonEmpty)
-      db.withBatch { batch =>
-        missing.foreach(name => OpenIvmRocksDBBatchOps.put(db, batch, DependentMvsCf, dependentMvKey(name), EmptyBytes))
+  private def dependency(spark: SparkSession, source: String, reader: String): Option[String] =
+    if (!OpenIvmStatePaths.isExistingDb(OpenIvmStatePaths.sourceDependencyDbPath(spark, source))) None
+    else getUtf8(openSourceDependencyDb(spark, source), DependentMvsCf, dependentMvKey(reader))
+
+  def protectsLoad(spark: SparkSession, name: TableIdentifier, sources: Seq[String], proof: String): Boolean =
+    proof.nonEmpty && sources.forall(source => dependency(spark, source, serializeName(name)).contains(proof))
+
+  def discardPreparation(spark: SparkSession, name: TableIdentifier, sources: Seq[String], proof: String): Unit = {
+    val reader = serializeName(name)
+    val live   = lookup(spark, name).toSeq.flatMap(_.sourceTables).toSet
+    sources.distinct.filterNot(live).foreach { source =>
+      if (OpenIvmStatePaths.isExistingDb(OpenIvmStatePaths.sourceDependencyDbPath(spark, source))) {
+        val db = openSourceDependencyDb(spark, source)
+        ReverseIndexWriteInjection.beforeWrite()
+        retire(db, reader, proof, keep = false)
       }
+    }
   }
 
-  def upsert(spark: SparkSession, meta: MvMetadata): Unit = {
+  /** Adds a plain entry for each of `serializedNames` without one, and the preparing view's own
+    * edge. Each write is a synced RocksDB commit, so entries already present are not rewritten. The
+    * check and the write share one session, so another command's load edge written in the meantime
+    * survives. A preparation always replaces its own edge: an older proof protects no load this
+    * CREATE adopts.
+    */
+  private def putDependents(
+      db: OpenIvmRocksDB,
+      serializedNames: Seq[String],
+      preparation: Option[(String, String)] = None
+  ): Unit = {
+    ReverseIndexWriteInjection.beforeWrite()
+    db.withSession {
+      val missing = serializedNames.distinct.filter(name =>
+        !preparation.exists(_._1 == name) && db.get(DependentMvsCf, dependentMvKey(name)).isEmpty
+      )
+      val own = preparation.filterNot { case (name, proof) =>
+        getUtf8(db, DependentMvsCf, dependentMvKey(name)).contains(proof)
+      }
+      if (missing.nonEmpty || own.nonEmpty)
+        db.withBatch { batch =>
+          missing.foreach(name =>
+            OpenIvmRocksDBBatchOps.put(db, batch, DependentMvsCf, dependentMvKey(name), EmptyBytes)
+          )
+          own.foreach { case (name, proof) =>
+            OpenIvmRocksDBBatchOps.put(db, batch, DependentMvsCf, dependentMvKey(name), RocksDBCodec.utf8(proof))
+          }
+        }
+    }
+  }
+
+  /** Readers of `source` that must still consume its stages, read from per-view metadata after a
+    * prune scan, with their bound intercept cuts. `None` while a running CREATE or promotion holds an
+    * edge's load, while an unregistered view's complete committed load could still be adopted, when a
+    * reader cannot be read, or when a load edge changed while it was examined. Any other load edge is
+    * retired before it is ignored. The prune holds the load's lease from reading the registration
+    * until the edge is gone, so no retry can check the edge and no CREATE can register over it.
+    */
+  private[common] def currentReaders(
+      spark: SparkSession,
+      source: String
+  ): Option[Map[String, Option[ChangeWatermark.TxnTs]]] =
+    if (!OpenIvmStatePaths.isExistingDb(OpenIvmStatePaths.sourceDependencyDbPath(spark, source))) Some(Map.empty)
+    else {
+      val db = openSourceDependencyDb(spark, source)
+      collectPrefix(db, DependentMvsCf, EmptyBytes).foldLeft(
+        Option(Map.empty[String, Option[ChangeWatermark.TxnTs]])
+      ) { case (readers, (key, value)) =>
+        val reader = RocksDBCodec.fromUtf8(key)
+        val edge   = RocksDBCodec.fromUtf8(value)
+        readers.flatMap { found =>
+          def classify(load: Option[InterceptLoadEdge.Load]) =
+            Try(readMetadataAtPath(spark, perMvDbPath(spark, reader))).toOption.flatMap { registration =>
+              registration.filter(meta =>
+                meta.sourceTables.contains(source) && meta.refreshPolicy != RefreshPolicy.Full &&
+                  !meta.properties.contains(DeltaSourcePolicy.Property)
+              ) match {
+                case Some(meta) =>
+                  Some(found + (reader -> meta.changeWatermarks.get(source).collect { case cut: ChangeWatermark.TxnTs =>
+                    cut
+                  }))
+                case None =>
+                  load match {
+                    case Some(lost)
+                        if registration.isEmpty && lost.adoptable && recoverable(spark, reader, lost, edge) =>
+                      None
+                    case Some(_) =>
+                      LoadEdgeRetirementInjection.beforeRetire(reader)
+                      if (retire(db, reader, edge, keep = registration.exists(_.sourceTables.contains(source))))
+                        Some(found)
+                      else None
+                    case None => Some(found)
+                  }
+              }
+            }
+          InterceptLoadEdge.decode(edge) match {
+            // A command registers before it releases its load, so a held lease means a running load.
+            case Some(load) =>
+              CreateLoadLease.tryHold(spark, load.loadId).flatMap { hold =>
+                try classify(Some(load))
+                finally hold.release()
+              }
+            case None => classify(None)
+          }
+        }
+      }
+    }
+
+  /** Whether a retry could adopt `load`: every source still carries `edge` and its Delta table committed. */
+  private def recoverable(spark: SparkSession, reader: String, load: InterceptLoadEdge.Load, edge: String): Boolean =
+    load.sources.forall(source => Try(dependency(spark, source, reader)).toOption.forall(_.contains(edge))) &&
+      InterceptLoadEdge.committed(spark, load)
+
+  /** After registration the view's bound cut replaces its load proof, so a later DROP leaves nothing to adopt. */
+  def expirePreparation(spark: SparkSession, name: TableIdentifier, sources: Seq[String], proof: String): Unit = {
+    val reader = serializeName(name)
+    sources.distinct.sorted.foreach { source =>
+      if (OpenIvmStatePaths.isExistingDb(OpenIvmStatePaths.sourceDependencyDbPath(spark, source)))
+        retire(openSourceDependencyDb(spark, source), reader, proof, keep = true)
+    }
+  }
+
+  /** Reduce `reader`'s edge to a plain entry, or delete it, only while it still holds `edge`, and
+    * report whether it did. The comparison and the write share one session, so another driver's
+    * newer preparation survives.
+    */
+  private def retire(db: OpenIvmRocksDB, reader: String, edge: String, keep: Boolean): Boolean =
+    db.withSession {
+      val unchanged = getUtf8(db, DependentMvsCf, dependentMvKey(reader)).contains(edge)
+      if (unchanged)
+        db.withBatch { batch =>
+          if (keep) OpenIvmRocksDBBatchOps.put(db, batch, DependentMvsCf, dependentMvKey(reader), EmptyBytes)
+          else OpenIvmRocksDBBatchOps.delete(db, batch, DependentMvsCf, dependentMvKey(reader))
+        }
+      unchanged
+    }
+
+  def upsert(spark: SparkSession, meta: MvMetadata): Unit =
+    upsertWithConsumed(spark, meta, Nil)
+
+  def upsertWithConsumed(spark: SparkSession, meta: MvMetadata, paths: Seq[String]): Unit = {
     val serializedName = serializeName(meta.name)
     val perMvDb        = openPerMvDb(spark, serializedName)
     val oldSources = perMvDb.withSession {
@@ -743,6 +964,7 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
       perMvDb.withBatch { batch =>
         writeMetadata(perMvDb, batch, meta)
         rewriteProperties(perMvDb, batch, meta.properties)
+        StagingCatalog.markConsumedInBatch(perMvDb, batch, paths)
         if (meta.properties.contains(DeltaSourcePolicy.Property)) {
           val versions = meta.changeWatermarks.collect { case (name, ChangeWatermark.DeltaVersion(v)) => name -> v }
           RocksDbCdfWatermarkBackend.putAllInBatch(perMvDb, batch, versions)
@@ -751,7 +973,9 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
       }
     }
 
-    (oldSources -- newSources).toSeq.sorted.foreach { sourceTable =>
+    val removed = (oldSources -- newSources).toSeq.sorted
+    if (removed.nonEmpty) ReverseIndexWriteInjection.beforeWrite()
+    removed.foreach { sourceTable =>
       val path = OpenIvmStatePaths.sourceDependencyDbPath(spark, sourceTable)
       if (OpenIvmStatePaths.isExistingDb(path)) {
         val db = openSourceDependencyDb(spark, sourceTable)
@@ -822,6 +1046,23 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
       }
   }
 
+  def advanceWithConsumed(
+      spark: SparkSession,
+      name: TableIdentifier,
+      newVersion: Long,
+      paths: Seq[String]
+  ): Unit = {
+    val key = serializeName(name)
+    val db = openExistingPerMvDbAt(spark, perMvDbPath(spark, key)).getOrElse {
+      throw new IllegalStateException(s"Missing catalog shard for $key")
+    }
+    db.withBatch { batch =>
+      require(getUtf8(db, MetaCf, NameMetaKey).contains(key), s"Catalog identity mismatch for $key")
+      stageAdvance(db, batch, newVersion, Map.empty)
+      StagingCatalog.markConsumedInBatch(db, batch, paths)
+    }
+  }
+
   def advanceWithCdfWatermarks(
       spark: SparkSession,
       name: TableIdentifier,
@@ -830,7 +1071,7 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
   ): Unit = {
     val serializedName = serializeName(name)
     openExistingPerMvDbAt(spark, perMvDbPath(spark, serializedName)).foreach { perMvDb =>
-      perMvDb.withBatch(batch => stageCdfAdvance(perMvDb, batch, newVersion, watermarks))
+      perMvDb.withBatch(batch => stageAdvance(perMvDb, batch, newVersion, watermarks))
     }
   }
 
@@ -851,14 +1092,14 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     else
       openExistingPerMvDbAt(spark, path).exists { perMvDb =>
         perMvDb.withBatch { batch =>
-          stageCdfAdvance(perMvDb, batch, newVersion, watermarks)
+          stageAdvance(perMvDb, batch, newVersion, watermarks)
           RocksDbCdfWatermarkBackend.putAllInBatch(perMvDb, batch, consumed)
         }
         true
       }
   }
 
-  private def stageCdfAdvance(
+  private def stageAdvance(
       perMvDb: OpenIvmRocksDB,
       batch: org.rocksdb.WriteBatch,
       newVersion: Long,
@@ -899,6 +1140,9 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     val serializedName = serializeName(name)
     val candidatePath  = perMvDbPath(spark, serializedName)
     val sourceTables   = readMetadataAtPath(spark, candidatePath).map(_.sourceTables.toSet).getOrElse(Set.empty[String])
+    // A CREATE of the same name can prepare once the registration is gone, so delete only the entries read here.
+    val entries =
+      sourceTables.toSeq.sorted.flatMap(source => dependency(spark, source, serializedName).map(source -> _))
 
     // Close and delete as one atomic lifecycle step. Separating Registry.close
     // from deleteRecursively left a window where a concurrent getOrOpen (e.g.
@@ -909,14 +1153,9 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     // closed" failure.
     OpenIvmRocksDBRegistry.closeAndDelete(candidatePath)(canonical => deleteRecursively(Paths.get(canonical)))
 
-    sourceTables.toSeq.sorted.foreach { sourceTable =>
-      val path = OpenIvmStatePaths.sourceDependencyDbPath(spark, sourceTable)
-      if (OpenIvmStatePaths.isExistingDb(path)) {
-        val db = openSourceDependencyDb(spark, sourceTable)
-        db.withBatch { batch =>
-          OpenIvmRocksDBBatchOps.delete(db, batch, DependentMvsCf, dependentMvKey(serializedName))
-        }
-      }
+    ReverseIndexWriteInjection.beforeWrite()
+    entries.foreach { case (source, entry) =>
+      retire(openSourceDependencyDb(spark, source), serializedName, entry, keep = false)
     }
   }
 
@@ -1124,7 +1363,7 @@ object MvCatalog {
     else backend(spark).prepareCreate(spark, name)
   }
 
-  /** A CREATE's metadata-shard preparation, running beside its initial data write. */
+  /** A CREATE's metadata-shard preparation and reverse-edge publication. */
   final class PreparedCreate private[MvCatalog] (task: java.util.concurrent.Future[Long]) {
 
     /** Waits for the preparation and returns how long it ran, in milliseconds.
@@ -1157,18 +1396,77 @@ object MvCatalog {
     thread
   }
 
+  private[spark] def protectsLoad(
+      spark: SparkSession,
+      name: TableIdentifier,
+      sources: Seq[String],
+      proof: String
+  ): Boolean =
+    !FeatureGate.deltaCatalogEnabled(spark) &&
+      RocksDbMvCatalogBackend.protectsLoad(spark, name, sources, proof)
+
+  private[spark] def discardPreparation(
+      spark: SparkSession,
+      name: TableIdentifier,
+      sources: Seq[String],
+      proof: String
+  ): Unit =
+    if (!FeatureGate.deltaCatalogEnabled(spark))
+      OpenIvmStateBarrier.withMutation(spark) {
+        RocksDbMvCatalogBackend.discardPreparation(spark, name, sources, proof)
+      }
+
+  /** After publication, the registration's bound cut replaces the load proof `proof` in its edges. */
+  private[spark] def expirePreparation(
+      spark: SparkSession,
+      name: TableIdentifier,
+      sources: Seq[String],
+      proof: String
+  ): Unit =
+    if (!FeatureGate.deltaCatalogEnabled(spark))
+      OpenIvmStateBarrier.withMutation(spark) {
+        RocksDbMvCatalogBackend.expirePreparation(spark, name, sources, proof)
+      }
+
+  /** Hold `name`'s lifecycle against a CREATE, replacement, promotion or DROP of that name on another
+    * driver that shares the state root, see [[CreateLoadLease.acquireView]]. The Delta catalog keeps no
+    * reverse index.
+    */
+  private[spark] def holdLifecycle(spark: SparkSession, name: TableIdentifier): Option[CreateLoadLease.Lease] =
+    if (FeatureGate.deltaCatalogEnabled(spark)) None else Some(CreateLoadLease.acquireView(spark, name.table))
+
+  private[spark] def withLifecycle[A](spark: SparkSession, name: TableIdentifier)(body: => A): A = {
+    val lease = holdLifecycle(spark, name)
+    try body
+    finally lease.foreach(_.release())
+  }
+
+  /** Publish load edge `edge` for the registered view `name` on `sources`, as a CREATE's preparation does. */
+  private[spark] def protectLoad(spark: SparkSession, name: TableIdentifier, sources: Seq[String], edge: String): Unit =
+    if (!FeatureGate.deltaCatalogEnabled(spark))
+      OpenIvmStateBarrier.withMutation(spark) {
+        RocksDbMvCatalogBackend.publishDependencies(spark, name, sources, edge)
+      }
+
   /** Starts [[prepareCreate]] plus early publication of the reverse-dependency
-    * entries on a background thread. Creating a RocksDB shard costs a dozen
-    * fsyncs, which stall for seconds behind the disk writeback of a large CTAS;
-    * started before the CTAS, that latency overlaps the data write instead of
-    * adding to it. Callers must [[PreparedCreate.await]] before publication or
+    * entries. Intercept readers need their edges before CTAS so pruning protects
+    * a running or interrupted initial load. Other loads can overlap the shard fsyncs with
+    * CTAS. Callers must [[PreparedCreate.await]] before publication or
     * cleanup, and must not hold the state barrier while waiting.
     */
-  def prepareCreateAsync(spark: SparkSession, name: TableIdentifier, sources: Seq[String]): PreparedCreate = {
+  def prepareCreateAsync(spark: SparkSession, name: TableIdentifier, sources: Seq[String]): PreparedCreate =
+    prepareCreateAsync(spark, name, sources, "")
+
+  private[spark] def prepareCreateAsync(
+      spark: SparkSession,
+      name: TableIdentifier,
+      sources: Seq[String],
+      proof: String
+  ): PreparedCreate = {
     def prepare(): Long = {
       val started = System.nanoTime()
       prepareCreate(spark, name)
-      OpenIvmStateBarrier.withMutation(spark) { backend(spark).publishDependencies(spark, name, sources) }
+      OpenIvmStateBarrier.withMutation(spark) { backend(spark).publishDependencies(spark, name, sources, proof) }
       (System.nanoTime() - started) / 1000000L
     }
     // The Delta catalog prepares under a consumption lock the CREATE may hold.
@@ -1221,6 +1519,24 @@ object MvCatalog {
 
   def advance(spark: SparkSession, name: TableIdentifier, newVersion: Long): Unit =
     backend(spark).advance(spark, lookup(spark, name).map(_.name).getOrElse(name), newVersion)
+
+  /** The persisted identity owns both the target version and the intercept receipts, even on a policy change. */
+  private[spark] def finalizeIntercept(
+      spark: SparkSession,
+      storedName: TableIdentifier,
+      newVersion: Long,
+      replacement: Option[MvMetadata],
+      batches: Seq[ChangeBatch]
+  ): Unit = OpenIvmStateBarrier.withMutation(spark) {
+    require(backend(spark) == RocksDbMvCatalogBackend, "Intercept receipt batching requires the RocksDB catalog")
+    val paths = InterceptChangePropagation.consumedPaths(batches)
+    replacement match {
+      case Some(updated) =>
+        require(updated.name == storedName, "Cannot move intercept receipts to another materialized view")
+        RocksDbMvCatalogBackend.upsertWithConsumed(spark, updated.copy(lastVersion = newVersion), paths)
+      case None => RocksDbMvCatalogBackend.advanceWithConsumed(spark, storedName, newVersion, paths)
+    }
+  }
 
   private[spark] def advanceWithInterceptWitness(
       spark: SparkSession,

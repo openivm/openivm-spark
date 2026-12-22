@@ -25,7 +25,7 @@ abstract class UnconsumedCascadeScenarios extends IvmParitySpecBase("unconsumed-
 
   private def wroteCascade(view: String): Boolean = {
     RefreshSqlLogAsyncFlusher.awaitQuiescence(30000L) shouldBe true
-    val target = (s"(?is)^CREATE (?:OR REPLACE )?TABLE delta.`[^`]+/view_deltas/$view/[0-9a-f-]+` .*").r
+    val target = (s"(?is)^CREATE (?:OR REPLACE )?TABLE delta.`[^`]+/view_deltas/mv[.]$view/[0-9a-f-]+` .*").r
     sql("SHOW OPENIVM QUERY LOG").collect().exists { row =>
       row.getAs[String]("category") == "rewritten_stmt" &&
       target.pattern.matcher(row.getAs[String]("sql_text")).matches()
