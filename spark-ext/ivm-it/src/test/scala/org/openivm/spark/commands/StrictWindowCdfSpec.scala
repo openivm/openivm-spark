@@ -90,8 +90,9 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       .where(stable)
       .count()
     withClue(s"window inputs=$counts, stable CDF=$cdf, ${steps.map(s => s.stepName -> s.detail)}") {
-      counts.count(_ > 0) should be >= windows
-      counts.max should be <= limit
+      // windows = 0 proves an empty current input: every executed ranking reads no rows.
+      if (windows == 0) all(counts) shouldBe 0L else counts.count(_ > 0) should be >= windows
+      if (counts.nonEmpty) counts.max should be <= limit
       largestPlan should be < 1024 * 1024
       cdf shouldBe 0L
       result.getAs[String]("outcome") shouldBe "incremental_executed"
@@ -772,7 +773,9 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     sql(s"CREATE MATERIALIZED VIEW sw_removed $strict AS $right")
     sql(s"CREATE MATERIALIZED VIEW sw_left_removed $strict AS $left")
     sql("DELETE FROM sw_tuple_bids WHERE owner='gone'")
-    refresh("sw_removed", right, "ref<17", windows = 2)
+    // The only changed owner was deleted: no current bid ranks, and its labels are reached
+    // only through that owner, so neither ranking has input while both extras survive.
+    refresh("sw_removed", right, "ref<17", windows = 0)
     val scopes = RefreshProfileCatalog
       .scanAll(spark)
       .filter(r => r.viewName.endsWith("sw_removed") && r.stepName == "window_execution_scope")
