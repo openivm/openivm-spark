@@ -305,6 +305,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     )
 
   private final case class Staged(rows: DataFrame, size: Long, singleWriter: Boolean)
+  private final case class Slice(keys: DataFrame, current: DataFrame, writeFields: Seq[String])
 
   private final class Planner(
       val spark: SparkSession,
@@ -1959,7 +1960,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
     private lazy val validateRoot: Unit = validate(root, root.outputSet)
 
-    private def ownerKeys(leading: Option[String], emptyOrdinal: => Boolean): (Seq[Attribute], LogicalPlan) = {
+    private def ownerKeys(leading: Option[String], emptyOrdinal: => Boolean): (Domain, Seq[String]) = {
       validateRoot
       // A folded extremum looks constant within each partition. It changes
       // between versions, so it must never become part of the repair key.
@@ -1975,11 +1976,19 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       // partitions before reranking. Trace through to the source keys first.
       val windowUnion = refreshType == RefreshTypeCode.WindowPartition && root.isInstanceOf[Aggregate] &&
         root.exists(_.isInstanceOf[Window]) && root.exists(_.isInstanceOf[Union]) && !root.exists(_.isInstanceOf[Join])
+      // Only the preserved side needs to identify a group for the read. An
+      // optional match can change the other fields, including a projected hash.
+      // Keep those fields on the write so untouched sibling groups stay untouched.
+      val lookupGroup = refreshType == RefreshTypeCode.GroupRecompute && localKeys.size > 1 && root.exists {
+        case Join(l, r, LeftOuter, _, _) => sourceRows(l, l.output) && sourceRows(r, r.output)
+        case _                           => false
+      }
       val inherited =
         if (
-          windowUnion || rankedProjection || ((joinedPaths || rankedPath) && localKeys.size > 1) || root.exists {
-            case g: Generate => !calendar(g); case _ => false
-          }
+          lookupGroup || windowUnion || rankedProjection || ((joinedPaths || rankedPath) && localKeys.size > 1) || root
+            .exists {
+              case g: Generate => !calendar(g); case _ => false
+            }
         )
           localKeys.filter(owner(root, _, allowPeer = false, inherited = true))
         else Nil
@@ -2017,10 +2026,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           if (arms.size == 1) arms.head else Union(arms)
         case other => other
       }
-      fields -> share(rows(unique).toDF(fields.map(_.name): _*).distinct().queryExecution.analyzed)
+      val keys = share(rows(unique).toDF(fields.map(_.name): _*).distinct().queryExecution.analyzed)
+      Domain(fields, keys) -> (if (lookupGroup) localKeys else fields).map(_.name)
     }
 
-    def lookupRows(target: StructType): (DataFrame, DataFrame) = {
+    def lookupRows(target: StructType): Slice = {
       prove(rowLocalPrefix(root), "Cannot trace staged changes through a non-local lookup")
       scoped(target, Some("openivm_left_key"))
     }
@@ -2100,21 +2110,22 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         target: StructType,
         leading: Option[String],
         emptyOrdinal: => Boolean = false
-    ): (DataFrame, DataFrame) = {
+    ): Slice = {
+      def sameKey(pair: (DataFrame, DataFrame)): Slice = Slice(pair._1, pair._2, pair._1.columns.toSeq)
       if (refreshType == RefreshTypeCode.GroupRecompute && query.exists(_.isInstanceOf[Union]))
-        return distinctUnion(target)
+        return sameKey(distinctUnion(target))
       val scope =
         if (refreshType == RefreshTypeCode.WindowPartition && leading.isEmpty)
           PrivateOrdinal.analyze(root, n => Option(sources.get(n)), stableInput)
         else None
-      val (keys, current) = scope match {
-        case Some(proof) => numberWithinOwners(proof)
+      val slice = scope match {
+        case Some(proof) => sameKey(numberWithinOwners(proof))
         case None =>
-          val (fields, domain) = ownerKeys(leading, emptyOrdinal)
-          rows(domain) -> rows(read(root, Domain(fields, domain), old = false))
+          val (domain, identity) = ownerKeys(leading, emptyOrdinal)
+          Slice(rows(domain.keys), rows(read(root, domain, old = false)), identity)
       }
-      require(UnionRepairKeys.matches(keys, current, target), "Window output schema changed")
-      keys -> current
+      require(UnionRepairKeys.matches(slice.keys, slice.current, target), "Window output schema changed")
+      slice
     }
   }
 
@@ -2176,7 +2187,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     }.toMap)
     val planner = new Planner(spark, query, cut, prior, feeds, RefreshTypeCode.SimpleProjection)
     try {
-      val (keys, current) = planner.lookupRows(target)
+      val Slice(keys, current, _) = planner.lookupRows(target)
       // A temp view is lazy. Evaluate the full payload before the callback can guard or delete old rows.
       val fresh = planner.stage(current, s"${planner.kind}_selected_rows")
       cut.verify(spark)
@@ -2483,9 +2494,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         profile.appendStep("window_execution_scope", "scope=stable_membership;changed_keys=0;selected_rows=0", 0L)
         return
       }
-      val (keys, scoped) = planner.scoped(table.schema, groupedOwner.orElse(ordinal.map(_.order.head)), emptyOrdinal)
+      val Slice(keys, scoped, writeFields) =
+        planner.scoped(table.schema, groupedOwner.orElse(ordinal.map(_.order.head)), emptyOrdinal)
       planner.lookupNet.foreach(detail => profile.appendStep(s"${kind}_lookup_net", detail, 0L))
-      prove(comparableResult(stored.schema, keys.columns.toSeq), "Unsupported window result schema")
+      prove(comparableResult(stored.schema, writeFields), "Unsupported window result schema")
       val optimized =
         if (window && FeatureGate.windowSnapshotCacheEnabled(spark)) PrefixRangeMin(scoped).map { rows =>
           profile.appendStep("window_prefix_range_min", "", 0L)
@@ -2507,7 +2519,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         case None => fresh -> UnionRepairKeys.restrict(stored, keys)
       }
       // A fixed UNION member may share the leading key, but never the positive rank.
-      val fields = ordinal.filter(_.hasConstant).fold(keys.columns.toSeq)(o => Seq(o.rank))
+      val fields = ordinal.filter(_.hasConstant).fold(writeFields)(o => Seq(o.rank))
       // Inserts into the nullable side may displace a NULL-extended row.
       // Only append after ruling out *every* prior row of the complete keys.
       // Reuse a non-empty probe for the ordinary multiset comparison.

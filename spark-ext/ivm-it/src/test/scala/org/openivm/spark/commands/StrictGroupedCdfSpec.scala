@@ -151,6 +151,20 @@ class StrictGroupedCdfSpec extends IvmParitySpecBase("strict-grouped") with CdfM
     mvDataVersion(view) shouldBe before
   }
 
+  it("limits the read to the fact key and publishes only the changed lookup bucket") {
+    seed("sg_detail", "sg_detail")
+    sql("INSERT INTO sg_detail VALUES ('2026-01-01','east','order','k1',true,3,'second')")
+    val body = query("sg_detail").replace(
+      "CONCAT(IF(f.active,'a','b'),IF(c.k IS NULL,'0','1'))",
+      "IF(c.k IS NULL,'unknown',f.note)"
+    )
+    sql(s"CREATE MATERIALIZED VIEW sg_buckets $strict AS $body")
+    sql("UPDATE sg_detail SET score=8 WHERE code='k1' AND note='sample'")
+    refresh("sg_buckets", body, 2L, "NOT(code <=> 'k1') OR bucket='second'")
+    sql("DELETE FROM sg_detail_codes WHERE label=' K1 '")
+    refresh("sg_buckets", body, 1L, "NOT(code <=> 'k1')")
+  }
+
   it("includes preimages, postimages and unchanged peers for a mixed move, deletion and NULL insertion") {
     seed("sg_facts", "sg_facts")
     sql("INSERT INTO sg_facts VALUES ('2026-01-01','north','order','k2',true,7,'stable')")
