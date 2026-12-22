@@ -502,6 +502,30 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     refresh("sw_marked_excluded", marked, "k<>'b'")
   }
 
+  it("uses surviving raw keys from a normalized partition when a winner changes spelling") {
+    sql("CREATE TABLE sw_urls(url STRING, ts INT, v INT, alive BOOLEAN) USING DELTA")
+    sql("CREATE TABLE sw_flags(k STRING, n INT) USING DELTA")
+    sql(
+      "INSERT INTO sw_urls VALUES ('X',1,5,true),('x/',2,7,true),('Y/',3,4,true),('y',4,1,false),('z',1,1,true),(NULL,0,9,true)"
+    )
+    sql("INSERT INTO sw_flags VALUES ('x',1),('z',3)")
+    val q = """WITH r AS (
+      | SELECT *,ROW_NUMBER() OVER (PARTITION BY REGEXP_REPLACE(LOWER(url),'/$','') ORDER BY ts DESC) rn
+      | FROM sw_urls WHERE alive
+      |)
+      | SELECT DISTINCT r.url,r.ts,r.v,f.n
+      | FROM r LEFT JOIN sw_flags f ON REGEXP_REPLACE(LOWER(r.url),'/$','')=f.k WHERE rn=1""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW sw_winners $strict AS $q")
+    sql("DELETE FROM sw_urls WHERE url='x/'")
+    refresh("sw_winners", q, "url='z'")
+    sql("UPDATE sw_urls SET alive=true WHERE url='y'")
+    sql("INSERT INTO sw_urls VALUES ('X/',6,8,true),(NULL,7,10,true)")
+    refresh("sw_winners", q, "url='z'", limit = 6)
+    sql("DELETE FROM sw_urls WHERE ts >= 6")
+    sql("UPDATE sw_flags SET n=4 WHERE k='x'")
+    refresh("sw_winners", q, "url='z'")
+  }
+
   it("repairs DISTINCT lookup rows when the spelling of a ranked key changes") {
     sql("CREATE TABLE sw_devices(id STRING, ts INT, alt STRING) USING DELTA")
     sql("CREATE TABLE sw_detail(id STRING, v INT) USING DELTA")

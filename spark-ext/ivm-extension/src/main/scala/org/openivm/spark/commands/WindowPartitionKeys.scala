@@ -483,13 +483,14 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       push(join.left, on)
     }
 
-    lazy val extrema: Option[WindowExtrema] = {
-      def input(n: LogicalPlan): Boolean = sources.containsKey(n) || (stableInput(n) && (n match {
-        case _: Project | _: Filter | _: SubqueryAlias => input(n.children.head)
-        case _                                         => false
-      }))
-      if (refreshType == RefreshTypeCode.WindowPartition) WindowExtrema.lift(spark, bound, input) else None
-    }
+    private def singleSourceInput(n: LogicalPlan): Boolean = sources.containsKey(n) || (stableInput(n) && (n match {
+      case _: Project | _: Filter | _: SubqueryAlias => singleSourceInput(n.children.head)
+      case _                                         => false
+    }))
+
+    lazy val extrema: Option[WindowExtrema] =
+      if (refreshType == RefreshTypeCode.WindowPartition) WindowExtrema.lift(spark, bound, singleSourceInput) else None
+
     private lazy val root = extrema.fold(bound)(_.plan)
     private lazy val previous = {
       val byId = mutable.Map.empty[(String, ExprId), LogicalPlan]
@@ -905,6 +906,28 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     private def replay(node: LogicalPlan, d: Domain, old: Boolean, allowPeers: Boolean = false): LogicalPlan =
       read(node, d.copy(sharedLookup = true), old, allowPeers = allowPeers)
 
+    // For a rank over a single row-local source, a displaced owner is
+    // either in the signed feed or still present in the new partition.
+    // Read every spelling, including losing rows, without sorting twice.
+    private def rawCandidates(w: Window, terms: Terms): Option[LogicalPlan] = {
+      terms match {
+        case Seq(t: Attribute)
+            if refreshType == RefreshTypeCode.WindowPartition &&
+              w.child.outputSet.contains(t) && w.child.outputSet.size == w.child.output.size &&
+              partitionInput(w, t) && singleSourceInput(w.child) && w.partitionSpec
+                .forall(e => CdfNetChangeGrouping.lossless(e.dataType)) =>
+          val parts = w.partitionSpec
+          affected(w.child, parts :+ t).map { images =>
+            val changes = share(images)
+            val keys    = Project(changes.output.take(parts.size), changes)
+            val owners  = Project(changes.output.takeRight(1), changes)
+            val current = replay(w.child, Domain(parts, keys), old = false)
+            Union(Seq(owners, project(current, terms)))
+          }
+        case _ => None
+      }
+    }
+
     // For a rank over an inner join, the lookup key and the window
     // partition can come from opposite sides. Any matching row must
     // cross the equality edge. Include losing candidates here and apply
@@ -942,12 +965,38 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       route(node, d.terms, to)
     }
 
+    // If the partition expression depends only on the stored raw key,
+    // e.g. lower(id), derive the partition from that key. The reverse
+    // implication need not hold. The original owner filter runs above
+    // the window after we replay the complete partition.
+    private def derivedPartitions(child: LogicalPlan, by: Terms, probe: Domain): Option[LogicalPlan] =
+      (child, probe.terms) match {
+        case (p: Project, Seq(t: Attribute))
+            if refreshType == RefreshTypeCode.WindowPartition && probe.beforeRank && probe.nonNull.isEmpty && !sources
+              .containsKey(p) &&
+              p.outputSet.size == p.output.size && p.outputSet.contains(t) &&
+              by.forall(_.references.subsetOf(p.outputSet)) =>
+          val parts = by.map(through(_, p.output, p.projectList))
+          through(t, p.output, p.projectList) match {
+            case raw: Attribute
+                if parts.forall(e => e.references == AttributeSet(Seq(raw)) && AppendOnlyProjection.rowLocal(e)) =>
+              // A key from the other arm of a union may have no source
+              // row. Do not evaluate a throwing expression on such a key.
+              Some(project(probe.keys, parts.map(e => TryEval(through(e, Seq(raw), probe.keys.output)))))
+            case _ => None
+          }
+        case _ => None
+      }
+
     // A witness may include all tied candidates. The complete group must
     // replay stably: its result can belong to a different, retained owner.
     private def completeGroups(child: LogicalPlan, by: Terms, probe: Domain, old: Boolean): LogicalPlan = {
-      val keys =
-        joinedCandidates(child, probe, by, old).getOrElse(project(replay(child, probe, old, allowPeers = true), by))
-      replay(child, Domain(by, share(keys)), old)
+      val keys = derivedPartitions(child, by, probe).getOrElse {
+        val witnesses =
+          joinedCandidates(child, probe, by, old).getOrElse(project(replay(child, probe, old, allowPeers = true), by))
+        share(witnesses)
+      }
+      replay(child, Domain(by, keys), old)
     }
 
     // Only the reverse probe consumes owner existence. Skipping a LEFT suffix
@@ -1282,7 +1331,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             // A partition can lose its old winner or acquire another owner. Include
             // every candidate in both images, without assuming a digest is unique.
             if (firstOnly.get(w) == java.lang.Boolean.TRUE)
-              both(w.child, w.partitionSpec, rankedPeers(w, _, allWinners = true), rankedProbe = true)
+              rawCandidates(w, terms).orElse(
+                both(w.child, w.partitionSpec, rankedPeers(w, _, allWinners = true), rankedProbe = true)
+              )
             else if (terms.forall(_.references.subsetOf(w.child.outputSet))) both(w.child, w.partitionSpec, identity)
             // A key that includes the window's own result (DISTINCT over ROW_NUMBER) needs
             // the replayed complete partitions ranked again, under the stable-peer checks.
