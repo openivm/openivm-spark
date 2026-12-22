@@ -532,20 +532,20 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
   }
 
   it("patches global extrema without reranking untouched partitions") {
-    sql("CREATE TABLE sw_jobs(k INT,ts INT,t INT) USING DELTA")
-    sql("INSERT INTO sw_jobs SELECT id,10, NULL FROM range(18)")
+    sql("CREATE TABLE sw_patch_jobs(k INT,ts INT,t INT) USING DELTA")
+    sql("INSERT INTO sw_patch_jobs SELECT id,10, NULL FROM range(18)")
     val query = """SELECT k,ts,t,mx AS last_seen,mn AS first_seen,rn FROM (
       | SELECT *,MAX(t) OVER () AS mx,MIN(t) OVER () AS mn,
-      | ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) rn FROM sw_jobs
+      | ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) rn FROM sw_patch_jobs
       |) WHERE rn=1""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW sw_job_status $strict AS $query")
     sql(s"CREATE MATERIALIZED VIEW sw_latest_only $strict AS $query AND mx IS NOT NULL")
-    sql("INSERT INTO sw_jobs VALUES (1,9,99),(1,8,2)")
+    sql("INSERT INTO sw_patch_jobs VALUES (1,9,99),(1,8,2)")
     refresh("sw_job_status", query, "false", limit = 3)
     rejectWithoutProgress("sw_latest_only")
-    sql("INSERT INTO sw_jobs VALUES (3,12,10)")
+    sql("INSERT INTO sw_patch_jobs VALUES (3,12,10)")
     refresh("sw_job_status", query, "k<>3", limit = 2)
-    sql("DELETE FROM sw_jobs WHERE k=1 AND ts<10")
+    sql("DELETE FROM sw_patch_jobs WHERE k=1 AND ts<10")
     refresh("sw_job_status", query, "false", limit = 1)
   }
 
@@ -815,24 +815,24 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
   }
 
   it("tracks the first qualifying group without resolving lookups against an empty ordinal target") {
-    sql("CREATE TABLE sw_events(g INT, n INT) USING DELTA")
-    sql("CREATE TABLE sw_labels(g INT, v INT) USING DELTA")
-    sql("INSERT INTO sw_events VALUES (41,1),(42,1)")
-    sql("INSERT INTO sw_labels VALUES (1,10)")
-    sql("CREATE TABLE sw_groups(id INT, code INT) USING DELTA")
-    sql("INSERT INTO sw_groups VALUES (41,1),(42,2)")
+    sql("CREATE TABLE sw_first_events(g INT, n INT) USING DELTA")
+    sql("CREATE TABLE sw_first_labels(g INT, v INT) USING DELTA")
+    sql("INSERT INTO sw_first_events VALUES (41,1),(42,1)")
+    sql("INSERT INTO sw_first_labels VALUES (1,10)")
+    sql("CREATE TABLE sw_first_groups(id INT, code INT) USING DELTA")
+    sql("INSERT INTO sw_first_groups VALUES (41,1),(42,2)")
     val q = """WITH events AS (
-        | SELECT x.n,m.code AS g FROM sw_events x JOIN sw_groups m ON x.g=m.id
+        | SELECT x.n,m.code AS g FROM sw_first_events x JOIN sw_first_groups m ON x.g=m.id
         |), r AS (
         | SELECT g,n,n-ROW_NUMBER() OVER (PARTITION BY g ORDER BY n) AS start FROM events
         |), a AS (SELECT g,start,MAX(n) AS last_n FROM r GROUP BY g,start HAVING COUNT(*) >= 3),
         | candidates AS (
         | SELECT a.g,a.start,l.v,ROW_NUMBER() OVER (PARTITION BY a.g,a.start ORDER BY l.v) AS pos
-        | FROM a LEFT JOIN sw_labels l ON l.g=a.g AND l.v>a.last_n
+        | FROM a LEFT JOIN sw_first_labels l ON l.g=a.g AND l.v>a.last_n
         |), resolved AS (SELECT * FROM candidates WHERE pos=1)
         | SELECT ROW_NUMBER() OVER (ORDER BY a.g,a.start) AS ord,a.g,a.start,a.last_n,r.v,end_label.v AS end_v
         | FROM a LEFT JOIN resolved r ON a.g=r.g AND a.start=r.start
-        | LEFT JOIN sw_labels end_label ON a.last_n=end_label.g""".stripMargin
+        | LEFT JOIN sw_first_labels end_label ON a.last_n=end_label.g""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW sw_first $strict AS $q")
     val initial = mvDataVersion("sw_first")
     def check(): Unit = {
@@ -843,15 +843,15 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       }
       assertMvCorrect("sw_first", q)
     }
-    sql("INSERT INTO sw_events VALUES (41,2)")
-    sql("INSERT INTO sw_labels VALUES (2,20)")
+    sql("INSERT INTO sw_first_events VALUES (41,2)")
+    sql("INSERT INTO sw_first_labels VALUES (2,20)")
     check()
     mvDataVersion("sw_first") shouldBe initial
-    sql("INSERT INTO sw_events VALUES (42,2),(42,3)")
+    sql("INSERT INTO sw_first_events VALUES (42,2),(42,3)")
     check()
-    sql("INSERT INTO sw_labels VALUES (3,30)")
+    sql("INSERT INTO sw_first_labels VALUES (3,30)")
     check()
-    sql("DELETE FROM sw_events WHERE n=3")
+    sql("DELETE FROM sw_first_events WHERE n=3")
     check()
   }
 }
