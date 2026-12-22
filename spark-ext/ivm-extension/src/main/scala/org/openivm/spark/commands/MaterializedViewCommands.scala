@@ -15815,6 +15815,11 @@ case class RefreshMaterializedViewCommand(
 
 private[spark] object MaterializedViewLifecycle extends org.apache.spark.internal.Logging {
 
+  def viewDeltaDirectory(spark: SparkSession, storedName: TableIdentifier): Path = {
+    val warehouse = spark.conf.get("spark.sql.warehouse.dir").stripSuffix("/")
+    new Path(s"$warehouse/_ivm/view_deltas/${MvCommandHelper.viewDeltaNamespace(storedName)}")
+  }
+
   /** Whether the live relation and storage an MV registration names are still the objects
     * OpenIVM created.
     *
@@ -16112,9 +16117,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
       )
     )
 
-    val warehouse       = spark.conf.get("spark.sql.warehouse.dir").stripSuffix("/")
-    val safeMvName      = viewDeltaNamespace(meta.name)
-    val viewDeltaNsPath = new Path(s"$warehouse/_ivm/view_deltas/$safeMvName")
+    val viewDeltaNsPath = viewDeltaDirectory(spark, meta.name)
     try {
       val vdFs             = viewDeltaNsPath.getFileSystem(spark.sessionState.newHadoopConf())
       val namespaceExisted = vdFs.exists(viewDeltaNsPath)
@@ -16172,8 +16175,14 @@ case class DropMaterializedViewCommand(
   override def run(spark: SparkSession): Seq[Row] = {
     import MvCommandHelper._
 
-    val initialMeta =
-      MaterializedViewReplacement.recoverInterrupted(spark, name, StreamingDependencyWitness.dropLookup(spark, name))
+    def lookupRoot(): Option[MvMetadata] =
+      StreamingDependencyWitness
+        .dropLookup(spark, name)
+        .orElse(StreamingTableManager.archivedMaterializedRoot(spark, name))
+
+    val initialMeta = MaterializedViewReplacement
+      .recoverInterrupted(spark, name, StreamingDependencyWitness.dropLookup(spark, name))
+      .orElse(StreamingTableManager.archivedMaterializedRoot(spark, name))
     if (name.database.isDefined && initialMeta.exists(_.name.database.isEmpty)) {
       // Legacy cascade identities are bare and must resolve in the target namespace.
       return org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { isolated =>
@@ -16213,17 +16222,17 @@ case class DropMaterializedViewCommand(
           targetRelation = Some(viewName)
         )
       )
-      val preflight = StreamingDependencyWitness.dropLookup(spark, name).map { meta =>
-        val descendants = StreamingTableManager.resolveMaterializedCascadeDescendants(spark, meta)
-        (meta, descendants, MvCatalog.mvIdentity(meta), mvBackingIdentity(spark, meta))
+      val preflight = lookupRoot().map { meta =>
+        val plan = StreamingTableManager.resolveMaterializedCascadePlan(spark, meta)
+        (meta, plan, MvCatalog.mvIdentity(meta), mvBackingIdentity(spark, meta))
       }
       val rootIdentity =
         StreamingDependencyCatalog.materializedIdentity(preflight.map(p => metaName(p._1.name)).getOrElse(viewName))
       val lockKeys =
         mvLockKeys(spark, name, preflight.map(_._1)) ++
-          Seq(name.table, rootIdentity) ++ preflight.toSeq.flatMap(_._2.map(_.identity))
+          Seq(name.table, rootIdentity) ++ preflight.toSeq.flatMap(_._2.descendants.map(_.identity))
       val publish = RefreshMutex.withLocks(lockKeys, admissionDeadline) {
-        StreamingDependencyWitness.dropLookup(spark, name) match {
+        lookupRoot() match {
           case None if ifExists =>
             outcome = "drop_missing_ignored"
             OpenIvmStateSync.retryDropBackup(spark)
@@ -16233,7 +16242,7 @@ case class DropMaterializedViewCommand(
               Map("relationName" -> sqlIdent(name))
             )
           case Some(meta) =>
-            val (plannedMeta, descendants, plannedMvIdentity, plannedBackingIdentity) = preflight.getOrElse {
+            val (plannedMeta, plan, plannedMvIdentity, plannedBackingIdentity) = preflight.getOrElse {
               throw new AnalysisException(
                 "_LEGACY_ERROR_TEMP_2273",
                 Map("message" -> s"Materialized view '$viewName' appeared during DROP admission")
@@ -16248,8 +16257,8 @@ case class DropMaterializedViewCommand(
                 "_LEGACY_ERROR_TEMP_2273",
                 Map("message" -> s"Materialized view '$viewName' changed during DROP admission")
               )
-            val verified = StreamingTableManager.resolveMaterializedCascadeDescendants(spark, meta)
-            if (verified != descendants)
+            val verified = StreamingTableManager.resolveMaterializedCascadePlan(spark, meta)
+            if (verified != plan)
               throw new AnalysisException(
                 "_LEGACY_ERROR_TEMP_2273",
                 Map(
@@ -16268,8 +16277,8 @@ case class DropMaterializedViewCommand(
               status = "planned",
               details = Seq(
                 "reason"          -> cascadeReason,
-                "dependent_count" -> descendants.size,
-                "dependents" -> descendants.zipWithIndex.map { case (target, index) =>
+                "dependent_count" -> plan.descendants.size,
+                "dependents" -> plan.descendants.zipWithIndex.map { case (target, index) =>
                   Map(
                     "order"     -> index,
                     "kind"      -> target.kind,
@@ -16283,11 +16292,11 @@ case class DropMaterializedViewCommand(
             )
             // Refused before the cascade drops anything while another driver changes this view.
             MvCatalog.withLifecycle(spark, name) {
-              StreamingTableManager.withCascadeLocks(spark, descendants, admissionDeadline) {
+              StreamingTableManager.withCascadeLocks(spark, plan.descendants, admissionDeadline) {
                 val (onCatalogRemoved, publishDrop) = OpenIvmStateSync.prepareDropBackup(spark)
                 StreamingTableManager.dropResolvedCascade(
                   spark,
-                  descendants,
+                  plan.descendants,
                   org.openivm.spark.streaming.StreamingArchiveContext(
                     action = "cascade",
                     operationId = operationId,
@@ -16295,6 +16304,8 @@ case class DropMaterializedViewCommand(
                     causedBy = Some(rootIdentity)
                   ),
                   stopDeadline,
+                  root = Some(plan.root),
+                  parentsByIdentity = plan.parentsByIdentity,
                   onCatalogRemoved = onCatalogRemoved
                 )
                 MaterializedViewLifecycle.dropOne(spark, name, meta, operationId, onCatalogRemoved = onCatalogRemoved)

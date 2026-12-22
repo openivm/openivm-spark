@@ -1,0 +1,255 @@
+package org.openivm.spark.commands
+
+import org.apache.hadoop.fs.Path
+import org.apache.spark.sql.{AnalysisException, SparkSession}
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
+import org.openivm.spark.common.{
+  DeltaTableVersion,
+  MvCatalog,
+  MvMetadata,
+  SourceLedgerEntry,
+  StagingCatalog,
+  StagingDelta
+}
+import org.openivm.spark.compiler.SparkTimeTravelSql
+import org.openivm.spark.streaming.{StreamingDependencyWitness, StreamingTableCascadeTarget, StreamingTableMetadata}
+
+import scala.collection.mutable
+import scala.util.control.NonFatal
+
+/** One discovery pass only. Admission must observe the catalog and all physical bindings again under lock. */
+private[spark] final class MaterializedCascadeSources(spark: SparkSession) {
+  import CdfCreateSnapshots.Recorded
+  import MvCommandHelper._
+
+  private lazy val views = MvCatalog.list(spark).map(new Inputs(_))
+  private lazy val logs =
+    if (spark.catalog.currentCatalog() == "spark_catalog")
+      DeltaTableVersion.catalogLogs(spark, views.flatMap(_.meta.sourceTables).distinct)
+    else Map.empty[String, DeltaLog]
+  private val resolved = mutable.Map.empty[String, Option[Relation]]
+  private val ledgers  = mutable.Map.empty[String, Option[SourceLedgerEntry]]
+  private val matches  = spark.sessionState.conf.resolver
+
+  private final class Relation(val paths: Set[String], val snapshot: Option[Snapshot])
+
+  private def relation(source: String): Option[Relation] = resolved.getOrElseUpdate(
+    source,
+    try {
+      logs.get(source) match {
+        case Some(log) => Some(new Relation(Set(normalizeDeltaPath(log.dataPath)), Some(log.update())))
+        case None =>
+          val plan  = spark.table(source).queryExecution.analyzed
+          val paths = analyzedDeltaPaths(plan)
+          // A view containing several leaves is not a registration for its first leaf.
+          val log = readDeltaPaths(plan).filter(_.size == 1).flatMap(_ => DeltaTableVersion.deltaLogFromPlan(plan))
+          Some(new Relation(paths, log.map(_.update())))
+      }
+    } catch {
+      case e: AnalysisException
+          if SparkCommandCompat.errorCondition(e).exists(Set("TABLE_OR_VIEW_NOT_FOUND", "SCHEMA_NOT_FOUND")) =>
+        None
+    }
+  )
+
+  private def ledger(source: String): Option[SourceLedgerEntry] =
+    ledgers.getOrElseUpdate(source, StagingCatalog.ledger(spark, source))
+
+  private def registrationPredates(parts: Seq[String], created: Long): Boolean =
+    parts match {
+      case Seq(db, table) if spark.catalog.currentCatalog() == "spark_catalog" =>
+        val registered = spark.sessionState.catalog.getTableMetadata(TableIdentifier(table, Some(db)))
+        registered.createTime > 0L && registered.createTime <= created
+      case _ => false
+    }
+
+  private final class Inputs(val meta: MvMetadata) {
+    val key                  = metaName(meta.name)
+    val deps                 = readMvDependencyMap(meta.properties)
+    private val replacements = mutable.Map.empty[String, Boolean]
+
+    def pendingReplacement(source: String): Boolean =
+      replacements.getOrElseUpdate(
+        source,
+        StagingCatalog
+          .collectFor(spark, key, Seq(source), meta.sourceWatermarks)
+          .exists(_.opType == StagingDelta.OpTypes.Overwrite)
+      )
+
+    def refuse(reason: String): Nothing =
+      throw new AnalysisException(
+        "_LEGACY_ERROR_TEMP_2273",
+        Map("message" -> s"Cannot prove materialized cascade for '$key': $reason; verify the source registrations")
+      )
+
+    lazy val recorded: Seq[Recorded] =
+      try {
+        val captured = meta.properties.get(CdfCreateSnapshots.Property).toSeq.flatMap(CdfCreateSnapshots.decode)
+        if (meta.properties.contains(CdfCreateSnapshots.Property)) {
+          val names = captured.filter(_.tracked).map(_.name)
+          if (captured.map(_.name).distinct.size != captured.size || names.toSet != meta.sourceTables.toSet)
+            refuse("ambiguous CREATE source vector")
+        }
+        val full = meta.properties.get(FullSourceSnapshot.Key).toSeq.flatMap { encoded =>
+          FullSourceSnapshot
+            .decode(encoded)
+            ._2
+            .sources
+            .map(s => Recorded(s.name, s.path, s.tableId, s.version, meta.sourceTables.contains(s.name)))
+        }
+        val rows = captured ++ full
+        if (
+          rows.exists(r =>
+            r.version < 0L || r.tableId.isEmpty || r.dataPath.isEmpty || (!r.tracked && r.name != r.dataPath)
+          )
+        )
+          refuse("invalid source snapshot")
+        rows
+      } catch {
+        case e: AnalysisException => throw e
+        case NonFatal(_)          => refuse("invalid stored source identities")
+      }
+
+    lazy val stored =
+      try StreamingDependencyWitness.storedSources(meta)
+      catch {
+        case e: AnalysisException => throw e
+        case NonFatal(_)          => refuse("invalid managed parent generations")
+      }
+
+    lazy val pins = meta.properties.get(SparkTimeTravelSql.PinnedSourceIdentitiesPropertyKey).toSeq.flatMap { _ =>
+      persistedPinnedSources(meta.properties, meta.sourceTables).getOrElse(refuse("invalid source pins"))
+    }
+  }
+
+  def childrenOf(parent: StreamingTableCascadeTarget, unlinked: Boolean): Seq[MvMetadata] = {
+    val path      = normalizeDeltaPath(new Path(parent.dataPath))
+    val id        = parent.deltaTableId
+    val isView    = parent.kind == "materialized"
+    val key       = parent.identity.stripPrefix("materialized:")
+    val qualified = StreamingTableMetadata.qualifiedNameParts(spark, parent.name)
+    val fullName  = qualified.takeRight(2).mkString(".")
+    def touches(location: String, tableId: String): Boolean =
+      normalizeDeltaPath(new Path(location)) == path || (id.nonEmpty && tableId == id)
+    def exact(location: String, tableId: String): Boolean =
+      id.nonEmpty && tableId == id && normalizeDeltaPath(new Path(location)) == path
+
+    lazy val original = relation(StreamingTableMetadata.quoteMultipart(parent.name)).flatMap(_.snapshot).filter { s =>
+      exact(s.deltaLog.dataPath.toString, s.metadata.id)
+    }
+
+    views
+      .filterNot(v => isView && v.key == key)
+      .filter { view =>
+        val meta = view.meta
+        val direct = view.deps.toOption.toSeq.flatten.filter(d =>
+          (isView && d.key == key) || touches(d.deltaLogDataPath, d.deltaTableMetadataId)
+        )
+        if (
+          direct.nonEmpty && !(isView && direct.size == 1 && direct.head.key == key &&
+            exact(direct.head.deltaLogDataPath, direct.head.deltaTableMetadataId))
+        )
+          view.refuse(s"stale managed dependency on '${parent.identity}'")
+
+        // A CREATE-time managed-parent generation proves the edge only when it binds this exact generation.
+        val storedEdges = view.stored.toSeq.flatten.filter(_.parentIdentity == parent.identity)
+        val storedExact = storedEdges.nonEmpty && storedEdges.forall(e =>
+          exact(e.parentPath, e.parentDeltaTableId) && e.parentTableId == parent.tableId
+        )
+
+        val byPath = view.recorded.filterNot(_.tracked).filter(s => touches(s.dataPath, s.tableId))
+        if (byPath.exists(s => !exact(s.dataPath, s.tableId) || (!unlinked && original.forall(_.version < s.version))))
+          view.refuse(s"stale physical input for '${parent.identity}'")
+
+        val named = meta.sourceTables.map { source =>
+          val parts = spark.sessionState.sqlParser.parseMultipartIdentifier(source)
+          val same =
+            parts.size > 1 && StreamingTableMetadata.qualifiedNameParts(spark, parts).corresponds(qualified)(matches)
+          val leaf   = matches(parts.last, parent.name.last)
+          val live   = relation(source)
+          val saved  = view.recorded.filter(s => s.tracked && s.name == source)
+          val pins   = view.pins.filter(_.emitsResolved == source).map(_.operationalSource)
+          val staged = if (isView || saved.nonEmpty || pins.nonEmpty) None else ledger(source)
+          val claimed = saved.exists(s => touches(s.dataPath, s.tableId)) ||
+            pins.exists(p => touches(p.deltaLogDataPath, p.deltaTableMetadataId)) || staged.exists(_.tableId == id)
+          val reads   = live.exists(r => r.paths.contains(path) || r.snapshot.exists(_.metadata.id == id))
+          val created = meta.createdAt.getTime
+          val newer   = live.flatMap(_.snapshot).flatMap(_.metadata.createdTime).exists(_ > created)
+          // An MV source bound at CREATE to an unrelated generation was never this parent.
+          val boundElsewhere = !same && !reads && !claimed && view.deps.toOption.exists(_.exists { d =>
+            StreamingTableMetadata
+              .qualifiedNameParts(spark, spark.sessionState.sqlParser.parseMultipartIdentifier(d.key))
+              .corresponds(StreamingTableMetadata.qualifiedNameParts(spark, parts))(matches) &&
+            !touches(d.deltaLogDataPath, d.deltaTableMetadataId)
+          })
+          // CTAS or a second reader can advance the shared ledger to a different registration,
+          // including an older Delta table. Timestamps can veto an edge, never establish one.
+          if (
+            staged.nonEmpty && (reads || claimed || original.flatMap(_.metadata.createdTime).forall(_ <= created)) &&
+            !boundElsewhere && view.pendingReplacement(source) &&
+            (reads || claimed || newer || live.isEmpty || !registrationPredates(parts, created))
+          ) view.refuse(s"source '$source' has an unconsumed replacement")
+          // A restored edge can outlive both relations. For an unlinked parent the caller
+          // also requires an archive event binding BOTH generations before retiring the row.
+          if (boundElsewhere) false
+          else if (
+            ((isView && direct.nonEmpty && original.isEmpty && live.isEmpty) || (unlinked && live.isEmpty)) &&
+            (same || claimed) && staged.forall(_.tableId == id) &&
+            saved.forall(s => exact(s.dataPath, s.tableId)) &&
+            pins.forall(p => exact(p.deltaLogDataPath, p.deltaTableMetadataId))
+          ) true
+          // The parent's own name now holds an unowned replacement at the registered location; the
+          // exact dependency still binds the child to the retired generation.
+          else if (
+            isView && direct.nonEmpty && same && original.isEmpty && live.exists(_.paths == Set(path)) &&
+            saved.forall(s => exact(s.dataPath, s.tableId)) &&
+            pins.forall(p => exact(p.deltaLogDataPath, p.deltaTableMetadataId))
+          ) true
+          else if (same || claimed || reads) {
+            // A pre-generation MV records no stored parents. Its qualified name may follow the exact live
+            // generation only when that registration and table predate it and no replacement is pending.
+            lazy val legacy = view.stored.isEmpty && same && staged.isEmpty && !newer &&
+              !view.pendingReplacement(source) && registrationPredates(parts, created)
+            val current = live.flatMap(_.snapshot).getOrElse(view.refuse(s"ambiguous or missing source '$source'"))
+            if (
+              !exact(current.deltaLog.dataPath.toString, current.metadata.id) ||
+              saved.exists(s => !exact(s.dataPath, s.tableId) || s.version > current.version) ||
+              pins.exists(p => !exact(p.deltaLogDataPath, p.deltaTableMetadataId)) ||
+              staged.exists(s => s.tableId != id || s.version > current.version) ||
+              (!isView && saved.isEmpty && pins.isEmpty && !storedExact && !legacy &&
+                (parts.size == 1 || staged.isEmpty || newer))
+            ) view.refuse(s"stale or unverified source generation for '$source'")
+            true
+          } else if (leaf && parts.size > 1 && live.isEmpty && (saved.nonEmpty || pins.nonEmpty)) {
+            // No path or ID touches this parent. Only one consistent, immutable generation rules it out.
+            val distinct = (saved.map(s => normalizeDeltaPath(new Path(s.dataPath)) -> s.tableId) ++
+              pins.map(p => normalizeDeltaPath(new Path(p.deltaLogDataPath)) -> p.deltaTableMetadataId)).distinct
+            if (id.isEmpty || distinct.size != 1) view.refuse(s"ambiguous source '$source'")
+            false
+          } else if (leaf && (live.flatMap(_.snapshot).isEmpty || parts.size == 1)) {
+            // An encoded namespace may be unavailable after restart. A single-source fingerprint
+            // can still prove the original qualified name and schema, never the generation by itself.
+            if (
+              !isView && parts.size == 2 && qualified.size == 3 && matches(
+                qualified.head,
+                spark.catalog.currentCatalog()
+              ) &&
+              live.isEmpty && saved.isEmpty && staged.isEmpty && pins.isEmpty && meta.sourceTables.size == 1 &&
+              original.exists(s =>
+                ledger(fullName).exists(p => p.tableId == id && p.version <= s.version) &&
+                  !view.pendingReplacement(fullName) && s.metadata.createdTime.exists(_ <= created) &&
+                  MvCatalog.schemaFingerprint(Map(fullName -> s.schema)) == meta.sourceSchemaFingerprint
+              )
+            ) true
+            else view.refuse(s"ambiguous source '$source'")
+          } else false
+        }
+        val found = named.contains(true) || byPath.nonEmpty
+        if ((found && view.deps.isLeft) || (isView && found != direct.nonEmpty))
+          view.refuse(s"unverified managed dependency on '${parent.identity}'")
+        found
+      }
+      .map(_.meta)
+  }
+}
