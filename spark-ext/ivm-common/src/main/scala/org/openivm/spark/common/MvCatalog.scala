@@ -68,13 +68,13 @@ final case class MvMetadata(
     * created downstream MV would double-apply upstream view-deltas it has
     * already absorbed via its initial CTAS).
     *
-    * This compatibility view includes legacy local times and is not pruning evidence.
-    * CDF-mode `DeltaVersion` values are silently skipped here
-    * because nothing inside the intercept path consumes them.  Use
-    * [[changeWatermarks]] for the mode-agnostic form.
+    * Only exact `t:` cuts appear here. A legacy local-time cut names no instant until
+    * `StagingCatalog.collectForView` proves one from the staging records, so it is skipped
+    * like the CDF-mode `DeltaVersion` values nothing inside the intercept path consumes.
+    * Use [[changeWatermarks]] for the mode-agnostic form.
     */
   def sourceWatermarks: Map[String, Timestamp] =
-    changeWatermarks.collect { case (source, txn: ChangeWatermark.TransactionTime) => source -> txn.timestamp }
+    changeWatermarks.collect { case (source, ChangeWatermark.TxnTs(timestamp)) => source -> timestamp }
 
   // Previous versions allowed arbitrary t: text in TBLPROPERTIES. Only the publishing engine knows the new Delta id.
   private def transactionTime(raw: String): Option[ChangeWatermark.TransactionTime] =
@@ -198,7 +198,7 @@ object MvMetadata {
 
   def refreshPolicyProperties(policy: RefreshPolicy): Map[String, String] = Map(RefreshPolicyKey -> policy.sql)
 
-  /** Per-source Delta version, target-bound intercept cut, or legacy wall clock. */
+  /** Per-source Delta version, target-bound intercept cut, or legacy local time. */
   val WatermarkKeyPrefix: String = "_ivm_watermark:"
 
   /** Property key recording whether this concrete MV emits a persisted
@@ -283,10 +283,6 @@ object MvMetadata {
   private val CompileCacheInitialLoadSuffix: String     = "initial_load_sql"
   private val CompileCacheRefreshTypeSuffix: String     = "refresh_type"
   private val CompileCacheRefreshTypeNameSuffix: String = "refresh_type_name"
-
-  /** Untyped timestamps may be decoded legacy values. Only fresh typed cuts can establish pruning evidence. */
-  def watermarkProperties(watermarks: Map[String, Timestamp]): Map[String, String] =
-    watermarks.map { case (src, ts) => s"$WatermarkKeyPrefix$src" -> ts.toString }
 
   /** Encode the captured cut for the initial load, before Delta assigns its target id. */
   def changeWatermarkProperties(watermarks: Map[String, ChangeWatermark]): Map[String, String] =
@@ -701,6 +697,14 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
       collectPrefix(openSourceDependencyDb(spark, sourceTable), DependentMvsCf, EmptyBytes).map { case (key, _) =>
         RocksDBCodec.fromUtf8(key)
       }
+
+  /** Exact intercept cuts that the published readers indexed under `sourceTable` hold on it. Reads only. */
+  private[common] def exactCuts(spark: SparkSession, sourceTable: String): Seq[Long] =
+    indexedDependents(spark, sourceTable).flatMap { reader =>
+      readMetadataAtPath(spark, perMvDbPath(spark, reader)).toSeq.flatMap(
+        _.changeWatermarks.get(sourceTable).collect { case ChangeWatermark.TxnTs(cut) => cut.getTime }
+      )
+    }
 
   private def dependentViewNames(spark: SparkSession, sourceTable: String): Seq[String] = {
     val path = OpenIvmStatePaths.sourceDependencyDbPath(spark, sourceTable)

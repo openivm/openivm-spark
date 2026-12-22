@@ -29,7 +29,7 @@ final class InterceptChangePropagation extends ChangePropagation {
       sources: Seq[String],
       persisted: Map[String, ChangeWatermark]
   ): Seq[ChangeBatch] = {
-    val deltas = StagingCatalog.collectFor(spark, viewName, sources, toTsMap(persisted))
+    val deltas = StagingCatalog.collectForView(spark, viewName, sources, persisted)
     deltas
       .groupBy(_.baseTable)
       .toSeq
@@ -87,11 +87,6 @@ final class InterceptChangePropagation extends ChangePropagation {
 
   override def removeForBaseTable(spark: SparkSession, baseTable: String): Unit =
     StagingCatalog.removeForBaseTable(spark, baseTable)
-
-  private def toTsMap(persisted: Map[String, ChangeWatermark]): Map[String, java.sql.Timestamp] =
-    persisted.collect { case (src, time: ChangeWatermark.TransactionTime) =>
-      src -> time.timestamp
-    }
 }
 
 object InterceptChangePropagation {

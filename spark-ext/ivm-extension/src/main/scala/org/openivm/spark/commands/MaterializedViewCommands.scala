@@ -6654,6 +6654,16 @@ case class RefreshMaterializedViewCommand(
         if (propagation.requiresDmlInterception && !FeatureGate.deltaCatalogEnabled(spark)) metaName(meta.name)
         else metaName(name)
       val sourceWatermarks = meta.changeWatermarks
+      // A recompute reads its sources whole: it collects every change the view has not applied
+      // instead of placing a local-time cut from an earlier release, and drops that cut.
+      val legacyCutKeys =
+        if (forcedFull || initializingPolicy)
+          sourceWatermarks.collect { case (source, _: ChangeWatermark.LegacyTxnTs) =>
+            MvMetadata.WatermarkKeyPrefix + source
+          }.toSet
+        else Set.empty[String]
+      val collectWatermarks =
+        sourceWatermarks.filterNot { case (source, _) => legacyCutKeys(MvMetadata.WatermarkKeyPrefix + source) }
       val watermarksBySource =
         sourceWatermarks.collect { case (source, ChangeWatermark.DeltaVersion(version)) =>
           source -> version
@@ -7053,7 +7063,7 @@ case class RefreshMaterializedViewCommand(
           // A consumed batch publishes its own end. Never overwrite it with an older repair.
           if (lagging.nonEmpty) quietCdfRepair = lagging -- pending.map(_.baseTable)
           pending
-        case _ => propagation.collectChanges(spark, viewNameStr, changeFeedSources, sourceWatermarks)
+        case _ => propagation.collectChanges(spark, viewNameStr, changeFeedSources, collectWatermarks)
       }
       val collectedChangeBatches = profile.timeStep("metadata_pre_sql", "phase=collect_staging") {
         RefreshPerf.timePhase(refreshId, viewLabel, "collect_staging") {
@@ -7063,7 +7073,7 @@ case class RefreshMaterializedViewCommand(
             PolicyBaselineLocks.withLocks(changeFeedSources) {
               distinctPresenceStagedVersion =
                 SourceChangeLedger.reconcileLocked(spark, changeFeedSources.head).map(_.version)
-              propagation.collectChanges(spark, viewNameStr, changeFeedSources, sourceWatermarks)
+              propagation.collectChanges(spark, viewNameStr, changeFeedSources, collectWatermarks)
             }
           } else if (initializingPolicy && !propagation.requiresDmlInterception) Seq.empty[ChangeBatch]
           else
@@ -7930,7 +7940,7 @@ case class RefreshMaterializedViewCommand(
         val replacementMeta = preparedSourceAdvance.map(_.updatedMeta(snapshotMeta, dataVersion)).orElse {
           if (policyChange.isDefined || forcedFull || invalidateSettings || policyBaselineProperties.nonEmpty) {
             val committed = MvMetadata.committedWatermarks(policyBaselineProperties, dataSnapshot.metadata.id)
-            Some(snapshotMeta.copy(properties = snapshotMeta.properties ++ committed))
+            Some(snapshotMeta.copy(properties = snapshotMeta.properties -- legacyCutKeys ++ committed))
           } else None
         }
         val consumedBatches = preparedSourceAdvance

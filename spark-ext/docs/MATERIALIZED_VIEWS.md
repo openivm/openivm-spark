@@ -698,6 +698,35 @@ comparison fails without advancing that position or substituting a full refresh.
 The MERGE itself may already have committed when capture fails; do not blindly
 retry the DML. The existing reconciliation path can recover unrecorded commits.
 
+## Intercept change stamps and CREATE cuts
+
+In intercept mode every staged change of a source table gets a millisecond stamp
+that never goes back: the wall clock, unless that has not passed the newest stamp
+the table has assigned. That newest stamp is persisted with the table's staging
+records, so a fresh driver continues after it. A view's CREATE cut is the newest
+stamp at CREATE, stored as an exact instant. A clock step back, a driver time-zone
+change or a daylight-saving repeated hour cannot hide a change from a view or
+replay one.
+
+Views created by earlier releases store the cut as local text without a time
+zone. REFRESH never reads that text in the driver's zone. A refresh that
+recomputes the view (`REFRESH POLICY FULL`, or the first refresh after leaving
+it) does not need the cut: it collects every change the view has not applied and
+replaces the text with an exact cut. An incremental refresh uses the text only
+when the staged changes fix its meaning: no change the view has not applied lies
+within a day of it, or exactly one staged change is an instant that some time zone
+writes as that text, the view has not applied it and has applied nothing at or
+before it. Otherwise REFRESH fails before writing and names the view. Rebuild it
+in place, which reloads it from its sources with an exact cut:
+
+```sql
+ALTER MATERIALIZED VIEW sales_summary SET REFRESH POLICY FULL;
+ALTER MATERIALIZED VIEW sales_summary SET REFRESH POLICY AUTO; -- or its policy
+```
+
+`DROP MATERIALIZED VIEW` followed by `CREATE MATERIALIZED VIEW` also works.
+`CREATE OR REPLACE` with the same definition does not rebuild the view.
+
 ## Managed initial CTAS namespaces
 
 When `spark.openivm.managedTablesRoot` is set, initial CREATE data writes use the

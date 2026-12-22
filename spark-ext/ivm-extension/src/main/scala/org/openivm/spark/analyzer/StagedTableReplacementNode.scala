@@ -49,11 +49,11 @@ case class StagedTableReplacementNode(
         // Diff from the recorded position, so commits by other writers since are included.
         val before = SourceChangeLedger.reconcileLocked(spark, baseTable).map(_.version)
         spark.sessionState.executePlan(command).executedPlan.executeCollect()
-        val after  = DeltaTableVersion.latestOption(spark, baseTable)
-        val deltas = stageReplacement(spark, before, after)
-        SourceChangeLedger.publishReplacement(spark, baseTable, deltas)
+        val after     = DeltaTableVersion.latestOption(spark, baseTable)
+        val deltas    = stageReplacement(spark, before, after)
+        val published = SourceChangeLedger.publishReplacement(spark, baseTable, deltas)
         if (OpenIvmInsightsBroker.hasActiveRegularSparkCapture(spark))
-          StagedDmlNode.emitChangeCapture(spark, baseTable, deltas, dependentMaterializedViews)
+          StagedDmlNode.emitChangeCapture(spark, baseTable, published, dependentMaterializedViews)
       } finally {
         IvmDmlInterceptorRule.bypass.set(previousBypass)
       }
