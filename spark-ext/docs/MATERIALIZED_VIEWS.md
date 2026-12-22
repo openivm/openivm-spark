@@ -482,14 +482,18 @@ registration:
 
 Any other definition is a redefinition. The new definition is built completely
 at fresh physical paths, so it gets a new location and Delta table identity.
-Only after its data is committed does a short, journaled swap re-point the
-catalog registrations and publish the new metadata; the old data is then
-deleted. A failure at any point before the new metadata is published leaves or
-restores the old view, its data and its refresh state. If the driver dies during
-the swap, the next
-`CREATE OR REPLACE`, `REFRESH` or `DROP` of the view restores the old view
-before it does anything else; until then, plain Spark readers of the name may
-see the new data. Retrying the statement then performs the redefinition again.
+Plain Spark readers (including `CREATE TABLE AS SELECT`) continue to see the
+old view while the replacement is prepared. The swap removes the old names,
+publishes the new metadata, and only then registers the new table and optional
+public view. A reader can get a missing-relation error during that gap, but
+cannot read an unpublished replacement through either name.
+
+The metadata write is the commit point. On a failure before it, the old
+definition remains authoritative. If the driver stops during the swap, the
+next `CREATE OR REPLACE`, `REFRESH` or `DROP` uses the journal to restore the
+old registrations before that point or finish installing the new registrations
+after it. The old data is retired only after installation. A failure after
+the commit does not roll the published definition back.
 
 A redefinition is rejected, before anything is touched, when other materialized
 views or streaming tables read the view, under its name or through another

@@ -299,7 +299,13 @@ abstract class RefreshPolicyReplaceScenarios extends IvmParitySpecBase("refresh-
       }
       try {
         paused.await(120, TimeUnit.SECONDS) shouldBe true
-        // The name already resolves to the unpublished generation.
+        val reader  = spark.newSession()
+        val visible = MvCatalog.lookup(reader, id(up)).get
+        visible.copy(properties = visible.properties - journal) shouldBe before
+        assertMvCorrect(up, first)
+        reader.sql(s"CREATE TABLE ${up}_copy USING DELTA AS SELECT k, v FROM $up").collect()
+        assertMvCorrect(s"${up}_copy", first)
+        // Plain reads are safe, but a dependent definition must wait for a stable identity.
         val stream = intercept[Exception](
           spark.sql(s"CREATE STREAMING TABLE ${up}_stream AS SELECT k, v FROM STREAM $up").collect()
         )
@@ -313,6 +319,7 @@ abstract class RefreshPolicyReplaceScenarios extends IvmParitySpecBase("refresh-
       } finally resume.countDown()
       Try(Await.result(replaced.future, 300.seconds)).isSuccess shouldBe (outcome == "publish")
       Await.result(created.future, 300.seconds)
+      assertMvCorrect(s"${up}_copy", first)
       if (outcome == "rollback") metadata(up) shouldBe before
       metadata(down).properties("_ivm_direct_mv_dependency_map") should include(up)
       assertMvCorrect(down, expected)
@@ -380,6 +387,42 @@ abstract class RefreshPolicyReplaceScenarios extends IvmParitySpecBase("refresh-
     }
   }
 
+  it("refuses reads in the registration gap and recovers the generation on the committed side of the swap") {
+    val source  = s"rpr_${modeLabel}_gap_src"
+    val direct  = s"SELECT k, v FROM $source WHERE v > 0"
+    val wrapped = s"SELECT k, SUM(v) AS total FROM $source GROUP BY k HAVING SUM(v) > 5"
+    table(source, "(1, 4, 'a'), (1, 7, 'b'), (2, 3, 'a')")
+    for (published <- Seq(false, true); targetWrapped <- Seq(false, true)) {
+      val view            = s"rpr_${modeLabel}_Gap_${published}_$targetWrapped"
+      val (first, second) = if (targetWrapped) (direct, wrapped) else (wrapped, direct)
+      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL AS $first").collect()
+      val before = metadata(view)
+      val failure = intercept[Exception] {
+        CommandConcurrencyInjection.withReplaceSwapPoint { committed =>
+          if (published == committed) throw new SimulatedReplaceCrash
+        }(replace(view, "TBLPROPERTIES ('team' = 'new') REFRESH POLICY INCREMENTAL", second))
+      }
+      causes(failure).exists(_.isInstanceOf[SimulatedReplaceCrash]) shouldBe true
+      val reader = spark.newSession()
+      intercept[org.apache.spark.sql.AnalysisException](reader.sql(s"SELECT * FROM $view").collect())
+      reader.catalog.tableExists(s"${view}__ivm_data") shouldBe false
+      val pending = MvCatalog.lookupStored(reader, before.name).get
+      pending.properties.keySet should contain(journal)
+      (pending.location != before.location) shouldBe published
+      refreshMv(view)
+      metadata(view).location shouldBe pending.location
+      metadata(view).properties.keySet should not contain journal
+      exists(before.location) shouldBe !published
+      orphans(view) shouldBe empty
+      if (published) spark.sql(s"SHOW TBLPROPERTIES $view ('team')").head().getString(1) shouldBe "new"
+      val expected = if (published) second else first
+      assertMvCorrect(view, expected)
+      sql(s"INSERT INTO $source VALUES (2, 8, 'c')")
+      refreshMv(view)
+      assertMvCorrect(view, expected)
+    }
+  }
+
   it("recovers a crash in the middle of the swap on the next command, then converges on retry") {
     val source = s"rpr_${modeLabel}_crash_src"
     val view   = s"rpr_${modeLabel}_crash"
@@ -395,11 +438,19 @@ abstract class RefreshPolicyReplaceScenarios extends IvmParitySpecBase("refresh-
     }
     causes(failure).exists(_.isInstanceOf[SimulatedReplaceCrash]) shouldBe true
     MvCatalog.list(spark).find(_.name.table == view).exists(_.properties.contains(journal)) shouldBe true
-    // A CREATE must not bind the generation the crash left registered under the name.
-    val child   = s"${view}_child"
-    val refused = intercept[Exception](sql(s"CREATE MATERIALIZED VIEW $child AS SELECT k, n FROM $view").collect())
-    causes(refused).map(_.getMessage).mkString("\n") should include("has not published")
-    MvCatalog.lookup(spark, id(child)) shouldBe None
+    metadata(view).location shouldBe before.location
+    assertMvCorrect(view, old)
+    val reader = spark.newSession()
+    reader.sql(s"CREATE TABLE ${view}_copy USING DELTA AS SELECT * FROM $view").collect()
+    intercept[org.apache.spark.sql.AnalysisException](reader.sql(s"SELECT k, n FROM $view").collect())
+    // Neither common columns nor a column unique to the staged schema may bind a child.
+    val child = s"${view}_child"
+    for (cols <- Seq("k", "k, n")) {
+      val refused = intercept[Exception](sql(s"CREATE MATERIALIZED VIEW $child AS SELECT $cols FROM $view").collect())
+      causes(refused).map(_.getMessage).mkString("\n") should include("has not published")
+      MvCatalog.lookup(spark, id(child)) shouldBe None
+    }
+    assertMvCorrect(s"${view}_copy", old)
     sql(s"INSERT INTO $source VALUES (2, 8, 'c')")
     refreshMv(view)
     metadata(view).location shouldBe before.location

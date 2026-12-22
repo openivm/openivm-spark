@@ -759,9 +759,8 @@ private[spark] object CommandConcurrencyInjection {
 
   @volatile private var beforeReplacePublication: () => Unit = null
 
-  /** Fires after CREATE OR REPLACE detached the old registrations, published
-    * the new ones and prepared its reverse edges, but BEFORE the replacement
-    * metadata commit. Throwing
+  /** Fires with the replacement staged and its reverse edges prepared, while
+    * the published generation is still registered. Throwing
     * [[SimulatedReplaceCrash]] skips the in-process rollback so the next command
     * must recover the journaled swap. */
   def withBeforeReplacePublication[A](hook: => Unit)(body: => A): A = synchronized {
@@ -774,6 +773,20 @@ private[spark] object CommandConcurrencyInjection {
   private[commands] def maybeBeforeReplacePublication(): Unit = {
     val hook = beforeReplacePublication
     if (hook != null) hook()
+  }
+
+  @volatile private var replaceSwap: Boolean => Unit = null
+
+  def withReplaceSwapPoint[A](hook: Boolean => Unit)(body: => A): A = synchronized {
+    val previous = replaceSwap
+    replaceSwap = hook
+    try body
+    finally replaceSwap = previous
+  }
+
+  private[commands] def replaceSwapPoint(published: Boolean): Unit = {
+    val hook = replaceSwap
+    if (hook != null) hook(published)
   }
 
   @volatile private var forcePinRollbackRestoreFailure: Boolean = false
@@ -3709,16 +3722,28 @@ case class CreateMaterializedViewCommand(
               if (replacing.isEmpty && MvCatalog.lookupForRelation(isolated, name).isDefined)
                 (Seq.empty[String], Seq.empty[String], Seq.empty[StreamingDependencySource])
               else {
-                val first       = isolated.sql(originalQueryText).queryExecution.analyzed
                 lazy val listed = MvCatalog.list(isolated)
-                // A redefinition holds its view's locks until it publishes or rolls back the generation it registered
-                // under the name; wait for it, then read whichever generation it leaves.
+                val first =
+                  try isolated.sql(originalQueryText).queryExecution.analyzed
+                  catch {
+                    case e: AnalysisException
+                        if SparkCommandCompat.errorCondition(e).exists(_.startsWith("UNRESOLVED_COLUMN")) &&
+                          listed.exists(_.properties.contains(MaterializedViewReplacement.JournalKey)) =>
+                      // A column may exist only on the next generation. Resolve the relations for lock
+                      // discovery only; never execute or bind a child against the partial plan.
+                      val partial = isolated.sessionState.analyzer.execute(query)
+                      if (MaterializedViewReplacement.unpublishedReads(isolated, partial, listed).isEmpty) throw e
+                      partial
+                  }
+                // Do not bind a child to the old table while its replacement holds the parent locks.
                 val pending = MaterializedViewReplacement.unpublishedReads(isolated, first, listed)
                 if (pending.nonEmpty)
                   RefreshMutex.withLocks(pending.flatMap(meta => mvLockKeys(isolated, meta.name, Some(meta))), Nil)(())
-                val analyzed = if (pending.isEmpty) first else isolated.sql(originalQueryText).queryExecution.analyzed
-                val sourceNames  = collectSourceSchemas(analyzed)._1
                 lazy val catalog = if (pending.isEmpty) listed else MvCatalog.list(isolated)
+                if (pending.nonEmpty)
+                  MaterializedViewReplacement.requirePublishedSources(isolated, name, first, catalog)
+                val analyzed = if (pending.isEmpty) first else isolated.sql(originalQueryText).queryExecution.analyzed
+                val sourceNames = collectSourceSchemas(analyzed)._1
                 (
                   computeUpstreamMvByQual(isolated, sourceNames).values
                     .map(meta => metaName(meta.name))
@@ -4932,7 +4957,6 @@ case class CreateMaterializedViewCommand(
     var createdPublicView: Option[CatalogTable] = None
     var publicationCommitted                    = false
     var pendingEdges                            = Option.empty[MvMetadata]
-    var replaceJournal                          = Option.empty[MaterializedViewReplacement.Journal]
     var groupedInitial                          = Option.empty[GroupedWindowStatePlan.Initial]
     var groupedInitialView                      = Option.empty[String]
     var cdfInitialView                          = Option.empty[String]
@@ -4987,6 +5011,52 @@ case class CreateMaterializedViewCommand(
         startPreparation()
         if (protectBeforeLoad) awaitPreparation()
       }
+      def registerData(): Unit =
+        try {
+          profile.timeStep(
+            "create_mv_catalog_registration",
+            s"data_table=${sqlIdent(dataIdent)}"
+          ) {
+            CreateCatalogPublicationAdmission.withPermit(spark) {
+              val publicationT0        = System.nanoTime()
+              var publicationSucceeded = false
+              try {
+                spark.sql(catalogRegistrationSql)
+                sqlLog.recordExecutedStatement(catalogRegistrationSql)
+                // The registration must resolve to the exact Delta table this
+                // operation just wrote — same path AND same Delta metadata.id.
+                // A managed catalog that relocated or substituted the relation
+                // still fails closed here.
+                validateCatalogRegistration(
+                  spark,
+                  dataIdent,
+                  dataLocation,
+                  requireExists = true,
+                  expectedTableId = writtenDataTableId
+                )
+                publicationSucceeded = true
+              } finally {
+                catalogPublicationMs = (System.nanoTime() - publicationT0) / 1000000L
+                sqlLog.record(
+                  category = "catalog_registration",
+                  stmtOrder = 1,
+                  attemptIdx = 0,
+                  stmtKind = "ddl",
+                  sql = catalogRegistrationSql,
+                  durationMs = catalogPublicationMs,
+                  succeeded = publicationSucceeded
+                )
+              }
+            }
+          }
+        } finally {
+          profile.appendStep(
+            "create_hive_catalog_publication",
+            s"data_table=${sqlIdent(dataIdent)}",
+            catalogPublicationMs
+          )
+        }
+
       CommandLocalState.withDmlBypass {
         try {
           try {
@@ -5221,56 +5291,7 @@ case class CreateMaterializedViewCommand(
           if (reusedDeltaPath)
             committedStaticSettings =
               staticSettings.flatMap(_ => committedProperties.get(FullSourceSnapshot.StaticSettingsKey))
-          replaced.foreach { old =>
-            replaceJournal = Some(
-              MaterializedViewReplacement.detach(spark, name, old, Seq(location, dataLocation).distinct)
-            )
-          }
-
-          try {
-            profile.timeStep(
-              "create_mv_catalog_registration",
-              s"data_table=${sqlIdent(dataIdent)}"
-            ) {
-              CreateCatalogPublicationAdmission.withPermit(spark) {
-                val publicationT0        = System.nanoTime()
-                var publicationSucceeded = false
-                try {
-                  spark.sql(catalogRegistrationSql)
-                  sqlLog.recordExecutedStatement(catalogRegistrationSql)
-                  // The registration must resolve to the exact Delta table this
-                  // operation just wrote — same path AND same Delta metadata.id.
-                  // A managed catalog that relocated or substituted the relation
-                  // still fails closed here.
-                  validateCatalogRegistration(
-                    spark,
-                    dataIdent,
-                    dataLocation,
-                    requireExists = true,
-                    expectedTableId = writtenDataTableId
-                  )
-                  publicationSucceeded = true
-                } finally {
-                  catalogPublicationMs = (System.nanoTime() - publicationT0) / 1000000L
-                  sqlLog.record(
-                    category = "catalog_registration",
-                    stmtOrder = 1,
-                    attemptIdx = 0,
-                    stmtKind = "ddl",
-                    sql = catalogRegistrationSql,
-                    durationMs = catalogPublicationMs,
-                    succeeded = publicationSucceeded
-                  )
-                }
-              }
-            }
-          } finally {
-            profile.appendStep(
-              "create_hive_catalog_publication",
-              s"data_table=${sqlIdent(dataIdent)}",
-              catalogPublicationMs
-            )
-          }
+          if (replaced.isEmpty) registerData()
         } finally {
           profile.appendStep(
             "create_ctas_total",
@@ -5281,52 +5302,60 @@ case class CreateMaterializedViewCommand(
 
         // Backing-table layouts expose a Spark VIEW that hides OpenIVM bookkeeping,
         // preserves user-authored output case, and applies HAVING/Top-K at read time.
-        if (usesBackingDataTable) {
-          profile.timeStep("create_mv_user_view", s"having=$isHavingViewIncremental;top_k=${topKViewSuffix.nonEmpty}") {
-            val dataSchema = spark.table(sqlIdent(dataIdent)).schema
-            val dataCols   = dataSchema.fieldNames.toSet
-            val pred       = havingPred.getOrElse("TRUE")
-            if (!havingPredicateIsSafe(pred, dataCols)) {
-              throw new RuntimeException(
-                s"HAVING predicate '$pred' references columns not present on data table " +
-                  s"${sqlIdent(dataIdent)} (columns: ${dataCols.mkString(", ")}). " +
-                  "This indicates the HAVING clause uses an aggregate not in SELECT; " +
-                  "such views are not currently supported in the incremental AGGREGATE_HAVING " +
-                  "path — they will be retried as FULL_REFRESH on the next CREATE."
-              )
-            }
-            val colList = analyzed.output
-              .map { userColumn =>
-                val matches = dataSchema.fields.filter(_.name.equalsIgnoreCase(userColumn.name))
-                if (matches.size != 1) {
-                  throw new RuntimeException(
-                    s"User column '${userColumn.name}' did not resolve uniquely on backing table " +
-                      s"${sqlIdent(dataIdent)} (matches: ${matches.mkString(", ")})"
-                  )
-                }
-                val field    = matches.head
-                val physical = s"`${field.name.replace("`", "``")}`"
-                val logical  = publicOutputs.publicName(userColumn.name).replace("`", "``")
-                val value =
-                  if (field.dataType == userColumn.dataType) physical
-                  else s"CAST($physical AS ${userColumn.dataType.sql})"
-                s"$value AS `$logical`"
+        val publicView = if (usesBackingDataTable) {
+          val dataSchema = spark.table(if (replaced.isDefined) target else sqlIdent(dataIdent)).schema
+          val dataCols   = dataSchema.fieldNames.toSet
+          val pred       = havingPred.getOrElse("TRUE")
+          if (!havingPredicateIsSafe(pred, dataCols)) {
+            throw new RuntimeException(
+              s"HAVING predicate '$pred' references columns not present on data table " +
+                s"${sqlIdent(dataIdent)} (columns: ${dataCols.mkString(", ")}). " +
+                "This indicates the HAVING clause uses an aggregate not in SELECT; " +
+                "such views are not currently supported in the incremental AGGREGATE_HAVING " +
+                "path — they will be retried as FULL_REFRESH on the next CREATE."
+            )
+          }
+          val colList = analyzed.output
+            .map { userColumn =>
+              val matches = dataSchema.fields.filter(_.name.equalsIgnoreCase(userColumn.name))
+              if (matches.size != 1) {
+                throw new RuntimeException(
+                  s"User column '${userColumn.name}' did not resolve uniquely on backing table " +
+                    s"${sqlIdent(dataIdent)} (matches: ${matches.mkString(", ")})"
+                )
               }
-              .mkString(", ")
-            val whereClause  = havingPred.map(pred => s" WHERE ($pred)").getOrElse("")
-            val suffixClause = topKViewSuffix.map(sql => s" $sql").getOrElse("")
-            val projectionProperties =
-              if (havingPred.isEmpty && topKViewSuffix.isEmpty)
-                Map(MvProjectionSource.CatalogProperty -> "true")
-              else Map.empty[String, String]
-            val publicViewProperties = userProps ++ projectionProperties ++ publicOutputs.properties
-            val publicViewPropertiesClause =
-              if (publicViewProperties.nonEmpty)
-                s"TBLPROPERTIES (${renderTableProperties(publicViewProperties).mkString(", ")}) "
-              else ""
-            val viewSql =
-              s"CREATE VIEW ${sqlIdent(name)} ${publicViewPropertiesClause}AS " +
-                s"SELECT $colList FROM ${sqlIdent(dataIdent)}$whereClause$suffixClause"
+              val field    = matches.head
+              val physical = s"`${field.name.replace("`", "``")}`"
+              val logical  = publicOutputs.publicName(userColumn.name).replace("`", "``")
+              val value =
+                if (field.dataType == userColumn.dataType) physical
+                else s"CAST($physical AS ${userColumn.dataType.sql})"
+              s"$value AS `$logical`"
+            }
+            .mkString(", ")
+          val whereClause  = havingPred.map(pred => s" WHERE ($pred)").getOrElse("")
+          val suffixClause = topKViewSuffix.map(sql => s" $sql").getOrElse("")
+          val projectionProperties =
+            if (havingPred.isEmpty && topKViewSuffix.isEmpty)
+              Map(MvProjectionSource.CatalogProperty -> "true")
+            else Map.empty[String, String]
+          val publicViewProperties         = userProps ++ projectionProperties ++ publicOutputs.properties
+          def select(from: String): String = s"SELECT $colList FROM $from$whereClause$suffixClause"
+          // Analyze against the staged path without registering either of the replacement's names.
+          if (replaced.isDefined) spark.sql(select(target)).queryExecution.assertAnalyzed()
+          Some(
+            MaterializedViewReplacement.SavedView(
+              TableIdentifier(name.table, Some(name.database.getOrElse(spark.catalog.currentDatabase))),
+              select(sqlIdent(dataIdent)),
+              publicViewProperties,
+              Seq(spark.catalog.currentDatabase)
+            )
+          )
+        } else None
+
+        def registerView(): Unit = publicView.foreach { view =>
+          profile.timeStep("create_mv_user_view", s"having=$isHavingViewIncremental;top_k=${topKViewSuffix.nonEmpty}") {
+            val viewSql       = view.ddl(name)
             val t0            = System.nanoTime()
             var viewSucceeded = false
             try {
@@ -5351,7 +5380,9 @@ case class CreateMaterializedViewCommand(
           }
         }
 
-        if (replaced.isDefined) {
+        if (replaced.isEmpty) registerView()
+        val replaceJournal = replaced.map { old =>
+          val journal = MaterializedViewReplacement.prepare(spark, name, old, Seq(location, dataLocation).distinct)
           // A replacement that protects no load prepares at the swap, retaining the same
           // first-shard legacy dependency discovery as a fresh CREATE.
           if (!protectBeforeLoad) {
@@ -5359,13 +5390,9 @@ case class CreateMaterializedViewCommand(
             awaitPreparation()
           }
           CommandConcurrencyInjection.maybeBeforeReplacePublication()
+          journal
         }
-        profile.timeStep("create_mv_publish_metadata", s"sources=${meta.sourceTables.size}") {
-          // Publish complete metadata only after CTAS (and the optional HAVING
-          // view) succeeded. A failed catalog write is safely retryable because
-          // the retry detects the committed Delta path and repeats only the
-          // idempotent named registration.
-          //
+        val published = profile.timeStep("create_mv_publish_metadata", s"sources=${meta.sourceTables.size}") {
           // The committed version is read straight off the Delta log snapshot:
           // a `DeltaTable.history` read would submit a Spark job that has to
           // queue behind the concurrent Delta data writes for a task slot.
@@ -5408,7 +5435,13 @@ case class CreateMaterializedViewCommand(
             }
             metadataPublicationAttempted(true)
             if (pendingEdges.nonEmpty) StreamingDependencyWitness.beforeMaterializedPublish()
-            MvCatalog.upsert(spark, publishedMeta)
+            replaceJournal match {
+              case None => MvCatalog.upsert(spark, publishedMeta)
+              case Some(journal) =>
+                MaterializedViewReplacement.publish(spark, journal, publishedMeta, publicView)
+                publicationCommitted = true
+                CommandConcurrencyInjection.replaceSwapPoint(published = true)
+            }
             witnessToken.foreach(token =>
               StagingCatalog.recordCompletedRefresh(spark, metaName(meta.name), token, version, writtenDataTableId.get)
             )
@@ -5419,7 +5452,13 @@ case class CreateMaterializedViewCommand(
                 case NonFatal(error) =>
                   logWarning(s"[openivm] ${metaName(name)} is registered but its edges keep the load proof: $error")
               }
+            publishedMeta
           }
+        }
+        replaceJournal.foreach { journal =>
+          registerData()
+          registerView()
+          MaterializedViewReplacement.finish(spark, published, journal.previous)
         }
       }
     } catch {
@@ -5456,7 +5495,6 @@ case class CreateMaterializedViewCommand(
       cdfInitialView.foreach(spark.catalog.dropTempView)
       groupedInitial.foreach(_.close())
     }
-    replaceJournal.foreach(MaterializedViewReplacement.retire(spark, _, replaced.get))
     replaced.foreach(RangeAggregateState.retireStored(spark, _))
 
     recordInsightClassification(

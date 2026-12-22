@@ -2726,21 +2726,21 @@ object StreamingTableManager {
   ): Option[StreamingDependencySource] = {
     val normalized = StreamingTableMetadata.normalizePath(spark, path)
     val catalog    = MvCatalog.list(spark)
-    val matches    = catalog.filter(meta => StreamingTableMetadata.normalizePath(spark, meta.location) == normalized)
+    catalog
+      .find(meta =>
+        MaterializedViewReplacement
+          .pendingPaths(meta)
+          .exists(StreamingTableMetadata.normalizePath(spark, _) == normalized)
+      )
+      .foreach(meta =>
+        StreamingTableErrors.invalid(
+          s"Materialized view ${materializedName(meta.name)} has not published a stable registration for '$path' " +
+            "during CREATE OR REPLACE"
+        )
+      )
+    val matches = catalog.filter(meta => StreamingTableMetadata.normalizePath(spark, meta.location) == normalized)
     matches match {
       case Seq() =>
-        catalog
-          .find(meta =>
-            MaterializedViewReplacement
-              .unpublishedPaths(meta)
-              .exists(StreamingTableMetadata.normalizePath(spark, _) == normalized)
-          )
-          .foreach(meta =>
-            StreamingTableErrors.invalid(
-              s"Delta source '$path' is a generation of materialized view ${materializedName(meta.name)} that an " +
-                "unfinished CREATE OR REPLACE has not published"
-            )
-          )
         if (StreamingDependencyWitness.hasOwnerWitness(spark, normalized, deltaTableId))
           StreamingTableErrors.invalid(
             s"Managed materialized source '$path' is missing its restored OpenIVM catalog row"
