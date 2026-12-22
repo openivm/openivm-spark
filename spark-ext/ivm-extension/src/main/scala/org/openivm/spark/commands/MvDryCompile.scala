@@ -169,8 +169,9 @@ object MvDryCompile {
       sparkInitialLoadSql,
       analyzed.output.map(_.name)
     )
-    val rawHavingPred =
+    val publicationHaving =
       publicationHavingPredicate(spark, compiled.refreshType, expressionBridge, analyzed, sparkInitialLoadSql)
+    val rawHavingPred                 = publicationHaving.toOption.flatten
     val upstreamMvByQual              = computeUpstreamMvByQual(spark, qualNames)
     val upstreamSnapshotTriggerDetail = computeUpstreamSnapshotTriggerDetail(upstreamMvByQual)
 
@@ -187,7 +188,8 @@ object MvDryCompile {
           simpleProjectionHasDataApply = simpleProjectionHasDataApply,
           upstreamSnapshotTriggerDetail = upstreamSnapshotTriggerDetail,
           rawHavingPred = rawHavingPred,
-          aggregateHavingDataColumns = aggregateHavingDataColumns
+          aggregateHavingDataColumns = aggregateHavingDataColumns,
+          unboundGroupHaving = publicationHaving.swap.toOption
         )
 
     val rewrittenStatements =

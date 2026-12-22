@@ -403,7 +403,8 @@ private[commands] object RefreshPolicyTransition {
           sparkInitialLoadSql,
           plan.output.map(_.name)
         )
-      val having = publicationHavingPredicate(spark, compiled.refreshType, bridge, plan, sparkInitialLoadSql)
+      val publicationHaving = publicationHavingPredicate(spark, compiled.refreshType, bridge, plan, sparkInitialLoadSql)
+      val having            = publicationHaving.toOption.flatten
       val classification = classifyEffectiveRefreshType(
         compiled,
         meta.name.table,
@@ -421,10 +422,11 @@ private[commands] object RefreshPolicyTransition {
         computeUpstreamSnapshotTriggerDetail(computeUpstreamMvByQual(spark, sources)),
         having,
         computeAggregateHavingDataColumns(spark, compiled, meta.querySql),
-        overrideClass
+        overrideClass,
+        publicationHaving.swap.toOption
       )
       if (needsIncremental && classification.refreshType == RefreshTypeCode.FullRefresh)
-        reject(meta, policy, classification.reason)
+        reject(meta, policy, classificationReason(classification, publicationHaving.swap.toOption))
       val incremental = classification.refreshType != RefreshTypeCode.FullRefresh
       if (incremental && MvDeterminism.varyingExpressions(plan).nonEmpty && !FeatureGate.allowNonDeterministic(spark))
         reject(meta, policy, "definition contains random or time-dependent expressions")

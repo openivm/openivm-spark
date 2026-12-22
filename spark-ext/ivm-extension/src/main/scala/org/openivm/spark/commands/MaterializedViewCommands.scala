@@ -22,6 +22,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   And,
   AttributeReference,
   EqualNullSafe,
+  ExprId,
   Expression,
   NamedExpression,
   RowOrdering,
@@ -3164,39 +3165,141 @@ private[commands] object MvCommandHelper {
     refreshType == RefreshTypeCode.AggregateHaving ||
       (refreshType == RefreshTypeCode.GroupRecompute && groupHaving)
 
+  val GroupHavingUnboundReason = "group_having_unbound"
+
+  /** A FULL_REFRESH verdict's reason, naming the HAVING the backing table cannot evaluate when that is the cause. */
+  def classificationReason(classification: EffectiveClassification, unboundGroupHaving: Option[String]): String =
+    unboundGroupHaving
+      .filter(_ => classification.reason == GroupHavingUnboundReason)
+      .fold(classification.reason)(detail => s"${classification.reason}: $detail")
+
+  /** The HAVING that the public view applies over the backing table: `Right(None)` when there is none, the predicate
+    * over backing-table columns, or `Left(cause)` when a GROUP_RECOMPUTE backing table cannot evaluate it.
+    * [[classifyEffectiveRefreshType]] recomputes such a view in full.
+    */
   def publicationHavingPredicate(
       spark: SparkSession,
       refreshType: Int,
       bridge: => SparkExpressionPrepass.Prepared,
       analyzed: LogicalPlan,
       sparkInitialLoadSql: => String
-  ): Option[String] = {
-    if (!publishesHaving(refreshType, bridge.hasPublicationHaving)) return None
-    if (refreshType == RefreshTypeCode.AggregateHaving) return extractHavingPredicateSql(analyzed)
+  ): Either[String, Option[String]] = {
+    if (!publishesHaving(refreshType, bridge.hasPublicationHaving)) return Right(None)
+    if (refreshType == RefreshTypeCode.AggregateHaving) return Right(extractHavingPredicateSql(analyzed))
 
     // GROUP_RECOMPUTE also backs queries without HAVING. Only the outer clause is
     // stripped by the compiler; never lift a filter from a CTE or nested aggregate.
-    def outer(plan: LogicalPlan): Expression = plan match {
-      case Filter(condition, _: Aggregate) => SparkExpressionCompat.normalizeHavingCondition(condition)
-      case w: WithCTE                      => outer(w.plan)
-      case s: Sort                         => outer(s.child)
-      case d: Distinct                     => outer(d.child)
-      case l: GlobalLimit                  => outer(l.child)
-      case l: LocalLimit                   => outer(l.child)
-      case o: Offset                       => outer(o.child)
-      case p: Project                      => outer(p.child)
-      case _ => throw new IllegalArgumentException("Cannot bind GROUP_RECOMPUTE HAVING to the outer aggregate")
+    def outer(plan: LogicalPlan): Option[(Expression, Aggregate)] = plan match {
+      case Filter(condition, aggregate: Aggregate) =>
+        Some(SparkExpressionCompat.normalizeHavingCondition(condition) -> aggregate)
+      case w: WithCTE     => outer(w.plan)
+      case s: Sort        => outer(s.child)
+      case d: Distinct    => outer(d.child)
+      case l: GlobalLimit => outer(l.child)
+      case l: LocalLimit  => outer(l.child)
+      case o: Offset      => outer(o.child)
+      case p: Project     => outer(p.child)
+      case _              => None
     }
-    val condition = outer(analyzed)
-    require(
-      condition.references.subsetOf(analyzed.outputSet) && !SubqueryExpression.hasSubquery(condition),
-      "GROUP_RECOMPUTE HAVING must reference only projected aggregate outputs"
-    )
-    val predicate = condition.transform { case a: Attribute => a.withQualifier(Nil) }.sql
-    // Resolve the rendered filter against the actual backing schema before any write.
-    val preview = spark.sql(s"SELECT * FROM ($sparkInitialLoadSql) __openivm_having_preview WHERE ($predicate)")
-    require(havingPredicateIsSafe(predicate, preview.schema.fieldNames.toSet), "Unsafe GROUP_RECOMPUTE HAVING")
-    Some(predicate)
+    // Inlined, a CTE's columns trace back to its source tables. The HAVING keeps its attributes.
+    val inlined = Try(InlineCTE(alwaysInline = true)(analyzed)).getOrElse(analyzed)
+    outer(inlined) match {
+      case None => Left("its HAVING does not filter the outer aggregate. Use REFRESH POLICY FULL")
+      case Some((condition, _)) if SubqueryExpression.hasSubquery(condition) =>
+        Left("its HAVING contains a subquery. Use REFRESH POLICY FULL")
+      case Some((condition, aggregate)) =>
+        val omitted = condition.references.filterNot(analyzed.outputSet.contains).toSeq
+        val stored =
+          if (omitted.isEmpty) Map.empty[ExprId, String]
+          else storedHavingColumns(spark, aggregate, omitted, sparkInitialLoadSql)
+        val unbound = omitted.filterNot(reference => stored.contains(reference.exprId))
+        if (unbound.isEmpty) {
+          val predicate = condition.transform {
+            case a: Attribute if stored.contains(a.exprId) => AttributeReference(stored(a.exprId), a.dataType)()
+            case a: Attribute                              => a.withQualifier(Nil)
+          }.sql
+          // Resolve the rendered filter against the actual backing schema before any write.
+          val preview = spark.sql(s"SELECT * FROM ($sparkInitialLoadSql) __openivm_having_preview WHERE ($predicate)")
+          require(havingPredicateIsSafe(predicate, preview.schema.fieldNames.toSet), "Unsafe GROUP_RECOMPUTE HAVING")
+          Right(Some(predicate))
+        } else {
+          val used = unbound.map { reference =>
+            aggregate.aggregateExpressions
+              .collectFirst { case alias: Alias if alias.exprId == reference.exprId => alias.child }
+              .getOrElse(reference)
+              .transform { case a: Attribute => a.withQualifier(Nil) }
+              .sql
+          }
+          Left(
+            s"its HAVING uses ${used.mkString(", ")}, which neither the SELECT list nor the stored groups include. " +
+              s"Project ${if (used.size == 1) "it" else "them"} in the SELECT list, or use REFRESH POLICY FULL"
+          )
+        }
+    }
+  }
+
+  /** The backing-table column of each aggregate or grouping key in `omitted`, which the HAVING above `aggregate` uses
+    * but the SELECT list leaves out. The compiler stores such a value as an extra column of the outer aggregate, for
+    * example `openivm_having_0`. A column binds only when it computes the same expression over the same source columns.
+    * Each source column becomes one placeholder per Delta table and ordinal, so plans from separate analyses compare.
+    * A plan that reads one table twice could match the wrong read, so then nothing binds.
+    */
+  private def storedHavingColumns(
+      spark: SparkSession,
+      aggregate: Aggregate,
+      omitted: Seq[Attribute],
+      sparkInitialLoadSql: String
+  ): Map[ExprId, String] = {
+    val placeholders = scala.collection.mutable.Map.empty[(String, Int), ExprId]
+    var ambiguous    = false
+    def substitute(named: NamedExpression, columns: Map[ExprId, Expression]): Option[Expression] = {
+      val expression = named match {
+        case alias: Alias => alias.child
+        case other        => other
+      }
+      if (!expression.references.forall(a => columns.contains(a.exprId))) None
+      else Some(expression.transformUp { case a: Attribute if columns.contains(a.exprId) => columns(a.exprId) })
+    }
+    def lineage(plan: LogicalPlan, tables: scala.collection.mutable.Set[String]): Map[ExprId, Expression] = {
+      def expand(list: Seq[NamedExpression], child: LogicalPlan): Map[ExprId, Expression] = {
+        val columns = lineage(child, tables)
+        list.flatMap(named => substitute(named, columns).map(named.exprId -> _)).toMap
+      }
+      plan match {
+        case relation @ (_: LogicalRelation | _: DataSourceV2Relation) =>
+          relationDeltaLogs(relation) match {
+            case Seq(Some(log)) =>
+              val table = normalizeDeltaPath(log.dataPath)
+              if (!tables.add(table)) ambiguous = true
+              relation.output.zipWithIndex.map { case (column, ordinal) =>
+                val placeholder = placeholders.getOrElseUpdate(table -> ordinal, NamedExpression.newExprId)
+                column.exprId -> (AttributeReference("source", column.dataType)(placeholder): Expression)
+              }.toMap
+            case _ => Map.empty
+          }
+        case project: Project   => expand(project.projectList, project.child)
+        case grouped: Aggregate => expand(grouped.aggregateExpressions, grouped.child)
+        case join: Join         => lineage(join.left, tables) ++ lineage(join.right, tables)
+        case _: Filter | _: Sort | _: SubqueryAlias | _: Distinct | _: View => lineage(plan.children.head, tables)
+        case _                                                              => Map.empty
+      }
+    }
+    val sources = lineage(aggregate.child, scala.collection.mutable.Set.empty[String])
+    val wanted = omitted.flatMap { reference =>
+      aggregate.aggregateExpressions
+        .find(_.exprId == reference.exprId)
+        .flatMap(substitute(_, sources))
+        .map(reference.exprId -> _.canonicalized)
+    }
+    val analyzed = spark.sql(sparkInitialLoadSql).queryExecution.analyzed
+    val physical = Try(InlineCTE(alwaysInline = true)(analyzed)).getOrElse(analyzed)
+    val columns  = lineage(physical, scala.collection.mutable.Set.empty[String])
+    if (ambiguous) Map.empty
+    else {
+      val byValue =
+        physical.output.flatMap(column => columns.get(column.exprId).map(_.canonicalized -> column.name)).toMap
+      wanted.flatMap { case (id, value) => byValue.get(value).map(id -> _) }.toMap
+    }
   }
 
   /** Extract the HAVING predicate from an analyzed plan as a Spark-SQL string,
@@ -3507,7 +3610,8 @@ private[commands] object MvCommandHelper {
       upstreamSnapshotTriggerDetail: Option[String],
       rawHavingPred: Option[String],
       aggregateHavingDataColumns: Option[Set[String]],
-      authoritativeClassification: Option[EffectiveClassification] = None
+      authoritativeClassification: Option[EffectiveClassification] = None,
+      unboundGroupHaving: Option[String] = None
   ): EffectiveClassification =
     authoritativeClassification.getOrElse {
       val (effectiveRefreshType, baseReason) = {
@@ -3517,6 +3621,8 @@ private[commands] object MvCommandHelper {
           (RefreshTypeCode.FullRefresh, "simple_projection_no_apply")
         else if (compiled.refreshType == RefreshTypeCode.WindowPartition)
           (compiled.refreshType, "window_partition_kept")
+        else if (compiled.refreshType == RefreshTypeCode.GroupRecompute && unboundGroupHaving.nonEmpty)
+          (RefreshTypeCode.FullRefresh, GroupHavingUnboundReason)
         else if (compiled.refreshType == RefreshTypeCode.GroupRecompute)
           (compiled.refreshType, "group_recompute_kept")
         else if (compiled.refreshType == RefreshTypeCode.AggregateHaving && rawHavingPred.isEmpty)
@@ -4305,8 +4411,9 @@ case class CreateMaterializedViewCommand(
       sparkInitialLoadSql,
       analyzed.output.map(_.name)
     )
-    val rawHavingPred: Option[String] =
+    val publicationHaving =
       publicationHavingPredicate(spark, compiled.refreshType, expressionBridge, analyzed, sparkInitialLoadSql)
+    val rawHavingPred: Option[String] = publicationHaving.toOption.flatten
     // MV-over-MV chains: enumerate every upstream source that resolves to a
     // tracked materialized view, capturing the upstream's effective refresh
     // type so the demotion rule below can be capability-driven (not blanket).
@@ -4347,6 +4454,8 @@ case class CreateMaterializedViewCommand(
     //   - group_recompute_kept        compiler classified GROUP_RECOMPUTE; kept
     //                                 (affected-group recompute plus auxiliary
     //                                 cascade view-delta)
+    //   - group_having_unbound        GROUP_RECOMPUTE whose outer HAVING uses a value
+    //                                 that no backing-table column stores
     //   - having_pred_empty           AggregateHaving with no extractable HAVING predicate
     //   - no_real_delta               openivm emitted only empty-placeholder delta
     //   - signed_delta_recompute_verified
@@ -4377,7 +4486,8 @@ case class CreateMaterializedViewCommand(
         simpleProjectionHasDataApply = simpleProjectionHasDataApply,
         upstreamSnapshotTriggerDetail = upstreamSnapshotTriggerDetail,
         rawHavingPred = rawHavingPred,
-        aggregateHavingDataColumns = aggregateHavingDataColumns
+        aggregateHavingDataColumns = aggregateHavingDataColumns,
+        unboundGroupHaving = publicationHaving.swap.toOption
       )
     )
     if (
@@ -4388,7 +4498,8 @@ case class CreateMaterializedViewCommand(
         "_LEGACY_ERROR_TEMP_2273",
         Map(
           "message" ->
-            s"MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE: ${sqlIdent(name)} cannot use ${refreshPolicy.sql}: ${classification.reason}"
+            (s"MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE: ${sqlIdent(name)} cannot use ${refreshPolicy.sql}: " +
+              classificationReason(classification, publicationHaving.swap.toOption))
         )
       )
     val effectiveRefreshType     = classification.refreshType

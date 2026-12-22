@@ -97,17 +97,21 @@ abstract class AggregateHavingJoinScenarios extends IvmParitySpecBase("aggregate
       assertMvCorrect(view, body)
     }
 
-    it("rejects a GROUP_RECOMPUTE HAVING on a hidden aggregate before writing the backing table") {
+    it("keeps a GROUP_RECOMPUTE HAVING on an unprojected aggregate incremental across both threshold crossings") {
       sql("CREATE TABLE agghj_hidden (k INT, v INT) USING DELTA")
       sql("INSERT INTO agghj_hidden VALUES (1, 10), (2, NULL)")
       val view = "agghj_hidden_mv"
       val body = "SELECT k, COUNT(DISTINCT v) AS n FROM agghj_hidden GROUP BY k HAVING SUM(v) > 0"
-      val error = intercept[IllegalArgumentException] {
-        sql(s"CREATE MATERIALIZED VIEW $view AS $body").collect()
-      }
-      error.getMessage should include("GROUP_RECOMPUTE HAVING must reference only projected aggregate outputs")
-      spark.catalog.tableExists(view) shouldBe false
-      spark.catalog.tableExists(s"${view}__ivm_data") shouldBe false
+      sql(s"CREATE MATERIALIZED VIEW $view AS $body")
+      val id = spark.sessionState.sqlParser.parseTableIdentifier(view)
+      MvCatalog.lookup(spark, id).get.refreshType shouldBe RefreshTypeCode.GroupRecompute
+      assertMvCorrect(view, body)
+      sql("UPDATE agghj_hidden SET v = -10 WHERE k = 1")
+      refreshMv(view)
+      assertMvCorrect(view, body)
+      sql("INSERT INTO agghj_hidden VALUES (2, 5)")
+      refreshMv(view)
+      assertMvCorrect(view, body)
     }
 
     it("Region totals above threshold stay correct as rows are added / dropped") {

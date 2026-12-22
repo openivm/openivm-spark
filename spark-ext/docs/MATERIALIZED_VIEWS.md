@@ -530,7 +530,11 @@ after publishing the signed changes. Displaying the program does not create this
 
 While maintained incrementally, `AGGREGATE_HAVING` and `GROUP_RECOMPUTE`
 views with a top-level `HAVING` keep every group in their backing table.
-`GROUP_RECOMPUTE` requires the predicate's inputs in the `SELECT` list.
+For `GROUP_RECOMPUTE`, an aggregate or grouping key that the `HAVING` uses but
+the `SELECT` list omits is read from the hidden column that stores it. When no
+stored column computes it (for example `AVG`, which is stored as a sum and a
+count, or an aggregate with a `FILTER` clause), `AUTO` recomputes the view in
+full and `INCREMENTAL` or `INCREMENTAL STRICT` refuses the definition.
 A Top-K view (`ORDER BY ... LIMIT k [OFFSET m]`) keeps
 the unlimited ordered result; the public view applies the `HAVING` filter or the
 `ORDER BY ... LIMIT ... OFFSET` suffix when read. Under `FULL` the backing table
