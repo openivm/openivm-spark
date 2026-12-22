@@ -47,8 +47,12 @@ private[commands] object ClockedCdf {
     def reason: String
     def refreshType: Int
     def refreshTypeName: String
-    def byteExactOrder: Boolean               = false
-    def byteExactOwnerProbes: Boolean         = false
+    def byteExactOrder: Boolean       = false
+    def byteExactOwnerProbes: Boolean = false
+    final def textWindow(source: CdfCreateSnapshots.Source): Boolean =
+      byteExactOwnerProbes && refreshType == RefreshTypeCode.WindowPartition && WindowPartitionKeys.containsText(
+        source.schema
+      )
     def unchanged(previous: Instant): Boolean = false
     // Only plans that cannot emit a row without this input can name a driver.
     def drivingTable: Option[String] = None
@@ -152,8 +156,13 @@ private[commands] object ClockedCdf {
   type SliceWriter = KeySlice => Boolean
 
   sealed trait Result
-  case object Unchanged                                                                         extends Result
-  final case class Update(step: String, write: () => Unit, uniformClock: Option[String] = None) extends Result
+  case object Unchanged extends Result
+  final case class Update(
+      step: String,
+      write: () => Unit,
+      uniformClock: Option[String] = None,
+      textWindow: Option[ExactTextCdf.ClockedWindow] = None
+  ) extends Result
   final case class RangeUpdate(pinned: CdfCreateSnapshots.Captured, prepared: RangeAggregateState.Prepared)
       extends Result
 
@@ -350,6 +359,18 @@ private[commands] object ClockedCdf {
         require(!usesRanges, "Cannot verify a lenient range-state baseline")
         verifyBaseline(spark, query, last, pinned.before(batches), head, head.version)
       }
+      val textWindow = pinned.sources.exists(plan.textWindow)
+      if (textWindow && proofQuery.isEmpty) {
+        val prior = pinned.before(batches)
+        val cut   = new ExactTextCdf.ClockedWindow(meta, prior, meta.properties(Property))
+        if (
+          !cut.known && prior.properties
+            .get(CdfCreateSnapshots.Property) != meta.properties.get(CdfCreateSnapshots.Property)
+        ) {
+          verifyBaseline(spark, spark.sql(meta.querySql).queryExecution.analyzed, last, prior, head, meta.lastVersion)
+          cut.remember(meta.lastVersion)
+        }
+      }
       changes(
         Inputs(
           spark,
@@ -358,8 +379,10 @@ private[commands] object ClockedCdf {
           snapshots,
           batches,
           batch => {
-            val rows = readChanges(spark, inputs(batch.baseTable), batch, locked, plan.byteExactOrder)
-            if (!plan.byteExactOrder)
+            val source = inputs(batch.baseTable)
+            val exact  = plan.byteExactOrder || plan.textWindow(source)
+            val rows   = readChanges(spark, source, batch, locked, exact)
+            if (!exact)
               collected.get(batch.baseTable).foreach { end =>
                 MvProjectionSource.verifyFeed(rows, batch.baseTable, batch.startVersionExclusive + 1L, end)
               }
@@ -371,7 +394,11 @@ private[commands] object ClockedCdf {
           checkOutput = checkOutput
         ),
         head
-      )
+      ).map {
+        case u: Update if textWindow =>
+          u.copy(textWindow = Some(new ExactTextCdf.ClockedWindow(meta, pinned, state(Property))))
+        case other => other
+      }
     }
   }
 
