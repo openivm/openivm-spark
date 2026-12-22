@@ -339,7 +339,10 @@ private[spark] object MaterializedViewReplacement extends Logging {
     *
     * Only data that still holds its recorded Delta table, written by an OpenIVM CREATE, and that no materialized view
     * uses is deleted. Data that holds another table or that a view uses is no longer this view's to delete, and its
-    * record is settled without deleting it. Data that cannot be read or deleted stays outstanding.
+    * record is settled without deleting it. A path without a `_delta_log` directory holds no Delta table, for example
+    * after a delete that stopped partway: nothing proves its remaining files are this view's, so they are left in place
+    * with a warning and the record is settled. A `_delta_log` that cannot be read, or any other failure, keeps the
+    * record outstanding.
     *
     * @return the records whose data is gone, and the outstanding ones; any other record is settled
     */
@@ -358,7 +361,13 @@ private[spark] object MaterializedViewReplacement extends Logging {
             (keep :+ live.location).exists(samePath(spark, _, location)) ||
             MvCatalog.list(spark).exists(meta => samePath(spark, meta.location, location))
           ) None
-          else
+          else if (!fs.exists(new Path(path, "_delta_log"))) {
+            logWarning(
+              s"[openivm] the replaced data of ${sqlIdent(live.name)} at $location holds no Delta table; " +
+                "leaving its remaining files in place"
+            )
+            None
+          } else
             deltaIdentityAt(spark, location) match {
               case Some((Some(table), config))
                   if table == id && config.get(CreateRecoveryWatermarksMarker).exists(_.equalsIgnoreCase("true")) =>

@@ -826,7 +826,11 @@ statement still succeeds and the record stays with the view: the next
 redefinition deletes the data first, and `DROP` deletes it before it removes
 anything else, failing with `registration retained for retry` while the data
 cannot be deleted. Only data that still holds its recorded Delta table and that
-no materialized view uses is deleted. A failure after the commit does not roll
+no materialized view uses is deleted. A recorded path that exists without a
+`_delta_log` directory, for example after a delete that stopped partway, holds
+no Delta table: its record is settled with a warning that names the path, and
+its remaining files are left in place. A `_delta_log` that cannot be read keeps
+the record. A failure after the commit does not roll
 the published definition back.
 Installation also forgets the source versions that the old definition had
 consumed, as `DROP` does, so the new definition reads every source from the
