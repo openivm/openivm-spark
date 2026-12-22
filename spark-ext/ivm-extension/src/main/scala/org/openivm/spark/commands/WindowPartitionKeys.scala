@@ -1254,6 +1254,53 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       loop(node, fields, Nil)
     }
 
+    private def unionArms(plan: LogicalPlan): Seq[LogicalPlan] = plan match {
+      case u: Union if !u.byName && !u.allowMissingCol => u.children.flatMap(unionArms)
+      case other                                       => Seq(other)
+    }
+
+    // A UNION arm tagged by a literal can be ruled out of this probe
+    // before walking its lookups. Keep the original plan for publication.
+    private def matchingArms(node: LogicalPlan, condition: Expression): LogicalPlan = {
+      def impossible(n: LogicalPlan, e: Expression): Boolean = {
+        if (e.foldable && safeProbe(e))
+          scala.util.Try(e.eval() != true).getOrElse(false)
+        else if (sources.containsKey(n)) false
+        else
+          n match {
+            case a: SubqueryAlias => impossible(a.child, e)
+            case p: Project if p.outputSet.size == p.output.size =>
+              impossible(p.child, through(e, p.output, p.projectList))
+            case _ => false
+          }
+      }
+      def select(n: LogicalPlan, tests: Terms): Option[LogicalPlan] = n match {
+        case _ if sources.containsKey(n) => None
+        case a: SubqueryAlias            => select(a.child, tests).map(c => a.copy(child = c))
+        case p: Project if p.outputSet.size == p.output.size =>
+          select(p.child, tests.map(through(_, p.output, p.projectList))).map(c => p.copy(child = c))
+        case u: Union if !u.byName && !u.allowMissingCol && u.outputSet.size == u.output.size =>
+          val arms = unionArms(u)
+          val kept = arms.filterNot(c => tests.exists(t => impossible(c, through(t, u.output, c.output))))
+          if (kept.isEmpty || kept.size == arms.size) None
+          else {
+            val child = if (kept.size == 1) kept.head else u.copy(children = kept)
+            val columns = child.output.zip(u.output).map { case (f, out) =>
+              if (f.exprId == out.exprId) f else Alias(f, out.name)(exprId = out.exprId, qualifier = out.qualifier)
+            }
+            Some(Project(columns, child))
+          }
+        case _ => None
+      }
+      val test = splitConjunctivePredicates(condition).collect {
+        case p: EqualTo
+            if p.references.nonEmpty && p.references.subsetOf(node.outputSet) &&
+              (p.left.foldable || p.right.foldable) && safeProbe(p) =>
+          p
+      }
+      if (test.isEmpty) node else select(node, test).getOrElse(node)
+    }
+
     private def reverseLookup(j: Join, pair: Link, terms: Terms): Option[LogicalPlan] = {
       def lookup(n: LogicalPlan, foreign: Terms, indices: Seq[Int]): Option[LogicalPlan] =
         affected(n, indices.map(foreign)).map { keys =>
@@ -1266,7 +1313,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               }
             ) share(keys)
             else keys
-          lookupOwners(j.left, Domain(indices.map(pair.left), keysOnce, ordinary), terms)
+          // A left-only equality can rule out a match here. The left input's
+          // own signed rows remain independent of that condition.
+          val prefix =
+            if (refreshType == RefreshTypeCode.WindowPartition && j.joinType == LeftOuter)
+              j.condition.fold(j.left)(matchingArms(j.left, _))
+            else j.left
+          lookupOwners(prefix, Domain(indices.map(pair.left), keysOnce, ordinary), terms)
         }
       // A lookup by (owner, day) can change along either axis. Follow the
       // signed owner keys and the changed calendar days independently; looking
@@ -1370,6 +1423,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               def bind(e: Expression) = through(e, attrs, images.output)
               project(Filter(bind(f.condition), images), terms.map(bind))
             }
+          case f: Filter if refreshType == RefreshTypeCode.WindowPartition =>
+            val subset = matchingArms(f.child, f.condition)
+            affected(if ((subset ne f.child) && !changedInput(subset)) f.child else subset, terms)
           case _: Filter | _: SubqueryAlias | _: Distinct | _: Sort => affected(node.children.head, terms)
           case g: Generate if calendar(g) =>
             boundary(g, g.generatorOutput).map(keys =>
@@ -2174,14 +2230,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       // Only the owner domain is a set. Common CTE prefixes in separate UNION
       // arms often yield the same change plan. Read each such key source once,
       // without changing the multiplicities of any rows in the defining query.
-      def leaves(plan: LogicalPlan): Seq[LogicalPlan] = plan match {
-        case u: Union if !u.byName && !u.allowMissingCol => u.children.flatMap(leaves)
-        case other                                       => Seq(other)
-      }
       val unique = affectedKeys match {
         case _: Union =>
           val seen = mutable.HashSet.empty[LogicalPlan]
-          val arms = leaves(affectedKeys).filter(p => !p.deterministic || seen.add(p.canonicalized))
+          val arms = unionArms(affectedKeys).filter(p => !p.deterministic || seen.add(p.canonicalized))
           if (arms.size == 1) arms.head else Union(arms)
         case other => other
       }
