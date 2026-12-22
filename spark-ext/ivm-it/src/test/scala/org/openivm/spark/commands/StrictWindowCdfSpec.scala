@@ -502,6 +502,34 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     refresh("sw_marked_excluded", marked, "k<>'b'")
   }
 
+  it("uses only the first ordering value for integer lookups with nulls last") {
+    sql("CREATE TABLE sw_requests (item INT, shard INT) USING DELTA")
+    sql("CREATE TABLE sw_scores (shard INT, points INT, note STRING) USING DELTA")
+    sql("INSERT INTO sw_requests VALUES (0,0),(1,1),(3,2)")
+    sql("INSERT INTO sw_scores VALUES (0,4,'a'),(1,9,'b'),(1,9,'c'),(1,2,'d'),(1,NULL,'e'),(2,NULL,'f')")
+    def query(order: String) = s"""WITH votes AS (
+      | SELECT shard,points,ROW_NUMBER() OVER (PARTITION BY shard ORDER BY points $order) AS rn FROM sw_scores
+      |), best AS (SELECT shard, points FROM votes WHERE rn=1),
+      |requests AS (
+      | SELECT r.item,r.shard,b.points,ROW_NUMBER() OVER (PARTITION BY r.item ORDER BY r.shard) pos
+      | FROM sw_requests r LEFT JOIN best b ON r.shard=b.shard
+      |)
+      |SELECT item,shard,points FROM requests WHERE pos=1""".stripMargin
+    val high = query("DESC NULLS LAST")
+    val low  = query("ASC NULLS LAST")
+    val nil  = query("DESC NULLS FIRST")
+    sql(s"CREATE MATERIALIZED VIEW sw_high $strict AS $high")
+    sql(s"CREATE MATERIALIZED VIEW sw_low $strict AS $low")
+    sql(s"CREATE MATERIALIZED VIEW sw_nil $strict AS $nil")
+    sql("INSERT INTO sw_requests VALUES (2,1),(4,2),(5,3)")
+    refresh("sw_high", high, "item=0")
+    refresh("sw_low", low, "item=0")
+    refresh("sw_nil", nil, "item=0", limit = 8, windows = 2)
+    sql("DELETE FROM sw_scores WHERE points=9")
+    refresh("sw_high", high, "item=0", limit = 8)
+  }
+
+
   it("uses surviving raw keys from a normalized partition when a winner changes spelling") {
     sql("CREATE TABLE sw_urls(url STRING, ts INT, v INT, alive BOOLEAN) USING DELTA")
     sql("CREATE TABLE sw_flags(k STRING, n INT) USING DELTA")

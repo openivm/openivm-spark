@@ -41,6 +41,8 @@ import org.apache.spark.sql.types.{
   DataType,
   DoubleType,
   FloatType,
+  IntegerType,
+  LongType,
   MapType,
   NullType,
   NumericType,
@@ -345,25 +347,28 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               !l.exists(_.isInstanceOf[Window]) && !changedInput(l) =>
           Project(j.output, j.copy(left = r, right = l, joinType = Cross, condition = None))
       }
-    // A group reading only the partition columns gets exactly one row
-    // per complete partition after ROW_NUMBER = 1. Its choice of peer,
-    // the peer's payload and the ordering do not enter the group.
-    private def partitionSet(a: Aggregate): Option[LogicalPlan] = {
-      // Spark can pass the same rank attribute through a projection twice.
-      // Refuse conflicting definitions, including aliases to computed terms.
-      def rename(p: Project, cols: Seq[Attribute]): Option[Seq[Attribute]] = {
-        val fields = cols.flatMap { c =>
-          val defs = p.projectList.filter(_.exprId == c.exprId)
-          if (defs.nonEmpty && defs.tail.forall(_.semanticEquals(defs.head))) WindowRankOne.atWindow(c, List(p))
-          else None
-        }
-        if (fields.size == cols.size) Some(fields) else None
+
+    // Spark can pass the same rank attribute through a projection twice.
+    // Refuse conflicting definitions, including aliases to computed terms.
+    private def renamedInputs(p: Project, cols: Seq[Attribute]): Option[Seq[Attribute]] = {
+      val fields = cols.flatMap { c =>
+        val defs = p.projectList.filter(_.exprId == c.exprId)
+        if (defs.nonEmpty && defs.tail.forall(_.semanticEquals(defs.head))) WindowRankOne.atWindow(c, List(p))
+        else None
       }
+      if (fields.size == cols.size) Some(fields) else None
+    }
+
+    // The rank must be filtered to one before any other operation can
+    // observe the rows. Follow only direct renames to that filter.
+    private def rankFields(plan: LogicalPlan, output: Seq[Attribute])(
+        simplify: (Window, Seq[Attribute], Seq[Attribute]) => Option[LogicalPlan]
+    ): Option[LogicalPlan] = {
       def first(n: LogicalPlan, columns: Seq[Attribute], winner: Option[Attribute]): Option[LogicalPlan] = n match {
         case _ if sources.containsKey(n) || !stableInput(n) => None
         case s: SubqueryAlias                               => first(s.child, columns, winner)
         case p: Project =>
-          rename(p, columns ++ winner.toSeq).flatMap { names =>
+          renamedInputs(p, columns ++ winner.toSeq).flatMap { names =>
             first(p.child, names.take(columns.size), names.drop(columns.size).headOption).map { r =>
               Project(
                 r.output.zip(columns).map { case (f, c) =>
@@ -384,15 +389,46 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             case a @ Alias(WindowExpression(_: RowNumber, _), _) => winner.exists(_.semanticEquals(a.toAttribute))
             case _                                               => false
           }
-          if (
-            number &&
-            columns.forall(t => keys.exists(_.semanticEquals(t))) && keys
-              .forall(t => CdfNetChangeGrouping.lossless(t.dataType))
-          ) {
-            Some(Project(columns, Distinct(members(w.child, keys))))
-          } else None
+          if (number && keys.forall(t => CdfNetChangeGrouping.lossless(t.dataType))) simplify(w, keys, columns)
+          else None
         case _ => None
       }
+      first(plan, output, None)
+    }
+
+    // An unchanged lookup projecting only its partition keys and the
+    // integer used to choose the first row needs no peer payload. MAX/MIN
+    // ignore NULLs and return NULL for an all-NULL group, like NULLS LAST.
+    private def rankLookup(plan: LogicalPlan): Option[LogicalPlan] = {
+      if (changedInput(plan) || !plan.exists(_.isInstanceOf[Window])) return None
+      rankFields(plan, plan.output) { (w, keys, columns) =>
+        w.orderSpec match {
+          case Seq(SortOrder(v: Attribute, direction, NullsLast, _))
+              if (v.dataType == IntegerType || v.dataType == LongType) && sourceRows(w.child, keys :+ v) &&
+                !keys.exists(_.semanticEquals(v)) && columns.exists(_.semanticEquals(v)) &&
+                columns.forall(a => a.semanticEquals(v) || keys.exists(_.semanticEquals(a))) =>
+            val extreme =
+              if (direction == Descending) Max(v).toAggregateExpression() else Min(v).toAggregateExpression()
+            val fields = columns.map { a =>
+              if (a.semanticEquals(v)) Alias(extreme, a.name)(exprId = a.exprId, qualifier = a.qualifier)
+              else a
+            }
+            Some(Aggregate(keys, fields, w.child))
+          case _ => None
+        }
+      }
+    }
+
+    // A group reading only the partition columns gets exactly one row
+    // per complete partition after ROW_NUMBER = 1. Its choice of peer,
+    // the peer's payload and the ordering do not enter the group.
+    private def partitionSet(a: Aggregate): Option[LogicalPlan] = {
+      def first(n: LogicalPlan, columns: Seq[Attribute]): Option[LogicalPlan] =
+        rankFields(n, columns) { (w, keys, cols) =>
+          if (cols.forall(t => keys.exists(_.semanticEquals(t)))) Some(Project(cols, Distinct(members(w.child, keys))))
+          else None
+        }
+
       // Only membership matters below the final DISTINCT. Omit a lower
       // deduplication if its output is used solely through its own keys.
       def members(n: LogicalPlan, cols: Seq[Attribute]): LogicalPlan = {
@@ -401,7 +437,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         else
           n match {
             case p: Project =>
-              rename(p, cols)
+              renamedInputs(p, cols)
                 .map { keys =>
                   val bindings = cols.map(c => p.projectList.find(_.exprId == c.exprId).get)
                   Project(bindings, members(p.child, keys.distinct))
@@ -412,7 +448,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             case u: Union if !u.byName && !u.allowMissingCol && u.outputSet.size == u.output.size =>
               val ix = cols.map(c => u.output.indexWhere(_.exprId == c.exprId))
               if (ix.contains(-1)) hold else u.withNewChildren(u.children.map(c => members(c, ix.map(c.output))))
-            case f: Filter => first(f, cols, None).getOrElse(hold)
+            case f: Filter => first(f, cols).getOrElse(hold)
             case Join(l, r, LeftOuter, Some(on), _)
                 if cols.forall(l.outputSet.contains) && directLookup(r) && safeProbe(on) && (!changedInput(
                   r
@@ -422,7 +458,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           }
       }
       val observed = a.references.toSeq
-      if (observed.isEmpty) None else first(a.child, observed, None).map(g => a.copy(child = g))
+      if (observed.isEmpty) None else first(a.child, observed).map(g => a.copy(child = g))
     }
 
     // An existence test needs only the right-hand join columns. A LEFT
@@ -1825,8 +1861,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               ) && sourceRows(j.right, pair.right)
               val windowJoin = refreshType == RefreshTypeCode.WindowPartition
               val direct     = windowJoin || (strictLookup && j.joinType == LeftOuter)
+              val extreme    = if (windowJoin && j.joinType == LeftOuter) rankLookup(j.right) else None
               val joined =
-                if (
+                if (extreme.nonEmpty) j.copy(left = selected, right = extreme.get)
+                else if (
                   (joinedPaths && j.joinType == Inner && sourceRows(j.right, j.right.output)) ||
                   (windowJoin && membership) || (direct && directLookup(j.right))
                 ) {
