@@ -110,7 +110,7 @@ private[spark] object SourceChangeLedger extends Logging {
     * @param before    position returned by [[reconcileLocked]] before the write ran
     * @param deltas    records the write staged
     * @param captureCommittedChanges require exact committed target changes instead of pre-staged MERGE source rows
-    * @return the records published
+    * @return the records published, with their stamps
     */
   def publishWrite(
       spark: SparkSession,
@@ -123,8 +123,7 @@ private[spark] object SourceChangeLedger extends Logging {
       case None if captureCommittedChanges || deltas.isEmpty =>
         throw new IllegalStateException(s"Cannot capture committed changes for missing Delta table $baseTable")
       case None =>
-        deltas.foreach(StagingCatalog.record(spark, _))
-        deltas
+        deltas.map(StagingCatalog.record(spark, _))
       case Some((_, after))
           if before.exists(start => start.tableId == after.tableId && start.version == after.version) =>
         // The write committed nothing, so it changed no rows.
@@ -141,14 +140,11 @@ private[spark] object SourceChangeLedger extends Logging {
         // MERGE source rows omit target-only actions and need not have the target schema.
         // Capture the committed interval, including concurrent commits, before advancing its ledger.
         // A capture failure leaves the position unchanged for reconciliation; never acknowledge a partial delta.
-        val captured = exactChange(spark, baseTable, start.version, after.version)
-        publish(spark, baseTable, after, captured)
-        captured
+        publish(spark, baseTable, after, exactChange(spark, baseTable, start.version, after.version))
       case Some((_, after))
           if deltas.nonEmpty && before
             .exists(start => start.tableId == after.tableId && start.version + 1L == after.version) =>
         publish(spark, baseTable, after, deltas)
-        deltas
       case Some((log, after)) =>
         deltas.foreach(delta => StagedDmlNode.deleteStagingPath(spark, delta.stagingPath))
         val captured = before match {
@@ -161,7 +157,6 @@ private[spark] object SourceChangeLedger extends Logging {
           case _ => overwrite(spark, baseTable)
         }
         publish(spark, baseTable, after, captured)
-        captured
     }
 
   /** Publish the exact records of a table replacement, which describe every change since the
@@ -170,11 +165,12 @@ private[spark] object SourceChangeLedger extends Logging {
     * @param spark     active session
     * @param baseTable qualified base-table name
     * @param deltas    records describing the replacement
+    * @return the records published, with their stamps
     */
-  def publishReplacement(spark: SparkSession, baseTable: String, deltas: Seq[StagingDelta]): Unit =
+  def publishReplacement(spark: SparkSession, baseTable: String, deltas: Seq[StagingDelta]): Seq[StagingDelta] =
     DeltaTableVersion.deltaLogOption(spark, baseTable).flatMap(position) match {
       case Some(after) => publish(spark, baseTable, after, deltas)
-      case None        => deltas.foreach(StagingCatalog.record(spark, _))
+      case None        => deltas.map(StagingCatalog.record(spark, _))
     }
 
   /** Whether versions `oldVersion` and `newVersion` of `baseTable` admit an exact row-level
@@ -316,7 +312,7 @@ private[spark] object SourceChangeLedger extends Logging {
       baseTable: String,
       live: SourceLedgerEntry,
       deltas: Seq[StagingDelta]
-  ): Unit =
+  ): Seq[StagingDelta] =
     try StagingCatalog.publish(spark, baseTable, deltas, live)
     catch {
       case failure: Throwable =>

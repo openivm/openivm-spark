@@ -652,7 +652,7 @@ A later refresh of this MV should skip those staging paths.
 The unpruned base-table staging rows may remain on disk.
 That is a space leak or delayed cleanup, not a same-MV double-apply.
 A later prune can remove them when every reader has a receipt or a proven CREATE cut for the stage.
-Legacy local timestamps remain readable but cannot establish that cut.
+Legacy local timestamps cannot establish that cut, even when collection proves their instant.
 
 ### Window D: crash during cascade view-delta recording
 

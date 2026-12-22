@@ -328,8 +328,9 @@ MvMetadata.changeWatermarkProperties(propagation.currentWatermarks(spark, tracke
 entry, the engine binds the cut to the committed Delta target as `t:<millis>@<targetId>`.
 CREATE and replacement reject user-supplied watermark and recovery keys. Previously stored
 bare `t:` values or values bound to a different target cannot skip or retire stages.
-Legacy wall clocks still work for collection in the original driver zone, but neither reading
-them in another zone nor retrying CREATE can promote them to pruning evidence. FULL views never
+Collection never reads a legacy local-time cut in the driver's zone: it proves the instant from
+the staged stamps or refuses the REFRESH (see 7.5), and retrying CREATE cannot promote such a cut
+to pruning evidence. FULL views never
 prune with their cuts. A FULL CREATE retry drops the `t:` cuts of the load it adopts. That load
 records no FULL source snapshot, so the next refresh recomputes.
 
@@ -365,7 +366,8 @@ while that child's committed initial load is available for its CREATE retry.
 
 So the precise current state model is:
 
-- staging rows carry monotonic-ish wall-clock `txnTs` keys;
+- staging rows carry `txnTs` stamps that never go back for their source (the wall clock, raised
+  above the persisted `ledger`/`stamp` floor);
 - create-time low watermarks skip stale pre-existing staging;
 - per-MV consumed markers skip already-applied paths;
 - `last_version` records the MV table version;
