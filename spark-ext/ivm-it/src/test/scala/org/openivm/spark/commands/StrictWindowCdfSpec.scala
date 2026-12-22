@@ -148,18 +148,18 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
   }
 
   it("finds historical status keys through the preserved side of ranked lookups") {
-    sql("CREATE TABLE sw_events(sensor INT,host INT,ts INT,kind STRING,active BOOLEAN) USING DELTA")
+    sql("CREATE TABLE sw_sensor_events(sensor INT,host INT,ts INT,kind STRING,active BOOLEAN) USING DELTA")
     sql("CREATE TABLE sw_sensors(sensor INT,label STRING,live BOOLEAN) USING DELTA")
     sql("CREATE TABLE sw_hosts(host INT,since INT,location STRING) USING DELTA")
-    sql("INSERT INTO sw_events SELECT CAST(id AS INT),CAST(id AS INT),1,'blue',true FROM range(30)")
-    sql("INSERT INTO sw_events VALUES (1,9,2,'blue',true),(1,9,3,'red',false),(2,9,4,'red',true)")
+    sql("INSERT INTO sw_sensor_events SELECT CAST(id AS INT),CAST(id AS INT),1,'blue',true FROM range(30)")
+    sql("INSERT INTO sw_sensor_events VALUES (1,9,2,'blue',true),(1,9,3,'red',false),(2,9,4,'red',true)")
     sql("INSERT INTO sw_sensors VALUES (1,'one',true),(2,'two',false)")
     sql("INSERT INTO sw_hosts VALUES (9,2,'east')")
     val query = """WITH observed AS (
       |  SELECT sensor, host, ts, kind,
       |    sha2(to_json(named_struct('sensor',sensor,'kind',kind)),256) AS status_id,
       |    min(ts) OVER(PARTITION BY sensor) AS first_time
-      |  FROM sw_events WHERE active
+      |  FROM sw_sensor_events WHERE active
       |), ranked AS (
       |  SELECT *,row_number() OVER(PARTITION BY status_id ORDER BY ts DESC) AS position,
       |    count(*) OVER(PARTITION BY status_id) AS copies
@@ -173,7 +173,7 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     sql(s"CREATE MATERIALIZED VIEW sw_status $strict AS $query")
     sql("UPDATE sw_hosts SET since=3,location='west' WHERE host=9")
     refresh("sw_status", query, "sensor NOT IN (1,2)", limit = 6)
-    sql("DELETE FROM sw_events WHERE sensor=1 AND ts=2")
+    sql("DELETE FROM sw_sensor_events WHERE sensor=1 AND ts=2")
     sql("UPDATE sw_sensors SET live=true WHERE sensor=2")
     refresh("sw_status", query, "sensor NOT IN (1,2)", limit = 6)
   }
@@ -1147,14 +1147,14 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
   }
 
   it("uses branch tags only on the matching side of a lookup over the same union") {
-    sql("CREATE TABLE sw_items (id INT,sku INT,points INT) USING DELTA")
+    sql("CREATE TABLE sw_tag_items (id INT,sku INT,points INT) USING DELTA")
     sql("CREATE TABLE sw_rateset (id INT,sku INT,points INT) USING DELTA")
     sql("CREATE TABLE sw_tagged (tag STRING,id INT,sku INT,points INT) USING DELTA")
-    sql("INSERT INTO sw_items SELECT id,id,10 FROM range(18)")
+    sql("INSERT INTO sw_tag_items SELECT id,id,10 FROM range(18)")
     sql("INSERT INTO sw_rateset SELECT 100+id,id,1 FROM range(18)")
     sql("INSERT INTO sw_tagged VALUES ('item',205,5,8), ('rate',207,7,9), (NULL,305,5,6)")
     val q = """WITH feed AS (
-      | SELECT 'item' AS tag, id, sku, points FROM sw_items
+      | SELECT 'item' AS tag, id, sku, points FROM sw_tag_items
       | UNION ALL SELECT 'rate' AS tag, id, sku, points FROM sw_rateset
       | UNION ALL SELECT tag, id, sku, points FROM sw_tagged
       |), rates AS (
@@ -1170,7 +1170,7 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     refresh("sw_tag_mv", q, "id NOT IN (5,105,205)")
     sql("UPDATE sw_tagged SET tag='item' WHERE id=207")
     refresh("sw_tag_mv", q, "id NOT IN (7,207)")
-    sql("UPDATE sw_items SET points=2 WHERE id=6")
+    sql("UPDATE sw_tag_items SET points=2 WHERE id=6")
     refresh("sw_tag_mv", q, "id<>6")
   }
 
