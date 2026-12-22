@@ -15803,6 +15803,7 @@ case class RefreshMaterializedViewCommand(
         // the backing table has columns absent from the public result.
         val publicCols = spark.table(MvCommandHelper.sqlIdent(name)).columns.toSeq
         if (
+          windowSuffixProvable(spark.sql(meta.querySql).queryExecution.analyzed, shape) &&
           mvCols.nonEmpty &&
           mvCols.forall(c => publicCols.exists(_.equalsIgnoreCase(c))) &&
           sourceCols.nonEmpty &&
@@ -15867,6 +15868,71 @@ case class RefreshMaterializedViewCommand(
         } else None
       } catch { case _: Throwable => None }
     }
+
+  // The suffix shortcut rebuilds an affected partition from the view's rows and appends only the rows that sort after
+  // them. That holds when the view's rows are the windows' input: the windows read the source through projections and
+  // filters, and nothing filters, aggregates or deduplicates their output. Every window must partition by the shape's
+  // columns and order first by its column, ascending with NULLs first. Only functions whose value for a row depends on
+  // that row and the rows before it qualify: ROW_NUMBER, RANK, DENSE_RANK, LAG and aggregates whose frame ends at the
+  // current row or before it. LEAD, NTILE, PERCENT_RANK, CUME_DIST, LAST_VALUE, NTH_VALUE and later frame bounds
+  // change existing rows when a row is appended.
+  private def windowSuffixProvable(plan: LogicalPlan, shape: WindowSuffixShape): Boolean = {
+    import org.apache.spark.sql.catalyst.expressions.{
+      Ascending,
+      CurrentRow,
+      DenseRank,
+      Lag,
+      NullsFirst,
+      Rank,
+      RowNumber,
+      SpecifiedWindowFrame
+    }
+    import org.apache.spark.sql.catalyst.expressions.aggregate.Last
+    import org.apache.spark.sql.catalyst.plans.logical.Window
+    def column(e: Expression, name: String): Boolean = e match {
+      case a: AttributeReference => a.name.equalsIgnoreCase(name)
+      case _                     => false
+    }
+    def backward(bound: Expression): Boolean =
+      bound == CurrentRow || (bound.foldable && (bound.eval() match {
+        case n: Int  => n <= 0
+        case n: Long => n <= 0L
+        case _       => false
+      }))
+    def prefixClosed(e: WindowExpression): Boolean =
+      (e.windowFunction match {
+        case _: RowNumber | _: Rank | _: DenseRank => true
+        case lag: Lag                              => backward(lag.offset)
+        case agg: AggregateExpression              => !agg.aggregateFunction.isInstanceOf[Last]
+        case _                                     => false
+      }) && (e.windowSpec.frameSpecification match {
+        case frame: SpecifiedWindowFrame => backward(frame.upper)
+        case _                           => false
+      })
+    def spec(w: Window): Boolean =
+      w.partitionSpec.size == shape.partitionCols.size &&
+        w.partitionSpec.zip(shape.partitionCols).forall { case (e, c) => column(e, c) } &&
+        w.orderSpec.headOption.exists(o =>
+          o.direction == Ascending && o.nullOrdering == NullsFirst && column(o.child, shape.orderCol)
+        ) &&
+        w.windowExpressions.forall(_.collect { case e: WindowExpression => e }.forall(prefixClosed))
+    def source(p: LogicalPlan): Boolean = p match {
+      case _: Project | _: Filter | _: SubqueryAlias => p.children.forall(source)
+      case _: View                                   => true
+      case _                                         => p.children.isEmpty
+    }
+    def input(p: LogicalPlan): Boolean = p match {
+      case w: Window                     => spec(w) && input(w.child)
+      case _: Project | _: SubqueryAlias => p.children.forall(input)
+      case _                             => source(p)
+    }
+    def output(p: LogicalPlan): Boolean = p match {
+      case w: Window                               => input(w)
+      case _: Project | _: SubqueryAlias | _: Sort => p.children.forall(output)
+      case _                                       => false
+    }
+    output(plan)
+  }
 
   private def windowSuffixBatchIsStrictSuffix(
       spark: SparkSession,
@@ -15985,20 +16051,17 @@ case class RefreshMaterializedViewCommand(
       val m = "(?is)\\bPARTITION\\s+BY\\s+(.+?)\\s+ORDER\\s+BY\\s+(.+?)(?:\\bROWS\\b|\\bRANGE\\b|$)".r
         .findFirstMatchIn(spec.trim)
       m.flatMap { hit =>
-        val parts = splitIdentifierList(hit.group(1))
-        val order = splitIdentifierList(hit.group(2)).headOption
-        order.map(o => parts -> o)
+        for {
+          parts <- columnList(hit.group(1))
+          order <- ascendingColumn(hit.group(2).split(",").head)
+        } yield parts -> order
       }
     }
     if (parsedSpecs.size != overSpecs.size) return None
 
     val (parts, order) = parsedSpecs.head
     if (parts.isEmpty || parsedSpecs.exists { case (p, o) => p != parts || o != order }) None
-    else {
-      val upperOrder = order.toUpperCase(java.util.Locale.ROOT)
-      if (upperOrder.contains(" DESC") || upperOrder.contains(" NULLS ")) None
-      else Some(WindowSuffixShape(meta.sourceTables.head.split("\\.").last, parts, order.stripSuffix(" ASC").trim))
-    }
+    else Some(WindowSuffixShape(meta.sourceTables.head.split("\\.").last, parts, order))
   }
 
   private def boundedRankShape(meta: MvMetadata): Option[BoundedRankShape] = {
@@ -16015,11 +16078,16 @@ case class RefreshMaterializedViewCommand(
       val m = "(?is)\\bPARTITION\\s+BY\\s+(.+?)\\s+ORDER\\s+BY\\s+(.+?)(?:\\bROWS\\b|\\bRANGE\\b|$)".r
         .findFirstMatchIn(spec)
       m.flatMap { specHit =>
-        val parts = splitIdentifierList(specHit.group(1))
-        val order = parseSingleOrderKey(specHit.group(2))
-        order.map { case (col, dir) =>
-          (hit.group(1).toUpperCase(java.util.Locale.ROOT), parts, col, dir, stripSqlIdent(hit.group(3)))
-        }
+        for {
+          parts <- columnList(specHit.group(1))
+          order <- parseSingleOrderKey(specHit.group(2))
+        } yield (
+          hit.group(1).toUpperCase(java.util.Locale.ROOT),
+          parts,
+          order._1,
+          order._2,
+          stripSqlIdent(hit.group(3))
+        )
       }
     }
     if (parsed.size != rankMatches.size) return None
@@ -16047,13 +16115,16 @@ case class RefreshMaterializedViewCommand(
     }
   }
 
-  private def splitIdentifierList(csv: String): Seq[String] =
-    csv
-      .split(",")
-      .map(_.trim.stripPrefix("`").stripSuffix("`"))
-      .filter(s => s.matches("[A-Za-z_][A-Za-z0-9_]*\\s*(?i:ASC)?"))
-      .map(_.replaceAll("(?i)\\s+ASC\\s*$", ""))
-      .toSeq
+  // Every PARTITION BY key as a plain column, or None. Dropping a computed key would merge distinct partitions.
+  private def columnList(csv: String): Option[Seq[String]] = {
+    val columns = csv.split(",").toSeq.map(stripSqlIdent)
+    if (columns.forall(_.matches("[A-Za-z_][A-Za-z0-9_]*"))) Some(columns) else None
+  }
+
+  // An ORDER BY key as a plain column that sorts ascending with NULLs first, or None. A descending, NULLS LAST or
+  // computed key places larger values elsewhere, so a later key must not stand in for it.
+  private def ascendingColumn(key: String): Option[String] =
+    Some(stripSqlIdent(key.trim.replaceAll("(?i)\\s+ASC$", ""))).filter(_.matches("[A-Za-z_][A-Za-z0-9_]*"))
 
   private def parseSingleOrderKey(orderSql: String): Option[(String, String)] = {
     val parts = orderSql.split(",").map(_.trim).filter(_.nonEmpty)
