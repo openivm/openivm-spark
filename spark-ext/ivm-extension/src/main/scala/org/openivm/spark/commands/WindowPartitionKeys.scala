@@ -487,19 +487,33 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       // A shared rank may be staged for the tie check before Catalyst can
       // prune a SELECT *. Keep every field used for membership, including
       // exclusions, predicates and ordering. Never cross a set operation.
-      def memberInput(n: LogicalPlan, needed: AttributeSet): Option[LogicalPlan] = {
+      // Without its lookup, a filter also runs on transient change images and
+      // on snapshot rows outside the domain. It can read computed columns, so
+      // every retained expression above and below the join must be safe there.
+      def memberInput(n: LogicalPlan, needed: AttributeSet, lookups: Boolean = true): Option[LogicalPlan] = {
         if (sources.containsKey(n) || !needed.subsetOf(n.outputSet) || !stableInput(n)) return None
         n match {
-          case a: SubqueryAlias => memberInput(a.child, needed).map(c => a.copy(child = c))
-          case f: Filter        => memberInput(f.child, needed ++ f.references).map(c => f.copy(child = c))
+          case a: SubqueryAlias => memberInput(a.child, needed, lookups).map(c => a.copy(child = c))
+          case f: Filter =>
+            memberInput(f.child, needed ++ f.references, lookups && safeProbe(f.condition)).map(c => f.copy(child = c))
           case j @ Join(l, _, LeftAnti | LeftSemi, _, _) =>
-            memberInput(l, needed ++ j.references.intersect(l.outputSet)).map(c => j.copy(left = c))
+            memberInput(l, needed ++ j.references.intersect(l.outputSet), lookups).map(c => j.copy(left = c))
+          // A LEFT JOIN can repeat a member but never add or remove one.
+          // Its lookup changes must not mark every owner of the group.
+          case Join(l, r, LeftOuter, Some(on), _)
+              if lookups && needed.subsetOf(l.outputSet) && directLookup(r) && safeProbe(on) && safeOwnerInput(l) =>
+            profile.appendStep("window_member_lookup_pruned", "join=left_outer", 0L)
+            Some(memberInput(l, needed, lookups).getOrElse(l))
           case p: Project =>
             // Spark can pass the same rank through a projection twice.
             val keep = p.projectList.filter(e => needed.contains(e.toAttribute)).distinct
             if (keep.map(_.exprId).distinct.size != keep.size) return None
             val refs = AttributeSet(keep.flatMap(_.references))
-            memberInput(p.child, refs).map(c => p.copy(projectList = keep, child = c))
+            val safe = keep.forall {
+              case a: Alias => safeProbe(a.child)
+              case e        => safeProbe(e)
+            }
+            memberInput(p.child, refs, lookups && safe).map(c => p.copy(projectList = keep, child = c))
           case w: Window if w.windowExpressions.exists(_.exists(_.isInstanceOf[RowNumber])) =>
             val refs = needed ++ w.references
             val cols = w.child.output.filter(refs.contains)

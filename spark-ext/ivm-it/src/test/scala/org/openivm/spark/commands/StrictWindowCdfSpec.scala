@@ -833,6 +833,62 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     refresh("sw_past_counts", q, "id NOT IN (3,4)", limit = 8)
   }
 
+  it("does not expand a shared group total when only the payload lookup of a filtered union arm changes") {
+    sql("CREATE TABLE sw_mix_gold(owner STRING,grp STRING,active BOOLEAN) USING DELTA")
+    sql("CREATE TABLE sw_mix_info(grp STRING,payload INT) USING DELTA")
+    sql("CREATE TABLE sw_mix_log(owner STRING,grp STRING,ts INT,note STRING) USING DELTA")
+    sql("CREATE TABLE sw_mix_seen(owner STRING,grp STRING,rev INT,seq INT) USING DELTA")
+    sql("INSERT INTO sw_mix_gold VALUES ('a','team',true),('b','solo',true),('h','hold',true),('x','team',false)")
+    sql("INSERT INTO sw_mix_info VALUES ('team',10),('solo',20),('hold',30)")
+    sql("INSERT INTO sw_mix_log VALUES ('A','solo',9,'hidden'),('m','hold',1,'old'),('M','SOLO',2,'new')")
+    sql("INSERT INTO sw_mix_seen SELECT concat('u',CAST(id AS STRING)),'team',1,1 FROM range(30)")
+    sql("INSERT INTO sw_mix_seen VALUES ('v','hold',1,1),('v','hold',NULL,2)")
+    def query(filter: String) = s"""WITH gold AS (
+      | SELECT g.owner AS owner,g.grp AS grp,i.payload AS rev
+      | FROM sw_mix_gold g LEFT JOIN sw_mix_info i ON g.grp=i.grp WHERE g.active $filter
+      |), latest AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY LOWER(owner) ORDER BY ts DESC) pos FROM sw_mix_log
+      |), moved AS (
+      | SELECT LOWER(l.owner) AS owner,LOWER(COALESCE(l.grp,'NONE')) AS grp,l.ts AS rev
+      | FROM latest l LEFT ANTI JOIN gold g ON LOWER(l.owner)=g.owner WHERE l.pos=1
+      |), seen AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY owner,grp ORDER BY seq DESC) pos FROM sw_mix_seen
+      |), items AS (
+      | SELECT owner,grp,rev FROM gold
+      | UNION SELECT owner,grp,rev FROM moved
+      | UNION SELECT owner,grp,COALESCE(rev,0) AS rev FROM seen WHERE pos=1
+      |), ranked AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY owner,grp ORDER BY rev DESC) rn FROM items
+      |), totals AS (
+      | SELECT grp,SUM(CASE WHEN upper(grp)='HOLD' THEN 0 ELSE 1 END) n FROM ranked WHERE rn=1 GROUP BY grp
+      |), choice AS (
+      | SELECT d.owner,d.grp,d.rev,t.n,ROW_NUMBER() OVER(PARTITION BY d.owner ORDER BY d.rev DESC,d.grp) best
+      | FROM ranked d LEFT JOIN totals t ON d.grp=t.grp WHERE d.rn=1
+      |)
+      |SELECT owner,grp,rev,n FROM choice WHERE best=1""".stripMargin
+    val counts  = query("")
+    val matched = query("AND i.payload IS NOT NULL")
+    sql(s"CREATE MATERIALIZED VIEW sw_mix_counts $strict AS $counts")
+    sql(s"CREATE MATERIALIZED VIEW sw_mix_matched $strict AS $matched")
+    def pruned(view: String) = RefreshProfileCatalog
+      .scanAll(spark)
+      .exists(s => s.viewName.endsWith(view) && s.stepName == "window_member_lookup_pruned")
+
+    // The crowded group loses its payload while another owner moves between two groups.
+    sql("UPDATE sw_mix_info SET payload=NULL WHERE grp='team'")
+    sql("INSERT INTO sw_mix_log VALUES ('M','hold',3,'move')")
+    // The 30 peers of 'a' keep their nonzero total.
+    refresh("sw_mix_counts", counts, "owner NOT IN ('a','b','m')", limit = 60)
+    pruned("sw_mix_counts") shouldBe true
+    // Here the payload decides membership. 'a' leaves the group, so all 30 totals change.
+    refresh("sw_mix_matched", matched, "grp='hold' AND owner<>'m'", limit = 60)
+    pruned("sw_mix_matched") shouldBe false
+
+    // A row entering through the filter changes the total of every member.
+    sql("UPDATE sw_mix_gold SET active=true WHERE owner='x'")
+    refresh("sw_mix_counts", counts, "grp<>'team'", limit = 60)
+  }
+
   it("checks ties only in admitted partitions of a shared lookup") {
     sql("CREATE TABLE sw_jobs(k INT, ref STRING, rev INT) USING DELTA")
     sql("CREATE TABLE sw_sellers(ref STRING, price INT, seller INT) USING DELTA")
