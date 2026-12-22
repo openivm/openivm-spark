@@ -201,7 +201,8 @@ class StreamingRetiredSubtreeSpec extends StreamingDependencySpecBase("streaming
         StreamingDependencyCatalog.materializedIdentity(leaf)
       }
       val drop = s"DROP MATERIALIZED VIEW $db.m"
-      failPublication(drop)
+      // A streaming leaf first commits the pre-move snapshot; fail the publication after the DROP.
+      failPublication(drop, onCommit = if (kind == "stream") 2 else 1)
       spark.catalog.tableExists(leaf) shouldBe false
       spark.catalog.tableExists(s"$db.m") shouldBe false
       restore()
@@ -391,7 +392,8 @@ class StreamingDropReplaySpec extends StreamingDependencySpecBase("streaming-dro
         try intercept[Exception](sql(create).collect())
         finally StreamingTableMetadata.setAfterTargetBoundHookForTesting(_ => ())
       } else {
-        loseAsyncPublications(sql(drop).collect())
+        // Commit 1 is the pre-move snapshot; the lost publication leaves it predating the DROP.
+        failPublication(drop, onCommit = 2)
         failPublication(create, onCommit = 2)
       }
       val fresh = target(c)

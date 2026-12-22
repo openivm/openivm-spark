@@ -70,6 +70,11 @@ private[spark] object StreamingDependencyWitness {
     fs.exists(new Path(dir, owner(deltaId)))
   }
 
+  def witnessed(spark: SparkSession, path: String): Boolean = {
+    val dir = directory(path)
+    dir.getFileSystem(spark.sessionState.newHadoopConf()).exists(dir)
+  }
+
   // Only a fresh generation can attest an initially empty set. Never infer it from restored rows.
   def initialize(spark: SparkSession, path: String, deltaId: String): Unit =
     if (configured(spark)) {
@@ -337,31 +342,70 @@ private[spark] object StreamingDependencyWitness {
 
   def beforeMaterializedPublish(): Unit = beforeMaterializedPublishForTesting()
 
-  private def retireEdgeMarker(
+  // A retained child marker is evidence only while the exact owned parent generation still holds it.
+  private def edgeMarker(
       spark: SparkSession,
-      parentIdentity: String,
-      parentPath: String,
-      parentDeltaId: String,
-      childMarker: String
+      childIdentity: String,
+      source: StreamingDependencySource,
+      childMarker: String,
+      remove: Boolean
   ): Unit = {
-    if (!configured(spark)) return
-    val path        = new Path(parentPath)
-    val pathFs      = path.getFileSystem(spark.sessionState.newHadoopConf())
-    val dir         = directory(parentPath)
+    val parentIdentity = source.parentIdentity
+    val path           = new Path(source.parentPath)
+    if (!path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path)) return
+    val dir         = directory(source.parentPath)
     val fs          = dir.getFileSystem(spark.sessionState.newHadoopConf())
-    val ownerMarker = new Path(dir, owner(parentDeltaId))
-    if (pathFs.exists(path)) {
-      val snapshot = DeltaLog.forTable(spark, path).update()
-      if (snapshot.version < 0L)
-        StreamingTableErrors.invalid(s"Cannot prove parent generation '$parentIdentity' during dependency retirement")
-      if (snapshot.metadata.id == parentDeltaId) {
-        if (!fs.exists(ownerMarker))
-          StreamingTableErrors.invalid(s"Cannot prove parent generation '$parentIdentity' during dependency retirement")
-        if (!fs.getFileStatus(ownerMarker).isFile || fs.getFileStatus(ownerMarker).getLen != 0L)
-          StreamingTableErrors.invalid(s"Invalid generation witness for '$parentIdentity'")
-        retireMarker(fs, new Path(dir, childMarker), parentIdentity)
+    val ownerMarker = new Path(dir, owner(source.parentDeltaTableId))
+    val marker      = new Path(dir, childMarker)
+    val owned       = fs.exists(ownerMarker)
+    val recorded    = fs.exists(marker)
+    if (!owned && !configured(spark)) {
+      if (recorded) StreamingTableErrors.invalid(s"Unverified streaming dependency owner '$parentIdentity'")
+      return
+    }
+    val snapshot = DeltaLog.forTable(spark, path).update()
+    if (snapshot.version < 0L)
+      StreamingTableErrors.invalid(s"Cannot prove parent generation '$parentIdentity' during dependency retirement")
+    if (snapshot.metadata.id != source.parentDeltaTableId) {
+      if (recorded) StreamingTableErrors.invalid(s"Unverified streaming dependency for '$childIdentity'")
+      return
+    }
+    if (!owned)
+      StreamingTableErrors.invalid(s"Cannot prove parent generation '$parentIdentity' during dependency retirement")
+    if (!fs.getFileStatus(ownerMarker).isFile || fs.getFileStatus(ownerMarker).getLen != 0L)
+      StreamingTableErrors.invalid(s"Invalid generation witness for '$parentIdentity'")
+    if (recorded) {
+      val status     = fs.getFileStatus(marker)
+      val properties = snapshot.metadata.configuration
+      val streaming  = !parentIdentity.startsWith("materialized:")
+      if (
+        !status.isFile || status.getLen != 0L ||
+        (streaming && (!properties.get(StreamingTableMetadata.TargetIdentityMarkerKey).contains(parentIdentity) ||
+          !properties.get(StreamingTableMetadata.TableIdMarkerKey).contains(source.parentTableId)))
+      )
+        StreamingTableErrors.invalid(s"Unverified streaming dependency for '$childIdentity'")
+      if (remove) {
+        retireMarker(fs, marker, childIdentity)
+        if (fs.exists(marker))
+          StreamingTableErrors.invalid(s"Cannot retire streaming dependency for '$childIdentity'")
       }
     }
+  }
+
+  private def retireEdges(
+      spark: SparkSession,
+      identity: String,
+      sources: Seq[StreamingDependencySource],
+      marker: String
+  ): Unit = {
+    // Keep the reverse edges until every parent has acknowledged this exact child generation.
+    sources.foreach(edgeMarker(spark, identity, _, marker, remove = false))
+    sources.foreach(edgeMarker(spark, identity, _, marker, remove = true))
+  }
+
+  def checkParents(spark: SparkSession, target: StreamingDependencyTarget): Unit = {
+    val marker = child(target.identity, target.tableId, target.deltaTableId)
+    target.sources.foreach(edgeMarker(spark, target.identity, _, marker, remove = false))
   }
 
   def requireParents(spark: SparkSession, sources: Seq[StreamingDependencySource]): Unit =
@@ -555,20 +599,19 @@ private[spark] object StreamingDependencyWitness {
     StreamingDependencyCatalog
       .lookup(spark, identity)
       .filter(_.deltaTableId == deltaId)
-      .foreach { target =>
-        target.sources.foreach { source =>
-          retireEdgeMarker(
-            spark,
-            source.parentIdentity,
-            source.parentPath,
-            source.parentDeltaTableId,
-            child(target.identity, target.tableId, target.deltaTableId)
-          )
-        }
-        OpenIvmStateBarrier.withMutation(spark) {
-          StreamingDependencyCatalog.removeLocal(spark, identity, Some(deltaId)).foreach(_ => onCatalogRemoved())
-        }
-      }
+      .foreach(target => retire(spark, target, onCatalogRemoved)(()))
+
+  def retire(spark: SparkSession, target: StreamingDependencyTarget, onCatalogRemoved: () => Unit)(
+      afterMarkers: => Unit
+  ): Unit = {
+    if (StreamingDependencyCatalog.lookup(spark, target.identity).exists(_ != target))
+      StreamingTableErrors.invalid(s"Streaming dependency generation changed for '${target.identity}'")
+    retireEdges(spark, target.identity, target.sources, child(target.identity, target.tableId, target.deltaTableId))
+    afterMarkers
+    OpenIvmStateBarrier.withMutation(spark) {
+      StreamingDependencyCatalog.removeLocal(spark, target.identity, Some(target)).foreach(_ => onCatalogRemoved())
+    }
+  }
 
   def retireMaterializedEdges(spark: SparkSession, meta: MvMetadata): Unit =
     if (configured(spark)) {
@@ -580,15 +623,7 @@ private[spark] object StreamingDependencyWitness {
         meta.name.database.fold(meta.name.table)(database => s"$database.${meta.name.table}")
       )
       val tableId = MvCatalog.mvIdentity(meta)
-      materializedSources(spark, meta).foreach { source =>
-        retireEdgeMarker(
-          spark,
-          source.parentIdentity,
-          source.parentPath,
-          source.parentDeltaTableId,
-          child(identity, tableId, deltaId)
-        )
-      }
+      retireEdges(spark, identity, materializedSources(spark, meta), child(identity, tableId, deltaId))
     }
 
   private def retireMaterialized(spark: SparkSession, target: StreamingTableCascadeTarget): Unit = {
@@ -620,15 +655,12 @@ private[spark] object StreamingDependencyWitness {
           s"Materialized view '${meta.name}' changed generation before reset recovery; refusing retirement"
         )
     }
-    target.dependencySources.foreach { source =>
-      retireEdgeMarker(
-        spark,
-        source.parentIdentity,
-        source.parentPath,
-        source.parentDeltaTableId,
-        child(target.identity, target.tableId, target.deltaTableId)
-      )
-    }
+    retireEdges(
+      spark,
+      target.identity,
+      target.dependencySources,
+      child(target.identity, target.tableId, target.deltaTableId)
+    )
     stored.foreach(_ => MvCatalog.removeStored(spark, name))
   }
 
@@ -651,7 +683,8 @@ private[spark] object StreamingDependencyWitness {
       spark: SparkSession,
       parent: StreamingTableCascadeTarget,
       streamingChildren: Seq[StreamingDependencyTarget],
-      materializedChildren: Seq[StreamingTableCascadeTarget]
+      materializedChildren: Seq[StreamingTableCascadeTarget],
+      archivedChildren: Set[String] = Set.empty
   ): Unit = {
     val children = streamingChildren.map(fromRecord) ++ materializedChildren
     if (configured(spark) && absent(spark, parent.dataPath)) {
@@ -660,13 +693,14 @@ private[spark] object StreamingDependencyWitness {
       return
     }
     def marker(c: StreamingTableCascadeTarget): String = child(c.identity, c.tableId, c.deltaTableId)
+    // A DROP archive proves an already-processed child; a receipt proves an interrupted retirement.
     verifyMarkers(
       spark,
       parent.identity,
       parent.dataPath,
       parent.deltaTableId,
       children.map(marker).toSet,
-      children.filterNot(retired(spark, _)).map(marker).toSet,
+      children.filterNot(c => archivedChildren.contains(c.identity) || retired(spark, c)).map(marker).toSet,
       complete = true
     )
     if (configured(spark)) {

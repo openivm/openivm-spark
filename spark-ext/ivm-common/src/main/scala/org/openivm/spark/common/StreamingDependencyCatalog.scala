@@ -165,12 +165,14 @@ object StreamingDependencyCatalog {
   private[openivm] def removeLocal(
       spark: SparkSession,
       childIdentity: String,
-      expectedDeltaId: Option[String] = None
+      expected: Option[StreamingDependencyTarget] = None
   ): Option[StreamingDependencyTarget] = {
     if (!exists(spark)) return None
     val db = open(spark)
     db.withSession {
-      readTarget(db, childIdentity).filter(t => expectedDeltaId.forall(_ == t.deltaTableId)).map { target =>
+      readTarget(db, childIdentity).map { target =>
+        if (expected.exists(_ != target))
+          invalid(s"Streaming dependency target '$childIdentity' changed during retirement")
         db.withBatch { batch =>
           target.sources.foreach { source =>
             OpenIvmRocksDBBatchOps.delete(
@@ -231,7 +233,7 @@ object StreamingDependencyCatalog {
   private def childPrefix(parentIdentity: String): Array[Byte] =
     RocksDBCodec.compositeKey(Seq(RocksDBCodec.utf8(parentIdentity))) ++ Array(0.toByte, 0.toByte)
 
-  private def targetJson(target: StreamingDependencyTarget): String = {
+  private[spark] def targetJson(target: StreamingDependencyTarget): String = {
     val root = Mapper.createObjectNode()
     root.put("identity", target.identity)
     val name = root.putArray("name")
@@ -253,7 +255,7 @@ object StreamingDependencyCatalog {
     Mapper.writeValueAsString(root)
   }
 
-  private def parseTarget(json: String, identity: String): StreamingDependencyTarget =
+  private[spark] def parseTarget(json: String, identity: String): StreamingDependencyTarget =
     try {
       val root     = Mapper.readTree(json)
       val nameNode = required(root, "name", identity)

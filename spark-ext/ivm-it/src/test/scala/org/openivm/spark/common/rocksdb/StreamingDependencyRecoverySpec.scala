@@ -5,6 +5,7 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{FeatureGate, MvCatalog, StreamingDependencyCatalog}
+import org.openivm.spark.compiler.SparkTimeTravelSql
 import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
 import org.openivm.spark.streaming.{StreamingDependencyWitness, StreamingTableMetadata}
 
@@ -102,11 +103,156 @@ class StreamingDependencyRecoverySpec extends StreamingDependencySpecBase("strea
     assertMvCorrect("sdr_first_child", "SELECT 1 AS id")
 
     val drop = "DROP STREAMING TABLE IF EXISTS sdr_first_child"
-    failPublication(drop)
+    failPublication(drop, onCommit = 2)
+    spark.catalog.tableExists("sdr_first_child") shouldBe false
     sql(drop).collect()
     restore()
     StreamingDependencyCatalog.lookup(spark, child.identity) shouldBe empty
     sql("DROP STREAMING TABLE sdr_first_parent").collect()
+  }
+
+  it("retires only archived children when the last published snapshot predates a completed DROP") {
+    sql("CREATE TABLE sdr_publish_source USING DELTA AS SELECT 1 AS id")
+    runStream("CREATE STREAMING TABLE sdr_publish_parent AS SELECT id FROM STREAM sdr_publish_source")
+    runStream("CREATE STREAMING TABLE sdr_publish_child AS SELECT id FROM STREAM sdr_publish_parent")
+    val parent = target("sdr_publish_parent")
+    val child  = target("sdr_publish_child")
+    failPublication("DROP STREAMING TABLE sdr_publish_child", onCommit = 2)
+    spark.catalog.tableExists("sdr_publish_child") shouldBe false
+    restore()
+    StreamingDependencyCatalog.directChildren(spark, parent.identity).map(_.deltaTableId) shouldBe Seq(
+      child.deltaTableId
+    )
+    assertMvCorrect("sdr_publish_parent", "SELECT 1 AS id")
+    sql("DROP STREAMING TABLE sdr_publish_parent").collect()
+    restore()
+    StreamingDependencyCatalog.lookup(spark, child.identity) shouldBe empty
+    StreamingDependencyCatalog.lookup(spark, parent.identity) shouldBe empty
+  }
+
+  it("replays a restored mixed cascade without a second checkpoint or materialized archive") {
+    sql("CREATE TABLE sdr_mixed_source USING DELTA AS SELECT 1 AS id")
+    runStream("CREATE STREAMING TABLE sdr_mixed_parent AS SELECT id FROM STREAM sdr_mixed_source")
+    sql("CREATE MATERIALIZED VIEW sdr_mixed_mv AS SELECT id FROM sdr_mixed_parent").collect()
+    runStream("CREATE STREAMING TABLE sdr_mixed_child AS SELECT id FROM STREAM sdr_mixed_mv")
+    val parent = target("sdr_mixed_parent")
+    val child  = target("sdr_mixed_child")
+    val names  = Seq("sdr_mixed_parent", "sdr_mixed_mv", "sdr_mixed_child")
+    def archives = names.map { name =>
+      val dir = new File(warehouseDir, s"archive/spark_catalog/default/$name")
+      dir.list().filter(_.startsWith("_openivm-checkpoint-")).toSet
+    }
+    val drop = "DROP STREAMING TABLE IF EXISTS sdr_mixed_parent"
+    failPublication(drop, onCommit = 2)
+    names.foreach(name => spark.catalog.tableExists(name) shouldBe false)
+    val moved = archives
+    moved.foreach(_ should have size 1)
+    restore()
+    StreamingDependencyCatalog.lookup(spark, child.identity) should not be empty
+    sql(drop).head().getAs[String]("status") shouldBe "dropped"
+    archives shouldBe moved
+    restore()
+    StreamingDependencyCatalog.lookup(spark, parent.identity) shouldBe empty
+    StreamingDependencyCatalog.lookup(spark, child.identity) shouldBe empty
+  }
+
+  it("checks a restored missing MV child's generation even without an archive URI") {
+    val archive  = FeatureGate.StreamingCheckpointArchiveUriKey
+    val original = spark.conf.get(archive)
+    try {
+      spark.conf.unset(archive)
+      sql("CREATE TABLE sdr_lost_src USING DELTA AS SELECT 1 AS id")
+      sql("CREATE MATERIALIZED VIEW sdr_lost_parent AS SELECT id FROM sdr_lost_src")
+      sql("CREATE MATERIALIZED VIEW sdr_lost_child AS SELECT id FROM sdr_lost_parent")
+      OpenIvmStateSync.backupNow(spark)
+      failPublication("DROP MATERIALIZED VIEW sdr_lost_child")
+      restore()
+
+      val child = TableIdentifier("sdr_lost_child")
+      val stale = MvCatalog.lookupStored(spark, child).get
+      spark.catalog.tableExists(child.table) shouldBe false
+      // The retirement receipt is the generation proof. Without it the restored row is refused.
+      val index =
+        StreamingTableMetadata.resetIndexPath(spark, StreamingDependencyCatalog.materializedIdentity(child.table))
+      val proof = new Path(index.getParent, s"retire-${index.getName}")
+      val saved = new Path(index.getParent, s"saved-${index.getName}")
+      val fs    = proof.getFileSystem(spark.sessionState.newHadoopConf())
+      fs.rename(proof, saved) shouldBe true
+      intercept[AnalysisException](sql("DROP MATERIALIZED VIEW sdr_lost_parent").collect()).getMessage should
+        include("'materialized:sdr_lost_parent': 0 durable children, 1 planned")
+      MvCatalog.lookupStored(spark, child) shouldBe Some(stale)
+      fs.rename(saved, proof) shouldBe true
+      // A proven generation still needs an archive before the cascade retires the restored row.
+      intercept[AnalysisException](sql("DROP MATERIALIZED VIEW sdr_lost_parent").collect()).getMessage should
+        include(s"$archive is not configured")
+      MvCatalog.lookupStored(spark, child) shouldBe Some(stale)
+      assertMvCorrect("sdr_lost_parent", "SELECT 1 AS id")
+    } finally spark.conf.set(archive, original)
+  }
+
+  Seq(false, true).foreach { qualified =>
+    it(s"replays a bare root only in the namespace of its exact DROP event (qualified=$qualified)") {
+      val name = s"sdr_bare_$qualified"
+      val key  = TableIdentifier(name)
+      sql(s"CREATE TABLE ${name}_src USING DELTA AS SELECT 1 AS id")
+      sql(s"CREATE MATERIALIZED VIEW $name AS SELECT id FROM ${name}_src")
+      val original = MvCatalog.lookupStored(spark, key).get
+      runStream(s"CREATE STREAMING TABLE ${name}_child AS SELECT id FROM STREAM $name")
+      val child = target(s"${name}_child")
+      failPublication(s"DROP MATERIALIZED VIEW default.$name", onCommit = 2)
+      restore()
+      MvCatalog.lookupStored(spark, key) shouldBe Some(original)
+      StreamingDependencyCatalog.lookup(spark, child.identity) should not be empty
+      sql(s"CREATE DATABASE ${name}_other")
+      sql(s"DROP MATERIALIZED VIEW IF EXISTS ${name}_other.$name")
+      MvCatalog.lookupStored(spark, key) shouldBe Some(original)
+      if (qualified) {
+        sql(s"CREATE TABLE $name USING DELTA AS SELECT 99 AS id")
+        sql(s"DROP MATERIALIZED VIEW IF EXISTS default.$name")
+        assertMvCorrect(name, "SELECT 99 AS id")
+        MvCatalog.lookupStored(spark, key) shouldBe Some(original)
+        sql(s"DROP TABLE $name")
+      }
+      val retry = if (qualified) s"default.$name" else s"IF EXISTS $name"
+      sql(s"DROP MATERIALIZED VIEW $retry")
+      restore()
+      MvCatalog.lookupStored(spark, key) shouldBe empty
+      StreamingDependencyCatalog.lookup(spark, child.identity) shouldBe empty
+    }
+  }
+
+  for {
+    siblings <- Seq(false, true)
+    pinned   <- Seq(false, true)
+  } {
+    it(s"replays distinct qualified generations with a shared short name (siblings $siblings, pinned $pinned)") {
+      val p = s"sdr_shared_${siblings}_$pinned"
+      val a = s"${p}_a.${p}_t"
+      val b = s"${p}_b.${p}_t"
+      sql(s"CREATE DATABASE ${p}_a")
+      sql(s"CREATE DATABASE ${p}_b")
+      sql(s"CREATE TABLE ${p}_src USING DELTA AS SELECT 1 AS id")
+      runStream(s"CREATE STREAMING TABLE $p AS SELECT id FROM STREAM ${p}_src")
+      runStream(s"CREATE STREAMING TABLE $a AS SELECT id FROM STREAM $p")
+      runStream(s"CREATE STREAMING TABLE $b AS SELECT id FROM STREAM ${if (siblings) p else a}")
+      val mv = TableIdentifier(s"${p}_mv")
+      if (pinned) {
+        val version = sql(s"DESCRIBE HISTORY $b LIMIT 1").head().getAs[Long]("version")
+        sql(s"CREATE MATERIALIZED VIEW ${p}_mv AS SELECT id FROM $b VERSION AS OF $version")
+        val properties = MvCatalog.lookupStored(spark, mv).get.properties
+        properties.keySet should contain(SparkTimeTravelSql.PinnedSourceIdentitiesPropertyKey)
+      } else sql(s"CREATE MATERIALIZED VIEW ${p}_mv REFRESH POLICY FULL AS SELECT id FROM $b")
+      val streams = Seq(a, b).map(n => StreamingTableMetadata.canonicalIdentity(spark, n.split("\\.").toSeq))
+      val drop    = s"DROP STREAMING TABLE ${if (siblings) p else a}"
+      failPublication(drop, onCommit = 2)
+      restore()
+      streams.foreach(id => StreamingDependencyCatalog.lookup(spark, id) should not be empty)
+      MvCatalog.lookupStored(spark, mv) should not be empty
+      sql(drop).head().getAs[String]("status") shouldBe "dropped"
+      restore()
+      streams.foreach(id => StreamingDependencyCatalog.lookup(spark, id) shouldBe empty)
+      MvCatalog.lookupStored(spark, mv) shouldBe empty
+    }
   }
 
   private def interruptBeforeManifest(statement: String): Unit = {
