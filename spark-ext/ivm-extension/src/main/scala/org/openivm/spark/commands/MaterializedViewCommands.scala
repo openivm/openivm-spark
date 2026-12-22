@@ -1864,12 +1864,16 @@ private[commands] object MvCommandHelper {
     * cannot mask the physical table. `None` when the location is not a readable
     * committed Delta table. */
   private[commands] def mvBackingIdentity(spark: SparkSession, mv: MvMetadata): Option[(String, String)] =
+    mvBackingSnapshot(spark, mv).map { case (log, snapshot) =>
+      (normalizeDeltaPath(log.dataPath), snapshot.metadata.id)
+    }
+
+  private def mvBackingSnapshot(spark: SparkSession, mv: MvMetadata): Option[(DeltaLog, Snapshot)] =
     OpenIvmMetrics.time("catalog.mv_backing_identity.lookup") {
       try {
         val log      = DeltaLog.forTable(spark, new Path(mv.location))
         val snapshot = log.update()
-        if (snapshot.version < 0L) None
-        else Some((normalizeDeltaPath(log.dataPath), snapshot.metadata.id))
+        if (snapshot.version < 0L) None else Some(log -> snapshot)
       } catch { case NonFatal(_) => None }
     }
 
@@ -2178,9 +2182,9 @@ private[commands] object MvCommandHelper {
       spark: SparkSession,
       view: TableIdentifier,
       deps: Seq[DirectMvDependency]
-  ): Unit = {
+  ): Map[DirectMvDependency, Long] = {
     val viewMeta = metaName(view)
-    deps.foreach { dep =>
+    deps.map { dep =>
       val upstreamKey = spark.sessionState.sqlParser.parseTableIdentifier(dep.key)
       val upstreamMeta =
         try MvCatalog.lookup(spark, upstreamKey)
@@ -2195,17 +2199,21 @@ private[commands] object MvCommandHelper {
         case None =>
           mvDependencyMapFailClosed(viewMeta, s"upstream managed materialized view '${dep.key}' no longer exists")
         case Some(meta) =>
-          mvBackingIdentity(spark, meta) match {
-            case Some((path, id)) if path == dep.deltaLogDataPath && id == dep.deltaTableMetadataId =>
+          mvBackingSnapshot(spark, meta).map { case (log, snapshot) =>
+            (normalizeDeltaPath(log.dataPath), snapshot.metadata.id, log, snapshot.version)
+          } match {
+            case Some((path, id, log, head)) if path == dep.deltaLogDataPath && id == dep.deltaTableMetadataId =>
               // A dependent reads the upstream's live table. Past the published cut,
               // only commits that leave its rows unchanged may be visible.
               require(
-                meta.lastVersion < 0L || DeltaCommitClassifier
-                  .rowsUnchangedSince(spark, meta.location, meta.lastVersion),
+                meta.lastVersion >= 0L && DeltaCommitClassifier
+                  .unchangedSuffixStart(log, meta.lastVersion, head)
+                  .isDefined,
                 s"Materialized view '$viewMeta' cannot read upstream '${dep.key}': its table has unpublished " +
                   s"changes after version ${meta.lastVersion}. Refresh the upstream first."
               )
-            case Some((path, id)) =>
+              dep -> meta.lastVersion
+            case Some((path, id, _, _)) =>
               mvDependencyMapFailClosed(
                 viewMeta,
                 s"upstream managed materialized view '${dep.key}' was recreated or repointed (recorded identity " +
@@ -2218,7 +2226,7 @@ private[commands] object MvCommandHelper {
               )
           }
       }
-    }
+    }.toMap
   }
 
   /** Whether `candidate` authoritatively depends — by its persisted direct
@@ -5643,8 +5651,8 @@ case class RefreshMaterializedViewCommand(
             // Under the acquired upstream locks, re-verify each upstream MV still has
             // the exact physical Delta identity the map recorded at CREATE; a rebind,
             // vanished upstream, or catalog read failure fails the refresh closed.
-            validateUpstreamMvDependenciesUnderLock(spark, name, upstreamMvDeps)
-            val lockAcqMs = (System.nanoTime() - lockT0) / 1000000L
+            val upstreamCuts = validateUpstreamMvDependenciesUnderLock(spark, name, upstreamMvDeps)
+            val lockAcqMs    = (System.nanoTime() - lockT0) / 1000000L
             OpenIvmMetrics.RefreshInflight.incrementAndGet()
             try {
               DriverHeavyOperationAdmission.withPermit(spark, "refresh") {
@@ -5667,6 +5675,7 @@ case class RefreshMaterializedViewCommand(
                       (id, outcome, reason) => completedRefresh = Some((id, outcome, reason)),
                       spark,
                       upstreamMvDeps,
+                      upstreamCuts,
                       approval
                     )
                   }
@@ -6075,6 +6084,7 @@ case class RefreshMaterializedViewCommand(
       recordOutcome: (String, String, Option[String]) => Unit,
       compilerSession: SparkSession,
       lockedUpstreams: Seq[MvCommandHelper.DirectMvDependency],
+      upstreamCuts: Map[MvCommandHelper.DirectMvDependency, Long],
       approval: Option[String]
   ): Seq[Row] = {
     import MvCommandHelper._
@@ -6728,6 +6738,30 @@ case class RefreshMaterializedViewCommand(
           }
         }.toMap
       } else Map.empty[String, CdfChangePropagation.ResolvedSource]
+      // Admission proved each upstream's published cut under its lock, but an external append
+      // takes no reader lock. Prove the cut actually collected, on the snapshot that was read:
+      // past the published version, only commits that leave the upstream's rows unchanged.
+      val collectedSnapshots = scala.collection.mutable.Map.empty[String, Snapshot]
+      def verifyUpstreamCut(batches: Seq[ChangeBatch]): Unit =
+        batches.collect { case batch: CdfChangeBatch => batch }.foreach { batch =>
+          val read = collectedSnapshots
+            .get(batch.baseTable)
+            .orElse(resolvedCdf.get(batch.baseTable).map(input => DeltaTableVersion.loadedSnapshot(input.log)))
+          read.foreach { loaded =>
+            val log = loaded.deltaLog
+            upstreamCuts.filter(_._1.deltaLogDataPath == normalizeDeltaPath(log.dataPath)).foreach {
+              case (dep, published) =>
+                val end = batch.endVersionInclusive
+                val id  = if (loaded.version == end) loaded.metadata.id else log.getSnapshotAt(end).metadata.id
+                require(
+                  id == dep.deltaTableMetadataId &&
+                    (end <= published || DeltaCommitClassifier.unchangedSuffixStart(log, published, end).isDefined),
+                  s"Materialized view $viewLabel cannot read upstream '${dep.key}' at version $end: its table has " +
+                    s"unpublished changes after version $published. Refresh the upstream first."
+                )
+            }
+          }
+        }
       // Capture the public view definitions before writing. When every input is
       // locked, the same analysis can serve the incremental planner too.
       lazy val pinnedQuery = SparkTimeTravelSql.hasSnapshotPin(meta.querySql)
@@ -6792,6 +6826,7 @@ case class RefreshMaterializedViewCommand(
             sourceWatermarks,
             resolvedCdf,
             (source, snapshot) => {
+              collectedSnapshots(source) = snapshot
               if (collectUnion) unionLogs += source    -> snapshot.deltaLog
               if (collectJoin) joinSnapshots += source -> snapshot
               // ADVANCE applies only pinned deltas. A quiet live input must still be the
@@ -6810,6 +6845,7 @@ case class RefreshMaterializedViewCommand(
             requireCommittedCut = requireCommittedCut,
             replayFromCommittedCut = mixedPinnedCdf
           )
+          verifyUpstreamCut(pending)
           if (preparedSourceAdvance.nonEmpty)
             changeFeedSources.find(s => !verifiedLookups.contains(s)).foreach { source =>
               throw new IllegalStateException(

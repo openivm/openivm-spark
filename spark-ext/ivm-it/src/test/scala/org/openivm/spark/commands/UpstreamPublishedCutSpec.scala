@@ -53,6 +53,53 @@ class UpstreamPublishedCutSpec extends IvmParitySpecBase("upstream-published-cut
     assertMvCorrect(dep, expected)
   }
 
+  private def raceAfterGate(p: String, restoreAfterCollect: Boolean): Unit = {
+    val (up, dep, expected) = chain(p)
+    val published           = meta(up).lastVersion
+    sql(s"INSERT INTO ${p}_src VALUES (4,40)")
+    refreshMv(up)
+    val cut     = meta(up).lastVersion
+    val before  = meta(dep)
+    val cursors = CdfWatermarkCatalog.getAll(spark, dep, before.sourceTables)
+    var fired   = false
+    var rolled  = false
+    def restore(): Unit = if (restoreAfterCollect && !rolled) {
+      rolled = true
+      external.sql(s"RESTORE TABLE delta.`${meta(up).location}` TO VERSION AS OF $cut")
+    }
+    val refused = Try(CommandConcurrencyInjection.withBeforeRefreshApply {
+      if (!fired) { fired = true; foreignAppend(meta(up).location) }
+    } {
+      CommandConcurrencyInjection.withAfterRefreshCollect(restore())(refreshMv(dep))
+    })
+    assert(fired)
+    // A refusal at collection precedes the hook; the upstream still ends restored to its cut.
+    restore()
+    assert(refused.failed.toOption.exists(_.getMessage.contains("unpublished changes")), refused)
+    assert(meta(dep).lastVersion == before.lastVersion && meta(dep).changeWatermarks == before.changeWatermarks)
+    assert(CdfWatermarkCatalog.getAll(spark, dep, before.sourceTables) == cursors)
+    assertMvCorrect(
+      dep,
+      s"SELECT k, COUNT(*) AS n, SUM(v) AS s FROM delta.`${meta(up).location}` VERSION AS OF $published GROUP BY k"
+    )
+    if (restoreAfterCollect) {
+      refreshMv(dep)
+      assertMvCorrect(dep, expected)
+    } else {
+      refreshMv(up)
+      refreshMv(dep)
+      assertMvCorrect(dep, expected)
+    }
+  }
+
+  it("refuses an upstream append made after admission and before collection") {
+    raceAfterGate("upc_g", restoreAfterCollect = false)
+  }
+
+  it("refuses the collected foreign cut even when the upstream is restored after collection") {
+    raceAfterGate("upc_r", restoreAfterCollect = true)
+  }
+
   it("reads an upstream compacted after its published cut") {
     val (up, dep, expected) = chain("upc_o")
     sql("INSERT INTO upc_o_src VALUES (1,12),(5,50)")
