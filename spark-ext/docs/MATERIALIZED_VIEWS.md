@@ -590,8 +590,10 @@ The metadata write is the commit point. On a failure before it, the old
 definition remains authoritative. If the driver stops during the swap, the
 next `CREATE OR REPLACE`, `REFRESH` or `DROP` uses the journal to restore the
 old registrations before that point or finish installing the new registrations
-after it. The old data is retired only after installation. A failure after
-the commit does not roll the published definition back.
+after it. While the swap is still running, such a command on another driver
+that shares the state root fails after five seconds instead. The old data is
+retired only after installation. A failure after the commit does not roll the
+published definition back.
 
 A redefinition is rejected, before anything is touched, when other materialized
 views or streaming tables read the view, under its name or through another

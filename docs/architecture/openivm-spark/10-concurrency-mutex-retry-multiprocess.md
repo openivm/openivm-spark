@@ -588,10 +588,12 @@ reverse-index write and keeps it until that cleanup ends: publication or rollbac
 promotion's commit or rollback, or the DROP's last delete. A command of the same name on another
 driver waits five seconds and then fails before it writes anything. So a replacement's old-source
 cleanup never deletes a newer load's edge, a second preparation never replaces a running load's
-edge, and a DROP never deletes the plain entry a later CREATE wrote. Commands of one driver share
-the lock, since they are already serialized by name there. Prunes, DML interception and ordinary
-refreshes never take it, and views of other names are unaffected. Same-named views of different
-databases share the lock.
+edge, and a DROP never deletes the plain entry a later CREATE wrote. A `CREATE OR REPLACE`,
+`REFRESH` or `DROP` that recovers an interrupted replacement from its journal holds the lock while
+it restores or finishes the swap, so it fails instead of recovering a swap that is still running on
+another driver. Commands of one driver share the lock, since they are already serialized by name
+there. Prunes, DML interception and other refreshes never take it, and views of other names are
+unaffected. Same-named views of different databases share the lock.
 
 After selecting deletion candidates, write and runtime-empty refreshes and unconsumed-parent
 cleanup re-read each source's edges and its readers' current metadata. Every registered

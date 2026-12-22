@@ -360,7 +360,24 @@ private[spark] object MaterializedViewReplacement {
       .find(_.properties.get(JournalKey).exists(journal => decode(journal).name == qualified))
   }
 
-  private def restore(spark: SparkSession, meta: MvMetadata): MvMetadata = {
+  /** Recovers a journaled swap under the view's lifecycle lease. The view's locks serialize commands only within one
+    * driver, and a swap still running on another driver holds the lease until it publishes or rolls back. Recovering
+    * beside that swap would restore or finish a generation it is still publishing, so this fails after five seconds
+    * instead. The swap may end meanwhile, so the journal is read again under the lease.
+    */
+  private def restore(spark: SparkSession, found: MvMetadata): MvMetadata =
+    MvCatalog.withLifecycle(spark, found.name) {
+      MvCatalog.lookupStored(spark, found.name) match {
+        case Some(meta) if meta.properties.contains(JournalKey) => restoreJournal(spark, meta)
+        case Some(meta)                                         => meta
+        case None =>
+          throw new IllegalStateException(
+            s"Materialized view ${sqlIdent(found.name)} was dropped by another driver during its recovery"
+          )
+      }
+    }
+
+  private def restoreJournal(spark: SparkSession, meta: MvMetadata): MvMetadata = {
     val journal   = decode(meta.properties(JournalKey))
     val catalog   = spark.sessionState.catalog
     val fenced    = journal.previous.nonEmpty
