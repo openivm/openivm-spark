@@ -173,7 +173,8 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       | SELECT *,ROW_NUMBER() OVER(PARTITION BY slot ORDER BY ts DESC,item) rn FROM sw_bids
       |), matches AS (
       | SELECT b.slot,b.item,r.category,ROW_NUMBER() OVER(PARTITION BY b.slot ORDER BY r.since DESC,r.category) rn
-      | FROM bids b LEFT JOIN sw_rates r ON b.item=r.item AND b.ts>=r.since AND b.ts<COALESCE(r.until,100)
+      | FROM bids b LEFT JOIN (SELECT * FROM sw_rates WHERE category>=0) r
+      |   ON b.item=r.item AND b.ts>=r.since AND b.ts<COALESCE(r.until,100)
       | WHERE b.rn=1
       |), tags AS (
       | SELECT *,ROW_NUMBER() OVER(PARTITION BY category ORDER BY rev DESC,team) rn FROM sw_tags
@@ -189,7 +190,10 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     sql(s"CREATE MATERIALIZED VIEW sw_prices $strict AS $query")
     val child = "SELECT id,team FROM sw_prices WHERE item_name IS NOT NULL"
     sql(s"CREATE MATERIALIZED VIEW sw_price_copy $strict AS $child")
-    sql("UPDATE sw_rates SET category=3 WHERE item=1")
+    // The later rate no longer passes the lookup filter. The unchanged bid
+    // must pick the replacement despite its earlier effective date.
+    sql("UPDATE sw_rates SET category=-1 WHERE item=1")
+    sql("INSERT INTO sw_rates VALUES (1,-1,NULL,3)")
     refresh("sw_prices", query, "id <> '1'", windows = 5)
     refreshMv("sw_price_copy")
     assertMvCorrect("sw_price_copy", child)

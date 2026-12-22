@@ -1069,14 +1069,15 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
     // A derived lookup can invalidate its own domain while replaying (e.g.
     // a projected constant join key). Keep those proofs on the original path.
-    private def directLookup(node: LogicalPlan): Boolean =
+    private def directLookup(node: LogicalPlan, filters: Boolean = false): Boolean =
       sources.containsKey(node) || (node match {
-        case a: SubqueryAlias => directLookup(a.child)
+        case a: SubqueryAlias                               => directLookup(a.child, filters)
+        case f: Filter if filters && safeProbe(f.condition) => directLookup(f.child, filters)
         case p: Project =>
           p.outputSet.size == p.output.size && p.projectList.forall {
             case _: Attribute | Alias(_: Attribute, _) => true
             case _                                     => false
-          } && directLookup(p.child)
+          } && directLookup(p.child, filters)
         case _ => false
       })
 
@@ -1894,12 +1895,15 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               ) && sourceRows(j.right, pair.right)
               val windowJoin = refreshType == RefreshTypeCode.WindowPartition
               val direct     = windowJoin || (strictLookup && j.joinType == LeftOuter)
-              val extreme    = if (windowJoin && j.joinType == LeftOuter) rankLookup(j.right) else None
+              // A source-side filter stays on the pinned lookup scan. The
+              // original LEFT JOIN already restricts it to the selected rows.
+              val filtered = windowJoin && j.joinType == LeftOuter && complete && linked.contains(-1)
+              val extreme  = if (windowJoin && j.joinType == LeftOuter) rankLookup(j.right) else None
               val joined =
                 if (extreme.nonEmpty) j.copy(left = selected, right = extreme.get)
                 else if (
                   (joinedPaths && j.joinType == Inner && sourceRows(j.right, j.right.output)) ||
-                  (windowJoin && membership) || (direct && directLookup(j.right))
+                  (windowJoin && membership) || (direct && directLookup(j.right, filters = filtered))
                 ) {
                   // Original join predicates already restrict the lookup to the bounded prefix.
                   // Avoid a second semi join and materializing the same prefix twice.
