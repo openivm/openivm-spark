@@ -257,16 +257,18 @@ class StrictDistinctUnionCdfSpec extends IvmParitySpecBase("strict-distinct-unio
       meta.properties should contain key (WindowPartitionKeys.SettingsKey)
       sql("INSERT INTO sdu_promo_b VALUES (2,TIMESTAMP '2026-01-03 00:30:00Z','late')")
       MvCommandHelper.withSessionConf(spark, Map(zone -> "America/Los_Angeles")) {
-        guarded(view).getAs[String]("outcome") shouldBe "incremental_executed"
+        val receipt = guarded(view)
+        (receipt.getAs[String]("outcome"), receipt.getAs[String]("reason")) shouldBe
+          (("full_refresh_executed", "sql_settings_changed"))
         assertMvCorrect(view, body)
       }
-      meta.properties.get(WindowPartitionKeys.SettingsKey) shouldBe None
+      meta.properties should contain key (WindowPartitionKeys.SettingsKey)
       sql(s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY INCREMENTAL STRICT")
       def append(i: Int): Unit =
         tables.foreach(t => sql(s"INSERT INTO $t VALUES ($i,TIMESTAMP '2026-01-05 12:00:00Z','other')"))
       append(3)
       val before = cut
-      intercept[WindowPartitionKeys.Unproven](guarded(view)).getMessage should include("Missing grouped SQL settings")
+      intercept[WindowPartitionKeys.Unproven](guarded(view)).getMessage should include("spark.sql.session.timeZone")
       cut shouldBe before
 
       sql(s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY FULL")
