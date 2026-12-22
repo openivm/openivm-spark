@@ -25,13 +25,13 @@ class StreamingCreationWitnessCdfSpec extends IvmParitySpecBase("stream-creation
   private def createSource(name: String): Unit =
     sql(s"CREATE TABLE ${name}_source USING DELTA AS SELECT 1 AS id").collect()
 
-  private def interrupt(name: String, bound: Boolean): StreamingTableTarget = {
-    val hook: Seq[String] => Unit = _ => throw new IllegalStateException("injected first CREATE interruption")
+  private def interrupt(name: String, bound: Boolean, statement: Option[String] = None): StreamingTableTarget = {
+    val hook: Seq[String] => Unit = _ => throw new IllegalStateException("injected CREATE interruption")
     if (bound) StreamingTableMetadata.setAfterTargetBoundHookForTesting(hook)
     else StreamingTableMetadata.setAfterTargetCreatedHookForTesting(hook)
     try {
-      val error = intercept[Exception](sql(declaration(name)).collect())
-      error.getMessage should include("injected first CREATE interruption")
+      val error = intercept[Exception](sql(statement.getOrElse(declaration(name))).collect())
+      error.getMessage should include("injected CREATE interruption")
     } finally {
       StreamingTableMetadata.setAfterTargetCreatedHookForTesting(_ => ())
       StreamingTableMetadata.setAfterTargetBoundHookForTesting(_ => ())
@@ -108,6 +108,79 @@ class StreamingCreationWitnessCdfSpec extends IvmParitySpecBase("stream-creation
       sql(s"DROP STREAMING TABLE $name").collect()
       spark.catalog.tableExists(child) shouldBe false
       spark.catalog.tableExists(name) shouldBe false
+    }
+  }
+
+  Seq(false, true).foreach { bound =>
+    it(s"retains the staged rebuild lookup baseline across an append ${if (bound) "after" else "before"} binding") {
+      val name = if (bound) "scw_dim_bound" else "scw_dim_new"
+      val dim  = s"${name}_dim"
+      createSource(name)
+      sql(s"INSERT INTO ${name}_source VALUES (2)").collect()
+      sql(s"CREATE TABLE $dim USING DELTA AS SELECT 1 AS id").collect()
+      drain(name, declaration(name))
+      val rebuild = s"CREATE STREAMING TABLE $name OPTIONS ('onQueryChange'='rebuild') " +
+        s"TBLPROPERTIES ('delta.enableChangeDataFeed'='true') AS SELECT e.id FROM STREAM(${name}_source) " +
+        s"WITH ('changeFeedMode'='cdf') e JOIN $dim WITH ('changeFeedMode'='log','skipChangeCommits'='true') d " +
+        "ON e.id = d.id"
+      val next   = interrupt(name, bound, Some(rebuild))
+      val intent = StreamingTableMetadata.pendingResetIntent(spark, next).get
+      val file =
+        new Path(next.dataPath, s"_openivm-pending-rebuild-${StreamingTableMetadata.resetBinding(intent)}.json")
+      val fs     = file.getFileSystem(spark.sessionState.newHadoopConf())
+      val staged = StreamingTableMetadata.parseManifest(StreamingTableMetadata.readText(fs, file), name)
+      staged.lookupVersions should have size 1
+      sql(s"INSERT INTO $dim VALUES (2)").collect()
+      drain(name, rebuild)
+      val live = StreamingTableMetadata.readOwnedManifest(spark, Seq(name))
+      live.lookupVersions shouldBe staged.lookupVersions
+      live.target.deltaTableId shouldBe next.deltaTableId
+      StreamingTableMetadata.pendingResetIntent(spark, next) shouldBe None
+      fs.exists(file) shouldBe false
+      assertMvCorrect(name, "SELECT 1 AS id UNION ALL SELECT 2 AS id")
+    }
+
+    it(s"keeps an interrupted rebuild distinct from first CREATE ${if (bound) "after" else "before"} binding") {
+      val name = if (bound) "scw_reset_bound" else "scw_reset_new"
+      createSource(name)
+      drain(name, declaration(name))
+      val original = StreamingTableMetadata.resolveDeltaTarget(spark, Seq(name), requireTableIdMarker = true)
+      val rebuild = declaration(name)
+        .replace(" TBLPROPERTIES", " OPTIONS ('onQueryChange'='rebuild') TBLPROPERTIES")
+        .replace("SELECT id FROM", "SELECT id + 10 AS id FROM")
+      val next   = interrupt(name, bound, Some(rebuild))
+      val intent = StreamingTableMetadata.pendingResetIntent(spark, next).get
+      intent.oldDeltaTableId shouldBe original.deltaTableId
+      intent.replacementTableId shouldBe Some(next.tableId)
+      val fs      = pending(next).getFileSystem(spark.sessionState.newHadoopConf())
+      val version = DeltaLog.forTable(spark, new Path(next.dataPath)).update().version
+      val before  = markers(next)
+      if (bound) {
+        val staged =
+          new Path(next.dataPath, s"_openivm-pending-rebuild-${StreamingTableMetadata.resetBinding(intent)}.json")
+        fs.rename(staged, pending(next)) shouldBe true
+        intercept[AnalysisException](sql(rebuild).collect()).getMessage should include(
+          "missing or mismatched pending definition"
+        )
+        fs.rename(pending(next), staged) shouldBe true
+      } else {
+        val copies = Seq(
+          StreamingTableMetadata.resetIntentPath(spark, original),
+          StreamingTableMetadata.resetIndexPath(spark, original.identity)
+        )
+        copies.foreach(path => fs.rename(path, path.suffix(".held")) shouldBe true)
+        assertRefused(name, next, rebuild)
+        copies.foreach(path => fs.rename(path.suffix(".held"), path) shouldBe true)
+      }
+      markers(next) shouldBe before
+      DeltaLog.forTable(spark, new Path(next.dataPath)).update().version shouldBe version
+      StreamingTableMetadata.pendingResetIntent(spark, next) shouldBe Some(intent)
+      restart(s"${name}_source", name)
+      sql(s"INSERT INTO ${name}_source VALUES (2), (2)").collect()
+      drain(name, rebuild)
+      StreamingTableMetadata.resolveDeltaTarget(spark, Seq(name), requireTableIdMarker = true) shouldBe next
+      StreamingTableMetadata.pendingResetIntent(spark, next) shouldBe None
+      assertMvCorrect(name, s"SELECT id + 10 AS id FROM ${name}_source")
     }
   }
 

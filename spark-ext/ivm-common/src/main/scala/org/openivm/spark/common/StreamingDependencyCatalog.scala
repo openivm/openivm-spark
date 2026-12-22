@@ -121,6 +121,16 @@ object StreamingDependencyCatalog {
   def lookup(spark: SparkSession, identity: String): Option[StreamingDependencyTarget] =
     if (!exists(spark)) None else readTarget(open(spark), identity)
 
+  private[spark] def targetPaths(spark: SparkSession): Vector[(String, String)] = {
+    if (!exists(spark)) return Vector.empty
+    val paths = Vector.newBuilder[(String, String)]
+    open(spark).foreachPrefix(TargetsCf, Array.emptyByteArray) { (key, value) =>
+      val identity = RocksDBCodec.fromUtf8(key)
+      paths += identity -> decodeTarget(identity, value).dataPath
+    }
+    paths.result()
+  }
+
   def directChildren(spark: SparkSession, parentIdentity: String): Seq[StreamingDependencyTarget] = {
     if (!exists(spark)) return Seq.empty
     val db     = open(spark)
@@ -220,12 +230,14 @@ object StreamingDependencyCatalog {
     )
 
   private def readTarget(db: OpenIvmRocksDB, identity: String): Option[StreamingDependencyTarget] =
-    db.get(TargetsCf, RocksDBCodec.utf8(identity)).map { bytes =>
-      val target = parseTarget(RocksDBCodec.fromUtf8(bytes), identity)
-      if (target.identity != identity)
-        invalid(s"Streaming dependency target '$identity' contains identity '${target.identity}'")
-      target
-    }
+    db.get(TargetsCf, RocksDBCodec.utf8(identity)).map(decodeTarget(identity, _))
+
+  private def decodeTarget(identity: String, bytes: Array[Byte]): StreamingDependencyTarget = {
+    val target = parseTarget(RocksDBCodec.fromUtf8(bytes), identity)
+    if (target.identity != identity)
+      invalid(s"Streaming dependency target '$identity' contains identity '${target.identity}'")
+    target
+  }
 
   private def childKey(parentIdentity: String, childIdentity: String): Array[Byte] =
     RocksDBCodec.compositeKey(Seq(RocksDBCodec.utf8(parentIdentity), RocksDBCodec.utf8(childIdentity)))
