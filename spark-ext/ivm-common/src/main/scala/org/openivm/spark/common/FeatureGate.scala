@@ -60,6 +60,24 @@ object FeatureGate {
   val StateSyncAsyncEnabledKey: String           = "spark.openivm.stateSync.async.enabled"
   val StateSyncCheckpointReuseEnabledKey: String = "spark.openivm.stateSync.checkpointReuse.enabled"
 
+  /** Consecutive failed asynchronous backup passes before the retry loop parks. Parked requests
+    * stay pending: the next asynchronous request or the session-end drain publishes them.
+    */
+  val StateSyncAsyncRetryMaxAttemptsKey: String  = "spark.openivm.stateSync.async.retry.maxAttempts"
+  val StateSyncAsyncRetryMaxAttemptsDefault: Int = 8
+
+  /** Delay before the first retry of a failed asynchronous pass; it doubles up to the maximum. */
+  val StateSyncAsyncRetryBackoffKey: String        = "spark.openivm.stateSync.async.retry.backoff"
+  val StateSyncAsyncRetryBackoffDefault: String    = "1s"
+  val StateSyncAsyncRetryMaxBackoffKey: String     = "spark.openivm.stateSync.async.retry.maxBackoff"
+  val StateSyncAsyncRetryMaxBackoffDefault: String = "30s"
+
+  /** How long application end and JVM shutdown wait for pending asynchronous publications,
+    * retrying failed passes, before RocksDB closes.
+    */
+  val StateSyncDrainTimeoutKey: String     = "spark.openivm.stateSync.drainTimeout"
+  val StateSyncDrainTimeoutDefault: String = "120s"
+
   /** Number of newest published state-sync snapshot generations kept under [[StateSyncUriKey]];
     * older generations are deleted after each publish. Restore only reads the newest one. Minimum 2.
     */
@@ -453,7 +471,8 @@ object FeatureGate {
 
   /** Let an INCREMENTAL STRICT refresh recompute its view from one captured snapshot of every source when
     * the change rows of a source cannot be applied: its consumed version is missing, Delta no longer holds
-    * the range, a commit replaced its rows, or it is now a different physical Delta table. The view keeps
+    * the range, a commit replaced its rows, a column the view reads changed physical identity (dropped and
+    * added again), or it is now a different physical Delta table. The view keeps
     * its STRICT policy and the refresh reports `correctness_repair_executed`. Default OFF: such a refresh
     * fails. Every other reason for a recompute still fails a STRICT refresh.
     */
@@ -521,6 +540,28 @@ object FeatureGate {
       .getOption(StateSyncAsyncEnabledKey)
       .map(_.toBoolean)
       .getOrElse(boolConf(spark.sparkContext.getConf, StateSyncAsyncEnabledKey, default = true))
+
+  def stateSyncAsyncRetryMaxAttempts(spark: SparkSession): Int =
+    math.max(
+      1,
+      sessionConf(spark, StateSyncAsyncRetryMaxAttemptsKey).fold(StateSyncAsyncRetryMaxAttemptsDefault)(_.toInt)
+    )
+
+  def stateSyncAsyncRetryBackoffMs(spark: SparkSession): Long =
+    JavaUtils.timeStringAsMs(
+      sessionConf(spark, StateSyncAsyncRetryBackoffKey).getOrElse(StateSyncAsyncRetryBackoffDefault)
+    )
+
+  def stateSyncAsyncRetryMaxBackoffMs(spark: SparkSession): Long =
+    JavaUtils.timeStringAsMs(
+      sessionConf(spark, StateSyncAsyncRetryMaxBackoffKey).getOrElse(StateSyncAsyncRetryMaxBackoffDefault)
+    )
+
+  def stateSyncDrainTimeoutMs(spark: SparkSession): Long =
+    JavaUtils.timeStringAsMs(spark.sparkContext.getConf.get(StateSyncDrainTimeoutKey, StateSyncDrainTimeoutDefault))
+
+  private def sessionConf(spark: SparkSession, key: String): Option[String] =
+    spark.conf.getOption(key).orElse(spark.sparkContext.getConf.getOption(key)).map(_.trim).filter(_.nonEmpty)
 
   def stateSyncCheckpointReuseEnabled(spark: SparkSession): Boolean =
     boolConf(spark.sparkContext.getConf, StateSyncCheckpointReuseEnabledKey, default = false)

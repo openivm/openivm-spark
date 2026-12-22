@@ -21,7 +21,7 @@ import org.apache.spark.sql.delta.DeltaLog
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.connector.read.streaming.SparkDataStream
 import org.apache.spark.sql.streaming.{OutputMode, Trigger}
-import org.apache.spark.sql.types.{DataType, Metadata, StructType}
+import org.apache.spark.sql.types.{DataType, Metadata, StructField, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 import java.nio.charset.StandardCharsets
@@ -29,8 +29,12 @@ import java.security.MessageDigest
 import java.util.IdentityHashMap
 import java.util.Locale
 import java.util.regex.Pattern
+import org.openivm.spark.common.SourceColumns
+
+import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
 import scala.jdk.CollectionConverters._
+import scala.util.Try
 
 private[streaming] sealed trait CompatibleStreamingPlan {
   def output: Seq[Attribute]
@@ -212,7 +216,10 @@ final case class StreamingTableDefinition(
     sourceIdentities: Seq[String],
     legacyFingerprints: Set[String] = Set.empty,
     lookupVersions: Map[String, Long] = Map.empty,
-    inputScopeDigest: Option[String] = None
+    inputScopeDigest: Option[String] = None,
+    readSignature: Option[String] = None,
+    sourceReads: Map[Int, Set[String]] = Map.empty,
+    inputReadScopeDigest: Option[String] = None
 ) {
 
   def hasSameSemantics(other: StreamingTableDefinition): Boolean = fingerprint == other.fingerprint
@@ -357,8 +364,8 @@ object StreamingTableDefinition {
   ): StreamingTableDefinition = {
     // Expanded views have multiple physical occurrences per declaration. Their options
     // are already bound to each analyzed leaf, not zipped with the next STREAM marker.
-    val sources  = collectSources(spark, sourceDeclaration.getOrElse(spec.query), analyzed)
-    val semantic = Mapper.createObjectNode()
+    val (sources, outputs) = collectSources(spark, sourceDeclaration.getOrElse(spec.query), analyzed)
+    val semantic           = Mapper.createObjectNode()
     semantic.put("formatVersion", FormatVersion)
     semantic.put("targetIdentity", targetIdentity)
     semantic.put(
@@ -459,6 +466,7 @@ object StreamingTableDefinition {
       else Map.empty[String, Long]
     val semanticJson    = Mapper.writeValueAsString(semantic)
     val operationalJson = Mapper.writeValueAsString(operational)
+    val used            = StreamingReadColumns.used(analyzed)
     StreamingTableDefinition(
       formatVersion = FormatVersion,
       fingerprint = sha256(semanticJson),
@@ -469,9 +477,73 @@ object StreamingTableDefinition {
       sources = sources,
       sourcePaths = sources.flatMap(_.deltaPath).distinct,
       sourceIdentities = sources.map(_.identity).distinct,
-      lookupVersions = lookupVersions
+      lookupVersions = lookupVersions,
+      readSignature = readSignature(spark, analyzed, used, sources, outputs),
+      sourceReads = sources
+        .zip(outputs)
+        .collect {
+          case (source, output) if source.isStreaming =>
+            source.occurrence -> output.filter(attribute => used(attribute.exprId)).map(_.name).toSet
+        }
+        .toMap
     )
   }
+
+  /** What a stream depends on of its sources (#297): its plan, output and the source columns it reads, without columns
+    * it does not read or column comments. Persisted beside the fingerprint, it shows a drifted definition still
+    * computes the same rows. Delta itself refuses to resume a stream it reads natively across a renamed or dropped
+    * column, so for such a source the identity of every column is recorded as well.
+    */
+  private def readSignature(
+      spark: SparkSession,
+      analyzed: LogicalPlan,
+      ids: Set[ExprId],
+      sources: Seq[StreamingSourceDefinition],
+      outputs: Seq[Seq[Attribute]]
+  ): Option[String] = {
+    StreamingDefinitionDrift
+      .withoutRelationOutputs(structuralPlan(StreamingReadColumns.normalized(analyzed, ids)))
+      .map { plan =>
+        val schemas = mutable.HashMap.empty[String, Option[StructType]]
+        def table(path: String): Option[StructType] =
+          schemas.getOrElseUpdate(path, Try(DeltaLog.forTable(spark, new Path(path)).update().schema).toOption)
+        val signed = Mapper.createObjectNode()
+        signed.put("v", 1)
+        signed.put("plan", sha256(plan))
+        signed.put("output", schemaSignature(SourceColumns.withoutComments(analyzed.schema)))
+        val nodes   = signed.putArray("sources")
+        val natives = Mapper.createObjectNode()
+        sources.zip(outputs).foreach { case (source, output) =>
+          val columns = if (source.isStreaming) output.filter(attribute => ids(attribute.exprId)) else output
+          val fields  = StructType(columns.map(a => StructField(a.name, a.dataType, a.nullable, a.metadata)))
+          val node    = nodes.addObject()
+          node.put("occurrence", source.occurrence)
+          node.put("columns", schemaSignature(SourceColumns.withoutComments(fields)))
+          val identity = node.putObject("identity")
+          val current  = source.deltaPath.flatMap(table)
+          current.foreach(schema =>
+            columns.foreach(a => schema.fields.find(_.name == a.name).foreach(f => identity.put(a.name, physical(f))))
+          )
+          if (
+            source.isStreaming && source.provider == "delta" && !source.semanticOptions.contains(StreamingRawDelta.Mode)
+          )
+            current.foreach { schema =>
+              val all = natives.putObject(source.occurrence.toString)
+              schema.fields.foreach(f => all.put(f.name, physical(f)))
+            }
+        }
+        val stored = Mapper.createObjectNode()
+        stored.put("v", 1)
+        stored.put("digest", sha256(Mapper.writeValueAsString(signed)))
+        stored.set[JsonNode]("columns", natives)
+        Mapper.writeValueAsString(stored)
+      }
+  }
+
+  private def physical(field: StructField): String =
+    if (field.metadata.contains("delta.columnMapping.physicalName"))
+      field.metadata.getString("delta.columnMapping.physicalName")
+    else ""
 
   private[streaming] def lookups(plan: LogicalPlan): Seq[StreamingDeltaLookup] =
     allPlans(plan).collect {
@@ -675,7 +747,7 @@ object StreamingTableDefinition {
       spark: SparkSession,
       declaration: LogicalPlan,
       analyzed: LogicalPlan
-  ): Seq[StreamingSourceDefinition] = {
+  ): (Seq[StreamingSourceDefinition], Seq[Seq[Attribute]]) = {
     val declared = allPlans(declaration).collect {
       case relation: UnresolvedRelation if relation.isStreaming =>
         DeclaredSource(
@@ -686,7 +758,7 @@ object StreamingTableDefinition {
           )
         )
     }
-    val resolved = allPlans(analyzed).flatMap { plan =>
+    val located = allPlans(analyzed).flatMap { plan =>
       StreamingPlanCompatibility
         .extract(plan)
         .map {
@@ -758,7 +830,9 @@ object StreamingTableDefinition {
             case _ => None
           }
         }
+        .map(_ -> plan.output)
     }
+    val resolved          = located.map(_._1)
     val resolvedStreaming = resolved.filter(_.isStreaming)
     if (analyzed.isStreaming && resolvedStreaming.isEmpty)
       StreamingTableErrors.invalid(
@@ -772,7 +846,7 @@ object StreamingTableDefinition {
       )
 
     var declaredIndex = 0
-    resolved.zipWithIndex.map { case (seed, occurrence) =>
+    val definitions = resolved.zipWithIndex.map { case (seed, occurrence) =>
       val declaredOptions =
         if (seed.isStreaming && declaredIndex < declared.size) {
           val options = declared(declaredIndex).options
@@ -801,6 +875,7 @@ object StreamingTableDefinition {
         deltaTableId = seed.deltaTableId
       )
     }
+    definitions -> located.map(_._2)
   }
 
   private def sourceFromTable(

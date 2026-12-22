@@ -1,5 +1,6 @@
 package org.openivm.spark.common
 
+import org.apache.spark.sql.delta.actions.Metadata
 import org.apache.spark.sql.functions.{col, current_timestamp, lit, when}
 import org.apache.spark.sql.types.{ArrayType, DataType, IntegerType, MapType, StructType, TimestampType}
 import org.apache.spark.sql.{DataFrame, SparkSession}
@@ -13,10 +14,16 @@ object SourceVersionDelta {
 
   private val log = LoggerFactory.getLogger(getClass)
 
+  /** The schema of `batch.baseTable` at its start version. Both endpoints must give the columns in `read` the
+    * structure they have in `expectedSchema`; columns nothing reads and comments may differ. A source whose read
+    * columns are unknown must keep the structure of every column. With known read columns, only the columns both
+    * endpoints share are returned, so a bag diff or change feed of them reads at either version.
+    */
   def validate(
       spark: SparkSession,
       batch: SourceVersionChangeBatch,
-      expectedSchema: StructType
+      expectedSchema: StructType,
+      read: Option[Set[String]] = None
   ): StructType = {
     val latest = DeltaTableVersion.requireLatest(spark, batch.baseTable)
     if (batch.startVersionInclusive < 0L || batch.endVersionInclusive < 0L)
@@ -34,29 +41,44 @@ object SourceVersionDelta {
 
     val oldSchema = schemaAt(spark, batch.baseTable, batch.startVersionInclusive)
     val newSchema = schemaAt(spark, batch.baseTable, batch.endVersionInclusive)
-    if (oldSchema != newSchema)
+    if (!MvCatalog.sameReadStructure(oldSchema, newSchema, read))
       throw new IllegalStateException(
         s"Delta source '${batch.baseTable}' changes schema between versions " +
           s"${batch.startVersionInclusive} and ${batch.endVersionInclusive}; " +
           "source repinning requires identical endpoint schemas"
       )
-    if (oldSchema != expectedSchema)
+    if (!MvCatalog.sameReadStructure(oldSchema, expectedSchema, read))
       throw new IllegalStateException(
         s"Delta source '${batch.baseTable}' snapshot schema does not match the materialized view's persisted schema"
       )
-    oldSchema
+    if (read.isEmpty) oldSchema
+    else StructType(oldSchema.fields.filter(field => newSchema.fieldNames.contains(field.name)))
   }
 
+  /** The schema `source` had at `version`, from its Delta log. A Delta 3.2 time-travel table read keeps the live
+    * schema. A public MV projection keeps its own read.
+    */
   def schemaAt(spark: SparkSession, source: String, version: Long): StructType =
-    snapshot(spark, source, version).schema
+    DeltaTableVersion
+      .registeredDeltaLogOption(spark, source)
+      .fold(snapshot(spark, source, version).schema)(log => DeltaTableVersion.schemaAt(spark, log, version))
 
   def registerSourceDeltaView(
       spark: SparkSession,
       batch: SourceVersionChangeBatch,
-      sourceSchema: StructType
+      sourceSchema: StructType,
+      read: Option[Set[String]] = None
   ): String = {
-    validate(spark, batch, sourceSchema)
-    if (CdfChangePropagation.tableHasCdf(spark, batch.baseTable)) {
+    validate(spark, batch, sourceSchema, read)
+    // The bounded CDF has no rows for the values a dropped and re-added column now reads. A column no view reads
+    // keeps the bounded CDF.
+    val remapped = remappedColumns(spark, batch).filter(name => read.forall(_.exists(_.equalsIgnoreCase(name))))
+    if (remapped.nonEmpty)
+      log.info(
+        s"[openivm-mv] '${batch.baseTable}' columns ${remapped.toSeq.sorted.mkString(", ")} changed physical " +
+          s"identity in ${batch.startVersionInclusive}->${batch.endVersionInclusive}; using exact EXCEPT ALL bag diff"
+      )
+    if (remapped.isEmpty && CdfChangePropagation.tableHasCdf(spark, batch.baseTable)) {
       try registerCdfView(spark, batch, sourceSchema)
       catch {
         case NonFatal(cdfError) if supportsBagDiff(sourceSchema) =>
@@ -77,6 +99,13 @@ object SourceVersionDelta {
       }
     } else if (supportsBagDiff(sourceSchema)) {
       registerBagDiffView(spark, batch, sourceSchema)
+    } else if (remapped.nonEmpty) {
+      throw new IllegalStateException(
+        s"Cannot advance '${batch.baseTable}' from version ${batch.startVersionInclusive} to " +
+          s"${batch.endVersionInclusive}: columns ${remapped.toSeq.sorted.mkString(", ")} changed physical identity, " +
+          "so its bounded CDF does not describe their values, and the source schema contains MapType, which Spark " +
+          "cannot compare with EXCEPT ALL for an exact bag diff"
+      )
     } else {
       throw new IllegalStateException(
         s"Cannot advance '${batch.baseTable}' from version ${batch.startVersionInclusive} to " +
@@ -85,6 +114,27 @@ object SourceVersionDelta {
       )
     }
   }
+
+  // Only a metadata commit can change a column's physical identity. An unreadable log keeps the CDF read and
+  // its exact bag-diff fallback.
+  private def remappedColumns(spark: SparkSession, batch: SourceVersionChangeBatch): Set[String] =
+    if (batch.startVersionInclusive >= batch.endVersionInclusive) Set.empty
+    else
+      DeltaTableVersion.deltaLogOption(spark, batch.baseTable).fold(Set.empty[String]) { deltaLog =>
+        try {
+          val changes = deltaLog
+            .getChanges(batch.startVersionInclusive + 1L, failOnDataLoss = false)
+            .takeWhile(_._1 <= batch.endVersionInclusive)
+            .flatMap(_._2.collect { case metadata: Metadata => metadata })
+            .toVector
+          if (changes.isEmpty) Set.empty
+          else
+            SourceColumnIdentity.changed(
+              deltaLog.getSnapshotAt(batch.startVersionInclusive).metadata.schema,
+              changes.last.schema
+            )
+        } catch { case NonFatal(_) => Set.empty }
+      }
 
   def buildBagDiffSql(batch: SourceVersionChangeBatch, sourceSchema: StructType): String = {
     val source    = quoteMultipart(batch.baseTable)

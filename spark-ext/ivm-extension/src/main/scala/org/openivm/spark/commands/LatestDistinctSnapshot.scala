@@ -157,13 +157,14 @@ private[commands] object LatestDistinctSnapshot {
             throw new IllegalStateException(s"Latest-distinct key $column did not reach the driver as bytes")
           case (_, other) => op(column, lit(other))
         }
-      def winner(rows: DataFrame): Option[Row] =
-        rows
+      def winner(rows: DataFrame, prior: Boolean = false): Option[Row] = {
+        val selected = rows
           .where(part.isNotNull)
           .orderBy(part.desc, seq.desc)
           .select(exact(part, partType), exact(seq, seqType))
-          .take(1)
-          .headOption
+        if (prior && input.agedPrior.nonEmpty) input.priorRows(selected.limit(1)).collect().headOption
+        else selected.take(1).headOption
+      }
       def visible(rows: DataFrame, key: Option[Row]): DataFrame = {
         val atKey = key match {
           // The original equality join never matches NULL, even if MAX(sequence) was NULL.
@@ -192,7 +193,7 @@ private[commands] object LatestDistinctSnapshot {
         if (range.isNullAt(0) || !current.where(compare(part, partType, range(1))(_ > _)).isEmpty) None
         else {
           val touched = compare(part, partType, range(0))(_ >= _)
-          val old     = winner(input.before.initialRows(input.spark, raw).where(touched))
+          val old     = winner(input.before.initialRows(input.spark, raw).where(touched), prior = true)
           val next    = winner(current.where(touched))
           if (old == next && old.isEmpty) None else Some((touched, old, next))
         }
@@ -202,27 +203,30 @@ private[commands] object LatestDistinctSnapshot {
       // Refuse before the caller guards or writes the target, whatever reader produced the rows.
       if (input.checkOutput && decision.nonEmpty) requireReadableCascade(stored, visible(current, winner(current)))
       Some(
-        Update(
+        input.prepared(
           "latest_distinct_snapshot",
-          () =>
-            decision.foreach { case (touched, old, next) =>
-              if (old != next) {
-                // When the last winning row disappears, look up its predecessor.
-                val now = next.orElse(winner(current.where(!touched)))
-                applyDelta(stored, visible(current, now))
-              } else {
-                val changed = visible(feed, next)
-                // Both sides use the same SELECT. Give the change keys fresh expression IDs.
-                val keys = changed.select(changed.columns.toSeq.map(name => col(quote(name)).as(name)): _*).persist()
-                try {
-                  if (!keys.isEmpty)
-                    applyDelta(
-                      UnionRepairKeys.restrict(stored, keys),
-                      UnionRepairKeys.restrict(visible(current, next), keys)
-                    )
-                } finally keys.unpersist()
+          () => {
+            val selected = decision
+            () =>
+              selected.foreach { case (touched, old, next) =>
+                if (old != next) {
+                  // When the last winning row disappears, look up its predecessor.
+                  val now = next.orElse(winner(current.where(!touched)))
+                  applyDelta(stored, visible(current, now))
+                } else {
+                  val changed = visible(feed, next)
+                  // Both sides use the same SELECT. Give the change keys fresh expression IDs.
+                  val keys = changed.select(changed.columns.toSeq.map(name => col(quote(name)).as(name)): _*).persist()
+                  try {
+                    if (!keys.isEmpty)
+                      applyDelta(
+                        UnionRepairKeys.restrict(stored, keys),
+                        UnionRepairKeys.restrict(visible(current, next), keys)
+                      )
+                  } finally keys.unpersist()
+                }
               }
-            }
+          }
         )
       )
     }

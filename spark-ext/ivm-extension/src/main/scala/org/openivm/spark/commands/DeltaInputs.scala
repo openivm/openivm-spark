@@ -2,18 +2,23 @@ package org.openivm.spark.commands
 
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import com.fasterxml.jackson.databind.node.ObjectNode
+import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
 import org.apache.spark.sql.catalyst.plans.logical._
-import org.apache.spark.sql.delta.{DeltaTable, Snapshot}
+import org.apache.spark.sql.delta.{DeltaLog, DeltaTable, Snapshot}
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.files.TahoeLogFileIndex
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.functions.lit
+import org.apache.spark.sql.types.StructType
 import org.openivm.spark.common._
 
+import java.io.FileNotFoundException
 import scala.jdk.CollectionConverters._
+import scala.util.Try
+import scala.util.control.NonFatal
 
 /** One subscription per physical input and MV, independent of the session's staging ledger. */
 private[commands] object DeltaInputs {
@@ -24,7 +29,39 @@ private[commands] object DeltaInputs {
 
   private val json = new ObjectMapper()
 
-  final case class Rule(policy: DeltaSourcePolicy, managed: Boolean, projection: Option[RetainedProjection]) {
+  private final class MissingDeltaInputHistoryException(message: String, cause: Throwable)
+      extends FileNotFoundException(message) {
+    initCause(cause)
+  }
+
+  private final case class MissingHistory(
+      view: String,
+      source: String,
+      mode: String,
+      start: Long,
+      end: Long,
+      cause: Throwable
+  ) extends RuntimeException(cause) {
+    private val detail = Option(cause.getMessage).getOrElse(cause.toString)
+    private val remedy =
+      if (CdfChangeAvailability.isRetentionRefusal(detail))
+        "Raise the input's delta.deletedFileRetentionDuration above the interval between refreshes and retry."
+      else "Restore the required Delta history and retry."
+    def failure(recovery: String): FileNotFoundException = new MissingDeltaInputHistoryException(
+      s"Delta input history is unavailable for materialized view '$view', input '$source', mode '$mode', " +
+        s"range ($start,$end]: ${detail.stripSuffix(".")}. $recovery " +
+        s"No source cursor or target rows were advanced. $remedy",
+      cause
+    )
+  }
+
+  /** How one input of a view is read. `read` holds the input columns the view's query reads, when known. */
+  final case class Rule(
+      policy: DeltaSourcePolicy,
+      managed: Boolean,
+      projection: Option[RetainedProjection],
+      read: Option[Set[String]] = None
+  ) {
     def columns: Seq[String] = projection.toSeq.flatMap(_.columns)
   }
 
@@ -99,6 +136,7 @@ private[commands] object DeltaInputs {
       .groupBy(_._1)
     require(declared.keySet.subsetOf(leaves.keySet), "Delta options cannot be attached to a CTE or unresolved relation")
     lazy val retained = projections(query)
+    val read          = SourceReadColumns.of(query)
     val resolved = sources.map { name =>
       val options = declared.getOrElse(name, Nil).map(_._2)
       require(
@@ -124,7 +162,11 @@ private[commands] object DeltaInputs {
         ),
         s"Source $name conflicts with Delta change metadata"
       )
-      (name, snapshot.metadata.id, Rule(policy, managed, if (policy.skip) Some(retained(name)) else None))
+      (
+        name,
+        snapshot.metadata.id,
+        Rule(policy, managed, if (policy.skip) Some(retained(name)) else None, read.get(name))
+      )
     }
     resolved.groupBy(_._2).values.foreach { same =>
       require(same.map(_._3.policy).distinct.size == 1, "Conflicting Delta source options on aliases of one table")
@@ -151,12 +193,15 @@ private[commands] object DeltaInputs {
   private val WinnerDecoder = "latest_distinct_cdf_decoder"
   private val RawWinner     = "bytes_v1"
 
+  // `legacy` is the source schema a recorded signature hashed whole, comments included, before signatures covered
+  // only the columns a view reads. It keeps a retained chain's identity until the chain restarts.
   private final case class Point(
       source: Source,
       rule: Rule,
       baseline: Long,
       head: Option[RetainedDeltaRows.Head],
-      rawWinner: Boolean = false
+      rawWinner: Boolean = false,
+      legacy: Option[StructType] = None
   ) {
     val name: String = source.name
     require(
@@ -169,7 +214,7 @@ private[commands] object DeltaInputs {
           name,
           source.dataPath,
           source.tableId,
-          source.schema.toDDL,
+          legacy.getOrElse(SourceColumns.withoutComments(SourceColumns.readOnly(source.schema, rule.read))).toDDL,
           rule.policy.mode,
           rule.policy.skip.toString,
           rule.managed.toString,
@@ -212,11 +257,15 @@ private[commands] object DeltaInputs {
                 source.version,
                 rule.policy.mode,
                 skip = true,
-                managed = rule.managed
+                managed = rule.managed,
+                readColumns = rule.read
               )
               require(replay.overwrites.isEmpty, "Retained input baseline predates the last reset")
               if (replay.accepted.isEmpty) seed
-              else seed.unionByName(projection.select(acceptedInserts(replay.read(spark, byteExact = rawWinner))))
+              else {
+                val changes = replay.read(spark, byteExact = rawWinner, collected = replay.agedFeed)
+                seed.unionByName(projection.select(acceptedInserts(changes)))
+              }
             }
           ClockedCdf.requireComplete(rows, expected)
         }
@@ -270,13 +319,14 @@ private[commands] object DeltaInputs {
 
   private def rulesFor(query: LogicalPlan, entries: Seq[JsonNode]): Map[String, Rule] = {
     lazy val retained = projections(query)
+    val read          = SourceReadColumns.of(query)
     entries.map { node =>
       val name = node.get("name").asText()
       require(node.path("skip_change_commits").isBoolean && node.path("managed").isBoolean)
       val policy =
         DeltaSourcePolicy(node.path("change_feed_mode").asText(), node.get("skip_change_commits").asBoolean())
       val projection = if (policy.skip) Some(retained(name)) else None
-      val rule       = Rule(policy, node.get("managed").asBoolean(), projection)
+      val rule       = Rule(policy, node.get("managed").asBoolean(), projection, read.get(name))
       require(
         !policy.skip || (node.path("retained_columns").isArray &&
           node.get("retained_columns").elements().asScala.map(_.asText()).toVector == rule.columns),
@@ -287,6 +337,7 @@ private[commands] object DeltaInputs {
   }
 
   private def point(
+      spark: SparkSession,
       view: String,
       source: Source,
       node: JsonNode,
@@ -328,18 +379,28 @@ private[commands] object DeltaInputs {
         "Unverified latest-distinct CDF history; cannot mix decoded and byte-exact input"
       )
     }
+    def signed(point: Point): Boolean =
+      node.path("source_signature").asText() == (if (marked) point.winnerSignature(view) else point.signature) &&
+        (!policy.skip || node.path("retained_scan").asText() == point.proof(view))
+    // A signature recorded before signatures covered only the read columns hashed the whole schema as it was at
+    // the cursor or, for a retained chain, at its baseline. Any other column or comment may have changed since.
+    lazy val recorded = Seq(source.version, result.baseline).distinct.iterator.flatMap { version =>
+      Try(DeltaTableVersion.schemaAt(spark, DeltaLog.forTable(spark, new Path(source.dataPath)), version)).toOption
+        .filter(schema => MvCatalog.sameReadStructure(schema, source.schema, rule.read))
+    }
+    val accepted =
+      (Iterator(result, result.copy(legacy = Some(source.schema))) ++ recorded.map(s => result.copy(legacy = Some(s))))
+        .find(signed)
     require(
-      result.baseline >= 0 && result.baseline <= source.version &&
-        node.path("source_signature").asText() == (if (marked) result.winnerSignature(view) else result.signature) &&
-        (if (policy.skip)
-           node.path("retained_scan").asText() == result.proof(view) && node.path("binding").asText() == "logical"
-         else node.path("binding").asText() == "exact"),
+      result.baseline >= 0 && result.baseline <= source.version && accepted.nonEmpty &&
+        node.path("binding").asText() == (if (policy.skip) "logical" else "exact"),
       "Delta input definition changed"
     )
-    result
+    accepted.get
   }
 
   private def vector(
+      spark: SparkSession,
       view: String,
       query: LogicalPlan,
       cut: Captured,
@@ -353,7 +414,7 @@ private[commands] object DeltaInputs {
       nodes.size == byName.size && byName.keySet == cut.versions.keySet && cut.sources.forall(_.tracked),
       "Delta input vector does not cover the defining query"
     )
-    cut.sources.map(source => point(view, source, byName(source.name), rules(source.name), winner, provenExact))
+    cut.sources.map(source => point(spark, view, source, byName(source.name), rules(source.name), winner, provenExact))
   }
 
   /** Whether an older engine advanced an exact latest-distinct CDF cursor past its snapshot
@@ -381,7 +442,7 @@ private[commands] object DeltaInputs {
           .plan(spark, expanded(query), meta.sourceTables)
           .flatMap(LatestDistinctSnapshot.textSource)
       else None
-    val points = vector(view, query, cut, nodes, winner)
+    val points = vector(spark, view, query, cut, nodes, winner)
     val rules  = points.map(p => p.name -> p.rule).toMap
     val scope  = DeltaInputPlan.batch(spark, meta.name, meta.querySql, query, cut, rules, Some(meta.properties))
     require(meta.properties.get(MvMetadata.DefinitionIdentityKey).contains(scope.digest), "Replay input scope changed")
@@ -439,13 +500,36 @@ private[commands] object DeltaInputs {
     val state = readCut(meta.properties(Property))
     val rules = rulesFor(query, state.get("sources").elements().asScala.toVector)
     val scope = DeltaInputPlan.batch(spark, meta.name, meta.querySql, query, cut, rules, Some(meta.properties))
+    if (state.path("definition").asText() != scope.digest) requireReadContracts(spark, state, cut, rules)
     require(
       state.path("definition").asText() == scope.digest &&
         meta.properties.get(MvMetadata.DefinitionIdentityKey).contains(scope.digest),
-      "Delta input query, schema, view, state ownership or subscription changed"
+      "Delta input query, schema, view, state ownership or subscription changed; " +
+        "DROP and recreate the materialized view to subscribe to its inputs again"
     )
     scope
   }
+
+  // The digest covers each input's physical schema, so a column mapping change also lands here.
+  // Name a commit that changed how an input is read before falling back to the generic refusal.
+  private def requireReadContracts(
+      spark: SparkSession,
+      state: JsonNode,
+      cut: Captured,
+      rules: Map[String, Rule]
+  ): Unit =
+    state.get("sources").elements().asScala.foreach { entry =>
+      val start = entry.path("version").asLong(-1L)
+      val name  = entry.path("name").asText()
+      cut.sources.find(s => s.name == name && start >= 0L && start < s.version).foreach { s =>
+        val read = rules.get(name).flatMap(_.read)
+        scala.util
+          .Try(DeltaSourceChanges.requireReadContract(cut.verifiedLog(spark, s), start, s.version, read)) match {
+          case scala.util.Failure(change: DeltaSourceChanges.ReadContractChange) => throw change
+          case _                                                                 => ()
+        }
+      }
+    }
 
   def recorded(
       spark: SparkSession,
@@ -481,9 +565,18 @@ private[commands] object DeltaInputs {
       CdfChangeBatch(source.name, version, source.version)
     }
     val cut    = captured.before(intervals)
-    val points = vector(view, query, cut, entries, winner, provenExact)
+    val points = vector(spark, view, query, cut, entries, winner, provenExact)
     require(state.get("definition").asText() == digest, "Recovered Delta input definition changed")
-    () => cut.withInputs(points.flatMap(_.retained(spark, view, proveRetained)).toMap)
+    () =>
+      cut
+        .withInputs(points.flatMap(_.retained(spark, view, proveRetained)).toMap)
+        .withCollectedHistory(
+          spark,
+          intervals
+            .filter(b => b.startVersionExclusive < b.endVersionInclusive)
+            .map(_.baseTable)
+            .toSet
+        )
   }
 
   private def acceptedInserts(feed: DataFrame): DataFrame = {
@@ -502,8 +595,163 @@ private[commands] object DeltaInputs {
       overwrite: Boolean,
       skipped: Boolean,
       encoded: String,
-      originalTables: Set[String]
+      originalTables: Set[String],
+      reconcileOwners: Boolean,
+      recoveryReason: Option[String] = None
   )
+
+  private def rebuildFromCurrentSnapshots(
+      spark: SparkSession,
+      meta: MvMetadata,
+      target: Snapshot,
+      query: LogicalPlan,
+      captured: Captured,
+      previousClock: Option[Long],
+      state: JsonNode,
+      entries: Seq[JsonNode],
+      intervals: Seq[CdfChangeBatch],
+      program: ClockedCdf.Program,
+      winner: Option[String],
+      checkWinner: Option[Captured => Unit],
+      provenExact: Boolean
+  ): Either[String, Cut] = {
+    val view  = MvCommandHelper.metaName(meta.name)
+    val rules = rulesFor(query, entries)
+    val unsupported =
+      if (program.usesRanges) Some("the refresh plan has range state")
+      else if (winner.nonEmpty || checkWinner.nonEmpty || provenExact)
+        Some("the refresh requires winner or exact-input proofs")
+      else if (!captured.sources.forall(_.tracked)) Some("an input is not tracked")
+      else if (rules.values.exists(_.policy.skip)) Some("an input uses skipChangeCommits=true")
+      else if (rules.values.exists(_.managed)) Some("an input is managed")
+      else if (
+        RetainedDeltaRows
+          .pending(spark, view)
+          .exists(intent => !DeltaInputRefresh.unwrittenPriorIntent(meta, target, program, intent))
+      ) Some("a retained-state write is pending")
+      else None
+
+    unsupported match {
+      case Some(reason) => Left(reason)
+      case None =>
+        val unavailable = captured.sources.iterator
+          .flatMap { source =>
+            try {
+              val log      = captured.verifiedLog(spark, source)
+              val snapshot = log.getSnapshotAt(source.version)
+              require(
+                snapshot.version == source.version && snapshot.metadata.id == source.tableId,
+                s"Delta input ${source.name} changed identity at ${source.version}"
+              )
+              DeltaSourceChanges.verifyFiles(log, snapshot.allFiles.collect().toSeq)
+              None
+            } catch {
+              case missing: FileNotFoundException =>
+                Some(
+                  s"the captured snapshot for input ${source.name} at version ${source.version} is incomplete: " +
+                    Option(missing.getMessage).getOrElse(missing.toString)
+                )
+            }
+          }
+          .take(1)
+          .toSeq
+          .headOption
+
+        unavailable match {
+          case Some(reason) => Left(reason)
+          case None         =>
+            // Recompute the clocked result from one pinned cut, never from an incomplete signed interval.
+            val points = captured.sources.sortBy(_.name).map { source =>
+              Point(source, rules(source.name), source.version, None)
+            }
+            val next = json.createObjectNode()
+            next.put("definition", state.get("definition").asText())
+            previousClock.fold(next.putNull("previous_clock_micros"))(next.put("previous_clock_micros", _))
+            val array = next.putArray("sources")
+            points.foreach(point => array.add(point.entry(view, point.source.version, None)))
+            Right(
+              Cut(
+                captured.withInputs(Map.empty),
+                intervals,
+                Seq.empty,
+                Map.empty,
+                insertOnly = false,
+                overwrite = true,
+                skipped = false,
+                encoded = json.writeValueAsString(next),
+                originalTables = Set.empty,
+                reconcileOwners = false,
+                recoveryReason = Some("delta_input_history_rebuilt")
+              )
+            )
+        }
+    }
+  }
+
+  private[commands] def missingHistoryFailure(
+      view: String,
+      encoded: String,
+      source: String,
+      interval: Option[CdfChangeBatch],
+      cause: Throwable,
+      recovery: String
+  ): FileNotFoundException = {
+    val entries = readCut(encoded).get("sources").elements().asScala
+    val entry = entries.find(_.path("name").asText() == source).getOrElse {
+      throw new IllegalStateException(s"Delta input $source is missing from its recorded vector", cause)
+    }
+    interval match {
+      case Some(batch) =>
+        MissingHistory(
+          view,
+          source,
+          entry.path("change_feed_mode").asText(),
+          batch.startVersionExclusive,
+          batch.endVersionInclusive,
+          cause
+        ).failure(recovery)
+      case None =>
+        new MissingDeltaInputHistoryException(
+          s"Delta input baseline snapshot is unavailable for materialized view '$view', input '$source', " +
+            s"mode '${entry.path("change_feed_mode").asText()}', version ${entry.path("version").asLong()}: " +
+            s"${Option(cause.getMessage).getOrElse(cause.toString)}. $recovery " +
+            "No source cursor or target rows were advanced. Restore the required Delta history and retry.",
+          cause
+        )
+    }
+  }
+
+  private[commands] def rebuildAfterUnavailablePrior(
+      spark: SparkSession,
+      meta: MvMetadata,
+      target: Snapshot,
+      query: LogicalPlan,
+      captured: Captured,
+      previousClock: Option[Long],
+      intervals: Seq[CdfChangeBatch],
+      program: ClockedCdf.Program,
+      winner: Option[String],
+      checkWinner: Option[Captured => Unit],
+      provenExact: Boolean
+  ): Either[String, Cut] = {
+    val state   = readCut(meta.properties(Property))
+    val entries = state.get("sources").elements().asScala.toVector
+    rebuildFromCurrentSnapshots(
+      spark,
+      meta,
+      target,
+      query,
+      captured,
+      previousClock,
+      state,
+      entries,
+      intervals,
+      program,
+      winner,
+      checkWinner,
+      provenExact
+    )
+  }
 
   def collect(
       spark: SparkSession,
@@ -516,7 +764,8 @@ private[commands] object DeltaInputs {
       winner: Option[String] = None,
       checkWinner: Option[Captured => Unit] = None,
       provenExact: Boolean = false,
-      exactText: Boolean = false
+      exactText: Boolean = false,
+      staging: Option[AgedCdf] = None
   ): Cut = {
     val plan     = program.plan
     val view     = MvCommandHelper.metaName(meta.name)
@@ -534,7 +783,7 @@ private[commands] object DeltaInputs {
       if (start == source.version) None else Some(CdfChangeBatch(source.name, start, source.version))
     }
     val prior     = captured.before(intervals)
-    val points    = vector(view, analyzed, prior, entries, winner, provenExact)
+    val points    = vector(spark, view, analyzed, prior, entries, winner, provenExact)
     val signature = state.get("definition").asText()
     val old       = points.map(p => p.name -> p).toMap
     val logs = captured.sources.map { s =>
@@ -550,19 +799,107 @@ private[commands] object DeltaInputs {
       )
       s.name -> log
     }.toMap
-    val changes = intervals.map { b =>
-      val p      = old(b.baseTable)
-      val policy = p.rule.policy
-      b.baseTable -> DeltaSourceChanges.plan(
-        logs(b.baseTable),
-        p.source.tableId,
-        b.startVersionExclusive,
-        b.endVersionInclusive,
-        policy.mode,
-        policy.skip,
-        p.rule.managed
-      )
-    }.toMap
+    def recover(missing: MissingHistory): Cut = {
+      val rebuilt =
+        if (meta.refreshPolicy == RefreshPolicy.Auto)
+          rebuildFromCurrentSnapshots(
+            spark,
+            meta,
+            target,
+            analyzed,
+            captured,
+            previousClock,
+            state,
+            entries,
+            intervals,
+            program,
+            winner,
+            checkWinner,
+            provenExact
+          )
+        else
+          Left(
+            s"Automatic recovery was not attempted because refresh policy is ${meta.refreshPolicy.sql}. " +
+              s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO lets the next refresh rebuild it once."
+          )
+      rebuilt match {
+        case Right(cut) => cut
+        case Left(reason) =>
+          val recovery =
+            if (meta.refreshPolicy == RefreshPolicy.Auto)
+              s"AUTO snapshot recovery was refused because $reason."
+            else reason
+          throw missing.failure(recovery)
+      }
+    }
+    val changes =
+      try {
+        if (program.proofQuery.nonEmpty) {
+          prior.sources.foreach { source =>
+            try {
+              val log      = logs(source.name)
+              val snapshot = log.getSnapshotAt(source.version)
+              require(
+                snapshot.version == source.version && snapshot.metadata.id == source.tableId,
+                s"Delta input ${source.name} changed identity at ${source.version}"
+              )
+              DeltaSourceChanges.verifyFiles(log, snapshot.allFiles.collect().toSeq)
+            } catch {
+              case missing: FileNotFoundException =>
+                intervals.find(_.baseTable == source.name) match {
+                  case Some(batch) =>
+                    val policy = old(source.name).rule.policy
+                    throw MissingHistory(
+                      view,
+                      source.name,
+                      policy.mode,
+                      batch.startVersionExclusive,
+                      batch.endVersionInclusive,
+                      missing
+                    )
+                  case None =>
+                    throw new IllegalStateException(
+                      s"Delta input baseline snapshot is unavailable for materialized view '$view', " +
+                        s"input '${source.name}', mode '${old(source.name).rule.policy.mode}', " +
+                        s"version ${source.version}: ${Option(missing.getMessage).getOrElse(missing.toString)}. " +
+                        "No source cursor or target rows were advanced. Restore the required Delta history and retry.",
+                      missing
+                    )
+                }
+            }
+          }
+        }
+        intervals.map { b =>
+          val p      = old(b.baseTable)
+          val policy = p.rule.policy
+          val change =
+            try {
+              DeltaSourceChanges.plan(
+                logs(b.baseTable),
+                p.source.tableId,
+                b.startVersionExclusive,
+                b.endVersionInclusive,
+                policy.mode,
+                policy.skip,
+                p.rule.managed,
+                p.rule.read
+              )
+            } catch {
+              case missing: FileNotFoundException =>
+                throw MissingHistory(
+                  view,
+                  b.baseTable,
+                  policy.mode,
+                  b.startVersionExclusive,
+                  b.endVersionInclusive,
+                  missing
+                )
+            }
+          b.baseTable -> change
+        }.toMap
+      } catch {
+        case missing: MissingHistory => return recover(missing)
+      }
     CommandConcurrencyInjection.maybePauseAfterRefreshCollect()
     val overwrite    = changes.values.exists(_.overwrites.nonEmpty)
     lazy val reads   = plan.beforeImagePlans
@@ -574,10 +911,32 @@ private[commands] object DeltaInputs {
     val originalTables        = original.keySet.map(name => old(name).source.tableId)
     val exactBefore           = relocated.map { case (name, change) => name -> change.beforeImageVersion }
     val retained              = points.flatMap(_.retained(spark, view)).toMap
-    val before                = prior.atVersions(exactBefore).withInputs(retained)
-    // A compaction alone can change a lookup winner. Compare the two images
-    // with an empty signed feed before publishing the new baseline.
-    val compare = original.collect { case (name, change) if change.retiresOriginalFiles => name }.toSet
+    // A rewrite can change the winner even with no signed rows. Use the
+    // stored output as the prior only for a proved maintenance prefix.
+    val compare   = original.collect { case (name, change) if change.retiresOriginalFiles => name }.toSet
+    val reconcile = compare.nonEmpty && compare.forall(name => original(name).compactedBeforeImage)
+    // A lookup's consumed version may be old even when the first change is
+    // fresh. A maintenance-only peer can also appear in the prior plan.
+    val needPrior = !overwrite && (reads.nonEmpty || plan.refreshType == RefreshTypeCode.GroupRecompute)
+    val aged =
+      try {
+        changes.filter { case (name, change) =>
+          val p = old(name)
+          try {
+            (!overwrite || p.rule.policy.skip) && (change.agedFeed ||
+              (needPrior && !p.rule.policy.skip && change.pastRetention(exactBefore.getOrElse(name, p.source.version))))
+          } catch {
+            case NonFatal(failure) if CdfChangeAvailability.isChangeDataUnavailable(failure) =>
+              throw MissingHistory(view, name, p.rule.policy.mode, p.source.version, captured.versions(name), failure)
+          }
+        }.keySet
+      } catch {
+        case missing: MissingHistory => return recover(missing)
+      }
+    lazy val proof = staging.getOrElse(throw new IllegalStateException("Missing aged input staging scope"))
+    if (needPrior) aged.filterNot(name => old(name).rule.policy.skip).foreach { name =>
+      proof.register(logs(name), old(name).source.tableId, name)
+    }
     // After a proved reset only skipping inputs need their accepted rows.
     val feeds = changes.collect {
       case (name, change)
@@ -586,18 +945,43 @@ private[commands] object DeltaInputs {
         // Owner probes use the raw images transiently; their payloads come from the pinned snapshot.
         val raw = plan.byteExactOwnerProbes && !p.rule.policy.skip && p.rule.policy.mode == "cdf" &&
           WindowPartitionKeys.containsText(p.source.schema)
-        name -> MvProjectionSource.project(
-          change.read(spark, byteExact = raw || p.rawWinner || exactText),
-          p.source.schema,
-          Seq("_change_type"),
-          MvProjectionSource.outputNames(spark, name)
-        )
+        val byteExact = raw || p.rawWinner || exactText
+        try {
+          val rows = MvProjectionSource.project(
+            change.read(spark, byteExact = byteExact, collected = aged(name)),
+            p.source.schema,
+            Seq("_change_type"),
+            MvProjectionSource.outputNames(spark, name)
+          )
+          val feed = if (aged(name)) {
+            val detached = proof.detach(rows)
+            change.verifyFeedFiles()
+            detached
+          } else rows
+          name -> feed
+        } catch {
+          case NonFatal(failure) if CdfChangeAvailability.isChangeDataUnavailable(failure) =>
+            val interval = intervals.find(_.baseTable == name).get
+            throw MissingHistory(
+              view,
+              name,
+              p.rule.policy.mode,
+              interval.startVersionExclusive,
+              interval.endVersionInclusive,
+              failure
+            ).failure("History disappeared during refresh; retry under AUTO to recover from the current snapshots.")
+        }
     }
     val active     = intervals.filter(b => feeds.contains(b.baseTable))
     val insertOnly = active.nonEmpty && active.forall(b => changes(b.baseTable).insertOnly)
+    val agedPrior  = staging.filter(_.sources.nonEmpty)
+    val before = prior
+      .atVersions(exactBefore)
+      .withInputs(retained)
+      .withCollectedHistory(spark, agedPrior.fold(Set.empty[String])(_.sources))
     // Mixed cuts must prove prior reads before even staging a retained segment.
     // Preview new projected appends ahead of their parent, just as the retained scan does.
-    if (originalTables.nonEmpty && feeds.keys.exists(retained.contains)) {
+    if ((originalTables.nonEmpty || agedPrior.nonEmpty) && feeds.keys.exists(retained.contains)) {
       val preview = retained.map { case (name, previous) =>
         val point = old(name)
         val rows =
@@ -620,16 +1004,33 @@ private[commands] object DeltaInputs {
         b => feeds(b.baseTable),
         insertOnly,
         _ => false,
-        originalTables = originalTables
+        originalTables = originalTables,
+        reconcileOwners = reconcile,
+        agedPrior = agedPrior
       )
-      require(program.changes(probe, target).isDefined, "Cannot verify the retained Delta input cut")
+      try require(program.changes(probe, target).isDefined, "Cannot verify the retained Delta input cut")
+      catch {
+        case missing: ClockedCdf.MissingPriorInputFile =>
+          val reason =
+            if (missing.raced)
+              "History disappeared during refresh; retry under AUTO after restoring the skipped input's history."
+            else "The retained input requires its original history."
+          throw missingHistoryFailure(
+            view,
+            meta.properties(Property),
+            missing.source,
+            intervals.find(_.baseTable == missing.source),
+            missing.cause,
+            reason
+          )
+      }
     }
     val additions = captured.sources.flatMap { s =>
       val p = old(s.name).copy(source = s)
       changes.get(s.name) match {
         case Some(change) if p.rule.policy.skip =>
           val reset    = change.overwrites.lastOption.map(_.version)
-          val restart  = reset.fold(p)(v => p.copy(baseline = v, head = None))
+          val restart  = reset.fold(p)(v => p.copy(baseline = v, head = None, legacy = None))
           val base     = reset.map(v => CdfCreateSnapshots.readSnapshot(spark, s.copy(version = v)))
           val appended = change.accepted.lastOption.map(_._2).filter(_ > restart.baseline)
           val plus     = appended.map(_ => acceptedInserts(feeds(s.name)))
@@ -661,7 +1062,11 @@ private[commands] object DeltaInputs {
         case Some((restart, rows, version)) => restart.retain(view, rows, version)
         case None =>
           val reset = changes.get(s.name).flatMap(_.overwrites.lastOption)
-          p.copy(baseline = reset.fold(p.baseline)(_.version))
+          // An exact input keeps no chain, so it can sign the columns it reads from now on.
+          p.copy(
+            baseline = reset.fold(p.baseline)(_.version),
+            legacy = if (p.rule.policy.skip && reset.isEmpty) p.legacy else None
+          )
       }
     }
     val after = current.flatMap(_.retained(spark, view)).toMap
@@ -679,7 +1084,8 @@ private[commands] object DeltaInputs {
       overwrite,
       changes.values.exists(_.skipped.nonEmpty),
       json.writeValueAsString(next),
-      originalTables
+      originalTables,
+      reconcile
     )
   }
 }

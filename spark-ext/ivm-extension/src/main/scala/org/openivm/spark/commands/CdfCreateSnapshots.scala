@@ -14,6 +14,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan, 
 import org.apache.spark.sql.delta.{DeltaLog, DeltaTable, Snapshot}
 import org.apache.spark.sql.delta.files.{TahoeFileIndex, TahoeLogFileIndex}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
+import org.apache.spark.sql.functions.lit
 import org.apache.spark.sql.types.{DataType, StructType}
 import org.openivm.spark.common.{
   CdfChangeBatch,
@@ -27,6 +28,8 @@ import org.openivm.spark.common.{
   PublicOutputNames
 }
 import org.openivm.spark.compiler.SparkTimeTravelSql
+
+import scala.util.Try
 
 private[spark] object CdfCreateSnapshots {
   val Property     = "_ivm_cdf_create_snapshots_v1"
@@ -70,6 +73,28 @@ private[spark] object CdfCreateSnapshots {
 
     def atVersions(versions: Map[String, Long]): Captured =
       new Captured(sources.map(s => s.copy(version = versions.getOrElse(s.name, s.version))), locked)
+
+    // A clocked lookup may need the old side as well as its signed feed. Bind only
+    // proven CDF inputs; never substitute a physical snapshot for a retained bag.
+    def withCollectedHistory(spark: SparkSession, aged: Set[String]): Captured = {
+      if (aged.isEmpty) return this
+      val bound = sources.collect {
+        case source if source.tracked && aged(source.name) && !retained.contains(source.name) =>
+          source.name -> (() => {
+            val log      = verifiedLog(spark, source)
+            val snapshot = log.getSnapshotAt(source.version)
+            require(
+              snapshot.version == source.version && snapshot.metadata.id == source.tableId,
+              s"Invalid CDF before image for ${source.name} at ${source.version}"
+            )
+            val relation = log.createRelation(Nil, Some(snapshot), None, true)
+            val rows     = org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, LogicalRelation(relation))
+            verifyRead(rows, source.name, source.dataPath, source.tableId, source.version)
+            rows
+          })
+      }.toMap
+      new Captured(sources, locked, emptySources, retained ++ bound, previous)
+    }
 
     def properties: Map[String, String] = {
       val array = json.createArrayNode()
@@ -120,13 +145,23 @@ private[spark] object CdfCreateSnapshots {
       val local = pinSmallInputs && spark.sparkContext.isLocal
       val bindFiles = resolved.nonEmpty && FeatureGate.windowSnapshotCacheEnabled(spark) &&
         plan.exists(_.isInstanceOf[Window])
+      // An earlier snapshot can lack a column the plan does not read, or type it differently, after that column was
+      // added, renamed or dropped (#297). The plan never reads it, so it reads as NULL there.
+      lazy val planReads = Try(SourceReadColumns.of(plan)).getOrElse(Map.empty[String, Set[String]])
+      def withUnread(raw: DataFrame, source: Source): DataFrame =
+        source.schema.fields
+          .filter { field =>
+            !raw.schema.fields.exists(f => f.name.equalsIgnoreCase(field.name) && f.dataType == field.dataType) &&
+            planReads.get(source.name).exists(!_.exists(_.equalsIgnoreCase(field.name)))
+          }
+          .foldLeft(raw)((rows, field) => rows.withColumn(field.name, lit(null).cast(field.dataType)))
       val raws = sources.map { source =>
         val raw = retained.get(source.name).map(_()).getOrElse {
           val reader = readSnapshot(spark, source)
           if (local || (bindFiles && resolved.contains(source.name))) LockedDeltaScan.pinned(reader, source.version)
           else reader
         }
-        source.name -> raw
+        source.name -> withUnread(raw, source)
       }.toMap
       val frames = sources.map { source =>
         val raw = raws(source.name)
@@ -246,13 +281,15 @@ private[spark] object CdfCreateSnapshots {
   // alone cannot prove there was no intervening rename or column remap.
   // Only the contiguous maintenance prefix is interchangeable with the
   // before image. A later OPTIMIZE must not hide an intervening change.
+  // A reader of only the `read` columns also accepts a change to the others.
   def verifyChanges(
       log: org.apache.spark.sql.delta.DeltaLog,
       id: String,
       start: Long,
       end: Long,
       allowMaintenance: Boolean = false,
-      layout: Option[ProjectedLayout] = None
+      layout: Option[ProjectedLayout] = None,
+      read: Option[Set[String]] = None
   ): Long = {
     import org.apache.spark.sql.delta.actions.{Action, Metadata, Protocol}
     def verify(condition: Boolean, reason: => String): Unit =
@@ -280,7 +317,8 @@ private[spark] object CdfCreateSnapshots {
         verify(commits.hasNext, s"Missing Delta version $v")
         val (observed, actions) = commits.next()
         verify(observed == v, s"Expected Delta version $v, found $observed")
-        val maintenance = DeltaSourceChanges.preservesSnapshot(previous, actions, allowProperties = allowMaintenance)
+        val maintenance =
+          DeltaSourceChanges.preservesSnapshot(previous, actions, allowProperties = allowMaintenance, read = read)
         verify(
           maintenance || !actions.exists {
             case m: Metadata => !projectedChange(v, m, actions)

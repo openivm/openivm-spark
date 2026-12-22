@@ -72,7 +72,7 @@ class WindowReplacementCdfSpec extends IvmParitySpecBase("window-replacement-cdf
     Seq("predicate", "replaceWhere", "partitionPredicate").flatMap(parameters.get).foreach { predicate =>
       Set("", "[]", "true") should contain(predicate)
     }
-    commit.getAs[String]("userMetadata") shouldBe DeltaCommitClassifier.WindowCdfCommit
+    DeltaCommitClassifier.marker(commit.getAs[String]("userMetadata")) shouldBe DeltaCommitClassifier.WindowCdfCommit
     verdict shouldBe BatchVerdict.Mutating
     val changes = sql(
       s"SELECT _change_type, region, total, region_rank FROM table_changes_by_path('$path', $version, $version)"
@@ -108,6 +108,7 @@ class WindowReplacementCdfSpec extends IvmParitySpecBase("window-replacement-cdf
     val parentBeforeOverwrite = mvDataVersion(upstream)
     sql(s"INSERT OVERWRITE TABLE delta.`$path` SELECT 'external', 11L, 1")
     DeltaCommitClassifier.classify(spark, path, parentBeforeOverwrite) shouldBe BatchVerdict.Replace
+    acknowledgeTarget(upstream)
     RefreshSqlLogCatalog.removeAll(spark)
     refreshMv(downstream)
     val downstreamLog = queryLog(downstream)
@@ -197,10 +198,12 @@ class WindowReplacementCdfSpec extends IvmParitySpecBase("window-replacement-cdf
       CdfWatermarkCatalog.putAll(spark, upstream, watermarksBefore)
       RefreshSqlLogCatalog.removeAll(spark)
       refreshMv(upstream)
-      val recovered = queryLog(upstream)
-      recovered.exists(_.category == "full_refresh_stmt") shouldBe true
-      val reasons = RefreshProfileCatalog.scanAll(spark).filter(_.stepName == "full_refresh_decision")
-      reasons.exists(_.detail.contains("reason_code=state_lag")) shouldBe true
+      queryLog(upstream).exists(_.category == "full_refresh_stmt") shouldBe false
+      val restores = sql(s"DESCRIBE HISTORY delta.`${mvDataLocation(upstream)}`")
+        .collect()
+        .filter(_.getAs[String]("operation") == "RESTORE")
+        .map(_.getAs[Map[String, String]]("operationParameters").get("version"))
+      restores.toSeq shouldBe Seq(Some(metaBefore.lastVersion.toString))
       assertMvCorrect(upstream, query)
       refreshMv(downstream)
       assertMvCorrect(downstream, query)

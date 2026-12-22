@@ -1,7 +1,10 @@
 package org.openivm.spark.common.rocksdb
 
+import org.apache.hadoop.fs.FileSystem
+import org.apache.hadoop.util.ShutdownHookManager
 import org.apache.spark.scheduler.{SparkListener, SparkListenerApplicationEnd}
 import org.apache.spark.sql.SparkSession
+import org.openivm.spark.common.FeatureGate
 import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
 import org.slf4j.LoggerFactory
 
@@ -245,6 +248,11 @@ object OpenIvmRocksDBRegistry {
   private val openEntryCount        = new AtomicInteger(0)
   private val shutdownHookInstalled = new AtomicBoolean(false)
 
+  // Before Spark's own hook (FileSystem priority + 30): drain while the SparkContext and the
+  // cached Hadoop file systems (closed at FileSystem priority) are still open.
+  private val ShutdownHookPriority  = FileSystem.SHUTDOWN_HOOK_PRIORITY + 35
+  private val ShutdownCloseMarginMs = 30000L
+
   // Test-only park point, invoked after `slotFor` selects a slot but before the
   // slot lock is acquired. Lets a deterministic test force the exact
   // select-then-retire-then-open interleaving. A volatile no-op in production.
@@ -262,7 +270,7 @@ object OpenIvmRocksDBRegistry {
   private val MaxSlotRetries = 1024
 
   def getOrOpen(spark: SparkSession, dbPath: String, columnFamilies: Seq[String]): OpenIvmRocksDB = {
-    installShutdownHookIfNeeded()
+    installShutdownHookIfNeeded(spark)
     OpenIvmStateSync.maybeRestore(spark)
     if (new java.io.File(dbPath, "CURRENT").isFile)
       OpenIvmStateBarrier.withDbOperation(dbPath) {
@@ -501,16 +509,37 @@ object OpenIvmRocksDBRegistry {
       slotCount = entries.size()
     )
 
-  private def installShutdownHookIfNeeded(): Unit =
+  private def installShutdownHookIfNeeded(spark: SparkSession): Unit =
     if (shutdownHookInstalled.compareAndSet(false, true)) {
-      Runtime.getRuntime.addShutdownHook(new Thread(() => closeAll()))
+      val drainMs = FeatureGate.stateSyncDrainTimeoutMs(spark)
+      val hook: Runnable = () =>
+        try {
+          OpenIvmStateSync.drainAtSessionEnd(None, drainMs)
+          ()
+        } finally closeAll()
+      try
+        ShutdownHookManager
+          .get()
+          .addShutdownHook(hook, ShutdownHookPriority, drainMs + ShutdownCloseMarginMs, TimeUnit.MILLISECONDS)
+      catch { case _: IllegalStateException => () } // The JVM is already shutting down.
     }
+
+  /** Drain asynchronous publications before RocksDB closes, at application end and JVM shutdown. */
+  private[rocksdb] def installSessionEndHooks(spark: SparkSession): Unit = {
+    installShutdownHookIfNeeded(spark)
+    registerSparkListenerIfNeeded(spark, spark.sparkContext.applicationId)
+  }
 
   private def registerSparkListenerIfNeeded(spark: SparkSession, appId: String): Unit =
     if (listenerAppIds.add(appId)) {
+      val drainMs = FeatureGate.stateSyncDrainTimeoutMs(spark)
+      // SparkContext.stop() waits for the listener bus, so it returns only after this drain.
       spark.sparkContext.addSparkListener(new SparkListener {
         override def onApplicationEnd(applicationEnd: SparkListenerApplicationEnd): Unit =
-          OpenIvmRocksDBRegistry.closeAllForSparkContext(appId)
+          try {
+            OpenIvmStateSync.drainAtSessionEnd(Some(appId), drainMs)
+            ()
+          } finally OpenIvmRocksDBRegistry.closeAllForSparkContext(appId)
       })
     }
 

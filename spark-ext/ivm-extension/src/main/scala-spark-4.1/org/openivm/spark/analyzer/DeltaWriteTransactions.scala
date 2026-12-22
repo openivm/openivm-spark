@@ -1,0 +1,68 @@
+package org.openivm.spark.analyzer
+
+import org.apache.spark.sql.delta.{
+  DeltaLog,
+  NoOpTransactionExecutionObserver,
+  OptimisticTransaction,
+  TransactionExecutionObserver
+}
+
+import java.util.concurrent.ConcurrentHashMap
+import scala.jdk.CollectionConverters._
+
+/** Identifies the Delta transactions a write starts, and the table each one writes, so their commits
+  * can be told apart from concurrent commits by other writers and from other tables. Any observer
+  * already installed on the thread keeps receiving every callback.
+  */
+private[spark] object DeltaWriteTransactions {
+
+  /** Run ody, returning its result and the Delta transactions it started on this thread, by id,
+    * with the log of the table each one writes.
+    */
+  def observe[A](body: => A): (A, Map[String, DeltaLog]) =
+    recording { writes =>
+      val result = body
+      (result, writes.transactions)
+    }
+
+  /** The Delta transactions started on a thread so far, by id, with the log of the table each one writes. */
+  final class Recording private[DeltaWriteTransactions] (logs: ConcurrentHashMap[String, DeltaLog]) {
+    def transactions: Map[String, DeltaLog] = logs.asScala.toMap
+  }
+
+  /** Run `body` with a recording of the Delta transactions it starts on this thread. */
+  def recording[A](body: Recording => A): A = {
+    val recorder = new Recorder(TransactionExecutionObserver.getObserver)
+    TransactionExecutionObserver.withObserver(recorder)(body(new Recording(recorder.logs)))
+  }
+
+  /** Run `body` as another writer would: no recording on this thread sees the transactions it starts. */
+  def asAnotherWriter[A](body: => A): A =
+    TransactionExecutionObserver.withObserver(NoOpTransactionExecutionObserver)(body)
+
+  private final class Recorder(previous: TransactionExecutionObserver) extends TransactionExecutionObserver {
+    val logs = new ConcurrentHashMap[String, DeltaLog]()
+
+    override def createChild(): TransactionExecutionObserver = previous.createChild()
+
+    override def startingTransaction(f: => OptimisticTransaction): OptimisticTransaction = {
+      val txn = previous.startingTransaction(f)
+      logs.put(txn.txnId, txn.deltaLog)
+      txn
+    }
+
+    override def preparingCommit[T](f: => T): T = previous.preparingCommit(f)
+
+    override def beginDoCommit(): Unit = previous.beginDoCommit()
+
+    override def beginBackfill(): Unit = previous.beginBackfill()
+
+    override def beginPostCommit(): Unit = previous.beginPostCommit()
+
+    override def transactionCommitted(): Unit = previous.transactionCommitted()
+
+    override def transactionAborted(): Unit = previous.transactionAborted()
+
+    override def advanceToNextThreadObserver(): Unit = previous.advanceToNextThreadObserver()
+  }
+}

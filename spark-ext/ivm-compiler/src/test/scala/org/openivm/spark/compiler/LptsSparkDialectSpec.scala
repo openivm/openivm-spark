@@ -384,6 +384,23 @@ class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
       restored should include("'lead(a, CAST(2 AS BIGINT)) OVER (ORDER BY a)'")
       LptsSparkDialect.translate(restored) shouldBe restored
     }
+
+    it("restores only int-range literal NTILE bucket counts and NTH_VALUE offsets of unqualified windows") {
+      val sql = """SELECT ntile(CAST(2 AS BIGINT)) OVER (PARTITION BY g ORDER BY a),
+        |nth_value(a, CAST(3 AS BIGINT)) OVER (ORDER BY a),
+        |ntile(CAST(2147483648 AS BIGINT)) OVER (ORDER BY a),
+        |ntile(CAST(n AS BIGINT)) OVER (ORDER BY a),
+        |other.ntile(CAST(2 AS BIGINT)) OVER (ORDER BY a),
+        |'ntile(CAST(2 AS BIGINT)) OVER (ORDER BY a)' FROM t""".stripMargin
+      val restored = LptsSparkDialect.translate(sql)
+      restored should include("ntile(2) OVER (PARTITION BY g ORDER BY a)")
+      restored should include("nth_value(a, 3) OVER")
+      restored should include("ntile(CAST(2147483648 AS BIGINT)) OVER")
+      restored should include("ntile(CAST(n AS BIGINT)) OVER")
+      restored should include("other.ntile(CAST(2 AS BIGINT)) OVER")
+      restored should include("'ntile(CAST(2 AS BIGINT)) OVER (ORDER BY a)'")
+      LptsSparkDialect.translate(restored) shouldBe restored
+    }
   }
 
   it("restores int-range literals in ROWS frames without rewriting other BIGINT expressions") {

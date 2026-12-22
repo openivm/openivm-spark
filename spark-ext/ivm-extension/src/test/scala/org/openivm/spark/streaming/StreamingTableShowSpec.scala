@@ -5,6 +5,9 @@ import org.scalatest.concurrent.Eventually
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.time.{Millis, Seconds, Span}
 
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+
 class StreamingTableShowSpec extends AnyFunSpec with StreamingTableTestFixture with Eventually {
   describe("filtered streaming status") {
     it("resolves current and explicit streaming namespaces without submitting jobs") {
@@ -340,6 +343,46 @@ class StreamingTableShowSpec extends AnyFunSpec with StreamingTableTestFixture w
         row.getAs[Boolean]("is_active") shouldBe false
         entry.snapshot.terminationUnconfirmed shouldBe true
       } finally entry.finish(status.runId.get, None)
+    }
+
+    it("reports one run when a replacement run finishes while SHOW holds the old handle") {
+      createSource("show_restart_source")
+      appendRows("show_restart_source", "(1, 'one', 'p')")
+      val status = createStreaming(
+        "show_restart_target",
+        readStream("show_restart_source"),
+        "SELECT id, value, part FROM STREAM show_restart_source",
+        options = Map("trigger" -> "availableNow")
+      )
+      spark.streams.get(status.queryId.get).awaitTermination(30000L) shouldBe true
+      val target =
+        StreamingTableMetadata.resolveDeltaTarget(spark, Seq("show_restart_target"), requireTableIdMarker = true)
+      val key = StreamingTableRegistry.targetKey(target)
+      eventually(timeout(Span(30, Seconds)), interval(Span(10, Millis))) {
+        StreamingTableRegistry.entry(spark, key, target).snapshot.terminationUnconfirmed shouldBe false
+      }
+      val previous = new StreamingQueryTestDouble(() => (), id = UUID.fromString(status.queryId.get))
+      StreamingTableRegistry.forget(spark, key)
+      StreamingTableRegistry.register(spark, key, target, status.definitionHash.get, previous)
+      val entry       = StreamingTableRegistry.entry(spark, key, target)
+      val replacement = UUID.randomUUID().toString
+      val progress    = s"""{"runId":"$replacement"}"""
+      val restarted   = new AtomicBoolean()
+      StreamingTableManager.setAfterStatusHandleHookForTesting { () =>
+        if (restarted.compareAndSet(false, true)) {
+          previous.active.set(false)
+          entry.finish(previous.runId.toString, None)
+          entry.started(status.queryId.get, replacement)
+          entry.progress(replacement, Some(progress))
+          entry.finish(replacement, None)
+        }
+      }
+      val row =
+        try spark.sql("SHOW STREAMING TABLES LIKE 'show_restart_target'").collect().head
+        finally StreamingTableManager.setAfterStatusHandleHookForTesting(() => ())
+      restarted.get() shouldBe true
+      row.getAs[String]("run_id") shouldBe replacement
+      row.getAs[String]("last_progress") shouldBe progress
     }
 
     it("parses quoted namespaces and optional Spark SHOW patterns") {

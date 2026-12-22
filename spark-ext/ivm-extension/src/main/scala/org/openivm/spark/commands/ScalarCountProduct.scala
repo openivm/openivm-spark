@@ -104,7 +104,7 @@ private[commands] object ScalarCountProduct {
               .format("delta")
               .mode("overwrite")
               .option("replaceWhere", "true")
-              .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
+              .option("userMetadata", DeltaCommitClassifier.tagged(input.spark, DeltaCommitClassifier.WindowCdfCommit))
               .save(input.meta.location)
           }
         )

@@ -95,8 +95,10 @@ class RefreshDeltaTransactionSpec extends IvmParitySpecBase("refresh-delta-trans
     refuse(view, txn)(guarded(view))
     RetainedDeltaRows.pending(spark, view) shouldBe None
     guarded(view) shouldBe "incremental_executed"
-    val transactions = DeltaLog.forTable(spark, mvDataLocation(view)).update().transactions
-    transactions.exists { case (id, version) => id.startsWith("openivm.inputs.") && version == 0L } shouldBe true
+    val target = DeltaLog.forTable(spark, mvDataLocation(view)).update()
+    target.transactions.keySet.filter(_.startsWith("openivm.inputs.")) shouldBe Set(
+      s"openivm.inputs.${target.metadata.id}"
+    )
     spark.conf.getOption(appKey) shouldBe None
     spark.conf.getOption(versionKey) shouldBe None
     assertMvCorrect(view, query)

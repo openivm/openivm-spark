@@ -2,12 +2,20 @@ package org.openivm.spark.commands
 
 import org.apache.spark.OpenIvmCostCountBus
 import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent}
-import org.apache.spark.sql.{AnalysisException, SparkSession}
+import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
+import org.apache.spark.sql.delta.actions.CommitInfo
 import org.apache.spark.sql.execution.{QueryExecution, SparkPlan, SparkPlanInfo}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
 import org.apache.spark.sql.execution.ui.{SparkListenerSQLAdaptiveExecutionUpdate, SparkListenerSQLExecutionStart}
 import org.apache.spark.sql.util.QueryExecutionListener
-import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog, RefreshProfileCatalog}
+import org.openivm.spark.common.{
+  CdfWatermarkCatalog,
+  DeltaCommitClassifier,
+  DeltaTableVersion,
+  FeatureGate,
+  MvCatalog,
+  RefreshProfileCatalog
+}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import scala.collection.mutable
@@ -160,7 +168,7 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     assertSignedFeed("sw_prices", start, "id <=> '-1'")
   }
 
-  private def assertSignedFeed(view: String, start: Long, affected: String): Unit = {
+  private def assertSignedFeed(view: String, start: Long, affected: String, exactChanges: Boolean = false): Unit = {
     val path     = mvDataLocation(view)
     val end      = mvDataVersion(view)
     val previous = spark.read.format("delta").option("versionAsOf", start).load(path)
@@ -173,10 +181,17 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       .load(path)
     feed.where(s"NOT ($affected)").count() shouldBe 0L
     def images(kinds: String) = feed.where(s"_change_type IN ($kinds)").selectExpr(current.columns.toSeq: _*)
-    val added                 = previous.union(images("'insert','update_postimage'"))
-    val removed               = current.union(images("'delete','update_preimage'"))
-    added.exceptAll(removed).count() shouldBe 0L
-    removed.exceptAll(added).count() shouldBe 0L
+    def sameRows(left: DataFrame, right: DataFrame): Unit = {
+      left.exceptAll(right).count() shouldBe 0L
+      right.exceptAll(left).count() shouldBe 0L
+    }
+    val added   = images("'insert','update_postimage'")
+    val removed = images("'delete','update_preimage'")
+    sameRows(previous.union(added), current.union(removed))
+    if (exactChanges) {
+      sameRows(added, current.exceptAll(previous))
+      sameRows(removed, previous.exceptAll(current))
+    }
   }
 
   it("publishes complete keyed replacements to a child even when data-column CDF is disabled") {
@@ -217,6 +232,14 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       mvDataVersion(parent) shouldBe before
     }
     def check(day: String, selected: Int): Unit = withClue(s"day=$day setting=$configured") {
+      def metadata(name: String) = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(name)).get
+      val prior                  = metadata(parent)
+      val cursors                = RefreshCommitEvidence.cursors(spark, parent, prior)
+      val binding                = RefreshCommitEvidence.binding(prior, cursors)
+      val ends = prior.sourceTables.sorted.map { source =>
+        val end = DeltaTableVersion.requireLatest(spark, source)
+        if (cursors(source) == end) "" else end.toString
+      }
       val before  = mvDataVersion(parent)
       val caller  = configured
       val receipt = guarded(parent)
@@ -228,10 +251,25 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
         Seq(s"scope=affected_partitions;changed_keys=1;selected_rows=$selected")
       configured shouldBe caller
       mvDataVersion(parent) shouldBe before + 1
+      val head = DeltaTableVersion.requireSnapshot(spark, prior.location)
+      val commit = head.deltaLog
+        .getChanges(head.version, failOnDataLoss = true)
+        .next()
+        ._2
+        .collectFirst { case info: CommitInfo =>
+          info
+        }
+        .get
+      val refreshId = DeltaCommitClassifier.refreshIdField(receipt.getAs[String]("refresh_id"))
+      commit.userMetadata shouldBe Some(
+        s"${DeltaCommitClassifier.WindowCdfCommit};b=$binding;mv=${head.metadata.id};id=$refreshId;x=${ends.mkString(",")}"
+      )
+      RefreshCommitEvidence.provenBase(spark, prior, binding, cursors, head).map(_.version) shouldBe Some(before)
       assertMvCorrect(parent, query)
-      assertSignedFeed(parent, before, s"d <=> DATE '$day'")
+      assertSignedFeed(parent, before, s"d <=> DATE '$day'", exactChanges = true)
       guarded(child).getAs[String]("outcome") shouldBe "incremental_executed"
       assertMvCorrect(child, query)
+      RefreshCommitEvidence.cursors(spark, child, metadata(child)).values.toSet shouldBe Set(head.version)
       configured shouldBe caller
     }
     val saved = configured

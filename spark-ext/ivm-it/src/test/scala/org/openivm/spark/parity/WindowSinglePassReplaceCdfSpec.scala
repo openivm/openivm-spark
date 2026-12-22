@@ -1,5 +1,6 @@
 package org.openivm.spark.parity
 
+import org.openivm.spark.commands.CommandConcurrencyInjection
 import org.openivm.spark.common.{
   BatchVerdict,
   CdfWatermarkCatalog,
@@ -229,7 +230,10 @@ class WindowSinglePassReplaceCdfSpec extends IvmParitySpecBase("window-single-pa
           .toSet
         signed shouldBe Set("update_preimage" -> "0.0", "update_postimage" -> "-0.0")
         sql(query).filter("id = 1").select("observed_zero").head().getString(0) shouldBe "-0.0"
-        refreshMv(target)
+        // No parent refresh writes this signed zero, so the fixture commits it outside OpenIVM. A consumer refuses
+        // such an unacknowledged upstream commit; read it as releases without that check did.
+        intercept[IllegalStateException](refreshMv(target)).getMessage should include("does not acknowledge")
+        CommandConcurrencyInjection.withLegacyUpstreamReads(refreshMv(target))
         assertMvCorrect(target, query)
         CdfWatermarkCatalog.get(spark, target, parent) shouldBe Some(1L)
         refreshMv(child)

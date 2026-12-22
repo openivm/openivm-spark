@@ -3,7 +3,7 @@ package org.openivm.spark.parity
 import java.io.File
 
 import org.apache.spark.sql.delta.DeltaLog
-import org.openivm.spark.commands.{CommandConcurrencyInjection, MaterializedViewLifecycle}
+import org.openivm.spark.commands.{CommandConcurrencyInjection, MaterializedViewLifecycle, SimulatedReplaceCrash}
 import org.openivm.spark.common.{CdfWatermarkCatalog, ChangeWatermark, DeltaCommitClassifier, FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -198,5 +198,62 @@ class CdfRecomputeSnapshotSpec extends IvmParitySpecBase("cdf-recompute-snapshot
     create(src, mv)
     sql(s"INSERT OVERWRITE TABLE $src VALUES (1, 5), (3, 30)")
     refreshWithConcurrentCommit(mv, src)
+  }
+
+  it("reads a redefinition over a re-created source from its own load cut") {
+    def scenario(tag: String, projection: Boolean, outcome: String): Unit = {
+      val src = s"crs_cut_${tag}_src"
+      val mv  = s"crs_cut_${tag}_mv"
+      val old = if (projection) s"SELECT k, v FROM $src" else body(src)
+      val next =
+        if (projection) s"SELECT k, v AS amount FROM $src"
+        else s"SELECT k, COUNT(*) AS cnt, SUM(v) AS sum_v FROM $src GROUP BY k"
+      def load(values: Range): Unit = values.foreach(i => sql(s"INSERT INTO $src VALUES (${i % 3}, $i)"))
+      def consumed(): Map[String, Long] = {
+        val meta = metadata(mv)
+        CdfWatermarkCatalog.getAll(spark, meta.name.unquotedString, meta.sourceTables)
+      }
+      sql(s"CREATE TABLE $src (k INT, v BIGINT) USING DELTA")
+      load(1 to 2)
+      sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL AS $old")
+      load(3 to 8)
+      refreshMv(mv)
+      val before = consumed()
+      before.values.toSeq shouldBe Seq(8L)
+      if (outcome != "rolled back") {
+        sql(s"DROP TABLE $src")
+        sql(s"CREATE TABLE $src (k INT, v BIGINT) USING DELTA")
+        load(11 to 12)
+      }
+      val replace = s"CREATE OR REPLACE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL AS $next"
+      if (outcome == "published") sql(replace).collect()
+      else {
+        val failure = intercept[Exception] {
+          CommandConcurrencyInjection.withReplaceSwapPoint { committed =>
+            if (committed == (outcome == "recovered")) throw new SimulatedReplaceCrash
+          }(sql(replace).collect())
+        }
+        val causes = Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null)
+        causes.exists(_.isInstanceOf[SimulatedReplaceCrash]) shouldBe true
+      }
+      if (outcome == "rolled back") {
+        refreshMv(mv)
+        consumed() shouldBe before
+      }
+      // The re-created source commits below, then past, the version the old definition consumed.
+      for (batch <- Seq(13 to 14, 15 to 21)) {
+        load(batch)
+        refreshMv(mv)
+        assertMvCorrect(mv, if (outcome == "rolled back") old else next)
+      }
+    }
+    scenario("agg", projection = false, "published")
+    scenario("proj", projection = true, "published")
+    scenario("recovered", projection = false, "recovered")
+    scenario("rolled", projection = false, "rolled back")
+    try {
+      restartSpark(extraSparkConf + (FeatureGate.CatalogBackendKey -> "delta"))
+      scenario("delta", projection = false, "published")
+    } finally restartSpark(extraSparkConf)
   }
 }

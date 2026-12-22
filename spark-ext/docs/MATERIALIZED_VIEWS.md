@@ -30,6 +30,14 @@ version; Microsoft Fabric's native execution engine, for example, plans such
 reads with its own reader. If the table was replaced, or its schema changed,
 after collection, refresh refuses before writing.
 
+Delta can reject a whole column-mapped change feed because an unread column
+was renamed or dropped. For an otherwise eligible range, OpenIVM checks the
+columns the program reads at every schema boundary. Their mapping IDs,
+physical names and types must stay unchanged. It reads each segment using
+that segment's ending schema, projects the required columns and combines
+the changes in version order. This does not relax the view's schema check,
+the source-history checks or the guards on relation-local subscriptions.
+
 ## Per-view refresh policy
 
 A refresh policy applies to one materialized view, not to its sources or its
@@ -58,6 +66,33 @@ for the next refresh. To inspect the registered policy with a guarded refresh,
 see [Guarded refresh](GUARDED_REFRESH.md). `EXPLAIN CREATE MATERIALIZED VIEW` and
 `SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW` describe the default compiler
 strategy and do not accept an explicit policy clause or `OR REPLACE`.
+
+A queued ordinary `REFRESH MATERIALIZED VIEW` can pick up newer changes for
+the same view. If the view was recreated or its direct managed dependencies
+changed while the command waited for locks, the command fails before applying
+changes. Retry with a new `REFRESH` to acquire the current dependencies' locks.
+
+In CDF mode, refresh first checks that Delta can still read each source's
+pending change rows. Log cleanup or `VACUUM` can remove them, and a change
+feed disabled inside the range never recorded them. If the first pending
+commit is older than `delta.deletedFileRetentionDuration` (7 days by default),
+the age alone does not force a rebuild. OpenIVM reads the bounded change
+feed from the collected Delta snapshot and stages its rows before applying
+any changes. This keeps refresh incremental while the required history is
+readable, even when Delta's ordinary batch reader rejects the starting date.
+A child reading a parent view's public projection can also stay incremental
+when its last consumed parent version is older than retention but the
+first pending change is recent.
+
+If required history is already missing, an `AUTO` or `INCREMENTAL` view
+recomputes from the current source snapshots and re-baselines the source, with outcome
+`full_refresh_executed` and reason `cdf_rebaseline`; later refreshes are
+incremental again. `INCREMENTAL STRICT` refuses without writing; see
+[Opt-in STRICT correctness repair](#opt-in-strict-correctness-repair).
+If `VACUUM` removes a required file while the aged feed is being staged,
+the attempt fails without changing the view or consuming the range under
+either policy. Retry under `AUTO` to recover. Once staged, the change rows
+do not depend on the original files.
 
 Delta can skip unreadable files when the session enables
 `spark.sql.files.ignoreCorruptFiles` or `spark.sql.files.ignoreMissingFiles`,
@@ -309,8 +344,10 @@ even on the same Spark version. Existing settings records for grouped views
 and outer projections remain valid under the same settings.
 
 Under the intended settings, use `DROP MATERIALIZED VIEW` followed by
-`CREATE MATERIALIZED VIEW` with the original definition. If the view supports
-both policy transitions, you can instead rebuild it in place:
+`CREATE MATERIALIZED VIEW` with the original definition. [DROP also removes
+dependent views and streaming tables](#ivm-ddl); recreate them in dependency
+order, starting with the upstream view. If the view supports both policy
+transitions, you can instead rebuild it in place:
 
 ```sql
 ALTER MATERIALIZED VIEW sales_summary SET REFRESH POLICY FULL;
@@ -320,13 +357,14 @@ ALTER MATERIALIZED VIEW sales_summary SET REFRESH POLICY INCREMENTAL STRICT;
 These are explicit recomputations. The second captures the source versions
 and SQL settings for subsequent incremental refreshes.
 
-For clock-dependent CDF views, `OPTIMIZE`, `VACUUM` and ordinary table
-property updates can leave the rows unchanged. When the Delta log proves
+For clock-dependent CDF views, `OPTIMIZE`, `VACUUM` and updates to ordinary
+or [read-neutral](#relation-local-delta-inputs) table properties can leave
+the rows unchanged. When the Delta log proves
 this for every commit up to a newer snapshot, refresh can read that
 snapshot instead of files removed by maintenance. It still consumes all
 signed changes and evaluates the clock. Missing history or a change to
-table identity, schema, partitions, protocol or CDF is not a maintenance
-proof.
+table identity, schema, partitions, protocol, CDF or another `delta.*`
+property is not a maintenance proof.
 
 A clock-dependent refresh classifies and reads each unlocked CDF input through
 the version collected for it, including quiet inputs. Later commits wait for
@@ -399,14 +437,49 @@ with `dataChange=false` contributes no signed rows.
 For exact inputs, including managed lookups, refresh can read the before
 image from newer files only when the Delta log proves every intervening
 commit preserved the snapshot and the comparison is independent of scan
-order. This stops at the first change, even if more maintenance follows.
+order. This includes ordinary integral `SUM` in non-ANSI mode and checked
+sums of nonnegative lengths. The proof stops at the first row change.
+
 Ranked lookups, `FIRST`, floating-point sums and `DISTINCT` on collated
-strings can change after a file rewrite. When repair needs one of these
-comparisons, it uses the recorded snapshot even if compaction is the only
-commit. Only files selected by the prior scan are required. A missing
-required file or deletion vector stops the refresh before staging; a
-pruned partition or a comparison proven unnecessary does not. The recorded
-interval and signed feed stay intact.
+strings can change after a file rewrite. If `OPTIMIZE` retires files in
+that proven prefix, a clocked lookup compares the pinned query result
+with the committed MV, not a reordered copy of the old lookup. This can
+scan the whole result. Refresh replaces only changed keys when it can
+compare rows exactly, and covers all old and new keys otherwise. A
+projected clock still advances on unchanged rows. `VACUUM` of those
+retired files does not prevent a later correction. The original interval
+and signed feed stay intact. Missing required data, change files or
+deletion vectors still stop refresh before staging when they cannot be
+proved redundant; pruned files are not required.
+
+If a required change-history file has expired, `AUTO` may rebaseline from
+the captured source snapshots only for tracked, unmanaged, unskipped inputs
+with no range state, winner or exact-input proof, or unverified pending
+write. An interrupted clocked lookup can be superseded only if the target
+is still at the committed version, the intent matches that table, input
+vector and clock, and the transaction has not been applied. A different
+or unverifiable intent prevents recovery. OpenIVM verifies every file and
+deletion vector in the snapshots before allowing the full recompute.
+It records the captured versions as a
+new baseline; it does not claim the missing signed interval was consumed,
+and the next new change remains incremental. `STRICT`, ineligible `AUTO`
+cases, or unreadable captured snapshots fail with an actionable view, input
+and version-range error without advancing target rows or source cursors.
+Under a policy other than `AUTO`, the error also names
+`ALTER MATERIALIZED VIEW ... SET REFRESH POLICY AUTO`, so the next refresh
+can attempt that recovery once.
+
+For a `cdf` input, an accepted interval older than the input's
+`delta.deletedFileRetentionDuration` stays incremental if its required
+changes can be staged. Skipped commits are not read. If `VACUUM` races
+that read, the refresh refuses before it prepares a write. An `AUTO` retry
+can use the snapshot recovery above when the input is eligible. The `log`
+and byte-exact text decoders are unchanged.
+
+A clocked lookup may need an older snapshot even if its first unread
+change is recent. For both `cdf` and `log`, OpenIVM binds the old image
+to the recorded Delta version and verifies the required rows before
+preparing a target write. A quiet week alone does not require a rebuild.
 
 If a preview build recorded `cdf_text_decoder` on a projection, recreate
 that view before refreshing. Standard CDF retractions may not match rows
@@ -466,6 +539,26 @@ and internal MV writes are not reset proofs. Missing history or required
 files, ambiguous resets, identity or incompatible schema changes, unsupported
 plans and unproved state lag fail instead of advancing the cursor.
 
+Table properties that cannot change the rows read are maintenance. These are
+the retention settings (`delta.logRetentionDuration`,
+`delta.deletedFileRetentionDuration`, `delta.checkpointRetentionDuration`,
+`delta.setTransactionRetentionDuration`, `delta.enableExpiredLogCleanup`),
+checkpoint and statistics settings (`delta.checkpointInterval`,
+`delta.checkpoint.writeStatsAsJson`, `delta.checkpoint.writeStatsAsStruct`,
+`delta.dataSkippingNumIndexedCols`, `delta.dataSkippingStatsColumns`,
+`delta.dataSkippingStringPrefixLength`), `delta.autoOptimize`,
+`delta.autoOptimize.autoCompact`, `delta.autoOptimize.optimizeWrite`, and the
+file-size and layout settings `delta.targetFileSize`,
+`delta.tuneFileSizesForRewrites`, Fabric's `delta.targetFileSize.adaptive` and
+`delta.parquet.vorder.enabled`. A subscription stays incremental across them,
+whether they change alone or in a `dataChange=false` `OPTIMIZE`. Any other
+`delta.*` change, such as column mapping or the change feed, and any change to
+a column the view reads, to partitioning or to the protocol stops the refresh
+before it writes. Column comments, and columns the view does not read, are not
+part of this contract. The error names the view, the input, the version and
+each change, and leaves the view and its cursors as they were. To read the new
+contract, run `DROP MATERIALIZED VIEW` and `CREATE` the view again.
+
 For a partitioned source, an unscoped `INSERT OVERWRITE TABLE` that replaces
 every old file can look like a dynamic write covering every old partition.
 File coverage proves the same snapshot for exact replay, not the writer's
@@ -500,7 +593,18 @@ coverage rule as for exact inputs applies to untagged partitioned overwrites.
 
 In Delta CDF mode, a refresh that finds a tracked source with a new table ID or
 location recomputes the view instead of reading the new table's change feed.
-`INCREMENTAL STRICT` normally rejects that recomputation. Set
+It also recomputes when a column the view reads changed physical identity at any
+version in the pending range, such as a column-mapped column dropped and added
+again with the same name and type, two columns that swap names, or a column
+renamed away and back; the change feed cannot be applied across such versions.
+Columns the view does not read never take part in this check, and a changed type
+still fails with `INCOMPATIBLE_VIEW_SCHEMA_CHANGE`. Delta's change feed reader can
+still refuse a range in which a column the view does not read was renamed or
+dropped after other pending changes; that refresh fails with Delta's
+`DELTA_CHANGE_DATA_FEED_INCOMPATIBLE_*` error.
+`INCREMENTAL STRICT` normally rejects that recomputation without writing. Recreate
+the view (a `CREATE OR REPLACE` with the same definition rebuilds it), switch it to
+`REFRESH POLICY INCREMENTAL`, or set
 `spark.openivm.refresh.strictRepair.enabled=true` (session or Spark
 configuration, default `false`) to allow it when the only cause is one of:
 
@@ -508,6 +612,7 @@ configuration, default `false`) to allow it when the only cause is one of:
 | --- | --- |
 | `cdf_watermark_missing` | The view has no recorded change-feed watermark for the source. |
 | `cdf_change_data_unavailable` | Change data for the pending versions is disabled, removed or truncated. |
+| `source_column_identity_changed` | A column the view reads was dropped and added again, or otherwise changed physical identity. |
 | `source_identity_changed` | The source was dropped and recreated or replaced. |
 | `source_replaced` | The source was overwritten. |
 
@@ -517,7 +622,112 @@ receipt has outcome `correctness_repair_executed` and reason
 `strict_repair:<codes>`, with the codes sorted and comma-separated. Any other
 cause, such as a view changed outside OpenIVM (`state_lag`), a definition that
 no longer compiles or a pending policy or layout change, is still rejected with
-`incremental_strict_rejected`.
+`incremental_strict_rejected`. Target commits that the view's own refresh wrote
+but never published, because its driver stopped, are not a `state_lag` when
+the next refresh can prove them as described below: it restores the recorded
+version, withdraws the changes it staged for downstream views and applies the
+change again incrementally. Until then, a `REFRESH` or `CREATE` of a view that
+reads it fails with `Upstream materialized view <name> has unpublished
+changes`; refresh the upstream view first.
+
+A refresh can commit target rows and then lose its state publication, or its
+driver can stop between two target commits. The restored state then records an
+older target version. Every Delta commit of a refresh carries an OpenIVM
+`userMetadata` tag (`openivm.refresh.v2`, or the window and recompute tags)
+followed by evidence of that refresh: a binding of the state it started from
+(the view's generation, its recorded target version, its properties and its
+source cursors), the target's Delta table ID, the refresh's ID and, once known,
+where its source interval ends. In Delta CDF
+mode, the next refresh of an `INCREMENTAL STRICT` view
+restores the recorded version and replays the source interval incrementally
+only when the commits after that version form a chain of the view's own
+refreshes from the recorded state: the commits of the first refresh carry the
+binding of the recorded state, and the commits of each later refresh carry
+exactly the binding of the state that the refresh before it published, as that
+refresh's own evidence determines it (the version of one of its commits, and the
+end of each interval it states as that source's cursor and change watermark).
+So two or more refreshes of one application whose publications were all lost
+recover together. With the Delta catalog, whose catalog writes are durable, this
+covers a driver that stopped between a refresh's target commits and its catalog
+commit. Every stated interval must have positive evidence for both
+bounds (it starts no earlier than the cursor of the state its refresh started
+from and ends no later than the source's current version, so a missing cursor
+or an unreadable source version leaves it unproven), no commit may be missing
+from the history, and every file the restore re-adds must still exist. The
+restore commits directly after the history it inspected, so a commit that lands
+meanwhile makes it refuse. This needs no `strictRepair` setting. Any other
+history remains `state_lag`, including a foreign commit, a tag without this
+evidence, and the commits of a later refresh that started from a state its
+predecessor's evidence does not determine, such as one with other property
+changes that were never published.
+
+In DML-intercept mode with the RocksDB catalog, or with the Delta catalog and
+state synchronization, the binding of an `INCREMENTAL STRICT` refresh also
+covers the staging records its view has consumed. A refresh publishes the
+records it consumed, and under the intercept witness a new completed-refresh
+token, only after its target commits, so each refresh's evidence also states the
+consumed cut and the token it started from; the commits of a later refresh of a
+chain must carry exactly the binding of the state its predecessor published with
+those stated values. The Delta catalog can already record a refresh whose
+staging records and consumption were not published; the next refresh then treats
+the version that the restored staging state witnesses as the recorded version.
+Every incrementally maintained view recovers such refreshes unless it keeps
+state outside its target or stamps a target version in its definition: a
+snapshot pin, DISTINCT presence state, a clock rewrite, range-aggregate or
+rolling-set state, a full-source snapshot or an interrupted source-version
+advance. It first reconciles and collects its sources' changes, then restores
+the recorded version only when the history conditions above hold and the view
+still has consumed exactly the records the first lost refresh started from, each
+base table's change position belongs to its live Delta table, every collected
+record is a signed row change (`INSERT`, `DELETE`, `UPDATE_BEFORE` or
+`UPDATE_AFTER`) of one of its base tables or the signed view delta of a
+materialized view it reads, and every staged Delta table still has all of its
+files. The changes the lost refreshes staged for views that read this one are
+withdrawn with the restore; the refresh refuses without changes while one of
+them was already consumed or a pending change for those views names no refresh.
+The replay then consumes the lost refreshes' records again together with every
+newer change and stages its own changes for those views. Otherwise the refresh
+stays at `state_lag`, logs `unacknowledged_refresh_unproven_input` with a reason
+when the target history was proven, and leaves the target, its version and the
+view's consumed records unchanged. This includes staging that garbage collection
+has since deleted, also behind a state snapshot that predates an earlier refresh
+of the view, and a source change that only an `OVERWRITE` record can describe.
+
+A clocked refresh checks the collected snapshots of aliases of the same
+Delta path before restoring an unpublished write. If their IDs or versions
+differ, retry `REFRESH`; the refused attempt leaves the target unchanged.
+
+In Delta CDF mode, a refresh checks its recorded direct MV dependencies,
+and CREATE checks the direct dependencies it resolves. The command fails
+with `does not acknowledge` while one of those upstream targets has
+commits after its recorded version that are not proven to leave its rows
+unchanged, or history after that version that cannot be read in full. Only
+commits that change no rows (OPTIMIZE, VACUUM, property changes), after the
+recorded version or after a RESTORE back to it, are acknowledged. A partial or
+unpublished refresh and a write outside OpenIVM are not, whatever their tag.
+This check cannot protect an upstream omitted from the dependency map.
+CREATE compares each managed view's location with its sources in the form Delta
+reports for the table, so a local `spark.openivm.managedTablesRoot` written
+without a scheme, as `file:/` or as `file:///` records the same upstream and its
+lock. A map recorded before this comparison is checked on every refresh: when a
+source of the view is the Delta table of a managed view that the map does not
+name, the refresh fails until the view is recreated (DROP and CREATE).
+Consumers of any policy wait until the upstream's next refresh acknowledges, repairs or
+recomputes those commits: an `AUTO` upstream recomputes on `state_lag`, and an
+`INCREMENTAL STRICT` upstream replays its own lost refresh as described above
+but stays at `state_lag` after a write outside OpenIVM.
+A pending change whose staged data no longer exists is rejected with reason
+`missing_staged_changes` and the missing locations; other policies recompute the
+view instead. Rebuild it in place with `ALTER ... SET REFRESH POLICY FULL`
+followed by `ALTER ... SET REFRESH POLICY INCREMENTAL STRICT`.
+
+Consumers of a streaming table wait as well, in either change feed mode and
+under every policy, while its stream cannot resume after a `RESTORE TABLE` of
+its target or another change after its last batch that the stream did not
+write. `REFRESH`, `ALTER ... SET REFRESH POLICY` and `CREATE` fail with
+`cannot prove target continuity` before they write or advance anything, until
+the streaming table is recovered. See
+[Restoring a streaming table's target](STREAMING_TABLES.md#restoring-a-streaming-tables-target).
 
 In Delta CDF mode, a data-only recompute of a materialized view can feed its
 consumers incrementally, even if the parent uses `AUTO` or `FULL`. This requires
@@ -585,7 +795,15 @@ registration:
   treated as different;
 - the `USING` provider, `PARTITIONED BY` and `CLUSTER BY` columns and user
   `TBLPROPERTIES`;
-- the resolved source tables, their schemas and the analyzed output schema.
+- the resolved source tables, their schemas and the analyzed output schema;
+- in Delta CDF mode, the physical identity of each source and, at every version
+  since the source version the view last consumed, of each source column the
+  query reads: a source replaced by a table with the same schema (for example by
+  `CREATE OR REPLACE TABLE`), a column dropped and added again, two columns that
+  swapped names, or a column renamed away and back make it a redefinition even
+  though the schemas match. Columns the query does not read are not compared.
+  Views that pin source snapshots, and views in intercept mode, compare schemas
+  only.
 
 Any other definition is a redefinition. The new definition is built completely
 at fresh physical paths, so it gets a new location and Delta table identity.
@@ -595,14 +813,25 @@ publishes the new metadata, and only then registers the new table and optional
 public view. A reader can get a missing-relation error during that gap, but
 cannot read an unpublished replacement through either name.
 
-The metadata write is the commit point. On a failure before it, the old
-definition remains authoritative. If the driver stops during the swap, the
-next `CREATE OR REPLACE`, `REFRESH` or `DROP` uses the journal to restore the
-old registrations before that point or finish installing the new registrations
-after it. While the swap is still running, such a command on another driver
-that shares the state root fails after five seconds instead. The old data is
-retired only after installation. A failure after the commit does not roll the
-published definition back.
+The metadata write is the commit point, and it records the old data for
+deletion. On a failure before it, the old definition remains authoritative. If
+the driver stops during the swap, the next `CREATE OR REPLACE`, `REFRESH` or
+`DROP` uses the journal to restore the old registrations before that point or
+finish installing the new registrations after it. While the swap is still
+running, such a command on another driver that shares the state root fails
+after five seconds instead. If a journaled relation no
+longer holds its recorded Delta table, recovery fails and changes nothing. The
+old data is deleted only after installation. If that delete fails, the
+statement still succeeds and the record stays with the view: the next
+redefinition deletes the data first, and `DROP` deletes it before it removes
+anything else, failing with `registration retained for retry` while the data
+cannot be deleted. Only data that still holds its recorded Delta table and that
+no materialized view uses is deleted. A failure after the commit does not roll
+the published definition back.
+Installation also forgets the source versions that the old definition had
+consumed, as `DROP` does, so the new definition reads every source from the
+snapshot its initial load used, even after a source was dropped and re-created
+and its versions restarted.
 
 A redefinition is rejected, before anything is touched, when other materialized
 views or streaming tables read the view, under its name or through another
@@ -653,6 +882,15 @@ MIN/MAX grouped aggregates use the `AGGREGATE_GROUP` affected-groups path
 (`AggregateMinMaxSpec`). N-way INNER/LEFT/RIGHT/FULL OUTER joins ride on the
 AGGREGATE_GROUP or SIMPLE_PROJECTION path (`JoinsSpec`). MV-over-MV chains are
 supported at depth ≤ 2 (`ChainedSpec`); depth > 2 is out of scope.
+
+For single-source `GROUP BY` with non-distinct `COUNT` and `SUM`, a normal
+STRICT CDF refresh folds empty-group cleanup into the signed aggregate `MERGE`
+when it recognizes the native upsert and can verify the `COUNT(*)` alias or
+hidden `openivm_count_star`. Retracting the last row deletes the group without
+publishing a zero-count row. A NULL or zero sum or a zero conditional count
+does not remove a nonempty group. Other programs retain their existing cleanup.
+Children consume the target's CDF. These guarantees cover row changes, not
+catalog publication or `state_lag` recovery.
 
 Adding signed changes to a stored floating-point sum can give a different
 result from summing the rows, even without deletes. `AGGREGATE_GROUP` and
@@ -756,10 +994,14 @@ not yet emit `command_span`.
 
 Remote backups run asynchronously by default
 (`spark.openivm.stateSync.async.enabled=true`). CREATE, REFRESH and DROP
-return after local commit and enqueue a coalesced remote backup. If the
-driver is lost before publication, recovery starts from the last published
-generation. Garbage collection still waits for successful publication; a failed
-upload leaves its staging files intact and is logged in the background.
+return after local commit and enqueue a coalesced remote backup. A failed
+pass is retried with backoff, and session end waits, up to
+`spark.openivm.stateSync.drainTimeout`, for pending passes before closing the
+local state; see [asynchronous publication](STATE_SYNCHRONIZATION.md#asynchronous-publication).
+If the driver is lost before publication, recovery starts from the last
+published generation. Garbage collection still waits for successful
+publication; a failed upload leaves its staging files intact until a later
+pass publishes them.
 Set `spark.openivm.stateSync.async.enabled=false` to wait for remote publication
 and cleanup before the command returns, with upload failures failing the command.
 
@@ -769,7 +1011,13 @@ deletion. On the same driver, retry `DROP MATERIALIZED VIEW IF EXISTS` with the
 same resolved destination to publish it unless a later snapshot there already
 covered the deletion. Publishing to another destination does not clear that
 retry. With no pending deletion, dropping a missing view with `IF EXISTS`
-neither opens the state-sync destination nor creates a snapshot.
+neither opens the state-sync destination nor creates a snapshot. It does
+remove an initial load that an interrupted CREATE of that name left before
+certification, as described in [Streaming tables](STREAMING_TABLES.md).
+DROP deletes the storage it owns before the catalog entry. If that location
+remains, DROP fails and keeps the registration, so the same DROP can be retried.
+If DROP stops after the storage is gone, the retried DROP first removes the
+registration it left, once the stopped DROP's retirement is proven.
 
 In async mode, `state_backup_enqueue` measures submission, replacing `state_backup`.
 `command_span` excludes the later remote upload and cleanup. The state-sync log
@@ -796,6 +1044,25 @@ ALTER MATERIALIZED VIEW historical_sales
 DROP MATERIALIZED VIEW IF EXISTS sales_summary;
 ```
 
+`DROP MATERIALIZED VIEW` cascades to all dependent materialized views and
+streaming tables, leaves first.
+`IF EXISTS` ignores a missing root; it does not disable the cascade. A
+successful DROP returns one row per dependent (`dropped_dependent`, `kind`)
+in removal order, not a row for the requested view. `dropped_dependent` is
+fully qualified (for example, `spark_catalog.sales.daily`). A leaf or a
+missing `IF EXISTS` target returns no rows. An MV-only cascade also logs a
+single `WARN` listing the same qualified names in the same order.
+
+When selectively rebuilding an upstream dbt model `p`, use `dbt run --select p+`.
+The trailing `+` selects its descendants so dbt re-creates them after `p`.
+`dbt-fabricspark` ignores the DROP result rows, so `dbt run --select p` alone
+can leave the dependent views missing after a rebuild.
+
+A cascade of materialized views needs no streaming checkpoint archive.
+If it includes a streaming table, configure
+[`spark.openivm.streaming.checkpointArchive.uri`](STREAMING_TABLES.md) first.
+A refusal identifies the known dependents and the reason for stopping.
+
 Run `REFRESH MATERIALIZED VIEW`, `ALTER ... SET REFRESH POLICY` and
 `ALTER ... ADVANCE SOURCE VERSIONS` with both `spark.databricks.delta.write.txnAppId`
 and `spark.databricks.delta.write.txnVersion` unset. Delta skips a view or
@@ -803,8 +1070,9 @@ catalog write when it has already committed that transaction. If either setting
 is present, refresh fails before recovery, leaves the session settings unchanged
 and does not advance source cursors. Unset both and retry. In `foreachBatch`,
 pass `txnAppId` and `txnVersion` as options on the intended writer instead.
-[Relation-local Delta inputs](#relation-local-delta-inputs) still use their
-own transactions internally.
+[Relation-local Delta inputs](#relation-local-delta-inputs) and projection
+writes still use their own transactions internally, with one Delta app ID per
+view and writer ([guarded refresh](GUARDED_REFRESH.md)).
 
 `ADVANCE SOURCE VERSIONS` requires an exact map covering all and only pinned
 sources. It never resolves "latest": each supplied Delta version is validated,

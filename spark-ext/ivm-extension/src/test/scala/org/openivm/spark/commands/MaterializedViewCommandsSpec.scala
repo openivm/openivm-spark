@@ -18,6 +18,7 @@ import org.openivm.spark.common.{
   BatchVerdict,
   CdfChangePropagation,
   ChangeWatermark,
+  CreatePublicationLedger,
   DeltaTableVersion,
   FeatureGate,
   InterceptChangePropagation,
@@ -2093,8 +2094,13 @@ class MaterializedViewCommandsSpec extends AnyFunSpec with Matchers with BeforeA
       val registered     = MvCatalog.lookup(spark, name).get
       spark.sql(s"DROP TABLE IF EXISTS ${MvCommandHelper.sqlIdent(name)}")
       MvCatalog.remove(spark, name)
-      // Leave the load as a CREATE whose driver was lost after its CTAS: unregistered, with the
-      // reverse edges a retry needs before it may adopt the path.
+      // Leave the load as a CREATE whose driver was lost after its CTAS: unregistered, never published, and with
+      // the reverse edges a retry needs before it may adopt the path.
+      CreatePublicationLedger.forget(
+        spark,
+        registered.location,
+        registered.properties(MvMetadata.TargetDeltaTableIdKey)
+      )
       val load = MvCommandHelper.recoverCreateWatermarkProperties(spark, registered.location).get
       val edge =
         MvCommandHelper.interceptLoadEdge(registered.querySql, registered.sourceTables, load, registered.location)

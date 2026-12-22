@@ -15,7 +15,8 @@ running the ordinary refresh. A mismatch or invalid target fails; only a name
 with neither a registered MV nor a live relation returns `absent`.
 Guarded refresh also requires the physical Delta table ID recorded by CREATE;
 legacy MVs without this identity fail closed and remain usable through the
-ordinary refresh path.
+ordinary refresh path. An ordinary refresh of an MV that records this ID fails
+before any write when the Delta table at its location has a different ID.
 Guarded refresh rejects [session-scoped Delta write transactions](MATERIALIZED_VIEWS.md#ivm-ddl)
 before checking whether the view is absent.
 
@@ -38,8 +39,10 @@ When an incremental refresh has no pending deltas, the catalog and new
 same Delta table must have a continuous log of row-preserving `OPTIMIZE`
 or `REORG ... APPLY (PURGE)` rewrites (`dataChange=false`), file-free
 `VACUUM START` / `VACUUM END` entries, or file-free `SET` / `UNSET
-TBLPROPERTIES` commits. Ordinary labels, retention, checkpoint interval,
-statistics, auto-optimization settings and the writer-only `allowColumnDefaults`
+TBLPROPERTIES` commits. Ordinary labels, the
+[read-neutral](MATERIALIZED_VIEWS.md#relation-local-delta-inputs) retention,
+checkpoint, statistics, auto-optimization, file-size and V-Order settings, and
+the writer-only `allowColumnDefaults`
 feature are permitted. Each commit must preserve schema, partitioning, column
 mapping, change feed, reader features and OpenIVM bindings, even when a later
 commit reverses the change. This consumes no new input and does not advance the
@@ -48,7 +51,8 @@ secondary cursor catch up to an already committed input version. Older
 receipts keep their original versions and require those files.
 
 Automatic and manual `OPTIMIZE` may record a new or repeated
-`delta.targetFileSize.adaptive` alongside the rewritten files. On a source or
+`delta.targetFileSize.adaptive`, or change another read-neutral property,
+alongside the rewritten files. On a source or
 a target, the proof compares the metadata with the immediately preceding
 version. No other metadata difference, protocol action or data-changing file
 is allowed in that compaction. A separate foreign target write still
@@ -82,6 +86,17 @@ maintenance may separate the verified writes and publication. A foreign
 write or `RESTORE` after apply fails the refresh without advancing the input
 cursor or publishing a receipt. If the target was restored to the recorded
 version, retrying `REFRESH` applies the still-pending input.
+
+Every other incremental refresh checks its target the same way before it
+publishes. From the version its lag check read up to the version it
+publishes, each commit must be one the refresh made or maintenance that
+preserves the rows and the table's contract. A foreign append, a `RESTORE`,
+a change-feed or protocol change, or any other unproven commit makes the
+refresh withdraw the downstream changes it recorded and fail without
+advancing the input cursors or publishing a receipt. Its input stays
+pending: after a `RESTORE` to the recorded version the next refresh applies
+it again, and any other change is state lag, which `INCREMENTAL STRICT`
+refuses and `AUTO` recomputes.
 
 An ahead cursor alone cannot certify a newer input version. A quiet
 promotion must prove that the intervening source history preserved the
@@ -159,8 +174,23 @@ require a contiguous target log with exactly one transaction for the staged
 refresh. Only proven `OPTIMIZE` or `REORG ... APPLY (PURGE)` commits and
 file-free `VACUUM` entries can accompany it. A missing or duplicate
 transaction, another logical write, a protocol action or any metadata change
-other than the adaptive size on `OPTIMIZE` fails the refresh without
+other than a read-neutral property on `OPTIMIZE` fails the refresh without
 advancing the input cursors.
+
+Delta keeps each transaction's app ID for the life of the table. Projection
+writes and relation-local inputs therefore reuse one app ID per view,
+`openivm.projection.<table id>` or `openivm.inputs.<table id>`, and give
+each write a larger version: the next target version in the high 32 bits and
+a random value in the low 32 bits. An input intent records that version, so
+only that exact transaction can finish an interrupted publication. If the app
+ID already holds a version at or beyond the next target version, refresh
+fails before it stages or writes anything. Views written by earlier releases
+keep their per-write `openivm.projection.<uuid>` and
+`openivm.inputs.<sha256>` entries, and an intent staged by such a release is
+still finished by its original transaction. Refresh adds no further per-write
+entries unless the target passes 2^31 - 1 versions. Only a
+`delta.setTransactionRetentionDuration` table property can expire the old
+entries, and OpenIVM never sets it.
 
 With the Delta catalog, the MV metadata commits the source vector before
 the separate CDF watermark table. A retry can restore a lagging watermark

@@ -368,6 +368,8 @@ Source:
 
 In CDF mode a REFRESH never replays a change feed it cannot apply exactly. A source with no consumed Delta version (no CDF cursor and no `v:` CREATE watermark, e.g. a view created under intercept mode before the deployment switched to `cdf`) and a range whose change rows Delta no longer holds (`CdfChangeAvailability`: commits removed by log cleanup, the change feed disabled inside the range, or `_change_data` files, removed data files or deletion vectors deleted by VACUUM) both route the refresh to the full recompute before anything is applied. The recompute marks every collected batch consumed, so the source is re-baselined at its current version and the next refresh is incremental again. The refresh logs `outcome='cdf_rebaseline_full_refresh'` at WARN and records a `cdf_rebaseline` profile step naming each source and reason.
 
+An interval past `delta.deletedFileRetentionDuration` is not necessarily missing. REFRESH stages its change rows from the collected snapshot before any incremental write, retaining the ordinary or byte-exact decoder of each consumer. If a required file disappears during that read, the attempt refuses without advancing the target or its cursors. A retry under AUTO can then rebaseline. With `spark.openivm.refresh.noopFastExit.enabled`, a verified range that changed no data can still be consumed without a write.
+
 ### 1.13.1 Determinism at CREATE
 
 Incremental maintenance evaluates an expression only for the rows, groups or partitions a refresh touches, so CREATE rejects a view whose effective refresh type is incremental when its analyzed plan (subqueries included) contains a random expression (`rand`, `uuid`, `shuffle`, `monotonically_increasing_id`, `input_file_name`, `spark_partition_id`, non-deterministic UDFs, …) or a time-dependent one (`current_date`, `current_timestamp`, `now`, `localtimestamp`, `current_timezone`, …). Window functions and Spark's built-in order-dependent aggregates (`first`, `last`, `collect_list`, …) are allowed. A `FULL_REFRESH` view recomputes on every refresh and is always accepted. `spark.openivm.create.allowNonDeterministic=true` (session conf) accepts the divergence.
@@ -566,6 +568,8 @@ Source:
   Important correction:
 - Current code does not force `FULL_REFRESH` on fingerprint mismatch.
 - It aborts with an analysis exception.
+- Column comments and defaults are not part of the fingerprint, so a description edit (dbt `persist_docs`) does not abort a refresh.
+- Only the source columns the view's query reads are part of it, so adding, renaming or dropping another column, as a dbt `table` rebuild can, does not abort a refresh either. A query that would now read more columns, such as `SELECT *`, aborts instead of changing the view's schema.
 - Recovery is DROP and recreate, with stale staging handled explicitly when needed.
   `SchemaEvolutionSpec.clearStaging` exists for that recovery path.
   Source:

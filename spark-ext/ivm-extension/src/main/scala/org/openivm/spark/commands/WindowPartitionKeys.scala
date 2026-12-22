@@ -1212,7 +1212,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     )
   }
 
-  private def comparableResult(schema: StructType, keys: Seq[String]): Boolean =
+  private[commands] def comparableResult(schema: StructType, keys: Seq[String]): Boolean =
     WindowActiveKeys.comparable(schema, keys) && !schema.exists(f =>
       f.name.equalsIgnoreCase("openivm_active_sign") || f.name.equalsIgnoreCase("openivm_active_net")
     )
@@ -1311,14 +1311,17 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       batches: Map[String, CdfChangeBatch],
       feeds: Map[String, DataFrame],
       layouts: Map[String, RefreshPolicyTransition.LayoutBatch],
-      profile: RefreshProfile
+      profile: RefreshProfile,
+      aged: AgedCdf.Feeds = Map.empty
   )(replace: (DataFrame, DataFrame, Boolean) => Unit): Unit = {
     val query = WindowActiveKeys.decorrelateLookup(InlineCTE(alwaysInline = true)(analyzed))
     // Outer projections already checked their baseline before choosing a writer.
     if (meta.refreshType != RefreshTypeCode.SimpleProjection) requireSettings(spark, meta, analyzed)
     val capture = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, query, locked)
     prove(capture.sources.forall(_.tracked) && batches.keySet == feeds.keySet, "Incomplete window input coverage")
-    val offsets = CdfWatermarkCatalog.getAll(spark, view, meta.sourceTables)
+    // A change to a column the query does not read, or a comment, keeps every value it reads (#297).
+    lazy val read = SourceReadColumns.of(analyzed)
+    val offsets   = CdfWatermarkCatalog.getAll(spark, view, meta.sourceTables)
     val starts = capture.sources.map { s =>
       val saved = meta.changeWatermarks.get(s.name).collect { case ChangeWatermark.DeltaVersion(v) => v }
       val start = saved.getOrElse(throw new Unproven("Missing window input watermark"))
@@ -1338,16 +1341,27 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         val names = MvProjectionSource.outputNames(spark, s.name)
         CdfCreateSnapshots.ProjectedLayout(version, s.schema.fieldNames.toSeq.map(names.physical))
       }
-      val prior = CdfCreateSnapshots.verifyChanges(log, s.tableId, start, end, allowMaintenance = true, layout = layout)
+      val prior = CdfCreateSnapshots.verifyChanges(
+        log,
+        s.tableId,
+        start,
+        end,
+        allowMaintenance = true,
+        layout = layout,
+        read = read.get(s.name)
+      )
       s.name -> (prior, end)
     }.toMap
-    val cut    = capture.atVersions(starts.map { case (s, (_, end)) => s -> end })
-    val before = capture.atVersions(starts.map { case (s, (start, _)) => s -> start })
+    val cut = capture.atVersions(starts.map { case (s, (_, end)) => s -> end })
+    val before = capture
+      .atVersions(starts.map { case (s, (start, _)) => s -> start })
+      .withCollectedHistory(spark, aged.keysIterator.map(_.baseTable).toSet)
     val ordinal =
       if (meta.refreshType == RefreshTypeCode.WindowPartition)
         OrdinalSuffix.analyze(query, composite = true, scopedInputs = true)
       else None
-    val union = meta.refreshType == RefreshTypeCode.GroupRecompute && query.exists(_.isInstanceOf[Union])
+    val union          = meta.refreshType == RefreshTypeCode.GroupRecompute && query.exists(_.isInstanceOf[Union])
+    lazy val projected = ClockedCdf.projectedSchemas(spark, query, meta.sourceTables)
     // A string can determine a partition or a reverse lookup even if the
     // stored owner is numeric. Keep its bytes intact in both change images.
     val signed = cut.sources.flatMap { source =>
@@ -1357,7 +1371,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           // A registered layout diff already contains only endpoint images.
           if (layouts.contains(source.name)) feeds(source.name)
           else if (multiple || containsText(source.schema)) {
-            val changes = ClockedCdf.readChanges(spark, source, batch, locked, byteExact = true)
+            val changes = ClockedCdf
+              .readChanges(spark, source, projected(source), batch, locked, byteExact = true, staged = aged.get(batch))
             if (multiple) netUnionImages(changes, source.schema) else changes
           } else feeds(source.name)
         source.name -> rows

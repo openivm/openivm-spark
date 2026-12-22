@@ -150,11 +150,11 @@ class OpenIvmInsightsSpec extends IvmParitySpecBase("openivm-insights") with Int
     }
 
     it("classifies schema drift as a terminal refresh failure") {
-      sql("CREATE TABLE ins_drift_src(id INT, value INT) USING DELTA")
+      sql("CREATE TABLE ins_drift_src(id INT NOT NULL, value INT) USING DELTA")
       sql("INSERT INTO ins_drift_src VALUES (1, 10)")
       sql("CREATE MATERIALIZED VIEW ins_drift_mv AS SELECT id FROM ins_drift_src").collect()
-      sql("ALTER TABLE ins_drift_src ADD COLUMNS (added INT)")
-      sql("INSERT INTO ins_drift_src VALUES (2, 20, 30)")
+      sql("ALTER TABLE ins_drift_src ALTER COLUMN id DROP NOT NULL")
+      sql("INSERT INTO ins_drift_src VALUES (2, 20)")
 
       val capture = runCaptured("schema-drift") {
         sql("REFRESH MATERIALIZED VIEW ins_drift_mv").collect()

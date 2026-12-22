@@ -60,6 +60,7 @@ abstract class StreamingDependencySpecBase(slug: String) extends IvmParitySpecBa
     drain()
     val failed = new AtomicBoolean()
     spark.conf.set(FeatureGate.StateSyncAsyncEnabledKey, "true")
+    spark.conf.set(FeatureGate.StateSyncAsyncRetryMaxAttemptsKey, "1")
     OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(() => {
       failed.set(true)
       throw new IOException("injected async failure before marker rename")
@@ -69,8 +70,10 @@ abstract class StreamingDependencySpecBase(slug: String) extends IvmParitySpecBa
       finally {
         try drain()
         finally {
+          OpenIvmStateSync.discardPendingPublicationsForTesting()
           OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(null)
           spark.conf.set(FeatureGate.StateSyncAsyncEnabledKey, "false")
+          spark.conf.unset(FeatureGate.StateSyncAsyncRetryMaxAttemptsKey)
         }
       }
     failed.get() shouldBe true
@@ -220,15 +223,54 @@ class StreamingDependencyRecoverySpec extends StreamingDependencySpecBase("strea
       val saved = new Path(index.getParent, s"saved-${index.getName}")
       val fs    = proof.getFileSystem(spark.sessionState.newHadoopConf())
       fs.rename(proof, saved) shouldBe true
-      intercept[AnalysisException](sql("DROP MATERIALIZED VIEW sdr_lost_parent").collect()).getMessage should
-        include("'materialized:sdr_lost_parent': 0 durable children, 1 planned")
-      MvCatalog.lookupStored(spark, child) shouldBe Some(stale)
-      fs.rename(saved, proof) shouldBe true
-      // A proven generation still needs an archive before the cascade retires the restored row.
-      intercept[AnalysisException](sql("DROP MATERIALIZED VIEW sdr_lost_parent").collect()).getMessage should
-        include(s"$archive is not configured")
+      val refused = intercept[AnalysisException](sql("DROP MATERIALIZED VIEW sdr_lost_parent").collect())
+      refused.getMessage should include("'materialized:sdr_lost_parent': 0 durable children, 1 planned")
+      refused.getMessage should include("sdr_lost_child")
       MvCatalog.lookupStored(spark, child) shouldBe Some(stale)
       assertMvCorrect("sdr_lost_parent", "SELECT 1 AS id")
+      fs.rename(saved, proof) shouldBe true
+      sql("DROP MATERIALIZED VIEW sdr_lost_parent").collect()
+      restore()
+      MvCatalog.lookupStored(spark, child) shouldBe empty
+      MvCatalog.lookupStored(spark, TableIdentifier("sdr_lost_parent")) shouldBe empty
+    } finally spark.conf.set(archive, original)
+  }
+
+  it("replays an unpublished MV-only cascade only in the original namespace without a streaming archive") {
+    val archive  = FeatureGate.StreamingCheckpointArchiveUriKey
+    val original = spark.conf.get(archive)
+    try {
+      spark.conf.unset(archive)
+      sql("CREATE TABLE sdr_tree_src USING DELTA AS SELECT 1 AS id")
+      sql("CREATE MATERIALIZED VIEW sdr_tree_p AS SELECT id FROM sdr_tree_src")
+      sql("CREATE MATERIALIZED VIEW sdr_tree_c AS SELECT id FROM sdr_tree_p")
+      sql("CREATE MATERIALIZED VIEW sdr_tree_d AS SELECT id FROM sdr_tree_c")
+      val keys = Seq("sdr_tree_p", "sdr_tree_c", "sdr_tree_d").map(n => TableIdentifier(n))
+      OpenIvmStateSync.backupNow(spark)
+      val drop = "DROP MATERIALIZED VIEW IF EXISTS default.sdr_tree_p"
+      failPublication(drop)
+      MaterializedDropProofs.targets(warehouseDir) shouldBe keys.map(_.table).toSet
+      keys.foreach(k => spark.catalog.tableExists(k.table) shouldBe false)
+      restore()
+      sql("CREATE DATABASE sdr_tree_other")
+      sql("DROP MATERIALIZED VIEW IF EXISTS sdr_tree_other.sdr_tree_p").collect() shouldBe empty
+      keys.foreach(k => MvCatalog.lookupStored(spark, k) should not be empty)
+      val middle = StreamingDependencyCatalog.materializedIdentity("sdr_tree_c")
+      val index  = StreamingTableMetadata.resetIndexPath(spark, middle)
+      val proof  = new Path(index.getParent, s"retire-${index.getName}")
+      val saved  = new Path(index.getParent, s"saved-${index.getName}")
+      val fs     = proof.getFileSystem(spark.sessionState.newHadoopConf())
+      fs.rename(proof, saved) shouldBe true
+      val refused = intercept[AnalysisException](sql(drop).collect())
+      Seq("sdr_tree_c", "sdr_tree_d").foreach(n => refused.getMessage should include(n))
+      keys.foreach(k => MvCatalog.lookupStored(spark, k) should not be empty)
+      MaterializedDropProofs.targets(warehouseDir) shouldBe keys.map(_.table).toSet
+      fs.rename(saved, proof) shouldBe true
+      sql(drop).collect().map(_.getAs[String]("dropped_dependent")).toSeq shouldBe
+        Seq("spark_catalog.default.sdr_tree_d", "spark_catalog.default.sdr_tree_c")
+      MaterializedDropProofs.targets(warehouseDir) shouldBe empty
+      restore()
+      keys.foreach(k => MvCatalog.lookupStored(spark, k) shouldBe empty)
     } finally spark.conf.set(archive, original)
   }
 

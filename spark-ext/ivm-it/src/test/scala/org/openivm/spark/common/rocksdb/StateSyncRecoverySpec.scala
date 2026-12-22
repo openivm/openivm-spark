@@ -3,6 +3,7 @@ package org.openivm.spark.common.rocksdb
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileSystem, Path, RawLocalFileSystem}
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.commands.{CommandConcurrencyInjection, MaterializedViewLifecycle}
 import org.openivm.spark.common.{
   CdfWatermarkCatalog,
@@ -22,6 +23,7 @@ import java.net.URI
 import java.nio.file.{Files, Path => NioPath}
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
+import scala.concurrent.duration._
 
 object DropRecoveryFileSystem {
   @volatile var beforeInitialize: () => Unit = () => ()
@@ -192,7 +194,9 @@ class StateSyncRecoverySpec extends IvmParitySpecBase("state-sync-recovery") wit
     sql("CREATE TABLE state_sync_concurrent_src USING DELTA AS SELECT 1 AS id")
     sql(s"CREATE MATERIALIZED VIEW $older AS $query")
     sql(s"CREATE MATERIALIZED VIEW $newer AS $query")
-    val error = new IOException("injected later publication failure")
+    Seq(older, newer).foreach(v => sql(s"CREATE MATERIALIZED VIEW ${v}_child AS SELECT id FROM $v"))
+    def cascade(view: String): Set[String] = Set(view, s"${view}_child")
+    val error                              = new IOException("injected later publication failure")
     failBeforeCommit(error) { expectFailure(error) { sql(s"DROP MATERIALIZED VIEW $older").collect() } }
 
     val uploaded = new CountDownLatch(1)
@@ -204,26 +208,37 @@ class StateSyncRecoverySpec extends IvmParitySpecBase("state-sync-recovery") wit
         require(release.await(30, TimeUnit.SECONDS), "timed out waiting for the newer DROP")
       } else throw error
     )
+    spark.conf.set(FeatureGate.StateSyncAsyncRetryMaxAttemptsKey, "1")
     try {
       OpenIvmStateSync.backupAsync(spark)
       uploaded.await(30, TimeUnit.SECONDS) shouldBe true
       spark.conf.set(FeatureGate.StateSyncAsyncEnabledKey, "true")
-      try sql(s"DROP MATERIALIZED VIEW $newer").collect()
-      finally {
+      try {
+        sql(s"DROP MATERIALIZED VIEW $newer").collect()
+        MaterializedDropProofs.targets(warehouseDir) shouldBe (cascade(older) ++ cascade(newer))
+      } finally {
         spark.conf.set(FeatureGate.StateSyncAsyncEnabledKey, "false")
         release.countDown()
       }
       eventually(timeout(Span(15, Seconds))) { OpenIvmStateSync.allBackupStatesIdleForTesting shouldBe true }
       attempts.get() shouldBe 2
+      OpenIvmStateSync.pendingPublicationCountForTesting shouldBe 1
       expectFailure(error) { sql(s"DROP MATERIALIZED VIEW IF EXISTS $newer").collect() }
+      MaterializedDropProofs.targets(warehouseDir) shouldBe cascade(newer)
     } finally {
       release.countDown()
       try eventually(timeout(Span(15, Seconds))) { OpenIvmStateSync.allBackupStatesIdleForTesting shouldBe true }
-      finally OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(null)
+      finally {
+        OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(null)
+        spark.conf.unset(FeatureGate.StateSyncAsyncRetryMaxAttemptsKey)
+      }
     }
     sql(s"DROP MATERIALIZED VIEW IF EXISTS $newer").collect()
+    MaterializedDropProofs.targets(warehouseDir) shouldBe empty
     restoreFromRemote()
-    Seq(older, newer).foreach { view => MvCatalog.lookupReadOnly(spark, TableIdentifier(view)) shouldBe empty }
+    (cascade(older) ++ cascade(newer)).foreach { view =>
+      MvCatalog.lookupReadOnly(spark, TableIdentifier(view)) shouldBe empty
+    }
   }
 
   it("restores a chained view's metadata and continues incremental refresh") {
@@ -420,5 +435,383 @@ class StateSyncCatalogRestartSpec extends IvmParitySpecBase("state-sync-catalog-
     refreshMv(view("a"))
     CdfWatermarkCatalog.get(spark, view("a"), source("a")) shouldBe Some(3L)
     assertMvCorrect(view("a"), query("a"))
+  }
+}
+
+abstract class StateSyncLostCreateSpec(slug: String) extends StateSyncLostPublicationSpec(slug) with CdfMode
+
+abstract class StateSyncLostPublicationSpec(slug: String) extends IvmParitySpecBase(slug) {
+  self: org.openivm.spark.parity.base.IvmParityMode =>
+
+  protected val remote = new File(warehouseDir, "remote")
+  override protected def extraSparkConf: Map[String, String] = Map(
+    "spark.sql.catalogImplementation"             -> "hive",
+    "spark.hadoop.javax.jdo.option.ConnectionURL" -> s"jdbc:derby:;databaseName=$warehouseDir/metastore;create=true",
+    FeatureGate.StateSyncUriKey                   -> remote.toURI.toString,
+    FeatureGate.StateSyncAsyncEnabledKey          -> "false",
+    FeatureGate.StrictRepairEnabledKey            -> "false"
+  )
+
+  // The driver that lost this publication never retries it, and no later request or session-end drain publishes it.
+  protected def losePublication(create: => Unit): Unit = {
+    val failed = new AtomicInteger()
+    spark.conf.set(FeatureGate.StateSyncAsyncEnabledKey, "true")
+    spark.conf.set(FeatureGate.StateSyncAsyncRetryMaxAttemptsKey, "1")
+    OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting { () =>
+      failed.incrementAndGet()
+      throw new java.io.IOException("injected publication failure")
+    }
+    try {
+      create
+      val deadline = 30.seconds.fromNow
+      while (!OpenIvmStateSync.allBackupStatesIdleForTesting && deadline.hasTimeLeft()) Thread.sleep(20L)
+      OpenIvmStateSync.allBackupStatesIdleForTesting shouldBe true
+      failed.get() shouldBe 1
+      OpenIvmStateSync.pendingPublicationCountForTesting should be > 0
+    } finally {
+      OpenIvmStateSync.discardPendingPublicationsForTesting()
+      OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(null)
+      spark.conf.unset(FeatureGate.StateSyncAsyncRetryMaxAttemptsKey)
+      spark.conf.set(FeatureGate.StateSyncAsyncEnabledKey, "false")
+    }
+  }
+
+  private val coldStarts = new AtomicInteger()
+
+  protected def coldStart(): Unit =
+    restartSpark(
+      extraSparkConf.updated(
+        FeatureGate.StatePathKey,
+        new File(warehouseDir, s"cold-${coldStarts.incrementAndGet()}").getAbsolutePath
+      )
+    )
+
+  protected def remove(path: Path): Unit =
+    path.getFileSystem(spark.sessionState.newHadoopConf()).delete(path, true) shouldBe true
+
+  // Hive stamps each DDL with its time, and Spark copies the session's last Delta commit into each view it creates.
+  // Every other part of the public view must survive a recovery.
+  protected def wrapper(name: String): (Option[String], Map[String, String]) = {
+    val view = spark.sessionState.catalog.getTableMetadata(spark.sessionState.sqlParser.parseTableIdentifier(name))
+    view.viewText -> (view.properties - "transient_lastDdlTime" -
+      "view.sqlConfig.spark.databricks.delta.lastCommitVersionInSession")
+  }
+}
+
+class StateSyncDirectCreateSpec extends StateSyncLostCreateSpec("state-sync-direct-create") {
+  it("does not publish direct CREATE rows under another definition after losing the first publication") {
+    val source               = "default.sdc_source"
+    val all                  = s"SELECT k FROM $source"
+    val filtered             = s"$all WHERE k > 1"
+    val hash                 = "0123456789abcdef0123456789abcdef"
+    def props(value: String) = s"TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$value')"
+    def create(view: String, query: String, properties: String): Unit =
+      sql(s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view $properties REFRESH POLICY INCREMENTAL STRICT AS $query")
+        .collect()
+    def commits = new File(remote, ".openivm-state-sync/commits").list().filter(_.endsWith(".commit")).toSet
+    val views   = Seq("default.sdc_hashed" -> props(hash), "default.sdc_plain" -> "")
+    sql(s"CREATE TABLE $source (k INT) USING DELTA")
+    sql(s"INSERT INTO $source VALUES (1),(1),(2)")
+    create("default.sdc_control", all, "")
+    val published = commits
+
+    views.foreach { case (view, properties) => losePublication(create(view, filtered, properties)) }
+    commits shouldBe published
+    def generation(view: String) = {
+      val target = DeltaTableVersion.requireSnapshot(spark, mvDataLocation(view))
+      target.metadata.id -> target.version
+    }
+    val versions = views.map { case (view, _) => view -> generation(view) }.toMap
+    coldStart()
+    sql(s"INSERT INTO $source VALUES (3),(3)")
+    views.foreach { case (view, properties) =>
+      intercept[IllegalStateException](create(view, all, properties)).getMessage should include("definition")
+      Seq("", props(hash), props(hash.reverse)).filterNot(_ == properties).foreach { changed =>
+        intercept[IllegalStateException](create(view, filtered, changed)).getMessage should include("query hash")
+      }
+      MvCatalog.lookupReadOnly(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)) shouldBe empty
+    }
+    commits shouldBe published
+    MvCatalog.viewsForSource(spark, source).map(_.name.table) shouldBe Seq("sdc_control")
+    views.foreach { case (view, properties) =>
+      create(view, filtered, properties)
+      generation(view) shouldBe versions(view)
+      assertMvCorrect(view, s"$all VERSION AS OF 1 WHERE k > 1")
+      refreshMv(view)
+      CdfWatermarkCatalog.get(spark, view, source) shouldBe Some(2L)
+      assertMvCorrect(view, filtered)
+    }
+  }
+}
+
+class StateSyncBackedCreateSpec extends StateSyncLostCreateSpec("state-sync-backed-create") {
+  it("drops only an unchanged backed CREATE after losing its publication and recreates it from current rows") {
+    val source  = "default.sbc_source"
+    val query   = s"SELECT id, SUM(v) AS total FROM $source GROUP BY id"
+    val view    = "sbc_lost"
+    val changed = "sbc_changed"
+    val stale   = "sbc_stale"
+    def create(name: String): Unit =
+      sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY INCREMENTAL STRICT AS $query").collect()
+    def drop(name: String): Unit = sql(s"DROP MATERIALIZED VIEW IF EXISTS default.$name").collect()
+    sql(s"CREATE TABLE $source (id INT, v INT) USING DELTA")
+    sql(s"INSERT INTO $source VALUES (1,10),(1,10),(2,30)")
+    create("sbc_control")
+    // A failed asynchronous backup leaves no in-process synchronous retry guard on the name we recreate.
+    losePublication(create(view))
+    val path    = mvDataLocation(view)
+    val sync    = "sbc_sync"
+    val failure = new java.io.IOException("injected publication failure")
+    OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(() => throw failure)
+    try
+      Seq(sync, changed, stale).foreach { name =>
+        val error = intercept[Exception](create(name))
+        Iterator.iterate[Throwable](error)(_.getCause).takeWhile(_ != null).toList should contain(failure)
+        MvCatalog.lookup(spark, TableIdentifier(name)).get.usesBackingDataTable shouldBe true
+      }
+    finally OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(null)
+
+    coldStart()
+    Seq(view, sync, changed, stale).foreach { name =>
+      MvCatalog.lookupReadOnly(spark, TableIdentifier(name)) shouldBe empty
+      spark.catalog.tableExists(name) shouldBe true
+    }
+    sql(s"INSERT INTO $source VALUES (1,5),(3,40)")
+    sql(s"ALTER VIEW $changed AS SELECT id,total FROM ${changed}__ivm_data WHERE id = 2")
+    sql(s"ALTER TABLE ${stale}__ivm_data SET TBLPROPERTIES ('after.create'='true')")
+    sql("CREATE VIEW sbc_foreign AS SELECT id,total FROM sbc_lost__ivm_data")
+    sql("CREATE TABLE sbc_table USING DELTA AS SELECT 1 AS id")
+    Seq("sbc_foreign", "sbc_table").foreach { name =>
+      drop(name)
+      spark.catalog.tableExists(name) shouldBe true
+    }
+    assertMvCorrect(changed, s"SELECT id,total FROM ${changed}__ivm_data WHERE id = 2")
+    sql("DROP VIEW sbc_foreign")
+    sql(
+      "CREATE VIEW sbc_unproved TBLPROPERTIES ('_ivm_public_projection_v1'='true') AS SELECT id,total FROM sbc_lost__ivm_data"
+    )
+    sql(s"DROP MATERIALIZED VIEW IF EXISTS $sync")
+    spark.catalog.tableExists(sync) shouldBe false
+    intercept[IllegalStateException](drop("sbc_unproved")).getMessage should include("ownership")
+    spark.catalog.tableExists("sbc_unproved") shouldBe true
+    sql("DROP VIEW sbc_unproved")
+    Seq(changed, stale).foreach { name =>
+      intercept[IllegalStateException](drop(name)).getMessage should include("ownership")
+      spark.catalog.tableExists(name) shouldBe true
+      spark.catalog.tableExists(s"${name}__ivm_data") shouldBe true
+    }
+    spark.sql(s"CREATE TABLE sbc_alias USING DELTA LOCATION '$path'")
+    intercept[IllegalStateException](drop(view)).getMessage should include("ownership")
+    spark.catalog.tableExists(view) shouldBe true
+    sql("DROP TABLE sbc_alias")
+    sql(s"DROP MATERIALIZED VIEW default.$view")
+    spark.catalog.tableExists(view) shouldBe false
+    spark.catalog.tableExists(s"${view}__ivm_data") shouldBe false
+    create(view)
+    assertMvCorrect(view, query)
+    sql(s"INSERT INTO $source VALUES (2,1),(3,2)")
+    Seq(view, "sbc_control").foreach { name =>
+      refreshMv(name)
+      assertMvCorrect(name, query)
+    }
+  }
+
+  it("keeps an unregistered wrapper over a managed parent until its exact CREATE reattaches the edge") {
+    val source = "default.sbc_edge_source"
+    val parent = "sbc_edge_parent"
+    val child  = "sbc_edge_child"
+    val body   = s"SELECT id, SUM(v) AS total FROM $parent GROUP BY id"
+    val create = s"CREATE MATERIALIZED VIEW $child REFRESH POLICY INCREMENTAL STRICT AS $body"
+    sql(s"CREATE TABLE $source (id INT, v INT) USING DELTA")
+    sql(s"INSERT INTO $source VALUES (1,10),(1,20)")
+    sql(s"CREATE MATERIALIZED VIEW $parent AS SELECT id, v FROM $source")
+    losePublication(sql(create).collect())
+    val path = mvDataLocation(child)
+    val data = DeltaTableVersion.requireSnapshot(spark, path)
+    coldStart()
+    MvCatalog.lookupReadOnly(spark, TableIdentifier(child)) shouldBe empty
+    intercept[IllegalStateException](
+      sql(s"DROP MATERIALIZED VIEW IF EXISTS $child").collect()
+    ).getMessage should include(
+      "ownership"
+    )
+    assertMvCorrect(child, body)
+    sql(s"DROP VIEW $child")
+    sql(create).collect()
+    val reused = DeltaTableVersion.requireSnapshot(spark, path)
+    (reused.metadata.id, reused.version) shouldBe ((data.metadata.id, data.version))
+    assertMvCorrect(child, body)
+    sql(s"DROP MATERIALIZED VIEW $child")
+    sql(s"DROP MATERIALIZED VIEW $parent")
+  }
+
+  it("keeps a backed wrapper's generation through a raw DROP VIEW retry that also loses its publication") {
+    val source = "default.sbr_source"
+    val query  = s"SELECT id, SUM(v) AS total FROM $source GROUP BY id"
+    val view   = "sbr_lost"
+    val data   = s"${view}__ivm_data"
+    def create(body: String): Unit =
+      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $body").collect()
+    sql(s"CREATE TABLE $source (id INT, v INT) USING DELTA")
+    sql(s"INSERT INTO $source VALUES (1,10),(2,30)")
+    losePublication(create(query))
+    val written = DeltaTableVersion.requireSnapshot(spark, mvDataLocation(view))
+    val token   = written.metadata.configuration.get("_ivm_wrapper_generation_v1")
+    val created = wrapper(view)
+    token should not be empty
+    created._2.get("_ivm_wrapper_generation_v1") shouldBe token
+
+    coldStart()
+    sql(s"INSERT INTO $source VALUES (1,5),(3,40)")
+    sql(s"DROP VIEW $view")
+    val filtered = s"SELECT id, SUM(v) AS total FROM $source WHERE v > 10 GROUP BY id"
+    intercept[IllegalStateException](create(filtered)).getMessage should include("definition")
+    spark.catalog.tableExists(view) shouldBe false
+    losePublication(create(query))
+    val reused = DeltaTableVersion.requireSnapshot(spark, mvDataLocation(view))
+    (reused.metadata.id, reused.version) shouldBe ((written.metadata.id, written.version))
+    wrapper(view) shouldBe created
+
+    coldStart()
+    MvCatalog.lookupReadOnly(spark, TableIdentifier(view)) shouldBe empty
+    wrapper(view) shouldBe created
+    sql(s"CREATE VIEW sbr_foreign AS SELECT id, total FROM $data")
+    sql("DROP MATERIALIZED VIEW IF EXISTS sbr_foreign")
+    spark.catalog.tableExists("sbr_foreign") shouldBe true
+    sql("DROP VIEW sbr_foreign")
+    spark.sql(s"CREATE TABLE sbr_alias USING DELTA LOCATION '${reused.deltaLog.dataPath}'")
+    intercept[IllegalStateException](sql(s"DROP MATERIALIZED VIEW $view").collect()).getMessage should include(
+      "ownership"
+    )
+    sql("DROP TABLE sbr_alias")
+    sql(s"DROP MATERIALIZED VIEW $view")
+    spark.catalog.tableExists(view) shouldBe false
+    spark.catalog.tableExists(data) shouldBe false
+    create(query)
+    sql(s"INSERT INTO $source VALUES (2,1)")
+    refreshMv(view)
+    assertMvCorrect(view, query)
+  }
+}
+
+class StateSyncCreateBoundarySpec extends StateSyncLostCreateSpec("state-sync-create-boundary") {
+  private def deltaId(path: Path): String = DeltaLog.forTable(spark, path).update().metadata.id
+
+  // A published seed view gives the restart a snapshot. Each later CREATE loses its publication, and
+  // removing what it had not reached yet leaves the objects a driver that stopped at that boundary would leave.
+  it("reuses a backed CREATE's rows only after its proof and only for the same declaration") {
+    val source = "default.scb_source"
+    val query  = s"SELECT id, SUM(v) AS total FROM $source GROUP BY id"
+    val other  = s"SELECT id, SUM(v) AS total FROM $source WHERE v > 10 GROUP BY id"
+    def create(view: String, body: String = query): Unit =
+      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $body").collect()
+    sql(s"CREATE TABLE $source (id INT, v INT) USING DELTA")
+    sql(s"INSERT INTO $source VALUES (1,10),(1,20),(2,30)")
+    create("scb_seed")
+    val views = Seq("scb_load", "scb_proof", "scb_named", "scb_view")
+    views.foreach(view => losePublication(create(view)))
+    val paths = views.map(view => view -> new Path(mvDataLocation(view))).toMap
+
+    coldStart()
+    remove(new Path(paths("scb_view"), "_openivm-wrapper-v1"))
+    Seq("scb_named", "scb_proof", "scb_load").foreach { view =>
+      remove(new Path(paths(view), "_openivm-wrapper-v1"))
+      sql(s"DROP VIEW $view")
+    }
+    Seq("scb_proof", "scb_load").foreach(view => sql(s"DROP TABLE ${view}__ivm_data"))
+    remove(new Path(paths("scb_load"), "_openivm-backed-create-v1"))
+    remove(new Path(paths("scb_load"), "_openivm-streaming-children-v1"))
+    sql(s"INSERT INTO $source VALUES (2,5),(3,40)")
+
+    intercept[IllegalStateException](create("scb_load")).getMessage should include(
+      "Missing the original CREATE proof"
+    )
+    spark.catalog.tableExists("scb_load") shouldBe false
+    // Another declaration builds fresh over the load: it never reached certification and nothing claims its path.
+    val load = deltaId(paths("scb_load"))
+    create("scb_load", other)
+    deltaId(paths("scb_load")) should not be load
+    assertMvCorrect("scb_load", other)
+
+    Seq("scb_proof", "scb_named").foreach { view =>
+      intercept[IllegalStateException](create(view, other)).getMessage should include("definition")
+      create(view)
+      refreshMv(view)
+      assertMvCorrect(view, query)
+    }
+
+    intercept[IllegalStateException](sql("DROP MATERIALIZED VIEW scb_view").collect()).getMessage should include(
+      "DROP VIEW"
+    )
+    spark.catalog.tableExists("scb_view") shouldBe true
+    sql("DROP VIEW scb_view")
+    intercept[IllegalStateException](create("scb_view", other)).getMessage should include("definition")
+    create("scb_view")
+    refreshMv("scb_view")
+    assertMvCorrect("scb_view", query)
+  }
+
+  it("reuses a direct CREATE's rows only after its proof and only for the same declaration") {
+    val source = "default.scd_source"
+    val query  = s"SELECT k FROM $source"
+    val other  = s"SELECT k FROM $source WHERE k > 1"
+    def create(view: String, body: String = query): Unit =
+      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $body").collect()
+    sql(s"CREATE TABLE $source (k INT) USING DELTA")
+    sql(s"INSERT INTO $source VALUES (1),(1),(2)")
+    create("scd_seed")
+    val views = Seq("scd_load", "scd_proof")
+    views.foreach(view => losePublication(create(view)))
+    val paths = views.map(view => view -> new Path(mvDataLocation(view))).toMap
+
+    coldStart()
+    views.foreach(view => sql(s"DROP TABLE $view"))
+    remove(new Path(paths("scd_load"), "_openivm-direct-create-v1"))
+    remove(new Path(paths("scd_load"), "_openivm-streaming-children-v1"))
+    sql(s"INSERT INTO $source VALUES (3),(3)")
+
+    intercept[IllegalStateException](create("scd_load")).getMessage should include(
+      "Missing the original CREATE proof"
+    )
+    // Another declaration builds fresh over the load: it never reached certification and nothing claims its path.
+    val load = deltaId(paths("scd_load"))
+    create("scd_load", other)
+    deltaId(paths("scd_load")) should not be load
+    assertMvCorrect("scd_load", other)
+
+    intercept[IllegalStateException](create("scd_proof", other)).getMessage should include("definition")
+    create("scd_proof")
+    refreshMv("scd_proof")
+    assertMvCorrect("scd_proof", query)
+  }
+}
+
+class StateSyncManagedRootCreateSpec extends StateSyncLostCreateSpec("state-sync-managed-root") {
+  override protected def extraSparkConf: Map[String, String] =
+    super.extraSparkConf + ("spark.openivm.managedTablesRoot" -> s"$warehouseDir/Tables")
+
+  it("refuses to drop an unregistered wrapper it cannot prove instead of ignoring it") {
+    val source = "default.smr_source"
+    val query  = s"SELECT id, SUM(v) AS total FROM $source GROUP BY id"
+    val view   = "default.smr_lost"
+    def create(): Unit =
+      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query").collect()
+    sql(s"CREATE TABLE $source (id INT, v INT) USING DELTA")
+    sql(s"INSERT INTO $source VALUES (1,10),(2,30)")
+    sql(s"CREATE MATERIALIZED VIEW default.smr_seed AS $query").collect()
+    losePublication(create())
+
+    coldStart()
+    MvCatalog.lookupReadOnly(spark, TableIdentifier("smr_lost", Some("default"))) shouldBe empty
+    Seq("", "IF EXISTS ").foreach { clause =>
+      intercept[IllegalStateException](sql(s"DROP MATERIALIZED VIEW $clause$view").collect()).getMessage should
+        include("DROP VIEW")
+      spark.catalog.tableExists(view) shouldBe true
+    }
+    sql(s"DROP VIEW $view")
+    sql(s"INSERT INTO $source VALUES (1,5),(3,40)")
+    create()
+    refreshMv(view)
+    assertMvCorrect(view, query)
   }
 }

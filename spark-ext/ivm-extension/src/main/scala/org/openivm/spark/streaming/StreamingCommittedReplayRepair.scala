@@ -5,7 +5,16 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Explode, PosExplode}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, Generate, LogicalPlan, Project, SubqueryAlias, Union, View}
+import org.apache.spark.sql.catalyst.plans.logical.{
+  CTERelationRef,
+  Filter,
+  Generate,
+  LogicalPlan,
+  Project,
+  SubqueryAlias,
+  Union,
+  View
+}
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.{AddFile, Metadata, Protocol, RemoveFile}
 import org.apache.spark.sql.delta.sources.DeltaSourceOffset
@@ -169,16 +178,15 @@ private[streaming] object StreamingCommittedReplayRepair extends Logging {
       .getOrElse(
         return
       )
-    val relations = plan.collect {
-      case node if StreamingPlanCompatibility.extract(node).exists(_.isInstanceOf[CompatibleV1StreamingRelation]) =>
-        node
-    }.distinct
+    // Spark assigns checkpoint positions in analyzed plan order, before CTE inlining. A UNION that reuses
+    // the same V1 reader keeps a position per reference; references to one CTE share their definition's.
+    val leaves = frame.queryExecution.analyzed.collectLeaves().filterNot(_.isInstanceOf[CTERelationRef])
     if (
-      batch.previous.size != batch.current.size || batch.current.size != relations.size ||
+      batch.previous.size != batch.current.size || batch.current.size != leaves.size ||
       batch.current.size != StreamingCheckpointProgress.inputCount(frame)
     ) return
 
-    val logs = relations.flatMap { node =>
+    val logs = leaves.map { node =>
       StreamingPlanCompatibility
         .extract(node)
         .collect { case source: CompatibleV1StreamingRelation =>
@@ -191,49 +199,44 @@ private[streaming] object StreamingCommittedReplayRepair extends Logging {
             )
         }
         .flatten
-        .toSeq
     }
-    if (logs.size != relations.size) return
-    val identifiedLogs = logs.map(log => log.update().metadata.id -> log)
-    val byId           = identifiedLogs.toMap
-    val parsed = batch.previous.zip(batch.current).map { case (start, end) =>
+    val parsed = batch.previous.zip(batch.current).zip(logs).map { case ((start, end), sourceLog) =>
       for {
+        log       <- sourceLog
         startJson <- start
         endJson   <- end
         previous  <- deltaOffset(startJson)
         current   <- deltaOffset(endJson)
-        if previous.reservoirId == current.reservoirId && byId.contains(current.reservoirId)
+        if previous.reservoirId == current.reservoirId && current.reservoirId == log.update().metadata.id
         if !previous.isInitialSnapshot && !current.isInitialSnapshot
         if previous.compareTo(current) <= 0
-      } yield (previous, current)
+      } yield (previous, current, log)
     }
     if (parsed.exists(_.isEmpty)) return
-    val ranges = parsed.flatten
-    if (ranges.map(_._2.reservoirId).sorted != identifiedLogs.map(_._1).sorted) return
 
-    val earliest = byId.map { case (id, log) =>
-      val version = log.store
+    val ranges = parsed.flatten.map { case (start, end, log) =>
+      val earliest = log.store
         .listFrom(new Path(log.logPath, "00000000000000000000.json"), conf)
         .collectFirst {
           case file if CommitFile.pattern.matcher(file.getPath.getName).matches() =>
             file.getPath.getName.take(20).toLong
         }
-      id -> version
+      (start, end, earliest)
     }
     val details = ranges
-      .map { case (start, end) =>
+      .map { case (start, end, earliest) =>
         s"${end.reservoirId}: ${start.reservoirVersion} -> ${end.reservoirVersion} " +
-          s"(earliest retained=${earliest(end.reservoirId)})"
+          s"(earliest retained=$earliest)"
       }
       .mkString(", ")
-    if (ranges.exists { case (_, end) => earliest(end.reservoirId).forall(_ > end.reservoirVersion) })
+    if (ranges.exists { case (_, end, earliest) => earliest.forall(_ > end.reservoirVersion) })
       StreamingTableErrors.invalid(
         s"Cannot resume streaming table ${target.sqlIdentifier}: committed END offset is outside " +
           s"Delta log retention; unread data may have been lost. Rebuild the table with a full refresh. $details"
       )
     if (
-      ranges.exists { case (start, end) =>
-        start != end && earliest(start.reservoirId).exists(_ > start.reservoirVersion)
+      ranges.exists { case (start, end, earliest) =>
+        start != end && earliest.exists(_ > start.reservoirVersion)
       }
     ) {
       val manifest = StreamingTableMetadata.readManifest(spark, target)

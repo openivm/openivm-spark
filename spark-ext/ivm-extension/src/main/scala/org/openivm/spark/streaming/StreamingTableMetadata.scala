@@ -83,7 +83,9 @@ final case class StreamingTableManifest(
     operationalHash: String,
     sourcePaths: Seq[String],
     lookupVersions: Map[String, Long] = Map.empty,
-    inputScopeDigest: Option[String] = None
+    inputScopeDigest: Option[String] = None,
+    readSignature: Option[String] = None,
+    inputReadScopeDigest: Option[String] = None
 )
 
 final case class StreamingTableResetIntent(
@@ -695,12 +697,18 @@ object StreamingTableMetadata {
     )
     if (!fs.exists(pending) || !fs.getFileStatus(pending).isFile) refuse()
     val raw      = readText(fs, pending)
-    val versions = parseManifest(raw, target.sqlIdentifier).lookupVersions
+    val staged   = parseManifest(raw, target.sqlIdentifier)
+    val versions = staged.lookupVersions
     val expected = manifestFor(target, definition).copy(lookupVersions = versions)
+    // A definition staged before read signatures (#297) lacks what they derive from it.
+    val comparable = expected.copy(
+      readSignature = expected.readSignature.filter(_ => staged.readSignature.nonEmpty),
+      inputReadScopeDigest = expected.inputReadScopeDigest.filter(_ => staged.inputReadScopeDigest.nonEmpty)
+    )
     if (
       versions.keySet != definition.lookupVersions.keySet ||
       versions.exists { case (key, version) => version > definition.lookupVersions(key) } ||
-      raw != manifestJson(expected)
+      raw != manifestJson(comparable)
     ) refuse()
     expected
   }
@@ -769,6 +777,9 @@ object StreamingTableMetadata {
     stagedDefinitionObject.remove("lookupVersionsHash")
     expectedDefinitionObject.remove("lookupVersions")
     expectedDefinitionObject.remove("lookupVersionsHash")
+    Seq("readSignature", "inputReadScopeDigest").filterNot(stagedDefinitionObject.has).foreach { field =>
+      expectedDefinitionObject.remove(field)
+    }
     if (stagedNode != expectedNode) refuse("mismatched pending definition")
     val bound = pristineGeneration(spark, target, refuse)
     StreamingDependencyWitness.verifyFirstCreation(spark, target, bound)
@@ -1125,7 +1136,9 @@ object StreamingTableMetadata {
       operationalHash = definition.operationalHash,
       sourcePaths = definition.sourcePaths,
       lookupVersions = definition.lookupVersions,
-      inputScopeDigest = definition.inputScopeDigest
+      inputScopeDigest = definition.inputScopeDigest,
+      readSignature = definition.readSignature,
+      inputReadScopeDigest = definition.inputReadScopeDigest
     )
 
   def writeManifest(
@@ -1556,25 +1569,59 @@ object StreamingTableMetadata {
     }
   }
 
-  private[streaming] def checkArchiveRoot(spark: SparkSession, paths: Seq[String], required: Boolean): Unit =
-    FeatureGate.streamingCheckpointArchiveUri(spark) match {
-      case None if required =>
-        StreamingTableErrors.invalid(s"${FeatureGate.StreamingCheckpointArchiveUriKey} is not configured")
-      case Some(archive) =>
-        paths.foreach { data =>
-          if (pathsOverlap(spark, data, archive))
-            StreamingTableErrors.invalid(
-              s"${FeatureGate.StreamingCheckpointArchiveUriKey} '$archive' overlaps managed target '$data'"
-            )
-          if (
-            pathsOverlap(spark, data, new Path(spark.conf.get("spark.sql.warehouse.dir"), ResetIndexDirectory).toString)
-          )
-            StreamingTableErrors.invalid(s"Managed target '$data' overlaps the streaming reset index")
-          if (pathsOverlap(spark, data, StreamingDropRecovery.directory(spark).toString))
-            StreamingTableErrors.invalid(s"Managed target '$data' overlaps the streaming DROP receipt directory")
-        }
-      case None => ()
+  // Unlike checkpoints, MV generation proofs need no move. Keep them outside both the data
+  // being dropped and the state tree that a restore replaces.
+  private def materializedDropDirectory(spark: SparkSession): String =
+    new Path(spark.conf.get("spark.sql.warehouse.dir"), "_openivm-materialized-drops-v1").toString
+
+  private[streaming] def materializedArchiveRoot(spark: SparkSession): String =
+    normalizePath(spark, FeatureGate.streamingCheckpointArchiveUri(spark).getOrElse(materializedDropDirectory(spark)))
+
+  private[streaming] def materializedProofCleanup(spark: SparkSession, staged: Seq[String]): Option[() => Unit] = {
+    if (staged.isEmpty || FeatureGate.streamingCheckpointArchiveUri(spark).nonEmpty) return None
+    val root = normalizePath(spark, materializedDropDirectory(spark))
+    val fs   = new Path(root).getFileSystem(spark.sessionState.newHadoopConf())
+    // Bind the receipt before unlinking. Publication can finish after the same names have been reused.
+    val proofs = staged.distinct.map { dir =>
+      val file = new Path(dir, ArchiveEventFile)
+      if (!pathIsWithin(root, normalizePath(spark, file)) || !fs.getFileLinkStatus(file).isFile)
+        StreamingTableErrors.invalid(s"Invalid materialized DROP proof at '$file'")
+      file -> StreamingTableDefinition.sha256(readText(fs, file))
     }
+    Some(() =>
+      proofs.foreach { case (file, digest) =>
+        if (fs.exists(file)) {
+          if (!fs.getFileLinkStatus(file).isFile || StreamingTableDefinition.sha256(readText(fs, file)) != digest)
+            StreamingTableErrors.invalid(s"Materialized DROP proof changed at '$file'")
+          if (!fs.delete(file, false) && fs.exists(file))
+            StreamingTableErrors.invalid(s"Failed to remove materialized DROP proof '$file'")
+        }
+        val dir = file.getParent
+        if (fs.exists(dir) && fs.listStatus(dir).isEmpty && !fs.delete(dir, false) && fs.exists(dir))
+          StreamingTableErrors.invalid(s"Failed to remove empty materialized DROP proof directory '$dir'")
+      }
+    )
+  }
+
+  private[streaming] def checkArchiveRoot(spark: SparkSession, paths: Seq[String], required: Boolean): Unit = {
+    val archive = FeatureGate.streamingCheckpointArchiveUri(spark)
+    if (required && archive.isEmpty)
+      StreamingTableErrors.invalid(s"${FeatureGate.StreamingCheckpointArchiveUriKey} is not configured")
+    paths.foreach { data =>
+      archive.foreach { root =>
+        if (pathsOverlap(spark, data, root))
+          StreamingTableErrors.invalid(
+            s"${FeatureGate.StreamingCheckpointArchiveUriKey} '$root' overlaps managed target '$data'"
+          )
+      }
+      if (pathsOverlap(spark, data, materializedDropDirectory(spark)))
+        StreamingTableErrors.invalid(s"Managed target '$data' overlaps the materialized DROP proof directory")
+      if (pathsOverlap(spark, data, new Path(spark.conf.get("spark.sql.warehouse.dir"), ResetIndexDirectory).toString))
+        StreamingTableErrors.invalid(s"Managed target '$data' overlaps the streaming reset index")
+      if (pathsOverlap(spark, data, StreamingDropRecovery.directory(spark).toString))
+        StreamingTableErrors.invalid(s"Managed target '$data' overlaps the streaming DROP receipt directory")
+    }
+  }
 
   private[streaming] def checkArchiveDestination(
       spark: SparkSession,
@@ -1582,16 +1629,23 @@ object StreamingTableMetadata {
       deletionPaths: Seq[String]
   ): Unit = {
     val protectedPaths = deletionPaths ++ Seq(
+      new Path(FeatureGate.stateWarehouse(spark), OpenIvmDirectory).toString,
       StreamingDropRecovery.directory(spark).toString,
       new Path(spark.conf.get("spark.sql.warehouse.dir"), ResetIndexDirectory).toString
     )
+    val label = FeatureGate
+      .streamingCheckpointArchiveUri(spark)
+      .fold("Materialized DROP proof")(_ => FeatureGate.StreamingCheckpointArchiveUriKey)
     protectedPaths.foreach { path =>
       if (pathsOverlap(spark, destination, path))
         StreamingTableErrors.invalid(
-          s"${FeatureGate.StreamingCheckpointArchiveUriKey} archive destination '$destination' " +
-            s"overlaps managed or recovery path '$path'"
+          s"$label archive destination '$destination' overlaps managed or recovery path '$path'"
         )
     }
+    val dir = new Path(destination)
+    val fs  = dir.getFileSystem(spark.sessionState.newHadoopConf())
+    if (fs.exists(dir) && !fs.getFileStatus(dir).isDirectory)
+      StreamingTableErrors.invalid(s"$label archive destination '$destination' is not a directory")
   }
 
   private[streaming] def unlink(spark: SparkSession, target: StreamingTableTarget): Unit = {
@@ -1707,23 +1761,16 @@ object StreamingTableMetadata {
       context: StreamingArchiveContext,
       dropParent: Option[StreamingTableCascadeTarget] = None,
       dropParents: Seq[StreamingTableCascadeTarget] = Seq.empty,
-      rootDrop: Boolean = false
+      rootDrop: Boolean = false,
+      descendants: Seq[StreamingTableCascadeTarget] = Seq.empty
   ): String = {
-    checkArchiveRoot(spark, Seq(target.dataPath), required = true)
+    checkArchiveRoot(spark, Seq(target.dataPath), required = false)
     val parents = (dropParent.toSeq ++ dropParents).groupBy(_.identity).values.map(_.head).toSeq.sortBy(_.identity)
     val previous =
       if (rootDrop) StreamingDropRecovery.materializedRootArchive(spark, target)
       else StreamingDropRecovery.materializedArchive(spark, target, parents)
     previous.foreach(path => return path.toString)
-    val archiveRoot = FeatureGate
-      .streamingCheckpointArchiveUri(spark)
-      .getOrElse(
-        StreamingTableErrors.invalid(
-          s"Cannot archive the materialized view '${target.name.mkString(".")}': " +
-            s"${FeatureGate.StreamingCheckpointArchiveUriKey} is not configured"
-        )
-      )
-    val tableArchive = archivePath(spark, target.name, target.identity, archiveRoot)
+    val tableArchive = archivePath(spark, target.name, target.identity, materializedArchiveRoot(spark))
     checkArchiveDestination(spark, tableArchive.toString, Seq(target.dataPath))
     val fs = tableArchive.getFileSystem(spark.sessionState.newHadoopConf())
     if (!fs.exists(tableArchive) && !fs.mkdirs(tableArchive))
@@ -1755,6 +1802,17 @@ object StreamingTableMetadata {
       archivedAt = archivedAt
     )
     primaryParent.foreach(p => event.put("parentGeneration", StreamingDropRecovery.generation(p)))
+    if (rootDrop && FeatureGate.streamingCheckpointArchiveUri(spark).isEmpty) {
+      // A retry may see a smaller graph. Record only enough to find this operation's
+      // stale proofs, never to add a target to the live DROP plan.
+      val members = event.putArray("dependentProofs")
+      descendants.foreach { t =>
+        val entry = members.addObject()
+        val name  = entry.putArray("name")
+        qualifiedNameParts(spark, t.name).foreach(part => name.add(part))
+        entry.set[JsonNode]("target", archiveTarget(t.kind, t.identity, t.dataPath, t.deltaTableId, t.tableId))
+      }
+    }
     if (parents.nonEmpty) {
       val entries = event.putArray("parentGenerations")
       parents.foreach { parent =>
@@ -2044,6 +2102,8 @@ object StreamingTableMetadata {
     val paths = definition.putArray("sourcePaths")
     manifest.sourcePaths.sorted.foreach(path => paths.add(path))
     manifest.inputScopeDigest.foreach(digest => definition.put("inputScopeDigest", digest))
+    manifest.inputReadScopeDigest.foreach(digest => definition.put("inputReadScopeDigest", digest))
+    manifest.readSignature.foreach(signature => definition.set[JsonNode]("readSignature", Mapper.readTree(signature)))
     if (manifest.lookupVersions.nonEmpty) {
       val versions = definition.putObject("lookupVersions")
       manifest.lookupVersions.toSeq.sortBy(_._1).foreach { case (key, version) => versions.put(key, version) }
@@ -2108,11 +2168,12 @@ object StreamingTableMetadata {
             .toMap
         }
         .getOrElse(Map.empty[String, Long])
-      val inputScopeDigest = Option(definition.get("inputScopeDigest")).map { value =>
+      def scopeDigest(field: String): Option[String] = Option(definition.get(field)).map { value =>
         if (!value.isTextual || !value.asText().matches("[0-9a-f]{64}"))
           StreamingTableErrors.invalid(s"Invalid input scope digest for $targetName")
         value.asText()
       }
+      val inputScopeDigest = scopeDigest("inputScopeDigest")
       StreamingTableManifest(
         formatVersion,
         target,
@@ -2123,7 +2184,9 @@ object StreamingTableMetadata {
         operationalHash,
         sourcePaths,
         lookupVersions,
-        inputScopeDigest
+        inputScopeDigest,
+        Option(definition.get("readSignature")).filter(_.isObject).map(_.toString),
+        scopeDigest("inputReadScopeDigest")
       )
     } catch {
       case error: org.apache.spark.sql.AnalysisException => throw error

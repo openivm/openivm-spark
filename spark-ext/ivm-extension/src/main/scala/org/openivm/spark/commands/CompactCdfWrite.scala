@@ -10,6 +10,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   EqualNullSafe,
   EqualTo,
   Expression,
+  Length,
   PredicateHelper,
   RowNumber,
   WindowExpression,
@@ -37,6 +38,7 @@ import org.apache.spark.sql.delta.files.{
 import org.apache.spark.sql.execution.LogicalRDD
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.LongType
 
 import org.openivm.spark.common.{ChangeFeedStatistics, DeltaCommitClassifier, DeltaTableVersion, MvMetadata}
 
@@ -57,16 +59,23 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
   // Regroup only exact, order-independent functions. A group can neither
   // multiply its inputs nor introduce a global row for an empty input.
   private def exactGroup(a: Aggregate, countFlags: Boolean = false): Boolean =
-    a.groupingExpressions.nonEmpty && orderIndependent(a, countFlags)
+    a.groupingExpressions.nonEmpty && orderIndependent(a, countFlags, integralSums = false)
 
-  def orderIndependent(a: Aggregate, countFlags: Boolean = false): Boolean =
+  def orderIndependent(a: Aggregate): Boolean = orderIndependent(a, countFlags = false, integralSums = true)
+
+  private def orderIndependent(a: Aggregate, countFlags: Boolean, integralSums: Boolean): Boolean =
     bounded(a) &&
       a.groupingExpressions.forall(e => CdfNetChangeGrouping.lossless(e.dataType)) &&
       !a.aggregateExpressions.exists(_.exists {
         case e: AggregateExpression =>
           e.aggregateFunction match {
             case _: Count | _: Min | _: Max => !CdfNetChangeGrouping.lossless(e.dataType)
-            case s: Sum if countFlags       =>
+            // Integral addition wraps associatively. With checked addition,
+            // mixed signs can overflow in only one order; TRY_SUM can even return NULL.
+            case s: Sum if integralSums =>
+              val oneSign = s.child.foldable || s.child.isInstanceOf[Length]
+              s.dataType != LongType || s != Sum(s.child) || (SQLConf.get.ansiEnabled && !oneSign)
+            case s: Sum if countFlags =>
               // A 0/1 count is exact in any reduction order. Keep general
               // sums on Spark's original plan, including floating-point sums.
               def flag(v: Expression): Boolean = v match {
@@ -342,7 +351,10 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
           rows.write
             .format("delta")
             .mode("append")
-            .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
+            .option(
+              "userMetadata",
+              DeltaCommitClassifier.tagged(rows.sparkSession, DeltaCommitClassifier.WindowCdfCommit)
+            )
             .save(meta.location)
         }
         true
@@ -400,7 +412,10 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
           DeltaLog.assertRemovable(head)
           txn.readWholeTable()
           txn.trackFilesRead(old)
-          val opts      = new DeltaOptions(Map("userMetadata" -> DeltaCommitClassifier.WindowCdfCommit), conf)
+          val opts = new DeltaOptions(
+            Map("userMetadata" -> DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.WindowCdfCommit)),
+            conf
+          )
           val predicate = slice.fold("true")(_._2)
           val operation = DeltaOperations.Write(SaveMode.Overwrite, Some(Nil), Some(predicate), opts.userMetadata)
           val removed   = old.map(_.remove)
@@ -444,7 +459,7 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
       .format("delta")
       .mode("overwrite")
       .option("replaceWhere", filter)
-      .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
+      .option("userMetadata", DeltaCommitClassifier.tagged(rows.sparkSession, DeltaCommitClassifier.WindowCdfCommit))
       .save(path)
 
   // Keep the entire grouping tree local only when the byte budget covers

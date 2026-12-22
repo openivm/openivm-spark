@@ -20,6 +20,13 @@ private[common] trait MvCatalogBackend {
       watermarks: Map[String, Long]
   ): Unit
   def updateProperties(spark: SparkSession, name: TableIdentifier, properties: Map[String, String]): Unit
+  def replaceSchemaFingerprint(
+      spark: SparkSession,
+      name: TableIdentifier,
+      from: String,
+      to: String,
+      properties: Map[String, String]
+  ): Unit
   def remove(spark: SparkSession, name: TableIdentifier): Unit
 }
 

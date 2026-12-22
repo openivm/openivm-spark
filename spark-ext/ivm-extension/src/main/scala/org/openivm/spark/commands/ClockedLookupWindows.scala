@@ -118,7 +118,10 @@ private[commands] object ClockedLookupWindows extends PredicateHelper {
     override def beforeImagePlans: Seq[LogicalPlan] =
       path.sides.collect { case side if side.direct.isEmpty => side.at(frozen).right }
 
-    def changes(input: Inputs): Option[Update] = Some(
+    def changes(input: Inputs): Option[Update] =
+      Some(if (input.reconcileOwners) input.reconcile(this, Seq(key), Some(clock)) else fromImages(input))
+
+    private def fromImages(input: Inputs): Update =
       input.prepared(
         reason,
         () => {
@@ -162,6 +165,5 @@ private[commands] object ClockedLookupWindows extends PredicateHelper {
           () => input.replaceKeys(keys, _ => rows, Some(clock))(UnionRepairKeys.restrict(rows, keys))
         }
       )
-    )
   }
 }

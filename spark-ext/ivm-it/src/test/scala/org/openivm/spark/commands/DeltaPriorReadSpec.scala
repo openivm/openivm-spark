@@ -156,9 +156,11 @@ class DeltaPriorReadSpec extends IvmParitySpecBase("delta-prior-read") with CdfM
       create("prv_mv", first(driver, "prv_side"), "prv_side", "cdf", "clocked_window_partition")
       compact("prv_side")
       table.update().allFiles.collect().map(_.path) should not contain file.path
+      sql("DELETE FROM prv_side WHERE pos=6")
+      val live = table.update().allFiles.collect().find(_.deletionVector != null).get
       sql("INSERT INTO prv_driver VALUES ('r',3,TIMESTAMP '2024-01-03','y')")
-      requiresFile("prv_mv", vector)
-      refreshMv("prv_mv")
+      requiresFile("prv_mv", live.deletionVector.absolutePath(table.dataPath).toString)
+      without(vector)(refreshMv("prv_mv"))
       check("prv_mv")
     }
   }
@@ -247,10 +249,8 @@ class DeltaPriorReadSpec extends IvmParitySpecBase("delta-prior-read") with CdfM
     }
     txn.commit(prev.map(_.removeWithTimestamp(dataChange = false)) ++ next, DeltaOperations.Optimize(Nil))
     sql(s"DELETE FROM $src WHERE tag='A'")
-    if (spark.version.startsWith("4.")) {
-      requiresFile(mv, prev.head.path)
-      refreshMv(mv)
-    } else without(prev.head.path)(refreshMv(mv))
+    if (spark.version.startsWith("4.")) requiresFile(mv, table.update().allFiles.collect().head.path)
+    without(prev.head.path)(refreshMv(mv))
     check(mv)
   }
 

@@ -23,7 +23,7 @@ abstract class TargetMaintenanceScenarios extends IvmParitySpecBase("target-main
     sql(s"REFRESH MATERIALIZED VIEW $mv EXPECT QUERY HASH '$hash' IF EXISTS").head().getAs[String]("outcome")
 
   Seq("aggregate", "strict", "window", "chain").foreach { kind =>
-    it(s"preserves the $kind cut across properties, writer defaults and REORG PURGE") {
+    it(s"preserves the $kind cut across properties, comments, writer defaults and REORG PURGE") {
       val src    = s"tm_${modeLabel}_${kind}_src"
       val mv     = s"tm_${modeLabel}_${kind}_mv"
       val child  = s"${mv}_child"
@@ -53,13 +53,23 @@ abstract class TargetMaintenanceScenarios extends IvmParitySpecBase("target-main
       Seq(
         s"ALTER TABLE $target SET TBLPROPERTIES ('delta.deletedFileRetentionDuration'='interval 14 days')",
         s"ALTER TABLE $target SET TBLPROPERTIES ('delta.feature.allowColumnDefaults'='supported')",
+        s"ALTER TABLE $target CHANGE COLUMN k COMMENT 'documented by persist_docs'",
+        s"ALTER TABLE $target SET TBLPROPERTIES ('comment'='documented by persist_docs')",
         s"REORG TABLE $target APPLY (PURGE)"
       ).foreach { statement =>
         val before = meta
+        val purge  = statement.startsWith("REORG")
+        // The CDF STRICT count MERGE runs copy-on-write over its nullable keys, so that target has no deletion
+        // vectors and Delta 3.2 commits nothing for REORG PURGE. Every other variant has deletion vectors to purge.
+        val purges = !(kind == "strict" && modeLabel == "cdf")
+        if (purge) withClue("deletion vectors before REORG PURGE: ") {
+          val files = DeltaLog.forTable(spark, before.location).update().allFiles
+          files.where("deletionVector IS NOT NULL").isEmpty shouldBe !purges
+        }
         spark.sql(statement).collect()
         val end = mvDataVersion(mv)
         withClue(statement) {
-          end should be > before.lastVersion
+          if (purge && !purges) end should be >= before.lastVersion else end should be > before.lastVersion
           guarded(mv) shouldBe "no_pending_deltas"
           refreshMv(mv)
           meta shouldBe before.copy(lastVersion = end)
@@ -246,9 +256,11 @@ class AutoCompactTargetCdfSpec extends IvmParitySpecBase("auto-compact-target") 
     val end     = target.publication().version
     val commits = log.getChanges(pin.version + 1, failOnDataLoss = true).map(_._2.toVector).toVector
     commits.flatten.collect { case i: CommitInfo => i.operation } shouldBe Vector("OPTIMIZE", "MERGE", "OPTIMIZE")
-    val markers = commits.flatten.collect { case txn: SetTransaction => txn.appId }
+    val markers = commits.flatten.collect { case txn: SetTransaction =>
+      DeltaInputRefresh.TxnMarker(txn.appId, txn.version)
+    }
     markers should have size 1
-    markers.head should startWith("openivm.projection.")
+    markers.head.appId shouldBe s"openivm.projection.${pin.metadata.id}"
     checkAuto(log, end)
     // Verify the writer interval from the data commit, before either post-commit hook.
     def proved(): Boolean =

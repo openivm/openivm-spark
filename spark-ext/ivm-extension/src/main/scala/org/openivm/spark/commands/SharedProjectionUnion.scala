@@ -114,7 +114,7 @@ private[commands] object SharedProjectionUnion {
       info <- actions.collectFirst {
         case write: CommitInfo
             if write.operation == "WRITE" &&
-              write.userMetadata.contains(DeltaCommitClassifier.WindowCdfCommit) =>
+              write.userMetadata.map(DeltaCommitClassifier.marker).contains(DeltaCommitClassifier.WindowCdfCommit) =>
           write
       }
       predicate <- info.operationParameters.get("predicate")
