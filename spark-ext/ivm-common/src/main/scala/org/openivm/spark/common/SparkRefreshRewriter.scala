@@ -237,6 +237,11 @@ object SparkRefreshRewriter {
       override def initialValue(): Map[String, String] = Map.empty
     }
 
+  // Current CDF inputs are not frozen. Their signed old-state terms still use the pre-refresh version.
+  private val activeCurrentRelations = new ThreadLocal[Map[String, String]] {
+    override def initialValue(): Map[String, String] = Map.empty
+  }
+
   /** Per-rewrite map of short source-table name → the Spark `temporalClause`
     * the user pinned that source to in the MV body (e.g. `VERSION AS OF 366`).
     *
@@ -1188,6 +1193,8 @@ object SparkRefreshRewriter {
     * @param sourceSnapshotAdvanceOldVersions Pre-advance snapshot versions for
     *                         pinned sources whose live reads are intentionally
     *                         moved to a caller-supplied target pin.
+    * @param sourceCurrentRelations Collected CDF join inputs keyed by qualified source.
+    *                         These override current reads only, not the signed before image.
     * @param reusePublishedSnapshotForCascade Allow the signed cascade to read the target
     *                         after the target has been fully replaced.
     * @param mvVersionBeforeRefresh Delta version visible before this refresh starts.
@@ -1220,7 +1227,8 @@ object SparkRefreshRewriter {
       lineagePostProcessRules: Option[Seq[RewriteLineage.RewriteRule]] = None,
       reusePublishedSnapshotForCascade: Boolean = true,
       materializeUnpinnedOldSnapshot: Boolean = false,
-      caseSensitive: Boolean = false
+      caseSensitive: Boolean = false,
+      sourceCurrentRelations: Map[String, String] = Map.empty
   ): RewrittenRefresh = {
     val _                      = sourceTempViews // reserved for future passes
     val materializeOldSnapshot = materializeUnpinnedOldSnapshot && mvVersionBeforeRefresh.isEmpty
@@ -1228,10 +1236,14 @@ object SparkRefreshRewriter {
     // Make qualified-name remapping visible to every private rewriter below,
     // so `memory.main.<short>` becomes the correct `<db>.<table>` reference
     // in all six call sites instead of a current-schema-bound `<short>`.
-    val prior      = activeQualifiedNames.get()
-    val priorPins  = activeSnapshotPins.get()
-    val priorPaths = activePinnedPaths.get()
+    val prior        = activeQualifiedNames.get()
+    val priorCurrent = activeCurrentRelations.get()
+    val priorPins    = activeSnapshotPins.get()
+    val priorPaths   = activePinnedPaths.get()
     activeQualifiedNames.set(sourceQualifiedNames)
+    activeCurrentRelations.set(sourceCurrentRelations.map { case (source, relation) =>
+      shortTableName(source).toLowerCase(java.util.Locale.ROOT) -> relation
+    })
     activeSnapshotPins.set(sourceSnapshotPins)
     activePinnedPaths.set(sourceSnapshotPinnedPaths)
     try {
@@ -1499,6 +1511,7 @@ object SparkRefreshRewriter {
       }
     } finally {
       activeQualifiedNames.set(prior)
+      activeCurrentRelations.set(priorCurrent)
       activeSnapshotPins.set(priorPins)
       activePinnedPaths.set(priorPaths)
     }
@@ -3107,6 +3120,7 @@ object SparkRefreshRewriter {
   /** Replace `memory.main.<identifier>` (bare or backticked) → either
     *   - ``delta.`<verified path>` <clause>`` if `<identifier>` is a
     *     snapshot-PINNED source (registered in [[activeSnapshotPins]]); OR
+    *   - the collected current relation for a joined CDF input; OR
     *   - a session-local snapshot view for a captured intercept input; OR
     *   - `` `<db>`.`<table>` `` if `<identifier>` is an UNPINNED tracked source
     *     whose fully-qualified name is registered in [[activeQualifiedNames]]; OR
@@ -3143,6 +3157,7 @@ object SparkRefreshRewriter {
     */
   private[common] def rewriteMemoryMainPrefix(sql: String): String = {
     val qualifiedMap = activeQualifiedNames.get()
+    val currentMap   = activeCurrentRelations.get()
     val pinMap       = activeSnapshotPins.get()
     val pathMap      = activePinnedPaths.get()
     MemoryMainRefs.rewrite(sql) { short =>
@@ -3161,16 +3176,12 @@ object SparkRefreshRewriter {
               )
           }
         case None =>
-          val relation = qualifiedMap.get(short) match {
-            case Some(qual) =>
-              val parts = qual.split("\\.")
-              // A captured intercept source names a session-local snapshot;
-              // live catalog relations retain their database qualifier.
-              parts.map(p => s"`$p`").mkString(".")
-            case _ =>
-              s"`$short`"
+          currentMap.get(short.toLowerCase(java.util.Locale.ROOT)).getOrElse {
+            qualifiedMap.get(short) match {
+              case Some(qual) => qual.split("\\.").map(p => s"`$p`").mkString(".")
+              case _          => s"`$short`"
+            }
           }
-          relation
       }
     }
   }

@@ -22,9 +22,11 @@ import scala.util.control.NonFatal
 
 private[openivm] object OpenIvmStateBarrier {
   private val telemetryLog = org.slf4j.LoggerFactory.getLogger(getClass)
-  private final class RootState {
+  private final case class Lineage(published: Option[String], captured: Option[String] = None)
+  private final class RootState(val path: NioPath) {
     val lock: ReentrantReadWriteLock    = new ReentrantReadWriteLock(true)
     val mutationGeneration: AtomicLong  = new AtomicLong(0L)
+    @volatile var lineage               = Option.empty[Lineage]
     @volatile var trackingEnabled       = false
     @volatile var untrackedSinkObserved = false
     private val mutationMonitor         = new Object
@@ -105,7 +107,7 @@ private[openivm] object OpenIvmStateBarrier {
   }
 
   private def forRoot(path: NioPath): RootState =
-    roots.computeIfAbsent(path, _ => new RootState)
+    roots.computeIfAbsent(path, p => new RootState(p))
 
   private def forDbPath(dbPath: String): RootState = {
     var path             = Paths.get(dbPath).toAbsolutePath.normalize()
@@ -116,6 +118,24 @@ private[openivm] object OpenIvmStateBarrier {
     }
     state
   }
+
+  private[rocksdb] def verifiedPublication(spark: SparkSession, generation: Option[String]): Unit =
+    forRoot(root(spark)).lineage = Some(Lineage(generation))
+
+  // A write after capture descends from that cut even while upload is in flight.
+  // Only a generation independently found committed can ever match either anchor.
+  private[rocksdb] def capturedPublication(spark: SparkSession, generation: String): Unit = {
+    val state = forRoot(root(spark))
+    state.lineage = state.lineage.map(_.copy(captured = Some(generation)))
+  }
+
+  private[rocksdb] def publicationLineage(dbPath: String): Option[Seq[String]] =
+    Option(forDbPath(dbPath)).flatMap { state =>
+      state.lineage.map { lineage =>
+        val store = state.path.relativize(Paths.get(dbPath)).toString.replace(java.io.File.separatorChar, '/')
+        store +: (lineage.published.toList ++ lineage.captured)
+      }
+    }
 
   private def ticketFor(state: RootState): AdmissionTicket = {
     val ticket = admissionTicket.get()

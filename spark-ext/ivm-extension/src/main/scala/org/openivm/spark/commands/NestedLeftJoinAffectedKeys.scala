@@ -350,7 +350,7 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       !lineage.forall { key =>
         val compiledBase = parser.parseTableIdentifier(key.relation)
         (resolver(base.table, compiledBase.table) && base.database == compiledBase.database) ||
-        (lookupCut.nonEmpty && compiledBase.database.isEmpty &&
+        ((isCdf || lookupCut.nonEmpty) && compiledBase.database.isEmpty &&
           resolver(compiledBase.table, s"openivm_source_snapshot_${base.table}"))
       }
     ) return None

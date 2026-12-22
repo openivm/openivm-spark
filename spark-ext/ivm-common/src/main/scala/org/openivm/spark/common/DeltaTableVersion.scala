@@ -41,12 +41,11 @@ object DeltaTableVersion {
    * target has no Delta transaction log.
    */
   def latest(spark: SparkSession, tableNameOrPath: String): Long =
-    current(spark, tableNameOrPath)._2.version
+    current(spark, tableNameOrPath).version
 
-  private def current(spark: SparkSession, name: String, known: Option[DeltaLog] = None): (DeltaLog, Snapshot) =
+  private def current(spark: SparkSession, name: String, known: Option[DeltaLog] = None): Snapshot =
     OpenIvmMetrics.time(LookupMetric) {
-      val log = known.getOrElse(deltaLogFor(spark, name))
-      log -> log.update()
+      known.getOrElse(deltaLogFor(spark, name)).update()
     }
 
   /**
@@ -54,16 +53,16 @@ object DeltaTableVersion {
    * Delta table (unknown identifier, no transaction log, unreadable path).
    */
   def latestOption(spark: SparkSession, tableNameOrPath: String): Option[Long] =
-    currentOption(spark, tableNameOrPath).map(_._2)
+    currentSnapshotOption(spark, tableNameOrPath).map(_.version)
 
-  private[common] def currentOption(
+  private[common] def currentSnapshotOption(
       spark: SparkSession,
       name: String,
       known: Option[DeltaLog] = None
-  ): Option[(DeltaLog, Long)] =
+  ): Option[Snapshot] =
     try {
-      val (log, snapshot) = current(spark, name, known)
-      if (snapshot.version < 0L) None else Some(log -> snapshot.version)
+      val snapshot = current(spark, name, known)
+      if (snapshot.version < 0L) None else Some(snapshot)
     } catch {
       case NonFatal(_) => None
     }
@@ -77,7 +76,7 @@ object DeltaTableVersion {
     requireSnapshot(spark, tableNameOrPath).version
 
   private[spark] def requireSnapshot(spark: SparkSession, tableNameOrPath: String): Snapshot = {
-    val snapshot = current(spark, tableNameOrPath)._2
+    val snapshot = current(spark, tableNameOrPath)
     if (snapshot.version < 0L)
       throw new IllegalStateException(
         s"$tableNameOrPath has no committed Delta version; expected a committed Delta table"

@@ -4,8 +4,15 @@ import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileSystem, Path, RawLocalFileSystem}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.openivm.spark.commands.MaterializedViewLifecycle
-import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog, RefreshTypeCode}
-import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
+import org.openivm.spark.common.{
+  CdfWatermarkCatalog,
+  DeltaTableVersion,
+  FeatureGate,
+  MvCatalog,
+  OpenIvmStatePaths,
+  RefreshTypeCode
+}
+import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParitySpecBase}
 import org.scalatest.concurrent.Eventually.{eventually, timeout}
 import org.scalatest.time.{Seconds, Span}
 
@@ -305,5 +312,78 @@ class StateSyncRecoverySpec extends IvmParitySpecBase("state-sync-recovery") wit
         fs.setWorkingDirectory(original)
       }
     }
+  }
+}
+
+class StateSyncCatalogRestartSpec extends IvmParitySpecBase("state-sync-catalog-restart") with CdfMode {
+  private val remote = new File(warehouseDir, "remote")
+  override protected def extraSparkConf: Map[String, String] = Map(
+    FeatureGate.StateSyncUriKey          -> remote.toURI.toString,
+    FeatureGate.StateSyncAsyncEnabledKey -> "false",
+    FeatureGate.StrictRepairEnabledKey   -> "false"
+  )
+
+  it("refuses an unrelated CREATE on a partial root and keeps the complete CDF cut restorable") {
+    def source(id: String) = s"default.scr_src_$id"
+    def view(id: String)   = s"default.scr_mv_$id"
+    def query(id: String)  = s"SELECT k FROM ${source(id)}"
+    def store(id: String)  = new File(OpenIvmStatePaths.perMvDbPath(spark, view(id)))
+    def create(id: String): Unit =
+      sql(s"CREATE MATERIALIZED VIEW ${view(id)} REFRESH POLICY INCREMENTAL STRICT AS ${query(id)}").collect()
+    def commits = new File(remote, ".openivm-state-sync/commits").list().filter(_.endsWith(".commit")).toSet
+
+    Seq("a", "b", "c").foreach(id => sql(s"CREATE TABLE ${source(id)} (k INT) USING DELTA"))
+    sql(s"INSERT INTO ${source("a")} VALUES (1),(1)")
+    create("a")
+    sql(s"INSERT INTO ${source("a")} VALUES (2)")
+    refreshMv(view("a"))
+    val before = MvCatalog.list(spark).head
+    OpenIvmRocksDBRegistry.closeAll()
+    OpenIvmStateSync.resetForTesting()
+    create("b")
+    val published = commits
+    OpenIvmRocksDBRegistry.closeAll()
+
+    val local = OpenIvmStatePaths.openIvmRoot(spark).toFile
+    val edge  = new File(OpenIvmStatePaths.sourceDependencyDbPath(spark, source("a")))
+    def refuse(): Unit = {
+      val hadEdge = edge.exists()
+      OpenIvmStateSync.resetForTesting()
+      val error = intercept[Exception](create("c"))
+      Iterator
+        .iterate[Throwable](error)(_.getCause)
+        .takeWhile(_ != null)
+        .exists(_.toString.contains("incomplete local state")) shouldBe true
+      store("c").exists() shouldBe false
+      edge.exists() shouldBe hadEdge
+      commits shouldBe published
+    }
+
+    val current  = new File(store("a"), "CURRENT").toPath
+    val original = Files.readAllBytes(current)
+    Files.write(current, "MANIFEST-999999\n".getBytes("UTF-8"))
+    refuse()
+    Files.write(current, original)
+    deleteDir(edge)
+    refuse()
+    deleteDir(store("a"))
+    refuse()
+    val log   = new File(store("b"), "LOG")
+    val bytes = Files.readAllBytes(log.toPath)
+    deleteDir(local)
+    Files.createDirectories(log.getParentFile.toPath)
+    Files.write(log.toPath, bytes)
+    refuse()
+
+    deleteDir(local)
+    OpenIvmStateSync.resetForTesting()
+    MvCatalog.lookup(spark, before.name) shouldBe Some(before)
+    new File(edge, "CURRENT").isFile shouldBe true
+    MvCatalog.viewsForSource(spark, source("a")) shouldBe Seq(before)
+    CdfWatermarkCatalog.get(spark, view("a"), source("a")) shouldBe Some(2L)
+    sql(s"INSERT INTO ${source("a")} VALUES (2),(2),(3)")
+    refreshMv(view("a"))
+    CdfWatermarkCatalog.get(spark, view("a"), source("a")) shouldBe Some(3L)
+    assertMvCorrect(view("a"), query("a"))
   }
 }

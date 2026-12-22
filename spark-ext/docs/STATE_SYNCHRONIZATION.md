@@ -49,6 +49,41 @@ safe ZIP entries/CRC in an isolated local staging directory before atomically
 publishing local state. Corrupt committed snapshots fail closed, without falling
 back to older or empty state. Incomplete generations are ignored.
 
+On first use of `spark.openivm.stateSync.uri`, an empty local root restores
+the latest committed snapshot. A nonempty root must cover every committed
+RocksDB store, including source dependencies. OpenIVM verifies the V2 archive
+once per application and state root, extracting only the manifests and
+`CURRENT` files for this check. It opens the required local column families
+read-only. For each versioned store, the transaction ID and version in
+RocksDB must match its OpenIVM manifest. New or newer local stores must
+also identify the published generation they descend from. This protects
+unpublished additions and commits after manifest pruning without accepting
+a dropped shard or a higher version from another branch.
+
+An empty-root restore records missing native commit evidence for versioned
+pre-witness stores, including source dependencies, in a private staging
+directory. Packed, V1 and legacy flat snapshots become visible in one rename
+only after this step succeeds. A read-only session can therefore restart
+without a backup. The remote snapshot, transaction IDs and versions do not
+change. When sync is enabled after local writes, the first synchronized
+backup records this evidence for unchanged stores. A matching manifest alone
+still cannot admit an unverified retained store against a published snapshot.
+
+If a store still has transaction records awaiting cleanup, startup runs
+normal recovery on a temporary copy, not the live files. A store with no
+first commit is safe only if recovery leaves no catalog rows. Every
+registered MV must also be present in the reverse index for each of its
+sources. An extra index entry written before an interrupted registration
+does not make the view visible.
+
+If the first upload was interrupted and there is no published or legacy
+snapshot, an intact local catalog can retry. An empty root cannot recover
+from an unfinished upload. A `.pending` marker is never a restore source.
+If the check fails, including when an older local store lacks native proof
+against a publication, preserve the local state for investigation. To restore
+the published cut, restart with a separate empty local root. No files are
+merged into or rolled back over the existing tree.
+
 V1 committed tree snapshots and legacy flat snapshots remain readable. Older
 readers cannot read V2: downgrades must not silently reuse V2 state. Old
 generations are pruned according to the configured retention. Archives are bounded to

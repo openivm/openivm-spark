@@ -1,5 +1,6 @@
 package org.openivm.spark.common.rocksdb
 
+import com.fasterxml.jackson.databind.{DeserializationFeature, ObjectMapper}
 import org.rocksdb.{
   Checkpoint,
   ColumnFamilyDescriptor,
@@ -9,13 +10,15 @@ import org.rocksdb.{
   FlushOptions,
   Options,
   RocksDB,
+  RocksDBException,
   WriteBatch,
   WriteOptions
 }
 
+import java.io.IOException
 import java.nio.channels.{FileChannel, FileLock, OverlappingFileLockException}
 import java.nio.ByteBuffer
-import java.nio.file.{Files, Paths, StandardCopyOption, StandardOpenOption}
+import java.nio.file.{Files, Path, Paths, StandardCopyOption, StandardOpenOption}
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.Base64
 import java.util.concurrent.atomic.AtomicLong
@@ -33,6 +36,9 @@ object OpenIvmRocksDB {
 
   private val ManifestPrefix     = "MANIFEST-"
   private val ManifestTxnPattern = """"txnId"\s*:\s*"([^"]+)"""".r
+  private lazy val manifestJson = new ObjectMapper()
+    .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+    .enable(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
 
   private[rocksdb] val DefaultColumnFamilyName: String =
     RocksDBCodec.fromUtf8(RocksDB.DEFAULT_COLUMN_FAMILY)
@@ -44,6 +50,174 @@ object OpenIvmRocksDB {
     } else {
       None
     }
+
+  private def versionsIn(directory: Path): Seq[Long] = {
+    val stream = Files.newDirectoryStream(directory, s"$ManifestPrefix*")
+    try stream.iterator().asScala.flatMap(path => parseManifestVersion(path.getFileName.toString)).toVector.sorted
+    finally stream.close()
+  }
+
+  private val Incomplete = "openivm state-sync: incomplete local state for a committed RocksDB store"
+  private val NativeHead = RocksDBCodec.utf8("state-sync-head")
+  private def pendingHead(txn: String): Array[Byte] =
+    RocksDBCodec.compositeKey(Seq(RocksDBCodec.utf8(txn), NativeHead))
+
+  private def encodeHead(version: Long, txn: String, lineage: Seq[String]): Array[Byte] =
+    RocksDBCodec.compositeKey((version.toString +: txn +: lineage).map(RocksDBCodec.utf8))
+
+  private def legacyCommit(db: RocksDB, txn: String): Boolean =
+    txn.matches("[0-9]+--?[0-9]+") && db.getLatestSequenceNumber > 0L
+
+  private def manifestTxn(directory: Path, version: Long): String = {
+    val file = directory.resolve(s"$ManifestPrefix$version")
+    if (!Files.isRegularFile(file) || Files.size(file) > 4096) throw new IOException(Incomplete)
+    val record = manifestJson.readTree(file.toFile)
+    if (record == null) throw new IOException(Incomplete)
+    val number = record.path("version")
+    val txn    = record.path("txnId")
+    if (
+      !number.isIntegralNumber || !number.canConvertToLong || number.longValue() != version ||
+      !txn.isTextual || txn.textValue().trim.isEmpty
+    ) throw new IOException(Incomplete)
+    txn.textValue()
+  }
+
+  private[common] type ReadKey = (String, Array[Byte]) => Option[Array[Byte]]
+
+  private def hasRows(db: RocksDB, family: ColumnFamilyHandle, skipHead: Boolean = false): Boolean = {
+    val it = db.newIterator(family)
+    try {
+      it.seekToFirst()
+      if (skipHead && it.isValid && java.util.Arrays.equals(it.key(), NativeHead)) it.next()
+      it.status()
+      it.isValid
+    } finally it.close()
+  }
+
+  private def headLineage(head: Option[Array[Byte]], version: Long, txn: String, store: String): Option[Seq[String]] =
+    head.map { bytes =>
+      val parts = RocksDBCodec.splitComposite(bytes).map(RocksDBCodec.fromUtf8)
+      if (parts.take(3) != Seq(version.toString, txn, store)) throw new IOException(Incomplete)
+      parts.drop(3)
+    }
+
+  /** Upgrade only the private copy, before the restore becomes visible to readers. */
+  private[rocksdb] def sealRestoredStore(root: Path, store: String, generation: Option[String]): Unit = {
+    val path      = root.resolve(store)
+    val manifests = path.resolve("openivm-manifests")
+    if (!Files.isRegularFile(path.resolve("CURRENT"))) throw new IOException(Incomplete)
+    if (Files.notExists(manifests)) return
+    versionsIn(manifests).lastOption.foreach { version =>
+      val txn = manifestTxn(manifests, version)
+      def sealedCommit(db: RocksDB, internal: ColumnFamilyHandle): Boolean =
+        !hasRows(db, internal, skipHead = true) &&
+          headLineage(Option(db.get(internal, NativeHead)), version, txn, store).isDefined
+
+      val sealedAlready = readOnly(path, None) { (db, families) =>
+        sealedCommit(db, families.getOrElse(InternalTxnColumnFamilyName, throw new IOException(Incomplete)))
+      }
+      if (!sealedAlready) {
+        // A writable open first recovers any interrupted transaction on the staged bytes.
+        val restored = new OpenIvmRocksDB(path.toString, OpenIvmRocksDBConf.default, Seq.empty)
+        try
+          restored.withSession {
+            restored.sealLegacyCommit(Some(store +: generation.toList))
+            if (!sealedCommit(restored.dbHandle, restored.cf(InternalTxnColumnFamilyName)))
+              throw new IOException(Incomplete)
+          }
+        finally restored.close()
+      }
+    }
+  }
+
+  /** Preflight must not create a missing family or run transaction recovery on the live store. */
+  private[rocksdb] def verifyLocalStore(
+      checkpoint: Option[Path],
+      root: Path,
+      store: String,
+      generation: Option[String],
+      hasBaseline: Boolean,
+      recoveredCopy: => Path
+  )(inspect: ReadKey => Unit): Unit = {
+    val local = root.resolve(store)
+    if (!Files.isRegularFile(local.resolve("CURRENT"))) throw new IOException(Incomplete)
+    val actual   = local.resolve("openivm-manifests")
+    val retained = if (Files.notExists(actual)) Seq.empty else versionsIn(actual)
+    val published = checkpoint.map(_.resolve("openivm-manifests")).filterNot(Files.notExists(_)).map { expected =>
+      val version = versionsIn(expected).lastOption.getOrElse(
+        throw new IOException("openivm state-sync: invalid committed transaction manifest")
+      )
+      if (retained.isEmpty || retained.last < version) throw new IOException(Incomplete)
+      // Retention prunes a prefix, never a hole. Where the histories overlap, require the same commit.
+      if (retained.head <= version) {
+        val name   = s"$ManifestPrefix$version"
+        val marker = actual.resolve(name)
+        if (
+          !Files.isRegularFile(marker) ||
+          OpenIvmSnapshotArchive.sha256(marker.toFile) != OpenIvmSnapshotArchive.sha256(expected.resolve(name).toFile)
+        )
+          throw new IOException(Incomplete)
+      }
+      version
+    }
+
+    def verify(path: Path): Boolean = readOnly(path, checkpoint) { (db, families) =>
+      val internal = families.getOrElse(InternalTxnColumnFamilyName, throw new IOException(Incomplete))
+      if (hasRows(db, internal, skipHead = true)) false
+      else {
+        val head = Option(db.get(internal, NativeHead))
+        retained.lastOption match {
+          case Some(version) =>
+            val txn = manifestTxn(actual, version)
+            // A pre-witness installation can be the only copy after its first backup fails.
+            val legacy = head.isEmpty && !hasBaseline && legacyCommit(db, txn)
+            if (!legacy) {
+              val lineage = headLineage(head, version, txn, store).getOrElse(throw new IOException(Incomplete))
+              if (hasBaseline && !published.contains(version) && !generation.exists(lineage.contains(_)))
+                throw new IOException(Incomplete)
+            }
+          case None =>
+            // A first-batch rollback leaves tombstones and a nonzero sequence, not committed rows.
+            if (head.nonEmpty || (store != "refresh_profile/rocksdb" && families.values.exists(hasRows(db, _))))
+              throw new IOException(Incomplete)
+        }
+        inspect((family, key) => families.get(family).flatMap(handle => Option(db.get(handle, key))))
+        true
+      }
+    }
+
+    if (!verify(local) && !verify(recoveredCopy)) throw new IOException(Incomplete)
+  }
+
+  private def readOnly[A](path: Path, checkpoint: Option[Path])(
+      inspect: (RocksDB, Map[String, ColumnFamilyHandle]) => A
+  ): A = {
+    val options       = new Options()
+    val familyOptions = new ColumnFamilyOptions()
+    val handles       = new java.util.ArrayList[ColumnFamilyHandle]()
+    var db: RocksDB   = null
+    try {
+      val families = RocksDB.listColumnFamilies(options, path.toString)
+      if (families.isEmpty) throw new IOException(Incomplete)
+      val names = families.asScala.map(RocksDBCodec.fromUtf8)
+      checkpoint.foreach { published =>
+        val required = RocksDB.listColumnFamilies(options, published.toString)
+        if (required.isEmpty) throw new IOException("openivm state-sync: invalid committed RocksDB manifest")
+        if (!required.asScala.forall(name => names.contains(RocksDBCodec.fromUtf8(name))))
+          throw new IOException(Incomplete)
+      }
+      val descriptors = families.asScala.map(name => new ColumnFamilyDescriptor(name, familyOptions))
+      db = RocksDB.openReadOnly(path.toString, descriptors.asJava, handles)
+      inspect(db, names.zip(handles.asScala).toMap)
+    } catch {
+      case error: RocksDBException => throw new IOException(Incomplete, error)
+    } finally {
+      handles.asScala.foreach(closeQuietly)
+      closeQuietly(db)
+      familyOptions.close()
+      options.close()
+    }
+  }
 
   private[rocksdb] def closeQuietly(closeable: AutoCloseable): Unit =
     if (closeable != null) {
@@ -64,9 +238,12 @@ final class OpenIvmRocksDB(dbPath: String, val conf: OpenIvmRocksDBConf, columnF
     var logicalKeys: Long                                   = 0L
     var logicalBytes: Long                                  = 0L
     val activeColumnFamilies: mutable.LinkedHashSet[String] = mutable.LinkedHashSet.empty[String]
-    val txnId: String                                       = s"${Thread.currentThread().getId}-${System.nanoTime()}"
-    var undoSeq: Long                                       = 0L
-    var manifestWritten                                     = false
+    lazy val lineage                                        = OpenIvmStateBarrier.publicationLineage(normalizedDbPath)
+    lazy val txnId: String =
+      if (lineage.isDefined) java.util.UUID.randomUUID().toString
+      else s"${Thread.currentThread().getId}-${System.nanoTime()}"
+    var undoSeq: Long   = 0L
+    var manifestWritten = false
 
     def add(bytes: Long): Unit = {
       activeKeys += 1L
@@ -268,6 +445,17 @@ final class OpenIvmRocksDB(dbPath: String, val conf: OpenIvmRocksDBConf, columnF
     var sstCount = 0
     var failed   = true
     try {
+      val nextVersion = versionValue + 1L
+      // Keep the previous native head until the manifest commits. The new witness
+      // shares the data's durability barrier and is rolled back with the transaction.
+      val proof = stats.lineage.map { lineage =>
+        val key   = pendingHead(stats.txnId)
+        val bytes = encodeHead(nextVersion, stats.txnId, lineage)
+        batch.put(cf(InternalTxnColumnFamilyName), key, bytes)
+        stats.touch(InternalTxnColumnFamilyName)
+        stats.addPhysical(key.length.toLong + bytes.length)
+        bytes
+      }
       if (stats.activeKeys > 0L) {
         writePhysicalBatch(batch, stats, syncWalWrite = false)
         batch.clear()
@@ -287,7 +475,6 @@ final class OpenIvmRocksDB(dbPath: String, val conf: OpenIvmRocksDBConf, columnF
       }
       sstCount = sstFileCountInternal(localDb)
 
-      val nextVersion = versionValue + 1L
       writeManifest(nextVersion, sstCount, stats.txnId)
       stats.manifestWritten = true
       afterManifestHookForTesting()
@@ -295,7 +482,7 @@ final class OpenIvmRocksDB(dbPath: String, val conf: OpenIvmRocksDBConf, columnF
       // Manifest publication is the durable commit marker. Cleanup can stay on
       // the regular WAL/flush path because recovery replays or removes any
       // leftover undo rows by consulting the manifest set on reopen.
-      cleanupTxn(stats.txnId, syncWalWrite = false)
+      cleanupTxn(stats.txnId, syncWalWrite = false, proof = proof)
       failed = false
       nextVersion
     } finally {
@@ -311,13 +498,21 @@ final class OpenIvmRocksDB(dbPath: String, val conf: OpenIvmRocksDBConf, columnF
     }
   }
 
-  private def cleanupTxn(txnId: String, syncWalWrite: Boolean = conf.walEnabled): Unit = {
+  private def cleanupTxn(
+      txnId: String,
+      syncWalWrite: Boolean = conf.walEnabled,
+      proof: Option[Array[Byte]] = None
+  ): Unit = {
     val batch = new WriteBatch()
     try {
       batch.deleteRange(cf(InternalTxnColumnFamilyName), txnPrefix(txnId), txnPrefixEnd(txnId))
       val stats = new BatchStats
       stats.touch(InternalTxnColumnFamilyName)
       stats.addPhysical(txnPrefix(txnId).length.toLong + txnPrefixEnd(txnId).length.toLong)
+      proof.foreach { bytes =>
+        batch.put(cf(InternalTxnColumnFamilyName), NativeHead, bytes)
+        stats.addPhysical(NativeHead.length.toLong + bytes.length)
+      }
       writePhysicalBatch(batch, stats, syncWalWrite = syncWalWrite)
     } finally {
       batch.close()
@@ -438,10 +633,10 @@ final class OpenIvmRocksDB(dbPath: String, val conf: OpenIvmRocksDBConf, columnF
       it.seekToFirst()
       while (it.isValid) {
         val parts = RocksDBCodec.splitComposite(it.key(), maxParts = 2)
-        if (parts.nonEmpty) {
+        if (parts.length == 2) {
           val txnId = RocksDBCodec.fromUtf8(parts.head)
           txns += txnId
-          if (parts.length == 2 && RocksDBCodec.fromUtf8(parts(1)) == "committed") committed += txnId
+          if (RocksDBCodec.fromUtf8(parts(1)) == "committed") committed += txnId
         }
         it.next()
       }
@@ -449,8 +644,11 @@ final class OpenIvmRocksDB(dbPath: String, val conf: OpenIvmRocksDBConf, columnF
       it.close()
     }
     txns.foreach { txnId =>
-      if (manifested.contains(txnId) || committed.contains(txnId)) cleanupTxn(txnId)
-      else rollbackTxn(txnId)
+      if (manifested.contains(txnId) || committed.contains(txnId)) {
+        val proof = Option(localDb.get(cf(InternalTxnColumnFamilyName), pendingHead(txnId)))
+          .filter(_ => manifestTxn(manifestsDir, readCurrentVersion()) == txnId)
+        cleanupTxn(txnId, proof = proof)
+      } else rollbackTxn(txnId)
     }
   }
 
@@ -597,12 +795,7 @@ final class OpenIvmRocksDB(dbPath: String, val conf: OpenIvmRocksDBConf, columnF
 
   private[rocksdb] def manifestVersions: Seq[Long] = {
     Files.createDirectories(manifestsDir)
-    val stream = Files.newDirectoryStream(manifestsDir, s"$ManifestPrefix*")
-    try {
-      stream.iterator().asScala.flatMap(path => parseManifestVersion(path.getFileName.toString)).toSeq.sorted
-    } finally {
-      stream.close()
-    }
+    versionsIn(manifestsDir)
   }
 
   private[rocksdb] def compactCallCount: Long = compactCalls.get()
@@ -949,7 +1142,17 @@ final class OpenIvmRocksDB(dbPath: String, val conf: OpenIvmRocksDBConf, columnF
     */
   def withSession[A](body: => A): A = withNativeHandle("session")(body)
 
+  private def sealLegacyCommit(lineage: => Option[Seq[String]]): Unit =
+    if (versionValue > 0L && !hasRows(dbHandle, cf(InternalTxnColumnFamilyName)))
+      lineage.foreach { proof =>
+        val txn = manifestTxn(manifestsDir, versionValue)
+        if (!legacyCommit(dbHandle, txn)) throw new IOException(Incomplete)
+        cleanupTxn(txn, proof = Some(encodeHead(versionValue, txn, proof)))
+        if (!conf.walEnabled) flushDirtyColumnFamilies(dbHandle)
+      }
+
   private[rocksdb] def checkpointTo(destination: java.nio.file.Path): Unit = withNativeHandle("checkpoint") {
+    sealLegacyCommit(OpenIvmStateBarrier.publicationLineage(normalizedDbPath))
     val checkpoint = Checkpoint.create(dbHandle)
     try checkpoint.createCheckpoint(destination.toString)
     finally checkpoint.close()
