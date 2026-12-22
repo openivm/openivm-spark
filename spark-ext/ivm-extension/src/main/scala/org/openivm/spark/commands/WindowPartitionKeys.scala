@@ -347,6 +347,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             reducedGroups.put(reduced, a)
             reduced
           }
+        case f @ Filter(rank, j @ Join(l, _, LeftOuter, _, _))
+            if !reducedGroups.isEmpty && WindowRankOne.oneRankAttribute(rank).exists(l.outputSet.contains) =>
+          rankBelowTotal(rank, j).getOrElse(f)
         case j @ Join(_, r, LeftAnti | LeftSemi, Some(on), _)
             if refreshType == RefreshTypeCode.WindowPartition && rowLocalPrefix(r) =>
           val membership =
@@ -1501,7 +1504,19 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       def peel(n: LogicalPlan, e: Expression): (LogicalPlan, Expression) = n match {
         case p: Project       => peel(p.child, through(e, p.output, p.projectList))
         case a: SubqueryAlias => peel(a.child, e)
+        case f: Filter        => sink(f.condition, f.child, e)
         case _                => (n, e)
+      }
+      // Inlining a CTE twice can leave plain renames below only one copy of
+      // the same filter. A computed projection must still match as a whole.
+      def sink(test: Expression, n: LogicalPlan, e: Expression): (LogicalPlan, Expression) = n match {
+        case p: Project if p.projectList.forall {
+              case _: Attribute | Alias(_: Attribute, _) => true
+              case _                                     => false
+            } =>
+          sink(through(test, p.output, p.projectList), p.child, through(e, p.output, p.projectList))
+        case a: SubqueryAlias => sink(test, a.child, e)
+        case _                => (Filter(test, n), e)
       }
       val pos = j.right.output.indexWhere(_.semanticEquals(pair.right.head))
       if (pos < 0) return None
@@ -1523,6 +1538,22 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             else None
           }
         case _ => None
+      }
+    }
+
+    // WHERE d.rn = 1 after the lookup reads only the preserved side, so it
+    // commutes with the LEFT JOIN. Move it only if that proves a shared total.
+    // Other lookups keep their plan, since some probes stop at a rank filter.
+    private def rankBelowTotal(rank: Expression, j: Join): Option[LogicalPlan] = {
+      val pushed = j.copy(left = Filter(rank, j.left))
+      val proof =
+        try {
+          val pair = link(pushed)
+          sharedTotal(pushed, pair, project(pushed.left, pair.left))
+        } catch { case _: Unproven => None }
+      proof.map { _ =>
+        profile.appendStep("window_shared_total_rank", "filter=preserved_input", 0L)
+        pushed
       }
     }
 

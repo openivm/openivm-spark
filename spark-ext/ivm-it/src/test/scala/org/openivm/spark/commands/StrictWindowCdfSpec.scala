@@ -629,6 +629,55 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     refresh("sw_count_window", window, "id>3")
   }
 
+  it("shares a zero total when the rank filter follows the lookup but not when the total has another filter") {
+    sql("CREATE TABLE sw_late_a(id INT,team STRING,rev INT) USING DELTA")
+    sql("CREATE TABLE sw_late_b(id INT,team STRING,rev INT) USING DELTA")
+    sql("CREATE TABLE sw_late_raw(id INT,team STRING,rev INT,seq INT) USING DELTA")
+    sql("INSERT INTO sw_late_a VALUES (1,'private',1),(2,'shared',2),(3,'shared',3),(4,NULL,4),(5,'solo',5)")
+    sql("INSERT INTO sw_late_b SELECT CAST(id AS INT),'private',1 FROM range(10,40)")
+    sql(
+      "INSERT INTO sw_late_raw VALUES (6,'private',1,1),(6,'private',3,2),(7,'shared',1,1),(8,'Private',2,1)"
+    )
+    def query(filter: String) = s"""WITH latest AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY id,team ORDER BY seq DESC) pos FROM sw_late_raw
+      |), items AS (
+      | SELECT id,team,rev FROM sw_late_a
+      | UNION SELECT id,team,rev FROM sw_late_b
+      | UNION SELECT id,team,rev FROM latest WHERE pos=1
+      |), ranked AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY id,team ORDER BY rev DESC) rn FROM items
+      |), totals AS (
+      | SELECT team,SUM(CASE WHEN upper(team)='PRIVATE' THEN 0 ELSE 1 END) n
+      | FROM ranked WHERE rn=1 $filter GROUP BY team
+      |), choice AS (
+      | SELECT d.id,d.team,d.rev,t.n,ROW_NUMBER() OVER(PARTITION BY d.id ORDER BY d.rev DESC,d.team) best
+      | FROM ranked d LEFT JOIN totals t ON d.team=t.team WHERE d.rn=1
+      |)
+      |SELECT id,team,rev,n FROM choice WHERE best=1""".stripMargin
+    val counts   = query("")
+    val filtered = query("AND rev>5")
+    sql(s"CREATE MATERIALIZED VIEW sw_late_lookup $strict AS $counts")
+    sql(s"CREATE MATERIALIZED VIEW sw_late_filter $strict AS $filtered")
+    sql("INSERT INTO sw_late_a VALUES (1,'private',8)")
+    refresh("sw_late_lookup", counts, "id<>1")
+    // The first private row above the filter turns every private NULL into zero.
+    refresh("sw_late_filter", filtered, "id IN (2,3,4,5,7,8)", limit = 45)
+    def moved(view: String) = RefreshProfileCatalog
+      .scanAll(spark)
+      .exists(s => s.viewName.endsWith(view) && s.stepName == "window_shared_total_rank")
+    moved("sw_late_lookup") shouldBe true
+    moved("sw_late_filter") shouldBe false
+    // A nonzero group must still reach all of its members, before and after a move.
+    sql("UPDATE sw_late_a SET team='shared' WHERE rev=8")
+    refresh("sw_late_lookup", counts, "id NOT IN (1,2,3,7)", limit = 8)
+    sql("UPDATE sw_late_a SET team=NULL WHERE id=2")
+    sql("DELETE FROM sw_late_a WHERE rev=8 OR team='solo'")
+    refresh("sw_late_lookup", counts, "id NOT IN (1,2,3,5,7)", limit = 8)
+    // Remove a lower-ranked winner and the only member of another zero group.
+    sql("DELETE FROM sw_late_raw WHERE id=8 OR seq=2")
+    refresh("sw_late_lookup", counts, "id NOT IN (6,8)")
+  }
+
   it("finds old rooms and surviving winners when membership changes below a rank") {
     sql("CREATE TABLE sw_meter_hosts(id INT,room INT,version_id INT) USING DELTA")
     sql("CREATE TABLE sw_meter_history(meter INT,room INT,rev INT) USING DELTA")
