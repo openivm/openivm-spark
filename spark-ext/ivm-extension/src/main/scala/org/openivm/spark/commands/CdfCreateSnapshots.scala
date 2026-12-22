@@ -282,6 +282,9 @@ private[spark] object CdfCreateSnapshots {
   // Only the contiguous maintenance prefix is interchangeable with the
   // before image. A later OPTIMIZE must not hide an intervening change.
   // A reader of only the `read` columns also accepts a change to the others.
+  // A reader that applies the change rows of every commit in the range can
+  // also accept, with `keepContract`, a commit such as a RESTORE whose
+  // metadata and protocol keep how those rows are read (#317).
   def verifyChanges(
       log: org.apache.spark.sql.delta.DeltaLog,
       id: String,
@@ -289,7 +292,8 @@ private[spark] object CdfCreateSnapshots {
       end: Long,
       allowMaintenance: Boolean = false,
       layout: Option[ProjectedLayout] = None,
-      read: Option[Set[String]] = None
+      read: Option[Set[String]] = None,
+      keepContract: Boolean = false
   ): Long = {
     import org.apache.spark.sql.delta.actions.{Action, Metadata, Protocol}
     def verify(condition: Boolean, reason: => String): Unit =
@@ -311,6 +315,7 @@ private[spark] object CdfCreateSnapshots {
     }
     var equivalent = start
     var previous   = base.metadata
+    var protocol   = base.protocol
     if (end > start) {
       val commits = log.getChanges(start + 1L, failOnDataLoss = true).takeWhile(_._1 <= end)
       for (v <- start + 1L to end) {
@@ -319,15 +324,19 @@ private[spark] object CdfCreateSnapshots {
         verify(observed == v, s"Expected Delta version $v, found $observed")
         val maintenance =
           DeltaSourceChanges.preservesSnapshot(previous, actions, allowProperties = allowMaintenance, read = read)
+        val changed = actions.filter {
+          case m: Metadata => !projectedChange(v, m, actions)
+          case _: Protocol => true
+          case _           => false
+        }
+        lazy val contract = DeltaSourceChanges.contractChanges(protocol, previous, changed, read)
         verify(
-          maintenance || !actions.exists {
-            case m: Metadata => !projectedChange(v, m, actions)
-            case _: Protocol => true
-            case _           => false
-          },
-          s"Unverified Delta metadata or protocol change at version $v"
+          maintenance || changed.isEmpty || (keepContract && contract.isEmpty),
+          if (keepContract) s"Delta metadata or protocol change at version $v: ${contract.mkString("; ")}"
+          else s"Unverified Delta metadata or protocol change at version $v"
         )
         actions.collectFirst { case m: Metadata => m }.foreach(m => previous = m)
+        actions.collectFirst { case p: Protocol => p }.foreach(p => protocol = p)
         if (allowMaintenance && maintenance && equivalent == v - 1L) equivalent = v
       }
     }

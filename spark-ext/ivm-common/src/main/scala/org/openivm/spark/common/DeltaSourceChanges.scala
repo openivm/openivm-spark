@@ -464,7 +464,11 @@ object DeltaSourceChanges {
     if (before == after) Vector.empty else Vector(s"protocol: ${show(before)} -> ${show(after)}")
   }
 
-  private def contractChanges(
+  /** Every difference in one commit's `actions`, against the `protocol` and metadata `previous` in effect before it,
+    * that can change the rows a reader of the `readColumns` columns reads. Empty when the commit repeats them up to
+    * read-neutral or non-Delta properties and column comments, as a `RESTORE` to a version with the same contract does.
+    */
+  private[spark] def contractChanges(
       protocol: Protocol,
       previous: Metadata,
       actions: Seq[Action],

@@ -331,6 +331,19 @@ equality (`<=>`) match a NULL-extended row without rewriting unrelated keys.
 Losing the last match restores the NULL-extended copies.
 An unprovable input cut is rejected, not reported as an append or a quiet exit.
 
+This keyed repair, like the STRICT partitioned windows, joined `GROUP_RECOMPUTE`
+and DISTINCT-over-UNION refreshes above, applies the change rows of every input
+commit since the view's cursor. A `RESTORE` of an input, or a change to its
+[read-neutral](#relation-local-delta-inputs) properties, is applied like any
+other commit, as the `INNER JOIN` and `FULL OUTER JOIN` refreshes apply it, when
+it keeps the input's identity, the schema of the columns the view reads, its
+partitioning, its protocol and its other `delta.*` properties. Any other
+metadata or protocol change, such as a `RESTORE` that turns deletion vectors
+back on, is refused before a cursor or row changes, with `INCREMENTAL STRICT
+refuses a full refresh of <view>: unverified_input_history (...)` and
+`incremental_strict_rejected`. `ALTER MATERIALIZED VIEW ... SET REFRESH POLICY
+AUTO` lets the next refresh apply it; set `INCREMENTAL STRICT` again afterwards.
+
 For row-local `LEFT JOIN` projections, STRICT CDF uses Spark equality to
 find affected `FLOAT` and `DOUBLE` keys. Both signs of zero match, NaN
 matches NaN, and only `<=>` matches NULL to NULL. The row comparison

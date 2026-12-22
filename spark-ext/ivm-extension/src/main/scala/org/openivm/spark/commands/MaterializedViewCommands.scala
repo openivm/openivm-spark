@@ -11402,6 +11402,17 @@ case class RefreshMaterializedViewCommand(
             decisionReason = Some(s"${kind}_scope_unproven")
             emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
             throw e
+          // AUTO reads the same commit through the ordinary change feed checks, or recomputes the view.
+          case e: WindowPartitionKeys.UnverifiedInput =>
+            decisionReason = Some(WindowPartitionKeys.UnverifiedInputReason)
+            emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
+            throw new IllegalStateException(
+              s"INCREMENTAL STRICT refuses a full refresh of ${sqlIdent(name)}: " +
+                s"${WindowPartitionKeys.UnverifiedInputReason} (${e.getMessage}). ALTER MATERIALIZED VIEW " +
+                s"${sqlIdent(name)} SET REFRESH POLICY AUTO lets the next refresh apply it; set INCREMENTAL STRICT " +
+                "again afterwards. No source cursor or target rows were advanced.",
+              e
+            )
         }
       }
 
