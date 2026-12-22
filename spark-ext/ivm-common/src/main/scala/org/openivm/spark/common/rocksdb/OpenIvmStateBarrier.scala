@@ -7,7 +7,7 @@ import org.openivm.spark.common.{FeatureGate, OpenIvmStatePaths}
 import org.openivm.spark.telemetry.{BoundedTelemetryQueue, BoundedTelemetryRuntime}
 import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
 
-import java.nio.file.{Files, LinkOption, Path => NioPath, Paths}
+import java.nio.file.{Files, NoSuchFileException, Path => NioPath, Paths}
 import java.util.concurrent.{
   Callable,
   ConcurrentHashMap,
@@ -538,11 +538,14 @@ private[openivm] object OpenIvmStateBarrier {
             else {
               val lexical = Paths.get(uri).toAbsolutePath.normalize()
               // Resolve existing ancestor symlinks even when the output directory does not yet exist.
+              // Probe each path once: a sink directory that a queue worker creates or removes between
+              // separate existence probes must not read as unresolvable and permanently disable reuse.
               def resolve(path: NioPath): NioPath =
-                if (Files.exists(path, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(path)) path.toRealPath()
-                else if (Files.notExists(path, LinkOption.NOFOLLOW_LINKS) && path.getParent != null)
-                  resolve(path.getParent).resolve(path.getFileName)
-                else throw new java.io.IOException("cannot resolve telemetry sink path")
+                try path.toRealPath()
+                catch {
+                  case _: NoSuchFileException if !Files.isSymbolicLink(path) && path.getParent != null =>
+                    resolve(path.getParent).resolve(path.getFileName)
+                }
               disjoint(stateRoot, lexical) && disjoint(stateRoot, resolve(lexical))
             }
           case "abfs" =>

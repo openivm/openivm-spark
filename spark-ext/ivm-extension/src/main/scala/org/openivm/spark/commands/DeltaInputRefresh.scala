@@ -187,6 +187,21 @@ private[commands] object DeltaInputRefresh {
     Result(meta.copy(lastVersion = version, properties = props), cut, intervals, outcome, reason)
   }
 
+  // Catalog names of one physical Delta table read it at one captured version.
+  private def aligned(captured: CdfCreateSnapshots.Captured): CdfCreateSnapshots.Captured = {
+    val shared = captured.sources
+      .filter(_.tracked)
+      .groupBy(s => MvCommandHelper.normalizeDeltaPath(new Path(s.dataPath)))
+      .values
+      .filter(_.size > 1)
+    shared.foreach(aliases =>
+      require(aliases.map(_.tableId).distinct.size == 1, "Delta input aliases changed identity during capture")
+    )
+    val versions = shared.flatMap(aliases => aliases.map(_.name -> aliases.map(_.version).min)).toMap
+    if (versions.forall { case (name, v) => captured.versions(name) == v }) captured
+    else captured.atVersions(versions)
+  }
+
   def run(
       spark: SparkSession,
       meta: MvMetadata,
@@ -228,7 +243,7 @@ private[commands] object DeltaInputRefresh {
       "Delta input watermark and MV state disagree"
     )
     CommandConcurrencyInjection.maybePauseBeforeRefreshCapture()
-    val pinned = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, program.plan.frozen)
+    val pinned = aligned(CdfCreateSnapshots.capture(spark, sources, schemas, Nil, program.plan.frozen))
     // Only an idle cut needs no file reads: this refresh's captured versions and every cursor
     // equal the committed vector, and no clock or state recovery can publish.
     if (lag.nonEmpty || EvaluationClock.dependsOn(query) || pinned.versions != positions || consumed != positions)

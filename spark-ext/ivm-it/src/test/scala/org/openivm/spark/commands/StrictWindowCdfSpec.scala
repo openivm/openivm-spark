@@ -2,6 +2,7 @@ package org.openivm.spark.commands
 
 import org.apache.spark.OpenIvmCostCountBus
 import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent}
+import org.apache.spark.sql.{AnalysisException, SparkSession}
 import org.apache.spark.sql.execution.{QueryExecution, SparkPlan, SparkPlanInfo}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
 import org.apache.spark.sql.execution.ui.{SparkListenerSQLAdaptiveExecutionUpdate, SparkListenerSQLExecutionStart}
@@ -156,16 +157,108 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     val start = mvDataVersion("sw_prices")
     sql("INSERT INTO sw_rates VALUES (40,0,NULL,4)")
     refresh("sw_prices", query, "id <> '-1'")
-    val path     = mvDataLocation("sw_prices")
+    assertSignedFeed("sw_prices", start, "id <=> '-1'")
+  }
+
+  private def assertSignedFeed(view: String, start: Long, affected: String): Unit = {
+    val path     = mvDataLocation(view)
+    val end      = mvDataVersion(view)
     val previous = spark.read.format("delta").option("versionAsOf", start).load(path)
-    val current  = spark.read.format("delta").load(path)
-    val feed =
-      spark.read.format("delta").option("readChangeFeed", "true").option("startingVersion", start + 1).load(path)
+    val current  = spark.read.format("delta").option("versionAsOf", end).load(path)
+    val feed = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", start + 1)
+      .option("endingVersion", end)
+      .load(path)
+    feed.where(s"NOT ($affected)").count() shouldBe 0L
     def images(kinds: String) = feed.where(s"_change_type IN ($kinds)").selectExpr(current.columns.toSeq: _*)
     val added                 = previous.union(images("'insert','update_postimage'"))
     val removed               = current.union(images("'delete','update_preimage'"))
     added.exceptAll(removed).count() shouldBe 0L
     removed.exceptAll(added).count() shouldBe 0L
+  }
+
+  it("publishes complete keyed replacements to a child even when data-column CDF is disabled") {
+    val setting = "spark.databricks.delta.replaceWhere.dataColumnsWithCDF.enabled"
+    val parent  = "sw_slice"
+    val child   = "sw_copy"
+    sql("CREATE TABLE sw_facts(id INT, day_id INT, amount INT, score INT) USING DELTA")
+    sql("CREATE TABLE sw_lookup(id INT, bonus INT, cutoff INT) USING DELTA")
+    sql("INSERT INTO sw_facts VALUES (1,1,1,1),(2,2,2,2),(3,3,3,3),(4,1,4,4)")
+    sql("INSERT INTO sw_lookup VALUES (1,10,10),(2,20,10),(3,30,10)")
+    val query = """WITH j AS (
+      | SELECT DATE_ADD(DATE '2026-01-01',day_id) AS d,amount+COALESCE(bonus,0) AS v,score
+      | FROM sw_facts f LEFT JOIN sw_lookup l ON f.id=l.id AND score<=cutoff
+      |)
+      |SELECT d,v,ROW_NUMBER() OVER (PARTITION BY d ORDER BY score) AS rn,
+      |SUM(v) OVER (PARTITION BY d ORDER BY score ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS total
+      |FROM j""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $parent $strict AS $query")
+    sql(s"CREATE MATERIALIZED VIEW $child $strict AS SELECT d,v,rn,total FROM $parent")
+    def guarded(view: String) = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
+    def configured            = spark.sessionState.conf.getAllConfs.get(setting)
+    def rejectWrite(): Unit = {
+      val before = mvDataVersion(parent)
+      val caller = configured
+      var writer = Option.empty[SparkSession]
+      val failure = intercept[AnalysisException] {
+        CommandConcurrencyInjection.withAfterRefreshCollect {
+          val isolated = SparkSession.active
+          assert(isolated ne spark)
+          writer = Some(isolated)
+          // Have Delta reject the data-column predicate inside save, before committing.
+          isolated.conf.set("spark.databricks.delta.replaceWhere.dataColumns.enabled", "false")
+        }(guarded(parent))
+      }
+      failure.getMessage should include("non-partition column")
+      writer.get.sessionState.conf.getAllConfs.get(setting) shouldBe caller
+      configured shouldBe caller
+      mvDataVersion(parent) shouldBe before
+    }
+    def check(day: String, selected: Int): Unit = withClue(s"day=$day setting=$configured") {
+      val before  = mvDataVersion(parent)
+      val caller  = configured
+      val receipt = guarded(parent)
+      receipt.getAs[String]("outcome") shouldBe "incremental_executed"
+      receipt.getAs[String]("reason") shouldBe "window_partition_keys"
+      val steps = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == receipt.getAs[String]("refresh_id"))
+      steps.map(_.stepName) should contain("window_slice_replace")
+      steps.filter(_.stepName == "window_execution_scope").map(_.detail) shouldBe
+        Seq(s"scope=affected_partitions;changed_keys=1;selected_rows=$selected")
+      configured shouldBe caller
+      mvDataVersion(parent) shouldBe before + 1
+      assertMvCorrect(parent, query)
+      assertSignedFeed(parent, before, s"d <=> DATE '$day'")
+      guarded(child).getAs[String]("outcome") shouldBe "incremental_executed"
+      assertMvCorrect(child, query)
+      configured shouldBe caller
+    }
+    val saved = configured
+    try {
+      spark.conf.set(setting, "false")
+      sql("UPDATE sw_lookup SET bonus=27 WHERE id=2")
+      rejectWrite()
+      check("2026-01-03", 1)
+      Seq(parent, child).foreach { view =>
+        val before = mvDataVersion(view)
+        guarded(view).getAs[String]("outcome") shouldBe "no_pending_deltas"
+        mvDataVersion(view) shouldBe before
+        assertMvCorrect(view, query)
+      }
+      sql("INSERT INTO sw_facts VALUES (5,2,5,1)")
+      check("2026-01-03", 2)
+      sql("DELETE FROM sw_facts WHERE id=3")
+      check("2026-01-04", 0)
+      spark.conf.set(setting, "true")
+      sql("UPDATE sw_lookup SET bonus=28 WHERE id=2")
+      rejectWrite()
+      check("2026-01-03", 2)
+      spark.conf.unset(setting)
+      sql("UPDATE sw_lookup SET bonus=29 WHERE id=2")
+      rejectWrite()
+      check("2026-01-03", 2)
+    } finally saved.fold(spark.conf.unset(setting))(spark.conf.set(setting, _))
   }
 
   it("expands a hidden partition to both old and new rollups, including unchanged contributors") {

@@ -16,6 +16,8 @@ with neither a registered MV nor a live relation returns `absent`.
 Guarded refresh also requires the physical Delta table ID recorded by CREATE;
 legacy MVs without this identity fail closed and remain usable through the
 ordinary refresh path.
+Guarded refresh rejects [session-scoped Delta write transactions](MATERIALIZED_VIEWS.md#ivm-ddl)
+before checking whether the view is absent.
 
 The single result row contains `status`, `query_hash`, `target`,
 `target_table_id`, `refresh_id`, `outcome`, and `reason`. An intentional full

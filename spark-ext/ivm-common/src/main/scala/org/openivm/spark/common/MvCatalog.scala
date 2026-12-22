@@ -1306,6 +1306,9 @@ object MvCatalog {
     ).restoreInputCatalog
   }
 
+  private[spark] def mayInitializeDeltaCatalog(spark: SparkSession): Boolean =
+    FeatureGate.deltaCatalogEnabled(spark) && committedCatalog(spark).isEmpty
+
   /** The shared Delta catalog at its latest committed version. Every call lists the Delta log, so a commit by any
     * driver is visible to the next read; only a strict row scan is shared by reads of the same (table id, version).
     * Each scan reads that version's files, never rows another query cached. `None` sends the caller down the backend

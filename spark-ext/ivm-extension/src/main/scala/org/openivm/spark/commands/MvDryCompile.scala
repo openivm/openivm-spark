@@ -93,6 +93,7 @@ object MvDryCompile {
 
     val (qualNames, qualSchemas, compileSchemas, shortToQual) =
       collectSourceSchemas(spark, queryText)
+    requireDistinctCdfSourceNames(spark, qualNames)
 
     // Same centralized VALIDATED binding the CREATE/REFRESH paths use, so the dry
     // classification resolves, validates, and compiles against the SQL-visible

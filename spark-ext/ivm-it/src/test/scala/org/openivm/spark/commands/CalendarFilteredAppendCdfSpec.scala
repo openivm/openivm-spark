@@ -3,12 +3,23 @@ package org.openivm.spark.commands
 import org.openivm.spark.common.{CdfChangeBatch, ChangeWatermark, MvCatalog, RefreshTypeCode}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
-import java.time.{LocalDate, ZoneId}
+import java.time.{Instant, LocalDate, ZoneId, ZoneOffset}
 
 class CalendarFilteredAppendCdfSpec extends IvmParitySpecBase("calendar-filtered-append") with CdfMode {
+  // CURRENT_DATE() must not roll over mid-suite: use the non-JVM fixed offset whose local time is nearest noon.
+  private lazy val sessionZone: String = {
+    val now = Instant.now()
+    val jvm = ZoneId.systemDefault().getRules.getOffset(now)
+    (-12 to 14)
+      .map(ZoneOffset.ofHours)
+      .filterNot(_ == jvm)
+      .minBy(offset => math.abs(now.atOffset(offset).toLocalTime.toSecondOfDay - 12 * 3600))
+      .getId
+  }
+
   override protected def extraSparkConf: Map[String, String] = Map(
     "spark.openivm.profile.refresh" -> "true",
-    "spark.sql.session.timeZone"    -> "Pacific/Kiritimati",
+    "spark.sql.session.timeZone"    -> sessionZone,
     AppendOnlyProjection.EnabledKey -> "true"
   )
 

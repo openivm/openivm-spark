@@ -28,6 +28,20 @@ private[commands] object ClockedCdf {
   def recordedInstant(meta: MvMetadata): Option[Instant] =
     meta.properties.get(Property).flatMap(saved => Try(readInstant(saved)).toOption)
 
+  def verifyCollectedAliases(collected: Map[String, Snapshot]): Unit = {
+    val byPath = collected.groupBy { case (_, end) => MvCommandHelper.normalizeDeltaPath(end.deltaLog.dataPath) }
+    byPath.valuesIterator.filter(_.size > 1).foreach { aliases =>
+      if (aliases.valuesIterator.map(s => s.metadata.id -> s.version).toSet.size != 1) {
+        val inputs = aliases.toSeq.sortBy(_._1).map { case (name, end) =>
+          s"$name (id=${end.metadata.id}, version=${end.version})"
+        }
+        throw new IllegalStateException(
+          s"Conflicting clocked CDF snapshots for one Delta path: ${inputs.mkString(", ")}. Retry REFRESH."
+        )
+      }
+    }
+  }
+
   trait Plan {
     def frozen: LogicalPlan
     def reason: String
@@ -263,10 +277,11 @@ private[commands] object ClockedCdf {
         writeSlice: (MvMetadata, KeySlice) => Boolean = (_, _) => false,
         locked: Map[String, CdfChangePropagation.ResolvedSource] = Map.empty,
         keyPredicate: DataFrame => Option[String] = _ => None,
+        collected: Map[String, Snapshot] = Map.empty,
         checkOutput: => Boolean = false
     ): Option[Result] = {
       val last    = previous(meta.properties)
-      val pinned  = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, plan.frozen, locked)
+      val pinned  = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, plan.frozen, locked, collected)
       val inputs  = pinned.sources.map(s => s.name -> s).toMap
       val changed = batches.map(b => b.baseTable -> b).toMap
       require(changed.size == batches.size && changed.keySet.subsetOf(inputs.keySet))
@@ -286,12 +301,21 @@ private[commands] object ClockedCdf {
       val before = batches.map { batch =>
         val name = batch.baseTable
         val s    = inputs(name)
-        require(batch.hasBaseline && batch.endVersionInclusive == s.version)
+        require(
+          batch.hasBaseline && batch.endVersionInclusive == s.version,
+          s"Clocked CDF source '$name' range (${batch.startVersionExclusive}, ${batch.endVersionInclusive}] " +
+            s"does not match captured version ${s.version}"
+        )
         if (appends.nonEmpty) {
           require(appends(name) == CdfChangeAvailability.ProvenAppend(s.dataPath, s.tableId))
           batch
         } else {
-          val log = locked.get(name).map(_.log).orElse(DeltaTableVersion.deltaLogOption(spark, name)).get
+          val log = collected
+            .get(name)
+            .map(_.deltaLog)
+            .orElse(locked.get(name).map(_.log))
+            .orElse(DeltaTableVersion.deltaLogOption(spark, name))
+            .getOrElse(throw new IllegalStateException(s"Clocked CDF source '$name' has no readable Delta log"))
           val start = CdfCreateSnapshots.verifyChanges(
             log,
             s.tableId,
@@ -335,7 +359,14 @@ private[commands] object ClockedCdf {
           last,
           snapshots,
           batches,
-          batch => readChanges(spark, inputs(batch.baseTable), batch, locked, plan.byteExactOrder),
+          batch => {
+            val rows = readChanges(spark, inputs(batch.baseTable), batch, locked, plan.byteExactOrder)
+            if (!plan.byteExactOrder)
+              collected.get(batch.baseTable).foreach { end =>
+                MvProjectionSource.verifyFeed(rows, batch.baseTable, batch.startVersionExclusive + 1L, end)
+              }
+            rows
+          },
           appends.nonEmpty || insertOnly,
           slice => writeSlice(current, slice),
           keyPredicate,

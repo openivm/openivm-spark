@@ -2,11 +2,19 @@ package org.openivm.spark.commands
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.{DataFrame, SparkSession}
-import org.apache.spark.sql.catalyst.expressions.{Alias, SubqueryExpression}
-import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project, View, Window}
+import org.apache.spark.sql.catalyst.expressions.{
+  Alias,
+  Attribute,
+  AttributeReference,
+  Cast,
+  ExprId,
+  SubqueryExpression
+}
+import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan, Project, SubqueryAlias, View, Window}
+import org.apache.spark.sql.delta.{DeltaLog, DeltaTable, Snapshot}
 import org.apache.spark.sql.delta.files.{TahoeFileIndex, TahoeLogFileIndex}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{DataType, StructType}
 import org.openivm.spark.common.{
   CdfChangeBatch,
   CdfChangePropagation,
@@ -81,7 +89,12 @@ private[spark] object CdfCreateSnapshots {
       Map(Property -> encoded)
     }
 
-    def verify(spark: SparkSession): Unit = sources.foreach { source =>
+    def verify(spark: SparkSession): Unit = sources.foreach(verifiedLog(spark, _))
+
+    /** The log `source`'s name resolves to, provided it is still the captured data path and table ID. A byte
+      * copy of the table elsewhere shares the table ID, so the ID alone does not identify it.
+      */
+    private[commands] def verifiedLog(spark: SparkSession, source: Source): DeltaLog = {
       val log = DeltaTableVersion.deltaLogOption(spark, source.name).getOrElse {
         throw new IllegalStateException(s"CREATE source '${source.name}' no longer resolves to a Delta table")
       }
@@ -91,6 +104,7 @@ private[spark] object CdfCreateSnapshots {
         snapshot.metadata.id != source.tableId || snapshot.version < source.version
       )
         throw new IllegalStateException(s"CREATE source '${source.name}' changed physical Delta identity")
+      log
     }
 
     def initialRows(spark: SparkSession, plan: LogicalPlan, resolved: Map[String, DataFrame] = Map.empty): DataFrame =
@@ -386,7 +400,8 @@ private[spark] object CdfCreateSnapshots {
       schemas: Map[String, StructType],
       pins: Seq[SparkTimeTravelSql.ResolvedSnapshotPin],
       analyzedInitial: LogicalPlan,
-      locked: Map[String, CdfChangePropagation.ResolvedSource] = Map.empty
+      locked: Map[String, CdfChangePropagation.ResolvedSource] = Map.empty,
+      collected: Map[String, Snapshot] = Map.empty
   ): Captured = {
     def scans(plan: LogicalPlan): Seq[(LogicalRelation, TahoeFileIndex)] = {
       val local = plan match {
@@ -422,9 +437,23 @@ private[spark] object CdfCreateSnapshots {
       val log = held.map(_.log).orElse(DeltaTableVersion.deltaLogOption(spark, name)).getOrElse {
         throw new IllegalStateException(s"CREATE source '$name' has no readable Delta log")
       }
-      val snapshot = log.update()
-      require(snapshot.version >= 0L, s"CREATE source '$name' has no committed Delta snapshot")
-      require(held.forall(_.version == snapshot.version), s"Locked source '$name' advanced during capture")
+      val head = log.update()
+      require(head.version >= 0L, s"CREATE source '$name' has no committed Delta snapshot")
+      require(held.forall(_.version == head.version), s"Locked source '$name' advanced during capture")
+      // A commit after change collection belongs to the next refresh. Bind the read to the
+      // collected snapshot of the same table instead of the latest version.
+      val snapshot = collected.get(name).fold(head) { end =>
+        require(
+          held.isEmpty && path(log.dataPath.toString) == path(end.deltaLog.dataPath.toString) &&
+            head.metadata.id == end.metadata.id && end.version >= 0L && head.version >= end.version,
+          s"Source '$name' no longer matches its collected Delta version ${end.version}"
+        )
+        // Delta can resolve a bounded change read against a later schema. Prove the newer
+        // commits keep the collected schema and protocol.
+        if (head.version > end.version)
+          verifyChanges(log, end.metadata.id, end.version, head.version, allowMaintenance = true)
+        end
+      }
       val sourcePins = pins.filter(_.emitsResolved == name)
       sourcePins.foreach { pin =>
         require(
@@ -484,33 +513,176 @@ private[spark] object CdfCreateSnapshots {
     }
 
   /** Current versions of the tracked `sources` that are no longer the physical Delta table the view recorded
-    * (same data path and table ID). Views without a recorded vector report none.
+    * (same data path and table ID). Views without a recorded vector report none. A `collected` snapshot is the
+    * table the refresh reads, so it is checked instead of the table the name resolves to now.
     */
   def replacedSources(
       spark: SparkSession,
       properties: Map[String, String],
       sources: Seq[String],
-      locked: Map[String, CdfChangePropagation.ResolvedSource] = Map.empty
+      locked: Map[String, CdfChangePropagation.ResolvedSource] = Map.empty,
+      collected: Map[String, Snapshot] = Map.empty
   ): Map[String, Long] = {
     val recorded = recordedIdentities(properties)
-    val direct   = sources.filter(s => !locked.contains(s) && recorded.contains(s.toLowerCase(java.util.Locale.ROOT)))
-    val logs     = DeltaTableVersion.catalogLogs(spark, direct)
+    val direct = sources.filter(s =>
+      !locked.contains(s) && !collected.contains(s) && recorded.contains(s.toLowerCase(java.util.Locale.ROOT))
+    )
+    val logs = DeltaTableVersion.catalogLogs(spark, direct)
     sources.flatMap { source =>
       recorded.get(source.toLowerCase(java.util.Locale.ROOT)).flatMap { case (dataPath, tableId) =>
         // The upstream read lock covers both change collection and this check.
         // Refresh the log and compare both identities even on a locked source.
-        locked
+        collected
           .get(source)
-          .map(_.log)
-          .orElse(logs.get(source))
-          .orElse(DeltaTableVersion.deltaLogOption(spark, source))
-          .flatMap { log =>
-            val snapshot = log.update()
-            val replaced = path(log.dataPath.toString) != path(dataPath) || snapshot.metadata.id != tableId
+          .orElse(
+            locked
+              .get(source)
+              .map(_.log)
+              .orElse(logs.get(source))
+              .orElse(DeltaTableVersion.deltaLogOption(spark, source))
+              .map(_.update())
+          )
+          .flatMap { snapshot =>
+            val replaced =
+              path(snapshot.deltaLog.dataPath.toString) != path(dataPath) || snapshot.metadata.id != tableId
             if (replaced && snapshot.version >= 0L) Some(source -> snapshot.version) else None
           }
       }
     }.toMap
+  }
+
+  /** Reading CDF by path bypasses the named relation. Only a whole scan or the public projection
+    * reapplied by MvProjectionSource can supply that feed. A view marker alone does not prove its body.
+    */
+  def verifyProjectionFeed(name: String, rows: DataFrame, end: Snapshot, upstream: => Option[MvMetadata]): Unit = {
+    val plan  = rows.queryExecution.analyzed
+    val view  = MvProjectionSource.projection(plan)
+    val names = MvProjectionSource.outputNames(plan)
+    def unalias(node: LogicalPlan): LogicalPlan = node match {
+      case alias: SubqueryAlias => unalias(alias.child)
+      case other                => other
+    }
+    def forwards(p: Project): Boolean = {
+      val backing = unalias(p.child).isInstanceOf[LogicalRelation]
+      p.projectList.forall { column =>
+        val value = column match {
+          case a: Alias => a.child
+          case other    => other
+        }
+        val input = value match {
+          case c: Cast if c.child.dataType == c.dataType => c.child
+          case c: Cast if backing =>
+            val zone = rows.sparkSession.sessionState.conf.sessionLocalTimeZone
+            if (c.semanticEquals(Cast(c.child, column.dataType, Some(zone)))) c.child else c
+          case other => other
+        }
+        val expected = if (backing) names.physical(column.name) else column.name
+        input match {
+          case a: Attribute => a.name.equalsIgnoreCase(expected) && p.child.outputSet.contains(a)
+          case _            => false
+        }
+      }
+    }
+    def scan(node: LogicalPlan): Option[TahoeLogFileIndex] = unalias(node) match {
+      case p: Project if view.nonEmpty && forwards(p) => scan(p.child)
+      case leaf: LogicalRelation if !leaf.isStreaming =>
+        leaf match {
+          case DeltaTable(index: TahoeLogFileIndex)
+              if index.partitionFilters.isEmpty && index.versionToUse.isEmpty &&
+                path(index.path.toString) == path(index.deltaLog.dataPath.toString) =>
+            Some(index)
+          case _ => None
+        }
+      case _ => None
+    }
+    val certified = view.forall { _ =>
+      upstream.exists(m =>
+        m.usesBackingDataTable &&
+          m.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(end.metadata.id) &&
+          PublicOutputNames.of(m.properties) == names
+      )
+    }
+    val index = scan(view.fold(plan)(_.child))
+    require(
+      certified && index.nonEmpty,
+      s"CDF source '$name' must be a whole Delta relation or a verified public MV projection"
+    )
+    require(
+      index.exists(i =>
+        path(i.deltaLog.dataPath.toString) == path(end.deltaLog.dataPath.toString) &&
+          i.metadata.id == end.metadata.id
+      ),
+      s"CDF input '$name' changed physical identity after collection"
+    )
+  }
+
+  /** Whether `actual` is exactly `expected` over the same whole, live Delta scan collected at `end`. Both
+    * plans are compared below their view and alias wrappers, with the scan replaced by its column positions,
+    * so a substituted filter, limit, cast or column mapping never matches.
+    */
+  def sameWrapper(actual: DataFrame, expected: DataFrame, end: Snapshot): Boolean = {
+    def forwarding(p: Project): Boolean =
+      p.projectList.length == p.child.output.length && p.projectList.zip(p.child.output).forall {
+        case (Alias(c: Cast, name), input) =>
+          c.child.semanticEquals(input) && c.dataType == input.dataType && name == input.name
+        case (Alias(a: Attribute, name), input) => a.semanticEquals(input) && name == input.name
+        case (a: Attribute, input)              => a.semanticEquals(input)
+        case _                                  => false
+      }
+    // Only the outermost wrappers are dropped: nothing above them refers to their output.
+    def strip(plan: LogicalPlan): LogicalPlan = plan match {
+      case v: View                     => strip(v.child)
+      case a: SubqueryAlias            => strip(a.child)
+      case p: Project if forwarding(p) => strip(p.child)
+      case other                       => other
+    }
+    def scan(plan: LogicalPlan): Option[LogicalRelation] = plan.collectLeaves() match {
+      case Seq(leaf: LogicalRelation) if !leaf.isStreaming =>
+        leaf match {
+          case DeltaTable(index: TahoeLogFileIndex)
+              if index.partitionFilters.isEmpty && index.versionToUse.isEmpty &&
+                path(index.path.toString) == path(index.deltaLog.dataPath.toString) &&
+                path(index.deltaLog.dataPath.toString) == path(end.deltaLog.dataPath.toString) &&
+                index.metadata.id == end.metadata.id =>
+            Some(leaf)
+          case _ => None
+        }
+      case _ => None
+    }
+    def normalized(plan: LogicalPlan): Option[LogicalPlan] =
+      scan(plan).filterNot(_ => plan.find(_.expressions.exists(SubqueryExpression.hasSubquery)).nonEmpty).map { leaf =>
+        val ids = leaf.output.map(_.exprId).zipWithIndex.toMap
+        strip(plan)
+          .transformUp {
+            case a: SubqueryAlias   => a.child
+            case v: View            => v.child
+            case _: LogicalRelation => LocalRelation(leaf.output)
+          }
+          .transformAllExpressions {
+            case a: AttributeReference if ids.contains(a.exprId) => a.withExprId(ExprId(ids(a.exprId).toLong))
+          }
+          .canonicalized
+      }
+    val left  = normalized(actual.queryExecution.analyzed)
+    val right = normalized(expected.queryExecution.analyzed)
+    DataType.equalsIgnoreNullability(actual.schema, expected.schema) &&
+    actual.schema.fieldNames.sameElements(expected.schema.fieldNames) && left.nonEmpty && left == right
+  }
+
+  /** Refuses when a name collected at `snapshots` no longer resolves to the same physical Delta table. */
+  def verifyCollected(spark: SparkSession, snapshots: Map[String, Snapshot]): Unit = {
+    val logs = DeltaTableVersion.catalogLogs(spark, snapshots.keys.toSeq)
+    snapshots.foreach { case (name, end) =>
+      val log = logs.get(name).orElse(DeltaTableVersion.deltaLogOption(spark, name)).getOrElse {
+        throw new IllegalStateException(s"CDF input '$name' is no longer a Delta table")
+      }
+      val head = log.update()
+      require(
+        path(log.dataPath.toString) == path(end.deltaLog.dataPath.toString) &&
+          head.metadata.id == end.metadata.id && head.version >= end.version,
+        s"CDF input '$name' changed physical identity after collection"
+      )
+    }
   }
 
   /** Tracked sources that `captured` read from a different physical Delta table than the view recorded. */

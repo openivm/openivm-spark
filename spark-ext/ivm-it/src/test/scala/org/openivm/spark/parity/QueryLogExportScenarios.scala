@@ -27,7 +27,7 @@ abstract class QueryLogExportScenarios
   private val mapper   = new ObjectMapper()
   private val requests = mutable.ArrayBuffer.empty[String]
 
-  private def capture(request: String, statement: String, beforeAction: () => Unit = () => ()): Unit = {
+  protected def capture(request: String, statement: String, beforeAction: () => Unit = () => ()): Unit = {
     val context  = spark.sparkContext
     val previous = context.getLocalProperty(QueryLogExport.RequestIdProperty)
     context.setLocalProperty(QueryLogExport.RequestIdProperty, request)
@@ -46,7 +46,7 @@ abstract class QueryLogExportScenarios
   private def snapshot(request: String): JsonNode =
     mapper.readTree(QueryLogExport.snapshotJson(spark.newSession(), request, 100000, 67108864))
 
-  private def terminal(request: String, status: String = "complete"): JsonNode = {
+  protected def terminal(request: String, status: String = "complete"): JsonNode = {
     eventually(timeout(Span(60, Seconds))) {
       val result = snapshot(request)
       result.path("status").asText() shouldBe status
@@ -55,7 +55,7 @@ abstract class QueryLogExportScenarios
     snapshot(request)
   }
 
-  private def records(result: JsonNode): Vector[JsonNode] =
+  protected def records(result: JsonNode): Vector[JsonNode] =
     result.path("records").elements().asScala.toVector
 
   override def afterEach(): Unit =
