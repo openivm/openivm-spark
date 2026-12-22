@@ -455,6 +455,31 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     refresh("sw_device_count", count, "id=3")
   }
 
+  it("finds old rooms and surviving winners when membership changes below a rank") {
+    sql("CREATE TABLE sw_meter_hosts(id INT,room INT,version_id INT) USING DELTA")
+    sql("CREATE TABLE sw_meter_history(meter INT,room INT,rev INT) USING DELTA")
+    sql("CREATE TABLE sw_meter_exclusions(meter INT) USING DELTA")
+    sql("INSERT INTO sw_meter_hosts VALUES (1,1,1),(2,2,1),(3,-1,1),(4,4,1)")
+    sql("INSERT INTO sw_meter_history VALUES (7,1,1),(7,2,2),(8,NULL,1),(9,4,1)")
+    sql("INSERT INTO sw_meter_exclusions VALUES (8)")
+    val q = """WITH readings AS (
+      | SELECT h.*,ROW_NUMBER() OVER(PARTITION BY h.meter ORDER BY h.rev DESC) pos
+      | FROM sw_meter_history h LEFT ANTI JOIN sw_meter_exclusions x ON x.meter=h.meter
+      |), shown AS (
+      | SELECT r.meter,coalesce(r.room,-1) AS room FROM readings r WHERE pos=1
+      |), totals AS (
+      | SELECT room,COUNT(*) n FROM shown GROUP BY room
+      |), devices AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY id ORDER BY version_id DESC) pos FROM sw_meter_hosts
+      |)
+      |SELECT d.id,d.room,t.n FROM devices d LEFT JOIN totals t ON d.room=t.room WHERE d.pos=1""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW sw_meter_counts $strict AS $q")
+    sql("DELETE FROM sw_meter_history WHERE meter=7 AND rev=2")
+    refresh("sw_meter_counts", q, "id IN (3,4)")
+    sql("UPDATE sw_meter_exclusions SET meter=7 WHERE meter=8")
+    refresh("sw_meter_counts", q, "id IN (2,4)")
+  }
+
   it("checks ties only in admitted partitions of a shared lookup") {
     sql("CREATE TABLE sw_jobs(k INT, ref STRING, rev INT) USING DELTA")
     sql("CREATE TABLE sw_sellers(ref STRING, price INT, seller INT) USING DELTA")
@@ -567,7 +592,6 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     sql("DELETE FROM sw_scores WHERE points=9")
     refresh("sw_high", high, "item=0", limit = 8)
   }
-
 
   it("uses surviving raw keys from a normalized partition when a winner changes spelling") {
     sql("CREATE TABLE sw_urls(url STRING, ts INT, v DOUBLE, alive BOOLEAN) USING DELTA")

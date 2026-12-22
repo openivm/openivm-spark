@@ -980,6 +980,23 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             val current = replay(w.child, Domain(parts, keys), old = false)
             Union(Seq(owners, project(current, terms)))
           }
+        // A semi or anti join can hide the old winner at the new cut.
+        // Discover partitions with the membership predicate intact, then
+        // take both signed images and the surviving raw candidates without it.
+        case Seq(t)
+            if refreshType == RefreshTypeCode.WindowPartition && t.references.nonEmpty &&
+              safeProbe(t) && CdfNetChangeGrouping.lossless(t.dataType) && w.partitionSpec
+                .forall(p => safeProbe(p) && CdfNetChangeGrouping.lossless(p.dataType)) &&
+              w.child.exists { case Join(_, _, LeftSemi | LeftAnti, _, _) => true; case _ => false } =>
+          val parts  = w.partitionSpec
+          val needed = AttributeSet((parts :+ t).flatMap(_.references))
+          for {
+            input <- candidateRows(w.child, needed, lookups = true).filter(singleSourceInput)
+            keys  <- affected(w.child, parts)
+          } yield {
+            val current = project(Domain(parts, keys).restrict(input), terms)
+            affected(input, terms).fold(current)(signed => Union(Seq(signed, current)))
+          }
         case _ => None
       }
     }
