@@ -7008,7 +7008,8 @@ case class RefreshMaterializedViewCommand(
         else Map.empty[String, Int]
       val ordinaryCdfCut = propagation.mode == ChangeFeedMode.Cdf && !clocked && !initializingPolicy &&
         preparedSourceAdvance.isEmpty && executionSnapshotPinsByQualified.isEmpty
-      lazy val exactText = ordinaryCdfCut && !forcedFull && stateLag.isEmpty && ExactTextCdf.applies(meta, scopeQuery)
+      lazy val exactText = ordinaryCdfCut && !forcedFull && stateLag.isEmpty &&
+        (ExactTextCdf.applies(meta, scopeQuery) || ExactTextCdf.window(meta, scopeQuery))
       val requireCommittedCut = ordinaryCdfCut && meta.refreshPolicy == RefreshPolicy.IncrementalStrict &&
         (meta.refreshType == RefreshTypeCode.WindowPartition || joinedGroup || distinctUnion || nullableInputs.nonEmpty)
       // A later STRICT promotion keeps the current rows and source versions.
@@ -7105,7 +7106,9 @@ case class RefreshMaterializedViewCommand(
       val collectedCut = inputSnapshots.result()
       val inputCut     = if (collectInputs || exactText) collectedCut else Map.empty[String, Snapshot]
       val clockedCut   = if (collectClocked) collectedCut else Map.empty[String, Snapshot]
-      val joinedCut    = new JoinedCdfCut(spark, if (collectJoin) inputCut else Map.empty)
+      // Recompute the selected partitions at the same end version as their signed images.
+      val bindCurrent = collectJoin || (exactText && meta.refreshType == RefreshTypeCode.WindowPartition)
+      val joinedCut   = new JoinedCdfCut(spark, if (bindCurrent) inputCut else Map.empty)
       // Check the full cut: quiet aliases have no batch and locked inputs are filtered out before capture.
       if (clockedCut.size > 1) ClockedCdf.verifyCollectedAliases(clockedCut)
       if (collectJoin) {
@@ -7915,6 +7918,7 @@ case class RefreshMaterializedViewCommand(
       var calendarRefreshWitness   = Option.empty[(AppendOnlyProjection.DateSnapshot, Long, String)]
       var statementClock           = Option.empty[StatementClockProjection.Proof]
       var rewrittenClock           = Option.empty[String]
+      var clockedTextWindow        = Option.empty[ExactTextCdf.ClockedWindow]
       var calendarSet              = Option.empty[RollingSetAppend.Plan]
       var runningWindowStateUpdate = Option.empty[RunningWindowStateCache.Update]
       var groupedWindowStateUpdate = Option.empty[GroupedWindowStatePlan.Refresh]
@@ -8011,6 +8015,7 @@ case class RefreshMaterializedViewCommand(
           suppressNonCascadeTrigger = preparedSourceAdvance.nonEmpty
         )
         rememberText(dataVersion)
+        clockedTextWindow.foreach(_.remember(dataVersion))
         repairQuietCursors()
         preparedSourceAdvance.foreach(_.markCommitted())
       }
@@ -9277,6 +9282,7 @@ case class RefreshMaterializedViewCommand(
             return Seq.empty
           case Some(update: ClockedCdf.Update) =>
             rewrittenClock = update.uniformClock
+            clockedTextWindow = update.textWindow
             return applyBoundedCdf(cdfChangeBatches, update.step, clockedProgram.get.state)(update.write())
           case Some(ClockedCdf.RangeUpdate(pinned, update)) =>
             return publishRanges(pinned, update, clockedProgram.get.state)
@@ -10712,7 +10718,7 @@ case class RefreshMaterializedViewCommand(
                           .publicSnapshot(spark, upstream, spark.table(source).schema, names, version)
                       })
                       .map { snapshot =>
-                        val prefix   = if (collectJoin) "openivm_source_before" else "openivm_source_snapshot"
+                        val prefix   = if (bindCurrent) "openivm_source_before" else "openivm_source_snapshot"
                         val tempName = s"${prefix}_${source.split("\\.").last}"
                         snapshot.createOrReplaceTempView(tempName)
                         sourceSnapshotTempViews += tempName
@@ -12742,7 +12748,12 @@ case class RefreshMaterializedViewCommand(
                     case (source, batches)
                         if !cdfBatchVerdicts.get(source).contains(BatchVerdict.Noop) &&
                           (cdfBatchVerdicts.get(source).contains(BatchVerdict.InsertOnly) ||
-                            cdfSourceBatchesHaveNetChanges(spark, batches, joinedCut.snapshots)) =>
+                            cdfSourceBatchesHaveNetChanges(
+                              spark,
+                              batches,
+                              joinedCut.snapshots,
+                              byteExactText = textCut.nonEmpty
+                            )) =>
                       source
                   }
                 }

@@ -334,6 +334,13 @@ applies to supported, non-clocked scalar results without joins. A derived
 expression such as `hex(s)` alone does not select this path. Retained
 appends keep their existing decoder.
 
+Single-source CDF windows partitioned by `STRING` also use the original
+bytes to identify changed partitions. Clocked event windows and ranked
+lookups with a projected timestamp use both raw images of non-skipping
+CDF inputs, even with a `log` lookup. A malformed key and the valid text
+containing its replacement characters select different partitions.
+A clocked subscription publishes those bytes to intercept consumers too.
+
 Neither mode adds feed columns to the query. When cancelling copied rows in
 a file rewrite, both modes preserve floating-point signs (including `-0.0`)
 before evaluating the view.
@@ -360,7 +367,10 @@ that view before refreshing. Standard CDF retractions may not match rows
 written by that build. Before applying byte-exact changes to an unverified
 unmarked cut past the initial snapshot, refresh checks the stored rows
 against the defining query at the recorded source version, including
-duplicates. If that check fails, refresh refuses to advance the cut.
+duplicates. For a clocked window this check uses the recorded instant and
+all input versions, including retained rows rather than the live tables.
+A pending write must match its own prepared cut and clock. If the check
+fails, refresh refuses to advance the cut.
 
 Options belong to this definition, not to the table, session or downstream
 consumers. Every occurrence of a given input must agree. An annotation on a

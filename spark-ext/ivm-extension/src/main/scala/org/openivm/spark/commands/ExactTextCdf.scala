@@ -3,7 +3,7 @@ package org.openivm.spark.commands
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Expression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Max, Min}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Distinct, Filter, LogicalPlan, Project, SubqueryAlias}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Distinct, Filter, LogicalPlan, Project, SubqueryAlias, Window}
 import org.apache.spark.sql.functions.{col, count, lit}
 import org.apache.spark.sql.types.StringType
 import org.openivm.spark.common._
@@ -57,16 +57,51 @@ private[commands] object ExactTextCdf {
     }) && !EvaluationClock.dependsOn(query) && query.output.forall(a => CdfNetChangeGrouping.supports(a.dataType))
   }
 
+  def window(meta: MvMetadata, query: => LogicalPlan): Boolean =
+    meta.refreshType == RefreshTypeCode.WindowPartition && meta.sourceTables.size == 1 && !meta.queryHasJoin &&
+      query.exists {
+        case w: Window => w.partitionSpec.exists(_.dataType == StringType)
+        case _         => false
+      } && !EvaluationClock.dependsOn(query)
+
   // No durable decoder tag exists. A cold driver must prove an advanced cut from its two immutable
   // snapshots. Remember only exact physical cuts, never trust a table name or a cursor by itself.
   private final case class Key(
       target: String,
       id: String,
       version: Long,
-      source: CdfCreateSnapshots.Source,
-      sql: String
+      sources: Seq[CdfCreateSnapshots.Source],
+      sql: String,
+      clock: Option[String] = None,
+      subscription: Option[String] = None
   )
   private val verified = ConcurrentHashMap.newKeySet[Key]()
+
+  private def record(key: Key): Unit = {
+    if (verified.size() >= 4096) verified.clear()
+    verified.add(key)
+    ()
+  }
+
+  // The same physical input versions can represent different retained bags or different clock ticks.
+  final class ClockedWindow(
+      meta: MvMetadata,
+      inputs: CdfCreateSnapshots.Captured,
+      clock: String,
+      subscription: Option[String] = None
+  ) {
+    private val key = Key(
+      meta.location,
+      meta.properties(MvMetadata.TargetDeltaTableIdKey),
+      meta.lastVersion,
+      inputs.sources,
+      meta.querySql,
+      Some(clock),
+      subscription.map(RewriteLineage.sha256Utf8)
+    )
+    def known: Boolean                = verified.contains(key)
+    def remember(version: Long): Unit = record(key.copy(version = version))
+  }
 
   final class Cut(meta: MvMetadata, captured: CdfCreateSnapshots.Captured) {
     require(captured.sources.size == 1 && captured.sources.head.tracked, "Expected one tracked CDF source")
@@ -80,15 +115,12 @@ private[commands] object ExactTextCdf {
         meta.location,
         targetId,
         targetVersion,
-        source.copy(version = sourceVersion),
+        Seq(source.copy(version = sourceVersion)),
         meta.querySql
       )
 
-    def remember(targetVersion: Long, sourceVersion: Long): Unit = {
-      if (verified.size() >= 4096) verified.clear()
-      verified.add(key(targetVersion, sourceVersion))
-      ()
-    }
+    def remember(targetVersion: Long, sourceVersion: Long): Unit =
+      record(key(targetVersion, sourceVersion))
 
     def verify(spark: SparkSession, query: LogicalPlan, targetVersion: Long, sourceVersion: Long): Unit = {
       require(sourceVersion >= 0L && sourceVersion <= source.version, "Unverifiable CDF text cursor")
