@@ -3071,7 +3071,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       rawChanges = signed.collect { case (name, (_, Some(read))) => name -> read },
       strictLookup = strictLookup,
       profile = profile,
-      joinedOwner = if (ordinal.isEmpty && meta.refreshType == RefreshTypeCode.WindowPartition) joinedOwner else Set.empty
+      joinedOwner =
+        if (ordinal.isEmpty && meta.refreshType == RefreshTypeCode.WindowPartition) joinedOwner else Set.empty
     )
     publish(planner, meta, target, ordinal, profile, lookupInserts = lookupInserts)(replace)
   }
