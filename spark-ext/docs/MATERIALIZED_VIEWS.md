@@ -170,6 +170,19 @@ partition sizing can change. Restore the baseline settings before retrying.
 After a Spark version change (including a patch), or if the settings record
 is missing or cannot be reproduced, recreate the view on the new runtime.
 
+`AUTO` and `INCREMENTAL` refreshes compare the same record before applying
+changes to a view that reads the session time zone, such as
+`CAST(ts AS DATE)` or `hour(ts)`. If it differs, Spark recomputes the view
+from the source snapshot instead of merging rows evaluated in both zones. The
+refresh reports `full_refresh_executed` with reason `sql_settings_changed` and
+records the current settings, so later refreshes under them are incremental
+again. A refresh with nothing to apply keeps the rows and the record. The
+digest cannot tell which setting changed, so any recorded setting change or a
+Spark version change triggers one recompute of such a view. Other views stay
+incremental and drop a record that no longer matches. Views without a record
+are unchanged. `ALTER MATERIALIZED VIEW ... ADVANCE SOURCE VERSIONS` does not
+recompute, so run it under the recorded settings.
+
 An ordinary STRICT CDF window records consumed versions in the view metadata
 even when no target write is needed. A missing or lagging secondary watermark
 uses that committed cut. A quiet refresh repairs a lagging offset only after
@@ -262,11 +275,15 @@ change is not lost.
 **Upgrading incremental views.**
 Views created before the SQL settings record was introduced lack that record.
 A metadata-only or net-zero cut records the consumed versions without changing
-the stored rows or their settings. An `AUTO` or `INCREMENTAL` write under
-incompatible settings, including a window refresh, invalidates the record:
-retained and updated rows may use different dates for the same timestamp.
-Restoring the old settings cannot repair those rows. Without a valid record,
-`INCREMENTAL STRICT` fails before writing the target or advancing its cursors.
+the stored rows or their settings. Earlier releases let an `AUTO` or
+`INCREMENTAL` write under incompatible settings, including a window refresh,
+merge rows from both sessions and drop the record: retained and updated rows
+may use different dates for the same timestamp. Restoring the old settings
+cannot repair those rows. Such a write to a view that reads the session time
+zone now recomputes the view and records its settings instead, so a
+policy-only promotion keeps a valid baseline for them. Other views still drop
+the record.
+Without a valid record, `INCREMENTAL STRICT` fails before writing the target or advancing its cursors.
 This also applies to direct appends to projected DISTINCT unions. Restating the
 same definition and policy with `CREATE OR REPLACE` does not rebuild it.
 

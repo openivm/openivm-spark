@@ -7910,6 +7910,7 @@ case class RefreshMaterializedViewCommand(
       var policyLayoutChanged      = false
       var policyBaselineProperties = Map.empty[String, String]
       var refreshProperties        = meta.properties
+      var settledSettingsDrift     = Option.empty[Set[String]]
       var identityResetSources     = Set.empty[String]
       var fullSourceSnapshot       = Option.empty[FullSourceSnapshot.Snapshot]
       var calendarRefreshWitness   = Option.empty[(AppendOnlyProjection.DateSnapshot, Long, String)]
@@ -7927,9 +7928,11 @@ case class RefreshMaterializedViewCommand(
         val staleSettings = WindowPartitionKeys.SettingsKeys.filter { key =>
           if (capturedSettings.nonEmpty) !capturedSettings.contains(key)
           else
-            refreshProperties
-              .get(key)
-              .exists(saved => !WindowPartitionKeys.matchesSettings(spark, saved, originalAnalyzed))
+            settledSettingsDrift.fold(
+              refreshProperties
+                .get(key)
+                .exists(saved => !WindowPartitionKeys.matchesSettings(spark, saved, originalAnalyzed))
+            )(_.contains(key))
         }
         val invalidateSettings = staleSettings.exists(refreshProperties.contains)
         val cleanupMeta        = meta.copy(properties = refreshProperties -- staleSettings)
@@ -9339,20 +9342,31 @@ case class RefreshMaterializedViewCommand(
         }
         if (pending.nonEmpty) return publishRanges(pinned, pending.get, Map.empty)
       }
+      // Retained rows of CAST(ts AS DATE) use the recorded session time zone. Rather than merge them
+      // with rows evaluated in another zone, a permissive policy recomputes the view and records the
+      // new baseline. STRICT refuses below.
+      lazy val settingsDrift = WindowPartitionKeys.driftedSettings(spark, meta.properties, scopeQuery)
+      lazy val sqlSettingsChanged =
+        meta.refreshPolicy != RefreshPolicy.IncrementalStrict && !clocked && preparedSourceAdvance.isEmpty &&
+          settingsDrift.nonEmpty && WindowPartitionKeys.readsSessionZone(scopeQuery)
       if (
         forcedFull || initializingPolicy || meta.refreshType == RefreshTypeCode.FullRefresh ||
-        stateLag.nonEmpty || staticSettingsChanged || (checkedUnionAppends.isEmpty && replaceBatch)
+        stateLag.nonEmpty || staticSettingsChanged || sqlSettingsChanged ||
+        (checkedUnionAppends.isEmpty && replaceBatch)
       ) {
         val reason =
           if (forcedFull) "policy_full"
           else if (initializingPolicy) "policy_initialization"
           else if (stateLag.nonEmpty) "state_lag"
           else if (staticSettingsChanged) "static_settings_changed"
+          else if (sqlSettingsChanged) "sql_settings_changed"
           else if (meta.refreshType == RefreshTypeCode.FullRefresh) "persisted_full_refresh"
           else if (cdfRebaselineReasons.nonEmpty) "cdf_rebaseline"
           else "replacement_or_unavailable_classifier"
         return executeFull(reason)
       }
+      // Decide before any write. An input replaced after the write must not be analyzed again.
+      settledSettingsDrift = Some(settingsDrift)
 
       // Direct writers bypass the scoped planner. An append cannot repair
       // retained rows produced under different SQL settings before promotion.
