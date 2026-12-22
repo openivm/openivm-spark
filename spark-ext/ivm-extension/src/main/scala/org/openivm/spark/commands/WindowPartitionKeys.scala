@@ -2705,7 +2705,15 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         case other => other
       }
       val keys = share(rows(unique).toDF(fields.map(_.name): _*).distinct().queryExecution.analyzed)
-      Domain(fields, keys) -> (if (lookupGroup || composite) localKeys else fields).map(_.name)
+      // A self-join can read by one owner shared by many rows. Write by its stored
+      // peers as well, so unchanged siblings stay in place. Never probe by them.
+      val selfJoin = refreshType == RefreshTypeCode.WindowPartition && leading.isEmpty && extrema.isEmpty &&
+        fields.size == 1 && cut.sources.size == 1 && sources.size() > 1 && root.exists(_.isInstanceOf[Join])
+      val written =
+        if (lookupGroup || composite) localKeys
+        else if (selfJoin) candidates.filter(a => fields.contains(a) || owner(root, a, allowPeer = true))
+        else fields
+      Domain(fields, keys) -> written.map(_.name)
     }
 
     def lookupRows(target: StructType): Slice = {
