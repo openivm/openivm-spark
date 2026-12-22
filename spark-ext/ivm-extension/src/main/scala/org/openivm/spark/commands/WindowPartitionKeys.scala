@@ -1289,8 +1289,15 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       // When the lookup carries every owner key, both signed images already
       // identify the groups. Generated rows inherit these keys too. Replaying
       // their parent aggregate here could needlessly evaluate an unordered sum.
+      // Owner alignment alone loses the day axis on a ranked interval.
+      // Split the two change sets before descending below the calendar join.
+      val splitDays = pair.right.size > 1 && j.right.exists {
+        case Join(l, r, Inner, _, _) => calendar(r) && l.exists(_.isInstanceOf[Window])
+        case _                       => false
+      }
       val aligned = terms.map(t => pair.left.indexWhere(_.semanticEquals(t)))
-      if (
+      if (splitDays) trace(j.right, pair.right)
+      else if (
         strictLookup && pair.left.size > 1 && aligned.sorted == pair.left.indices &&
         exactLookup(j, pair) && directLookup(j.right) && (pair.left ++ pair.right).forall(_.isInstanceOf[Attribute])
       )
