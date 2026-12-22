@@ -50,9 +50,8 @@ import scala.util.control.NonFatal
   */
 private[commands] object CompactCdfWrite extends PredicateHelper {
   private def feedBytes(leaf: LogicalPlan): Option[Long] = leaf match {
-    case r: LogicalRelation if r.relation.isInstanceOf[ChangeFeedStatistics.SizedChangeFeed] =>
-      Some(r.relation.sizeInBytes).filter(_ > 0L)
-    case _ => None
+    case r: LogicalRelation => ChangeFeedStatistics.estimatedBytes(r.relation).filter(_ > 0L)
+    case _                  => None
   }
 
   // Regroup only exact, order-independent functions. A group can neither

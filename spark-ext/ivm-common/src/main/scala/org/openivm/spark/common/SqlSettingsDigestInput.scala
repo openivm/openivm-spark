@@ -40,4 +40,15 @@ private[spark] object SqlSettingsDigestInput {
       case _                                  => all
     }
   }
+
+  private val CollationInMapKeys = "spark.sql.collation.allowInMapKeys"
+
+  /** `input` as a digest should record it, then as one captured earlier may have. Spark 4.1 registers the
+    * map-key collation default lazily, e.g. on a session's first ALTER TABLE ADD COLUMNS, so a digest taken
+    * before that registration lacks it.
+    */
+  def registrations(spark: SparkSession, input: Map[String, String]): List[Map[String, String]] =
+    if (spark.version.startsWith("4.1.") && input.get(CollationInMapKeys).forall(_ == "false"))
+      List(input.updated(CollationInMapKeys, "false"), input - CollationInMapKeys)
+    else List(input)
 }
