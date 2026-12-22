@@ -3597,7 +3597,19 @@ case class CreateMaterializedViewCommand(
       },
       "Reserved CREATE watermark property"
     )
-    // On the first Delta-backed CREATE even the existence and replacement probes initialize the catalog.
+    // OR REPLACE initializes the catalog in its replacement probes, before any CREATE lifecycle starts.
+    if (orReplace) {
+      requireDistinctFeedsBeforeCatalog(spark)
+      MaterializedViewReplacement.run(spark, this)
+    } else
+      DeltaInputPlan.withApproval(spark, statementHash, DeltaInputPlan.mvKey(spark, name)) { approval =>
+        if (sourceOptions.nonEmpty) DeltaInputPlan.requireApproval(spark, approval)
+        runStatement(spark, approval)
+      }
+  }
+
+  // On the first Delta-backed CREATE even the existence probe initializes the catalog.
+  private def requireDistinctFeedsBeforeCatalog(spark: SparkSession): Unit =
     if (
       sourceOptions.isEmpty && refreshPolicy != RefreshPolicy.Full &&
       FeatureGate.changeFeedMode(spark) == ChangeFeedMode.Cdf && MvCatalog.mayInitializeDeltaCatalog(spark)
@@ -3610,13 +3622,6 @@ case class CreateMaterializedViewCommand(
         usesCompiler = ClockedCdf.admit(spark, refreshPolicy, originalQueryText, plan, sources).isEmpty
       )
     }
-    if (orReplace) MaterializedViewReplacement.run(spark, this)
-    else
-      DeltaInputPlan.withApproval(spark, statementHash, DeltaInputPlan.mvKey(spark, name)) { approval =>
-        if (sourceOptions.nonEmpty) DeltaInputPlan.requireApproval(spark, approval)
-        runStatement(spark, approval)
-      }
-  }
 
   private def createSourceLockKeys(
       spark: SparkSession,
@@ -3693,6 +3698,8 @@ case class CreateMaterializedViewCommand(
         sql = originalQueryText,
         durationMs = -1L
       )
+      // Refuse inside the recorded lifecycle so the failed CREATE still exports its original query.
+      requireDistinctFeedsBeforeCatalog(spark)
       val createLockKeys = (mvLockKeys(spark, name, MvCatalog.lookup(spark, name)) :+ metaName(name)).distinct
       CreatePublicationMutex.withLock(metaName(MvCatalog.qualifiedName(spark, name))) { publication =>
         publication.previousFailure.foreach { previous =>
