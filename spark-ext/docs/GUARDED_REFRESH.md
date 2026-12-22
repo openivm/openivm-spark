@@ -50,13 +50,16 @@ recorded version retains the original read pin instead. An ordinary refresh
 without a stored target ID also keeps its original pin and needs those files
 to remain readable. Neither case authorizes a maintenance rebind.
 
-For these projection writes, each target statement must prove its own Delta
-transaction. On a row-tracked target, each write and row-preserving `OPTIMIZE`
+For these projection writes and direct CDF appends (including joins and
+`UNION ALL`), each target statement must prove its own Delta transaction.
+On a row-tracked target, each write and row-preserving `OPTIMIZE`
 must advance the `delta.rowTracking` high-water mark by exactly the number
 of physical rows allocated new IDs in that commit. The next commit starts
-from that verified mark. Only row-preserving maintenance may separate the verified writes
-and publication. A foreign write or `RESTORE` after apply fails the refresh
-without advancing the input cursor or publishing a receipt.
+from that verified mark. Only row-preserving maintenance may separate the
+verified writes and publication. A foreign write or `RESTORE` after apply
+fails the refresh without advancing the input cursor or publishing a
+receipt. If the target was restored to the recorded version, retrying
+`REFRESH` applies the still-pending input.
 
 An ahead cursor alone cannot certify a newer input version. A quiet
 promotion must prove that the intervening source history preserved the
