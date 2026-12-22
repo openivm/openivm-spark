@@ -125,12 +125,16 @@ private[commands] object FullSourceSnapshot {
     val ignoreClockStyle = !usesBinary(clockPlan)
     val ignoreScopeStyle = if (clockPlan eq scopePlan) ignoreClockStyle else !usesBinary(scopePlan)
     val current          = (Iterator.single(live) ++ Iterator.single(raw).filterNot(_ == live)).map(_ -> lenient)
-    (current ++ prior).map { case (input, wasLenient) =>
-      def digest(ignoreStyle: Boolean) =
-        settingsDigest(spark.version, input, ignoreStyle, ignorePartitionSizing = false)
-      val clock = digest(ignoreClockStyle)
-      (clock, if (ignoreScopeStyle == ignoreClockStyle) clock else digest(ignoreScopeStyle), wasLenient)
-    }
+    (current ++ prior)
+      .flatMap { case (input, wasLenient) =>
+        SqlSettingsDigestInput.registrations(spark, input).iterator.map(_ -> wasLenient)
+      }
+      .map { case (input, wasLenient) =>
+        def digest(ignoreStyle: Boolean) =
+          settingsDigest(spark.version, input, ignoreStyle, ignorePartitionSizing = false)
+        val clock = digest(ignoreClockStyle)
+        (clock, if (ignoreScopeStyle == ignoreClockStyle) clock else digest(ignoreScopeStyle), wasLenient)
+      }
   }
 
   // The Spark SQL CLI lazily sets this display knob, but CSV/XML expressions can use it to produce rows.

@@ -71,15 +71,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   val IncrementalSettingsKey = "_ivm_incremental_sql_settings"
   val SettingsKeys           = Seq(SettingsKey, IncrementalSettingsKey, WindowSettingsKey)
 
-  // Spark 4.1 registers this public default lazily, even during SHOW REFRESH SQL.
+  // Spark 4.1 registers a public default lazily, even during SHOW REFRESH SQL.
   // Write the effective value; also recognize older cuts captured before registration.
-  private def settingsInputs(spark: SparkSession): List[Map[String, String]] = {
-    val input = SqlSettingsDigestInput(spark)
-    val key   = "spark.sql.collation.allowInMapKeys"
-    if (spark.version.startsWith("4.1.") && input.get(key).forall(_ == "false"))
-      List(input.updated(key, "false"), input - key)
-    else List(input)
-  }
+  private def settingsInputs(spark: SparkSession): List[Map[String, String]] =
+    SqlSettingsDigestInput.registrations(spark, SqlSettingsDigestInput(spark))
 
   private def digest(spark: SparkSession, input: Map[String, String], ignoreBinaryStyle: Boolean): String =
     FullSourceSnapshot.settingsDigest(spark.version, input, ignoreBinaryStyle, ignorePartitionSizing = true)
