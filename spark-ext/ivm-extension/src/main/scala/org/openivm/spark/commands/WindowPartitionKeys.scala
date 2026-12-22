@@ -477,18 +477,43 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           .map(g => a.copy(child = g))
     }
 
+    // The right side of a membership check exposes no payload. If an
+    // inner join of two rank-one inputs reads only partition columns, it
+    // asks whether the two partitions exist. Keep both inputs and the
+    // exact condition, but avoid the ranks and their duplicate product.
+    private def joinedRankKeys(j: Join, needed: AttributeSet): Option[LogicalPlan] = {
+      def raw(plan: LogicalPlan, columns: AttributeSet): Option[LogicalPlan] =
+        rankFields(plan, columns.toSeq) { (w, keys, refs) =>
+          if (refs.nonEmpty && refs.forall(t => keys.exists(_.semanticEquals(t))) && singleSourceInput(w.child))
+            Some(Project(refs, w.child))
+          else None
+        }
+      val refs = j.references
+      for {
+        _     <- j.condition.filter(c => safeProbe(c) && needed.subsetOf(j.left.outputSet))
+        left  <- raw(j.left, needed ++ refs.intersect(j.left.outputSet))
+        right <- raw(j.right, refs.intersect(j.right.outputSet))
+      } yield j.copy(left = left, right = right, joinType = LeftSemi)
+    }
+
     // An existence test needs only the right-hand join columns. A LEFT
     // JOIN on that side can multiply matching rows, but never remove them.
-    private def membershipPrefix(node: LogicalPlan, needed: AttributeSet): Option[LogicalPlan] = {
-      if (sources.containsKey(node) || !needed.subsetOf(node.outputSet)) return None
+    private def membershipPrefix(
+        node: LogicalPlan,
+        needed: AttributeSet,
+        ranked: Boolean = false
+    ): Option[LogicalPlan] = {
+      if (sources.containsKey(node) || !needed.subsetOf(node.outputSet) || (ranked && !stableInput(node))) return None
       node match {
         case p: Project if p.outputSet.size == p.output.size =>
           val used = p.projectList.filter(e => needed.contains(e.toAttribute))
-          membershipPrefix(p.child, AttributeSet(used.flatMap(_.references))).map(Project(used, _))
-        case a: SubqueryAlias => membershipPrefix(a.child, needed)
-        case f: Filter        => membershipPrefix(f.child, needed ++ f.references).map(c => f.copy(child = c))
-        case Join(l, r, LeftOuter, _, _) if needed.subsetOf(l.outputSet) && directLookup(r) => Some(l)
-        case _                                                                              => None
+          membershipPrefix(p.child, AttributeSet(used.flatMap(_.references)), ranked).map(Project(used, _))
+        case d: Distinct if ranked => membershipPrefix(d.child, needed, ranked)
+        case a: SubqueryAlias      => membershipPrefix(a.child, needed, ranked)
+        case f: Filter => membershipPrefix(f.child, needed ++ f.references, ranked).map(c => f.copy(child = c))
+        case j: Join if ranked && j.joinType == Inner => joinedRankKeys(j, needed)
+        case Join(l, r, LeftOuter, _, _) if !ranked && needed.subsetOf(l.outputSet) && directLookup(r) => Some(l)
+        case _                                                                                         => None
       }
     }
 
@@ -2013,7 +2038,15 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
                     nonNull = carried.nonNull ++ indexes.indices.filter(i => pair.ordinary(indexes(i))),
                     sharedLookup = sharedRight
                   )
-                  j.copy(left = selected, right = read(j.right, keys, old))
+                  val right =
+                    if (
+                      windowJoin && (j.joinType == LeftSemi || j.joinType == LeftAnti) &&
+                      j.right.exists(_.isInstanceOf[Window]) && j.condition.exists(safeProbe)
+                    ) {
+                      membershipPrefix(j.right, j.references.intersect(j.right.outputSet), ranked = true)
+                        .getOrElse(j.right)
+                    } else j.right
+                  j.copy(left = selected, right = read(right, keys, old))
                 } else {
                   val l    = share(selected)
                   val keys = Domain(pair.right, project(l, pair.left), pair.ordinary, sharedLookup = sharedRight)

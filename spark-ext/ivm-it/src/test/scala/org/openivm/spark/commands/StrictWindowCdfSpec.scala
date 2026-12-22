@@ -455,6 +455,39 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     refresh("sw_device_count", count, "id=3")
   }
 
+  it("uses rank membership only when an exclusion joins partitions without looking at the winners") {
+    sql("CREATE TABLE sw_versions(id INT,rev INT) USING DELTA")
+    sql("CREATE TABLE sw_installed(id INT,rev INT) USING DELTA")
+    sql("CREATE TABLE sw_previous(id INT,rev INT) USING DELTA")
+    sql("INSERT INTO sw_versions SELECT IF(id<=20,1,2),CAST((id-1)%20+1 AS INT) FROM range(1,41)")
+    sql("INSERT INTO sw_installed VALUES (1,20)")
+    sql("INSERT INTO sw_previous VALUES (1,1),(2,2),(3,3)")
+    val byKey = """WITH a AS (
+      | SELECT id,rev FROM (
+      |   SELECT id,rev,ROW_NUMBER() OVER (PARTITION BY id ORDER BY rev DESC) rn FROM sw_versions
+      | ) v WHERE rn=1
+      |), b AS (
+      | SELECT id,rev FROM (
+      |   SELECT id,rev,ROW_NUMBER() OVER (PARTITION BY id ORDER BY rev DESC) rn FROM sw_installed
+      | ) i WHERE rn=1
+      |), live AS (
+      | SELECT a.id FROM a INNER JOIN b ON a.id=b.id
+      |), history AS (
+      | SELECT h.id,h.rev,ROW_NUMBER() OVER (PARTITION BY h.id ORDER BY h.rev DESC) rn
+      | FROM sw_previous h LEFT ANTI JOIN live l ON h.id=l.id
+      |)
+      |SELECT id,rev FROM history WHERE rn=1""".stripMargin
+    val byValue = byKey.replace("a.id=b.id", "a.id=b.id AND a.rev=b.rev")
+    sql(s"CREATE MATERIALIZED VIEW sw_missing $strict AS $byKey")
+    sql(s"CREATE MATERIALIZED VIEW sw_unmatched $strict AS $byValue")
+    // Revision 19 exists for machine 2, but its latest revision is 20.
+    sql("UPDATE sw_installed SET id=2,rev=19 WHERE id=1")
+    refresh("sw_missing", byKey, "id=3")
+    refresh("sw_unmatched", byValue, "id=3", limit = 40)
+    sql("DELETE FROM sw_versions WHERE id=2")
+    refresh("sw_missing", byKey, "id=3")
+  }
+
   it("finds old rooms and surviving winners when membership changes below a rank") {
     sql("CREATE TABLE sw_meter_hosts(id INT,room INT,version_id INT) USING DELTA")
     sql("CREATE TABLE sw_meter_history(meter INT,room INT,rev INT) USING DELTA")
