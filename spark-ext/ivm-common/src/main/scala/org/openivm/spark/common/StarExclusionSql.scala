@@ -82,8 +82,8 @@ private[common] object StarExclusionSql {
     else new Expansion(lexed.sql, found, sourceSchemas, sourceQualifiedNames, caseSensitive).result
   }
 
-  /** A token: `kind` is `w` (word), `q` (backticked name), `d` (double-quoted), `s` (string), `n` (number) or `p` (a
-    * punctuation character).
+  /** A lexed token whose `kind` is `w` (word), `q` (backticked name), `d` (double-quoted), `s` (string), `n` (number)
+    * or `p` (a punctuation character).
     */
   private final case class Token(start: Int, end: Int, kind: Char)
 
