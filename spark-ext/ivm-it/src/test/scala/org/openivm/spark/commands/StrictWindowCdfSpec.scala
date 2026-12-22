@@ -101,6 +101,35 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     }
   }
 
+  it("finds both owners across a ranked inner join without ranking the unaffected histories") {
+    sql("CREATE TABLE sw_ops (op INT, client INT, step INT, ts INT, rev INT) USING DELTA")
+    sql("INSERT INTO sw_ops SELECT id, id, 0, 0, 1 FROM range(100, 140)")
+    sql("INSERT INTO sw_ops SELECT id + 100, id, 1, 1, 1 FROM range(100, 140)")
+    sql("INSERT INTO sw_ops VALUES (1,1,0,1,1),(2,1,1,5,1),(3,1,1,8,1),(4,1,0,9,1),(5,NULL,0,1,1),(6,NULL,1,2,1)")
+    val body = """WITH tagged AS (
+                 |  SELECT *, ROW_NUMBER() OVER (PARTITION BY op ORDER BY rev DESC, ts DESC) ver FROM sw_ops
+                 |), attempts AS (
+                 |  SELECT op, client, ts FROM tagged WHERE step=0 AND ver=1
+                 |), choices AS (
+                 |  SELECT t.op, t.ts, a.op owner,
+                 |    ROW_NUMBER() OVER (PARTITION BY t.op ORDER BY a.ts DESC, a.op DESC) choice
+                 |  FROM tagged t JOIN attempts a ON t.client <=> a.client AND t.ts >= a.ts
+                 |  WHERE t.step=1 AND t.ver=1
+                 |), paired AS (
+                 |  SELECT op, owner, ROW_NUMBER() OVER (PARTITION BY owner ORDER BY ts DESC, op) pos
+                 |  FROM choices WHERE choice=1
+                 |)
+                 |SELECT a.op, p.op latest FROM attempts a LEFT JOIN paired p ON p.owner=a.op AND p.pos=1""".stripMargin
+    val view = "sw_routed"
+    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
+    // A later attempt takes the last event from owner 1. A newer revision
+    // moves a different event across the null-safe join edge.
+    sql("INSERT INTO sw_ops VALUES (7,1,0,6,1),(2,NULL,1,5,2)")
+    refresh(view, body, "op >= 100", limit = 16L)
+    sql("DELETE FROM sw_ops WHERE op = 7 OR (op = 2 AND rev = 2)")
+    refresh(view, body, "op >= 100", limit = 16L)
+  }
+
   it("bounds every ranking and follows a changed lookup back to unchanged winners") {
     sql("CREATE TABLE sw_bids (slot INT, item INT, ts INT) USING DELTA")
     sql("CREATE TABLE sw_rates (item INT, since INT, until INT, category INT) USING DELTA")

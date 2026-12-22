@@ -810,11 +810,49 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     private def replay(node: LogicalPlan, d: Domain, old: Boolean, allowPeers: Boolean = false): LogicalPlan =
       read(node, d.copy(sharedLookup = true), old, allowPeers = allowPeers)
 
+    // For a rank over an inner join, the lookup key and the window
+    // partition can come from opposite sides. Any matching row must
+    // cross the equality edge. Include losing candidates here and apply
+    // the complete rank, filters and residual predicates during repair.
+    private def joinedCandidates(node: LogicalPlan, d: Domain, to: Terms, old: Boolean): Option[LogicalPlan] = {
+      if (refreshType != RefreshTypeCode.WindowPartition || !node.exists(_.isInstanceOf[Window])) return None
+      def candidates(side: LogicalPlan, fields: Terms): Option[LogicalPlan] = {
+        val refs = AttributeSet(fields.flatMap(_.references))
+        if (refs.isEmpty || !fields.forall(safeProbe)) None
+        else candidateRows(side, refs).filter(safeOwnerInput).map(snapshot(_, old))
+      }
+      def route(n: LogicalPlan, probe: Terms, desired: Terms): Option[LogicalPlan] = n match {
+        case p: Project if p.outputSet.size == p.output.size && !sources.containsKey(p) =>
+          def bind(t: Expression) = through(t, p.output, p.projectList)
+          route(p.child, probe.map(bind), desired.map(bind))
+        case a: SubqueryAlias if !sources.containsKey(a) => route(a.child, probe, desired)
+        case j: Join if j.joinType == Inner && !groupedRange(j) && !calendar(j.right) =>
+          def side(ts: Terms, p: LogicalPlan) =
+            ts.exists(_.references.nonEmpty) && ts.forall(_.references.subsetOf(p.outputSet))
+          val pair = link(j)
+          def cross(from: LogicalPlan, dst: LogicalPlan, fk: Terms, pk: Terms) =
+            for {
+              origin <- candidates(from, probe ++ fk)
+              target <- candidates(dst, desired ++ pk)
+            } yield {
+              val terms = project(d.copy(terms = probe).restrict(origin), fk)
+              val hits  = Domain(pk, terms, pair.ordinary).restrict(target)
+              project(hits, desired)
+            }
+          if (side(probe, j.left) && side(desired, j.right)) cross(j.left, j.right, pair.left, pair.right)
+          else if (side(probe, j.right) && side(desired, j.left)) cross(j.right, j.left, pair.right, pair.left)
+          else None
+        case _ => None
+      }
+      route(node, d.terms, to)
+    }
+
     // A witness may include all tied candidates. The complete group must
     // replay stably: its result can belong to a different, retained owner.
     private def completeGroups(child: LogicalPlan, by: Terms, probe: Domain, old: Boolean): LogicalPlan = {
-      val matches = replay(child, probe, old, allowPeers = true)
-      replay(child, Domain(by, share(project(matches, by))), old)
+      val keys =
+        joinedCandidates(child, probe, by, old).getOrElse(project(replay(child, probe, old, allowPeers = true), by))
+      replay(child, Domain(by, share(keys)), old)
     }
 
     // Only the reverse probe consumes owner existence. Skipping a LEFT suffix
@@ -1073,11 +1111,18 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           child: LogicalPlan,
           parts: Terms,
           apply: LogicalPlan => LogicalPlan,
-          outputs: Terms = terms
+          outputs: Terms = terms,
+          rankedProbe: Boolean = false
       ): Option[LogicalPlan] =
         affected(child, parts).map { keys =>
           val domain = Domain(parts, share(keys))
-          Union(Seq(true, false).map(old => project(apply(replay(child, domain, old)), outputs)))
+          Union(Seq(true, false).map { old =>
+            val routed =
+              if (rankedProbe && outputs.forall(_.references.subsetOf(child.outputSet)))
+                joinedCandidates(child, domain, outputs, old)
+              else None
+            routed.getOrElse(project(apply(replay(child, domain, old)), outputs))
+          })
         }
       if (fixed(node)) None
       else if (sources.containsKey(node)) keyFeed(sources.get(node)).map { feed =>
@@ -1133,7 +1178,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             // A partition can lose its old winner or acquire another owner. Include
             // every candidate in both images, without assuming a digest is unique.
             if (firstOnly.get(w) == java.lang.Boolean.TRUE)
-              both(w.child, w.partitionSpec, rankedPeers(w, _, allWinners = true))
+              both(w.child, w.partitionSpec, rankedPeers(w, _, allWinners = true), rankedProbe = true)
             else if (terms.forall(_.references.subsetOf(w.child.outputSet))) both(w.child, w.partitionSpec, identity)
             // A key that includes the window's own result (DISTINCT over ROW_NUMBER) needs
             // the replayed complete partitions ranked again, under the stable-peer checks.
