@@ -26,7 +26,7 @@ import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.{Cross, ExistenceJoin, FullOuter, Inner, LeftAnti, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.apache.spark.sql.types.{BooleanType, StringType, StructType}
+import org.apache.spark.sql.types.{BooleanType, DataType, StringType, StructType}
 import scala.util.control.NonFatal
 
 /** Derive repair keys for UNION ALL queries and joined window partitions.
@@ -67,7 +67,11 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
     case _ => functionOf(key, w.partitionSpec)
   }
 
-  def equalities(join: Join, side: LogicalPlan): Seq[(Expression, Expression, Boolean)] = {
+  def equalities(
+      join: Join,
+      side: LogicalPlan,
+      supported: DataType => Boolean = CdfNetChangeGrouping.lossless
+  ): Seq[(Expression, Expression, Boolean)] = {
     val terms = join.condition.toSeq.flatMap(splitConjunctivePredicates)
     terms
       .flatMap {
@@ -77,7 +81,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       }
       .collect {
         case (a, b, nullSafe)
-            if a.dataType == b.dataType && CdfNetChangeGrouping.lossless(a.dataType) &&
+            if a.dataType == b.dataType && supported(a.dataType) &&
               b.references.nonEmpty && b.references.subsetOf(side.outputSet) =>
           (a, b, nullSafe)
       }

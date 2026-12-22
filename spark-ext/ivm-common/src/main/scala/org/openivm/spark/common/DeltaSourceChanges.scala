@@ -173,18 +173,26 @@ object DeltaSourceChanges {
       s"Delta change data feed is disabled at ${base.version}"
     )
 
-    commits.foreach { case (version, entries) => validateActions(base, version, entries) }
+    var previous   = base.metadata
+    var equivalent = start
+    commits.foreach { case (version, entries) =>
+      validateActions(base, previous, version, entries)
+      // A later compaction must never move the before image past a real change.
+      if (equivalent == version - 1L && preservesSnapshot(previous, entries)) equivalent = version
+      entries.collectFirst { case m: Metadata => m }.foreach(m => previous = m)
+    }
 
     // Keep the old AddFile (including its exact DV and partition values), not the often sparse tombstone.
     // A pure append needs no snapshot file-listing job. For corrections only touched metadata comes to the driver.
     val active = mutable.HashMap.empty[String, AddFile]
-    if (changesMetadata) {
+    val readSnapshot = if (changesMetadata) {
       val target = if (end == live.version) live else log.getSnapshotAt(end)
       require(
-        target.version == end && compatible(base.metadata, target.metadata) && target.protocol == base.protocol,
+        target.version == end && compatible(previous, target.metadata) && target.protocol == base.protocol,
         s"Incompatible Delta snapshot at $end"
       )
-    }
+      target
+    } else base
     if (start >= 0 && needsOldFiles) {
       val paths = actions.collect { case f: RemoveFile => f.path; case f: AddFile => f.path }.distinct
       base.allFiles.filter(col("path").isin(paths: _*)).collect().foreach { file =>
@@ -197,7 +205,6 @@ object DeltaSourceChanges {
       case f: RemoveFile => !f.dataChange && active.contains(f.path)
       case _             => false
     }
-    var equivalent  = start
     var fileCount   = if (needCoverage && start >= 0) base.numOfFiles else 0L
     val accepted    = Vector.newBuilder[Long]
     val skipped     = Vector.newBuilder[Long]
@@ -227,15 +234,13 @@ object DeltaSourceChanges {
       val info   = entries.collectFirst { case i: CommitInfo => i }
       val noRows = added.isEmpty && removed.isEmpty
       require(!noRows || cdc.isEmpty, s"Delta CDC without a data change at $version")
-      // A commit with no feed rows is not necessarily safe to cross when reading the before image.
-      if (noRows && equivalent == version - 1L && preservesSnapshot(base.metadata, entries)) equivalent = version
       if (noRows && (files.nonEmpty || tombstones.nonEmpty || !info.exists(isOverwrite))) maintenance += version
       else {
         val commit    = info.getOrElse(throw new IllegalStateException(s"Missing Delta commit info at $version"))
         val operation = commit.operation.trim.toUpperCase(Locale.ROOT)
         val reset = !managed && version > 0L && isOverwrite(commit) &&
           files.size == added.size && tombstones.size == removed.size &&
-          wholeSource(base, commit, before, removed, added)
+          wholeSource(base, commit, skip, before, removed, added)
         if (reset) {
           overwrites += Overwrite(version, operation, before, removed.size.toLong, added.size.toLong)
           changes.clear()
@@ -266,7 +271,7 @@ object DeltaSourceChanges {
     }
     new Plan(
       log,
-      base,
+      readSnapshot,
       end,
       cdf,
       replay,
@@ -298,22 +303,36 @@ object DeltaSourceChanges {
     left.partitionColumns == right.partitionColumns && deltaProperties(left) == deltaProperties(right)
   }
 
+  private[spark] val AdaptiveFileSize = "delta.targetFileSize.adaptive"
+
+  // OPTIMIZE can record its new write size alongside the rewritten files. Compare the
+  // full metadata with the immediately preceding commit, not just the interval endpoints.
+  private[spark] def adaptiveSizeOnly(before: Metadata, after: Metadata): Boolean =
+    before.configuration.get(AdaptiveFileSize) != after.configuration.get(AdaptiveFileSize) &&
+      before.copy(configuration = before.configuration - AdaptiveFileSize) ==
+      after.copy(configuration = after.configuration - AdaptiveFileSize)
+
   /** A clock may use newer files for the same row bag, never a new table or a changed reader contract. */
-  private[spark] def preservesSnapshot(base: Metadata, actions: Seq[Action]): Boolean = {
+  private[spark] def preservesSnapshot(
+      base: Metadata,
+      actions: Seq[Action],
+      allowProperties: Boolean = true
+  ): Boolean = {
     def bindings(m: Metadata) = m.configuration.filter { case (key, _) =>
       key.startsWith("_ivm_") || key.startsWith("openivm.streaming.")
     }
     actions.collect { case info: CommitInfo => info.operation } match {
       case Seq("OPTIMIZE") =>
-        actions.forall {
+        actions.count(_.isInstanceOf[Metadata]) <= 1 && actions.forall {
           case _: CommitInfo => true
           case f: AddFile    => !f.dataChange
           case f: RemoveFile => !f.dataChange
+          case m: Metadata   => adaptiveSizeOnly(base, m)
           case _             => false
         }
       case Seq("VACUUM START" | "VACUUM END") => actions.size == 1
       case Seq("SET TBLPROPERTIES" | "UNSET TBLPROPERTIES") =>
-        actions.size == 2 && actions.exists {
+        allowProperties && actions.size == 2 && actions.exists {
           case m: Metadata => compatible(base, m) && bindings(base) == bindings(m)
           case _           => false
         }
@@ -321,14 +340,18 @@ object DeltaSourceChanges {
     }
   }
 
-  private def validateActions(base: Snapshot, version: Long, actions: Seq[Action]): Unit = {
+  private def validateActions(base: Snapshot, previous: Metadata, version: Long, actions: Seq[Action]): Unit = {
     require(
       actions.nonEmpty && actions.count(_.isInstanceOf[CommitInfo]) <= 1 &&
         actions.count(_.isInstanceOf[Metadata]) <= 1 && actions.count(_.isInstanceOf[Protocol]) <= 1,
       s"Ambiguous Delta commit $version"
     )
+    if (actions.exists { case i: CommitInfo => i.operation == "OPTIMIZE"; case _ => false }) {
+      require(preservesSnapshot(previous, actions), s"Unverified Delta OPTIMIZE at $version")
+      return
+    }
     actions.foreach {
-      case m: Metadata => require(compatible(base.metadata, m), s"Delta metadata changed at $version")
+      case m: Metadata => require(compatible(previous, m), s"Delta metadata changed at $version")
       case p: Protocol => require(p == base.protocol, s"Delta protocol changed at $version")
       case _: AddFile | _: RemoveFile | _: AddCDCFile | _: SetTransaction | _: CommitInfo => ()
       case _ => throw new IllegalStateException(s"Unsupported Delta log action at $version")
@@ -378,6 +401,7 @@ object DeltaSourceChanges {
   private def wholeSource(
       base: Snapshot,
       info: CommitInfo,
+      skip: Boolean,
       previous: Long,
       removed: Vector[AddFile],
       added: Vector[AddFile]
@@ -388,16 +412,18 @@ object DeltaSourceChanges {
     else if (removed.size.toLong != previous) {
       require(base.metadata.partitionColumns.nonEmpty, "Incomplete unscoped Delta overwrite")
       false
-    } else {
-      // Delta 3 does not tag dynamic writes. Removing a partition absent from the output rules them out;
-      // replacing every old partition in place does not, even if every old file disappeared.
+    } else if (!skip || base.metadata.partitionColumns.isEmpty || info.operation.equalsIgnoreCase("TRUNCATE")) true
+    else {
+      // Full file coverage proves the same snapshot for exact replay, not the writer's intent.
+      // A skipping input must distinguish a reset from a dynamic write touching every partition.
+      // Delta 4.2.0 tags dynamic WRITE operations in both WriteIntoDelta and CreateDeltaTableCommand.
+      val tagsDynamic = info.operation == "WRITE" && params.contains("partitionby") &&
+        info.engineInfo.exists(_.matches("""Apache-Spark/\d+\.\d+\.\d+ Delta-Lake/4\.2\.0"""))
       val output = added.iterator.map(_.partitionValues).toSet
       require(
-        base.metadata.partitionColumns.isEmpty || info.operation.equalsIgnoreCase("TRUNCATE") ||
-          params.get("isdynamicpartitionoverwrite").contains("false") ||
-          params.get("partitionoverwritemode").contains("static") || removed.exists(f =>
-            !output.contains(f.partitionValues)
-          ),
+        params.get("isdynamicpartitionoverwrite").contains("false") ||
+          params.get("partitionoverwritemode").contains("static") || tagsDynamic ||
+          removed.exists(f => !output.contains(f.partitionValues)),
         "Ambiguous partitioned Delta overwrite"
       )
       true

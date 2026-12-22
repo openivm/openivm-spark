@@ -1860,6 +1860,11 @@ private[compiler] object SparkFunctionShimSql {
     parseFunctionCall(sql, nameEnd)
   }
 
+  private[compiler] def hasSingleArgument(sql: String, nameEndExclusive: Int): Boolean =
+    parseFunctionCall(sql, nameEndExclusive).exists { call =>
+      call.topLevelCommaCount == 0 && !isTriviaOnly(sql, call.openParen + 1, call.closeParen)
+    }
+
   private def parseFunctionCall(sql: String, nameEndExclusive: Int): Option[FunctionCall] = {
     val openParen = skipTriviaForward(sql, nameEndExclusive, sql.length)
     if (openParen >= sql.length || sql.charAt(openParen) != '(') return None

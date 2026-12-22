@@ -65,6 +65,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   val Step        = "window_partition_keys"
   val SettingsKey = "_ivm_window_sql_settings"
 
+  // Older window writers could retain the CREATE digest across incompatible AUTO or INCREMENTAL
+  // writes. Only windows need a new proof; joined groups and outer projections still use SettingsKey.
+  val WindowSettingsKey      = "_ivm_window_sql_settings_v2"
+  val IncrementalSettingsKey = "_ivm_incremental_sql_settings"
+  val SettingsKeys           = Seq(SettingsKey, IncrementalSettingsKey, WindowSettingsKey)
+
   // Spark 4.1 registers this public default lazily, even during SHOW REFRESH SQL.
   // Write the effective value; also recognize older cuts captured before registration.
   private def settingsInputs(spark: SparkSession): List[Map[String, String]] = {
@@ -93,17 +99,23 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       query: => LogicalPlan,
       projectedUnion: => Boolean
   ): Option[(String, String)] =
-    // The compiled initial load need not retain the public DISTINCT projection.
-    if (
-      !clocked && (refreshType == RefreshTypeCode.WindowPartition ||
-        (refreshType == RefreshTypeCode.GroupRecompute && (projectedUnion || joinedGroup(query))) ||
-        (refreshType == RefreshTypeCode.SimpleProjection && query.exists {
-          case Join(_, _, LeftOuter | RightOuter | FullOuter, _, _) => true
-          case _                                                    => false
-        }))
-    )
-      Some(SettingsKey -> digest(spark, settingsInputs(spark).head, !FullSourceSnapshot.usesBinary(query)))
-    else None
+    if (clocked || refreshType == RefreshTypeCode.FullRefresh || refreshType == RefreshTypeCode.Static) None
+    else {
+      // The compiled initial load need not retain the public DISTINCT projection.
+      val key = refreshType match {
+        case RefreshTypeCode.WindowPartition                                        => WindowSettingsKey
+        case RefreshTypeCode.GroupRecompute if projectedUnion || joinedGroup(query) => SettingsKey
+        case RefreshTypeCode.SimpleProjection if outerJoin(query)                   => SettingsKey
+        case _                                                                      => IncrementalSettingsKey
+      }
+      Some(key -> digest(spark, settingsInputs(spark).head, !FullSourceSnapshot.usesBinary(query)))
+    }
+
+  private def outerJoin(query: LogicalPlan): Boolean =
+    query.exists {
+      case Join(_, _, LeftOuter | RightOuter | FullOuter, _, _) => true
+      case _                                                    => false
+    }
 
   def kind(refreshType: Int): String = refreshType match {
     case RefreshTypeCode.GroupRecompute   => "group"
@@ -165,11 +177,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       keys: LogicalPlan,
       nonNull: Set[Int] = Set.empty,
       sharedLookup: Boolean = false,
-      beforeRank: Boolean = false
+      beforeRank: Boolean = false,
+      supported: DataType => Boolean = CdfNetChangeGrouping.lossless
   ) {
     prove(
       terms.exists(_.references.nonEmpty) && terms.map(_.dataType) == keys.output.map(_.dataType) &&
-        terms.forall(e => CdfNetChangeGrouping.lossless(e.dataType)),
+        terms.forall(e => supported(e.dataType)),
       "Unsafe window key"
     )
 
@@ -218,8 +231,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     }
   }
 
-  private def link(j: Join): Link = {
-    val pairs = UnionRepairKeys.equalities(j, j.right).filter { case (a, _, _) =>
+  private def joinLink(j: Join, supported: DataType => Boolean): Link = {
+    val pairs = UnionRepairKeys.equalities(j, j.right, supported).filter { case (a, _, _) =>
       a.references.nonEmpty && a.references.subsetOf(j.left.outputSet)
     }
     prove(pairs.nonEmpty, "Joined window requires an equality anchor")
@@ -399,6 +412,25 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       }
     }
 
+    // Row-local lookups use Spark equality for membership, not for reconstructing values.
+    // A probe for either zero must reach both signs; the original rows supply the payload.
+    private lazy val projectionLookup = refreshType == RefreshTypeCode.SimpleProjection &&
+      ChangePropagationFactory.forSession(spark).mode == ChangeFeedMode.Cdf && rowLocalPrefix(root)
+    private def probeType(t: DataType): Boolean =
+      t match {
+        case FloatType | DoubleType => projectionLookup
+        case _                      => CdfNetChangeGrouping.lossless(t)
+      }
+
+    private def link(j: Join): Link = joinLink(j, probeType)
+
+    private def probe(
+        terms: Terms,
+        keys: LogicalPlan,
+        nonNull: Set[Int] = Set.empty,
+        sharedLookup: Boolean = false
+    ): Domain = Domain(terms, keys, nonNull, sharedLookup, supported = probeType)
+
     private def grouped(a: Aggregate, terms: Terms): Terms =
       terms.map(through(_, a.output, a.aggregateExpressions))
 
@@ -533,7 +565,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       def lookup(n: LogicalPlan, foreign: Terms, indices: Seq[Int]): Option[LogicalPlan] =
         affected(n, indices.map(foreign)).map { keys =>
           val ordinary = indices.indices.filter(i => pair.ordinary(indices(i))).toSet
-          lookupOwners(j.left, Domain(indices.map(pair.left), keys, ordinary), terms)
+          lookupOwners(j.left, probe(indices.map(pair.left), keys, ordinary), terms)
         }
       // A lookup by (owner, day) can change along either axis. Follow the
       // signed owner keys and the changed calendar days independently; looking
@@ -661,9 +693,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             union(affected(j.left, pair.left), right).map { ids =>
               val keys = share(ids)
               Union(Seq(true, false).map { old =>
-                val l = replay(j.left, Domain(pair.left, keys), old, allowPeers = true)
+                val l = replay(j.left, probe(pair.left, keys), old, allowPeers = true)
                 // Extra matches on a nullable side can remove a null-extended row.
-                val r = replay(j.right, Domain(pair.right, keys, pair.ordinary), old, allowPeers = j.joinType == Inner)
+                val r = replay(j.right, probe(pair.right, keys, pair.ordinary), old, allowPeers = j.joinType == Inner)
                 project(j.copy(left = l, right = r), terms)
               })
             }
@@ -960,7 +992,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
                 .exists(i => d.nonNull(i) && d.terms(i).isInstanceOf[Attribute]))
             ) {
               val r    = share(read(j.right, d.subset(right), old))
-              val keys = Domain(pair.left, project(r, pair.right), pair.ordinary, sharedLookup = d.sharedBy(pair.right))
+              val keys = probe(pair.left, project(r, pair.right), pair.ordinary, sharedLookup = d.sharedBy(pair.right))
               d.restrict(j.copy(left = read(j.left, keys, old), right = r))
             } else if (
               refreshType == RefreshTypeCode.SimpleProjection && left.isEmpty &&
@@ -988,7 +1020,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
                   j.copy(left = selected, right = read(j.right, keys, old))
                 } else {
                   val l    = share(selected)
-                  val keys = Domain(pair.right, project(l, pair.left), pair.ordinary, sharedLookup = sharedRight)
+                  val keys = probe(pair.right, project(l, pair.left), pair.ordinary, sharedLookup = sharedRight)
                   j.copy(left = l, right = read(j.right, keys, old))
                 }
               if (complete) joined else d.restrict(joined)
@@ -1023,7 +1055,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       validate(root, root.outputSet)
       val candidates = root.output.filter(a => leading.forall(_ == a.name) && CdfNetChangeGrouping.lossless(a.dataType))
       val localKeys  = candidates.filter(owner(root, _, allowPeer = false))
-      val fields     = if (localKeys.nonEmpty) localKeys else candidates.filter(owner(root, _, allowPeer = true))
+      val fields =
+        if (localKeys.nonEmpty) localKeys
+        else if (projectionLookup && leading.isEmpty)
+          root.output.filter(a =>
+            LeftJoinAffectedKeys.floatingOwner(a.name, a.dataType) && owner(root, a, allowPeer = false)
+          )
+        else candidates.filter(owner(root, _, allowPeer = true))
       prove(fields.nonEmpty, "No stored window owner")
       val affectedKeys =
         affected(root, fields).getOrElse(throw new Unproven("No tracked window changes"))
@@ -1039,7 +1077,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       if (refreshType == RefreshTypeCode.GroupRecompute && query.exists(_.isInstanceOf[Union]))
         return distinctUnion(target)
       val (fields, keys) = ownerKeys(leading)
-      val current        = rows(read(root, Domain(fields, keys), old = false))
+      val current        = rows(read(root, probe(fields, keys), old = false))
       require(UnionRepairKeys.matches(rows(keys), current, target), "Window output schema changed")
       rows(keys) -> current
     }
@@ -1133,19 +1171,28 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     StreamingDatasetAccess.fromInternalRows(changes.sparkSession, net.map[InternalRow](_._1), schema)
   }
 
+  def requireWindowBaseline(meta: MvMetadata): String =
+    meta.properties.getOrElse(
+      WindowSettingsKey,
+      throw new Unproven("Missing window SQL settings; recreate the view or rebuild with FULL then INCREMENTAL STRICT")
+    )
+
   def requireSettings(spark: SparkSession, meta: MvMetadata, analyzed: => LogicalPlan): Unit = {
     // Preimages must reproduce the stored keys. A session can change the
     // meaning of deterministic expressions such as CAST(ts AS DATE) or size(NULL).
-    val baseline = meta.properties.getOrElse(
-      SettingsKey, {
-        val kind = meta.refreshType match {
-          case RefreshTypeCode.GroupRecompute   => "grouped"
-          case RefreshTypeCode.SimpleProjection => "outer join"
-          case _                                => "window"
+    val baseline =
+      if (meta.refreshType == RefreshTypeCode.WindowPartition) requireWindowBaseline(meta)
+      else
+        meta.properties.get(SettingsKey).orElse(meta.properties.get(IncrementalSettingsKey)).getOrElse {
+          val kind = meta.refreshType match {
+            case RefreshTypeCode.GroupRecompute   => "grouped"
+            case RefreshTypeCode.SimpleProjection => if (outerJoin(analyzed)) "outer join" else "projection"
+            case RefreshTypeCode.AggregateGroup | RefreshTypeCode.SimpleAggregate | RefreshTypeCode.AggregateHaving =>
+              "aggregate"
+            case _ => "incremental"
+          }
+          throw new Unproven(s"Missing $kind SQL settings; recreate the view")
         }
-        throw new Unproven(s"Missing $kind SQL settings; recreate the view")
-      }
-    )
     prove(baseline.startsWith(spark.version + ":"), "Spark version changed; recreate the view on this runtime")
     prove(
       matchesSettings(spark, baseline, analyzed),

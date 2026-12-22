@@ -1,0 +1,118 @@
+package org.openivm.spark.commands
+
+import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog, RetainedDeltaRows}
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+class ExactTextCdfSpec extends IvmParitySpecBase("exact-text-cdf") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] = Map(
+    FeatureGate.StateSyncAsyncEnabledKey        -> "false",
+    AppendOnlyProjection.EnabledKey             -> "true",
+    FeatureGate.RuntimeEmptyDeltaSkipEnabledKey -> "true"
+  )
+
+  private val strict = "REFRESH POLICY INCREMENTAL STRICT"
+  private val local  = "WITH ('changeFeedMode'='cdf','skipChangeCommits'='false')"
+
+  it("leaves a later STRING append for the next collected CDF interval") {
+    val src = "etc_bound_src"
+    val mv  = "etc_bound_mv"
+    sql(s"CREATE TABLE $src (k STRING) USING DELTA")
+    sql(s"CREATE MATERIALIZED VIEW $mv $strict AS SELECT k AS label FROM $src")
+    sql(s"INSERT INTO $src VALUES (CAST(X'80' AS STRING))")
+    CommandConcurrencyInjection.withAfterRefreshCollect {
+      sql(s"INSERT INTO $src VALUES (CAST(X'EFBFBD' AS STRING))").collect()
+    }(refreshMv(mv))
+    assertMvCorrect(mv, "SELECT CAST(X'80' AS STRING) AS label")
+    refreshMv(mv)
+    assertMvCorrect(mv, s"SELECT k AS label FROM $src")
+  }
+
+  for ((mode, options) <- Seq("ordinary" -> "", "subscription" -> local)) {
+    it(s"preserves duplicate and grouped STRING bytes across $mode CDF retractions") {
+      val src    = s"etc_src_$mode"
+      val rows   = s"etc_rows_$mode"
+      val groups = s"etc_groups_$mode"
+      sql(s"CREATE TABLE $src (k STRING, id INT) USING DELTA")
+      sql(s"INSERT INTO $src SELECT CAST(X'80FF' AS STRING), CAST(id AS INT) FROM range(3)")
+      sql(s"INSERT INTO $src VALUES (CAST(X'EFBFBDEFBFBD' AS STRING),11),('ok',10),(NULL,12)")
+      val policy = if (options.isEmpty) "" else strict
+      sql(s"CREATE MATERIALIZED VIEW $rows $policy AS SELECT k FROM $src $options")
+      sql(s"CREATE MATERIALIZED VIEW $groups $strict AS SELECT k,count(*) n FROM $src $options GROUP BY k")
+      def check(): Unit = {
+        refreshMv(rows)
+        assertMvCorrect(rows, s"SELECT k FROM $src")
+        refreshMv(groups)
+        assertMvCorrect(groups, s"SELECT k,count(*) n FROM $src GROUP BY k")
+      }
+      sql(s"DELETE FROM $src WHERE id=0")
+      check()
+      sql(s"UPDATE $src SET k=CAST(X'80' AS STRING) WHERE id=10")
+      check()
+      sql(s"DELETE FROM $src WHERE id=11")
+      check()
+      // Same JVM spelling, different byte sequence. A decoded net-zero check loses this change.
+      sql(s"UPDATE $src SET k=CAST(X'EFBFBD' AS STRING) WHERE id=10")
+      check()
+      sql(s"INSERT INTO $src VALUES (CAST(X'F09F9880275C' AS STRING),13),(CAST(X'80' AS STRING),14)")
+      check()
+      sql(s"DELETE FROM $src WHERE id>=12")
+      check()
+    }
+
+    it(s"accepts a compatible historical $mode group and rejects a previously misapplied count") {
+      val src = s"etc_prior_src_$mode"
+      val mv  = s"etc_prior_mv_$mode"
+      sql(s"CREATE TABLE $src (k STRING, id INT) USING DELTA")
+      sql(s"CREATE MATERIALIZED VIEW $mv $strict AS SELECT k,count(*) n FROM $src $options GROUP BY k")
+      sql(s"INSERT INTO $src VALUES (CAST(X'80' AS STRING),1),(CAST(X'EFBFBD' AS STRING),2)")
+      refreshMv(mv)
+      val id   = spark.sessionState.sqlParser.parseTableIdentifier(mv)
+      def meta = MvCatalog.lookup(spark, id).get
+      def historical(count: Int): Unit = {
+        CommandLocalState.withDmlBypass {
+          sql(s"UPDATE delta.`${meta.location}` SET n=$count WHERE hex(k)='EFBFBD'").collect()
+        }
+        MvCatalog.upsert(spark, meta.copy(lastVersion = mvDataVersion(mv)))
+      }
+      historical(1)
+      sql(s"INSERT INTO $src VALUES ('ok',3)")
+      refreshMv(mv)
+      assertMvCorrect(mv, s"SELECT k,count(*) n FROM $src GROUP BY k")
+      historical(-1)
+      val before = meta
+      sql(s"DELETE FROM $src WHERE id=2")
+      intercept[IllegalArgumentException](refreshMv(mv)).getMessage should include("historical CDF text cut")
+      meta shouldBe before
+      mvDataVersion(mv) shouldBe before.lastVersion
+    }
+
+    it(s"refuses an incompatible advanced $mode text cut before writing or consuming a change") {
+      val src = s"etc_old_src_$mode"
+      val mv  = s"etc_old_mv_$mode"
+      sql(s"CREATE TABLE $src (k STRING, id INT) USING DELTA")
+      sql(s"CREATE MATERIALIZED VIEW $mv $strict AS SELECT k,id FROM $src $options")
+      sql(s"INSERT INTO $src VALUES (CAST(X'80' AS STRING),7)")
+      refreshMv(mv)
+      val id   = spark.sessionState.sqlParser.parseTableIdentifier(mv)
+      def meta = MvCatalog.lookup(spark, id).get
+      val name = MvCommandHelper.metaName(meta.name)
+      // Persist the row a pre-upgrade DeltaCDFRelation append wrote, with its real source cursor.
+      CommandLocalState.withDmlBypass {
+        sql(s"UPDATE delta.`${meta.location}` SET k=CAST(X'EFBFBD' AS STRING) WHERE id=7").collect()
+      }
+      MvCatalog.upsert(spark, meta.copy(lastVersion = mvDataVersion(mv)))
+      def progress = (
+        mvDataVersion(mv),
+        meta.lastVersion,
+        meta.properties,
+        CdfWatermarkCatalog.getAll(spark, name, meta.sourceTables),
+        RetainedDeltaRows.pending(spark, name)
+      )
+      val before = progress
+      sql(s"DELETE FROM $src WHERE id=7")
+      intercept[IllegalArgumentException](refreshMv(mv)).getMessage should include("historical CDF text cut")
+      progress shouldBe before
+      assertMvCorrect(mv, "SELECT CAST(X'EFBFBD' AS STRING) k,7 id")
+    }
+  }
+}

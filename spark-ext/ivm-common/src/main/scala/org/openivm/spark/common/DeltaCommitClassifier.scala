@@ -148,7 +148,7 @@ object DeltaCommitClassifier {
     } else if (hasDataChangeRemove(actions) || hasDeletionVectorAdd(actions) || isMutatingOperation(operation)) {
       // Any row removal or deletion-vector rewrite must take the mutating path.
       Mutating
-    } else if (isNoDataChangeOnly(actions, operation)) {
+    } else if (isNoDataChangeOnly(actions, operation) || (operation == "REORG" && isPurge(actions))) {
       // Metadata-only and dataChange=false maintenance commits leave rows unchanged.
       Noop
     } else if (isProvenAppend(actions, commitInfo, operation, parameters)) {
@@ -210,6 +210,13 @@ object DeltaCommitClassifier {
 
   private def isNoDataChangeOnly(actions: Seq[Action], operation: String): Boolean =
     hasNoDataChange(actions) && (isKnownNoopOperation(operation) || hasNoFileActions(actions))
+
+  private[spark] def isPurge(actions: Seq[Action]): Boolean =
+    actions.collect { case info: CommitInfo => info } match {
+      case Seq(info) if info.operation == "REORG" && info.operationParameters.get("applyPurge").contains("true") =>
+        hasNoDataChange(actions) && !actions.exists(_.isInstanceOf[AddCDCFile])
+      case _ => false
+    }
 
   private def hasNoDataChange(actions: Seq[Action]): Boolean =
     actions.forall {
