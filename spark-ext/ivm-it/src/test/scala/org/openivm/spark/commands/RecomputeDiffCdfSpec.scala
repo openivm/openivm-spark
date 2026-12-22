@@ -233,6 +233,20 @@ class RecomputeDiffCdfSpec extends IvmParitySpecBase("recompute-diff") with CdfM
     RecomputeDiff.worthwhile(analysisMs = 1500L, loadMs = -1L) shouldBe false
   }
 
+  it("prices the same work on both sides of a terminal atomic merge") {
+    val load = Map(RecomputeDiff.LoadMsProperty -> "3000")
+    def choice(properties: Map[String, String], beforeMerge: Option[Long]) = {
+      val program = RecomputeDiff.programCost(8500L, 2, properties, beforeMerge)
+      RecomputeDiff.measuredChoice(properties.updated(RecomputeDiff.ProgramMsProperty, program), 2)
+    }
+    choice(load, Some(4500L)) shouldBe None
+    choice(load, None) shouldBe Some(8500L -> 6000L)
+    choice(load, Some(6500L)) shouldBe Some(6500L -> 6000L)
+    val measured = load.updated(RecomputeDiff.RecomputeMsProperty, "7000")
+    choice(measured, Some(4500L)) shouldBe Some(8500L -> 7000L)
+    choice(load.updated("openivm.refresh.recomputeDiffMs", "9000"), Some(4500L)) shouldBe None
+  }
+
   it("takes the path whose recorded cost is lower, without compiling the program for the recompute") {
     setUp("m", "star_measured")
     setLoadMs("star_measured", Long.MaxValue / 8)

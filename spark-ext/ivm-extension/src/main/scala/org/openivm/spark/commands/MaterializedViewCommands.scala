@@ -9818,6 +9818,7 @@ case class RefreshMaterializedViewCommand(
       val changedSourceCount = cdfChangeBatches.map(_.baseTable).distinct.size
       val programStartNs     = System.nanoTime()
       var programEstimateMs  = Option.empty[Long]
+      var beforeMergeMs      = Option.empty[Long]
       var recomputeDiffMs    = Option.empty[Long]
       val measuredRecompute =
         if (recomputeDiffEligible)
@@ -11696,6 +11697,8 @@ case class RefreshMaterializedViewCommand(
                         }
                       } else None
                     val applySql = atomicSql.getOrElse(sql)
+                    if (atomicSql.nonEmpty && stmtIdx + 2 == rewritten.statements.size && recomputeDiffEligible)
+                      beforeMergeMs = Some((System.nanoTime() - programStartNs) / 1000000L)
                     val sqlForExec = fusedView match {
                       case Some(view) =>
                         SparkRefreshRewriter.substituteViewDeltaPath(applySql, viewDeltaPath, s"global_temp`.`$view")
@@ -13935,8 +13938,9 @@ case class RefreshMaterializedViewCommand(
 
           if (recomputeDiffEligible) {
             val programMs = programEstimateMs.getOrElse((System.nanoTime() - programStartNs) / 1000000L)
+            val cost      = RecomputeDiff.programCost(programMs, changedSourceCount, meta.properties, beforeMergeMs)
             val updated = refreshProperties +
-              (RecomputeDiff.ProgramMsProperty -> RecomputeDiff.programCost(programMs, changedSourceCount)) ++
+              (RecomputeDiff.ProgramMsProperty -> cost) ++
               recomputeDiffMs.map(ms => RecomputeDiff.RecomputeMsProperty -> ms.toString)
             try {
               MvCatalog.updateProperties(spark, name, updated)

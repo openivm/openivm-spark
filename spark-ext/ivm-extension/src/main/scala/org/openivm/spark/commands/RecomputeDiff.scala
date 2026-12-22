@@ -97,7 +97,7 @@ private[commands] object RecomputeDiff {
     loadMs >= 0L && analysisMs * PlanningPerAnalysis * ProgramPerPlanning > loadMs
 
   /** The estimate when the choice was the program's analysis, or the measured
-    * compile and run of the program, with the number of changed sources it covered:
+    * work comparable to the diff cost, with the number of changed sources it covered:
     * `<ms>@<sources>`. One delta term per changed source reads the other sources whole.
     */
   val ProgramMsProperty = "_ivm_refresh_program_ms"
@@ -134,7 +134,14 @@ private[commands] object RecomputeDiff {
     */
   val RecomputePerLoad = 2L
 
-  def programCost(ms: Long, sources: Int): String = s"$ms@$sources"
+  // A retraction needs a target MERGE on either path. Before we have a
+  // measured diff, twice the load prices only the read and comparison.
+  // Compare that estimate to the program up to its final atomic MERGE.
+  // Once the diff includes a measured write, compare both complete times.
+  def programCost(ms: Long, sources: Int, properties: Map[String, String], beforeMergeMs: Option[Long]): String = {
+    val cost = beforeMergeMs.filter(_ => long(properties, RecomputeMsProperty).isEmpty).getOrElse(ms)
+    s"$cost@$sources"
+  }
 
   private def long(properties: Map[String, String], key: String): Option[Long] =
     recorded(properties, key).flatMap(v => scala.util.Try(v.toLong).toOption).filter(_ >= 0L)
