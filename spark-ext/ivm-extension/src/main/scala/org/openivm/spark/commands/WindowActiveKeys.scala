@@ -93,13 +93,14 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       changed: Set[String],
       unlocked: => Seq[BoundedLeftJoinFact],
       readChanges: String => DataFrame,
-      onGroupedLookup: () => Unit
+      onGroupedLookup: () => Unit,
+      bind: LogicalPlan => LogicalPlan
   ): Either[String, (DataFrame, DataFrame)] = try {
     // Every occurrence of a changed input must determine the output key.
     // A fixed lookup can supply payload without coarsening that key.
     if (SparkTimeTravelSql.hasSnapshotPin(querySql)) return Left("snapshot_pin")
     val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return Left("ambiguous_source_names"))
-    val root     = InlineCTE(alwaysInline = true)(spark.sql(querySql).queryExecution.analyzed)
+    val root     = InlineCTE(alwaysInline = true)(bind(spark.sql(querySql).queryExecution.analyzed))
     analyzePlan(root, sourceOf, changed.toSeq, projectionGroup = true).flatMap { plan =>
       if (plan.arms.map(_.source).toSet != changed) Left("ambiguous_source_key")
       else {
@@ -162,9 +163,10 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       querySql: String,
       sources: Seq[String],
       keyName: String,
-      compactCdfSource: Option[String] = None
+      compactCdfSource: Option[String] = None,
+      bind: LogicalPlan => LogicalPlan = identity
   ): Option[DataFrame] = try {
-    val query   = InlineCTE(alwaysInline = true)(spark.sql(querySql).queryExecution.analyzed)
+    val query   = InlineCTE(alwaysInline = true)(bind(spark.sql(querySql).queryExecution.analyzed))
     val resolve = spark.sessionState.analyzer.resolver
     val keys    = query.output.filter(a => resolve(a.name, keyName))
     if (
@@ -319,10 +321,11 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       sources: Seq[String],
       changedSources: Set[String],
       keys: Seq[String],
-      lockedLookups: Set[String] = Set.empty
+      lockedLookups: Set[String] = Set.empty,
+      bind: LogicalPlan => LogicalPlan = identity
   ): Option[DataFrame] = try {
     val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return None)
-    val root     = InlineCTE(alwaysInline = true)(spark.sql(querySql).queryExecution.analyzed)
+    val root     = InlineCTE(alwaysInline = true)(bind(spark.sql(querySql).queryExecution.analyzed))
     val resolver = spark.sessionState.conf.resolver
     if (
       keys.isEmpty || MvDeterminism.varyingExpressions(root).nonEmpty ||

@@ -2766,6 +2766,27 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       rewritten should not include "SELECT * FROM t1_projection UNION ALL SELECT * FROM t6_projection"
     }
 
+    it("reads the collected current side without freezing the signed old-state arm") {
+      val program = SparkRefreshRewriter
+        .rewrite(
+          compiledSql = canonical,
+          mvName = TableIdentifier("v"),
+          mvLocation = mvLocation,
+          viewLogicalName = "v",
+          sourceTempViews = Map.empty,
+          viewDeltaPath = viewDeltaPath,
+          sourceQualifiedNames = Map("accounts" -> "sales.accounts"),
+          sourceCurrentRelations = Map("sales.ACCOUNTS" -> "`accounts_current`"),
+          sourceSnapshotVersions = Map("sales.accounts" -> 17L),
+          sourceSnapshotRelations = Map("sales.accounts" -> "`accounts_before`")
+        )
+        .statements
+        .head
+      program should include("SELECT `id`, `value` FROM `accounts_current`")
+      program should include("SELECT `id`, `value`, CAST(1 AS INT) FROM `accounts_before`")
+      program should not include "`sales`.`accounts`"
+    }
+
     it("collapses old-state reconstruction after native delta identity normalization") {
       for (deltaReference <- Seq("openivm_delta_accounts", "`openivm_delta_accounts`")) {
         val normalized = canonical.replace("`memory`.`main`.`openivm_delta_accounts`", deltaReference)

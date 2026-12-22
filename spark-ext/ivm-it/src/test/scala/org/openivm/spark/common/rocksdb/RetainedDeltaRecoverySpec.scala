@@ -409,9 +409,15 @@ class RetainedDeltaRecoverySpec extends IvmParitySpecBase("retained-delta-recove
       OpenIvmRocksDBRegistry.closeAll()
       deleteDir(new File(warehouseDir, "_openivm"))
       OpenIvmStateSync.resetForTesting()
-      OpenIvmStateSync.setStateSyncUriHookForTesting(_ => Some(from.toURI.toString))
-      try OpenIvmStateSync.maybeRestore(spark)
-      finally OpenIvmStateSync.setStateSyncUriHookForTesting(null)
+      if (from != remote) {
+        // The pre-cut snapshot must be the latest publication, not a stale local copy beside a newer remote.
+        val conf = spark.sessionState.newHadoopConf()
+        val src  = new Path(from.toURI)
+        val fs   = src.getFileSystem(conf)
+        deleteDir(remote)
+        FileUtil.copy(fs, src, fs, new Path(remote.toURI), false, conf) shouldBe true
+      }
+      OpenIvmStateSync.maybeRestore(spark)
     }
 
     spark.sql(s"CREATE TABLE $events USING DELTA AS SELECT 1 AS id")

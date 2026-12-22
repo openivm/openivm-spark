@@ -26,7 +26,8 @@ private[commands] object WindowJoinAffectedKeys extends Logging {
       spark: SparkSession,
       querySql: String,
       sources: Seq[String],
-      affectedColumn: String
+      affectedColumn: String,
+      currentRelations: Map[String, String] = Map.empty
   ): Option[String] = try {
     if (sources.size != 2 || SparkTimeTravelSql.hasSnapshotPin(querySql)) return None
     val resolver = spark.sessionState.conf.resolver
@@ -109,8 +110,9 @@ private[commands] object WindowJoinAffectedKeys extends Logging {
       val alias = if (join.left.outputSet.contains(attr)) "openivm_key_base" else "openivm_key_lookup"
       UnresolvedAttribute(Seq(alias, attr.name))
     }.sql
-    def quote(value: String): String  = "`" + value.replace("`", "``") + "`"
-    def table(source: String): String = ids.find(_._1 == source).get._2.quotedString
+    def quote(value: String): String = "`" + value.replace("`", "``") + "`"
+    def table(source: String): String =
+      currentRelations.getOrElse(source, ids.find(_._1 == source).get._2.quotedString)
     def delta(source: String): String = quote("openivm_delta_" + ids.find(_._1 == source).get._2.table)
 
     // Signed lookup deltas include both old and new join keys. Current left

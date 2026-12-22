@@ -1,5 +1,6 @@
 package org.openivm.spark.commands
 
+import org.openivm.spark.common.RefreshProfileCatalog
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class DirectCdfProjectionAppendSpec extends IvmParitySpecBase("direct-cdf-projection-append") with CdfMode {
@@ -65,6 +66,29 @@ class DirectCdfProjectionAppendSpec extends IvmParitySpecBase("direct-cdf-projec
       row.getAs[String]("view_name").endsWith(target) &&
       row.getAs[String]("step_name") == "direct_cdf_projection_append"
     } shouldBe 1
+  }
+
+  it("appends at the collected cut despite a synthetic write to the lookup backing table") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE lookup_cut_facts (id INT, k INT) USING DELTA")
+    sql("CREATE TABLE lookup_cut_source (k INT, label STRING) USING DELTA")
+    sql("INSERT INTO lookup_cut_facts VALUES (1, 1)")
+    sql("INSERT INTO lookup_cut_source VALUES (1, 'a')")
+    sql(s"CREATE MATERIALIZED VIEW lookup_cut_dim $policy AS SELECT * FROM lookup_cut_source")
+    val query = "SELECT f.id, d.label FROM lookup_cut_facts f JOIN lookup_cut_dim d ON f.k = d.k"
+    val mv    = "lookup_cut_mv"
+    sql(s"CREATE MATERIALIZED VIEW $mv $policy AS $query")
+    val path          = mvDataLocation("lookup_cut_dim")
+    val lookupVersion = mvDataVersion("lookup_cut_dim")
+    sql("INSERT INTO lookup_cut_facts VALUES (2, 2)")
+    CommandConcurrencyInjection.withAfterRefreshCollect {
+      sql(s"INSERT INTO delta.`$path` VALUES (2, 'b')").collect()
+    }(refreshMv(mv))
+    mvDataVersion("lookup_cut_dim") should be > lookupVersion
+    RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith(mv)).map(_.stepName) should contain(
+      "direct_cdf_projection_append"
+    )
+    assertMvCorrect(mv, "SELECT 1 AS id, 'a' AS label")
   }
 
   it("appends changed UNION ALL arms once and retains lookup and retraction repairs") {

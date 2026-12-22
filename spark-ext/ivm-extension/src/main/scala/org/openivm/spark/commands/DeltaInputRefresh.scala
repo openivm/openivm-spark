@@ -245,37 +245,41 @@ private[commands] object DeltaInputRefresh {
       pending.path("clock").asText() == meta.properties(ClockedCdf.Property)
     }
     if (lag.nonEmpty || (published.isEmpty && staged.exists(_._2.path("base").asLong(-1L) != base))) {
-      // A late state-sync restore or an external write is not a reason to rebuild.
-      // Complete only our own single Delta transaction with its exact staged cut.
       val (intent, pending) = staged
         .getOrElse(throw new IllegalStateException(s"Unproven Delta input state lag for $view"))
-      val start = pending.path("base").asLong(-1L)
+      val start        = pending.path("base").asLong(-1L)
+      lazy val written = provesTargetInterval(target, start, base, Some(transaction(intent)))
       require(
         pending.path("table").asText() == tableId && pending.path("before").asText() == before(meta) &&
           lag.forall(_.liveVersion == base) && start <= base &&
           provesTargetInterval(target, meta.lastVersion, start, None) &&
-          provesTargetInterval(target, start, base, Some(transaction(intent))),
+          (written || (lag.isEmpty && provesTargetInterval(target, start, base, None))),
         s"Unproven Delta input publication for $view"
       )
-      val encoded  = pending.get("cut").asText()
-      val restored = DeltaInputs.recorded(spark, view, query, pinned, encoded, scope.digest)
-      val clock    = pending.get("clock").asText()
+      val encoded = pending.get("cut").asText()
+      val restore = DeltaInputs.validateRecorded(spark, view, query, pinned, encoded, scope.digest)
+      val clock   = pending.get("clock").asText()
       program.previous(Map(ClockedCdf.Property -> clock))
-      val reason = pending.get("reason").asText()
-      return result(
-        meta,
-        restored,
-        base,
-        encoded,
-        clock,
-        if (reason == Reset) Repair else "incremental_executed",
-        Some(reason)
+      // A prior reclaim may have removed unwritten segments before clearing the intent.
+      // Recollect from the committed vector unless our exact transaction needs finalizing.
+      if (written) {
+        val reason = pending.get("reason").asText()
+        return result(
+          meta,
+          restore(),
+          base,
+          encoded,
+          clock,
+          if (reason == Reset) Repair else "incremental_executed",
+          Some(reason)
+        )
+      }
+    } else {
+      require(
+        provesTargetInterval(target, meta.lastVersion, base, None),
+        "Delta subscription target advanced during refresh"
       )
     }
-    require(
-      provesTargetInterval(target, meta.lastVersion, base, None),
-      "Delta subscription target advanced during refresh"
-    )
     // The Delta catalog commits the authoritative vector before its separate watermark table.
     // A retry may see that cut and its old RocksDB intent together, even after later maintenance.
     if (separate) {
@@ -367,9 +371,9 @@ private[commands] object DeltaInputRefresh {
             .put("clock", clock)
             .put("reason", update.step)
         )
-        RetainedDeltaRows.prepare(spark, view, intent)
         val ready = target.update()
         require(ready.version == base && ready.metadata.id == tableId, "Delta subscription target changed before write")
+        RetainedDeltaRows.prepare(spark, view, intent)
         val appId = transaction(intent)
         profile.timeStep(update.step) {
           CommandLocalState.withDmlBypass {
