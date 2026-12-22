@@ -3141,18 +3141,19 @@ private[commands] object MvCommandHelper {
         } catch { case NonFatal(_) => spec.copy(suffixSql = None) }
     }
 
-  /** If the view's aggregate has a `COUNT(*)` aggregate expression, return the
-    * alias it projects under (e.g. `cnt` from `COUNT(*) AS cnt`).  This alias
-    * — when present — doubles as the openivm bookkeeping count column, so it
-    * is used by the incremental-refresh post-pass DELETE to remove rows whose
-    * group has been fully retracted.
+  /** Returns the alias of the view aggregate's first unfiltered, non-DISTINCT
+    * `COUNT(*)` or `COUNT(<non-null literal>)` (e.g. `cnt` from `COUNT(*) AS cnt`).
+    * That column counts every row of its group, so the incremental-refresh
+    * post-pass DELETE can use it to remove groups whose rows have all been
+    * retracted. A FILTERed count or `COUNT(NULL)` is 0 for some groups that
+    * still have rows, so it never qualifies.
     */
   def extractCountStarAlias(analyzed: LogicalPlan): Option[String] = {
     import org.apache.spark.sql.catalyst.expressions.Alias
     import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Count}
     analyzed.collect { case agg: Aggregate => agg }.headOption.flatMap { agg =>
       agg.aggregateExpressions.collectFirst {
-        case Alias(AggregateExpression(c: Count, _, _, _, _), alias) if isCountStar(c) => alias
+        case Alias(AggregateExpression(c: Count, _, false, None, _), alias) if isCountStar(c) => alias
       }
     }
   }
@@ -3160,8 +3161,8 @@ private[commands] object MvCommandHelper {
   private def isCountStar(c: org.apache.spark.sql.catalyst.expressions.aggregate.Count): Boolean = {
     import org.apache.spark.sql.catalyst.expressions.Literal
     c.children.forall {
-      case _: Literal => true
-      case _          => false
+      case literal: Literal => literal.value != null
+      case _                => false
     }
   }
 
@@ -11208,6 +11209,13 @@ case class RefreshMaterializedViewCommand(
                 .getOrElse(rewrittenLiteral)
             else rewrittenLiteral
 
+          // Resolved before the program writes: a definition that no longer analyzes
+          // fails the refresh before it changes the view.
+          val countMonoidCleanup: Option[String] =
+            if (!distinctPresence && isCountMonoid(meta.refreshType) && !insertOnlyAggregate)
+              countMonoidColumn(spark, mergeTargetId, scopeQuery)
+            else None
+
           var preserveViewDeltaOnFailure = false
           def deletePathIfExists(pathStr: String): Unit = {
             try {
@@ -14191,12 +14199,12 @@ case class RefreshMaterializedViewCommand(
             // so the user-visible MV reflects the live aggregate. The column
             // used as the bookkeeping count is either openivm_count_star
             // (added by openivm when the user query has no COUNT(*)) or the
-            // user's COUNT(*) alias (extracted at CREATE time).
-            if (!distinctPresence && isCountMonoid(meta.refreshType) && !insertOnlyAggregate) {
+            // definition's first unfiltered COUNT(*) alias.
+            if (countMonoidCleanup.nonEmpty) {
               // Keep the cleanup when the compiled program has no equivalent delete.
               val programDeleted = (col: String) =>
                 EmptyGroupDelete.programDeletesEmptyGroups(rewritten.statements, mergeTargetId.table, col)
-              countMonoidColumn(spark, mergeTargetId, meta).filterNot(programDeleted).foreach { col =>
+              countMonoidCleanup.filterNot(programDeleted).foreach { col =>
                 val q         = col.replace("`", "``")
                 val deleteSql = s"DELETE FROM ${sqlIdent(mergeTargetId)} WHERE `$q` = 0"
                 val idx       = stmtCounter.getAndIncrement()
@@ -16604,8 +16612,9 @@ case class RefreshMaterializedViewCommand(
     * aggregate refresh:
     *  - Prefer `openivm_count_star` when openivm emitted it (no user COUNT(*)
     *    in the view body).
-    *  - Otherwise fall back to the user-supplied COUNT(*) alias captured at
-    *    CREATE time (stored in `MvMetadata.properties` under `_ivm_count_col`).
+    *  - Otherwise use the first unfiltered COUNT(*) alias of the view's
+    *    `definition`. The `_ivm_count_col` that CREATE records is not read:
+    *    earlier versions could record a FILTERed count there.
     *
     *  Returns None when neither is available — in which case the post-pass
     *  DELETE is skipped (no safe column to filter on).
@@ -16613,7 +16622,7 @@ case class RefreshMaterializedViewCommand(
   private def countMonoidColumn(
       spark: SparkSession,
       name: TableIdentifier,
-      meta: MvMetadata
+      definition: => LogicalPlan
   ): Option[String] = {
     import MvCommandHelper._
     val cols: Set[String] =
@@ -16624,7 +16633,7 @@ case class RefreshMaterializedViewCommand(
     // classifies as AGGREGATE_GROUP with a different hidden-column name).
     if (cols.contains("openivm_count_star")) Some("openivm_count_star")
     else if (cols.contains("openivm_distinct_count")) Some("openivm_distinct_count")
-    else meta.properties.get("_ivm_count_col").filter(cols.contains)
+    else extractCountStarAlias(definition).filter(cols.contains)
   }
 }
 
