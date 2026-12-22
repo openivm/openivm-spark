@@ -8379,16 +8379,26 @@ case class RefreshMaterializedViewCommand(
             else readCdfAppends(batch, end.deltaLog, end.metadata.id)
           }
 
-      def applyBoundedCdf(batches: Seq[CdfChangeBatch], step: String, state: Map[String, String] = Map.empty)(
-          write: => Unit
-      ): Seq[Row] = {
+      def applyBoundedCdf(
+          batches: Seq[CdfChangeBatch],
+          step: String,
+          state: Map[String, String] = Map.empty,
+          projectionAppend: Boolean = false
+      )(write: => Unit): Seq[Row] = {
         verifyProjectionBinding()
         beginPinnedGuardBeforeMutation()
         profile.timeStep(step) {
           CommandLocalState.withDmlBypass {
-            RetryPolicy.DeltaConflicts.executeWithAttempt { _ =>
-              withPlanTimeBroadcastDisabled { write }
-            }
+            def run(): Unit =
+              RetryPolicy.DeltaConflicts.executeWithAttempt { _ =>
+                withPlanTimeBroadcastDisabled { write }
+              }
+            // Direct appends bypass executeSqlAt. Give all attempts of this one write the same transaction.
+            if (projectionAppend) {
+              val output = new MvStateLag.ProjectionTarget(spark, name, meta)
+              output.write(run())
+              projectionOutput = Some(output)
+            } else run()
           }
         }
         enforcePinnedSourceIdentityGate(meta)
@@ -9372,7 +9382,7 @@ case class RefreshMaterializedViewCommand(
         else None
       if (directCdfAppend.isDefined) {
         val (batch, rows) = directCdfAppend.get
-        return applyBoundedCdf(Seq(batch), "direct_cdf_projection_append") {
+        return applyBoundedCdf(Seq(batch), "direct_cdf_projection_append", projectionAppend = true) {
           rows.write.format("delta").mode("append").save(meta.location)
         }
       }
@@ -9568,7 +9578,7 @@ case class RefreshMaterializedViewCommand(
             0L
           )
         }
-        return applyBoundedCdf(cdfChangeBatches, "direct_cdf_union_append") {
+        return applyBoundedCdf(cdfChangeBatches, "direct_cdf_union_append", projectionAppend = true) {
           unionCdfAppend.get.write.format("delta").mode("append").save(meta.location)
         }
       }
