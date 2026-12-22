@@ -1590,6 +1590,39 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       } finally waitUntil(40.seconds) { OpenIvmStateSync.allBackupStatesIdleForTesting }
     }
 
+    it("runs a pending DROP's cleanup when the replacement of its stopped state publishes the DROP") {
+      val stateRoot  = newDir("state-sync-drop-replaced-local")
+      val remoteRoot = newDir("state-sync-drop-replaced-remote")
+      val spark = newSpark(
+        "state-sync-drop-replaced",
+        Seq(
+          FeatureGate.StatePathKey                      -> stateRoot.getAbsolutePath,
+          FeatureGate.StateSyncUriKey                   -> remoteRoot.toURI.toString,
+          FeatureGate.StateSyncAsyncRetryMaxAttemptsKey -> "1",
+          FeatureGate.StateSyncAsyncRetryBackoffKey     -> "10ms"
+        )
+      )
+      val directory = new File(stateRoot, "_openivm/mvs/dropped/rocksdb")
+      val db        = OpenIvmRocksDBRegistry.getOrOpen(spark, directory.getAbsolutePath, Seq("meta"))
+      db.withBatch(batch => db.put(batch, "meta", RocksDBCodec.utf8("key"), RocksDBCodec.utf8("value")))
+      val cleanups = new AtomicInteger(0)
+      OpenIvmStateSync.setCopyLocalFileHookForTesting { (_, _, _) =>
+        throw new java.io.IOException("injected storage outage")
+      }
+      try {
+        val (record, publish) = OpenIvmStateSync.prepareCascadeBackup(spark)
+        record(Some(() => { cleanups.incrementAndGet(); () }))
+        publish()
+        waitForStateSyncIdle(spark)
+        OpenIvmStateSync.drainAtSessionEnd(Some(spark.sparkContext.applicationId), 300L) shouldBe false
+        waitUntil(10.seconds) { OpenIvmStateSync.allBackupStatesIdleForTesting }
+        cleanups.get() shouldBe 0
+        OpenIvmStateSync.setCopyLocalFileHookForTesting(null)
+        OpenIvmStateSync.backupNow(spark)
+        cleanups.get() shouldBe 1
+      } finally OpenIvmStateSync.setCopyLocalFileHookForTesting(null)
+    }
+
     it("admits a waiting synchronous barrier before an asynchronous follow-up pass") {
       val spark = newSpark(
         "state-sync-fair-admission",

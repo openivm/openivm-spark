@@ -1089,7 +1089,9 @@ object OpenIvmStateSync {
     sharedStateSyncUris.containsKey(uri)
   }
 
-  /** A state stopped at its application's end is replaced; the replacement keeps its pass lock and pending DROP. */
+  /** A state stopped at its application's end is replaced; the replacement keeps its pass lock, its pending DROP
+    * and that DROP's cleanups.
+    */
   private def backupStateFor(key: String): BackupState = {
     var state = backupStates.get(key)
     while (state == null || state.stopped) {
@@ -1098,7 +1100,10 @@ object OpenIvmStateSync {
       val installed =
         if (current == null) backupStates.putIfAbsent(key, fresh) == null
         else backupStates.replace(key, current, fresh)
-      if (installed && current != null) Option(legacyDrops.remove(current)).foreach(legacyDrops.put(fresh, _))
+      if (installed && current != null) {
+        Option(legacyDrops.remove(current)).foreach(legacyDrops.put(fresh, _))
+        fresh.dropCleanups.addAll(current.dropCleanups)
+      }
       state = if (installed) fresh else backupStates.get(key)
     }
     state

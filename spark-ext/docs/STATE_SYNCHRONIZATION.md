@@ -119,9 +119,10 @@ state, so it covers every earlier request, and only then runs their cleanup.
 Application end (`SparkContext.stop()`) and JVM shutdown wait for pending and
 in-flight passes, retrying failures, before RocksDB closes. The wait is bounded
 by `spark.openivm.stateSync.drainTimeout` (default `120s`, read at startup), so
-`spark.stop()` can take that long while storage is unavailable. A lower
-`spark.scheduler.listenerbus.exitTimeout` lets `spark.stop()` return earlier;
-the JVM shutdown hook still waits. That hook runs before Spark's own shutdown
+`spark.stop()` can take that long while storage is unavailable. On Spark 4.x, a
+lower `spark.scheduler.listenerbus.exitTimeout` lets `spark.stop()` return
+earlier (Spark 3.5 has no such setting); the JVM shutdown hook still waits.
+That hook runs before Spark's own shutdown
 hook and before Hadoop closes its cached file systems. If the wait expires, an
 error reports the unpublished requests and the remote copy stays at the last
 published generation. A fresh driver restores that generation. A refresh whose
