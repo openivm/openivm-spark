@@ -7,7 +7,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.SparkContext
 import org.apache.spark.sql.{AnalysisException, DataFrame, Row, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.catalog.CatalogTable
+import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTableType}
 import org.apache.spark.sql.catalyst.analysis.{
   NoSuchDatabaseException,
   NoSuchTableException,
@@ -3201,6 +3201,65 @@ private[commands] object MvCommandHelper {
     }
   }
 
+  /** The metastore entry registered as `ident`, read without resolving the relation, or None when nothing is.
+    *
+    * A managed lakehouse (Fabric) registers every table folder that holds a `_delta_log`; while that log holds no
+    * commit, resolving the name fails and only this read sees the entry. The lakehouse keys its metastore by the
+    * namespace name `spark.catalog.getDatabase` reports, which elsewhere is the plain database name.
+    */
+  def registeredCatalogEntry(spark: SparkSession, ident: TableIdentifier): Option[CatalogTable] = {
+    val namespace = (ident.catalog.toSeq ++ ident.database.toSeq).map(part => s"`${part.replace("`", "``")}`")
+    val database  = if (namespace.isEmpty) None else Some(spark.catalog.getDatabase(namespace.mkString(".")).name)
+    try Some(spark.sessionState.catalog.getTableMetadata(TableIdentifier(ident.table, database)))
+    catch { case _: NoSuchTableException => None }
+  }
+
+  /** Clears what a CREATE cancelled before its first Delta commit left at `location`, the storage of the view's
+    * backing table `dataIdent`.
+    *
+    * A managed lakehouse registers any table folder that holds a `_delta_log`, so a CREATE cancelled before its first
+    * commit leaves `dataIdent` registered over a log without a commit, next to whatever the lakehouse derives from it
+    * (OneLake writes a failed table format conversion under `metadata/`). Reading that table fails, and so would every
+    * later CREATE of the view. Nothing there was committed, published or readable, so the location is removed, and
+    * the registration is dropped when it is a Delta table at exactly `location`. A log that holds any file (a commit,
+    * a checkpoint or a staged commit), a catalog row that uses the location, another relation registered under
+    * `dataIdent` or the view's own name keeps everything. Call it under the view's CREATE locks, for a CREATE that
+    * found neither a catalog row nor a public relation.
+    *
+    * @return the dropped registration, or `location` when nothing was registered there
+    */
+  def reclaimUncommittedCreate(
+      spark: SparkSession,
+      name: TableIdentifier,
+      dataIdent: TableIdentifier,
+      location: String
+  ): Option[String] = {
+    val conf                             = spark.sessionState.newHadoopConf()
+    val path                             = new Path(location)
+    val fs                               = path.getFileSystem(conf)
+    val log                              = new Path(path, "_delta_log")
+    def qualified(p: Path): java.net.URI = p.getFileSystem(conf).makeQualified(p).toUri.normalize()
+    // Lists each directory itself: a lakehouse's recursive listing can omit folders.
+    def holdsFile(dir: Path): Boolean =
+      fs.listStatus(dir).exists(status => !status.isDirectory || holdsFile(status.getPath))
+    if (
+      dataIdent == name || !fs.exists(log) || holdsFile(log) ||
+      MvCatalog.list(spark).exists(meta => qualified(new Path(meta.location)) == qualified(path))
+    ) return None
+    // An unreadable catalog drops nothing; removing the folder alone deregisters it in a lakehouse.
+    val registered = Try(registeredCatalogEntry(spark, dataIdent)).getOrElse(None)
+    val ours = registered.forall { entry =>
+      entry.tableType != CatalogTableType.VIEW && entry.provider.exists(_.equalsIgnoreCase("delta")) &&
+      qualified(new Path(entry.location)) == qualified(path)
+    }
+    if (!ours) return None
+    registered.foreach(_ => spark.sql(s"DROP TABLE IF EXISTS ${sqlIdent(dataIdent)}"))
+    if (fs.exists(path) && !(fs.exists(log) && holdsFile(log)) && !fs.delete(path, true) && fs.exists(path))
+      throw new java.io.IOException(s"Could not remove $location, which an interrupted CREATE left without a commit")
+    DeltaLog.invalidateCache(spark, path)
+    Some(registered.fold(location)(_ => sqlIdent(dataIdent)))
+  }
+
   def cleanupFailedCreatePublicView(
       spark: SparkSession,
       name: TableIdentifier,
@@ -5103,6 +5162,13 @@ case class CreateMaterializedViewCommand(
     }
     if (replaced.isEmpty && archived.isEmpty && usesBackingDataTable && spark.catalog.tableExists(sqlIdent(name)))
       throw new AnalysisException("TABLE_OR_VIEW_ALREADY_EXISTS", Map("relationName" -> sqlIdent(name)))
+    if (replaced.isEmpty && archived.isEmpty && recovery.isEmpty)
+      reclaimUncommittedCreate(spark, name, dataIdent, dataLocation).foreach { reclaimed =>
+        logWarning(
+          s"[openivm] CREATE of ${sqlIdent(name)} removed $reclaimed, which an interrupted CREATE left at " +
+            s"$dataLocation without a committed Delta version"
+        )
+      }
 
     // Persist internal metadata alongside any user-provided properties.
     val baseProps  = if (forceFull) Map.empty[String, String] else Map("_ivm_group_keys" -> groupKeys.mkString(","))
