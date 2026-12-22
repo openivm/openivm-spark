@@ -206,6 +206,21 @@ class DeltaPriorReadSpec extends IvmParitySpecBase("delta-prior-read") with CdfM
     check("prb_mv")
   }
 
+  it("uses complete grid coverage even when one side has no new version") {
+    sql("CREATE TABLE prg_both(d INT,v INT,tag STRING) USING DELTA")
+    sql("CREATE TABLE prg_blue(d INT,v INT,tag STRING) USING DELTA")
+    sql("INSERT INTO prg_both VALUES (4,1,'red')")
+    sql("INSERT INTO prg_both VALUES (4,1,'blue')")
+    sql("INSERT INTO prg_blue VALUES (5,1,'blue')")
+    val q = grid("prg_both", "prg_blue", "SELECT cast(sum(v) AS INT) AS first_day FROM entries")
+      .replace("'red' k,d,v,tag", "tag k,d,v,tag")
+    create("prg_mv", q, "prg_both", "log", "calendar_grid_repair")
+    val old = compact("prg_both")
+    sql("INSERT INTO prg_both VALUES (6,1,'red'),(6,1,'blue')")
+    without(old)(refreshMv("prg_mv"))
+    check("prg_mv")
+  }
+
   private def dates(table: String, code: String = "", lookup: String = ""): String =
     s"""SELECT t.day AS ref,to_date(cast(t.day AS STRING),'yyyyMMdd') d,
        |CASE WHEN t.day=t.last THEN year(current_timestamp()) ELSE 2000 END AS yr $code
