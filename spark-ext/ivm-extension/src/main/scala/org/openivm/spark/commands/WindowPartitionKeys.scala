@@ -1873,8 +1873,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       step(root, fields, Nil).map(fields)
     }
 
+    private lazy val validateRoot: Unit = validate(root, root.outputSet)
+
     private def ownerKeys(leading: Option[String], emptyOrdinal: => Boolean): (Seq[Attribute], LogicalPlan) = {
-      validate(root, root.outputSet)
+      validateRoot
       // A folded extremum looks constant within each partition. It changes
       // between versions, so it must never become part of the repair key.
       val labels = extrema.toSeq.flatMap(_.labels.keys).map(root.output).map(_.exprId).toSet
@@ -1937,6 +1939,55 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     def lookupRows(target: StructType): (DataFrame, DataFrame) = {
       prove(rowLocalPrefix(root), "Cannot trace staged changes through a non-local lookup")
       scoped(target, Some("openivm_left_key"))
+    }
+
+    // A constant leading member plus one rank-one dedupe over a single
+    // changing table. Multiplicity alone cannot change any displayed rank.
+    def sameRankMembers(): Boolean = {
+      import org.apache.spark.sql.functions.{col, lit, sum, count}
+      if (
+        cut.sources.size != 1 || rawChanges.size != 1 || sources.size() != 1 ||
+        cut.sources.head.schema.exists(_.name.equalsIgnoreCase("_change_type"))
+      ) return false
+      val name    = cut.sources.head.name
+      val input   = sources.keySet().iterator().next()
+      val windows = root.collect { case w: Window => w }
+      if (windows.size != 1 || !rawChanges.contains(name)) return false
+      def simple(n: LogicalPlan): Boolean = sources.containsKey(n) || (stableInput(n) && (n match {
+        case _: Project | _: Filter | _: SubqueryAlias | _: Sort | _: Window => simple(n.children.head)
+        case u: Union if !u.byName && !u.allowMissingCol                     => u.children.forall(simple)
+        case _: OneRowRelation                                               => true
+        case _                                                               => false
+      }))
+      if (!simple(root) || !windows.head.child.exists(sources.containsKey)) return false
+      validateRoot
+      if (firstOnly.get(windows.head) != java.lang.Boolean.TRUE) return false
+      val names = CdfNetChangeGrouping
+        .readColumns(root, n => Option(sources.get(n)), Set(name))
+        .getOrElse(name, Set.empty[String])
+      val fields = cut.sources.head.schema.fields.filter(f => names(f.name)).toSeq
+      if (fields.isEmpty || fields.size != names.size || !fields.forall(f => CdfNetChangeGrouping.supports(f.dataType)))
+        return false
+      def cols         = fields.zipWithIndex.map { case (f, i) => CdfNetChangeGrouping.key(f).as("member_key_" + i) }
+      val namesByIndex = fields.indices.map(i => "member_key_" + i)
+      val keys         = namesByIndex.map(col)
+      val net = rawChanges(name)()
+        .select(cols :+ NetProjection.changeWeight.as("change"): _*)
+        .groupBy(keys: _*)
+        .agg(sum("change").as("net"))
+        .filter(col("net") =!= lit(0L))
+      val held  = rows(input).select(cols :+ lit(1L).as("held"): _*)
+      val on    = namesByIndex.map(k => net(k) <=> held(k)).reduce(_ && _)
+      val group = net.columns.toIndexedSeq.map(net.col)
+      // Only a touched tuple crossing zero changes the set. For signed
+      // weight n and post-image count c the pre-image count is c - n.
+      // Both must be positive for every nonzero n, including NULL keys.
+      net
+        .join(held, on, "left_outer")
+        .groupBy(group: _*)
+        .agg(count("held").as("current"))
+        .where(col("current") === 0L || col("current") <= col("net"))
+        .isEmpty
     }
 
     private def numberWithinOwners(scope: PrivateOrdinal.Scope): (DataFrame, DataFrame) = {
@@ -2330,11 +2381,24 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         .option("versionAsOf", head.version)
         .load(meta.location)
       val stored = if (spark.sparkContext.isLocal) LockedDeltaScan.pinned(previous, head.version) else previous
+      def verifyTarget(): Unit = {
+        planner.cut.verify(spark)
+        require(
+          MvCommandHelper.deltaPhysicalIdentity(spark, target).contains(identity) &&
+            log.update().version == head.version,
+          "Window target changed before write"
+        )
+      }
       // Empty CTAS can still have a Parquet file. Limit this extra check to
       // targets small enough to read for the cost of opening a file.
       lazy val emptyOrdinal = ordinal.exists(o => !o.hasConstant && o.clock.isEmpty) &&
         (head.numOfFiles == 0L || (EmptyWindowInputs.mayBeEmpty(head) &&
           head.sizeInBytes <= spark.sessionState.conf.filesOpenCostInBytes && stored.isEmpty))
+      if (ordinal.exists(o => o.fixedRanks == 1L && o.clock.isEmpty) && planner.sameRankMembers()) {
+        verifyTarget()
+        profile.appendStep("window_execution_scope", "scope=stable_membership;changed_keys=0;selected_rows=0", 0L)
+        return
+      }
       val (keys, scoped) = planner.scoped(table.schema, groupedOwner.orElse(ordinal.map(_.order.head)), emptyOrdinal)
       planner.lookupNet.foreach(detail => profile.appendStep(s"${kind}_lookup_net", detail, 0L))
       prove(comparableResult(stored.schema, keys.columns.toSeq), "Unsupported window result schema")
@@ -2345,14 +2409,6 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         }
         else None
       val fresh = planner.stage(optimized.getOrElse(scoped), s"${kind}_selected_rows", forWrite = ordinal.isEmpty)
-      def verifyTarget(): Unit = {
-        planner.cut.verify(spark)
-        require(
-          MvCommandHelper.deltaPhysicalIdentity(spark, target).contains(identity) &&
-            log.update().version == head.version,
-          "Window target changed before write"
-        )
-      }
       // Neither a stored ordinal nor an arriving row can shift the suffix.
       if (fresh.size == 0L && emptyOrdinal) {
         verifyTarget()

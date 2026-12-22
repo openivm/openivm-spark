@@ -8,6 +8,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Filter,
   Join,
   LogicalPlan,
+  OneRowRelation,
   Project,
   Sort,
   SubqueryAlias,
@@ -81,10 +82,11 @@ private[spark] object CdfNetChangeGrouping {
           case j: Join =>
             val refs = required ++ j.condition.map(_.references).getOrElse(AttributeSet.empty)
             read(j.left, refs.intersect(j.left.outputSet)) ++ read(j.right, refs.intersect(j.right.outputSet))
-          case a: SubqueryAlias => read(a.child, required)
-          case d: Distinct      => read(d.child, d.child.outputSet)
-          case w: Window        => read(w.child, (required ++ w.references).intersect(w.child.outputSet))
-          case s: Sort          => read(s.child, required ++ s.references)
+          case _: OneRowRelation => Seq.empty
+          case a: SubqueryAlias  => read(a.child, required)
+          case d: Distinct       => read(d.child, d.child.outputSet)
+          case w: Window         => read(w.child, (required ++ w.references).intersect(w.child.outputSet))
+          case s: Sort           => read(s.child, required ++ s.references)
           case u: Union if !u.byName && !u.allowMissingCol =>
             u.children.flatMap(child =>
               read(

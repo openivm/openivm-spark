@@ -1,6 +1,6 @@
 package org.openivm.spark.commands
 
-import org.openivm.spark.common.FeatureGate
+import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class StrictGlobalRankDefaultMemberCdfSpec extends IvmParitySpecBase("strict-global-rank") with CdfMode {
@@ -57,12 +57,18 @@ class StrictGlobalRankDefaultMemberCdfSpec extends IvmParitySpecBase("strict-glo
     removed.exceptAll(added).count() shouldBe 0L
   }
 
-  private def refresh(): Unit = {
+  private def refresh(copiesOnly: Boolean = false): Unit = {
     refreshMv("sgr_stage")
     val start = mvDataVersion("sgr_dim")
     val row   = sql(s"REFRESH MATERIALIZED VIEW sgr_dim EXPECT QUERY HASH '$hash' IF EXISTS").head()
     row.getAs[String]("outcome") shouldBe "incremental_executed"
     row.getAs[String]("reason") shouldBe "window_partition_keys"
+    if (copiesOnly) {
+      mvDataVersion("sgr_dim") shouldBe start
+      val steps = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == row.getAs[String]("refresh_id"))
+      steps.exists(_.detail.contains("scope=stable_membership")) shouldBe true
+      steps.exists(_.stepName == "window_ordinal_suffix") shouldBe false
+    }
     assertMvCorrect("sgr_dim", query)
     cdfExact("sgr_dim", start)
     val childStart = mvDataVersion("sgr_child")
@@ -98,9 +104,9 @@ class StrictGlobalRankDefaultMemberCdfSpec extends IvmParitySpecBase("strict-glo
     // Removing a key closes the gap; the default member keeps rank 1.
     sql("DELETE FROM sgr_hist WHERE preference_type = 'phone'")
     refresh()
-    // A duplicate of an existing key changes nothing visible.
-    sql("INSERT INTO sgr_hist VALUES ('email','A')")
-    refresh()
+    // Copies of both regular and nullable keys cannot move any rank.
+    sql("INSERT INTO sgr_hist VALUES ('email','A'),('web',NULL)")
+    refresh(copiesOnly = true)
     // Different raw spellings normalize to the same name: the winner changes.
     sql("INSERT INTO sgr_hist VALUES ('EMAIL','a')")
     refresh()
