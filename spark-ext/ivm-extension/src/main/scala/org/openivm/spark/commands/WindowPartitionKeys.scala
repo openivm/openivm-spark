@@ -1102,9 +1102,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       val parts  = w.partitionSpec
       val fields = (parts ++ w.orderSpec.map(_.child)) :+ value
       if (
-        w.orderSpec.isEmpty || !w.orderSpec.forall(o =>
-          safeProbe(o.child) && CdfNetChangeGrouping.lossless(o.child.dataType)
-        )
+        w.orderSpec.isEmpty || !w.orderSpec
+          .forall(o => safeProbe(o.child) && CdfNetChangeGrouping.lossless(o.child.dataType))
       ) return None
       val number = w.windowExpressions match {
         case Seq(Alias(e @ WindowExpression(_: RowNumber, _), _)) => e
