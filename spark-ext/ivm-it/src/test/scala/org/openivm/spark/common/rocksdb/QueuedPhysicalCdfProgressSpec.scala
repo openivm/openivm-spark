@@ -140,6 +140,12 @@ abstract class QueuedPhysicalCdfProgressScenarios(slug: String, tag: String, com
           val inserted = queued.where("_change_type = 'insert'").select(cols.head, cols.tail: _*)
           assertBag(inserted, deleted)
 
+          // These physical writes bypass the upstream refresh. Publish the
+          // verified cut, leaving the consumer's watermark at v0 for replay.
+          metadata(up).lastVersion shouldBe 0L
+          MvCatalog.advance(spark, metadata(up).name, 2L)
+          metadata(up).lastVersion shouldBe 2L
+
           val source    = consumers.flatMap(_._3).find(_.split("\\.").last == up).get
           val schema    = spark.table(source).schema
           val deltaView = s"openivm_delta_$up"
