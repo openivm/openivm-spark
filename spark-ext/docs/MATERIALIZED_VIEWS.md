@@ -476,7 +476,8 @@ cases, or unreadable captured snapshots fail with an actionable view, input
 and version-range error without advancing target rows or source cursors.
 Under a policy other than `AUTO`, the error also names
 `ALTER MATERIALIZED VIEW ... SET REFRESH POLICY AUTO`, so the next refresh
-can attempt that recovery once.
+can attempt that recovery once. A subscription accepts that switch from
+`INCREMENTAL` and `INCREMENTAL STRICT`, and no other policy change.
 
 For a `cdf` input, an accepted interval older than the input's
 `delta.deletedFileRetentionDuration` stays incremental if its required
@@ -545,8 +546,9 @@ interval, the replacement snapshot and files needed for later accepted
 changes must remain readable. Restore missing required files before retrying.
 Predicate and dynamic overwrites, removing the last partition with DELETE,
 and internal MV writes are not reset proofs. Missing history or required
-files, ambiguous resets, identity or incompatible schema changes, unsupported
-plans and unproved state lag fail instead of advancing the cursor.
+files, ambiguous resets, identity or incompatible schema changes and
+unsupported plans fail instead of advancing the cursor. State lag on the
+view's own table is described below.
 
 Table properties that cannot change the rows read are maintenance. These are
 the retention settings (`delta.logRetentionDuration`,
@@ -590,6 +592,29 @@ On retry, only the exact committed target transaction can publish a prepared
 input cut. If only target maintenance ran, refresh collects again from the
 committed input history, even if a previous retry already discarded some
 unwritten segments.
+
+The view's own Delta table keeps the subscription's baseline only while its
+log proves that the rows and the table contract are unchanged: row-preserving
+`OPTIMIZE`, `REORG ... APPLY (PURGE)` and `VACUUM`, the read-neutral properties
+above and column comments, or a `RESTORE` back to the recorded version that
+only such maintenance follows. Any other history since the last refresh is
+`state_lag`. Examples are a `RESTORE` to another version, another writer's
+commit, a change feed turned off and on again, any other `delta.*` or protocol
+change, and history that cannot be read in full. Under `AUTO` the refresh then
+rebuilds the view once from its inputs' captured snapshots, with the same
+eligibility as the history rebuild above, and records those versions as the new
+baseline. It reports `outcome=full_refresh_executed` and `reason=state_lag`, and
+later changes stay incremental. If that refresh stops after its commit, the next
+refresh publishes the rebuild without writing again; if it stops before, the
+next refresh rebuilds again. `INCREMENTAL STRICT` and `INCREMENTAL` refuse with
+`state_lag` before advancing any cursor or target row. The error names the first
+unproven version and the recovery: `ALTER MATERIALIZED VIEW ... SET REFRESH
+POLICY AUTO`, the only policy change a subscription accepts, or `DROP
+MATERIALIZED VIEW` and `CREATE` when a rebuild cannot reproduce the
+subscription, for example with `skipChangeCommits=true`. While the change feed
+of the view's own table is disabled, refresh refuses under every policy because
+consumers read that feed. Enable it again; the next refresh treats the disabled
+range as `state_lag`.
 
 ### Opt-in STRICT correctness repair
 

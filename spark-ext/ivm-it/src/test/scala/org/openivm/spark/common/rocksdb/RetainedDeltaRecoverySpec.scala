@@ -296,7 +296,7 @@ class RetainedDeltaRecoverySpec extends IvmParitySpecBase("retained-delta-recove
     assertMvCorrect(mv, s"SELECT k FROM $src")
     guarded(mv).getString(5) shouldBe "no_pending_deltas"
     spark.sql(s"INSERT INTO delta.`${initial.location}` VALUES (42)")
-    intercept[IllegalStateException](guarded(mv)).getMessage should include("state lag")
+    intercept[IllegalStateException](guarded(mv)).getMessage should include("state_lag")
     CdfWatermarkCatalog.get(spark, mv, source) shouldBe Some(3L)
   }
 

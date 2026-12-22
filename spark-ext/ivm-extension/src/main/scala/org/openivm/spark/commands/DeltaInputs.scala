@@ -600,6 +600,37 @@ private[commands] object DeltaInputs {
       recoveryReason: Option[String] = None
   )
 
+  /** Why rebuilding from the captured input snapshots would not reproduce this subscription, if it would not. */
+  private[commands] def rebuildRefusal(
+      spark: SparkSession,
+      meta: MvMetadata,
+      target: Snapshot,
+      query: LogicalPlan,
+      captured: Captured,
+      program: ClockedCdf.Program,
+      winner: Option[String],
+      checkWinner: Option[Captured => Unit],
+      provenExact: Boolean,
+      superseded: Option[String] = None
+  ): Option[String] = {
+    val view  = MvCommandHelper.metaName(meta.name)
+    val rules = rulesFor(query, readCut(meta.properties(Property)).get("sources").elements().asScala.toVector)
+    if (program.usesRanges) Some("the refresh plan has range state")
+    else if (winner.nonEmpty || checkWinner.nonEmpty || provenExact)
+      Some("the refresh requires winner or exact-input proofs")
+    else if (!captured.sources.forall(_.tracked)) Some("an input is not tracked")
+    else if (rules.values.exists(_.policy.skip)) Some("an input uses skipChangeCommits=true")
+    else if (rules.values.exists(_.managed)) Some("an input is managed")
+    else if (
+      RetainedDeltaRows
+        .pending(spark, view)
+        .exists(intent =>
+          !superseded.contains(intent) && !DeltaInputRefresh.unwrittenPriorIntent(meta, target, program, intent)
+        )
+    ) Some("a retained-state write is pending")
+    else None
+  }
+
   private def rebuildFromCurrentSnapshots(
       spark: SparkSession,
       meta: MvMetadata,
@@ -613,23 +644,13 @@ private[commands] object DeltaInputs {
       program: ClockedCdf.Program,
       winner: Option[String],
       checkWinner: Option[Captured => Unit],
-      provenExact: Boolean
+      provenExact: Boolean,
+      superseded: Option[String] = None
   ): Either[String, Cut] = {
     val view  = MvCommandHelper.metaName(meta.name)
     val rules = rulesFor(query, entries)
     val unsupported =
-      if (program.usesRanges) Some("the refresh plan has range state")
-      else if (winner.nonEmpty || checkWinner.nonEmpty || provenExact)
-        Some("the refresh requires winner or exact-input proofs")
-      else if (!captured.sources.forall(_.tracked)) Some("an input is not tracked")
-      else if (rules.values.exists(_.policy.skip)) Some("an input uses skipChangeCommits=true")
-      else if (rules.values.exists(_.managed)) Some("an input is managed")
-      else if (
-        RetainedDeltaRows
-          .pending(spark, view)
-          .exists(intent => !DeltaInputRefresh.unwrittenPriorIntent(meta, target, program, intent))
-      ) Some("a retained-state write is pending")
-      else None
+      rebuildRefusal(spark, meta, target, query, captured, program, winner, checkWinner, provenExact, superseded)
 
     unsupported match {
       case Some(reason) => Left(reason)
@@ -732,7 +753,8 @@ private[commands] object DeltaInputs {
       program: ClockedCdf.Program,
       winner: Option[String],
       checkWinner: Option[Captured => Unit],
-      provenExact: Boolean
+      provenExact: Boolean,
+      superseded: Option[String] = None
   ): Either[String, Cut] = {
     val state   = readCut(meta.properties(Property))
     val entries = state.get("sources").elements().asScala.toVector
@@ -749,7 +771,8 @@ private[commands] object DeltaInputs {
       program,
       winner,
       checkWinner,
-      provenExact
+      provenExact,
+      superseded
     )
   }
 

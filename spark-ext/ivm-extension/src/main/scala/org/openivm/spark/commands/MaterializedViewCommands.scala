@@ -7708,13 +7708,17 @@ case class RefreshMaterializedViewCommand(
         )
       }
       if (previous.properties.contains(DeltaSourcePolicy.Property)) {
-        val autoRecoveryPolicyChange = previous.refreshPolicy == RefreshPolicy.IncrementalStrict &&
+        // Under AUTO a subscription rebuilds itself when its own table or an input's history cannot be proven.
+        val autoRecoveryPolicyChange = previous.refreshPolicy != RefreshPolicy.Auto &&
           policyChange.contains(RefreshPolicy.Auto)
         require(
           sourceVersionAdvance.isEmpty &&
             (policyChange.forall(_ == previous.refreshPolicy) || autoRecoveryPolicyChange) &&
             staleWitness.isEmpty,
-          "A Delta subscription cannot be repinned, repaired, or switched to a different policy"
+          "A Delta subscription cannot be repinned, repaired, or switched to a different policy. Only ALTER " +
+            s"MATERIALIZED VIEW $viewLabel SET REFRESH POLICY AUTO is allowed: a refresh under AUTO rebuilds it from " +
+            "its inputs' current snapshots when its own table or an input's history cannot be proven. Otherwise " +
+            "DROP and CREATE it"
         )
       }
       if (policyChange.nonEmpty) {
@@ -8077,17 +8081,26 @@ case class RefreshMaterializedViewCommand(
         val query = evidenceQuery.getOrElse(spark.sql(meta.querySql).queryExecution.analyzed)
         evidenceQuery = Some(query)
         val completed =
-          DeltaInputRefresh.run(
-            spark,
-            meta,
-            query,
-            lagBeforeCollection,
-            profile,
-            approval,
-            requireStrictFileReads,
-            recordFingerprint,
-            staging
-          )
+          try
+            DeltaInputRefresh.run(
+              spark,
+              meta,
+              query,
+              lagBeforeCollection,
+              profile,
+              approval,
+              requireStrictFileReads,
+              recordFingerprint,
+              staging
+            )
+          catch {
+            case refused: DeltaInputRefresh.UnprovenTarget =>
+              decisionReason = Some(refused.reason)
+              val strict =
+                refused.reason == DeltaInputRefresh.StateLag && meta.refreshPolicy == RefreshPolicy.IncrementalStrict
+              emitEnd(if (strict) "incremental_strict_rejected" else "refresh_failed", meta.refreshTypeName, 0)
+              throw refused
+          }
         if (propagation.requiresDmlInterception && completed.meta.lastVersion > meta.lastVersion)
           DeltaInputRefresh.publishInterceptCascade(spark, meta, completed)
         evidenceCapture = Some(completed.inputs)
