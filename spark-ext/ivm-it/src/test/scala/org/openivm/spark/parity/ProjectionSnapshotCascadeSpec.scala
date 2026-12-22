@@ -2,11 +2,13 @@ package org.openivm.spark.parity
 
 import org.openivm.spark.commands.CommandConcurrencyInjection
 import org.openivm.spark.common.{
+  CdfWatermarkCatalog,
   DeltaTableVersion,
   FeatureGate,
   MvCatalog,
   RefreshProfileCatalog,
   RefreshTypeCode,
+  RetainedDeltaRows,
   StagingCatalog,
   StagingDelta
 }
@@ -15,7 +17,10 @@ import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParityMode, Ivm
 abstract class ProjectionSnapshotCascadeScenarios extends IvmParitySpecBase("projection-snapshot-cascade") {
   self: IvmParityMode =>
 
-  override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.ProfileRefreshKey -> "true")
+  override protected def extraSparkConf: Map[String, String] = Map(
+    FeatureGate.ProfileRefreshKey                -> "true",
+    FeatureGate.StreamingCheckpointArchiveUriKey -> new java.io.File(warehouseDir, "archive").toURI.toString
+  )
 
   it("keeps children created before and after a CDF text append aligned with the parent") {
     val src    = "psc_bytes_src"
@@ -174,6 +179,60 @@ abstract class ProjectionSnapshotCascadeScenarios extends IvmParitySpecBase("pro
     sql("INSERT INTO psc_facts VALUES (6, NULL, 3)")
     refreshBoth()
   }
+
+  for ((reader, skip) <- Seq("cdf" -> false, "cdf" -> true, "log" -> true))
+    it(s"guards both signs of raw winner text for ordinary children ($reader, skip=$skip)") {
+      val prefix = s"psc_winner_${modeLabel}_${reader}_$skip"
+      val src    = s"${prefix}_src"
+      val parent = s"${prefix}_mv"
+      val child  = s"${prefix}_copy"
+      def create(view: String, body: String): Unit =
+        sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $body").collect()
+      spark.sql(
+        s"CREATE TABLE $src (part INT, stamp INT, id INT, note STRING) USING DELTA " +
+          "TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
+      )
+      sql(s"INSERT INTO $src VALUES (1,1,1,'a')")
+      val input = s"default.$src WITH ('changeFeedMode'='$reader','skipChangeCommits'='$skip')"
+      create(
+        parent,
+        s"""WITH p AS (SELECT max(part) AS part FROM $input),
+        | s AS (SELECT a.part, max(a.stamp) AS stamp FROM $input a
+        | JOIN p ON a.part=p.part GROUP BY a.part)
+        | SELECT DISTINCT t.id,t.note FROM $input t JOIN s ON t.part=s.part AND t.stamp=s.stamp
+        | WHERE t.id > 0""".stripMargin
+      )
+      val id = spark.sessionState.sqlParser.parseTableIdentifier(parent)
+      def progress = {
+        val meta = MvCatalog.lookup(spark, id).get
+        (
+          meta,
+          mvDataVersion(parent),
+          CdfWatermarkCatalog.getAll(spark, parent, meta.sourceTables),
+          RetainedDeltaRows.pending(spark, parent)
+        )
+      }
+      val copy = s"SELECT id,hex(note) AS note FROM $parent"
+      def rejected(): Unit = {
+        val before = progress
+        intercept[IllegalArgumentException](refreshMv(parent)).getMessage should include("ordinary child")
+        progress shouldBe before
+        assertMvCorrect(child, copy)
+      }
+      create(child, copy)
+      sql(s"INSERT INTO $src VALUES (1,1,2,'b')")
+      refreshMv(parent)
+      refreshMv(child)
+      assertMvCorrect(child, copy)
+      sql(s"INSERT INTO $src VALUES (1,1,3,CAST(X'80' AS STRING))")
+      rejected()
+      sql(s"DROP MATERIALIZED VIEW $child")
+      refreshMv(parent)
+      assertMvCorrect(parent, s"SELECT id,note FROM $src")
+      create(child, copy)
+      sql(s"INSERT OVERWRITE TABLE $src VALUES (1,1,4,'d')")
+      rejected()
+    }
 }
 
 class ProjectionSnapshotCascadeSpec extends ProjectionSnapshotCascadeScenarios with InterceptMode {

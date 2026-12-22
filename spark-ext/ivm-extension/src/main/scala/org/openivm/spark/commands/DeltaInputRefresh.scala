@@ -193,16 +193,17 @@ private[commands] object DeltaInputRefresh {
       query: LogicalPlan,
       lag: Option[MvStateLag],
       profile: RefreshProfile,
-      expectedScope: Option[String]
+      expectedScope: Option[String],
+      requireStrictReads: () => Unit
   ): Result = {
     val view                     = metaName(meta.name)
     val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(query)
     require(sources == meta.sourceTables, "Delta input lineage changed")
-    val upstream    = MvCommandHelper.upstreamMvsByQualifiedSource(spark, sources, MvCatalog.list(spark))
+    val inventory   = MvCatalog.list(spark)
+    val upstream    = MvCommandHelper.upstreamMvsByQualifiedSource(spark, sources, inventory)
     val fingerprint = MvCatalog.schemaFingerprint(schemas, upstream.map { case (s, m) => s -> MvCatalog.mvIdentity(m) })
     require(meta.sourceSchemaFingerprint == fingerprint, "Delta input schema or upstream definition changed")
-    val program  = DeltaInputs.program(spark, meta.querySql, query, sources)
-    val previous = program.previous(meta.properties)
+    val program  = DeltaInputs.program(spark, meta.querySql, query, sources, Some(meta))
     val target   = DeltaLog.forTable(spark, new Path(meta.location))
     val snapshot = target.update()
     val tableId  = snapshot.metadata.id
@@ -226,14 +227,55 @@ private[commands] object DeltaInputRefresh {
                                             else consumed == positions),
       "Delta input watermark and MV state disagree"
     )
+    CommandConcurrencyInjection.maybePauseBeforeRefreshCapture()
     val pinned = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, program.plan.frozen)
-    val scope  = DeltaInputs.currentScope(spark, meta, query, pinned)
+    // Only an idle cut needs no file reads: this refresh's captured versions and every cursor
+    // equal the committed vector, and no clock or state recovery can publish.
+    if (lag.nonEmpty || EvaluationClock.dependsOn(query) || pinned.versions != positions || consumed != positions)
+      requireStrictReads()
+    val previous = program.previous(meta.properties)
+    val scope    = DeltaInputs.currentScope(spark, meta, query, pinned)
     DeltaInputPlan.validate(spark, expectedScope, Some(scope))
+    val winner = LatestDistinctSnapshot.textSource(program.plan)
+    // An older engine could advance an exact cursor without decoding a change row. Such a cut
+    // is used only after the stored target matches the query at that cut, read byte-exactly.
+    val legacyExact = DeltaInputs.unmarkedExact(meta.properties(Property), winner)
+    def validate(encoded: String, provenExact: Boolean = false) =
+      DeltaInputs.validateRecorded(
+        spark,
+        view,
+        query,
+        pinned,
+        encoded,
+        scope.digest,
+        winner,
+        program.proofQuery.nonEmpty,
+        provenExact
+      )
+    lazy val committed = validate(meta.properties(Property), legacyExact)()
+    if (winner.nonEmpty || program.proofQuery.nonEmpty)
+      require(committed.versions == positions, "Delta input cursor differs from the committed cut")
+    program.proofQuery.foreach { original =>
+      ClockedCdf.verifyBaseline(spark, original, previous, committed, snapshot, meta.lastVersion)
+    }
+    lazy val proveExact: Unit =
+      if (legacyExact && program.proofQuery.isEmpty) {
+        requireStrictReads()
+        ClockedCdf.verifyBaseline(spark, DeltaInputs.expanded(query), previous, committed, snapshot, meta.lastVersion)
+      }
     val base = snapshot.version
+    lazy val checkChild = LatestDistinctSnapshot.textOutput(program.plan) &&
+      RefreshPolicyTransition.consumers(spark, meta, inventory).nonEmpty
+    lazy val checkWinner: Option[CdfCreateSnapshots.Captured => Unit] =
+      if (!checkChild) None
+      else
+        Some { proposed =>
+          val old = StatementClockProjection.previousRows(spark, meta.copy(lastVersion = base))
+          LatestDistinctSnapshot.requireReadableCascade(old, proposed.initialRows(spark, program.plan.frozen))
+        }
     DeltaInputPlan.publication(expectedScope, meta).foreach { case (outcome, reason) =>
       require(lag.isEmpty && base == meta.lastVersion, "Cannot republish an altered target")
-      val restored = DeltaInputs.recorded(spark, view, query, pinned, meta.properties(Property), scope.digest)
-      return Result(meta, restored, Nil, outcome, reason, republish = true)
+      return Result(meta, committed, Nil, outcome, reason, republish = true)
     }
     val staged =
       if (!separate && lag.isEmpty && base == meta.lastVersion) None
@@ -256,17 +298,38 @@ private[commands] object DeltaInputRefresh {
           (written || (lag.isEmpty && provesTargetInterval(target, start, base, None))),
         s"Unproven Delta input publication for $view"
       )
-      val encoded = pending.get("cut").asText()
-      val restore = DeltaInputs.validateRecorded(spark, view, query, pinned, encoded, scope.digest)
-      val clock   = pending.get("clock").asText()
-      program.previous(Map(ClockedCdf.Property -> clock))
+      val encoded    = pending.get("cut").asText()
+      val clock      = pending.get("clock").asText()
+      val preparedAt = program.previous(Map(ClockedCdf.Property -> clock))
+      require(
+        DeltaInputs.definition(Map(Property -> encoded)) == scope.digest,
+        "Recovered Delta input definition changed"
+      )
       // A prior reclaim may have removed unwritten segments before clearing the intent.
       // Recollect from the committed vector unless our exact transaction needs finalizing.
       if (written) {
+        // An older engine could prepare an exact cut past its seed without decoding a row.
+        // Only its own transaction wrote the target, so the target must match that cut.
+        val preparedExact = DeltaInputs.unmarkedExact(encoded, winner)
+        val restored      = validate(encoded, preparedExact)()
+        if (preparedExact && program.proofQuery.isEmpty) {
+          requireStrictReads()
+          ClockedCdf.verifyBaseline(spark, DeltaInputs.expanded(query), preparedAt, restored, snapshot, base)
+        }
+        if (checkChild) {
+          requireStrictReads()
+          LatestDistinctSnapshot.requireReadableCascade(
+            StatementClockProjection.previousRows(spark, meta),
+            StatementClockProjection.previousRows(spark, meta.copy(lastVersion = base))
+          )
+        }
+        program.proofQuery.foreach { original =>
+          ClockedCdf.verifyBaseline(spark, original, preparedAt, restored, snapshot, base)
+        }
         val reason = pending.get("reason").asText()
         return result(
           meta,
-          restore(),
+          restored,
           base,
           encoded,
           clock,
@@ -282,12 +345,13 @@ private[commands] object DeltaInputRefresh {
     }
     // The Delta catalog commits the authoritative vector before its separate watermark table.
     // A retry may see that cut and its old RocksDB intent together, even after later maintenance.
+    var deferredRepair = Map.empty[String, Long]
     if (separate) {
       val behind = positions.filter { case (s, v) => !consumed.get(s).contains(v) }
       if (behind.nonEmpty || published.nonEmpty) {
-        val committed = DeltaInputs.recorded(spark, view, query, pinned, meta.properties(Property), scope.digest)
         require(committed.versions == positions, "Delta input cursor differs from the committed cut")
         committed.verify(spark)
+        proveExact
         val resume = published.flatMap { case (intent, pending) =>
           val start = pending.path("base").asLong(-1L)
           require(
@@ -301,7 +365,9 @@ private[commands] object DeltaInputRefresh {
           )
           if (start < meta.lastVersion && behind.nonEmpty) Some(pending.get("reason").asText()) else None
         }
-        CdfWatermarkCatalog.putAll(spark, view, behind)
+        if (resume.isEmpty && checkWinner.nonEmpty && pinned.versions != positions)
+          deferredRepair = behind
+        else CdfWatermarkCatalog.putAll(spark, view, behind)
         resume.foreach { reason =>
           return Result(
             meta.copy(lastVersion = base),
@@ -314,9 +380,38 @@ private[commands] object DeltaInputRefresh {
       }
     }
     val previousMicros = if (EvaluationClock.dependsOn(query)) Some(DateTimeUtils.instantToMicros(previous)) else None
-    val cut = profile.timeStep("delta_input_cut") {
-      DeltaInputs.collect(spark, meta, query, pinned, previousMicros, program, snapshot)
+    // An idle cut publishes no rows and no cursor, so it keeps an unproven legacy vector as recorded.
+    val idle = lag.isEmpty && !EvaluationClock.dependsOn(query) && pinned.versions == positions &&
+      consumed == positions && published.isEmpty
+    if (legacyExact && idle) {
+      committed.verify(spark)
+      scope.verifyRoots(spark)
+      return result(
+        meta,
+        committed,
+        base,
+        meta.properties(Property),
+        program.state(ClockedCdf.Property),
+        "no_pending_deltas",
+        None
+      )
     }
+    proveExact
+    val cut = profile.timeStep("delta_input_cut") {
+      DeltaInputs.collect(
+        spark,
+        meta,
+        query,
+        pinned,
+        previousMicros,
+        program,
+        snapshot,
+        winner,
+        checkWinner,
+        legacyExact
+      )
+    }
+    if (deferredRepair.nonEmpty) CdfWatermarkCatalog.putAll(spark, view, deferredRepair)
     val current = meta.copy(lastVersion = base)
     val clock   = program.state(ClockedCdf.Property)
     val instruction =

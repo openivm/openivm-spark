@@ -279,4 +279,60 @@ class DeltaInputPlanSpec extends IvmParitySpecBase("delta-scope") with CdfMode {
     expected.exceptAll(retained).count() shouldBe 0L
     assertMvCorrect("dip_regions", "SELECT 1 AS id")
   }
+
+  it("approves a direct view beside an unrelated view named like its backing table") {
+    val src = "dip_twin_src"
+    spark.sql(s"CREATE TABLE $src (id INT) USING DELTA")
+    sql(s"INSERT INTO $src VALUES (1)")
+    def create(name: String, columns: String) =
+      s"CREATE MATERIALIZED VIEW $name REFRESH POLICY INCREMENTAL STRICT AS SELECT $columns FROM $src $options"
+    val sibling = create("dip_twin__ivm_data", "id")
+    authorized(sibling)(spark.sql(sibling).collect())
+    inspect(create("dip_twin", "id + 1 AS id")).get("owner").asText() shouldBe "dip_twin"
+    val twin = create("dip_twin", "id")
+    authorized(twin)(spark.sql(twin).collect())
+    sql(s"INSERT INTO $src VALUES (2)")
+    Seq("dip_twin", "dip_twin__ivm_data").foreach { name =>
+      val refresh = s"REFRESH MATERIALIZED VIEW $name"
+      authorized(refresh)(spark.sql(refresh).collect())
+      assertMvCorrect(name, s"SELECT id FROM $src")
+    }
+  }
+
+  it("rejects an approval after either live file-read flag changes, then recovers under a strict approval") {
+    val src = "dip_reads_src"
+    spark.sql(s"CREATE TABLE $src (id INT) USING DELTA")
+    sql(s"INSERT INTO $src VALUES (1)")
+    def reads(missing: Boolean, corrupt: Boolean) = Map(
+      "spark.sql.files.ignoreMissingFiles" -> missing.toString,
+      "spark.sql.files.ignoreCorruptFiles" -> corrupt.toString
+    )
+    val strict  = reads(missing = false, corrupt = false)
+    val lenient = Seq(reads(missing = true, corrupt = false), reads(missing = false, corrupt = true), reads(true, true))
+    lenient.zipWithIndex.foreach { case (registered, i) =>
+      val view    = s"dip_reads_$i"
+      val refresh = s"REFRESH MATERIALIZED VIEW $view"
+      val create = s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view REFRESH POLICY INCREMENTAL STRICT AS " +
+        s"SELECT id FROM $src $options"
+      MvCommandHelper.withSessionConf(spark, registered)(authorized(create)(spark.sql(create).collect()))
+      sql(s"INSERT INTO $src VALUES (${i + 2})")
+      val name   = spark.sessionState.sqlParser.parseTableIdentifier(view)
+      def state  = (MvCatalog.lookupReadOnly(spark, name).get, mvDataVersion(view))
+      val before = state
+      Seq((refresh, registered, strict), (create, strict, registered)).foreach { case (statement, approved, sent) =>
+        val ticket = MvCommandHelper.withSessionConf(spark, approved)(bind(statement, inspect(statement)))
+        try
+          MvCommandHelper.withSessionConf(spark, sent) {
+            intercept[IllegalArgumentException](spark.sql(statement).collect()).getMessage should include(
+              "file-read settings"
+            )
+          }
+        finally DeltaInputPlan.release(spark, ticket)
+        state shouldBe before
+      }
+      authorized(create)(spark.sql(create).collect())
+      authorized(refresh)(spark.sql(refresh).collect())
+      assertMvCorrect(view, s"SELECT id FROM $src")
+    }
+  }
 }
