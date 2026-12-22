@@ -77,8 +77,8 @@ class TargetPublicationCdfSpec extends IvmParitySpecBase("target-publication") w
     "a foreign append"                          -> append,
     "an OPTIMIZE that disables the change feed" -> (optimize(_, Map("delta.enableChangeDataFeed" -> "false"))),
     "an OPTIMIZE that upgrades the protocol" -> (optimize(_, Map("delta.feature.allowColumnDefaults" -> "supported"))),
-    "an OPTIMIZE that sets log retention"    -> (optimize(_, Map("delta.logRetentionDuration" -> "interval 60 days"))),
-    "an ALTER that disables the change feed" -> (alter(_, "'delta.enableChangeDataFeed'='false'"))
+    "an OPTIMIZE that sets an unvetted property" -> (optimize(_, Map("delta.randomizeFilePrefixes" -> "true"))),
+    "an ALTER that disables the change feed"     -> (alter(_, "'delta.enableChangeDataFeed'='false'"))
   )
 
   private val maintenance: Seq[(String, DeltaLog => Unit)] = Seq(
@@ -89,7 +89,8 @@ class TargetPublicationCdfSpec extends IvmParitySpecBase("target-publication") w
       optimize(log, Map(adaptive -> "128m"), force = true)
       optimize(log, Map(adaptive -> "256m"))
     },
-    "a log retention change" -> (alter(_, "'delta.logRetentionDuration'='interval 60 days'"))
+    "a log retention change"              -> (alter(_, "'delta.logRetentionDuration'='interval 60 days'")),
+    "an OPTIMIZE that sets log retention" -> (optimize(_, Map("delta.logRetentionDuration" -> "interval 60 days")))
   )
 
   Seq("aggregate" -> "tpa", "having" -> "tph", "projection" -> "tpp").foreach { case (kind, prefix) =>
