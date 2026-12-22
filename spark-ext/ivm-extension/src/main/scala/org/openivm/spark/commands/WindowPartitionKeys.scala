@@ -1195,6 +1195,84 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         case _ => false
       })
 
+    // Like safeOwnerInput, but a lookup that is never read can also contain set
+    // operations. A rank, window or group may refuse unstable peers: never skip one.
+    private def skippableLookup(node: LogicalPlan): Boolean =
+      sources.containsKey(node) || (node match {
+        case _: Project | _: Filter | _: SubqueryAlias | _: Distinct | _: Union |
+            Join(_, _, LeftOuter | Inner, _, _) =>
+          node.expressions.forall {
+            case a: Alias => safeProbe(a.child)
+            case e        => safeProbe(e)
+          } && node.children.forall(skippableLookup)
+        case _ => false
+      })
+
+    // A group of integer MAX markers reads its input as a set. A LEFT JOIN that
+    // supplies no observed column only repeats preserved rows, so the replay can
+    // omit it. Validation and change discovery still use the complete root.
+    // Untouched nodes keep their identity: validate indexes windows by reference.
+    private def withoutUnusedLookups: LogicalPlan = {
+      var joins = 0
+      def prune(node: LogicalPlan, needed: AttributeSet): LogicalPlan = {
+        def over(child: LogicalPlan, used: AttributeSet)(rebuild: LogicalPlan => LogicalPlan): LogicalPlan = {
+          val input = prune(child, used)
+          if (input eq child) node else rebuild(input)
+        }
+        if (needed.isEmpty || sources.containsKey(node) || !needed.subsetOf(node.outputSet) || !stableInput(node)) node
+        else
+          node match {
+            case a: SubqueryAlias => over(a.child, needed)(c => a.copy(child = c))
+            case f: Filter        => over(f.child, needed ++ f.references)(c => f.copy(child = c))
+            case p: Project =>
+              val kept = p.projectList.filter(e => needed.contains(e.toAttribute))
+              over(p.child, AttributeSet(kept.flatMap(_.references)))(c => p.copy(projectList = kept, child = c))
+            case u: Union if !u.byName && !u.allowMissingCol && u.outputSet.size == u.output.size =>
+              val positions = u.output.indices.filter(i => needed.contains(u.output(i)))
+              val columns   = u.children.map(c => positions.map(c.output))
+              val arms      = u.children.zip(columns).map { case (c, cols) => prune(c, AttributeSet(cols)) }
+              if (arms.zip(u.children).forall { case (a, c) => a eq c }) u
+              else
+                u.withNewChildren(arms.zip(columns).map { case (a, cols) =>
+                  if (a.output.map(_.exprId) == cols.map(_.exprId)) a else Project(cols, a)
+                })
+            case Join(l, r, LeftOuter, Some(on), _)
+                if needed.subsetOf(l.outputSet) && safeProbe(on) && skippableLookup(r) =>
+              joins += 1
+              prune(l, needed)
+            case j @ Join(l, _, LeftOuter, _, _) =>
+              over(l, (needed ++ j.references).intersect(l.outputSet))(c => j.copy(left = c))
+            case _ => node
+          }
+      }
+      def markers(a: Aggregate): Boolean = {
+        val calls = a.aggregateExpressions.flatMap(_.collect { case e: AggregateExpression => e })
+        a.groupingExpressions.nonEmpty && a.groupingExpressions.forall(e => CdfNetChangeGrouping.lossless(e.dataType)) &&
+        calls.nonEmpty && calls.forall {
+          case AggregateExpression(Max(v), Complete, false, None, _) =>
+            v.dataType == IntegerType || v.dataType == LongType
+          case _ => false
+        }
+      }
+      def group(node: LogicalPlan): LogicalPlan = node match {
+        case _ if sources.containsKey(node) => node
+        case a: Aggregate if markers(a) =>
+          val input = prune(a.child, a.references)
+          if (input eq a.child) a else a.copy(child = input)
+        case _: Project | _: Filter | _: SubqueryAlias => node.withNewChildren(Seq(group(node.children.head)))
+        case _                                         => node
+      }
+      if (refreshType != RefreshTypeCode.WindowPartition || extrema.nonEmpty) root
+      else {
+        val pruned = group(root)
+        if (joins == 0) root
+        else {
+          profile.appendStep("window_unused_lookups_pruned", s"joins=$joins", 0L)
+          pruned
+        }
+      }
+    }
+
     // A derived lookup can invalidate its own domain while replaying (e.g.
     // a projected constant join key). Keep those proofs on the original path.
     private def directLookup(node: LogicalPlan, filters: Boolean = false): Boolean =
@@ -2747,7 +2825,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         case Some(proof) => sameKey(numberWithinOwners(proof))
         case None =>
           val (domain, identity) = ownerKeys(leading, emptyOrdinal)
-          Slice(rows(domain.keys), rows(read(root, domain, old = false)), identity)
+          Slice(rows(domain.keys), rows(read(withoutUnusedLookups, domain, old = false)), identity)
       }
       require(UnionRepairKeys.matches(slice.keys, slice.current, target), "Window output schema changed")
       slice

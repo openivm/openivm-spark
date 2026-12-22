@@ -1279,6 +1279,64 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     check()
   }
 
+  it("omits unread outer lookups below integer MAX markers but keeps observed, counted and ranked ones") {
+    sql("CREATE TABLE sw_unread_events(p INT, kind STRING, day INT, amount INT) USING DELTA")
+    sql("CREATE TABLE sw_unread_notes_a(p INT, tag INT) USING DELTA")
+    sql("CREATE TABLE sw_unread_notes_b(p INT, tag INT) USING DELTA")
+    sql("CREATE TABLE sw_unread_tags(tag INT, label STRING) USING DELTA")
+    sql(
+      "INSERT INTO sw_unread_events VALUES (1,'x',1,5),(1,'x',2,5),(2,'x',1,0),(2,'y',1,7),(3,'x',1,5),(NULL,'x',1,5)"
+    )
+    sql("INSERT INTO sw_unread_notes_a VALUES (1,1),(1,3),(2,2)")
+    sql("INSERT INTO sw_unread_notes_b VALUES (1,2),(3,1)")
+    sql("INSERT INTO sw_unread_tags VALUES (1,'a'),(1,'b')")
+    def query(
+        fold: String = "MAX",
+        marker: String = "1",
+        filter: String = "",
+        notes: String = "(SELECT * FROM sw_unread_notes_a UNION ALL SELECT * FROM sw_unread_notes_b)"
+    ) = s"""WITH notes AS (
+      | SELECT n.p,n.tag,t.label FROM $notes n LEFT JOIN sw_unread_tags t ON n.tag=t.tag
+      |), joined AS (
+      | SELECT a.p,a.kind,a.day,a.amount,b.day AS earlier,n.label
+      | FROM sw_unread_events a
+      | LEFT JOIN sw_unread_events b ON a.p=b.p AND a.kind=b.kind AND b.day<a.day
+      | LEFT JOIN notes n ON a.p=n.p
+      |), present AS (
+      | SELECT p,kind,day,COUNT(*) OVER (PARTITION BY p,kind,day) AS n FROM sw_unread_events
+      |), marks AS (
+      | SELECT p,kind,day,$marker AS positive,0 AS present FROM joined WHERE amount>0 $filter
+      | UNION ALL
+      | SELECT p,kind,day,0 AS positive,1 AS present FROM present WHERE n>0
+      |)
+      |SELECT p,kind,day,$fold(positive) AS positive,MAX(present) AS present FROM marks GROUP BY p,kind,day""".stripMargin
+    val ranked = """(SELECT p,tag FROM (
+      | SELECT p,tag,ROW_NUMBER() OVER (PARTITION BY p ORDER BY tag) AS rn FROM sw_unread_notes_a
+      |) r WHERE rn=1)""".stripMargin
+    val unread = query()
+    // Only the first view may omit both lookups. An observed or ranked note stays
+    // while the self lookup goes, and a SUM needs every repeated row.
+    val views = Seq(
+      ("sw_unread_max", unread, Some("joins=2")),
+      ("sw_unread_marker", query(marker = "CASE WHEN label IS NULL THEN 0 ELSE 1 END"), Some("joins=1")),
+      ("sw_unread_filter", query(filter = "AND label IS NULL"), Some("joins=1")),
+      ("sw_unread_ranked", query(notes = ranked), Some("joins=1")),
+      ("sw_unread_sum", query(fold = "SUM"), None)
+    )
+    views.foreach { case (view, q, _) => sql(s"CREATE MATERIALIZED VIEW $view $strict AS $q") }
+    def check(change: String): Unit = {
+      sql(change)
+      views.foreach { case (view, q, _) => refresh(view, q, "p=3", limit = 40L) }
+    }
+    check("INSERT INTO sw_unread_events VALUES (1,'x',3,5),(2,'x',1,4),(NULL,'x',2,1)")
+    check("INSERT INTO sw_unread_notes_a VALUES (2,1)")
+    check("DELETE FROM sw_unread_events WHERE p=1 AND day=1")
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.stepName == "window_unused_lookups_pruned")
+    views.foreach { case (view, _, expected) =>
+      withClue(view)(steps.filter(_.viewName.endsWith(view)).map(_.detail).toSet shouldBe expected.toSet)
+    }
+  }
+
   it("cancels unused changes across a shared window source but retains filters, distinct keys and aggregates") {
     sql("CREATE TABLE sw_shared_items (k INT, v INT, tag STRING, visible BOOLEAN, stamp INT) USING DELTA")
     sql("INSERT INTO sw_shared_items VALUES (1,5,'a',true,1),(1,5,'b',true,1),(2,6,'c',true,1)")
