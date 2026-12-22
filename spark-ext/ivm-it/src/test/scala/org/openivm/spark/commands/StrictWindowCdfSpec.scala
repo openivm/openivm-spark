@@ -145,7 +145,7 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
                  |  FROM choices WHERE choice=1
                  |)
                  |SELECT a.op, p.op latest FROM attempts a LEFT JOIN paired p ON p.owner=a.op AND p.pos=1""".stripMargin
-    val view = "sw_routed"
+    val view = "sw_routed_inner"
     sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
     // A later attempt takes the last event from owner 1. A newer revision
     // moves a different event across the null-safe join edge.
