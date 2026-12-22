@@ -31,6 +31,7 @@ import org.apache.spark.sql.catalyst.expressions.WindowExpression
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
+  Distinct,
   Filter,
   Generate,
   GlobalLimit,
@@ -39,10 +40,12 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   LogicalPlan,
   MergeIntoTable,
   Offset,
+  Project,
   Sort,
   SubqueryAlias,
   Tail,
-  View
+  View,
+  WithCTE
 }
 import org.apache.spark.sql.execution.command.LeafRunnableCommand
 import org.apache.spark.sql.execution.datasources.LogicalRelation
@@ -3068,7 +3071,9 @@ private[commands] object MvCommandHelper {
       markers.resetSeen()
       try {
         val restored = markers.restore(translated)
-        markers.requireAllSeen(excludePublicationHaving = compiled.refreshType == RefreshTypeCode.AggregateHaving)
+        markers.requireAllSeen(
+          excludePublicationHaving = publishesHaving(compiled.refreshType, bridge.hasPublicationHaving)
+        )
         OpenIvmCompiler.reattachBareInitialLoadSources(restored, request)
       } finally markers.resetSeen()
     }
@@ -3122,7 +3127,7 @@ private[commands] object MvCommandHelper {
 
   /** Sibling Delta table name for a materialized view whose user-facing object
     * is a Spark VIEW. The data table stores the complete incremental state: all
-    * groups for AGGREGATE_HAVING and the unlimited inner result for Top-K.
+    * groups before HAVING and the unlimited inner result for Top-K.
     *
     * Convention: `<table>__ivm_data` in the same database. Stays in lock-step
     * between CREATE / REFRESH / DROP so the three commands address the same
@@ -3130,6 +3135,45 @@ private[commands] object MvCommandHelper {
     */
   def dataTableId(id: TableIdentifier): TableIdentifier =
     id.copy(table = id.table + "__ivm_data")
+
+  def publishesHaving(refreshType: Int, groupHaving: => Boolean): Boolean =
+    refreshType == RefreshTypeCode.AggregateHaving ||
+      (refreshType == RefreshTypeCode.GroupRecompute && groupHaving)
+
+  def publicationHavingPredicate(
+      spark: SparkSession,
+      refreshType: Int,
+      bridge: => SparkExpressionPrepass.Prepared,
+      analyzed: LogicalPlan,
+      sparkInitialLoadSql: => String
+  ): Option[String] = {
+    if (!publishesHaving(refreshType, bridge.hasPublicationHaving)) return None
+    if (refreshType == RefreshTypeCode.AggregateHaving) return extractHavingPredicateSql(analyzed)
+
+    // GROUP_RECOMPUTE also backs queries without HAVING. Only the outer clause is
+    // stripped by the compiler; never lift a filter from a CTE or nested aggregate.
+    def outer(plan: LogicalPlan): Expression = plan match {
+      case Filter(condition, _: Aggregate) => SparkExpressionCompat.normalizeHavingCondition(condition)
+      case w: WithCTE                      => outer(w.plan)
+      case s: Sort                         => outer(s.child)
+      case d: Distinct                     => outer(d.child)
+      case l: GlobalLimit                  => outer(l.child)
+      case l: LocalLimit                   => outer(l.child)
+      case o: Offset                       => outer(o.child)
+      case p: Project                      => outer(p.child)
+      case _ => throw new IllegalArgumentException("Cannot bind GROUP_RECOMPUTE HAVING to the outer aggregate")
+    }
+    val condition = outer(analyzed)
+    require(
+      condition.references.subsetOf(analyzed.outputSet) && !SubqueryExpression.hasSubquery(condition),
+      "GROUP_RECOMPUTE HAVING must reference only projected aggregate outputs"
+    )
+    val predicate = condition.transform { case a: Attribute => a.withQualifier(Nil) }.sql
+    // Resolve the rendered filter against the actual backing schema before any write.
+    val preview = spark.sql(s"SELECT * FROM ($sparkInitialLoadSql) __openivm_having_preview WHERE ($predicate)")
+    require(havingPredicateIsSafe(predicate, preview.schema.fieldNames.toSet), "Unsafe GROUP_RECOMPUTE HAVING")
+    Some(predicate)
+  }
 
   /** Extract the HAVING predicate from an analyzed plan as a Spark-SQL string,
     * with each aggregate function reference rewritten to the SELECT-list alias
@@ -4073,7 +4117,7 @@ case class CreateMaterializedViewCommand(
     val clocked =
       if (sourceRules.nonEmpty) Some(DeltaInputs.program(spark, originalQueryText, analyzed, qualNames))
       else clockedCdf
-    val compiled = if (clocked.isDefined) {
+    val compiled: CompiledRefresh = if (clocked.isDefined) {
       authoritativeClassification = clocked.map(_.classification)
       clocked.get.compiled
     } else if (forceFull) {
@@ -4203,14 +4247,8 @@ case class CreateMaterializedViewCommand(
       sparkInitialLoadSql,
       analyzed.output.map(_.name)
     )
-    // For AGGREGATE_HAVING (type 4) we need to extract the HAVING predicate up
-    // front so we can build the user-facing VIEW that filters the data table.
-    // If extraction fails (e.g. HAVING references a hidden aggregate not in
-    // SELECT), demote to FULL_REFRESH — never silently drop the predicate.
     val rawHavingPred: Option[String] =
-      if (compiled.refreshType == RefreshTypeCode.AggregateHaving)
-        extractHavingPredicateSql(analyzed)
-      else None
+      publicationHavingPredicate(spark, compiled.refreshType, expressionBridge, analyzed, sparkInitialLoadSql)
     // MV-over-MV chains: enumerate every upstream source that resolves to a
     // tracked materialized view, capturing the upstream's effective refresh
     // type so the demotion rule below can be capability-driven (not blanket).
@@ -4416,12 +4454,9 @@ case class CreateMaterializedViewCommand(
           !physical.name.equalsIgnoreCase(logical.name) || physical.dataType != logical.dataType
         }
 
-    // AGGREGATE_HAVING split: the data table stores ALL groups (so a group
-    // whose aggregate later crosses the threshold can be re-promoted by an
-    // incremental MERGE), and the user-facing object is a Spark VIEW that
-    // applies the HAVING predicate at read time. Mirrors openivm's
-    // `openivm_data_<v>` + user-facing VIEW pattern in `CompileAggregateGroups`.
-    val isHavingViewIncremental = effectiveRefreshType == RefreshTypeCode.AggregateHaving
+    // Keep every group in the backing table; the public view applies HAVING at read time.
+    val havingPred              = rawHavingPred.filter(_ => effectiveRefreshType != RefreshTypeCode.FullRefresh)
+    val isHavingViewIncremental = havingPred.nonEmpty
     val topKViewSuffix =
       if (effectiveRefreshType != RefreshTypeCode.FullRefresh && effectiveRefreshType != RefreshTypeCode.Static)
         topKViewSpec.suffixSql
@@ -4455,7 +4490,6 @@ case class CreateMaterializedViewCommand(
       if (dataIdent == name) location else mvLocation(spark, replacementIdent(dataIdent))
     if (replaced.isEmpty && usesBackingDataTable && spark.catalog.tableExists(sqlIdent(name)))
       throw new AnalysisException("TABLE_OR_VIEW_ALREADY_EXISTS", Map("relationName" -> sqlIdent(name)))
-    val havingPred: Option[String] = if (isHavingViewIncremental) rawHavingPred else None
 
     // Persist internal metadata alongside any user-provided properties.
     val baseProps  = if (forceFull) Map.empty[String, String] else Map("_ivm_group_keys" -> groupKeys.mkString(","))
@@ -8506,8 +8540,9 @@ case class RefreshMaterializedViewCommand(
               val restored = bridge.markers.restore(
                 org.openivm.spark.compiler.LptsSparkDialect.translate(compiled.initialLoadSql)
               )
-              bridge.markers.requireAllSeen(excludePublicationHaving =
-                meta.refreshType == RefreshTypeCode.AggregateHaving
+              bridge.markers.requireAllSeen(
+                excludePublicationHaving =
+                  publishesHaving(meta.refreshType, meta.properties.contains("_ivm_having_pred"))
               )
               val bound        = OpenIvmCompiler.reattachBareInitialLoadSources(restored, compileRequest)
               val resultSchema = spark.sql(bound).schema
@@ -10719,7 +10754,7 @@ case class RefreshMaterializedViewCommand(
             }
           }
           expressionBridge.markers.requireAllSeen(excludePublicationHaving =
-            meta.refreshType == RefreshTypeCode.AggregateHaving
+            publishesHaving(meta.refreshType, meta.properties.contains("_ivm_having_pred"))
           )
           var literalPruneApplied = false
           val rewrittenLiteral =
