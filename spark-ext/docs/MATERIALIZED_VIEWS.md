@@ -705,6 +705,8 @@ retry the DML. The existing reconciliation path can recover unrecorded commits.
 When `spark.openivm.managedTablesRoot` is set, initial CREATE data writes use the
 logical qualified target identifier plus LOCATION, not a `delta.<path>` CTAS
 identifier. This keeps Fabric auto-discovery in the target's real namespace.
+An absolute local root and its `file:/` or `file:///` URI spellings identify the
+same managed parents for CREATE locks and the child's direct dependency map.
 Non-managed deployments retain concurrent path CTAS. Ownership, table identity,
 precommit cleanup, committed-path reuse and subsequent registration are unchanged.
 

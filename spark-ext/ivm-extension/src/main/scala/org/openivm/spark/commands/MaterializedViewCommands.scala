@@ -2,6 +2,7 @@ package org.openivm.spark.commands
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import io.delta.tables.DeltaTable
+import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
 import org.apache.spark.SparkContext
 import org.apache.spark.sql.{AnalysisException, DataFrame, Row, SparkSession}
@@ -109,6 +110,7 @@ import org.openivm.spark.telemetry.{
 }
 import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
 
+import java.net.URI
 import java.sql.Timestamp
 import java.util.{Collections, LinkedHashMap, UUID}
 import java.util.concurrent.{CompletableFuture, ConcurrentHashMap, TimeUnit}
@@ -1905,6 +1907,13 @@ private[commands] object MvCommandHelper {
     */
   private[commands] def deltaPathLockKey(path: String): String = s"delta-path:$path"
 
+  // Hadoop qualification can yield file:///x while DeltaLog reports file:/x.
+  // Compare URIs for pruning, but keep DeltaLog's spelling for locks and persisted identities.
+  private def qualifiedBackingUri(mv: MvMetadata, conf: Configuration): URI = {
+    val path = new Path(mv.location)
+    URI.create(normalizeDeltaPath(path.getFileSystem(conf).makeQualified(path)))
+  }
+
   /** Lock keys of the materialized-view Delta tables `plan` reads, the only tables a redefinition retires. A V2
     * relation whose Delta table is unknown could read any materialized view's table, so it takes the key of every one.
     */
@@ -1920,15 +1929,11 @@ private[commands] object MvCommandHelper {
       case Some(paths) if paths.isEmpty => Set.empty[String]
       case Some(paths) =>
         lazy val hconf = spark.sessionState.newHadoopConf()
-        catalog
-          .flatMap { mv =>
-            try {
-              val path = new Path(mv.location)
-              Some(normalizeDeltaPath(path.getFileSystem(hconf).makeQualified(path)))
-            } catch { case NonFatal(_) => mvBackingIdentity(spark, mv).map(_._1) }
-          }
-          .filter(paths.contains)
-          .toSet
+        val managed = catalog.flatMap { mv =>
+          try Some(qualifiedBackingUri(mv, hconf))
+          catch { case NonFatal(_) => mvBackingIdentity(spark, mv).map(id => URI.create(id._1)) }
+        }.toSet
+        paths.filter(path => managed.contains(URI.create(path)))
       case None => catalog.flatMap(mvBackingIdentity(spark, _)).map(_._1).toSet
     }).map(deltaPathLockKey)
 
@@ -1968,13 +1973,12 @@ private[commands] object MvCommandHelper {
       }
     val candidates  = managed.filter(candidate => metaName(candidate.name) != selfMeta)
     val sourcePaths = analyzed.map(analyzedDeltaPaths)
+    val sourceUris  = sourcePaths.map(_.map(URI.create))
     lazy val hconf  = spark.sessionState.newHadoopConf()
     val relevant = candidates.filter { candidate =>
-      sourcePaths.forall { paths =>
-        try {
-          val path = new Path(candidate.location)
-          paths.contains(normalizeDeltaPath(path.getFileSystem(hconf).makeQualified(path)))
-        } catch { case NonFatal(_) => true } // An unproved path must not be pruned.
+      sourceUris.forall { paths =>
+        try paths.contains(qualifiedBackingUri(candidate, hconf))
+        catch { case NonFatal(_) => true } // An unproved path must not be pruned.
       }
     }
     def index(mvs: Seq[MvMetadata]): Map[(String, String), Seq[MvMetadata]] =
