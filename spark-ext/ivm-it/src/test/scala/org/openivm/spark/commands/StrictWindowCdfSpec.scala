@@ -636,6 +636,12 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     refresh("sw_marked_excluded", marked, "k='stable'")
     sql("INSERT INTO sw_markers VALUES ('b',1)")
     refresh("sw_marked_excluded", marked, "k<>'b'")
+    // Only the raw key distinguishes " A " from "a". The normalized
+    // spelling is redundant, and a one-key replacement must leave "a" intact.
+    sql("INSERT INTO sw_devices_log VALUES (' A ',6), (NULL,7)")
+    refresh("sw_any_excluded", any, "k='a' OR k='stable'")
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("sw_any_excluded"))
+    steps.exists(_.stepName == "window_slice_replace") shouldBe true
   }
 
   it("uses extra membership witnesses only to find owners across shared ranked groups") {

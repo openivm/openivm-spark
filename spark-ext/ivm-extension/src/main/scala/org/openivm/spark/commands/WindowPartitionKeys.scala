@@ -2365,6 +2365,30 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       joinedOwner.nonEmpty && j.joinType == Inner && j.left.exists(_.isInstanceOf[Window]) &&
         j.right.exists(_.isInstanceOf[Aggregate]) && !j.right.exists(_.isInstanceOf[Window])
 
+    // Normalized and raw spellings of the same key can both be exposed
+    // by a view. Keep the unmodified attribute when it determines the
+    // complete tuple. A computed key alone cannot be inverted this way.
+    private def rawOwner(fields: Seq[Attribute]): Option[Attribute] = {
+      def single(node: LogicalPlan, terms: Terms): Option[Attribute] = {
+        val raw = terms.indexWhere {
+          case a: Attribute if CdfNetChangeGrouping.lossless(a.dataType) =>
+            terms.forall(t => t.deterministic && safeProbe(t) && functionOf(t, Seq(a)))
+          case _ => false
+        }
+        if (raw >= 0) Some(fields(raw))
+        else if (sources.containsKey(node)) None
+        else
+          node match {
+            case p: Project if p.outputSet.size == p.output.size =>
+              single(p.child, terms.map(through(_, p.output, p.projectList)))
+            case _: SubqueryAlias | _: Filter | _: Sort | _: Distinct => single(node.children.head, terms)
+            case _                                                    => None
+          }
+      }
+      if (refreshType == RefreshTypeCode.WindowPartition && fields.size > 1) single(root, fields)
+      else None
+    }
+
     private lazy val validateRoot: Unit = validate(root, root.outputSet)
 
     private def ownerKeys(leading: Option[String], emptyOrdinal: => Boolean): (Domain, Seq[String]) = {
@@ -2414,7 +2438,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           // images to derive its domain, never the outer filter on the result.
           localKeys.filter(a => joinedOwner.contains(a.name) && owner(root, a, allowPeer = false, inherited = true))
         } else Nil
-      val fields =
+      val selected =
         if (primary.nonEmpty) primary
         // A literal arm label narrows a real key. Never key a repair on labels alone.
         else if (windowUnion && inherited.nonEmpty)
@@ -2423,6 +2447,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         else if (peers.nonEmpty) peers
         else if (localKeys.nonEmpty) localKeys
         else candidates.filter(owner(root, _, allowPeer = true))
+      val fields = rawOwner(selected).fold(selected)(Seq(_))
       prove(fields.nonEmpty, "No stored window owner")
       val preserved = leading.flatMap(_ => preservedPrefix(root, fields)).filter(_ => emptyOrdinal)
       val affectedKeys = preserved match {
