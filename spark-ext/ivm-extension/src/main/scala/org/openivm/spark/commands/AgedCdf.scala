@@ -79,10 +79,12 @@ private[commands] final class AgedCdf {
       readsPrior: Boolean
   ): Option[AgedCdf.Feed] = {
     val first = batch.startVersionExclusive + 1L
-    if (
-      !CollectedChangeFeed.pastRetention(end, first) &&
-      !(readsPrior && CollectedChangeFeed.pastRetention(end, batch.startVersionExclusive))
-    ) return None
+    // Log cleanup can remove the commits that rebuild a version while later ones remain. Only the collected
+    // feed can then read the range, as after the version's retention (#313).
+    def aged(version: Long): Boolean =
+      try CollectedChangeFeed.pastRetention(end, version)
+      catch { case NonFatal(missing) if CdfChangeAvailability.isChangeDataUnavailable(missing) => true }
+    if (!aged(first) && !(readsPrior && aged(batch.startVersionExclusive))) return None
     val name  = batch.baseTable
     val input = source
     val plan  = input.queryExecution.analyzed

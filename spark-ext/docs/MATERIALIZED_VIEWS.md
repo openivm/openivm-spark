@@ -104,7 +104,9 @@ that version, such as a join, a window or a child of a view with a backing
 table, then reads them at the newest readable version that only commits
 changing no rows, metadata or protocol separate from it, and stays
 incremental. Without such a version, that missing version is required
-history as above.
+history as above. On Delta 3.2, log cleanup can also keep commits that no
+remaining checkpoint rebuilds; their change rows are then read from the
+collected snapshot, as after `delta.deletedFileRetentionDuration`.
 If `VACUUM` removes a required file while the aged feed is being staged,
 the attempt fails without changing the view or consuming the range under
 either policy. Retry under `AUTO` to recover. Once staged, the change rows
@@ -468,9 +470,12 @@ and signed feed stay intact. Missing required data, change files or
 deletion vectors still stop refresh before staging when they cannot be
 proved redundant; pruned files are not required.
 
-If a required change-history file has expired, `AUTO` may rebaseline from
-the captured source snapshots only for tracked, unmanaged, unskipped inputs
-with no range state, winner or exact-input proof, or unverified pending
+If a required change-history file has expired, including a commit that
+Delta's log cleanup removed once it was older than the input's
+`delta.logRetentionDuration` (30 days by default) and the view had not read
+it, `AUTO` may rebaseline from the captured source snapshots only for
+tracked, unmanaged, unskipped inputs with no range state, winner or
+exact-input proof, or unverified pending
 write. An interrupted clocked lookup can be superseded only if the target
 is still at the committed version, the intent matches that table, input
 vector and clock, and the transaction has not been applied. A different

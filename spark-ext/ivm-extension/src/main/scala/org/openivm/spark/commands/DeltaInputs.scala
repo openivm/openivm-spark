@@ -34,6 +34,22 @@ private[commands] object DeltaInputs {
     initCause(cause)
   }
 
+  /** History of an input that Delta's log cleanup removed while the view still needed it (#313). */
+  private final class CleanedInputHistory(read: Long, earliest: Long, cause: Throwable)
+      extends FileNotFoundException(
+        s"Delta's log cleanup removed the input's commits before version $earliest, but the view last read " +
+          s"version $read"
+      ) {
+    initCause(cause)
+  }
+
+  // Name the removed history, not Delta's streaming advice about checkpoint locations and failOnDataLoss.
+  private def cleanedHistory(log: DeltaLog, read: Long, cause: Throwable): Throwable =
+    Try(log.getChanges(0L, failOnDataLoss = false).map(_._1).take(1).toList).toOption.flatMap(_.headOption) match {
+      case Some(earliest) if earliest > read => new CleanedInputHistory(read, earliest, cause)
+      case _                                 => cause
+    }
+
   private final case class MissingHistory(
       view: String,
       source: String,
@@ -46,6 +62,9 @@ private[commands] object DeltaInputs {
     private val remedy =
       if (CdfChangeAvailability.isRetentionRefusal(detail))
         "Raise the input's delta.deletedFileRetentionDuration above the interval between refreshes and retry."
+      else if (cause.isInstanceOf[CleanedInputHistory])
+        "Raise the input's delta.logRetentionDuration above the interval between refreshes so that log cleanup " +
+          "keeps the history a refresh reads."
       else "Restore the required Delta history and retry."
     def failure(recovery: String): FileNotFoundException = new MissingDeltaInputHistoryException(
       s"Delta input history is unavailable for materialized view '$view', input '$source', mode '$mode', " +
@@ -908,14 +927,16 @@ private[commands] object DeltaInputs {
                 p.rule.read
               )
             } catch {
-              case missing: FileNotFoundException =>
+              // Log cleanup removes commit files the subscription has not read; Delta's change reader then reports a
+              // data loss instead of a missing file (#313).
+              case NonFatal(missing) if CdfChangeAvailability.isChangeDataUnavailable(missing) =>
                 throw MissingHistory(
                   view,
                   b.baseTable,
                   policy.mode,
                   b.startVersionExclusive,
                   b.endVersionInclusive,
-                  missing
+                  cleanedHistory(logs(b.baseTable), b.startVersionExclusive, missing)
                 )
             }
           b.baseTable -> change
