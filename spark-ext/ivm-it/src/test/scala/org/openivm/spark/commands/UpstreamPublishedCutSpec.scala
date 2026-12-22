@@ -4,12 +4,14 @@ import scala.util.Try
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.openivm.spark.common.{CdfWatermarkCatalog, MvCatalog, MvMetadata}
+import org.apache.spark.sql.delta.DeltaLog
+import org.openivm.spark.common.{CdfWatermarkCatalog, ChangeWatermark, MvCatalog, MvMetadata, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** A dependent may read its upstream view only at the upstream's published cut. */
 class UpstreamPublishedCutSpec extends IvmParitySpecBase("upstream-published-cut") with CdfMode {
-  private var external: SparkSession = _
+  override protected def extraSparkConf: Map[String, String] = Map("spark.openivm.profile.refresh" -> "true")
+  private var external: SparkSession                         = _
 
   override def beforeAll(): Unit = {
     super.beforeAll()
@@ -100,13 +102,70 @@ class UpstreamPublishedCutSpec extends IvmParitySpecBase("upstream-published-cut
     raceAfterGate("upc_r", restoreAfterCollect = true)
   }
 
+  it("joins a quiet upstream lookup at its collected cut when it changes after collection") {
+    sql("CREATE TABLE upc_j_fact_raw(k INT, v INT) USING DELTA")
+    sql("CREATE TABLE upc_j_lookup_raw(k INT, label STRING) USING DELTA")
+    sql("INSERT INTO upc_j_fact_raw VALUES (1,10)")
+    sql("INSERT INTO upc_j_lookup_raw VALUES (1,'one')")
+    sql("CREATE MATERIALIZED VIEW upc_j_fact REFRESH POLICY AUTO AS SELECT k, v FROM upc_j_fact_raw")
+    sql("CREATE MATERIALIZED VIEW upc_j_lookup REFRESH POLICY AUTO AS SELECT k, label FROM upc_j_lookup_raw")
+    val body = "SELECT f.k, f.v, d.label FROM upc_j_fact f JOIN upc_j_lookup d ON f.k=d.k"
+    sql(s"CREATE MATERIALIZED VIEW upc_j_mv REFRESH POLICY AUTO AS $body")
+    val costs = Map(RecomputeDiff.ProgramMsProperty -> "50000@1", RecomputeDiff.LoadMsProperty -> "1")
+    MvCatalog.upsert(spark, meta("upc_j_mv").copy(properties = meta("upc_j_mv").properties ++ costs))
+    val lookup    = meta("upc_j_lookup")
+    val source    = meta("upc_j_mv").sourceTables.find(_.endsWith("upc_j_lookup")).get
+    def lookupCut = meta("upc_j_mv").changeWatermarks.get(source)
+    assert(lookupCut.contains(ChangeWatermark.DeltaVersion(lookup.lastVersion)))
+    sql("UPDATE upc_j_fact_raw SET v=20 WHERE k=1")
+    refreshMv("upc_j_fact")
+    val fact = meta("upc_j_fact")
+
+    def steps    = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("upc_j_mv")).map(_.stepName)
+    val measured = steps.count(_ == "recompute_diff_measured")
+    CommandConcurrencyInjection.withAfterRefreshCollect(
+      external.sql("SELECT 1 AS k, 'late' AS label").write.format("delta").mode("append").save(lookup.location)
+    )(refreshMv("upc_j_mv"))
+    assert(steps.count(_ == "recompute_diff_measured") == measured + 1)
+    assertMvCorrect(
+      "upc_j_mv",
+      s"SELECT f.k, f.v, d.label FROM delta.`${fact.location}` VERSION AS OF ${fact.lastVersion} f " +
+        s"JOIN delta.`${lookup.location}` VERSION AS OF ${lookup.lastVersion} d ON f.k=d.k"
+    )
+    assert(lookupCut.contains(ChangeWatermark.DeltaVersion(lookup.lastVersion)))
+
+    val before  = meta("upc_j_mv")
+    val refused = Try(refreshMv("upc_j_mv"))
+    assert(refused.failed.toOption.exists(_.getMessage.contains("unpublished changes")), refused)
+    assert(
+      meta("upc_j_mv").lastVersion == before.lastVersion && meta("upc_j_mv").changeWatermarks == before.changeWatermarks
+    )
+    // The lookup removes the foreign row it never published: a net-zero repair for the view.
+    val settled = DeltaLog.forTable(spark, before.location).update().version
+    refreshMv("upc_j_lookup")
+    assert(spark.table("upc_j_lookup").where("label='late'").count() == 0L)
+    refreshMv("upc_j_mv")
+    assertMvCorrect("upc_j_mv", body)
+    assert(lookupCut.contains(ChangeWatermark.DeltaVersion(meta("upc_j_lookup").lastVersion)))
+    val end = DeltaLog.forTable(spark, before.location).update().version
+    assert(
+      end == settled || spark.read
+        .format("delta")
+        .option("readChangeFeed", "true")
+        .option("startingVersion", settled + 1L)
+        .load(before.location)
+        .count() == 0L,
+      "a net-zero upstream repair changed the view"
+    )
+  }
+
   it("reads an upstream compacted after its published cut") {
     val (up, dep, expected) = chain("upc_o")
     sql("INSERT INTO upc_o_src VALUES (1,12),(5,50)")
     refreshMv(up)
     sql(s"OPTIMIZE delta.`${meta(up).location}`")
     assert(
-      org.apache.spark.sql.delta.DeltaLog.forTable(spark, meta(up).location).update().version > meta(up).lastVersion
+      DeltaLog.forTable(spark, meta(up).location).update().version > meta(up).lastVersion
     )
     refreshMv(dep)
     assertMvCorrect(dep, expected)
