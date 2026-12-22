@@ -488,6 +488,46 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     refresh("sw_missing", byKey, "id=3")
   }
 
+  it("keeps every changed owner but does not expand a shared zero total to unrelated members") {
+    sql("CREATE TABLE sw_count_a(id INT,team STRING,rev INT) USING DELTA")
+    sql("CREATE TABLE sw_count_b(id INT,team STRING,rev INT) USING DELTA")
+    sql("INSERT INTO sw_count_a VALUES (1,'private',1),(2,'shared',2),(3,'shared',3),(4,NULL,4)")
+    sql("INSERT INTO sw_count_b SELECT CAST(id AS INT),'private',1 FROM range(10,40)")
+    val members = """WITH items AS (
+      | SELECT id,team,rev FROM sw_count_a
+      | UNION SELECT id,team,rev FROM sw_count_b
+      |), ranked AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY id,team ORDER BY rev DESC) rn FROM items
+      |), members AS (
+      | SELECT id,team,rev FROM ranked WHERE rn=1
+      |)""".stripMargin
+    val score = "SUM(CASE WHEN upper(team)='PRIVATE' THEN 0 ELSE 1 END)"
+    def joined(filter: String) = s"""totals AS (
+      | SELECT team,$score n FROM members $filter GROUP BY team
+      |), scored AS (
+      | SELECT a.id,a.team,a.rev,t.n FROM members a LEFT JOIN totals t ON a.team=t.team
+      |)""".stripMargin
+    def query(body: String) = s"""$members, $body, choice AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY id ORDER BY rev DESC,team) pos FROM scored
+      |)
+      |SELECT id,team,rev,n FROM choice WHERE pos=1""".stripMargin
+    val counts   = query(joined(""))
+    val window   = query(s"scored AS (SELECT id,team,rev,$score OVER(PARTITION BY team) n FROM members)")
+    val filtered = query(joined("WHERE rev>5"))
+    sql(s"CREATE MATERIALIZED VIEW sw_count_lookup $strict AS $counts")
+    sql(s"CREATE MATERIALIZED VIEW sw_count_window $strict AS $window")
+    sql(s"CREATE MATERIALIZED VIEW sw_count_filter $strict AS $filtered")
+    sql("INSERT INTO sw_count_a VALUES (1,'private',8)")
+    refresh("sw_count_lookup", counts, "id<>1")
+    refresh("sw_count_window", window, "id<>1")
+    // The filter admits the first contributor. Every private group member
+    // must now see zero in place of a missing total.
+    refresh("sw_count_filter", filtered, "id IN (2,3,4)", limit = 40)
+    sql("UPDATE sw_count_a SET team='shared' WHERE rev=8")
+    refresh("sw_count_lookup", counts, "id>3")
+    refresh("sw_count_window", window, "id>3")
+  }
+
   it("finds old rooms and surviving winners when membership changes below a rank") {
     sql("CREATE TABLE sw_meter_hosts(id INT,room INT,version_id INT) USING DELTA")
     sql("CREATE TABLE sw_meter_history(meter INT,room INT,rev INT) USING DELTA")

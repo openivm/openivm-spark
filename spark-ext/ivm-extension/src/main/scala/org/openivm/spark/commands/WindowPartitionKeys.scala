@@ -321,15 +321,19 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       profile: RefreshProfile = RefreshProfile.NoOp,
       joinedOwner: Option[String] = None
   ) {
-    val kind: String         = WindowPartitionKeys.kind(refreshType)
-    private val groupedInput = refreshType == RefreshTypeCode.GroupRecompute && cut.hasLogicalInputs
-    private val sources      = new java.util.IdentityHashMap[LogicalPlan, String]()
+    val kind: String          = WindowPartitionKeys.kind(refreshType)
+    private val groupedInput  = refreshType == RefreshTypeCode.GroupRecompute && cut.hasLogicalInputs
+    private val sources       = new java.util.IdentityHashMap[LogicalPlan, String]()
+    private val reducedGroups = new java.util.IdentityHashMap[LogicalPlan, Aggregate]()
     private val bound =
       cut.bind(spark, query, (leaf, s) => sources.put(leaf, s.name), pinSmallInputs = true).transformUp {
         case a: Aggregate
             if refreshType == RefreshTypeCode.WindowPartition && a.groupingExpressions.nonEmpty && a.child
               .exists(_.isInstanceOf[Window]) =>
-          partitionSet(a).getOrElse(a)
+          partitionSet(a).fold[LogicalPlan](a) { reduced =>
+            reducedGroups.put(reduced, a)
+            reduced
+          }
         case j @ Join(_, r, LeftAnti | LeftSemi, Some(on), _)
             if refreshType == RefreshTypeCode.WindowPartition && rowLocalPrefix(r) =>
           val membership =
@@ -1355,9 +1359,80 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       if (test.isEmpty) node else select(node, test).getOrElse(node)
     }
 
+    // A SUM computed from its grouping key alone is zero for every
+    // nonempty group that takes this branch. Retain SQL UNKNOWN as well
+    // as false. Never infer the sign or identity of a floating result.
+    private def zeroTotal(input: Expression, key: Attribute, output: Attribute): Option[Expression] = {
+      def zero(e: Expression): Boolean = e match {
+        case c: Cast                      => (c.dataType == IntegerType || c.dataType == LongType) && zero(c.child)
+        case Literal(n: Int, IntegerType) => n == 0
+        case Literal(n: Long, LongType)   => n == 0L
+        case _                            => false
+      }
+      input match {
+        case CaseWhen(Seq((cond, value)), _)
+            if zero(value) && cond.references == AttributeSet(Seq(key)) &&
+              safeProbe(cond) && CdfNetChangeGrouping.lossless(key.dataType) =>
+          Some(EqualNullSafe(through(cond, Seq(key), Seq(output)), Literal.TrueLiteral))
+        case _ => None
+      }
+    }
+
+    // Some compiled plans attach the total through a lookup on the same
+    // ranked input. The identical left row witnesses group existence. With
+    // an independent input the last contributing row could disappear.
+    private def sharedTotal(j: Join, pair: Link, keys: LogicalPlan): Option[(Expression, Int)] = {
+      if (
+        reducedGroups.isEmpty || j.joinType != LeftOuter || pair.right.size != 1 || j.right.output.size != 2 ||
+        !exactLookup(j, pair)
+      ) return None
+      def peel(n: LogicalPlan, e: Expression): (LogicalPlan, Expression) = n match {
+        case p: Project       => peel(p.child, through(e, p.output, p.projectList))
+        case a: SubqueryAlias => peel(a.child, e)
+        case _                => (n, e)
+      }
+      val pos = j.right.output.indexWhere(_.semanticEquals(pair.right.head))
+      if (pos < 0) return None
+      val (lookup, id) = peel(j.right, pair.right.head)
+      val agg          = reducedGroups.get(lookup)
+      if (agg == null || agg.groupingExpressions.size != 1 || !agg.groupingExpressions.head.semanticEquals(id))
+        return None
+      val value = peel(j.right, j.right.output(1 - pos))._2
+      val total = agg.aggregateExpressions.find(_.toAttribute.semanticEquals(value))
+      (id, total) match {
+        case (group: Attribute, Some(Alias(AggregateExpression(s: Sum, Complete, false, None, _), _)))
+            if s.dataType == LongType =>
+          zeroTotal(s.child, group, keys.output.head).flatMap { zero =>
+            val (left, lk)  = peel(j.left, pair.left.head)
+            val (right, rk) = peel(agg.child, group)
+            val ix          = left.output.indexWhere(_.semanticEquals(lk))
+            if (ix >= 0 && ix == right.output.indexWhere(_.semanticEquals(rk)) && left.sameResult(right))
+              Some(zero -> pos)
+            else None
+          }
+        case _ => None
+      }
+    }
+
+    private def readTotals(j: Join, pair: Link, domain: Domain, old: Boolean): LogicalPlan = {
+      val keys = domain.keys
+      sharedTotal(j, pair, keys) match {
+        case Some((zero, pos)) =>
+          val nonzero = read(j.right, domain.copy(keys = Filter(Not(zero), keys)), old)
+          // One row per key even when several selected owners share it.
+          val fields: Terms = j.right.output.indices.map { i =>
+            if (i == pos) keys.output.head else Literal(0L)
+          }
+          val zeros = Distinct(project(Filter(zero, keys), fields))
+          Union(Seq(nonzero, zeros))
+        case None => read(j.right, domain, old)
+      }
+    }
+
     private def reverseLookup(j: Join, pair: Link, terms: Terms): Option[LogicalPlan] = {
       def lookup(n: LogicalPlan, foreign: Terms, indices: Seq[Int]): Option[LogicalPlan] =
-        affected(n, indices.map(foreign)).map { keys =>
+        affected(n, indices.map(foreign)).map { input =>
+          val keys     = sharedTotal(j, pair, input).fold(input) { case (zero, _) => Filter(Not(zero), input) }
           val ordinary = indices.indices.filter(i => pair.ordinary(indices(i))).toSet
           val keysOnce =
             if (
@@ -1432,6 +1507,49 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         affected(j.right, projected)
       } else if (j.right.exists(_.isInstanceOf[Generate])) trace(j.right, pair.right)
       else lookup(j.right, pair.right, pair.right.indices)
+    }
+
+    // For SUM OVER a complete partition, only the changed owners can
+    // move inside an all-zero partition. Keep both signed images even
+    // there, and include every surviving neighbour everywhere else.
+    private def zeroWindow(w: Window, terms: Terms): Option[Expression] =
+      (terms, w.partitionSpec, w.windowExpressions, w.child) match {
+        case (
+              Seq(owner: Attribute),
+              Seq(k: Attribute),
+              Seq(Alias(WindowExpression(AggregateExpression(s: Sum, Complete, false, None, _), spec), _)),
+              p: Project
+            )
+            if refreshType == RefreshTypeCode.WindowPartition && w.orderSpec.isEmpty && p.outputSet.contains(owner) &&
+              spec.frameSpecification == SpecifiedWindowFrame(RowFrame, UnboundedPreceding, UnboundedFollowing) =>
+          through(k, p.output, p.projectList) match {
+            case a: Attribute =>
+              zeroTotal(through(s.child, p.output, p.projectList), a, k).filter { _ =>
+                rankFields(p, Seq(owner, k)) { (input, parts, cols) =>
+                  if (cols.forall(t => parts.exists(_.semanticEquals(t))) && sourceRows(input.child, cols)) Some(input)
+                  else None
+                }.nonEmpty
+              }
+            case _ => None
+          }
+        case _ => None
+      }
+
+    private def sumKeys(w: Window, terms: Terms): Option[LogicalPlan] = {
+      val cols = terms ++ w.partitionSpec
+      for {
+        excluded   <- zeroWindow(w, terms)
+        candidates <- candidateRows(w.child, AttributeSet(cols.flatMap(_.references)), lookups = true)
+        signed     <- affected(w.child, cols)
+      } yield {
+        val changes = share(signed)
+        val owners  = Project(changes.output.init, changes)
+        val key     = changes.output.last
+        val guard   = through(excluded, w.partitionSpec.map(_.asInstanceOf[Attribute]), Seq(key))
+        val groups  = Project(Seq(key), Filter(Not(guard), changes))
+        val current = Domain(w.partitionSpec, groups).restrict(candidates)
+        Union(Seq(owners, project(current, terms)))
+      }
     }
 
     /** Every returned key is a candidate, not necessarily a change. A missing old
@@ -1515,7 +1633,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               rawCandidates(w, terms).orElse(
                 both(w.child, w.partitionSpec, rankedPeers(w, _, allWinners = true), rankedProbe = true)
               )
-            else if (terms.forall(_.references.subsetOf(w.child.outputSet))) both(w.child, w.partitionSpec, identity)
+            else if (terms.forall(_.references.subsetOf(w.child.outputSet)))
+              sumKeys(w, terms).orElse(both(w.child, w.partitionSpec, identity))
             // A key that includes the window's own result (DISTINCT over ROW_NUMBER) needs
             // the replayed complete partitions ranked again, under the stable-peer checks.
             else both(w, w.partitionSpec, identity)
@@ -1879,7 +1998,15 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             val input =
               if (local) read(w.child, d, old)
               else if ((scope ne d) && direct) read(w.child, scope, old)
-              else completeGroups(w.child, w.partitionSpec, scope.copy(beforeRank = true), old)
+              else
+                zeroWindow(w, scope.terms) match {
+                  case Some(zero) =>
+                    val field = scope.terms.head
+                    val only  = If(zero, field, Literal.create(null, field.dataType))
+                    // Split a zero partition by owner without changing its sum.
+                    completeGroups(w.child, w.partitionSpec :+ only, scope.copy(beforeRank = true), old)
+                  case None => completeGroups(w.child, w.partitionSpec, scope.copy(beforeRank = true), old)
+                }
             def checkPeers(rows: LogicalPlan): LogicalPlan =
               if ((d.sharedLookup && numbered) || calls.exists(positionSensitive)) {
                 val payload = if (firstOnly.get(w) == java.lang.Boolean.TRUE) {
@@ -2050,7 +2177,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
                 } else {
                   val l    = share(selected)
                   val keys = Domain(pair.right, project(l, pair.left), pair.ordinary, sharedLookup = sharedRight)
-                  j.copy(left = l, right = read(j.right, keys, old))
+                  j.copy(left = l, right = readTotals(j, pair, keys, old))
                 }
               if (complete) joined else d.restrict(joined)
             }
