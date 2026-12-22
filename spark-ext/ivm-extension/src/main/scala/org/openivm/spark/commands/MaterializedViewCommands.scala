@@ -1279,9 +1279,16 @@ private[commands] object MvCommandHelper {
   def mvLockKeys(spark: SparkSession, name: TableIdentifier, meta: Option[MvMetadata]): Seq[String] =
     (Seq(metaName(MvCatalog.qualifiedName(spark, name))) ++ meta.map(m => metaName(m.name))).distinct
 
+  /** The Delta catalog commits a refresh's advance apart from its consumption receipts, which live in
+    * the per-MV RocksDB. A token committed with the advance and a witness recorded after the receipts
+    * let the next refresh detect a refresh that stopped in between and recompute instead of replaying.
+    */
   def interceptWitnessEnabled(spark: SparkSession): Boolean =
-    FeatureGate.deltaCatalogEnabled(spark) && ChangePropagationFactory.forSession(spark).requiresDmlInterception &&
-      (FeatureGate.stateSyncUri(spark).nonEmpty || OpenIvmStateSync.guardedSqlEnabled(spark))
+    FeatureGate.deltaCatalogEnabled(spark) && ChangePropagationFactory.forSession(spark).requiresDmlInterception
+
+  /** Whether the witness outlives this driver's local state: state sync or guarded SQL restores it. */
+  def durableInterceptWitness(spark: SparkSession): Boolean =
+    FeatureGate.stateSyncUri(spark).nonEmpty || OpenIvmStateSync.guardedSqlEnabled(spark)
 
   /** The verified friendly<->resolved snapshot-pin binding for one command.
     *
@@ -5904,6 +5911,29 @@ case class RefreshMaterializedViewCommand(
                 }
                 OpenIvmStateSync.backupNow(spark)
               }
+          }
+          // Without state sync or guarded SQL nothing restores a lost witness. An intercept view without one
+          // lost the receipts it vouched for: seed a token the catalog does not match, so the refresh recomputes.
+          // A Delta subscription commits its source cut with the catalog advance, so its witness follows the
+          // catalog, as the view did before the witness covered this configuration.
+          if (!durableInterceptWitness(spark)) currentMeta.foreach { meta =>
+            meta.properties.get(StagingCatalog.CompletedRefreshTokenKey).foreach { token =>
+              val subscription = meta.properties.contains(DeltaSourcePolicy.Property)
+              val stored       = StagingCatalog.completedRefreshWitness(spark, metaName(meta.name))
+              val reseed =
+                if (subscription) !stored.exists(w => w.token == token && w.dataVersion == meta.lastVersion)
+                else stored.isEmpty
+              if (reseed) {
+                val id = deltaIdentityAt(spark, meta.location)
+                  .flatMap(_._1)
+                  .filter(_.nonEmpty)
+                  .getOrElse(throw new IllegalStateException(s"Cannot identify materialized view ${sqlIdent(name)}"))
+                val seeded = if (subscription) token else UUID.randomUUID().toString
+                OpenIvmStateBarrier.withMutation(spark) {
+                  StagingCatalog.recordCompletedRefresh(spark, metaName(meta.name), seeded, meta.lastVersion, id)
+                }
+              }
+            }
           }
         }
         val missing = expectedQueryHash.isDefined && currentMeta.isEmpty

@@ -641,7 +641,12 @@ Possible approaches include:
 The RocksDB intercept path writes `last_version` and the per-path `consumed` keys in one logical
 commit, including when the refresh replaces metadata. A restart from that committed local root
 cannot observe the advance without its receipts. Another reader can still consume the same stage.
-The Delta catalog uses a separate protocol; the RocksDB guarantee does not span stores.
+The Delta catalog uses a separate protocol; the RocksDB guarantee does not span stores. Its advance
+commits a fresh completion token with `last_version`, and the per-MV state records that token as a
+witness only after the receipts. A same-session retry or a fresh driver that finds the witness
+disagreeing with the catalog recomputes the view instead of replaying the stage. Without state sync
+or guarded SQL nothing restores a lost witness: a view without one recomputes once, and a Delta
+subscription, whose source cut commits with the advance, keeps the catalog's cut.
 
 ### Window C: crash after `markConsumed`, before prune
 
