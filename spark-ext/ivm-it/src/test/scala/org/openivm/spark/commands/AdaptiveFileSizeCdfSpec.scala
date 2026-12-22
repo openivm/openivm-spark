@@ -16,6 +16,8 @@ class AdaptiveFileSizeCdfSpec extends IvmParitySpecBase("adaptive-file-size") wi
   private val adaptive = "delta.targetFileSize.adaptive"
   private val hash     = "0123456789abcdef0123456789abcdef"
 
+  private def size(auto: Boolean) = if (auto) "128m" else "256m"
+
   private def create(mv: String, query: String, declared: Boolean = false): Unit = {
     val contract = if (declared) """, 'openivm.contract.notNullColumns'='["id"]'""" else ""
     sql(
@@ -30,12 +32,19 @@ class AdaptiveFileSizeCdfSpec extends IvmParitySpecBase("adaptive-file-size") wi
     sql(s"REFRESH MATERIALIZED VIEW $mv EXPECT QUERY HASH '$hash' IF EXISTS").head().getAs[String]("outcome")
 
   // OSS Delta does not choose an adaptive size. Emit the metadata and file rewrite in one real OPTIMIZE.
-  private def compact(log: DeltaLog, auto: Boolean, extra: Map[String, String] = Map.empty): Long = {
+  // A repeat writes the same adaptive size again, as a fresh Metadata action.
+  private def compact(
+      log: DeltaLog,
+      auto: Boolean,
+      extra: Map[String, String] = Map.empty,
+      repeat: Boolean = false
+  ): Long = {
     val before = log.update()
-    before.metadata.configuration should not contain key(adaptive)
-    val conf = before.metadata.configuration.updated(adaptive, if (auto) "128m" else "256m") ++ extra
+    before.metadata.configuration.get(adaptive) shouldBe (if (repeat) Some(size(auto)) else None)
+    val conf = before.metadata.configuration.updated(adaptive, size(auto)) ++ extra
     val next = before.metadata.copy(configuration = conf)
-    val txn  = log.startTransaction(None, None)
+    if (repeat && extra.isEmpty) next shouldBe before.metadata
+    val txn = log.startTransaction(None, None)
     txn.updateMetadata(next)
     def rows(v: Long) = spark.read.format("delta").option("versionAsOf", v).load(log.dataPath.toString)
     val removed       = before.allFiles.collect().toList.map(_.removeWithTimestamp(dataChange = false))
@@ -61,7 +70,7 @@ class AdaptiveFileSizeCdfSpec extends IvmParitySpecBase("adaptive-file-size") wi
   }
 
   for (backing <- Seq(true, false); auto <- Seq(true, false)) {
-    it(s"accepts adaptive OPTIMIZE between target refreshes (backing: $backing, auto: $auto)") {
+    it(s"accepts new and repeated adaptive OPTIMIZE between target refreshes (backing: $backing, auto: $auto)") {
       val mv  = s"afs_${backing}_$auto"
       val src = s"${mv}_src"
       sql(s"CREATE TABLE $src (id INT, v INT) USING DELTA")
@@ -87,12 +96,19 @@ class AdaptiveFileSizeCdfSpec extends IvmParitySpecBase("adaptive-file-size") wi
       sql(s"INSERT INTO $src VALUES (1,5),(3,30)")
       guarded(mv) shouldBe "incremental_executed"
       assertMvCorrect(mv, query)
+      val again = compact(log, auto, repeat = true)
+      guarded(mv) shouldBe "no_pending_deltas"
+      meta(mv).lastVersion shouldBe again
+      mvDataVersion(mv) shouldBe again
+      sql(s"INSERT INTO $src VALUES (2,7),(4,40)")
+      guarded(mv) shouldBe "incremental_executed"
+      assertMvCorrect(mv, query)
     }
   }
 
-  for (subscription <- Seq(false, true)) {
-    it(s"keeps a STRICT source incremental across adaptive OPTIMIZE (subscription: $subscription)") {
-      val mv  = s"afs_source_$subscription"
+  for ((subscription, auto) <- Seq(false -> true, true -> false, true -> true)) {
+    it(s"keeps a STRICT source incremental across new and repeated adaptive OPTIMIZE ($subscription, $auto)") {
+      val mv  = s"afs_source_${subscription}_$auto"
       val src = s"${mv}_src"
       sql(s"CREATE TABLE $src (id INT, v INT) USING DELTA")
       sql(s"INSERT INTO $src VALUES (1,10),(2,20)")
@@ -100,20 +116,22 @@ class AdaptiveFileSizeCdfSpec extends IvmParitySpecBase("adaptive-file-size") wi
         if (subscription) s"SELECT id,v FROM $src" else s"SELECT id,v,SUM(v) OVER (PARTITION BY id) AS s FROM $src"
       val options = if (subscription) " WITH ('changeFeedMode'='cdf','skipChangeCommits'='false')" else ""
       create(mv, query + options)
-      val source  = DeltaTableVersion.deltaLogOption(spark, src).get
-      val before  = source.update()
-      val rewrite = compact(source, auto = !subscription)
-      sql(s"INSERT INTO $src VALUES (1,5),(3,30)")
-      guarded(mv) shouldBe "incremental_executed"
-      CdfCreateSnapshots.verifyChanges(
-        source,
-        before.metadata.id,
-        before.version,
-        source.update().version,
-        allowMaintenance = true
-      ) shouldBe rewrite
-      CdfWatermarkCatalog.get(spark, mv, meta(mv).sourceTables.head) shouldBe Some(source.update().version)
-      assertMvCorrect(mv, query)
+      val source = DeltaTableVersion.deltaLogOption(spark, src).get
+      Seq((false, "(1,5),(3,30)"), (true, "(2,7),(4,40)")).foreach { case (repeat, rows) =>
+        val before  = source.update()
+        val rewrite = compact(source, auto, repeat = repeat)
+        sql(s"INSERT INTO $src VALUES $rows")
+        guarded(mv) shouldBe "incremental_executed"
+        CdfCreateSnapshots.verifyChanges(
+          source,
+          before.metadata.id,
+          before.version,
+          source.update().version,
+          allowMaintenance = true
+        ) shouldBe rewrite
+        CdfWatermarkCatalog.get(spark, mv, meta(mv).sourceTables.head) shouldBe Some(source.update().version)
+        assertMvCorrect(mv, query)
+      }
     }
   }
 
@@ -160,19 +178,31 @@ class AdaptiveFileSizeCdfSpec extends IvmParitySpecBase("adaptive-file-size") wi
     assertMvCorrect(mv, "SELECT id FROM afs_foreign_src UNION ALL SELECT 9")
   }
 
-  it("rejects an OPTIMIZE that also changes a non-adaptive property") {
-    val mv = "afs_extra"
-    sql("CREATE TABLE afs_extra_src (id INT) USING DELTA")
-    sql("INSERT INTO afs_extra_src VALUES (1)")
-    create(mv, "SELECT id FROM afs_extra_src")
-    val before = meta(mv)
-    val end    = compact(target(mv), auto = true, Map("test.other" -> "changed"))
-    intercept[IllegalArgumentException](guarded(mv)).getMessage should include("Unproven target maintenance")
-    val log = target(mv)
-    intercept[IllegalArgumentException] {
-      CdfCreateSnapshots.verifyChanges(log, log.update().metadata.id, before.lastVersion, end, allowMaintenance = true)
-    }.getMessage should include("Unverified Delta metadata")
-    meta(mv) shouldBe before
-    mvDataVersion(mv) shouldBe end
+  it("rejects a new or repeated adaptive OPTIMIZE that also changes a non-adaptive property") {
+    Seq(false, true).foreach { repeat =>
+      val mv = s"afs_extra_$repeat"
+      sql(s"CREATE TABLE ${mv}_src (id INT) USING DELTA")
+      sql(s"INSERT INTO ${mv}_src VALUES (1)")
+      create(mv, s"SELECT id FROM ${mv}_src")
+      if (repeat) {
+        compact(target(mv), auto = true)
+        guarded(mv) shouldBe "no_pending_deltas"
+      }
+      val before = meta(mv)
+      val end    = compact(target(mv), auto = true, Map("test.other" -> "changed"), repeat)
+      intercept[IllegalArgumentException](guarded(mv)).getMessage should include("Unproven target maintenance")
+      val log = target(mv)
+      intercept[IllegalArgumentException] {
+        CdfCreateSnapshots.verifyChanges(
+          log,
+          log.update().metadata.id,
+          before.lastVersion,
+          end,
+          allowMaintenance = true
+        )
+      }.getMessage should include("Unverified Delta metadata")
+      meta(mv) shouldBe before
+      mvDataVersion(mv) shouldBe end
+    }
   }
 }
