@@ -4,7 +4,12 @@ import java.util.concurrent.{CountDownLatch, TimeUnit}
 
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.delta.DeltaLog
-import org.openivm.spark.commands.{CommandConcurrencyInjection, MaterializedViewReplacement, SimulatedReplaceCrash}
+import org.openivm.spark.commands.{
+  CommandConcurrencyInjection,
+  MaterializedViewReplacement,
+  RefreshMutex,
+  SimulatedReplaceCrash
+}
 import org.openivm.spark.common.{FeatureGate, MvCatalog, MvMetadata, RefreshPolicy, RefreshTypeCode}
 import org.openivm.spark.parity.base.{IvmParityMode, IvmParitySpecBase}
 
@@ -55,6 +60,7 @@ abstract class RefreshPolicyReplaceScenarios extends IvmParitySpecBase("refresh-
 
   private def start(result: Promise[Unit])(body: => Unit): Thread = {
     val thread = new Thread(() => { result.complete(Try(body)); () })
+    thread.setDaemon(true)
     thread.start()
     thread
   }
@@ -65,6 +71,12 @@ abstract class RefreshPolicyReplaceScenarios extends IvmParitySpecBase("refresh-
       thread.getStackTrace
         .find(_.getClassName.startsWith("org.openivm"))
         .exists(_.getClassName.contains("RefreshMutex"))
+
+  private def awaitParked(thread: Thread): Unit = {
+    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(120)
+    while (!parked(thread) && System.nanoTime() < deadline) Thread.sleep(50)
+    parked(thread) shouldBe true
+  }
 
   it("creates an absent view exactly like CREATE") {
     val source = s"rpr_${modeLabel}_absent_src"
@@ -321,6 +333,53 @@ abstract class RefreshPolicyReplaceScenarios extends IvmParitySpecBase("refresh-
       refreshMv(down)
       assertMvCorrect(up, published)
       assertMvCorrect(down, expected)
+    }
+  }
+
+  it("keeps an unchanged redefinition from waiting for a parent while it holds the view") {
+    val source = s"default.rpr_${modeLabel}_order_src"
+    val deps   = "_ivm_direct_mv_dependency_map"
+    table(source, "(1, 4, 'a'), (2, 9, 'b')")
+    for (shape <- Seq("unreadable", "stale")) {
+      // Qualified names sort the parent's lock key before the view's, as dbt renders them.
+      val (up, view) = (s"default.rpr_${modeLabel}_order_${shape}_a", s"default.rpr_${modeLabel}_order_${shape}_b")
+      val body       = s"SELECT k, SUM(v) AS total FROM $up GROUP BY k"
+      sql(s"CREATE MATERIALIZED VIEW $up AS SELECT k, v FROM $source").collect()
+      sql(s"CREATE MATERIALIZED VIEW $view AS $body").collect()
+      sql(s"INSERT INTO $source VALUES (3, 5, 'c')")
+      val stored = metadata(view)
+      val map    = stored.properties(deps)
+      // The redefinition resolves the view's parents from a missing or empty map, then waits for the view.
+      MvCatalog.upsert(
+        spark,
+        stored.copy(properties =
+          if (shape == "unreadable") stored.properties - deps
+          else stored.properties.updated(deps, map.replaceFirst("\"deps\":\\[.*\\]", "\"deps\":[]"))
+        )
+      )
+      val (held, release)                   = (new CountDownLatch(1), new CountDownLatch(1))
+      val (holder, replaced, child, parent) = (Promise[Unit](), Promise[Unit](), Promise[Unit](), Promise[Unit]())
+      start(holder)(RefreshMutex.withLock(view) { held.countDown(); release.await(120, TimeUnit.SECONDS); () })
+      held.await(120, TimeUnit.SECONDS) shouldBe true
+      awaitParked(start(replaced)(replace(view, "", body)))
+      MvCatalog.upsert(spark, stored)
+      // REFRESH of the view holds the parent while it waits for the view; REFRESH of the parent queues behind it.
+      awaitParked(start(child)(refreshMv(view)))
+      awaitParked(start(parent)(refreshMv(up)))
+      release.countDown()
+      Seq(holder, child, parent).foreach(done => Await.result(done.future, 120.seconds))
+      val outcome = Try(Await.result(replaced.future, 120.seconds))
+      if (shape == "unreadable")
+        causes(outcome.failed.get).map(_.getMessage).mkString("\n") should include(
+          "no authoritative direct managed-MV dependency map"
+        )
+      else outcome.get
+      metadata(view).properties(deps) shouldBe map
+      sql(s"INSERT INTO $source VALUES (4, 6, 'd')")
+      refreshMv(up)
+      refreshMv(view)
+      assertMvCorrect(up, s"SELECT k, v FROM $source")
+      assertMvCorrect(view, body)
     }
   }
 

@@ -2,6 +2,7 @@ package org.openivm.spark.commands
 
 import java.util.UUID
 
+import scala.util.Try
 import scala.util.control.NonFatal
 
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
@@ -64,12 +65,14 @@ private[spark] object MaterializedViewReplacement {
   def run(spark: SparkSession, cmd: CreateMaterializedViewCommand): Seq[Row] = {
     MvCatalog.ensureTables(spark)
     recoverInterrupted(spark, cmd.name, MvCatalog.lookupForRelation(spark, cmd.name)) match {
-      case None => cmd.copy(orReplace = false).run(spark)
+      case None       => cmd.copy(orReplace = false).run(spark)
       case Some(meta) =>
-        val upstream =
-          try resolveUpstreamMvDependencyLockKeys(spark, cmd.name)._1
-          catch { case NonFatal(_) => Seq.empty[String] }
-        val next = RefreshMutex.withLocks(upstream, mvLockKeys(spark, cmd.name, Some(meta))) {
+        // An unchanged definition refreshes under these locks, and that refresh takes this view's keys and its
+        // upstream keys again. Requesting one it does not hold while it holds the view inverts the global lock order,
+        // so a failed resolution fails that path closed and a changed one starts over.
+        val upstream = Try(resolveUpstreamMvDependencyLockKeys(spark, cmd.name)._1)
+        val viewKeys = mvLockKeys(spark, cmd.name, Some(meta))
+        val next = RefreshMutex.withLocks(upstream.getOrElse(Nil), viewKeys) {
           MvCatalog.lookupForRelation(spark, cmd.name).map(recoverHeld(spark, _)) match {
             case None => Some(cmd.copy(orReplace = false))
             case Some(live) if cmd.sourceOptions.nonEmpty || live.properties.contains(DeltaSourcePolicy.Property) =>
@@ -77,8 +80,15 @@ private[spark] object MaterializedViewReplacement {
                 reject(cmd.name, "a Delta subscription requires an explicit lifecycle change")
               Some(cmd.copy(orReplace = false, ifNotExists = true))
             case Some(live) if sameDefinition(spark, cmd, live) =>
-              AlterMaterializedViewSetRefreshPolicyCommand(cmd.name, cmd.refreshPolicy).run(spark)
-              None
+              val held = upstream.get
+              if (
+                resolveUpstreamMvDependencyLockKeys(spark, cmd.name)._1 != held ||
+                mvLockKeys(spark, cmd.name, Some(live)) != viewKeys
+              ) Some(cmd)
+              else {
+                AlterMaterializedViewSetRefreshPolicyCommand(cmd.name, cmd.refreshPolicy).run(spark)
+                None
+              }
             case Some(live) =>
               Some(cmd.copy(name = live.name, orReplace = false, replacing = Some(Intent.fresh())))
           }
