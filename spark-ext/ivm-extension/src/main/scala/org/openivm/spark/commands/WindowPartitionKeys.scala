@@ -332,7 +332,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       rawChanges: Map[String, () => DataFrame] = Map.empty,
       strictLookup: Boolean = false,
       profile: RefreshProfile = RefreshProfile.NoOp,
-      joinedOwner: Option[String] = None
+      joinedOwner: Set[String] = Set.empty
   ) {
     val kind: String          = WindowPartitionKeys.kind(refreshType)
     private val groupedInput  = refreshType == RefreshTypeCode.GroupRecompute && cut.hasLogicalInputs
@@ -2260,7 +2260,14 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               // before the remaining equality predicates are applied.
               lazy val indexes =
                 if (linked.forall(_ >= 0)) linked.indices
-                else if (complete && bound.terms.size == 1 && rankedGroup(j))
+                else if (complete && !sharedRight && !d.sharedLookup && sharedGroup(j)) {
+                  // Keep all residual ON conditions, including any expression
+                  // that is not part of the window partition.
+                  val matching = linked.indices.filter(i =>
+                    linked(i) >= 0 && owner(j.right, pair.right(i), allowPeer = false, inherited = true)
+                  )
+                  if (matching.map(linked).toSet == bound.terms.indices.toSet) matching else Nil
+                } else if (complete && bound.terms.size == 1 && rankedGroup(j))
                   linked.indices
                     .find(i =>
                       linked(i) == 0 &&
@@ -2468,8 +2475,20 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     // The rank and its grouped companion can share a coarser owner than
     // their complete join tuple. The original join still matches every field.
     private def rankedGroup(j: Join): Boolean =
-      joinedOwner.nonEmpty && j.joinType == Inner && j.left.exists(_.isInstanceOf[Window]) &&
+      joinedOwner.size == 1 && j.joinType == Inner && j.left.exists(_.isInstanceOf[Window]) &&
         j.right.exists(_.isInstanceOf[Aggregate]) && !j.right.exists(_.isInstanceOf[Window])
+
+    // A window can join a fact to a summary of that same fact on more
+    // columns than identify its owner. Only use the direct composite key
+    // when it is carried by every changed input of a grouped lookup.
+    private def sharedGroup(j: Join): Boolean = {
+      if (
+        joinedOwner.size <= 1 || j.joinType != LeftOuter || j.right.exists(_.isInstanceOf[Window]) ||
+        !j.right.exists(_.isInstanceOf[Aggregate])
+      ) return false
+      val facts = j.left.collect { case n if sources.containsKey(n) => sources.get(n) }.toSet
+      j.right.exists(n => sources.containsKey(n) && facts(sources.get(n)))
+    }
 
     // Normalized and raw spellings of the same key can both be exposed
     // by a view. Keep the unmodified attribute when it determines the
@@ -2538,11 +2557,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         else if (
           joinedOwner.nonEmpty && leading.isEmpty && localKeys.size > 1 &&
           !root.exists(n => n.isInstanceOf[Generate] || n.isInstanceOf[Union]) &&
-          root.exists { case j: Join => rankedGroup(j); case _ => false }
+          root.exists { case j: Join => rankedGroup(j) || sharedGroup(j); case _ => false }
         ) {
           // Recheck the suggested column against the pinned plan. Use signed
           // images to derive its domain, never the outer filter on the result.
-          localKeys.filter(a => joinedOwner.contains(a.name) && owner(root, a, allowPeer = false, inherited = true))
+          val matched =
+            localKeys.filter(a => joinedOwner.contains(a.name) && owner(root, a, allowPeer = false, inherited = true))
+          if (matched.map(_.name).toSet == joinedOwner) matched else Nil
         } else Nil
       val selected =
         if (primary.nonEmpty) primary
@@ -2553,6 +2574,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         else if (peers.nonEmpty) peers
         else if (localKeys.nonEmpty) localKeys
         else candidates.filter(owner(root, _, allowPeer = true))
+      // Only coarsen the read. Compare and publish changed tuples using
+      // the original partition (including a date or other payload key).
+      val composite = primary.size > 1 && primary.size < localKeys.size && !strictLookup
+      if (composite) profile.appendStep("window_shared_group_keys", s"fields=${primary.size}", 0L)
       val fields = rawOwner(selected).fold(selected)(Seq(_))
       prove(fields.nonEmpty, "No stored window owner")
       val preserved = leading.flatMap(_ => preservedPrefix(root, fields)).filter(_ => emptyOrdinal)
@@ -2571,7 +2596,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         case other => other
       }
       val keys = share(rows(unique).toDF(fields.map(_.name): _*).distinct().queryExecution.analyzed)
-      Domain(fields, keys) -> (if (lookupGroup) localKeys else fields).map(_.name)
+      Domain(fields, keys) -> (if (lookupGroup || composite) localKeys else fields).map(_.name)
     }
 
     def lookupRows(target: StructType): Slice = {
@@ -2946,7 +2971,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       layouts: Map[String, RefreshPolicyTransition.LayoutBatch],
       lookupInserts: Boolean,
       profile: RefreshProfile,
-      joinedOwner: Option[String]
+      joinedOwner: Set[String]
   )(replace: (DataFrame, DataFrame, Boolean) => Unit): Unit = {
     val query = WindowActiveKeys.decorrelateLookup(InlineCTE(alwaysInline = true)(analyzed), membership = true)
     // Outer projections already checked their baseline before choosing a writer.
@@ -3015,7 +3040,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       rawChanges = signed.collect { case (name, (_, Some(read))) => name -> read },
       strictLookup = strictLookup,
       profile = profile,
-      joinedOwner = joinedOwner.filter(_ => ordinal.isEmpty && meta.refreshType == RefreshTypeCode.WindowPartition)
+      joinedOwner = if (ordinal.isEmpty && meta.refreshType == RefreshTypeCode.WindowPartition) joinedOwner else Set.empty
     )
     publish(planner, meta, target, ordinal, profile, lookupInserts = lookupInserts)(replace)
   }

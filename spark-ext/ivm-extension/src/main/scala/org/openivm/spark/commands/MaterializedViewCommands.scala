@@ -9543,7 +9543,7 @@ case class RefreshMaterializedViewCommand(
           target: String,
           feeds: Map[String, DataFrame],
           strategy: Option[String] = None,
-          joinedOwner: Option[String] = None
+          joinedOwner: Set[String] = Set.empty
       ): Seq[Row] = {
         val kind = WindowPartitionKeys.kind(meta.refreshType)
         // Top-K limits the public view, not the keyed table the compiler maintains.
@@ -9750,8 +9750,7 @@ case class RefreshMaterializedViewCommand(
           // A filter on the result need not constrain the input to a window or aggregate.
           case Right((keys, _)) if (strictWindow && grid.isEmpty) || (groupedLookup && strictGroup) =>
             val feeds = changedInputs.keysIterator.map(s => s -> changedRows(s)).toMap
-            val owner =
-              if (strategy == "joined_window_keys" && keys.schema.length == 1) keys.columns.headOption else None
+            val owner = if (strategy == "joined_window_keys") keys.columns.toSet else Set.empty[String]
             return applyScopedKeys(groupTarget, feeds, Some(strategy), owner)
           case Right((keys, candidate)) =>
             val oneArm = if (unionLookup) UnionKeyLookups.singleArm(candidate.queryExecution.analyzed) else None

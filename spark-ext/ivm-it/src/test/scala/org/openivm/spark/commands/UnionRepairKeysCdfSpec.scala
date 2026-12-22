@@ -493,6 +493,39 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
       .count(r => r.viewName.endsWith("latest_edit") && r.stepName == "joined_window_keys") shouldBe 3
   }
 
+  it("uses common fact keys to bound a joined summary but writes just the changed window partitions") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE periods_src(p INT,k INT,d INT,category STRING) USING DELTA")
+    sql("CREATE TABLE events_src(p INT,k INT,day_id INT) USING DELTA")
+    sql("INSERT INTO periods_src VALUES (1,1,1,'A'),(1,1,2,'A'),(1,1,2,'B'),(1,2,2,'B'),(2,1,2,'A')")
+    sql("INSERT INTO events_src VALUES (1,1,1),(2,1,1)")
+    sql(s"CREATE MATERIALIZED VIEW periods_feed $policy AS SELECT * FROM periods_src")
+    sql(s"CREATE MATERIALIZED VIEW events_feed $policy AS SELECT * FROM events_src")
+    val query = """WITH facts AS (
+      | SELECT w.p,w.k,w.d,w.category,COUNT(e.day_id) n
+      | FROM periods_feed w LEFT JOIN events_feed e
+      | ON w.p=e.p AND w.k=e.k AND e.day_id<=w.d
+      | GROUP BY w.p,w.k,w.d,w.category
+      |)
+      |SELECT w.p,w.k,w.d,w.category,t.n,MAX(t.n) OVER (PARTITION BY w.p,w.k,w.d) peak
+      |FROM periods_feed w LEFT JOIN facts t
+      |ON w.p=t.p AND w.k=t.k AND w.d=t.d AND w.category=t.category""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW daily_peaks $policy AS $query")
+    def check(): Unit = {
+      val start = mvDataVersion("daily_peaks")
+      Seq("periods_feed", "events_feed", "daily_peaks").foreach(refreshMv)
+      assertMvCorrect("daily_peaks", query)
+      changesSince("daily_peaks", start).filter("d=1 OR p=2").count() shouldBe 0L
+    }
+    sql("INSERT INTO events_src VALUES (1,1,2),(1,1,2)")
+    check()
+    sql("UPDATE events_src SET k=2 WHERE day_id=2")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .exists(r => r.viewName.endsWith("daily_peaks") && r.stepName == "window_shared_group_keys") shouldBe true
+  }
+
   it("bounds a rank and its grouped companion by their shared parent without dropping join keys") {
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
     sql("CREATE TABLE task_src(k INT, part INT, attempt INT) USING DELTA")
