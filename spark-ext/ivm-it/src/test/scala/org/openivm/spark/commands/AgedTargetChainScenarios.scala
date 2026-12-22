@@ -3,7 +3,6 @@ package org.openivm.spark.commands
 import java.io.File
 import java.net.URI
 
-import org.apache.spark.SPARK_VERSION
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParityMode, IvmParitySpecBase}
@@ -67,16 +66,11 @@ abstract class AgedTargetChainScenarios extends IvmParitySpecBase("aged-target-c
   private val having    = (s: String) => s"SELECT g, SUM(v) AS total FROM $s GROUP BY g HAVING SUM(v) > 15"
   private val allGroups = (p: String) => s"SELECT g, total FROM $p"
 
-  // On Spark 4.1 a CDF child then reads this parent at the version it last consumed, which still fails on its own.
-  private def consumerGap(name: String)(body: => Unit): Unit =
-    if (modeLabel == "cdf" && SPARK_VERSION.startsWith("4."))
-      ignore(name)(body) /* TODO: #290, the CDF consumer's read of its aged parent */
-    else it(name)(body)
-  consumerGap("refreshes an aggregate parent and its child a week after OPTIMIZE") {
+  it("refreshes an aggregate parent and its child a week after OPTIMIZE") {
     chain("agi_agg", aggregate, bigGroups, optimize = true)
   }
 
-  consumerGap("refreshes an aggregate parent and its child a week after its last refresh") {
+  it("refreshes an aggregate parent and its child a week after its last refresh") {
     chain("agi_quiet", aggregate, bigGroups, optimize = false)
   }
 
@@ -88,7 +82,7 @@ abstract class AgedTargetChainScenarios extends IvmParitySpecBase("aged-target-c
     chain("agi_hquiet", having, allGroups, optimize = false)
   }
 
-  consumerGap("refreshes a scalar aggregate parent and its child a week after its last refresh") {
+  it("refreshes a scalar aggregate parent and its child a week after its last refresh") {
     chain(
       "agi_scalar",
       s => s"SELECT SUM(v) AS total, COUNT(*) AS cnt FROM $s",
@@ -97,7 +91,7 @@ abstract class AgedTargetChainScenarios extends IvmParitySpecBase("aged-target-c
     )
   }
 
-  consumerGap("refreshes a MAX parent and its child a week after its last refresh") {
+  it("refreshes a MAX parent and its child a week after its last refresh") {
     chain(
       "agi_max",
       s => s"SELECT g, MAX(v) AS top FROM $s GROUP BY g",
