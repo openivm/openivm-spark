@@ -93,12 +93,13 @@ abstract class StreamingDropRecoveryCases(prefix: String, sync: Boolean)
   private def pendingDelta(reader: String): Path = {
     val id   = spark.sessionState.sqlParser.parseTableIdentifier(reader)
     val meta = MvCatalog.lookup(spark, id).getOrElse(fail(s"Missing reader $reader"))
-    val rows = StagingCatalog
-      .collectFor(spark, reader, meta.sourceTables, meta.sourceWatermarks)
-      .filter(_.opType == StagingDelta.OpTypes.MvViewDelta)
+    val rows = StagingCatalog.collectFor(spark, reader, meta.sourceTables, meta.sourceWatermarks)
     rows should have size 1
+    // An append-only projection publishes the inserted rows without a signed multiplicity column.
+    Set(StagingDelta.OpTypes.Insert, StagingDelta.OpTypes.MvViewDelta) should contain(rows.head.opType)
     val delta = new Path(rows.head.stagingPath)
     delta.getFileSystem(spark.sessionState.newHadoopConf()).exists(delta) shouldBe true
+    spark.read.format("delta").load(rows.head.stagingPath).select("id").collect().map(_.getInt(0)).toSeq shouldBe Seq(2)
     delta
   }
 

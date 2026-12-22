@@ -23,9 +23,9 @@ class WindowReplacementCdfSpec extends IvmParitySpecBase("window-replacement-cdf
     FeatureGate.GroupedWindowStateEnabledKey      -> "false"
   )
 
-  private def refreshType(view: String): Int = {
+  private def metadata(view: String) = {
     val id = spark.sessionState.sqlParser.parseTableIdentifier(view)
-    MvCatalog.lookup(spark, id).getOrElse(fail(s"Missing MV metadata for $view")).refreshType
+    MvCatalog.lookup(spark, id).getOrElse(fail(s"Missing MV metadata for $view"))
   }
 
   private def queryLog(view: String) = {
@@ -44,8 +44,8 @@ class WindowReplacementCdfSpec extends IvmParitySpecBase("window-replacement-cdf
     sql("INSERT INTO wrcdf_sales VALUES (1, 'east', 10), (2, 'east', 20), (3, 'west', 15)")
     sql(s"CREATE MATERIALIZED VIEW $upstream AS $rankQuery")
     sql(s"CREATE MATERIALIZED VIEW $downstream AS $consumerQuery")
-    refreshType(upstream) shouldBe RefreshTypeCode.WindowPartition
-    refreshType(downstream) shouldBe RefreshTypeCode.SimpleProjection
+    metadata(upstream).refreshType shouldBe RefreshTypeCode.WindowPartition
+    metadata(downstream).refreshType shouldBe RefreshTypeCode.SimpleProjection
     val upstreamBefore   = mvDataVersion(upstream)
     val downstreamBefore = mvDataVersion(downstream)
 
@@ -86,7 +86,7 @@ class WindowReplacementCdfSpec extends IvmParitySpecBase("window-replacement-cdf
     refreshMv(downstream)
     queryLog(downstream).exists(_.category == "full_refresh_stmt") shouldBe false
     mvDataVersion(downstream) shouldBe downstreamBefore + 1L
-    refreshType(downstream) shouldBe RefreshTypeCode.SimpleProjection
+    metadata(downstream).refreshType shouldBe RefreshTypeCode.SimpleProjection
     assertMvCorrect(upstream, rankQuery)
     assertMvCorrect(downstream, rankQuery)
 
@@ -106,6 +106,15 @@ class WindowReplacementCdfSpec extends IvmParitySpecBase("window-replacement-cdf
     val parentBeforeOverwrite = mvDataVersion(upstream)
     sql(s"INSERT OVERWRITE TABLE delta.`$path` SELECT 'external', 11L, 1")
     DeltaCommitClassifier.classify(spark, path, parentBeforeOverwrite) shouldBe BatchVerdict.Replace
+    val replacement = mvDataVersion(upstream)
+    replacement shouldBe parentBeforeOverwrite + 1L
+    intercept[IllegalArgumentException](refreshMv(downstream)).getMessage should include("unpublished changes")
+    mvDataVersion(downstream) shouldBe beforeReplacement
+
+    // Publish only the parent's replacement. The reader must still classify it from its old watermark.
+    metadata(upstream).lastVersion shouldBe parentBeforeOverwrite
+    MvCatalog.advance(spark, metadata(upstream).name, replacement)
+    metadata(upstream).lastVersion shouldBe replacement
     RefreshSqlLogCatalog.removeAll(spark)
     refreshMv(downstream)
     val downstreamLog = queryLog(downstream)
@@ -119,7 +128,7 @@ class WindowReplacementCdfSpec extends IvmParitySpecBase("window-replacement-cdf
     }
     reasons shouldBe Seq("reason_code=replacement_or_unavailable_classifier;state_lag=false;cdf_rebaseline=false")
     mvDataVersion(downstream) shouldBe beforeReplacement + 1L
-    refreshType(downstream) shouldBe RefreshTypeCode.SimpleProjection
+    metadata(downstream).refreshType shouldBe RefreshTypeCode.SimpleProjection
 
     assertMvCorrect(downstream, "SELECT 'external' AS region, 11L AS total, 1 AS region_rank")
   }
