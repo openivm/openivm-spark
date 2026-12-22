@@ -147,13 +147,14 @@ private[commands] object DeltaInputRefresh {
   def provesMaintenance(log: DeltaLog, start: Long, head: Snapshot): Boolean = {
     if (start < 0L || start > head.version) return false
     if (head.version == start) return true
-    val base = log.getSnapshotAt(start)
-    compatibleTarget(base, head) && provesTargetInterval(log, start, head.version, None, Some(base))
+    DeltaCommitClassifier.stateAt(log, start, head).exists { base =>
+      compatibleTarget(base, head) && provesInterval(log, start, head.version, None, Some(base))
+    }
   }
 
   /** Whether `head` keeps the rows and the table contract of the `recorded` version: every later commit is proven
-    * maintenance, or follows the last RESTORE back to that version. It reads that history and throws when the
-    * history is gone, which this proof does not classify.
+    * maintenance, or follows the last RESTORE back to that version. History that log cleanup removed proves nothing;
+    * callers decide what its absence means.
     */
   def continuous(log: DeltaLog, recorded: Long, head: Snapshot): Boolean =
     provesMaintenance(log, recorded, head) || recorded >= 0L &&
@@ -195,8 +196,19 @@ private[commands] object DeltaInputRefresh {
       end: Long,
       expected: Option[TxnMarker],
       baseline: Option[Snapshot] = None
+  ): Boolean = !baseline.exists(_.version != start) && provesInterval(log, start, end, expected, baseline)
+
+  /** [[provesTargetInterval]] from `baseline`, a snapshot with the state of `start` that
+    * [[org.openivm.spark.common.DeltaCommitClassifier.stateAt]] returned.
+    */
+  def provesInterval(
+      log: DeltaLog,
+      start: Long,
+      end: Long,
+      expected: Option[TxnMarker],
+      baseline: Option[Snapshot]
   ): Boolean = {
-    if (start < 0L || end < start || baseline.exists(_.version != start)) return false
+    if (start < 0L || end < start || baseline.exists(_.version < start)) return false
     if (start == end) return expected.isEmpty
     // OPTIMIZE preserves logical IDs but allocates fresh base IDs for its output files.
     var highWaterMark = baseline.filter(s => RowId.isSupported(s.protocol)).map { snapshot =>

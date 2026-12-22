@@ -117,13 +117,17 @@ object CdfChangeAvailability {
   ): Map[String, String] =
     check(spark, batches, proveAppend = false, columns = columns).reasons
 
-  /** @param columns lower-case names of the columns of a source the caller reads, or `None` for all of them */
+  /** @param columns lower-case names of the columns of a source the caller reads, or `None` for all of them
+    * @param prior   whether the caller reads a source's rows at the start of its range, which log cleanup can
+    *                leave unreadable while every later commit remains
+    */
   private[spark] def check(
       spark: SparkSession,
       batches: Seq[CdfChangeBatch],
       proveAppend: Boolean,
       resolved: Map[String, DeltaLog] = Map.empty,
-      columns: String => Option[Set[String]] = _ => None
+      columns: String => Option[Set[String]] = _ => None,
+      prior: String => Boolean = _ => false
   ): Checked = {
     val reasons = Map.newBuilder[String, String]
     val appends = Map.newBuilder[String, ProvenAppend]
@@ -140,7 +144,8 @@ object CdfChangeAvailability {
               overlap = group.size > 1,
               proveAppend = proveAppend && sourceBatches.size == 1,
               resolved = resolved.get(source),
-              columns = () => columns(source)
+              columns = () => columns(source),
+              prior = prior(source)
             )
             () => check().left.map(_.reason)
           }
@@ -161,7 +166,8 @@ object CdfChangeAvailability {
       overlap: Boolean,
       proveAppend: Boolean,
       resolved: Option[DeltaLog] = None,
-      columns: () => Option[Set[String]] = () => None
+      columns: () => Option[Set[String]] = () => None,
+      prior: Boolean = false
   ): () => Either[Gap, Option[ProvenAppend]] = {
     def unreadable[A](body: => A): Either[Gap, A] =
       try Right(body)
@@ -178,7 +184,8 @@ object CdfChangeAvailability {
           endVersionInclusive,
           overlap,
           proveAppend,
-          columns
+          columns,
+          prior
         )
       )
       () => check.flatMap(finish => unreadable(finish()).flatMap(identity))
@@ -215,10 +222,24 @@ object CdfChangeAvailability {
       endVersionInclusive: Long,
       overlap: Boolean,
       proveAppend: Boolean,
-      columns: () => Option[Set[String]]
+      columns: () => Option[Set[String]],
+      prior: Boolean
   ): () => Either[Gap, Option[ProvenAppend]] = {
     val first    = startVersionExclusive + 1L
     val snapshot = deltaLog.update()
+    if (prior && startVersionExclusive >= 0L)
+      try deltaLog.getSnapshotAt(startVersionExclusive)
+      catch {
+        case NonFatal(failure) if isChangeDataUnavailable(failure) =>
+          return () =>
+            Left(
+              Gap(
+                UnavailableCode,
+                s"the Delta log no longer rebuilds version $startVersionExclusive, whose rows the view reads " +
+                  s"before it applies the change feed: ${describe(failure)}"
+              )
+            )
+      }
     val commits = deltaLog
       .getChanges(first, failOnDataLoss = false)
       .takeWhile(_._1 <= math.max(snapshot.version, endVersionInclusive))

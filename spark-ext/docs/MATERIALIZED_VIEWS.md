@@ -98,6 +98,13 @@ recomputes from the current source snapshots and re-baselines the source, with o
 `full_refresh_executed` and reason `cdf_rebaseline`; later refreshes are
 incremental again. `INCREMENTAL STRICT` refuses without writing; see
 [Opt-in STRICT correctness repair](#opt-in-strict-correctness-repair).
+Log cleanup can remove the commit of the source version a view consumed
+while it keeps every later commit. A view that reads the source's rows at
+that version, such as a join, a window or a child of a view with a backing
+table, then reads them at the newest readable version that only commits
+changing no rows, metadata or protocol separate from it, and stays
+incremental. Without such a version, that missing version is required
+history as above.
 If `VACUUM` removes a required file while the aged feed is being staged,
 the attempt fails without changing the view or consuming the range under
 either policy. Retry under `AUTO` to recover. Once staged, the change rows
@@ -654,7 +661,9 @@ The repair reads every source at one pinned version, records those versions as
 the view's watermarks and keeps the `INCREMENTAL STRICT` policy. Its refresh
 receipt has outcome `correctness_repair_executed` and reason
 `strict_repair:<codes>`, with the codes sorted and comma-separated. Any other
-cause, such as a view changed outside OpenIVM (`state_lag`), a definition that
+cause, such as a view changed outside OpenIVM (`state_lag`), a view whose own
+table's history log cleanup removed (`target_history_unavailable`; see
+[Guarded refresh](GUARDED_REFRESH.md)), a definition that
 no longer compiles or a pending policy or layout change, is still rejected with
 `incremental_strict_rejected`. Target commits that the view's own refresh wrote
 but never published, because its driver stopped, are not a `state_lag` when

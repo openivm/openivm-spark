@@ -67,6 +67,21 @@ projection with pending retractions counts duplicate rows in the compacted
 target the same way, with no intervening no-op refresh. The read pin does not
 advance the catalog or consume any input ahead of the write.
 
+A view that goes longer than its table's `delta.logRetentionDuration` (30 days
+by default) without a refresh, while maintenance commits to that table, can
+lose its last refresh's commit to Delta's log cleanup. While every commit
+after that version remains, the proof above starts from the newest readable
+snapshot before the first of them that changes metadata, protocol or domain
+metadata, whose state the recorded version shared, so the refresh stays
+incremental. When log cleanup also removed a commit after that version, or
+every such snapshot, nothing proves the table still holds the last refresh's
+rows: `AUTO` and `INCREMENTAL` recompute the view with reason
+`target_history_unavailable` and record the recompute as the new baseline.
+`INCREMENTAL STRICT` refuses with that reason, without writing, and names the
+in-place recovery: `ALTER MATERIALIZED VIEW ... SET REFRESH POLICY FULL`, then
+`ALTER MATERIALIZED VIEW ... SET REFRESH POLICY INCREMENTAL STRICT`. A remaining
+commit that changes the table's rows is still `state_lag`.
+
 A refresh also reads the view's rows from when it started after it writes newer
 versions: the old side of the signed change set a downstream view consumes, and
 the pre-refresh pins in its own program. A version the refresh recorded as the
