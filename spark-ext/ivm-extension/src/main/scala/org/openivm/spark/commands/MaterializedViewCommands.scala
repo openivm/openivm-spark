@@ -1128,6 +1128,21 @@ private[commands] object MvStateLag {
   def maintenanceVersion(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Option[Long] =
     checkedVersion(spark, name, meta, DeltaTableVersion.requireSnapshot(spark, meta.location), allowMissingId = false)
 
+  /** The target version whose rows a refresh reads as its state before writing. Commits after the last refresh that
+    * only maintain the table (OPTIMIZE, REORG PURGE, VACUUM, read-neutral properties) keep those rows, but Delta 4.2
+    * refuses to time-travel to a version older than `delta.deletedFileRetentionDuration` once newer commits exist.
+    * Read the proven head then. Any other suffix keeps the recorded version and the caller's existing checks.
+    */
+  def readVersion(spark: SparkSession, meta: MvMetadata): Long = {
+    val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
+    val maintained =
+      head.version > meta.lastVersion && meta.lastVersion >= 0L &&
+        meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(head.metadata.id) &&
+        (try DeltaInputRefresh.provesMaintenance(head.deltaLog, meta.lastVersion, head)
+        catch { case NonFatal(_) => false })
+    if (maintained) head.version else meta.lastVersion
+  }
+
   def verifyBeforeApply(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Unit = {
     checkedVersion(spark, name, meta, DeltaTableVersion.requireSnapshot(spark, meta.location), allowMissingId = true)
     ()
@@ -9734,7 +9749,7 @@ case class RefreshMaterializedViewCommand(
           (meta.queryHasJoin || !batchInsertOnly)
         ) Some(new MvStateLag.ProjectionTarget(spark, name, meta))
         else None
-      lazy val preApplyVersion = projectionTarget.fold(meta.lastVersion)(_.readVersion)
+      lazy val preApplyVersion = projectionTarget.fold(MvStateLag.readVersion(spark, meta))(_.readVersion)
 
       // The CDF can contain retractions even when the projected bag only grows.
       lazy val changedInputs = cdfChangeBatches.map(batch => batch.baseTable -> batch).toMap
@@ -12581,7 +12596,7 @@ case class RefreshMaterializedViewCommand(
                       mergeTargetId,
                       name.table,
                       meta.location,
-                      meta.lastVersion,
+                      preApplyVersion,
                       viewDeltaPath,
                       spark.table(sqlIdent(mergeTargetId)).columns.toSeq
                     )
@@ -12675,7 +12690,7 @@ case class RefreshMaterializedViewCommand(
                                   .getOrElse(
                                     spark.read
                                       .format("delta")
-                                      .option("versionAsOf", meta.lastVersion.toString)
+                                      .option("versionAsOf", preApplyVersion.toString)
                                       .load(meta.location)
                                   )
                               )

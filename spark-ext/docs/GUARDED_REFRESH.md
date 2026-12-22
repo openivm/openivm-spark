@@ -54,10 +54,14 @@ version. No other metadata difference, protocol action or data-changing file
 is allowed in that compaction. A separate foreign target write still
 invalidates the proof.
 
-If a CDF projection has pending retractions, the same proof lets it count
-duplicate rows in the compacted target before applying the changes. No
-intervening no-op refresh is needed. The read pin does not advance the
-catalog or consume any input ahead of the write.
+After such maintenance, an incremental refresh reads the view's prior rows
+at the proven head instead of at its last refresh's version. Delta 4.2
+refuses time travel to a version older than `delta.deletedFileRetentionDuration`
+once newer commits exist, so the old version would stop a view that
+maintenance touched and that then went unrefreshed past that retention. A CDF
+projection with pending retractions counts duplicate rows in the compacted
+target the same way, with no intervening no-op refresh. The read pin does not
+advance the catalog or consume any input ahead of the write.
 
 A `RESTORE` to the exact recorded version permits a quiet refresh or a
 projection read if the target still has the same identity and compatible
