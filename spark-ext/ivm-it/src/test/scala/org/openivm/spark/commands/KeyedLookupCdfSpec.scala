@@ -1,10 +1,22 @@
 package org.openivm.spark.commands
 
-import org.openivm.spark.common.{MvCatalog, RefreshPolicy, RefreshTypeCode}
+import org.apache.spark.sql.delta.DeltaLog
+import org.openivm.spark.common.{
+  CdfWatermarkCatalog,
+  ChangeWatermark,
+  DeltaSourcePolicy,
+  FeatureGate,
+  MvCatalog,
+  MvMetadata,
+  RefreshPolicy,
+  RefreshTypeCode,
+  RetainedDeltaRows
+}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class KeyedLookupCdfSpec extends IvmParitySpecBase("keyed-lookups") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
+    FeatureGate.StateSyncAsyncEnabledKey                        -> "false",
     "spark.openivm.profile.refresh"                             -> "true",
     "spark.openivm.refresh.groupProjectionAffectedKeys.enabled" -> "true"
   )
@@ -224,5 +236,170 @@ class KeyedLookupCdfSpec extends IvmParitySpecBase("keyed-lookups") with CdfMode
     supports(query.replace("max(a.stamp)", "min(a.stamp)")) shouldBe false
     supports(query.replace("a.part = p.part", "a.stamp = p.part")) shouldBe false
     supports(query.replace("WHERE t.uid > 0", "WHERE s.stamp > 0")) shouldBe false
+  }
+
+  it("keeps latest winners and partitions whose strings are not valid UTF-8") {
+    val view = "latest_bytes"
+    sql("CREATE TABLE stamped (part STRING, stamp STRING, id INT) USING DELTA")
+    sql("INSERT INTO stamped VALUES ('p', 'a', 1)")
+    val query = """WITH p AS (SELECT max(part) AS part FROM default.stamped),
+      | s AS (SELECT a.part, max(a.stamp) AS stamp FROM default.stamped a
+      | JOIN p ON a.part = p.part GROUP BY a.part)
+      | SELECT DISTINCT t.id, hex(t.part) AS part, hex(t.stamp) AS stamp
+      | FROM default.stamped t JOIN s ON t.part = s.part AND t.stamp = s.stamp
+      | WHERE t.id > 0""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+    def check(dml: String): Unit = {
+      sql(dml)
+      refreshMv(view)
+      assertMvCorrect(view, query)
+    }
+    check("INSERT INTO stamped VALUES ('p', CAST(X'80' AS STRING), 2)")
+    check("INSERT INTO stamped VALUES ('p', CAST(X'80' AS STRING), 3), ('p', CAST(X'81' AS STRING), 4)")
+    check("INSERT INTO stamped VALUES (CAST(X'FF' AS STRING), CAST(X'C0' AS STRING), 5)")
+    check("INSERT INTO stamped VALUES (CAST(X'FF' AS STRING), CAST(X'C0' AS STRING), 6)")
+    check("DELETE FROM stamped WHERE id >= 5")
+    checkProfile(view, "latest_distinct_snapshot", 5)
+
+    // Integer keys still need the other strings in the change batch byte for byte.
+    val notes = "latest_notes"
+    val noteQuery = """WITH p AS (SELECT max(part) AS part FROM default.noted),
+      | s AS (SELECT a.part, max(a.stamp) AS stamp FROM default.noted a
+      | JOIN p ON a.part = p.part GROUP BY a.part)
+      | SELECT DISTINCT hex(t.note) AS note
+      | FROM default.noted t JOIN s ON t.part = s.part AND t.stamp = s.stamp
+      | WHERE t.part > 0""".stripMargin
+    sql("CREATE TABLE noted (part INT, stamp INT, note STRING) USING DELTA")
+    sql("INSERT INTO noted VALUES (1, 1, 'a')")
+    sql(s"CREATE MATERIALIZED VIEW $notes REFRESH POLICY INCREMENTAL STRICT AS $noteQuery")
+    Seq(
+      "INSERT INTO noted VALUES (1, 1, CAST(X'80' AS STRING))",
+      "INSERT INTO noted VALUES (1, 1, CAST(X'81' AS STRING)), (1, 1, CAST(X'80' AS STRING))"
+    ).foreach { dml =>
+      sql(dml)
+      refreshMv(notes)
+      assertMvCorrect(notes, noteQuery)
+    }
+    checkProfile(notes, "latest_distinct_snapshot", 2)
+  }
+
+  private def latest(input: String, fields: String): String =
+    s"""WITH p AS (SELECT max(part) AS part FROM $input),
+       | s AS (SELECT a.part, max(a.stamp) AS stamp FROM $input a
+       | JOIN p ON a.part = p.part GROUP BY a.part)
+       | SELECT DISTINCT $fields
+       | FROM $input t JOIN s ON t.part = s.part AND t.stamp = s.stamp
+       | WHERE t.id > 0""".stripMargin
+
+  it("applies a CDF subscription delete and append tied at an invalid UTF-8 winner") {
+    val src = "kl_tied"
+    val mv  = "kl_tied_mv"
+    val key = "CAST(X'80' AS STRING)"
+    sql(s"CREATE TABLE $src (part INT, stamp STRING, id INT) USING DELTA")
+    sql(s"INSERT INTO $src VALUES (1,$key,1),(1,$key,2)")
+    val query = latest(s"default.$src WITH ('changeFeedMode'='cdf')", "t.id")
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val expected = latest(s"default.$src", "t.id")
+    assertMvCorrect(mv, expected)
+    sql(s"DELETE FROM $src WHERE id = 2")
+    refreshMv(mv)
+    assertMvCorrect(mv, expected)
+    sql(s"INSERT INTO $src VALUES (1,$key,3)")
+    refreshMv(mv)
+    assertMvCorrect(mv, expected)
+    checkProfile(mv, "latest_distinct_snapshot", 2)
+  }
+
+  it("projects the original bytes of a CDF subscription payload with integer winner keys") {
+    val src = "kl_notes"
+    val mv  = "kl_notes_mv"
+    sql(s"CREATE TABLE $src (part INT, stamp INT, id INT, note STRING) USING DELTA")
+    sql(s"INSERT INTO $src VALUES (1,1,1,'a')")
+    val query = latest(s"default.$src WITH ('changeFeedMode'='cdf')", "hex(t.note) AS note")
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+    sql(s"INSERT INTO $src VALUES (1,1,2,CAST(X'80' AS STRING))")
+    refreshMv(mv)
+    assertMvCorrect(mv, latest(s"default.$src", "hex(t.note) AS note"))
+    checkProfile(mv, "latest_distinct_snapshot", 1)
+  }
+
+  for (mode <- Seq("cdf", "log"))
+    it(s"replays the byte-exact skipping $mode tail after the superseded append expires") {
+      val src = s"kl_reset_$mode"
+      val mv  = s"${src}_mv"
+      sql(s"CREATE TABLE $src (part INT, stamp INT, id INT, note STRING) USING DELTA")
+      sql(s"INSERT INTO $src VALUES (1,1,1,'a')")
+      val input = s"default.$src WITH ('changeFeedMode'='$mode','skipChangeCommits'='true')"
+      val query = latest(input, "hex(t.note) AS note")
+      val hash  = "13f140c62070c1fc33dc64e67446f346"
+      sql(
+        s"CREATE MATERIALIZED VIEW $mv TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+          s"REFRESH POLICY INCREMENTAL STRICT AS $query"
+      )
+      def refreshId =
+        sql(s"REFRESH MATERIALIZED VIEW $mv EXPECT QUERY HASH '$hash' IF EXISTS").head().getAs[String]("refresh_id")
+      def files   = spark.table(src).inputFiles.toSet
+      val initial = files
+      sql(s"INSERT INTO $src VALUES (1,1,2,'old')")
+      val superseded = files -- initial
+      sql(s"INSERT OVERWRITE TABLE $src VALUES (2,2,3,'b')")
+      sql(s"INSERT INTO $src VALUES (2,2,4,CAST(X'80' AS STRING))")
+      superseded should not be empty
+      files.intersect(superseded) shouldBe empty
+      superseded.foreach(file => java.nio.file.Files.delete(java.nio.file.Paths.get(new java.net.URI(file))))
+      val reset = refreshId
+      assertMvCorrect(mv, latest(s"default.$src", "hex(t.note) AS note"))
+      sql(s"DELETE FROM $src WHERE id = 4")
+      sql(s"INSERT INTO $src VALUES (2,2,5,CAST(X'81' AS STRING))")
+      val tail = refreshId
+      assertMvCorrect(mv, "SELECT * FROM VALUES ('62'),('80'),('81') AS t(note)")
+      sql(s"INSERT INTO $src VALUES (3,3,6,'later')")
+      Seq(reset, tail).foreach { id =>
+        val expected = RefreshEvidence.expected(spark, mv, id)
+        val actual   = RefreshEvidence.actual(spark, mv, id)
+        actual.exceptAll(expected).count() shouldBe 0L
+        expected.exceptAll(actual).count() shouldBe 0L
+      }
+    }
+
+  it("rejects a decoded latest-distinct history before repairing its lagging cursor") {
+    MvCommandHelper.withSessionConf(spark, Map(FeatureGate.CatalogBackendKey -> "delta")) {
+      val src = "kl_legacy"
+      val mv  = "kl_legacy_mv"
+      sql(s"CREATE TABLE $src (part INT, stamp INT, id INT, note STRING) USING DELTA")
+      sql(s"INSERT INTO $src VALUES (1,1,1,CAST(X'EFBFBD' AS STRING))")
+      val input = s"default.$src WITH ('changeFeedMode'='cdf','skipChangeCommits'='true')"
+      val body  = latest(input, "hex(t.note) AS note")
+      sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $body")
+      val id      = spark.sessionState.sqlParser.parseTableIdentifier(mv)
+      def meta    = MvCatalog.lookup(spark, id).get
+      val created = meta
+      val source  = created.sourceTables.head
+      val query   = sql(created.querySql).queryExecution.analyzed
+      sql(s"INSERT INTO $src VALUES (1,1,2,CAST(X'80' AS STRING))")
+      // The old subscription appended through the standard reader. DISTINCT hides the second replacement character.
+      val schemas = MvCommandHelper.collectSourceSchemas(query)._2
+      val end     = CdfCreateSnapshots.capture(spark, created.sourceTables, schemas, Nil, query)
+      val program = DeltaInputs.program(spark, created.querySql, query, created.sourceTables, Some(created))
+      val target  = DeltaLog.forTable(spark, created.location).update()
+      val legacy  = DeltaInputs.collect(spark, created, query, end, None, program, target)
+      val cursor =
+        MvMetadata.changeWatermarkProperties(Map(source -> ChangeWatermark.DeltaVersion(end.versions(source))))
+      MvCatalog.updateProperties(
+        spark,
+        id,
+        created.properties.updated(DeltaSourcePolicy.Property, legacy.encoded) ++ cursor
+      )
+      RetainedDeltaRows.committed(spark, mv)
+      CdfWatermarkCatalog.removeForView(spark, mv)
+      sql(s"INSERT INTO $src VALUES (1,1,3,CAST(X'80' AS STRING))")
+      val before = meta
+      intercept[IllegalArgumentException](refreshMv(mv)).getMessage should include("latest-distinct CDF history")
+      meta shouldBe before
+      CdfWatermarkCatalog.get(spark, mv, source) shouldBe None
+      RetainedDeltaRows.pending(spark, mv) shouldBe None
+      mvDataVersion(mv) shouldBe before.lastVersion
+      assertMvCorrect(mv, "SELECT 'EFBFBD' AS note")
+    }
   }
 }

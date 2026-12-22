@@ -3817,9 +3817,39 @@ case class CreateMaterializedViewCommand(
           val (sources, schemas, _, _) = collectSourceSchemas(live)
           val rules                    = DeltaInputs.resolve(spark, live, sourceOptions, sources)
           val cut                      = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, live)
-          val scope                    = DeltaInputPlan.batch(spark, meta.name, originalQueryText, live, cut, rules)
+          val scope = DeltaInputPlan.batch(spark, meta.name, originalQueryText, live, cut, rules, Some(meta.properties))
           DeltaInputPlan.validate(spark, approval, Some(scope))
-          require(scope.digest == DeltaInputs.definition(meta.properties), "Existing Delta input scope changed")
+          require(
+            meta.querySql == originalQueryText && scope.digest == DeltaInputs.definition(meta.properties) &&
+              meta.properties.get(MvMetadata.DefinitionIdentityKey).contains(scope.digest),
+            "Existing Delta input scope changed"
+          )
+          val program = DeltaInputs.program(spark, meta.querySql, live, sources, Some(meta))
+          program.proofQuery.foreach { original =>
+            val previous = program.previous(meta.properties)
+            val target   = DeltaLog.forTable(spark, new Path(meta.location)).update()
+            require(
+              meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(target.metadata.id),
+              "Existing Delta input target changed"
+            )
+            val committed = DeltaInputs.recorded(
+              spark,
+              metaName(name),
+              live,
+              cut,
+              meta.properties(DeltaSourcePolicy.Property),
+              scope.digest,
+              LatestDistinctSnapshot.textSource(program.plan),
+              proveRetained = true
+            )
+            require(
+              committed.versions == meta.changeWatermarks.collect { case (s, ChangeWatermark.DeltaVersion(v)) =>
+                s -> v
+              },
+              "Delta input cursor differs from the committed cut"
+            )
+            ClockedCdf.verifyBaseline(spark, original, previous, committed, target, meta.lastVersion)
+          }
         }
         if (OpenIvmExecutionSpan.hasActiveExport) {
           profile.timeObservedStep("create_guard_validation") {
@@ -4508,18 +4538,49 @@ case class CreateMaterializedViewCommand(
             recovered.contains(DeltaSourcePolicy.Property) == sourceRules.nonEmpty,
             "CREATE source options changed"
           )
-          recovered.get(DeltaSourcePolicy.Property).foreach { saved =>
-            val current = CdfCreateSnapshots.capture(spark, qualNames, qualSchemas, Nil, physicalInitialPlan)
-            val scope   = DeltaInputPlan.batch(spark, name, originalQueryText, analyzed, current, sourceRules)
-            DeltaInputPlan.validate(spark, approval, Some(scope))
-            DeltaInputs.recorded(spark, metaName(name), analyzed, current, saved, scope.digest)
-          }
           require(recovered.contains(ClockedCdf.Property) == clocked.isDefined, "CREATE clock proof changed")
           require(
             !clocked.exists(_.usesRanges) || recovered.contains(RangeAggregateState.Property),
             "Cannot recover a range aggregate without its group state"
           )
-          clocked.foreach(_.previous(recovered))
+          clocked.foreach { program =>
+            val original = if (sourceRules.nonEmpty) DeltaInputs.expanded(analyzed) else analyzed
+            val signed   = ClockedCdf.settings(spark, originalQueryText, original, analyzed, Some(recovered))
+            val instant  = signed.previous(recovered)
+            if (signed.lenient) {
+              val conf = spark.sessionState.conf
+              require(
+                !conf.ignoreCorruptFiles && !conf.ignoreMissingFiles,
+                "CREATE recovery requires strict file reads"
+              )
+              require(!program.usesRanges, "Cannot verify a lenient range-state baseline")
+            }
+            lazy val target = DeltaLog.forTable(spark, new Path(dataLocation)).update()
+            val subscription = recovered.get(DeltaSourcePolicy.Property).map { saved =>
+              val current = CdfCreateSnapshots.capture(spark, qualNames, qualSchemas, Nil, physicalInitialPlan)
+              val stamp   = recovered.updated(MvMetadata.TargetDeltaTableIdKey, target.metadata.id)
+              val scope =
+                DeltaInputPlan.batch(spark, name, originalQueryText, analyzed, current, sourceRules, Some(stamp))
+              DeltaInputPlan.validate(spark, approval, Some(scope))
+              DeltaInputs.recorded(
+                spark,
+                metaName(name),
+                analyzed,
+                current,
+                saved,
+                scope.digest,
+                LatestDistinctSnapshot.textSource(program.plan),
+                proveRetained = signed.lenient
+              )
+            }
+            if (signed.lenient) {
+              val vector = CdfCreateSnapshots.decode(recovered(CdfCreateSnapshots.Property))
+              val prior  = CdfCreateSnapshots.recorded(spark, vector, qualNames, qualSchemas, original)
+              val cut    = subscription.getOrElse(prior)
+              require(cut.versions == prior.versions, "Recovered input cursor differs from the CREATE snapshot")
+              ClockedCdf.verifyBaseline(spark, original, instant, cut, target, target.version)
+            }
+          }
           recovered
         case None =>
           if (propagation.mode == ChangeFeedMode.Cdf) {
@@ -6507,6 +6568,22 @@ case class RefreshMaterializedViewCommand(
         emitsCascadeViewDelta = meta.emitsCascadeViewDelta
       )
 
+      // Delta's snapshot and change-feed readers follow these session settings even when a read
+      // sets either option to false. A skipped file would publish a result or advance a cursor
+      // past rows that never return, so a refresh that reads its Delta inputs refuses first.
+      val lenientFileReads = spark.sessionState.conf.ignoreMissingFiles || spark.sessionState.conf.ignoreCorruptFiles
+      def refuseLenientFileReads(): Nothing = {
+        val outcome =
+          if (meta.refreshPolicy == RefreshPolicy.IncrementalStrict) "incremental_strict_rejected"
+          else "lenient_file_reads_rejected"
+        emitEnd(outcome, meta.refreshTypeName, pendingDeltasForFailure)
+        throw new IllegalStateException(
+          s"${meta.refreshPolicy.sql} refresh of ${sqlIdent(name)} requires strict file reads; disable " +
+            "spark.sql.files.ignoreCorruptFiles and spark.sql.files.ignoreMissingFiles"
+        )
+      }
+      val requireStrictFileReads: () => Unit = () => if (lenientFileReads) refuseLenientFileReads()
+
       val propagation = ChangePropagationFactory.forSession(spark)
       val viewNameStr =
         if (propagation.requiresDmlInterception && !FeatureGate.deltaCatalogEnabled(spark)) metaName(meta.name)
@@ -6720,7 +6797,8 @@ case class RefreshMaterializedViewCommand(
         )
         val query = evidenceQuery.getOrElse(spark.sql(meta.querySql).queryExecution.analyzed)
         evidenceQuery = Some(query)
-        val completed = DeltaInputRefresh.run(spark, meta, query, stateLag, profile, approval)
+        val completed =
+          DeltaInputRefresh.run(spark, meta, query, stateLag, profile, approval, requireStrictFileReads)
         if (propagation.requiresDmlInterception && completed.meta.lastVersion > meta.lastVersion)
           DeltaInputRefresh.publishInterceptCascade(spark, meta, completed.meta)
         evidenceCapture = Some(completed.inputs)
@@ -7156,6 +7234,9 @@ case class RefreshMaterializedViewCommand(
         !meta.properties.get(FullSourceSnapshot.StaticSettingsKey).contains(settings)
       }
 
+      // A quiet exit can record target maintenance before it repairs a cursor. Guard both writes up front.
+      if (quietCdfRepair.nonEmpty) requireStrictFileReads()
+
       // The receipt uses max(saved, secondary). A higher offset alone isn't proof
       // that this MV consumed the missing interval, even on an otherwise quiet input.
       // None: a peer this proof cannot cover, so nothing may be advanced.
@@ -7400,6 +7481,11 @@ case class RefreshMaterializedViewCommand(
         emitEnd("no_pending_deltas", meta.refreshTypeName, 0)
         return Seq.empty
       }
+
+      // A keyed plan also stores a clock. Allow only an empty cut to reach its validated Unchanged exit.
+      val lenientCdf = lenientFileReads && propagation.mode == ChangeFeedMode.Cdf
+      if (lenientCdf && (!clocked || initializingPolicy || forcedFull || stateLag.nonEmpty || changeBatches.nonEmpty))
+        refuseLenientFileReads()
 
       val cdfChangeBatches   = changeBatches.collect { case b: CdfChangeBatch => b }
       lazy val layoutBatches = RefreshPolicyTransition.layoutBoundaries(spark, cdfChangeBatches, allMvsCached)
@@ -8186,7 +8272,7 @@ case class RefreshMaterializedViewCommand(
 
       lazy val clockedProgram =
         if (clocked) profile.timeStep("clocked_plan") {
-          ClockedCdf.prepare(spark, meta.querySql, originalAnalyzed, meta.sourceTables)
+          ClockedCdf.prepare(spark, meta.querySql, originalAnalyzed, meta.sourceTables, registered = Some(meta))
         }
         else None
 
@@ -8920,11 +9006,12 @@ case class RefreshMaterializedViewCommand(
               profile.appendStep("clocked_slice_relational", "", 0L)
               false
           }
+        val eligible = cdfAppendAllowed && wrapperResets.isEmpty && cdfChangeBatches.size == changeBatches.size &&
+          (checkedUnionAppends.nonEmpty || !replaceBatch)
+        if (lenientCdf && (!eligible || !clockedProgram.exists(_.idle(meta))))
+          refuseLenientFileReads()
         val result =
-          if (
-            cdfAppendAllowed && wrapperResets.isEmpty && cdfChangeBatches.size == changeBatches.size &&
-            (checkedUnionAppends.nonEmpty || !replaceBatch)
-          )
+          if (eligible)
             profile.timeStep("clocked_inputs") {
               clockedProgram.flatMap(
                 _.refresh(
@@ -8936,7 +9023,10 @@ case class RefreshMaterializedViewCommand(
                   batchInsertOnly,
                   writeSlice,
                   resolvedCdf,
-                  keys => profile.timeStep("ordinal_scope_keys") { hashedKeyPredicate(keys) }
+                  keys => profile.timeStep("ordinal_scope_keys") { hashedKeyPredicate(keys) },
+                  // Without a catalog listing, assume a consumer may decode this change feed.
+                  clockedProgram.exists(p => LatestDistinctSnapshot.textOutput(p.plan)) &&
+                    allMvsListing.forall(views => RefreshPolicyTransition.consumers(spark, meta, views).nonEmpty)
                 )
               )
             }

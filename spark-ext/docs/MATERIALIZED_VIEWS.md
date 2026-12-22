@@ -36,6 +36,53 @@ see [Guarded refresh](GUARDED_REFRESH.md). `EXPLAIN CREATE MATERIALIZED VIEW` an
 `SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW` describe the default compiler
 strategy and do not accept an explicit policy clause or `OR REPLACE`.
 
+Delta can skip unreadable files when the session enables
+`spark.sql.files.ignoreCorruptFiles` or `spark.sql.files.ignoreMissingFiles`,
+even if the reader sets the option to `false`. In CDF mode, refresh refuses
+before applying changes, recomputing (including `FULL`, fallback, rebaseline
+and policy changes that rebuild the view), or repairing a lagging catalog
+cursor. `INCREMENTAL STRICT` reports `incremental_strict_rejected`; other
+policies report `lenient_file_reads_rejected`. Restore the required files,
+disable both settings and retry.
+
+This guard also covers relation-local `cdf` and `log` subscriptions, even
+in intercept mode. Refresh compares the versions it actually captures and
+the catalog cursors with the committed source positions. Input changes,
+missing or lagging subscription cursors, clock-dependent queries and target
+state lag require strict reads. Recovery can publish a pending input cut
+only with proof of its own target transaction. If an older engine prepared
+that cut past an exact seed, the target must also match the cut under strict
+reads. Maintenance alone cannot prove that write; an unwritten cut is not
+reused but collected again from committed progress.
+
+Early no-work exits still apply. With either option enabled, a quiet refresh
+that needs to repair a lagging cursor refuses before recording even verified
+target maintenance. Some keyed plans, including latest-distinct, store a
+clock even when time alone cannot change their rows. With current cursors,
+a validated empty cut and an unchanged clock plan, `no_pending_deltas` can
+still record the maintained target version without advancing source positions.
+
+After both options are off, a clocked view or subscription can match an
+older registration even if it recorded mixed-case boolean strings. The
+query, other signed settings, source identities and subscription scope must
+still match. `CREATE IF NOT EXISTS` and interrupted CREATE recovery use the
+stored subscription identity, not a new one derived from the retry session.
+Recovery accepts only a stamp signed for the view being created, so another
+view whose name matches its backing table is ignored.
+
+A settings match does not prove that CREATE read every file. Before using
+a lenient baseline for incremental progress or cursor repair, OpenIVM
+compares the stored target with the query at the recorded versions and
+clock under strict reads. Maps compare by their sorted entries and floating
+point values by their bits. For a skipping subscription it also checks the
+retained rows, including duplicates, against the last seed or reset plus
+accepted changes. This can require historical files even after later
+deletes. Incomplete rows, unavailable evidence or unverified range state
+stop the retry rather than silently rebuilding from today's sources.
+Fresh CREATE can still skip files under lenient settings. Ordinary intercept
+staging, registration-only policy changes and the guarded `absent` result
+are unchanged.
+
 An incremental CDF join reads each input at the Delta version observed when
 collecting changes, including inputs with no new rows. A later commit waits
 for the next refresh. For example, if a new order is collected before its
@@ -297,7 +344,10 @@ whole-source overwrite (including an empty one). The operation, scope and
 removed file set must agree. After validating every commit through the
 captured end version, exact inputs use that pinned snapshot, not the latest
 table. Skipping inputs retain their own history, restarting at their last
-proved overwrite and adding only accepted rows through the cut.
+proved overwrite and adding only accepted rows through the cut. For these
+inputs, files superseded by that overwrite may expire, but the full log
+interval, the replacement snapshot and files needed for later accepted
+changes must remain readable. Restore missing required files before retrying.
 Predicate and dynamic overwrites, removing the last partition with DELETE,
 and internal MV writes are not reset proofs. Missing history or required
 files, ambiguous resets, identity or incompatible schema changes, unsupported
