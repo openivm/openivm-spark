@@ -76,7 +76,9 @@ class LegacyMvMigrationSpec extends IvmParitySpecBase("legacy-mv-migration") wit
     val state = new File(warehouseDir, "shared/_openivm").toPath
     Files.move(state, state.resolveSibling("interrupted"))
     open("shared", sync = true)
-    intercept[AnalysisException](sql("DROP MATERIALIZED VIEW lum_c").collect())
+    intercept[AnalysisException](sql("DROP MATERIALIZED VIEW lum_c").collect()).getMessage should (
+      include("missing generation witness") and include("Offline upgrade for legacy CDF materialized views")
+    )
     intercept[AnalysisException](sql("CREATE MATERIALIZED VIEW lum_e AS SELECT id FROM lum_p").collect())
     assertMvCorrect("lum_c", "SELECT 2 AS id")
     val late = new File(warehouseDir, "shared/_ivm/views/unknown_child").toPath

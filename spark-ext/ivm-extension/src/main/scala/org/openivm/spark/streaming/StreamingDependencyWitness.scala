@@ -53,6 +53,18 @@ private[spark] object StreamingDependencyWitness {
         StreamingTableErrors.invalid(s"Cannot retire streaming dependency for '$identity'")
     }
 
+  // Only materialized views have an offline adoption path; it does not certify streaming tables.
+  private def missingGenerationWitness(identity: String): Nothing =
+    StreamingTableErrors.invalid(
+      s"Cannot prove complete streaming dependencies for '$identity': missing generation witness; " +
+        "verify legacy dependents before manual cleanup" + (
+          if (!identity.startsWith("materialized:")) ""
+          else
+            ". For completed MVs created before dependency witnesses or before enabling sync, use " +
+              "LegacyMvMigration: see \"Offline upgrade for legacy CDF materialized views\" in STREAMING_TABLES.md"
+        )
+    )
+
   private def requireOwner(
       spark: SparkSession,
       identity: String,
@@ -67,11 +79,7 @@ private[spark] object StreamingDependencyWitness {
     val valid =
       if (fs.exists(marker)) fs.getFileStatus(marker).isFile && fs.getFileStatus(marker).getLen == 0L
       else validUpgrade(spark, identity, path, deltaId, tableId)
-    if (!valid)
-      StreamingTableErrors.invalid(
-        s"Cannot prove complete streaming dependencies for '$identity': missing generation witness; " +
-          "verify legacy dependents before manual cleanup"
-      )
+    if (!valid) missingGenerationWitness(identity)
   }
 
   private def requireParent(spark: SparkSession, source: StreamingDependencySource): Unit =
@@ -973,11 +981,7 @@ private[spark] object StreamingDependencyWitness {
       else Set.empty[String]
     if (markers.isEmpty && !configured(spark)) return
     val generation = if (markers.contains(migrated)) migrated else owner(deltaId)
-    if (!markers.contains(generation))
-      StreamingTableErrors.invalid(
-        s"Cannot prove complete streaming dependencies for '$identity': missing generation witness; " +
-          "verify legacy dependents before manual cleanup"
-      )
+    if (!markers.contains(generation)) missingGenerationWitness(identity)
     val recorded = markers - generation
     if (!required.subsetOf(recorded) || (complete && !recorded.subsetOf(expected)))
       StreamingTableErrors.invalid(
