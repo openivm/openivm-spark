@@ -627,6 +627,15 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     sql("UPDATE sw_count_a SET team='shared' WHERE rev=8")
     refresh("sw_count_lookup", counts, "id>3")
     refresh("sw_count_window", window, "id>3")
+    def observed(step: String) =
+      RefreshProfileCatalog.scanAll(spark).exists(r => r.viewName.endsWith("sw_count_lookup") && r.stepName == step)
+    observed("window_total_reuse") shouldBe true
+
+    // Owner 2 still wins on the shared team. The newly touched team selects
+    // owner 2 but not 1 or 3, so counting only selected members would give 1 instead of 3.
+    sql("INSERT INTO sw_count_a VALUES (2,'secondary',1),(5,'secondary',9)")
+    refresh("sw_count_lookup", counts, "id <> 5")
+    observed("window_total_partial") shouldBe true
   }
 
   it("finds old rooms and surviving winners when membership changes below a rank") {

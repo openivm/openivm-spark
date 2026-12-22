@@ -1493,7 +1493,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     // Some compiled plans attach the total through a lookup on the same
     // ranked input. The identical left row witnesses group existence. With
     // an independent input the last contributing row could disappear.
-    private def sharedTotal(j: Join, pair: Link, keys: LogicalPlan): Option[(Expression, Int)] = {
+    private def sharedTotal(j: Join, pair: Link, keys: LogicalPlan): Option[(Expression, Int, Option[Expression])] = {
       if (
         reducedGroups.isEmpty || j.joinType != LeftOuter || pair.right.size != 1 || j.right.output.size != 2 ||
         !exactLookup(j, pair)
@@ -1512,24 +1512,57 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       val value = peel(j.right, j.right.output(1 - pos))._2
       val total = agg.aggregateExpressions.find(_.toAttribute.semanticEquals(value))
       (id, total) match {
-        case (group: Attribute, Some(Alias(AggregateExpression(s: Sum, Complete, false, None, _), _)))
+        case (group: Attribute, Some(Alias(call @ AggregateExpression(s: Sum, Complete, false, None, _), _)))
             if s.dataType == LongType =>
           zeroTotal(s.child, group, keys.output.head).flatMap { zero =>
             val (left, lk)  = peel(j.left, pair.left.head)
             val (right, rk) = peel(agg.child, group)
             val ix          = left.output.indexWhere(_.semanticEquals(lk))
-            if (ix >= 0 && ix == right.output.indexWhere(_.semanticEquals(rk)) && left.sameResult(right))
-              Some(zero -> pos)
-            else None
+            if (ix >= 0 && ix == right.output.indexWhere(_.semanticEquals(rk)) && left.sameResult(right)) {
+              val score =
+                if (s.child.references == AttributeSet(Seq(group))) Some(through(call, Seq(group), keys.output))
+                else None
+              Some((zero, pos, score))
+            } else None
           }
         case _ => None
       }
     }
 
-    private def readTotals(j: Join, pair: Link, domain: Domain, old: Boolean): LogicalPlan = {
+    // The chosen rows contain the complete total if no contributing group
+    // straddles the owner cut. Probe a superset of possible (owner, group)
+    // pairs before ranking, so even a tied candidate can veto this shortcut.
+    private def completeTotals(j: Join, pair: Link, owners: Domain, zero: Expression, key: Attribute): Boolean = {
+      if (
+        owners.sharedLookup || owners.terms.size != 1 || !owners.terms.head.isInstanceOf[Attribute] ||
+        !pair.left.head.isInstanceOf[Attribute]
+      ) return false
+      val group  = pair.left.head
+      val needed = owners.terms.head.references ++ group.references
+      candidateRows(j.left, needed, lookups = true).exists { candidates =>
+        val contributes = Not(through(zero, Seq(key), Seq(group)))
+        val condition   = if (pair.ordinary(0)) And(IsNotNull(group), contributes) else contributes
+        profile.timeStep("window_total_coverage") {
+          val split = crossesBoundary(Filter(condition, candidates), owners, pair.left, Literal(1), max(_: Column))
+          if (split) profile.appendStep("window_total_partial", "", 0L)
+          !split
+        }
+      }
+    }
+
+    private def readTotals(j: Join, pair: Link, owners: Domain, domain: Domain, old: Boolean): LogicalPlan = {
       val keys = domain.keys
       sharedTotal(j, pair, keys) match {
-        case Some((zero, pos)) =>
+        case Some((zero, pos, Some(score))) if !old && completeTotals(j, pair, owners, zero, keys.output.head) =>
+          // Keep bag multiplicity here. Each key occurrence represents
+          // one selected row of the very input the total groups.
+          profile.appendStep("window_total_reuse", "", 0L)
+          val fields = j.right.output.zipWithIndex.map { case (a, i) =>
+            val value = if (i == pos) keys.output.head else score
+            Alias(value, a.name)(exprId = a.exprId, qualifier = a.qualifier)
+          }
+          Aggregate(keys.output, fields, keys)
+        case Some((zero, pos, _)) =>
           val nonzero = read(j.right, domain.copy(keys = Filter(Not(zero), keys)), old)
           // One row per key even when several selected owners share it.
           val fields: Terms = j.right.output.indices.map { i =>
@@ -1544,7 +1577,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     private def reverseLookup(j: Join, pair: Link, terms: Terms): Option[LogicalPlan] = {
       def lookup(n: LogicalPlan, foreign: Terms, indices: Seq[Int]): Option[LogicalPlan] =
         affected(n, indices.map(foreign)).map { input =>
-          val keys     = sharedTotal(j, pair, input).fold(input) { case (zero, _) => Filter(Not(zero), input) }
+          val keys     = sharedTotal(j, pair, input).fold(input) { case (zero, _, _) => Filter(Not(zero), input) }
           val ordinary = indices.indices.filter(i => pair.ordinary(indices(i))).toSet
           val keysOnce =
             if (
@@ -1995,9 +2028,23 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         operator: String,
         pick: Column => Column = max(_: Column)
     ): LogicalPlan = {
-      import org.apache.spark.sql.functions.{col, when}
       val selected = share(input)
-      if (selected.maxRows.contains(0L)) return selected
+      if (!selected.maxRows.contains(0L))
+        prove(
+          !crossesBoundary(selected, owners, groups, order, pick),
+          s"Ambiguous $operator winner crosses the window repair boundary"
+        )
+      selected
+    }
+
+    private def crossesBoundary(
+        selected: LogicalPlan,
+        owners: Domain,
+        groups: Terms,
+        order: Expression,
+        pick: Column => Column
+    ): Boolean = {
+      import org.apache.spark.sql.functions.{col, when}
       val member  = AttributeReference("openivm_selected", BooleanType, nullable = false)()
       val marked  = Join(selected, owners.keys, ExistenceJoin(member), Some(owners.condition), JoinHint.NONE)
       val data    = rows(project(marked, groups ++ Seq(order, member)))
@@ -2011,8 +2058,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           pick(when(!inside, score)).as("retained")
         )
         .where("selected = retained")
-      prove(split.isEmpty, s"Ambiguous $operator winner crosses the window repair boundary")
-      selected
+      !split.isEmpty
     }
 
     // A non-null equality on an optionally exposed extremum can only match
@@ -2296,7 +2342,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
                 } else {
                   val l    = share(selected)
                   val keys = Domain(pair.right, project(l, pair.left), pair.ordinary, sharedLookup = sharedRight)
-                  j.copy(left = l, right = readTotals(j, pair, keys, old))
+                  j.copy(left = l, right = readTotals(j, pair, bound, keys, old))
                 }
               if (complete) joined else d.restrict(joined)
             }
