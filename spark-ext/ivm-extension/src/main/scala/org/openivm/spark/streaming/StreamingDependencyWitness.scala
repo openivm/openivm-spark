@@ -764,6 +764,16 @@ private[spark] object StreamingDependencyWitness {
     writeReceipt(spark, receipt(spark, "mv-registration-v1", binding), before)
   }
 
+  /** Whether a CREATE sealed exactly this registration, whichever predecessor it named. */
+  def registrationSealed(spark: SparkSession, binding: String): Boolean = {
+    val seal = receipt(spark, "mv-registration-v1", binding)
+    seal.getFileSystem(spark.sessionState.newHadoopConf()).exists(seal)
+  }
+
+  /** Whether a CREATE that replaced no view sealed exactly this registration. */
+  def freshRegistration(spark: SparkSession, binding: String): Boolean =
+    matches(spark, receipt(spark, "mv-registration-v1", binding), "create")
+
   // A same-path re-CREATE requires the old DROP proof. A different path requires the producer to have
   // named that exact predecessor at the swap. Neither is evidence of retirement for a child or reset.
   def staleRegistration(

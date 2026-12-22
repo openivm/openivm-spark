@@ -7,6 +7,7 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTableType}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
+import org.apache.spark.sql.delta.actions.{Metadata, Protocol}
 import org.openivm.spark.common.{
   DeltaTableVersion,
   FeatureGate,
@@ -17,6 +18,8 @@ import org.openivm.spark.common.{
 }
 import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 import org.openivm.spark.streaming.{StreamingDependencyWitness, StreamingTableCascadeTarget, StreamingTableMetadata}
+
+import scala.util.Try
 
 /** A failed first publication can leave a named Delta table without its MV catalog row.
   * The client hash and source watermarks alone do not say which query produced those rows.
@@ -146,6 +149,35 @@ private[commands] object CreateRecoveryProof {
 
   private def receipt(target: Snapshot): Path = new Path(target.deltaLog.dataPath, "_openivm-wrapper-v1")
 
+  // A CREATE records its wrapper among the first versions of its Delta table.
+  private val CreateVersionSearch = 32L
+
+  /** The wrapper digest that its CREATE recorded at an earlier version of `target`'s Delta table, if `recorded`
+    * accepts it there and every later commit only changed rows, as the refreshes before a lost publication do. A
+    * metadata or protocol change since then, or a commit that can no longer be read, proves nothing.
+    */
+  private[commands] def refreshedWrapperDigest(
+      spark: SparkSession,
+      name: TableIdentifier,
+      view: CatalogTable,
+      backing: CatalogTable,
+      target: Snapshot
+  )(recorded: Array[Byte] => Boolean): Option[Array[Byte]] =
+    (0L until math.min(target.version, CreateVersionSearch)).iterator
+      .map(version => version -> wrapperDigest(spark, name, view, backing, target, version))
+      .collectFirst { case (version, digest) if recorded(digest) && rowsOnlyAfter(target, version) => digest }
+
+  private def rowsOnlyAfter(target: Snapshot, version: Long): Boolean =
+    Try {
+      val commits = target.deltaLog.getChanges(version + 1L, failOnDataLoss = true).takeWhile(_._1 <= target.version)
+      commits.map { case (commit, actions) =>
+        commit -> actions.forall {
+          case _: Metadata | _: Protocol => false
+          case _                         => true
+        }
+      }.toSeq == (version + 1L to target.version).map(_ -> true)
+    }.getOrElse(false)
+
   // Bind the live catalog descriptors, not just their user-settable hash or projection flag.
   private[commands] def wrapperDigest(
       spark: SparkSession,
@@ -153,6 +185,15 @@ private[commands] object CreateRecoveryProof {
       view: CatalogTable,
       backing: CatalogTable,
       target: Snapshot
+  ): Array[Byte] = wrapperDigest(spark, name, view, backing, target, target.version)
+
+  private def wrapperDigest(
+      spark: SparkSession,
+      name: TableIdentifier,
+      view: CatalogTable,
+      backing: CatalogTable,
+      target: Snapshot,
+      version: Long
   ): Array[Byte] = {
     val fields = Array(
       Array(
@@ -160,7 +201,7 @@ private[commands] object CreateRecoveryProof {
         OpenIvmStateSync.publicationBinding(spark).destination.get,
         target.deltaLog.dataPath.toString,
         target.metadata.id,
-        target.version.toString,
+        version.toString,
         backing.identifier.unquotedString,
         backing.owner,
         backing.createTime.toString,
@@ -200,8 +241,9 @@ private[commands] object CreateRecoveryProof {
       write(spark, receipt(target), wrapperDigest(spark, name, view, backing, target), overwrite = true)
   }
 
-  /** Only an original, unchanged wrapper with no surviving reader can be removed on a catalog miss. A view that CREATE
-    * marked is refused, rather than ignored, wherever that cannot be proved.
+  /** Only an original wrapper with no surviving reader can be removed on a catalog miss. Its descriptors and Delta
+    * metadata must be unchanged since CREATE; the refreshes before a lost publication may only have changed its rows.
+    * A view that CREATE marked is refused, rather than ignored, wherever that cannot be proved.
     */
   def dropWrapper(spark: SparkSession, requested: TableIdentifier): Boolean = {
     if (!sessionCatalog(spark, requested)) return false
@@ -236,8 +278,11 @@ private[commands] object CreateRecoveryProof {
     check(
       target.metadata.configuration.get(CreateRecoveryWatermarksMarker).contains("true") &&
         target.metadata.configuration.contains(CdfCreateSnapshots.Property) &&
-        target.metadata.configuration.get(Generation) == view.properties.get(Generation) &&
-        matches(spark, receipt(target), wrapperDigest(spark, name, view, backing, target))
+        target.metadata.configuration.get(Generation) == view.properties.get(Generation) && {
+          val receipted = matches(spark, receipt(target), _: Array[Byte])
+          receipted(wrapperDigest(spark, name, view, backing, target)) ||
+          refreshedWrapperDigest(spark, name, view, backing, target)(receipted).isDefined
+        }
     )
     val plan = spark.table(sqlIdent(name)).queryExecution.analyzed
     check(readDeltaPaths(plan).contains(Set(normalizeDeltaPath(target.deltaLog.dataPath))))

@@ -4408,8 +4408,10 @@ case class CreateMaterializedViewCommand(
                   if (
                     name.database.isEmpty && MvCatalog.lookupForRelation(isolated, name).isEmpty &&
                     MvCatalog.lookupStored(isolated, TableIdentifier(name.table)).isDefined
-                  ) copy(name = MvCatalog.qualifiedName(isolated, name))
-                  else this
+                  ) {
+                    RestoredGeneration.requireQualifiable(isolated, name)
+                    copy(name = MvCatalog.qualifiedName(isolated, name))
+                  } else this
                 // Reserved `openivm_` user aliases compile and persist under physical names;
                 // the public view restores the user's names.
                 val create =
@@ -6611,8 +6613,10 @@ case class RefreshMaterializedViewCommand(
   private def runRefresh(spark: SparkSession, approval: Option[String]): Seq[Row] = {
     import MvCommandHelper._
 
-    val initialMeta =
-      MaterializedViewReplacement.recoverInterrupted(spark, name, MvCatalog.lookupForRelation(spark, name))
+    val registered =
+      try MvCatalog.lookupForRelation(spark, name)
+      catch { case failure: IllegalStateException => throw RestoredGeneration.releasable(spark, name, failure) }
+    val initialMeta = MaterializedViewReplacement.recoverInterrupted(spark, name, registered)
     initialMeta match {
       case Some(meta) if metaName(meta.name) != metaName(name) =>
         val storedName = TableIdentifier(meta.name.table, meta.name.database, name.catalog.orElse(meta.name.catalog))
@@ -7523,6 +7527,7 @@ case class RefreshMaterializedViewCommand(
         .lookup(spark, name)
         .getOrElse {
           emitEnd("metadata_not_found", "UNKNOWN", 0)
+          RestoredGeneration.requireRegistered(spark, name)
           throw new AnalysisException(
             "TABLE_OR_VIEW_NOT_FOUND",
             Map("relationName" -> sqlIdent(name))
@@ -7600,12 +7605,14 @@ case class RefreshMaterializedViewCommand(
         }
       }
       // Interrupted apply and unacknowledged refresh recovery can both write to the registered path.
-      MaterializedViewLifecycle.requireRegisteredGeneration(
-        spark,
-        name,
-        loadedMeta,
-        DeltaLog.forTable(spark, new Path(loadedMeta.location)).update()
-      )
+      try
+        MaterializedViewLifecycle.requireRegisteredGeneration(
+          spark,
+          name,
+          loadedMeta,
+          DeltaLog.forTable(spark, new Path(loadedMeta.location)).update()
+        )
+      catch { case failure: IllegalStateException => throw RestoredGeneration.releasable(spark, name, failure) }
       if (!loadedMeta.properties.contains(DeltaSourcePolicy.Property)) DeltaInputPlan.validate(spark, approval, None)
       val advanced = recoverInterruptedSourceVersionAdvance(spark, loadedMeta)
       // A RESTORE is itself a target mutation. A clocked retry must check the actual collected
@@ -18412,6 +18419,13 @@ case class DropMaterializedViewCommand(
         .dropLookup(spark, name)
         .orElse(StreamingTableManager.archivedMaterializedRoot(spark, name))
 
+    // A CREATE whose publication was lost can hold the name, even over a restored row whose DROP retired it.
+    // Removing it first leaves only that retired row, which the rest of this DROP releases.
+    val removedUnpublished = RestoredGeneration.holdsUnregistered(spark, name) &&
+      RefreshMutex.withLocks(RestoredGeneration.unpublishedLocks(spark, name)) {
+        MvCatalog.withLifecycle(spark, name)(RestoredGeneration.dropUnregistered(spark, name))
+      }
+
     val retired = RestoredGeneration.stale(spark, name)
     val initialMeta = retired.map(_.meta).orElse {
       try
@@ -18496,9 +18510,9 @@ case class DropMaterializedViewCommand(
         }
         else
           lookupRoot() match {
-            case None if preflight.isEmpty && MvCatalog.withLifecycle(spark, name) {
+            case None if preflight.isEmpty && (removedUnpublished || MvCatalog.withLifecycle(spark, name) {
                   CreateRecoveryProof.dropWrapper(spark, name)
-                } =>
+                }) =>
               OpenIvmStateSync.retryDropBackup(spark)
             case None if ifExists =>
               outcome = "drop_missing_ignored"
