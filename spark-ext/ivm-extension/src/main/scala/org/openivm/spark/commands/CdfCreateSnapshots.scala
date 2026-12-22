@@ -273,13 +273,14 @@ private[spark] object CdfCreateSnapshots {
       }
     }
     var equivalent = start
+    var previous   = base.metadata
     if (end > start) {
       val commits = log.getChanges(start + 1L, failOnDataLoss = true).takeWhile(_._1 <= end)
       for (v <- start + 1L to end) {
         verify(commits.hasNext, s"Missing Delta version $v")
         val (observed, actions) = commits.next()
         verify(observed == v, s"Expected Delta version $v, found $observed")
-        val maintenance = allowMaintenance && DeltaSourceChanges.preservesSnapshot(base.metadata, actions)
+        val maintenance = DeltaSourceChanges.preservesSnapshot(previous, actions, allowProperties = allowMaintenance)
         verify(
           maintenance || !actions.exists {
             case m: Metadata => !projectedChange(v, m, actions)
@@ -288,7 +289,8 @@ private[spark] object CdfCreateSnapshots {
           },
           s"Unverified Delta metadata or protocol change at version $v"
         )
-        if (maintenance && equivalent == v - 1L) equivalent = v
+        actions.collectFirst { case m: Metadata => m }.foreach(m => previous = m)
+        if (allowMaintenance && maintenance && equivalent == v - 1L) equivalent = v
       }
     }
     equivalent

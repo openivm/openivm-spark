@@ -78,7 +78,8 @@ private[commands] object DeltaInputRefresh {
     "delta.dataskippingnumindexedcols",
     "delta.dataskippingstatscolumns",
     "delta.autooptimize.autocompact",
-    "delta.autooptimize.optimizewrite"
+    "delta.autooptimize.optimizewrite",
+    DeltaSourceChanges.AdaptiveFileSize.toLowerCase(java.util.Locale.ROOT)
   )
 
   private def targetContract(metadata: Metadata): Metadata =
@@ -112,7 +113,7 @@ private[commands] object DeltaInputRefresh {
   }
 
   // Auto-compaction can commit before the writer returns. Prove the whole interval, not just its last commit.
-  // Without a snapshot anchor (notably interrupted transactions), no property changes are credited.
+  // Unanchored transactions cannot credit SET/UNSET. A metadata-bearing OPTIMIZE needs its exact predecessor.
   def provesTargetInterval(
       log: DeltaLog,
       start: Long,
@@ -132,6 +133,7 @@ private[commands] object DeltaInputRefresh {
     val commits   = log.getChanges(start + 1L, failOnDataLoss = true)
     var cursor    = start
     var remaining = expected
+    var previous  = baseline.map(_.metadata)
     var protocol  = baseline.map(_.protocol)
     while (cursor < end) {
       if (!commits.hasNext) return false
@@ -152,12 +154,14 @@ private[commands] object DeltaInputRefresh {
           compatible
         case Vector("REORG") if !DeltaCommitClassifier.isPurge(actions) => false
         case Vector("OPTIMIZE" | "REORG") =>
-          actions.forall {
+          actions.count(_.isInstanceOf[Metadata]) <= 1 && actions.forall {
             case _: CommitInfo     => true
             case file: AddFile     => !file.dataChange
             case file: RemoveFile  => !file.dataChange
             case _: DomainMetadata => highWaterMark.nonEmpty
-            case _                 => false
+            case m: Metadata if operations.head == "OPTIMIZE" =>
+              DeltaSourceChanges.adaptiveSizeOnly(previous.getOrElse(log.getSnapshotAt(cursor).metadata), m)
+            case _ => false
           }
         case Vector("VACUUM START") | Vector("VACUUM END") => actions.size == 1
         case _ =>
@@ -172,6 +176,7 @@ private[commands] object DeltaInputRefresh {
           }
       }
       if (!valid) return false
+      actions.collectFirst { case m: Metadata => m }.foreach(m => previous = Some(m))
       if (highWaterMark.nonEmpty) {
         highWaterMark = verifiedRowHighWaterMark(actions, highWaterMark.get)
         if (highWaterMark.isEmpty) return false

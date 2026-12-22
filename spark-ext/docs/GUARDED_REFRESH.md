@@ -47,6 +47,12 @@ evaluation clock. Only after source and target verification can a lagging
 secondary cursor catch up to an already committed input version. Older
 receipts keep their original versions and require those files.
 
+Automatic and manual `OPTIMIZE` may record a new `delta.targetFileSize.adaptive`
+alongside the rewritten files. On a source or a target, the proof compares
+the metadata with the immediately preceding version. No other metadata
+difference, protocol action or data-changing file is allowed in that
+compaction. A separate foreign target write still invalidates the proof.
+
 If a CDF projection has pending retractions, the same proof lets it count
 duplicate rows in the compacted target before applying the changes. No
 intervening no-op refresh is needed. The read pin does not advance the
@@ -143,10 +149,11 @@ absent partitions too, even if the session uses dynamic partition overwrite.
 When Delta automatically compacts an MV after its write, `mv_version`
 includes the compaction. Both normal completion and interrupted publication
 require a contiguous target log with exactly one transaction for the staged
-refresh. Only row-preserving `OPTIMIZE` or `REORG ... APPLY (PURGE)` commits and `VACUUM` log entries
-without file actions can accompany it. A missing or duplicate transaction,
-another logical write, or a metadata or protocol change fails the refresh
-without advancing the input cursors.
+refresh. Only proven `OPTIMIZE` or `REORG ... APPLY (PURGE)` commits and
+file-free `VACUUM` entries can accompany it. A missing or duplicate
+transaction, another logical write, a protocol action or any metadata change
+other than the adaptive size on `OPTIMIZE` fails the refresh without
+advancing the input cursors.
 
 With the Delta catalog, the MV metadata commits the source vector before
 the separate CDF watermark table. A retry can restore a lagging watermark
