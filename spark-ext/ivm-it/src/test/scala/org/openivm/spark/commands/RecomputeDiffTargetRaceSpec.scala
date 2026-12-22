@@ -69,7 +69,9 @@ class RecomputeDiffTargetRaceSpec extends IvmParitySpecBase("recompute-diff-targ
     def createChild(): TransactionExecutionObserver = this
   }
 
-  private def runCase(p: String, route: String, phase: String): Unit = {
+  // `change` "update" shrinks and grows tuples (MERGE), "append" only adds tuples (plain
+  // append), "same" rewrites a source row to its own value (no view change).
+  private def runCase(p: String, route: String, phase: String, change: String = "update"): Unit = {
     val view    = p + "_mv"
     val fact    = p + "_fact"
     val grouped = route == "group"
@@ -114,7 +116,12 @@ class RecomputeDiffTargetRaceSpec extends IvmParitySpecBase("recompute-diff-targ
     val savedBefore                     = saved
     val cursorsBefore                   = cursors
 
-    sql(s"UPDATE $fact SET v=11 WHERE k=1")
+    change match {
+      case "append" if grouped => sql(s"INSERT INTO $fact VALUES (3,30,'three',3)")
+      case "append"            => sql(s"INSERT INTO $fact VALUES (1,10)")
+      case "same"              => sql(s"UPDATE $fact SET v=v WHERE k=1")
+      case _                   => sql(s"UPDATE $fact SET v=11 WHERE k=1")
+    }
     val direct = sources.map(s => s -> DeltaTableVersion.requireLatest(spark, s)).toMap
     // An unrelated row, or a natural copy of a row the view already holds.
     val copy = prior.where("k=2").collect().toSeq
@@ -143,18 +150,25 @@ class RecomputeDiffTargetRaceSpec extends IvmParitySpecBase("recompute-diff-targ
 
     if (phase == "clean" || phase == "sibling") {
       result.get
-      assert(chosen.contains(routeStep), chosen)
-      assert(steps(old).exists(_.detail.contains("outcome=incremental_executed")))
       assertMvCorrect(view, body)
+      if (change == "same") assert(log.update().version == base, "an unchanged view wrote its target")
+      else {
+        assert(chosen.contains(routeStep), chosen)
+        assert(steps(old).exists(_.detail.contains("outcome=incremental_executed")))
+      }
+      if (change == "append")
+        assert(steps(old).exists(s => s.detail.startsWith("shrunk_rows=0;") && !s.detail.endsWith("appended_rows=0")))
       assert(meta.lastVersion == log.update().version && saved == direct)
-      val cdf =
-        spark.read.format("delta").option("readChangeFeed", "true").option("startingVersion", base + 1L).load(path)
-      def signed(kinds: String) = cdf.where(s"_change_type IN ($kinds)").selectExpr(prior.columns.toIndexedSeq: _*)
-      val replay = bag(
-        prior.unionByName(signed("'insert','update_postimage'")),
-        sql(body).unionByName(signed("'delete','update_preimage'"))
-      )
-      assert(replay == (0L -> 0L))
+      if (change != "same") {
+        val cdf =
+          spark.read.format("delta").option("readChangeFeed", "true").option("startingVersion", base + 1L).load(path)
+        def signed(kinds: String) = cdf.where(s"_change_type IN ($kinds)").selectExpr(prior.columns.toIndexedSeq: _*)
+        val replay = bag(
+          prior.unionByName(signed("'insert','update_postimage'")),
+          sql(body).unionByName(signed("'delete','update_preimage'"))
+        )
+        assert(replay == (0L -> 0L))
+      }
     } else {
       // The racing commit is not the view's own output: never adopt it or consume the source.
       assert(result.isFailure, s"adopted an independent target commit; steps=$chosen")
@@ -174,6 +188,11 @@ class RecomputeDiffTargetRaceSpec extends IvmParitySpecBase("recompute-diff-targ
   }
 
   it("measured join diff applies cleanly") { runCase("rdtr_mc", "measured", "clean") }
+  it("measured join diff appends new tuples") { runCase("rdtr_ma", "measured", "clean", "append") }
+  it("grouped diff appends a new group") { runCase("rdtr_ga", "group", "clean", "append") }
+  it("measured join diff consumes a source change that leaves the view unchanged") {
+    runCase("rdtr_mn", "measured", "clean", "same")
+  }
   it("measured join diff ignores a write to an unrelated table") { runCase("rdtr_ms", "measured", "sibling") }
   it("measured join diff refuses a target append before its MERGE snapshot") {
     runCase("rdtr_mp", "measured", "snapshot")
