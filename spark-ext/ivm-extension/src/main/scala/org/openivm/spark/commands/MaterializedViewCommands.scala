@@ -9225,6 +9225,10 @@ case class RefreshMaterializedViewCommand(
       lazy val signedPlan =
         if (canBindCdf && projectionInputs.size > lockedInputs.size) analyzeForRepair(meta.querySql)
         else originalAnalyzed
+      // The ownership proof and the scoped replay use the same locked input cut.
+      // Reuse only this refresh's analysis, never rows or a previous version.
+      lazy val repairInitialLoad =
+        meta.properties.get(SparkExpressionPrepass.RestoredInitialLoadProperty).map(analyzeForRepair)
       def recordSmallGroup(bytes: Long): Unit =
         profile.appendStep("coalesced_cdf_group", s"estimated_bytes=$bytes", 0L)
       def feedInput(source: String): Option[DataFrame] =
@@ -9475,13 +9479,7 @@ case class RefreshMaterializedViewCommand(
           emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
           throw new IllegalStateException(s"INCREMENTAL STRICT requires a complete signed $kind input cut")
         }
-        val query =
-          if (meta.usesBackingDataTable)
-            meta.properties
-              .get(SparkExpressionPrepass.RestoredInitialLoadProperty)
-              .map(analyzeForRepair)
-              .getOrElse(signedPlan)
-          else signedPlan
+        val query = if (meta.usesBackingDataTable) repairInitialLoad.getOrElse(signedPlan) else signedPlan
         val reason =
           if (strictGroup || strictDistinctUnion) "group_recompute_keys"
           else if (strictLookup) "left_join_affected_keys"
@@ -9631,7 +9629,7 @@ case class RefreshMaterializedViewCommand(
               UnionRepairKeys.repair(
                 spark,
                 if ((keyedFeed && !meta.usesBackingDataTable) || dateUnion) signedPlan
-                else analyzeForRepair(meta.properties(SparkExpressionPrepass.RestoredInitialLoadProperty)),
+                else repairInitialLoad.get,
                 meta.sourceTables,
                 changedInputs.keySet,
                 if ((keyedFeed && feedRepairAllowed) || dateUnion) Nil else direct(),
