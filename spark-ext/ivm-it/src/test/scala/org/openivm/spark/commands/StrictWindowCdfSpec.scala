@@ -603,6 +603,11 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     sql("UPDATE sw_count_a SET team='shared' WHERE rev=8")
     refresh("sw_count_lookup", counts, "id>3")
     refresh("sw_count_window", window, "id>3")
+    // The losing group still counts as a member for other winners.
+    sql("INSERT INTO sw_count_b VALUES (2,'private',12),(4,'shared',1)")
+    refresh("sw_count_lookup", counts, "id>4", limit = 8)
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("sw_count_lookup"))
+    steps.exists(_.stepName == "window_winner_before_total") shouldBe true
   }
 
   it("finds old rooms and surviving winners when membership changes below a rank") {

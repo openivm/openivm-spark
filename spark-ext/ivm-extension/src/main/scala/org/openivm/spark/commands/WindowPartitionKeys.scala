@@ -1495,6 +1495,44 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       }
     }
 
+    // A total grouped on its only join key contributes exactly one row
+    // (possibly NULL-extended). When the left order alone selects a unique
+    // winner, only its group needs a total. Still count ALL members of it.
+    private def winnerBeforeTotal(w: Window, domain: Domain): Option[LogicalPlan] = {
+      def push(node: LogicalPlan, rank: Window, terms: Terms): Option[LogicalPlan] = node match {
+        case p: Project if p.outputSet.size == p.output.size && !sources.containsKey(p) =>
+          def bind(e: Expression) = through(e, p.output, p.projectList)
+          val mapped = rank.mapExpressions(bind).asInstanceOf[Window]
+          push(p.child, mapped, terms.map(bind)).map(child => p.copy(child = child))
+        case a: SubqueryAlias => push(a.child, rank, terms).map(child => a.copy(child = child))
+        case j: Join
+            if j.joinType == LeftOuter && rank.references.subsetOf(j.left.outputSet) &&
+              terms.forall(_.references.subsetOf(j.left.outputSet)) =>
+          val pair = link(j)
+          if (sharedTotal(j, pair, project(j.left, pair.left)).isEmpty) return None
+          val order = (rank.partitionSpec ++ rank.orderSpec.map(_.child)).collect { case a: Attribute => a }.distinct
+          // The input has one row per inner rank partition. Every partition
+          // field must be visible unchanged in the outer partition or order.
+          val unique = rankFields(j.left, order) { (inner, keys, fields) =>
+            if (keys.forall(k => fields.exists(_.semanticEquals(k)))) Some(Project(fields, inner.child))
+            else None
+          }
+          if (unique.isEmpty) return None
+          val scope   = domain.copy(terms = terms)
+          val left    = read(j.left, scope, old = false)
+          val first   = Filter(EqualTo(rank.windowExpressions.head.toAttribute, Literal(1)), rank.copy(child = left))
+          val winners = share(Project(left.output, first))
+          val keys    = Domain(pair.right, project(winners, pair.left), pair.ordinary, scope.sharedBy(pair.left))
+          profile.appendStep("window_winner_before_total", "", 0L)
+          Some(j.copy(left = winners, right = readTotals(j, pair, keys, old = false)))
+        case _ => None
+      }
+      push(w.child, w, domain.terms).map { joined =>
+        val out = w.windowExpressions.head
+        Project(joined.output :+ Alias(Literal(1), out.name)(exprId = out.exprId, qualifier = out.qualifier), joined)
+      }
+    }
+
     private def readTotals(j: Join, pair: Link, domain: Domain, old: Boolean): LogicalPlan = {
       val keys = domain.keys
       sharedTotal(j, pair, keys) match {
@@ -2071,6 +2109,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             val numbered = calls.exists(_.windowFunction.isInstanceOf[RowNumber])
             val local    = d.terms.forall(partitionLocal(w, _, expandProject = true))
             val partial  = d.sharedLookup || !local
+            if (
+              !old && !partial && !allowPeers && !reducedGroups.isEmpty &&
+              firstOnly.get(w) == java.lang.Boolean.TRUE
+            ) {
+              val pushed = winnerBeforeTotal(w, d)
+              if (pushed.nonEmpty) return pushed.get
+            }
             // A key over the window's own result cannot be probed below it. When the
             // domain carries every partition term, those terms alone select complete
             // partitions; otherwise probe with the key terms that exist below the window
