@@ -1,12 +1,25 @@
 package org.openivm.spark.common.rocksdb
 
 import java.io.File
+import java.lang.management.ManagementFactory
+import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Paths}
+import java.util.concurrent.TimeUnit
 
+import org.apache.spark.sql.SparkSession
 import org.openivm.spark.commands.{CommandConcurrencyInjection, SimulatedReplaceCrash}
-import org.openivm.spark.common.{FeatureGate, MvCatalog, OpenIvmStatePaths, RefreshProfileCatalog, StagingCatalog}
+import org.openivm.spark.common.{
+  ChangeFeedMode,
+  FeatureGate,
+  MvCatalog,
+  OpenIvmStatePaths,
+  RefreshProfileCatalog,
+  StagingCatalog
+}
 import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
 import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
+
+import scala.jdk.CollectionConverters._
 
 class LegacyInterceptWitnessSpec extends IvmParitySpecBase("legacy-intercept-witness") with InterceptMode {
   override protected def extraSparkConf: Map[String, String] = Map(
@@ -236,5 +249,112 @@ class LegacyInterceptWitnessSpec extends IvmParitySpecBase("legacy-intercept-wit
     intercept[IllegalArgumentException](refreshMv(mv)).getMessage should include("Delta subscription")
     mvDataVersion(mv) shouldBe advanced.lastVersion
     MvCatalog.lookup(spark, id).get.changeWatermarks shouldBe advanced.changeWatermarks
+  }
+}
+
+/** A driver whose local state path is empty, over the same warehouse, Delta catalog and synced state. Its first
+  * openivm command refreshes `view`; it then appends to `source`, refreshes again and writes the view's refresh
+  * profile.
+  */
+private[rocksdb] object FreshDriverRefresh {
+  def settings(root: String): Map[String, String] = Map(
+    FeatureGate.CatalogBackendKey        -> "delta",
+    FeatureGate.CatalogPathKey           -> new File(root, "delta-catalog").toURI.toString,
+    FeatureGate.StateSyncUriKey          -> new File(root, "state-sync-remote").toURI.toString,
+    FeatureGate.StateSyncAsyncEnabledKey -> "false",
+    FeatureGate.ProfileRefreshKey        -> "true",
+    FeatureGate.GcEnabledKey             -> "false"
+  )
+
+  def main(args: Array[String]): Unit = {
+    val Array(root, source, sourceLocation, view, viewLocation) = args
+    val name                                                    = view.split('.').last
+    val builder = SparkSession
+      .builder()
+      .master("local[1]")
+      .appName("fresh-driver-refresh")
+      .config("spark.ui.enabled", "false")
+      .config("spark.sql.shuffle.partitions", "1")
+      .config(
+        "spark.sql.extensions",
+        "io.delta.sql.DeltaSparkSessionExtension,org.openivm.spark.OpenIvmSparkExtensions"
+      )
+      .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
+      .config("spark.sql.warehouse.dir", root)
+      .config(FeatureGate.EnabledKey, "true")
+      .config(FeatureGate.ChangeFeedModeKey, ChangeFeedMode.Intercept.value)
+      .config(FeatureGate.StatePathKey, new File(root, s"fresh-$name").getAbsolutePath)
+    settings(root).foreach { case (key, value) => builder.config(key, value) }
+    val spark                        = builder.getOrCreate()
+    def sql(statement: String): Unit = { spark.sql(statement).collect(); () }
+    try {
+      sql(s"CREATE TABLE $source USING DELTA LOCATION '$sourceLocation'")
+      sql(s"CREATE TABLE $view USING DELTA LOCATION '$viewLocation'")
+      sql(s"REFRESH MATERIALIZED VIEW $view")
+      sql(s"INSERT INTO $source VALUES (4)")
+      sql(s"REFRESH MATERIALIZED VIEW $view")
+      val profile = RefreshProfileCatalog
+        .scanAll(spark)
+        .filter(_.viewName.split('.').last == name)
+        .map(row => s"${row.stepName}:${row.detail}")
+      Files.write(Paths.get(root, s"$name.profile"), profile.mkString("\n").getBytes(UTF_8))
+    } finally spark.stop()
+  }
+}
+
+class FreshDriverInterceptWitnessSpec extends IvmParitySpecBase("fresh-driver-intercept-witness") with InterceptMode {
+  override protected def extraSparkConf: Map[String, String] = FreshDriverRefresh.settings(warehouseDir)
+
+  private def location(table: String): String = new File(warehouseDir, table.split('.').last).toURI.toString
+
+  private def refreshInFreshDriver(source: String, view: String): String = {
+    val name = view.split('.').last
+    val java = Paths.get(System.getProperty("java.home"), "bin", "java").toString
+    // A STRICT view refuses to refresh under Spark SQL settings other than its CREATE baseline.
+    val options = ManagementFactory.getRuntimeMXBean.getInputArguments.asScala
+      .filter(arg => arg.startsWith("--add-") || arg.startsWith("-Dspark.") || arg.startsWith("-Dhadoop."))
+    val log    = Paths.get(warehouseDir, s"$name.log")
+    val target = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get.location
+    val command = Seq(java, "-Xmx2g") ++ options ++ Seq(
+      "-cp",
+      System.getProperty("java.class.path"),
+      FreshDriverRefresh.getClass.getName.stripSuffix("$"),
+      warehouseDir,
+      source,
+      location(source),
+      view,
+      target
+    )
+    val process = new ProcessBuilder(command: _*).redirectErrorStream(true).redirectOutput(log.toFile).start()
+    val finished =
+      try process.waitFor(240, TimeUnit.SECONDS)
+      finally if (process.isAlive) process.destroyForcibly()
+    withClue(Files.readAllLines(log).asScala.takeRight(20).mkString("\n")) {
+      finished shouldBe true
+      process.exitValue() shouldBe 0
+    }
+    new String(Files.readAllBytes(Paths.get(warehouseDir, s"$name.profile")), UTF_8)
+  }
+
+  it("refreshes AUTO and INCREMENTAL STRICT views incrementally from a driver whose first command is REFRESH") {
+    val views = Seq("fdw_auto" -> "", "fdw_strict" -> " REFRESH POLICY INCREMENTAL STRICT").map { case (name, policy) =>
+      val source = s"default.${name}_src"
+      val view   = s"default.$name"
+      spark.sql(s"CREATE TABLE $source (id INT) USING DELTA LOCATION '${location(source)}'").collect()
+      sql(s"INSERT INTO $source VALUES (1), (2)")
+      sql(s"CREATE MATERIALIZED VIEW $view$policy AS SELECT id FROM $source")
+      sql(s"INSERT INTO $source VALUES (3)")
+      source -> view
+    }
+    OpenIvmStateSync.backupNow(spark)
+    // Each view is the first one its driver refreshes.
+    views.foreach { case (source, view) =>
+      val profile = refreshInFreshDriver(source, view)
+      withClue(profile) {
+        profile should include("outcome=incremental_executed")
+        profile should not include "state_lag=true"
+      }
+      assertMvCorrect(view, s"SELECT id FROM $source")
+    }
   }
 }

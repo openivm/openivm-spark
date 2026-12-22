@@ -6,6 +6,7 @@ import org.openivm.spark.common.rocksdb.{
   OpenIvmRocksDBBatchOps,
   OpenIvmRocksDBRegistry,
   OpenIvmStateBarrier,
+  OpenIvmStateSync,
   RocksDBCodec
 }
 
@@ -164,6 +165,8 @@ object StagingCatalog {
     OpenIvmRocksDBRegistry.getOrOpen(spark, baseTableDbPath(spark, baseTable), BaseDbColumnFamilies)
 
   private def openTrackedMvDb(spark: SparkSession, viewName: String): Option[OpenIvmRocksDB] = {
+    // A fresh driver's synced state is absent until restored, so restore before testing that the store exists.
+    OpenIvmStateSync.maybeRestore(spark)
     val path = OpenIvmStatePaths.perMvDbPath(spark, viewName)
     if (OpenIvmStatePaths.isExistingDb(path)) {
       Some(OpenIvmRocksDBRegistry.getOrOpen(spark, path, MvDbColumnFamilies))
