@@ -1107,10 +1107,10 @@ private[commands] object MvStateLag {
   // The lag check precedes source collection and tolerates rollbacks. Rebinding a target
   // read or receipt needs a stricter proof, without reading files that OPTIMIZE retired.
   def maintenanceVersion(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Option[Long] =
-    checkedVersion(spark, name, meta, DeltaTableVersion.requireSnapshot(spark, meta.location), allowOriginalPin = false)
+    checkedVersion(spark, name, meta, DeltaTableVersion.requireSnapshot(spark, meta.location), allowMissingId = false)
 
   def verifyBeforeApply(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Unit = {
-    checkedVersion(spark, name, meta, DeltaTableVersion.requireSnapshot(spark, meta.location), allowOriginalPin = true)
+    checkedVersion(spark, name, meta, DeltaTableVersion.requireSnapshot(spark, meta.location), allowMissingId = true)
     ()
   }
 
@@ -1119,29 +1119,29 @@ private[commands] object MvStateLag {
       name: TableIdentifier,
       meta: MvMetadata,
       head: Snapshot,
-      allowOriginalPin: Boolean
+      allowMissingId: Boolean
   ): Option[Long] = {
     val id = meta.properties.get(MvMetadata.TargetDeltaTableIdKey)
     require(id.forall(_ == head.metadata.id), s"Materialized view $name changed Delta identity")
     if (head.version == meta.lastVersion) None
     else {
       require(
-        meta.lastVersion >= 0L && head.version > meta.lastVersion && (id.exists(_.nonEmpty) || allowOriginalPin),
+        meta.lastVersion >= 0L && head.version > meta.lastVersion && (id.exists(_.nonEmpty) || allowMissingId),
         s"Missing target baseline for $name"
       )
       val log  = head.deltaLog
       val base = log.getSnapshotAt(meta.lastVersion)
       lazy val maintained =
         DeltaInputRefresh.provesTargetInterval(log, meta.lastVersion, head.version, None, Some(base))
-      // A rollback can leave a newer commit than the restored catalog. It permits
-      // the original read, never a rebind or a maintenance-only publication.
+      // An exact rollback permits both a quiet refresh and a projection read at the
+      // original pin. Only uninterrupted maintenance can advance that pin.
       def rolledBack: Boolean =
         DeltaCommitClassifier.unchangedSuffixStart(log, meta.lastVersion, head.version).exists { restored =>
           restored > meta.lastVersion && DeltaInputRefresh.provesMaintenance(log, restored, head)
         }
       require(
-        base.version == meta.lastVersion && DeltaInputRefresh.compatibleTarget(base, head) &&
-          (maintained || (allowOriginalPin && rolledBack)),
+        base.version == meta.lastVersion && DeltaInputRefresh
+          .compatibleTarget(base, head) && (maintained || rolledBack),
         s"Unproven target maintenance for $name from ${meta.lastVersion} to ${head.version}"
       )
       val owner     = MaterializedViewLifecycle.liveOwnership(spark, name, meta)
@@ -1159,7 +1159,7 @@ private[commands] object MvStateLag {
   // output proof must start at the actual verified head, not that older pin.
   final class ProjectionTarget(spark: SparkSession, name: TableIdentifier, meta: MvMetadata) {
     private val head     = DeltaTableVersion.requireSnapshot(spark, meta.location)
-    val readVersion      = checkedVersion(spark, name, meta, head, allowOriginalPin = true).getOrElse(meta.lastVersion)
+    val readVersion      = checkedVersion(spark, name, meta, head, allowMissingId = true).getOrElse(meta.lastVersion)
     private var verified = head
 
     private def prove(expected: Option[String]): Snapshot = {

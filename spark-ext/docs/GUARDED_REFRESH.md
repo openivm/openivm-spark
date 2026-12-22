@@ -50,17 +50,24 @@ receipts keep their original versions and require those files.
 If a CDF projection has pending retractions, the same proof lets it count
 duplicate rows in the compacted target before applying the changes. No
 intervening no-op refresh is needed. The read pin does not advance the
-catalog or consume any input ahead of the write. An exact rollback to the
-recorded version retains the original read pin instead. An ordinary refresh
-without a stored target ID also keeps its original pin and needs those files
-to remain readable. Neither case authorizes a maintenance rebind.
+catalog or consume any input ahead of the write.
+
+A `RESTORE` to the exact recorded version permits a quiet refresh or a
+projection read if the target still has the same identity and compatible
+metadata and every later commit is proven maintenance. It keeps the original
+read and receipt version, not the `RESTORE` version. A restore to a different
+version or a later foreign write does not qualify. An ordinary refresh
+without a stored target ID also keeps its original pin. Both cases require
+the original files to remain readable.
 
 For these projection writes, each target statement must prove its own Delta
-transaction. On a row-tracked target, each write and row-preserving rewrite
-must advance the `delta.rowTracking` high-water mark by exactly the number
-of physical rows allocated new IDs in that commit. The next commit starts
-from that verified mark. Only row-preserving maintenance may separate the verified writes
-and publication. A foreign write or `RESTORE` after apply fails the refresh
+transaction. A data-only automatic `OPTIMIZE` with `dataChange=false` may
+precede or follow that transaction. On a row-tracked target, each write and
+row-preserving rewrite must advance the `delta.rowTracking` high-water mark
+by exactly the number of physical rows allocated new IDs in that commit.
+The next commit starts from that verified mark. Only row-preserving
+maintenance may separate the verified writes and publication. A foreign
+write or `RESTORE` after apply fails the refresh
 without advancing the input cursor or publishing a receipt.
 
 An ahead cursor alone cannot certify a newer input version. A quiet

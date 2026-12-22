@@ -3,6 +3,8 @@ package org.openivm.spark.commands
 import java.io.File
 
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.actions.{AddFile, CommitInfo, RemoveFile, SetTransaction}
 import org.openivm.spark.common.{FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParityMode, IvmParitySpecBase}
 
@@ -14,7 +16,7 @@ abstract class TargetMaintenanceScenarios extends IvmParitySpecBase("target-main
     FeatureGate.StateSyncAsyncEnabledKey -> "false"
   )
 
-  private val hash  = "0123456789abcdef0123456789abcdef"
+  private val hash    = "0123456789abcdef0123456789abcdef"
   protected val props = s"TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash')"
 
   protected def guarded(mv: String): String =
@@ -154,5 +156,108 @@ class TargetMaintenanceCdfSpec extends TargetMaintenanceScenarios with CdfMode {
       applyChange(s"UPDATE $src SET k=20 WHERE id=2")
       applyChange(s"INSERT INTO $src VALUES (5,10)")
     }
+  }
+}
+
+class AutoCompactTargetCdfSpec extends IvmParitySpecBase("auto-compact-target") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] = Map(
+    FeatureGate.DeltaAutoCompactKey                  -> "true",
+    "spark.databricks.delta.autoCompact.minNumFiles" -> "1",
+    "spark.sql.shuffle.partitions"                   -> "4",
+    "spark.sql.files.openCostInBytes"                -> "1024",
+    "spark.sql.files.maxPartitionBytes"              -> "1024"
+  )
+
+  override def beforeAll(): Unit = {
+    super.beforeAll()
+    spark.conf.unset("spark.databricks.delta.autoCompact.enabled")
+  }
+
+  private def source(src: String): Unit = {
+    sql(s"CREATE TABLE $src (id INT, v INT) USING DELTA")
+    sql(s"INSERT INTO $src SELECT CAST(id AS INT), 1 FROM range(0, 32, 1, 4)")
+  }
+
+  private def checkAuto(log: DeltaLog, version: Long): Unit = {
+    val (commit, entries) = log.getChanges(version, failOnDataLoss = true).next()
+    commit shouldBe version
+    val actions = entries.toVector
+    actions.collect { case i: CommitInfo => i.operation -> i.operationParameters.get("auto") } shouldBe
+      Vector("OPTIMIZE" -> Some("true"))
+    actions.exists(_.isInstanceOf[AddFile]) shouldBe true
+    actions.exists(_.isInstanceOf[RemoveFile]) shouldBe true
+    actions.forall {
+      case _: CommitInfo    => true
+      case add: AddFile     => !add.dataChange
+      case drop: RemoveFile => !drop.dataChange
+      case _                => false
+    } shouldBe true
+    def snapshot(v: Long) = spark.read.format("delta").option("versionAsOf", v).load(log.dataPath.toString)
+    val before            = snapshot(version - 1)
+    val after             = snapshot(version)
+    before.exceptAll(after).count() shouldBe 0L
+    after.exceptAll(before).count() shouldBe 0L
+  }
+
+  Seq(false, true).foreach { backing =>
+    it(s"accepts the automatic OPTIMIZE after CREATE (backing: $backing)") {
+      val mv  = s"tac_${backing}_mv"
+      val src = s"tac_${backing}_src"
+      source(src)
+      val query =
+        if (backing) s"SELECT id, SUM(v) AS s, COUNT(*) AS c FROM $src GROUP BY id"
+        else s"SELECT id, v FROM $src"
+      sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+      val id   = TableIdentifier(mv)
+      val meta = MvCatalog.lookupStored(spark, id).get
+      val log  = DeltaLog.forTable(spark, meta.location)
+      meta.usesBackingDataTable shouldBe backing
+      log.update().metadata.configuration("delta.autoOptimize.autoCompact") shouldBe "true"
+      checkAuto(log, 1L)
+      meta.lastVersion shouldBe 1L
+      val write = meta.copy(lastVersion = 0L)
+      MvStateLag.maintenanceVersion(spark, id, write) shouldBe Some(meta.lastVersion)
+      new MvStateLag.ProjectionTarget(spark, id, write).readVersion shouldBe meta.lastVersion
+      refreshMv(mv)
+      mvDataVersion(mv) shouldBe meta.lastVersion
+      assertMvCorrect(mv, query)
+    }
+  }
+
+  it("proves automatic compaction before and after a pinned MERGE but rejects a foreign write") {
+    source("tac_race_src")
+    val mv = "tac_race_mv"
+    sql(s"CREATE MATERIALIZED VIEW $mv AS SELECT id, v FROM tac_race_src")
+    val id     = TableIdentifier(mv)
+    val meta   = MvCatalog.lookupStored(spark, id).get
+    val log    = DeltaLog.forTable(spark, meta.location)
+    val table  = s"delta.`${meta.location}`"
+    val pin    = log.getSnapshotAt(0L)
+    val target = new MvStateLag.ProjectionTarget(spark, id, meta.copy(lastVersion = pin.version))
+    target.readVersion shouldBe meta.lastVersion
+    checkAuto(log, target.readVersion)
+    target.write {
+      spark
+        .sql(s"""MERGE INTO $table t USING (SELECT CAST(id AS INT) id, 2 AS v FROM range(16,48,1,4)) s
+                   |ON t.id=s.id WHEN MATCHED THEN UPDATE SET v=s.v WHEN NOT MATCHED THEN INSERT *""".stripMargin)
+        .collect()
+      ()
+    }
+    val end     = target.publication().version
+    val commits = log.getChanges(pin.version + 1, failOnDataLoss = true).map(_._2.toVector).toVector
+    commits.flatten.collect { case i: CommitInfo => i.operation } shouldBe Vector("OPTIMIZE", "MERGE", "OPTIMIZE")
+    val markers = commits.flatten.collect { case txn: SetTransaction => txn.appId }
+    markers should have size 1
+    markers.head should startWith("openivm.projection.")
+    checkAuto(log, end)
+    // Verify the writer interval from the data commit, before either post-commit hook.
+    def proved(): Boolean =
+      DeltaInputRefresh.provesTargetInterval(log, pin.version, log.update().version, Some(markers.head), Some(pin))
+    proved() shouldBe true
+    assertMvCorrect(mv, "SELECT CAST(id AS INT) id, IF(id<16,1,2) AS v FROM range(48)")
+    spark.newSession().sql(s"INSERT INTO $table VALUES (99,3)").collect()
+    proved() shouldBe false
+    intercept[IllegalArgumentException](target.publication()).getMessage should include("Unproven projection output")
+    MvCatalog.lookupStored(spark, id) shouldBe Some(meta)
   }
 }
