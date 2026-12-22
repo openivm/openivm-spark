@@ -1254,7 +1254,9 @@ private[commands] object MvStateLag {
     * that committed after the newest published state snapshot a restarted driver restored, by a
     * failed refresh that was not rolled back, or by a writer outside OpenIVM. Commits that change
     * no rows (OPTIMIZE, REORG PURGE, VACUUM, property changes) and rollbacks that RESTORE the recorded version
-    * are not a lag. Unreadable history counts as a lag, so the MV recomputes.
+    * are not a lag. A change feed that ALTER TABLE turned off on the MV's table, even if turned on again, is a lag
+    * unless a RESTORE back to the recorded version and only proven maintenance follow it. Unreadable history counts
+    * as a lag, so the MV recomputes.
     *
     * @param spark active session
     * @param meta  the MV's recorded state
@@ -1267,9 +1269,33 @@ private[commands] object MvStateLag {
       live != meta.lastVersion && (
         live < meta.lastVersion || meta.lastVersion < 0L ||
           (try !DeltaCommitClassifier.rowsUnchangedSince(spark, meta.location, meta.lastVersion)
-          catch { case NonFatal(_) => true })
+          catch { case NonFatal(_) => true }) || changeFeedInterrupted(meta, target)
       )
     if (lagging) Some(MvStateLag(live)) else None
+  }
+
+  // A SET or UNSET TBLPROPERTIES after the recorded version changed the change feed of the MV's table, and no RESTORE
+  // back to that version made the rest of its history proven maintenance. Other contract changes fail before writing,
+  // and history that can no longer be read is not decided here.
+  private def changeFeedInterrupted(meta: MvMetadata, target: Snapshot): Boolean = {
+    def enabled(metadata: org.apache.spark.sql.delta.actions.Metadata): Boolean =
+      metadata.configuration.get("delta.enableChangeDataFeed").exists(_.trim.equalsIgnoreCase("true"))
+    val log = target.deltaLog
+    try {
+      val recorded = enabled(log.getSnapshotAt(meta.lastVersion).metadata)
+      log
+        .getChanges(meta.lastVersion + 1L, failOnDataLoss = true)
+        .takeWhile(_._1 <= target.version)
+        .exists { case (_, actions) =>
+          actions.exists {
+            case info: CommitInfo => Set("SET TBLPROPERTIES", "UNSET TBLPROPERTIES")(info.operation)
+            case _                => false
+          } && actions.exists {
+            case metadata: org.apache.spark.sql.delta.actions.Metadata => enabled(metadata) != recorded
+            case _                                                     => false
+          }
+        } && !DeltaInputRefresh.continuous(log, meta.lastVersion, target)
+    } catch { case NonFatal(_) => false }
   }
 
   /** The live target version when the target's rows may differ from those of the version the MV's state records. Only
@@ -9982,12 +10008,23 @@ case class RefreshMaterializedViewCommand(
           emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
           val sources = cdfRebaselineReasons.toSeq.sorted.map { case (source, why) => s"$source: $why" }
           val remedy =
-            if (sources.isEmpty && reason != "replacement_or_unavailable_classifier") ""
+            if (reason == "state_lag")
+              s". Rebuild it in place with ALTER MATERIALIZED VIEW ${sqlIdent(name)} SET REFRESH POLICY FULL, then " +
+                "SET REFRESH POLICY INCREMENTAL STRICT"
+            else if (sources.isEmpty && reason != "replacement_or_unavailable_classifier") ""
             else
               s". Recreate the view, or run ALTER MATERIALIZED VIEW ${sqlIdent(name)} SET REFRESH POLICY " +
                 "INCREMENTAL so a refresh can recompute it"
+          // Name where the view's own table stopped being provable.
+          val lagDetail =
+            if (reason != "state_lag") ""
+            else {
+              val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
+              s" (${DeltaInputRefresh.unprovenCommit(head.deltaLog, meta.lastVersion, head)} is not proven to keep " +
+                s"the rows of version ${meta.lastVersion})"
+            }
           throw new IllegalStateException(
-            s"INCREMENTAL STRICT refuses a full refresh of ${sqlIdent(name)}: $reason$missingDetail" +
+            s"INCREMENTAL STRICT refuses a full refresh of ${sqlIdent(name)}: $reason$lagDetail$missingDetail" +
               (if (sources.isEmpty) "" else sources.mkString(" (", "; ", ")")) + remedy
           )
         }

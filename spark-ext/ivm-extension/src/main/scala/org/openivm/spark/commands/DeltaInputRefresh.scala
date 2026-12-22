@@ -163,7 +163,7 @@ private[commands] object DeltaInputRefresh {
       }
 
   // Where the view's own table stops being provable, for an error that names it.
-  private def unprovenCommit(log: DeltaLog, recorded: Long, head: Snapshot): String =
+  private[commands] def unprovenCommit(log: DeltaLog, recorded: Long, head: Snapshot): String =
     if (head.version <= recorded) s"its Delta table is at version ${head.version}, not after version $recorded"
     else
       scala.util

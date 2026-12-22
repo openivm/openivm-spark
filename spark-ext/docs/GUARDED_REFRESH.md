@@ -110,6 +110,17 @@ pending: after a `RESTORE` to the recorded version the next refresh applies
 it again, and any other change is state lag, which `INCREMENTAL STRICT`
 refuses and `AUTO` recomputes.
 
+A refresh also classifies the view's own table before it reads its inputs. A
+`RESTORE` to another version is state lag, and so is a change feed that
+`ALTER TABLE ... SET TBLPROPERTIES` turned off on that table, even if it is
+turned on again, unless a `RESTORE` back to the recorded version and only
+proven maintenance follow it. `AUTO` recomputes the view once and later
+refreshes stay incremental. `INCREMENTAL STRICT` refuses with `state_lag`,
+names the first unproven version and its change, and names the in-place
+rebuild: `ALTER MATERIALIZED VIEW ... SET REFRESH POLICY FULL`, then
+`SET REFRESH POLICY INCREMENTAL STRICT`. Other changes to the table's contract
+still fail before the refresh writes.
+
 An ahead cursor alone cannot certify a newer input version. A quiet
 promotion must prove that the intervening source history preserved the
 rows. After a batch commits, repairing a lagging cursor on another input
