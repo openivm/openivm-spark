@@ -170,6 +170,19 @@ partition sizing can change. Restore the baseline settings before retrying.
 After a Spark version change (including a patch), or if the settings record
 is missing or cannot be reproduced, recreate the view on the new runtime.
 
+`AUTO` and `INCREMENTAL` refreshes compare the same record before applying
+changes to a view that reads the session time zone, such as
+`CAST(ts AS DATE)` or `hour(ts)`. If it differs, Spark recomputes the view
+from the source snapshot instead of merging rows evaluated in both zones. The
+refresh reports `full_refresh_executed` with reason `sql_settings_changed` and
+records the current settings, so later refreshes under them are incremental
+again. A refresh with nothing to apply keeps the rows and the record. The
+digest cannot tell which setting changed, so any recorded setting change or a
+Spark version change triggers one recompute of such a view. Other views stay
+incremental and drop a record that no longer matches. Views without a record
+are unchanged. `ALTER MATERIALIZED VIEW ... ADVANCE SOURCE VERSIONS` does not
+recompute, so run it under the recorded settings.
+
 An ordinary STRICT CDF window records consumed versions in the view metadata
 even when no target write is needed. A missing or lagging secondary watermark
 uses that committed cut. A quiet refresh repairs a lagging offset only after
@@ -262,11 +275,15 @@ change is not lost.
 **Upgrading incremental views.**
 Views created before the SQL settings record was introduced lack that record.
 A metadata-only or net-zero cut records the consumed versions without changing
-the stored rows or their settings. An `AUTO` or `INCREMENTAL` write under
-incompatible settings, including a window refresh, invalidates the record:
-retained and updated rows may use different dates for the same timestamp.
-Restoring the old settings cannot repair those rows. Without a valid record,
-`INCREMENTAL STRICT` fails before writing the target or advancing its cursors.
+the stored rows or their settings. Earlier releases let an `AUTO` or
+`INCREMENTAL` write under incompatible settings, including a window refresh,
+merge rows from both sessions and drop the record: retained and updated rows
+may use different dates for the same timestamp. Restoring the old settings
+cannot repair those rows. Such a write to a view that reads the session time
+zone now recomputes the view and records its settings instead, so a
+policy-only promotion keeps a valid baseline for them. Other views still drop
+the record.
+Without a valid record, `INCREMENTAL STRICT` fails before writing the target or advancing its cursors.
 This also applies to direct appends to projected DISTINCT unions. Restating the
 same definition and policy with `CREATE OR REPLACE` does not rebuild it.
 
@@ -311,6 +328,23 @@ refresh requires the same table ID and end version for both, even if one
 input had no changes. If they disagree, retry `REFRESH`: the target, clock
 and source cursors have not advanced.
 
+On an ordinary single-source CDF view, supported projections (including
+`DISTINCT`), grouping expressions and grouped `MIN`/`MAX` evaluate both
+change images on the original `STRING` bytes. For example, `hex(s)` can
+distinguish malformed input from a valid replacement character. Before
+extending an unknown historical cut, refresh also checks the stored
+multiplicities for counted `DISTINCT` and the physical grouping state
+for derived keys that are not visible in the result.
+
+For ordinary, non-clocked CDF views, supported `INNER JOIN` and `LEFT JOIN`
+projections, joined aggregates grouped by a direct `STRING` column, and
+`UNION ALL` of direct text projections preserve the original bytes in both
+change images. A text join key need not appear in the output. For example,
+`CAST(X'80' AS STRING)` and `CAST(X'EFBFBD' AS STRING)` remain distinct.
+Before extending an unverified historical cut, refresh compares the stored
+bag with the query at **all** prior input versions, including quiet lookups.
+A mismatch stops refresh before writing or advancing any cursor.
+
 ### Relation-local Delta inputs
 
 Attach options to a raw Delta table or stored view **before** its alias:
@@ -333,6 +367,13 @@ on both change images and in the corresponding intercept cascade. This
 applies to supported, non-clocked scalar results without joins. A derived
 expression such as `hex(s)` alone does not select this path. Retained
 appends keep their existing decoder.
+
+Single-source CDF windows partitioned by `STRING` also use the original
+bytes to identify changed partitions. Clocked event windows and ranked
+lookups with a projected timestamp use both raw images of non-skipping
+CDF inputs, even with a `log` lookup. A malformed key and the valid text
+containing its replacement characters select different partitions.
+A clocked subscription publishes those bytes to intercept consumers too.
 
 Neither mode adds feed columns to the query. When cancelling copied rows in
 a file rewrite, both modes preserve floating-point signs (including `-0.0`)
@@ -360,7 +401,10 @@ that view before refreshing. Standard CDF retractions may not match rows
 written by that build. Before applying byte-exact changes to an unverified
 unmarked cut past the initial snapshot, refresh checks the stored rows
 against the defining query at the recorded source version, including
-duplicates. If that check fails, refresh refuses to advance the cut.
+duplicates. For a clocked window this check uses the recorded instant and
+all input versions, including retained rows rather than the live tables.
+A pending write must match its own prepared cut and clock. If the check
+fails, refresh refuses to advance the cut.
 
 Options belong to this definition, not to the table, session or downstream
 consumers. Every occurrence of a given input must agree. An annotation on a

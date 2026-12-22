@@ -291,8 +291,14 @@ class StrictOuterJoinCdfSpec extends IvmParitySpecBase("strict-outer-join") with
     initial.refreshPolicy shouldBe RefreshPolicy.Auto
     initial.properties should contain key (WindowPartitionKeys.SettingsKey)
     sql(s"INSERT INTO ${view}_tags VALUES (2,'late')")
+    // A write under another zone rebuilds rather than merging rows from both zones.
+    val rebuilt = spark.conf.get(zone) != writeZone
     MvCommandHelper.withSessionConf(spark, Map(zone -> writeZone)) {
-      guarded(view).getAs[String]("outcome") shouldBe "incremental_executed"
+      val receipt = guarded(view)
+      if (rebuilt)
+        (receipt.getAs[String]("outcome"), receipt.getAs[String]("reason")) shouldBe
+          (("full_refresh_executed", "sql_settings_changed"))
+      else receipt.getAs[String]("outcome") shouldBe "incremental_executed"
       assertMvCorrect(view, body)
     }
     body
@@ -305,7 +311,7 @@ class StrictOuterJoinCdfSpec extends IvmParitySpecBase("strict-outer-join") with
         val view = s"sjo_mixed_$optIn"
         autoLookup(view, "America/Los_Angeles")
         val written = metadata(view)
-        written.properties.get(WindowPartitionKeys.SettingsKey) shouldBe None
+        written.properties should contain key (WindowPartitionKeys.SettingsKey)
         sql(s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY INCREMENTAL STRICT")
         sql(s"DELETE FROM ${view}_tags WHERE id=${if (optIn) 1 else 2}")
         def cut = (
@@ -315,7 +321,7 @@ class StrictOuterJoinCdfSpec extends IvmParitySpecBase("strict-outer-join") with
         )
         val before = cut
         intercept[WindowPartitionKeys.Unproven](guarded(view)).getMessage should include(
-          "Missing outer join SQL settings"
+          "spark.sql.session.timeZone"
         )
         cut shouldBe before
       }

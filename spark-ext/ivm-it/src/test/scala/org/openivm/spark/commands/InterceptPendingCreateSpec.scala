@@ -30,7 +30,7 @@ class PendingCreateLogStore(conf: Configuration) extends LocalLogStore(conf) {
 /** A second driver over the same warehouse and state root. It writes, refreshes and prunes while the
   * first driver's command is paused, optionally after creating a late reader whose cut covers the write.
   */
-private[commands] object PendingCreateWriter {
+private[spark] object PendingCreateWriter {
   @volatile var beforeCommit: Path => Unit = (_: Path) => ()
 
   def main(args: Array[String]): Unit = {

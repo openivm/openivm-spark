@@ -3203,7 +3203,7 @@ object SparkRefreshRewriter {
     val currentMap   = activeCurrentRelations.get()
     val pinMap       = activeSnapshotPins.get()
     val pathMap      = activePinnedPaths.get()
-    MemoryMainRefs.rewrite(sql) { short =>
+    MemoryMainRefs.rewriteAt(sql) { (short, end) =>
       snapshotPinFor(short, pinMap) match {
         case Some(clause) =>
           // Frozen pinned read: bind to the verified physical Delta path, never
@@ -3219,12 +3219,21 @@ object SparkRefreshRewriter {
               )
           }
         case None =>
-          currentMap.get(short.toLowerCase(java.util.Locale.ROOT)).getOrElse {
-            qualifiedMap.get(short) match {
-              case Some(qual) => qual.split("\\.").map(p => s"`$p`").mkString(".")
-              case _          => s"`$short`"
+          currentMap
+            .get(short.toLowerCase(java.util.Locale.ROOT))
+            .map { relation =>
+              // The running-window fallback correlates its EXISTS with the unaliased source name.
+              val where = skipWhitespace(sql, end)
+              if (isKeywordAt(sql, where, "WHERE") && isKeywordAt(sql, skipWhitespace(sql, where + 5), "EXISTS"))
+                s"$relation AS `$short`"
+              else relation
             }
-          }
+            .getOrElse {
+              qualifiedMap.get(short) match {
+                case Some(qual) => qual.split("\\.").map(p => s"`$p`").mkString(".")
+                case _          => s"`$short`"
+              }
+            }
       }
     }
   }
