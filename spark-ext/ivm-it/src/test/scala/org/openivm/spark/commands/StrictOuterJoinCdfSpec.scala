@@ -61,6 +61,42 @@ class StrictOuterJoinCdfSpec extends IvmParitySpecBase("strict-outer-join") with
     }
   }
 
+  it("appends disjoint tuples but retracts a previously unmatched composite lookup") {
+    val setting = "spark.sql.shuffle.partitions"
+    val initial = spark.conf.get(setting)
+    spark.conf.set(setting, "2")
+    try {
+      val view = "sjo_tuples"
+      sql("CREATE TABLE sjo_snap_events (id STRING, ts TIMESTAMP, site INT) USING DELTA")
+      sql("INSERT INTO sjo_snap_events VALUES ('a','2024-01-01',2),('b','2024-01-02',3)")
+      sql("CREATE TABLE sjo_snap_phones (id STRING, ts TIMESTAMP, phone STRING) USING DELTA")
+      sql("CREATE TABLE sjo_snap_names (id STRING, ts TIMESTAMP, name STRING) USING DELTA")
+      val body = """SELECT e.id, e.ts AS stamp, e.site, p.phone, n.name
+                   |FROM sjo_snap_events e
+                   |LEFT JOIN sjo_snap_phones p ON e.id=p.id AND e.ts=p.ts
+                   |LEFT JOIN sjo_snap_names n ON n.ts=e.ts AND n.id=e.id""".stripMargin
+      sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
+      def check(append: Boolean, deleted: Long): Unit = {
+        val before = mvDataVersion(view)
+        val row    = guarded(view)
+        row.getAs[String]("reason") shouldBe "left_join_affected_keys"
+        val steps = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == row.getAs[String]("refresh_id"))
+        steps.exists(_.stepName == "slice_append") shouldBe append
+        val changes = changesAfter(view, before)
+        changes.where("_change_type='delete'").count() shouldBe deleted
+        changes.where("id='b' AND stamp=TIMESTAMP '2024-01-02'").count() shouldBe 0L
+        assertMvCorrect(view, body)
+      }
+      // Each component is present, but neither complete tuple exists.
+      sql("INSERT INTO sjo_snap_events VALUES ('a','2024-01-02',8),('b','2024-01-01',4)")
+      sql("INSERT INTO sjo_snap_names VALUES ('a','2024-01-02','first'),('a','2024-01-02','second')")
+      check(append = true, deleted = 0L)
+      // Only inserts on the source can still replace the old null-extended row.
+      sql("INSERT INTO sjo_snap_phones VALUES ('a','2024-01-01','new')")
+      check(append = false, deleted = 1L)
+    } finally spark.conf.set(setting, initial)
+  }
+
   it("retracts and restores null-extended copies on a qualified composite lookup without rewriting siblings") {
     val view = "sjo_enriched"
     sql("CREATE TABLE sjo_facts (k STRING, t TIMESTAMP) USING DELTA")

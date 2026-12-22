@@ -9135,6 +9135,14 @@ case class RefreshMaterializedViewCommand(
       lazy val strictLookup           = requireCommittedCut && batchTouchesOuterNullableSource && !leftJoinKeysEnabled
       lazy val projectedLayoutAllowed = strictLookup || (strictDistinctUnion && !filteredBackingCascade)
 
+      // A composite lookup cannot use the native single-key repair. With
+      // complete physical feeds we can consume the same verified cut here,
+      // before materializing or compiling an unused change program.
+      lazy val compositeLookup = strictLookup && !filteredBackingCascade && !hasJoinedLookup &&
+        nullableInputs.values.forall(_ > 1) && wrapperResets.isEmpty && policyChange.isEmpty &&
+        cdfRebaselineReasons.isEmpty && !SparkTimeTravelSql.hasSnapshotPin(meta.querySql) &&
+        meta.usesBackingDataTable && meta.properties.contains(SparkExpressionPrepass.RestoredInitialLoadProperty) &&
+        spark.read.format("delta").load(meta.location).schema.fieldNames.contains("openivm_left_key")
       def applyScopedKeys(target: String, feeds: Map[String, DataFrame], strategy: Option[String] = None): Seq[Row] = {
         val kind = WindowPartitionKeys.kind(meta.refreshType)
         // Top-K limits the public view, not the keyed table the compiler maintains.
@@ -9184,6 +9192,7 @@ case class RefreshMaterializedViewCommand(
               changedInputs,
               feeds,
               layoutBatches,
+              compositeLookup && layoutBatches.isEmpty && batchInsertOnly,
               profile
             ) { (keys, rows, singleWriter) =>
               // A tuple of independent IN lists is a Cartesian superset, not the exact
@@ -9216,9 +9225,9 @@ case class RefreshMaterializedViewCommand(
       }
 
       // A layout boundary needs the registered public snapshot diff, not the physical CDF.
-      if (strictDistinctUnion && layoutBatches.isEmpty) {
+      if (layoutBatches.isEmpty && (strictDistinctUnion || compositeLookup)) {
         val feeds = changedInputs.keysIterator.map(s => s -> changedRows(s)).toMap
-        return applyScopedKeys(sqlIdent(name), feeds)
+        return applyScopedKeys(sqlIdent(if (meta.usesBackingDataTable) dataTableId(name) else name), feeds)
       }
 
       // A rank or grouped lookup may read a direct fact alongside locked MVs.

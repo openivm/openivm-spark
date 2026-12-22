@@ -302,6 +302,16 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
       smallTarget(rows, meta, 0L, eligible = true)
     }
 
+  /** The caller must prove absence of all replaced keys at the verified target version. */
+  def appendSlice(rows: DataFrame, meta: MvMetadata): Unit =
+    RefreshProfile.timeActiveStep("slice_append") {
+      rows.write
+        .format("delta")
+        .mode("append")
+        .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
+        .save(meta.location)
+    }
+
   private def writeSlice(
       rows: DataFrame,
       meta: MvMetadata,
@@ -311,13 +321,7 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
   )(previous: => Option[DataFrame]): Boolean =
     RefreshProfile.timeActiveStep("slice_target_probe") { inspectSlice(rows, meta, filter, previous) }.exists {
       case (_, true) =>
-        RefreshProfile.timeActiveStep("slice_append") {
-          rows.write
-            .format("delta")
-            .mode("append")
-            .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
-            .save(meta.location)
-        }
+        appendSlice(rows, meta)
         true
       case (prior, false) =>
         writers.nonEmpty && replaceFromFileList(rows, meta, writers, Some(prior -> filter)).exists { files =>

@@ -1092,6 +1092,15 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       // their parent aggregate here could needlessly evaluate an unordered sum.
       val aligned = terms.map(t => pair.left.indexWhere(_.semanticEquals(t)))
       if (
+        strictLookup && pair.left.size > 1 && aligned.sorted == pair.left.indices &&
+        exactLookup(j, pair) && directLookup(j.right) && (pair.left ++ pair.right).forall(_.isInstanceOf[Attribute])
+      )
+        affected(j.right, aligned.map(pair.right)).map { delta =>
+          val valid =
+            aligned.indices.filter(i => pair.ordinary(aligned(i))).map(i => IsNotNull(delta.output(i)): Expression)
+          valid.reduceOption(And(_, _)).fold(delta)(Filter(_, delta))
+        }
+      else if (
         aligned.forall(_ >= 0) && (groupedInput || refreshType == RefreshTypeCode.WindowPartition ||
           (refreshType == RefreshTypeCode.GroupRecompute && generatedOwners(j.left, terms)))
       )
@@ -1842,6 +1851,28 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           case _ => None
         }
 
+    // If every optional source uses the same published composite key, its
+    // change feed already carries the complete repair domain. Do not lose a
+    // component to a projection or a differently keyed lookup in the chain.
+    private def lookupTuple(fields: Seq[Attribute]): Seq[Attribute] = {
+      def step(n: LogicalPlan, terms: Terms, common: Seq[Int]): Seq[Int] = n match {
+        case _ if sources.containsKey(n) => common
+        case p: Project if p.outputSet.size == p.output.size =>
+          step(p.child, terms.map(through(_, p.output, p.projectList)), common)
+        case a: SubqueryAlias => step(a.child, terms, common)
+        case j: Join if j.joinType == LeftOuter && directLookup(j.right) =>
+          val pair = link(j)
+          val idx  = pair.left.map(k => terms.indexWhere(_.semanticEquals(k))).sorted
+          if (
+            idx.size < 2 || idx.head < 0 || idx.distinct != idx || (common.nonEmpty && idx != common) ||
+            !exactLookup(j, pair) || !(pair.left ++ pair.right).forall(_.isInstanceOf[Attribute])
+          ) Nil
+          else step(j.left, terms, idx)
+        case _ => Nil
+      }
+      step(root, fields, Nil).map(fields)
+    }
+
     private def ownerKeys(leading: Option[String], emptyOrdinal: => Boolean): (Seq[Attribute], LogicalPlan) = {
       validate(root, root.outputSet)
       // A folded extremum looks constant within each partition. It changes
@@ -1870,9 +1901,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       // winners. Include both images and retain the existing peer checks.
       lazy val peers =
         if (rankedProjection) localKeys.filter(owner(root, _, allowPeer = true, inherited = true)) else Nil
+      val primary = if (strictLookup) lookupTuple(localKeys) else Nil
       val fields =
+        if (primary.nonEmpty) primary
         // A literal arm label narrows a real key. Never key a repair on labels alone.
-        if (windowUnion && inherited.nonEmpty)
+        else if (windowUnion && inherited.nonEmpty)
           localKeys.filter(owner(root, _, allowPeer = false, inherited = true, labels = true))
         else if (inherited.nonEmpty) inherited
         else if (peers.nonEmpty) peers
@@ -2186,6 +2219,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       batches: Map[String, CdfChangeBatch],
       feeds: Map[String, DataFrame],
       layouts: Map[String, RefreshPolicyTransition.LayoutBatch],
+      lookupInserts: Boolean,
       profile: RefreshProfile
   )(replace: (DataFrame, DataFrame, Boolean) => Unit): Unit = {
     val query = WindowActiveKeys.decorrelateLookup(InlineCTE(alwaysInline = true)(analyzed), membership = true)
@@ -2255,7 +2289,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       rawChanges = signed.collect { case (name, (_, Some(read))) => name -> read },
       strictLookup = strictLookup
     )
-    publish(planner, meta, target, ordinal, profile)(replace)
+    publish(planner, meta, target, ordinal, profile, lookupInserts = lookupInserts)(replace)
   }
 
   private def publish(
@@ -2264,7 +2298,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       target: String,
       ordinal: Option[OrdinalSuffix],
       profile: RefreshProfile,
-      groupedOwner: Option[String] = None
+      groupedOwner: Option[String] = None,
+      lookupInserts: Boolean = false
   )(replace: (DataFrame, DataFrame, Boolean) => Unit): Unit = {
     val spark = planner.spark
     val table = spark.table(target)
@@ -2331,8 +2366,21 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         case None => fresh -> UnionRepairKeys.restrict(stored, keys)
       }
       // A fixed UNION member may share the leading key, but never the positive rank.
-      val fields                   = ordinal.filter(_.hasConstant).fold(keys.columns.toSeq)(o => Seq(o.rank))
-      val diff                     = WindowActiveKeys.changedKeys(current.rows, prior, fields)
+      val fields = ordinal.filter(_.hasConstant).fold(keys.columns.toSeq)(o => Seq(o.rank))
+      // Inserts into the nullable side may displace a NULL-extended row.
+      // Only append after ruling out *every* prior row of the complete keys.
+      // Reuse a non-empty probe for the ordinary multiset comparison.
+      val checked =
+        if (
+          lookupInserts && current.singleWriter && current.size > 0 && fields.size > 1 &&
+          (stored ne previous) && head.sizeInBytes <= spark.sessionState.conf.filesOpenCostInBytes
+        )
+          Some(planner.stage(prior, s"${kind}_prior"))
+        else None
+      val appendOnly = checked.exists(_.size == 0L)
+      val diff =
+        if (appendOnly) current.rows.select(fields.map(c => current.rows.col(DistinctPresence.quote(c))): _*).distinct()
+        else WindowActiveKeys.changedKeys(current.rows, checked.fold(prior)(_.rows), fields)
       val Staged(changed, size, _) = planner.stage(diff, s"${kind}_changed_keys")
       val retained = planner.extrema
         .map { extrema =>
@@ -2348,8 +2396,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           val extraKeys = extra.rows.select(columns: _*).distinct()
           replace(changed.unionByName(extraKeys), updated.unionByName(extra.rows), false)
           profile.appendStep("window_retained_extrema", s"rows=${extra.size}", 0L)
-        case None if size != 0 => replace(changed, updated, current.singleWriter)
-        case None              => ()
+        case None if appendOnly => CompactCdfWrite.appendSlice(current.rows.coalesce(1), meta)
+        case None if size != 0  => replace(changed, updated, current.singleWriter)
+        case None               => ()
       }
       val scope = meta.refreshType match {
         case RefreshTypeCode.GroupRecompute   => "affected_groups"
