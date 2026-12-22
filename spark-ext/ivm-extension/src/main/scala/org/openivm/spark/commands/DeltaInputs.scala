@@ -34,6 +34,31 @@ private[commands] object DeltaInputs {
     initCause(cause)
   }
 
+  /** The change data feed of a `cdf` input is off, so no refresh can read its changes. */
+  private final class ChangeFeedDisabled(message: String) extends IllegalStateException(message)
+
+  /** The commit at `version` changed an input's change data feed. No change data covers what was written while it
+    * was off, so only a rebuild from the inputs' current snapshots can follow it.
+    */
+  private final class ChangeFeedGap(version: Long)
+      extends IllegalStateException(
+        s"its change data feed changed at version $version, and no change data covers the commits made while it was off"
+      )
+
+  // Whether the commit at `version` turned the change data feed of `log` off or on. History it cannot read is not.
+  private def changeFeedToggled(log: DeltaLog, version: Long): Boolean = {
+    def enabled(metadata: org.apache.spark.sql.delta.actions.Metadata): Boolean =
+      metadata.configuration.get("delta.enableChangeDataFeed").exists(_.trim.equalsIgnoreCase("true"))
+    version > 0L && Try {
+      val (at, actions) = log.getChanges(version, failOnDataLoss = true).next()
+      val before        = enabled(log.getSnapshotAt(version - 1L).metadata)
+      at == version && actions.exists {
+        case metadata: org.apache.spark.sql.delta.actions.Metadata => enabled(metadata) != before
+        case _                                                     => false
+      }
+    }.getOrElse(false)
+  }
+
   /** History of an input that Delta's log cleanup removed while the view still needed it (#313). */
   private final class CleanedInputHistory(read: Long, earliest: Long, cause: Throwable)
       extends FileNotFoundException(
@@ -60,7 +85,9 @@ private[commands] object DeltaInputs {
   ) extends RuntimeException(cause) {
     private val detail = Option(cause.getMessage).getOrElse(cause.toString)
     private val remedy =
-      if (CdfChangeAvailability.isRetentionRefusal(detail))
+      if (cause.isInstanceOf[ChangeFeedGap])
+        s"Where AUTO cannot rebuild it, DROP MATERIALIZED VIEW $view and CREATE it again."
+      else if (CdfChangeAvailability.isRetentionRefusal(detail))
         "Raise the input's delta.deletedFileRetentionDuration above the interval between refreshes and retry."
       else if (cause.isInstanceOf[CleanedInputHistory])
         "Raise the input's delta.logRetentionDuration above the interval between refreshes so that log cleanup " +
@@ -835,10 +862,23 @@ private[commands] object DeltaInputs {
         DeltaSourcePolicy.isManaged(spark, s.dataPath, s.tableId) == rule.managed,
         "Delta input ownership changed"
       )
-      require(
-        rule.policy.mode != "cdf" || CdfChangePropagation.logHasCdf(log),
-        "Delta change feed is no longer enabled"
-      )
+      if (rule.policy.mode == "cdf" && !CdfChangePropagation.logHasCdf(log)) {
+        val next =
+          rebuildRefusal(spark, meta, target, analyzed, captured, program, winner, checkWinner, provenExact) match {
+            case Some(reason) =>
+              s"DROP MATERIALIZED VIEW $view and CREATE it again: a refresh cannot rebuild it because $reason"
+            case None if meta.refreshPolicy == RefreshPolicy.Auto =>
+              "the next refresh rebuilds the view once from its inputs' current snapshots"
+            case None =>
+              s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO lets the next refresh rebuild it once from its " +
+                "inputs' current snapshots"
+          }
+        throw new ChangeFeedDisabled(
+          s"The change data feed of Delta input ${s.name} of materialized view $view is disabled, so no refresh can " +
+            s"read its changes. After ALTER TABLE delta.`${s.dataPath}` SET TBLPROPERTIES " +
+            s"('delta.enableChangeDataFeed' = 'true'), $next. No source cursor or target rows were advanced."
+        )
+      }
       s.name -> log
     }.toMap
     def recover(missing: MissingHistory): Cut = {
@@ -927,6 +967,17 @@ private[commands] object DeltaInputs {
                 p.rule.read
               )
             } catch {
+              // Never read across it: commits made while the feed was off have no change data.
+              case change: DeltaSourceChanges.ReadContractChange
+                  if changeFeedToggled(logs(b.baseTable), change.version) =>
+                throw MissingHistory(
+                  view,
+                  b.baseTable,
+                  policy.mode,
+                  b.startVersionExclusive,
+                  b.endVersionInclusive,
+                  new ChangeFeedGap(change.version)
+                )
               // Log cleanup removes commit files the subscription has not read; Delta's change reader then reports a
               // data loss instead of a missing file (#313).
               case NonFatal(missing) if CdfChangeAvailability.isChangeDataUnavailable(missing) =>

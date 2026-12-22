@@ -588,12 +588,24 @@ file-size and layout settings `delta.targetFileSize`,
 `delta.tuneFileSizesForRewrites`, Fabric's `delta.targetFileSize.adaptive` and
 `delta.parquet.vorder.enabled`. A subscription stays incremental across them,
 whether they change alone or in a `dataChange=false` `OPTIMIZE`. Any other
-`delta.*` change, such as column mapping or the change feed, and any change to
+`delta.*` change, such as column mapping, and any change to
 a column the view reads, to partitioning or to the protocol stops the refresh
 before it writes. Column comments, and columns the view does not read, are not
 part of this contract. The error names the view, the input, the version and
 each change, and leaves the view and its cursors as they were. To read the new
 contract, run `DROP MATERIALIZED VIEW` and `CREATE` the view again.
+
+Turning an input's change feed off leaves no new contract to adopt, only
+commits without change data. While the change feed of a `cdf` input is off,
+refresh refuses under every policy and names the input and the `ALTER TABLE
+... SET TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')` that turns it on
+again. Once it is on, or as soon as it is turned off on a `log` input, which
+reads no change feed, `AUTO` rebuilds the view once from its inputs' current
+snapshots, with the same eligibility as the history rebuild above, and never
+reads the commits made while the feed was off. It reports
+`outcome=correctness_repair_executed` and `reason=delta_input_history_rebuilt`.
+`INCREMENTAL STRICT` and `INCREMENTAL` refuse and name `ALTER MATERIALIZED VIEW
+... SET REFRESH POLICY AUTO`.
 
 For a partitioned source, an unscoped `INSERT OVERWRITE TABLE` that replaces
 every old file can look like a dynamic write covering every old partition.
