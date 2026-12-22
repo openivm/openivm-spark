@@ -23,6 +23,13 @@ if its schema and table ID match. Refresh refuses before writing or consuming
 the range, including when the changes cancel. Restore the original binding
 and retry, or recreate the materialized view for the new definition.
 
+Refresh reads a collected range from the change files of the snapshot that
+set it, with that snapshot's log, versions and schema. It does not depend on
+how the engine plans a `readChangeFeed` read with a starting and ending
+version; Microsoft Fabric's native execution engine, for example, plans such
+reads with its own reader. If the table was replaced, or its schema changed,
+after collection, refresh refuses before writing.
+
 ## Per-view refresh policy
 
 A refresh policy applies to one materialized view, not to its sources or its
@@ -159,14 +166,29 @@ An unprovable scope fails before the target or its consumption cursors change.
 If a snapshot-pinned lookup precludes keyed repair, the rejection does not
 leave a pending pinned operation.
 
-Keyed repair checks the Spark version and a digest of the baseline `spark.sql.*`
-settings, including defaults. For example, the session time zone can change
+Every `INCREMENTAL STRICT` refresh that writes incrementally checks the Spark
+version and a digest of the baseline `spark.sql.*` settings, including
+defaults. CREATE and every recompute record the settings that computed the
+stored rows. For example, the session time zone can change
 `CAST(ts AS DATE)`, and ANSI mode or `spark.sql.legacy.sizeOfNull` can change
 `size(NULL)`. The check is conservative: even a reader setting such as
 `spark.sql.parquet.enableVectorizedReader` can invalidate it. File and shuffle
 partition sizing can change. Restore the baseline settings before retrying.
 After a Spark version change (including a patch), or if the settings record
 is missing or cannot be reproduced, recreate the view on the new runtime.
+
+`AUTO` and `INCREMENTAL` refreshes compare the same record before applying
+changes to a view that reads the session time zone, such as
+`CAST(ts AS DATE)` or `hour(ts)`. If it differs, Spark recomputes the view
+from the source snapshot instead of merging rows evaluated in both zones. The
+refresh reports `full_refresh_executed` with reason `sql_settings_changed` and
+records the current settings, so later refreshes under them are incremental
+again. A refresh with nothing to apply keeps the rows and the record. The
+digest cannot tell which setting changed, so any recorded setting change or a
+Spark version change triggers one recompute of such a view. Other views stay
+incremental and drop a record that no longer matches. Views without a record
+are unchanged. `ALTER MATERIALIZED VIEW ... ADVANCE SOURCE VERSIONS` does not
+recompute, so run it under the recorded settings.
 
 An ordinary STRICT CDF window records consumed versions in the view metadata
 even when no target write is needed. A missing or lagging secondary watermark
@@ -176,9 +198,14 @@ An offset ahead of it fails before even a no-change exit, since it could
 skip a winning row. `AUTO`, `FULL`, and native
 delta-derived window scopes are unchanged.
 
-Spark 4.1 can register `spark.sql.collation.allowInMapKeys` during `SHOW REFRESH SQL`.
-Scoped refresh treats the unset and default `false` forms as equivalent, including
-for existing baselines. Changing the setting to `true` still fails the settings check.
+Spark 4.1 registers `spark.sql.collation.allowInMapKeys` on first use, for example during
+`ALTER TABLE ... ADD COLUMNS` or `SHOW REFRESH SQL`, and Delta sets
+`spark.sql.parquet.fieldId.read.enabled` when a session prepares its first query. OpenIVM
+prepares the session before it reads settings, and every settings record treats the unset and
+default `false` forms of the collation setting as equivalent: scoped refresh baselines, `FULL`
+and source-free view records, calendar, clock and set proofs, refresh evidence and
+grouped-window state. A fresh session or JVM therefore reproduces the settings an earlier one
+recorded. Changing the setting to `true` still fails the settings check.
 
 Keyed `GROUP_RECOMPUTE` over a join without windows or unions checks the same
 SQL settings and committed cut. Instead of comparing complete results, Spark follows
@@ -251,16 +278,35 @@ equality (`<=>`) match a NULL-extended row without rewriting unrelated keys.
 Losing the last match restores the NULL-extended copies.
 An unprovable input cut is rejected, not reported as an append or a quiet exit.
 
-**Upgrading joined CDF groups, projected DISTINCT unions and outer projections.**
+For row-local `LEFT JOIN` projections, STRICT CDF uses Spark equality to
+find affected `FLOAT` and `DOUBLE` keys. Both signs of zero match, NaN
+matches NaN, and only `<=>` matches NULL to NULL. The row comparison
+still checks the original floating-point bits, so a sign-only payload
+change is not lost.
+
+**Upgrading incremental views.**
 Views created before the SQL settings record was introduced lack that record.
 A metadata-only or net-zero cut records the consumed versions without changing
-the stored rows or their settings. An `AUTO` or `INCREMENTAL` write under
-incompatible settings invalidates the record: retained and updated rows may
-use different dates for the same timestamp. Restoring the old settings cannot
-repair those rows. Without a valid record, scoped `INCREMENTAL STRICT` repair
-fails before writing the target or advancing its cursors. This also applies
-to direct appends to projected DISTINCT unions. Restating the same definition
-and policy with `CREATE OR REPLACE` does not rebuild it.
+the stored rows or their settings. Earlier releases let an `AUTO` or
+`INCREMENTAL` write under incompatible settings, including a window refresh,
+merge rows from both sessions and drop the record: retained and updated rows
+may use different dates for the same timestamp. Restoring the old settings
+cannot repair those rows. Such a write to a view that reads the session time
+zone now recomputes the view and records its settings instead, so a
+policy-only promotion keeps a valid baseline for them. Other views still drop
+the record.
+Without a valid record, `INCREMENTAL STRICT` fails before writing the target or advancing its cursors.
+This also applies to direct appends to projected DISTINCT unions. Restating the
+same definition and policy with `CREATE OR REPLACE` does not rebuild it.
+
+Older `WINDOW_PARTITION` views can have a matching settings digest even if
+an `AUTO` or `INCREMENTAL` write used a different time zone. Non-clocked
+windows now require a versioned settings record from a fresh CREATE or a
+complete rebuild. Without it, even a quiet STRICT refresh refuses before
+advancing any cursor. Changing policy, restarting, or reusing an existing
+Delta path does not establish the record. Rebuild these windows explicitly,
+even on the same Spark version. Existing settings records for grouped views
+and outer projections remain valid under the same settings.
 
 Under the intended settings, use `DROP MATERIALIZED VIEW` followed by
 `CREATE MATERIALIZED VIEW` with the original definition. If the view supports
@@ -294,6 +340,23 @@ refresh requires the same table ID and end version for both, even if one
 input had no changes. If they disagree, retry `REFRESH`: the target, clock
 and source cursors have not advanced.
 
+On an ordinary single-source CDF view, supported projections (including
+`DISTINCT`), grouping expressions and grouped `MIN`/`MAX` evaluate both
+change images on the original `STRING` bytes. For example, `hex(s)` can
+distinguish malformed input from a valid replacement character. Before
+extending an unknown historical cut, refresh also checks the stored
+multiplicities for counted `DISTINCT` and the physical grouping state
+for derived keys that are not visible in the result.
+
+For ordinary, non-clocked CDF views, supported `INNER JOIN` and `LEFT JOIN`
+projections, joined aggregates grouped by a direct `STRING` column, and
+`UNION ALL` of direct text projections preserve the original bytes in both
+change images. A text join key need not appear in the output. For example,
+`CAST(X'80' AS STRING)` and `CAST(X'EFBFBD' AS STRING)` remain distinct.
+Before extending an unverified historical cut, refresh compares the stored
+bag with the query at **all** prior input versions, including quiet lookups.
+A mismatch stops refresh before writing or advancing any cursor.
+
 ### Relation-local Delta inputs
 
 Attach options to a raw Delta table or stored view **before** its alias:
@@ -308,9 +371,22 @@ GROUP BY s.region_id, r.label;
 ```
 
 `log` reads affected Delta files, including deletion vectors. `cdf` requires
-an enabled change feed and reads bounded ranges. CDF reads for signed
-projections, retained appends and intercept cascades use Delta's standard
-text decoding, which can replace malformed UTF-8.
+an enabled change feed and reads bounded ranges. Delta's standard CDF text
+decoding can replace malformed UTF-8. A non-skipping, single-source
+projection that copies a `STRING` column or filters on it, or an aggregate
+that groups by a `STRING` column, can instead preserve the original bytes
+on both change images and in the corresponding intercept cascade. This
+applies to supported, non-clocked scalar results without joins. A derived
+expression such as `hex(s)` alone does not select this path. Retained
+appends keep their existing decoder.
+
+Single-source CDF windows partitioned by `STRING` also use the original
+bytes to identify changed partitions. Clocked event windows and ranked
+lookups with a projected timestamp use both raw images of non-skipping
+CDF inputs, even with a `log` lookup. A malformed key and the valid text
+containing its replacement characters select different partitions.
+A clocked subscription publishes those bytes to intercept consumers too.
+
 Neither mode adds feed columns to the query. When cancelling copied rows in
 a file rewrite, both modes preserve floating-point signs (including `-0.0`)
 before evaluating the view.
@@ -334,7 +410,13 @@ interval and signed feed stay intact.
 
 If a preview build recorded `cdf_text_decoder` on a projection, recreate
 that view before refreshing. Standard CDF retractions may not match rows
-written by that build. Existing unmarked subscriptions need no migration.
+written by that build. Before applying byte-exact changes to an unverified
+unmarked cut past the initial snapshot, refresh checks the stored rows
+against the defining query at the recorded source version, including
+duplicates. For a clocked window this check uses the recorded instant and
+all input versions, including retained rows rather than the live tables.
+A pending write must match its own prepared cut and clock. If the check
+fails, refresh refuses to advance the cut.
 
 Options belong to this definition, not to the table, session or downstream
 consumers. Every occurrence of a given input must agree. An annotation on a
@@ -357,7 +439,7 @@ When one input feeds independently filtered groups joined by their
 single shared grouping key with `LEFT JOIN`, `group_recompute_keys` uses both images of
 accepted changes to select owners **before** each aggregate. All competing
 rows for those owners participate, including retained rows for `MAX_BY`.
-Only this owner probe reads original text bytes from a non-skipping CDF
+This owner probe reads original text bytes from a non-skipping CDF
 input, so a binary filter can find the right keys. The published rows come
 from the pinned input, not the probe.
 For a non-outer `STACK`, the owner must come from the input, not a generated
@@ -384,6 +466,24 @@ and internal MV writes are not reset proofs. Missing history or required
 files, ambiguous resets, identity or incompatible schema changes, unsupported
 plans and unproved state lag fail instead of advancing the cursor.
 
+For a partitioned source, an unscoped `INSERT OVERWRITE TABLE` that replaces
+every old file can look like a dynamic write covering every old partition.
+File coverage proves the same snapshot for exact replay, not the writer's
+intent. Tagged dynamic writes still use signed changes. A skipping input
+must distinguish a reset from a change it should skip. `TRUNCATE`, an explicit
+static mode, or a removed partition absent from the output proves a reset.
+For a standard Apache Spark Delta Lake 4.2.0 `WRITE` with `partitionBy`, `engineInfo`
+also allows this distinction: that writer tags dynamic writes. The reader's
+version and current session settings are not evidence about the writer.
+
+Without one of those proofs, a skipping input refuses the cut before publishing
+or advancing, including after later appends. This includes an untagged Delta
+3.2.0 reload that preserves every old partition key, or the same write with
+missing or unrecognized writer metadata. Recreate the subscription to start
+from the current snapshot. To avoid ambiguity **before** a reload of a nonempty
+source, use a static empty overwrite followed by an append from staged data.
+These are two commits; readers can observe the empty table between them.
+
 On retry, only the exact committed target transaction can publish a prepared
 input cut. If only target maintenance ran, refresh collects again from the
 committed input history, even if a previous retry already discarded some
@@ -395,7 +495,8 @@ This legacy option does not apply to relation-local subscriptions. For
 the ordinary `INCREMENTAL STRICT` partitioned windows, joined `GROUP_RECOMPUTE`,
 DISTINCT-over-UNION and outer-join projections described above, it permits only
 a verified whole-source overwrite, not a missing watermark or feed, a changed
-identity, or a predicate or dynamic overwrite.
+identity, or a predicate or tagged dynamic overwrite. The same full-file
+coverage rule as for exact inputs applies to untagged partitioned overwrites.
 
 In Delta CDF mode, a refresh that finds a tracked source with a new table ID or
 location recomputes the view instead of reading the new table's change feed.
@@ -432,8 +533,14 @@ after publishing the signed changes. Displaying the program does not create this
 
 ### Switching a filtered or limited view
 
-While maintained incrementally, an `AGGREGATE_HAVING` view keeps every group
-in its backing table and a Top-K view (`ORDER BY ... LIMIT k [OFFSET m]`) keeps
+While maintained incrementally, `AGGREGATE_HAVING` and `GROUP_RECOMPUTE`
+views with a top-level `HAVING` keep every group in their backing table.
+For `GROUP_RECOMPUTE`, an aggregate or grouping key that the `HAVING` uses but
+the `SELECT` list omits is read from the hidden column that stores it. When no
+stored column computes it (for example `AVG`, which is stored as a sum and a
+count, or an aggregate with a `FILTER` clause), `AUTO` recomputes the view in
+full and `INCREMENTAL` or `INCREMENTAL STRICT` refuses the definition.
+A Top-K view (`ORDER BY ... LIMIT k [OFFSET m]`) keeps
 the unlimited ordered result; the public view applies the `HAVING` filter or the
 `ORDER BY ... LIMIT ... OFFSET` suffix when read. Under `FULL` the backing table
 holds exactly the query result and the public view is a plain projection.
@@ -482,14 +589,20 @@ registration:
 
 Any other definition is a redefinition. The new definition is built completely
 at fresh physical paths, so it gets a new location and Delta table identity.
-Only after its data is committed does a short, journaled swap re-point the
-catalog registrations and publish the new metadata; the old data is then
-deleted. A failure at any point before the new metadata is published leaves or
-restores the old view, its data and its refresh state. If the driver dies during
-the swap, the next
-`CREATE OR REPLACE`, `REFRESH` or `DROP` of the view restores the old view
-before it does anything else; until then, plain Spark readers of the name may
-see the new data. Retrying the statement then performs the redefinition again.
+Plain Spark readers (including `CREATE TABLE AS SELECT`) continue to see the
+old view while the replacement is prepared. The swap removes the old names,
+publishes the new metadata, and only then registers the new table and optional
+public view. A reader can get a missing-relation error during that gap, but
+cannot read an unpublished replacement through either name.
+
+The metadata write is the commit point. On a failure before it, the old
+definition remains authoritative. If the driver stops during the swap, the
+next `CREATE OR REPLACE`, `REFRESH` or `DROP` uses the journal to restore the
+old registrations before that point or finish installing the new registrations
+after it. While the swap is still running, such a command on another driver
+that shares the state root fails after five seconds instead. The old data is
+retired only after installation. A failure after the commit does not roll the
+published definition back.
 
 A redefinition is rejected, before anything is touched, when other materialized
 views or streaming tables read the view, under its name or through another
@@ -508,6 +621,18 @@ also takes read locks for all known streaming targets in this case. It checks
 their reset journals and pending DROP receipts again under lock, including
 operations that outlive a catalog entry. A mixed query still checks each
 resolved Delta source by physical identity, even through an alias or path.
+
+### Interrupted CREATE
+
+With a Delta catalog and intercepted changes, CREATE publishes the catalog row
+and then a completed-refresh witness in the view's state. If that witness write
+fails, or the driver stops between the two, the next `REFRESH` of the same
+generation recomputes the view once from its sources and then refreshes
+incrementally again. A retried CREATE in the same driver reports that the view
+exists, and `CREATE ... IF NOT EXISTS` succeeds. DROP deletes the witness, and
+a witness from an earlier generation of the name is never accepted. A
+relation-local `cdf` or `log` subscription cannot be recomputed this way and
+keeps failing its refresh; drop and recreate it.
 
 ## Supported RefreshTypes
 
@@ -528,6 +653,25 @@ MIN/MAX grouped aggregates use the `AGGREGATE_GROUP` affected-groups path
 (`AggregateMinMaxSpec`). N-way INNER/LEFT/RIGHT/FULL OUTER joins ride on the
 AGGREGATE_GROUP or SIMPLE_PROJECTION path (`JoinsSpec`). MV-over-MV chains are
 supported at depth ≤ 2 (`ChainedSpec`); depth > 2 is out of scope.
+
+Adding signed changes to a stored floating-point sum can give a different
+result from summing the rows, even without deletes. `AGGREGATE_GROUP` and
+`SIMPLE_AGGREGATE` views therefore recompute `SUM` and `AVG` over `FLOAT` or
+`DOUBLE` from the source for every group a refresh changes. Such a refresh
+reads the source again, joined to the changed groups, and rewrites their rows
+a second time; insert-only batches take the same path. Integer and `DECIMAL`
+sums keep the additive update.
+
+A `SIMPLE_PROJECTION` counts and replaces copies of `-0.0` and `0.0`
+separately, so each stored copy keeps the sign of its source value.
+
+A bounded window replacement binds each affected partition key as an exact
+value: text as its UTF-8 bytes, a timestamp as microseconds and a date as
+epoch days. String escaping, the session time zone and the JVM time zone
+cannot change which partition it replaces. A `FLOAT` or `DOUBLE` key is typed
+exactly, and a zero key is matched as the range from `-0.0` to `0.0`: Spark
+puts both zeros in one partition, but a Parquet dictionary filter on an
+equality treats them as different values and would skip rows holding `-0.0`.
 
 ## Opt-in running-window refresh
 
@@ -698,11 +842,42 @@ comparison fails without advancing that position or substituting a full refresh.
 The MERGE itself may already have committed when capture fails; do not blindly
 retry the DML. The existing reconciliation path can recover unrecorded commits.
 
+## Intercept change stamps and CREATE cuts
+
+In intercept mode every staged change of a source table gets a millisecond stamp
+that never goes back: the wall clock, unless that has not passed the newest stamp
+the table has assigned. That newest stamp is persisted with the table's staging
+records, so a fresh driver continues after it. A view's CREATE cut is the newest
+stamp at CREATE, stored as an exact instant. A clock step back, a driver time-zone
+change or a daylight-saving repeated hour cannot hide a change from a view or
+replay one.
+
+Views created by earlier releases store the cut as local text without a time
+zone. REFRESH never reads that text in the driver's zone. A refresh that
+recomputes the view (`REFRESH POLICY FULL`, or the first refresh after leaving
+it) does not need the cut: it collects every change the view has not applied and
+replaces the text with an exact cut. An incremental refresh uses the text only
+when the staged changes fix its meaning: no change the view has not applied lies
+within a day of it, or exactly one staged change is an instant that some time zone
+writes as that text, the view has not applied it and has applied nothing at or
+before it. Otherwise REFRESH fails before writing and names the view. Rebuild it
+in place, which reloads it from its sources with an exact cut:
+
+```sql
+ALTER MATERIALIZED VIEW sales_summary SET REFRESH POLICY FULL;
+ALTER MATERIALIZED VIEW sales_summary SET REFRESH POLICY AUTO; -- or its policy
+```
+
+`DROP MATERIALIZED VIEW` followed by `CREATE MATERIALIZED VIEW` also works.
+`CREATE OR REPLACE` with the same definition does not rebuild the view.
+
 ## Managed initial CTAS namespaces
 
 When `spark.openivm.managedTablesRoot` is set, initial CREATE data writes use the
 logical qualified target identifier plus LOCATION, not a `delta.<path>` CTAS
 identifier. This keeps Fabric auto-discovery in the target's real namespace.
+An absolute local root and its `file:/` or `file:///` URI spellings identify the
+same managed parents for CREATE locks and the child's direct dependency map.
 Non-managed deployments retain concurrent path CTAS. Ownership, table identity,
 precommit cleanup, committed-path reuse and subsequent registration are unchanged.
 

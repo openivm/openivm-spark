@@ -426,9 +426,16 @@ private[commands] object AppendOnlyProjection {
     case NonFatal(_) => None
   }
 
-  final case class DateSnapshot(day: Int, zone: String, settings: String) {
+  /** `settings` is the settings digest a refresh records. `earlier` holds the digests another refresh may have
+    * recorded for the same settings (see [[FullSourceSnapshot.settingsCandidates]]).
+    */
+  final case class DateSnapshot(day: Int, zone: String, settings: String, earlier: Seq[String] = Nil) {
     def atVersion(version: Long, sourceVersion: Long, sourceId: String): String =
       s"$version:$sourceVersion:$sourceId:$day:$settings"
+
+    /** Every way a refresh may have recorded [[atVersion]], the current one first. */
+    def recordedAt(version: Long, sourceVersion: Long, sourceId: String): Seq[String] =
+      (settings +: earlier).distinct.map(digest => copy(settings = digest).atVersion(version, sourceVersion, sourceId))
     def stillToday: Boolean = LocalDate.now(ZoneId.of(zone, ZoneId.SHORT_IDS)).toEpochDay == day
   }
 
@@ -436,10 +443,13 @@ private[commands] object AppendOnlyProjection {
 
   def dateSnapshot(spark: SparkSession, query: LogicalPlan): DateSnapshot = {
     val zone = spark.sessionState.conf.sessionLocalTimeZone
+    val settings =
+      FullSourceSnapshot.settingsCandidates(spark, ignoreBinaryOutputStyle = !FullSourceSnapshot.usesBinary(query))
     DateSnapshot(
       LocalDate.now(ZoneId.of(zone, ZoneId.SHORT_IDS)).toEpochDay.toInt,
       zone,
-      FullSourceSnapshot.settings(spark, ignoreBinaryOutputStyle = !FullSourceSnapshot.usesBinary(query))
+      settings.head,
+      settings.tail
     )
   }
 

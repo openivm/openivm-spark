@@ -272,8 +272,12 @@ class StreamingTableShowSpec extends AnyFunSpec with StreamingTableTestFixture w
       query.stop()
       val target =
         StreamingTableMetadata.resolveDeltaTarget(spark, Seq("show_active_target"), requireTableIdMarker = true)
-      StreamingTableRegistry.entry(spark, StreamingTableRegistry.targetKey(target), target).lastFailure =
-        "upstream failed"
+      val entry = StreamingTableRegistry.entry(spark, StreamingTableRegistry.targetKey(target), target)
+      // The asynchronous termination event clears lastFailure; inject the failure only after it lands.
+      eventually(timeout(Span(30, Seconds)), interval(Span(10, Millis))) {
+        entry.snapshot.terminationUnconfirmed shouldBe false
+      }
+      entry.lastFailure = "upstream failed"
       val failed = spark.sql("SHOW STREAMING TABLES LIKE 'show_active_target'").collect().head
       failed.getAs[String]("status") shouldBe "failed"
       failed.getAs[Boolean]("is_active") shouldBe false

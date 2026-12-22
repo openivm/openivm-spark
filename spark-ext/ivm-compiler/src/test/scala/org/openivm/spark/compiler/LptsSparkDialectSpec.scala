@@ -282,6 +282,25 @@ class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
   }
 
   describe("DuckDB system builtin qualification") {
+    it("restores qualified unary minus in initial-load and ranked refresh SQL") {
+      val sql = """SELECT "system".main."-"(grp), `system`.`main`.`-`(coalesce("a-b", 0) + 1),
+        |sum("system".main."-"(grp)) OVER () FROM t WHERE "system".main."-"(grp) < 0""".stripMargin
+      val translated = LptsSparkDialect.translate(sql)
+      translated shouldBe """SELECT negative(grp), negative(coalesce(`a-b`, 0) + 1),
+        |sum(negative(grp)) OVER () FROM t WHERE negative(grp) < 0""".stripMargin
+      LptsSparkDialect.translate(translated) shouldBe translated
+      CatalystSqlParser.parsePlan(translated)
+    }
+
+    it("keeps minus identifiers, other callees, binary arithmetic and protected text intact") {
+      val sql = """SELECT `-`, `-`(x), `a-b`, system.main.`-`, system.main.`a-b`(x),
+        |other./* catalog */`system`.`main`.`-`(x), `system`.`main`.`-`(x, y), system.main.`-`(),
+        |0 - x, x * -1, -1, -(x), '"system".main."-"(x)' FROM t
+        |-- `system`.`main`.`-`(x)
+        |/* "system".main."-"(x) */""".stripMargin
+      LptsSparkDialect.translate(sql) shouldBe sql
+    }
+
     it("unqualifies native Spark-dialect builtins while preserving other quoted identifiers") {
       val query = """SELECT `system`.`main`.`max`(x) OVER (), `system`.`main`.`count_star`(),
         |`system`.main.`__openivm_spark_expression`('id', NULL, x),

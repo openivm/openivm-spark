@@ -262,7 +262,7 @@ object RefreshEvidence extends Logging {
         "The Delta source policy changed since that refresh"
       )
     require(
-      text(row, "settings_digest").contains(sha256(FullSourceSnapshot.settings(spark))),
+      text(row, "settings_digest").exists(FullSourceSnapshot.settingsCandidates(spark).map(sha256).contains),
       "The Spark version or SQL settings differ from that refresh"
     )
     val zone = spark.conf.get("spark.sql.session.timeZone")

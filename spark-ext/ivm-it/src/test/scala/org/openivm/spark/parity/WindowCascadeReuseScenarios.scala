@@ -441,15 +441,16 @@ abstract class WindowCascadeReuseScenarios(compileCacheEnabled: Boolean)
       sql("INSERT INTO wca_events SELECT id, seq, payload FROM wca_events")
       val viewSql =
         "SELECT id, seq, payload, MIN(payload) OVER (PARTITION BY id) AS lo FROM wca_events"
-      sql(s"CREATE MATERIALIZED VIEW wca_mv AS $viewSql")
+      sql(s"CREATE MATERIALIZED VIEW wca_mv TBLPROPERTIES ('delta.constraints.wca_positive'='payload > 0') AS $viewSql")
       val downstreamSql = "SELECT id, COUNT(*) AS copies FROM wca_mv GROUP BY id"
       sql(s"CREATE MATERIALIZED VIEW wca_downstream AS $downstreamSql")
-      val path = mvDataLocation("wca_mv").replace("`", "``")
-      sql(s"ALTER TABLE delta.`$path` ADD CONSTRAINT wca_positive CHECK (payload > 0)")
       sql("CREATE TABLE wca_before USING DELTA AS SELECT * FROM wca_mv")
       val beforeVersion = mvDataVersion("wca_mv")
       sql("UPDATE wca_events SET payload = -1")
-      intercept[Exception] { refreshMv("wca_mv") }
+      val rejected = intercept[Exception] { refreshMv("wca_mv") }
+      Iterator.iterate[Throwable](rejected)(_.getCause).takeWhile(_ != null).exists { cause =>
+        Option(cause.getMessage).exists(_.contains("wca_positive"))
+      } shouldBe true
       mvDataVersion("wca_mv") shouldBe beforeVersion
       assertBagEqual("SELECT * FROM wca_mv", "SELECT * FROM wca_before")
       sql("UPDATE wca_events SET payload = id + 2")

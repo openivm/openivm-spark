@@ -46,7 +46,7 @@ private[commands] object RollingSetAppend {
       require(
         meta.properties
           .get(Property)
-          .contains(FullSourceSnapshot.encode(meta.lastVersion, snapshot.copy(sources = previous)))
+          .exists(snapshot.copy(sources = previous).encodings(meta.lastVersion).contains)
       )
       val head = DeltaTableVersion.deltaLogOption(spark, meta.location).get.update()
       require(
@@ -121,14 +121,15 @@ private[commands] object RollingSetAppend {
         if single.projectList.forall { case Alias(_: Literal, _) => true; case _ => false }
         if union.output.forall(_.dataType == StringType) && exposesKeys(members, members.output.map(_.exprId).toSet)
         if sources.nonEmpty && sources.forall(_.tracked)
-        signature = day.settings + ":" + day.day + ":" + RewriteLineage.sha256Utf8(query)
+        signatures = (day.settings +: day.earlier).map(_ + ":" + day.day + ":" + RewriteLineage.sha256Utf8(query))
       } yield Plan(
         members,
         single,
         day,
         FullSourceSnapshot.Snapshot(
-          signature,
-          sources.map(s => FullSourceSnapshot.Source(s.name, s.dataPath, s.tableId, s.version))
+          signatures.head,
+          sources.map(s => FullSourceSnapshot.Source(s.name, s.dataPath, s.tableId, s.version)),
+          signatures.tail
         )
       )
     }

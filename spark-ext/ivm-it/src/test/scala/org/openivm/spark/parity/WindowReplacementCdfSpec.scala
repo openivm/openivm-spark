@@ -1,8 +1,10 @@
 package org.openivm.spark.parity
 
 import org.apache.spark.sql.Row
+import org.openivm.spark.commands.CommandConcurrencyInjection
 import org.openivm.spark.common.{
   BatchVerdict,
+  CdfChangePropagation,
   CdfWatermarkCatalog,
   ChangeWatermark,
   DeltaCommitClassifier,
@@ -213,11 +215,15 @@ class WindowReplacementCdfSpec extends IvmParitySpecBase("window-replacement-cdf
       val query  = s"SELECT id, DENSE_RANK() OVER (ORDER BY id) AS r FROM $source"
       sql(s"CREATE TABLE $source(id INT) USING DELTA")
       sql(s"INSERT INTO $source VALUES (1), (2)")
-      sql(s"CREATE MATERIALIZED VIEW $view AS $query")
       if (consumer) {
-        sql(s"CREATE MATERIALIZED VIEW wrcdf_nocdf_consumer AS SELECT id, r FROM $view")
-        sql(s"ALTER TABLE $view SET TBLPROPERTIES ('delta.enableChangeDataFeed'='false')")
-      }
+        // A legacy target without a feed must already be at its published version.
+        val path = s"$warehouseDir/_ivm/views/default/$view"
+        CommandConcurrencyInjection.withAfterCreateDataWrite {
+          sql(s"ALTER TABLE delta.`$path` SET TBLPROPERTIES ('delta.enableChangeDataFeed'='false')").collect()
+        }(sql(s"CREATE MATERIALIZED VIEW default.$view AS $query").collect())
+        CdfChangePropagation.tableHasCdf(spark, view) shouldBe false
+        sql(s"CREATE MATERIALIZED VIEW wrcdf_nocdf_consumer REFRESH POLICY FULL AS SELECT id, r FROM $view")
+      } else sql(s"CREATE MATERIALIZED VIEW $view AS $query")
       sql(s"INSERT INTO $source VALUES (3)")
       RefreshSqlLogCatalog.removeAll(spark)
       refreshMv(view)
@@ -226,6 +232,10 @@ class WindowReplacementCdfSpec extends IvmParitySpecBase("window-replacement-cdf
         row.stmtKind == "replace_where_overwrite" && row.sqlText.contains("REPLACE WHERE true")
       ) shouldBe true
       assertMvCorrect(view, query)
+      if (consumer) {
+        refreshMv("wrcdf_nocdf_consumer")
+        assertMvCorrect("wrcdf_nocdf_consumer", query)
+      }
     }
   }
 }

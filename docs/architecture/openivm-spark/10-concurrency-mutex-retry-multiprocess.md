@@ -588,10 +588,12 @@ reverse-index write and keeps it until that cleanup ends: publication or rollbac
 promotion's commit or rollback, or the DROP's last delete. A command of the same name on another
 driver waits five seconds and then fails before it writes anything. So a replacement's old-source
 cleanup never deletes a newer load's edge, a second preparation never replaces a running load's
-edge, and a DROP never deletes the plain entry a later CREATE wrote. Commands of one driver share
-the lock, since they are already serialized by name there. Prunes, DML interception and ordinary
-refreshes never take it, and views of other names are unaffected. Same-named views of different
-databases share the lock.
+edge, and a DROP never deletes the plain entry a later CREATE wrote. A `CREATE OR REPLACE`,
+`REFRESH` or `DROP` that recovers an interrupted replacement from its journal holds the lock while
+it restores or finishes the swap, so it fails instead of recovering a swap that is still running on
+another driver. Commands of one driver share the lock, since they are already serialized by name
+there. Prunes, DML interception and other refreshes never take it, and views of other names are
+unaffected. Same-named views of different databases share the lock.
 
 After selecting deletion candidates, write and runtime-empty refreshes and unconsumed-parent
 cleanup re-read each source's edges and its readers' current metadata. Every registered
@@ -641,7 +643,12 @@ Possible approaches include:
 The RocksDB intercept path writes `last_version` and the per-path `consumed` keys in one logical
 commit, including when the refresh replaces metadata. A restart from that committed local root
 cannot observe the advance without its receipts. Another reader can still consume the same stage.
-The Delta catalog uses a separate protocol; the RocksDB guarantee does not span stores.
+The Delta catalog uses a separate protocol; the RocksDB guarantee does not span stores. Its advance
+commits a fresh completion token with `last_version`, and the per-MV state records that token as a
+witness only after the receipts. A same-session retry or a fresh driver that finds the witness
+disagreeing with the catalog recomputes the view instead of replaying the stage. Without state sync
+or guarded SQL nothing restores a lost witness: a view without one recomputes once, and a Delta
+subscription, whose source cut commits with the advance, keeps the catalog's cut.
 
 ### Window C: crash after `markConsumed`, before prune
 
@@ -652,7 +659,7 @@ A later refresh of this MV should skip those staging paths.
 The unpruned base-table staging rows may remain on disk.
 That is a space leak or delayed cleanup, not a same-MV double-apply.
 A later prune can remove them when every reader has a receipt or a proven CREATE cut for the stage.
-Legacy local timestamps remain readable but cannot establish that cut.
+Legacy local timestamps cannot establish that cut, even when collection proves their instant.
 
 ### Window D: crash during cascade view-delta recording
 

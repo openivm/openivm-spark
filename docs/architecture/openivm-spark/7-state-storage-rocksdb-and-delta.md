@@ -231,6 +231,13 @@ then delete a row only after all dependent MVs have a matching consumed marker.
 | RocksDB instance                 | CF        | Key schema                                         | Value schema        | Producer                                                                                  | Consumer                                                         |
 | -------------------------------- | --------- | -------------------------------------------------- | ------------------- | ----------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
 | `_openivm/tables/<safe>/rocksdb` | `staging` | composite(big-endian `txnTsMillis`, `stagingPath`) | composite(`opType`) | `IvmDmlInterceptorRule` → `StagedDmlNode` or `DeltaStagingExec` → `StagingCatalog.record` | `RefreshMaterializedViewCommand` via `StagingCatalog.collectFor` |
+| `_openivm/tables/<safe>/rocksdb` | `ledger`  | `stamp`                                            | big-endian `Long`   | `StagingCatalog.record`, `publish` and every staging deletion                             | The next stamp `StagingCatalog` assigns                          |
+
+`txnTsMillis` is the record's stamp, not its wall clock. A record keeps its wall clock unless
+that has not passed the `stamp` floor, the highest stamp the table assigned; it then takes the
+floor plus one. The floor commits with the records, and with each deletion, so pruning or a
+fresh driver never lowers it. A database without a floor starts from its newest record and
+the exact cuts of its RocksDB-catalog readers.
 
 `StagingCatalog.record` builds the key at `StagingCatalog.scala:157-160`.
 `collectFor` decodes and filters it at `StagingCatalog.scala:223-239`.
@@ -283,7 +290,7 @@ final case class MvMetadata(
 | `_ivm_emits_cascade_view_delta`  | boolean string                  | `MvMetadata.cascadeViewDeltaProperties` (`MvCatalog.scala:107-109`)                    | `MvMetadata.emitsCascadeViewDelta` (`MvCatalog.scala:65-73`)              | MV-over-MV cascade decisions                                                     |
 | `_ivm_compiled_sql`              | full OpenIVM refresh SQL string | CREATE MV compile cache (`MaterializedViewCommands.scala:658-664`) or refresh backfill | Cached incremental refresh (`MaterializedViewCommands.scala:908-918`)     | Incremental paths only; absent for FullRefresh                                   |
 | `_ivm_compiled_initial_load_sql` | OpenIVM initial-load SQL string | CREATE MV compile cache                                                                | Cached `CompiledRefresh` reconstruction                                   | Incremental paths; used with `_ivm_compiled_sql`                                 |
-| `_ivm_watermark:<source>`        | `t:<epochMillis>@<targetId>` or `v:<version>` | CREATE or rebaseline (`MvMetadata.committedWatermarks`) | `meta.changeWatermarks` and `StagingCatalog.collectFor` | Target-bound intercept instants or Delta versions; legacy timestamps remain readable |
+| `_ivm_watermark:<source>`        | `t:<epochMillis>@<targetId>` or `v:<version>` | CREATE or rebaseline (`MvMetadata.committedWatermarks`) | `meta.changeWatermarks` and `StagingCatalog.collectForView` | Target-bound intercept instants or Delta versions; legacy local times are proved from staged stamps or refused |
 | `_ivm_time_travel_pin_status`    | `APPLIED` / `NOT_APPLICABLE` / `COMPILE_FAILED` | CREATE MV (`MvMetadata.timeTravelPinProperties`)                      | `MvMetadata.timeTravelPinStatus`; REFRESH telemetry + fail-closed re-proof | All paths — reported on every REFRESH span and `[openivm-mv]` line               |
 | `_ivm_time_travel_pins`          | `;`-joined `<source>=<clause>`  | CREATE MV (`MvMetadata.timeTravelPinProperties`)                                       | `MvMetadata.timeTravelPins`; REFRESH pin-identity re-proof                 | All paths on a pinned view                                                       |
 | user TBLPROPERTIES               | string                          | `CREATE MATERIALIZED VIEW ... TBLPROPERTIES`                                           | Preserved and available for future behavior                               | Only if a future path reads them                                                 |
@@ -307,9 +314,15 @@ Watermarks live as properties with key prefix `_ivm_watermark:`.  They are
 captured before initial CTAS so a newly-created downstream MV does not consume
 staging rows it already absorbed in its initial load.  At refresh time,
 `StagingCatalog.collectFor` rejects staging rows with `txnTs <= watermark`.
-A legacy `Timestamp.toString` has no offset. Collection still interprets it in
-the driver's local zone, but recovery and typed rewrites preserve its original
-text. Only `t:` instants can prove timestamp coverage for RocksDB pruning.
+Stamps never go back for a source, so every record staged after CREATE lies above the cut.
+A legacy `Timestamp.toString` has no offset, and collection never reads it in the driver's
+zone. `StagingCatalog.collectForView` accepts it only when the staged stamps fix its meaning:
+no record the reader has not consumed lies within a day of the text read as UTC, or exactly one
+record is an instant some region zone renders as the text, the reader has not consumed it and
+has consumed nothing at or below it. Otherwise REFRESH fails and names a round trip through
+`SET REFRESH POLICY FULL` as the recovery. A recompute (`forcedFull` or `initializingPolicy`)
+collects without the text and drops it when it records its cuts. Recovery and typed rewrites
+preserve the original text. Only `t:` instants can prove timestamp coverage for RocksDB pruning.
 
 ______________________________________________________________________
 

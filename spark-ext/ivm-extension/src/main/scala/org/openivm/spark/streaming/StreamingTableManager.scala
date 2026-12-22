@@ -13,7 +13,13 @@ import org.apache.spark.sql.openivm.{SparkSessionAccess, StreamingDatasetAccess}
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOptions, Snapshot}
 import org.apache.spark.sql.streaming.{StreamingQuery, StreamingQueryException, StreamingQueryListener}
 import org.apache.spark.sql.types.{TimestampNTZType, TimestampType}
-import org.openivm.spark.commands.{DeltaInputPlan, MaterializedCascadeSources, MaterializedViewLifecycle, RefreshMutex}
+import org.openivm.spark.commands.{
+  DeltaInputPlan,
+  MaterializedCascadeSources,
+  MaterializedViewLifecycle,
+  MaterializedViewReplacement,
+  RefreshMutex
+}
 import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 import org.openivm.spark.common.{
   LifecycleDeadline,
@@ -2719,9 +2725,20 @@ object StreamingTableManager {
       deltaTableId: String
   ): Option[StreamingDependencySource] = {
     val normalized = StreamingTableMetadata.normalizePath(spark, path)
-    val matches = MvCatalog
-      .list(spark)
-      .filter(meta => StreamingTableMetadata.normalizePath(spark, meta.location) == normalized)
+    val catalog    = MvCatalog.list(spark)
+    catalog
+      .find(meta =>
+        MaterializedViewReplacement
+          .pendingPaths(meta)
+          .exists(StreamingTableMetadata.normalizePath(spark, _) == normalized)
+      )
+      .foreach(meta =>
+        StreamingTableErrors.invalid(
+          s"Materialized view ${materializedName(meta.name)} has not published a stable registration for '$path' " +
+            "during CREATE OR REPLACE"
+        )
+      )
+    val matches = catalog.filter(meta => StreamingTableMetadata.normalizePath(spark, meta.location) == normalized)
     matches match {
       case Seq() =>
         if (StreamingDependencyWitness.hasOwnerWitness(spark, normalized, deltaTableId))
