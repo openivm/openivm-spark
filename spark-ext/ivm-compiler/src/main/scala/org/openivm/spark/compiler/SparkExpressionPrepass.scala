@@ -57,9 +57,13 @@ import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.{NaturalJoin, UsingJoin}
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
+  Distinct,
   Generate,
+  GlobalLimit,
   Join,
+  LocalLimit,
   LogicalPlan,
+  Offset,
   OneRowRelation,
   Project,
   Sort,
@@ -88,7 +92,12 @@ import org.openivm.spark.compiler.SparkExpressionMarker._
 
 private[spark] object SparkExpressionPrepass {
   val RestoredInitialLoadProperty = "_ivm_spark_expression_initial_load_sql"
-  final case class Prepared(sql: String, markers: SparkExpressionMarker, supportsNativeCompile: Boolean = true) {
+  final case class Prepared(
+      sql: String,
+      markers: SparkExpressionMarker,
+      supportsNativeCompile: Boolean = true,
+      hasPublicationHaving: Boolean = false
+  ) {
     def nativeSql: String =
       if (supportsNativeCompile) sql
       else
@@ -832,6 +841,10 @@ private[spark] object SparkExpressionPrepass {
       case h: UnresolvedHaving => Some(h)
       case w: UnresolvedWith   => topLevelHaving(w.child)
       case s: Sort             => topLevelHaving(s.child)
+      case d: Distinct         => topLevelHaving(d.child)
+      case l: GlobalLimit      => topLevelHaving(l.child)
+      case l: LocalLimit       => topLevelHaving(l.child)
+      case o: Offset           => topLevelHaving(o.child)
       case _                   => None
     }
     val publicationHaving      = topLevelHaving(parsed)
@@ -1271,7 +1284,7 @@ private[spark] object SparkExpressionPrepass {
       output ++= sql.substring(cursor, fragment.end)
       output.toString
     }
-    Prepared(renderFragment(Span(0, sql.length)), markers)
+    Prepared(renderFragment(Span(0, sql.length)), markers, hasPublicationHaving = publicationHaving.nonEmpty)
   }
 
   private def expressionSpan(sql: String, expr: Expression): Span = {

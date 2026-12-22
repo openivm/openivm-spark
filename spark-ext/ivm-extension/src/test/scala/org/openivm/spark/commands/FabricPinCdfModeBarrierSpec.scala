@@ -243,20 +243,17 @@ class FabricPinCdfModeBarrierSpec extends AnyFunSpec with Matchers with BeforeAn
       total("a_down_mv") shouldBe total("a_up_mv")
     }
 
-    it("lets the downstream CDF consumer advance to the committed frontier after a successful upstream refresh") {
-      createPinnedUpstream("b_pinned", "b_live", "b_up_mv", "b_down_mv", "b_up_mv")
-      spark.sql(s"INSERT INTO $db.b_live VALUES (1, 7)")
-
+    def refreshWithQueuedConsumer(parent: String, child: String): Unit = {
       val barrier = ParkedCommandBarrier.forObservation(ObservationBudget)
       CommandConcurrencyInjection.withBeforeRefreshFinalize(barrier.park()) {
         withPool(2) { implicit ec =>
           barrier.use {
-            val upstream = Future(spark.sql("REFRESH MATERIALIZED VIEW b_up_mv").collect())
+            val upstream = Future(spark.sql(s"REFRESH MATERIALIZED VIEW $parent").collect())
             withClue(s"upstream must reach the pre-gate hook (${barrier.describe}): ") {
               barrier.awaitEntered() shouldBe true
             }
             val queuedBefore = OpenIvmMetrics.RefreshQueued.get()
-            val downstream   = Future(spark.sql("REFRESH MATERIALIZED VIEW b_down_mv").collect())
+            val downstream   = Future(spark.sql(s"REFRESH MATERIALIZED VIEW $child").collect())
             withClue("downstream CDF refresh must queue on the shared upstream MV lock: ") {
               awaitTrue(ObservationBudget)(OpenIvmMetrics.RefreshQueued.get() > queuedBefore) shouldBe true
             }
@@ -269,6 +266,12 @@ class FabricPinCdfModeBarrierSpec extends AnyFunSpec with Matchers with BeforeAn
           }
         }
       }
+    }
+
+    it("lets the downstream CDF consumer advance to the committed frontier after a successful upstream refresh") {
+      createPinnedUpstream("b_pinned", "b_live", "b_up_mv", "b_down_mv", "b_up_mv")
+      spark.sql(s"INSERT INTO $db.b_live VALUES (1, 7)")
+      refreshWithQueuedConsumer("b_up_mv", "b_down_mv")
 
       total("b_up_mv") shouldBe 22L
       total("b_down_mv") shouldBe 22L
@@ -443,6 +446,41 @@ class FabricPinCdfModeBarrierSpec extends AnyFunSpec with Matchers with BeforeAn
         Seq(s"$db.rebind_alias"),
         Some(org.apache.spark.sql.catalyst.plans.logical.LocalRelation())
       ) shouldBe deps
+    }
+
+    Seq("absolute" -> "", "triple" -> "file://").foreach { case (label, scheme) =>
+      it(s"keeps the direct dependency and path lock with the $label managed root") {
+        val conf   = "spark.openivm.managedTablesRoot"
+        val saved  = spark.conf.getOption(conf)
+        val source = s"$db.root_${label}_source"
+        val parent = s"root_${label}_parent"
+        val child  = s"root_${label}_child"
+        try {
+          spark.conf.set(conf, s"$scheme$warehouseDir/$label/Tables")
+          spark.sql(
+            s"CREATE TABLE $source (id INT, amount INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
+          )
+          spark.sql(s"INSERT INTO $source VALUES (1, 10), (2, 20)")
+          val query =
+            if (scheme.isEmpty) s"SELECT id, COUNT(*) AS n, SUM(amount) AS total FROM $source GROUP BY id"
+            else s"SELECT id, amount AS total FROM $source"
+          spark.sql(s"CREATE MATERIALIZED VIEW $parent AS $query").collect()
+          spark.sql(s"CREATE MATERIALIZED VIEW $child AS SELECT id, total FROM $parent").collect()
+
+          val (path, tableId) = backingIdentity(parent)
+          val key             = MvCommandHelper.metaName(lookup(parent).name)
+          dependencyMap(child) shouldBe Seq(MvCommandHelper.DirectMvDependency(key, path, tableId))
+          MvCommandHelper.deltaPathLockKeys(spark, spark.table(parent).queryExecution.analyzed) shouldBe
+            Set(MvCommandHelper.deltaPathLockKey(path))
+
+          spark.sql(s"DELETE FROM $source WHERE id = 2")
+          refreshWithQueuedConsumer(parent, child)
+          val expected = spark.sql(s"SELECT id, total FROM ($query) p")
+          val actual   = spark.table(child)
+          actual.exceptAll(expected).count() shouldBe 0L
+          expected.exceptAll(actual).count() shouldBe 0L
+        } finally saved.fold(spark.conf.unset(conf))(spark.conf.set(conf, _))
+      }
     }
 
     it("qualifies relative backing locations and still rejects ambiguous physical identities") {

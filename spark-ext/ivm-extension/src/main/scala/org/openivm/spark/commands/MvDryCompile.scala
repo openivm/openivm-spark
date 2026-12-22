@@ -162,15 +162,15 @@ object MvDryCompile {
         sourceSnapshotPins = pinnedClauseByShort(pinBinding),
         sourceSnapshotPinnedPaths = pinnedPathByShort(pinBinding)
       )
+    lazy val sparkInitialLoadSql = restoreSparkInitialLoad(compiled, expressionBridge, compileRequest)
     val topKViewSpec = validateTopKViewSpec(
       spark,
       extractTopKViewSpec(spark, queryText),
-      restoreSparkInitialLoad(compiled, expressionBridge, compileRequest),
+      sparkInitialLoadSql,
       analyzed.output.map(_.name)
     )
     val rawHavingPred =
-      if (compiled.refreshType == RefreshTypeCode.AggregateHaving) extractHavingPredicateSql(analyzed)
-      else None
+      publicationHavingPredicate(spark, compiled.refreshType, expressionBridge, analyzed, sparkInitialLoadSql)
     val upstreamMvByQual              = computeUpstreamMvByQual(spark, qualNames)
     val upstreamSnapshotTriggerDetail = computeUpstreamSnapshotTriggerDetail(upstreamMvByQual)
 
@@ -325,8 +325,9 @@ object MvDryCompile {
       Seq.empty
     } else {
       val viewDeltaPath = s"${location.stripSuffix("/")}/__openivm_view_delta"
+      val having        = publishesHaving(classification.refreshType, expressionBridge.hasPublicationHaving)
       val writeTarget =
-        if (classification.refreshType == RefreshTypeCode.AggregateHaving || topKViewSpec.suffixSql.nonEmpty)
+        if (having || topKViewSpec.suffixSql.nonEmpty)
           dataTableId(name)
         else name
       val rewritten = SparkRefreshRewriter
@@ -368,9 +369,7 @@ object MvDryCompile {
           caseSensitive = spark.sessionState.conf.caseSensitiveAnalysis
         )
         .statements
-      expressionBridge.markers.requireAllSeen(
-        excludePublicationHaving = classification.refreshType == RefreshTypeCode.AggregateHaving
-      )
+      expressionBridge.markers.requireAllSeen(excludePublicationHaving = having)
       rewritten
     }
   }

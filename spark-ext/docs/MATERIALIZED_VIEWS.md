@@ -521,8 +521,10 @@ after publishing the signed changes. Displaying the program does not create this
 
 ### Switching a filtered or limited view
 
-While maintained incrementally, an `AGGREGATE_HAVING` view keeps every group
-in its backing table and a Top-K view (`ORDER BY ... LIMIT k [OFFSET m]`) keeps
+While maintained incrementally, `AGGREGATE_HAVING` and `GROUP_RECOMPUTE`
+views with a top-level `HAVING` keep every group in their backing table.
+`GROUP_RECOMPUTE` requires the predicate's inputs in the `SELECT` list.
+A Top-K view (`ORDER BY ... LIMIT k [OFFSET m]`) keeps
 the unlimited ordered result; the public view applies the `HAVING` filter or the
 `ORDER BY ... LIMIT ... OFFSET` suffix when read. Under `FULL` the backing table
 holds exactly the query result and the public view is a plain projection.
@@ -571,14 +573,18 @@ registration:
 
 Any other definition is a redefinition. The new definition is built completely
 at fresh physical paths, so it gets a new location and Delta table identity.
-Only after its data is committed does a short, journaled swap re-point the
-catalog registrations and publish the new metadata; the old data is then
-deleted. A failure at any point before the new metadata is published leaves or
-restores the old view, its data and its refresh state. If the driver dies during
-the swap, the next
-`CREATE OR REPLACE`, `REFRESH` or `DROP` of the view restores the old view
-before it does anything else; until then, plain Spark readers of the name may
-see the new data. Retrying the statement then performs the redefinition again.
+Plain Spark readers (including `CREATE TABLE AS SELECT`) continue to see the
+old view while the replacement is prepared. The swap removes the old names,
+publishes the new metadata, and only then registers the new table and optional
+public view. A reader can get a missing-relation error during that gap, but
+cannot read an unpublished replacement through either name.
+
+The metadata write is the commit point. On a failure before it, the old
+definition remains authoritative. If the driver stops during the swap, the
+next `CREATE OR REPLACE`, `REFRESH` or `DROP` uses the journal to restore the
+old registrations before that point or finish installing the new registrations
+after it. The old data is retired only after installation. A failure after
+the commit does not roll the published definition back.
 
 A redefinition is rejected, before anything is touched, when other materialized
 views or streaming tables read the view, under its name or through another
@@ -597,6 +603,18 @@ also takes read locks for all known streaming targets in this case. It checks
 their reset journals and pending DROP receipts again under lock, including
 operations that outlive a catalog entry. A mixed query still checks each
 resolved Delta source by physical identity, even through an alias or path.
+
+### Interrupted CREATE
+
+With a Delta catalog and intercepted changes, CREATE publishes the catalog row
+and then a completed-refresh witness in the view's state. If that witness write
+fails, or the driver stops between the two, the next `REFRESH` of the same
+generation recomputes the view once from its sources and then refreshes
+incrementally again. A retried CREATE in the same driver reports that the view
+exists, and `CREATE ... IF NOT EXISTS` succeeds. DROP deletes the witness, and
+a witness from an earlier generation of the name is never accepted. A
+relation-local `cdf` or `log` subscription cannot be recomputed this way and
+keeps failing its refresh; drop and recreate it.
 
 ## Supported RefreshTypes
 
@@ -806,11 +824,42 @@ comparison fails without advancing that position or substituting a full refresh.
 The MERGE itself may already have committed when capture fails; do not blindly
 retry the DML. The existing reconciliation path can recover unrecorded commits.
 
+## Intercept change stamps and CREATE cuts
+
+In intercept mode every staged change of a source table gets a millisecond stamp
+that never goes back: the wall clock, unless that has not passed the newest stamp
+the table has assigned. That newest stamp is persisted with the table's staging
+records, so a fresh driver continues after it. A view's CREATE cut is the newest
+stamp at CREATE, stored as an exact instant. A clock step back, a driver time-zone
+change or a daylight-saving repeated hour cannot hide a change from a view or
+replay one.
+
+Views created by earlier releases store the cut as local text without a time
+zone. REFRESH never reads that text in the driver's zone. A refresh that
+recomputes the view (`REFRESH POLICY FULL`, or the first refresh after leaving
+it) does not need the cut: it collects every change the view has not applied and
+replaces the text with an exact cut. An incremental refresh uses the text only
+when the staged changes fix its meaning: no change the view has not applied lies
+within a day of it, or exactly one staged change is an instant that some time zone
+writes as that text, the view has not applied it and has applied nothing at or
+before it. Otherwise REFRESH fails before writing and names the view. Rebuild it
+in place, which reloads it from its sources with an exact cut:
+
+```sql
+ALTER MATERIALIZED VIEW sales_summary SET REFRESH POLICY FULL;
+ALTER MATERIALIZED VIEW sales_summary SET REFRESH POLICY AUTO; -- or its policy
+```
+
+`DROP MATERIALIZED VIEW` followed by `CREATE MATERIALIZED VIEW` also works.
+`CREATE OR REPLACE` with the same definition does not rebuild the view.
+
 ## Managed initial CTAS namespaces
 
 When `spark.openivm.managedTablesRoot` is set, initial CREATE data writes use the
 logical qualified target identifier plus LOCATION, not a `delta.<path>` CTAS
 identifier. This keeps Fabric auto-discovery in the target's real namespace.
+An absolute local root and its `file:/` or `file:///` URI spellings identify the
+same managed parents for CREATE locks and the child's direct dependency map.
 Non-managed deployments retain concurrent path CTAS. Ownership, table identity,
 precommit cleanup, committed-path reuse and subsequent registration are unchanged.
 

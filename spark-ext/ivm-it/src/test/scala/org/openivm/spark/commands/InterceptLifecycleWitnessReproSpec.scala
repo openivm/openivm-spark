@@ -2,7 +2,6 @@ package org.openivm.spark.commands
 
 import java.io.File
 import java.sql.Timestamp
-import java.time.Instant
 import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.{CountDownLatch, TimeUnit}
@@ -10,6 +9,7 @@ import java.util.concurrent.{CountDownLatch, TimeUnit}
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.openivm.spark.common.{
+  ChangeWatermark,
   FeatureGate,
   MvCatalog,
   MvMetadata,
@@ -235,37 +235,40 @@ class InterceptLifecycleWitnessReproSpec extends IvmParitySpecBase("intercept-li
   }
 
   Seq("write", "empty").foreach { path =>
-    it(s"retains a 12:05 UTC stage across a legacy 12:00 CREATE recovery in GMT-08 ($path)") {
+    it(s"retains a stage across a legacy UTC CREATE cut recovered and read in GMT-08 ($path)") {
       val source = s"default.ilw_zone_${path}_src"
       val query  = s"SELECT id FROM $source"
       val fast   = s"ilw_zone_${path}_fast"
+      val seed   = s"ilw_zone_${path}_seed"
       val slow   = TableIdentifier(s"ilw_zone_${path}_slow", Some("default"))
       val key    = MvMetadata.WatermarkKeyPrefix + source
-      val noon   = "2025-01-01 12:00:00.0"
-      val time   = Timestamp.from(Instant.parse("2025-01-01T12:05:00Z"))
       sql(s"CREATE TABLE $source (id INT) USING DELTA")
-      sql(s"INSERT INTO $source VALUES (1)")
       sql(s"CREATE MATERIALIZED VIEW $fast AS $query")
-      seedCommittedLoad(fast, slow, Map(key -> noon))
+      sql(s"INSERT INTO $source VALUES (1)")
+      sql(s"CREATE MATERIALIZED VIEW $seed AS $query")
+      val loaded = StagingCatalog.collectFor(spark, fast, Seq(source)).head
 
       val previousZone = TimeZone.getDefault
       try {
+        TimeZone.setDefault(TimeZone.getTimeZone("UTC"))
+        val noon = loaded.txnTs.toString
+        seedCommittedLoad(seed, slow, Map(key -> noon))
         TimeZone.setDefault(TimeZone.getTimeZone("GMT-08:00"))
         sql(s"CREATE MATERIALIZED VIEW ${slow.unquotedString} AS $query")
         def metadata = MvCatalog.lookup(spark, slow).get
         metadata.properties(key) shouldBe noon
-        metadata.sourceWatermarks(source).toInstant shouldBe Instant.parse("2025-01-01T20:00:00Z")
+        metadata.sourceWatermarks shouldBe empty
+        refreshMv(fast)
         val stage =
-          if (path == "empty") emptyStage(source, time)
+          if (path == "empty")
+            StagingCatalog.record(spark, emptyStage(source, new Timestamp(System.currentTimeMillis())))
           else {
             sql(s"INSERT INTO $source VALUES (2)")
-            val insert = StagingCatalog.collectFor(spark, fast, Seq(source)).head
-            StagingCatalog.removeStagingPathEverywhere(spark, insert.stagingPath)
-            insert.copy(txnTs = time)
+            StagingCatalog.collectFor(spark, fast, Seq(source)).head
           }
-        StagingCatalog.record(spark, stage)
         val before = mvDataVersion(fast)
         refreshMv(fast)
+        refreshMv(seed)
         if (path == "empty") {
           mvDataVersion(fast) shouldBe before
           RefreshProfileCatalog
@@ -275,8 +278,7 @@ class InterceptLifecycleWitnessReproSpec extends IvmParitySpecBase("intercept-li
         StagingCatalog.collectFor(spark, fast, Seq(source)) shouldBe empty
         StagingCatalog.referencedStagingPaths(spark) should contain(stage.stagingPath)
         StagingCatalog.pendingGarbage(spark) should not contain stage.stagingPath
-        TimeZone.setDefault(TimeZone.getTimeZone("UTC"))
-        StagingCatalog.collectFor(spark, slow.unquotedString, Seq(source), metadata.sourceWatermarks) shouldBe Seq(
+        StagingCatalog.collectForView(spark, slow.unquotedString, Seq(source), metadata.changeWatermarks) shouldBe Seq(
           stage
         )
         refreshMv(slow.unquotedString)
@@ -286,6 +288,60 @@ class InterceptLifecycleWitnessReproSpec extends IvmParitySpecBase("intercept-li
     }
   }
 
+  it("refuses a legacy CREATE cut the stages cannot place until a FULL policy round trip rebuilds the view") {
+    val source = "default.ilw_legacy_refused_src"
+    val query  = s"SELECT id FROM $source"
+    val view   = TableIdentifier("ilw_legacy_refused", Some("default"))
+    sql(s"CREATE TABLE $source (id INT) USING DELTA")
+    sql(s"CREATE MATERIALIZED VIEW ${view.unquotedString} AS $query")
+    sql(s"INSERT INTO $source VALUES (1)")
+    val staged = StagingCatalog.collectFor(spark, view.unquotedString, Seq(source)).head
+    val meta   = MvCatalog.lookup(spark, view).get
+    val text   = new Timestamp(staged.txnTs.getTime - 7 * 60 * 1000L).toString
+    MvCatalog.updateProperties(spark, view, meta.properties.updated(MvMetadata.WatermarkKeyPrefix + source, text))
+    val refused = intercept[Exception](refreshMv(view.unquotedString))
+    Iterator
+      .iterate[Throwable](refused)(_.getCause)
+      .takeWhile(_ != null)
+      .map(_.getMessage)
+      .mkString(" ") should include("SET REFRESH POLICY FULL")
+    sql(s"ALTER MATERIALIZED VIEW ${view.unquotedString} SET REFRESH POLICY FULL")
+    sql(s"ALTER MATERIALIZED VIEW ${view.unquotedString} SET REFRESH POLICY AUTO")
+    val rebuilt = MvCatalog.lookup(spark, view).get
+    rebuilt.refreshType shouldBe meta.refreshType
+    rebuilt.changeWatermarks(source) shouldBe a[ChangeWatermark.TxnTs]
+    sql(s"INSERT INTO $source VALUES (2)")
+    refreshMv(view.unquotedString)
+    assertQuietReplay(view.unquotedString, query)
+  }
+  it("recomputes a FULL view past the legacy cut an earlier release wrote at a since pruned stage") {
+    val source = "default.ilw_legacy_full_src"
+    val query  = s"SELECT id FROM $source"
+    val reader = "ilw_legacy_full_reader"
+    val view   = TableIdentifier("ilw_legacy_full", Some("default"))
+    sql(s"CREATE TABLE $source (id INT) USING DELTA")
+    sql(s"CREATE MATERIALIZED VIEW $reader AS $query")
+    sql(s"CREATE MATERIALIZED VIEW ${view.unquotedString} REFRESH POLICY FULL AS $query")
+    sql(s"INSERT INTO $source VALUES (1)")
+    val consumed = StagingCatalog.collectFor(spark, view.unquotedString, Seq(source)).head
+    refreshMv(view.unquotedString)
+    val previousZone = TimeZone.getDefault
+    val text =
+      try {
+        TimeZone.setDefault(TimeZone.getTimeZone("UTC"))
+        consumed.txnTs.toString
+      } finally TimeZone.setDefault(previousZone)
+    val meta = MvCatalog.lookup(spark, view).get
+    MvCatalog.updateProperties(spark, view, meta.properties.updated(MvMetadata.WatermarkKeyPrefix + source, text))
+    refreshMv(reader)
+    StagingCatalog.collectFor(spark, view.unquotedString, Seq(source)) shouldBe empty
+    sql(s"INSERT INTO $source VALUES (2)")
+    refreshMv(view.unquotedString)
+    MvCatalog.lookup(spark, view).get.changeWatermarks(source) shouldBe a[ChangeWatermark.TxnTs]
+    assertMvCorrect(view.unquotedString, query)
+    refreshMv(reader)
+    assertQuietReplay(reader, query)
+  }
   it("protects an unpublished CREATE across both write and runtime-empty pruning until its retry consumes the insert") {
     val source  = "default.ilw_recovery_prune_src"
     val query   = s"SELECT id FROM $source"
