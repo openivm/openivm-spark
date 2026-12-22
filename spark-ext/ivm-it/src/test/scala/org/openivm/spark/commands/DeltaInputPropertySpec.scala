@@ -163,38 +163,33 @@ class DeltaInputPropertySpec extends IvmParitySpecBase("delta-input-property") w
     assertIncremental(p)
   }
 
-  it("refuses a STRICT lookup change older than the default retention until the input's retention is raised") {
-    val p  = "dip_aged"
-    val mv = s"${p}_mv"
-    val start = {
-      subscribe(p, "cdf", "REFRESH POLICY INCREMENTAL STRICT")
-      log(s"${p}_lookup").update().version
-    }
-    sql(s"UPDATE ${p}_lookup SET tag = 'C' WHERE id = 'x'")
-    ageCommits(s"${p}_lookup")
-    // Delta reads the latest version at any age, so a newer commit leaves the update behind it.
-    sql(s"INSERT INTO ${p}_lookup VALUES ('z', 'Z')")
-    sql(s"INSERT INTO ${p}_driver VALUES (3, 3, 'z')")
-    def feedReadable: Boolean = Try(
+  it("refreshes a STRICT lookup change older than the default retention, before and after the retention is raised") {
+    val p = "dip_aged"
+    subscribe(p, "cdf", "REFRESH POLICY INCREMENTAL STRICT")
+    def feedReadable(start: Long): Boolean = Try(
       spark.read
         .format("delta")
         .option("readChangeFeed", "true")
-        .option("startingVersion", start + 1L)
+        .option("startingVersion", start)
         .table(s"${p}_lookup")
         .collect()
     ).isSuccess
-    // Delta 4.1 and later refuse a change feed that starts past the deleted-file retention.
-    val refused = !feedReadable
-    refused shouldBe spark.version.startsWith("4.")
-    if (refused) {
-      val before = (mvDataVersion(mv), meta(mv), cursors(mv))
-      intercept[Exception](guarded(mv)).getMessage should include(
-        "DELTA_UNSUPPORTED_TIME_TRAVEL_BEYOND_DELETED_FILE_RETENTION_DURATION"
-      )
-      (mvDataVersion(mv), meta(mv), cursors(mv)) shouldBe before
+    def agedUpdate(id: String, tag: String): Long = {
+      val start = log(s"${p}_lookup").update().version + 1L
+      sql(s"UPDATE ${p}_lookup SET tag = '$tag' WHERE id = '$id'")
+      ageCommits(s"${p}_lookup")
+      start
     }
+    val aged = agedUpdate("x", "C")
+    // Delta reads the latest version at any age, so a newer commit leaves the update behind it.
+    sql(s"INSERT INTO ${p}_lookup VALUES ('z', 'Z')")
+    sql(s"INSERT INTO ${p}_driver VALUES (3, 3, 'z')")
+    // Delta 4.1 and later refuse a change feed that starts past the deleted-file retention.
+    feedReadable(aged) shouldBe !spark.version.startsWith("4.")
+    assertIncremental(p)
+    val pending = agedUpdate("y", "D")
     sql(s"ALTER TABLE ${p}_lookup SET TBLPROPERTIES ('delta.deletedFileRetentionDuration'='interval 30 days')")
-    feedReadable shouldBe true
+    feedReadable(pending) shouldBe true
     assertIncremental(p)
   }
 }
