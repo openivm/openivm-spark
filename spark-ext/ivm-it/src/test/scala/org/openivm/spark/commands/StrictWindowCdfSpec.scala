@@ -117,6 +117,36 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     WindowPartitionKeys.measuredKeys(keys, 5L, 0L, 0L) should be theSameInstanceAs keys
   }
 
+  it("finds historical owners through grouped period keys and a nullable customer lookup") {
+    sql(
+      "CREATE TABLE sw_seen (sku INT, host INT, sub STRING, yr INT, plan STRING, day_id INT, person STRING) USING DELTA"
+    )
+    sql("CREATE TABLE sw_people (sub STRING, person STRING) USING DELTA")
+    sql("INSERT INTO sw_seen SELECT 5,id,CAST(id AS STRING),2023,'basic',50,CAST(id AS STRING) FROM range(30)")
+    sql("INSERT INTO sw_people SELECT sub,CASE WHEN host=1 THEN '2' ELSE person END FROM sw_seen WHERE host<>9")
+    val query = """WITH periods AS (
+      | SELECT sku,host,sub,yr,plan,MIN(day_id) AS first_day FROM sw_seen GROUP BY sku,host,sub,yr,plan
+      |), active AS (
+      | SELECT *,MIN(first_day) OVER (PARTITION BY sku,host,sub,yr) AS first_yr,
+      | MIN(first_day) OVER (PARTITION BY sku,host,sub) AS first_ever FROM periods
+      |), identities AS (
+      | SELECT DISTINCT sub,person FROM sw_people
+      |), history AS (
+      | SELECT sku,CONCAT('p:',person) AS who,MIN(day_id) AS first_seen FROM sw_seen GROUP BY sku,CONCAT('p:',person)
+      |)
+      |SELECT a.*,h.first_seen FROM active a LEFT JOIN identities i ON a.sub=i.sub
+      |LEFT JOIN history h ON a.sku=h.sku AND h.who=CASE WHEN i.person IS NOT NULL THEN CONCAT('p:',i.person)
+      | ELSE CONCAT('s:',i.sub) END""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW sw_first_days $strict AS $query")
+    // Host 1 has no input change, but its customer acquired an earlier first day on host 2.
+    sql("INSERT INTO sw_seen VALUES (5,2,'2',2022,'plus',3,'2')")
+    refresh("sw_first_days", query, "host NOT IN (1,2)")
+    sql("DELETE FROM sw_seen WHERE host=2")
+    refresh("sw_first_days", query, "host NOT IN (1,2)")
+    sql("UPDATE sw_people SET person='3' WHERE sub='1'")
+    refresh("sw_first_days", query, "host <> 1")
+  }
+
   it("finds historical status keys through the preserved side of ranked lookups") {
     sql("CREATE TABLE sw_events(sensor INT,host INT,ts INT,kind STRING,active BOOLEAN) USING DELTA")
     sql("CREATE TABLE sw_sensors(sensor INT,label STRING,live BOOLEAN) USING DELTA")

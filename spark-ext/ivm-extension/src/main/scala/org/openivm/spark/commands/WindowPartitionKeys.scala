@@ -1234,6 +1234,20 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     private def generatedOwners(node: LogicalPlan, terms: Terms): Boolean =
       node.exists(_.isInstanceOf[Generate]) && terms.forall(owner(node, _, allowPeer = false, inherited = true))
 
+    // A window preserves input keys. A nonempty GROUP BY also preserves
+    // them as a set if all requested columns come from its grouping tuple.
+    // In particular, do not cross a filter on the rank or aggregate value.
+    private def unfilteredKeys(node: LogicalPlan): Boolean = sources.containsKey(node) || (node match {
+      case _: Window | _: SubqueryAlias | _: Distinct | _: Sort => unfilteredKeys(node.children.head)
+      case p: Project => p.projectList.distinct.size == p.outputSet.size && unfilteredKeys(p.child)
+      case a: Aggregate =>
+        a.groupingExpressions.nonEmpty && a.groupingExpressions.forall(c =>
+          CdfNetChangeGrouping.lossless(c.dataType)
+        ) &&
+        unfilteredKeys(a.child)
+      case _ => false
+    })
+
     private def lookupOwners(node: LogicalPlan, d: Domain, terms: Terms): LogicalPlan = {
       def exact = {
         val input =
@@ -1281,6 +1295,24 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             if refreshType == RefreshTypeCode.WindowPartition && j.joinType == LeftOuter &&
               j.left.exists(_.isInstanceOf[Window]) && probes.forall(_.references.subsetOf(j.left.outputSet)) =>
           lookupOwners(j.left, d, terms)
+        // A later lookup can probe a value on the nullable side. Retain the
+        // exact join, including unmatched rows. Only its driving keys can be
+        // obtained without building the grouped and windowed payload.
+        case j: Join
+            if refreshType == RefreshTypeCode.WindowPartition && j.joinType == LeftOuter &&
+              j.left.exists(_.isInstanceOf[Window]) && unfilteredKeys(j.left) &&
+              terms.forall(_.references.subsetOf(j.left.outputSet)) && j.condition.forall(safeProbe) &&
+              unfilteredKeys(j.right) && !j.right.exists {
+                case _: Window    => true
+                case a: Aggregate => !deduplication(a)
+                case _            => false
+              } =>
+          val used = (AttributeSet(probes.flatMap(_.references)) ++ j.references).intersect(j.left.outputSet)
+          if (used.forall(a => CdfNetChangeGrouping.lossless(a.dataType)))
+            candidateRows(j.left, used).fold(fallback) { left =>
+              project(d.copy(beforeRank = true).restrict(j.copy(left = left)), terms)
+            }
+          else fallback
         case j: Join
             if trace && !window && j.joinType == Inner &&
               terms.forall(_.references.subsetOf(j.left.outputSet)) &&
