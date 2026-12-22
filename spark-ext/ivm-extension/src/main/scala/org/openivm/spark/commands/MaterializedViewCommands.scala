@@ -9608,7 +9608,9 @@ case class RefreshMaterializedViewCommand(
                   }
                 case None =>
                   val step = strategy.fold(s"${kind}_slice_merge")(s => if (s == "union_rank_keys") s + "_merge" else s)
-                  profile.timeStep(step) { WindowActiveKeys.replaceKeys(target, keys, rows) }
+                  profile.timeStep(step) {
+                    WindowActiveKeys.replaceKeys(target, keys, UnionRepairKeys.restrict(rows, keys))
+                  }
               }
             }
           }

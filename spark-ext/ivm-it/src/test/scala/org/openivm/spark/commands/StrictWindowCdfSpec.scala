@@ -603,6 +603,10 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     sql("UPDATE sw_count_a SET team='shared' WHERE rev=8")
     refresh("sw_count_lookup", counts, "id>3")
     refresh("sw_count_window", window, "id>3")
+    // Both owners are selected, but the second insert loses. Only the
+    // changed winner may be published, including on the literal writer.
+    sql("INSERT INTO sw_count_a VALUES (1,'shared',9),(2,'shared',0)")
+    refresh("sw_count_lookup", counts, "id<>1", limit = 8)
   }
 
   it("finds old rooms and surviving winners when membership changes below a rank") {

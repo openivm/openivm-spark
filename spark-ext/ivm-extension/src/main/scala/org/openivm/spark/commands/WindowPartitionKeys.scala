@@ -2895,7 +2895,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           val planner =
             new Planner(input.spark, frozen, input.pinned, input.before, feeds, refreshType, profile = input.profile)
           publish(planner, input.meta, input.target, None, input.profile, Some(owner)) { (keys, rows, _) =>
-            WindowActiveKeys.replaceKeys(input.target, keys, rows)
+            WindowActiveKeys.replaceKeys(input.target, keys, UnionRepairKeys.restrict(rows, keys))
           }
         }
       )
@@ -3090,7 +3090,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       val diff =
         if (appendOnly) current.rows.select(fields.map(c => current.rows.col(DistinctPresence.quote(c))): _*).distinct()
         else WindowActiveKeys.changedKeys(current.rows, checked.fold(prior)(_.rows), fields)
-      val Staged(changed, size, _) = planner.stage(diff, s"${kind}_changed_keys")
+      val Staged(changed, size, _) = planner.stage(diff, s"${kind}_changed_keys", forKeys = window)
       val retained = planner.extrema
         .map { extrema =>
           prove(ordinal.isEmpty, "A global ordinal cannot move independently of extrema")
@@ -3098,15 +3098,16 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         }
         .filter(_.size > 0L)
       verifyTarget()
-      lazy val updated = UnionRepairKeys.restrict(current.rows, changed)
       retained match {
         case Some(extra) =>
           val columns   = keys.columns.toSeq.map(name => extra.rows.col(DistinctPresence.quote(name)))
           val extraKeys = extra.rows.select(columns: _*).distinct()
+          val updated   = UnionRepairKeys.restrict(current.rows, changed)
           replace(changed.unionByName(extraKeys), updated.unionByName(extra.rows), false)
           profile.appendStep("window_retained_extrema", s"rows=${extra.size}", 0L)
         case None if appendOnly => CompactCdfWrite.appendSlice(current.rows.coalesce(1), meta)
-        case None if size != 0  => replace(changed, updated, current.singleWriter)
+        // The writer selects the changed keys once, by exact predicate or semi join.
+        case None if size != 0  => replace(changed, current.rows, current.singleWriter)
         case None               => ()
       }
       val scope = meta.refreshType match {
