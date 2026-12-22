@@ -210,13 +210,14 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     sql("INSERT INTO sw_ops SELECT id + 100, id, 1, 1, 1 FROM range(100, 140)")
     sql("INSERT INTO sw_ops VALUES (1,1,0,1,1),(2,1,1,5,1),(3,1,1,8,1),(4,1,0,9,1),(5,NULL,0,1,1),(6,NULL,1,2,1)")
     val body = """WITH tagged AS (
-                 |  SELECT *, ROW_NUMBER() OVER (PARTITION BY op ORDER BY rev DESC, ts DESC) ver FROM sw_ops
+                 |  SELECT *,MIN(ts) OVER (PARTITION BY op) started,
+                 |    ROW_NUMBER() OVER (PARTITION BY op ORDER BY rev DESC, ts DESC) ver FROM sw_ops
                  |), attempts AS (
-                 |  SELECT op, client, ts FROM tagged WHERE step=0 AND ver=1
+                 |  SELECT op, client, ts, started FROM tagged WHERE step=0 AND ver=1
                  |), choices AS (
                  |  SELECT t.op, t.ts, a.op owner,
                  |    ROW_NUMBER() OVER (PARTITION BY t.op ORDER BY a.ts DESC, a.op DESC) choice
-                 |  FROM tagged t JOIN attempts a ON t.client <=> a.client AND t.ts >= a.ts
+                 |  FROM tagged t JOIN attempts a ON t.client <=> a.client AND t.started >= a.started
                  |  WHERE t.step=1 AND t.ver=1
                  |), paired AS (
                  |  SELECT op, owner, ROW_NUMBER() OVER (PARTITION BY owner ORDER BY ts DESC, op) pos

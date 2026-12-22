@@ -1008,6 +1008,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     private def replay(node: LogicalPlan, d: Domain, old: Boolean, allowPeers: Boolean = false): LogicalPlan =
       read(node, d.copy(sharedLookup = true), old, allowPeers = allowPeers)
 
+    private def rawWinnerInput(child: LogicalPlan, parts: Terms, fields: Terms): Boolean =
+      parts.nonEmpty && fields.nonEmpty && singleSourceInput(child) && (parts ++ fields).forall(t =>
+        t.references.nonEmpty && safeProbe(t) && CdfNetChangeGrouping.lossless(t.dataType)
+      )
+
     // A former winner is signed away or still present in the new group.
     // Carry both images of changes and use the current group for surviving rows.
     private def winnerCandidates(child: LogicalPlan, parts: Terms, fields: Terms): Option[LogicalPlan] =
@@ -1043,6 +1048,19 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           } yield {
             val current = project(Domain(parts, keys).restrict(input), terms)
             affected(input, terms).fold(current)(signed => Union(Seq(signed, current)))
+          }
+        // A second window over the same partition can carry the winner's
+        // lookup keys. If none reads a window value, discover them directly
+        // from the rows before both windows. Replay still computes both.
+        case fields if refreshType == RefreshTypeCode.WindowPartition =>
+          w.child match {
+            case inner: Window
+                if inner.partitionSpec.size == w.partitionSpec.size &&
+                  inner.partitionSpec.zip(w.partitionSpec).forall { case (x, y) => x.semanticEquals(y) } &&
+                  (w.partitionSpec ++ fields).forall(_.references.subsetOf(inner.child.outputSet)) &&
+                  rawWinnerInput(inner.child, w.partitionSpec, fields) =>
+              winnerCandidates(inner.child, w.partitionSpec, fields)
+            case _ => None
           }
         case _ => None
       }
@@ -1688,11 +1706,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
                     s.valExprs(i)
                   })
                   val groups = a.groupingExpressions
-                  if (
-                    refreshType == RefreshTypeCode.WindowPartition && groups.nonEmpty && singleSourceInput(a.child) &&
-                    (groups ++ fields)
-                      .forall(t => t.references.nonEmpty && safeProbe(t) && CdfNetChangeGrouping.lossless(t.dataType))
-                  ) winnerCandidates(a.child, groups, fields)
+                  if (refreshType == RefreshTypeCode.WindowPartition && rawWinnerInput(a.child, groups, fields))
+                    winnerCandidates(a.child, groups, fields)
                   else both(a.child, groups, identity, owners)
                 case None =>
                   val groups = a.groupingExpressions
