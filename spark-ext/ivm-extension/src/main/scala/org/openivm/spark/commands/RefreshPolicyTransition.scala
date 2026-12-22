@@ -403,8 +403,7 @@ private[commands] object RefreshPolicyTransition {
           sparkInitialLoadSql,
           plan.output.map(_.name)
         )
-      val having =
-        if (compiled.refreshType == RefreshTypeCode.AggregateHaving) extractHavingPredicateSql(plan) else None
+      val having = publicationHavingPredicate(spark, compiled.refreshType, bridge, plan, sparkInitialLoadSql)
       val classification = classifyEffectiveRefreshType(
         compiled,
         meta.name.table,
@@ -429,7 +428,7 @@ private[commands] object RefreshPolicyTransition {
       val incremental = classification.refreshType != RefreshTypeCode.FullRefresh
       if (incremental && MvDeterminism.varyingExpressions(plan).nonEmpty && !FeatureGate.allowNonDeterministic(spark))
         reject(meta, policy, "definition contains random or time-dependent expressions")
-      val havingPred = having.filter(_ => classification.refreshType == RefreshTypeCode.AggregateHaving)
+      val havingPred = having.filter(_ => incremental)
       val suffix     = topK.suffixSql.filter(_ => incremental)
       if ((suffix.nonEmpty || havingPred.nonEmpty) && !meta.usesBackingDataTable)
         reject(meta, policy, "this incremental strategy requires a public view over a backing table")

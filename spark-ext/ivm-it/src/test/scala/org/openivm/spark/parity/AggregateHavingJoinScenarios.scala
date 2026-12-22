@@ -1,5 +1,6 @@
 package org.openivm.spark.parity
 
+import org.openivm.spark.common.{MvCatalog, RefreshTypeCode}
 import org.openivm.spark.parity.base.IvmParitySpecBase
 
 /** Split-off from `AggregateSpec.scala` so that each chunk of ~10 tests runs
@@ -72,6 +73,43 @@ abstract class AggregateHavingJoinScenarios extends IvmParitySpecBase("aggregate
 
   // openivm test/sql/aggregate.test §JOIN + GROUP BY + HAVING
   describe("JOIN + GROUP BY + HAVING — agghj_ajh_orders/agghj_ajh_customers") {
+    it("filters GROUP_RECOMPUTE groups at publication and across both HAVING threshold crossings") {
+      sql("CREATE TABLE agghj_broker (id INT, region STRING) USING DELTA")
+      sql("CREATE TABLE agghj_trade (broker INT, account INT, amount INT) USING DELTA")
+      sql("INSERT INTO agghj_broker VALUES (1, 'east'), (99, 'west')")
+      sql("INSERT INTO agghj_trade VALUES (1, 1, 10), (1, 1, NULL), (99, 2, NULL)")
+      val body =
+        """SELECT b.id, b.region, COUNT(*) AS trade_count, COUNT(DISTINCT t.account) AS accounts,
+          |       COUNT(DISTINCT t.amount) AS amounts, SUM(t.amount) AS total, AVG(t.amount) AS mean_amount
+          |FROM agghj_trade t JOIN agghj_broker b ON t.broker = b.id
+          |GROUP BY b.id, b.region HAVING COUNT(*) >= 2""".stripMargin
+      val view = "agghj_summary"
+      sql(s"CREATE MATERIALIZED VIEW $view AS $body")
+      val id = spark.sessionState.sqlParser.parseTableIdentifier(view)
+      MvCatalog.lookup(spark, id).get.refreshType shouldBe RefreshTypeCode.GroupRecompute
+      assertMvCorrect(view, body)
+
+      sql("INSERT INTO agghj_trade VALUES (99, 3, NULL)")
+      refreshMv(view)
+      assertMvCorrect(view, body)
+      sql("DELETE FROM agghj_trade WHERE amount = 10")
+      refreshMv(view)
+      assertMvCorrect(view, body)
+    }
+
+    it("rejects a GROUP_RECOMPUTE HAVING on a hidden aggregate before writing the backing table") {
+      sql("CREATE TABLE agghj_hidden (k INT, v INT) USING DELTA")
+      sql("INSERT INTO agghj_hidden VALUES (1, 10), (2, NULL)")
+      val view = "agghj_hidden_mv"
+      val body = "SELECT k, COUNT(DISTINCT v) AS n FROM agghj_hidden GROUP BY k HAVING SUM(v) > 0"
+      val error = intercept[IllegalArgumentException] {
+        sql(s"CREATE MATERIALIZED VIEW $view AS $body").collect()
+      }
+      error.getMessage should include("GROUP_RECOMPUTE HAVING must reference only projected aggregate outputs")
+      spark.catalog.tableExists(view) shouldBe false
+      spark.catalog.tableExists(s"${view}__ivm_data") shouldBe false
+    }
+
     it("Region totals above threshold stay correct as rows are added / dropped") {
       sql("CREATE TABLE agghj_ajh_orders (id INT, cust_id INT, amount INT) USING DELTA")
       sql("CREATE TABLE agghj_ajh_customers (id INT, region STRING) USING DELTA")

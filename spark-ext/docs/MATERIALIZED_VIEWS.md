@@ -432,8 +432,10 @@ after publishing the signed changes. Displaying the program does not create this
 
 ### Switching a filtered or limited view
 
-While maintained incrementally, an `AGGREGATE_HAVING` view keeps every group
-in its backing table and a Top-K view (`ORDER BY ... LIMIT k [OFFSET m]`) keeps
+While maintained incrementally, `AGGREGATE_HAVING` and `GROUP_RECOMPUTE`
+views with a top-level `HAVING` keep every group in their backing table.
+`GROUP_RECOMPUTE` requires the predicate's inputs in the `SELECT` list.
+A Top-K view (`ORDER BY ... LIMIT k [OFFSET m]`) keeps
 the unlimited ordered result; the public view applies the `HAVING` filter or the
 `ORDER BY ... LIMIT ... OFFSET` suffix when read. Under `FULL` the backing table
 holds exactly the query result and the public view is a plain projection.
@@ -715,6 +717,8 @@ retry the DML. The existing reconciliation path can recover unrecorded commits.
 When `spark.openivm.managedTablesRoot` is set, initial CREATE data writes use the
 logical qualified target identifier plus LOCATION, not a `delta.<path>` CTAS
 identifier. This keeps Fabric auto-discovery in the target's real namespace.
+An absolute local root and its `file:/` or `file:///` URI spellings identify the
+same managed parents for CREATE locks and the child's direct dependency map.
 Non-managed deployments retain concurrent path CTAS. Ownership, table identity,
 precommit cleanup, committed-path reuse and subsequent registration are unchanged.
 
