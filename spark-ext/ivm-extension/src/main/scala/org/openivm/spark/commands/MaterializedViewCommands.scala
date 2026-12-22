@@ -4354,9 +4354,7 @@ case class CreateMaterializedViewCommand(
     val physicalInitialPlan = profile.timeStep("create_analyze_physical_schema") {
       clocked.fold(spark.sql(viewBodySql).queryExecution.analyzed)(_.plan.frozen)
     }
-    val initialCountPlan =
-      if (DistinctCountPredicates.enabled(spark)) DistinctCountPredicates.rewrite(physicalInitialPlan)
-      else physicalInitialPlan
+    val initialCountPlan = DistinctCountPredicates.initial(spark, physicalInitialPlan, effectiveRefreshType)
     val calendarCreateWitness =
       if (
         !forceFull && effectiveRefreshType == RefreshTypeCode.FullRefresh && qualNames.size == 1 &&
