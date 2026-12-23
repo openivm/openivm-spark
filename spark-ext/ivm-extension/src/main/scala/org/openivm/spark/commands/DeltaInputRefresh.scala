@@ -304,12 +304,13 @@ private[commands] object DeltaInputRefresh {
 
   def publishInterceptCascade(spark: SparkSession, previous: MvMetadata, result: Result): Unit = {
     val next = result.meta
-    import MvCommandHelper.qualifiedSourceKey
-    val target = qualifiedSourceKey(spark, metaName(next.name))
+    // A consumer records this view under the name its query resolved, which a managed lakehouse spells under the
+    // internal database it reports.
+    val names = new MvCommandHelper.SourceNames(spark, metaName(next.name))
     val consumers = MvCatalog
       .list(spark)
       .filterNot(m => m.refreshPolicy == RefreshPolicy.Full || m.properties.contains(Property))
-      .flatMap(_.sourceTables.filter(source => qualifiedSourceKey(spark, source) == target))
+      .flatMap(_.sourceTables.filter(names))
       .distinct
     val tableId = next.properties(MvMetadata.TargetDeltaTableIdKey)
     consumers.foreach { source =>

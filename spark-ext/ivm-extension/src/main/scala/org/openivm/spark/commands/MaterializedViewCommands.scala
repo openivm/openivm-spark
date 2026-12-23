@@ -4055,6 +4055,78 @@ private[commands] object MvCommandHelper {
     if (spark.sessionState.conf.caseSensitiveAnalysis) qualified else qualified.toLowerCase(java.util.Locale.ROOT)
   }
 
+  /** The catalog entry `name` resolves to now, as the catalog reports it: its catalog, namespace and table. A managed
+    * lakehouse (Fabric) reports every entry under an internal database, an encoding of workspace, lakehouse and schema.
+    * A view records its sources under that database, while the catalog row of a materialized view keeps the schema it
+    * was published in, such as `dbo`, and both names resolve to the same entry. None when `name` resolves to no entry.
+    */
+  private[commands] def catalogEntry(spark: SparkSession, name: String): Option[Seq[String]] = {
+    def parts(id: TableIdentifier): Seq[String] = {
+      val qualified = MvCatalog.qualifiedName(spark, id)
+      qualified.catalog.toSeq ++ qualified.database.toSeq :+ qualified.table
+    }
+    def entry(plan: LogicalPlan): Option[Seq[String]] = plan match {
+      case alias: SubqueryAlias           => entry(alias.child)
+      case view: View if !view.isTempView => Some(parts(view.desc.identifier))
+      case relation: LogicalRelation      => relation.catalogTable.map(table => parts(table.identifier))
+      case relation: DataSourceV2Relation =>
+        for (catalog <- relation.catalog; id <- relation.identifier)
+          yield (catalog.name +: id.namespace.toSeq) :+ id.name
+      case _ => None
+    }
+    val caseSensitive = spark.sessionState.conf.caseSensitiveAnalysis
+    try
+      entry(spark.table(name).queryExecution.analyzed)
+        .map(_.map(part => if (caseSensitive) part else part.toLowerCase(java.util.Locale.ROOT)))
+    catch { case NonFatal(_) => None }
+  }
+
+  /** Whether a stored source name names the view `target`: by its qualified key or, when the key spells another
+    * database for a table of the same name, by the [[catalogEntry]] both resolve to. Each name is resolved once.
+    */
+  private[commands] final class SourceNames(spark: SparkSession, target: String) extends (String => Boolean) {
+    private val key      = qualifiedSourceKey(spark, target)
+    private val resolver = spark.sessionState.conf.resolver
+    private val entries  = scala.collection.mutable.Map.empty[String, Option[Seq[String]]]
+    private def entry(name: String): Option[Seq[String]] = entries.getOrElseUpdate(name, catalogEntry(spark, name))
+    private def leaf(name: String): Option[String] =
+      Try(spark.sessionState.sqlParser.parseMultipartIdentifier(name).last).toOption
+
+    /** The table name `target` spells. */
+    lazy val table: Option[String] = leaf(target)
+
+    override def apply(source: String): Boolean =
+      qualifiedSourceKey(spark, source) == key ||
+        (leaf(source).exists(name => table.exists(resolver(_, name))) && entry(target).exists(entry(source).contains))
+  }
+
+  /** The registered views of the `sources` that [[upstreamMvsByQualifiedSource]] left unbound because their stored
+    * names spell another database than the rows of those views, bound by the [[catalogEntry]] both resolve to. A
+    * source binds only to the one row that names its entry. Fingerprints and CREATE admission keep the binding by
+    * stored name they were recorded with.
+    */
+  private[commands] def entryBoundUpstreams(
+      spark: SparkSession,
+      sources: Seq[String],
+      views: Seq[MvMetadata],
+      bound: Map[String, MvMetadata]
+  ): Map[String, MvMetadata] = {
+    val resolver = spark.sessionState.conf.resolver
+    sources.distinct
+      .filterNot(bound.contains)
+      .iterator
+      .flatMap { source =>
+        val names = new SourceNames(spark, source)
+        views.filter { view =>
+          view.name.database.nonEmpty && names.table.exists(resolver(_, view.name.table)) && names(metaName(view.name))
+        } match {
+          case Seq(only) => Some(source -> only)
+          case _         => None
+        }
+      }
+      .toMap
+  }
+
   /** `Some(detail)` when any upstream MV cannot feed a downstream-consumable
     * `openivm_delta_<view>`, else `None`.
     *
@@ -8698,10 +8770,15 @@ case class RefreshMaterializedViewCommand(
           cause
         )
       // Matching a legacy registration analyzes the source, so a substitute that no longer analyzes is unbound.
-      lazy val upstreamBySource = meta.sourceTables.iterator.flatMap { source =>
+      // Source fingerprints keep this binding by stored name, the one CREATE recorded them with.
+      lazy val namedUpstreamBySource = meta.sourceTables.iterator.flatMap { source =>
         try upstreamMvsByQualifiedSource(spark, Seq(source), allMvsCached)
         catch { case e: AnalysisException => throw unboundSource(source, e) }
       }.toMap
+      // A managed lakehouse records a peer under the internal database it reports, which the peer's row does not
+      // spell; the catalog entry both names resolve to binds it.
+      lazy val upstreamBySource =
+        namedUpstreamBySource ++ entryBoundUpstreams(spark, meta.sourceTables, allMvsCached, namedUpstreamBySource)
       // A quiet registered HAVING/Top-K view has no change rows to read, only a definition to verify.
       lazy val quietWrappers =
         if (collectInputs && meta.refreshType == RefreshTypeCode.SimpleProjection) {
@@ -9573,7 +9650,7 @@ case class RefreshMaterializedViewCommand(
               source -> schema
             }.toMap
             val identityMap: Map[String, String] = {
-              upstreamBySource.map { case (source, upstream) => source -> MvCatalog.mvIdentity(upstream) }
+              namedUpstreamBySource.map { case (source, upstream) => source -> MvCatalog.mvIdentity(upstream) }
             }
             (schemas, relations.result(), identityMap)
           }
@@ -9651,13 +9728,16 @@ case class RefreshMaterializedViewCommand(
           sourceDeltaShape.values.exists(_ == DeltaShape.InsertOnly) &&
           sourceDeltaShape.values.forall(_ != DeltaShape.General)
 
+      // A consumer records this view under the name its query resolved, which a managed lakehouse spells under the
+      // internal database it reports.
+      lazy val namesThisMv = new SourceNames(spark, metaName(name))
       def downstreamSourceKeysForThisMv: Set[String] = {
         if (forcedFull || initializingPolicy) return RefreshPolicyTransition.consumers(spark, previous, allMvsCached)
         val target = qualifiedSourceKey(spark, metaName(name))
         allMvsCached
           .filterNot(_.refreshPolicy == RefreshPolicy.Full)
           .filter(other => qualifiedSourceKey(spark, metaName(other.name)) != target)
-          .flatMap(_.sourceTables.filter(source => qualifiedSourceKey(spark, source) == target))
+          .flatMap(_.sourceTables.filter(namesThisMv))
           .toSet
       }
 
@@ -17934,10 +18014,13 @@ case class RefreshMaterializedViewCommand(
 
       if (!meta.emitsCascadeViewDelta && !suppressNonCascadeTrigger) {
         val target = qualifiedSourceKey(spark, viewNameStr)
+        // A consumer records this view under the name its query resolved, which a managed lakehouse spells under the
+        // internal database it reports.
+        val namesThisView = new SourceNames(spark, viewNameStr)
         val downstreamSourceKeys = allMvs
           .filterNot(_.refreshPolicy == RefreshPolicy.Full)
           .filterNot(m => qualifiedSourceKey(spark, metaName(m.name)) == target)
-          .flatMap(_.sourceTables.filter(source => qualifiedSourceKey(spark, source) == target))
+          .flatMap(_.sourceTables.filter(namesThisView))
           .distinct
 
         if (downstreamSourceKeys.nonEmpty) {
