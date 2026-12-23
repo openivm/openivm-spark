@@ -3170,19 +3170,41 @@ private[commands] object MvCommandHelper {
     * data written to `_ivm/views/...`, which never reconcile. When
     * `spark.openivm.managedTablesRoot` is set (to the lakehouse `Tables` ABFSS
     * root) the MV's Delta path IS its managed catalog location, so the path
-    * write, the named registration and the catalog probe all agree. */
-  def mvLocation(spark: SparkSession, id: TableIdentifier): String = {
-    val segment = id.database.fold(id.table)(db => s"$db/${id.table}")
+    * write, the named registration and the catalog probe all agree. That
+    * location is in the folder the catalog keeps the database's tables in: a
+    * lakehouse keeps schema `dbo` under an internal database, the current
+    * database of its notebooks, so a view named without a schema still lives
+    * in `Tables/dbo`. */
+  def mvLocation(spark: SparkSession, id: TableIdentifier): String =
     spark.conf
       .getOption("spark.openivm.managedTablesRoot")
       .map(_.trim)
       .filter(_.nonEmpty) match {
-      case Some(root) => s"${root.stripSuffix("/")}/$segment"
+      case Some(root) =>
+        // The catalog keeps a table named without a database in the current database.
+        val folder = id.database match {
+          case Some(db) => Some(managedFolder(spark, root, db).getOrElse(db))
+          case None     => managedFolder(spark, root, spark.catalog.currentDatabase)
+        }
+        s"${root.stripSuffix("/")}/${folder.fold(id.table)(f => s"$f/${id.table}")}"
       case None =>
+        val segment   = id.database.fold(id.table)(db => s"$db/${id.table}")
         val warehouse = spark.conf.get("spark.sql.warehouse.dir").stripSuffix("/")
         s"$warehouse/_ivm/views/$segment"
     }
-  }
+
+  /** The folder directly under the managed `root` that the catalog keeps the tables of `database` in, as its location
+    * reports. None when the catalog does not know the database or keeps it elsewhere.
+    */
+  private def managedFolder(spark: SparkSession, root: String, database: String): Option[String] =
+    Try {
+      val location = new Path(spark.sessionState.catalog.getDatabaseMetadata(database).locationUri)
+      Option(location.getParent)
+        .filter(parent =>
+          StreamingTableMetadata.normalizePath(spark, parent) == StreamingTableMetadata.normalizePath(spark, root)
+        )
+        .map(_ => location.getName)
+    }.toOption.flatten
 
   /** Resolved simple-column window partition key for liquid-clustering
     * WINDOW_PARTITION MV data tables. Skips safely when any window PARTITION BY

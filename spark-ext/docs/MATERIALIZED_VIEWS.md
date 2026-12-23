@@ -1272,6 +1272,14 @@ same managed parents for CREATE locks and the child's direct dependency map.
 Non-managed deployments retain concurrent path CTAS. Ownership, table identity,
 precommit cleanup, committed-path reuse and subsequent registration are unchanged.
 
+A view's managed path is `<managedTablesRoot>/<folder>/<table>`. `<folder>` is the
+folder directly under the root that the catalog reports as the location of the view's
+database, or of the current database when the name has none. Otherwise it is the
+database name, and a name without one has no folder. A Fabric lakehouse keeps schema
+`dbo` in `Tables/dbo` under an internal database, which is also the current database of
+its notebooks. A view named without a schema therefore lives in `Tables/dbo`, like one
+named `dbo.<view>`.
+
 ## Native namespace session isolation
 
 CREATE/REFRESH session clones retain inherited current-catalog/database state
