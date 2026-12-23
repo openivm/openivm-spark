@@ -1037,6 +1037,16 @@ groups read the view's own table (`rejected=replacement_reads_target`). The
 snapshot program keeps its separate delete and insert when the inserted rows read
 the view's own table. See `AtomicGroupPublishSpec`.
 
+A `SIMPLE_AGGREGATE` refresh with `MIN` or `MAX` recomputes the view's one row
+from the source, and one with `AVG` derives the average from its running sums
+in a second update. Refresh publishes either as one `MERGE` that replaces the
+stored row (#338), so a reader of any version never sees the view empty, or new
+counts and sums beside the old average. In the table's change feed the refresh
+appears as a deleted and an inserted row. The `AVG` updates stay separate when
+one changes the type of a value the next reads, such as a widened `DECIMAL`
+sum. `SUM`, `AVG` and `STDDEV` over `FLOAT` or `DOUBLE` still repair their sums
+from the source in separate commits. See `ScalarPublishSpec`.
+
 A refresh that empties a `GROUP BY` group or a `SELECT DISTINCT` row deletes it
 in the same `MERGE` that applies the change, under every policy and in both
 change-feed modes. The compiled program ends with a delete of the rows whose

@@ -489,6 +489,18 @@ snapshot program a consumed aggregate compiles to, a delete-only merge and an
 insert from `openivm_new_<view>`, uses `fuseKeyedReplacement`. Refresh chooses
 these refresh types; neither helper reads them.
 
+A `SIMPLE_AGGREGATE` refresh publishes its one row in one `MERGE` too (#338).
+`SparkRefreshRewriter.fuseWholeReplacement` turns the `MIN`/`MAX` recompute, an
+unconditional delete and an insert from the sources, into a `MERGE` that matches
+no row, deleting every stored row and inserting the recomputed ones.
+`SparkRefreshRewriter.fuseUpdates` folds the `AVG` program's consecutive
+`UPDATE`s, running sums and then the average derived from them, into the same
+replacement: its source applies each `SET` list to the rows the previous one
+left. Refresh keeps the separate updates unless every `SET` list reads the
+table only through its columns and every level keeps the table's column types,
+because an `UPDATE` casts the value the next one reads. The floating-point
+repair a `FLOAT` or `DOUBLE` sum runs between those updates is not folded.
+
 ### 9.5 InsertAssembler
 
 **Source locations**

@@ -14206,6 +14206,10 @@ case class RefreshMaterializedViewCommand(
               // same way, in a delete and an INSERT that the keyed replacement below publishes as one MERGE.
               val fuseGroupRecomputeWrites =
                 meta.refreshType == RefreshTypeCode.GroupRecompute && signedGroupApply.isEmpty
+              // A scalar aggregate publishes its one row in two writes: MIN or MAX recompute it with a delete and an
+              // INSERT, and AVG derives the average from its running sums in a second UPDATE (#338). A reader between
+              // the commits sees the view empty, or new sums and counts beside the old average.
+              val fuseScalarWrites = meta.refreshType == RefreshTypeCode.SimpleAggregate
               val atomicAggregateApply =
                 if (fuseAggregateWrites) {
                   rewrittenSql
@@ -14223,7 +14227,8 @@ case class RefreshMaterializedViewCommand(
                     .toSeq
                     .headOption
                 } else None
-              var atomicAggregateApplied = Option.empty[Int]
+              var atomicAggregateApplied    = Option.empty[Int]
+              var scalarUpdatesFusedThrough = -1
               // A count-monoid program's MERGE leaves each group it empties as a zero-count row, and the program's
               // delete or the cleanup after it removes the row in a second commit. Readers between the two saw the
               // row (#336). Under every policy and mode, the MERGE deletes those rows itself.
@@ -15319,6 +15324,14 @@ case class RefreshMaterializedViewCommand(
                     rejection.foreach(r => profile.appendStep("atomic_group_apply_eligibility", s"rejected=$r", 0L))
                     rejection.isEmpty
                   }
+                  // The INSERT after a fused delete must not read the target that delete changed.
+                  def readsNoTarget(insert: String): Boolean =
+                    Try(spark.sessionState.sqlParser.parsePlan(insert)).toOption.exists {
+                      case write: InsertIntoStatement =>
+                        readDeltaPaths(spark.sessionState.executePlan(write.query).analyzed)
+                          .exists(paths => !paths.contains(target))
+                      case _ => false
+                    }
                   // A consumed aggregate's snapshot program, or a group recompute, deletes its affected groups and
                   // then inserts their recomputed rows, which must not read the target that delete changed.
                   lazy val aggregateReplacement =
@@ -15330,16 +15343,58 @@ case class RefreshMaterializedViewCommand(
                       rewritten.statements
                         .lift(idx + 1)
                         .map(SparkRefreshRewriter.stripExecutionMarker)
-                        .filter { insert =>
-                          Try(spark.sessionState.sqlParser.parsePlan(insert)).toOption.exists {
-                            case write: InsertIntoStatement =>
-                              readDeltaPaths(spark.sessionState.executePlan(write.query).analyzed)
-                                .exists(paths => !paths.contains(target))
-                            case _ => false
-                          }
-                        }
+                        .filter(readsNoTarget)
                         .flatMap(keyedReplacement(sql, _))
                     else None
+                  lazy val scalarTargets          = Seq(sqlIdent(mergeTargetId), s"delta.${quoteCol(meta.location)}")
+                  lazy val scalarSchema           = spark.table(sqlIdent(mergeTargetId)).schema
+                  def isUpdate(statement: String) = "(?is)^UPDATE\\s".r.findPrefixOf(statement).isDefined
+                  // MIN or MAX: the scalar's recompute deletes its row, then inserts it from the sources.
+                  lazy val scalarReplacement =
+                    if (
+                      fuseScalarWrites && !atomicAggregateApplied.contains(idx) &&
+                      "(?is)^DELETE\\s+FROM\\s".r.findPrefixOf(sql).isDefined
+                    )
+                      rewritten.statements
+                        .lift(idx + 1)
+                        .map(SparkRefreshRewriter.stripExecutionMarker)
+                        .flatMap { insert =>
+                          SparkRefreshRewriter
+                            .fuseWholeReplacement(sql, insert, scalarTargets, scalarSchema.fieldNames.toSeq)
+                            .filter(fused => readsNoTarget(insert) && Try(spark.sql(fused.source)).isSuccess)
+                        }
+                    else None
+                  // AVG: the scalar adds its changes to running sums, then derives the average in another UPDATE.
+                  lazy val scalarUpdates =
+                    if (fuseScalarWrites && !atomicAggregateApplied.contains(idx) && isUpdate(sql)) {
+                      val run   = rewritten.statements.drop(idx).map(SparkRefreshRewriter.stripExecutionMarker)
+                      val types = scalarSchema.fields.map(f => f.name -> f.dataType).toSeq
+                      // A row of the target's columns that is not the target. Each SET list must read the target
+                      // only through such a row: one MERGE source reads the target before every UPDATE changes it.
+                      val row = scalarSchema.fields
+                        .map(f => s"CAST(NULL AS ${f.dataType.sql}) AS ${quoteCol(f.name)}")
+                        .mkString(", ")
+                      SparkRefreshRewriter
+                        .fuseUpdates(
+                          run.takeWhile(isUpdate),
+                          scalarTargets,
+                          scalarSchema.fieldNames.toSeq,
+                          spark.sessionState.conf.resolver
+                        )
+                        .filter { fused =>
+                          Try {
+                            fused.projections.forall { projection =>
+                              val probe = spark.sql(s"SELECT $projection FROM (SELECT $row) __openivm_row")
+                              readDeltaPaths(probe.queryExecution.analyzed).exists(paths => !paths.contains(target))
+                            } &&
+                            // An UPDATE casts each value to its column's type before the next UPDATE reads it.
+                            fused.levels.forall(
+                              spark.sql(_).schema.fields.map(f => f.name -> f.dataType).toSeq == types
+                            )
+                          }.getOrElse(false)
+                        }
+                        .map(fused => fused.sql -> fused.levels.size)
+                    } else None
 
                   if (cdfAppendWinners.exists(_.deleteIdxs.contains(idx))) {
                     // Deferred: the stored winners are read before any target write, and a
@@ -15383,6 +15438,8 @@ case class RefreshMaterializedViewCommand(
                     logSkippedStmt(idx, "terminal_union_insert_skipped")
                   } else if (atomicAggregateApplied.contains(idx)) {
                     logSkippedStmt(idx, "atomic_group_recompute_upsert_skipped")
+                  } else if (idx <= scalarUpdatesFusedThrough) {
+                    logSkippedStmt(idx, "scalar_update_fused")
                   } else if (signedGroupApply.exists(_.writeIndex == idx)) {
                     val plan = signedGroupApply.get
                     withPlanTimeBroadcastDisabled {
@@ -15473,6 +15530,21 @@ case class RefreshMaterializedViewCommand(
                     }
                   ) {
                     atomicAggregateApplied = Some(idx + 1)
+                  } else if (scalarReplacement.isDefined) {
+                    withPlanTimeBroadcastDisabled {
+                      withSessionConf(spark, smallTargetWriteConf(spark, meta.location, "merge")) {
+                        executeSqlAt(scalarReplacement.get.sql, idx, sourceDispatchRule = "whole-replacement@1")
+                      }
+                    }
+                    atomicAggregateApplied = Some(idx + 1)
+                  } else if (scalarUpdates.isDefined) {
+                    val (merge, statements) = scalarUpdates.get
+                    withPlanTimeBroadcastDisabled {
+                      withSessionConf(spark, smallTargetWriteConf(spark, meta.location, "merge")) {
+                        executeSqlAt(merge, idx, sourceDispatchRule = "update-replacement@1")
+                      }
+                    }
+                    scalarUpdatesFusedThrough = idx + statements - 1
                   } else if (keyedMaxBy.exists(_.currentIndex == idx)) {
                     val plan = keyedMaxBy.get
                     sourceSnapshotTempViews ++= Seq(plan.currentName, plan.affectedName)

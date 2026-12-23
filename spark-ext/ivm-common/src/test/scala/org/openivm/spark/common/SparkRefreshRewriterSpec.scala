@@ -1553,6 +1553,85 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
     }
   }
 
+  describe("whole replacement fusion") {
+    val path    = "file:/w/_ivm/views/mv_s__ivm_data"
+    val targets = Seq("`mv_s__ivm_data`", s"delta.`$path`")
+    val delete  = "DELETE FROM `mv_s__ivm_data`"
+    val insert =
+      "INSERT INTO `mv_s__ivm_data` WITH t0_scan (v) AS ( SELECT `v` FROM `default`.`src` ), " +
+        "t1_aggregate (count_star, max_v) AS ( SELECT count(*), max(v) FROM t0_scan ) " +
+        "SELECT count_star AS `n`, max_v AS `hi` FROM t1_aggregate"
+    def fuse(d: String, i: String) = SparkRefreshRewriter.fuseWholeReplacement(d, i, targets, Seq("n", "hi"))
+
+    it("replaces a scalar recompute's row in one MERGE that matches no stored row") {
+      val fused = fuse(delete, insert).getOrElse(fail("the scalar recompute was not fused"))
+      fused.source shouldBe
+        "SELECT * FROM (WITH t0_scan (v) AS ( SELECT `v` FROM `default`.`src` ), t1_aggregate (count_star, max_v) AS " +
+        "( SELECT count(*), max(v) FROM t0_scan ) SELECT count_star AS `n`, max_v AS `hi` FROM t1_aggregate) " +
+        "__openivm_insert_rows(__openivm_insert_0, __openivm_insert_1)"
+      fused.sql shouldBe Seq(
+        "MERGE INTO `mv_s__ivm_data` AS __openivm_target",
+        s"USING (${fused.source}) AS __openivm_rows",
+        "ON false",
+        "WHEN NOT MATCHED THEN INSERT (`n`, `hi`)",
+        "  VALUES (__openivm_rows.__openivm_insert_0, __openivm_rows.__openivm_insert_1)",
+        "WHEN NOT MATCHED BY SOURCE THEN DELETE"
+      ).mkString("\n")
+      val listed = fuse(s"DELETE FROM delta.`$path`;", "INSERT INTO `mv_s__ivm_data` (`hi`) SELECT max(v) FROM src").get
+      listed.sql should include("INSERT (`hi`)\n  VALUES (__openivm_rows.__openivm_insert_0)")
+      Seq(fused, listed).foreach { f =>
+        new SparkSqlParser().parsePlan(f.sql)
+        new SparkSqlParser().parsePlan(f.source)
+      }
+    }
+
+    it("refuses a pair whose single MERGE could differ from the two statements") {
+      fuse("DELETE FROM `mv_s__ivm_data` WHERE n > 0", insert) shouldBe None
+      fuse("DELETE FROM `other`", insert) shouldBe None
+      fuse(delete, insert.replace("INSERT INTO `mv_s__ivm_data`", "INSERT INTO `other`")) shouldBe None
+      fuse(delete, insert.replace("FROM `default`.`src`", "FROM `mv_s__ivm_data`")) shouldBe None
+      fuse(delete, insert.replace("FROM `default`.`src`", s"FROM delta.`$path`")) shouldBe None
+      fuse(delete, insert.replace("FROM `default`.`src`", s"FROM delta.`$path` VERSION AS OF 3")) should not be None
+      fuse(delete, "INSERT INTO `mv_s__ivm_data` VALUES (1, 2)") shouldBe None
+    }
+
+    val sums =
+      "UPDATE `mv_s__ivm_data` SET n = COALESCE(n, 0) + COALESCE((SELECT SUM(openivm_multiplicity * n) " +
+        "FROM delta.`/vd`), 0), openivm_sum_a = COALESCE(openivm_sum_a, 0) + COALESCE((SELECT " +
+        "SUM(openivm_multiplicity * openivm_sum_a) FROM delta.`/vd`), 0)"
+    val average = "UPDATE `mv_s__ivm_data` SET a = CASE WHEN (n) > (CAST(0 AS BIGINT)) THEN " +
+      "(CAST(openivm_sum_a AS DOUBLE) / CAST(n AS DOUBLE)) ELSE CAST(NULL AS DOUBLE) END"
+    def fold(updates: String*) =
+      SparkRefreshRewriter.fuseUpdates(updates, targets, Seq("a", "n", "openivm_sum_a"), caseInsensitiveResolution)
+
+    it("replaces the rows of consecutive UPDATEs with their SET lists applied in order") {
+      val fused = fold(sums, average).getOrElse(fail("the scalar UPDATEs were not fused"))
+      fused.levels.head shouldBe
+        "SELECT `a`, (COALESCE(n, 0) + COALESCE((SELECT SUM(openivm_multiplicity * n) FROM delta.`/vd`), 0)) AS `n`, " +
+        "(COALESCE(openivm_sum_a, 0) + COALESCE((SELECT SUM(openivm_multiplicity * openivm_sum_a) FROM " +
+        "delta.`/vd`), 0)) AS `openivm_sum_a` FROM `mv_s__ivm_data`"
+      fused.levels(1) shouldBe
+        "SELECT (CASE WHEN (n) > (CAST(0 AS BIGINT)) THEN (CAST(openivm_sum_a AS DOUBLE) / CAST(n AS DOUBLE)) " +
+        s"ELSE CAST(NULL AS DOUBLE) END) AS `a`, `n`, `openivm_sum_a` FROM (${fused.levels.head}) __openivm_update_1"
+      fused.sql should startWith(s"MERGE INTO `mv_s__ivm_data` AS __openivm_target\nUSING (${fused.levels(1)})")
+      fused.sql should endWith(
+        "INSERT (`a`, `n`, `openivm_sum_a`)\n  VALUES (__openivm_rows.`a`, __openivm_rows.`n`, " +
+          "__openivm_rows.`openivm_sum_a`)\nWHEN NOT MATCHED BY SOURCE THEN DELETE"
+      )
+      new SparkSqlParser().parsePlan(fused.sql)
+    }
+
+    it("refuses UPDATEs whose single MERGE could differ from the separate statements") {
+      fold(sums) shouldBe None
+      fold(sums, average + " WHERE n > 0") shouldBe None
+      fold(sums, average.replace("`mv_s__ivm_data`", "`other`")) shouldBe None
+      fold(sums, average.replace("SET a =", "SET t.a =")) shouldBe None
+      fold(sums, average.replace("SET a =", "SET missing =")) shouldBe None
+      fold(sums, average.replace("THEN (CAST", "THEN (SELECT MAX(a) FROM `mv_s__ivm_data`) + (CAST")) shouldBe None
+      fold(sums + ", n = 0", average) shouldBe None
+    }
+  }
+
   describe("outer-join projection partial recompute rewrites") {
     it("preserves explicit and implicit subquery aliases in full recompute inserts") {
       Seq("openivm_tgt", "`openivm_tgt`", "\"openivm_tgt\"").foreach { alias =>

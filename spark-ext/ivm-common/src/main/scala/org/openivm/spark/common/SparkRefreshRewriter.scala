@@ -554,13 +554,7 @@ object SparkRefreshRewriter {
     val generated = Seq(marker) ++ keys.indices.map(key)
     if (sourceNames.exists(c => generated.exists(resolver(c, _)))) return None
     // A read of the target's current state would see the delete in one plan and not in the other.
-    val readsTarget = targets.exists { target =>
-      val pinned = "(?!\\s+(?:VERSION|TIMESTAMP)\\s+AS\\s+OF\\b)"
-      s"(?is)(?<![\\w$$.`])${java.util.regex.Pattern.quote(target)}(?![\\w$$`])$pinned".r
-        .findFirstIn(insertQuery)
-        .nonEmpty
-    }
-    if (readsTarget) return None
+    if (readsLiveTarget(insertQuery, targets)) return None
     // Program text is joined, never margin-stripped: a body line may begin with `||`.
     val source = Seq(
       s"SELECT ${(selected ++ keys.indices.map(i => s"NULL AS ${key(i)}")).mkString(", ")}, false AS $marker",
@@ -599,6 +593,125 @@ object SparkRefreshRewriter {
       .takeWhile(_ != null)
       .take(32)
       .exists(e => Option(e.getMessage).exists(_.contains("DELTA_MULTIPLE_SOURCE_ROW_MATCHING_TARGET_ROW_IN_MERGE")))
+
+  /** Whether `query` reads one of `targets` other than at a pinned version. */
+  private def readsLiveTarget(query: String, targets: Seq[String]): Boolean =
+    targets.exists { target =>
+      val pinned = "(?!\\s+(?:VERSION|TIMESTAMP)\\s+AS\\s+OF\\b)"
+      s"(?is)(?<![\\w$$.`])${java.util.regex.Pattern.quote(target)}(?![\\w$$`])$pinned".r
+        .findFirstIn(query)
+        .nonEmpty
+    }
+
+  /** One MERGE for an unconditional DELETE of a table and the INSERT after it, and the USING source it reads. */
+  private[spark] final case class WholeReplacement(sql: String, source: String)
+
+  /** Fuse `DELETE FROM <target>` and the INSERT that follows it into one MERGE.
+    *
+    * A scalar aggregate's recompute deletes its stored row, then inserts the row recomputed from its sources
+    * (#338). The MERGE matches no row: it deletes every stored row and inserts every row of the INSERT's query
+    * in one commit, so no reader sees the table empty. The INSERT writes the target's columns by position, or
+    * the columns it lists. Returns None for any other pair, or when the INSERT reads the target without a pinned
+    * version: one MERGE reads its source before the target changes.
+    */
+  private[spark] def fuseWholeReplacement(
+      deleteSql: String,
+      insertSql: String,
+      targets: Seq[String],
+      targetColumns: Seq[String]
+  ): Option[WholeReplacement] = {
+    val delete     = stripExecutionMarker(deleteSql).stripSuffix(";").trim
+    val deleteHead = "(?is)^DELETE\\s+FROM\\s+".r.findPrefixMatchOf(delete).getOrElse(return None)
+    val deleteEnd  = scanSqlTableRef(delete, deleteHead.end)
+    if (deleteEnd != delete.length || !targets.contains(delete.substring(deleteHead.end, deleteEnd))) return None
+    val insert     = stripExecutionMarker(insertSql).stripSuffix(";").trim
+    val insertHead = "(?is)^INSERT\\s+INTO\\s+".r.findPrefixMatchOf(insert).getOrElse(return None)
+    val targetEnd  = scanSqlTableRef(insert, insertHead.end)
+    val target     = insert.substring(insertHead.end, targetEnd)
+    if (!targets.contains(target)) return None
+    var queryAt = skipWhitespace(insert, targetEnd)
+    val query   = "(?is)^(?:SELECT|WITH|\\()".r
+    val listed =
+      if (insert.startsWith("(", queryAt) && query.findPrefixMatchOf(insert.substring(queryAt + 1).trim).isEmpty) {
+        val close = findMatchingCloseParen(insert, queryAt)
+        if (close < 0) return None
+        val columns = splitTopLevelCsv(insert.substring(queryAt + 1, close))
+        queryAt = skipWhitespace(insert, close + 1)
+        Some(columns)
+      } else None
+    val text = insert.substring(queryAt)
+    if (query.findPrefixMatchOf(text).isEmpty || readsLiveTarget(text, targets)) return None
+    val columns = listed.getOrElse(targetColumns.map(quoteColumnName))
+    if (columns.isEmpty) return None
+    val slots  = columns.indices.map(i => s"__openivm_insert_$i")
+    val source = s"SELECT * FROM ($text) __openivm_insert_rows(${slots.mkString(", ")})"
+    Some(WholeReplacement(replaceRows(target, source, columns, slots), source))
+  }
+
+  /** One MERGE for consecutive UPDATEs of a table. Each projection applies one UPDATE's SET list to a row of the
+    * table's columns, and each level holds the rows that UPDATE leaves: the last is the MERGE source.
+    */
+  private[spark] final case class UpdateReplacement(sql: String, projections: Seq[String], levels: Seq[String])
+
+  /** Fuse consecutive UPDATEs of a table, none with a WHERE clause, into one MERGE.
+    *
+    * A scalar aggregate with AVG adds its changes to running sums, then derives the average from them in a
+    * second UPDATE (#338). A reader between the two commits sees the new sums and counts beside the old average.
+    * Each UPDATE reads the rows the one before it left, so the MERGE source applies their SET lists in order, as
+    * nested projections of the stored rows. Like [[fuseWholeReplacement]], the MERGE then replaces every stored
+    * row in one commit. The caller must prove that no projection reads the table except through its columns, and
+    * that each level keeps the table's column types, so no UPDATE casts a value the next one reads. Returns None
+    * for any other statements.
+    */
+  private[spark] def fuseUpdates(
+      updates: Seq[String],
+      targets: Seq[String],
+      targetColumns: Seq[String],
+      resolver: Resolver
+  ): Option[UpdateReplacement] = {
+    if (updates.size < 2 || targetColumns.isEmpty) return None
+    val assignment = s"(?s)^\\s*($SqlColumnIdentifier)\\s*=(?!=)(.+)$$".r
+    val parsed = updates.map { update =>
+      val sql       = stripExecutionMarker(update).stripSuffix(";").trim
+      val head      = "(?is)^UPDATE\\s+".r.findPrefixMatchOf(sql).getOrElse(return None)
+      val targetEnd = scanSqlTableRef(sql, head.end)
+      val target    = sql.substring(head.end, targetEnd)
+      val set       = "(?is)^\\s+SET\\s+".r.findPrefixMatchOf(sql.substring(targetEnd)).getOrElse(return None)
+      val list      = sql.substring(targetEnd + set.end)
+      if (!targets.contains(target) || findTopLevelSqlKeyword(list, 0, list.length, "WHERE").isDefined) return None
+      val assigned = splitTopLevelCsv(list).map {
+        case assignment(column, expression) if !readsLiveTarget(expression, targets) =>
+          targetColumns.find(c => resolver(c, stripBackticks(column))).getOrElse(return None) -> expression.trim
+        case _ => return None
+      }
+      if (assigned.map(_._1).distinct.size != assigned.size) return None
+      target -> assigned.toMap
+    }
+    val target  = parsed.head._1
+    val columns = targetColumns.map(quoteColumnName)
+    val projections = parsed.map { case (_, assigned) =>
+      targetColumns
+        .zip(columns)
+        .map { case (column, quoted) => assigned.get(column).fold(quoted)(expression => s"($expression) AS $quoted") }
+        .mkString(", ")
+    }
+    val levels = projections.zipWithIndex.foldLeft(Vector.empty[String]) { case (built, (projection, i)) =>
+      built :+ s"SELECT $projection FROM ${built.lastOption.fold(target)(previous => s"($previous) __openivm_update_$i")}"
+    }
+    Some(UpdateReplacement(replaceRows(target, levels.last, columns, columns), projections, levels))
+  }
+
+  /** A MERGE that matches no row: it deletes every stored row of `target` and inserts every row of `source`. */
+  private def replaceRows(target: String, source: String, columns: Seq[String], values: Seq[String]): String =
+    // Program text is joined, never margin-stripped: a body line may begin with `||`.
+    Seq(
+      s"MERGE INTO $target AS __openivm_target",
+      s"USING ($source) AS __openivm_rows",
+      "ON false",
+      s"WHEN NOT MATCHED THEN INSERT (${columns.mkString(", ")})",
+      s"  VALUES (${values.map(v => s"__openivm_rows.$v").mkString(", ")})",
+      "WHEN NOT MATCHED BY SOURCE THEN DELETE"
+    ).mkString("\n")
 
   /** The columns, in order, that the bag INSERT of a SIMPLE_PROJECTION apply writes into `mvName` by position. */
   private[spark] def simpleProjectionInsertColumns(insertSql: String, mvName: TableIdentifier): Option[Seq[String]] = {
