@@ -1,8 +1,10 @@
 package org.openivm.spark.commands
 
 import com.fasterxml.jackson.core.JsonProcessingException
+import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, Cast, ExprId, Expression, UpCast}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project, SubqueryAlias, View}
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
@@ -11,7 +13,7 @@ import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRela
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.openivm.SparkSessionAccess
 import org.apache.spark.sql.types.DataType
-import org.openivm.spark.common.{MvCatalog, MvMetadata, PublicOutputNames}
+import org.openivm.spark.common.{MvCatalog, MvMetadata, MvProjectionSource, PublicOutputNames}
 
 import scala.util.control.NonFatal
 
@@ -30,7 +32,7 @@ private[commands] object PublicProjectionLayout {
   case object Generated extends Verdict
 
   /** The row is sound and the view is something else, so the peer is a substitute. */
-  case object Substituted extends Verdict
+  final case class Substituted(reason: String) extends Verdict
 
   /** The row cannot be bound to the schema CREATE published, or to the name it published it under, so it proves
     * nothing about the view.
@@ -38,35 +40,71 @@ private[commands] object PublicProjectionLayout {
   case object Unproved extends Verdict
 
   def verdict(spark: SparkSession, view: View, upstream: MvMetadata): Verdict =
-    if (
-      !upstream.usesBackingDataTable || RefreshPolicyTransition.wrapper(upstream) != ((None, None)) ||
+    if (!upstream.usesBackingDataTable || RefreshPolicyTransition.wrapper(upstream) != ((None, None)))
+      Substituted(s"${upstream.name} publishes no generated projection")
+    else if (
       view.desc.properties.get(PublicOutputNames.CatalogProperty) !=
         upstream.properties.get(PublicOutputNames.CatalogProperty)
-    ) Substituted
+    ) Substituted(s"its public output names are not those of ${upstream.name}")
     else
-      sameName(spark, view.desc.identifier, upstream.name) match {
-        case Some(false) => Substituted
+      sameName(spark, view.desc, upstream) match {
+        case Some(false) => Substituted(s"it is not the view published as ${upstream.name}")
         case None        => Unproved
         case Some(true) =>
           decode(upstream).flatMap(names => publicColumns(spark, upstream, names).map(names -> _)) match {
             case None => Unproved
             case Some((names, outputs)) =>
-              if (!outputs.exists(projects(spark, view, _, names))) Substituted
+              if (!outputs.exists(projects(spark, view, _, names)))
+                Substituted(s"it does not project the backing columns of ${upstream.name}")
               else if (outputs.size == 1) Generated
               else Unproved
           }
       }
 
-  /** `None` when the row cannot say which database it was published in: it was created without one, so the
-    * name it resolves to is only the current database's.
+  /** Whether the view is the one the row was published as. `None` when the row cannot say which database it was
+    * published in: it was created without one, so the name it resolves to is only the current database's.
+    *
+    * A managed lakehouse (Fabric) reports an entry under an internal database name, an encoding of its workspace,
+    * lakehouse and schema, that the namespace the row was published in (`dbo`) does not spell, and its session
+    * catalog cannot look up that namespace on its own. The catalog then places the view instead of its name.
     */
-  private def sameName(spark: SparkSession, view: TableIdentifier, row: TableIdentifier): Option[Boolean] = {
+  private def sameName(spark: SparkSession, view: CatalogTable, upstream: MvMetadata): Option[Boolean] = {
+    val (a, b) = (MvCatalog.qualifiedName(spark, view.identifier), MvCatalog.qualifiedName(spark, upstream.name))
+    if (!spark.sessionState.conf.resolver(a.table, b.table)) Some(false)
+    else if (sameDatabase(spark, a, b)) Some(true)
+    else if (upstream.name.database.isEmpty) None
+    else Some(besideBacking(spark, view, upstream) || publishedAs(spark, view.identifier, upstream.name))
+  }
+
+  private def sameDatabase(spark: SparkSession, a: TableIdentifier, b: TableIdentifier): Boolean =
+    a.database.zip(b.database).exists { case (x, y) => spark.sessionState.conf.resolver(x, y) }
+
+  /** A lakehouse keeps every entry of a schema in its own folder of the schema's folder, so a view whose folder
+    * bears the row's name beside the row's backing table is the entry published under that name.
+    */
+  private def besideBacking(spark: SparkSession, view: CatalogTable, upstream: MvMetadata): Boolean =
+    view.storage.locationUri.exists { uri =>
+      try {
+        val hconf   = spark.sessionState.newHadoopConf()
+        val folder  = new Path(MvCommandHelper.deltaDataPath(hconf, uri.toString))
+        val backing = new Path(MvCommandHelper.deltaDataPath(hconf, upstream.location))
+        spark.sessionState.conf.resolver(folder.getName, upstream.name.table) && folder.getParent == backing.getParent
+      } catch { case NonFatal(_) => false }
+    }
+
+  /** Consumers reach the view through the name the row was published under. When that name resolves to this very
+    * entry, the database name the catalog reports for it is beside the point.
+    */
+  private def publishedAs(spark: SparkSession, view: TableIdentifier, row: TableIdentifier): Boolean = {
     val resolver = spark.sessionState.conf.resolver
-    val (a, b)   = (MvCatalog.qualifiedName(spark, view), MvCatalog.qualifiedName(spark, row))
-    if (!resolver(a.table, b.table)) Some(false)
-    else if (a.database.zip(b.database).exists { case (x, y) => resolver(x, y) }) Some(true)
-    else if (row.database.isEmpty) None
-    else Some(false)
+    val name     = (row.catalog.toSeq ++ row.database.toSeq :+ row.table).map(part => s"`${part.replace("`", "``")}`")
+    try
+      MvProjectionSource.projection(spark.table(name.mkString(".")).queryExecution.analyzed).exists { published =>
+        val (p, v) = (MvCatalog.qualifiedName(spark, published.desc.identifier), MvCatalog.qualifiedName(spark, view))
+        p.catalog.zip(v.catalog).forall { case (x, y) => resolver(x, y) } && sameDatabase(spark, p, v) &&
+        resolver(p.table, v.table)
+      }
+    catch { case NonFatal(_) => false }
   }
 
   private def decode(upstream: MvMetadata): Option[PublicOutputNames] =

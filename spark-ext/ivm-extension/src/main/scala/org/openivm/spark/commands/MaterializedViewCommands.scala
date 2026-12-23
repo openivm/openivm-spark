@@ -8726,24 +8726,37 @@ case class RefreshMaterializedViewCommand(
           }
         // A pinned body binds no input before collection, so a public projection has no earlier lookup to
         // compare with. The stored catalog row of the locked upstream proves its layout instead.
-        def peerLayoutProven(source: String, view: Option[View], head: Snapshot): Boolean =
+        // Why the peer's backing and public view do not prove its layout, or None when they do.
+        def peerLayoutGap(source: String, view: Option[View], head: Snapshot): Option[String] =
           lockedUpstream(source) match {
-            case None => view.isEmpty
+            case None => view.map(projection => s"view ${projection.desc.identifier} has no locked upstream")
             case Some(dep) =>
-              normalizeDeltaPath(head.deltaLog.dataPath) == dep.deltaLogDataPath &&
-              head.metadata.id == dep.deltaTableMetadataId &&
-              upstreamRow(dep).exists { upstream =>
-                mvBackingIdentity(spark, upstream).contains((dep.deltaLogDataPath, dep.deltaTableMetadataId)) &&
-                view.fold(!upstream.usesBackingDataTable) { projection =>
-                  PublicProjectionLayout.verdict(spark, projection, upstream) match {
-                    case PublicProjectionLayout.Generated   => true
-                    case PublicProjectionLayout.Unproved    => unproved += source; true
-                    case PublicProjectionLayout.Substituted => false
-                  }
+              val live = (normalizeDeltaPath(head.deltaLog.dataPath), head.metadata.id)
+              if (live != ((dep.deltaLogDataPath, dep.deltaTableMetadataId)))
+                Some(s"its backing $live is not locked upstream ${dep.key}")
+              else
+                upstreamRow(dep) match {
+                  case None => Some(s"locked upstream ${dep.key} has no catalog row")
+                  case Some(upstream) =>
+                    val stored = mvBackingIdentity(spark, upstream)
+                    if (!stored.contains(live)) Some(s"the catalog row of ${dep.key} stores backing $stored")
+                    else
+                      view match {
+                        case None =>
+                          if (upstream.usesBackingDataTable) Some(s"${dep.key} reads through a view, not its table")
+                          else None
+                        case Some(projection) =>
+                          PublicProjectionLayout.verdict(spark, projection, upstream) match {
+                            case PublicProjectionLayout.Generated => None
+                            case PublicProjectionLayout.Unproved  => unproved += source; None
+                            case PublicProjectionLayout.Substituted(reason) =>
+                              Some(s"view ${projection.desc.identifier} is not the generated projection: $reason")
+                          }
+                      }
                 }
-              }
           }
-        def resolvePeer(source: String): Option[(DataFrame, Snapshot)] = {
+        def resolvePeer(source: String): Either[IllegalStateException, (DataFrame, Snapshot)] = {
+          def gap(reason: String, cause: Throwable = null) = Left(new IllegalStateException(reason, cause))
           // The locked upstream's catalog row, not the object found now, says whether the peer is a view,
           // so a substitute is rejected before Spark expands its SQL.
           val expectsView =
@@ -8761,24 +8774,29 @@ case class RefreshMaterializedViewCommand(
                 case _: ResolvedPersistentView
                     if expectsView.contains(true) && (previous.nonEmpty || started.isEmpty) =>
                   expanded = true
-                case _ => return None
+                case other =>
+                  val expected = expectsView.fold("no catalog row")(isView => if (isView) "a view" else "a table")
+                  return gap(s"it resolves to ${other.nodeName} where its catalog row expects $expected")
               }
               val current = spark.table(source)
               current -> current.queryExecution.analyzed
             } catch {
               // A view whose inputs changed under it can fail analysis in any way, none of which proves it.
-              case e: AnalysisException if expanded || peerBindingFailure(e) => return None
+              case e: AnalysisException if expanded || peerBindingFailure(e) => return gap("it no longer analyzes", e)
             }
           val view = MvProjectionSource.projection(plan)
           val backing = view match {
             case Some(projection) if previous.forall(_.desc == projection.desc) => projection.child
             case None if previous.isEmpty && !plan.exists(_.isInstanceOf[View]) => plan
-            case _                                                              => return None
+            case _ => return gap("its view is not the one the input cut read")
           }
-          DeltaTableVersion
-            .registeredDeltaLogOption(backing)
-            .map(log => rows -> log.update())
-            .filter { case (_, head) => peerLayoutProven(source, view, head) }
+          DeltaTableVersion.registeredDeltaLogOption(backing) match {
+            case None => gap("it has no registered Delta backing")
+            case Some(log) =>
+              val head = log.update()
+              peerLayoutGap(source, view, head)
+                .fold[Either[IllegalStateException, (DataFrame, Snapshot)]](Right(rows -> head))(gap(_))
+          }
         }
         def preservesCut(rows: DataFrame, head: Snapshot, batch: CdfChangeBatch): Boolean =
           try unchangedCdfInterval(spark, rows, head, batch)
@@ -8790,22 +8808,40 @@ case class RefreshMaterializedViewCommand(
                   .exists(CdfChangeAvailability.isMissingDeltaHistory) =>
               false
           }
-        def verified(source: String): Boolean =
-          watermarksBySource.get(source).exists { saved =>
-            val offset  = offsets.getOrElse(source, saved)
-            val through = math.max(saved, offset)
-            if (offset < 0L || saved < 0L) false
-            else if (wrapperProven(source)) true
-            else if (frozenSources.contains(source.toLowerCase)) through == saved
-            else if (ambiguous(source)) { unproved += source; true }
-            else
-              resolvePeer(source).exists { case (rows, head) =>
-                head.version >= through &&
-                CdfCreateSnapshots
-                  .trackedAtCreate(meta.properties, source, head.deltaLog.dataPath.toString, head.metadata.id, saved) &&
-                (through == saved || preservesCut(rows, head, CdfChangeBatch(source, saved, through)))
-              }
+        // Why a peer is not proven quiet since its saved cut, or None when it is.
+        def unverified(source: String): Option[IllegalStateException] = {
+          def gap(reason: String) = Some(new IllegalStateException(reason))
+          watermarksBySource.get(source) match {
+            case None => gap("it has no recorded change watermark")
+            case Some(saved) =>
+              val offset  = offsets.getOrElse(source, saved)
+              val through = math.max(saved, offset)
+              if (offset < 0L || saved < 0L) gap(s"its watermark $saved or cursor $offset is negative")
+              else if (wrapperProven(source)) None
+              else if (frozenSources.contains(source.toLowerCase)) {
+                if (through == saved) None else gap(s"it is pinned at $saved with a cursor at $offset")
+              } else if (ambiguous(source)) { unproved += source; None }
+              else
+                resolvePeer(source) match {
+                  case Left(missing) => Some(missing)
+                  case Right((rows, head)) =>
+                    if (head.version < through) gap(s"its backing version ${head.version} is behind cursor $through")
+                    else if (
+                      !CdfCreateSnapshots
+                        .trackedAtCreate(
+                          meta.properties,
+                          source,
+                          head.deltaLog.dataPath.toString,
+                          head.metadata.id,
+                          saved
+                        )
+                    ) gap(s"its backing ${head.deltaLog.dataPath} (${head.metadata.id}) is not tracked at CREATE")
+                    else if (through != saved && !preservesCut(rows, head, CdfChangeBatch(source, saved, through)))
+                      gap(s"versions $saved to $through are not proven unchanged")
+                    else None
+                }
           }
+        }
         // On publication verifyProjectionBinding already proved a quiet wrapper's registered definition and
         // backing at its cut. A cursor already at that cut leaves no interval this proof must cover.
         def wrapperProven(source: String): Boolean =
@@ -8816,9 +8852,15 @@ case class RefreshMaterializedViewCommand(
           }
         def covered(source: String): Boolean =
           frozenSources.contains(source.toLowerCase) || !filteredPublicView(source) || wrapperProven(source)
-        peers.find(source => covered(source) && !verified(source)) match {
-          case Some(source) if publishing =>
-            throw new IllegalArgumentException(s"Cannot verify the committed CDF source $source for $viewLabel")
+        peers.iterator
+          .filter(covered)
+          .map(source => source -> unverified(source))
+          .collectFirst { case (source, Some(gap)) => source -> gap } match {
+          case Some((source, gap)) if publishing =>
+            throw new IllegalArgumentException(
+              s"Cannot verify the committed CDF source $source for $viewLabel: ${gap.getMessage}",
+              gap
+            )
           case Some(_) => None
           case None if peers.exists(source => !covered(source) || unproved(source)) =>
             logInfo(s"[openivm-mv] refresh view='${sqlIdent(name)}' quiet_peer='uncovered' state='unchanged'")

@@ -1,5 +1,6 @@
 package org.openivm.spark.commands
 
+import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
@@ -363,6 +364,49 @@ class FabricPinAliasObservationSpec extends AnyFunSpec with Matchers with Before
         spark.sql(s"INSERT INTO $liveSource VALUES (1, 12)")
         spark.sql(s"REFRESH MATERIALIZED VIEW $materialized")
         assertRecompiled(afterFirstRefresh)
+      }
+    }
+
+    it("places a public view reported under another database by the folder the lakehouse gives it") {
+      val peer = "fpa_layout_peer"
+      spark.sql(s"CREATE DATABASE IF NOT EXISTS $friendlyDatabase")
+      spark.sql(s"CREATE TABLE $friendlyDatabase.fpa_layout_source(id INT, amount INT) USING DELTA")
+      spark.sql(s"INSERT INTO $friendlyDatabase.fpa_layout_source VALUES (1, 2), (1, 3), (2, 5)")
+      spark.sql(
+        s"CREATE MATERIALIZED VIEW $friendlyDatabase.$peer AS " +
+          s"SELECT id, SUM(amount) AS total FROM $friendlyDatabase.fpa_layout_source GROUP BY id"
+      )
+      val row = MvCatalog.lookupStored(spark, TableIdentifier(peer, Some(friendlyDatabase))).getOrElse(fail("no row"))
+      row.usesBackingDataTable shouldBe true
+      val view = MvProjectionSource
+        .projection(spark.table(s"$friendlyDatabase.$peer").queryExecution.analyzed)
+        .getOrElse(fail("no public view"))
+      PublicProjectionLayout.verdict(spark, view, row) shouldBe PublicProjectionLayout.Generated
+      val schema = new Path(row.location).getParent
+      def reported(database: String, folder: Option[Path]): View =
+        view.copy(desc =
+          view.desc.copy(
+            identifier = view.desc.identifier.copy(database = Some(database)),
+            storage = view.desc.storage.copy(locationUri = folder.map(_.toUri))
+          )
+        )
+      val databases = Seq(
+        encodedDatabase,
+        "chimcobldhq2aorfdpq6usrf4lm62qr5d1nnasr54lom4pivcoog",
+        "delta.abfss://11111111-1111-1111-1111-111111111111@test-onelake.dfs.fabric.microsoft.com/" +
+          "22222222-2222-2222-2222-222222222222/Tables/synthetic_schema/"
+      )
+      databases.foreach { database =>
+        withClue(s"$database: ") {
+          // The published name resolves to the entry under its own database, so only the folder can place it.
+          PublicProjectionLayout.verdict(spark, reported(database, Some(new Path(schema, peer))), row) shouldBe
+            PublicProjectionLayout.Generated
+          Seq(None, Some(new Path(new Path(schema.getParent, "other_schema"), peer)), Some(new Path(schema, "copy")))
+            .foreach { folder =>
+              PublicProjectionLayout.verdict(spark, reported(database, folder), row) shouldBe
+                a[PublicProjectionLayout.Substituted]
+            }
+        }
       }
     }
   }
