@@ -429,6 +429,69 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
     }
   }
 
+  describe("union-term pruning leaves quoted text and comments intact") {
+    val union = "(SELECT 1 FROM openivm_delta_dim_product UNION ALL SELECT 2 FROM openivm_delta_fact_sales)"
+
+    def program(projection: String): String =
+      s"""WITH join_delta AS (
+         |  SELECT f.sale_id, $projection, f.openivm_multiplicity
+         |  FROM memory.main.openivm_delta_fact_sales f
+         |  JOIN memory.main.dim_product p ON f.product_id = p.product_id
+         |  UNION ALL
+         |  SELECT f.sale_id, $projection, p.openivm_multiplicity
+         |  FROM memory.main.fact_sales f
+         |  JOIN memory.main.openivm_delta_dim_product p ON f.product_id = p.product_id
+         |)
+         |INSERT INTO openivm_delta_mv_r SELECT * FROM join_delta""".stripMargin
+
+    Seq(
+      "a single-quoted literal"    -> s"'$union' AS note",
+      "a doubled single quote"     -> s"'it''s $union' AS note",
+      "a backtick identifier"      -> s"p.name AS `a``$union`",
+      "a double-quoted identifier" -> ("p.name AS \"a\"\"" + union + "\""),
+      "a block comment"            -> s"/* $union */ p.name",
+      "a line comment"             -> s"-- $union\n  p.name"
+    ).foreach { case (shape, projection) =>
+      it(s"prunes the unchanged arm without rewriting $shape") {
+        System.setProperty("openivm.refresh.emptyDeltaSkip", "true")
+        val out =
+          try
+            SparkRefreshRewriter.pruneUnchangedDeltaUnionTerms(
+              program(projection),
+              Map("default.fact_sales" -> DeltaShape.InsertOnly, "default.dim_product" -> DeltaShape.Unchanged)
+            )
+          finally System.clearProperty("openivm.refresh.emptyDeltaSkip")
+        out should include(projection)
+        out should not include "JOIN memory.main.openivm_delta_dim_product"
+        out.replace(projection, "") should not include "UNION ALL"
+      }
+    }
+
+    it("drops the FK-redundant arm without rewriting a literal holding one") {
+      val note = "'(SELECT 1 FROM openivm_delta_fact_sales f JOIN openivm_delta_dim_product p " +
+        "ON f.product_id = p.product_id UNION ALL SELECT 2)' AS note"
+      val sql =
+        s"""WITH join_delta AS (
+           |  SELECT f.sale_id, $note, f.openivm_multiplicity
+           |  FROM memory.main.openivm_delta_fact_sales f
+           |  JOIN memory.main.dim_product p ON f.product_id = p.product_id
+           |  UNION ALL
+           |  SELECT f.sale_id, $note, -1 * f.openivm_multiplicity * p.openivm_multiplicity
+           |  FROM memory.main.openivm_delta_fact_sales f
+           |  JOIN memory.main.openivm_delta_dim_product p ON f.product_id = p.product_id
+           |)
+           |INSERT INTO openivm_delta_mv_r SELECT * FROM join_delta""".stripMargin
+      val out = SparkRefreshRewriter.pruneFkRedundantDeltaUnionTerms(
+        sql,
+        Map("default.fact_sales" -> DeltaShape.InsertOnly, "default.dim_product" -> DeltaShape.InsertOnly),
+        enabled = true,
+        Seq(ForeignKeyRelation("default.fact_sales", Seq("product_id"), "default.dim_product", Seq("product_id")))
+      )
+      out should include(note)
+      out should not include "-1 * f.openivm_multiplicity"
+    }
+  }
+
   describe("semi-join full_source pre-prune") {
     val joinDeltaInput =
       """UPDATE openivm_views SET refresh_in_progress = true WHERE view_name = 'mv_r';
@@ -500,6 +563,31 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
 
       disabled should not include "__openivm_full_source_pre"
       unchanged should not include "__openivm_full_source_pre"
+    }
+
+    it("derives semi-join keys from the join, not from equality text inside a literal") {
+      val stmt = SparkRefreshRewriter
+        .rewrite(
+          compiledSql = joinDeltaInput.replace(
+            "SELECT fs.sk_security_id, fs.amount, d.openivm_multiplicity",
+            "SELECT fs.sk_security_id, fs.amount, 'fs.amount = d.amount' AS note, d.openivm_multiplicity"
+          ),
+          mvName = mvName,
+          mvLocation = mvLocation,
+          viewLogicalName = viewLogicalName,
+          sourceTempViews = Map.empty,
+          viewDeltaPath = viewDeltaPath,
+          deltaShape = Map("default.dim_security" -> DeltaShape.InsertOnly),
+          semiJoinPruneEnabled = true
+        )
+        .statements
+        .head
+
+      stmt should include(
+        "__openivm_full_source_pre.sk_security_id IN (SELECT sk_security_id FROM `openivm_delta_dim_security`)"
+      )
+      stmt should not include "__openivm_full_source_pre.amount IN"
+      stmt should include("'fs.amount = d.amount' AS note")
     }
   }
 
@@ -3700,6 +3788,12 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
   describe("equalityPredicates") {
     it("extracts dotted equality predicates with bare and backtick identifiers") {
       SparkRefreshRewriter.equalityPredicates("a.b = `c`.`d`") shouldBe Seq(("a", "b", "c", "`d`"))
+    }
+
+    it("matches only SQL code and keeps a quoted identifier whole") {
+      SparkRefreshRewriter.equalityPredicates(
+        "SELECT 'a.b = c.d', `x e.f = g.h`, /* i.j = k.l */ 1 FROM t JOIN u ON t.`m n` = `u`.k -- o.p = q.r"
+      ) shouldBe Seq(("t", "`m n`", "u", "k"))
     }
 
     it("does NOT hang on a long identifier before a dotted equality (ReDoS guard)") {

@@ -2771,13 +2771,8 @@ object SparkRefreshRewriter {
     val byAlias = relations
       .groupBy(r => stripBackticks(r.alias))
 
-    DottedEqualityRe
-      .findAllMatchIn(sql)
-      .flatMap { m =>
-        val lhsAlias = stripBackticks(m.group(1))
-        val lhsCol   = m.group(2)
-        val rhsAlias = stripBackticks(m.group(3))
-        val rhsCol   = m.group(4)
+    equalityPredicates(sql)
+      .flatMap { case (lhsAlias, lhsCol, rhsAlias, rhsCol) =>
         for {
           lhsRefs <- byAlias.get(lhsAlias).toSeq
           rhsRefs <- byAlias.get(rhsAlias).toSeq
@@ -2905,10 +2900,12 @@ object SparkRefreshRewriter {
     ("(?is)(?<![\\w`])(" + SqlIdentToken + ")\\s*+\\.\\s*+(" + SqlIdentToken + ")\\s*+=\\s*+(" +
       SqlIdentToken + ")\\s*+\\.\\s*+(" + SqlIdentToken + ")").r
 
+  /** Dotted equalities in the SQL code of `sql` (see [[sqlCodeMask]]), each name as written in `sql`. */
   private[common] def equalityPredicates(sql: String): Seq[(String, String, String, String)] = {
+    def written(m: scala.util.matching.Regex.Match, group: Int) = sql.substring(m.start(group), m.end(group))
     DottedEqualityRe
-      .findAllMatchIn(sql)
-      .map(m => (stripBackticks(m.group(1)), m.group(2), stripBackticks(m.group(3)), m.group(4)))
+      .findAllMatchIn(sqlCodeMask(sql))
+      .map(m => (stripBackticks(written(m, 1)), written(m, 2), stripBackticks(written(m, 3)), written(m, 4)))
       .toVector
   }
 
@@ -3015,73 +3012,80 @@ object SparkRefreshRewriter {
     }
   }
 
-  private def referencesAnyUnchangedDelta(sql: String, unchangedShortNames: Set[String]): Boolean =
+  private def referencesAnyUnchangedDelta(sql: String, unchangedShortNames: Set[String]): Boolean = {
+    val code = sqlCodeMask(sql)
     unchangedShortNames.exists { short =>
       val ref = ("(?i)(?:\\b|`)openivm_delta_" + java.util.regex.Pattern.quote(short) + "(?:\\b|`)").r
-      ref.findFirstIn(sql).isDefined
+      ref.findFirstIn(code).isDefined
     }
+  }
 
+  // Literals, quoted identifiers and comments are copied byte for byte; only the SQL around them is rewritten.
   private def rewriteParenthesizedSql(sql: String)(rewrite: String => String): String = {
     val out = new StringBuilder(sql.length)
     var i   = 0
     while (i < sql.length) {
-      sql.charAt(i) match {
-        case '\'' =>
-          val end = copySingleQuoted(sql, i, out)
-          i = end
-        case '"' =>
-          val end = copyDelimited(sql, i, '"', out)
-          i = end
-        case '`' =>
-          val end = copyDelimited(sql, i, '`', out)
-          i = end
-        case '(' =>
-          val close = findMatchingCloseParen(sql, i)
-          if (close > i) {
-            out.append('(')
-            out.append(rewrite(sql.substring(i + 1, close)))
-            out.append(')')
-            i = close + 1
-          } else {
-            out.append(sql.charAt(i))
-            i += 1
-          }
-        case c =>
-          out.append(c)
+      val opaqueEnd = opaqueSqlTokenEnd(sql, i)
+      if (opaqueEnd > i) {
+        out.append(sql.substring(i, opaqueEnd))
+        i = opaqueEnd
+      } else if (sql.charAt(i) == '(') {
+        val close = findMatchingCloseParen(sql, i)
+        if (close > i) {
+          out.append('(')
+          out.append(rewrite(sql.substring(i + 1, close)))
+          out.append(')')
+          i = close + 1
+        } else {
+          out.append('(')
           i += 1
+        }
+      } else {
+        out.append(sql.charAt(i))
+        i += 1
       }
     }
     out.toString
   }
 
-  private def copySingleQuoted(sql: String, start: Int, out: StringBuilder): Int = {
-    var i    = start
-    var done = false
-    while (i < sql.length && !done) {
-      out.append(sql.charAt(i))
-      if (sql.charAt(i) == '\'' && i + 1 < sql.length && sql.charAt(i + 1) == '\'') {
-        out.append(sql.charAt(i + 1))
-        i += 2
-      } else if (sql.charAt(i) == '\'') {
-        i += 1
-        done = true
-      } else i += 1
+  /** End of the string literal, quoted identifier or comment starting at `i`, or -1. Tokenizes like [[scanSql]]. */
+  private def opaqueSqlTokenEnd(sql: String, i: Int): Int =
+    sql.charAt(i) match {
+      case quote @ ('\'' | '"' | '`')                            => skipDelimited(sql, i, quote)
+      case '-' if i + 1 < sql.length && sql.charAt(i + 1) == '-' => consumeSqlLineComment(sql, i)
+      case '/' if i + 1 < sql.length && sql.charAt(i + 1) == '*' => consumeSqlBlockComment(sql, i)
+      case _                                                     => -1
     }
-    i
+
+  /** `sql` at the same length with only its SQL code left to match. String-literal contents and comments become
+    * spaces. A quoted identifier that is not a plain word keeps its quotes around underscores, so a pattern can match
+    * it only whole. Read matched names back from `sql` at the same offsets.
+    */
+  private def sqlCodeMask(sql: String): String = {
+    val code = sql.toCharArray
+    var i    = 0
+    while (i < sql.length) {
+      val end = opaqueSqlTokenEnd(sql, i)
+      if (end < 0) i += 1
+      else {
+        val close = if (end - 1 > i && sql.charAt(end - 1) == sql.charAt(i)) end - 1 else end
+        sql.charAt(i) match {
+          case '\''                                         => java.util.Arrays.fill(code, i + 1, close, ' ')
+          case '"' | '`' if !isPlainWord(sql, i + 1, close) => java.util.Arrays.fill(code, i + 1, close, '_')
+          case '"' | '`'                                    =>
+          case _                                            => java.util.Arrays.fill(code, i, end, ' ')
+        }
+        i = end
+      }
+    }
+    new String(code)
   }
 
-  private def copyDelimited(sql: String, start: Int, delimiter: Char, out: StringBuilder): Int = {
-    var i    = start
-    var done = false
-    while (i < sql.length && !done) {
-      out.append(sql.charAt(i))
-      if (sql.charAt(i) == delimiter) {
-        i += 1
-        done = true
-      } else i += 1
+  private def isPlainWord(sql: String, from: Int, until: Int): Boolean =
+    from < until && (from until until).forall { i =>
+      val c = sql.charAt(i)
+      c < 128 && (Character.isLetterOrDigit(c) || c == '_')
     }
-    i
-  }
 
   private def splitTopLevelUnionAll(sql: String): Seq[String] = {
     val parts = scala.collection.mutable.ArrayBuffer.empty[String]
@@ -3089,22 +3093,22 @@ object SparkRefreshRewriter {
     var i     = 0
     var depth = 0
     while (i < sql.length) {
-      sql.charAt(i) match {
-        case '\'' => i = skipSingleQuoted(sql, i)
-        case '"'  => i = skipDelimited(sql, i, '"')
-        case '`'  => i = skipDelimited(sql, i, '`')
-        case '(' =>
-          depth += 1
-          i += 1
-        case ')' =>
-          depth = math.max(0, depth - 1)
-          i += 1
-        case _ if depth == 0 && startsWithUnionAll(sql, i) =>
-          parts += sql.substring(start, i).trim
-          i = unionAllEnd(sql, i)
-          start = i
-        case _ => i += 1
-      }
+      val opaqueEnd = opaqueSqlTokenEnd(sql, i)
+      if (opaqueEnd > i) i = opaqueEnd
+      else
+        sql.charAt(i) match {
+          case '(' =>
+            depth += 1
+            i += 1
+          case ')' =>
+            depth = math.max(0, depth - 1)
+            i += 1
+          case _ if depth == 0 && startsWithUnionAll(sql, i) =>
+            parts += sql.substring(start, i).trim
+            i = unionAllEnd(sql, i)
+            start = i
+          case _ => i += 1
+        }
     }
     if (parts.nonEmpty) {
       parts += sql.substring(start).trim
