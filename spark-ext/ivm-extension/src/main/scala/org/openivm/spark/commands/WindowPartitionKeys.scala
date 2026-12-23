@@ -204,6 +204,14 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
   final class Unproven(reason: String) extends IllegalArgumentException(s"INCREMENTAL STRICT: $reason")
 
+  val UnverifiedInputReason = "unverified_input_history"
+
+  /** A commit of `input` since the view's cursor can change how its rows are read, so its change rows cannot be
+    * applied to rows read before it (#317). Thrown before anything is written.
+    */
+  final class UnverifiedInput(val input: String, history: CdfCreateSnapshots.UnverifiedHistory)
+      extends IllegalStateException(s"$input: ${history.getMessage}", history)
+
   private def prove(condition: Boolean, reason: String): Unit =
     if (!condition) throw new Unproven(reason)
 
@@ -3174,15 +3182,20 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         val names = MvProjectionSource.outputNames(spark, s.name)
         CdfCreateSnapshots.ProjectedLayout(version, s.schema.fieldNames.toSeq.map(names.physical))
       }
-      val prior = CdfCreateSnapshots.verifyChanges(
-        log,
-        s.tableId,
-        start,
-        end,
-        allowMaintenance = true,
-        layout = layout,
-        read = read.get(s.name)
-      )
+      // The signed feed carries every row a RESTORE changes. Only a commit that changes how rows are read refuses.
+      val prior =
+        try
+          CdfCreateSnapshots.verifyChanges(
+            log,
+            s.tableId,
+            start,
+            end,
+            allowMaintenance = true,
+            layout = layout,
+            read = read.get(s.name),
+            keepContract = true
+          )
+        catch { case history: CdfCreateSnapshots.UnverifiedHistory => throw new UnverifiedInput(s.name, history) }
       s.name -> (prior, end)
     }.toMap
     val cut = capture.atVersions(starts.map { case (s, (_, end)) => s -> end })

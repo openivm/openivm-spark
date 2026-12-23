@@ -254,12 +254,19 @@ private[commands] object CreateRecoveryProof {
     if (!catalog.tableExists(name)) return false
     val view = catalog.getTableMetadata(name)
     if (view.tableType != CatalogTableType.VIEW) return false
-    def check(ok: Boolean): Unit = if (!ok)
+    def check(ok: Boolean): Unit = if (!ok) {
+      val published = MvCatalog.publishedName(spark, requested)
       throw new IllegalStateException(
-        s"Cannot prove ownership of unregistered CREATE wrapper ${sqlIdent(name)}. If it is the view your " +
-          "CREATE made, remove it with DROP VIEW and run that CREATE again; it reuses stored rows only for " +
-          "the same declaration"
+        // A name a managed lakehouse spells under its internal database is no unregistered wrapper.
+        if (published != requested)
+          s"${sqlIdent(requested)} names the materialized view ${sqlIdent(published)}, which OpenIVM registers " +
+            s"under that name. Nothing was modified. Address it as ${sqlIdent(published)}"
+        else
+          s"Cannot prove ownership of unregistered CREATE wrapper ${sqlIdent(name)}. If it is the view your " +
+            "CREATE made, remove it with DROP VIEW and run that CREATE again; it reuses stored rows only for " +
+            "the same declaration"
       )
+    }
     if (!view.properties.contains(Generation) || !supportsWrapper(spark, requested)) {
       check(!view.properties.contains(Generation) && !view.properties.contains(MvProjectionSource.CatalogProperty))
       return false

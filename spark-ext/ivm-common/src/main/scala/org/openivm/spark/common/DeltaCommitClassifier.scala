@@ -1,8 +1,20 @@
 package org.openivm.spark.common
 
+import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
-import org.apache.spark.sql.delta.actions.{Action, AddCDCFile, AddFile, CommitInfo, Metadata, Protocol, RemoveFile}
+import org.apache.spark.sql.delta.actions.{
+  Action,
+  AddCDCFile,
+  AddFile,
+  CommitInfo,
+  DomainMetadata,
+  Metadata,
+  Protocol,
+  RemoveFile
+}
+
+import scala.util.control.NonFatal
 
 sealed trait BatchVerdict
 object BatchVerdict {
@@ -112,6 +124,98 @@ object DeltaCommitClassifier {
   // The suffix starts at the recorded version or the last RESTORE back to it.
   private[spark] def unchangedSuffixStart(deltaLog: DeltaLog, version: Long, latest: Long): Option[Long] =
     unchangedSuffixStart(deltaLog, version, latest, (_: Seq[Action]) => false)
+
+  /** Whether log cleanup removed the commits right after `version` while every commit that remains through `latest`
+    * changes no rows. A removed commit cannot be told apart from maintenance; only a remaining one shows a row change.
+    *
+    * @param deltaLog table log
+    * @param version  committed version the rows are compared with
+    * @param latest   newest version to inspect
+    */
+  private[spark] def cleanedHistoryUnchanged(deltaLog: DeltaLog, version: Long, latest: Long): Boolean = {
+    val commits = deltaLog
+      .getChanges(version + 1L, failOnDataLoss = false)
+      .takeWhile(_._1 <= latest)
+      .map { case (commitVersion, actions) => commitVersion -> actions.toVector }
+      .toVector
+    commits.headOption.exists(first => first._1 > version + 1L && commits.map(_._1) == (first._1 to latest)) && commits
+      .forall { case (_, actions) => classifyCommit(actions) == Noop }
+  }
+
+  private val CommitFile = java.util.regex.Pattern.compile("\\d{20}\\.json")
+
+  private def changesState(actions: Seq[Action]): Boolean =
+    actions.exists {
+      case _: Metadata | _: Protocol | _: DomainMetadata => true
+      case _                                             => false
+    }
+
+  /** A snapshot with the metadata, protocol and domain metadata (such as the row-ID high-water mark) that `version`
+    * had: its own snapshot or, once log cleanup removed the commits that rebuild it, the newest snapshot before the
+    * first later commit that changes them (#315). `None` when log cleanup also removed a commit after `version`, or
+    * that snapshot.
+    *
+    * @param deltaLog table log
+    * @param version  committed version
+    * @param head     snapshot at or after `version`
+    */
+  private[spark] def stateAt(deltaLog: DeltaLog, version: Long, head: Snapshot): Option[Snapshot] =
+    if (version == head.version) Some(head)
+    else
+      try Some(deltaLog.getSnapshotAt(version))
+      catch {
+        case NonFatal(missing) if CdfChangeAvailability.isChangeDataUnavailable(missing) =>
+          try {
+            val anchor = deltaLog
+              .getChanges(version + 1L, failOnDataLoss = true)
+              .takeWhile(_._1 <= head.version)
+              .collectFirst { case (changed, actions) if changesState(actions) => changed - 1L }
+              .getOrElse(head.version)
+            if (anchor <= version) None
+            else if (anchor == head.version) Some(head)
+            else Some(deltaLog.getSnapshotAt(anchor))
+          } catch {
+            case NonFatal(gone) if CdfChangeAvailability.isChangeDataUnavailable(gone) => None
+          }
+      }
+
+  /** Whether log cleanup removed the commit file of `version`, so Delta can no longer rebuild its snapshot.
+    *
+    * @param deltaLog table log
+    * @param version  committed version
+    */
+  private[spark] def commitRemoved(deltaLog: DeltaLog, version: Long): Boolean =
+    version >= 0L && !deltaLog.store
+      .listFrom(new Path(deltaLog.logPath, f"$version%020d.json"), deltaLog.newDeltaHadoopConf())
+      .map(_.getPath.getName)
+      .collectFirst { case name if CommitFile.matcher(name).matches() => name.take(20).toLong }
+      .contains(version)
+
+  /** The newest readable version before `latest` with the rows, metadata and protocol of `version`, once log cleanup
+    * removed the commit of `version` but kept every later one: no commit in between changes rows, metadata or
+    * protocol (#315). `None` when no such version is readable.
+    *
+    * @param deltaLog table log
+    * @param version  committed version whose rows are read
+    * @param latest   newest version the reader consumes
+    */
+  private[spark] def cleanedEquivalent(deltaLog: DeltaLog, version: Long, latest: Long): Option[Long] =
+    try {
+      val quiet = deltaLog
+        .getChanges(version + 1L, failOnDataLoss = true)
+        .takeWhile { case (commitVersion, actions) =>
+          commitVersion < latest && classifyCommit(actions) == Noop && !actions.exists {
+            case _: Metadata | _: Protocol => true
+            case _                         => false
+          }
+        }
+        .map(_._1)
+        .toVector
+      quiet.lastOption.filter { equivalent =>
+        deltaLog.getSnapshotAt(equivalent)
+        true
+      }
+    } catch { case NonFatal(missing) if CdfChangeAvailability.isChangeDataUnavailable(missing) => None }
 
   /** [[unchangedSuffixStart]] that also passes the commits `ignored` accepts, such as a stream's own batch commit. */
   private[spark] def unchangedSuffixStart(

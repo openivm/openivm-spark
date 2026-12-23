@@ -3,7 +3,10 @@ package org.openivm.spark.common
 import org.apache.spark.sql.{AnalysisException, Row, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
+import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, SubqueryAlias, View}
 import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.execution.datasources.LogicalRelation
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
 import org.openivm.spark.common.rocksdb.{
@@ -21,7 +24,8 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.{FileVisitResult, Files, Path, Paths, SimpleFileVisitor}
 import java.security.MessageDigest
 import java.sql.Timestamp
-import scala.util.Try
+import scala.util.{Success, Try}
+import scala.util.control.NonFatal
 
 /**
  * Metadata record for a single materialized view tracked by openivm-spark.
@@ -1235,15 +1239,16 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
    * Whether `stored` is the [[schemaFingerprint]] of `sources`, or one recorded before it covered only the columns
    * a view reads. Such a fingerprint hashed every column of each source, with or without comments and defaults, as
    * the source was when it was recorded: as it is now, without comments, or as one of its `earlier` schemas, read
-   * only when the others do not match. A schema counts only when the columns in `readColumns` have the structure
-   * they have now.
+   * only when the others do not match. A fingerprint recorded over the wider `recordedRead` columns of each source
+   * (#319) also counts. A schema counts only when the columns in `readColumns` have the structure they have now.
    */
   def schemaFingerprintMatches(
       stored: String,
       sources: Map[String, StructType],
       mvIdentityBySource: Map[String, String] = Map.empty,
       readColumns: Map[String, Set[String]] = Map.empty,
-      earlier: => Map[String, Seq[StructType]] = Map.empty
+      earlier: => Map[String, Seq[StructType]] = Map.empty,
+      recordedRead: Map[String, Set[String]] = Map.empty
   ): Boolean = {
     def recordedWith(schemas: Map[String, Seq[StructType]]): Boolean = {
       val choices = sources.toSeq.map { case (name, schema) =>
@@ -1252,7 +1257,10 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
         val candidates = schema +: SourceColumns.withoutComments(schema) +: schemas.getOrElse(name, Nil)
         name -> candidates
           .filter(candidate => read(candidate) == structure)
-          .flatMap(candidate => Seq(candidate.toDDL, schemaStructure(candidate)))
+          .flatMap(candidate =>
+            Seq(candidate.toDDL, schemaStructure(candidate)) ++
+              recordedRead.get(name).map(columns => schemaStructure(SourceColumns.readOnly(candidate, Some(columns))))
+          )
           .distinct
       }
       choices.map(_._2.size.toLong).product <= MaxLegacyFingerprints &&
@@ -1328,6 +1336,58 @@ object MvCatalog {
     if (name.database.isDefined) name
     else TableIdentifier(name.table, Some(spark.catalog.currentDatabase), name.catalog)
 
+  /** The catalog entry `sqlName` resolves to now, as the catalog reports it: its catalog, namespace and table. A
+    * managed lakehouse (Fabric) reports every entry under an internal database, an encoding of workspace, lakehouse
+    * and schema. A view records its sources under that database and a statement may name a view by it, while the
+    * catalog row of a materialized view keeps the schema it was published in, such as `dbo`. All of them resolve to
+    * the same entry. None when `sqlName` resolves to no entry.
+    */
+  private[spark] def catalogEntry(spark: SparkSession, sqlName: String): Option[Seq[String]] = {
+    def parts(id: TableIdentifier): Seq[String] = {
+      val qualified = qualifiedName(spark, id)
+      qualified.catalog.toSeq ++ qualified.database.toSeq :+ qualified.table
+    }
+    def entry(plan: LogicalPlan): Option[Seq[String]] = plan match {
+      case alias: SubqueryAlias           => entry(alias.child)
+      case view: View if !view.isTempView => Some(parts(view.desc.identifier))
+      case relation: LogicalRelation      => relation.catalogTable.map(table => parts(table.identifier))
+      case relation: DataSourceV2Relation =>
+        for (catalog <- relation.catalog; id <- relation.identifier)
+          yield (catalog.name +: id.namespace.toSeq) :+ id.name
+      case _ => None
+    }
+    val caseSensitive = spark.sessionState.conf.caseSensitiveAnalysis
+    try
+      entry(spark.table(sqlName).queryExecution.analyzed)
+        .map(_.map(part => if (caseSensitive) part else part.toLowerCase(java.util.Locale.ROOT)))
+    catch { case NonFatal(_) => None }
+  }
+
+  /** The name a command addresses `name` by: `name` itself when a row is stored under it, else the name of the one
+    * row published under another name for the [[catalogEntry]] `name` resolves to. A statement may spell a view's
+    * database the way a managed lakehouse reports it, or qualify a bare name with that current database.
+    */
+  private[spark] def publishedName(spark: SparkSession, name: TableIdentifier): TableIdentifier =
+    // Before the first commit of a Delta catalog no row is stored under any name, and reading one creates the catalog,
+    // which a CREATE that refuses its sources must leave uninitialized.
+    Try(mayInitializeDeltaCatalog(spark) || lookup(spark, name).nonEmpty) match {
+      case Success(false) =>
+        val qualified = qualifiedName(spark, name)
+        val resolver  = spark.sessionState.conf.resolver
+        val others = Try(list(spark)).getOrElse(Nil).filter { meta =>
+          meta.name.database.nonEmpty && resolver(meta.name.table, qualified.table) &&
+          !meta.name.database.zip(qualified.database).exists { case (a, b) => resolver(a, b) }
+        }
+        lazy val entry = catalogEntry(spark, tableSql(qualified))
+        if (others.isEmpty || entry.isEmpty) name
+        else
+          others.filter(meta => catalogEntry(spark, tableSql(meta.name)) == entry) match {
+            case Seq(only) => only.name
+            case _         => name
+          }
+      case _ => name
+    }
+
   private def tableSql(name: TableIdentifier): String =
     (name.catalog.toSeq ++ name.database.toSeq :+ name.table)
       .map(part => s"`${part.replace("`", "``")}`")
@@ -1348,11 +1408,39 @@ object MvCatalog {
       relation: TableIdentifier,
       meta: MvMetadata
   ): Boolean = {
+    val location = new org.apache.hadoop.fs.Path(meta.location)
+    !location.getFileSystem(spark.sessionState.newHadoopConf()).exists(location) &&
+    registeredAt(spark, relation, location)
+  }
+
+  /** [[registeredOverDeletedStorage]], also when the delete stopped partway and left files without a Delta table. */
+  private[spark] def registeredWithoutDeltaTable(
+      spark: SparkSession,
+      relation: TableIdentifier,
+      meta: MvMetadata
+  ): Boolean = {
+    val location = new org.apache.hadoop.fs.Path(meta.location)
+    holdsNoDeltaTable(spark, location) && registeredAt(spark, relation, location)
+  }
+
+  /** True when no Delta table is at `location`: it is absent, or it has no `_delta_log` directory or no committed
+    * version in it. A `_delta_log` that cannot be read fails instead.
+    */
+  private[spark] def holdsNoDeltaTable(spark: SparkSession, location: org.apache.hadoop.fs.Path): Boolean = {
+    val fs = location.getFileSystem(spark.sessionState.newHadoopConf())
+    !fs.exists(location) || !fs.exists(new org.apache.hadoop.fs.Path(location, "_delta_log")) ||
+    DeltaLog.forTable(spark, location).update().version < 0L
+  }
+
+  private def registeredAt(
+      spark: SparkSession,
+      relation: TableIdentifier,
+      location: org.apache.hadoop.fs.Path
+  ): Boolean = {
     val hconf = spark.sessionState.newHadoopConf()
     def qualified(path: org.apache.hadoop.fs.Path): java.net.URI =
       path.getFileSystem(hconf).makeQualified(path).toUri.normalize()
-    val location = new org.apache.hadoop.fs.Path(meta.location)
-    !location.getFileSystem(hconf).exists(location) && relation.catalog.forall(_.equalsIgnoreCase("spark_catalog")) &&
+    relation.catalog.forall(_.equalsIgnoreCase("spark_catalog")) &&
     Try {
       val registered = spark.sessionState.catalog.getTableMetadata(TableIdentifier(relation.table, relation.database))
       qualified(new org.apache.hadoop.fs.Path(registered.location)) == qualified(location)
@@ -1385,10 +1473,16 @@ object MvCatalog {
     val publicExists = relationExists(spark, target)
     if (!publicExists && !(meta.usesBackingDataTable && relationExists(spark, backing))) return None
     // A stopped DROP's registration has nothing to analyze, but it still names this view's location.
-    if (registeredOverDeletedStorage(spark, if (meta.usesBackingDataTable) backingId else name, meta)) return Some(true)
+    val relation = if (meta.usesBackingDataTable) backingId else name
+    if (registeredOverDeletedStorage(spark, relation, meta)) return Some(true)
     val log =
-      if (publicExists) DeltaTableVersion.analyzedDeltaLogOption(spark, target)
-      else DeltaTableVersion.registeredDeltaLogOption(spark, backing)
+      try
+        if (publicExists) DeltaTableVersion.analyzedDeltaLogOption(spark, target)
+        else DeltaTableVersion.registeredDeltaLogOption(spark, backing)
+      catch {
+        // So does one whose DROP stopped partway through deleting the storage and left no Delta table there.
+        case _: AnalysisException if registeredWithoutDeltaTable(spark, relation, meta) => return Some(true)
+      }
     Some(
       log.exists { deltaLog =>
         val matches = sameBackingPath(spark, meta, deltaLog)
@@ -1785,9 +1879,17 @@ object MvCatalog {
       sources: Map[String, StructType],
       mvIdentityBySource: Map[String, String] = Map.empty,
       readColumns: Map[String, Set[String]] = Map.empty,
-      earlier: => Map[String, Seq[StructType]] = Map.empty
+      earlier: => Map[String, Seq[StructType]] = Map.empty,
+      recordedRead: Map[String, Set[String]] = Map.empty
   ): Boolean =
-    RocksDbMvCatalogBackend.schemaFingerprintMatches(stored, sources, mvIdentityBySource, readColumns, earlier)
+    RocksDbMvCatalogBackend.schemaFingerprintMatches(
+      stored,
+      sources,
+      mvIdentityBySource,
+      readColumns,
+      earlier,
+      recordedRead
+    )
 
   /** Whether two schemas of a source fingerprint alike: they differ at most in comments and defaults. */
   def sameSchemaStructure(left: StructType, right: StructType): Boolean =

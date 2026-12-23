@@ -98,6 +98,15 @@ recomputes from the current source snapshots and re-baselines the source, with o
 `full_refresh_executed` and reason `cdf_rebaseline`; later refreshes are
 incremental again. `INCREMENTAL STRICT` refuses without writing; see
 [Opt-in STRICT correctness repair](#opt-in-strict-correctness-repair).
+Log cleanup can remove the commit of the source version a view consumed
+while it keeps every later commit. A view that reads the source's rows at
+that version, such as a join, a window or a child of a view with a backing
+table, then reads them at the newest readable version that only commits
+changing no rows, metadata or protocol separate from it, and stays
+incremental. Without such a version, that missing version is required
+history as above. On Delta 3.2, log cleanup can also keep commits that no
+remaining checkpoint rebuilds; their change rows are then read from the
+collected snapshot, as after `delta.deletedFileRetentionDuration`.
 If `VACUUM` removes a required file while the aged feed is being staged,
 the attempt fails without changing the view or consuming the range under
 either policy. Retry under `AUTO` to recover. Once staged, the change rows
@@ -322,6 +331,19 @@ equality (`<=>`) match a NULL-extended row without rewriting unrelated keys.
 Losing the last match restores the NULL-extended copies.
 An unprovable input cut is rejected, not reported as an append or a quiet exit.
 
+This keyed repair, like the STRICT partitioned windows, joined `GROUP_RECOMPUTE`
+and DISTINCT-over-UNION refreshes above, applies the change rows of every input
+commit since the view's cursor. A `RESTORE` of an input, or a change to its
+[read-neutral](#relation-local-delta-inputs) properties, is applied like any
+other commit, as the `INNER JOIN` and `FULL OUTER JOIN` refreshes apply it, when
+it keeps the input's identity, the schema of the columns the view reads, its
+partitioning, its protocol and its other `delta.*` properties. Any other
+metadata or protocol change, such as a `RESTORE` that turns deletion vectors
+back on, is refused before a cursor or row changes, with `INCREMENTAL STRICT
+refuses a full refresh of <view>: unverified_input_history (...)` and
+`incremental_strict_rejected`. `ALTER MATERIALIZED VIEW ... SET REFRESH POLICY
+AUTO` lets the next refresh apply it; set `INCREMENTAL STRICT` again afterwards.
+
 For row-local `LEFT JOIN` projections, STRICT CDF uses Spark equality to
 find affected `FLOAT` and `DOUBLE` keys. Both signs of zero match, NaN
 matches NaN, and only `<=>` matches NULL to NULL. The row comparison
@@ -461,9 +483,12 @@ and signed feed stay intact. Missing required data, change files or
 deletion vectors still stop refresh before staging when they cannot be
 proved redundant; pruned files are not required.
 
-If a required change-history file has expired, `AUTO` may rebaseline from
-the captured source snapshots only for tracked, unmanaged, unskipped inputs
-with no range state, winner or exact-input proof, or unverified pending
+If a required change-history file has expired, including a commit that
+Delta's log cleanup removed once it was older than the input's
+`delta.logRetentionDuration` (30 days by default) and the view had not read
+it, `AUTO` may rebaseline from the captured source snapshots only for
+tracked, unmanaged, unskipped inputs with no range state, winner or
+exact-input proof, or unverified pending
 write. An interrupted clocked lookup can be superseded only if the target
 is still at the committed version, the intent matches that table, input
 vector and clock, and the transaction has not been applied. A different
@@ -476,7 +501,8 @@ cases, or unreadable captured snapshots fail with an actionable view, input
 and version-range error without advancing target rows or source cursors.
 Under a policy other than `AUTO`, the error also names
 `ALTER MATERIALIZED VIEW ... SET REFRESH POLICY AUTO`, so the next refresh
-can attempt that recovery once.
+can attempt that recovery once. A subscription accepts that switch from
+`INCREMENTAL` and `INCREMENTAL STRICT`, and no other policy change.
 
 For a `cdf` input, an accepted interval older than the input's
 `delta.deletedFileRetentionDuration` stays incremental if its required
@@ -545,8 +571,9 @@ interval, the replacement snapshot and files needed for later accepted
 changes must remain readable. Restore missing required files before retrying.
 Predicate and dynamic overwrites, removing the last partition with DELETE,
 and internal MV writes are not reset proofs. Missing history or required
-files, ambiguous resets, identity or incompatible schema changes, unsupported
-plans and unproved state lag fail instead of advancing the cursor.
+files, ambiguous resets, identity or incompatible schema changes and
+unsupported plans fail instead of advancing the cursor. State lag on the
+view's own table is described below.
 
 Table properties that cannot change the rows read are maintenance. These are
 the retention settings (`delta.logRetentionDuration`,
@@ -561,12 +588,46 @@ file-size and layout settings `delta.targetFileSize`,
 `delta.tuneFileSizesForRewrites`, Fabric's `delta.targetFileSize.adaptive` and
 `delta.parquet.vorder.enabled`. A subscription stays incremental across them,
 whether they change alone or in a `dataChange=false` `OPTIMIZE`. Any other
-`delta.*` change, such as column mapping or the change feed, and any change to
+`delta.*` change, such as column mapping, and any change to
 a column the view reads, to partitioning or to the protocol stops the refresh
 before it writes. Column comments, and columns the view does not read, are not
 part of this contract. The error names the view, the input, the version and
 each change, and leaves the view and its cursors as they were. To read the new
 contract, run `DROP MATERIALIZED VIEW` and `CREATE` the view again.
+
+A view reads the source columns its result depends on, as Spark's column
+pruning keeps them. A column that a `SELECT *` in a CTE or a subquery brings in
+and a later projection drops, as dbt's import CTEs do, is not read: adding,
+renaming or dropping it keeps the view incremental. A column that reaches the
+view's output, a `DISTINCT`, `INTERSECT`, `EXCEPT` or `UNION` without `ALL`, a
+filter or a join condition is read. A refresh whose query would read a column
+the view did not read when it was created fails with
+`INCOMPATIBLE_VIEW_SCHEMA_CHANGE`; for a view with a relation-local input it
+names `DROP` and `CREATE`, because `CREATE OR REPLACE` cannot redefine a
+subscription. Engines before this rule recorded every column a `SELECT *`
+brought in. A refresh narrows such a record once it proves the columns the view
+reads unchanged since the view last recorded its fingerprint. A relation-local
+subscription keeps the record as its identity, so renaming or dropping one of
+those columns stops it until the view is recreated.
+
+On a column-mapped input, Delta reads a change-feed range with the schema of
+its last version. Refresh reads each range that an input wrote before it gained,
+renamed or dropped a column with that range's own schema. It matches a renamed
+column by its column-mapping ID and reads a column added later as `NULL`, as
+Delta reads it in rows written before it existed. A range it cannot read that
+way stops the refresh with the error above, naming the view and the input.
+
+Turning an input's change feed off leaves no new contract to adopt, only
+commits without change data. While the change feed of a `cdf` input is off,
+refresh refuses under every policy and names the input and the `ALTER TABLE
+... SET TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')` that turns it on
+again. Once it is on, or as soon as it is turned off on a `log` input, which
+reads no change feed, `AUTO` rebuilds the view once from its inputs' current
+snapshots, with the same eligibility as the history rebuild above, and never
+reads the commits made while the feed was off. It reports
+`outcome=correctness_repair_executed` and `reason=delta_input_history_rebuilt`.
+`INCREMENTAL STRICT` and `INCREMENTAL` refuse and name `ALTER MATERIALIZED VIEW
+... SET REFRESH POLICY AUTO`.
 
 For a partitioned source, an unscoped `INSERT OVERWRITE TABLE` that replaces
 every old file can look like a dynamic write covering every old partition.
@@ -590,6 +651,29 @@ On retry, only the exact committed target transaction can publish a prepared
 input cut. If only target maintenance ran, refresh collects again from the
 committed input history, even if a previous retry already discarded some
 unwritten segments.
+
+The view's own Delta table keeps the subscription's baseline only while its
+log proves that the rows and the table contract are unchanged: row-preserving
+`OPTIMIZE`, `REORG ... APPLY (PURGE)` and `VACUUM`, the read-neutral properties
+above and column comments, or a `RESTORE` back to the recorded version that
+only such maintenance follows. Any other history since the last refresh is
+`state_lag`. Examples are a `RESTORE` to another version, another writer's
+commit, a change feed turned off and on again, any other `delta.*` or protocol
+change, and history that cannot be read in full. Under `AUTO` the refresh then
+rebuilds the view once from its inputs' captured snapshots, with the same
+eligibility as the history rebuild above, and records those versions as the new
+baseline. It reports `outcome=full_refresh_executed` and `reason=state_lag`, and
+later changes stay incremental. If that refresh stops after its commit, the next
+refresh publishes the rebuild without writing again; if it stops before, the
+next refresh rebuilds again. `INCREMENTAL STRICT` and `INCREMENTAL` refuse with
+`state_lag` before advancing any cursor or target row. The error names the first
+unproven version and the recovery: `ALTER MATERIALIZED VIEW ... SET REFRESH
+POLICY AUTO`, the only policy change a subscription accepts, or `DROP
+MATERIALIZED VIEW` and `CREATE` when a rebuild cannot reproduce the
+subscription, for example with `skipChangeCommits=true`. While the change feed
+of the view's own table is disabled, refresh refuses under every policy because
+consumers read that feed. Enable it again; the next refresh treats the disabled
+range as `state_lag`.
 
 ### Opt-in STRICT correctness repair
 
@@ -629,7 +713,9 @@ The repair reads every source at one pinned version, records those versions as
 the view's watermarks and keeps the `INCREMENTAL STRICT` policy. Its refresh
 receipt has outcome `correctness_repair_executed` and reason
 `strict_repair:<codes>`, with the codes sorted and comma-separated. Any other
-cause, such as a view changed outside OpenIVM (`state_lag`), a definition that
+cause, such as a view changed outside OpenIVM (`state_lag`), a view whose own
+table's history log cleanup removed (`target_history_unavailable`; see
+[Guarded refresh](GUARDED_REFRESH.md)), a definition that
 no longer compiles or a pending policy or layout change, is still rejected with
 `incremental_strict_rejected`. Target commits that the view's own refresh wrote
 but never published, because its driver stopped, are not a `state_lag` when
@@ -1054,7 +1140,13 @@ certification, as described in [Streaming tables](STREAMING_TABLES.md).
 DROP deletes the storage it owns before the catalog entry. If that location
 remains, DROP fails and keeps the registration, so the same DROP can be retried.
 If DROP stops after the storage is gone, the retried DROP first removes the
-registration it left, once the stopped DROP's retirement is proven.
+registration it left, once the stopped DROP's retirement is proven. Before the
+delete starts, DROP records the generation it deletes under
+`_openivm-materialized-drops-v1` in the warehouse. If the delete stops partway
+and leaves the location without a Delta table (an empty or missing
+`_delta_log`), the retried DROP, or a retried streaming rebuild that cascades
+to the view, finishes deleting that location first. A location that lost its
+Delta log without such a record is never deleted.
 
 In async mode, `state_backup_enqueue` measures submission, replacing `state_backup`.
 `command_span` excludes the later remote upload and cleanup. The state-sync log
@@ -1185,6 +1277,14 @@ An absolute local root and its `file:/` or `file:///` URI spellings identify the
 same managed parents for CREATE locks and the child's direct dependency map.
 Non-managed deployments retain concurrent path CTAS. Ownership, table identity,
 precommit cleanup, committed-path reuse and subsequent registration are unchanged.
+
+A view's managed path is `<managedTablesRoot>/<folder>/<table>`. `<folder>` is the
+folder directly under the root that the catalog reports as the location of the view's
+database, or of the current database when the name has none. Otherwise it is the
+database name, and a name without one has no folder. A Fabric lakehouse keeps schema
+`dbo` in `Tables/dbo` under an internal database, which is also the current database of
+its notebooks. A view named without a schema therefore lives in `Tables/dbo`, like one
+named `dbo.<view>`.
 
 ## Native namespace session isolation
 

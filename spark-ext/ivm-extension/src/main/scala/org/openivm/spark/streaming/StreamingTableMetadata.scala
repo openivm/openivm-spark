@@ -13,7 +13,13 @@ import org.apache.spark.sql.delta.skipping.clustering.temp.ClusterBySpec
 import org.apache.spark.sql.delta.stats.SkippingEligibleDataType
 import org.apache.spark.sql.connector.expressions.Expressions
 import org.apache.spark.sql.types.{DataType, StructType}
-import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, StreamingDependencyCatalog, StreamingDependencySource}
+import org.openivm.spark.common.{
+  DeltaTableVersion,
+  FeatureGate,
+  MvCatalog,
+  StreamingDependencyCatalog,
+  StreamingDependencySource
+}
 
 import java.nio.charset.StandardCharsets
 import java.util.Locale
@@ -223,6 +229,46 @@ object StreamingTableMetadata {
       .map(part => if (caseSensitive) part else part.toLowerCase(Locale.ROOT))
       .map(part => s"${part.length}:$part")
       .mkString("/")
+  }
+
+  /** The name a command addresses the streaming table `name` by: `name` itself, or the name its target's ownership
+    * marker was written with when both resolve to the same catalog entry. A managed lakehouse (Fabric) reports every
+    * entry under an internal database, so a statement may spell the table's database that way, or qualify a bare
+    * name with that current database, while CREATE recorded the name it was given.
+    */
+  def publishedName(spark: SparkSession, name: Seq[String]): Seq[String] =
+    try {
+      val typed = qualifiedNameParts(spark, name)
+      val sql   = quoteMultipart(typed)
+      DeltaTableVersion
+        .analyzedDeltaLogOption(spark, sql)
+        .flatMap(_.update().metadata.configuration.get(TargetIdentityMarkerKey))
+        .filter(_ != canonicalIdentity(spark, typed))
+        .flatMap(identityParts)
+        .filter { marked =>
+          val entry = MvCatalog.catalogEntry(spark, sql)
+          entry.nonEmpty && MvCatalog.catalogEntry(spark, quoteMultipart(marked)) == entry
+        }
+        .getOrElse(name)
+    } catch { case NonFatal(_) => name }
+
+  /** The name parts of a [[canonicalIdentity]]: each part is its length, a colon and the part, separated by `/`. */
+  private def identityParts(identity: String): Option[Seq[String]] = {
+    @scala.annotation.tailrec
+    def parts(at: Int, found: Vector[String]): Option[Seq[String]] = {
+      val colon = identity.indexOf(':', at)
+      val size  = Some(identity.substring(at, math.max(at, colon))).filter(n => n.nonEmpty && n.forall(_.isDigit))
+      size.map(_.toInt).filter(n => colon > at && colon + 1 + n <= identity.length) match {
+        case None => None
+        case Some(n) =>
+          val end  = colon + 1 + n
+          val next = found :+ identity.substring(colon + 1, end)
+          if (end == identity.length) Some(next)
+          else if (identity.charAt(end) == '/') parts(end + 1, next)
+          else None
+      }
+    }
+    if (identity.isEmpty) None else parts(0, Vector.empty)
   }
 
   def qualifiedNameParts(spark: SparkSession, name: Seq[String]): Seq[String] = {

@@ -185,13 +185,14 @@ class RefreshNoopFastExitCdfSpec extends IvmParitySpecBase("refresh-noop-fast-ex
     mvDataVersion(cut.mv) shouldBe end
     assertMvCorrect(cut.mv, cut.query(1))
 
-    val before = cut.meta
     spark.sql(s"ALTER TABLE $target SET TBLPROPERTIES ('delta.enableChangeDataFeed'='false')").collect()
     spark.sql(s"ALTER TABLE $target SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true')").collect()
     val toggled = mvDataVersion(cut.mv)
-    intercept[IllegalArgumentException](cut.refresh()).getMessage should include("Unproven target maintenance")
-    cut.meta shouldBe before
-    mvDataVersion(cut.mv) shouldBe toggled
+    cut.refresh() shouldBe "full_refresh_executed"
+    cut.meta.lastVersion should be > toggled
+    cut.meta.lastVersion shouldBe mvDataVersion(cut.mv)
+    assertMvCorrect(cut.mv, cut.query(1))
+    cut.refresh() shouldBe "no_pending_deltas"
   }
 
   it("keeps a partial runtime-empty pin guard when acquisition fails after validation") {

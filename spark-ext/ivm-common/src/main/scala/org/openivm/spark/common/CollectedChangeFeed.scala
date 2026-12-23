@@ -90,9 +90,24 @@ private[spark] object CollectedChangeFeed {
       columns: Seq[String]
   ): DataFrame = {
     val selected = columns.map(name => col(s"`${name.replace("`", "``")}`"))
+    // Delta's reader rebuilds the start version to check its change feed. Log cleanup can remove the commits that
+    // rebuild it while the range remains; a later snapshot with its metadata then stands in (#313).
+    def startState(start: Long): Option[Snapshot] =
+      try Some(snapshot.deltaLog.getSnapshotAt(start))
+      catch {
+        case NonFatal(missing) if CdfChangeAvailability.isChangeDataUnavailable(missing) =>
+          DeltaCommitClassifier.stateAt(snapshot.deltaLog, start, snapshot)
+      }
     def read(start: Long, end: Long, schema: Snapshot): DataFrame =
       CDCReader
-        .changesToBatchDF(snapshot.deltaLog, start, end, spark, readSchemaSnapshot = Some(schema))
+        .changesToBatchDF(
+          snapshot.deltaLog,
+          start,
+          end,
+          spark,
+          readSchemaSnapshot = Some(schema),
+          startVersionSnapshot = startState(start)
+        )
         .select(selected: _*)
 
     try read(first, last, snapshot)
