@@ -341,7 +341,7 @@ managed operations sharing the same resolved metadata lock key in one driver;
 it is not an alias-based or distributed lock.
 
 `spark.openivm.refresh.guardResolutionReuse.enabled` is a session setting
-(default `false`). When enabled, eligibility and guarded REFRESH each resolve an
+(default `true`). When enabled, eligibility and guarded REFRESH each resolve an
 owned direct Delta table once under their own locks and reuse that relation for
 presence, path and the redacted live query hash. Each command still checks a
 fresh Delta snapshot at the registered location for ownership and physical

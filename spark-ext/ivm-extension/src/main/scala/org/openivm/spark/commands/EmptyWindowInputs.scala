@@ -5,6 +5,7 @@ import org.apache.spark.sql.catalyst.expressions.{Alias, And, Expression, Litera
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.{Cross, Inner, LeftAnti, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.delta.Snapshot
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.openivm.spark.common.{DeltaTableVersion, MvMetadata}
@@ -15,6 +16,12 @@ import scala.util.control.NonFatal
   * expanding the lookup joins, or comparing two empty output bags.
   */
 private[commands] object EmptyWindowInputs extends PredicateHelper with org.apache.spark.internal.Logging {
+  // A positive record count can rule out this fast path without a Spark job.
+  // Never infer emptiness from statistics. They can be absent or incomplete.
+  def mayBeEmpty(target: Snapshot): Boolean =
+    try !target.checksumOpt.flatMap(_.allFiles).exists(_.exists(_.numLogicalRecords.exists(_ > 0L)))
+    catch { case NonFatal(_) => true }
+
   def unchanged(
       spark: SparkSession,
       meta: MvMetadata,
@@ -28,7 +35,7 @@ private[commands] object EmptyWindowInputs extends PredicateHelper with org.apac
     ) return false
     // Delta can commit a real Parquet file for a zero-row CTAS.
     if (target.numOfFiles > 0L) {
-      if (target.sizeInBytes > spark.sessionState.conf.filesOpenCostInBytes) return false
+      if (target.sizeInBytes > spark.sessionState.conf.filesOpenCostInBytes || !mayBeEmpty(target)) return false
       val old = spark.read
         .format("delta")
         .option("ignoreMissingFiles", "false")

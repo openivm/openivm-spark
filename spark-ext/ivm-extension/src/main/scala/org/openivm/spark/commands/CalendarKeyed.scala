@@ -146,7 +146,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
   }
 
   def groupProjectionEnabled(spark: SparkSession): Boolean =
-    spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.groupProjectionAffectedKeys.enabled", false)
+    spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.groupProjectionAffectedKeys.enabled", true)
 
   // Lookups after a grouped fact may multiply rows. Trace every lookup back
   // to the preserved group, then replace the entire group including duplicates.
@@ -491,6 +491,11 @@ private[commands] object CalendarKeyed extends PredicateHelper {
     flag.foreach(f => require(keys.columns.forall(f.stable)))
     Keyed(frozen, timeZone, today, boundaries, projected, grid, flag, ordinal, extrema, keys.columns.toSeq)
   }.toOption
+
+  def projectsClock(plan: Plan): Boolean = plan match {
+    case p: Keyed => p.projected.nonEmpty
+    case _        => false
+  }
 
   def dateLookups(plan: Plan): Boolean = plan match {
     case p: Keyed => p.dateLookups

@@ -7,6 +7,7 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class JoinedCdfPublicationSpec extends IvmParitySpecBase("joined-cdf-publication") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
+    AppendOnlyProjection.EnabledKey      -> "false",
     FeatureGate.ProfileRefreshKey        -> "true",
     FeatureGate.StateSyncAsyncEnabledKey -> "false",
     FeatureGate.StrictRepairEnabledKey   -> "false"

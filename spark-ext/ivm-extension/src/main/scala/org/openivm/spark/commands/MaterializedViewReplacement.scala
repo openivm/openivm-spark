@@ -628,9 +628,10 @@ private[spark] object MaterializedViewReplacement extends Logging {
             .fold((cmd.originalQueryText, PublicOutputNames.Empty))(plan => (plan.physicalSql, plan.names))
       val userProps =
         cmd.properties - MvMetadata.BackingViewSuffixKey - MvMetadata.RefreshPolicyKey
-      val storedUserProps = meta.properties.filterNot(_._1.startsWith("_ivm"))
-      lazy val analyzed   = spark.sql(cmd.originalQueryText).queryExecution.analyzed
-      lazy val sources    = collectSourceSchemas(analyzed)
+      val storedUserProps =
+        RecomputeDiff.withoutInterimCosts(meta.properties, userProps.keySet).filterNot(_._1.startsWith("_ivm"))
+      lazy val analyzed = spark.sql(cmd.originalQueryText).queryExecution.analyzed
+      lazy val sources  = collectSourceSchemas(analyzed)
       lazy val upstream = computeUpstreamMvByQual(spark, sources._1).map { case (q, m) => q -> MvCatalog.mvIdentity(m) }
       def visible(name: String) = !name.startsWith("openivm_")
       names.properties == meta.properties.filter(_._1 == PublicOutputNames.CatalogProperty) &&

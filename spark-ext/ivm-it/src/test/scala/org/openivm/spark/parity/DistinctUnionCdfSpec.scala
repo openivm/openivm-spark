@@ -5,7 +5,10 @@ import org.openivm.spark.parity.base.CdfMode
 
 /** CDF-mode entry point for [[DistinctUnionScenarios]]. */
 class DistinctUnionCdfSpec extends DistinctUnionScenarios with CdfMode {
-  override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.QueryLogEnabledKey -> "true")
+  override protected def extraSparkConf: Map[String, String] = Map(
+    FeatureGate.QueryLogEnabledKey                            -> "true",
+    "spark.openivm.refresh.countedDistinctProjection.enabled" -> "false"
+  )
 
   for (
     (suffix, policy, value, key) <- Seq(

@@ -18,11 +18,9 @@ private[commands] final case class CalendarDomain(join: Join, bounds: LogicalPla
     val domain = StreamingDatasetAccess.ofRows(spark, join.left)
     // If changes already cover every calendar partition, an endpoint
     // change cannot widen the repair. Avoid rereading both histories.
-    // Test coverage only when all inputs advanced and the types match.
-    if (
-      input.batches.size == input.pinned.sources.size &&
-      domain.schema.head.dataType == keys.schema.head.dataType && domain.except(keys).isEmpty
-    ) return keys
+    // One feed can cover several labels, even if another input did not
+    // publish a version. Only the set of actual keys proves coverage.
+    if (domain.schema.head.dataType == keys.schema.head.dataType && domain.except(keys).isEmpty) return keys
     val previous = input.priorRows(input.before.initialRows(spark, bounds))
     val current  = StreamingDatasetAccess.ofRows(spark, bind(bounds))
     // Each side has exactly one row. A one-way difference distinguishes

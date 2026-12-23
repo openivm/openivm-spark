@@ -101,7 +101,11 @@ class TargetPublicationCdfSpec extends IvmParitySpecBase("target-publication") w
           val before = v.meta
           val cursor = v.cursor
           sql(s"INSERT INTO ${v.src} VALUES (2,7)")
-          messages(intercept[Exception](v.refreshWith(write))) should include("committed by another writer")
+          // A projection proves the interval after its own marked write before the general publication check.
+          val refusal =
+            if (kind == "projection") s"Unproven projection output for ${TableIdentifier(v.name)} from "
+            else "committed by another writer"
+          messages(intercept[Exception](v.refreshWith(write))) should include(refusal)
           v.meta shouldBe before
           v.cursor shouldBe cursor
           messages(intercept[Exception](v.refresh())) should include("INCREMENTAL STRICT refuses")

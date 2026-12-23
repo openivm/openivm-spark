@@ -1486,9 +1486,9 @@ object MvCatalog {
     Some(
       log.exists { deltaLog =>
         val matches = sameBackingPath(spark, meta, deltaLog)
-        if (
-          matches && !meta.properties.get(MvMetadata.TargetDeltaTableIdKey).forall(_ == deltaLog.update().metadata.id)
-        )
+        // Resolving the relation above just loaded the log's latest snapshot.
+        def tableId = DeltaTableVersion.loadedSnapshot(deltaLog).metadata.id
+        if (matches && !meta.properties.get(MvMetadata.TargetDeltaTableIdKey).forall(_ == tableId))
           throw new IllegalStateException(s"Materialized view $target has a mismatched Delta table ID")
         matches
       }
