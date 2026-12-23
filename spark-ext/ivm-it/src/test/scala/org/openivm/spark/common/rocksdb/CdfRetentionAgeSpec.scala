@@ -17,7 +17,8 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 class CdfRetentionAgeSpec extends IvmParitySpecBase("cdf-retention-age") with CdfMode with CdfAgeFixture {
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.StateSyncUriKey          -> new File(warehouseDir, "state-sync-remote").toURI.toString,
-    FeatureGate.StateSyncAsyncEnabledKey -> "false"
+    FeatureGate.StateSyncAsyncEnabledKey -> "false",
+    FeatureGate.NoopFastExitEnabledKey   -> "false"
   )
 
   private val hash        = "3f1c5e7a9b2d4f6e8a0c1e3b5d7f9a2c"
