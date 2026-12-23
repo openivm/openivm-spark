@@ -2,7 +2,7 @@ package org.openivm.spark.streaming
 
 import org.apache.hadoop.fs.{FileUtil, Path}
 import org.apache.spark.sql.delta.DeltaLog
-import org.openivm.spark.common.FeatureGate
+import org.openivm.spark.common.{FeatureGate, MvProjectionSource}
 import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParityMode, IvmParitySpecBase}
 
 import java.io.File
@@ -119,6 +119,29 @@ abstract class StreamingRestoredReaderCases extends IvmParitySpecBase("stream-re
     run(declare(downstream, target))
     assertMvCorrect(late, s"SELECT id FROM $source")
     assertMvCorrect(downstream, s"SELECT id FROM $source")
+  }
+
+  it("refuses a reader of a restored streaming table that also reads a view's public projection") {
+    val prefix                 = s"strr_${modeLabel}_peer"
+    val (_, target, first)     = stream(prefix)
+    val (base, upstream, view) = (s"${prefix}_base", s"${prefix}_up", s"${prefix}_mv")
+    sql(s"CREATE TABLE $base (id INT) USING DELTA").collect()
+    sql(s"INSERT INTO $base VALUES (10)").collect()
+    sql(s"CREATE MATERIALIZED VIEW $upstream AS SELECT id AS Id FROM $base").collect()
+    MvProjectionSource.isProjection(spark, upstream) shouldBe true
+    sql(s"CREATE MATERIALIZED VIEW $view AS SELECT Id AS id FROM $upstream UNION ALL SELECT id FROM $target").collect()
+    sql(s"INSERT INTO $base VALUES (11)").collect()
+    Seq(upstream, view).foreach(refreshMv)
+    val rows = "SELECT * FROM VALUES (1), (2), (3), (10), (11) AS t(id)"
+    assertMvCorrect(view, rows)
+    val version = mvDataVersion(view)
+
+    sql(s"RESTORE TABLE $target TO VERSION AS OF $first").collect()
+    sql(s"INSERT INTO $base VALUES (12)").collect()
+    refreshMv(upstream)
+    refused(s"REFRESH MATERIALIZED VIEW $view")
+    mvDataVersion(view) shouldBe version
+    assertMvCorrect(view, rows)
   }
 }
 

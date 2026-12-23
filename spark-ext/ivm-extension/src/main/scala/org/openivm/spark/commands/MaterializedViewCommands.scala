@@ -14,6 +14,7 @@ import org.apache.spark.sql.catalyst.analysis.{
   ResolvedPersistentView,
   ResolvedTable,
   UnresolvedAttribute,
+  UnresolvedRelation,
   UnresolvedTableOrView
 }
 import org.apache.spark.sql.catalyst.expressions.{
@@ -55,7 +56,7 @@ import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.functions.{col, count, lit, sum, when}
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.actions.CommitInfo
-import org.apache.spark.sql.delta.catalog.DeltaTableV2
+import org.apache.spark.sql.delta.catalog.{DeltaCatalog, DeltaTableV2}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.types.{
   ArrayType,
@@ -2632,13 +2633,88 @@ private[commands] object MvCommandHelper {
       spark: SparkSession,
       reader: String,
       sources: Seq[String]
-  ): Unit =
+  ): Unit = {
+    // Only the catalog reads are shared. Each source is checked on the log its name reaches now: an upstream proven at
+    // its recorded location can still have had its public name bound to another table.
+    val registered = registeredSourceLogs(spark, sources)
     sources.distinct.foreach { source =>
-      DeltaTableVersion
-        .deltaLogOption(spark, source)
+      registered
+        .get(source)
+        .orElse(DeltaTableVersion.deltaLogOption(spark, source))
         .filter(log => StreamingTargetContinuity.owned(log.unsafeVolatileSnapshot))
         .foreach(log => StreamingTargetContinuity.requireReadable(spark, log, log.update(), source, reader))
     }
+  }
+
+  /** The Delta logs that `sources` name now, for the names that one session-catalog read per database settles: Delta
+    * tables, and public projections whose backing table is registered beside them. Each is the log that
+    * [[DeltaTableVersion.deltaLogOption]] finds, without analyzing a projection's often wide output. Every other name
+    * is absent, for the caller to resolve on its own. Registrations can change, so never retain the result across a
+    * validation or collection boundary.
+    */
+  private[commands] def registeredSourceLogs(spark: SparkSession, sources: Seq[String]): Map[String, DeltaLog] = {
+    val names = sources.distinct.filterNot(_.contains("/")).flatMap { source =>
+      Try(spark.sessionState.sqlParser.parseTableIdentifier(source)).toOption
+        .filter(id => id.database.nonEmpty && id.catalog.isEmpty)
+        .map(source -> _)
+    }
+    val entries = names
+      .map(_._2)
+      .groupBy(_.database)
+      .values
+      .flatMap { ids =>
+        try spark.sessionState.catalog.getTablesByName((ids ++ ids.map(dataTableId)).distinct)
+        catch { case NonFatal(_) => Nil }
+      }
+      .filter(_.identifier.catalog.forall(_ == "spark_catalog"))
+      .map(entry => entry.identifier.copy(catalog = None) -> entry)
+      .toMap
+    def deltaLog(entry: CatalogTable): Option[DeltaLog] =
+      if (!entry.provider.exists(_.equalsIgnoreCase("delta"))) None
+      else Try(DeltaLog.forTable(spark, entry)).toOption.filter(log => Try(log.tableExists).getOrElse(false))
+    names.flatMap { case (source, id) =>
+      entries
+        .get(id)
+        .flatMap { entry =>
+          if (entry.tableType != CatalogTableType.VIEW) deltaLog(entry)
+          else
+            // Analyzing a view lists the log of the table it reads. Keep that listing: it shows the caller a commit
+            // made since the upstream was validated.
+            projectedTable(spark, id, entry)
+              .flatMap(entries.get)
+              .flatMap(deltaLog)
+              .filter(log => Try(log.update()).isSuccess)
+        }
+        .map(source -> _)
+    }.toMap
+  }
+
+  /** The table whose rows the registered public projection `view` maps, as Spark resolves its text. The marker alone
+    * does not prove the body, so only a plain SELECT from one table counts. While another catalog is current, or one
+    * other than Delta's serves the session catalog, its names can be bound elsewhere and only analysis finds them.
+    */
+  private def projectedTable(spark: SparkSession, name: TableIdentifier, view: CatalogTable): Option[TableIdentifier] =
+    Try {
+      val catalogs = spark.sessionState.catalogManager
+      val current  = catalogs.currentCatalog
+      if (
+        current.name() != "spark_catalog" || current.getClass != classOf[DeltaCatalog] ||
+        name.database.exists(database => catalogs.isCatalogRegistered(database)) ||
+        !view.properties.get(MvProjectionSource.CatalogProperty).contains("true")
+      ) None
+      else
+        view.viewText
+          .map(text => spark.sessionState.sqlParser.parseQuery(text))
+          .collect {
+            case Project(_, table: UnresolvedRelation) if table.options.isEmpty && !table.isStreaming =>
+              // Inside a view, Spark completes a name with the catalog and namespace the view was created in.
+              val parts = table.multipartIdentifier
+              if (parts.size == 1) view.viewCatalogAndNamespace ++ parts
+              else if (catalogs.isCatalogRegistered(parts.head)) parts
+              else view.viewCatalogAndNamespace.take(1) ++ parts
+          }
+          .collect { case Seq("spark_catalog", database, table) => TableIdentifier(table, Some(database)) }
+    }.toOption.flatten
 
   /** Whether `candidate` authoritatively depends — by its persisted direct
     * managed-MV dependency map — on the upstream MV identified by `upstreamKey`.
