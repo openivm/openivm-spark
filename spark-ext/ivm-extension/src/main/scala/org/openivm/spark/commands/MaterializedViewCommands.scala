@@ -11113,7 +11113,8 @@ case class RefreshMaterializedViewCommand(
             return applyBoundedCdf(cdfChangeBatches, update.step, clockedProgram.get.state)(update.write())
           case Some(ClockedCdf.RangeUpdate(pinned, update)) =>
             return publishRanges(pinned, update, clockedProgram.get.state)
-          case None => return executeFull("clocked_cdf_plan_unavailable")
+          // A lag makes the refresh ineligible whatever its plan; name it, so STRICT reports what repairs the view.
+          case None => return executeFull(stateLag.fold("clocked_cdf_plan_unavailable")(_.reason))
         }
       }
       if (

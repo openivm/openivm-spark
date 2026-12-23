@@ -133,6 +133,11 @@ class TargetChangeFeedToggleSpec extends IvmParitySpecBase("target-cdf-toggle") 
 
   it("refuses STRICT views after a change feed toggle until SET REFRESH POLICY FULL rebuilds them in place") {
     val (tables, created) = views("strict", Seq("agg", "rn", "proj", "lj"), "REFRESH POLICY INCREMENTAL STRICT")
+    // The strict ROW_NUMBER view refreshes through a clocked program, which must report the same lag.
+    MvCatalog
+      .lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier("tcft_strict_rn"))
+      .get
+      .properties should contain key ClockedCdf.Property
     created.foreach { case (mv, _, _) => offAndOn(mv) }
     tables.change(1)
     created.foreach { case (mv, query, _) =>
