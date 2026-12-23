@@ -12976,6 +12976,41 @@ case class RefreshMaterializedViewCommand(
                   "origin_class=unknown;credit_ns=0"
               )
             }
+            // A delete and the insert after it publish one MERGE, so no reader sees the
+            // target between them. Its source is analyzed before the target changes.
+            // With deletion vectors Delta re-tests the ON clause on NULL-padded rows: a
+            // delete marker that holds against a target row of NULLs then reaches no
+            // clause, which Delta 4 rejects. Only such a MERGE is written copy-on-write.
+            def keyedReplacement(
+                delete: String,
+                insert: String,
+                scratch: String => String = identity
+            ): Option[(String, Map[String, String])] =
+              SparkRefreshRewriter
+                .fuseKeyedReplacement(
+                  delete,
+                  insert,
+                  Seq(sqlIdent(mergeTargetId), s"delta.${quoteCol(meta.location)}"),
+                  spark.table(sqlIdent(mergeTargetId)).columns.toSeq,
+                  spark.sessionState.conf.resolver
+                )
+                .filter(fused => Try(spark.sql(scratch(fused.source))).isSuccess)
+                .map { fused =>
+                  val nullMarker = Try(spark.sql(scratch(fused.nullMarkers)).head(1).nonEmpty).getOrElse(true)
+                  scratch(fused.sql) -> (
+                    if (nullMarker) Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
+                    else Map.empty[String, String]
+                  )
+                }
+            def executeKeyedReplacement(delete: String, insert: String, stmtIdx: Int)(split: => Unit): Unit =
+              keyedReplacement(delete, insert) match {
+                case Some((merge, conf)) =>
+                  withSessionConf(spark, conf) {
+                    executeSqlAt(merge, stmtIdx, sourceDispatchRule = "keyed-replacement@1")
+                  }
+                  logSkippedStmt(stmtIdx + 1, "keyed_replacement_insert_fused")
+                case None => split
+              }
 
             val appendOnlyProjection =
               if (
@@ -13429,8 +13464,10 @@ case class RefreshMaterializedViewCommand(
                       cascadeProducedChanges = false
                     case None =>
                       executeSqlAt(stage, 0, sourceIndex = Some(0), sourceDispatchRule = "left-join-affected-keys@1")
-                      executeSqlAt(delete, 1, sourceIndex = Some(1))
-                      executeSqlAt(insert, 2, sourceIndex = Some(2), sourceDispatchRule = "left-join-staged-insert@1")
+                      executeKeyedReplacement(delete, insert, 1) {
+                        executeSqlAt(delete, 1, sourceIndex = Some(1))
+                        executeSqlAt(insert, 2, sourceIndex = Some(2), sourceDispatchRule = "left-join-staged-insert@1")
+                      }
                   }
                 }
               finally probe.foreach { case (name, _) => spark.catalog.dropTempView(name) }
@@ -13491,8 +13528,10 @@ case class RefreshMaterializedViewCommand(
                     current.createOrReplaceTempView(replacement)
                     logSkippedStmt(0, "left_join_owner_keys")
                     if (joinedLookup) beginPinnedGuardBeforeMutation()
-                    executeSqlAt(delete, 1)
-                    executeSqlAt(insert, 2)
+                    executeKeyedReplacement(delete, insert, 1) {
+                      executeSqlAt(delete, 1)
+                      executeSqlAt(insert, 2)
+                    }
                   }
                 finally {
                   spark.catalog.dropTempView(replacement)
@@ -13737,14 +13776,19 @@ case class RefreshMaterializedViewCommand(
                     )
                     logSkippedStmt(stmtIdx, "merge_skipped")
                   } else {
-                    val atomicSql =
+                    val scratch = (text: String) =>
+                      fusedView.fold(text) { view =>
+                        SparkRefreshRewriter.substituteViewDeltaPath(text, viewDeltaPath, s"global_temp`.`$view")
+                      }
+                    val resolver = spark.sessionState.conf.resolver
+                    val bagApply =
                       if (SparkRefreshRewriter.isSimpleProjectionDeleteMerge(stmt)) {
                         val schema   = spark.table(sqlIdent(mergeTargetId)).schema
                         val columns  = schema.fieldNames.toSeq
                         val floating = SparkRefreshRewriter.floatingColumns(schema)
                         rewritten.statements.lift(stmtIdx + 1).flatMap { insert =>
                           SparkRefreshRewriter
-                            .fuseSimpleProjectionApply(stmt, insert, mergeTargetId, columns, None, floating)
+                            .fuseSimpleProjectionApply(stmt, insert, mergeTargetId, columns, None, resolver, floating)
                             .flatMap { _ =>
                               val predicate =
                                 profile.timeStep("simple_projection_target_keys", "source=net_retractions") {
@@ -13756,17 +13800,19 @@ case class RefreshMaterializedViewCommand(
                                 mergeTargetId,
                                 columns,
                                 predicate,
+                                resolver,
                                 floating
                               )
                             }
                         }
                       } else None
-                    val applySql = atomicSql.getOrElse(sql)
-                    val sqlForExec = fusedView match {
-                      case Some(view) =>
-                        SparkRefreshRewriter.substituteViewDeltaPath(applySql, viewDeltaPath, s"global_temp`.`$view")
-                      case None => applySql
-                    }
+                    // Every other delete followed by its insert, including the outer-join key replacement.
+                    val keyed =
+                      if (bagApply.isDefined) None
+                      else rewritten.statements.lift(stmtIdx + 1).flatMap(keyedReplacement(stmt, _, scratch))
+                    val atomicSql  = bagApply.orElse(keyed.map(_._1))
+                    val applySql   = atomicSql.getOrElse(sql)
+                    val sqlForExec = scratch(applySql)
                     // Wrap EVERY openivm-emitted MERGE in the SIMPLE_PROJECTION
                     // tail (not just the recompute INSERT MERGE). The value-equality
                     // DELETE MERGE (`WHEN MATCHED THEN DELETE`) on a SCD2-shaped
@@ -13796,7 +13842,9 @@ case class RefreshMaterializedViewCommand(
                       else "strip-execution-marker@1,substitute-cached-view-delta@1"
                     if (SparkRefreshRewriter.isMergeStatement(sqlForExec)) {
                       withPlanTimeBroadcastDisabled {
-                        executeSqlAt(sqlForExec, stmtIdx, sourceIndex = directSourceIndex)
+                        withSessionConf(spark, keyed.fold(Map.empty[String, String])(_._2)) {
+                          executeSqlAt(sqlForExec, stmtIdx, sourceIndex = directSourceIndex)
+                        }
                       }
                     } else {
                       executeSqlAt(

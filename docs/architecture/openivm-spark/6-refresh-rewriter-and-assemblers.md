@@ -466,6 +466,15 @@ assembler preserves semantics by converting those deletes into `MERGE ... WHEN M
 For OR-joined window partition predicates, it emits one merge per top-level
 `IN (SELECT ...)` clause.
 
+A projection refresh never publishes such a delete on its own. Refresh runs a
+delete-only merge and the insert into the same table that follows it as one
+`MERGE` over the pre-apply table, so readers see the view before or after the
+refresh, never between (#331). The bag program uses
+`SparkRefreshRewriter.fuseSimpleProjectionApply`. Every other pair, including
+the outer-join key replacement, uses `SparkRefreshRewriter.fuseKeyedReplacement`.
+Delete markers carry the keys the delete's `ON` clause reads, and insert rows
+never match. A pair whose insert reads the live target keeps both statements.
+
 ### 9.5 InsertAssembler
 
 **Source locations**
