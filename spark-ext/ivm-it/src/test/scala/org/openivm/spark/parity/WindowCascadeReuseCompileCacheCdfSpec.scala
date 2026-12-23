@@ -39,6 +39,20 @@ class WindowCascadeReuseCompileCacheCdfSpec
     steps should contain("window_single_reader")
     sql("DELETE FROM sw_input WHERE k = 1 AND t = 4")
     check()
+
+    // Beyond the integral literal limit, a single MERGE reads both the
+    // materialized keys and the replacement rows from the locked parent.
+    sql("DELETE FROM sw_input WHERE k = 2")
+    sql("INSERT INTO sw_input SELECT CAST(id AS INT),5,7 FROM range(10001)")
+    check()
+    val merged = sql("SHOW OPENIVM REFRESH PROFILE")
+      .where("view_name IN ('sw_latest','default.sw_latest')")
+      .select("step_name", "detail")
+      .collect()
+    merged.count(_.getString(0) == "window_merge_lazy_snapshot") shouldBe 1
+    merged.exists(r =>
+      r.getString(0) == "execute_refresh_sql_stmt" && r.getString(1).contains("stmt_kind=merge")
+    ) shouldBe true
   }
 
   it("reuses a signed window program with fresh inputs but recompiles after a constraint change") {

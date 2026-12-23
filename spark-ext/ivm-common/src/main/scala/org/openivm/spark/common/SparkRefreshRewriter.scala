@@ -9,7 +9,7 @@ import org.apache.spark.sql.catalyst.analysis.{UnresolvedAttribute, UnresolvedRe
 import org.apache.spark.sql.catalyst.expressions.{And, Cast, EqualTo, Expression, RowOrdering}
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.Inner
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, Join, LogicalPlan, Project, SubqueryAlias}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LogicalPlan, Project, SubqueryAlias}
 import org.apache.spark.sql.types.{ArrayType, DataType, DoubleType, FloatType, StructType}
 
 import scala.util.Try
@@ -2070,8 +2070,6 @@ object SparkRefreshRewriter {
 
   final case class RegularNtermKeyRequest(sourceShortName: String, outputColumn: String, castType: Option[String])
 
-  private case class RegularNtermSource(shortName: String, isDelta: Boolean)
-
   private case class RegularNtermPruneSite(
       cteName: String,
       targetExpression: String,
@@ -2259,8 +2257,11 @@ object SparkRefreshRewriter {
 
   /** Reuse the parsed join sites after collecting their bounded delta keys. */
   private[spark] def planRegularNtermPruning(sql: String): RegularNtermPruning = {
+    // A pinned source is read either with time travel or through the
+    // snapshot view registered for it.
     val ctes =
-      if ("(?is)\\bVERSION\\s+AS\\s+OF\\b".r.findFirstIn(sql).isDefined) parseLeadingCtes(sql)
+      if ("(?is)\\bVERSION\\s+AS\\s+OF\\b|\\bopenivm_source_snapshot_".r.findFirstIn(sql).isDefined)
+        parseLeadingCtes(sql)
       else Seq.empty
     new RegularNtermPruning(sql, ctes, regularNtermPruneSites(ctes))
   }
@@ -2314,30 +2315,58 @@ object SparkRefreshRewriter {
   }
 
   private def regularNtermPruneSites(ctes: Seq[ParsedCte]): Seq[RegularNtermPruneSite] = {
-    val byName = ctes.map(cte => cte.name.toLowerCase -> cte).toMap
-    if (byName.isEmpty) return Seq.empty
+    def lower(name: String): String = name.toLowerCase(java.util.Locale.ROOT)
+    val byName                      = ctes.map(cte => lower(cte.name) -> cte).toMap
+    if (byName.isEmpty || byName.size != ctes.size) return Seq.empty
 
-    val origins = scala.collection.mutable.Map.empty[String, Option[RegularNtermSource]]
-    def origin(cteName: String, seen: Set[String] = Set.empty): Option[RegularNtermSource] = {
-      val normalized = cteName.toLowerCase
-      if (seen(normalized)) None
-      else
-        origins.getOrElseUpdate(
-          normalized,
-          byName.get(normalized).flatMap { cte =>
-            val refs = collectScd2RelationRefs(cte.body)
-            val resolved = refs.flatMap { ref =>
-              byName.get(ref.shortName.toLowerCase) match {
-                case Some(_) => origin(ref.shortName, seen + normalized)
-                case None =>
-                  ref.deltaSourceShortName
-                    .map(short => RegularNtermSource(short.toLowerCase, isDelta = true))
-                    .orElse(Some(RegularNtermSource(ref.shortName.toLowerCase, isDelta = false)))
-              }
-            }.distinct
-            if (resolved.size == 1) resolved.headOption else None
+    val stored = scala.collection.mutable.Map.empty[String, Boolean]
+    def readsStoredRows(name: String, seen: Set[String] = Set.empty): Boolean = {
+      val key = lower(name)
+      !seen(key) && stored.getOrElseUpdate(
+        key,
+        collectScd2RelationRefs(byName(key).body).exists { ref =>
+          if (byName.contains(lower(ref.shortName))) readsStoredRows(ref.shortName, seen + key)
+          else ref.deltaSourceShortName.isEmpty
+        }
+      )
+    }
+
+    // t54_scalar_0 can be trade_id + 1 even when the input has a scalar_0
+    // column. Trace only direct projections and grouping keys to the actual
+    // feed column. A cast at the join site is applied when collecting keys.
+    def relation(p: LogicalPlan): Option[String] = p match {
+      case r: UnresolvedRelation => Some(lower(r.multipartIdentifier.last))
+      case f: Filter             => relation(f.child)
+      case a: SubqueryAlias      => relation(a.child)
+      case _                     => None
+    }
+    type Origins = Map[String, (String, String)]
+    val forwards = scala.collection.mutable.Map.empty[String, Origins]
+    def columnOrigins(name: String, seen: Set[String] = Set.empty): Origins = {
+      val id = lower(name)
+      if (seen(id) || readsStoredRows(id)) return Map.empty
+      forwards.getOrElseUpdate(
+        id, {
+          val cte     = byName(id)
+          val outputs = parsedCteColumns(cte)
+          val items = Try(CatalystSqlParser.parsePlan(cte.body)).toOption.flatMap {
+            case p: Project   => relation(p.child).map(_ -> p.projectList)
+            case a: Aggregate => relation(a.child).map(_ -> a.aggregateExpressions)
+            case _            => None
           }
-        )
+          items.toSeq.flatMap { case (parent, expressions) =>
+            def origin(in: String): Option[(String, String)] =
+              if (byName.contains(parent)) columnOrigins(parent, seen + id).get(in)
+              else deltaSourceShortName(parent).map(_ -> in)
+            if (outputs.size != expressions.size || outputs.distinct.size != outputs.size) Nil
+            else
+              outputs.zip(expressions).flatMap {
+                case (out, a: UnresolvedAttribute) if a.nameParts.size == 1 => origin(a.nameParts.head).map(out -> _)
+                case _                                                      => None
+              }
+          }.toMap
+        }
+      )
     }
 
     // Only inner joins of direct relations can safely constrain the entire CTE.
@@ -2374,7 +2403,7 @@ object SparkRefreshRewriter {
     }
 
     ctes.flatMap { cte =>
-      val refs = collectScd2RelationRefs(cte.body).filter(ref => byName.contains(ref.shortName.toLowerCase))
+      val refs = collectScd2RelationRefs(cte.body).filter(ref => byName.contains(lower(ref.shortName)))
       if (refs.size < 2 || !"(?is)\\bINNER\\s+JOIN\\b".r.findFirstIn(cte.body).isDefined) Seq.empty
       else {
         def relationFor(alias: Option[String], column: String): Option[Scd2RelationRef] = {
@@ -2388,7 +2417,7 @@ object SparkRefreshRewriter {
             else
               refs.filter { ref =>
                 byName
-                  .get(ref.shortName.toLowerCase)
+                  .get(lower(ref.shortName))
                   .exists(parsedCteColumns(_).exists(_.equalsIgnoreCase(column)))
               }
           candidates.distinct match {
@@ -2409,27 +2438,20 @@ object SparkRefreshRewriter {
               (rightAlias, rightCol, rightCast) <- columnRef(equality.right)
               left                              <- relationFor(leftAlias, leftCol)
               right                             <- relationFor(rightAlias, rightCol)
-              leftOrigin                        <- origin(left.shortName)
-              rightOrigin                       <- origin(right.shortName)
-              site <- (leftOrigin, rightOrigin) match {
-                case (base, delta) if !base.isDelta && delta.isDelta =>
-                  Some(
-                    RegularNtermPruneSite(
-                      cte.name,
-                      equality.left.sql,
-                      RegularNtermKeyRequest(delta.shortName, rightCol, rightCast)
-                    )
-                  )
-                case (delta, base) if delta.isDelta && !base.isDelta =>
-                  Some(
-                    RegularNtermPruneSite(
-                      cte.name,
-                      equality.right.sql,
-                      RegularNtermKeyRequest(delta.shortName, leftCol, leftCast)
-                    )
-                  )
-                case _ => None
-              }
+              // The equality bounds the other side's column by the change
+              // feed's keys whatever that side is: a stored relation, or a
+              // join of stored relations whose own join then starts from
+              // the few rows that can match.
+              site <-
+                if (readsStoredRows(left.shortName))
+                  columnOrigins(right.shortName).get(rightCol).map { case (table, field) =>
+                    RegularNtermPruneSite(cte.name, equality.left.sql, RegularNtermKeyRequest(table, field, rightCast))
+                  }
+                else if (readsStoredRows(right.shortName))
+                  columnOrigins(left.shortName).get(leftCol).map { case (table, field) =>
+                    RegularNtermPruneSite(cte.name, equality.right.sql, RegularNtermKeyRequest(table, field, leftCast))
+                  }
+                else None
             } yield site
           }
           .toVector

@@ -17,6 +17,8 @@ import scala.collection.mutable.ArrayBuffer
 abstract class InsertOnlyTelemetryScenarios extends IvmParitySpecBase("insert-only-telemetry") {
   self: org.openivm.spark.parity.base.IvmParityMode =>
 
+  override protected def compiledProgramOnly: Boolean = true
+
   private final class BufferingAppender(name: String)
       extends AbstractAppender(
         name,

@@ -16,6 +16,15 @@ import scala.util.control.NonFatal
 
 object SparkSessionAccess {
 
+  /** One key of the live SparkContext configuration. `SparkContext.getConf`
+    * copies every entry on each call; per-shard state paths read a few keys.
+    */
+  def contextConfOption(spark: SparkSession, key: String): Option[String] =
+    spark.sparkContext.conf.getOption(key)
+
+  def contextConfBoolean(spark: SparkSession, key: String, default: Boolean): Boolean =
+    spark.sparkContext.conf.getBoolean(key, default)
+
   /** Returns a cloned SparkSession that shares this one's SparkContext and
     * table cache while copying its SQLConf, registered temp views, UDFs,
     * and session-state catalog. Already inherited namespace state is not

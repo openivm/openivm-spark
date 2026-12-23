@@ -1,6 +1,5 @@
 package org.openivm.spark.parity
 
-import org.openivm.spark.commands.CommandConcurrencyInjection
 import org.openivm.spark.common.{
   BatchVerdict,
   CdfWatermarkCatalog,
@@ -15,6 +14,7 @@ import org.openivm.spark.common.{
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class WindowSinglePassReplaceCdfSpec extends IvmParitySpecBase("window-single-pass-replace") with CdfMode {
+  override protected def compiledProgramOnly: Boolean = true
 
   override protected def extraSparkConf: Map[String, String] =
     Map(
@@ -219,6 +219,9 @@ class WindowSinglePassReplaceCdfSpec extends IvmParitySpecBase("window-single-pa
         val targetId = spark.sessionState.sqlParser.parseTableIdentifier(target)
         MvCatalog.lookup(spark, targetId).get.refreshType shouldBe RefreshTypeCode.WindowPartition
         val parentPath = mvDataLocation(parent).replace("`", "``")
+        val parentId   = spark.sessionState.sqlParser.parseTableIdentifier(parent)
+        val saved      = MvCatalog.lookup(spark, parentId).get
+        saved.lastVersion shouldBe 0L
         mvDataVersion(parent) shouldBe 0L
         sql(s"UPDATE delta.`$parentPath` SET item_value = CAST('-0.0' AS DOUBLE) WHERE id = 1")
         mvDataVersion(parent) shouldBe 1L
@@ -230,10 +233,16 @@ class WindowSinglePassReplaceCdfSpec extends IvmParitySpecBase("window-single-pa
           .toSet
         signed shouldBe Set("update_preimage" -> "0.0", "update_postimage" -> "-0.0")
         sql(query).filter("id = 1").select("observed_zero").head().getString(0) shouldBe "-0.0"
-        // No parent refresh writes this signed zero, so the fixture commits it outside OpenIVM. A consumer refuses
-        // such an unacknowledged upstream commit; read it as releases without that check did.
+        val before = mvDataVersion(target)
+        val cursor = CdfWatermarkCatalog.get(spark, target, parent)
         intercept[IllegalStateException](refreshMv(target)).getMessage should include("does not acknowledge")
-        CommandConcurrencyInjection.withLegacyUpstreamReads(refreshMv(target))
+        mvDataVersion(target) shouldBe before
+        CdfWatermarkCatalog.get(spark, target, parent) shouldBe cursor
+
+        // The direct backing-table update above did not publish the parent.
+        // Publish the exact signed-zero commit before testing downstream propagation.
+        acknowledgeTarget(parent)
+        refreshMv(target)
         assertMvCorrect(target, query)
         CdfWatermarkCatalog.get(spark, target, parent) shouldBe Some(1L)
         refreshMv(child)

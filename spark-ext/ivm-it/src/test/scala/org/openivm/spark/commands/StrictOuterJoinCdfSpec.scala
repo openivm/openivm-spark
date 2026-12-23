@@ -1,5 +1,10 @@
 package org.openivm.spark.commands
 
+import org.apache.spark.OpenIvmCostCountBus
+import org.apache.spark.sql.catalyst.plans.LeftOuter
+import org.apache.spark.sql.catalyst.plans.logical.{Deduplicate, Distinct, Join}
+import org.apache.spark.sql.execution.QueryExecution
+import org.apache.spark.sql.util.QueryExecutionListener
 import org.openivm.spark.common.{
   CdfWatermarkCatalog,
   ChangeWatermark,
@@ -56,6 +61,71 @@ class StrictOuterJoinCdfSpec extends IvmParitySpecBase("strict-outer-join") with
     }
   }
 
+  it("appends disjoint tuples but retracts a previously unmatched composite lookup") {
+    val setting = "spark.sql.shuffle.partitions"
+    val initial = spark.conf.get(setting)
+    spark.conf.set(setting, "2")
+    try {
+      val view = "sjo_tuples"
+      sql("CREATE TABLE sjo_snap_events (id STRING, ts TIMESTAMP, site INT) USING DELTA")
+      sql("INSERT INTO sjo_snap_events VALUES ('a','2024-01-01',2),('b','2024-01-02',3)")
+      sql("CREATE TABLE sjo_snap_phones (id STRING, ts TIMESTAMP, phone STRING) USING DELTA")
+      sql("CREATE TABLE sjo_snap_names (id STRING, ts TIMESTAMP, name STRING) USING DELTA")
+      val body = """SELECT e.id, e.ts AS stamp, e.site, p.phone, n.name
+                   |FROM sjo_snap_events e
+                   |LEFT JOIN sjo_snap_phones p ON e.id=p.id AND e.ts=p.ts
+                   |LEFT JOIN sjo_snap_names n ON n.ts=e.ts AND n.id=e.id""".stripMargin
+      sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
+      def check(append: Boolean, deleted: Long): Unit = {
+        val before = mvDataVersion(view)
+        val row    = guarded(view)
+        row.getAs[String]("reason") shouldBe "left_join_affected_keys"
+        val steps = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == row.getAs[String]("refresh_id"))
+        steps.exists(_.stepName == "slice_append") shouldBe append
+        val changes = changesAfter(view, before)
+        changes.where("_change_type='delete'").count() shouldBe deleted
+        changes.where("id='b' AND stamp=TIMESTAMP '2024-01-02'").count() shouldBe 0L
+        assertMvCorrect(view, body)
+      }
+      // Each component is present, but neither complete tuple exists.
+      sql("INSERT INTO sjo_snap_events VALUES ('a','2024-01-02',8),('b','2024-01-01',4)")
+      sql("INSERT INTO sjo_snap_names VALUES ('a','2024-01-02','first'),('a','2024-01-02','second')")
+      check(append = true, deleted = 0L)
+      // Only inserts on the source can still replace the old null-extended row.
+      sql("INSERT INTO sjo_snap_phones VALUES ('a','2024-01-01','new')")
+      check(append = false, deleted = 1L)
+    } finally spark.conf.set(setting, initial)
+  }
+
+  it("uses the composite key while a parent lookup can still affect multiple snapshots") {
+    val view = "sjo_parent_resolution"
+    sql("CREATE TABLE sjo_reports (id STRING, ts INT, parent INT) USING DELTA")
+    sql("INSERT INTO sjo_reports VALUES ('a',1,7),('a',1,8),('a',2,7),('b',1,9)")
+    sql("CREATE TABLE sjo_parents (id INT, label STRING) USING DELTA")
+    sql("INSERT INTO sjo_parents VALUES (7,'old'),(7,'old'),(8,'other')")
+    sql("CREATE TABLE sjo_skus (id STRING, ts INT, sku STRING) USING DELTA")
+    val body = """SELECT r.id,r.ts,r.parent,p.label,s.sku
+                 |FROM sjo_reports r
+                 |LEFT JOIN (SELECT DISTINCT id,label FROM sjo_parents) p ON p.id=r.parent
+                 |LEFT JOIN sjo_skus s ON r.id=s.id AND s.ts=r.ts""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
+    def check(): Unit = {
+      val start = mvDataVersion(view)
+      val row   = guarded(view)
+      row.getAs[String]("reason") shouldBe "left_join_affected_keys"
+      val steps = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == row.getAs[String]("refresh_id"))
+      steps.exists(_.stepName == "generate_refresh_sql.compile") shouldBe false
+      changesAfter(view, start).where("id='b'").count() shouldBe 0L
+      assertMvCorrect(view, body)
+    }
+    sql("INSERT INTO sjo_skus VALUES ('a',1,'small')")
+    sql("INSERT INTO sjo_parents VALUES (7,'new')")
+    check()
+    sql("UPDATE sjo_parents SET id=8 WHERE id=7 AND label='old'")
+    sql("DELETE FROM sjo_skus WHERE ts=1")
+    check()
+  }
+
   it("retracts and restores null-extended copies on a qualified composite lookup without rewriting siblings") {
     val view = "sjo_enriched"
     sql("CREATE TABLE sjo_facts (k STRING, t TIMESTAMP) USING DELTA")
@@ -94,7 +164,26 @@ class StrictOuterJoinCdfSpec extends IvmParitySpecBase("strict-outer-join") with
     }
 
     sql("INSERT INTO sjo_labels VALUES ('x','2024-01-01','late')")
-    check(2, 2)
+    // The label domain depends only on the fact tuple, not the fan-out of tags and codes.
+    val ownerJoins = scala.collection.mutable.ArrayBuffer.empty[Int]
+    val listener = new QueryExecutionListener {
+      override def onSuccess(name: String, qe: QueryExecution, durationNs: Long): Unit =
+        if (
+          name == "left_join_domain" && qe.analyzed.exists {
+            case _: Distinct | _: Deduplicate => true
+            case _                            => false
+          }
+        )
+          ownerJoins += qe.analyzed.collect { case j: Join if j.joinType == LeftOuter => j }.size
+      override def onFailure(name: String, qe: QueryExecution, error: Exception): Unit = ()
+    }
+    OpenIvmCostCountBus.drain(spark.sparkContext)
+    spark.listenerManager.register(listener)
+    try {
+      check(2, 2)
+      OpenIvmCostCountBus.drain(spark.sparkContext)
+      ownerJoins.toList shouldBe List(0)
+    } finally spark.listenerManager.unregister(listener)
     sql("INSERT INTO sjo_labels VALUES ('x','2024-01-01','late'),(NULL,'2024-01-01','ignored')")
     check(2, 4)
     sql("DELETE FROM sjo_labels WHERE v='late'")
@@ -117,6 +206,63 @@ class StrictOuterJoinCdfSpec extends IvmParitySpecBase("strict-outer-join") with
     guarded(view).getAs[String]("outcome") shouldBe "incremental_executed"
     assertMvCorrect(view, body)
     changesAfter(view, prior).select("_change_type").collect().toSeq.map(_.getString(0)) shouldBe Seq("insert")
+  }
+
+  it("finds changed owners through a shared registry without replaying unrelated fact timestamps") {
+    val view = "sjo_registry"
+    sql("CREATE TABLE sjo_events (ts INT, id INT) USING DELTA")
+    sql("CREATE TABLE sjo_registry_rows (id INT, path STRING, live BOOLEAN) USING DELTA")
+    sql("CREATE TABLE sjo_offers (path STRING, code INT) USING DELTA")
+    sql("CREATE TABLE sjo_terms (code INT, label INT) USING DELTA")
+    sql("INSERT INTO sjo_events VALUES (10,1),(11,1),(12,2),(13,3),(14,4),(15,5),(16,6),(17,1)")
+    sql("INSERT INTO sjo_registry_rows VALUES (1,'a',true),(2,'b',true),(3,'c',true),(4,'d',true),(5,'e',true)")
+    sql("INSERT INTO sjo_offers VALUES ('c',50), ('d',NULL)")
+    sql("INSERT INTO sjo_terms VALUES (0,10),(50,20)")
+    val body = """WITH enriched AS (
+                 |  SELECT f.ts, r.path AS owner, o.code FROM sjo_events f
+                 |  JOIN (SELECT id, path FROM sjo_registry_rows WHERE live) r ON f.id = r.id
+                 |  LEFT JOIN sjo_offers o ON r.path = o.path
+                 |)
+                 |SELECT e.ts, e.owner, t.label FROM enriched e
+                 |LEFT JOIN sjo_terms t ON COALESCE(e.code, 0) = t.code""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
+    val before = mvDataVersion(view)
+
+    sql("DELETE FROM sjo_events WHERE ts = 10")
+    sql("INSERT INTO sjo_events VALUES (18,1)")
+    sql("UPDATE sjo_registry_rows SET path = 'new' WHERE id = 2")
+    sql("INSERT INTO sjo_registry_rows VALUES (6,'f',true)")
+    sql("UPDATE sjo_offers SET code = IF(path = 'd', 50, NULL)")
+    sql("UPDATE sjo_terms SET label = label WHERE code = 0")
+
+    val row = guarded(view)
+    row.getAs[String]("reason") shouldBe "left_join_affected_keys"
+    val scope = RefreshProfileCatalog
+      .scanAll(spark)
+      .find(s => s.refreshId == row.getAs[String]("refresh_id") && s.stepName == "left_join_execution_scope")
+      .get
+    scope.detail should endWith(";changed_keys=7;selected_rows=5")
+    changesAfter(view, before).where("ts IN (11, 15, 17)").count() shouldBe 0L
+    assertMvCorrect(view, body)
+    guarded(view).getAs[String]("outcome") shouldBe "no_pending_deltas"
+  }
+
+  it("retains the domain proof for a constant-projected lookup even when the last lookup has no owner") {
+    val view = "sjo_constant"
+    sql("CREATE TABLE sjo_constant_facts (id INT) USING DELTA")
+    sql("CREATE TABLE sjo_constant_codes (v INT) USING DELTA")
+    sql("CREATE TABLE sjo_constant_labels (id INT, label INT) USING DELTA")
+    sql("INSERT INTO sjo_constant_facts VALUES (1),(2)")
+    sql("INSERT INTO sjo_constant_codes VALUES (3)")
+    val body = """SELECT f.id, a.v, b.label FROM sjo_constant_facts f
+                 |LEFT JOIN (SELECT 1 AS k, v FROM sjo_constant_codes) a ON f.id=a.k
+                 |LEFT JOIN sjo_constant_labels b ON f.id=b.id""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
+    sql("INSERT INTO sjo_constant_labels VALUES (7,3)")
+    def state  = (mvDataVersion(view), metadata(view).changeWatermarks)
+    val before = state
+    intercept[WindowPartitionKeys.Unproven](guarded(view)).getMessage should include("Unsafe window key")
+    state shouldBe before
   }
 
   it("finds owners through both missing and null-valued assignments without selecting unrelated keys") {

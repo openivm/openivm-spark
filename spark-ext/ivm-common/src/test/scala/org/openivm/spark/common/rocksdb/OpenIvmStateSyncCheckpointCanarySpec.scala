@@ -1008,6 +1008,31 @@ class OpenIvmStateSyncCheckpointCanarySpec extends AnyFunSpec with BeforeAndAfte
       finally zip.close()
     }
 
+    it("keeps a disjoint queue sink tracked while its directory is being created") {
+      val fixture = newDir("sink-create-race").toPath
+      val state   = Files.createDirectories(fixture.resolve("state")).toRealPath()
+      val sink    = fixture.resolve("sink")
+      val conf    = new org.apache.hadoop.conf.Configuration()
+      val stop    = new AtomicBoolean(false)
+      val flipper = Future {
+        while (!stop.get()) {
+          Files.createDirectories(sink)
+          Files.deleteIfExists(sink)
+        }
+      }(scala.concurrent.ExecutionContext.global)
+      val rejected = new AtomicInteger()
+      try {
+        val deadline = System.nanoTime() + 2.seconds.toNanos
+        while (System.nanoTime() < deadline)
+          if (!OpenIvmStateBarrier.telemetrySinkDisjoint(sink.toUri.toString, conf, state)) rejected.incrementAndGet()
+      } finally {
+        stop.set(true)
+        Await.ready(flipper, 30.seconds)
+      }
+      rejected.get() shouldBe 0
+      OpenIvmStateBarrier.telemetrySinkDisjoint(state.resolve("queue").toUri.toString, conf, state) shouldBe false
+    }
+
     it("accounts for independent queue writes without a span, profile, or synchronous sink") {
       Seq("disabled", "disjoint", "overlap", "unknown", "missing", "dual-unknown").foreach { arm =>
         val fixture = newDir(s"queue-sink-$arm")

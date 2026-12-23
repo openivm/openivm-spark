@@ -11,6 +11,8 @@ import org.openivm.spark.common.{DeltaTableVersion, MvCatalog, RefreshSqlLogCata
 abstract class AggregateScalarAvgMinMaxScenarios extends IvmParitySpecBase("aggregate-scalar-avg-min-max") {
   self: org.openivm.spark.parity.base.IvmParityMode =>
 
+  override protected def compiledProgramOnly: Boolean = true
+
   override protected def extraSparkConf: Map[String, String] =
     super.extraSparkConf + ("spark.openivm.queryLog.enabled" -> "true")
 

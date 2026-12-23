@@ -19,6 +19,7 @@ import org.openivm.spark.common.{
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class ClusterByRefreshCdfSpec extends IvmParitySpecBase("cluster-by-refresh-cdf") with CdfMode {
+  override protected def compiledProgramOnly: Boolean = true
 
   override protected def extraSparkConf: Map[String, String] =
     Map(

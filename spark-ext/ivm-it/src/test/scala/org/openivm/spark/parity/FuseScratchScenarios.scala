@@ -25,6 +25,8 @@ import org.openivm.spark.common.{ChangeFeedMode, FeatureGate, RefreshSqlLogCatal
 abstract class FuseScratchScenarios extends IvmParitySpecBase("fuse-scratch") {
   self: org.openivm.spark.parity.base.IvmParityMode =>
 
+  override protected def compiledProgramOnly: Boolean = true
+
   override protected def extraSparkConf: Map[String, String] =
     (if (changeFeedMode == ChangeFeedMode.Cdf)
        Map(
