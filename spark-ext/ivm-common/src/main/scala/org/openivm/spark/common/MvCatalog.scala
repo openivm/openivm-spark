@@ -1368,8 +1368,10 @@ object MvCatalog {
     * database the way a managed lakehouse reports it, or qualify a bare name with that current database.
     */
   private[spark] def publishedName(spark: SparkSession, name: TableIdentifier): TableIdentifier =
-    Try(lookup(spark, name)) match {
-      case Success(None) =>
+    // Before the first commit of a Delta catalog no row is stored under any name, and reading one creates the catalog,
+    // which a CREATE that refuses its sources must leave uninitialized.
+    Try(mayInitializeDeltaCatalog(spark) || lookup(spark, name).nonEmpty) match {
+      case Success(false) =>
         val qualified = qualifiedName(spark, name)
         val resolver  = spark.sessionState.conf.resolver
         val others = Try(list(spark)).getOrElse(Nil).filter { meta =>
