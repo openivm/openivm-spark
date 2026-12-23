@@ -51,12 +51,13 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   WithCTE
 }
 import org.apache.spark.sql.execution.command.LeafRunnableCommand
-import org.apache.spark.sql.execution.datasources.LogicalRelation
+import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.functions.{col, count, lit, sum, when}
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.actions.CommitInfo
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
+import org.apache.spark.sql.delta.files.TahoeLogFileIndex
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.types.{
   ArrayType,
@@ -2196,6 +2197,31 @@ private[commands] object MvCommandHelper {
     val paths = relationDeltaPaths(plan)
     if (paths.forall(_.isDefined)) Some(paths.flatten.toSet) else None
   }
+
+  /** Whether `plan` reads the Delta table at `path` without a time-travel pin, in views and subqueries too. A V2
+    * relation whose Delta table is unknown counts as such a read.
+    */
+  private[commands] def readsLiveDeltaPath(plan: LogicalPlan, path: String): Boolean =
+    plan
+      .collectWithSubqueries {
+        case relation: LogicalRelation =>
+          DeltaTableVersion.deltaLogFromPlan(relation).exists(log => normalizeDeltaPath(log.dataPath) == path) &&
+          (relation.relation match {
+            case files: HadoopFsRelation =>
+              files.location match {
+                case index: TahoeLogFileIndex => index.versionToUse.isEmpty
+                case _                        => true
+              }
+            case _ => true
+          })
+        case relation: DataSourceV2Relation =>
+          relation.table match {
+            case delta: DeltaTableV2 =>
+              delta.timeTravelOpt.isEmpty && normalizeDeltaPath(delta.deltaLog.dataPath) == path
+            case _ => true
+          }
+      }
+      .contains(true)
 
   private def relationDeltaPaths(plan: LogicalPlan): Seq[Option[String]] =
     relationDeltaLogs(plan).map(_.map(log => normalizeDeltaPath(log.dataPath)))
@@ -14177,6 +14203,10 @@ case class RefreshMaterializedViewCommand(
                 (meta.refreshType == RefreshTypeCode.AggregateGroup ||
                   meta.refreshType == RefreshTypeCode.AggregateHaving) &&
                   preparedSourceAdvance.isEmpty && signedGroupApply.isEmpty
+              // A projection's snapshot program, such as a FULL OUTER JOIN of a view with a table, deletes the rows
+              // that changed and inserts their recomputed rows the same way.
+              val fuseProjectionWrites =
+                meta.refreshType == RefreshTypeCode.SimpleProjection && preparedSourceAdvance.isEmpty
               val atomicAggregateApply =
                 if (fuseAggregateWrites) {
                   rewrittenSql
@@ -15294,11 +15324,12 @@ case class RefreshMaterializedViewCommand(
                     rejection.foreach(r => profile.appendStep("atomic_group_apply_eligibility", s"rejected=$r", 0L))
                     rejection.isEmpty
                   }
-                  // A consumed aggregate's snapshot program deletes its affected groups and then inserts their
-                  // recomputed rows, which must not read the target that delete changed.
+                  // A snapshot program deletes its affected groups or rows and then inserts their recomputed
+                  // rows, which may read the target only at a pinned version that delete does not change.
                   lazy val aggregateReplacement =
                     if (
-                      fuseAggregateWrites && atomicApply.isEmpty && !atomicAggregateApplied.contains(idx) &&
+                      (fuseAggregateWrites || fuseProjectionWrites) && atomicApply.isEmpty &&
+                      !atomicAggregateApplied.contains(idx) &&
                       sql.trim.toUpperCase(java.util.Locale.ROOT).endsWith("WHEN MATCHED THEN DELETE")
                     )
                       rewritten.statements
@@ -15307,8 +15338,7 @@ case class RefreshMaterializedViewCommand(
                         .filter { insert =>
                           Try(spark.sessionState.sqlParser.parsePlan(insert)).toOption.exists {
                             case write: InsertIntoStatement =>
-                              readDeltaPaths(spark.sessionState.executePlan(write.query).analyzed)
-                                .exists(paths => !paths.contains(target))
+                              !readsLiveDeltaPath(spark.sessionState.executePlan(write.query).analyzed, target)
                             case _ => false
                           }
                         }

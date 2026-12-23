@@ -473,7 +473,9 @@ refresh, never between (#331). The bag program uses
 `SparkRefreshRewriter.fuseSimpleProjectionApply`. Every other pair, including
 the outer-join key replacement, uses `SparkRefreshRewriter.fuseKeyedReplacement`.
 Delete markers carry the keys the delete's `ON` clause reads, and insert rows
-never match. A pair whose insert reads the live target keeps both statements.
+never match. A pair whose insert reads the live target keeps both statements;
+one that reads it only at a pinned version still fuses, as the snapshot program
+of a `FULL OUTER JOIN` of a view with a table does.
 Each stored row matches one marker at most: with the change data feed on, Delta
 accepts several matches for an unconditional delete and drops duplicate deletes
 by row indexes that an inserted row can share with a copied one. The markers are
