@@ -2,8 +2,9 @@ package org.openivm.spark.common
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.hadoop.fs.Path
-import org.apache.spark.sql.{DataFrame, Row, SparkSession}
-import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
+import org.apache.spark.sql.{Column, DataFrame, Row, SparkSession}
+import org.apache.spark.sql.catalyst.expressions.Cast
+import org.apache.spark.sql.delta.{DeltaColumnMapping, DeltaLog, NoMapping, Snapshot}
 import org.apache.spark.sql.delta.actions.{
   Action,
   AddCDCFile,
@@ -16,6 +17,7 @@ import org.apache.spark.sql.delta.actions.{
   SetTransaction
 }
 import org.apache.spark.sql.functions.{col, lit, raise_error, when}
+import org.apache.spark.sql.types.{StructField, StructType}
 
 import java.net.URI
 import java.sql.Timestamp
@@ -97,7 +99,9 @@ object DeltaSourceChanges {
       val skipped: Vector[(Long, Long)],
       val maintenance: Vector[(Long, Long)],
       val overwrites: Vector[Overwrite],
-      readColumns: Option[Set[String]]
+      readColumns: Option[Set[String]],
+      baseMetadata: Metadata,
+      metadataChanges: Vector[(Long, Metadata)]
   ) {
     val insertOnly: Boolean = overwrites.isEmpty && changes.nonEmpty && changes.forall(_.insertOnly)
     private[spark] def retiresOriginalFiles: Boolean = firstRetirement.nonEmpty
@@ -133,32 +137,35 @@ object DeltaSourceChanges {
         if (drift.nonEmpty) throw new ReadContractChange(log.dataPath.toString, live.version, drift)
         val rows = ranges(changes.map(_.version))
           .map { case (first, last) =>
+            // Under column mapping Delta reads a range with the schema it ends at, which an unread column added,
+            // renamed or dropped later in the interval no longer matches (#320). Read such a range with that schema.
+            val own     = schemaAt(last)
+            lazy val at = if (sameColumns(own)) snapshot else log.getSnapshotAt(last)
             // Ordinary subscriptions, retained appends and intercept stages must match earlier DeltaCDFRelation images.
             val frame =
-              if (byteExact)
-                CollectedChangeFeed.changes(
-                  spark,
-                  snapshot,
-                  first,
-                  last,
-                  snapshot.schema.fieldNames.toSeq ++ FeedColumns
-                )
-              else if (collected)
-                CollectedChangeFeed.read(spark, log.dataPath.toString, first, log.getSnapshotAt(last))
-              else
-                spark.read
-                  .format("delta")
-                  .option("readChangeFeed", "true")
-                  .option("startingVersion", first.toString)
-                  .option("endingVersion", last.toString)
-                  .option("ignoreMissingFiles", "false")
-                  .option("ignoreCorruptFiles", "false")
-                  .load(log.dataPath.toString)
+              try {
+                if (byteExact)
+                  CollectedChangeFeed.changes(spark, at, first, last, at.schema.fieldNames.toSeq ++ FeedColumns)
+                else if (collected)
+                  CollectedChangeFeed.read(spark, log.dataPath.toString, first, log.getSnapshotAt(last))
+                else
+                  spark.read
+                    .format("delta")
+                    .option("readChangeFeed", "true")
+                    .option("startingVersion", first.toString)
+                    .option("endingVersion", last.toString)
+                    .option("ignoreMissingFiles", "false")
+                    .option("ignoreCorruptFiles", "false")
+                    .load(log.dataPath.toString)
+              } catch {
+                case unreadable: CollectedChangeFeed.IncompatibleSchema =>
+                  throw new ReadContractChange(log.dataPath.toString, last, Seq(unreadable.getMessage))
+              }
             val valid = col(ChangeType).isin("insert", "delete", "update_preimage", "update_postimage") &&
               col(Version).between(first, last) && col(TimestampColumn).isNotNull
             frame
               .filter(when(valid, lit(true)).otherwise(raise_error(lit(s"Invalid Delta CDF row in [$first,$last]"))))
-              .select((dataColumns(snapshot) ++ FeedColumns.map(col)): _*)
+              .select((projected(frame, own, first, last) ++ FeedColumns.map(col)): _*)
           }
           .reduce(_.union(_))
         // Without explicit CDC files, CDF can report copied target rows on both sides of an insert-only MERGE.
@@ -175,6 +182,54 @@ object DeltaSourceChanges {
         }
       } else changes.map(readFiles(log, snapshot, _)).reduce(_.union(_))
     }
+
+    // The schema the accepted commits up to `version` wrote with.
+    private def schemaAt(version: Long): StructType =
+      metadataChanges.takeWhile(_._1 <= version).lastOption.fold(baseMetadata)(_._2).schema
+
+    // A comment changes no column a change feed reads.
+    private def sameColumns(schema: StructType): Boolean =
+      SourceColumns.withoutComments(schema) == SourceColumns.withoutComments(snapshot.schema)
+
+    /** The end snapshot's data columns from `frame`, a change feed of [first, last] read with schema `own` (#320).
+      * Column mapping identifies a column renamed after `last`. A column added after it reads as NULL, as Delta reads
+      * it in every row written before it existed, and so does an unread one whose type changed beyond an up-cast.
+      */
+    private def projected(frame: DataFrame, own: StructType, first: Long, last: Long): Seq[Column] =
+      if (sameColumns(own)) dataColumns(snapshot)
+      else {
+        val available = frame.columns.toSet
+        val mapped    = snapshot.metadata.columnMappingMode != NoMapping
+        def identity(field: StructField): Option[(Long, String)] =
+          if (DeltaColumnMapping.hasColumnId(field) && DeltaColumnMapping.hasPhysicalName(field))
+            Some(DeltaColumnMapping.getColumnId(field).toLong -> DeltaColumnMapping.getPhysicalName(field))
+          else None
+        def unreadable(detail: String): Nothing =
+          throw new ReadContractChange(log.dataPath.toString, last, Seq(s"change data of [$first,$last] $detail"))
+        snapshot.schema.fields.toSeq.map { field =>
+          val counterpart =
+            if (!mapped) own.fields.find(_.name == field.name)
+            else
+              identity(field).flatMap(id => own.fields.find(identity(_).contains(id))).orElse {
+                if (identity(field).isEmpty) unreadable(s"cannot map column `${field.name}` by column-mapping identity")
+                None
+              }
+          def isRead = readColumns.forall(_.contains(field.name))
+          counterpart match {
+            case None => lit(null).cast(field.dataType).as(field.name)
+            case Some(source) if !available(source.name) =>
+              unreadable(s"lacks column `${source.name}` of its schema")
+            case Some(source) if source.dataType == field.dataType => dataColumn(source.name).as(field.name)
+            case Some(source) if Cast.canUpCast(source.dataType, field.dataType) =>
+              dataColumn(source.name).cast(field.dataType).as(field.name)
+            case Some(_) if !isRead => lit(null).cast(field.dataType).as(field.name)
+            case Some(source) =>
+              unreadable(
+                s"types column `${source.name}` ${source.dataType.simpleString}, not ${field.dataType.simpleString}"
+              )
+          }
+        }
+      }
   }
 
   /** Plans the interval for a reader of the columns in `readColumns`, or of every column when it is `None`. A
@@ -349,7 +404,9 @@ object DeltaSourceChanges {
       ranges(skipped.result()),
       ranges(maintenance.result()),
       overwrites.result(),
-      readColumns
+      readColumns,
+      base.metadata,
+      commits.flatMap { case (version, entries) => entries.collectFirst { case m: Metadata => version -> m } }
     )
   }
 
@@ -464,7 +521,11 @@ object DeltaSourceChanges {
     if (before == after) Vector.empty else Vector(s"protocol: ${show(before)} -> ${show(after)}")
   }
 
-  private def contractChanges(
+  /** Every difference in one commit's `actions`, against the `protocol` and metadata `previous` in effect before it,
+    * that can change the rows a reader of the `readColumns` columns reads. Empty when the commit repeats them up to
+    * read-neutral or non-Delta properties and column comments, as a `RESTORE` to a version with the same contract does.
+    */
+  private[spark] def contractChanges(
       protocol: Protocol,
       previous: Metadata,
       actions: Seq[Action],
@@ -691,8 +752,9 @@ object DeltaSourceChanges {
     }
   }
 
-  private def dataColumns(snapshot: Snapshot) =
-    snapshot.schema.fieldNames.toVector.map(name => col(s"`${name.replace("`", "``")}`"))
+  private def dataColumns(snapshot: Snapshot) = snapshot.schema.fieldNames.toVector.map(dataColumn)
+
+  private def dataColumn(name: String): Column = col(s"`${name.replace("`", "``")}`")
 
   private def stamp(rows: DataFrame, kind: String, timestamp: Timestamp, version: Long): DataFrame =
     rows.withColumn(ChangeType, lit(kind)).withColumn(TimestampColumn, lit(timestamp)).withColumn(Version, lit(version))

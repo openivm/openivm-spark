@@ -427,7 +427,8 @@ private[commands] object ClockedCdf {
           !cut.known && prior.properties
             .get(CdfCreateSnapshots.Property) != meta.properties.get(CdfCreateSnapshots.Property)
         ) {
-          verifyBaseline(spark, spark.sql(meta.querySql).queryExecution.analyzed, last, prior, head, meta.lastVersion)
+          // The head keeps the recorded rows (proven above); log cleanup may have removed their version (#315).
+          verifyBaseline(spark, spark.sql(meta.querySql).queryExecution.analyzed, last, prior, head, head.version)
           cut.remember(meta.lastVersion)
         }
       }

@@ -1,0 +1,58 @@
+package org.openivm.spark.commands
+
+import java.lang.reflect.{InvocationHandler, InvocationTargetException, Method, Proxy}
+import java.util.concurrent.ConcurrentHashMap
+
+import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.catalog.{
+  CatalogDatabase,
+  CatalogTable,
+  ExternalCatalog,
+  ExternalCatalogWithListener
+}
+
+/** Test only. Keeps the entries of a schema the way a Fabric lakehouse does (#321): under an internal database, an
+  * encoding of workspace, lakehouse and schema, which the schema's own name resolves to. Every table, view and
+  * relation then reports the internal database, while a statement, and so the catalog row of a materialized view it
+  * creates, spells the schema's name. Call [[FabricLakehouseCatalog.alias]] before the schema is created.
+  */
+object FabricLakehouseCatalog {
+
+  private final class Aliasing(delegate: ExternalCatalog) extends InvocationHandler {
+    val internal = new ConcurrentHashMap[String, String]()
+
+    private def resolve(arg: AnyRef): AnyRef = arg match {
+      case name: String => Option(internal.get(name)).getOrElse(name)
+      case table: CatalogTable =>
+        table.identifier.database.flatMap(db => Option(internal.get(db))).fold[AnyRef](table) { db =>
+          table.copy(identifier = table.identifier.copy(database = Some(db)))
+        }
+      case database: CatalogDatabase =>
+        Option(internal.get(database.name)).fold[AnyRef](database)(name => database.copy(name = name))
+      case other => other
+    }
+
+    override def invoke(proxy: AnyRef, method: Method, args: Array[AnyRef]): AnyRef =
+      try method.invoke(delegate, Option(args).fold(Array.empty[AnyRef])(_.map(resolve)): _*)
+      catch { case e: InvocationTargetException => throw e.getCause }
+  }
+
+  /** Keeps `schema`'s entries under `internal` from now on. */
+  def alias(spark: SparkSession, schema: String, internal: String): Unit = synchronized {
+    val listener = spark.sharedState.externalCatalog
+    val field    = classOf[ExternalCatalogWithListener].getDeclaredField("delegate")
+    field.setAccessible(true)
+    val handler = field.get(listener) match {
+      case installed if Proxy.isProxyClass(installed.getClass) =>
+        Proxy.getInvocationHandler(installed).asInstanceOf[Aliasing]
+      case delegate: ExternalCatalog =>
+        val aliasing = new Aliasing(delegate)
+        field.set(
+          listener,
+          Proxy.newProxyInstance(classOf[ExternalCatalog].getClassLoader, Array(classOf[ExternalCatalog]), aliasing)
+        )
+        aliasing
+    }
+    handler.internal.put(schema, internal)
+  }
+}

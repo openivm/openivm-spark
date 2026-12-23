@@ -148,7 +148,14 @@ private[commands] object ExactTextCdf {
       inputs(batch.baseTable)
     }
 
-    def verifyBatches(spark: SparkSession, query: LogicalPlan, view: String, batches: Seq[CdfChangeBatch]): Unit = {
+    /** @param targetVersion a version of the target with the rows of its recorded version, such as the proven head */
+    def verifyBatches(
+        spark: SparkSession,
+        query: LogicalPlan,
+        view: String,
+        batches: Seq[CdfChangeBatch],
+        targetVersion: Long = meta.lastVersion
+    ): Unit = {
       val changed = batches.map(b => source(b).name -> b.startVersionExclusive).toMap
       require(changed.size == batches.size, "Duplicate CDF text input range")
       // A quiet input has no batch. Its collected end must still equal its effective starting cursor.
@@ -167,7 +174,7 @@ private[commands] object ExactTextCdf {
           "CDF text input does not match the collected watermark"
         )
       }
-      verify(spark, query, meta.lastVersion, quiet ++ changed)
+      verify(spark, query, targetVersion, quiet ++ changed)
     }
 
     def verify(spark: SparkSession, query: LogicalPlan, targetVersion: Long, versions: Map[String, Long]): Unit = {

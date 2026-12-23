@@ -389,7 +389,7 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
     // A group depends only on the columns the query reads, by name and physical identity, and not on comments (#297).
     // A read column dropped and added again under its name keeps its structure but not its values.
     lazy val read = SourceReadColumns.of(query)
-    def identity(s: Source): String =
+    def identity(s: Source, read: Map[String, Set[String]]): String =
       SourceColumns
         .readOnly(
           SourceColumns.withIdentityOnly(
@@ -401,7 +401,7 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
     def keyNames(input: Input, keys: Vector[Key]): String =
       keys.map(k => s"${input.source.schema(k.position).name}${if (k.plusOne) "+1" else ""}").mkString("[", ",", "]")
     def sign(versions: Seq[String], groups: Seq[String]): String = hash(settings + versions.mkString + groups.mkString)
-    def digest(before: Boolean): String = {
+    def signed(read: Map[String, Set[String]], before: Boolean): String = {
       val versions = snapshots.sources.sortBy(_.name).map { s =>
         val version = if (before) bySource.get(s.name).map(_.startVersionExclusive).getOrElse(s.version) else s.version
         Seq(
@@ -409,7 +409,7 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
           s.dataPath,
           s.tableId,
           SourceColumns.withoutComments(SourceColumns.readOnly(s.schema, read.get(s.name))).json,
-          identity(s),
+          identity(s, read),
           version.toString,
           MvProjectionSource.outputNames(spark, s.name).toString
         ).map(hash).mkString
@@ -419,6 +419,9 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
       }
       sign(versions, groups)
     }
+    def digest(before: Boolean): String = signed(read, before)
+    // An engine before #319 signed every column a `SELECT *` in a CTE or a subquery brings in.
+    def referenced: String = signed(SourceReadColumns.referenced(query), before = true)
     // The signature a generation stamped before #297: every column, with comments, and key positions, as the
     // sources were when it was stamped.
     def legacy: Option[String] = scala.util.Try {
@@ -445,7 +448,9 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
       sign(versions, groups)
     }.toOption
     val old = previous.map(v =>
-      decode(v).filter(g => g.signature == digest(true) || legacy.contains(g.signature)).getOrElse(return None)
+      decode(v)
+        .filter(g => g.signature == digest(true) || g.signature == referenced || legacy.contains(g.signature))
+        .getOrElse(return None)
     )
     val prior = old.map(_.read(spark, location))
     def extract(data: DataFrame, i: Int): DataFrame =

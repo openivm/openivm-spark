@@ -34,6 +34,47 @@ private[commands] object DeltaInputs {
     initCause(cause)
   }
 
+  /** The change data feed of a `cdf` input is off, so no refresh can read its changes. */
+  private final class ChangeFeedDisabled(message: String) extends IllegalStateException(message)
+
+  /** The commit at `version` changed an input's change data feed. No change data covers what was written while it
+    * was off, so only a rebuild from the inputs' current snapshots can follow it.
+    */
+  private final class ChangeFeedGap(version: Long)
+      extends IllegalStateException(
+        s"its change data feed changed at version $version, and no change data covers the commits made while it was off"
+      )
+
+  // Whether the commit at `version` turned the change data feed of `log` off or on. History it cannot read is not.
+  private def changeFeedToggled(log: DeltaLog, version: Long): Boolean = {
+    def enabled(metadata: org.apache.spark.sql.delta.actions.Metadata): Boolean =
+      metadata.configuration.get("delta.enableChangeDataFeed").exists(_.trim.equalsIgnoreCase("true"))
+    version > 0L && Try {
+      val (at, actions) = log.getChanges(version, failOnDataLoss = true).next()
+      val before        = enabled(log.getSnapshotAt(version - 1L).metadata)
+      at == version && actions.exists {
+        case metadata: org.apache.spark.sql.delta.actions.Metadata => enabled(metadata) != before
+        case _                                                     => false
+      }
+    }.getOrElse(false)
+  }
+
+  /** History of an input that Delta's log cleanup removed while the view still needed it (#313). */
+  private final class CleanedInputHistory(read: Long, earliest: Long, cause: Throwable)
+      extends FileNotFoundException(
+        s"Delta's log cleanup removed the input's commits before version $earliest, but the view last read " +
+          s"version $read"
+      ) {
+    initCause(cause)
+  }
+
+  // Name the removed history, not Delta's streaming advice about checkpoint locations and failOnDataLoss.
+  private def cleanedHistory(log: DeltaLog, read: Long, cause: Throwable): Throwable =
+    Try(log.getChanges(0L, failOnDataLoss = false).map(_._1).take(1).toList).toOption.flatMap(_.headOption) match {
+      case Some(earliest) if earliest > read => new CleanedInputHistory(read, earliest, cause)
+      case _                                 => cause
+    }
+
   private final case class MissingHistory(
       view: String,
       source: String,
@@ -44,8 +85,13 @@ private[commands] object DeltaInputs {
   ) extends RuntimeException(cause) {
     private val detail = Option(cause.getMessage).getOrElse(cause.toString)
     private val remedy =
-      if (CdfChangeAvailability.isRetentionRefusal(detail))
+      if (cause.isInstanceOf[ChangeFeedGap])
+        s"Where AUTO cannot rebuild it, DROP MATERIALIZED VIEW $view and CREATE it again."
+      else if (CdfChangeAvailability.isRetentionRefusal(detail))
         "Raise the input's delta.deletedFileRetentionDuration above the interval between refreshes and retry."
+      else if (cause.isInstanceOf[CleanedInputHistory])
+        "Raise the input's delta.logRetentionDuration above the interval between refreshes so that log cleanup " +
+          "keeps the history a refresh reads."
       else "Restore the required Delta history and retry."
     def failure(recovery: String): FileNotFoundException = new MissingDeltaInputHistoryException(
       s"Delta input history is unavailable for materialized view '$view', input '$source', mode '$mode', " +
@@ -317,9 +363,13 @@ private[commands] object DeltaInputs {
     }
   }
 
-  private def rulesFor(query: LogicalPlan, entries: Seq[JsonNode]): Map[String, Rule] = {
+  // `read` holds the input columns the view recorded it reads, which its subscription identity covers.
+  private def rulesFor(
+      query: LogicalPlan,
+      entries: Seq[JsonNode],
+      read: Map[String, Set[String]]
+  ): Map[String, Rule] = {
     lazy val retained = projections(query)
-    val read          = SourceReadColumns.of(query)
     entries.map { node =>
       val name = node.get("name").asText()
       require(node.path("skip_change_commits").isBoolean && node.path("managed").isBoolean)
@@ -406,10 +456,11 @@ private[commands] object DeltaInputs {
       cut: Captured,
       nodes: Seq[JsonNode],
       winner: Option[String],
-      provenExact: Boolean = false
+      provenExact: Boolean,
+      read: Map[String, Set[String]]
   ): Seq[Point] = {
     val byName = nodes.map(n => n.get("name").asText() -> n).toMap
-    val rules  = rulesFor(query, nodes)
+    val rules  = rulesFor(query, nodes, read)
     require(
       nodes.size == byName.size && byName.keySet == cut.versions.keySet && cut.sources.forall(_.tracked),
       "Delta input vector does not cover the defining query"
@@ -442,7 +493,7 @@ private[commands] object DeltaInputs {
           .plan(spark, expanded(query), meta.sourceTables)
           .flatMap(LatestDistinctSnapshot.textSource)
       else None
-    val points = vector(spark, view, query, cut, nodes, winner)
+    val points = vector(spark, view, query, cut, nodes, winner, provenExact = false, recordedReads(meta, query))
     val rules  = points.map(p => p.name -> p.rule).toMap
     val scope  = DeltaInputPlan.batch(spark, meta.name, meta.querySql, query, cut, rules, Some(meta.properties))
     require(meta.properties.get(MvMetadata.DefinitionIdentityKey).contains(scope.digest), "Replay input scope changed")
@@ -498,7 +549,7 @@ private[commands] object DeltaInputs {
   def currentScope(spark: SparkSession, meta: MvMetadata, query: LogicalPlan, cut: Captured): DeltaInputPlan.Scope = {
     requireLiveInputs(query)
     val state = readCut(meta.properties(Property))
-    val rules = rulesFor(query, state.get("sources").elements().asScala.toVector)
+    val rules = rulesFor(query, state.get("sources").elements().asScala.toVector, recordedReads(meta, query))
     val scope = DeltaInputPlan.batch(spark, meta.name, meta.querySql, query, cut, rules, Some(meta.properties))
     if (state.path("definition").asText() != scope.digest) requireReadContracts(spark, state, cut, rules)
     require(
@@ -531,10 +582,17 @@ private[commands] object DeltaInputs {
       }
     }
 
+  /** The input columns `meta` recorded its query reads, which its subscription identity covers: those an engine
+    * before #319 recorded include every column a `SELECT *` brought in. Else the columns `query` reads.
+    */
+  private[commands] def recordedReads(meta: MvMetadata, query: LogicalPlan): Map[String, Set[String]] =
+    SourceReadColumns.recordedOr(meta, query)
+
   def recorded(
       spark: SparkSession,
       view: String,
       query: LogicalPlan,
+      read: Map[String, Set[String]],
       captured: Captured,
       encoded: String,
       digest: String,
@@ -542,13 +600,14 @@ private[commands] object DeltaInputs {
       proveRetained: Boolean = false,
       provenExact: Boolean = false
   ): Captured =
-    validateRecorded(spark, view, query, captured, encoded, digest, winner, proveRetained, provenExact)()
+    validateRecorded(spark, view, query, read, captured, encoded, digest, winner, proveRetained, provenExact)()
 
   // Validate the vector eagerly. Only a committed cut owns the retained segments it references.
   def validateRecorded(
       spark: SparkSession,
       view: String,
       query: LogicalPlan,
+      read: Map[String, Set[String]],
       captured: Captured,
       encoded: String,
       digest: String,
@@ -565,7 +624,7 @@ private[commands] object DeltaInputs {
       CdfChangeBatch(source.name, version, source.version)
     }
     val cut    = captured.before(intervals)
-    val points = vector(spark, view, query, cut, entries, winner, provenExact)
+    val points = vector(spark, view, query, cut, entries, winner, provenExact, read)
     require(state.get("definition").asText() == digest, "Recovered Delta input definition changed")
     () =>
       cut
@@ -600,6 +659,41 @@ private[commands] object DeltaInputs {
       recoveryReason: Option[String] = None
   )
 
+  /** Why rebuilding from the captured input snapshots would not reproduce this subscription, if it would not. */
+  private[commands] def rebuildRefusal(
+      spark: SparkSession,
+      meta: MvMetadata,
+      target: Snapshot,
+      query: LogicalPlan,
+      captured: Captured,
+      program: ClockedCdf.Program,
+      winner: Option[String],
+      checkWinner: Option[Captured => Unit],
+      provenExact: Boolean,
+      superseded: Option[String] = None
+  ): Option[String] = {
+    val view = MvCommandHelper.metaName(meta.name)
+    val rules = rulesFor(
+      query,
+      readCut(meta.properties(Property)).get("sources").elements().asScala.toVector,
+      recordedReads(meta, query)
+    )
+    if (program.usesRanges) Some("the refresh plan has range state")
+    else if (winner.nonEmpty || checkWinner.nonEmpty || provenExact)
+      Some("the refresh requires winner or exact-input proofs")
+    else if (!captured.sources.forall(_.tracked)) Some("an input is not tracked")
+    else if (rules.values.exists(_.policy.skip)) Some("an input uses skipChangeCommits=true")
+    else if (rules.values.exists(_.managed)) Some("an input is managed")
+    else if (
+      RetainedDeltaRows
+        .pending(spark, view)
+        .exists(intent =>
+          !superseded.contains(intent) && !DeltaInputRefresh.unwrittenPriorIntent(meta, target, program, intent)
+        )
+    ) Some("a retained-state write is pending")
+    else None
+  }
+
   private def rebuildFromCurrentSnapshots(
       spark: SparkSession,
       meta: MvMetadata,
@@ -613,23 +707,13 @@ private[commands] object DeltaInputs {
       program: ClockedCdf.Program,
       winner: Option[String],
       checkWinner: Option[Captured => Unit],
-      provenExact: Boolean
+      provenExact: Boolean,
+      superseded: Option[String] = None
   ): Either[String, Cut] = {
     val view  = MvCommandHelper.metaName(meta.name)
-    val rules = rulesFor(query, entries)
+    val rules = rulesFor(query, entries, recordedReads(meta, query))
     val unsupported =
-      if (program.usesRanges) Some("the refresh plan has range state")
-      else if (winner.nonEmpty || checkWinner.nonEmpty || provenExact)
-        Some("the refresh requires winner or exact-input proofs")
-      else if (!captured.sources.forall(_.tracked)) Some("an input is not tracked")
-      else if (rules.values.exists(_.policy.skip)) Some("an input uses skipChangeCommits=true")
-      else if (rules.values.exists(_.managed)) Some("an input is managed")
-      else if (
-        RetainedDeltaRows
-          .pending(spark, view)
-          .exists(intent => !DeltaInputRefresh.unwrittenPriorIntent(meta, target, program, intent))
-      ) Some("a retained-state write is pending")
-      else None
+      rebuildRefusal(spark, meta, target, query, captured, program, winner, checkWinner, provenExact, superseded)
 
     unsupported match {
       case Some(reason) => Left(reason)
@@ -732,7 +816,8 @@ private[commands] object DeltaInputs {
       program: ClockedCdf.Program,
       winner: Option[String],
       checkWinner: Option[Captured => Unit],
-      provenExact: Boolean
+      provenExact: Boolean,
+      superseded: Option[String] = None
   ): Either[String, Cut] = {
     val state   = readCut(meta.properties(Property))
     val entries = state.get("sources").elements().asScala.toVector
@@ -749,7 +834,8 @@ private[commands] object DeltaInputs {
       program,
       winner,
       checkWinner,
-      provenExact
+      provenExact,
+      superseded
     )
   }
 
@@ -783,7 +869,7 @@ private[commands] object DeltaInputs {
       if (start == source.version) None else Some(CdfChangeBatch(source.name, start, source.version))
     }
     val prior     = captured.before(intervals)
-    val points    = vector(spark, view, analyzed, prior, entries, winner, provenExact)
+    val points    = vector(spark, view, analyzed, prior, entries, winner, provenExact, recordedReads(meta, analyzed))
     val signature = state.get("definition").asText()
     val old       = points.map(p => p.name -> p).toMap
     val logs = captured.sources.map { s =>
@@ -793,10 +879,23 @@ private[commands] object DeltaInputs {
         DeltaSourcePolicy.isManaged(spark, s.dataPath, s.tableId) == rule.managed,
         "Delta input ownership changed"
       )
-      require(
-        rule.policy.mode != "cdf" || CdfChangePropagation.logHasCdf(log),
-        "Delta change feed is no longer enabled"
-      )
+      if (rule.policy.mode == "cdf" && !CdfChangePropagation.logHasCdf(log)) {
+        val next =
+          rebuildRefusal(spark, meta, target, analyzed, captured, program, winner, checkWinner, provenExact) match {
+            case Some(reason) =>
+              s"DROP MATERIALIZED VIEW $view and CREATE it again: a refresh cannot rebuild it because $reason"
+            case None if meta.refreshPolicy == RefreshPolicy.Auto =>
+              "the next refresh rebuilds the view once from its inputs' current snapshots"
+            case None =>
+              s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO lets the next refresh rebuild it once from its " +
+                "inputs' current snapshots"
+          }
+        throw new ChangeFeedDisabled(
+          s"The change data feed of Delta input ${s.name} of materialized view $view is disabled, so no refresh can " +
+            s"read its changes. After ALTER TABLE delta.`${s.dataPath}` SET TBLPROPERTIES " +
+            s"('delta.enableChangeDataFeed' = 'true'), $next. No source cursor or target rows were advanced."
+        )
+      }
       s.name -> log
     }.toMap
     def recover(missing: MissingHistory): Cut = {
@@ -885,14 +984,27 @@ private[commands] object DeltaInputs {
                 p.rule.read
               )
             } catch {
-              case missing: FileNotFoundException =>
+              // Never read across it: commits made while the feed was off have no change data.
+              case change: DeltaSourceChanges.ReadContractChange
+                  if changeFeedToggled(logs(b.baseTable), change.version) =>
                 throw MissingHistory(
                   view,
                   b.baseTable,
                   policy.mode,
                   b.startVersionExclusive,
                   b.endVersionInclusive,
-                  missing
+                  new ChangeFeedGap(change.version)
+                )
+              // Log cleanup removes commit files the subscription has not read; Delta's change reader then reports a
+              // data loss instead of a missing file (#313).
+              case NonFatal(missing) if CdfChangeAvailability.isChangeDataUnavailable(missing) =>
+                throw MissingHistory(
+                  view,
+                  b.baseTable,
+                  policy.mode,
+                  b.startVersionExclusive,
+                  b.endVersionInclusive,
+                  cleanedHistory(logs(b.baseTable), b.startVersionExclusive, missing)
                 )
             }
           b.baseTable -> change
