@@ -886,6 +886,20 @@ a witness from an earlier generation of the name is never accepted. A
 relation-local `cdf` or `log` subscription cannot be recomputed this way and
 keeps failing its refresh; drop and recreate it.
 
+A managed lakehouse such as Fabric registers every table folder that holds a
+`_delta_log`. A CREATE cancelled before its initial load's first Delta commit
+therefore leaves the view's backing table registered over a log without a commit
+(an empty `_delta_log`, possibly with an empty `_staged_commits`), next to any
+table format conversion output OneLake writes under `metadata/`. Every read of
+that table fails. The next CREATE of the view, such as dbt's `CREATE
+MATERIALIZED VIEW IF NOT EXISTS`, removes the location, drops the registration
+when it is a Delta table at exactly that location, logs a warning that names
+what it removed and builds the view. It reads the registration from the
+metastore only, because resolving the table fails. A log that holds any file (a
+commit, a checkpoint or a staged commit), a catalog row that uses the location,
+a public relation or another relation registered under the backing name keeps
+everything, and the CREATE fails.
+
 ## Supported RefreshTypes
 
 | RefreshType            | Code | Strategy                                         | Reference spec         |
