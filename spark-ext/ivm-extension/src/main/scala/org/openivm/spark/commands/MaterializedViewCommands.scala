@@ -13013,15 +13013,27 @@ case class RefreshMaterializedViewCommand(
                     else Map.empty[String, String]
                   )
                 }
-            def executeKeyedReplacement(delete: String, insert: String, stmtIdx: Int)(split: => Unit): Unit =
-              keyedReplacement(delete, insert) match {
-                case Some((merge, conf)) =>
+            // Delta refuses the MERGE, before writing, when a target row matches more than one
+            // delete marker. The delete and the insert then run as two statements.
+            def appliedKeyedReplacement(stmtIdx: Int)(merge: => Unit): Boolean =
+              try {
+                merge
+                true
+              } catch {
+                case NonFatal(e) if SparkRefreshRewriter.refusedMultipleMatch(e) =>
+                  profile.appendStep("keyed_replacement_split", s"statement=${stmtIdx + 1};reason=multiple_matches", 0L)
+                  false
+              }
+            def executeKeyedReplacement(delete: String, insert: String, stmtIdx: Int)(split: => Unit): Unit = {
+              val fused = keyedReplacement(delete, insert).exists { case (merge, conf) =>
+                appliedKeyedReplacement(stmtIdx) {
                   withSessionConf(spark, conf) {
                     executeSqlAt(merge, stmtIdx, sourceDispatchRule = "keyed-replacement@1")
                   }
-                  logSkippedStmt(stmtIdx + 1, "keyed_replacement_insert_fused")
-                case None => split
+                }
               }
+              if (fused) logSkippedStmt(stmtIdx + 1, "keyed_replacement_insert_fused") else split
+            }
 
             val appendOnlyProjection =
               if (
@@ -13821,9 +13833,6 @@ case class RefreshMaterializedViewCommand(
                     val keyed =
                       if (bagApply.isDefined) None
                       else rewritten.statements.lift(stmtIdx + 1).flatMap(keyedReplacement(stmt, _, scratch))
-                    val atomicSql  = bagApply.orElse(keyed.map(_._1))
-                    val applySql   = atomicSql.getOrElse(sql)
-                    val sqlForExec = scratch(applySql)
                     // Wrap EVERY openivm-emitted MERGE in the SIMPLE_PROJECTION
                     // tail (not just the recompute INSERT MERGE). The value-equality
                     // DELETE MERGE (`WHEN MATCHED THEN DELETE`) on a SCD2-shaped
@@ -13844,28 +13853,40 @@ case class RefreshMaterializedViewCommand(
                         .exists(
                           _.rewriteRuleName == "simple-projection-data-insert"
                         )
-                    val directSourceIndex =
-                      if (atomicSql.isEmpty && (fusedView.isEmpty || mappedBagInsert))
-                        Some(stmtIdx)
-                      else None
-                    val dispatchRule =
-                      if (sqlForExec == sql) "strip-execution-marker@1"
-                      else "strip-execution-marker@1,substitute-cached-view-delta@1"
-                    if (SparkRefreshRewriter.isMergeStatement(sqlForExec)) {
-                      withPlanTimeBroadcastDisabled {
-                        withSessionConf(spark, keyed.fold(Map.empty[String, String])(_._2)) {
-                          executeSqlAt(sqlForExec, stmtIdx, sourceIndex = directSourceIndex)
+                    def execute(applySql: String, atomic: Boolean, conf: Map[String, String]): Unit = {
+                      val sqlForExec = scratch(applySql)
+                      val directSourceIndex =
+                        if (!atomic && (fusedView.isEmpty || mappedBagInsert))
+                          Some(stmtIdx)
+                        else None
+                      val dispatchRule =
+                        if (sqlForExec == sql) "strip-execution-marker@1"
+                        else "strip-execution-marker@1,substitute-cached-view-delta@1"
+                      if (SparkRefreshRewriter.isMergeStatement(sqlForExec)) {
+                        withPlanTimeBroadcastDisabled {
+                          withSessionConf(spark, conf) {
+                            executeSqlAt(sqlForExec, stmtIdx, sourceIndex = directSourceIndex)
+                          }
                         }
+                      } else {
+                        executeSqlAt(
+                          sqlForExec,
+                          stmtIdx,
+                          sourceIndex = directSourceIndex,
+                          sourceDispatchRule = dispatchRule
+                        )
                       }
-                    } else {
-                      executeSqlAt(
-                        sqlForExec,
-                        stmtIdx,
-                        sourceIndex = directSourceIndex,
-                        sourceDispatchRule = dispatchRule
-                      )
                     }
-                    if (atomicSql.nonEmpty) atomicApplyInsertIdx = Some(stmtIdx + 1)
+                    val applied = bagApply.fold(
+                      keyed.exists { case (merge, conf) =>
+                        appliedKeyedReplacement(stmtIdx)(execute(merge, atomic = true, conf))
+                      }
+                    ) { bag =>
+                      execute(bag, atomic = true, Map.empty)
+                      true
+                    }
+                    if (applied) atomicApplyInsertIdx = Some(stmtIdx + 1)
+                    else execute(sql, atomic = false, Map.empty)
                   }
                 }
               }
@@ -15391,13 +15412,17 @@ case class RefreshMaterializedViewCommand(
                     }
                     atomicAggregateApplied = Some(idx + 1)
                     profile.appendStep("atomic_group_apply_eligibility", "eligible", 0L)
-                  } else if (aggregateReplacement.isDefined) {
-                    val (merge, conf) = aggregateReplacement.get
-                    withPlanTimeBroadcastDisabled {
-                      withSessionConf(spark, conf) {
-                        executeSqlAt(merge, idx, sourceDispatchRule = "keyed-replacement@1")
+                  } else if (
+                    aggregateReplacement.exists { case (merge, conf) =>
+                      appliedKeyedReplacement(idx) {
+                        withPlanTimeBroadcastDisabled {
+                          withSessionConf(spark, conf) {
+                            executeSqlAt(merge, idx, sourceDispatchRule = "keyed-replacement@1")
+                          }
+                        }
                       }
                     }
+                  ) {
                     atomicAggregateApplied = Some(idx + 1)
                   } else if (keyedMaxBy.exists(_.currentIndex == idx)) {
                     val plan = keyedMaxBy.get

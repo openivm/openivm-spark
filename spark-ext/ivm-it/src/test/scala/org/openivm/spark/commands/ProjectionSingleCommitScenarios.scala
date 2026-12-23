@@ -7,7 +7,8 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParityMode, IvmParitySpecBase}
 
 /** #331: an incremental refresh of a join projection publishes its delete and its insert in one commit. Each refresh
   * adds exactly one version to the view's table, and every version holds the view's rows as of a refresh, so a
-  * reader of the table, or of the public view over a backed one, never sees a refresh half applied.
+  * reader of the table, or of the public view over a backed one, never sees a refresh half applied. A refresh whose
+  * delete matches one stored row more than once is the exception: it writes its delete and its insert as two versions.
   */
 abstract class ProjectionSingleCommitScenarios(slug: String) extends IvmParitySpecBase(slug) {
   self: IvmParityMode =>
@@ -50,11 +51,14 @@ abstract class ProjectionSingleCommitScenarios(slug: String) extends IvmParitySp
     spark.createDataFrame(spark.sparkContext.parallelize(rows.collect().toSeq, 1), rows.schema)
   }
 
-  /** Creates each view under AUTO and INCREMENTAL STRICT, then applies each round and refreshes every view. */
+  /** Creates each view under AUTO and INCREMENTAL STRICT, then applies each round and refreshes every view. A round
+    * in `splitRounds`, counted from 1, writes two versions, and only the last holds the view's rows.
+    */
   protected def publishesEachRefreshOnce(
       queries: Seq[(String, String)],
       rounds: Seq[Seq[String]],
-      backed: Boolean = true
+      backed: Boolean = true,
+      splitRounds: Set[Int] = Set.empty
   ): Unit = {
     val views = for {
       (name, query)    <- queries
@@ -80,8 +84,9 @@ abstract class ProjectionSingleCommitScenarios(slug: String) extends IvmParitySp
         val outcome =
           sql(s"REFRESH MATERIALIZED VIEW $mv EXPECT QUERY HASH '$hash' IF EXISTS").head().getAs[String]("outcome")
         val after = mvDataVersion(mv)
+        val split = splitRounds(round + 1)
         withClue(s"$mv after round ${round + 1}: ") {
-          (before + 1 to after).foreach { version =>
+          (if (split) Seq(after) else before + 1 to after).foreach { version =>
             val visible =
               spark.read.format("delta").option("versionAsOf", version).load(mvDataLocation(mv)).selectExpr(columns: _*)
             withClue(s"version $version: ") {
@@ -92,7 +97,7 @@ abstract class ProjectionSingleCommitScenarios(slug: String) extends IvmParitySp
           if (outcome == "no_pending_deltas") after shouldBe before
           else {
             outcome shouldBe "incremental_executed"
-            after shouldBe before + 1
+            after shouldBe before + (if (split) 2 else 1)
           }
           assertMvCorrect(mv, query)
         }
@@ -146,6 +151,23 @@ class OuterJoinSingleCommitCdfSpec extends ProjectionSingleCommitScenarios("oute
     publishesEachRefreshOnce(
       Seq("c331f_mv" -> "SELECT d.id, d.v, l.tag FROM c331f_src d FULL OUTER JOIN c331f_lkp l ON d.owner = l.id"),
       rounds("c331f")
+    )
+  }
+
+  it("writes two versions, not a lost row, when one stored row matches two of a refresh's keys") {
+    // The lookup-only row has a NULL left key and the right key 'z'. Round 1 adds a NULL owner and changes 'z', so
+    // two delete markers match that row and Delta refuses the single MERGE. Round 2 matches each row once.
+    sql("CREATE TABLE c331n_src (id INT, v INT, owner STRING) USING DELTA")
+    sql("INSERT INTO c331n_src VALUES (1, 10, 'x'), (2, 20, 'y')")
+    sql("CREATE TABLE c331n_lkp (id STRING, tag STRING) USING DELTA")
+    sql("INSERT INTO c331n_lkp VALUES ('x', 'X'), ('z', 'Z')")
+    publishesEachRefreshOnce(
+      Seq("c331n_mv" -> "SELECT d.id, d.v, l.tag FROM c331n_src d FULL OUTER JOIN c331n_lkp l ON d.owner = l.id"),
+      Seq(
+        Seq("INSERT INTO c331n_src VALUES (3, 30, NULL)", "UPDATE c331n_lkp SET tag = 'Z2' WHERE id = 'z'"),
+        Seq("UPDATE c331n_src SET v = 11 WHERE id = 1")
+      ),
+      splitRounds = Set(1)
     )
   }
 

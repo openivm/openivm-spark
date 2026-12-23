@@ -443,6 +443,13 @@ object SparkRefreshRewriter {
     * match. Spark resolves every column reference, so spelling and case never
     * decide a match. Returns None for any other pair, or when the insert reads the
     * target without a pinned version.
+    *
+    * Delete markers are distinct and the delete clause is conditional, so Delta
+    * refuses the MERGE before writing when one target row matches several markers,
+    * as a row of a FULL OUTER JOIN can through its two keys. An unconditional delete
+    * would be accepted, and with the change data feed on Delta then drops duplicate
+    * deletes by row indexes that an inserted row can share with a copied one, losing
+    * one of them. The caller then runs the delete and the insert as two statements.
     */
   private[spark] def fuseKeyedReplacement(
       deleteSql: String,
@@ -559,7 +566,7 @@ object SparkRefreshRewriter {
       s"SELECT ${(selected ++ keys.indices.map(i => s"NULL AS ${key(i)}")).mkString(", ")}, false AS $marker",
       s"FROM $insertFrom",
       "UNION ALL",
-      s"SELECT ${(selected.map(_ => "NULL") ++ keys.map(k => s"$deleteRows.$k")).mkString(", ")}, true",
+      s"SELECT DISTINCT ${(selected.map(_ => "NULL") ++ keys.map(k => s"$deleteRows.$k")).mkString(", ")}, true",
       s"FROM ${delete.source} $deleteRows"
     ).mkString("\n")
     val d = delete.sourceAlias
@@ -569,7 +576,7 @@ object SparkRefreshRewriter {
       source,
       s") AS $d",
       s"ON $d.$marker AND ($condition)",
-      "WHEN MATCHED THEN DELETE",
+      s"WHEN MATCHED AND $d.$marker THEN DELETE",
       s"WHEN NOT MATCHED AND NOT $d.$marker THEN",
       s"  INSERT (${insertColumns.mkString(", ")}) VALUES (${values.mkString(", ")})"
     ).mkString("\n")
@@ -584,6 +591,14 @@ object SparkRefreshRewriter {
     if (nullTarget == delete.condition) return None
     Some(KeyedReplacement(sql, source, s"SELECT 1 FROM ${delete.source} $d WHERE $nullTarget LIMIT 1"))
   }
+
+  /** Delta refused a MERGE because a target row matched more than one source row, which it checks before writing. */
+  private[spark] def refusedMultipleMatch(error: Throwable): Boolean =
+    Iterator
+      .iterate(error)(_.getCause)
+      .takeWhile(_ != null)
+      .take(32)
+      .exists(e => Option(e.getMessage).exists(_.contains("DELTA_MULTIPLE_SOURCE_ROW_MATCHING_TARGET_ROW_IN_MERGE")))
 
   private[spark] val RunningWindowFallbackMarker = "/*OPENIVM_RUNNING_WINDOW_FALLBACK*/"
   private[spark] val RunningWindowSuffixMarker   = "/*OPENIVM_RUNNING_WINDOW_SUFFIX*/"
