@@ -610,6 +610,13 @@ reads unchanged since the view last recorded its fingerprint. A relation-local
 subscription keeps the record as its identity, so renaming or dropping one of
 those columns stops it until the view is recreated.
 
+On a column-mapped input, Delta reads a change-feed range with the schema of
+its last version. Refresh reads each range that an input wrote before it gained,
+renamed or dropped a column with that range's own schema. It matches a renamed
+column by its column-mapping ID and reads a column added later as `NULL`, as
+Delta reads it in rows written before it existed. A range it cannot read that
+way stops the refresh with the error above, naming the view and the input.
+
 Turning an input's change feed off leaves no new contract to adopt, only
 commits without change data. While the change feed of a `cdf` input is off,
 refresh refuses under every policy and names the input and the `ALTER TABLE
