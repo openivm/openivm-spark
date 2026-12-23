@@ -456,7 +456,7 @@ object QueryLogExport {
 
   private def representationKind(category: String, stmtKind: String): String =
     (category, stmtKind) match {
-      case ("full_refresh_stmt", "replace_where_writer")     => "diagnostic"
+      case (_, "replace_where_writer")                       => "diagnostic"
       case ("original_query", _)                             => "original_query"
       case ("explain_formatted", _)                          => "explain_plan"
       case (known, _) if submittedCategories.contains(known) => "submitted_sql"

@@ -162,6 +162,8 @@ class QueryLogExportSpec extends QueryLogExportTestBase("query-log-export") {
         row(capture, 3, "full_refresh_stmt", "INSERT OVERWRITE TABLE fixture SELECT 1")
           .copy(stmtKind = "insert_overwrite"),
         row(capture, 4, "full_refresh_stmt", "DataFrameWriter.format(\"delta\")")
+          .copy(stmtKind = "replace_where_writer"),
+        row(capture, 5, "rewritten_stmt", "DataFrameWriter.format(\"delta\")")
           .copy(stmtKind = "replace_where_writer")
       )
       append(capture, input: _*)
@@ -197,6 +199,7 @@ class QueryLogExportSpec extends QueryLogExportTestBase("query-log-export") {
         "diagnostic",
         "diagnostic",
         "submitted_sql",
+        "diagnostic",
         "diagnostic"
       )
     }

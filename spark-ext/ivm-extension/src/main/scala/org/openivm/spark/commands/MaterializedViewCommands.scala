@@ -2811,11 +2811,14 @@ private[commands] object MvCommandHelper {
       s"$layoutClause$tablePropertiesClause$locationClause"
   }
 
-  def fullRefreshReplaceWhereWriterLog(location: String, querySql: String): String = {
+  def fullRefreshReplaceWhereWriterLog(location: String, querySql: String): String =
+    replaceWhereWriterLog(location, "sourceQuery", querySql)
+
+  def replaceWhereWriterLog(location: String, sourceLabel: String, sourceSql: String): String = {
     val escapedLocation = location.replace("\\", "\\\\").replace("\"", "\\\"")
     "DataFrameWriter.format(\"delta\").mode(\"overwrite\").option(\"replaceWhere\", \"true\")" +
       ".save(\"" + escapedLocation + "\")\n" +
-      s"sourceQuery:\n$querySql"
+      s"$sourceLabel:\n$sourceSql"
   }
 
   def createCatalogRegistrationSql(dataIdent: TableIdentifier, location: String): String =
@@ -12873,8 +12876,9 @@ case class RefreshMaterializedViewCommand(
               )
               val sql = mappedSql.getOrElse(stageSql)
               advanceStmtCounterPast(stmtIdx)
-              val kind   = RefreshPerf.classify(sql, viewDeltaPath)
-              val origin = "origin_class=unknown;credit_reason=unverified_mixed_interval"
+              val loggedSql = ClusteredReplaceAll.parse(spark, sql).fold(sql)(_.representation)
+              val kind      = RefreshPerf.classify(loggedSql, viewDeltaPath)
+              val origin    = "origin_class=unknown;credit_reason=unverified_mixed_interval"
               val lineage =
                 if (fusedAggregateSources.nonEmpty) fusedAggregateLineageDetail(fusedAggregateSources, sql)
                 else {
@@ -12907,9 +12911,10 @@ case class RefreshMaterializedViewCommand(
                         s"$origin;credit_ns=0$lineage"
                     ) {
                       val result = profile.timeObservedStep("spark_sql", s"query_log_order=$qOrder;attempt=0") {
-                        GeneratedActionOwnership.withTrace(spark, traceAction, "sql")(
-                          TempViewSql.execute(spark, refreshStartHeads.bind(sql))
-                        )
+                        GeneratedActionOwnership.withTrace(spark, traceAction, "sql") {
+                          val bound = refreshStartHeads.bind(sql)
+                          ClusteredReplaceAll.parse(spark, bound).fold(TempViewSql.execute(spark, bound))(_.run(spark))
+                        }
                       }
                       val rows = profile.timeObservedStep("spark_collect", s"query_log_order=$qOrder;attempt=0") {
                         GeneratedActionOwnership.withTrace(spark, traceAction, "collect")(result.collect())
@@ -12919,7 +12924,7 @@ case class RefreshMaterializedViewCommand(
                     recordPlanMetrics(df, kind)
                     val ms = (System.nanoTime() - t0) / 1000000L
                     sqlLog.recordExecutedStatement(sql, Some(kind -> ms))
-                    sqlLog.record("rewritten_stmt", qOrder, 0, kind, sql, ms)
+                    sqlLog.record("rewritten_stmt", qOrder, 0, kind, loggedSql, ms)
                     if (sqlLog.isActive && FeatureGate.explainCaptureEnabled(spark)) {
                       try
                         sqlLog.record(
@@ -12936,7 +12941,7 @@ case class RefreshMaterializedViewCommand(
                   } catch {
                     case t: Throwable =>
                       val ms = (System.nanoTime() - t0) / 1000000L
-                      sqlLog.record("rewritten_stmt", qOrder, 0, kind, sql, ms, succeeded = false)
+                      sqlLog.record("rewritten_stmt", qOrder, 0, kind, loggedSql, ms, succeeded = false)
                       throw t
                   }
                 }
