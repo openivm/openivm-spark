@@ -1,5 +1,6 @@
 package org.openivm.spark.commands
 
+import scala.util.Try
 import scala.util.control.NonFatal
 
 import org.apache.spark.internal.Logging
@@ -18,8 +19,8 @@ import org.openivm.spark.compiler.SparkTimeTravelSql
   * started from the recorded state, or changes no rows, restoring the recorded rows and recording the restore commit
   * lets the ordinary refresh replay the same inputs. The changes that refresh staged for downstream views are
   * withdrawn first, since the replay stages them again. Under the intercept witness a recompute from the recorded
-  * version replaces the restore, and only the withdrawal applies. Foreign or unprovable history keeps the existing lag
-  * handling.
+  * version replaces the restore, and only the withdrawal applies. Foreign or unprovable history, and a recorded version
+  * that log cleanup or VACUUM left unrestorable, keep the existing lag handling.
   */
 private[commands] object UnpublishedRefreshRecovery extends Logging {
 
@@ -207,15 +208,36 @@ private[commands] object UnpublishedRefreshRecovery extends Logging {
     val recoverable = meta.refreshPolicy != RefreshPolicy.Full &&
       !VersionStampedProperties.exists(meta.properties.contains) &&
       !SparkTimeTravelSql.hasSnapshotPin(meta.querySql) && !MvCommandHelper.hasPinnedOperationGuard(spark, name)
-    val owner = MaterializedViewLifecycle.liveOwnership(spark, name, meta)
-    if (!recoverable || !owner.owned || !owner.dataTableId.contains(stop.tableId)) {
+    val owner          = MaterializedViewLifecycle.liveOwnership(spark, name, meta)
+    val blocked        = !recoverable || !owner.owned || !owner.dataTableId.contains(stop.tableId)
+    lazy val unchanged = DeltaCommitClassifier.unchangedSuffixStart(log, meta.lastVersion, stop.head).isDefined
+    // Cleanup can leave no way back to the recorded version: log cleanup can remove it, even the cleanup after a
+    // checkpoint of the stopped refresh's own commits (#337), and VACUUM can delete files a restore would re-add. The
+    // lag handling then recomputes the view instead, as for any history it cannot prove, and STRICT refuses.
+    val unrestorable =
+      if (blocked) None
+      else
+        Try(log.getSnapshotAt(meta.lastVersion)).toOption match {
+          case None => Some("log cleanup removed the recorded version")
+          case Some(base)
+              if !unchanged &&
+                !Try(RefreshCommitEvidence.restorable(spark, base, log.getSnapshotAt(stop.head))).getOrElse(false) =>
+            Some("files the restore would re-add are missing or unreadable")
+          case Some(_) => None
+        }
+    if (blocked || unrestorable.isDefined) {
       if (stop.pending.nonEmpty) refuse(label, meta, stop.pending.map(_._1).distinct)
+      unrestorable.foreach { reason =>
+        logWarning(
+          s"[openivm-mv] refresh view='$label' outcome='unpublished_refresh_unrestorable' " +
+            s"recorded_version=${meta.lastVersion} unpublished_versions=${stop.versions.mkString(",")} reason='$reason'"
+        )
+      }
       return meta
     }
     requireUnconsumed(spark, label, meta, orphans, "restore")
 
-    if (DeltaCommitClassifier.unchangedSuffixStart(log, meta.lastVersion, stop.head).isEmpty)
-      MvCommandHelper.restoreMvToVersion(spark, meta.location, meta.lastVersion)
+    if (!unchanged) MvCommandHelper.restoreMvToVersion(spark, meta.location, meta.lastVersion)
     val restored = log.update()
     require(
       restored.metadata == log.getSnapshotAt(meta.lastVersion).metadata &&

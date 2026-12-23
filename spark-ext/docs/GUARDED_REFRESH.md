@@ -80,7 +80,12 @@ rows: `AUTO` and `INCREMENTAL` recompute the view with reason
 `INCREMENTAL STRICT` refuses with that reason, without writing, and names the
 in-place recovery: `ALTER MATERIALIZED VIEW ... SET REFRESH POLICY FULL`, then
 `ALTER MATERIALIZED VIEW ... SET REFRESH POLICY INCREMENTAL STRICT`. A remaining
-commit that changes the table's rows is still `state_lag`.
+commit that changes the table's rows is still `state_lag`. That includes the
+commits of the view's own refresh that stopped before publishing them, once log
+cleanup removed the recorded version (a checkpoint of one of those commits can
+run it) or `VACUUM` deleted files it holds: no `RESTORE` can return to that
+version, so `AUTO` recomputes the view and `INCREMENTAL STRICT` refuses and
+names the same recovery.
 
 A refresh also reads the view's rows from when it started after it writes newer
 versions: the old side of the signed change set a downstream view consumes, and
