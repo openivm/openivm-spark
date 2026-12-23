@@ -342,6 +342,47 @@ private[common] object DeltaMvCatalogBackend extends MvCatalogBackend with Delta
     }
   }
 
+  override def replaceSchemaFingerprint(
+      spark: SparkSession,
+      name: TableIdentifier,
+      from: String,
+      to: String,
+      properties: Map[String, String]
+  ): Unit =
+    OpenIvmMetrics.time("catalog.mv_catalog.replace_schema_fingerprint") {
+      withDeltaRetry {
+        lookup(spark, name).filter(_.sourceSchemaFingerprint == from).foreach { stored =>
+          val updateSchema = StructType(
+            Seq(
+              StructField(Name, StringType, nullable = false),
+              StructField(SourceSchemaFingerprint, StringType, nullable = false),
+              StructField(Properties, MapType(StringType, StringType, valueContainsNull = false), nullable = false)
+            )
+          )
+          val updated = MvMetadata.withCompileCacheFingerprint(stored.properties, from, to) ++ properties
+          val incoming = spark.createDataFrame(
+            spark.sparkContext.parallelize(Seq(Row(serializedName(name), to, updated)), 1),
+            updateSchema
+          )
+          DeltaTable
+            .forPath(spark, path(spark))
+            .as("target")
+            .merge(
+              incoming.as("incoming"),
+              col(s"target.$Name") === col(s"incoming.$Name") && col(s"target.$SourceSchemaFingerprint") === lit(from)
+            )
+            .whenMatched()
+            .update(
+              Map(
+                SourceSchemaFingerprint -> col(s"incoming.$SourceSchemaFingerprint"),
+                Properties              -> col(s"incoming.$Properties")
+              )
+            )
+            .execute()
+        }
+      }
+    }
+
   override def remove(spark: SparkSession, name: TableIdentifier): Unit =
     OpenIvmMetrics.time("catalog.mv_catalog.remove") {
       withDeltaRetry {

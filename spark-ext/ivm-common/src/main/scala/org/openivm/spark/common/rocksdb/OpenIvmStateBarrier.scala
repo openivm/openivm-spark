@@ -47,7 +47,60 @@ private[openivm] object OpenIvmStateBarrier {
     }
 
     def recordMutation(): Unit = mutationMonitor.synchronized { mutationGeneration.incrementAndGet() }
+
+    private val replacementMonitor = new Object
+    private val replacementOwners  = scala.collection.mutable.Map.empty[Thread, Int]
+    private var awaitingPublishers = 0
+
+    def openReplacement(owner: Thread): Unit = replacementMonitor.synchronized {
+      replacementOwners(owner) = replacementOwners.getOrElse(owner, 0) + 1
+    }
+
+    def closeReplacement(owner: Thread): Unit = replacementMonitor.synchronized {
+      replacementOwners.get(owner).foreach { open =>
+        if (open <= 1) replacementOwners -= owner else replacementOwners(owner) = open - 1
+      }
+      replacementMonitor.notifyAll()
+    }
+
+    def replacementOpen: Boolean = replacementMonitor.synchronized(replacementOwners.nonEmpty)
+
+    def ownsReplacement(thread: Thread): Boolean = replacementMonitor.synchronized(replacementOwners.contains(thread))
+
+    def awaitReplacements(): Unit = replacementMonitor.synchronized {
+      awaitingPublishers += 1
+      try while (replacementOwners.nonEmpty) replacementMonitor.wait(1000L)
+      finally awaitingPublishers -= 1
+    }
+
+    def publisherAwaitingReplacement: Boolean = replacementMonitor.synchronized(awaitingPublishers > 0)
   }
+
+  /** An uncommitted CREATE OR REPLACE swap. Between its journal and the commit that clears it, the catalog
+    * names the old generation while the new one is the one being committed. A publication captured in that
+    * window lets a fresh driver roll back a swap that later commits and retires the old data, so no
+    * publication captures the root while any window is open. Close is idempotent.
+    */
+  final class ReplacementWindow private[OpenIvmStateBarrier] (release: () => Unit) {
+    private val open = new AtomicBoolean(true)
+
+    def close(): Unit = if (open.compareAndSet(true, false)) release()
+  }
+
+  /** Opens a replacement window. Open it before the swap journal is written and close it only after the
+    * swap commits or is rolled back. A capture already running finishes first: the journal write is a
+    * barrier mutation that waits for it.
+    */
+  private[openivm] def openReplacement(spark: SparkSession): ReplacementWindow =
+    if (OpenIvmStateSync.guardedSqlEnabled(spark) || stateSyncConfigured(spark)) {
+      val state = forRoot(root(spark))
+      val owner = Thread.currentThread()
+      state.openReplacement(owner)
+      new ReplacementWindow(() => state.closeReplacement(owner))
+    } else new ReplacementWindow(() => ())
+
+  private[openivm] def publicationAwaitingReplacementForTesting(spark: SparkSession): Boolean =
+    forRoot(root(spark)).publisherAwaitingReplacement
 
   /** An owned refresh admission. Admission waits out captures that are already
     * queued (as a barrier read would) but then holds nothing. The ticket takes
@@ -613,13 +666,25 @@ private[openivm] object OpenIvmStateBarrier {
   private[rocksdb] def requestMutationGenerationForTesting(path: NioPath): Long =
     forRoot(path.toFile.getCanonicalFile.toPath).requestMutationGeneration()
 
-  private[rocksdb] def withCapture[A](spark: SparkSession)(body: => A): A = {
+  /** Captures the root exclusively. A `publication` capture also waits until no replacement window is open,
+    * so a published snapshot never carries an uncommitted swap journal.
+    */
+  private[rocksdb] def withCapture[A](spark: SparkSession, publication: Boolean = false)(body: => A): A = {
     val state = forRoot(root(spark))
     state.trackingEnabled = state.trackingEnabled || trackingEnabled(spark)
     if (state.lock.getReadHoldCount > 0 && !state.lock.isWriteLockedByCurrentThread)
       throw new IllegalStateException("OpenIVM state capture cannot run inside a state mutation")
-    val lock = state.lock.writeLock()
+    if (publication && state.ownsReplacement(Thread.currentThread()))
+      throw new IllegalStateException("OpenIVM state publication cannot run inside its own uncommitted replacement")
+    val lock      = state.lock.writeLock()
+    val reentrant = lock.isHeldByCurrentThread
     lock.lockInterruptibly()
+    // Windows open without the barrier, so only the outermost capture can wait one out without holding it.
+    while (publication && !reentrant && state.replacementOpen) {
+      lock.unlock()
+      state.awaitReplacements()
+      lock.lockInterruptibly()
+    }
     try body
     finally lock.unlock()
   }

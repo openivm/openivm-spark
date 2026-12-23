@@ -209,6 +209,71 @@ class DeltaSourceChangesSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
       intercept[IllegalArgumentException](plan(table, 2, 4, "cdf", skip = true)).getMessage should include("metadata")
     }
 
+    it("keeps read-neutral property commits as maintenance and names each read-contract change") {
+      val table  = create("neutral", cdf = true)
+      val source = log(table)
+      // OSS Delta rejects unknown delta.* keys in SQL; Fabric commits them as plain table properties.
+      def configure(properties: (String, String)*): Unit = {
+        val txn = source.startTransaction(None, None)
+        txn.updateMetadata(txn.metadata.copy(configuration = txn.metadata.configuration ++ properties))
+        txn.commit(Nil, DeltaOperations.SetTableProperties(properties.toMap))
+        ()
+      }
+      spark.sql(s"INSERT INTO $table VALUES (1,'old')")
+      spark.sql(
+        s"""ALTER TABLE $table SET TBLPROPERTIES ('delta.deletedFileRetentionDuration'='interval 30 days',
+                   |'delta.logRetentionDuration'='interval 60 days', 'delta.autoOptimize.optimizeWrite'='true')""".stripMargin
+      )
+      configure(
+        "delta.targetFileSize"          -> "128m",
+        "delta.targetFileSize.adaptive" -> "256m",
+        "delta.parquet.vorder.enabled"  -> "true"
+      )
+      // Fabric's adaptive OPTIMIZE: a dataChange=false rewrite that records new file settings in the same commit.
+      val compacted = source.update()
+      val optimize  = source.startTransaction(None, None)
+      optimize.updateMetadata(
+        compacted.metadata.copy(configuration =
+          compacted.metadata.configuration ++
+            Map("delta.targetFileSize.adaptive" -> "512m", "delta.parquet.vorder.enabled" -> "false")
+        )
+      )
+      val rewritten = optimize
+        .writeFiles(
+          spark.read.format("delta").option("versionAsOf", compacted.version).load(source.dataPath.toString).coalesce(1)
+        )
+        .collect { case f: AddFile => f.copy(dataChange = false) }
+      optimize.commit(
+        compacted.allFiles.collect().toList.map(_.removeWithTimestamp(dataChange = false)) ++ rewritten,
+        DeltaOperations.Optimize(Nil, auto = false)
+      )
+      spark.sql(s"UPDATE $table SET v = 'new' WHERE id = 1")
+      val logChanges = plan(table, 1, 5)
+      val cdfChanges = plan(table, 1, 5, "cdf")
+      Seq(logChanges, cdfChanges).foreach { changes =>
+        changes.maintenance shouldBe Vector(2L -> 4L)
+        changes.accepted shouldBe Vector(5L -> 5L)
+        changes.beforeImageVersion shouldBe 4L
+      }
+      assertChanges(logChanges, "(1,'old','delete',5L),(1,'new','insert',5L)")
+      configure("delta.checkpointInterval" -> "3")
+      assertChanges(cdfChanges, "(1,'old','update_preimage',5L),(1,'new','update_postimage',5L)")
+      spark.sql(s"ALTER TABLE $table ADD COLUMNS (extra INT)")
+      val later = intercept[IllegalArgumentException](cdfChanges.read(spark)).getMessage
+      later should include("Delta metadata changed at version 7")
+      later should include("schema: added `extra`")
+
+      val mapped = create("mapped")
+      spark.sql(s"INSERT INTO $mapped VALUES (1,'kept')")
+      spark.sql(s"""ALTER TABLE $mapped SET TBLPROPERTIES ('delta.columnMapping.mode'='name',
+                   |'delta.minReaderVersion'='2', 'delta.minWriterVersion'='5')""".stripMargin)
+      val refused = intercept[IllegalArgumentException](plan(mapped, 1, 2)).getMessage
+      refused should include("Delta metadata changed at version 2")
+      refused should include("delta.columnMapping.mode: unset -> name")
+      refused should include("protocol: ")
+      refused should include("Recreate the materialized view or streaming table")
+    }
+
     it("ignores compaction, records both full replacements including an empty one, and reads only the pinned tail") {
       val table = create("resets")
       spark.sql(s"INSERT INTO $table VALUES (1,'old')")
@@ -222,7 +287,12 @@ class DeltaSourceChangesSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
       spark.sql(s"INSERT INTO $table VALUES (7,'future')")
       changes.maintenance shouldBe Vector(3L -> 3L)
       changes.beforeImageVersion shouldBe 1L
-      plan(table, 2, 7).beforeImageVersion shouldBe 3L
+      val beforeAppend = plan(table, 1, 3)
+      beforeAppend.retiresOriginalFiles shouldBe true
+      beforeAppend.compactedBeforeImage shouldBe false
+      val afterAppend = plan(table, 2, 7)
+      afterAppend.beforeImageVersion shouldBe 3L
+      afterAppend.compactedBeforeImage shouldBe true
       changes.overwrites.map(_.version) shouldBe Vector(4L, 6L)
       changes.overwrites.foreach(o => o.removedFiles shouldBe o.previousFiles)
       changes.accepted shouldBe Vector(2L -> 2L, 5L -> 5L, 7L -> 7L)

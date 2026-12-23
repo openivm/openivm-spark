@@ -10,7 +10,8 @@ import org.openivm.spark.common.{
   MvMetadata,
   SourceLedgerEntry,
   StagingCatalog,
-  StagingDelta
+  StagingDelta,
+  StreamingDependencyCatalog
 }
 import org.openivm.spark.compiler.SparkTimeTravelSql
 import org.openivm.spark.streaming.{StreamingDependencyWitness, StreamingTableCascadeTarget, StreamingTableMetadata}
@@ -121,6 +122,31 @@ private[spark] final class MaterializedCascadeSources(spark: SparkSession) {
     lazy val pins = meta.properties.get(SparkTimeTravelSql.PinnedSourceIdentitiesPropertyKey).toSeq.flatMap { _ =>
       persistedPinnedSources(meta.properties, meta.sourceTables).getOrElse(refuse("invalid source pins"))
     }
+  }
+
+  // For diagnostics when the live graph cannot be verified. A recorded edge alone
+  // never admits a target to the DROP plan.
+  private[commands] def recordedDependents(root: String, failure: Throwable): Seq[String] = {
+    val found = mutable.LinkedHashMap.empty[String, String]
+    def visit(parent: String): Unit = {
+      def add(identity: String, name: Seq[String]): Unit =
+        if (identity != root && !found.contains(identity)) {
+          found.update(identity, StreamingTableMetadata.qualifiedNameParts(spark, name).mkString("."))
+          visit(identity)
+        }
+      views.foreach { view =>
+        if (
+          view.deps.exists(_.exists(d => StreamingDependencyCatalog.materializedIdentity(d.key) == parent)) ||
+          view.stored.exists(_.exists(_.parentIdentity == parent))
+        ) add(StreamingDependencyCatalog.materializedIdentity(view.key), view.meta.name.nameParts)
+      }
+      StreamingDependencyCatalog.directChildren(spark, parent).foreach(c => add(c.identity, c.name))
+    }
+    try visit(root)
+    catch {
+      case NonFatal(error) => if (error ne failure) failure.addSuppressed(error)
+    }
+    found.values.toVector
   }
 
   def childrenOf(parent: StreamingTableCascadeTarget, unlinked: Boolean): Seq[MvMetadata] = {
@@ -239,7 +265,15 @@ private[spark] final class MaterializedCascadeSources(spark: SparkSession) {
               original.exists(s =>
                 ledger(fullName).exists(p => p.tableId == id && p.version <= s.version) &&
                   !view.pendingReplacement(fullName) && s.metadata.createdTime.exists(_ <= created) &&
-                  MvCatalog.schemaFingerprint(Map(fullName -> s.schema)) == meta.sourceSchemaFingerprint
+                  MvCatalog.schemaFingerprintMatches(
+                    meta.sourceSchemaFingerprint,
+                    Map(fullName -> s.schema),
+                    readColumns = SourceReadColumns
+                      .recorded(meta)
+                      .flatMap(_.read.get(meta.sourceTables.head))
+                      .map(read => fullName -> read)
+                      .toMap
+                  )
               )
             ) true
             else view.refuse(s"ambiguous source '$source'")

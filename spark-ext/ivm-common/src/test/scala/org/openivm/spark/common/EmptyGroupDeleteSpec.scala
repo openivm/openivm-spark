@@ -13,6 +13,24 @@ class EmptyGroupDeleteSpec extends AnyFunSpec with Matchers {
   private val ctas   = "CREATE OR REPLACE TABLE delta.`/vd` USING DELTA AS SELECT grp, cnt FROM `mv__ivm_data`"
   private val delete = "delete from `mv__ivm_data` where COALESCE(openivm_count_1, 0) = 0 and COALESCE(cnt, 0) = 0"
 
+  it("does not fold unrelated cleanup, unverified count math or additional writes into an aggregate MERGE") {
+    val remove = "delete from `mv__ivm_data` where COALESCE(cnt, 0) = 0"
+    def fold(program: String*) =
+      EmptyGroupDelete.atomicMerge(program.toList, "`mv__ivm_data`", "/vd", "cnt", Set("cnt"))
+
+    fold(ctas, merge, remove) shouldBe defined
+    fold(ctas, merge, remove.replace("`mv__ivm_data`", "`other`.`mv__ivm_data`")) shouldBe None
+    fold(ctas, merge, delete) shouldBe None
+    fold(ctas, merge, remove.replace("cnt", "grp")) shouldBe None
+    fold(ctas, merge, remove + " AND grp IS NULL") shouldBe None
+    fold(ctas, merge, remove + ")") shouldBe None
+    fold(ctas, merge, remove, merge) shouldBe None
+    fold(ctas, merge.replace("IS NOT DISTINCT FROM", "="), remove) shouldBe None
+    fold(ctas, merge.replace("v.cnt + d.cnt", "d.cnt"), remove) shouldBe None
+    fold(ctas, merge.replace("VALUES (d.grp, d.cnt)", "VALUES (d.grp, 1)"), remove) shouldBe None
+    fold(ctas, merge.replace("`/vd`", "`/other`"), remove) shouldBe None
+  }
+
   describe("programDeletesEmptyGroups") {
     it("accepts a trailing emptied-group delete over the count column") {
       EmptyGroupDelete.programDeletesEmptyGroups(Seq(ctas, merge, delete), "mv__ivm_data", "cnt") shouldBe true

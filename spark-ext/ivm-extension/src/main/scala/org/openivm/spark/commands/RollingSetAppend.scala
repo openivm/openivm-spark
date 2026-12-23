@@ -35,11 +35,20 @@ private[commands] object RollingSetAppend {
       val changes = batches.map(b => b.baseTable -> b).toMap
       require(changes.size == batches.size && changes.keySet.subsetOf(snapshot.sources.map(_.name).toSet))
       require(snapshot.sources.map(s => s.path -> s.tableId).toSet == locked)
+      // A comment on an upstream view, or an edit of a column this view does not read, keeps its rows (#297).
+      lazy val columns = SourceReadColumns.ofView(spark, meta)
       val previous = snapshot.sources.map { s =>
         changes.get(s.name).fold(s) { batch =>
           require(batch.hasBaseline && batch.endVersionInclusive == s.version)
           val log = DeltaTableVersion.deltaLogOption(spark, s.name).get
-          CdfCreateSnapshots.verifyChanges(log, s.tableId, batch.startVersionExclusive, s.version)
+          CdfCreateSnapshots.verifyChanges(
+            log,
+            s.tableId,
+            batch.startVersionExclusive,
+            s.version,
+            allowMaintenance = true,
+            read = columns.get(s.name)
+          )
           s.copy(version = batch.startVersionExclusive)
         }
       }

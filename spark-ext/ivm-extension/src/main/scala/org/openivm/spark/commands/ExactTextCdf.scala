@@ -177,7 +177,8 @@ private[commands] object ExactTextCdf {
         },
         "Unverifiable CDF text cursor"
       )
-      val prior = captured.atVersions(versions)
+      val history = versions.collect { case (name, v) if v < inputs(name).version => name }.toSet
+      val prior   = captured.atVersions(versions).withCollectedHistory(spark, history)
       if (meta.properties.get(CdfCreateSnapshots.Property) == prior.properties.get(CdfCreateSnapshots.Property)) return
       require(
         prior.sources.forall(s =>

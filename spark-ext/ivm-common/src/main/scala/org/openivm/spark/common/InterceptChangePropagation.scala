@@ -1,7 +1,10 @@
 package org.openivm.spark.common
 
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{AnalysisException, SparkSession}
 import org.apache.spark.sql.types.StructType
+
+import scala.util.Try
+import scala.util.control.NonFatal
 
 /**
  * [[ChangePropagation]] implementation that delegates to the existing
@@ -47,24 +50,47 @@ final class InterceptChangePropagation extends ChangePropagation {
       sourceTable: String,
       sourceSchema: StructType,
       batches: Seq[ChangeBatch]
-  ): String = {
-    val deltas = batches.flatMap {
+  ): String = StagingDeltaView.buildSourceDeltaViewSql(sourceTable, sourceSchema, stagedDeltas(batches))
+
+  private def stagedDeltas(batches: Seq[ChangeBatch]): Seq[StagingDelta] =
+    batches.flatMap {
       case StagingChangeBatch(_, ds, _) => ds
       case other =>
         throw new IllegalStateException(
           s"InterceptChangePropagation cannot render batch of type ${other.getClass.getName}"
         )
     }
-    StagingDeltaView.buildSourceDeltaViewSql(sourceTable, sourceSchema, deltas)
-  }
+
+  private def stagedColumns(spark: SparkSession, path: String): Option[Set[String]] =
+    if (StagingDeltaView.CachedViewDeltaRef.decode(path).nonEmpty) None
+    else Try(spark.read.format("delta").load(path).schema.fieldNames.toSet).toOption
 
   override def registerSourceDeltaView(
       spark: SparkSession,
       sourceTable: String,
       sourceSchema: StructType,
-      batches: Seq[ChangeBatch]
+      batches: Seq[ChangeBatch],
+      readColumns: Option[Set[String]]
   ): String = {
-    val sql = super.registerSourceDeltaView(spark, sourceTable, sourceSchema, batches)
+    val sql =
+      try super.registerSourceDeltaView(spark, sourceTable, sourceSchema, batches, readColumns)
+      catch {
+        // A delta staged before a column was added or renamed lacks it. Only a column the view does not read
+        // may read as NULL there; a missing read column still fails.
+        case missing: AnalysisException if readColumns.nonEmpty =>
+          val aligned = StagingDeltaView.buildSourceDeltaViewSql(
+            sourceTable,
+            sourceSchema,
+            stagedDeltas(batches),
+            path =>
+              stagedColumns(spark, path).fold(Set.empty[String])(staged =>
+                sourceSchema.fieldNames.toSet -- staged -- readColumns.get
+              )
+          )
+          try spark.sql(aligned)
+          catch { case NonFatal(retry) => missing.addSuppressed(retry); throw missing }
+          aligned
+      }
     MvProjectionSource.projectionView(spark, sourceTable).foreach { view =>
       val name = StagingDeltaView.deltaViewName(sourceTable)
       MvProjectionSource

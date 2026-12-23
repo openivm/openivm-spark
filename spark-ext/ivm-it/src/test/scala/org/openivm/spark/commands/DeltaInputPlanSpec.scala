@@ -8,7 +8,7 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.delta.catalog.DeltaCatalog
 import org.apache.spark.sql.execution.LogicalRDD
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.openivm.spark.common.{DeltaSourcePolicy, FeatureGate, MvCatalog, RewriteLineage}
+import org.openivm.spark.common.{CdfWatermarkCatalog, DeltaSourcePolicy, FeatureGate, MvCatalog, RewriteLineage}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import scala.jdk.CollectionConverters._
@@ -297,6 +297,40 @@ class DeltaInputPlanSpec extends IvmParitySpecBase("delta-scope") with CdfMode {
       authorized(refresh)(spark.sql(refresh).collect())
       assertMvCorrect(name, s"SELECT id FROM $src")
     }
+  }
+
+  it("refuses a stale subscription approval before restoring a replacement's unpublished refresh") {
+    val src     = "dip_replaced_source"
+    val view    = "dip_replaced_view"
+    val refresh = s"REFRESH MATERIALIZED VIEW $view"
+    val create  = s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS SELECT id FROM $src $options"
+    sql(s"CREATE TABLE $src (id INT, v INT) USING DELTA")
+    sql(s"INSERT INTO $src VALUES (1, 10)")
+    authorized(create)(spark.sql(create).collect())
+    val proposal = inspect(refresh)
+    sql(s"DROP MATERIALIZED VIEW $view")
+
+    val body = s"SELECT id, SUM(v) AS total FROM $src GROUP BY id"
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $body")
+    val name   = spark.sessionState.sqlParser.parseTableIdentifier(view)
+    def meta   = MvCatalog.lookupReadOnly(spark, name).get
+    val before = meta
+    sql(s"INSERT INTO $src VALUES (1, 5)")
+    refreshMv(view)
+    val written = mvDataVersion(view)
+    written should be > before.lastVersion
+    // Restore the catalog cut preceding the replacement's target commit, not the Delta rows.
+    MvCatalog.upsert(spark, before)
+    CdfWatermarkCatalog.removeForView(spark, MvCommandHelper.metaName(before.name))
+    val ticket = bind(refresh, proposal)
+    try intercept[IllegalStateException](spark.sql(refresh).collect()).getMessage should include("disappeared")
+    finally DeltaInputPlan.release(spark, ticket)
+    mvDataVersion(view) shouldBe written
+    meta shouldBe before
+    assertMvCorrect(view, body)
+    refreshMv(view)
+    mvDataVersion(view) should be > written
+    assertMvCorrect(view, body)
   }
 
   it("rejects an approval after either live file-read flag changes, then recovers under a strict approval") {

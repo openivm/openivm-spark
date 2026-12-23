@@ -122,5 +122,18 @@ object MvProjectionSource {
     }
   }
 
+  /** `source`'s rows over `raw`, rows of its backing Delta table that the caller read. */
+  private[spark] def projectRows(spark: SparkSession, source: String, raw: DataFrame): DataFrame = {
+    val logical = spark.table(source)
+    val plan    = logical.queryExecution.analyzed
+    val view    = projection(plan)
+    val backing = DeltaTableVersion.deltaLogFromPlan(view.fold(plan)(_.child)).map(_.dataPath)
+    require(
+      backing.nonEmpty && backing == DeltaTableVersion.deltaLogFromPlan(raw.queryExecution.analyzed).map(_.dataPath),
+      s"Source '$source' no longer reads the Delta table its rows came from"
+    )
+    view.fold(raw)(v => project(raw, logical.schema, Nil, PublicOutputNames.of(v.desc.properties)))
+  }
+
   private def quote(name: String): String = s"`${name.replace("`", "``")}`"
 }

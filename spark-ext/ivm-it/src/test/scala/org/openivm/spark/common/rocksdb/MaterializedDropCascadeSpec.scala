@@ -1,0 +1,136 @@
+package org.openivm.spark.common.rocksdb
+
+import java.io.File
+import java.nio.file.Files
+import org.apache.hadoop.fs.Path
+import org.apache.logging.log4j.Level
+import org.apache.logging.log4j.core.{LogEvent, LoggerContext}
+import org.apache.logging.log4j.core.appender.AbstractAppender
+import org.apache.logging.log4j.core.config.Property
+import org.apache.logging.log4j.core.layout.PatternLayout
+import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.openivm.spark.commands.DropMaterializedViewCommand
+import org.openivm.spark.common.{FeatureGate, MvCatalog}
+import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParityMode, IvmParitySpecBase}
+import org.scalatest.LoneElement._
+import org.scalatest.concurrent.Eventually.{eventually, timeout}
+import org.scalatest.time.{Seconds, Span}
+
+import scala.jdk.CollectionConverters._
+
+private[rocksdb] object MaterializedDropProofs {
+  def targets(warehouse: String): Set[String] = {
+    val dir = new File(warehouse, "_openivm-materialized-drops-v1").toPath
+    if (Files.notExists(dir)) return Set.empty
+    val files = Files.walk(dir)
+    try
+      files.iterator().asScala.filter(p => Files.isRegularFile(p)).map(_.getParent.getParent.getFileName.toString).toSet
+    finally files.close()
+  }
+}
+
+abstract class MaterializedDropCascadeScenarios extends IvmParitySpecBase("mv-drop-cascade") {
+  self: IvmParityMode =>
+
+  override protected def extraSparkConf: Map[String, String] = Map(
+    FeatureGate.StatePathKey    -> new File(warehouseDir, "state").getAbsolutePath,
+    FeatureGate.StateSyncUriKey -> new File(warehouseDir, "remote").toURI.toString
+  )
+
+  Seq(false, true).foreach { async =>
+    it(s"reports a parent DROP, rebuilds both models and drops a three-level chain with IF EXISTS (async $async)") {
+      spark.conf.set(FeatureGate.StateSyncAsyncEnabledKey, async.toString)
+      val db = s"mdc_${modeLabel}_$async"
+      sql(s"CREATE DATABASE $db")
+      sql(s"CREATE TABLE $db.src (k INT, v INT) USING DELTA")
+      sql(s"INSERT INTO $db.src VALUES (1, 10), (2, 20), (2, 5)")
+      val child = s"SELECT k, s FROM $db.p WHERE s > 0"
+      sql(s"CREATE MATERIALIZED VIEW $db.p AS SELECT k, SUM(v) AS s FROM $db.src GROUP BY k")
+      sql(s"CREATE MATERIALIZED VIEW $db.c AS $child")
+
+      def drop(statement: String, expected: Seq[String]): Unit = {
+        val targets = (expected :+ "p").map(t => MvCatalog.lookupStored(spark, TableIdentifier(t, Some(db))).get)
+        val rows    = sql(statement).collect().toSeq
+        if (async) eventually(timeout(Span(30, Seconds))) {
+          OpenIvmStateSync.allBackupStatesIdleForTesting shouldBe true
+        }
+        MaterializedDropProofs.targets(warehouseDir) shouldBe empty
+        rows.map(_.getAs[String]("dropped_dependent")) shouldBe expected.map(t => s"spark_catalog.$db.$t")
+        targets.foreach { meta =>
+          MvCatalog.lookupStored(spark, meta.name) shouldBe empty
+          spark.catalog.tableExists(s"$db.${meta.name.table}") shouldBe false
+          spark.catalog.tableExists(s"$db.${meta.name.table}__ivm_data") shouldBe false
+          val path = new Path(meta.location)
+          path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path) shouldBe false
+        }
+      }
+
+      drop(s"DROP MATERIALIZED VIEW $db.p", Seq("c"))
+      val changed = s"SELECT k, SUM(v) AS s, COUNT(*) AS n, MAX(v) AS mx FROM $db.src GROUP BY k"
+      sql(s"CREATE MATERIALIZED VIEW $db.p AS $changed")
+      sql(s"CREATE MATERIALIZED VIEW IF NOT EXISTS $db.c AS $child")
+      sql(s"INSERT INTO $db.src VALUES (1, 1), (3, 30)")
+      sql(s"REFRESH MATERIALIZED VIEW $db.p")
+      sql(s"REFRESH MATERIALIZED VIEW $db.c")
+      assertMvCorrect(s"$db.p", changed)
+      assertMvCorrect(s"$db.c", s"SELECT k, s FROM ($changed) p WHERE s > 0")
+
+      sql(s"CREATE MATERIALIZED VIEW $db.d AS SELECT k FROM $db.c")
+      val guarded  = s"DROP MATERIALIZED VIEW IF EXISTS $db.p"
+      val warnings = List.newBuilder[String]
+      val logger   = LoggerContext.getContext(false).getLogger(classOf[DropMaterializedViewCommand].getName)
+      val capture = new AbstractAppender(db, null, PatternLayout.createDefaultLayout(), false, Property.EMPTY_ARRAY) {
+        override def append(event: LogEvent): Unit =
+          if (event.getLevel == Level.WARN) warnings += event.getMessage.getFormattedMessage
+      }
+      capture.start()
+      logger.addAppender(capture)
+      try {
+        drop(guarded, Seq("d", "c"))
+        sql(guarded).collect() shouldBe empty
+      } finally {
+        logger.removeAppender(capture)
+        capture.stop()
+      }
+      warnings.result().loneElement should (include(s"spark_catalog.$db.p") and include(
+        s"spark_catalog.$db.d, spark_catalog.$db.c"
+      ))
+    }
+
+    it(s"names the streaming grandchild before stopping any writer and reports the mixed DROP (async $async)") {
+      spark.conf.set(FeatureGate.StateSyncAsyncEnabledKey, async.toString)
+      val archive = FeatureGate.StreamingCheckpointArchiveUriKey
+      val db      = s"mds_${modeLabel}_$async"
+      sql(s"CREATE DATABASE $db")
+      sql(s"CREATE TABLE $db.src (id INT) USING DELTA")
+      sql(s"INSERT INTO $db.src VALUES (1), (2)")
+      sql(s"CREATE MATERIALIZED VIEW $db.p AS SELECT id FROM $db.src")
+      sql(s"CREATE MATERIALIZED VIEW $db.c AS SELECT id FROM $db.p")
+      val id     = sql(s"CREATE STREAMING TABLE $db.s AS SELECT id FROM STREAM $db.c").head().getAs[String]("query_id")
+      val writer = Option(spark.streams.get(id)).getOrElse(fail("No streaming writer"))
+      val drop   = s"DROP MATERIALIZED VIEW IF EXISTS $db.p"
+      try {
+        writer.processAllAvailable()
+        val failure = intercept[AnalysisException](sql(drop).collect())
+        Seq(s"$db.p", s"spark_catalog.$db.c", s"spark_catalog.$db.s", archive, "required by streaming table").foreach {
+          part =>
+            failure.getMessage should include(part)
+        }
+        writer.isActive shouldBe true
+        Seq("p", "c", "s").foreach(t => assertMvCorrect(s"$db.$t", s"SELECT id FROM $db.src"))
+        spark.conf.set(archive, new File(warehouseDir, "archive").toURI.toString)
+        sql(drop).collect().map(r => r.getString(0) -> r.getAs[String]("kind")).toSeq shouldBe
+          Seq(s"spark_catalog.$db.s" -> "streaming", s"spark_catalog.$db.c" -> "materialized")
+        writer.isActive shouldBe false
+        Seq("p", "c", "s").foreach(t => spark.catalog.tableExists(s"$db.$t") shouldBe false)
+      } finally {
+        spark.conf.unset(archive)
+        writer.stop()
+      }
+    }
+  }
+}
+
+class MaterializedDropCascadeSpec    extends MaterializedDropCascadeScenarios with InterceptMode
+class MaterializedDropCascadeCdfSpec extends MaterializedDropCascadeScenarios with CdfMode

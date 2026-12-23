@@ -231,7 +231,7 @@ class StreamingCheckpointParitySpec extends AnyFunSpec with StreamingCheckpointP
     val log    = DeltaLog.forTable(spark, new Path(targetPath(target)))
     val sink   = log.update()
     intercept[AnalysisException](createStreamingSql(ddl)).getMessage should include(
-      "matching checkpoint and Delta target"
+      "storage-level copy"
     )
     checkpointSnapshot(first.checkpointLocation) shouldBe before
     val after = log.update()

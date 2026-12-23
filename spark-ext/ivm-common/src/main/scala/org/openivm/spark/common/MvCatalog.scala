@@ -1,6 +1,6 @@
 package org.openivm.spark.common
 
-import org.apache.spark.sql.{Row, SparkSession}
+import org.apache.spark.sql.{AnalysisException, Row, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.delta.DeltaLog
@@ -32,7 +32,8 @@ import scala.util.Try
  * @param refreshTypeName         human-readable form of the refresh type
  * @param lastVersion             Delta version of the MV table at last successful refresh
  * @param sourceTables            list of base tables the MV depends on
- * @param sourceSchemaFingerprint SHA-256 hex of the sorted (table → StructType.toDDL) encoding
+ * @param sourceSchemaFingerprint SHA-256 hex of the sorted (table → StructType.toDDL) encoding of the source columns
+ *                                the view reads, without column comments or defaults
  * @param location                HDFS / object-store path of the MV Delta table
  * @param createdAt               creation timestamp
  * @param properties              free-form key/value properties
@@ -441,6 +442,21 @@ object MvMetadata {
         key.startsWith(CompileCachePrefix)
       } +
         (CompileCacheGenerationKey -> generation)
+
+  /** The compile cache filed under fingerprint `to` instead of `from`. An entry already filed under `to` wins. */
+  private[spark] def withCompileCacheFingerprint(
+      properties: Map[String, String],
+      from: String,
+      to: String
+  ): Map[String, String] =
+    if (from == to) properties
+    else {
+      val prefix = s"$CompileCachePrefix:$from:"
+      val moved = properties.collect {
+        case (key, value) if key.startsWith(prefix) => s"$CompileCachePrefix:$to:${key.stripPrefix(prefix)}" -> value
+      }
+      properties.filterNot(_._1.startsWith(prefix)) ++ moved.filterNot { case (key, _) => properties.contains(key) }
+    }
 
   private def compileCacheKey(sourceSchemaFingerprint: String, tier: String, suffix: String): String =
     s"$CompileCachePrefix:$sourceSchemaFingerprint:$tier:$suffix"
@@ -1140,6 +1156,26 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
       }
   }
 
+  def replaceSchemaFingerprint(
+      spark: SparkSession,
+      name: TableIdentifier,
+      from: String,
+      to: String,
+      properties: Map[String, String]
+  ): Unit =
+    openExistingPerMvDbAt(spark, perMvDbPath(spark, serializeName(name))).foreach { perMvDb =>
+      perMvDb.withBatch { batch =>
+        if (getUtf8(perMvDb, MetaCf, SourceSchemaFingerprintMetaKey).contains(from)) {
+          OpenIvmRocksDBBatchOps.put(perMvDb, batch, MetaCf, SourceSchemaFingerprintMetaKey, RocksDBCodec.utf8(to))
+          rewriteProperties(
+            perMvDb,
+            batch,
+            MvMetadata.withCompileCacheFingerprint(readProperties(perMvDb), from, to) ++ properties
+          )
+        }
+      }
+    }
+
   def remove(spark: SparkSession, name: TableIdentifier): Unit = {
     val serializedName = serializeName(name)
     val candidatePath  = perMvDbPath(spark, serializedName)
@@ -1174,22 +1210,86 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
    * different fingerprint — `RefreshMaterializedViewCommand.run`'s
    * `INCOMPATIBLE_VIEW_SCHEMA_CHANGE` guard then catches the mismatch.
    *
-   * Changes whenever any column name or type changes, or any tracked
-   * upstream MV's identity changes.
+   * Changes whenever the name, type, nullability or position of a column a
+   * view reads changes, or any tracked upstream MV's identity changes. A source
+   * in `readColumns` contributes only the columns named there; any other
+   * contributes all of its columns. Column comments and defaults are left out:
+   * no row depends on them, and dbt's persist_docs rewrites the comments after
+   * every build.
    */
   def schemaFingerprint(
       sources: Map[String, StructType],
-      mvIdentityBySource: Map[String, String] = Map.empty
-  ): String = {
-    val schemaLines = sources.toSeq
+      mvIdentityBySource: Map[String, String] = Map.empty,
+      readColumns: Map[String, Set[String]] = Map.empty
+  ): String = fingerprint(
+    sources.map { case (name, schema) =>
+      name -> schemaStructure(SourceColumns.readOnly(schema, readColumns.get(name)))
+    },
+    mvIdentityBySource
+  )
+
+  /** The DDL [[schemaFingerprint]] hashes for one source: names, types and nullability. */
+  def schemaStructure(schema: StructType): String = withoutFieldMetadata(schema).toDDL
+
+  /**
+   * Whether `stored` is the [[schemaFingerprint]] of `sources`, or one recorded before it covered only the columns
+   * a view reads. Such a fingerprint hashed every column of each source, with or without comments and defaults, as
+   * the source was when it was recorded: as it is now, without comments, or as one of its `earlier` schemas, read
+   * only when the others do not match. A schema counts only when the columns in `readColumns` have the structure
+   * they have now.
+   */
+  def schemaFingerprintMatches(
+      stored: String,
+      sources: Map[String, StructType],
+      mvIdentityBySource: Map[String, String] = Map.empty,
+      readColumns: Map[String, Set[String]] = Map.empty,
+      earlier: => Map[String, Seq[StructType]] = Map.empty
+  ): Boolean = {
+    def recordedWith(schemas: Map[String, Seq[StructType]]): Boolean = {
+      val choices = sources.toSeq.map { case (name, schema) =>
+        def read(candidate: StructType) = schemaStructure(SourceColumns.readOnly(candidate, readColumns.get(name)))
+        val structure                   = read(schema)
+        val candidates = schema +: SourceColumns.withoutComments(schema) +: schemas.getOrElse(name, Nil)
+        name -> candidates
+          .filter(candidate => read(candidate) == structure)
+          .flatMap(candidate => Seq(candidate.toDDL, schemaStructure(candidate)))
+          .distinct
+      }
+      choices.map(_._2.size.toLong).product <= MaxLegacyFingerprints &&
+      choices
+        .foldLeft(Iterator(Map.empty[String, String])) { case (combinations, (name, ddls)) =>
+          combinations.flatMap(chosen => ddls.iterator.map(ddl => chosen + (name -> ddl)))
+        }
+        .exists(ddlBySource => fingerprint(ddlBySource, mvIdentityBySource) == stored)
+    }
+    stored == schemaFingerprint(sources, mvIdentityBySource, readColumns) || recordedWith(Map.empty) ||
+    recordedWith(earlier)
+  }
+
+  private final val MaxLegacyFingerprints = 65536L
+
+  private def fingerprint(ddlBySource: Map[String, String], mvIdentityBySource: Map[String, String]): String = {
+    val schemaLines = ddlBySource.toSeq
       .sortBy(_._1)
-      .map { case (name, schema) => s"$name=${schema.toDDL}" }
+      .map { case (name, ddl) => s"$name=$ddl" }
     val mvIdLines = mvIdentityBySource.toSeq
       .sortBy(_._1)
       .map { case (name, ident) => s"$name#mv-identity=$ident" }
     val content = (schemaLines ++ mvIdLines).mkString("\n")
     val digest  = MessageDigest.getInstance("SHA-256").digest(content.getBytes("UTF-8"))
     digest.map("%02x".format(_)).mkString
+  }
+
+  private def withoutFieldMetadata(schema: StructType): StructType = metadataFree(schema).asInstanceOf[StructType]
+
+  private def metadataFree(dataType: DataType): DataType = dataType match {
+    case struct: StructType =>
+      StructType(
+        struct.fields.map(field => field.copy(dataType = metadataFree(field.dataType), metadata = Metadata.empty))
+      )
+    case array: ArrayType => array.copy(elementType = metadataFree(array.elementType))
+    case map: MapType     => map.copy(keyType = metadataFree(map.keyType), valueType = metadataFree(map.valueType))
+    case other            => other
   }
 
   /**
@@ -1233,20 +1333,65 @@ object MvCatalog {
       .map(part => s"`${part.replace("`", "``")}`")
       .mkString(".")
 
-  private[spark] def legacyMatches(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Option[Boolean] = {
-    val target  = tableSql(name)
-    val backing = tableSql(TableIdentifier(s"${name.table}__ivm_data", name.database, name.catalog))
-    val log =
-      if (spark.catalog.tableExists(target)) DeltaTableVersion.analyzedDeltaLogOption(spark, target)
-      else if (meta.usesBackingDataTable && spark.catalog.tableExists(backing))
-        DeltaTableVersion.registeredDeltaLogOption(spark, backing)
-      else return None
+  private[spark] def sameBackingPath(spark: SparkSession, meta: MvMetadata, deltaLog: DeltaLog): Boolean = {
     val hconf = spark.sessionState.newHadoopConf()
     def qualified(path: org.apache.hadoop.fs.Path): java.net.URI =
       path.getFileSystem(hconf).makeQualified(path).toUri.normalize()
+    qualified(deltaLog.dataPath) == qualified(new org.apache.hadoop.fs.Path(meta.location))
+  }
+
+  /** True when no data remains at the view's location while the session catalog still registers `relation` there,
+    * as a DROP leaves it when it stops after deleting the owned storage and before removing the registration.
+    */
+  private[spark] def registeredOverDeletedStorage(
+      spark: SparkSession,
+      relation: TableIdentifier,
+      meta: MvMetadata
+  ): Boolean = {
+    val hconf = spark.sessionState.newHadoopConf()
+    def qualified(path: org.apache.hadoop.fs.Path): java.net.URI =
+      path.getFileSystem(hconf).makeQualified(path).toUri.normalize()
+    val location = new org.apache.hadoop.fs.Path(meta.location)
+    !location.getFileSystem(hconf).exists(location) && relation.catalog.forall(_.equalsIgnoreCase("spark_catalog")) &&
+    Try {
+      val registered = spark.sessionState.catalog.getTableMetadata(TableIdentifier(relation.table, relation.database))
+      qualified(new org.apache.hadoop.fs.Path(registered.location)) == qualified(location)
+    }.getOrElse(false)
+  }
+
+  /** `spark.catalog.tableExists`, except that a relation the session catalog still registers exists even when
+    * analyzing it fails. Spark 4.1 answers by analyzing the relation, and Delta refuses a registration whose storage
+    * is gone, as a DROP that stopped after deleting it leaves one; Spark 3.5 reports the registration.
+    */
+  private[spark] def relationExists(spark: SparkSession, sqlName: String): Boolean =
+    try spark.catalog.tableExists(sqlName)
+    catch { case _: AnalysisException if sessionRegistered(spark, sqlName) => true }
+
+  private def sessionRegistered(spark: SparkSession, sqlName: String): Boolean =
+    Try {
+      spark.sessionState.sqlParser.parseMultipartIdentifier(sqlName) match {
+        case Seq(catalog, database, table) if catalog.equalsIgnoreCase("spark_catalog") =>
+          spark.sessionState.catalog.tableExists(TableIdentifier(table, Some(database)))
+        case Seq(database, table) => spark.sessionState.catalog.tableExists(TableIdentifier(table, Some(database)))
+        case Seq(table)           => spark.sessionState.catalog.tableExists(TableIdentifier(table))
+        case _                    => false
+      }
+    }.getOrElse(false)
+
+  private[spark] def legacyMatches(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Option[Boolean] = {
+    val target       = tableSql(name)
+    val backingId    = TableIdentifier(s"${name.table}__ivm_data", name.database, name.catalog)
+    val backing      = tableSql(backingId)
+    val publicExists = relationExists(spark, target)
+    if (!publicExists && !(meta.usesBackingDataTable && relationExists(spark, backing))) return None
+    // A stopped DROP's registration has nothing to analyze, but it still names this view's location.
+    if (registeredOverDeletedStorage(spark, if (meta.usesBackingDataTable) backingId else name, meta)) return Some(true)
+    val log =
+      if (publicExists) DeltaTableVersion.analyzedDeltaLogOption(spark, target)
+      else DeltaTableVersion.registeredDeltaLogOption(spark, backing)
     Some(
       log.exists { deltaLog =>
-        val matches = qualified(deltaLog.dataPath) == qualified(new org.apache.hadoop.fs.Path(meta.location))
+        val matches = sameBackingPath(spark, meta, deltaLog)
         if (
           matches && !meta.properties.get(MvMetadata.TargetDeltaTableIdKey).forall(_ == deltaLog.update().metadata.id)
         )
@@ -1631,8 +1776,39 @@ object MvCatalog {
 
   def schemaFingerprint(
       sources: Map[String, StructType],
-      mvIdentityBySource: Map[String, String] = Map.empty
-  ): String = RocksDbMvCatalogBackend.schemaFingerprint(sources, mvIdentityBySource)
+      mvIdentityBySource: Map[String, String] = Map.empty,
+      readColumns: Map[String, Set[String]] = Map.empty
+  ): String = RocksDbMvCatalogBackend.schemaFingerprint(sources, mvIdentityBySource, readColumns)
+
+  def schemaFingerprintMatches(
+      stored: String,
+      sources: Map[String, StructType],
+      mvIdentityBySource: Map[String, String] = Map.empty,
+      readColumns: Map[String, Set[String]] = Map.empty,
+      earlier: => Map[String, Seq[StructType]] = Map.empty
+  ): Boolean =
+    RocksDbMvCatalogBackend.schemaFingerprintMatches(stored, sources, mvIdentityBySource, readColumns, earlier)
+
+  /** Whether two schemas of a source fingerprint alike: they differ at most in comments and defaults. */
+  def sameSchemaStructure(left: StructType, right: StructType): Boolean =
+    RocksDbMvCatalogBackend.schemaStructure(left) == RocksDbMvCatalogBackend.schemaStructure(right)
+
+  /** [[sameSchemaStructure]] of only the columns named in `read`, or of all of them when it is unknown. */
+  def sameReadStructure(left: StructType, right: StructType, read: Option[Set[String]]): Boolean =
+    sameSchemaStructure(SourceColumns.readOnly(left, read), SourceColumns.readOnly(right, read))
+
+  /** Records `to` as `name`'s fingerprint, with `properties`, if it still is `from`. The compile cache moves with it. */
+  private[spark] def replaceSchemaFingerprint(
+      spark: SparkSession,
+      name: TableIdentifier,
+      from: String,
+      to: String,
+      properties: Map[String, String] = Map.empty
+  ): Unit =
+    if (from != to || properties.nonEmpty)
+      OpenIvmStateBarrier.withMutation(spark)(
+        backend(spark).replaceSchemaFingerprint(spark, name, from, to, properties)
+      )
 
   def mvIdentity(meta: MvMetadata): String = RocksDbMvCatalogBackend.mvIdentity(meta)
 }

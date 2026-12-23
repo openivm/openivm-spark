@@ -382,10 +382,10 @@ class ManagedTableCascadeSpec extends AnyFunSpec with StreamingSqlTestSupport {
         )
         .collect()
 
-      intercept[org.apache.spark.sql.AnalysisException] {
+      val refused = intercept[org.apache.spark.sql.AnalysisException] {
         spark.sql("DROP MATERIALIZED VIEW managed_mv_replacement_parent").collect()
       }
-
+      refused.getMessage should include("managed_mv_replacement_child")
       MvCatalog.lookup(spark, parentId) shouldBe None
       MvCatalog.lookup(spark, childId) shouldBe Some(childMeta)
       spark.sql("SELECT * FROM managed_mv_replacement_parent").collect().map(_.getInt(0)).toSeq shouldBe Seq(99)

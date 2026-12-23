@@ -365,6 +365,15 @@ original DML with bypass enabled, then write any post-DML staging. Citation:
 `StagedDmlNode.scala:43-59`. Its writer records `StagingDelta` at
 `StagedDmlNode.scala:81-91`.
 
+Staging plans execute apart from the DML, and Spark fixes `current_timestamp()`, `now()`,
+`current_date()` and `localtimestamp` once per execution. `StagedDmlNode` therefore fixes every
+current-time expression in the DML and its staging plans to one instant before running any of
+them, so staged images carry the values the DML commits. A staging plan with another
+nondeterministic expression, such as an `INSERT ... SELECT` with `rand()` or `uuid()`, cannot
+reproduce the committed rows: the write stages nothing in advance and the source change ledger
+captures its commit from the Delta log (3.13). A target without a Delta log refuses such a write
+before it runs.
+
 ### Table replacements
 
 `CREATE TABLE AS SELECT`, `REPLACE TABLE` and `CREATE OR REPLACE TABLE` (including
@@ -374,9 +383,10 @@ an `AppendData`, and it commits only after the nested write returns, so the
 nested write is never a valid capture point.
 
 `IvmDmlInterceptorRule` therefore wraps the whole command in
-`StagedTableReplacementNode`, which pins the committed Delta version, runs the
-command with bypass enabled, and derives the change from the two committed
-snapshots:
+`StagedTableReplacementNode`, which pins the committed Delta version and the
+Delta table it belongs to, runs the command with bypass enabled, and derives the
+change from two snapshots of that table: at the pinned version and at the
+replacement's own commit:
 
 - same schema (compared by DDL, the identity dependents fingerprint) and no
   map-typed columns: `old EXCEPT ALL new` is staged as `DELETE` and
@@ -386,7 +396,11 @@ snapshots:
   committed rows are staged as `OVERWRITE`, preceded by the prior rows as
   `DELETE` when readable, and dependents take the full-refresh path.
 
-Records are published only after the replacement commits. A write into an
+Records are published only after the replacement commits, at its own commit's
+table identity. When that commit cannot be identified, or the name resolves to
+another Delta table by then (a concurrent `ALTER TABLE SET LOCATION`), nothing
+is published and reconciliation finds the changed table identity, so dependents
+recompute from the table the name resolves to. A write into an
 uncommitted `StagedTable` that reaches the `AppendData` / `OverwriteByExpression`
 branches fails closed instead of being captured.
 
@@ -655,9 +669,21 @@ previous driver stopped. Any such commit would be silently missing from every de
 Delta table id) up to which its staging records describe every change:
 
 - `StagedDmlNode` and `StagedTableReplacementNode` reconcile the table first, then publish their
-  records together with the version they commit in one RocksDB write, under the table's mutation
-  lock. A write that was not the table's only commit since reconciliation has its interval
-  captured from the Delta log instead; a write that committed nothing publishes nothing.
+  records together with the version they describe in one RocksDB write, under the table's mutation
+  lock. Each change is derived from, and published at, the one Delta table (location and table id)
+  that the reconciled position belongs to; every snapshot read by name verifies that the name still
+  resolves to that table's log. A DML's records describe a version only when that table's log proves
+  it is the DML's own commit: its `commitInfo.txnId` is one of the transactions the DML started on
+  that table (`DeltaWriteTransactions`). A DML that committed nothing publishes nothing and leaves
+  commits by other writers to reconciliation. A DML that was not the table's only commit since
+  reconciliation has its interval captured from the Delta log instead. When the name resolves to
+  another table after the DML, it publishes an `OVERWRITE` at that table's position (an intercepted
+  `MERGE` fails instead). A replacement publishes at its own commit on the table it replaced, so
+  later commits stay for reconciliation, and publishes nothing when the name no longer resolves to
+  that table.
+  An intercepted `MERGE` stages nothing in advance and always has its interval captured, as
+  reconciliation does, so a `MERGE` that updates a table with a MAP column or evolves its schema
+  publishes an `OVERWRITE` instead of failing after it has committed.
 - `REFRESH` (and `CREATE`, before taking its watermark) reconciles every base-table source. Commits
   after the ledger position are captured from the Delta log: appended files (streaming appends,
   blind inserts) as `INSERT` rows read through `DeltaLog.createDataFrame`, other changes as the
@@ -667,15 +693,65 @@ Delta table id) up to which its staging records describe every change:
 - A table with dependents but no ledger entry (state written before the ledger existed) publishes
   one `OVERWRITE`, so each existing dependent recomputes once.
 
-MV sources (matched by short name, as downstream records are) are not reconciled; their
-refreshes publish the downstream records. Instead each refresh compares the MV's recorded
+A source is excluded from base-table capture only when its qualified Delta path and table ID
+match an MV backing table. For a legacy registration without a recorded ID, its registered name
+must also resolve to that path. The parent refresh publishes its own downstream records. A table
+in another schema with the same short name still needs capture, including after a restart.
+
+Each refresh compares the MV's recorded
 `lastVersion` with its live Delta version. Rows that differ from the recorded version mean a
 refresh committed after the restored snapshot (or a failed refresh was not rolled back), so
 incremental apply would replay consumed deltas: the refresh becomes a full recompute
 (`state_lag_full_refresh`), and a cascading MV's signed delta for downstream views starts at the
 recorded version, the state those views reflect. If that version is no longer readable, consumers
 receive an `OVERWRITE`. Row-preserving commits (OPTIMIZE, VACUUM, properties) and a RESTORE back
-to the recorded version, as in-process rollbacks perform, are not a lag.
+to the recorded version, as in-process rollbacks perform, are not a lag. An `INCREMENTAL STRICT`
+view does not recompute: when every commit after the recorded version carries the evidence of a
+refresh that started from the recorded state, or from the state the refresh before it published,
+with both bounds of every stated source interval proven, its refresh restores that version in a
+commit pinned to the inspected history and replays the source interval incrementally. This holds
+in CDF mode with either catalog backend. In DML-intercept mode (with the RocksDB catalog, or the
+Delta catalog with state synchronization) the evidence also binds the staging records the view had
+consumed: each refresh states the consumed cut and completed-refresh token it started from, which
+its predecessor published only after its own commits, and the replay needs the changes the retry
+collects to provably contain the lost refreshes' input (see `spark-ext/docs/MATERIALIZED_VIEWS.md`).
+Until then, and for any other commit that changes rows or any history that cannot be read in
+full, consumers refuse to read the view.
+
+A refresh tags its target commits with an OpenIVM refresh tag in the Delta `userMetadata` that
+carries its commit binding, `mv=<target table id>` and `id=<refresh id>`, and records their version only when it
+finalizes. If a driver stops in between, the next refresh of that view checks the commits above
+the recorded version. When each one is the view's own, from a refresh that started from the recorded state, or changes
+no rows, metadata or protocol,
+the refresh RESTOREs the recorded version, records the restore commit and replays the same
+inputs incrementally. Each
+view-delta record names the refresh that staged it, and the stopped refresh's records are
+withdrawn before the restore commit is recorded, so the replay stages their changes once. The
+refresh refuses instead while a consumer has a pending record it cannot attribute (one written
+before records named their refresh, or any record when an unpublished commit names no refresh),
+and when a consumer already read a record of the stopped refresh. `INCREMENTAL STRICT` views keep
+the stricter interval proof in
+[MATERIALIZED_VIEWS.md](../../../spark-ext/docs/MATERIALIZED_VIEWS.md). Views with
+version-stamped state, `FULL` policy or snapshot pins, Delta subscriptions,
+source-version advances, policy changes and the Delta-catalog refresh witness keep the lag handling
+above. Under the witness, the recompute stages the interval after the recorded version again, so
+the stopped refresh's records are still withdrawn first, with the same refusals. A consumer
+refresh before collecting changes, and a `CREATE` before its initial load, hold their upstream
+views' locks and refuse while an upstream view has a row change above its recorded version that
+its own refresh wrote, or, under the witness, while the upstream's completed-refresh witness
+predates its recorded version because a restored driver lost the records it staged. Either way
+the upstream's next refresh stages those rows again, so a consumer never reads them first.
+Foreign writes to an upstream target keep the consumer's replacement handling, and history that
+cannot be attributed is refused.
+
+A refresh that fails after recording its view-delta withdraws the records it staged before it
+gives up the location, which reclamation then deletes once no published state references it. If
+the withdrawal fails, the location stays with its records until the view's next refresh withdraws
+them. A pending record whose staged Delta table no longer exists, such as one an earlier release
+left after deleting a failed refresh's location, cannot be applied: the consumer's refresh
+recomputes the view and consumes it (`reason=missing_staged_changes`). `INCREMENTAL STRICT`
+refuses that recompute and names the missing locations; rebuild the view with
+`ALTER MATERIALIZED VIEW ... SET REFRESH POLICY FULL`, then set its policy back.
 
 ## 3.14 Staging storage reclamation
 

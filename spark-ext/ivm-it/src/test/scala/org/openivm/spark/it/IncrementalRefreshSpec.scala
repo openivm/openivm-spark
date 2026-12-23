@@ -196,18 +196,18 @@ class IncrementalRefreshSpec extends AnyFunSpec with Matchers with BeforeAndAfte
     it("schema fingerprint mismatch is detected before any rewrite is executed") {
       import org.apache.spark.sql.AnalysisException
 
-      spark.sql("CREATE TABLE IF NOT EXISTS sales_i7(region STRING, amount INT) USING DELTA")
+      spark.sql("CREATE TABLE IF NOT EXISTS sales_i7(region STRING, amount INT NOT NULL) USING DELTA")
       spark.sql("INSERT INTO sales_i7 VALUES ('east', 100)")
       spark.sql(
         "CREATE MATERIALIZED VIEW mv_i7 AS SELECT region, SUM(amount) AS total FROM sales_i7 GROUP BY region"
       )
 
-      // Add a column to the source after CREATE — fingerprint will diverge.
-      spark.sql("ALTER TABLE sales_i7 ADD COLUMN extra INT")
+      // Relax a column the view reads after CREATE — fingerprint will diverge.
+      spark.sql("ALTER TABLE sales_i7 ALTER COLUMN amount DROP NOT NULL")
 
       // Insert so the staging catalog has at least one row, otherwise the
       // refresh command short-circuits before the fingerprint check.
-      spark.sql("INSERT INTO sales_i7 VALUES ('west', 200, 1)")
+      spark.sql("INSERT INTO sales_i7 VALUES ('west', 200)")
 
       val ex = intercept[AnalysisException] { refreshMv("mv_i7") }
       ex.getMessage should include("schema")

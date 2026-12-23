@@ -26,11 +26,14 @@ import scala.util.control.NonFatal
   * VACUUM deletes `_change_data` files, removed data files and superseded deletion vectors once
   * they pass retention, and log cleanup deletes old commits. A change-feed read over such a range
   * fails part-way through a refresh, so REFRESH checks the range before it applies anything and
-  * recomputes the view instead.
+  * recomputes the view instead. A range in which a column changed physical identity reads, yet has
+  * no change rows for the values that column now holds, so it is reported the same way.
   */
 object CdfChangeAvailability {
 
   private val ChangeDataFeedKey = "delta.enableChangeDataFeed"
+
+  private val UnavailableCode = "cdf_change_data_unavailable"
 
   private val ProbeParallelism = 16
 
@@ -47,7 +50,7 @@ object CdfChangeAvailability {
     "DELTA_VERSIONS_NOT_CONTIGUOUS",
     "DELTA_VERSION_NOT_FOUND",
     "DELTA_TIMESTAMP_EARLIER_THAN_COMMIT_RETENTION",
-    "DELTA_UNSUPPORTED_TIME_TRAVEL_BEYOND_DELETED_FILE_RETENTION_DURATION",
+    RetentionRefusal,
     "FAILED_READ_FILE.FILE_NOT_EXIST",
     "earliest available version",
     "Available versions:"
@@ -72,7 +75,8 @@ object CdfChangeAvailability {
     * Mirrors Delta's batch change-feed reader: every commit in the range must still be in the log,
     * the change feed must be enabled from the start of the range, and every file the reader opens
     * must exist — a commit's `_change_data` files when it wrote any, otherwise its data-changing
-    * added and removed files and their deletion vectors.
+    * added and removed files and their deletion vectors. Age by itself is not data loss: refresh
+    * materializes the collected rows of an aged range before applying it.
     *
     * @param spark                 active session
     * @param tableNameOrPath       source table name or Delta path
@@ -92,20 +96,34 @@ object CdfChangeAvailability {
       endVersionInclusive,
       overlap = false,
       proveAppend = false
-    )().left.toOption
+    )().left.toOption.map(_.detail)
 
   private[spark] final case class ProvenAppend(dataPath: String, tableId: String)
   private[spark] final case class Checked(reasons: Map[String, String], appends: Map[String, ProvenAppend])
 
-  /** Check independent source ranges before any refresh statement is applied. */
-  def unavailableReasons(spark: SparkSession, batches: Seq[CdfChangeBatch]): Map[String, String] =
-    check(spark, batches, proveAppend = false).reasons
+  /** Why a range's change rows cannot be applied to rows read at its start. */
+  private final case class Gap(code: String, detail: String) {
+    def reason: String = s"$code ($detail)"
+  }
 
+  /** Check independent source ranges before any refresh statement is applied.
+    *
+    * @param columns lower-case names of the columns of a source the caller reads, or `None` for all of them
+    */
+  def unavailableReasons(
+      spark: SparkSession,
+      batches: Seq[CdfChangeBatch],
+      columns: String => Option[Set[String]] = _ => None
+  ): Map[String, String] =
+    check(spark, batches, proveAppend = false, columns = columns).reasons
+
+  /** @param columns lower-case names of the columns of a source the caller reads, or `None` for all of them */
   private[spark] def check(
       spark: SparkSession,
       batches: Seq[CdfChangeBatch],
       proveAppend: Boolean,
-      resolved: Map[String, DeltaLog] = Map.empty
+      resolved: Map[String, DeltaLog] = Map.empty,
+      columns: String => Option[Set[String]] = _ => None
   ): Checked = {
     val reasons = Map.newBuilder[String, String]
     val appends = Map.newBuilder[String, ProvenAppend]
@@ -121,9 +139,10 @@ object CdfChangeAvailability {
               sourceBatches.map(_.endVersionInclusive).max,
               overlap = group.size > 1,
               proveAppend = proveAppend && sourceBatches.size == 1,
-              resolved = resolved.get(source)
+              resolved = resolved.get(source),
+              columns = () => columns(source)
             )
-            () => check().left.map(detail => s"cdf_change_data_unavailable ($detail)")
+            () => check().left.map(_.reason)
           }
         source -> result
       }
@@ -141,13 +160,14 @@ object CdfChangeAvailability {
       endVersionInclusive: Long,
       overlap: Boolean,
       proveAppend: Boolean,
-      resolved: Option[DeltaLog] = None
-  ): () => Either[String, Option[ProvenAppend]] = {
-    def unreadable[A](body: => A): Either[String, A] =
+      resolved: Option[DeltaLog] = None,
+      columns: () => Option[Set[String]] = () => None
+  ): () => Either[Gap, Option[ProvenAppend]] = {
+    def unreadable[A](body: => A): Either[Gap, A] =
       try Right(body)
       catch {
         case NonFatal(failure) if isChangeDataUnavailable(failure) =>
-          Left(s"change feed unreadable: ${describe(failure)}")
+          Left(Gap(UnavailableCode, s"change feed unreadable: ${describe(failure)}"))
       }
     if (endVersionInclusive <= startVersionExclusive) () => Right(None)
     else {
@@ -157,7 +177,8 @@ object CdfChangeAvailability {
           startVersionExclusive,
           endVersionInclusive,
           overlap,
-          proveAppend
+          proveAppend,
+          columns
         )
       )
       () => check.flatMap(finish => unreadable(finish()).flatMap(identity))
@@ -179,13 +200,23 @@ object CdfChangeAvailability {
       Option(cause.getMessage).exists(message => UnavailableMarkers.exists(message.contains))
     }
 
+  private final val RetentionRefusal = "DELTA_UNSUPPORTED_TIME_TRAVEL_BEYOND_DELETED_FILE_RETENTION_DURATION"
+
+  /** Whether `reason` is Delta 4.1+'s refusal to start a change-feed read at a commit older than the table's
+    * `delta.deletedFileRetentionDuration`. Every commit and file of such a range can still exist.
+    *
+    * @param reason a reason reported by [[unavailableReasons]]
+    */
+  private[spark] def isRetentionRefusal(reason: String): Boolean = reason.contains(RetentionRefusal)
+
   private def inspect(
       deltaLog: DeltaLog,
       startVersionExclusive: Long,
       endVersionInclusive: Long,
       overlap: Boolean,
-      proveAppend: Boolean
-  ): () => Either[String, Option[ProvenAppend]] = {
+      proveAppend: Boolean,
+      columns: () => Option[Set[String]]
+  ): () => Either[Gap, Option[ProvenAppend]] = {
     val first    = startVersionExclusive + 1L
     val snapshot = deltaLog.update()
     val commits = deltaLog
@@ -197,7 +228,12 @@ object CdfChangeAvailability {
     if (range.size.toLong != endVersionInclusive - startVersionExclusive || range.headOption.forall(_._1 != first)) {
       val found = range.headOption.fold("none")(_._1.toString)
       return () =>
-        Left(s"commits $first..$endVersionInclusive are no longer all in the Delta log (first found: $found)")
+        Left(
+          Gap(
+            UnavailableCode,
+            s"commits $first..$endVersionInclusive are no longer all in the Delta log (first found: $found)"
+          )
+        )
     }
 
     val metadataChanges = commits.flatMap { case (version, actions) =>
@@ -211,8 +247,27 @@ object CdfChangeAvailability {
         metadataChanges.collectFirst {
           case (version, metadata) if version <= endVersionInclusive && !changeDataFeedEnabled(metadata) => version
         }
+    // Only the columns the caller reads matter, at every schema the range passes through. A range without a schema
+    // change keeps every identity.
+    lazy val remapped: Seq[String] = metadataChanges.filter(_._1 <= endVersionInclusive) match {
+      case Seq() => Nil
+      case changes if startVersionExclusive >= 0L =>
+        val before =
+          if (changes.head._1 > first) startMetadata else deltaLog.getSnapshotAt(startVersionExclusive).metadata
+        SourceColumnIdentity
+          .unstable(before.schema +: changes.map(_._2.schema), changes.last._2.schema, columns())
+          .toSeq
+          .sorted
+      case _ => Nil
+    }
     disabledAt match {
-      case Some(version) => () => Left(s"the change data feed is not enabled at version $version")
+      case Some(version) => () => Left(Gap(UnavailableCode, s"the change data feed is not enabled at version $version"))
+      case None if remapped.nonEmpty =>
+        val detail =
+          s"columns ${remapped.mkString(", ")} changed physical identity between versions $startVersionExclusive " +
+            s"and $endVersionInclusive, as when a column is dropped and added again, two columns swap names or a " +
+            "column is renamed away and back, so the change feed cannot be applied to rows read before it"
+        () => Left(Gap(SourceColumnIdentity.Reason, detail))
       case None =>
         val files = range.flatMap { case (_, actions) => filesRead(actions, deltaLog.dataPath) }.distinct
         val conf  = deltaLog.newDeltaHadoopConf()
@@ -237,7 +292,13 @@ object CdfChangeAvailability {
                 Some(ProvenAppend(deltaLog.dataPath.toString, tableId))
               else None
             Right(proof)
-          } else Left(s"${missing.size} of ${files.size} change data files no longer exist, e.g. ${missing.head}")
+          } else
+            Left(
+              Gap(
+                UnavailableCode,
+                s"${missing.size} of ${files.size} change data files no longer exist, e.g. ${missing.head}"
+              )
+            )
         }
     }
   }
@@ -279,7 +340,7 @@ object CdfChangeAvailability {
       key.equalsIgnoreCase(ChangeDataFeedKey) && value.trim.equalsIgnoreCase("true")
     }
 
-  private def missingFiles(paths: Seq[Path], conf: Configuration): Seq[Path] = {
+  private[spark] def missingFiles(paths: Seq[Path], conf: Configuration): Seq[Path] = {
     if (paths.size <= 1) paths.filter(path => !path.getFileSystem(conf).exists(path))
     else collectMissing(submitFileChecks(paths, conf))
   }

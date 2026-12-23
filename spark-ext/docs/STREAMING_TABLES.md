@@ -81,6 +81,16 @@ to keep, even when restoring a backup taken before the checkpoint changed.
 Vacuuming already retained files cannot bring back a skipped update. Retain
 the RocksDB state, the checkpoint and any not-yet-consumed Delta history.
 
+[Read-neutral table properties](MATERIALIZED_VIEWS.md#relation-local-delta-inputs),
+such as `delta.deletedFileRetentionDuration`, `delta.autoOptimize.optimizeWrite`,
+`delta.targetFileSize` and Fabric's `delta.targetFileSize.adaptive`, do not stop
+a raw Delta input, whether they change alone or in a `dataChange=false`
+`OPTIMIZE`. Each row is still emitted once. Any other `delta.*` change, or a
+schema, partitioning or protocol change, fails the stream before it emits rows
+past that commit. The error names the version and each change; recreate the
+streaming table to read the new contract. A stream that reads a managed
+streaming table uses Delta's own source, which skips such an `OPTIMIZE` too.
+
 Set `spark.openivm.retention.requireScope=true` to require a single-use
 `DeltaInputPlan` approval before writing a raw declaration. `explain` describes
 the sources, retained columns, filters, state location and checkpoint without
@@ -88,6 +98,13 @@ writing the target. Approve the exact SQL and release its ticket after dispatch.
 Admission rechecks the target generation (including absence) under the
 lifecycle locks. Intervening source commits must be appends or maintenance;
 an overwrite or correction during the wait requires fresh inspection.
+An approved scope binds the definition and the whole source schemas. A stream
+also records a read scope over only the source columns it reads, without
+comments. When a fresh approval differs from the recorded scope only in what
+the stream does not read, and OpenIVM resumes the definition change (see the
+read signature below), admission adopts it instead of refusing the changed
+scope. A stream recorded before read scopes gains one on its next unchanged
+run.
 
 A proven whole-source overwrite replaces a stateless, single-driver
 `AvailableNow` result in one native Delta transaction. It uses the reset
@@ -102,6 +119,16 @@ For [partitioned Delta inputs](MATERIALIZED_VIEWS.md#relation-local-delta-inputs
 of every old file suffices for exact replay. Skipping inputs require proof of
 a static reset; an ambiguous reload stops before checkpoint advancement.
 Continuous, stateful and multi-driver outputs reject driver resets.
+
+Each batch of such a stream records a verified ownership cut in its commit's
+`userMetadata` tag. The cut says that every target version up to it carries
+only this query's data changes. A later reset checks only the commits after
+the latest cut, so it still works after Delta log cleanup removes the early
+history. An unowned write is reported even after its commit is cleaned up.
+If cleanup removed the history before any cut was recorded, for example on a
+target written before cuts existed, the reset is refused with an error that
+names the table. Run `DROP STREAMING TABLE` and then `CREATE` it again to
+rebuild it from the source.
 
 ## TEXT file sources
 
@@ -335,8 +362,9 @@ paths that the operation can delete before stopping writers. For DROP this
 includes each stream's private retirement directory, even when the archive
 belongs to a different stream or materialized view. The destination checks
 also cover fresh rebuilds and retries using a saved reset plan. Archive writes
-repeat the destination check. A leaf materialized view can be dropped or replaced
-without a streaming archive setting.
+repeat the destination check. Only a cascade that includes a streaming table
+requires a streaming archive. A materialized view can be dropped along with
+its materialized dependents without setting this property.
 
 If a DROP is interrupted, keep the same warehouse and archive root and retry
 the original DROP. `DROP STREAMING TABLE IF EXISTS` also finishes a pending
@@ -389,7 +417,9 @@ and persistent query ID with a new run ID. With no new source commit, the new ru
 does no source-row or target-data work. New inserts are consumed exactly once on
 the next run; already committed input is not replayed.
 
-Restore the checkpoint and its Delta target together. Before resuming, OpenIVM
+Restore the checkpoint and its Delta target together, from one storage-level
+copy of the whole target directory: the checkpoint lives inside it, under
+`_openivm-checkpoint`. Before resuming, OpenIVM
 checks the checkpoint's query ID, offset and commit logs against that writer's
 Delta transaction epoch, not the Delta table version. One pending batch can
 resume on either side of the sink commit because its end offset is already
@@ -397,6 +427,81 @@ durable. An [empty replay repair](#expired-committed-batch-replay) can advance
 both Spark logs without a sink write. If the writer identity or progress cannot
 be reconciled, restore a matching pair before retrying. OpenIVM does not reset
 the stream or reconstruct a lost offset.
+
+When `delta.setTransactionRetentionDuration` drops an idle writer's transaction,
+OpenIVM uses the epoch of that writer's latest retained commit, but only if the
+retention window explains the missing transaction. A batch that was written but
+not committed in the checkpoint is refused, because the native sink would write
+it again. The retention can come from the target's table property or from the
+session default `spark.databricks.delta.properties.defaults.setTransactionRetentionDuration`
+in effect when the target was created. A Delta checkpoint written after the
+transaction expired, for example with `checkpointInterval = 1`, does not change
+this. On a fresh driver, resubmit the **same declaration**. You do not need to
+set the session default again. Do not `UNSET` the property on the target:
+that cannot supply a missing range proof and can invalidate the stored
+definition if the declaration specified the property.
+
+A matching query ID and epoch do not prove that a target and checkpoint come
+from the same recovery point. Every batch commit records a digest of the
+checkpoint's end offsets for that batch in Delta `userMetadata`, as
+`openivm.stream.v1;...`. If you set a non-empty `userMetadata` as a sink option
+or through `spark.databricks.delta.commitInfo.userMetadata`, the commit keeps
+your value verbatim after a final `;user=` field. After each commit the sink
+also stores a receipt under `_openivm-checkpoint/openivm-sink/<epoch>` that
+binds the range to that exact Delta commit: its version, the writer
+transaction's `lastUpdated` time, and the path and size of every data file it
+added. Resume refuses a target whose epoch wrote a different range than the
+checkpoint records, or whose epoch commit is not the commit the receipt
+recorded. While Delta retains the commit, the receipt must match its version,
+time and added files. After Delta log cleanup removes it, the target's
+retained transaction must still carry the recorded time, and the target must
+still hold every recorded file with its recorded size.
+
+Every resume must prove the range of the epoch it reconciles, and nothing
+certifies an unproven pairing. Resume refuses, and leaves the checkpoint and
+target unchanged, when:
+
+- the epoch's commit predates these proofs and the checkpoint has no receipt;
+- Delta log cleanup removed the commit before the checkpoint held its receipt;
+- Delta log cleanup removed the commit and the files it added are gone, for
+  example after `OPTIMIZE` compacted them, or the commit added no files.
+
+Delta `RESTORE` can roll back the target's rows without rolling back the
+writer epoch. Before resuming, OpenIVM checks every Delta commit after the
+proven writer version through the target snapshot it inspected. Row-neutral
+maintenance such as `OPTIMIZE` with `dataChange=false`, ordinary `VACUUM`
+and empty transactions can pass. A missing intervening commit, an external
+data change or a restore back to the writer version breaks continuity.
+A retained sink receipt does not bridge a gap after the writer. A running
+stream applies the same check around each batch it writes. If resume or a
+running stream reports `cannot prove target continuity`, recover as described in
+[Restoring a streaming table's target](#restoring-a-streaming-tables-target).
+
+On upgrade, even a matching pair cannot resume if the latest sink epoch
+predates range proofs and has no receipt. There is no opt-in to adopt it.
+If the sources still contain **all** required input and the target is still
+owned and intact, you can rebuild under a new retention policy without an
+explicit `DROP`. For example, if `t` previously inherited a short session
+default, make the new retention explicit in its declaration:
+
+```sql
+CREATE STREAMING TABLE t
+TBLPROPERTIES ('delta.setTransactionRetentionDuration' = 'interval 30 days')
+OPTIONS ('trigger' = 'availableNow', 'onQueryChange' = 'rebuild')
+AS SELECT id FROM STREAM src;
+```
+
+This is a **destructive replacement**, not a resume. The changed table
+property triggers the normal rebuild and downstream cascade described below.
+It creates a new writer and checkpoint and replays the source. Recreate
+affected descendants afterwards. `onQueryChange='rebuild'` alone does not
+force a rebuild of an unchanged definition. If you want to keep the original
+definition, the alternative is `DROP STREAMING TABLE` followed by `CREATE`
+from retained input. Without a proven pair or replayable sources, stop rather
+than resetting the checkpoint.
+
+A first `CREATE`, or its pending first batch before any sink commit, needs no
+proof because the target has no writer transaction or data files yet.
 
 A retained epoch from an older query is not enough if the target also records
 another streaming writer. OpenIVM refuses conflicting writer IDs and missing
@@ -420,16 +525,44 @@ between two streams needs state and cannot use this exception.
 Spark discards the replay or Delta skips the duplicate epoch. This exception
 does not reconstruct the missing start or write an idle receipt. An unwritten
 batch, missing end position or stateful replay still requires the original proof.
+Neither receipt replaces the range proof or target continuity check above: an
+epoch whose commit has no range proof is still refused.
 
-A column added upstream that the declaration cannot read does not change the
-definition. When every previously recorded source column is unchanged, the
-output schema is unchanged, and the analyzed plan matches apart from relation
-output lists, OpenIVM re-records the definition and resumes the same checkpoint
-instead of rebuilding and replaying the sources. Declarations that expand views
-stay strict, because a redefined view leaves the declaration unchanged. Setting
-`spark.openivm.streaming.definition.ignoreAnalyzedPlanDrift=true` also resumes an
-unchanged, view-free declaration whose analyzed plan is encoded differently, for
-example after a Spark runtime patch. It is off by default because session
+A source edit that cannot change what the stream writes does not change the
+definition. OpenIVM records a read signature beside the definition: a digest of
+the analyzed plan, output schema, watermarks and the source columns the query
+reads, ignoring the columns it does not read and every column comment. When the
+stored and submitted signatures match and every other semantic field is
+unchanged, OpenIVM re-records the definition and resumes the same checkpoint
+instead of rebuilding and replaying the sources. A stream and the views that
+read it therefore keep running across a comment on any source column, such as
+one written by dbt `persist_docs`, and across a column the stream does not read
+being added, renamed or dropped. The signature covers the expanded plan, so this
+includes declarations that read catalog views or take raw Delta policies.
+Changing a column the stream reads, for example dropping and adding it again,
+still needs `onQueryChange=rebuild`, which also drops the managed objects
+downstream of the stream (see below). A static lookup must keep every column
+apart from comments. A stream with a retained (skipping) lookup still needs the
+rebuild for any source schema edit, comments included, because its retained
+rows are bound to the exact approved scope.
+
+A raw Delta reader (`changeFeedMode`) restarts across such an edit and reads
+only the columns the query selects. A running query still stops when a column
+is added, renamed or dropped; resubmitting the declaration resumes it. A stream
+Delta reads natively follows Delta's restart rule: it resumes across an added
+column and comments, but Delta cannot restart across a renamed or dropped
+column, so OpenIVM refuses that resume and leaves the rebuild available.
+
+The earlier rule still applies, and is the only one for a definition persisted
+before read signatures; such a definition records one on its next unchanged
+run. When every previously recorded source column is unchanged, the output
+schema is unchanged, and the analyzed plan matches apart from relation output
+lists, OpenIVM resumes the same checkpoint. Declarations that expand views or
+bind raw Delta sources stay strict under this rule, because a redefined view
+leaves the declaration unchanged. Setting
+`spark.openivm.streaming.definition.ignoreAnalyzedPlanDrift=true` also resumes
+an unchanged, view-free declaration whose analyzed plan is encoded differently,
+for example after a Spark runtime patch. It is off by default because session
 settings such as ANSI mode or the time zone surface only in the analyzed plan.
 
 The checkpoint is bound to the persisted semantic definition. A changed query,
@@ -498,6 +631,13 @@ receipt. Before registration, OpenIVM seals the receipt to the Delta ID,
 declaration, effective MV identity and parent generations. After a lost
 catalog publication, retry the exact declaration. A sealed receipt cannot
 recreate a missing owner.
+Another declaration, including `CREATE OR REPLACE` of a missing MV, cannot
+reuse an interrupted initial load. If the load never reached its owner marker
+and no catalog row, registration or relation claims its path, the CREATE
+removes the load and its receipt and builds fresh; otherwise it fails and
+leaves the load unchanged. `DROP MATERIALIZED VIEW IF EXISTS` of the missing MV
+removes such a load the same way. Intercept loads are kept for their
+original declaration.
 Redefining an MV from or to a query with managed parents requires explicit
 DROP and CREATE; a policy-only change does not replace the generation.
 
@@ -520,10 +660,20 @@ is not proof of ownership.
 Before a streaming DROP or a materialized DROP with streaming dependents,
 OpenIVM synchronously publishes the dependency graph. It removes each
 child's exact parent markers before retiring the local edges. A retry can
-reconcile a restored edge after its marker was removed only for a verified,
-archived child. Without an archive URI, a missing materialized child has no
-archive proof and must still pass the generation check. A nonempty cascade
-requires an archive before retirement.
+reconcile a restored edge after its marker was removed only with proof
+of the child's exact generation.
+
+An MV-only cascade writes its generation proofs before removing any view.
+With no checkpoint archive configured, the proofs live under
+`_openivm-materialized-drops-v1` in the warehouse, outside the data and local
+state directories. OpenIVM removes these temporary proofs when the cascade
+finishes locally or, with state synchronization, when a snapshot containing
+the root removal commits. Queueing an asynchronous backup does not remove
+them. An interrupted cascade or failed publication keeps the proofs for
+retry. A configured checkpoint archive retains its events as before.
+Keep the same warehouse and archive setting on retry. Neither a missing
+table nor a proof for a different generation authorizes cleanup. State
+synchronization captures the cascade as a unit, not after each dependent.
 
 Materialized DROP cascades archive a generation-bound witness
 for the root before retiring any descendant. That witness records intent, not
@@ -739,6 +889,54 @@ wrapper, edge or independent inventory cannot be proved, recover the original
 evidence instead. Never manufacture markers or use this procedure to repair
 a lost witness or an interrupted synchronized CREATE.
 
+### Restoring a streaming table's target
+
+Do not use `RESTORE TABLE` on a streaming table, by name or by Delta path, to
+a version or a timestamp. Delta restores the target's files but keeps each
+writer's transaction epoch, and it restores neither the checkpoint nor the
+source positions. Delta accepts the `RESTORE`, and queries of the table
+return the restored rows. OpenIVM refuses everything that would build on
+them, and leaves the target, its checkpoint and its readers unchanged:
+
+- The stream stops. Declaring it again reports `cannot prove target
+  continuity`, and a running stream fails with the same reason at its next
+  batch, before it writes.
+- Its readers wait, under every refresh policy. `REFRESH` and
+  `ALTER ... SET REFRESH POLICY` of a materialized view that reads the table,
+  `CREATE MATERIALIZED VIEW` over it, and creating or resuming a streaming
+  table that reads it report the same reason before they write or advance
+  anything. They do not recompute from the restored rows either: a recovered
+  copy would then be older than what they consumed.
+
+Recover in one of two ways:
+
+1. `DROP STREAMING TABLE` and `CREATE` it again. The stream rebuilds the
+   table from its retained sources. The drop also drops every managed
+   materialized view and streaming table that reads it; create them again
+   afterwards.
+2. Restore the whole target directory, including `_openivm-checkpoint`, from
+   one storage-level copy taken after a completed run of the stopped stream,
+   then declare the stream again. It resumes from the copy, and its readers
+   continue from where they stopped. The copy must not be older than the
+   versions those readers already consumed; otherwise drop and create them
+   again.
+
+There is no SQL-level recovery. A checkpoint copy combined with
+`RESTORE TABLE`, a checkpoint-only restore and a `RESTORE` back to the
+writer's version are refused as well.
+
+A running stream checks its target before and after each batch it writes,
+under every trigger, including between the batches of one `availableNow` run.
+Every commit since the stream's last batch, other than the batch's own, must
+change no rows, and none may be a `RESTORE` back to that batch. A `RESTORE` or
+another writer's change made while the stream is running therefore stops the
+query before its next batch writes. A change that lands while a batch is being
+written stops the query right after that batch, whose rows stay on the target.
+The batch is not recorded in the checkpoint, so a restart refuses it again
+before writing, and the table's readers wait for its recovery as above.
+Row-neutral maintenance between or during batches, such as `OPTIMIZE` without
+data changes and `VACUUM`, does not stop the stream.
+
 ### Expired committed-batch replay
 
 `spark.openivm.streaming.repairExpiredCommittedBatchReplay` defaults to `true`.
@@ -754,11 +952,19 @@ with the committed/replay batch IDs and per-source version ranges.
 Before the next batch can purge the original records, OpenIVM saves a single
 receipt under `_openivm/committed-replay-v1` in the checkpoint. It binds the
 verified copy to the target generation, writer, epoch, offsets and commit.
-If Spark retains only the copy and a pending batch, that receipt must still
-match. Missing proof or contradictory surviving records stop the retry.
+OpenIVM can create or replace this receipt only while the copy is the latest
+batch and both original records match it. Once a later batch is pending,
+a retry requires a matching receipt even if Spark retained both originals.
+Contradictory surviving records stop the retry. The copy's ordered offsets
+must also match the range that the original writer epoch recorded in its
+Delta commit or sink receipt; the copy alone never proves that write.
 
-The repair requires matching Delta source identities/counts, both adjacent offset
-records, a matching latest commit, no initial-snapshot offsets, an explicitly
+The repair checks each checkpoint position against the corresponding Delta
+source in analyzed plan order, before CTE inlining. A `UNION ALL` that reads
+the same streaming DataFrame twice keeps both positions, and references to
+one CTE share the positions of its definition. The repair requires both
+adjacent offset records,
+a matching latest commit, no initial-snapshot offsets, an explicitly
 stateless plan, and no `state/` checkpoint directory. CTEs are inlined for the
 eligibility check so filtered/projection `UNION ALL` branches are recognized;
 aggregates and other unsupported operators inside CTEs remain ineligible.
@@ -800,6 +1006,7 @@ and unfiltered SHOW retain catalog enumeration. Selected targets still undergo
 Delta resolution, manifest reads and ownership validation; registered missing
 targets still report metadata errors.
 Poll a specific table with `SHOW STREAMING TABLES IN catalog.schema LIKE 'table_name'`; keep checking identity fields, failures, and `is_active` until the query has actually stopped.
+Each row describes one run. If the stream restarts while the row is built, OpenIVM rereads it; `last_progress`, `last_failure` and diagnostic status are never reported for a different run than `run_id`.
 Omitting LIKE retains namespace enumeration and validation. Filtering does not cache ownership metadata or bypass completion waiting.
 
 ## Native streaming status lookup diagnostics

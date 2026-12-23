@@ -2,8 +2,10 @@ package org.openivm.spark.analyzer
 
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import org.apache.spark.sql.catalyst.CatalystTypeConverters
-import org.apache.spark.sql.catalyst.expressions.Attribute
+import org.apache.spark.sql.catalyst.expressions.{Attribute, CurrentDate, LocalTimestamp}
+import org.apache.spark.sql.catalyst.optimizer.ComputeCurrentTime
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.catalyst.trees.TreePattern.CURRENT_LIKE
 import org.apache.spark.sql.delta.DeltaRelation
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.execution.command.LeafRunnableCommand
@@ -27,18 +29,24 @@ import scala.collection.mutable
  *
  * Execution contract (under the base table's mutation lock):
  *   1. Set [[IvmDmlInterceptorRule.bypass]] to prevent re-interception, and capture any
- *      unrecorded commit of the table ([[SourceChangeLedger.reconcileLocked]]).
+ *      unrecorded commit of the table ([[SourceChangeLedger.reconcilePinned]]), keeping the Delta
+ *      table its position belongs to.
  *   2. For each op in [[stagingOps]] (pre-DML): execute the plan and write rows
  *      to [[stagingPath]] as a Delta table (append). If a staging write fails,
- *      the exception propagates and [[dml]] is never executed.
- *   3. Execute [[dml]] via `executePlan`.  Delta re-lowers the plan if it is
- *      still in pre-lowered form; if it is already `ReplaceData` / `WriteDelta`
+ *      the exception propagates and [[dml]] is never executed. Staging plans run apart from
+ *      [[dml]], so they share its current-time instant, and a write with a nondeterministic
+ *      staging plan stages nothing in advance (see [[StagedDmlNode.exact]]).
+ *   3. Execute [[dml]] via `executePlan`, recording the Delta transactions it starts and the table each
+ *      one writes.  Delta re-lowers
+ *      the plan if it is still in pre-lowered form; if it is already `ReplaceData` / `WriteDelta`
  *      it passes through analysis unchanged and is physically executed by Delta.
  *   4. For each op in [[postStagingOps]] (post-DML): same as step 2 but executed
  *      after [[dml]] completes so the plan reads the updated table state.
  *   5. Publish every record together with the committed table position in one write
  *      ([[SourceChangeLedger.publishWrite]]), so an OCC retry cannot consume a phantom delta
  *      and a failure after the commit leaves the commit to be captured from the Delta log.
+ *      Records describe a version only when its commit is one of the recorded transactions on the
+ *      table the position belongs to, and the name still resolves to that table.
  *   6. Clear [[IvmDmlInterceptorRule.bypass]] in the `finally` block.
  *
  * @param dml             the original DML logical plan (pre- or post-Delta-lowered)
@@ -68,33 +76,43 @@ case class StagedDmlNode(
         val previousBypass = IvmDmlInterceptorRule.bypass.get()
         IvmDmlInterceptorRule.bypass.set(true)
         try {
-          val before = SourceChangeLedger.reconcileLocked(spark, baseTable)
-          val preDeltas = stagingOps.map { case (preReadPlan, stagPath, opTyp) =>
+          val before    = SourceChangeLedger.reconcilePinned(spark, baseTable)
+          val statement = exact(spark, committedLog = before.isDefined)
+          val preDeltas = statement.stagingOps.map { case (preReadPlan, stagPath, opTyp) =>
             writeStagingDelta(spark, preReadPlan, stagPath, opTyp)
           }
-          try {
-            // Execute the original DML. With bypass=true our rule is a no-op so
-            // Delta can lower / plan / execute without re-interception.
-            spark.sessionState.executePlan(dml).executedPlan.executeCollect()
-          } catch {
-            case failure: Throwable =>
-              preDeltas.foreach(delta => StagedDmlNode.cleanupStagingPath(spark, delta.stagingPath, failure))
-              throw failure
-          }
+          val writes =
+            try {
+              // Execute the original DML. With bypass=true our rule is a no-op so
+              // Delta can lower / plan / execute without re-interception.
+              DeltaWriteTransactions
+                .observe(spark.sessionState.executePlan(statement.dml).executedPlan.executeCollect())
+                ._2
+            } catch {
+              case failure: Throwable =>
+                preDeltas.foreach(delta => StagedDmlNode.cleanupStagingPath(spark, delta.stagingPath, failure))
+                throw failure
+            }
 
           // Records publish only once complete: if staging the post-DML image fails, nothing is
           // published and the commit is captured from the Delta log by the next reconciliation.
           val deltas = mutable.ArrayBuffer.empty[StagingDelta] ++= preDeltas
           try
-            for ((postReadPlan, stagPath, opTyp) <- postStagingOps)
+            for ((postReadPlan, stagPath, opTyp) <- statement.postStagingOps)
               deltas += writeStagingDelta(spark, postReadPlan, stagPath, opTyp)
           catch {
             case failure: Throwable =>
               deltas.foreach(delta => StagedDmlNode.cleanupStagingPath(spark, delta.stagingPath, failure))
               throw failure
           }
-          val published =
-            SourceChangeLedger.publishWrite(spark, baseTable, before, deltas.toVector, captureCommittedChanges)
+          val published = SourceChangeLedger.publishWrite(
+            spark,
+            baseTable,
+            before,
+            deltas.toVector,
+            writes,
+            captureCommittedChanges
+          )
           if (OpenIvmInsightsBroker.hasActiveRegularSparkCapture(spark))
             StagedDmlNode.emitChangeCapture(spark, baseTable, published, dependentMaterializedViews)
         } finally {
@@ -103,6 +121,35 @@ case class StagedDmlNode(
         Seq.empty
       }
     }
+
+  /** This write with staging plans that stage only rows its DML commits.
+    *
+    * Each staging plan executes apart from the DML. Spark fixes `current_timestamp()` and the other
+    * current-time functions once per execution, so they are fixed here to one instant shared by the
+    * DML and its staging plans. A nondeterministic staging plan cannot be shared: such a write
+    * stages nothing in advance and its commit is captured from the Delta log, and a table without a
+    * Delta log refuses the write before it runs.
+    *
+    * @param spark        active session
+    * @param committedLog whether the base table is a Delta table whose commits can be captured
+    */
+  private[analyzer] def exact(spark: SparkSession, committedLog: Boolean): StagedDmlNode = {
+    val staging = stagingOps ++ postStagingOps
+    if (staging.isEmpty) this
+    else if (staging.exists { case (plan, _, _) => !StagedDmlNode.repeatable(plan) }) {
+      if (!committedLog)
+        throw new IllegalStateException(
+          s"[openivm] refusing a nondeterministic write to $baseTable: staging it in advance would " +
+            "evaluate different rows than it commits, and the table has no Delta log to capture its " +
+            "committed rows from"
+        )
+      copy(stagingOps = Seq.empty, postStagingOps = Seq.empty)
+    } else {
+      val plans = StagedDmlNode.sharedClock(spark, dml +: staging.map(_._1))
+      val ops   = staging.zip(plans.tail).map { case ((_, stagPath, opTyp), plan) => (plan, stagPath, opTyp) }
+      copy(dml = plans.head, stagingOps = ops.take(stagingOps.size), postStagingOps = ops.drop(stagingOps.size))
+    }
+  }
 
   private def writeStagingDelta(
       spark: SparkSession,
@@ -131,6 +178,34 @@ case class StagedDmlNode(
 
 private[analyzer] object StagedDmlNode {
   private val mutationLocks = new ConcurrentHashMap[String, AnyRef]()
+
+  /** Whether `plan`, including its subqueries, produces the same rows each time it executes. */
+  def repeatable(plan: LogicalPlan): Boolean =
+    plan.collectWithSubqueries { case node if node.expressions.exists(!_.deterministic) => node }.isEmpty
+
+  /** `plans` with every current-time expression fixed to one instant, as Spark fixes them for one
+    * query execution.
+    *
+    * @param spark active session, whose time zone applies where analysis has not yet resolved one
+    * @param plans plans that must observe the same clock
+    */
+  def sharedClock(spark: SparkSession, plans: Seq[LogicalPlan]): Seq[LogicalPlan] = {
+    val zone = spark.sessionState.conf.sessionLocalTimeZone
+    val zoned = SharedClock(plans).transformDownWithSubqueriesAndPruning(_.containsPattern(CURRENT_LIKE)) { case node =>
+      node.transformAllExpressionsWithPruning(_.containsPattern(CURRENT_LIKE)) {
+        case date: CurrentDate if date.timeZoneId.isEmpty              => date.withTimeZone(zone)
+        case timestamp: LocalTimestamp if timestamp.timeZoneId.isEmpty => timestamp.withTimeZone(zone)
+      }
+    }
+    ComputeCurrentTime(zoned).children
+  }
+
+  /** Plans that [[ComputeCurrentTime]] pins to a single instant. */
+  private final case class SharedClock(children: Seq[LogicalPlan]) extends LogicalPlan {
+    override def output: Seq[Attribute] = Nil
+    override protected def withNewChildrenInternal(newChildren: IndexedSeq[LogicalPlan]): SharedClock =
+      copy(children = newChildren)
+  }
 
   def withBaseTableMutationLock[A](baseTable: String)(body: => A): A = {
     val key       = baseTable.trim.toLowerCase(Locale.ROOT)

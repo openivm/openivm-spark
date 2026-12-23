@@ -1024,10 +1024,9 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
         Seq("partition-scoped-delete", "partition-scoped-delete", "partition-scoped-insert")
       snapshot.outputs.forall(_.classification == RewriteLineage.Unknown) shouldBe true
       snapshot.outputs.forall(output => !output.timingCreditAllowed) shouldBe true
-      snapshot.outputs.head.additionalRewriteRules.last shouldBe RewriteLineage.RewriteRule(
-        "caller-post-process",
-        "unidentified",
-        RewriteLineage.Unknown
+      snapshot.outputs.head.additionalRewriteRules.takeRight(2) shouldBe Seq(
+        RewriteLineage.RewriteRule("caller-post-process", "unidentified", RewriteLineage.Unknown),
+        RewriteLineage.RewriteRule("translate-star-exclusions", "1", RewriteLineage.Unknown)
       )
       RewriteLineage.sha256Utf8("abc") shouldBe "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 
@@ -3618,6 +3617,64 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       assert(System.nanoTime() < deadlineNanos, "rewriteInsertToCtas took too long — regex regression")
       out should include("CREATE OR REPLACE TABLE delta.`target/openivm-view-delta` USING DELTA AS")
       out should include("SELECT c AS c, m AS m FROM scan_0")
+    }
+  }
+
+  describe("DuckDB star exclusions") {
+    def rewrite(select: String): String =
+      SparkRefreshRewriter
+        .rewrite(
+          compiledSql = s"CREATE OR REPLACE TEMP TABLE openivm_affected_mv_r AS\n$select;",
+          mvName = mvName,
+          mvLocation = mvLocation,
+          viewLogicalName = viewLogicalName,
+          sourceTempViews = Map.empty,
+          viewDeltaPath = viewDeltaPath,
+          sourceSchemas = Map("orders" -> Seq("id", "amount"))
+        )
+        .statements
+        .head
+
+    it("expands a FULL OUTER source rebuild's qualified exclusion and unwraps its lateral view") {
+      val weights = "LATERAL VIEW explode(CASE WHEN CAST(abs(openivm_scope_source.openivm_multiplicity) AS BIGINT) " +
+        "> 0 THEN sequence(CAST(1 AS BIGINT), CAST(abs(openivm_scope_source.openivm_multiplicity) AS BIGINT)) " +
+        "ELSE array() END) openivm_scope_weights AS `range`"
+      val rewritten = rewrite(
+        "SELECT id FROM ((SELECT openivm_scope_source.* FROM memory.main.orders AS openivm_scope_source) UNION ALL " +
+          "(SELECT openivm_scope_source.* EXCEPT (openivm_timestamp, openivm_multiplicity) FROM " +
+          s"(openivm_delta_orders AS openivm_scope_source $weights) " +
+          "WHERE ((openivm_scope_source.openivm_multiplicity < 0)))) old_rows"
+      )
+      rewritten.replaceAll("\\s+", " ") should include(
+        "SELECT openivm_scope_source.`id`, openivm_scope_source.`amount` FROM openivm_delta_orders AS " +
+          "openivm_scope_source LATERAL VIEW explode("
+      )
+      rewritten should not include "EXCEPT ("
+      new SparkSqlParser().parsePlan(rewritten)
+    }
+
+    it("expands exclusions over subqueries and CTEs from their output names") {
+      val rewritten = rewrite(
+        "WITH c (a, b, openivm_multiplicity) AS (SELECT id, amount, 1 FROM memory.main.orders) " +
+          "SELECT * EXCEPT (amount) FROM (SELECT q.* EXCEPT (openivm_timestamp, openivm_multiplicity) " +
+          "FROM openivm_delta_orders q) AS z UNION ALL " +
+          "SELECT s.* EXCEPT (b, openivm_multiplicity) FROM (SELECT c.* FROM c) AS s"
+      )
+      rewritten should include("SELECT `id` FROM (SELECT q.`id`, q.`amount` FROM openivm_delta_orders q) AS z")
+      rewritten should include("SELECT s.`a` FROM (SELECT c.* FROM c) AS s")
+      new SparkSqlParser().parsePlan(rewritten)
+    }
+
+    it("leaves exclusions it cannot prove, and the EXCEPT set operator, as written") {
+      Seq(
+        "SELECT u.* EXCEPT (x) FROM unknown_rows u",
+        "SELECT q.* EXCEPT (openivm_timestamp) FROM openivm_delta_orders q",
+        "SELECT q.* EXCEPT (missing) FROM memory.main.orders q",
+        "SELECT * EXCEPT (id) FROM memory.main.orders a JOIN memory.main.orders b ON a.id = b.id",
+        "SELECT id FROM memory.main.orders EXCEPT (SELECT id FROM memory.main.orders)"
+      ).foreach { select =>
+        rewrite(select) should include(select.split("EXCEPT", 2).last.replace("memory.main.orders", "`orders`"))
+      }
     }
   }
 }

@@ -79,7 +79,7 @@ private[streaming] object StreamingDropRecovery {
       StreamingDependencyCatalog.lookup(spark, canonicalIdentity(spark, name)).exists { record =>
         val target     = targetOf(spark, record)
         val checkpoint = new Path(target.checkpointLocation)
-        val dir        = archivePath(spark, target, archiveRoot(spark))
+        val dir        = archivePath(spark, target, archiveRoot(spark, target.name))
         val fs         = dir.getFileSystem(spark.sessionState.newHadoopConf())
         !checkpoint.getFileSystem(spark.sessionState.newHadoopConf()).exists(checkpoint) && fs.exists(dir) &&
         fs.listStatus(dir).exists { status =>
@@ -147,7 +147,14 @@ private[streaming] object StreamingDropRecovery {
   private def retirementProof(spark: SparkSession, dir: Path, pending: Pending): String = {
     val fs = dir.getFileSystem(spark.sessionState.newHadoopConf())
     val receipt =
-      encode(pending.record, archiveRoot(spark), false, pending.reset, pending.rebuildEvent, pending.legacyReset)
+      encode(
+        pending.record,
+        archiveRoot(spark, pending.record.name),
+        false,
+        pending.reset,
+        pending.rebuildEvent,
+        pending.legacyReset
+      )
     val event      = sha256(readText(fs, new Path(dir, ArchiveEventFile)))
     val definition = sha256(readText(fs, new Path(dir, s"$OpenIvmDirectory/$DefinitionFile")))
     val proof      = json.createObjectNode()
@@ -183,7 +190,7 @@ private[streaming] object StreamingDropRecovery {
         record.identity != identity ||
         content != encode(
           record,
-          archiveRoot(spark),
+          archiveRoot(spark, record.name),
           receipt.retiring,
           receipt.reset,
           receipt.rebuildEvent,
@@ -195,13 +202,16 @@ private[streaming] object StreamingDropRecovery {
     }
   }
 
-  private def archiveRoot(spark: SparkSession): String =
+  private def archiveRoot(spark: SparkSession, name: Seq[String]): String =
     normalizePath(
       spark,
       FeatureGate
         .streamingCheckpointArchiveUri(spark)
         .getOrElse(
-          invalid(s"${FeatureGate.StreamingCheckpointArchiveUriKey} is not configured")
+          invalid(
+            s"${FeatureGate.StreamingCheckpointArchiveUriKey} is not configured; " +
+              s"required by streaming table ${quoteMultipart(name)}"
+          )
         )
     )
 
@@ -244,7 +254,7 @@ private[streaming] object StreamingDropRecovery {
         StreamingDependencyWitness.witnessed(spark, target.dataPath))
     )
       invalid(s"Missing streaming dependencies for ${target.sqlIdentifier}; resubmit its declaration before cleanup")
-    val root = archiveRoot(spark)
+    val root = archiveRoot(spark, target.name)
     checkArchiveRoot(spark, Seq(target.dataPath), required = true)
     val checkpoint = new Path(target.checkpointLocation)
     val fs         = checkpoint.getFileSystem(spark.sessionState.newHadoopConf())
@@ -537,7 +547,7 @@ private[streaming] object StreamingDropRecovery {
       dir: Path
   ): Unit = {
     def refuse(): Nothing = invalid(s"Cannot verify legacy DROP predecessor for ${old.sqlIdentifier}")
-    val root              = archiveRoot(spark)
+    val root              = archiveRoot(spark, old.name)
     val owner             = event.path("rootTarget").asText()
     val cause             = Option(event.get("causedBy")).filter(_.isTextual).map(_.asText())
     val direct            = event.path("action").asText() == "drop" && owner == old.identity && !event.has("causedBy")
@@ -639,7 +649,7 @@ private[streaming] object StreamingDropRecovery {
       !intent.legacySamePath || intent.completedDescendantIdentities != intent.descendants.map(_.identity) ||
       canonicalIdentity(spark, name) != intent.targetIdentity
     ) refuse()
-    val dir = archivePath(spark, name, intent.targetIdentity, archiveRoot(spark))
+    val dir = archivePath(spark, name, intent.targetIdentity, archiveRoot(spark, name))
     val archived = uniqueArchive(spark, dir) { (event, _) =>
       event.path("target").path("deltaTableId").asText() == intent.oldDeltaTableId
     }.getOrElse(refuse())
@@ -733,8 +743,8 @@ private[streaming] object StreamingDropRecovery {
       target: StreamingTableCascadeTarget,
       parents: Seq[StreamingTableCascadeTarget]
   ): Option[Path] = {
-    if (parents.isEmpty || FeatureGate.streamingCheckpointArchiveUri(spark).isEmpty) return None
-    val dir = archivePath(spark, target.name, target.identity, archiveRoot(spark))
+    if (parents.isEmpty) return None
+    val dir = archivePath(spark, target.name, target.identity, materializedArchiveRoot(spark))
     uniqueArchive(spark, dir) { (event, path) =>
       val t = event.path("target")
       val matches = validEvent(event, path, "openivm-materialized-view-archive") &&
@@ -750,8 +760,7 @@ private[streaming] object StreamingDropRecovery {
   }
 
   def materializedRootArchive(spark: SparkSession, target: StreamingTableCascadeTarget): Option[Path] = {
-    if (FeatureGate.streamingCheckpointArchiveUri(spark).isEmpty) return None
-    val dir = archivePath(spark, target.name, target.identity, archiveRoot(spark))
+    val dir = archivePath(spark, target.name, target.identity, materializedArchiveRoot(spark))
     uniqueArchive(spark, dir) { (event, path) =>
       val t       = event.path("target")
       val parents = event.path("parentGenerations")
@@ -763,6 +772,28 @@ private[streaming] object StreamingDropRecovery {
       t.path("kind").asText() == "materialized" && t.path("identity").asText() == target.identity &&
       t.path("path").asText() == target.dataPath && t.path("deltaTableId").asText() == target.deltaTableId &&
       t.path("tableId").asText() == target.tableId
+    }
+  }
+
+  def previousMaterializedProofs(spark: SparkSession, root: StreamingTableCascadeTarget): Seq[String] = {
+    if (FeatureGate.streamingCheckpointArchiveUri(spark).nonEmpty) return Nil
+    materializedRootArchive(spark, root).toSeq.flatMap { dir =>
+      val file  = new Path(dir, ArchiveEventFile)
+      val event = parse(readText(file.getFileSystem(spark.sessionState.newHadoopConf()), file), file)
+      val members = event.path("dependentProofs").elements().asScala.toVector.flatMap { entry =>
+        val name   = entry.path("name").elements().asScala.map(_.asText()).toVector
+        val target = entry.path("target")
+        if (name.size != 3 || target.path("kind").asText() != "materialized")
+          invalid(s"Invalid materialized DROP member in '$file'")
+        val slot = archivePath(spark, name, target.path("identity").asText(), materializedArchiveRoot(spark))
+        uniqueArchive(spark, slot) { (child, path) =>
+          validEvent(child, path, "openivm-materialized-view-archive") &&
+          child.path("action").asText() == "cascade" && child.has("causedBy") &&
+          child.path("rootTarget").asText() == root.identity &&
+          child.path("operationId") == event.path("operationId") && child.path("target") == target
+        }.map(_.toString)
+      }
+      members :+ dir.toString
     }
   }
 
