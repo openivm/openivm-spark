@@ -202,30 +202,37 @@ private[streaming] object StreamingCommittedReplayRepair extends Logging {
     }
     val parsed = batch.previous.zip(batch.current).zip(logs).map { case ((start, end), sourceLog) =>
       for {
-        log       <- sourceLog
-        startJson <- start
-        endJson   <- end
-        previous  <- deltaOffset(startJson)
-        current   <- deltaOffset(endJson)
-        if previous.reservoirId == current.reservoirId && current.reservoirId == log.update().metadata.id
-        if !previous.isInitialSnapshot && !current.isInitialSnapshot
-        if previous.compareTo(current) <= 0
-      } yield (previous, current, log)
+        log     <- sourceLog
+        endJson <- end
+        current <- deltaOffset(endJson)
+        if current.reservoirId == log.update().metadata.id && !current.isInitialSnapshot
+        // The first source version the restart reads to replay this batch, if it reads any.
+        replay <- start match {
+          // The first batch has no start offset: Delta rebuilds the snapshot just before its end.
+          case None if batch.batchId == 0L && current.reservoirVersion > 0L => Some(Some(current.reservoirVersion - 1L))
+          case None                                                         => None
+          case Some(startJson) =>
+            deltaOffset(startJson)
+              .filter(previous => previous.reservoirId == current.reservoirId && !previous.isInitialSnapshot)
+              .filter(_.compareTo(current) <= 0)
+              .map(previous => Some(previous.reservoirVersion).filter(_ => previous != current))
+        }
+      } yield (replay, current, log)
     }
     if (parsed.exists(_.isEmpty)) return
 
-    val ranges = parsed.flatten.map { case (start, end, log) =>
+    val ranges = parsed.flatten.map { case (replay, end, log) =>
       val earliest = log.store
         .listFrom(new Path(log.logPath, "00000000000000000000.json"), conf)
         .collectFirst {
           case file if CommitFile.pattern.matcher(file.getPath.getName).matches() =>
             file.getPath.getName.take(20).toLong
         }
-      (start, end, earliest)
+      (replay, end, earliest)
     }
     val details = ranges
-      .map { case (start, end, earliest) =>
-        s"${end.reservoirId}: ${start.reservoirVersion} -> ${end.reservoirVersion} " +
+      .map { case (replay, end, earliest) =>
+        s"${end.reservoirId}: ${replay.getOrElse(end.reservoirVersion)} -> ${end.reservoirVersion} " +
           s"(earliest retained=$earliest)"
       }
       .mkString(", ")
@@ -234,11 +241,7 @@ private[streaming] object StreamingCommittedReplayRepair extends Logging {
         s"Cannot resume streaming table ${target.sqlIdentifier}: committed END offset is outside " +
           s"Delta log retention; unread data may have been lost. Rebuild the table with a full refresh. $details"
       )
-    if (
-      ranges.exists { case (start, end, earliest) =>
-        start != end && earliest.exists(_ > start.reservoirVersion)
-      }
-    ) {
+    if (ranges.exists { case (replay, _, earliest) => replay.exists(version => earliest.exists(_ > version)) }) {
       val manifest = StreamingTableMetadata.readManifest(spark, target)
       batch.advance()
       StreamingCheckpointProgress.verify(spark, target, manifest.semanticJson, frame)

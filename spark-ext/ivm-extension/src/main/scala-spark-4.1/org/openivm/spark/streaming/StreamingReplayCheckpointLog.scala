@@ -28,13 +28,16 @@ private[streaming] object StreamingReplayCheckpointLog {
     for {
       latest <- offsets.getLatest()
       (batchId, current) = latest
-      if batchId >= 1L && batchId < Long.MaxValue
+      if batchId >= 0L && batchId < Long.MaxValue
       committed <- commits.getLatest()
       if committed._1 == batchId
-      previous <- offsets.get(batchId - 1L)
+      // The first batch has no start offset.
+      previous <-
+        if (batchId == 0L) Some(Seq.fill(current.offsets.size)(Option.empty[String]))
+        else offsets.get(batchId - 1L).map(_.offsets.map(_.map(_.json)))
     } yield CommittedReplayBatch(
       batchId,
-      previous.offsets.map(_.map(_.json)),
+      previous,
       current.offsets.map(_.map(_.json)),
       () => {
         // Do not overwrite a concurrent writer. If interrupted between adds, Spark sees an

@@ -300,7 +300,7 @@ private[streaming] object StreamingCheckpointProgress {
         // Only a verified, stateless copy may advance Spark's commit without a sink batch.
         def mismatch(): Nothing = refuse(s"checkpoint ($progress) disagrees with Delta query epoch $epoch")
         val (id, record)        = committed.getOrElse(mismatch())
-        if (id < 2L || epoch != id - 1L || manager.exists(new Path(root, "state"))) mismatch()
+        if (id < 1L || epoch != id - 1L || manager.exists(new Path(root, "state"))) mismatch()
         val copy = offsets.get(id).getOrElse(mismatch())
         if (copy.offsets.size != width || copy.offsets.exists(_.isEmpty)) mismatch()
         val originalCommit = commits.get(epoch)
