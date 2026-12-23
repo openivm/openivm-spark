@@ -2,14 +2,21 @@ package org.openivm.spark.common
 
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{DataFrame, Row, SQLContext, SparkSession}
-import org.apache.spark.sql.delta.Snapshot
+import org.apache.spark.sql.delta.{
+  DeltaColumnMapping,
+  DeltaConfigs,
+  DeltaUnsupportedOperationException,
+  NoMapping,
+  Snapshot
+}
+import org.apache.spark.sql.delta.actions.{Metadata, Protocol}
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.sources.{BaseRelation, Filter, PrunedFilteredScan}
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{StructField, StructType}
 
 import scala.util.control.NonFatal
 
@@ -20,8 +27,12 @@ import scala.util.control.NonFatal
   * schema from the snapshot that set the range. Rows decode through JVM rows, as they do in Delta's
   * own change-feed relation, so their text matches that relation's other readers.
   */
-private[spark] final case class CollectedChangeFeed(end: Snapshot, start: Long, sqlContext: SQLContext)
-    extends BaseRelation
+private[spark] final case class CollectedChangeFeed(
+    end: Snapshot,
+    start: Long,
+    sqlContext: SQLContext,
+    staged: Option[DataFrame] = None
+) extends BaseRelation
     with PrunedFilteredScan {
 
   override val schema: StructType =
@@ -44,14 +55,136 @@ private[spark] final case class CollectedChangeFeed(end: Snapshot, start: Long, 
   override def buildScan(requiredColumns: Array[String], filters: Array[Filter]): RDD[Row] = {
     // The scan binds its file-read settings here, so check again in case they changed after `read`.
     CollectedChangeFeed.requireStrictFileReads(sqlContext.sparkSession)
-    CDCReader
-      .changesToBatchDF(end.deltaLog, start, end.version, sqlContext.sparkSession, readSchemaSnapshot = Some(end))
-      .select(requiredColumns.toSeq.map(name => col(s"`${name.replace("`", "``")}`")): _*)
+    staged
+      .fold(CollectedChangeFeed.changes(sqlContext.sparkSession, end, start, end.version, requiredColumns.toSeq)) {
+        rows => rows.select(requiredColumns.toSeq.map(name => col(s"`${name.replace("`", "``")}`")): _*)
+      }
       .rdd
   }
 }
 
 private[spark] object CollectedChangeFeed {
+  // Use Delta's clock and the committed timestamp (not the writer's wall clock).
+  // This threshold selects a stronger read proof, not a reason to reject history.
+  def pastRetention(snapshot: Snapshot, version: Long): Boolean = {
+    val point    = if (version == snapshot.version) snapshot else snapshot.deltaLog.getSnapshotAt(version)
+    val duration = DeltaConfigs.TOMBSTONE_RETENTION.fromMetaData(snapshot.metadata)
+    point.timestamp < snapshot.deltaLog.clock.getTimeMillis() - DeltaConfigs.getMilliSeconds(duration)
+  }
+
+  final class IncompatibleSchema private[common] (val first: Long, val last: Long, detail: String, cause: Throwable)
+      extends IllegalStateException(s"Cannot prove projected CDF range [$first,$last]: $detail", cause)
+
+  private val feedColumns = CDCReader.cdcReadSchema(StructType(Nil)).fieldNames.toSet
+
+  private def schemaConflict(error: DeltaUnsupportedOperationException): Boolean =
+    error.getErrorClass == "DELTA_CHANGE_DATA_FEED_INCOMPATIBLE_SCHEMA_CHANGE" ||
+      error.getErrorClass == "DELTA_CHANGE_DATA_FEED_INCOMPATIBLE_DATA_SCHEMA"
+
+  /** Keep the Catalyst rows intact for byte-exact callers. Only the collected relation converts them to JVM rows. */
+  def changes(
+      spark: SparkSession,
+      snapshot: Snapshot,
+      first: Long,
+      last: Long,
+      columns: Seq[String]
+  ): DataFrame = {
+    val selected = columns.map(name => col(s"`${name.replace("`", "``")}`"))
+    def read(start: Long, end: Long, schema: Snapshot): DataFrame =
+      CDCReader
+        .changesToBatchDF(snapshot.deltaLog, start, end, spark, readSchemaSnapshot = Some(schema))
+        .select(selected: _*)
+
+    try read(first, last, snapshot)
+    catch {
+      case conflict: DeltaUnsupportedOperationException
+          if schemaConflict(conflict) && snapshot.metadata.columnMappingMode != NoMapping =>
+        val conf = spark.sessionState.conf
+        if (conf.ignoreMissingFiles || conf.ignoreCorruptFiles)
+          throw new IncompatibleSchema(first, last, "strict file reads are required", conflict)
+        try {
+          val segments = checkedSegments(snapshot, first, last, columns.filterNot(feedColumns), conflict)
+          segments.map { case (from, end) => read(from, end.version, end) }.reduceLeft(_.union(_))
+        } catch {
+          case error: DeltaUnsupportedOperationException if schemaConflict(error) =>
+            throw new IncompatibleSchema(first, last, "Delta refused a single-schema segment", error)
+          case NonFatal(error) if CdfChangeAvailability.isChangeDataUnavailable(error) =>
+            throw new IncompatibleSchema(first, last, "the complete change history is no longer available", error)
+        }
+    }
+  }
+
+  // Delta rejects an entire batch even when only an unread field changed. Prove the
+  // projection at every boundary before opening any segment, including empty ones.
+  private def checkedSegments(
+      snapshot: Snapshot,
+      first: Long,
+      last: Long,
+      columns: Seq[String],
+      conflict: Throwable
+  ): Vector[(Long, Snapshot)] = {
+    def refuse(reason: String): Nothing = throw new IncompatibleSchema(first, last, reason, conflict)
+    val log                             = snapshot.deltaLog
+    val expected                        = snapshot.metadata
+    def fields(schema: StructType, version: Long): Seq[StructField] = {
+      val byName = schema.fields.groupBy(_.name)
+      columns.map { name =>
+        byName.get(name) match {
+          case Some(Array(field))
+              if DeltaColumnMapping.hasColumnId(field) && DeltaColumnMapping.hasPhysicalName(field) =>
+            field
+          case _ => refuse(s"column '$name' has no unique mapping at version $version")
+        }
+      }
+    }
+    val required = fields(expected.schema, snapshot.version)
+    def verify(metadata: Metadata, version: Long): Unit = {
+      if (
+        metadata.id != expected.id || metadata.columnMappingMode != expected.columnMappingMode ||
+        metadata.format != expected.format || metadata.partitionColumns != expected.partitionColumns
+      ) refuse(s"table identity, mapping mode, format or partitioning changed at version $version")
+      fields(metadata.schema, version).zip(required).foreach { case (current, target) =>
+        if (
+          current.dataType != target.dataType || current.nullable != target.nullable ||
+          DeltaColumnMapping.getColumnId(current) != DeltaColumnMapping.getColumnId(target) ||
+          DeltaColumnMapping.getPhysicalName(current) != DeltaColumnMapping.getPhysicalName(target)
+        ) refuse(s"column '${target.name}' changed mapping or type at version $version")
+      }
+    }
+    def at(version: Long): Snapshot = {
+      val part = if (version == snapshot.version) snapshot else log.getSnapshotAt(version)
+      if (part.version != version || part.protocol != snapshot.protocol)
+        refuse(s"unverified snapshot or protocol at version $version")
+      verify(part.metadata, version)
+      part
+    }
+
+    val segments = Vector.newBuilder[(Long, Snapshot)]
+    val commits  = log.getChanges(first, failOnDataLoss = true)
+    var schema   = at(first).metadata.schema
+    var start    = first
+    for (version <- first to last) {
+      if (!commits.hasNext) refuse(s"missing commit $version")
+      val (actual, actions) = commits.next()
+      if (actual != version) refuse(s"expected commit $version, found $actual")
+      actions.foreach {
+        case metadata: Metadata =>
+          verify(metadata, version)
+          if (metadata.schema != schema) {
+            // A schema commit (including any changes it writes) belongs to the new segment.
+            if (version == start) refuse(s"inconsistent schema at version $version")
+            segments += start -> at(version - 1L)
+            start = version
+            schema = metadata.schema
+          }
+        case protocol: Protocol if protocol != snapshot.protocol => refuse(s"protocol changed at version $version")
+        case _                                                   => ()
+      }
+    }
+    if (start == first) refuse("no schema boundary explains Delta's refusal")
+    segments += start -> at(last)
+    segments.result()
+  }
 
   /** Delta's change-feed scan follows the session's file-read settings, not read options, so a lenient session
     * would skip a missing or corrupt file and return only part of the collected range.
@@ -64,7 +197,13 @@ private[spark] object CollectedChangeFeed {
     )
 
   /** The collected range of `source`. Refuses a table replaced, or with a schema changed, after collection. */
-  def read(spark: SparkSession, source: String, start: Long, end: Snapshot): DataFrame = {
+  def read(
+      spark: SparkSession,
+      source: String,
+      start: Long,
+      end: Snapshot,
+      staged: Option[DataFrame] = None
+  ): DataFrame = {
     requireStrictFileReads(spark)
     val head = end.deltaLog.update()
     val mismatches = Seq(
@@ -78,6 +217,6 @@ private[spark] object CollectedChangeFeed {
       s"Source '$source' did not bind the collected CDF range [$start, ${end.version}] of " +
         s"${end.deltaLog.dataPath}: ${mismatches.mkString("; ")}"
     )
-    StreamingDatasetAccess.ofRows(spark, LogicalRelation(CollectedChangeFeed(end, start, spark.sqlContext)))
+    StreamingDatasetAccess.ofRows(spark, LogicalRelation(CollectedChangeFeed(end, start, spark.sqlContext, staged)))
   }
 }

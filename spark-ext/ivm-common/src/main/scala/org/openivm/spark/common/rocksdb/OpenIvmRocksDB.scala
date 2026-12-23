@@ -18,15 +18,16 @@ import org.rocksdb.{
 import java.io.IOException
 import java.nio.channels.{FileChannel, FileLock, OverlappingFileLockException}
 import java.nio.ByteBuffer
-import java.nio.file.{Files, Path, Paths, StandardCopyOption, StandardOpenOption}
+import java.nio.file.{FileAlreadyExistsException, Files, Path, Paths, StandardCopyOption, StandardOpenOption}
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.Base64
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import scala.jdk.CollectionConverters._
 import scala.collection.mutable
 import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
+import org.slf4j.LoggerFactory
 
 object OpenIvmRocksDB {
   RocksDB.loadLibrary()
@@ -51,6 +52,41 @@ object OpenIvmRocksDB {
       None
     }
 
+  private val ManifestMaxBytes = 4096L
+
+  /** Some(Some(txn)) for a complete transaction record, Some(None) for a complete record from before transaction ids,
+    * and None for anything else. A zero-filled, torn or foreign file is not a commit decision.
+    */
+  private def parseManifest(version: Long, bytes: Array[Byte]): Option[Option[String]] =
+    if (bytes.isEmpty || bytes.length > ManifestMaxBytes) None
+    else
+      scala.util.Try(manifestJson.readTree(bytes)).toOption.flatMap(Option(_)).flatMap { record =>
+        val number = record.path("version")
+        val txn    = record.path("txnId")
+        if (!record.isObject || !number.isIntegralNumber || !number.canConvertToLong || number.longValue() != version)
+          None
+        else if (txn.isMissingNode) Some(None)
+        else if (txn.isTextual && txn.textValue().trim.nonEmpty) Some(Some(txn.textValue()))
+        else None
+      }
+
+  private final case class ManifestFile(
+      path: Path,
+      version: Option[Long],
+      record: Option[Option[String]],
+      named: Option[String]
+  )
+
+  /** What recovery may conclude from the manifest files. `committed` maps the transactions that complete records
+    * name. A file that is not a complete record decides nothing: `undecided` maps the transactions it still names, and
+    * `newestIncomplete` is set when it holds the newest version, where an unresolved commit would have published.
+    */
+  private final case class ManifestScan(
+      committed: Map[String, Path],
+      undecided: Map[String, Path],
+      newestIncomplete: Option[Path]
+  )
+
   private def versionsIn(directory: Path): Seq[Long] = {
     val stream = Files.newDirectoryStream(directory, s"$ManifestPrefix*")
     try stream.iterator().asScala.flatMap(path => parseManifestVersion(path.getFileName.toString)).toVector.sorted
@@ -70,7 +106,7 @@ object OpenIvmRocksDB {
 
   private def manifestTxn(directory: Path, version: Long): String = {
     val file = directory.resolve(s"$ManifestPrefix$version")
-    if (!Files.isRegularFile(file) || Files.size(file) > 4096) throw new IOException(Incomplete)
+    if (!Files.isRegularFile(file) || Files.size(file) > ManifestMaxBytes) throw new IOException(Incomplete)
     val record = manifestJson.readTree(file.toFile)
     if (record == null) throw new IOException(Incomplete)
     val number = record.path("version")
@@ -226,6 +262,48 @@ object OpenIvmRocksDB {
         case _: Throwable => ()
       }
     }
+
+  /** The fsync boundary of the external commit manifest, which is the durable commit decision. Tests replace it to
+    * model which manifest writes survive a power loss.
+    */
+  private[common] trait ManifestPersistence {
+    def read(path: Path): Array[Byte]
+    def syncFile(path: Path): Unit
+    def syncDirectory(directory: Path): Unit
+  }
+
+  private[common] object ManifestPersistence {
+    private val log = LoggerFactory.getLogger(classOf[OpenIvmRocksDB])
+
+    // Java cannot open a directory for fsync on Windows, which is not a supported runtime: a commit there is
+    // acknowledged without proof that its manifest entry survives a power loss.
+    private val directoriesCannotBeSynced =
+      System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).startsWith("windows")
+    private val unsyncedDirectoryWarned = new AtomicBoolean(false)
+
+    val Fsync: ManifestPersistence = new ManifestPersistence {
+      override def read(path: Path): Array[Byte] = Files.readAllBytes(path)
+
+      override def syncFile(path: Path): Unit = {
+        val channel = FileChannel.open(path, StandardOpenOption.WRITE)
+        try channel.force(true)
+        finally channel.close()
+      }
+
+      override def syncDirectory(directory: Path): Unit =
+        if (directoriesCannotBeSynced) {
+          if (unsyncedDirectoryWarned.compareAndSet(false, true))
+            log.warn(
+              "Directory fsync is unavailable on this platform, so commit manifests are not guaranteed to " +
+                "survive a power loss. Run on Linux for durable commits."
+            )
+        } else {
+          val channel = FileChannel.open(directory, StandardOpenOption.READ)
+          try channel.force(true)
+          finally channel.close()
+        }
+    }
+  }
 }
 
 final class OpenIvmRocksDB(dbPath: String, val conf: OpenIvmRocksDBConf, columnFamilies: Seq[String]) {
@@ -292,6 +370,11 @@ final class OpenIvmRocksDB(dbPath: String, val conf: OpenIvmRocksDBConf, columnF
   @volatile private var beforeCloseHookForTesting: () => Unit            = () => ()
   @volatile private var afterRawOpenHookForTesting: () => Unit           = () => ()
   @volatile private var beforeMetadataSnapshotHookForTesting: () => Unit = () => ()
+  @volatile private var manifestPersistence: ManifestPersistence         = ManifestPersistence.Fsync
+  // A published manifest whose directory entry is not yet proven durable. No commit may build on it until recovery
+  // has made it durable, because a power loss could still drop it while later commits survive.
+  @volatile private var unconfirmedManifest: Option[Path] = None
+  private var manifestsParentSynced                       = false
 
   private def cf(name: String): ColumnFamilyHandle =
     columnFamilyHandles.getOrElse(
@@ -369,29 +452,72 @@ final class OpenIvmRocksDB(dbPath: String, val conf: OpenIvmRocksDBConf, columnF
     )
     val payload =
       s"""{"version":$newVersion,"timestampMs":${System.currentTimeMillis()},"sstCount":$sstCount,"txnId":"$txnId"}"""
-    Files.write(tmpPath, RocksDBCodec.utf8(payload))
     try {
-      Files.move(tmpPath, manifestPath, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-    } finally {
-      Files.deleteIfExists(tmpPath)
+      Files.write(tmpPath, RocksDBCodec.utf8(payload))
+      // The rename must publish bytes that are already durable.
+      manifestPersistence.syncFile(tmpPath)
+      // A published manifest is the commit decision; never replace one, even one with an unresolved outcome.
+      if (Files.exists(manifestPath)) throw new FileAlreadyExistsException(manifestPath.toString)
+      Files.move(tmpPath, manifestPath, StandardCopyOption.ATOMIC_MOVE)
+    } catch {
+      case t: Throwable =>
+        // Nothing after the rename can fail here, so this only discards an unpublished temporary file.
+        try Files.deleteIfExists(tmpPath)
+        catch { case e: IOException => t.addSuppressed(e) }
+        throw t
     }
   }
 
-  private def readManifestTxnIds(): Set[String] = {
+  private def syncManifestDirectories(): Unit = {
+    manifestPersistence.syncDirectory(manifestsDir)
+    if (!manifestsParentSynced) {
+      manifestPersistence.syncDirectory(dbDir)
+      manifestsParentSynced = true
+    }
+  }
+
+  /** A visible manifest may predate its fsync: a crash in the publication window, or the previous protocol. */
+  private def persistManifest(manifest: Path): Unit = {
+    manifestPersistence.syncFile(manifest)
+    syncManifestDirectories()
+  }
+
+  /** Make a published but unconfirmed manifest durable before a commit builds on it or discards its undo rows. The
+    * flag stays set until recovery has also succeeded, so a failure here keeps blocking later commits.
+    */
+  private def resolveUnconfirmedManifest(): Unit =
+    unconfirmedManifest.foreach { manifest =>
+      persistManifest(manifest)
+      recoverLogicalTransactions()
+      unconfirmedManifest = None
+    }
+
+  /** An unreadable manifest is not proof that its transaction was never committed, so a read failure propagates and
+    * recovery stops before it can roll anything back. A complete manifest without a transaction id is a legacy one.
+    */
+  private def readManifestTxns(): ManifestScan = {
     Files.createDirectories(manifestsDir)
     val stream = Files.newDirectoryStream(manifestsDir, s"$ManifestPrefix*")
-    try {
-      stream
-        .iterator()
-        .asScala
-        .flatMap { path =>
-          scala.util.Try(RocksDBCodec.fromUtf8(Files.readAllBytes(path))).toOption
-        }
-        .flatMap(payload => ManifestTxnPattern.findFirstMatchIn(payload).map(_.group(1)))
-        .toSet
-    } finally {
-      stream.close()
-    }
+    val files =
+      try
+        stream
+          .iterator()
+          .asScala
+          .map { path =>
+            val bytes   = manifestPersistence.read(path)
+            val version = parseManifestVersion(path.getFileName.toString)
+            val named   = ManifestTxnPattern.findFirstMatchIn(RocksDBCodec.fromUtf8(bytes)).map(_.group(1))
+            ManifestFile(path, version, version.flatMap(parseManifest(_, bytes)), named)
+          }
+          .toVector
+      finally stream.close()
+    val newest     = files.flatMap(_.version).sorted.lastOption
+    val incomplete = files.filter(_.record.isEmpty)
+    ManifestScan(
+      committed = files.collect { case ManifestFile(path, _, Some(Some(txn)), _) => txn -> path }.toMap,
+      undecided = incomplete.collect { case ManifestFile(path, _, _, Some(txn)) => txn -> path }.toMap,
+      newestIncomplete = incomplete.find(file => file.version.isDefined && file.version == newest).map(_.path)
+    )
   }
 
   private def writePhysicalBatch(
@@ -477,9 +603,14 @@ final class OpenIvmRocksDB(dbPath: String, val conf: OpenIvmRocksDBConf, columnF
 
       writeManifest(nextVersion, sstCount, stats.txnId)
       stats.manifestWritten = true
-      afterManifestHookForTesting()
+      // The manifest is published: from here a failure must not roll the data back or let a later commit reuse
+      // this version. Until its directory entry is synced, the outcome is unconfirmed and no commit may follow.
       versionValue = nextVersion
-      // Manifest publication is the durable commit marker. Cleanup can stay on
+      unconfirmedManifest = Some(manifestsDir.resolve(s"$ManifestPrefix$nextVersion"))
+      syncManifestDirectories()
+      unconfirmedManifest = None
+      afterManifestHookForTesting()
+      // The durable manifest is the commit marker. Cleanup can stay on
       // the regular WAL/flush path because recovery replays or removes any
       // leftover undo rows by consulting the manifest set on reopen.
       cleanupTxn(stats.txnId, syncWalWrite = false, proof = proof)
@@ -624,11 +755,11 @@ final class OpenIvmRocksDB(dbPath: String, val conf: OpenIvmRocksDBConf, columnF
 
   private def recoverLogicalTransactions(): Unit = {
     if (!columnFamilyHandles.contains(InternalTxnColumnFamilyName)) return
-    val manifested = readManifestTxnIds()
-    val localDb    = ensureLoaded()
-    val it         = localDb.newIterator(cf(InternalTxnColumnFamilyName))
-    val txns       = scala.collection.mutable.Set.empty[String]
-    val committed  = scala.collection.mutable.Set.empty[String]
+    val manifests = readManifestTxns()
+    val localDb   = ensureLoaded()
+    val it        = localDb.newIterator(cf(InternalTxnColumnFamilyName))
+    val txns      = scala.collection.mutable.Set.empty[String]
+    val committed = scala.collection.mutable.Set.empty[String]
     try {
       it.seekToFirst()
       while (it.isValid) {
@@ -643,8 +774,20 @@ final class OpenIvmRocksDB(dbPath: String, val conf: OpenIvmRocksDBConf, columnF
     } finally {
       it.close()
     }
+    // A rollback discards what may be an acknowledged commit, so settle every transaction before writing for any.
+    txns.filterNot(txnId => manifests.committed.contains(txnId) || committed.contains(txnId)).foreach { txnId =>
+      manifests.undecided.get(txnId).orElse(manifests.newestIncomplete).foreach { path =>
+        throw new IOException(
+          s"OpenIVM RocksDB at $normalizedDbPath cannot roll back transaction $txnId: commit manifest " +
+            s"${path.getFileName} is incomplete and may record a commit that was acknowledged. " +
+            "Restore or remove that manifest, then reopen."
+        )
+      }
+    }
     txns.foreach { txnId =>
-      if (manifested.contains(txnId) || committed.contains(txnId)) {
+      if (manifests.committed.contains(txnId) || committed.contains(txnId)) {
+        // Discarding the undo rows commits the transaction for good, so its manifest must be durable first.
+        manifests.committed.get(txnId).foreach(persistManifest)
         val proof = Option(localDb.get(cf(InternalTxnColumnFamilyName), pendingHead(txnId)))
           .filter(_ => manifestTxn(manifestsDir, readCurrentVersion()) == txnId)
         cleanupTxn(txnId, proof = proof)
@@ -740,6 +883,9 @@ final class OpenIvmRocksDB(dbPath: String, val conf: OpenIvmRocksDBConf, columnF
 
   private[rocksdb] def setBeforeMetadataSnapshotHookForTesting(hook: () => Unit): Unit =
     beforeMetadataSnapshotHookForTesting = hook
+
+  private[common] def setManifestPersistenceForTesting(persistence: ManifestPersistence): Unit =
+    manifestPersistence = persistence
 
   private[rocksdb] def markDirtyForTesting(columnFamilies: Seq[String]): Unit = withWriteLock {
     dirtySinceFlush = true
@@ -897,6 +1043,7 @@ final class OpenIvmRocksDB(dbPath: String, val conf: OpenIvmRocksDBConf, columnF
       // releases the lock and resets state for a clean retry.
       afterRawOpenHookForTesting()
       recoverLogicalTransactions()
+      unconfirmedManifest = None
       versionValue = readCurrentVersion()
     } catch {
       case t: Throwable =>
@@ -1088,6 +1235,7 @@ final class OpenIvmRocksDB(dbPath: String, val conf: OpenIvmRocksDBConf, columnF
   }
 
   def withBatch[A](f: WriteBatch => A): Long = withNativeHandle("with_batch") {
+    resolveUnconfirmedManifest()
     val batch = new WriteBatch()
     val stats = new BatchStats
     activeBatchStats.set(stats)

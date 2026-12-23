@@ -304,9 +304,17 @@ per-MV `properties` CF so it can be rewritten without touching `last_version`.
 
 `source_schema_fingerprint` is deterministic.  `MvCatalog.schemaFingerprint`
 sorts source names, encodes `name=DDL` lines, optionally adds upstream MV
-identity lines, and hashes the content with SHA-256 (`MvCatalog.scala:553-580`).
+identity lines, and hashes the content with SHA-256 (`MvCatalog.scala:1202-1281`).
+Each DDL covers only the source columns the view's query reads, which CREATE
+records in the `_ivm_source_read_columns_v1` property, and leaves out column
+comments and defaults, which change no row.
 Refresh recomputes it before executing SQL.  A mismatch raises
-`INCOMPATIBLE_VIEW_SCHEMA_CHANGE` instead of trying to apply stale compiled SQL.
+`INCOMPATIBLE_VIEW_SCHEMA_CHANGE` instead of trying to apply stale compiled SQL,
+as does a query that now reads more columns than it recorded.
+A fingerprint recorded before it covered only the read columns still matches
+when a source's columns now, without comments, or as its Delta log shows them at
+the view's CREATE snapshot, watermark or creation reproduce it, with the read
+columns unchanged. The completed refresh then records the new fingerprint.
 
 ### Watermarks
 

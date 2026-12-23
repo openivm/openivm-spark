@@ -42,7 +42,7 @@ private[commands] final case class OrdinalSuffix(
       .format("delta")
       .mode("overwrite")
       .option("replaceWhere", filter)
-      .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
+      .option("userMetadata", DeltaCommitClassifier.tagged(rows.sparkSession, DeltaCommitClassifier.WindowCdfCommit))
       .save(input.meta.location)
 
   def tick(input: ClockedCdf.Inputs): Option[ClockedCdf.Update] = clock.map { labels =>

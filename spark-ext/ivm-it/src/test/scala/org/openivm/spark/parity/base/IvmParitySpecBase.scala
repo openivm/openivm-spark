@@ -180,6 +180,16 @@ abstract class IvmParitySpecBase(val specSlug: String) extends AnyFunSpec with M
   protected def mvDataVersion(name: String): Long =
     DeltaCommitClassifier.latestVersion(spark, mvDataLocation(name))
 
+  /** Records the current version of `name`'s Delta table as the version its state acknowledges, as a published
+    * refresh that had written those commits would. Specs that write a view's table directly call this before a
+    * consumer reads the commits they wrote.
+    */
+  protected def acknowledgeTarget(name: String): Unit = {
+    val id   = spark.sessionState.sqlParser.parseTableIdentifier(name)
+    val meta = MvCatalog.lookup(spark, id).getOrElse(fail(s"MV $name not found in catalog"))
+    MvCatalog.upsert(spark, meta.copy(lastVersion = mvDataVersion(name)))
+  }
+
   protected def compactAndVacuum(table: String): Unit = {
     val files = spark.table(table).inputFiles
     files.length should be > 1

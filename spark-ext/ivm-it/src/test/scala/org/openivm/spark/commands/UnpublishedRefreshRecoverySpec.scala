@@ -1,0 +1,584 @@
+package org.openivm.spark.commands
+
+import java.lang.management.ManagementFactory
+import java.nio.charset.StandardCharsets.UTF_8
+import java.nio.file.{Files, Path, Paths}
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+
+import org.apache.hadoop.fs.{FileUtil, Path => HadoopPath}
+import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations}
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.openivm.spark.common.{
+  CdfWatermarkCatalog,
+  DeltaCommitClassifier,
+  DeltaTableVersion,
+  FeatureGate,
+  MvCatalog,
+  MvMetadata,
+  StagingCatalog,
+  StagingDelta
+}
+import org.openivm.spark.common.rocksdb.{OpenIvmRocksDBConf, OpenIvmStateSync}
+import org.scalatest.funspec.AnyFunSpec
+import org.scalatest.matchers.should.Matchers
+
+import scala.collection.mutable.ArrayBuffer
+import scala.jdk.CollectionConverters._
+import scala.util.Try
+
+/** Stops a driver after a refresh committed its target but before it published, then checks a new driver. */
+private[commands] object UnpublishedRefreshDriver {
+  private val Hash = "0123456789abcdef0123456789abcdef"
+
+  /** @param sync    whether the stopped driver's local state is lost and restored from its last publication
+    * @param catalog catalog backend; the Delta catalog always syncs state, since its intercept witness requires it
+    */
+  final case class Case(
+      prefix: String,
+      mode: String,
+      cut: String,
+      policy: String,
+      sync: Boolean,
+      scenario: String,
+      catalog: String = "rocksdb"
+  ) {
+    def args: Seq[String] = Seq(prefix, mode, cut, policy, sync.toString, scenario, catalog)
+  }
+
+  def main(args: Array[String]): Unit = {
+    val root   = Paths.get(args(0))
+    val phase  = args(1)
+    val c      = Case(args(2), args(3), args(4), args(5), args(6).toBoolean, args(7), args(8))
+    val result = root.resolve(s"$phase.result")
+    try {
+      run(root, phase, c)
+      Files.write(result, "ok".getBytes(UTF_8))
+    } catch {
+      case t: Throwable =>
+        Files.write(result, s"${t.getClass.getName}: ${t.getMessage}".getBytes(UTF_8))
+        throw t
+    }
+  }
+
+  private def run(root: Path, phase: String, c: Case): Unit = {
+    val state = root.resolve(if (c.sync && phase == "recover") "restored-state" else "state")
+    val builder = SparkSession
+      .builder()
+      .master("local[1]")
+      .appName(s"${c.prefix}-$phase")
+      .config("spark.ui.enabled", "false")
+      .config("spark.driver.host", "localhost")
+      .config("spark.driver.bindAddress", "127.0.0.1")
+      .config("spark.sql.shuffle.partitions", "1")
+      .config(
+        "spark.sql.extensions",
+        "io.delta.sql.DeltaSparkSessionExtension,org.openivm.spark.OpenIvmSparkExtensions"
+      )
+      .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
+      .config("spark.sql.catalogImplementation", "hive")
+      .config("spark.hadoop.javax.jdo.option.ConnectionURL", s"jdbc:derby:;databaseName=$root/metastore;create=true")
+      .config("spark.sql.warehouse.dir", root.resolve("warehouse").toString)
+      .config(FeatureGate.EnabledKey, "true")
+      .config("spark.openivm.changeFeed.mode", c.mode)
+      .config(FeatureGate.CatalogBackendKey, c.catalog)
+      .config(FeatureGate.StatePathKey, state.toString)
+      .config(FeatureGate.GcEnabledKey, "false")
+      .config(FeatureGate.StateSyncAsyncEnabledKey, "false")
+      .config(OpenIvmRocksDBConf.MultiProcessKey, "false")
+    val synced = c.sync || c.catalog == "delta"
+    val spark =
+      (if (synced) builder.config(FeatureGate.StateSyncUriKey, root.resolve("remote").toUri.toString) else builder)
+        .getOrCreate()
+    try {
+      MvCatalog.ensureTables(spark)
+      StagingCatalog.ensureTables(spark)
+      val fixture = new Fixture(spark, c)
+      if (phase == "crash") fixture.crash() else fixture.recover()
+    } finally spark.stop()
+  }
+
+  private final case class State(
+      parentHead: Long,
+      parentLast: Long,
+      childHead: Long,
+      childLast: Long,
+      childCursor: String,
+      childPending: Int
+  )
+
+  private final class Fixture(spark: SparkSession, c: Case) {
+    private val items    = s"${c.prefix}_items"
+    private val labels   = s"${c.prefix}_labels"
+    private val parent   = s"${c.prefix}_parent"
+    private val child    = s"${c.prefix}_child"
+    private val body     = s"SELECT f.id, d.label FROM $items f LEFT JOIN $labels d ON f.id = d.id"
+    private val outcomes = ArrayBuffer.empty[String]
+
+    private def sql(text: String): Unit      = { spark.sql(text).collect(); () }
+    private def meta(mv: String): MvMetadata = MvCatalog.lookup(spark, TableIdentifier(mv)).get
+    private def head(mv: String): Long       = DeltaTableVersion.requireLatest(spark, meta(mv).location)
+    private def history(mv: String, after: Long): Seq[(Long, String, String)] =
+      spark
+        .sql(s"DESCRIBE HISTORY delta.`${meta(mv).location}`")
+        .collect()
+        .map(r => (r.getAs[Long]("version"), r.getAs[String]("operation"), r.getAs[String]("userMetadata")))
+        .filter(_._1 > after)
+        .sortBy(_._1)
+        .toSeq
+    private def stages(mv: String): Seq[StagingDelta] = {
+      val m = meta(mv)
+      StagingCatalog.collectFor(spark, MvCommandHelper.metaName(m.name), m.sourceTables, m.sourceWatermarks)
+    }
+    private def pending(mv: String): Int = stages(mv).size
+    private var orphans                  = Seq.empty[StagingDelta]
+    private def cursor(mv: String): String = {
+      val m    = meta(mv)
+      val name = MvCommandHelper.metaName(m.name)
+      (m.changeWatermarks.toSeq.map { case (source, mark) => s"$source=${mark.encode}" } ++
+        m.sourceTables.map(source => s"$source@${CdfWatermarkCatalog.get(spark, name, source)}")).sorted.mkString(";")
+    }
+    private def state(): State =
+      State(head(parent), meta(parent).lastVersion, head(child), meta(child).lastVersion, cursor(child), pending(child))
+
+    private def refresh(mv: String): Either[String, String] =
+      Try(spark.sql(s"REFRESH MATERIALIZED VIEW $mv EXPECT QUERY HASH '$Hash' IF EXISTS").head()).toEither match {
+        case Right(row) =>
+          val outcome = row.getAs[String]("outcome")
+          outcomes += s"$mv:$outcome"
+          Right(outcome)
+        case Left(error) =>
+          Left(Iterator.iterate(error)(_.getCause).takeWhile(_ != null).map(_.getMessage).mkString(" <- "))
+      }
+
+    private def refused(outcome: Either[String, String], reason: String): Boolean =
+      outcome.fold(_.contains(reason), _ => false)
+
+    private def requireExact(at: String): Unit = {
+      def bag(left: String, right: String): (Long, Long) = {
+        val l = spark.sql(left)
+        val r = spark.sql(right)
+        (l.exceptAll(r).count(), r.exceptAll(l).count())
+      }
+      val parentRows = s"SELECT id, label FROM $parent"
+      val childRows  = s"SELECT id, label FROM $child"
+      def differs(left: String, right: String, what: String): Unit = {
+        val (missing, extra) = bag(left, right)
+        require(missing == 0L && extra == 0L, s"$at: $what (missing $missing rows, extra $extra rows)")
+      }
+      differs(body, parentRows, s"$parent differs from its query")
+      differs(body, childRows, s"$child differs from its query")
+      differs(parentRows, childRows, s"$child differs from $parent")
+    }
+
+    private def create(mv: String, query: String): Unit = {
+      val policy = if (c.policy == "auto") "AUTO" else "INCREMENTAL STRICT"
+      sql(
+        s"CREATE MATERIALIZED VIEW $mv TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$Hash') " +
+          s"REFRESH POLICY $policy AS $query"
+      )
+    }
+
+    def crash(): Unit = {
+      val cdf = if (c.mode == "cdf") " TBLPROPERTIES ('delta.enableChangeDataFeed'='true')" else ""
+      sql(s"CREATE TABLE $items (id INT) USING DELTA$cdf")
+      sql(s"CREATE TABLE $labels (id INT, label STRING) USING DELTA$cdf")
+      sql(s"INSERT INTO $items VALUES (1), (1), (2)")
+      create(parent, body)
+      create(child, s"SELECT id, label FROM $parent")
+      sql(s"INSERT INTO $labels VALUES (1, 'a')")
+      if (c.sync) OpenIvmStateSync.backupNow(spark)
+      val outcome =
+        if (c.cut == "k1")
+          CommandConcurrencyInjection.withBeforeRefreshFinalize(Runtime.getRuntime.halt(73))(
+            refresh(parent)
+          )
+        else CommandConcurrencyInjection.withBeforeRefreshPublication(Runtime.getRuntime.halt(73))(refresh(parent))
+      sys.error(s"The ${c.cut} cut was not reached: $outcome")
+    }
+
+    def recover(): Unit = {
+      val start = state()
+      require(start.parentHead > start.parentLast, s"The stopped refresh left no unpublished commit: $start")
+      val orphan = c.mode == "intercept" && c.cut == "k2" && !c.sync
+      require(start.childPending == (if (orphan) 1 else 0), s"Unexpected pending stages: $start")
+      orphans = stages(child)
+      val tags = history(parent, start.parentLast).flatMap(commit => Option(commit._3))
+      require(
+        orphans.forall(_.producerRefreshId.exists { id =>
+          tags
+            .flatMap(DeltaCommitClassifier.refreshEvidence)
+            .exists(_.get("id").contains(DeltaCommitClassifier.refreshIdField(id)))
+        }),
+        s"A stage does not name the stopped refresh: $orphans; $tags"
+      )
+      c.scenario match {
+        case "retry" =>
+          recoverParent(start)
+          consumeChild()
+          quietAndNext(start)
+        case "child-first" =>
+          refuseChild(start)
+          recoverParent(start)
+          consumeChild()
+          quietAndNext(start)
+        case "legacy-child" =>
+          val exposed = CommandConcurrencyInjection.withLegacyUpstreamReads(refresh(child))
+          require(exposed.isRight && head(child) > start.childHead, s"The child did not read the commit: $exposed")
+          recoverParent(start)
+          consumeChild()
+          quietAndNext(start)
+        case "foreign" =>
+          val target = meta(parent).location
+          sql(s"INSERT INTO delta.`$target` SELECT * FROM delta.`$target` LIMIT 1")
+          val written = state()
+          for (_ <- 1 to 2) {
+            val retry = refresh(parent)
+            require(refused(retry, "refuses a full refresh"), s"Foreign target change accepted: $retry")
+            require(state() == written, s"A refused parent refresh made progress: ${state()} vs $written")
+            refuseChild(written)
+          }
+          require(!history(parent, start.parentLast).exists(_._2 == "RESTORE"), "A foreign change was rolled back")
+        case "unattributed" | "restore-unattributed" =>
+          // A stage recorded before producers were stored names none. Recording stamps a new key, so drop the
+          // attributed record first.
+          orphans.map(_.stagingPath).distinct.foreach(StagingCatalog.removeStagingPathEverywhere(spark, _))
+          orphans.foreach(stage => StagingCatalog.record(spark, stage.copy(producerRefreshId = None)))
+          require(stages(child).forall(_.producerRefreshId.isEmpty), "The stage still names its producer")
+          if (c.scenario == "restore-unattributed")
+            sql(s"RESTORE TABLE delta.`${meta(parent).location}` TO VERSION AS OF ${start.parentLast}")
+          val expected = if (c.scenario == "unattributed") start else state()
+          for (_ <- 1 to 2) {
+            val retry = refresh(parent)
+            require(refused(retry, "pending changes"), s"Unattributed stage was ignored: $retry")
+            require(state() == expected, s"A refused parent refresh made progress: ${state()} vs $expected")
+            refuseChild(expected)
+          }
+        case "policy" =>
+          // The policy change publishes a new recorded state, which the stopped refresh's commits do not name.
+          sql(s"ALTER MATERIALIZED VIEW $parent SET REFRESH POLICY INCREMENTAL")
+          refreshOverStopped(start)
+        case "strict-foreign" =>
+          // Another writer's commit leaves STRICT nothing to restore, so it refuses and the view switches to AUTO.
+          foreignCommit(parent)
+          val written = state()
+          val retry   = refresh(parent)
+          require(refused(retry, "refuses a full refresh"), s"Foreign target change accepted: $retry")
+          require(state() == written, s"A refused parent refresh made progress: ${state()} vs $written")
+          sql(s"ALTER MATERIALIZED VIEW $parent SET REFRESH POLICY AUTO")
+          refreshOverStopped(start)
+        case "restore" =>
+          // A RESTORE back to the recorded version is no lag, so the next refresh replays the stopped one's input.
+          sql(s"RESTORE TABLE delta.`${meta(parent).location}` TO VERSION AS OF ${start.parentLast}")
+          refreshOverStopped(start)
+        case "witness" =>
+          // The intercept witness recovers through a recompute that stages the interval from the recorded version.
+          val retry = refresh(parent)
+          require(
+            retry == Right("full_refresh_executed"),
+            s"Parent retry: $retry; ${history(parent, start.parentLast)}"
+          )
+          require(meta(parent).lastVersion == head(parent), "The parent retry did not publish its target")
+          consumeChild()
+          val live = StagingCatalog.referencedStagingPaths(spark)
+          require(orphans.forall(stage => !live.contains(stage.stagingPath)), s"An orphan stage survived: $orphans")
+          outcomes.clear()
+          quietAndNext(start)
+        case "consumed" | "policy-consumed" =>
+          if (c.scenario == "policy-consumed") sql(s"ALTER MATERIALIZED VIEW $parent SET REFRESH POLICY INCREMENTAL")
+          // A consumer that read the stage past the fence and stopped before pruning it.
+          StagingCatalog.markConsumed(spark, MvCommandHelper.metaName(meta(child).name), orphans.map(_.stagingPath))
+          val consumed = state()
+          for (_ <- 1 to 2) {
+            val retry = refresh(parent)
+            require(refused(retry, "already consumed"), s"A consumed stage was withdrawn: $retry")
+            require(state() == consumed, s"A refused parent refresh made progress: ${state()} vs $consumed")
+            val live = StagingCatalog.referencedStagingPaths(spark)
+            require(orphans.forall(stage => live.contains(stage.stagingPath)), "A consumed stage was withdrawn")
+          }
+          require(!history(parent, start.parentLast).exists(_._2 == "RESTORE"), "A consumed refresh was rolled back")
+      }
+    }
+
+    // Adds a copy of one target file directly through Delta, as another writer would.
+    private def foreignCommit(mv: String): Unit = {
+      val log  = DeltaLog.forTable(spark, meta(mv).location)
+      val file = log.update().allFiles.head()
+      val copy = s"foreign-${UUID.randomUUID()}.parquet"
+      val conf = spark.sessionState.newHadoopConf()
+      val fs   = log.dataPath.getFileSystem(conf)
+      FileUtil.copy(fs, new HadoopPath(log.dataPath, file.path), fs, new HadoopPath(log.dataPath, copy), false, conf)
+      log
+        .startTransaction(None, None)
+        .commit(Seq(file.copy(path = copy, dataChange = true)), DeltaOperations.ManualUpdate)
+      ()
+    }
+
+    // The parent refreshes without restoring the stopped refresh's commits. Its consumer applies its changes once.
+    private def refreshOverStopped(start: State): Unit = {
+      val retry = refresh(parent)
+      require(retry.isRight, s"Parent retry: $retry; ${history(parent, start.parentLast)}")
+      require(meta(parent).lastVersion == head(parent), s"The parent retry did not publish its target: ${state()}")
+      requireExactParent()
+      val live     = StagingCatalog.referencedStagingPaths(spark)
+      val survived = orphans.count(stage => live.contains(stage.stagingPath))
+      val read     = refresh(child)
+      require(read.isRight, s"Child after the parent retry: $read")
+      val exact = Try(requireExact("after the parent retry"))
+      require(
+        exact.isSuccess && survived == 0,
+        s"${exact.failed.map(_.getMessage).getOrElse("exact")}; stopped refresh stages still pending: $survived"
+      )
+      outcomes.clear()
+      quietAndNext(start)
+    }
+
+    private def refuseChild(expected: State): Unit = {
+      val read = refresh(child)
+      // In CDF mode the acknowledgement check can refuse the same commit first.
+      require(
+        refused(read, "unpublished changes") || refused(read, "does not acknowledge"),
+        s"The child read an unpublished commit: $read"
+      )
+      require(state() == expected, s"A refused child refresh made progress: ${state()} vs $expected")
+    }
+
+    private def recoverParent(start: State): Unit = {
+      val retry = refresh(parent)
+      require(retry == Right("incremental_executed"), s"Parent retry: $retry; ${history(parent, start.parentLast)}")
+      val commits = history(parent, start.parentLast)
+      val target  = meta(parent).properties(MvMetadata.TargetDeltaTableIdKey)
+      require(commits.exists(_._2 == "RESTORE"), s"The unpublished commit was not restored: $commits")
+      require(
+        commits.forall { commit =>
+          Option(commit._3).flatMap(DeltaCommitClassifier.refreshEvidence).exists(_.get("mv").contains(target))
+        },
+        s"An own commit is not attributed: $commits"
+      )
+      require(meta(parent).lastVersion == head(parent), "The parent retry did not publish its target")
+      // The stopped refresh's stage is withdrawn; the retry stages the same changes once.
+      val live = StagingCatalog.referencedStagingPaths(spark)
+      require(orphans.forall(stage => !live.contains(stage.stagingPath)), s"An orphan stage survived: $orphans")
+      require(pending(child) == (if (c.mode == "intercept") 1 else 0), s"Child stages after retry: ${stages(child)}")
+      requireExactParent()
+    }
+
+    private def requireExactParent(): Unit = {
+      val l = spark.sql(body)
+      val r = spark.sql(s"SELECT id, label FROM $parent")
+      require(l.exceptAll(r).count() == 0L && r.exceptAll(l).count() == 0L, s"$parent differs after its retry")
+    }
+
+    private def consumeChild(): Unit = {
+      val read = refresh(child)
+      require(read.isRight, s"Child after recovery: $read")
+      requireExact("after recovery")
+    }
+
+    private def quietAndNext(start: State): Unit = {
+      val before = state()
+      val quiet  = Seq(refresh(parent), refresh(child))
+      require(quiet.forall(_.isRight), s"Quiet refresh: $quiet")
+      val after = state()
+      require(after.parentHead == before.parentHead && after.childHead == before.childHead, s"Quiet wrote: $after")
+      sql(s"INSERT INTO $labels VALUES (2, 'b')")
+      val next = Seq(refresh(parent), refresh(child))
+      require(next.forall(_ == Right("incremental_executed")), s"Next refresh: $next")
+      requireExact("after the next change")
+      require(
+        meta(parent).lastVersion == head(parent) && meta(child).lastVersion == head(child),
+        s"Unpublished target after the next change: ${state()}"
+      )
+      require(!outcomes.exists(o => o.contains("full_refresh") || o.contains("repair")), s"Full refresh: $outcomes")
+      require(head(parent) > start.parentHead, "The parent did not advance")
+    }
+  }
+}
+
+abstract class UnpublishedRefreshCrashBase extends AnyFunSpec with Matchers {
+  protected def prefix: String
+
+  private val java = Paths.get(System.getProperty("java.home"), "bin", "java").toString
+  private val modules = ManagementFactory.getRuntimeMXBean.getInputArguments.asScala
+    .filter(arg => arg.startsWith("--add-opens=") || arg.startsWith("--add-exports="))
+
+  protected def crashAndRecover(
+      mode: String,
+      cut: String,
+      policy: String,
+      sync: Boolean,
+      scenario: String,
+      catalog: String = "rocksdb"
+  ): Unit = {
+    val c    = UnpublishedRefreshDriver.Case(prefix, mode, cut, policy, sync, scenario, catalog)
+    val root = Paths.get("target").toAbsolutePath.resolve(s"$prefix-${UUID.randomUUID().toString.take(8)}")
+    Files.createDirectories(root)
+    for ((phase, exit) <- Seq("crash" -> 73, "recover" -> 0)) {
+      val log = root.resolve(s"$phase.log")
+      val process = new ProcessBuilder(
+        (Seq(java, "-Xmx2g") ++ modules ++ Seq(
+          "-cp",
+          System.getProperty("java.class.path"),
+          "org.openivm.spark.commands.UnpublishedRefreshDriver",
+          root.toString,
+          phase
+        ) ++ c.args): _*
+      ).redirectErrorStream(true).redirectOutput(log.toFile).start()
+      try {
+        val finished = process.waitFor(600, TimeUnit.SECONDS)
+        val actual   = if (finished) Some(process.exitValue()) else None
+        val result   = Try(new String(Files.readAllBytes(root.resolve(s"$phase.result")), UTF_8)).getOrElse("none")
+        withClue(s"$phase of $c; see $log; result $result: ") {
+          finished shouldBe true
+          actual.get shouldBe exit
+        }
+      } finally if (process.isAlive) process.destroyForcibly()
+    }
+  }
+}
+
+class UnpublishedRefreshCdfRecoverySpec extends UnpublishedRefreshCrashBase {
+  protected val prefix = "urc"
+
+  it("restores an unpublished STRICT target commit and replays its change feed") {
+    crashAndRecover("cdf", "k1", "strict", sync = false, "retry")
+  }
+
+  it("recovers the same commit after a fresh driver restores the last published state") {
+    crashAndRecover("cdf", "k1", "strict", sync = true, "retry")
+  }
+
+  it("recovers an AUTO view incrementally instead of recomputing it") {
+    crashAndRecover("cdf", "k1", "auto", sync = false, "retry")
+  }
+}
+
+class UnpublishedRefreshCdfConsumerSpec extends UnpublishedRefreshCrashBase {
+  protected val prefix = "urk"
+
+  it("keeps a consumer off an unpublished upstream commit until the upstream recovers") {
+    crashAndRecover("cdf", "k1", "strict", sync = false, "child-first")
+  }
+
+  it("converges a consumer that already read the unpublished commit") {
+    crashAndRecover("cdf", "k1", "strict", sync = false, "legacy-child")
+  }
+
+  it("refuses without rollback when a foreign write follows the unpublished commit") {
+    crashAndRecover("cdf", "k1", "strict", sync = false, "foreign")
+  }
+}
+
+class UnpublishedRefreshDeltaCatalogSpec extends UnpublishedRefreshCrashBase {
+  protected val prefix = "urd"
+
+  it("restores a STRICT target commit whose driver stopped before the Delta catalog recorded it") {
+    crashAndRecover("cdf", "k1", "strict", sync = false, "retry", catalog = "delta")
+  }
+
+  it("keeps a consumer off that commit until the upstream recovers under the Delta catalog") {
+    crashAndRecover("cdf", "k1", "strict", sync = false, "child-first", catalog = "delta")
+  }
+
+  it("refuses without rollback when a foreign write follows that commit under the Delta catalog") {
+    crashAndRecover("cdf", "k1", "strict", sync = false, "foreign", catalog = "delta")
+  }
+}
+
+class UnpublishedRefreshInterceptRecoverySpec extends UnpublishedRefreshCrashBase {
+  protected val prefix = "uri"
+
+  it("restores an intercept target committed before its downstream stage") {
+    crashAndRecover("intercept", "k1", "auto", sync = false, "retry")
+  }
+
+  it("recovers after a fresh driver restore drops the unpublished downstream stage") {
+    crashAndRecover("intercept", "k2", "auto", sync = true, "retry")
+  }
+}
+
+class UnpublishedRefreshOrphanStageSpec extends UnpublishedRefreshCrashBase {
+  protected val prefix = "uro"
+
+  it("restores a STRICT producer and withdraws the stage its stopped refresh left for its consumer") {
+    crashAndRecover("intercept", "k2", "strict", sync = false, "retry")
+  }
+
+  it("keeps a consumer off that stage until its STRICT producer recovers") {
+    crashAndRecover("intercept", "k2", "strict", sync = false, "child-first")
+  }
+
+  it("recovers an AUTO producer incrementally instead of recomputing over its stage") {
+    crashAndRecover("intercept", "k2", "auto", sync = false, "retry")
+  }
+
+  it("keeps a consumer off the stage until its producer recovers") {
+    crashAndRecover("intercept", "k2", "auto", sync = false, "child-first")
+  }
+}
+
+class UnpublishedRefreshUnattributedStageSpec extends UnpublishedRefreshCrashBase {
+  protected val prefix = "urq"
+
+  it("refuses a producer and its consumer while a stage names no producer") {
+    crashAndRecover("intercept", "k2", "auto", sync = false, "unattributed")
+  }
+
+  it("refuses without rollback once a consumer recorded reading the stage of a stopped refresh") {
+    crashAndRecover("intercept", "k2", "auto", sync = false, "consumed")
+  }
+}
+
+class UnpublishedRefreshWitnessSpec extends UnpublishedRefreshCrashBase {
+  protected val prefix = "urw"
+
+  // An AUTO view recomputes from the witnessed version; a STRICT view restores the proven unpublished commits.
+  it("withdraws the stage of a stopped refresh before a witnessed recompute stages its interval") {
+    crashAndRecover("intercept", "k2", "auto", sync = false, "witness", catalog = "delta")
+  }
+
+  it("recomputes a witnessed view once a fresh driver restores the last published state") {
+    crashAndRecover("intercept", "k2", "auto", sync = true, "witness", catalog = "delta")
+  }
+
+  it("restores a STRICT witnessed producer whose driver stopped before its publication") {
+    crashAndRecover("intercept", "k2", "strict", sync = false, "retry", catalog = "delta")
+  }
+
+  it("restores a STRICT witnessed producer once a fresh driver restores the last published state") {
+    crashAndRecover("intercept", "k2", "strict", sync = true, "retry", catalog = "delta")
+  }
+}
+
+class UnpublishedRefreshUnrecoveredStageSpec extends UnpublishedRefreshCrashBase {
+  protected val prefix = "uru"
+
+  it("withdraws a stopped refresh's stage before the refresh after a policy change recomputes its interval") {
+    crashAndRecover("intercept", "k2", "auto", sync = false, "policy")
+  }
+
+  it("withdraws it when STRICT refused another writer's commit and the view switched to AUTO") {
+    crashAndRecover("intercept", "k2", "strict", sync = false, "strict-foreign")
+  }
+
+  it("refuses, without changes, a refresh after a policy change once a consumer read the stopped refresh's stage") {
+    crashAndRecover("intercept", "k2", "auto", sync = false, "policy-consumed")
+  }
+}
+
+class UnpublishedRefreshRestoredTargetSpec extends UnpublishedRefreshCrashBase {
+  protected val prefix = "urr"
+
+  it("withdraws a stopped AUTO refresh's stage once a RESTORE returns its target to the recorded version") {
+    crashAndRecover("intercept", "k2", "auto", sync = false, "restore")
+  }
+
+  it("withdraws a stopped STRICT refresh's stage once a RESTORE returns its target to the recorded version") {
+    crashAndRecover("intercept", "k2", "strict", sync = false, "restore")
+  }
+
+  it("refuses, without changes, a refresh after a RESTORE while a pending stage names no refresh") {
+    crashAndRecover("intercept", "k2", "auto", sync = false, "restore-unattributed")
+  }
+}

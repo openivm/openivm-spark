@@ -272,7 +272,7 @@ class NativeCdfReaderSpec extends IvmParitySpecBase("native-cdf-reader") with Cd
       "collected feed"    -> (() => CollectedChangeFeed.read(spark, table, 1L, end)),
       "projection source" -> (() => MvProjectionSource.read(spark, table, range, spark.table(table), Some(end))),
       "clocked changes" -> (() =>
-        ClockedCdf.readChanges(spark, input, batch, Map.empty, byteExact = false, collected = Some(end))
+        ClockedCdf.readChanges(spark, input, input.schema, batch, Map.empty, byteExact = false, collected = Some(end))
       )
     )
     readers.foreach { case (name, reader) => withClue(s"$name: ")(reader().count() shouldBe 4L) }

@@ -119,6 +119,7 @@ abstract class QueuedPhysicalCdfProgressScenarios(slug: String, tag: String, com
           v0.write.format("delta").mode("append").save(path)
           mvDataVersion(up) shouldBe 2L
           assertBag(spark.read.format("delta").load(path), v0)
+          acknowledgeTarget(up)
 
           // Execute the bounded read only after v2 exists: v2 cannot cancel v1 from outside the range.
           val bounded = cdf(path, 1L)

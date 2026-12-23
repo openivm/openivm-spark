@@ -140,10 +140,17 @@ class StateRestoreConsistencySpec extends AnyFunSpec with BeforeAndAfterAll with
       spark.sql(s"REFRESH MATERIALIZED VIEW $aggregate")
       crashAndRestore(generation)
       assertMvsMatch(source, projection, aggregate)
-      val decisions = RefreshProfileCatalog
-        .scanAll(spark)
-        .filter(row => row.viewName.endsWith(projection) && row.stepName == "full_refresh_decision")
-      decisions.exists(_.detail.contains("reason_code=state_lag")) shouldBe true
+      Seq(projection, aggregate).foreach { view =>
+        val decisions = RefreshProfileCatalog
+          .scanAll(spark)
+          .filter(row => row.viewName.endsWith(view) && row.stepName == "full_refresh_decision")
+        decisions.exists(_.detail.contains("reason_code=state_lag")) shouldBe false
+        val location = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get.location
+        spark
+          .sql(s"DESCRIBE HISTORY delta.`$location`")
+          .collect()
+          .map(_.getAs[String]("operation")) should contain("RESTORE")
+      }
     }
 
     it("cascades a lagging upstream refresh to downstream views from their recorded version") {

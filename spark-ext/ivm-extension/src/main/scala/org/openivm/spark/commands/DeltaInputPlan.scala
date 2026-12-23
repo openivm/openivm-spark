@@ -38,7 +38,8 @@ object DeltaInputPlan {
       managed: Boolean,
       schema: StructType,
       retained: Option[RetainedProjection],
-      operationalSkip: Boolean = false
+      operationalSkip: Boolean = false,
+      read: Option[Set[String]] = None
   ) {
     val pin: Pin = Pin(path, tableId, version, policy, managed)
   }
@@ -78,6 +79,8 @@ object DeltaInputPlan {
     if (spark.sessionState.conf.caseSensitiveAnalysis) key else key.toLowerCase(Locale.ROOT)
   }
 
+  // A view's scope, and a streaming table's read scope, hash only the input columns they read, without comments; a view
+  // scope recorded before that, and a streaming table's admission scope, hash the whole schemas (`whole`).
   private def scope(
       spark: SparkSession,
       kind: String,
@@ -87,7 +90,8 @@ object DeltaInputPlan {
       targetId: Option[String],
       definition: String,
       inputs: Seq[Source],
-      reads: Option[(Boolean, Boolean)] = None
+      reads: Option[(Boolean, Boolean)] = None,
+      whole: Boolean = true
   ): Scope = {
     val binding = OpenIvmStateSync.publicationBinding(spark)
     val node    = json.createObjectNode()
@@ -112,12 +116,14 @@ object DeltaInputPlan {
         snapshot.metadata.id == input.tableId && input.version >= 0 && snapshot.version >= input.version,
         s"Delta input ${input.name} changed physical identity"
       )
+      def hashed(schema: StructType) =
+        if (whole) schema else SourceColumns.withoutComments(SourceColumns.readOnly(schema, input.read))
       entry.put("name", input.name)
       entry.put("role", input.role)
       entry.put("path", input.path)
       entry.put("table_id", input.tableId)
-      entry.put("schema_sha256", sha256Utf8(input.schema.json))
-      entry.put("physical_schema_sha256", sha256Utf8(snapshot.metadata.schema.json))
+      entry.put("schema_sha256", sha256Utf8(hashed(input.schema).json))
+      entry.put("physical_schema_sha256", sha256Utf8(hashed(snapshot.metadata.schema).json))
       entry.put("protocol_sha256", sha256Utf8(snapshot.protocol.json))
       entry.put("partitions_sha256", sha256Utf8(json.writeValueAsString(snapshot.metadata.partitionColumns.toArray)))
       entry.put("change_feed_mode", input.policy.mode)
@@ -147,7 +153,8 @@ object DeltaInputPlan {
       checkpoint: String,
       definition: String,
       inputs: Seq[Source],
-      targetId: Option[String]
+      targetId: Option[String],
+      whole: Boolean = true
   ): Scope = scope(
     spark,
     "streaming_table",
@@ -156,7 +163,8 @@ object DeltaInputPlan {
     Some(checkpoint),
     targetId,
     definition,
-    inputs
+    inputs,
+    whole = whole
   )
 
   private[commands] def batch(
@@ -174,7 +182,18 @@ object DeltaInputPlan {
     val inputs = cut.sources.map { s =>
       require(s.tracked, "Untracked Delta input")
       val rule = rules(s.name)
-      Source(s.name, s.dataPath, s.tableId, s.version, "mv", rule.policy, rule.managed, s.schema, rule.projection)
+      Source(
+        s.name,
+        s.dataPath,
+        s.tableId,
+        s.version,
+        "mv",
+        rule.policy,
+        rule.managed,
+        s.schema,
+        rule.projection,
+        read = rule.read
+      )
     }
     val clockPlan = if (registered.isEmpty) query else DeltaInputs.expanded(query)
     val settings  = ClockedCdf.settings(spark, sql, clockPlan, query, registered)
@@ -183,7 +202,7 @@ object DeltaInputPlan {
       .lookupReadOnly(spark, name)
       .flatMap(_.properties.get(MvMetadata.TargetDeltaTableIdKey))
       .orElse(registered.flatMap(_.get(MvMetadata.TargetDeltaTableIdKey)))
-    scope(
+    def scoped(whole: Boolean): Scope = scope(
       spark,
       "mv",
       mvKey(spark, name),
@@ -192,8 +211,16 @@ object DeltaInputPlan {
       targetId,
       s"${sha256Utf8(sql)}:$views:${settings.scope}",
       inputs,
-      Some(fileReads(spark))
+      Some(fileReads(spark)),
+      whole
     )
+    val current = scoped(whole = false)
+    // The digest is the view's identity, so one recorded over whole input schemas stays valid while they do.
+    registered
+      .flatMap(properties => Try(DeltaInputs.definition(properties)).toOption)
+      .filter(_ != current.digest)
+      .flatMap(recorded => Some(scoped(whole = true)).filter(_.digest == recorded))
+      .getOrElse(current)
   }
 
   // A registration can accept a saved lenient pair from a strict session, so the scope digest

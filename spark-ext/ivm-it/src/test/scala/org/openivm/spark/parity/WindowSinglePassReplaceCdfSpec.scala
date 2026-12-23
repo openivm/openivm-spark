@@ -233,16 +233,15 @@ class WindowSinglePassReplaceCdfSpec extends IvmParitySpecBase("window-single-pa
           .toSet
         signed shouldBe Set("update_preimage" -> "0.0", "update_postimage" -> "-0.0")
         sql(query).filter("id = 1").select("observed_zero").head().getString(0) shouldBe "-0.0"
-        val before  = mvDataVersion(target)
-        val cursor  = CdfWatermarkCatalog.get(spark, target, parent)
-        val refused = scala.util.Try(refreshMv(target))
-        assert(refused.failed.toOption.exists(_.getMessage.contains("unpublished changes")), refused)
+        val before = mvDataVersion(target)
+        val cursor = CdfWatermarkCatalog.get(spark, target, parent)
+        intercept[IllegalStateException](refreshMv(target)).getMessage should include("does not acknowledge")
         mvDataVersion(target) shouldBe before
         CdfWatermarkCatalog.get(spark, target, parent) shouldBe cursor
 
         // The direct backing-table update above did not publish the parent.
         // Publish the exact signed-zero commit before testing downstream propagation.
-        MvCatalog.upsert(spark, saved.copy(lastVersion = 1L))
+        acknowledgeTarget(parent)
         refreshMv(target)
         assertMvCorrect(target, query)
         CdfWatermarkCatalog.get(spark, target, parent) shouldBe Some(1L)

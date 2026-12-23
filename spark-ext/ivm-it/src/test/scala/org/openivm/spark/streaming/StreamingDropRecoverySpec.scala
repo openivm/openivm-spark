@@ -527,7 +527,7 @@ abstract class StreamingDropRecoveryCases(prefix: String, sync: Boolean)
       }
     }
 
-    it("allows leaf replacement and DROP without an archive but refuses a nonempty cascade") {
+    it("allows replacement, leaf DROP and an MV-only cascade with no streaming archive") {
       val name     = s"${prefix}_leaf"
       val original = spark.conf.get(archive)
       sql(s"CREATE TABLE ${name}_src USING DELTA AS SELECT 1 AS id").collect()
@@ -538,11 +538,84 @@ abstract class StreamingDropRecoveryCases(prefix: String, sync: Boolean)
         sql(s"CREATE OR REPLACE MATERIALIZED VIEW $name AS $query").collect()
         assertMvCorrect(name, query)
         sql(s"CREATE MATERIALIZED VIEW ${name}_child AS SELECT id FROM $name").collect()
-        intercept[AnalysisException](sql(s"DROP MATERIALIZED VIEW $name").collect()).getMessage should include(archive)
         spark.conf.set(archive, " ")
-        sql(s"DROP MATERIALIZED VIEW IF EXISTS ${name}_child").collect()
-        sql(s"DROP MATERIALIZED VIEW $name").collect()
+        sql(s"DROP MATERIALIZED VIEW IF EXISTS ${name}_child").collect() shouldBe empty
+        sql(s"CREATE MATERIALIZED VIEW ${name}_child AS SELECT id FROM $name").collect()
+        val root = materializedTarget(name)
+        sql(s"DROP MATERIALIZED VIEW $name")
+          .head()
+          .getAs[String]("dropped_dependent") shouldBe s"spark_catalog.default.${name}_child"
+        StreamingDropRecovery.materializedRootArchive(spark, root) shouldBe empty
+        spark.catalog.tableExists(s"${name}_child") shouldBe false
         spark.catalog.tableExists(name) shouldBe false
+      } finally spark.conf.set(archive, original)
+    }
+
+    it("admits every materialized proof destination before dropping the first sibling") {
+      val name     = s"${prefix}_proof"
+      val children = Seq(s"${name}_a", s"${name}_b")
+      val original = spark.conf.get(archive)
+      sql(s"CREATE TABLE ${name}_src USING DELTA AS SELECT 1 AS id")
+      sql(s"CREATE MATERIALIZED VIEW $name AS SELECT id FROM ${name}_src")
+      children.foreach(c => sql(s"CREATE MATERIALIZED VIEW $c AS SELECT id FROM $name"))
+      val metas =
+        (name +: children).map(c => MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(c)).get)
+      val dir = StreamingTableMetadata.archivePath(
+        spark,
+        Seq(children.last),
+        StreamingDependencyCatalog.materializedIdentity(children.last),
+        new File(warehouseDir, "_openivm-materialized-drops-v1").toURI.toString
+      )
+      val obstacle = Paths.get(dir.toUri)
+      Files.createDirectories(obstacle.getParent)
+      Files.createFile(obstacle)
+      try {
+        spark.conf.unset(archive)
+        val refused = intercept[AnalysisException](sql(s"DROP MATERIALIZED VIEW IF EXISTS $name").collect())
+        children.foreach(c => refused.getMessage should include(c))
+        metas.foreach { meta =>
+          MvCatalog.lookupStored(spark, meta.name) shouldBe Some(meta)
+          assertMvCorrect(meta.name.table, "SELECT 1 AS id")
+        }
+        Files.delete(obstacle)
+        sql(s"DROP MATERIALIZED VIEW $name").collect().map(_.getString(0)).toSeq shouldBe children.map(n =>
+          s"spark_catalog.default.$n"
+        )
+      } finally {
+        spark.conf.set(archive, original)
+        if (Files.isRegularFile(obstacle)) Files.delete(obstacle)
+      }
+    }
+
+    it("retires the original proofs when an interrupted cascade retries as a leaf DROP") {
+      val name     = s"${prefix}_narrow"
+      val child    = s"${name}_child"
+      val original = spark.conf.get(archive)
+      sql(s"CREATE TABLE ${name}_src USING DELTA AS SELECT 1 AS id")
+      sql(s"CREATE MATERIALIZED VIEW $name AS SELECT id FROM ${name}_src")
+      sql(s"CREATE MATERIALIZED VIEW $child AS SELECT id FROM $name")
+      try {
+        spark.conf.unset(archive)
+        val parent = materializedTarget(name)
+        val leaf   = materializedTarget(child)
+        val data   = new Path(parent.dataPath)
+        StreamingDropTestFs.cut = Some(((path: Path) => path.toUri.getPath == data.toUri.getPath) -> true)
+        try
+          intercept[IOException](sql(s"DROP MATERIALIZED VIEW $name").collect()).getMessage should include(
+            "Interrupted test DROP"
+          )
+        finally StreamingDropTestFs.cut = None
+        MvCatalog.lookupStored(spark, spark.sessionState.sqlParser.parseTableIdentifier(child)) shouldBe empty
+        StreamingDropRecovery.materializedRootArchive(spark, parent) should not be empty
+        val proof = StreamingDropRecovery.materializedArchive(spark, leaf, parent).get
+        val other = Files.createFile(Paths.get(proof.toUri).resolve("keep"))
+
+        sql(s"DROP MATERIALIZED VIEW IF EXISTS $name").collect() shouldBe empty
+        MvCatalog.lookupStored(spark, spark.sessionState.sqlParser.parseTableIdentifier(name)) shouldBe empty
+        spark.catalog.tableExists(name) shouldBe false
+        StreamingDropRecovery.materializedRootArchive(spark, parent) shouldBe empty
+        StreamingDropRecovery.materializedArchive(spark, leaf, parent) shouldBe empty
+        Files.isRegularFile(other) shouldBe true
       } finally spark.conf.set(archive, original)
     }
 
@@ -696,7 +769,10 @@ abstract class StreamingDropRecoveryCases(prefix: String, sync: Boolean)
       val original = spark.conf.get(archive)
       try {
         spark.conf.unset(archive)
-        intercept[AnalysisException](sql(s"DROP MATERIALIZED VIEW $mv").collect()).getMessage should include(archive)
+        val refusal = intercept[AnalysisException](sql(s"DROP MATERIALIZED VIEW $mv").collect())
+        Seq(mv, reader, child, archive).foreach(n => refusal.getMessage should include(n))
+        refusal.getMessage should include("streaming table")
+        assertMvCorrect(reader, "SELECT 1 AS id")
         leaf.isActive shouldBe true
         spark.conf.set(archive, new Path(mvDataLocation(mv), "archive").toString)
         intercept[AnalysisException](drop(parent)).getMessage should include(archive)

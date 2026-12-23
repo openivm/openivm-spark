@@ -8,18 +8,26 @@ import scala.util.control.NonFatal
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import com.fasterxml.jackson.databind.node.ObjectNode
 import org.apache.hadoop.fs.Path
+import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{AnalysisException, Row, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTableType}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{
+  CdfWatermarkCatalog,
+  ChangeWatermark,
   CreateCatalogPublicationAdmission,
+  CreatePublicationLedger,
   DeltaSourcePolicy,
+  DeltaTableVersion,
   MvCatalog,
   MvMetadata,
-  PublicOutputNames
+  PublicOutputNames,
+  SourceColumnIdentity
 }
+import org.openivm.spark.common.rocksdb.OpenIvmStateBarrier
+import org.openivm.spark.compiler.SparkTimeTravelSql
 import org.openivm.spark.streaming.StreamingTableManager
 
 /** Thrown by a test hook to simulate a driver crash in the middle of a
@@ -38,13 +46,20 @@ private[spark] final class SimulatedReplaceCrash extends RuntimeException("simul
   * them before publishing metadata and register the new relations only after
   * publication. Each generation journals its own desired registrations, so a
   * stop in the gap restores the old names before commit or finishes installing
-  * the new names after commit. Views whose state cannot be swapped
-  * this way are rejected before anything is touched.
+  * the new names after commit. The published metadata row records the old data
+  * for retirement. Views whose state cannot be swapped this way are rejected
+  * before anything is touched.
   */
-private[spark] object MaterializedViewReplacement {
+private[spark] object MaterializedViewReplacement extends Logging {
   import MvCommandHelper._
 
   val JournalKey: String = "_ivm_replace_journal_v1"
+
+  /** Data of generations that replacements of the view retired and that is not deleted yet, as each path's Delta
+    * table ID. The replacement's metadata row publishes it, so neither a failed delete nor a stop after publication
+    * loses it: the next replacement or DROP of the view deletes that data first.
+    */
+  val RetireKey: String = "_ivm_replace_retire_v1"
 
   private val GroupedWindowInputKey = "_ivm_grouped_window_input_v1"
 
@@ -278,15 +293,110 @@ private[spark] object MaterializedViewReplacement {
           .foreach(deletePath(spark, _))
     }
 
-  /** Best-effort removal of the old data once the new definition is published. */
-  private def retire(spark: SparkSession, path: String, tableId: String): Unit =
-    try {
-      val owned = deltaIdentityAt(spark, path).exists { case (id, config) =>
-        id.contains(tableId) && config.get(CreateRecoveryWatermarksMarker).exists(_.equalsIgnoreCase("true"))
+  /** `published`, the row of `old`'s replacement, recording `old`'s data for retirement with what `old` still had to
+    * retire.
+    */
+  def withRetirement(published: MvMetadata, journal: Journal, old: MvMetadata): MvMetadata = {
+    val due = retirements(old) ++ journal.previous.filter(_._1 == old.location)
+    if (due.isEmpty) published
+    else published.copy(properties = published.properties + (RetireKey -> encodeRetirements(due)))
+  }
+
+  /** Deletes the data the published replacement of `name` retired and keeps in the view's row what it could not
+    * delete. The replacement is published, so a failed delete only leaves that data to the next replacement or DROP.
+    */
+  private def retire(spark: SparkSession, name: TableIdentifier, keep: Seq[String]): Unit =
+    try
+      MvCatalog.lookupStored(spark, name).filter(_.properties.contains(RetireKey)).foreach { live =>
+        val (deleted, outstanding) = settle(spark, live, keep)
+        val settled                = retirements(live).keySet -- outstanding.keySet
+        OpenIvmStateBarrier.withMutation(spark) {
+          deleted.foreach { case (path, id) => CreatePublicationLedger.forget(spark, path, id) }
+          MvCatalog.lookupStored(spark, name).foreach { current =>
+            val remaining = retirements(current).filter { case (path, _) => !settled.contains(path) }
+            if (remaining != retirements(current))
+              MvCatalog.upsert(
+                spark,
+                current.copy(properties =
+                  if (remaining.isEmpty) current.properties - RetireKey
+                  else current.properties + (RetireKey -> encodeRetirements(remaining))
+                )
+              )
+          }
+        }
+        if (outstanding.nonEmpty)
+          logWarning(
+            s"[openivm] replaced ${sqlIdent(name)}, but could not remove the replaced data at " +
+              s"${outstanding.keys.mkString(", ")}; the next CREATE OR REPLACE or DROP of the view removes it"
+          )
       }
-      if (owned && !MvCatalog.list(spark).exists(meta => samePath(spark, meta.location, path)))
-        deletePath(spark, path)
-    } catch { case NonFatal(_) => () }
+    catch {
+      case NonFatal(error) =>
+        logWarning(s"[openivm] replaced ${sqlIdent(name)}; its replaced data is retired later: $error")
+    }
+
+  /** Deletes the retired data `live`'s row records, except at `keep`.
+    *
+    * Only data that still holds its recorded Delta table, written by an OpenIVM CREATE, and that no materialized view
+    * uses is deleted. Data that holds another table or that a view uses is no longer this view's to delete, and its
+    * record is settled without deleting it. A path without a `_delta_log` directory holds no Delta table, for example
+    * after a delete that stopped partway: nothing proves its remaining files are this view's, so they are left in place
+    * with a warning and the record is settled. A `_delta_log` that cannot be read, or any other failure, keeps the
+    * record outstanding.
+    *
+    * @return the records whose data is gone, and the outstanding ones; any other record is settled
+    */
+  private[commands] def settle(
+      spark: SparkSession,
+      live: MvMetadata,
+      keep: Seq[String] = Seq.empty
+  ): (Map[String, String], Map[String, String]) = {
+    val outcomes = retirements(live).map { case (location, id) =>
+      val outcome =
+        try {
+          val path = new Path(location)
+          val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
+          if (!fs.exists(path)) Some(true)
+          else if (
+            (keep :+ live.location).exists(samePath(spark, _, location)) ||
+            MvCatalog.list(spark).exists(meta => samePath(spark, meta.location, location))
+          ) None
+          else if (!fs.exists(new Path(path, "_delta_log"))) {
+            logWarning(
+              s"[openivm] the replaced data of ${sqlIdent(live.name)} at $location holds no Delta table; " +
+                "leaving its remaining files in place"
+            )
+            None
+          } else
+            deltaIdentityAt(spark, location) match {
+              case Some((Some(table), config))
+                  if table == id && config.get(CreateRecoveryWatermarksMarker).exists(_.equalsIgnoreCase("true")) =>
+                CommandConcurrencyInjection.maybeBeforeRetiredDataDeletion(location)
+                deletePath(spark, location)
+                Some(!fs.exists(path))
+              case Some((Some(_), _)) => None
+              case _                  => Some(false)
+            }
+        } catch { case NonFatal(_) => Some(false) }
+      (location, id) -> outcome
+    }
+    (
+      outcomes.collect { case (record, Some(true)) => record }.toMap,
+      outcomes.collect { case (record, Some(false)) => record }.toMap
+    )
+  }
+
+  private def retirements(meta: MvMetadata): Map[String, String] =
+    meta.properties.get(RetireKey).fold(Map.empty[String, String]) { text =>
+      val root = mapper.readTree(text)
+      (0 until root.size()).map(root.get).map(pair => pair.get(0).asText() -> pair.get(1).asText()).toMap
+    }
+
+  private def encodeRetirements(due: Map[String, String]): String = {
+    val root = mapper.createArrayNode()
+    due.toSeq.sorted.foreach { case (path, id) => root.addArray().add(path).add(id) }
+    mapper.writeValueAsString(root)
+  }
 
   /** A child cannot bind either side of a swap until the parent's name is stable.
     * Older interrupted swaps may already have registered one of the staged paths.
@@ -382,6 +492,8 @@ private[spark] object MaterializedViewReplacement {
     val catalog   = spark.sessionState.catalog
     val fenced    = journal.previous.nonEmpty
     val committed = fenced && journal.newPaths.isEmpty
+    // Before anything else, so a journal whose relation lost its table changes nothing.
+    val detached = requireDetachedTables(spark, meta, journal)
     val expectedId = meta.properties
       .get(MvMetadata.TargetDeltaTableIdKey)
       .orElse(journal.previous.collect { case (path, id) if path == meta.location => id })
@@ -425,7 +537,9 @@ private[spark] object MaterializedViewReplacement {
           if (!catalog.tableExists(id)) spark.sql(createCatalogRegistrationSql(id, path))
           if (fenced)
             validateCatalogRegistration(spark, id, path, requireExists = true, expectedTableId = expectedId)
-          else if (!registrationResolvesTo(spark, id, path))
+          else if (
+            !registrationResolvesTo(spark, id, path) || deltaIdentityAt(spark, path).flatMap(_._1) != detached.get(path)
+          )
             throw new IllegalStateException(s"Cannot re-register ${sqlIdent(id)} at $path")
         }
       }
@@ -440,11 +554,56 @@ private[spark] object MaterializedViewReplacement {
     finish(spark, meta, if (committed) journal.previous else None)
   }
 
-  def finish(spark: SparkSession, meta: MvMetadata, retired: Option[(String, String)]): MvMetadata = {
-    val restored = meta.copy(properties = meta.properties - JournalKey)
-    MvCatalog.upsert(spark, restored)
-    retired.foreach { case (path, id) => retire(spark, path, id) }
+  /** Clears the journal. A committed swap also records `retired`, the old data, for retirement in the same row, then
+    * deletes what its row records, except at `keep`.
+    */
+  def finish(
+      spark: SparkSession,
+      meta: MvMetadata,
+      retired: Option[(String, String)],
+      keep: Seq[String] = Seq.empty
+  ): MvMetadata = {
+    val cleared = meta.properties - JournalKey
+    val restored = meta.copy(properties = retired.fold(cleared) { old =>
+      cleared + (RetireKey -> encodeRetirements(retirements(meta) + old))
+    })
+    OpenIvmStateBarrier.withMutation(spark) {
+      // Like DROP, a committed swap forgets the source versions the old definition consumed while the journal
+      // can still repeat it: the new definition reads each source from its own load cut, which is behind those
+      // versions when a source was re-created.
+      if (retired.nonEmpty) CdfWatermarkCatalog.removeForView(spark, metaName(meta.name))
+      MvCatalog.upsert(spark, restored)
+    }
+    if (retired.nonEmpty) retire(spark, meta.name, keep)
     restored
+  }
+
+  /** Proves, before restore drops, registers or deletes anything, that every journaled relation still holds
+    * the Delta table it names: the old generation's identity its fence recorded or the row's committed target
+    * identity. Returns the proven identity per path. A missing or different table means this journal no longer
+    * describes a recoverable generation, so neither generation's data is touched.
+    */
+  private def requireDetachedTables(spark: SparkSession, meta: MvMetadata, journal: Journal): Map[String, String] = {
+    val committed = journal.previous.nonEmpty && journal.newPaths.isEmpty
+    journal.tables.map { case (id, path) =>
+      val recorded = journal.previous
+        .collect { case (previous, tableId) if previous == path => tableId }
+        .orElse(
+          if (samePath(spark, path, meta.location)) meta.properties.get(MvMetadata.TargetDeltaTableIdKey) else None
+        )
+      val live = deltaIdentityAt(spark, path).flatMap(_._1)
+      if (live.isEmpty || recorded.exists(expected => !live.contains(expected)))
+        throw new IllegalStateException(
+          s"Cannot recover materialized view ${sqlIdent(journal.name)}: its " +
+            s"${if (committed) "published" else "replaced"} relation ${sqlIdent(id)} no longer holds " +
+            s"${recorded.fold("a Delta table")(expected => s"Delta table $expected")} at $path. " +
+            (if (committed) "Nothing was changed. Restore that Delta table to finish the replacement."
+             else
+               "Nothing was changed: the replacement data is kept. Restore that Delta table to roll the replacement " +
+                 "back.")
+        )
+      path -> live.get
+    }.toMap
   }
 
   private def sameDefinition(spark: SparkSession, cmd: CreateMaterializedViewCommand, meta: MvMetadata): Boolean =
@@ -471,10 +630,45 @@ private[spark] object MaterializedViewReplacement {
         DeltaLog.forTable(spark, new Path(meta.location)).update().metadata.partitionColumns &&
         userProps == storedUserProps &&
         sources._1.sorted == meta.sourceTables.sorted &&
-        MvCatalog.schemaFingerprint(sources._2, upstream) == meta.sourceSchemaFingerprint &&
+        SourceFingerprint.matches(
+          spark,
+          meta,
+          sources._2,
+          upstream,
+          SourceReadColumns.recorded(meta).fold(SourceReadColumns.of(analyzed))(_.read)
+        ) &&
         analyzed.output.filter(a => visible(a.name)).map(a => a.name -> a.dataType.catalogString) ==
-        spark.table(sqlIdent(cmd.name)).schema.filter(f => visible(f.name)).map(f => f.name -> f.dataType.catalogString)
+        spark
+          .table(sqlIdent(cmd.name))
+          .schema
+          .filter(f => visible(f.name))
+          .map(f => f.name -> f.dataType.catalogString) &&
+        samePhysicalSources(spark, meta, analyzed)
     } catch { case NonFatal(_) => false }
+
+  /** Whether the view's rows can still follow each source from the version the view last consumed: the source is still
+    * the Delta table the view recorded (same data path and table ID), and every source column the definition reads
+    * resolved to the same physical column throughout. Replacing a source with a table of the same schema, dropping a
+    * column and adding it again, swapping two columns by renames or renaming a column away and back keeps the logical
+    * schema the fingerprint compares, so only a rebuild can make such a view match its definition. Columns the
+    * definition does not read are not compared. A snapshot-pinned view reads fixed versions; an intercept view has no
+    * consumed source version and keeps its next refresh as the check.
+    */
+  private def samePhysicalSources(spark: SparkSession, meta: MvMetadata, analyzed: LogicalPlan): Boolean =
+    SparkTimeTravelSql.hasSnapshotPin(meta.querySql) || {
+      val consumed = meta.changeWatermarks.collect { case (source, ChangeWatermark.DeltaVersion(version)) =>
+        source -> version
+      }
+      val sources = meta.sourceTables.filter(consumed.contains)
+      CdfCreateSnapshots.replacedSources(spark, meta.properties, sources).isEmpty && sources.forall { source =>
+        val log = DeltaTableVersion
+          .deltaLogOption(spark, source)
+          .getOrElse(throw new IllegalStateException(s"Source $source no longer resolves to a Delta table"))
+        SourceColumnIdentity
+          .remappedSince(log, consumed(source), SourceColumnIdentity.referenced(analyzed, source))
+          .isEmpty
+      }
+    }
 
   /** Whether two MV bodies are the same statement: equal after trimming, or the
     * same Spark token sequence differing only in whitespace or comments between

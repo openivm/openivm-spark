@@ -6,14 +6,15 @@ import org.apache.spark.sql.catalyst.expressions.{CurrentDate, CurrentTimestamp,
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.delta.Snapshot
-import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.delta.files.TahoeFileIndex
 import org.apache.spark.sql.execution.FileSourceScanExec
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
+import org.apache.spark.sql.functions.{col, expr}
 import org.apache.spark.sql.types.{StructType, TimestampType}
 import org.openivm.spark.common._
 import org.openivm.spark.compiler.{CompiledRefresh, SparkTimeTravelSql}
 
+import java.io.FileNotFoundException
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 import scala.util.Try
@@ -23,6 +24,9 @@ import scala.util.Try
   */
 private[commands] object ClockedCdf {
   val Property = "_ivm_clocked_cdf_v1"
+
+  private[commands] final case class MissingPriorInputFile(source: String, cause: Throwable, raced: Boolean = false)
+      extends RuntimeException(cause)
 
   private def readInstant(saved: String): Instant = Instant.parse(saved.takeWhile(_ != '|'))
 
@@ -76,30 +80,69 @@ private[commands] object ClockedCdf {
       // An incremental consumer may read this target's change feed. The plan checks the
       // previous and proposed result before the caller starts any target write.
       checkOutput: Boolean = false,
-      originalTables: Set[String] = Set.empty
+      originalTables: Set[String] = Set.empty,
+      reconcileOwners: Boolean = false,
+      agedPrior: Option[AgedCdf] = None
   ) {
     lazy val before: CdfCreateSnapshots.Captured = pinned.before(batches)
 
-    // Delta must apply the same partition and data filters as the actual prior scan.
+    // Delta must apply the same partition and data filters as the actual scan.
     // A retired file outside this relation is not evidence of a missing input.
     def priorRows(rows: DataFrame): DataFrame = {
-      if (originalTables.nonEmpty) {
+      var required = Option.empty[(AgedCdf, String)]
+      if (originalTables.nonEmpty || agedPrior.nonEmpty) {
+        agedPrior.foreach(_.requireDirect(rows))
         rows.queryExecution.sparkPlan.collectWithSubqueries { case scan: FileSourceScanExec => scan }.foreach { scan =>
           scan.relation.location match {
-            case index: TahoeFileIndex if originalTables(index.metadata.id) =>
-              val files = index.matchingFiles(scan.partitionFilters, scan.dataFilters)
-              DeltaSourceChanges.verifyFiles(index.deltaLog, files)
+            case index: TahoeFileIndex =>
+              val aged = agedPrior.flatMap(proof => proof.source(index.deltaLog, index.metadata.id).map(proof -> _))
+              if (reconcileOwners || originalTables(index.metadata.id) || aged.nonEmpty) {
+                required = required.orElse(aged)
+                val files = index.matchingFiles(scan.partitionFilters, scan.dataFilters)
+                try DeltaSourceChanges.verifyFiles(index.deltaLog, files)
+                catch {
+                  case missing: FileNotFoundException =>
+                    aged.map(_._2).orElse(pinned.sources.find(_.tableId == index.metadata.id).map(_.name)) match {
+                      case Some(source) => throw MissingPriorInputFile(source, missing)
+                      case None         => throw missing
+                    }
+                }
+              }
             case _ => ()
           }
         }
       }
-      rows
+      required.fold(rows) { case (proof, source) => proof.detachPrior(rows, source) }
     }
 
-    // Discover required prior reads before staging the intent. Keep the normal
-    // lazy execution boundary when no order-sensitive files were displaced.
+    // Discover the required prior reads before staging the intent. Recent
+    // inputs with no displaced files keep the normal lazy execution boundary.
     def prepared(step: String, prepare: () => () => Unit): Update =
-      if (originalTables.nonEmpty) Update(step, prepare()) else Update(step, () => prepare()())
+      if (originalTables.nonEmpty || agedPrior.nonEmpty) Update(step, prepare()) else Update(step, () => prepare()())
+
+    // OPTIMIZE need not preserve the winner of a tie. The committed target
+    // still has the exact prior bag, including owners no longer in the output.
+    def reconcile(plan: Plan, keys: Seq[String], clock: Option[(String, Long)] = None): Update = {
+      val current    = priorRows(pinned.initialRows(spark, plan.frozen))
+      val targetRows = priorRows(StatementClockProjection.previousRows(spark, meta))
+      val prior = clock.fold(targetRows) { case (column, micros) =>
+        targetRows.withColumn(column, expr(s"timestamp_micros($micros)"))
+      }
+      // Give the semi-join independent key attributes on the two sides.
+      def owners(rows: DataFrame): DataFrame = rows.select(keys.map(k => col(DistinctPresence.quote(k)).as(k)): _*)
+      Update(
+        plan.reason,
+        () =>
+          // Use one evaluation for both the comparison and the replacement.
+          WindowRankOne.withStagedChanges(current) { fresh =>
+            val changed =
+              if (WindowPartitionKeys.comparableResult(fresh.schema, keys))
+                owners(WindowActiveKeys.changedKeys(fresh, prior, keys))
+              else owners(fresh).unionByName(owners(prior)).distinct()
+            replaceKeys(changed, _ => fresh, clock)(UnionRepairKeys.restrict(fresh, changed))
+          }
+      )
+    }
 
     // For small deltas, the same predicate on group or partition keys
     // restricts both the input and the replacement. Keep large keys in Spark.
@@ -292,15 +335,20 @@ private[commands] object ClockedCdf {
         locked: Map[String, CdfChangePropagation.ResolvedSource] = Map.empty,
         keyPredicate: DataFrame => Option[String] = _ => None,
         collected: Map[String, Snapshot] = Map.empty,
-        checkOutput: => Boolean = false
+        checkOutput: => Boolean = false,
+        aged: AgedCdf.Feeds = Map.empty,
+        staging: Option[AgedCdf] = None
     ): Option[Result] = {
-      val last    = previous(meta.properties)
-      val pinned  = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, plan.frozen, locked, collected)
-      val inputs  = pinned.sources.map(s => s.name -> s).toMap
-      val changed = batches.map(b => b.baseTable -> b).toMap
+      val last   = previous(meta.properties)
+      val pinned = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, plan.frozen, locked, collected)
+      val inputs = pinned.sources.map(s => s.name -> s).toMap
+      lazy val projected = projectedSchemas(spark, plan.frozen, meta.sourceTables)
+      val changed        = batches.map(b => b.baseTable -> b).toMap
       require(changed.size == batches.size && changed.keySet.subsetOf(inputs.keySet))
       require(appends.isEmpty || appends.keySet == changed.keySet)
       val watermarks = meta.changeWatermarks
+      // A change to a column the plan does not read, or a comment, keeps every value it reads (#297).
+      lazy val read = SourceReadColumns.of(plan.frozen)
       inputs.foreach { case (name, s) =>
         val start = changed.get(name).fold(s.version)(_.startVersionExclusive)
         require(
@@ -335,16 +383,20 @@ private[commands] object ClockedCdf {
             s.tableId,
             batch.startVersionExclusive,
             s.version,
-            allowMaintenance = true
+            allowMaintenance = true,
+            read = read.get(name)
           )
           batch.copy(startVersionExclusive = start)
         }
       }
       // Rebind only the before-image files. The signed feed and the published
       // watermark still describe the entire interval collected by the caller.
-      val snapshots = if (before == batches) pinned else pinned.withInputs(Map.empty, Some(pinned.before(before)))
-      val target    = DeltaTableVersion.deltaLogOption(spark, meta.location).get
-      val head      = target.update()
+      val agedNames = aged.keysIterator.map(_.baseTable).toSet
+      val snapshots =
+        if (before == batches && agedNames.isEmpty) pinned
+        else pinned.withInputs(Map.empty, Some(pinned.before(before).withCollectedHistory(spark, agedNames)))
+      val target = DeltaTableVersion.deltaLogOption(spark, meta.location).get
+      val head   = target.update()
       require(meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(head.metadata.id))
       require(
         DeltaInputRefresh.provesMaintenance(target, meta.lastVersion, head),
@@ -358,11 +410,18 @@ private[commands] object ClockedCdf {
       )
       proofQuery.foreach { query =>
         require(!usesRanges, "Cannot verify a lenient range-state baseline")
-        verifyBaseline(spark, query, last, pinned.before(batches), head, head.version)
+        verifyBaseline(
+          spark,
+          query,
+          last,
+          pinned.before(batches).withCollectedHistory(spark, agedNames),
+          head,
+          head.version
+        )
       }
       val textWindow = pinned.sources.exists(plan.textWindow)
       if (textWindow && proofQuery.isEmpty) {
-        val prior = pinned.before(batches)
+        val prior = pinned.before(batches).withCollectedHistory(spark, agedNames)
         val cut   = new ExactTextCdf.ClockedWindow(meta, prior, meta.properties(Property))
         if (
           !cut.known && prior.properties
@@ -382,12 +441,22 @@ private[commands] object ClockedCdf {
           batch => {
             val source = inputs(batch.baseTable)
             val exact  = plan.byteExactOrder || plan.textWindow(source)
-            readChanges(spark, source, batch, locked, exact, collected = collected.get(batch.baseTable))
+            readChanges(
+              spark,
+              source,
+              projected(source),
+              batch,
+              locked,
+              exact,
+              collected = collected.get(batch.baseTable),
+              staged = aged.get(batch)
+            )
           },
           appends.nonEmpty || insertOnly,
           slice => writeSlice(current, slice),
           keyPredicate,
-          checkOutput = checkOutput
+          checkOutput = checkOutput,
+          agedPrior = staging.filter(_ => aged.nonEmpty && plan.beforeImagePlans.nonEmpty)
         ),
         head
       ).map {
@@ -398,62 +467,92 @@ private[commands] object ClockedCdf {
     }
   }
 
+  /** Follow all occurrences of an input, including predicates and owner keys. Apply no row
+    * filter to the feed: a row can cross the predicate between its two change images.
+    */
+  def projectedSchemas(
+      spark: SparkSession,
+      query: LogicalPlan,
+      sources: Seq[String]
+  ): CdfCreateSnapshots.Source => StructType = {
+    val identify = WindowRefreshSources
+      .resolve(spark, sources)
+      .getOrElse(
+        throw new CdfCreateSnapshots.UnverifiedHistory("Ambiguous CDF source projection")
+      )
+    val projections = RetainedProjection.derive(query, identify)
+    source =>
+      projections
+        .getOrElse(
+          source.name,
+          throw new CdfCreateSnapshots.UnverifiedHistory(s"Cannot bind CDF projection for '${source.name}'")
+        )
+        .schema(source.schema)
+  }
+
   def readChanges(
       spark: SparkSession,
       source: CdfCreateSnapshots.Source,
+      projected: StructType,
       batch: CdfChangeBatch,
       locked: Map[String, CdfChangePropagation.ResolvedSource],
       byteExact: Boolean,
       includeTimestamp: Boolean = false,
-      collected: Option[Snapshot] = None
+      collected: Option[Snapshot] = None,
+      staged: Option[AgedCdf.Feed] = None
   ): DataFrame = {
-    val raw = if (byteExact) {
-      // DeltaCDFRelation converts strings to JVM Rows. Use its underlying
-      // change DataFrame directly so malformed UTF-8 cannot move a key.
-      val conf = spark.sessionState.conf
-      require(!conf.ignoreMissingFiles && !conf.ignoreCorruptFiles, "Byte-exact CDF requires strict file reads")
-      val log =
-        locked.get(source.name).map(_.log).orElse(DeltaTableVersion.deltaLogOption(spark, source.dataPath)).get
-      val end = log.getSnapshotAt(source.version)
-      require(end.version == source.version && end.metadata.id == source.tableId)
-      CDCReader.changesToBatchDF(
-        log,
-        batch.startVersionExclusive + 1L,
-        source.version,
-        spark,
-        readSchemaSnapshot = Some(end)
+    val metadata = if (includeTimestamp) Seq("_change_type", "_commit_timestamp") else Seq("_change_type")
+    lazy val names = locked
+      .get(source.name)
+      .fold(MvProjectionSource.outputNames(spark, source.name))(s =>
+        MvProjectionSource.outputNames(s.rows.queryExecution.analyzed)
       )
-    } else
-      collected.fold(
-        spark.read
-          .format("delta")
-          .option("ignoreMissingFiles", "false")
-          .option("ignoreCorruptFiles", "false")
-          .option("readChangeFeed", "true")
-          .option("startingVersion", batch.startVersionExclusive + 1L)
-          .option("endingVersion", source.version)
-          .load(source.dataPath)
-      ) { end =>
-        require(
-          end.version == source.version && end.metadata.id == source.tableId &&
-            MvCommandHelper.normalizeDeltaPath(end.deltaLog.dataPath) ==
-            MvCommandHelper.normalizeDeltaPath(new Path(source.dataPath)),
-          s"Clocked CDF source '${source.name}' did not bind the collected CDF range: captured " +
-            s"${source.dataPath} (id=${source.tableId}, version=${source.version}), collected " +
-            s"${end.deltaLog.dataPath} (id=${end.metadata.id}, version=${end.version})"
+    val raw =
+      if (staged.nonEmpty) staged.get.physical(source, byteExact)
+      else if (byteExact) {
+        // DeltaCDFRelation converts strings to JVM Rows. Use its underlying
+        // change DataFrame directly so malformed UTF-8 cannot move a key.
+        val conf = spark.sessionState.conf
+        require(!conf.ignoreMissingFiles && !conf.ignoreCorruptFiles, "Byte-exact CDF requires strict file reads")
+        val log =
+          locked.get(source.name).map(_.log).orElse(DeltaTableVersion.deltaLogOption(spark, source.dataPath)).get
+        val end = log.getSnapshotAt(source.version)
+        require(end.version == source.version && end.metadata.id == source.tableId)
+        CollectedChangeFeed.changes(
+          spark,
+          end,
+          batch.startVersionExclusive + 1L,
+          source.version,
+          projected.fieldNames.toSeq.map(names.physical) ++ metadata
         )
-        CollectedChangeFeed.read(spark, source.name, batch.startVersionExclusive + 1L, end)
-      }
-    MvProjectionSource.project(
-      raw,
-      source.schema,
-      if (includeTimestamp) Seq("_change_type", "_commit_timestamp") else Seq("_change_type"),
-      locked
-        .get(source.name)
-        .fold(MvProjectionSource.outputNames(spark, source.name))(s =>
-          MvProjectionSource.outputNames(s.rows.queryExecution.analyzed)
-        )
-    )
+      } else
+        collected.fold(
+          spark.read
+            .format("delta")
+            .option("ignoreMissingFiles", "false")
+            .option("ignoreCorruptFiles", "false")
+            .option("readChangeFeed", "true")
+            .option("startingVersion", batch.startVersionExclusive + 1L)
+            .option("endingVersion", source.version)
+            .load(source.dataPath)
+        ) { end =>
+          require(
+            end.version == source.version && end.metadata.id == source.tableId &&
+              MvCommandHelper.normalizeDeltaPath(end.deltaLog.dataPath) ==
+              MvCommandHelper.normalizeDeltaPath(new Path(source.dataPath)),
+            s"Clocked CDF source '${source.name}' did not bind the collected CDF range: captured " +
+              s"${source.dataPath} (id=${source.tableId}, version=${source.version}), collected " +
+              s"${end.deltaLog.dataPath} (id=${end.metadata.id}, version=${end.version})"
+          )
+          CollectedChangeFeed.read(spark, source.name, batch.startVersionExclusive + 1L, end)
+        }
+    val rows = MvProjectionSource.project(raw, projected, metadata, names)
+    if (projected == source.schema) rows
+    else {
+      // Positional plan rebinding still needs the original input width, not values for unread slots.
+      val shape = StructType(source.schema.fields.toSeq ++ metadata.map(rows.schema(_)))
+      RetainedProjection(projected.fieldNames.toSeq ++ metadata, None).restore(rows, shape)
+    }
   }
 
   /** Whether the query reads the clock. Without it only static keyed plans are

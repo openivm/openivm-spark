@@ -288,6 +288,41 @@ class StreamingInputPlanSpec extends AnyFunSpec with StreamingSqlTestSupport {
       assertBagEqual(target, "SELECT * FROM VALUES (2), (3)")
     }
 
+    it("admits a stream across source columns it does not read, but not a read one") {
+      val events = "strscope_reads_events"
+      val target = "strscope_reads_output"
+      createDeltaSource(events, "id INT, note STRING")
+      spark
+        .sql(
+          s"ALTER TABLE $events SET TBLPROPERTIES " +
+            "('delta.columnMapping.mode'='name', 'delta.minReaderVersion'='2', 'delta.minWriterVersion'='5')"
+        )
+        .collect()
+      insertRows(events, "(1, 'a')")
+      val sql   = s"CREATE STREAMING TABLE $target AS SELECT e.id FROM STREAM($events) WITH ('changeFeedMode'='log') e"
+      val query = execute(sql, explain(sql))
+      process(query)
+      assertBagEqual(target, "SELECT 1")
+      stopStreamingSql(target)
+      Seq(
+        s"ALTER TABLE $events ADD COLUMNS (extra INT)",
+        s"ALTER TABLE $events RENAME COLUMN note TO note_renamed",
+        s"ALTER TABLE $events CHANGE COLUMN id COMMENT 'documented by persist_docs'"
+      ).foreach(statement => spark.sql(statement).collect())
+      insertRows(events, "(2, 'b', 7)")
+      val resumed = execute(sql, explain(sql))
+      resumed.id shouldBe query.id
+      process(resumed)
+      assertBagEqual(target, "SELECT * FROM VALUES (1), (2)")
+      stopStreamingSql(target)
+      Seq(s"ALTER TABLE $events DROP COLUMN id", s"ALTER TABLE $events ADD COLUMNS (id INT)")
+        .foreach(statement => spark.sql(statement).collect())
+      intercept[Exception](execute(sql, explain(sql))).getMessage should include(
+        "Guarded streaming input scope changed"
+      )
+      assertBagEqual(target, "SELECT * FROM VALUES (1), (2)")
+    }
+
     it("reports native skipChangeCommits precisely without invalidating a retained lookup checkpoint") {
       val events = "strscope_tuning_events"
       val labels = "strscope_tuning_labels"

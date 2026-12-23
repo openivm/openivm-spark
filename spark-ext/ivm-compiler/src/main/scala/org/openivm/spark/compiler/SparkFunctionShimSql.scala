@@ -36,16 +36,25 @@ private[compiler] object SparkFunctionShimSql {
   private val OneArgToDateLiteral      = "'%Y-%m-%d'"
   private val OneArgToTimestampLiteral = "'%Y-%m-%d %H:%M:%S'"
 
-  /** DuckDB binds LEAD/LAG offsets to BIGINT. Restore int-range literal offsets
-    * before Spark resolves their window frames, otherwise a later offset type
-    * coercion makes the automatically assigned frame inconsistent.
+  // Window functions whose Spark signature takes an INT literal, by name: the accepted argument counts and the
+  // position of that literal.
+  private val IntLiteralWindowArguments = Seq(
+    "lead"      -> (Set(2, 3), 1),
+    "lag"       -> (Set(2, 3), 1),
+    "ntile"     -> (Set(1), 0),
+    "nth_value" -> (Set(2), 1)
+  )
+
+  /** DuckDB binds the LEAD/LAG and NTH_VALUE offsets and the NTILE bucket count to BIGINT. Spark requires INT
+    * literals there: NTILE rejects a BIGINT bucket count, and a later offset type coercion makes an offset window's
+    * automatically assigned frame inconsistent. Restore int-range literals before Spark resolves the windows.
     */
   def restoreWindowOffsetLiterals(sql: String): String = {
     val offsetCast =
       """(?is)CAST\s*\(\s*([+-]?\d{1,10})\s+AS\s+(?:TINYINT|SMALLINT|INT|INTEGER|BIGINT|HUGEINT)\s*\)""".r
     val replacements = scala.collection.mutable.ArrayBuffer.empty[(Int, Int, String)]
     val _ = rewriteOutsideProtected(sql, protectBackticks = true) { i =>
-      val possibleName = sql.charAt(i) == 'l' || sql.charAt(i) == 'L'
+      val possibleName = "lLnN".indexOf(sql.charAt(i).toInt) >= 0
       val qualified =
         if (!possibleName) true
         else {
@@ -54,14 +63,14 @@ private[compiler] object SparkFunctionShimSql {
           before >= 0 && sql.charAt(before) == '.'
         }
       if (!qualified) {
-        Seq("lead", "lag").foreach { name =>
+        IntLiteralWindowArguments.foreach { case (name, (arities, position)) =>
           parseFunctionCallAt(sql, i, name)
             .filter(call => hasOverClause(sql, call.closeParen + 1))
             .filter(call => !sql.substring(call.openParen, call.closeParen).contains('`'))
             .flatMap(call => splitTopLevelArgs(sql, call))
-            .filter(args => args.size == 2 || args.size == 3)
+            .filter(args => arities.contains(args.size))
             .foreach { args =>
-              val (start, end) = args(1)
+              val (start, end) = args(position)
               val original     = sql.substring(start, end)
               val trimmed      = original.trim
               trimmed match {

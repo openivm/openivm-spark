@@ -18,6 +18,7 @@ import org.openivm.spark.common.{
   BatchVerdict,
   CdfChangePropagation,
   ChangeWatermark,
+  CreatePublicationLedger,
   DeltaTableVersion,
   FeatureGate,
   InterceptChangePropagation,
@@ -2093,8 +2094,13 @@ class MaterializedViewCommandsSpec extends AnyFunSpec with Matchers with BeforeA
       val registered     = MvCatalog.lookup(spark, name).get
       spark.sql(s"DROP TABLE IF EXISTS ${MvCommandHelper.sqlIdent(name)}")
       MvCatalog.remove(spark, name)
-      // Leave the load as a CREATE whose driver was lost after its CTAS: unregistered, with the
-      // reverse edges a retry needs before it may adopt the path.
+      // Leave the load as a CREATE whose driver was lost after its CTAS: unregistered, never published, and with
+      // the reverse edges a retry needs before it may adopt the path.
+      CreatePublicationLedger.forget(
+        spark,
+        registered.location,
+        registered.properties(MvMetadata.TargetDeltaTableIdKey)
+      )
       val load = MvCommandHelper.recoverCreateWatermarkProperties(spark, registered.location).get
       val edge =
         MvCommandHelper.interceptLoadEdge(registered.querySql, registered.sourceTables, load, registered.location)
@@ -3033,14 +3039,13 @@ class MaterializedViewCommandsSpec extends AnyFunSpec with Matchers with BeforeA
   // Test 6 — REFRESH after schema change → AnalysisException
   // ---------------------------------------------------------------------------
   describe("(6) REFRESH MATERIALIZED VIEW — source schema changed → error") {
-    it("throws AnalysisException containing 'schema' when source table gains a column") {
+    it("throws AnalysisException containing 'schema' when the source of a SELECT * view gains a column") {
       spark.sql("CREATE TABLE IF NOT EXISTS sales_t6(region STRING, amount INT) USING DELTA")
       spark.sql("INSERT INTO sales_t6 VALUES ('a', 1)")
-      spark.sql(
-        "CREATE MATERIALIZED VIEW mv_t6 AS SELECT region, SUM(amount) AS total FROM sales_t6 GROUP BY region"
-      )
+      spark.sql("CREATE MATERIALIZED VIEW mv_t6 AS SELECT * FROM sales_t6")
 
-      // Add a column to the source table after CREATE MV — fingerprint should mismatch
+      // The view's query would now read a column its fingerprint never covered. A column a view does not
+      // read is accepted (SourceColumnDriftSpec).
       spark.sql("ALTER TABLE sales_t6 ADD COLUMN extra INT")
 
       // Put a dummy staging record so the early-exit guard doesn't fire

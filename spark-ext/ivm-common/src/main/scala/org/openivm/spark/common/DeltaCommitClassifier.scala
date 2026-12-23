@@ -36,6 +36,41 @@ object DeltaCommitClassifier {
 
   private[spark] val FullRecomputeCdfCommit = "openivm.policy.full.cdf.v1"
 
+  /** Default commit tag of every Delta write a materialized-view refresh makes. */
+  private[spark] val RefreshCommit = "openivm.refresh.v2"
+
+  /** Session key of the evidence a refresh appends to each OpenIVM commit tag it writes. */
+  private[spark] val RefreshEvidenceKey = "spark.openivm.refresh.commitEvidence"
+
+  /** `tag` followed by the session's refresh evidence. */
+  private[spark] def tagged(spark: SparkSession, tag: String): String =
+    tag + spark.conf.getOption(RefreshEvidenceKey).getOrElse("")
+
+  /** A commit tag without its refresh evidence. */
+  private[spark] def marker(tag: String): String = tag.takeWhile(_ != ';')
+
+  /** Whether a commit tag marks a write of an OpenIVM refresh. */
+  private[spark] def refreshTagged(tag: String): Boolean = {
+    val written = marker(tag)
+    written == RefreshCommit || written == WindowCdfCommit || written == FullRecomputeCdfCommit
+  }
+
+  /** The refresh id field of refresh evidence for `refreshId`, which may contain the tag's separators. */
+  private[spark] def refreshIdField(refreshId: String): String =
+    java.net.URLEncoder.encode(refreshId, java.nio.charset.StandardCharsets.UTF_8.name())
+
+  private def refreshIdOf(field: String): Option[String] =
+    scala.util.Try(java.net.URLDecoder.decode(field, java.nio.charset.StandardCharsets.UTF_8.name())).toOption
+
+  /** The evidence fields that follow an OpenIVM refresh tag's marker, or `None` for another tag or a repeated field.
+    */
+  private[spark] def refreshEvidence(tag: String): Option[Map[String, String]] = {
+    val parts    = tag.split(";", -1)
+    val evidence = parts.drop(1).map(part => part.takeWhile(_ != '=') -> part.dropWhile(_ != '=').drop(1))
+    val fields   = evidence.toMap
+    if (refreshTagged(parts.head) && fields.size == evidence.length) Some(fields) else None
+  }
+
   def latestVersion(spark: SparkSession, tableNameOrPath: String): Long = {
     val version = DeltaTableVersion.latest(spark, tableNameOrPath)
     require(version >= 0L, s"$tableNameOrPath is not a Delta table")
@@ -75,7 +110,16 @@ object DeltaCommitClassifier {
   }
 
   // The suffix starts at the recorded version or the last RESTORE back to it.
-  private[spark] def unchangedSuffixStart(deltaLog: DeltaLog, version: Long, latest: Long): Option[Long] = {
+  private[spark] def unchangedSuffixStart(deltaLog: DeltaLog, version: Long, latest: Long): Option[Long] =
+    unchangedSuffixStart(deltaLog, version, latest, (_: Seq[Action]) => false)
+
+  /** [[unchangedSuffixStart]] that also passes the commits `ignored` accepts, such as a stream's own batch commit. */
+  private[spark] def unchangedSuffixStart(
+      deltaLog: DeltaLog,
+      version: Long,
+      latest: Long,
+      ignored: Seq[Action] => Boolean
+  ): Option[Long] = {
     if (latest < version) return None
     if (latest == version) return Some(version)
     val commits = deltaLog
@@ -85,10 +129,135 @@ object DeltaCommitClassifier {
       .toVector
     if (commits.map(_._1) != (version + 1L to latest)) return None
     val restored = commits.lastIndexWhere { case (_, actions) => restoresTo(actions, version) }
-    if (commits.drop(restored + 1).forall { case (_, actions) => classifyCommit(actions) == Noop })
+    if (commits.drop(restored + 1).forall { case (_, actions) => ignored(actions) || classifyCommit(actions) == Noop })
       Some(if (restored < 0) version else commits(restored)._1)
     else None
   }
+
+  private final case class AttributedCommit(
+      version: Long,
+      own: Boolean,
+      rows: Boolean,
+      table: Boolean,
+      id: Option[String]
+  )
+
+  private def attributeRefreshCommits(
+      deltaLog: DeltaLog,
+      targetTableId: String,
+      version: Long,
+      latest: Long,
+      binding: Option[String]
+  ): Option[Seq[AttributedCommit]] = {
+    if (latest <= version) return Some(Seq.empty)
+    val commits = deltaLog
+      .getChanges(version + 1L, failOnDataLoss = false)
+      .takeWhile(_._1 <= latest)
+      .map { case (commitVersion, actions) => commitVersion -> actions.toVector }
+      .toVector
+    if (commits.map(_._1) != (version + 1L to latest)) return None
+    Some(commits.map { case (commitVersion, actions) =>
+      val evidence = actions
+        .collectFirst { case info: CommitInfo => info }
+        .flatMap(_.userMetadata)
+        .flatMap(refreshEvidence)
+      val own =
+        evidence.exists(fields => fields.get("mv").contains(targetTableId) && binding.forall(fields.get("b").contains))
+      val table = actions.exists {
+        case _: Metadata | _: Protocol => true
+        case _                         => false
+      }
+      val id = evidence.flatMap(_.get("id")).filter(_.nonEmpty).flatMap(refreshIdOf)
+      AttributedCommit(commitVersion, own, classifyCommit(actions) != Noop, table, id)
+    })
+  }
+
+  /** Commits after `version` through `latest` that a refresh of the target with Delta id `targetTableId` wrote and
+    * that change its rows, metadata or protocol. A refresh's commits carry the target id in their refresh evidence;
+    * with `binding`, each must also carry that refresh binding. `None` when the history is not contiguous or any other
+    * commit changed rows, metadata or protocol.
+    *
+    * @param deltaLog      target log
+    * @param targetTableId the target's Delta table id
+    * @param version       recorded version
+    * @param latest        newest version to attribute
+    * @param binding       binding every attributed commit must carry
+    */
+  private[spark] def unpublishedRefreshCommits(
+      deltaLog: DeltaLog,
+      targetTableId: String,
+      version: Long,
+      latest: Long,
+      binding: Option[String] = None
+  ): Option[Seq[Long]] =
+    attributeRefreshCommits(deltaLog, targetTableId, version, latest, binding).flatMap { commits =>
+      if (commits.exists(commit => (commit.rows || commit.table) && !commit.own)) None
+      else Some(commits.collect { case commit if commit.rows || commit.table => commit.version })
+    }
+
+  /** Refreshes that wrote the commits [[unpublishedRefreshCommits]] returns.
+    *
+    * @param ids          refresh ids stamped on those commits
+    * @param unattributed whether one of them names no refresh
+    */
+  private[spark] final case class UnpublishedRefreshes(ids: Set[String], unattributed: Boolean)
+
+  /** The refreshes behind [[unpublishedRefreshCommits]]; `None` when that answers `None`.
+    *
+    * @param deltaLog      target log
+    * @param targetTableId the target's Delta table id
+    * @param version       recorded version
+    * @param latest        newest version to attribute
+    * @param binding       binding every attributed commit must carry
+    */
+  private[spark] def unpublishedRefreshIds(
+      deltaLog: DeltaLog,
+      targetTableId: String,
+      version: Long,
+      latest: Long,
+      binding: Option[String] = None
+  ): Option[UnpublishedRefreshes] =
+    attributeRefreshCommits(deltaLog, targetTableId, version, latest, binding).flatMap { commits =>
+      val changed = commits.filter(commit => commit.rows || commit.table)
+      if (changed.exists(!_.own)) None
+      else Some(UnpublishedRefreshes(changed.flatMap(_.id).toSet, changed.exists(_.id.isEmpty)))
+    }
+
+  /** Commits after `version` through `latest` whose rows a refresh of the target with Delta id `targetTableId`
+    * changed, whatever other writers did in between. `None` when the history is not contiguous.
+    *
+    * @param deltaLog      target log
+    * @param targetTableId the target's Delta table id
+    * @param version       recorded version
+    * @param latest        newest version to attribute
+    */
+  private[spark] def refreshRowCommits(
+      deltaLog: DeltaLog,
+      targetTableId: String,
+      version: Long,
+      latest: Long
+  ): Option[Seq[Long]] =
+    attributeRefreshCommits(deltaLog, targetTableId, version, latest, None)
+      .map(_.collect { case commit if commit.own && commit.rows => commit.version })
+
+  /** The refreshes of the target with Delta id `targetTableId` that changed its rows, metadata or protocol after
+    * `version` through `latest`, whatever other writers did in between. `None` when the history is not contiguous.
+    *
+    * @param deltaLog      target log
+    * @param targetTableId the target's Delta table id
+    * @param version       recorded version
+    * @param latest        newest version to attribute
+    */
+  private[spark] def refreshesAfter(
+      deltaLog: DeltaLog,
+      targetTableId: String,
+      version: Long,
+      latest: Long
+  ): Option[UnpublishedRefreshes] =
+    attributeRefreshCommits(deltaLog, targetTableId, version, latest, None).map { commits =>
+      val own = commits.filter(commit => commit.own && (commit.rows || commit.table))
+      UnpublishedRefreshes(own.flatMap(_.id).toSet, own.exists(_.id.isEmpty))
+    }
 
   private def restoresTo(actions: Seq[Action], version: Long): Boolean =
     actions.collectFirst { case info: CommitInfo => info }.exists { info =>
@@ -132,7 +301,10 @@ object DeltaCommitClassifier {
       // transactions; the consumer separately checks CDF file availability.
       val signedRefreshWrite =
         operation == "WRITE" &&
-          commitInfo.flatMap(_.userMetadata).exists(tag => tag == WindowCdfCommit || tag == FullRecomputeCdfCommit) &&
+          commitInfo
+            .flatMap(_.userMetadata)
+            .map(marker)
+            .exists(tag => tag == WindowCdfCommit || tag == FullRecomputeCdfCommit) &&
           !actions.exists {
             case _: Metadata | _: Protocol => true
             case _                         => false

@@ -7,6 +7,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, View}
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.files.TahoeFileIndex
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
+import org.apache.spark.sql.types.StructType
 import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
 
 import scala.util.control.NonFatal
@@ -142,6 +143,12 @@ object DeltaTableVersion {
   private[spark] def registeredDeltaLogOption(plan: LogicalPlan): Option[DeltaLog] =
     if (plan.exists(_.isInstanceOf[View])) None
     else deltaLogFromPlan(plan).filter(_.tableExists)
+
+  /** The schema a catalog read of `log` at `version` binds, read from the Delta log. A Delta 3.2 DataFrameReader
+    * time-travel read of a table name keeps the live schema.
+    */
+  def schemaAt(spark: SparkSession, log: DeltaLog, version: Long): StructType =
+    DeltaHistoryCompat.readSchema(spark, log.getSnapshotAt(version))
 
   private def sessionCatalogDeltaLog(spark: SparkSession, tableRef: String): Option[DeltaLog] =
     try {

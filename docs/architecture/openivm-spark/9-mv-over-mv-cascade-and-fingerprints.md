@@ -466,44 +466,52 @@ Citation: `MaterializedViewCommands.scala:829-854`.
 Included today:
 
 - source table names;
-- source table column names and types through `StructType.toDDL`;
+- the names, types, nullability and order of the source columns the view's query reads, through `StructType.toDDL`, without comments or defaults;
 - upstream MV identity hashes;
 - upstream MV body SQL through `mvIdentity(meta).querySql`;
 - upstream MV physical location through `mvIdentity(meta).location`;
 - upstream MV serialized name through `mvIdentity(meta).name`.
   Not directly included today:
+- source columns the view does not read, which change none of its rows;
+- column comments and defaults, which change no row;
 - local MV SQL as a direct component of its own fingerprint;
 - local refresh type as a direct component;
 - emitter version as a direct component;
 - a meta key literally named `fingerprint`.
   The stored field is named `source_schema_fingerprint`.
+  CREATE records the columns each source contributes, read from the analyzed query, in the `_ivm_source_read_columns_v1` property, with the source's columns at that time.
 
 ### 9.8.2 Mismatch behavior
 
 Current code does **not** force a one-time `FULL_REFRESH` and bump the fingerprint in place.
 Current code fails loud with `INCOMPATIBLE_VIEW_SCHEMA_CHANGE`.
+A query that now reads more columns of a source than it recorded, such as `SELECT *` after a column was added, fails the same way instead of changing the view's schema.
+A fingerprint recorded before it covered only the read columns hashed every column, with or without comments.
+It still matches when the source as it is now, without comments, or as its Delta log shows it at the view's CREATE snapshot, watermark or creation time reproduces it, and the read columns have the structure they have now.
+The completed refresh then records the read-column fingerprint and the read columns.
 The schema-evolution spec documents this policy:
 
-> every MV records a `sourceSchemaFingerprint` ... ANY drift — adding a column,
-> dropping a column, changing a type — raises an `AnalysisException` with the
-> `INCOMPATIBLE_VIEW_SCHEMA_CHANGE` error class.
-> Citation: `spark-ext/ivm-it/src/test/scala/org/openivm/spark/parity/SchemaEvolutionSpec.scala:23-39`.
+> every MV records a `sourceSchemaFingerprint` (SHA-256 over the DDL of the
+> source columns its query reads) at CREATE time ... A change to a column the
+> MV reads raises an `AnalysisException` with the
+> `INCOMPATIBLE_VIEW_SCHEMA_CHANGE` error class; adding, dropping or changing a
+> column it does not read does not.
+> Citation: `spark-ext/ivm-it/src/test/scala/org/openivm/spark/parity/SchemaEvolutionScenarios.scala:8-34`.
 > The recovery path is drop and recreate.
 > The spec says:
 > The user-facing recovery path is DROP + CREATE: drop the MV, alter the base
 > table, recreate the MV.
-> Citation: `SchemaEvolutionSpec.scala:31-38`.
-> The ADD COLUMN test demonstrates the flow:
+> The type-change test demonstrates the flow:
 
 1. create source table;
 1. create MV;
 1. store original fingerprint;
-1. `ALTER TABLE ... ADD COLUMNS`;
+1. drop and re-add a column the MV reads with another type;
 1. insert a row so refresh attempts work;
-1. refresh raises a schema/fingerprint error;
+1. refresh raises `INCOMPATIBLE_VIEW_SCHEMA_CHANGE`;
 1. drop and recreate the MV;
 1. the new fingerprint differs from the original.
-   Citation: `SchemaEvolutionSpec.scala:141-180`.
+   Citation: `SchemaEvolutionScenarios.scala:132-166`.
 
 ### 9.8.3 Mid-cascade replay
 

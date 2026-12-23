@@ -72,12 +72,15 @@ private[spark] final class GroupedDistinctState(
   private def identityOf(input: StructType, summary: StructType, sql: String): String =
     "typed-frequency-v3\n" + program + "\n" + input.json + "\n" + summary.json + "\n" + keys.mkString(",") +
       "\n" + channels.mkString(",") + "\n" + spark.conf.get("spark.sql.session.timeZone") + "\n" + sql
-  // A generation published before Spark 4.1 registered a lazy default lacks it, and one published after has it.
-  // Both still describe this state; the next publication re-signs it.
-  private val identity = identityOf(inputSchema, summarySchema, settings)
+  private val uncommented = SourceColumns.withoutComments(inputSchema) -> SourceColumns.withoutComments(summarySchema)
+  // A column comment changes no cached value (#297), so the identity omits comments. A generation published before
+  // that hashed them, and one published before Spark 4.1 registered a lazy default lacks it. Both still describe
+  // this state; the next publication re-signs it.
+  private val identity = identityOf(uncommented._1, uncommented._2, settings)
   private val accepted = (for {
-    sql <- SqlSettingsDigestInput.registrations(spark, SqlSettingsDigestInput(spark)).map(fingerprint)
-  } yield identityOf(inputSchema, summarySchema, sql)).toSet + identity
+    sql              <- SqlSettingsDigestInput.registrations(spark, SqlSettingsDigestInput(spark)).map(fingerprint)
+    (input, summary) <- Seq(uncommented, inputSchema -> summarySchema)
+  } yield identityOf(input, summary, sql)).toSet + identity
   private val g = "__rd_g"; private val ch = "__rd_ch"; private val value = "__rd_v"; private val weight = "__rd_w"
 
   private val tg         = "__rd_group"; private val tv = "__rd_value"

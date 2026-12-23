@@ -1,8 +1,9 @@
 package org.openivm.spark.commands
 
-import com.fasterxml.jackson.databind.ObjectMapper
+import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.delta.{DeltaLog, RowId, Snapshot}
@@ -43,10 +44,34 @@ private[commands] object DeltaInputRefresh {
       exactText: Boolean = false
   )
 
-  private def transaction(intent: String): String = "openivm.inputs." + RewriteLineage.sha256Utf8(intent)
+  final case class TxnMarker(appId: String, version: Long)
 
-  def withTransaction[A](spark: SparkSession, appId: String)(write: => A): A =
-    MvCommandHelper.withSessionConf(spark, Map(TxnId -> appId, TxnVersion -> "0"))(write)
+  // Delta keeps every SetTransaction app ID until a retention it never sets here. Older engines used
+  // a new ID per write; their entries remain, but each family now keeps one ID per target. The
+  // high half follows the target log, so it exceeds every marker committed before and Delta never
+  // suppresses the write. The random low half leaves a racing writer at the same version unproven.
+  private[commands] def nextMarker(family: String, target: Snapshot): Option[TxnMarker] = {
+    val next = target.version + 1L
+    if (next >= (1L << 31)) None
+    else {
+      val appId = s"openivm.$family.${target.metadata.id}"
+      require(
+        target.transactions.get(appId).forall(_ < (next << 32)),
+        s"Delta transaction $appId is ahead of target version ${target.version}"
+      )
+      Some(TxnMarker(appId, (next << 32) | (java.util.UUID.randomUUID().getLeastSignificantBits & 0xffffffffL)))
+    }
+  }
+
+  private def legacyMarker(intent: String) = TxnMarker("openivm.inputs." + RewriteLineage.sha256Utf8(intent), 0L)
+
+  private def marker(intent: String, pending: JsonNode): TxnMarker =
+    if (pending.has("txn"))
+      TxnMarker("openivm.inputs." + pending.path("table").asText(), pending.path("txn").asLong(-1L))
+    else legacyMarker(intent)
+
+  def withTransaction[A](spark: SparkSession, marker: TxnMarker)(write: => A): A =
+    MvCommandHelper.withSessionConf(spark, Map(TxnId -> marker.appId, TxnVersion -> marker.version.toString))(write)
 
   // Delta allocates consecutive IDs for new physical rows. A deletion-vector
   // update can instead keep an existing file's range below the old watermark.
@@ -71,23 +96,30 @@ private[commands] object DeltaInputRefresh {
     if (valid && domains == expected) Some(high) else None
   }
 
-  private val maintenanceProperties = Set(
-    "delta.deletedfileretentionduration",
-    "delta.logretentionduration",
-    "delta.checkpointinterval",
-    "delta.dataskippingnumindexedcols",
-    "delta.dataskippingstatscolumns",
-    "delta.autooptimize.autocompact",
-    "delta.autooptimize.optimizewrite",
-    DeltaSourceChanges.AdaptiveFileSize.toLowerCase(java.util.Locale.ROOT)
-  )
-
   private def targetContract(metadata: Metadata): Metadata =
-    metadata.copy(configuration = metadata.configuration.filter { case (key, _) =>
-      val k = key.toLowerCase(java.util.Locale.ROOT)
-      (k.startsWith("delta.") && !maintenanceProperties(k)) || k.startsWith("_ivm_") ||
-      k.startsWith("openivm.") || k.startsWith("spark.") || k == MaterializedViewLifecycle.QueryHashKey
-    })
+    metadata.copy(
+      schemaString = "",
+      description = null,
+      configuration = metadata.configuration.filter { case (key, _) =>
+        val k = key.toLowerCase(java.util.Locale.ROOT)
+        (k.startsWith("delta.") && !DeltaSourceChanges.ReadNeutralProperties(k)) || k.startsWith("_ivm_") ||
+        k.startsWith("openivm.") || k.startsWith("spark.") || k == MaterializedViewLifecycle.QueryHashKey
+      }
+    )
+
+  // A column or table comment documents the target and changes no row (#297).
+  private def sameTarget(before: Metadata, after: Metadata): Boolean =
+    targetContract(before) == targetContract(after) &&
+      SourceColumns.withoutComments(before.schema) == SourceColumns.withoutComments(after.schema)
+
+  // ALTER TABLE ... CHANGE COLUMN ... COMMENT: one metadata action that changes only documentation.
+  private def documentsOnly(previous: Metadata, actions: Vector[Action]): Boolean =
+    actions.size == 2 && actions.exists(_.isInstanceOf[CommitInfo]) && actions.exists {
+      case m: Metadata =>
+        m.copy(schemaString = previous.schemaString, description = previous.description) == previous &&
+        SourceColumns.withoutComments(m.schema) == SourceColumns.withoutComments(previous.schema)
+      case _ => false
+    }
 
   // Writer-only DEFAULT support does not change existing rows. Never infer safety
   // from an unchanged reader version alone (e.g. row tracking also affects writes).
@@ -100,10 +132,7 @@ private[commands] object DeltaInputRefresh {
   }
 
   def compatibleTarget(before: Snapshot, after: Snapshot): Boolean =
-    targetContract(before.metadata) == targetContract(after.metadata) && compatibleProtocol(
-      before.protocol,
-      after.protocol
-    )
+    sameTarget(before.metadata, after.metadata) && compatibleProtocol(before.protocol, after.protocol)
 
   def provesMaintenance(log: DeltaLog, start: Long, head: Snapshot): Boolean = {
     if (start < 0L || start > head.version) return false
@@ -118,7 +147,7 @@ private[commands] object DeltaInputRefresh {
       log: DeltaLog,
       start: Long,
       end: Long,
-      expected: Option[String],
+      expected: Option[TxnMarker],
       baseline: Option[Snapshot] = None
   ): Boolean = {
     if (start < 0L || end < start || baseline.exists(_.version != start)) return false
@@ -147,7 +176,7 @@ private[commands] object DeltaInputRefresh {
           val upgrades = actions.collect { case p: Protocol => p }
           val compatible = baseline.exists { base =>
             actions.size == 1 + metadata.size + upgrades.size && actions.size > 1 &&
-            metadata.size <= 1 && metadata.forall(m => targetContract(m) == targetContract(base.metadata)) &&
+            metadata.size <= 1 && metadata.forall(m => sameTarget(base.metadata, m)) &&
             upgrades.size <= 1 && upgrades.forall(p => protocol.exists(compatibleProtocol(_, p)))
           }
           protocol = upgrades.headOption.orElse(protocol)
@@ -160,13 +189,14 @@ private[commands] object DeltaInputRefresh {
             case file: RemoveFile  => !file.dataChange
             case _: DomainMetadata => highWaterMark.nonEmpty
             case m: Metadata if operations.head == "OPTIMIZE" =>
-              DeltaSourceChanges.adaptiveSizeOnly(previous.getOrElse(log.getSnapshotAt(cursor).metadata), m)
+              DeltaSourceChanges.neutralMetadata(previous.getOrElse(log.getSnapshotAt(cursor).metadata), m)
             case _ => false
           }
         case Vector("VACUUM START") | Vector("VACUUM END") => actions.size == 1
+        case Vector(_) if documentsOnly(previous.getOrElse(log.getSnapshotAt(cursor).metadata), actions) => true
         case _ =>
-          val txns = actions.collect { case txn: SetTransaction => txn }
-          if (operations.size > 1 || txns.size != 1 || txns.head.version != 0L || !remaining.contains(txns.head.appId))
+          val txns = actions.collect { case txn: SetTransaction => TxnMarker(txn.appId, txn.version) }
+          if (operations.size > 1 || txns.size != 1 || !remaining.contains(txns.head))
             return false
           remaining = None
           actions.forall {
@@ -188,6 +218,31 @@ private[commands] object DeltaInputRefresh {
 
   private def before(meta: MvMetadata): String =
     RewriteLineage.sha256Utf8(meta.properties(Property) + "\n" + meta.properties(ClockedCdf.Property))
+
+  // Older drivers prepared the intent before reading the lookup's old image.
+  // A verified AUTO repair may supersede it, never clear it ahead of the new write.
+  private[commands] def unwrittenPriorIntent(
+      meta: MvMetadata,
+      target: Snapshot,
+      program: ClockedCdf.Program,
+      intent: String
+  ): Boolean = {
+    val pending = json.readTree(intent)
+    val txn     = marker(intent, pending)
+    val base    = pending.path("base")
+    val version = pending.path("txn")
+    val validMarker = version.isMissingNode ||
+      (version.isIntegralNumber && version.canConvertToLong && (txn.version >>> 32) == target.version + 1L)
+    target.version == meta.lastVersion && program.plan.beforeImagePlans.nonEmpty &&
+    pending.path("reason").asText() == program.plan.reason &&
+    pending.path("table").asText() == target.metadata.id && pending.path("before").asText() == before(meta) &&
+    base.isIntegralNumber && base.canConvertToLong && base.asLong(-1L) == target.version &&
+    validMarker && target.transactions.get(txn.appId).forall(_ < txn.version) &&
+    DeltaInputs.definition(Map(Property -> pending.path("cut").asText())) == DeltaInputs.definition(meta.properties) &&
+    !program
+      .previous(Map(ClockedCdf.Property -> pending.path("clock").asText()))
+      .isBefore(program.previous(meta.properties))
+  }
 
   def publishInterceptCascade(spark: SparkSession, previous: MvMetadata, result: Result): Unit = {
     val next = result.meta
@@ -271,15 +326,50 @@ private[commands] object DeltaInputRefresh {
       lag: Option[MvStateLag],
       profile: RefreshProfile,
       expectedScope: Option[String],
-      requireStrictReads: () => Unit
+      requireStrictReads: () => Unit,
+      recordFingerprint: (TableIdentifier, String, String, Map[String, String]) => Unit,
+      staging: AgedCdf
+  ): Result =
+    try refresh(spark, meta, query, lag, profile, expectedScope, requireStrictReads, recordFingerprint, staging)
+    catch {
+      case change: DeltaSourceChanges.ReadContractChange if change.subscription.isEmpty =>
+        val path = MvCommandHelper.normalizeDeltaPath(new Path(change.path))
+        val input = meta.sourceTables.find { source =>
+          scala.util
+            .Try(DeltaTableVersion.deltaLogOption(spark, source))
+            .toOption
+            .flatten
+            .exists(log => MvCommandHelper.normalizeDeltaPath(log.dataPath) == path)
+        }
+        throw input.fold(change)(change.named(metaName(meta.name), _))
+    }
+
+  private def refresh(
+      spark: SparkSession,
+      meta: MvMetadata,
+      query: LogicalPlan,
+      lag: Option[MvStateLag],
+      profile: RefreshProfile,
+      expectedScope: Option[String],
+      requireStrictReads: () => Unit,
+      recordFingerprint: (TableIdentifier, String, String, Map[String, String]) => Unit,
+      staging: AgedCdf
   ): Result = {
     val view                     = metaName(meta.name)
     val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(query)
     require(sources == meta.sourceTables, "Delta input lineage changed")
-    val inventory   = MvCatalog.list(spark)
-    val upstream    = MvCommandHelper.upstreamMvsByQualifiedSource(spark, sources, inventory)
-    val fingerprint = MvCatalog.schemaFingerprint(schemas, upstream.map { case (s, m) => s -> MvCatalog.mvIdentity(m) })
-    require(meta.sourceSchemaFingerprint == fingerprint, "Delta input schema or upstream definition changed")
+    val inventory  = MvCatalog.list(spark)
+    val upstream   = MvCommandHelper.upstreamMvsByQualifiedSource(spark, sources, inventory)
+    val identities = upstream.map { case (s, m) => s -> MvCatalog.mvIdentity(m) }
+    SourceFingerprint.verify(spark, meta, schemas, identities, () => query) match {
+      case SourceFingerprint.Current(fingerprint, properties, _) =>
+        if (fingerprint != meta.sourceSchemaFingerprint || properties.nonEmpty)
+          recordFingerprint(meta.name, meta.sourceSchemaFingerprint, fingerprint, properties)
+      case SourceFingerprint.Widened(source, _, _) =>
+        throw new IllegalArgumentException(s"Delta input query now reads more columns of $source")
+      case SourceFingerprint.Changed(_) =>
+        throw new IllegalArgumentException("Delta input schema or upstream definition changed")
+    }
     val program  = DeltaInputs.program(spark, meta.querySql, query, sources, Some(meta))
     val target   = DeltaLog.forTable(spark, new Path(meta.location))
     val snapshot = target.update()
@@ -341,13 +431,11 @@ private[commands] object DeltaInputRefresh {
     lazy val committed = validate(meta.properties(Property), legacyExact)()
     if (winner.nonEmpty || program.proofQuery.nonEmpty || windowSources.nonEmpty)
       require(committed.versions == positions, "Delta input cursor differs from the committed cut")
-    program.proofQuery.foreach { original =>
-      ClockedCdf.verifyBaseline(spark, original, previous, committed, snapshot, meta.lastVersion)
-    }
-    if (proveWindow) {
-      ClockedCdf.verifyBaseline(spark, DeltaInputs.expanded(query), previous, committed, snapshot, meta.lastVersion)
-      priorWindow.remember(meta.lastVersion)
-    }
+    lazy val proveWindowBaseline: Unit =
+      if (proveWindow) {
+        ClockedCdf.verifyBaseline(spark, DeltaInputs.expanded(query), previous, committed, snapshot, meta.lastVersion)
+        priorWindow.remember(meta.lastVersion)
+      }
     lazy val proveExact: Unit =
       if (legacyExact && program.proofQuery.isEmpty) {
         requireStrictReads()
@@ -391,7 +479,7 @@ private[commands] object DeltaInputRefresh {
       val (intent, pending) = staged
         .getOrElse(throw new IllegalStateException(s"Unproven Delta input state lag for $view"))
       val start        = pending.path("base").asLong(-1L)
-      lazy val written = provesTargetInterval(target, start, base, Some(transaction(intent)))
+      lazy val written = provesTargetInterval(target, start, base, Some(marker(intent, pending)))
       require(
         pending.path("table").asText() == tableId && pending.path("before").asText() == before(meta) &&
           lag.forall(_.liveVersion == base) && start <= base &&
@@ -455,6 +543,7 @@ private[commands] object DeltaInputRefresh {
         require(committed.versions == positions, "Delta input cursor differs from the committed cut")
         committed.verify(spark)
         proveExact
+        proveWindowBaseline
         val resume = published.flatMap { case (intent, pending) =>
           val start = pending.path("base").asLong(-1L)
           require(
@@ -462,15 +551,14 @@ private[commands] object DeltaInputRefresh {
               target,
               start,
               meta.lastVersion,
-              Some(transaction(intent))
+              Some(marker(intent, pending))
             ),
             "Unproven published Delta input transaction"
           )
           if (start < meta.lastVersion && behind.nonEmpty) Some(pending.get("reason").asText()) else None
         }
-        if (resume.isEmpty && checkWinner.nonEmpty && pinned.versions != positions)
-          deferredRepair = behind
-        else CdfWatermarkCatalog.putAll(spark, view, behind)
+        if (resume.nonEmpty) CdfWatermarkCatalog.putAll(spark, view, behind)
+        else deferredRepair = behind
         resume.foreach { reason =>
           return Result(
             meta.copy(lastVersion = base),
@@ -501,7 +589,7 @@ private[commands] object DeltaInputRefresh {
       )
     }
     proveExact
-    val cut = profile.timeStep("delta_input_cut") {
+    var cut = profile.timeStep("delta_input_cut") {
       DeltaInputs.collect(
         spark,
         meta,
@@ -513,26 +601,35 @@ private[commands] object DeltaInputRefresh {
         winner,
         checkWinner,
         legacyExact,
-        exactText = exact.nonEmpty
+        exactText = exact.nonEmpty,
+        staging = Some(staging)
       )
     }
-    if (deferredRepair.nonEmpty) CdfWatermarkCatalog.putAll(spark, view, deferredRepair)
+    // A complete snapshot rebuild replaces the expired baseline; other cuts still prove it.
+    if (!cut.recoveryReason.contains("delta_input_history_rebuilt")) {
+      program.proofQuery.foreach { original =>
+        ClockedCdf.verifyBaseline(spark, original, previous, committed, snapshot, meta.lastVersion)
+      }
+      proveWindowBaseline
+    }
     val current = meta.copy(lastVersion = base)
     val clock   = program.state(ClockedCdf.Property)
+    def fullRecompute(cut: DeltaInputs.Cut): ClockedCdf.Update = {
+      val rows = cut.pinned.initialRows(spark, program.plan.frozen)
+      ClockedCdf.Update(
+        Reset,
+        () =>
+          rows.write
+            .format("delta")
+            .mode("overwrite")
+            .option("partitionOverwriteMode", "static")
+            .option("userMetadata", DeltaCommitClassifier.FullRecomputeCdfCommit)
+            .save(meta.location)
+      )
+    }
     val instruction =
-      if (cut.overwrite) {
-        val rows = cut.pinned.initialRows(spark, program.plan.frozen)
-        ClockedCdf.Update(
-          Reset,
-          () =>
-            rows.write
-              .format("delta")
-              .mode("overwrite")
-              .option("partitionOverwriteMode", "static")
-              .option("userMetadata", DeltaCommitClassifier.FullRecomputeCdfCommit)
-              .save(meta.location)
-        )
-      } else {
+      if (cut.overwrite) fullRecompute(cut)
+      else {
         val inputs = ClockedCdf.Inputs(
           spark,
           current,
@@ -543,12 +640,55 @@ private[commands] object DeltaInputRefresh {
           cut.insertOnly,
           _ => false,
           profile = profile,
-          originalTables = cut.originalTables
+          originalTables = cut.originalTables,
+          reconcileOwners = cut.reconcileOwners,
+          agedPrior = Option(staging).filter(_.sources.nonEmpty)
         )
-        program
-          .changes(inputs, snapshot)
-          .getOrElse(throw new IllegalStateException(s"No proven incremental plan for Delta subscription $view"))
+        try
+          program
+            .changes(inputs, snapshot)
+            .getOrElse(throw new IllegalStateException(s"No proven incremental plan for Delta subscription $view"))
+        catch {
+          case missing: ClockedCdf.MissingPriorInputFile =>
+            val interval = cut.intervals.find(_.baseTable == missing.source)
+            val recovery =
+              if (missing.raced)
+                Left("history disappeared during refresh; retry under AUTO to recover from the current snapshots")
+              else if (meta.refreshPolicy == RefreshPolicy.Auto)
+                DeltaInputs.rebuildAfterUnavailablePrior(
+                  spark,
+                  meta,
+                  snapshot,
+                  query,
+                  pinned,
+                  previousMicros,
+                  cut.intervals,
+                  program,
+                  winner,
+                  checkWinner,
+                  legacyExact
+                )
+              else Left(s"Automatic recovery was not attempted because refresh policy is ${meta.refreshPolicy.sql}.")
+            recovery match {
+              case Right(rebuilt) =>
+                cut = rebuilt
+                fullRecompute(cut)
+              case Left(reason) =>
+                val detail =
+                  if (meta.refreshPolicy == RefreshPolicy.Auto) s"AUTO snapshot recovery was refused because $reason."
+                  else reason
+                throw DeltaInputs.missingHistoryFailure(
+                  view,
+                  meta.properties(Property),
+                  missing.source,
+                  interval,
+                  missing.cause,
+                  detail
+                )
+            }
+        }
       }
+    if (deferredRepair.nonEmpty) CdfWatermarkCatalog.putAll(spark, view, deferredRepair)
     cut.pinned.verify(spark)
     scope.verifyRoots(spark)
     val completed = instruction match {
@@ -561,23 +701,24 @@ private[commands] object DeltaInputRefresh {
           else "noop_fast_exit" -> Some(if (cut.skipped) "skip_change_commits" else "maintenance_only")
         result(meta, cut.pinned, base, cut.encoded, clock, outcome, reason)
       case update: ClockedCdf.Update =>
-        val intent = json.writeValueAsString(
-          json
-            .createObjectNode()
-            .put("table", tableId)
-            .put("before", before(meta))
-            .put("base", base)
-            .put("cut", cut.encoded)
-            .put("clock", clock)
-            .put("reason", update.step)
-        )
         val ready = target.update()
         require(ready.version == base && ready.metadata.id == tableId, "Delta subscription target changed before write")
+        val next = nextMarker("inputs", ready)
+        val node = json
+          .createObjectNode()
+          .put("table", tableId)
+          .put("before", before(meta))
+          .put("base", base)
+          .put("cut", cut.encoded)
+          .put("clock", clock)
+          .put("reason", update.step)
+        next.foreach(m => node.put("txn", m.version))
+        val intent = json.writeValueAsString(node)
+        val txn    = next.getOrElse(legacyMarker(intent))
         RetainedDeltaRows.prepare(spark, view, intent)
-        val appId = transaction(intent)
         profile.timeStep(update.step) {
           CommandLocalState.withDmlBypass {
-            withTransaction(spark, appId) {
+            withTransaction(spark, txn) {
               update.write()
             }
           }
@@ -586,12 +727,12 @@ private[commands] object DeltaInputRefresh {
         val after = target.update()
         require(
           after.metadata.id == tableId && (after.version == base ||
-            provesTargetInterval(target, base, after.version, Some(appId))),
+            provesTargetInterval(target, base, after.version, Some(txn))),
           "Delta subscription write has no unique transaction proof"
         )
         cut.pinned.verify(spark)
         val (outcome, reason) =
-          if (cut.overwrite) Repair -> Some(Reset)
+          if (cut.overwrite) Repair -> Some(cut.recoveryReason.getOrElse(Reset))
           else if (after.version == base && cut.active.nonEmpty && program.plan.unchanged(previous))
             "cdf_net_zero_skip"       -> None
           else "incremental_executed" -> Some(update.step)

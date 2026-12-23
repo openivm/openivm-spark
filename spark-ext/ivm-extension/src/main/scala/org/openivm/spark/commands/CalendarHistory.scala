@@ -357,7 +357,8 @@ private[commands] object CalendarHistory extends PredicateHelper {
       case _        => None
     }
     override def changes(input: ClockedCdf.Inputs): Option[ClockedCdf.Update] = Some(
-      input.prepared(reason, () => prepare(input))
+      if (input.reconcileOwners) input.reconcile(this, Seq(proof.slice.name, proof.slice.date))
+      else input.prepared(reason, () => prepare(input))
     )
     private def used(n: LogicalPlan): AttributeSet = AttributeSet(n.output ++ n.collect {
       case _: CTERelationRef             => Seq.empty[Attribute]

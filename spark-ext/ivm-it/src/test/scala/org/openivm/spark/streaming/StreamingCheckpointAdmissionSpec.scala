@@ -45,7 +45,7 @@ package org.openivm.spark.streaming {
     }
   }
 
-  class StreamingCheckpointAdmissionSpec extends AnyFunSpec with StreamingCheckpointParityTestSupport {
+  class StreamingCheckpointAdmissionSpec extends AnyFunSpec with StreamingRestoreTestSupport {
     override protected def beforeAll(): Unit = {
       super.beforeAll()
       spark.udf.register("admission_check", AdmissionBatch.check _)
@@ -62,7 +62,13 @@ package org.openivm.spark.streaming {
       stopped.exception.get should include("interrupted before sink commit")
     }
 
-    private def refused(ddl: String, target: String, first: SqlStreamingStatus, expected: String): Unit = {
+    private def refused(
+        ddl: String,
+        target: String,
+        first: SqlStreamingStatus,
+        expected: String,
+        reason: String = "storage-level copy"
+    ): Unit = {
       val before  = checkpointSnapshot(first.checkpointLocation)
       val log     = DeltaLog.forTable(spark, new Path(targetPath(target)))
       val written = log.update()
@@ -71,7 +77,7 @@ package org.openivm.spark.streaming {
       log.update().transactions shouldBe written.transactions
       log.update().version shouldBe written.version
       assertBagEqual(target, expected)
-      error.getMessage should include("matching checkpoint")
+      error.getMessage should include(reason)
     }
 
     private def withSetting[A](key: String, value: String)(body: => A): A = {
@@ -263,14 +269,15 @@ package org.openivm.spark.streaming {
         case other => fail(s"Expected a streaming declaration, got ${other.nodeName}")
       }
 
-      // Before input receipts, the same two sources wrote directly through Delta's table sink.
-      def legacy(first: SqlStreamingStatus): Unit = {
+      // Before input receipts, the same two sources wrote through the range-proving sink, or directly
+      // through Delta's table sink before range proofs existed.
+      def legacy(first: SqlStreamingStatus, proven: Boolean = true): Unit = {
+        val writer = raw.writeStream
+          .option("checkpointLocation", first.checkpointLocation)
+          .trigger(Trigger.AvailableNow())
         val native = track(
-          raw.writeStream
-            .format("delta")
-            .option("checkpointLocation", first.checkpointLocation)
-            .trigger(Trigger.AvailableNow())
-            .toTable(target)
+          if (proven) writer.format(classOf[StreamingDeltaResetSink].getName).start(targetPath(target))
+          else writer.format("delta").toTable(target)
         )
         native.id.toString shouldBe first.queryId
         assert(native.awaitTermination(90000L))
@@ -545,11 +552,44 @@ package org.openivm.spark.streaming {
       }
     }
 
-    it("retries a pending batch after Spark purges the originals of a completed replay repair") {
-      val source = "admit_purge_src"
-      val target = "admit_purge_dst"
-      val ddl    = statement(target, s"SELECT admission_check(id) AS id FROM STREAM $source")
+    it("does not admit a late legacy UNION end without a range proof") {
       withOneRetainedBatch {
+        val inputs     = new UnionFiles("admit_proofless", "plain")
+        val first      = inputs.run()
+        val checkpoint = first.checkpointLocation
+        inputs.appendRight(0)
+        inputs.appendRight(1)
+        inputs.legacy(first, proven = false)
+        inputs.appendLeft()
+        inputs.legacy(first, proven = false)
+        val log     = DeltaLog.forTable(spark, new Path(targetPath(inputs.target)))
+        val written = log.update()
+        written.transactions(first.queryId) shouldBe 2L
+        val before = checkpointSnapshot(checkpoint)
+        intercept[AnalysisException](createStreamingSqlToCompletion(inputs.ddl)).getMessage should include(
+          "predates OpenIVM range proofs"
+        )
+        checkpointSnapshot(checkpoint) shouldBe before
+        log.update().version shouldBe written.version
+        pathExists(s"$checkpoint/_openivm/idle-sources-v1") shouldBe false
+        assertBagEqual(inputs.target, "SELECT * FROM VALUES (1),(1),(2),(2)")
+      }
+    }
+
+    it("retries a pending batch after Spark purges the originals of a completed replay repair") {
+      verifyPendingReplay(purged = true)
+    }
+
+    it("requires the replay receipt for a pending batch even when Spark retains both originals") {
+      verifyPendingReplay(purged = false)
+    }
+
+    private def verifyPendingReplay(purged: Boolean): Unit = {
+      val name   = if (purged) "admit_purge" else "admit_retained"
+      val source = name + "_src"
+      val target = name + "_dst"
+      val ddl    = statement(target, s"SELECT admission_check(id) AS id FROM STREAM $source")
+      withSetting("spark.sql.streaming.minBatchesToRetain", if (purged) "1" else "4") {
         createDeltaSource(source, "id INT")
         insertRows(source, "(1)")
         val first = createStreamingSqlToCompletion(ddl).status
@@ -565,15 +605,57 @@ package org.openivm.spark.streaming {
         insertRows(source, "(3),(3)")
         interrupt(ddl)
         val logs = checkpointSnapshot(checkpoint).semantics
-        logs.offsetBatches shouldBe Vector(2L, 3L)
-        logs.commitBatches shouldBe Vector(2L)
+        logs.offsetBatches shouldBe (if (purged) Vector(2L, 3L) else Vector(0L, 1L, 2L, 3L))
+        logs.commitBatches shouldBe (if (purged) Vector(2L) else Vector(0L, 1L, 2L))
         DeltaLog.forTable(spark, new Path(targetPath(target))).update().transactions(first.queryId) shouldBe 1L
         substitute(new Path(checkpoint, "offsets/2"), new Path(checkpoint, "offsets/3")) {
           refused(ddl, target, first, "SELECT * FROM VALUES (1),(2)")
         }
+        val expected = "SELECT * FROM VALUES (1),(2)"
+        val proof    = new Path(checkpoint, "_openivm/committed-replay-v1")
+        val fs       = proof.getFileSystem(spark.sessionState.newHadoopConf())
+        val held     = proof.suffix(".held")
+        assert(fs.rename(proof, held))
+        try refused(ddl, target, first, expected, "disagrees with Delta query epoch 1")
+        finally assert(fs.rename(held, proof))
+
+        def changed(file: Path, value: String, reason: String): Unit = {
+          val before = StreamingTableMetadata.readText(fs, file)
+          assert(before != value)
+          StreamingTableMetadata.writeReplacingAtomically(spark, file, value.getBytes(UTF_8))
+          try refused(ddl, target, first, expected, reason)
+          finally StreamingTableMetadata.writeReplacingAtomically(spark, file, before.getBytes(UTF_8))
+        }
+        changed(proof, "0" * 64, "disagrees with Delta query epoch 1")
+        val writer = new Path(checkpoint, "openivm-sink/1")
+        val value  = StreamingSinkProof.Receipt.decode(StreamingTableMetadata.readText(fs, writer)).get
+        changed(writer, value.copy(range = "0" * 64).encode, "checkpoint source range of batch 1 differs")
+        changed(writer, value.copy(version = value.version + 1L).encode, "is not the commit this checkpoint recorded")
+
+        // A valid replay receipt cannot make a proofless Delta epoch resumable.
+        val data   = targetPath(target)
+        val intact = save(data, checkpoint, s"$name-proven")
+        val legacy = save(data, checkpoint, s"$name-unproven")
+        stripProofs(legacy)
+        try {
+          restore(data, checkpoint, legacy, legacy)
+          assert(fs.exists(proof))
+          refused(ddl, target, first, expected, "cannot prove that Delta query epoch 1")
+        } finally restore(data, checkpoint, intact, intact)
+
+        // Nor can it bridge a target-only RESTORE after the writer commit it proves.
+        try {
+          spark.sql(s"RESTORE TABLE $target TO VERSION AS OF ${value.version - 1L}")
+          refused(ddl, target, first, "SELECT * FROM VALUES (1)", "cannot prove target continuity")
+        } finally restore(data, checkpoint, intact, intact)
+
         val retry = createStreamingSqlToCompletion(ddl)
         retry.status.queryId shouldBe first.queryId
         retry.inputRows shouldBe 2L
+        assertFramesBagEqual(spark.table(target), spark.table(source))
+        val written = deltaTableVersion(target)
+        createStreamingSqlToCompletion(ddl).inputRows shouldBe 0L
+        deltaTableVersion(target) shouldBe written
         assertFramesBagEqual(spark.table(target), spark.table(source))
       }
     }

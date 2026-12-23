@@ -42,7 +42,7 @@ class UpstreamPublishedCutSpec extends IvmParitySpecBase("upstream-published-cut
     val before  = meta(dep)
     val cursors = CdfWatermarkCatalog.getAll(spark, dep, before.sourceTables)
     val refused = Try(refreshMv(dep))
-    assert(refused.failed.toOption.exists(_.getMessage.contains("unpublished changes")), refused)
+    assert(refused.failed.toOption.exists(_.getMessage.contains("does not acknowledge")), refused)
     assert(meta(dep).lastVersion == before.lastVersion && meta(dep).changeWatermarks == before.changeWatermarks)
     assert(CdfWatermarkCatalog.getAll(spark, dep, before.sourceTables) == cursors)
     assertMvCorrect(
@@ -136,7 +136,7 @@ class UpstreamPublishedCutSpec extends IvmParitySpecBase("upstream-published-cut
 
     val before  = meta("upc_j_mv")
     val refused = Try(refreshMv("upc_j_mv"))
-    assert(refused.failed.toOption.exists(_.getMessage.contains("unpublished changes")), refused)
+    assert(refused.failed.toOption.exists(_.getMessage.contains("does not acknowledge")), refused)
     assert(
       meta("upc_j_mv").lastVersion == before.lastVersion && meta("upc_j_mv").changeWatermarks == before.changeWatermarks
     )

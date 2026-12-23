@@ -72,7 +72,7 @@ class WindowReplacementCdfSpec extends IvmParitySpecBase("window-replacement-cdf
     Seq("predicate", "replaceWhere", "partitionPredicate").flatMap(parameters.get).foreach { predicate =>
       Set("", "[]", "true") should contain(predicate)
     }
-    commit.getAs[String]("userMetadata") shouldBe DeltaCommitClassifier.WindowCdfCommit
+    DeltaCommitClassifier.marker(commit.getAs[String]("userMetadata")) shouldBe DeltaCommitClassifier.WindowCdfCommit
     verdict shouldBe BatchVerdict.Mutating
     val changes = sql(
       s"SELECT _change_type, region, total, region_rank FROM table_changes_by_path('$path', $version, $version)"
@@ -110,12 +110,12 @@ class WindowReplacementCdfSpec extends IvmParitySpecBase("window-replacement-cdf
     DeltaCommitClassifier.classify(spark, path, parentBeforeOverwrite) shouldBe BatchVerdict.Replace
     val replacement = mvDataVersion(upstream)
     replacement shouldBe parentBeforeOverwrite + 1L
-    intercept[IllegalArgumentException](refreshMv(downstream)).getMessage should include("unpublished changes")
+    intercept[IllegalStateException](refreshMv(downstream)).getMessage should include("does not acknowledge")
     mvDataVersion(downstream) shouldBe beforeReplacement
 
     // Publish only the parent's replacement. The reader must still classify it from its old watermark.
     metadata(upstream).lastVersion shouldBe parentBeforeOverwrite
-    MvCatalog.advance(spark, metadata(upstream).name, replacement)
+    acknowledgeTarget(upstream)
     metadata(upstream).lastVersion shouldBe replacement
     RefreshSqlLogCatalog.removeAll(spark)
     refreshMv(downstream)
@@ -206,10 +206,12 @@ class WindowReplacementCdfSpec extends IvmParitySpecBase("window-replacement-cdf
       CdfWatermarkCatalog.putAll(spark, upstream, watermarksBefore)
       RefreshSqlLogCatalog.removeAll(spark)
       refreshMv(upstream)
-      val recovered = queryLog(upstream)
-      recovered.exists(_.category == "full_refresh_stmt") shouldBe true
-      val reasons = RefreshProfileCatalog.scanAll(spark).filter(_.stepName == "full_refresh_decision")
-      reasons.exists(_.detail.contains("reason_code=state_lag")) shouldBe true
+      queryLog(upstream).exists(_.category == "full_refresh_stmt") shouldBe false
+      val restores = sql(s"DESCRIBE HISTORY delta.`${mvDataLocation(upstream)}`")
+        .collect()
+        .filter(_.getAs[String]("operation") == "RESTORE")
+        .map(_.getAs[Map[String, String]]("operationParameters").get("version"))
+      restores.toSeq shouldBe Seq(Some(metaBefore.lastVersion.toString))
       assertMvCorrect(upstream, query)
       refreshMv(downstream)
       assertMvCorrect(downstream, query)

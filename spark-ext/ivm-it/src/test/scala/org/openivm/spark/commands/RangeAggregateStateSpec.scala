@@ -1,6 +1,6 @@
 package org.openivm.spark.commands
 
-import org.openivm.spark.common.{CdfChangeBatch, MvCatalog, RefreshProfileCatalog}
+import org.openivm.spark.common.{CdfChangeBatch, CreatePublicationLedger, MvCatalog, MvMetadata, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class RangeAggregateStateSpec extends IvmParitySpecBase("signed-interval-groups") with CdfMode {
@@ -82,8 +82,15 @@ class RangeAggregateStateSpec extends IvmParitySpecBase("signed-interval-groups"
     def meta   = MvCatalog.lookup(spark, id).get
     sql(create)
     val initial = meta
-    // Reproduce a committed backing table without the metadata publication.
+    // Reproduce a committed backing table without the metadata publication. The publication records the table
+    // with its catalog row, so a lost one leaves neither.
     MvCatalog.remove(spark, id)
+    CreatePublicationLedger.forgetUnpublished(
+      spark,
+      id,
+      initial.location,
+      initial.properties(MvMetadata.TargetDeltaTableIdKey)
+    )
     sql("INSERT INTO retry_segments VALUES ('a',5,7)")
     sql(create)
     assert(meta.properties(RangeAggregateState.Property) == initial.properties(RangeAggregateState.Property))

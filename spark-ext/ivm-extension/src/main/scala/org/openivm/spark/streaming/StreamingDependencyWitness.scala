@@ -237,6 +237,39 @@ private[spark] object StreamingDependencyWitness {
       sha256(s"$binding\n$nonce")
     )
 
+  /** Whether the CREATE receipt at `path` admits `binding` for this generation, as certification requires. */
+  def certifiesMaterializedCreate(
+      spark: SparkSession,
+      path: String,
+      binding: String,
+      deltaId: String,
+      properties: Map[String, String]
+  ): Boolean =
+    properties.get(CreateKey).exists { nonce =>
+      val pending = receipt(spark, "create", StreamingTableMetadata.normalizePath(spark, path))
+      val initial = sha256(s"$binding\n$nonce")
+      matches(spark, pending, initial) || matches(spark, pending, sha256(s"$initial\n$deltaId"))
+    }
+
+  /** The load of a CREATE that never reached certification: its receipt and nonce exist, and no owner or child
+    * marker does. Registration, publication and every reader follow certification, so none can use this load.
+    */
+  def uncertifiedMaterializedCreate(spark: SparkSession, path: String, properties: Map[String, String]): Boolean =
+    configured(spark) && properties.contains(CreateKey) && {
+      val pending = receipt(spark, "create", StreamingTableMetadata.normalizePath(spark, path))
+      val dir     = directory(path)
+      val fs      = dir.getFileSystem(spark.sessionState.newHadoopConf())
+      pending.getFileSystem(spark.sessionState.newHadoopConf()).exists(pending) &&
+      (!fs.exists(dir) || fs.listStatus(dir).isEmpty)
+    }
+
+  def discardMaterializedCreate(spark: SparkSession, path: String): Unit = {
+    val pending = receipt(spark, "create", StreamingTableMetadata.normalizePath(spark, path))
+    val fs      = pending.getFileSystem(spark.sessionState.newHadoopConf())
+    if (fs.exists(pending) && !fs.delete(pending, false) && fs.exists(pending))
+      throw new java.io.IOException(s"Could not remove the CREATE receipt for '$path'")
+  }
+
   def finishMaterializedCreate(
       spark: SparkSession,
       path: String,
@@ -253,8 +286,10 @@ private[spark] object StreamingDependencyWitness {
     val committed = sha256(s"$initial\n$deltaId")
     val certified = matches(spark, pending, initial)
     if (!certified && !matches(spark, pending, committed))
-      StreamingTableErrors.invalid(
-        s"Cannot certify interrupted materialized CREATE at '$path': declaration or generation changed"
+      throw new IllegalStateException(
+        s"Cannot reuse the data of an interrupted materialized view CREATE at '$path': it belongs to another " +
+          "declaration or generation. Run CREATE with the original definition and then CREATE OR REPLACE, or, " +
+          "if no other relation uses that location, remove it and run CREATE again"
       )
     if (!hasOwnerWitness(spark, path, deltaId)) {
       val dir   = directory(path)
@@ -618,6 +653,17 @@ private[spark] object StreamingDependencyWitness {
       )
   }
 
+  /** Whether a DROP retired this view and deleted its data before it stopped, so that only the registration is left. */
+  def retiredUnderRegistration(spark: SparkSession, meta: MvMetadata): Boolean =
+    !configured(spark) || meta.properties.contains(MvMetadata.TargetDeltaTableIdKey) && {
+      val target = materializedTarget(spark, meta)
+      absent(spark, target.dataPath) && matches(
+        spark,
+        receipt(spark, "retire", target.identity),
+        retirementDigest(target)
+      )
+    }
+
   def interruptedRetirement(spark: SparkSession, intent: StreamingTableResetIntent): StreamingTableResetIntent = {
     if (!configured(spark) || intent.upstreamDropped) return intent
     val record = liveRecord(spark, intent.targetIdentity, intent.targetPath, intent.oldDeltaTableId, intent.oldTableId)
@@ -670,7 +716,9 @@ private[spark] object StreamingDependencyWitness {
 
   private def beforeDeletion(spark: SparkSession, target: StreamingTableCascadeTarget): Unit = {
     verifyIncoming(spark, target)
-    writeReceipt(spark, receipt(spark, "retire", target.identity), retirementDigest(target))
+    val path   = receipt(spark, "retire", target.identity)
+    val digest = retirementDigest(target)
+    if (target.kind != "materialized" || !matches(spark, path, digest)) writeReceipt(spark, path, digest)
   }
 
   private def liveRecord(
@@ -711,6 +759,84 @@ private[spark] object StreamingDependencyWitness {
     )
   }
 
+  def sealRegistration(spark: SparkSession, binding: String, previous: Option[MvMetadata]): Unit = {
+    val before = previous.map(m => retirementDigest(materializedTarget(spark, m))).getOrElse("create")
+    writeReceipt(spark, receipt(spark, "mv-registration-v1", binding), before)
+  }
+
+  // A same-path re-CREATE requires the old DROP proof. A different path requires the producer to have
+  // named that exact predecessor at the swap. Neither is evidence of retirement for a child or reset.
+  def staleRegistration(
+      spark: SparkSession,
+      meta: MvMetadata,
+      path: String,
+      binding: String
+  ): Option[StreamingTableCascadeTarget] = {
+    val old   = materializedTarget(spark, meta)
+    val seal  = receipt(spark, "mv-registration-v1", binding)
+    val prior = retirementDigest(old)
+    if (path == old.dataPath) {
+      if (matches(spark, receipt(spark, "retire", old.identity), prior) && matches(spark, seal, "create"))
+        Some(old)
+      else None
+    } else if (!matches(spark, seal, prior)) {
+      // A bare legacy key may belong to an unrelated database. Let ordinary qualified lookup decide.
+      if (meta.name.database.nonEmpty)
+        StreamingTableErrors.invalid(s"Unproven replacement of '${old.identity}'")
+      None
+    } else {
+      if (!absent(spark, old.dataPath)) {
+        val original = DeltaTableVersion.requireSnapshot(spark, old.dataPath)
+        if (original.metadata.id != old.deltaTableId)
+          StreamingTableErrors.invalid(s"Original generation of '${old.identity}' changed during replacement")
+        verify(spark, old, Nil, Nil)
+      }
+      Some(old)
+    }
+  }
+
+  def archiveRegistration(
+      spark: SparkSession,
+      old: StreamingTableCascadeTarget,
+      path: String,
+      id: String,
+      entry: String,
+      predecessor: String,
+      wrapper: Option[String]
+  ): Unit = {
+    verifyMarkers(spark, old.identity, path, id, Set.empty, Set.empty, complete = true)
+    def preserve(location: String, record: String, kind: String = "mv-orphan-v1"): Unit = {
+      val index = receipt(spark, kind, location)
+      if (!matches(spark, index, record))
+        StreamingTableMetadata.writeNewAtomically(
+          index.getFileSystem(spark.sessionState.newHadoopConf()),
+          index,
+          record.getBytes(StandardCharsets.UTF_8)
+        )
+    }
+    if (old.dataPath != path) preserve(old.dataPath, predecessor)
+    wrapper.foreach(digest => preserve(path, digest, "mv-orphan-wrapper-v1"))
+    preserve(path, entry)
+  }
+
+  def archivedPath(spark: SparkSession, path: String): Boolean = {
+    val index = receipt(spark, "mv-orphan-v1", path)
+    index.getFileSystem(spark.sessionState.newHadoopConf()).exists(index)
+  }
+
+  def archivedRegistration(
+      spark: SparkSession,
+      path: String,
+      id: String,
+      entry: String,
+      wrapper: Option[String]
+  ): Boolean = {
+    val archived = matches(spark, receipt(spark, "mv-orphan-v1", path), entry) &&
+      wrapper.forall(digest => matches(spark, receipt(spark, "mv-orphan-wrapper-v1", path), digest))
+    if (archived) verifyMarkers(spark, path, path, id, Set.empty, Set.empty, complete = true)
+    archived
+  }
+
   def dropLookup(spark: SparkSession, name: TableIdentifier): Option[MvMetadata] =
     MvCatalog.lookupForRelation(spark, name).orElse {
       if (name.database.isDefined || !configured(spark)) None
@@ -721,11 +847,19 @@ private[spark] object StreamingDependencyWitness {
         }
     }
 
-  def beforeMaterializedDeletion(spark: SparkSession, meta: MvMetadata): Unit = if (configured(spark)) {
-    val target = materializedTarget(spark, meta)
+  private[streaming] def prepareMaterializedDeletion(spark: SparkSession, target: StreamingTableCascadeTarget): Unit =
+    if (configured(spark)) {
+      val marker = child(target.identity, target.tableId, target.deltaTableId)
+      target.dependencySources.foreach(edgeMarker(spark, target.identity, _, marker, remove = false))
+      beforeMaterializedDeletion(spark, target)
+    }
+
+  private def beforeMaterializedDeletion(spark: SparkSession, target: StreamingTableCascadeTarget): Unit =
     if (absent(spark, target.dataPath)) requireRetired(spark, target)
     else beforeDeletion(spark, target)
-  }
+
+  def beforeMaterializedDeletion(spark: SparkSession, meta: MvMetadata): Unit =
+    if (configured(spark)) beforeMaterializedDeletion(spark, materializedTarget(spark, meta))
 
   def retire(
       spark: SparkSession,

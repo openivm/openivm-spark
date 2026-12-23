@@ -64,6 +64,11 @@ also identify the published generation they descend from. This protects
 unpublished additions and commits after manifest pruning without accepting
 a dropped shard or a higher version from another branch.
 
+A restore or check that fails, for example on a transient storage error,
+fails the OpenIVM commands waiting for it before they open local state. The
+next OpenIVM command in the same application retries it. A successful restore
+is not repeated.
+
 An empty-root restore records missing native commit evidence for versioned
 pre-witness stores, including source dependencies, in a private staging
 directory. Packed, V1 and legacy flat snapshots become visible in one rename
@@ -81,8 +86,14 @@ sources. An extra index entry written before an interrupted registration
 does not make the view visible.
 
 If the first upload was interrupted and there is no published or legacy
-snapshot, an intact local catalog can retry. An empty root cannot recover
-from an unfinished upload. A `.pending` marker is never a restore source.
+snapshot, an intact local catalog can retry. An empty local root restores the
+newest generation whose archive was fully uploaded and recorded in a
+`.pending` completion record, verifying its length and SHA256 like a commit; a
+`.pending` record beside a committed generation is never a restore source. A
+partial upload has no record: it is ignored with a warning and the root starts
+empty. An uploaded generation whose record or archive cannot be read or
+verified fails closed without changing the remote root, naming the files to
+repair or delete.
 If the check fails, including when an older local store lacks native proof
 against a publication, preserve the local state for investigation. To restore
 the published cut, restart with a separate empty local root. No files are
@@ -93,6 +104,31 @@ readers cannot read V2: downgrades must not silently reuse V2 state. Old
 generations are pruned according to the configured retention. Archives are bounded to
 100,000 entries and 64 GiB compressed/expanded bytes; links and unsafe paths are
 rejected.
+
+### Asynchronous publication
+
+With `spark.openivm.stateSync.async.enabled=true` (the default), CREATE, REFRESH
+and DROP enqueue a coalesced background pass. A failed pass keeps its requests
+and retries after `spark.openivm.stateSync.async.retry.backoff` (default `1s`),
+doubling up to `spark.openivm.stateSync.async.retry.maxBackoff` (`30s`). After
+`spark.openivm.stateSync.async.retry.maxAttempts` (`8`) consecutive failures it
+logs an error and parks; the requests stay pending until the next asynchronous
+request or the end of the session. A successful pass publishes the then-current
+state, so it covers every earlier request, and only then runs their cleanup.
+
+Application end (`SparkContext.stop()`) and JVM shutdown wait for pending and
+in-flight passes, retrying failures, before RocksDB closes. The wait is bounded
+by `spark.openivm.stateSync.drainTimeout` (default `120s`, read at startup), so
+`spark.stop()` can take that long while storage is unavailable. On Spark 4.x, a
+lower `spark.scheduler.listenerbus.exitTimeout` lets `spark.stop()` return
+earlier (Spark 3.5 has no such setting); the JVM shutdown hook still waits.
+That hook runs before Spark's own shutdown
+hook and before Hadoop closes its cached file systems. If the wait expires, an
+error reports the unpublished requests and the remote copy stays at the last
+published generation. A fresh driver restores that generation. A refresh whose
+target commits were not published is then recovered as after a lost driver
+(see [materialized views](MATERIALIZED_VIEWS.md)); a lost CREATE or DROP leaves
+the last published catalog.
 
 ### Guarded SQL checkpoints (opt-in)
 
@@ -106,6 +142,7 @@ namespace and an initially empty local state root. Do not configure
 The route refuses legacy fallback or the legacy collector's unguarded deletes.
 
 First OpenIVM access restores only the latest verified published archive.
+A failed restore is retried by the next OpenIVM access in the application.
 CREATE, REFRESH and DROP return their existing SQL responses after a covering
 publication has been confirmed. Failed publications do not return
 success. This does not change archive retention or enable pruning. The
@@ -152,6 +189,87 @@ Concurrent source commits are left for a subsequent refresh; explicit snapshot
 pins remain part of the stored query.
 An interrupted legacy CDF CREATE without recorded snapshot identities is
 refused rather than reusing data with an unproved baseline.
+
+### When a restored registration points to a different generation
+
+REFRESH refuses a changed Delta ID or a public registration that points
+to a different generation, even when the old Delta log is intact. For an
+external leaf in the Spark session catalog with RocksDB state sync, use
+`DROP MATERIALIZED VIEW` (also `IF EXISTS`) to release the stale row, then
+CREATE again. DROP requires the old retirement receipt and a new registration
+seal for same-path reuse, or a seal that identifies both sides of an
+interrupted swap. A surviving local swap journal takes precedence.
+
+DROP records the retained paths and Delta IDs as inert `mv-orphan-v1`
+entries in the warehouse reset index. It leaves the deployed data in
+place. CREATE publishes the stale row's removal before reusing the name
+and computes the result at a fresh location. For a direct table it switches
+the external registration after loading. For a public view it first
+rechecks the exact view and backing table, detaches only those registrations,
+and creates both again. The backing proof remains independently checkable
+if the driver stops between the two catalog operations.
+
+This procedure does not adopt rows, infer an intercept load boundary, or
+delete orphan data. It does not authorize automatic orphan collection.
+If registration evidence is missing, readers exist, or managed parents
+are involved, restore the matching catalog instead.
+
+### When CREATE publication fails
+
+A CDF CREATE loads its rows and records their proof, then registers the
+table, creates the public view of a backing table, and only then publishes
+the catalog. When the next application finds these objects without a catalog
+entry, the outcome depends on where the CREATE stopped:
+
+| Stopped after | Next application |
+| --- | --- |
+| Loading, before the proof | CREATE fails with "Missing the original CREATE proof". Drop any table registered at that location, remove the location and run CREATE again. |
+| The proof, before the public view | The original CREATE reuses the stored rows. |
+| The public view, before its receipt | `DROP MATERIALIZED VIEW` cannot prove ownership. Remove the view with `DROP VIEW`, then run the original CREATE again. |
+| The receipt, before publication | Direct table: run the original CREATE again. Public view: `DROP MATERIALIZED VIEW [IF EXISTS] <name>` removes it, then CREATE starts again; `DROP VIEW` and the original CREATE also recover it. |
+
+The first load records a 64-byte digest in `_openivm-direct-create-v1`, or
+`_openivm-backed-create-v1` for a backing table, under its Delta location
+when input views have replayable definitions. It binds the qualified target,
+Delta ID and version, SQL, input definitions and schemas, SQL settings,
+policy, layout, properties and sync destination. The data is marked
+`_ivm_create_proof_v1`, so a load that lost its proof is refused instead of
+being taken for an older path-only load. Only the same declaration reuses the
+rows: another definition, or another client query hash (including its
+absence), is refused, and a retry cannot create the proof. Older sealed paths
+without the marker or a named relation keep their source-snapshot checks.
+
+A proof shows which declaration loaded the rows, not that no view published
+them. Publication records the target's Delta table ID under
+`_openivm/create_publications` in the same state change as the catalog entry,
+so a synchronized generation has both or neither. CREATE refuses a Delta table
+that its restored catalog generation published, for any declaration, including
+the same SQL and schema, and leaves the rows unchanged: they may hold later
+refreshes that their CREATE watermarks do not describe. If no other relation
+uses that location, remove it and run CREATE again. With
+`spark.openivm.catalog.backend=delta`, which commits the entry at once,
+`_openivm-create-published-v1` beside the data records the publication. A
+driver that stops between the record and the entry leaves rows that CREATE
+refuses in the same way. A catalog generation restored from before the CREATE,
+or a view published before this record existed, cannot be distinguished from
+an interrupted first CREATE.
+
+Public-view recovery applies to new CDF wrappers over external tables under
+the default warehouse layout, in the Spark session catalog with RocksDB and
+`spark.openivm.stateSync.uri`. It excludes grouped-window state, clocked CDF
+and source subscriptions. A view with managed parents cannot use automatic
+wrapper deletion: the missing catalog row also held the incoming edge
+bindings. Remove only the public view with `DROP VIEW`, then retry the
+exact CREATE to reattach the original generation. Elsewhere, including under
+`spark.openivm.managedTablesRoot`, `DROP MATERIALIZED VIEW [IF EXISTS]`
+refuses an unregistered public view that CREATE marked; remove it with
+`DROP VIEW` and run the original CREATE again. A load and every reuse of its
+rows bind both relations to one generation. `_openivm-wrapper-v1` verifies
+the public SQL and properties, backing registration, physical Delta ID and
+version, and sync destination. DROP refuses altered or unproved marked
+wrappers and never cascades from an unregistered view. These checks assume
+trusted storage, not authentication against writers with access to both
+catalog and files.
 
 ## Native checkpoint byte reuse
 

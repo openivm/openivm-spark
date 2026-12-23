@@ -15,35 +15,22 @@ import org.openivm.spark.common.{MvCatalog, StagingCatalog}
   *   2. ALTERs on referenced columns are blocked with a clear error message.
   *   3. Sequences of ADD + DROP keep the MV correct after refresh.
   *
-  * Spark 3.5's openivm extension takes a different (and stricter) tack per
-  * `RESEARCH.md` §12 Risk #4: every MV records a `sourceSchemaFingerprint`
-  * (SHA-256 over the sorted base-table DDL) at CREATE time, and the
-  * `RefreshMaterializedViewCommand` recomputes the fingerprint at refresh
-  * time. ANY drift — adding a column, dropping a column, changing a type —
-  * raises an `AnalysisException` with the `INCOMPATIBLE_VIEW_SCHEMA_CHANGE`
-  * error class.
+  * Spark 3.5's openivm extension follows the same policy (#297): every MV
+  * records a `sourceSchemaFingerprint` (SHA-256 over the DDL of the source
+  * columns its query reads) at CREATE time, and `RefreshMaterializedViewCommand`
+  * recomputes it at refresh time. A change to a column the MV reads raises an
+  * `AnalysisException` with the `INCOMPATIBLE_VIEW_SCHEMA_CHANGE` error class;
+  * adding, dropping or changing a column it does not read does not.
   *
   * The user-facing recovery path is DROP + CREATE: drop the MV, alter the
   * base table, recreate the MV. This spec verifies:
   *
-  *   - Fingerprint enforcement fires on column addition, removal, and type
-  *     change.
-  *   - The error class string is `INCOMPATIBLE_VIEW_SCHEMA_CHANGE`.
+  *   - Adding or dropping an un-referenced column leaves the fingerprint, and
+  *     incremental refresh, intact.
+  *   - Fingerprint enforcement fires on a type change of a referenced column,
+  *     with the error class `INCOMPATIBLE_VIEW_SCHEMA_CHANGE`.
   *   - After DROP + ALTER + recreate the MV is fully functional with the
   *     new schema fingerprint.
-  *
-  * Openivm-specific surface NOT mirrored:
-  *
-  *   - openivm's policy permits ALTERs of UN-referenced columns and only
-  *     blocks ALTERs of columns referenced by an MV. The Spark side is
-  *     stricter — any change to the base schema (referenced or not) flips the
-  *     fingerprint and forces a recreate. This is the deliberate
-  *     `RESEARCH.md` decision: we trade granularity for a fail-loud,
-  *     fail-fast guard that prevents silently-broken IVM.
-  *
-  * Build invariants checked:
-  *   - `MvCatalog.sourceSchemaFingerprint` after recreate ≠ the original
-  *     fingerprint (i.e. a true new entry, not a stale row).
   */
 abstract class SchemaEvolutionScenarios extends IvmParitySpecBase("schema-evolution") {
   self: org.openivm.spark.parity.base.IvmParityMode =>
@@ -87,12 +74,11 @@ abstract class SchemaEvolutionScenarios extends IvmParitySpecBase("schema-evolut
   }
 
   // ──────────────────────────────────────────────────────────────────────────
-  // (1) ADD COLUMN flips the fingerprint → REFRESH raises with
-  //     INCOMPATIBLE_VIEW_SCHEMA_CHANGE.
+  // (1) ADD COLUMN of a column the MV does not read keeps the fingerprint.
   // ──────────────────────────────────────────────────────────────────────────
-  describe("(1) ADD COLUMN: fingerprint flips → REFRESH raises INCOMPATIBLE_VIEW_SCHEMA_CHANGE") {
+  describe("(1) ADD COLUMN: an un-referenced column keeps the fingerprint → REFRESH maintains the MV") {
 
-    it("refresh after ALTER TABLE … ADD COLUMNS raises an AnalysisException") {
+    it("refresh after ALTER TABLE … ADD COLUMNS maintains the MV") {
       sql("CREATE TABLE IF NOT EXISTS t_add(id INT, val INT, extra INT) USING DELTA")
       sql("INSERT INTO t_add VALUES (1,10,100),(2,20,200)")
       sql(
@@ -101,34 +87,11 @@ abstract class SchemaEvolutionScenarios extends IvmParitySpecBase("schema-evolut
       )
       val originalFp = lookup("mv_add").get.sourceSchemaFingerprint
 
-      // ADD COLUMN flips the fingerprint.
       sql("ALTER TABLE t_add ADD COLUMNS (bonus INT)")
-      // INSERT writes a staging row (intercepted before the fingerprint check)
-      // so the next REFRESH attempts to apply deltas and surfaces the
-      // schema-change error.
       sql("INSERT INTO t_add VALUES (4, 30, 400, 50)")
+      refreshMv("mv_add")
 
-      val ex = the[Exception] thrownBy {
-        refreshMv("mv_add")
-      }
-      // The actual cause anywhere in the chain must be INCOMPATIBLE_VIEW_SCHEMA_CHANGE.
-      causeChain(ex).map(_.getMessage).mkString("\n").toLowerCase should (
-        include("schema") and include("fingerprint")
-      )
-
-      // Recovery via DROP + recreate. Clear orphaned staging from before the
-      // DROP first; subsequent DML after recreate will produce fresh staging
-      // rows that REFRESH applies normally.
-      sql("DROP MATERIALIZED VIEW mv_add")
-      clearStaging(qualName("t_add"))
-      sql(
-        "CREATE MATERIALIZED VIEW mv_add AS " +
-          "SELECT val, SUM(val) AS total, COUNT(*) AS cnt FROM t_add GROUP BY val"
-      )
-      val newFp = lookup("mv_add").get.sourceSchemaFingerprint
-      newFp should not be originalFp
-
-      // After recreate the MV reflects the live table.
+      lookup("mv_add").get.sourceSchemaFingerprint shouldBe originalFp
       assertMvCorrect(
         "mv_add",
         "SELECT val, SUM(val) AS total, COUNT(*) AS cnt FROM t_add GROUP BY val"
@@ -137,11 +100,11 @@ abstract class SchemaEvolutionScenarios extends IvmParitySpecBase("schema-evolut
   }
 
   // ──────────────────────────────────────────────────────────────────────────
-  // (2) DROP COLUMN on an UN-referenced column flips the fingerprint.
+  // (2) DROP COLUMN of a column the MV does not read keeps the fingerprint.
   // ──────────────────────────────────────────────────────────────────────────
-  describe("(2) DROP COLUMN: fingerprint flips → REFRESH raises") {
+  describe("(2) DROP COLUMN: an un-referenced column keeps the fingerprint → REFRESH maintains the MV") {
 
-    it("dropping a column not referenced by the MV still trips the fingerprint guard") {
+    it("dropping a column not referenced by the MV leaves refresh intact") {
       sql("CREATE TABLE IF NOT EXISTS t_drop(id INT, val INT, extra INT) USING DELTA")
       sql("INSERT INTO t_drop VALUES (1,10,100),(2,20,200)")
       // Note: DROP COLUMN requires the Delta column-mapping property.
@@ -158,28 +121,17 @@ abstract class SchemaEvolutionScenarios extends IvmParitySpecBase("schema-evolut
       // DROP the un-referenced `extra` column.
       sql("ALTER TABLE t_drop DROP COLUMN extra")
       sql("INSERT INTO t_drop VALUES (3, 30)")
-
-      val ex = the[Exception] thrownBy {
-        refreshMv("mv_drop")
-      }
-      causeChain(ex).map(_.getMessage).mkString("\n").toLowerCase should include("schema")
-
-      // Recovery
-      sql("DROP MATERIALIZED VIEW mv_drop")
-      clearStaging(qualName("t_drop"))
-      sql(
-        "CREATE MATERIALIZED VIEW mv_drop AS SELECT val, SUM(val) AS total FROM t_drop GROUP BY val"
-      )
+      refreshMv("mv_drop")
       assertMvCorrect("mv_drop", "SELECT val, SUM(val) AS total FROM t_drop GROUP BY val")
     }
   }
 
   // ──────────────────────────────────────────────────────────────────────────
-  // (3) Column type change flips the fingerprint.
+  // (3) A type change of a column the MV reads flips the fingerprint.
   // ──────────────────────────────────────────────────────────────────────────
   describe("(3) Column type change: fingerprint flips → REFRESH raises") {
 
-    it("changing a column's type via DROP+ADD trips the fingerprint guard") {
+    it("changing a referenced column's type via DROP+ADD trips the fingerprint guard") {
       sql("CREATE TABLE IF NOT EXISTS t_type(id INT, val INT, extra INT) USING DELTA")
       sql("INSERT INTO t_type VALUES (1, 10, 100)")
       sql(
@@ -193,15 +145,16 @@ abstract class SchemaEvolutionScenarios extends IvmParitySpecBase("schema-evolut
       )
       val originalFp = lookup("mv_type").get.sourceSchemaFingerprint
 
-      // Change `extra`'s type by drop+add (Delta does not support
+      // Change `val`'s type by drop+add (Delta does not support
       // in-place type alteration). The fingerprint sees the new DDL.
-      sql("ALTER TABLE t_type DROP COLUMN extra")
-      sql("ALTER TABLE t_type ADD COLUMNS (extra STRING)")
-      sql("INSERT INTO t_type VALUES (2, 20, 'hello')")
+      sql("ALTER TABLE t_type DROP COLUMN val")
+      sql("ALTER TABLE t_type ADD COLUMNS (val STRING)")
+      sql("INSERT INTO t_type VALUES (2, 200, 'hello')")
 
-      an[Exception] should be thrownBy {
+      val ex = the[Exception] thrownBy {
         refreshMv("mv_type")
       }
+      causeChain(ex).map(_.getMessage).mkString("\n") should include("INCOMPATIBLE_VIEW_SCHEMA_CHANGE")
 
       sql("DROP MATERIALIZED VIEW mv_type")
       clearStaging(qualName("t_type"))

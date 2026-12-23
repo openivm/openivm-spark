@@ -155,7 +155,8 @@ final class CdfChangePropagation extends ChangePropagation {
       spark: SparkSession,
       sourceTable: String,
       sourceSchema: StructType,
-      batches: Seq[ChangeBatch]
+      batches: Seq[ChangeBatch],
+      readColumns: Option[Set[String]]
   ): String =
     registerSourceDeltaWithCoverage(spark, sourceTable, sourceSchema, batches)._1
 

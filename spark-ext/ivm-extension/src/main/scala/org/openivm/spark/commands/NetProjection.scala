@@ -161,7 +161,10 @@ private[commands] object NetProjection {
                 .format("delta")
                 .mode("overwrite")
                 .option("replaceWhere", filter)
-                .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
+                .option(
+                  "userMetadata",
+                  DeltaCommitClassifier.tagged(net.sparkSession, DeltaCommitClassifier.WindowCdfCommit)
+                )
                 .save(path)
             }
           case None if old.schema.fields.exists(f => !CdfNetChangeGrouping.lossless(f.dataType)) =>

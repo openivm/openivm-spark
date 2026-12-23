@@ -192,24 +192,38 @@ object MvDryCompile {
           unboundGroupHaving = publicationHaving.swap.toOption
         )
 
-    val rewrittenStatements =
-      dryRewrite(
-        spark,
-        name,
-        location,
-        compiled,
-        classification,
-        topKViewSpec,
-        queryText,
-        qualSchemas,
-        pinBinding.friendlyByShort,
-        pinBinding.resolvedPins,
-        expressionBridge,
-        pathBindUserFullQuery(name, queryText, pinBinding, qualNames, pinBinding.resolvedPins)
-      )
+    val (verdict, rewrittenStatements, _) = validatedProgram(
+      spark,
+      name,
+      classification,
+      refuse = None,
+      program = candidate =>
+        dryRewrite(
+          spark,
+          name,
+          location,
+          compiled,
+          candidate,
+          topKViewSpec,
+          queryText,
+          qualSchemas,
+          pinBinding.friendlyByShort,
+          pinBinding.resolvedPins,
+          expressionBridge,
+          pathBindUserFullQuery(name, queryText, pinBinding, qualNames, pinBinding.resolvedPins)
+        )
+    )
+    DryCompileResult(name, verdict, compiled, qualNames, rewrittenStatements, outputSchema)
+  }
 
-    validateRefreshStatements(spark, name, rewrittenStatements)
-    DryCompileResult(name, classification, compiled, qualNames, rewrittenStatements, outputSchema)
+  /** A refresh statement that Spark cannot run: it does not parse, or it calls a table function or generator that does
+    * not exist.
+    */
+  private[commands] final case class RefreshStatementFailure(statement: Int, kind: String, reason: String) {
+    def message: String = s"statement $statement$kind: $reason"
+
+    /** The cause's first line, without the SQL text that Spark appends to a parse error. */
+    def summary: String = s"statement $statement$kind: ${reason.split('\n').map(_.trim).find(_.nonEmpty).getOrElse("")}"
   }
 
   /** Check routine names without resolving refresh-time relations or executing any commands. */
@@ -217,7 +231,19 @@ object MvDryCompile {
       spark: SparkSession,
       name: TableIdentifier,
       statements: Seq[String]
-  ): Unit = {
+  ): Unit =
+    refreshStatementFailure(spark, statements).foreach { failure =>
+      throw new AnalysisException(
+        "_LEGACY_ERROR_TEMP_2273",
+        Map("message" -> s"INVALID_MATERIALIZED_VIEW_REFRESH_SQL: ${MvCommandHelper.sqlIdent(name)} ${failure.message}")
+      )
+    }
+
+  /** The first statement that Spark cannot run, checked without resolving refresh-time relations or executing any. */
+  private[commands] def refreshStatementFailure(
+      spark: SparkSession,
+      statements: Seq[String]
+  ): Option[RefreshStatementFailure] = {
     val state          = spark.sessionState
     val catalogManager = state.catalogManager
 
@@ -237,59 +263,104 @@ object MvDryCompile {
       }
     }
 
-    statements.zipWithIndex.foreach { case (statement, index) =>
-      var kind = ""
-      def fail(reason: String): Nothing =
-        throw new AnalysisException(
-          "_LEGACY_ERROR_TEMP_2273",
-          Map(
-            "message" -> (s"INVALID_MATERIALIZED_VIEW_REFRESH_SQL: ${MvCommandHelper.sqlIdent(name)} " +
-              s"statement ${index + 1}$kind: $reason")
-          )
-        )
-      try {
-        val plan = state.sqlParser.parsePlan(statement)
-        kind = s" (${plan.nodeName})"
-        val visited = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
-        def check(root: LogicalPlan): Unit = {
-          if (visited.put(root, java.lang.Boolean.TRUE) == null) {
-            val checked = state.analyzer.LookupFunctions(root)
-            checked.foreach { node =>
-              node match {
-                case function: UnresolvedTableValuedFunction if !tableFunctionExists(function.name) =>
-                  throw new AnalysisException(
-                    "_LEGACY_ERROR_TEMP_2273",
-                    Map(
-                      "message" ->
-                        s"Unresolved table function ${function.name.mkString(".")}"
+    statements.iterator.zipWithIndex
+      .map { case (statement, index) =>
+        var kind = ""
+        try {
+          val plan = state.sqlParser.parsePlan(statement)
+          kind = s" (${plan.nodeName})"
+          val visited = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
+          def check(root: LogicalPlan): Unit = {
+            if (visited.put(root, java.lang.Boolean.TRUE) == null) {
+              val checked = state.analyzer.LookupFunctions(root)
+              checked.foreach { node =>
+                node match {
+                  case function: UnresolvedTableValuedFunction if !tableFunctionExists(function.name) =>
+                    throw new AnalysisException(
+                      "_LEGACY_ERROR_TEMP_2273",
+                      Map(
+                        "message" ->
+                          s"Unresolved table function ${function.name.mkString(".")}"
+                      )
                     )
-                  )
-                case _ =>
+                  case _ =>
+                }
+                node.expressions.foreach(_.foreach {
+                  case generator: UnresolvedGenerator
+                      if !state.functionRegistry.functionExists(generator.name) &&
+                        !state.catalog.isPersistentFunction(generator.name) =>
+                    throw new AnalysisException(
+                      "_LEGACY_ERROR_TEMP_2273",
+                      Map(
+                        "message" ->
+                          s"Unresolved generator ${generator.name.unquotedString}"
+                      )
+                    )
+                  case _ =>
+                })
+                node.subqueries.foreach(check)
+                node.innerChildren.collect { case inner: LogicalPlan => inner }.foreach(check)
               }
-              node.expressions.foreach(_.foreach {
-                case generator: UnresolvedGenerator
-                    if !state.functionRegistry.functionExists(generator.name) &&
-                      !state.catalog.isPersistentFunction(generator.name) =>
-                  throw new AnalysisException(
-                    "_LEGACY_ERROR_TEMP_2273",
-                    Map(
-                      "message" ->
-                        s"Unresolved generator ${generator.name.unquotedString}"
-                    )
-                  )
-                case _ =>
-              })
-              node.subqueries.foreach(check)
-              node.innerChildren.collect { case inner: LogicalPlan => inner }.foreach(check)
             }
           }
+          check(plan)
+          None
+        } catch {
+          case e: AnalysisException => Some(RefreshStatementFailure(index + 1, kind, e.getMessage))
         }
-        check(plan)
-      } catch {
-        case e: AnalysisException => fail(e.getMessage)
       }
-    }
+      .collectFirst { case Some(failure) => failure }
   }
+
+  /** The reason recorded when a view is recomputed in full because Spark cannot run its incremental program. */
+  val RefreshSqlInvalidReason = "refresh_sql_invalid"
+
+  /** Validates the program that refreshes of a view classified as `classification` would run. Returns the verdict, its
+    * program and, when validation changed the verdict, the cause. Spark cannot run every incremental program that the
+    * compiler emits, and such a program is handled like one that does not compile: `refuse` rejects the view when the
+    * policy requires incremental maintenance, and otherwise the view is recomputed in full. A full-recompute program
+    * that Spark cannot run still fails.
+    */
+  private[commands] def validatedProgram(
+      spark: SparkSession,
+      name: TableIdentifier,
+      classification: MvCommandHelper.EffectiveClassification,
+      refuse: Option[String => Nothing],
+      program: MvCommandHelper.EffectiveClassification => Seq[String]
+  ): (MvCommandHelper.EffectiveClassification, Seq[String], Option[String]) = {
+    val statements = program(classification)
+    if (classification.refreshType == RefreshTypeCode.FullRefresh) {
+      validateRefreshStatements(spark, name, statements)
+      (classification, statements, None)
+    } else
+      refreshStatementFailure(spark, statements) match {
+        case None => (classification, statements, None)
+        case Some(failure) =>
+          refuse.foreach(
+            _(
+              s"$RefreshSqlInvalidReason: Spark cannot run its ${classification.refreshTypeName} refresh program " +
+                s"(${failure.summary}). Use REFRESH POLICY AUTO or FULL to recompute it in full"
+            )
+          )
+          val full = MvCommandHelper.authoritativeFullRefreshClassification(
+            classification.compileRefreshTypeName,
+            RefreshSqlInvalidReason
+          )
+          val fullStatements = program(full)
+          validateRefreshStatements(spark, name, fullStatements)
+          (full, fullStatements, Some(failure.summary))
+      }
+  }
+
+  /** Rejects a CREATE whose INCREMENTAL or INCREMENTAL STRICT policy the view cannot meet. */
+  private[commands] def refuseIncremental(name: TableIdentifier, policy: RefreshPolicy)(detail: String): Nothing =
+    throw new AnalysisException(
+      "_LEGACY_ERROR_TEMP_2273",
+      Map(
+        "message" ->
+          s"MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE: ${MvCommandHelper.sqlIdent(name)} cannot use ${policy.sql}: $detail"
+      )
+    )
 
   /** Produce the Spark-executable statements a REFRESH would run, mirroring
     * [[CreateMaterializedViewCommand]] / [[RefreshMaterializedViewCommand]]:
@@ -372,7 +443,7 @@ object MvDryCompile {
         )
         .statements
       expressionBridge.markers.requireAllSeen(excludePublicationHaving = having)
-      rewritten
+      rewritten ++ RefreshFailureInjection.invalidRefreshStatements(spark)
     }
   }
 }

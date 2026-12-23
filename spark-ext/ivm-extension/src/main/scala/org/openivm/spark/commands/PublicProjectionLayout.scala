@@ -127,8 +127,13 @@ private[commands] object PublicProjectionLayout {
     val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(analyzed)
     sources.map(key).toSet == upstream.sourceTables.map(key).toSet && {
       val upstreams = MvCommandHelper.upstreamMvsByQualifiedSource(spark, sources, MvCatalog.list(spark))
-      MvCatalog.schemaFingerprint(schemas, upstreams.map { case (s, m) => s -> MvCatalog.mvIdentity(m) }) ==
-        upstream.sourceSchemaFingerprint
+      SourceFingerprint.matches(
+        spark,
+        upstream,
+        schemas,
+        upstreams.map { case (s, m) => s -> MvCatalog.mvIdentity(m) },
+        SourceReadColumns.recorded(upstream).fold(SourceReadColumns.of(analyzed))(_.read)
+      )
     }
   }
 

@@ -4,7 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.hadoop.fs.{FileStatus, FSDataInputStream, LocalFileSystem, Path}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations}
-import org.apache.spark.sql.delta.actions.AddFile
+import org.apache.spark.sql.delta.actions.{AddCDCFile, AddFile}
 import org.openivm.spark.common.{
   CdfWatermarkCatalog,
   ChangeWatermark,
@@ -303,7 +303,7 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
     added.size shouldBe 1
     txn.commit(old.map(_.removeWithTimestamp(dataChange = false)) ++ added, DeltaOperations.Optimize(Nil))
     if (split) {
-      refreshMv(mv)
+      withoutFile(old.head.path)(refreshMv(mv))
       check(2)
       val cut    = new ObjectMapper().readTree(meta.properties(DeltaSourcePolicy.Property))
       val source = cut.get("sources").elements().asScala.find(_.get("name").asText().endsWith(owners)).get
@@ -312,13 +312,16 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
     }
     sql(s"DELETE FROM $owners WHERE tag='$deleted'")
     if (!split) {
-      val before = progress
-      withoutFile(old.head.path) {
-        intercept[FileNotFoundException](refreshMv(mv)).getMessage should include(old.head.path)
+      // The signed deletion still needs its CDC file or compacted log preimage.
+      val cdc      = log.getChanges(3L, failOnDataLoss = true).next()._2.collectFirst { case f: AddCDCFile => f.path }
+      val required = cdc.filter(_ => mode == "cdf").getOrElse(added.head.path)
+      val before   = progress
+      withoutFile(required) {
+        intercept[FileNotFoundException](refreshMv(mv)).getMessage should include(new Path(required).getName)
       }
       progress shouldBe before
     }
-    refreshMv(mv)
+    withoutFile(old.head.path)(refreshMv(mv))
     check(3)
   }
 

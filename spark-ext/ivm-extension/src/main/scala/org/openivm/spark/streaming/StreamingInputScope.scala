@@ -18,10 +18,11 @@ private[streaming] final class StreamingInputScope private (
     checkpoint: String,
     inputs: Seq[DeltaInputPlan.Source],
     generation: Option[String],
+    val readDigest: Option[String],
     guarded: Boolean = false
 ) {
   def forApprovedDispatch: StreamingInputScope =
-    new StreamingInputScope(scope, projections, target, checkpoint, inputs, generation, guarded = true)
+    new StreamingInputScope(scope, projections, target, checkpoint, inputs, generation, readDigest, guarded = true)
 
   /** Absence is a pinned generation too. Check the target chosen by the locked branch before
     * touching its journal, manifest or checkpoint, not after a new generation has been created.
@@ -113,7 +114,8 @@ private[streaming] object StreamingInputScope {
     if (projections.keySet != definition.lookupVersions.keySet)
       StreamingTableErrors.invalid("Incomplete retained projection for a static Delta lookup")
 
-    val inputs = definition.sources.filter(_.provider == "delta").map { source =>
+    val deltaSources = definition.sources.filter(_.provider == "delta")
+    val inputs = deltaSources.map { source =>
       val path = source.deltaPath.getOrElse(StreamingTableErrors.invalid("Missing physical Delta source path"))
       val id   = source.deltaTableId.getOrElse(StreamingTableErrors.invalid("Missing physical Delta source identity"))
       val snapshot = DeltaLog.forTable(spark, new Path(path)).update()
@@ -155,6 +157,13 @@ private[streaming] object StreamingInputScope {
     }
     val scope =
       DeltaInputPlan.streaming(spark, identity, checkpoint, definition.fingerprint, inputs, generation)
-    Some(new StreamingInputScope(scope, projections, identity, checkpoint, inputs, generation))
+    // Drift in what a stream does not read leaves its read scope unchanged (#297).
+    val reads = deltaSources.zip(inputs).map { case (source, input) =>
+      input.copy(read = if (source.isStreaming) definition.sourceReads.get(source.occurrence) else None)
+    }
+    val readDigest = StreamingDefinitionDrift
+      .readIdentity(definition)
+      .map(id => DeltaInputPlan.streaming(spark, identity, checkpoint, id, reads, generation, whole = false).digest)
+    Some(new StreamingInputScope(scope, projections, identity, checkpoint, inputs, generation, readDigest))
   }
 }
