@@ -4055,40 +4055,16 @@ private[commands] object MvCommandHelper {
     if (spark.sessionState.conf.caseSensitiveAnalysis) qualified else qualified.toLowerCase(java.util.Locale.ROOT)
   }
 
-  /** The catalog entry `name` resolves to now, as the catalog reports it: its catalog, namespace and table. A managed
-    * lakehouse (Fabric) reports every entry under an internal database, an encoding of workspace, lakehouse and schema.
-    * A view records its sources under that database, while the catalog row of a materialized view keeps the schema it
-    * was published in, such as `dbo`, and both names resolve to the same entry. None when `name` resolves to no entry.
-    */
-  private[commands] def catalogEntry(spark: SparkSession, name: String): Option[Seq[String]] = {
-    def parts(id: TableIdentifier): Seq[String] = {
-      val qualified = MvCatalog.qualifiedName(spark, id)
-      qualified.catalog.toSeq ++ qualified.database.toSeq :+ qualified.table
-    }
-    def entry(plan: LogicalPlan): Option[Seq[String]] = plan match {
-      case alias: SubqueryAlias           => entry(alias.child)
-      case view: View if !view.isTempView => Some(parts(view.desc.identifier))
-      case relation: LogicalRelation      => relation.catalogTable.map(table => parts(table.identifier))
-      case relation: DataSourceV2Relation =>
-        for (catalog <- relation.catalog; id <- relation.identifier)
-          yield (catalog.name +: id.namespace.toSeq) :+ id.name
-      case _ => None
-    }
-    val caseSensitive = spark.sessionState.conf.caseSensitiveAnalysis
-    try
-      entry(spark.table(name).queryExecution.analyzed)
-        .map(_.map(part => if (caseSensitive) part else part.toLowerCase(java.util.Locale.ROOT)))
-    catch { case NonFatal(_) => None }
-  }
-
   /** Whether a stored source name names the view `target`: by its qualified key or, when the key spells another
-    * database for a table of the same name, by the [[catalogEntry]] both resolve to. Each name is resolved once.
+    * database for a table of the same name, by the [[MvCatalog.catalogEntry]] both resolve to. Each name is resolved
+    * once.
     */
   private[commands] final class SourceNames(spark: SparkSession, target: String) extends (String => Boolean) {
     private val key      = qualifiedSourceKey(spark, target)
     private val resolver = spark.sessionState.conf.resolver
     private val entries  = scala.collection.mutable.Map.empty[String, Option[Seq[String]]]
-    private def entry(name: String): Option[Seq[String]] = entries.getOrElseUpdate(name, catalogEntry(spark, name))
+    private def entry(name: String): Option[Seq[String]] =
+      entries.getOrElseUpdate(name, MvCatalog.catalogEntry(spark, name))
     private def leaf(name: String): Option[String] =
       Try(spark.sessionState.sqlParser.parseMultipartIdentifier(name).last).toOption
 
@@ -4101,7 +4077,8 @@ private[commands] object MvCommandHelper {
   }
 
   /** The registered views of the `sources` that [[upstreamMvsByQualifiedSource]] left unbound because their stored
-    * names spell another database than the rows of those views, bound by the [[catalogEntry]] both resolve to. A
+    * names spell another database than the rows of those views, bound by the [[MvCatalog.catalogEntry]] both
+    * resolve to. A
     * source binds only to the one row that names its entry. Fingerprints and CREATE admission keep the binding by
     * stored name they were recorded with.
     */
@@ -4335,6 +4312,9 @@ case class CreateMaterializedViewCommand(
 ) extends LeafRunnableCommand {
 
   override def run(spark: SparkSession): Seq[Row] = {
+    // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
+    val published = MvCatalog.publishedName(spark, name)
+    if (published != name) return copy(name = published).run(spark)
     require(
       !properties.keys.exists { key =>
         val normalized = key.toLowerCase(java.util.Locale.ROOT)
@@ -6717,6 +6697,9 @@ case class RefreshMaterializedViewCommand(
   // The refresh's shuffle files are deleted when it ends instead of when the driver next collects
   // their dependencies; see RefreshShuffleScope.
   override def run(spark: SparkSession): Seq[Row] = {
+    // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
+    val published = MvCatalog.publishedName(spark, name)
+    if (published != name) return copy(name = published).run(spark)
     // Delta skips a write whose app ID and version it has already committed. Refuse before
     // recovery writes anything; the isolated refresh session would inherit both settings.
     val txnAppId   = DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_APP_ID.key
@@ -18651,6 +18634,9 @@ case class DropMaterializedViewCommand(
   override def run(spark: SparkSession): Seq[Row] = {
     import MvCommandHelper._
 
+    // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
+    val published = MvCatalog.publishedName(spark, name)
+    if (published != name) return copy(name = published).run(spark)
     val viewName                              = metaName(name)
     var planned                               = Option.empty[StreamingTableManager.CascadePlan]
     def qualified(parts: Seq[String]): String = StreamingTableMetadata.qualifiedNameParts(spark, parts).mkString(".")

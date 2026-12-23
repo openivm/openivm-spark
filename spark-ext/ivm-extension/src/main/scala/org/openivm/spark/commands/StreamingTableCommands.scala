@@ -17,27 +17,38 @@ case class CreateStreamingTableCommand(spec: StreamingTableSpec, statementHash: 
 
   override val output: Seq[Attribute] = StreamingTableCommands.lifecycleOutput
 
-  override def run(spark: SparkSession): Seq[Row] =
-    DeltaInputPlan.withApproval(spark, statementHash, StreamingTableMetadata.canonicalIdentity(spark, spec.name)) {
-      expected =>
-        Seq(StreamingTableCommands.lifecycleRow(StreamingTableManager.create(spark, spec, expected)))
-    }
+  override def run(spark: SparkSession): Seq[Row] = {
+    // A statement may name a table the way a managed lakehouse reports it; act on the name CREATE recorded.
+    val published = StreamingTableMetadata.publishedName(spark, spec.name)
+    if (published != spec.name) copy(spec = spec.copy(name = published)).run(spark)
+    else
+      DeltaInputPlan.withApproval(spark, statementHash, StreamingTableMetadata.canonicalIdentity(spark, spec.name)) {
+        expected =>
+          Seq(StreamingTableCommands.lifecycleRow(StreamingTableManager.create(spark, spec, expected)))
+      }
+  }
 }
 
 case class StopStreamingTableCommand(name: Seq[String]) extends LeafRunnableCommand {
 
   override val output: Seq[Attribute] = StreamingTableCommands.lifecycleOutput
 
-  override def run(spark: SparkSession): Seq[Row] =
-    Seq(StreamingTableCommands.lifecycleRow(StreamingTableManager.stop(spark, name)))
+  override def run(spark: SparkSession): Seq[Row] = {
+    val published = StreamingTableMetadata.publishedName(spark, name)
+    if (published != name) copy(name = published).run(spark)
+    else Seq(StreamingTableCommands.lifecycleRow(StreamingTableManager.stop(spark, name)))
+  }
 }
 
 case class DropStreamingTableCommand(name: Seq[String], ifExists: Boolean) extends LeafRunnableCommand {
 
   override val output: Seq[Attribute] = StreamingTableCommands.lifecycleOutput
 
-  override def run(spark: SparkSession): Seq[Row] =
-    Seq(StreamingTableCommands.lifecycleRow(StreamingTableManager.drop(spark, name, ifExists)))
+  override def run(spark: SparkSession): Seq[Row] = {
+    val published = StreamingTableMetadata.publishedName(spark, name)
+    if (published != name) copy(name = published).run(spark)
+    else Seq(StreamingTableCommands.lifecycleRow(StreamingTableManager.drop(spark, name, ifExists)))
+  }
 }
 
 case class ShowStreamingTablesCommand(

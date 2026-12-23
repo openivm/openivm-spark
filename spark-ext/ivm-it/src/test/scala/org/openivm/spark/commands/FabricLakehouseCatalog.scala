@@ -1,8 +1,10 @@
 package org.openivm.spark.commands
 
 import java.lang.reflect.{InvocationHandler, InvocationTargetException, Method, Proxy}
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
+import org.apache.commons.codec.binary.Base32
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.catalog.{
   CatalogDatabase,
@@ -54,5 +56,18 @@ object FabricLakehouseCatalog {
         aliasing
     }
     handler.internal.put(schema, internal)
+  }
+
+  /** Creates lakehouse schema `db`, whose entries the catalog keeps under the internal database it returns: the
+    * schema's path in lowercase base32hex, as a lakehouse names it.
+    */
+  def schema(spark: SparkSession, db: String): String = {
+    val internal = new Base32(true)
+      .encodeAsString(s"default%contoso%lakehouse%$db".getBytes("UTF-8"))
+      .toLowerCase(Locale.ROOT)
+      .replace("=", "")
+    alias(spark, db, internal)
+    spark.sql(s"CREATE DATABASE $db")
+    internal
   }
 }

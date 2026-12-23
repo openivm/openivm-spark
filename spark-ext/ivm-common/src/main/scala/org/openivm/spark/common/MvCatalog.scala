@@ -3,7 +3,10 @@ package org.openivm.spark.common
 import org.apache.spark.sql.{AnalysisException, Row, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
+import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, SubqueryAlias, View}
 import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.execution.datasources.LogicalRelation
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
 import org.openivm.spark.common.rocksdb.{
@@ -21,7 +24,8 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.{FileVisitResult, Files, Path, Paths, SimpleFileVisitor}
 import java.security.MessageDigest
 import java.sql.Timestamp
-import scala.util.Try
+import scala.util.{Success, Try}
+import scala.util.control.NonFatal
 
 /**
  * Metadata record for a single materialized view tracked by openivm-spark.
@@ -1331,6 +1335,56 @@ object MvCatalog {
   def qualifiedName(spark: SparkSession, name: TableIdentifier): TableIdentifier =
     if (name.database.isDefined) name
     else TableIdentifier(name.table, Some(spark.catalog.currentDatabase), name.catalog)
+
+  /** The catalog entry `sqlName` resolves to now, as the catalog reports it: its catalog, namespace and table. A
+    * managed lakehouse (Fabric) reports every entry under an internal database, an encoding of workspace, lakehouse
+    * and schema. A view records its sources under that database and a statement may name a view by it, while the
+    * catalog row of a materialized view keeps the schema it was published in, such as `dbo`. All of them resolve to
+    * the same entry. None when `sqlName` resolves to no entry.
+    */
+  private[spark] def catalogEntry(spark: SparkSession, sqlName: String): Option[Seq[String]] = {
+    def parts(id: TableIdentifier): Seq[String] = {
+      val qualified = qualifiedName(spark, id)
+      qualified.catalog.toSeq ++ qualified.database.toSeq :+ qualified.table
+    }
+    def entry(plan: LogicalPlan): Option[Seq[String]] = plan match {
+      case alias: SubqueryAlias           => entry(alias.child)
+      case view: View if !view.isTempView => Some(parts(view.desc.identifier))
+      case relation: LogicalRelation      => relation.catalogTable.map(table => parts(table.identifier))
+      case relation: DataSourceV2Relation =>
+        for (catalog <- relation.catalog; id <- relation.identifier)
+          yield (catalog.name +: id.namespace.toSeq) :+ id.name
+      case _ => None
+    }
+    val caseSensitive = spark.sessionState.conf.caseSensitiveAnalysis
+    try
+      entry(spark.table(sqlName).queryExecution.analyzed)
+        .map(_.map(part => if (caseSensitive) part else part.toLowerCase(java.util.Locale.ROOT)))
+    catch { case NonFatal(_) => None }
+  }
+
+  /** The name a command addresses `name` by: `name` itself when a row is stored under it, else the name of the one
+    * row published under another name for the [[catalogEntry]] `name` resolves to. A statement may spell a view's
+    * database the way a managed lakehouse reports it, or qualify a bare name with that current database.
+    */
+  private[spark] def publishedName(spark: SparkSession, name: TableIdentifier): TableIdentifier =
+    Try(lookup(spark, name)) match {
+      case Success(None) =>
+        val qualified = qualifiedName(spark, name)
+        val resolver  = spark.sessionState.conf.resolver
+        val others = Try(list(spark)).getOrElse(Nil).filter { meta =>
+          meta.name.database.nonEmpty && resolver(meta.name.table, qualified.table) &&
+          !meta.name.database.zip(qualified.database).exists { case (a, b) => resolver(a, b) }
+        }
+        lazy val entry = catalogEntry(spark, tableSql(qualified))
+        if (others.isEmpty || entry.isEmpty) name
+        else
+          others.filter(meta => catalogEntry(spark, tableSql(meta.name)) == entry) match {
+            case Seq(only) => only.name
+            case _         => name
+          }
+      case _ => name
+    }
 
   private def tableSql(name: TableIdentifier): String =
     (name.catalog.toSeq ++ name.database.toSeq :+ name.table)
