@@ -2090,6 +2090,12 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
       "SELECT \"weird col\" FROM t"
   }
 
+  it should "keep a back-quoted word DuckDB reserves quoted" in {
+    val sql = "SELECT `Order`, `group`, `Left`, `Order_Id` FROM `db`.`src` GROUP BY `Order`"
+    sharedCompiler.stripSparkBacktickIdentifiers(sql) shouldBe
+      "SELECT \"Order\", \"group\", \"Left\", Order_Id FROM db.src GROUP BY \"Order\""
+  }
+
   it should "honor `` as an escaped backtick inside an identifier" in {
     val sql = "SELECT `a``b` FROM t"
     sharedCompiler.stripSparkBacktickIdentifiers(sql) shouldBe
