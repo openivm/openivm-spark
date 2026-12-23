@@ -81,7 +81,10 @@ abstract class ProjectionFinalizeWindowScenarios extends IvmParitySpecBase("proj
       }
     }(refresh(mv))
     fired shouldBe true
-    messages(first.failed.get) should include("committed by another writer")
+    // CDF verifies the projection's own output before the general publication check.
+    val expected =
+      if (changeFeedMode == ChangeFeedMode.Cdf) "Unproven projection output" else "committed by another writer"
+    messages(first.failed.get) should include(expected)
     unchanged()
 
     val retry = refresh(mv)

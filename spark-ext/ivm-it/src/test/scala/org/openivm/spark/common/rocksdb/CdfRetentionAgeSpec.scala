@@ -115,7 +115,9 @@ class CdfRetentionAgeSpec extends IvmParitySpecBase("cdf-retention-age") with Cd
 
     checkNativeReader("cra_auto_src", consumed + 1L)
     views.foreach { case (mv, query) =>
-      guarded(mv) shouldBe Incremental
+      val expected =
+        if (mv == "cra_auto_proj") "incremental_executed" -> "direct_cdf_projection_append" else Incremental
+      guarded(mv) shouldBe expected
       assertMvCorrect(mv, query)
       cursor(mv) shouldBe Some(latest("cra_auto_src"))
     }
@@ -124,7 +126,8 @@ class CdfRetentionAgeSpec extends IvmParitySpecBase("cdf-retention-age") with Cd
     sql("INSERT INTO cra_auto_src VALUES (1, 5)")
     sql("UPDATE cra_auto_src SET v = v + 1 WHERE k = 2")
     views.foreach { case (mv, query) =>
-      guarded(mv) shouldBe Incremental
+      val expected = if (mv == "cra_auto_proj") "incremental_executed" -> "projection_cdf_net" else Incremental
+      guarded(mv) shouldBe expected
       assertMvCorrect(mv, query)
       cursor(mv) shouldBe Some(latest("cra_auto_src"))
     }
@@ -147,7 +150,8 @@ class CdfRetentionAgeSpec extends IvmParitySpecBase("cdf-retention-age") with Cd
       Seq(CdfChangeBatch(source, consumed, latest(source)))
     ) shouldBe empty
     views.foreach { case (mv, query) =>
-      guarded(mv) shouldBe Incremental
+      val expected = if (mv == "cra_strict_proj") "incremental_executed" -> "projection_cdf_net" else Incremental
+      guarded(mv) shouldBe expected
       assertMvCorrect(mv, query)
       cursor(mv) shouldBe Some(latest("cra_strict_src"))
     }
