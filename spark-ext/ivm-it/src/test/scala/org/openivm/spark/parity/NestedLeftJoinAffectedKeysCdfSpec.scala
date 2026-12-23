@@ -9,6 +9,7 @@ class NestedLeftJoinAffectedKeysCdfSpec extends IvmParitySpecBase("nested-left-j
     "spark.openivm.refresh.leftJoinBoundedLookupKeys.enabled" -> "true",
     "spark.openivm.profile.refresh"                           -> "true"
   )
+  override protected def keepCompiledProgram: Boolean = true
 
   it("keeps unaffected revisions out of the change feed on a composite lookup match") {
     sql("CREATE TABLE nla_parts (item INT, rev INT) USING DELTA")

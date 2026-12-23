@@ -3111,7 +3111,7 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
           |  INNER JOIN t2_snapshot ON CAST(t1_account_id AS BIGINT) = t2_account_id
           |)
           |INSERT INTO openivm_delta_v SELECT * FROM t3_join""".stripMargin
-      val request = SparkRefreshRewriter.RegularNtermKeyRequest("orders", "t1_account_id", Some("BIGINT"))
+      val request = SparkRefreshRewriter.RegularNtermKeyRequest("orders", "account_id", Some("BIGINT"))
 
       val wrapped = sql.replace(
         "CAST(t1_account_id AS BIGINT) = t2_account_id",
@@ -3124,9 +3124,65 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
         rewritten should include("FROM t1_projection")
         rewritten should include("FROM `accounts` VERSION AS OF 17")
       }
+      val pinnedView = sql.replace("`accounts` VERSION AS OF 17", "`openivm_source_snapshot_accounts`")
+      SparkRefreshRewriter.regularNtermKeyRequests(pinnedView) shouldBe Seq(request)
+      SparkRefreshRewriter
+        .pruneRegularNtermWithLiteralKeys(pinnedView, Map(request -> Seq("10", "20"))) should include(
+        "WHERE t2_account_id IN (10, 20)"
+      )
+      // Only a direct projection may carry a literal key across a CTE.
+      val computed = pinnedView
+        .replace("SELECT t0_account_id, t0_mul", "SELECT t0_account_id + 1, t0_mul")
+        .replace("t1_account_id", "t1_scalar_0")
+      SparkRefreshRewriter.regularNtermKeyRequests(computed) shouldBe empty
+      val nested = pinnedView.replace("SELECT `account_id`,", "SELECT payload.account_id,")
+      SparkRefreshRewriter.regularNtermKeyRequests(nested) shouldBe empty
+      SparkRefreshRewriter.regularNtermKeyRequests(pinnedView.replace("t1_account_id", "t1_other")) shouldBe Seq(
+        request
+      )
+
       val disjunction = wrapped.replace("AND", "OR")
       SparkRefreshRewriter.regularNtermKeyRequests(disjunction) shouldBe empty
       SparkRefreshRewriter.pruneRegularNtermWithLiteralKeys(disjunction, Map(request -> Seq("10"))) shouldBe disjunction
+    }
+
+    it("bounds a join of stored relations by the keys of the change feed it is joined to") {
+      val sql =
+        """WITH
+          |t0_delta (t0_trade_id, t0_mul) AS (
+          |  SELECT `trade_id`, `openivm_multiplicity` FROM `openivm_delta_trades`
+          |),
+          |t1_holdings (t1_trade_id, t1_previous_trade_id, t1_mul) AS (
+          |  SELECT `trade_id`, `previous_trade_id`, CAST(1 AS INT) FROM `holdings` VERSION AS OF 4
+          |),
+          |t2_trades (t2_trade_id, t2_label, t2_mul) AS (
+          |  SELECT `trade_id`, `label`, CAST(1 AS INT) FROM `trades` VERSION AS OF 7
+          |),
+          |t3_join (t1_previous_trade_id, t2_label, t3_mul) AS (
+          |  SELECT t1_holdings.t1_previous_trade_id, t2_trades.t2_label, t1_mul * t2_mul
+          |  FROM t1_holdings INNER JOIN t2_trades ON ((CAST(t1_trade_id AS BIGINT)) = (t2_trade_id))
+          |),
+          |t4_join (t2_label, t4_mul) AS (
+          |  SELECT t3_join.t2_label, t0_mul * t3_mul
+          |  FROM t0_delta INNER JOIN t3_join ON ((t0_trade_id) = (CAST(t1_previous_trade_id AS BIGINT)))
+          |)
+          |SELECT * FROM t4_join""".stripMargin
+      val request = SparkRefreshRewriter.RegularNtermKeyRequest("trades", "trade_id", None)
+
+      SparkRefreshRewriter.regularNtermKeyRequests(sql) shouldBe Seq(request)
+      val rewritten = SparkRefreshRewriter.pruneRegularNtermWithLiteralKeys(sql, Map(request -> Seq("10", "20")))
+      val bound     = " WHERE CAST(t1_previous_trade_id AS BIGINT) IN (10, 20)"
+      // The predicate lands in the outer join's CTE; the join of stored relations is left as written.
+      rewritten shouldBe sql.replace(
+        "ON ((t0_trade_id) = (CAST(t1_previous_trade_id AS BIGINT)))\n",
+        "ON ((t0_trade_id) = (CAST(t1_previous_trade_id AS BIGINT)))\n" + bound
+      )
+
+      // Two change feeds joined to each other bound nothing that is stored.
+      val feeds = sql
+        .replace("`holdings` VERSION AS OF 4", "`openivm_delta_holdings`")
+        .replace("`trades` VERSION AS OF 7", "`openivm_delta_trades`")
+      SparkRefreshRewriter.regularNtermKeyRequests(feeds) shouldBe empty
     }
 
     it("leaves the N-term SQL unchanged when no bounded key set is available") {

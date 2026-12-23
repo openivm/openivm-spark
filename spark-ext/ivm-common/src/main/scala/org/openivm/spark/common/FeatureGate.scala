@@ -3,6 +3,7 @@ package org.openivm.spark.common
 import org.apache.spark.SparkConf
 import org.apache.spark.network.util.JavaUtils
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.openivm.SparkSessionAccess
 
 /**
  * Master feature gate for the openivm-spark extension.
@@ -426,7 +427,7 @@ object FeatureGate {
 
   /** Cache a WINDOW_PARTITION snapshot when both target writes read the
     * result-diff key set or a single-pass `REPLACE WHERE` program reads the
-    * new rows twice. Default OFF.
+    * new rows twice. Default ON.
     */
   val WindowSnapshotCacheEnabledKey: String = "spark.openivm.refresh.windowSnapshotCache.enabled"
 
@@ -463,9 +464,9 @@ object FeatureGate {
 
   /** Fast-exit a CDF refresh when every source-table Delta commit since the
     * last consumed version is metadata-only / dataChange=false NOOP. Default
-    * OFF: the legacy empty-batch guard remains unchanged, and this opt-in skips
-    * the heavier per-MV refresh phases only when [[DeltaCommitClassifier]]
-    * proves that the advanced Delta versions contain no row changes.
+    * ON: the heavier per-MV refresh phases are skipped only when
+    * [[DeltaCommitClassifier]] proves that the advanced Delta versions contain
+    * no row changes. Flip OFF to keep only the legacy empty-batch guard.
     */
   val NoopFastExitEnabledKey: String = "spark.openivm.refresh.noopFastExit.enabled"
 
@@ -519,7 +520,7 @@ object FeatureGate {
     conf.getOption(StatePathKey).map(_.trim).filter(_.nonEmpty)
 
   def statePath(spark: SparkSession): Option[String] =
-    statePath(spark.sparkContext.getConf)
+    SparkSessionAccess.contextConfOption(spark, StatePathKey).map(_.trim).filter(_.nonEmpty)
 
   /** Base directory for all openivm state paths: the [[StatePathKey]] override
     * when set, otherwise `spark.sql.warehouse.dir`. */
@@ -530,10 +531,10 @@ object FeatureGate {
     conf.getOption(StateSyncUriKey).map(_.trim).filter(_.nonEmpty)
 
   def stateSyncUri(spark: SparkSession): Option[String] =
-    stateSyncUri(spark.sparkContext.getConf)
+    SparkSessionAccess.contextConfOption(spark, StateSyncUriKey).map(_.trim).filter(_.nonEmpty)
 
   def stateSyncCheckpointEnabled(spark: SparkSession): Boolean =
-    boolConf(spark.sparkContext.getConf, StateSyncCheckpointEnabledKey, default = false)
+    SparkSessionAccess.contextConfBoolean(spark, StateSyncCheckpointEnabledKey, default = false)
 
   def stateSyncAsyncEnabled(spark: SparkSession): Boolean =
     spark.conf
@@ -767,7 +768,7 @@ object FeatureGate {
     windowSinglePassReplaceEnabled(spark.sparkContext.getConf)
 
   def guardResolutionReuseEnabled(spark: SparkSession): Boolean =
-    spark.conf.get(GuardResolutionReuseEnabledKey, "false").toBoolean
+    spark.conf.get(GuardResolutionReuseEnabledKey, "true").toBoolean
 
   def windowCascadeMergeEnabled(conf: SparkConf): Boolean =
     boolConf(conf, WindowCascadeMergeEnabledKey, default = true)
@@ -779,10 +780,10 @@ object FeatureGate {
     spark.conf
       .getOption(WindowTopOneAppendEnabledKey)
       .map(_.toBoolean)
-      .getOrElse(boolConf(spark.sparkContext.getConf, WindowTopOneAppendEnabledKey, default = false))
+      .getOrElse(boolConf(spark.sparkContext.getConf, WindowTopOneAppendEnabledKey, default = true))
 
   def windowSnapshotCacheEnabled(conf: SparkConf): Boolean =
-    boolConf(conf, WindowSnapshotCacheEnabledKey, default = false)
+    boolConf(conf, WindowSnapshotCacheEnabledKey, default = true)
 
   def windowSnapshotCacheEnabled(spark: SparkSession): Boolean =
     windowSnapshotCacheEnabled(spark.sparkContext.getConf)
@@ -806,7 +807,7 @@ object FeatureGate {
       .getOrElse(boolConf(spark.sparkContext.getConf, ProjectionCandidateLimitEnabledKey, default = false))
 
   def noopFastExitEnabled(conf: SparkConf): Boolean =
-    boolConf(conf, NoopFastExitEnabledKey, default = false)
+    boolConf(conf, NoopFastExitEnabledKey, default = true)
 
   def noopFastExitEnabled(spark: SparkSession): Boolean =
     noopFastExitEnabled(spark.sparkContext.getConf)

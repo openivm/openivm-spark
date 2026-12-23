@@ -108,7 +108,7 @@ private[commands] object RollingSetAppend {
     }
 
   def candidate(spark: SparkSession, plan: LogicalPlan): Boolean =
-    spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.CdfUnionEnabledKey, false) &&
+    spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.CdfUnionEnabledKey, true) &&
       plan.exists(_.isInstanceOf[Distinct]) &&
       plan.exists(_.expressions.exists(_.exists(_.isInstanceOf[CurrentDate])))
 

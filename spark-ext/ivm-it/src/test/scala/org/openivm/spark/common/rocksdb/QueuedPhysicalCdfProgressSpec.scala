@@ -18,7 +18,15 @@ import org.openivm.spark.common.{
 }
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
-class QueuedPhysicalCdfProgressSpec extends IvmParitySpecBase("queued-physical-cdf-progress") with CdfMode {
+/** `compiled` keeps the refresh on its compiled program and asserts the source-delta
+  * registrations it runs; the default refresh must keep the same progress and replay
+  * guarantees through whichever path it selects.
+  */
+abstract class QueuedPhysicalCdfProgressScenarios(slug: String, tag: String, compiled: Boolean)
+    extends IvmParitySpecBase(slug)
+    with CdfMode {
+  override protected def compiledProgramOnly: Boolean = compiled
+
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.ProfileRefreshKey        -> "true",
     FeatureGate.QueryLogEnabledKey       -> "true",
@@ -66,7 +74,7 @@ class QueuedPhysicalCdfProgressSpec extends IvmParitySpecBase("queued-physical-c
   Seq("rocksdb", "delta").foreach { backend =>
     it(s"consumes queued physical CDF without losing progress on $backend") {
       spark.conf.set(FeatureGate.CatalogBackendKey, backend)
-      val prefix = s"qpc_$backend"
+      val prefix = s"${tag}_$backend"
       val targets = Seq("left" -> 3, "right" -> 3, "instance" -> 8).map { case (suffix, n) =>
         val base = s"${prefix}_${suffix}_base"
         val up   = s"${prefix}_${suffix}_agg"
@@ -111,7 +119,6 @@ class QueuedPhysicalCdfProgressSpec extends IvmParitySpecBase("queued-physical-c
           v0.write.format("delta").mode("append").save(path)
           mvDataVersion(up) shouldBe 2L
           assertBag(spark.read.format("delta").load(path), v0)
-          acknowledgeTarget(up)
 
           // Execute the bounded read only after v2 exists: v2 cannot cancel v1 from outside the range.
           val bounded = cdf(path, 1L)
@@ -132,6 +139,12 @@ class QueuedPhysicalCdfProgressSpec extends IvmParitySpecBase("queued-physical-c
           val deleted  = queued.where("_change_type = 'delete'").select(cols.head, cols.tail: _*)
           val inserted = queued.where("_change_type = 'insert'").select(cols.head, cols.tail: _*)
           assertBag(inserted, deleted)
+
+          // These physical writes bypass the upstream refresh. Publish the
+          // verified cut, leaving the consumer's watermark at v0 for replay.
+          metadata(up).lastVersion shouldBe 0L
+          acknowledgeTarget(up)
+          metadata(up).lastVersion shouldBe 2L
 
           val source    = consumers.flatMap(_._3).find(_.split("\\.").last == up).get
           val schema    = spark.table(source).schema
@@ -155,14 +168,16 @@ class QueuedPhysicalCdfProgressSpec extends IvmParitySpecBase("queued-physical-c
           propagation.collectChanges(spark, viewKey(meta), links, meta.changeWatermarks).toSet shouldBe
             links.map(CdfChangeBatch(_, 0L, 2L)).toSet
           val (end, registrations) = profile(name)
-          end should include("outcome=incremental_executed")
           end should endWith(s"pending_deltas=${links.size}")
-          registrations.size shouldBe links.size
-          links.foreach { source =>
-            registrations.count(sqlText =>
-              sqlText.contains("startingVersion=1 endingVersion=2") &&
-                sqlText.contains(s"table_changes('$source', 1, 2)")
-            ) shouldBe 1
+          if (compiled) {
+            end should include("outcome=incremental_executed")
+            registrations.size shouldBe links.size
+            links.foreach { source =>
+              registrations.count(sqlText =>
+                sqlText.contains("startingVersion=1 endingVersion=2") &&
+                  sqlText.contains(s"table_changes('$source', 1, 2)")
+              ) shouldBe 1
+            }
           }
           assertBag(
             spark.read.format("delta").load(meta.location),
@@ -197,3 +212,9 @@ class QueuedPhysicalCdfProgressSpec extends IvmParitySpecBase("queued-physical-c
     }
   }
 }
+
+class QueuedPhysicalCdfProgressSpec
+    extends QueuedPhysicalCdfProgressScenarios("queued-physical-cdf-progress", "qpc", compiled = true)
+
+class QueuedPhysicalCdfDefaultProgressSpec
+    extends QueuedPhysicalCdfProgressScenarios("queued-physical-cdf-default-progress", "qpd", compiled = false)

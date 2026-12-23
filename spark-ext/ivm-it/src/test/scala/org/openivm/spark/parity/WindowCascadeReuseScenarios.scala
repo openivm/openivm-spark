@@ -19,6 +19,8 @@ abstract class WindowCascadeReuseScenarios(compileCacheEnabled: Boolean)
     ) {
   self: org.openivm.spark.parity.base.IvmParityMode =>
 
+  override protected def compiledProgramOnly: Boolean = true
+
   override protected def extraSparkConf: Map[String, String] =
     Map(
       FeatureGate.WindowCascadeMergeEnabledKey         -> "true",

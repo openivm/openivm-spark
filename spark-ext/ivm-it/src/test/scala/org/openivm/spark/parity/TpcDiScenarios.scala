@@ -57,6 +57,8 @@ import scala.util.control.NonFatal
 abstract class TpcDiScenarios extends IvmParitySpecBase("tpc-di") {
   self: org.openivm.spark.parity.base.IvmParityMode =>
 
+  override protected def compiledProgramOnly: Boolean = true
+
   override protected def extraSparkConf: Map[String, String] =
     Map(FeatureGate.QueryLogEnabledKey -> "true")
 

@@ -151,6 +151,20 @@ class StrictGroupedCdfSpec extends IvmParitySpecBase("strict-grouped") with CdfM
     mvDataVersion(view) shouldBe before
   }
 
+  it("limits the read to the fact key and publishes only the changed lookup bucket") {
+    seed("sg_detail", "sg_detail")
+    sql("INSERT INTO sg_detail VALUES ('2026-01-01','east','order','k1',true,3,'second')")
+    val body = query("sg_detail").replace(
+      "CONCAT(IF(f.active,'a','b'),IF(c.k IS NULL,'0','1'))",
+      "IF(c.k IS NULL,'unknown',f.note)"
+    )
+    sql(s"CREATE MATERIALIZED VIEW sg_buckets $strict AS $body")
+    sql("UPDATE sg_detail SET score=8 WHERE code='k1' AND note='sample'")
+    refresh("sg_buckets", body, 2L, "NOT(code <=> 'k1') OR bucket='second'")
+    sql("DELETE FROM sg_detail_codes WHERE label=' K1 '")
+    refresh("sg_buckets", body, 1L, "NOT(code <=> 'k1')")
+  }
+
   it("includes preimages, postimages and unchanged peers for a mixed move, deletion and NULL insertion") {
     seed("sg_facts", "sg_facts")
     sql("INSERT INTO sg_facts VALUES ('2026-01-01','north','order','k2',true,7,'stable')")
@@ -161,6 +175,78 @@ class StrictGroupedCdfSpec extends IvmParitySpecBase("strict-grouped") with CdfM
     sql("INSERT INTO sg_facts VALUES ('2026-01-01','west','order',NULL,NULL,NULL,NULL)")
     sql("UPDATE sg_facts_codes SET label='k4' WHERE label=' K1 '")
     refresh("sg_mixed", body, 3L, "area='north' OR (code IS NOT NULL AND code NOT IN ('k1','k2','k4'))")
+  }
+
+  it("repairs other ranges only when a distinct point enters or leaves them") {
+    sql("CREATE TABLE sg_observations(k INT,d INT) USING DELTA")
+    sql("INSERT INTO sg_observations VALUES (1,1),(1,5),(2,1),(3,7)")
+    val body = """WITH spans AS (SELECT k,MIN(d) lo,MAX(d) hi FROM sg_observations GROUP BY k),
+      |points AS (SELECT DISTINCT d FROM sg_observations),
+      |hits AS (SELECT s.k,COUNT(*) n FROM spans s JOIN points x ON s.lo <= x.d AND s.hi >= x.d GROUP BY s.k),
+      |later AS (SELECT s.k,MIN(x.d) nxt FROM spans s JOIN points x ON s.hi < x.d GROUP BY s.k)
+      |SELECT s.k,s.lo,s.hi,h.n,l.nxt FROM spans s LEFT JOIN hits h ON s.k=h.k
+      |LEFT JOIN later l ON s.k=l.k""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW sg_ranges $strict AS $body")
+    def check(change: String): Unit = {
+      sql(change)
+      val previous = mvDataVersion("sg_ranges")
+      guarded("sg_ranges").getAs[String]("outcome") shouldBe "incremental_executed"
+      assertMvCorrect("sg_ranges", body)
+      if (mvDataVersion("sg_ranges") > previous) {
+        spark.read
+          .format("delta")
+          .option("readChangeFeed", "true")
+          .option("startingVersion", previous + 1)
+          .load(mvDataLocation("sg_ranges"))
+          .where("k=3")
+          .count() shouldBe 0L
+      }
+    }
+    check("INSERT INTO sg_observations VALUES (4,3),(5,3)")
+    check("DELETE FROM sg_observations WHERE k=4")
+    check("DELETE FROM sg_observations WHERE k=5")
+  }
+
+  it("tracks the parent group when a generated sequence expands and shrinks") {
+    sql("CREATE TABLE sg_events(k INT,y INT,t INT) USING DELTA")
+    sql("INSERT INTO sg_events VALUES (1,2025,2),(2,2024,5),(NULL,2025,7)")
+    val body = """WITH bounds AS (SELECT k,MIN(y) AS first_year FROM sg_events GROUP BY k),
+      |periods AS (SELECT *,EXPLODE(SEQUENCE(first_year,2026)) AS yr FROM bounds)
+      |SELECT p.k,p.first_year,p.yr,MAX(e.t) AS last_seen FROM periods p
+      |LEFT JOIN sg_events e ON p.k <=> e.k AND e.y <= p.yr GROUP BY p.k,p.first_year,p.yr""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW sg_years $strict AS $body")
+    def check(): Unit = {
+      guarded("sg_years").getAs[String]("outcome") shouldBe "incremental_executed"
+      assertMvCorrect("sg_years", body)
+    }
+    sql("INSERT INTO sg_events VALUES (1,2023,1),(NULL,2024,8)")
+    check()
+    sql("DELETE FROM sg_events WHERE y=2023 OR (k IS NULL AND y=2024)")
+    check()
+  }
+
+  it("uses the owner key of generated periods when only the annual lookup changes") {
+    sql("CREATE TABLE sg_bounds(k INT,y INT,n DOUBLE) USING DELTA")
+    sql("CREATE TABLE sg_lookup(k INT,y INT,t INT) USING DELTA")
+    sql("INSERT INTO sg_bounds VALUES (1,2024,0.2),(1,2024,0.3),(2,2025,1.0),(NULL,2025,2.0)")
+    sql("INSERT INTO sg_lookup VALUES (1,2024,3),(2,2025,5),(NULL,2025,7)")
+    val body = """WITH annual AS (SELECT k,y,SUM(n) AS v FROM sg_bounds GROUP BY k,y),
+      |bounds AS (SELECT k,MIN(CASE WHEN v>0 THEN y END) AS first_year FROM annual GROUP BY k),
+      |periods AS (SELECT k,EXPLODE(SEQUENCE(first_year,2026)) AS yr FROM bounds)
+      |SELECT p.k,p.yr,MAX(e.t) AS last_seen FROM periods p
+      |LEFT JOIN sg_lookup e ON p.k <=> e.k AND e.y <= p.yr GROUP BY p.k,p.yr""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW sg_periods $strict AS $body")
+    val before = mvDataVersion("sg_periods")
+    sql("UPDATE sg_lookup SET t=t+1 WHERE k=1 OR k IS NULL")
+    guarded("sg_periods").getAs[String]("outcome") shouldBe "incremental_executed"
+    assertMvCorrect("sg_periods", body)
+    spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", before + 1)
+      .load(mvDataLocation("sg_periods"))
+      .where("k=2")
+      .count() shouldBe 0L
   }
 
   it("rejects changed date semantics before repairing a lagging grouped cursor") {

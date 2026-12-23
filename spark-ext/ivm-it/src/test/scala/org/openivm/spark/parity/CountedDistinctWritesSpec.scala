@@ -5,6 +5,8 @@ import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParitySpecBase}
 
 abstract class CountedDistinctWritesScenarios extends IvmParitySpecBase("counted-distinct-writes") {
   self: org.openivm.spark.parity.base.IvmParityMode =>
+
+  override protected def compiledProgramOnly: Boolean = true
   override protected def extraSparkConf: Map[String, String] = Map(
     "spark.openivm.refresh.countedDistinctWrites.enabled" -> "true",
     "spark.openivm.refresh.appendOnlyProjection.enabled"  -> "true",
@@ -54,6 +56,8 @@ class CountedDistinctWritesCdfSpec extends CountedDistinctWritesScenarios with C
 
 abstract class CountedDistinctProjectionScenarios extends IvmParitySpecBase("counted-distinct-projection") {
   self: org.openivm.spark.parity.base.IvmParityMode =>
+
+  override protected def compiledProgramOnly: Boolean = true
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.ProfileRefreshKey                             -> "true",
     FeatureGate.RuntimeEmptyDeltaSkipEnabledKey               -> "true",

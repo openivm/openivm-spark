@@ -3,7 +3,7 @@ package org.openivm.spark.common
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.catalog.CatalogTable
+import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTableType}
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.types.StructType
 
@@ -226,6 +226,9 @@ object WorkloadFactsRegistry {
   ): Map[String, String] =
     try {
       val log = catalogTable match {
+        // A locationless view's SQL name must not be retried as an unrelated relative Delta path.
+        case Some(view) if view.tableType == CatalogTableType.VIEW && view.storage.locationUri.isEmpty =>
+          return Map.empty
         case Some(resolved) => DeltaLog.forTable(spark, resolved)
         case None           => DeltaLog.forTable(spark, parseTableIdentifier(spark, table))
       }

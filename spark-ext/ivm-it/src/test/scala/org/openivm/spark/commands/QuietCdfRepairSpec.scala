@@ -96,7 +96,7 @@ class QuietCdfRepairSpec extends IvmParitySpecBase("quiet-cdf-repair") with CdfM
   }
 
   it("keeps the runtime_empty_delta_skip receipt when the registered feed is empty") {
-    restartSpark(extraSparkConf - FeatureGate.NoopFastExitEnabledKey)
+    restartSpark(extraSparkConf.updated(FeatureGate.NoopFastExitEnabledKey, "false"))
     try checkReceipt("runtime_empty_delta_skip")
     finally restartSpark(extraSparkConf)
   }
