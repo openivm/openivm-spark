@@ -14168,6 +14168,10 @@ case class RefreshMaterializedViewCommand(
                 (meta.refreshType == RefreshTypeCode.AggregateGroup ||
                   meta.refreshType == RefreshTypeCode.AggregateHaving) &&
                   preparedSourceAdvance.isEmpty && signedGroupApply.isEmpty
+              // A group recompute's program deletes its affected groups and inserts their recomputed rows the
+              // same way, in a delete and an INSERT that the keyed replacement below publishes as one MERGE.
+              val fuseGroupRecomputeWrites =
+                meta.refreshType == RefreshTypeCode.GroupRecompute && signedGroupApply.isEmpty
               val atomicAggregateApply =
                 if (fuseAggregateWrites) {
                   rewrittenSql
@@ -15285,11 +15289,12 @@ case class RefreshMaterializedViewCommand(
                     rejection.foreach(r => profile.appendStep("atomic_group_apply_eligibility", s"rejected=$r", 0L))
                     rejection.isEmpty
                   }
-                  // A consumed aggregate's snapshot program deletes its affected groups and then inserts their
-                  // recomputed rows, which must not read the target that delete changed.
+                  // A consumed aggregate's snapshot program, or a group recompute, deletes its affected groups and
+                  // then inserts their recomputed rows, which must not read the target that delete changed.
                   lazy val aggregateReplacement =
                     if (
-                      fuseAggregateWrites && atomicApply.isEmpty && !atomicAggregateApplied.contains(idx) &&
+                      (fuseAggregateWrites || fuseGroupRecomputeWrites) && atomicApply.isEmpty &&
+                      !atomicAggregateApplied.contains(idx) &&
                       sql.trim.toUpperCase(java.util.Locale.ROOT).endsWith("WHEN MATCHED THEN DELETE")
                     )
                       rewritten.statements

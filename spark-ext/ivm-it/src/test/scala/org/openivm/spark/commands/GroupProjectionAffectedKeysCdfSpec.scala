@@ -21,7 +21,9 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
       sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY INCREMENTAL STRICT AS $query")
     }
     def check(): Unit = queries.foreach { case (name, query) =>
+      val before = mvDataVersion(name)
       refreshMv(name)
+      withClue(s"$name publishes its group repair in one commit: ")(mvDataVersion(name) shouldBe before + 1)
       assertMvCorrect(name, query)
     }
     sql("INSERT INTO labels VALUES ('b','new'),('a','blue')")
