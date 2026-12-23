@@ -2091,10 +2091,10 @@ object SparkRefreshRewriter {
       * Rewrite: APPEND retract rows to the view-delta path (the upstream
       * already CTAS'd it). Replace `openivm_delta_<view>` with
       * `delta.\`<viewDeltaPath>\`` and `openivm_data_<view>` with the MV
-      * Spark identifier. Without this companion, downstream MVs over an
-      * AGGREGATE_GROUP source compute wrong COUNT(*)/MIN/MAX deltas because
-      * the additive view-delta lacks retraction rows for groups that already
-      * exist in the data table. */
+      * Spark identifier. The view-delta stays additive per-group state even
+      * with this companion, so consumers of an AGGREGATE_GROUP source receive
+      * the exact row changes of its table instead (see `publicAggregateCascade`
+      * in `MaterializedViewCommands`). */
     case object ViewDeltaCompanion extends StatementKind
 
     case object MvMerge extends StatementKind

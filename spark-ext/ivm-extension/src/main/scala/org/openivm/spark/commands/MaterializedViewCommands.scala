@@ -31,6 +31,7 @@ import org.apache.spark.sql.catalyst.expressions.{
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, Sum}
 import org.apache.spark.sql.catalyst.expressions.WindowExpression
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
+import org.apache.spark.sql.catalyst.plans.FullOuter
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
   Distinct,
@@ -9778,8 +9779,14 @@ case class RefreshMaterializedViewCommand(
         meta.usesBackingDataTable && targetLog.isEmpty && !MvProjectionSource.isProjection(spark, sqlIdent(name))
       lazy val publicAggregateCascade: Boolean =
         !distinctPresence && propagation.requiresDmlInterception && meta.refreshType == RefreshTypeCode.AggregateGroup &&
-          meta.emitsCascadeViewDelta && meta.usesBackingDataTable && !filteredBackingCascade &&
-          downstreamSourceKeysForThisMv.nonEmpty
+          meta.emitsCascadeViewDelta && !filteredBackingCascade && downstreamSourceKeysForThisMv.nonEmpty
+      // A FULL OUTER JOIN view's native delta leaves out the null-extended rows that change because of
+      // the other side, though its affected-key replacement applies them.
+      lazy val fullOuterProjectionCascade: Boolean =
+        propagation.requiresDmlInterception && meta.refreshType == RefreshTypeCode.SimpleProjection &&
+          meta.emitsCascadeViewDelta && !filteredBackingCascade && downstreamSourceKeysForThisMv.nonEmpty &&
+          Try(originalAnalyzed.collectWithSubqueries { case join: Join if join.joinType == FullOuter => join })
+            .fold(_ => true, _.nonEmpty)
       lazy val appendPublicAggregate: Boolean =
         spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.appendPublicAggregate.enabled", false) &&
           publicAggregateCascade && preparedSourceAdvance.isEmpty && stateLag.isEmpty && layoutBatches.isEmpty &&
@@ -12353,11 +12360,14 @@ case class RefreshMaterializedViewCommand(
               )
             else None
 
-          // Native grouped-aggregate deltas are additive maintenance state, not
-          // old/new public rows. A logical projection boundary needs actual row
-          // changes from the backing table, just as CDF consumers receive.
-          val publicAggregateVersionBeforeRefresh: Option[Long] =
-            if (publicAggregateCascade) Some(refreshStartHeads.latest(meta.location))
+          // Some native deltas are not the view's old and new rows. A grouped
+          // aggregate's is additive maintenance state (an unbacked COUNT(*) view's
+          // holds count increments), and a FULL OUTER JOIN view's omits null-extended
+          // rows that change because of the other side. Their consumers need the
+          // actual row changes of the view's table, backed or not, just as CDF
+          // consumers receive.
+          val publicRowsVersionBeforeRefresh: Option[Long] =
+            if (publicAggregateCascade || fullOuterProjectionCascade) Some(refreshStartHeads.latest(meta.location))
             else None
           // A consumer of a filtered or limited public view sees only the rows the wrapper keeps, so
           // it needs the public diff instead of the backing table's maintenance delta.
@@ -15454,7 +15464,7 @@ case class RefreshMaterializedViewCommand(
                     if (diagnosticsEnabled) logViewDeltaDiagnostics(spark, name, viewDeltaPath, idx + 2)
                     // The staged old/new rows are the exact signed replacement.
                     // The count cleanup below can invalidate this if it deletes additional rows.
-                    exactStagedPublicCascade = publicAggregateVersionBeforeRefresh.nonEmpty &&
+                    exactStagedPublicCascade = publicRowsVersionBeforeRefresh.nonEmpty &&
                       spark.sparkContext.getConf
                         .getBoolean("spark.openivm.refresh.reuseSignedGroupCascade.enabled", false)
                     profile.appendStep("signed_group_apply", "", 0L)
@@ -16096,10 +16106,10 @@ case class RefreshMaterializedViewCommand(
             // Only matters for the intercept mode: under CDF the downstream MV
             // discovers our update via the MV data table's own change feed, so
             // there is no need to write an MV_VIEW_DELTA staging row.
-            if (exactStagedPublicCascade && publicAggregateVersionBeforeRefresh.nonEmpty)
+            if (exactStagedPublicCascade && publicRowsVersionBeforeRefresh.nonEmpty)
               profile.appendStep("public_signed_stage_reused", "", 0L)
             val publicProjectionCascadeVersion =
-              publicAggregateVersionBeforeRefresh.filterNot(_ => exactStagedPublicCascade)
+              publicRowsVersionBeforeRefresh.filterNot(_ => exactStagedPublicCascade)
             if (
               propagation.requiresDmlInterception &&
               meta.emitsCascadeViewDelta &&
@@ -16186,7 +16196,7 @@ case class RefreshMaterializedViewCommand(
                       val signedRows = RefreshPolicyTransition.signedRows(oldRows, spark.table(sqlIdent(name)))
                       writeDeltaStage(signedRows, viewDeltaPath, overwriteSchema = true)
                     }
-                  } else if (publicAggregateVersionBeforeRefresh.nonEmpty) {
+                  } else if (publicRowsVersionBeforeRefresh.nonEmpty) {
                     val endVersion = DeltaTableVersion.requireLatest(spark, meta.location)
                     val source     = metaName(name)
                     val deltaView  = StagingDeltaView.deltaViewName(source)
