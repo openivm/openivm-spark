@@ -874,7 +874,16 @@ direction, including back to a view created incremental:
 Readers see the committed result until step 3 and the new result after it, so
 an `OFFSET` is never applied to an already limited result. A failed switch, or a
 later command that finds the journal, restores the backing table and the public
-view's committed shape, and a retry converges.
+view's committed shape, and a retry converges. `ADVANCE SOURCE VERSIONS`
+journals its apply the same way. When log cleanup or `VACUUM` removed the
+journaled version, no `RESTORE` can return to it. A switch that changed the
+public view's filter or limit then keeps the public view on the journaled
+version, so readers fail instead of reading rows of another layout, and every
+later refresh refuses and names `DROP` and `CREATE`, since neither its
+committed result nor its layout can be restored. Otherwise the view keeps the
+version it recorded, which the next refresh treats as a lag: `AUTO` recomputes
+the view, `INCREMENTAL STRICT` refuses and names its rebuild, and a pinned view
+stays repair-required until `DROP` and `CREATE`.
 
 An incremental consumer of the public view stays exact. In intercept mode a
 consumer of a `HAVING` view receives the public diff of each refresh, while a

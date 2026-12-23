@@ -2,11 +2,12 @@ package org.openivm.spark.common
 
 import java.net.URI
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 import java.util.regex.{Matcher, Pattern}
 
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SparkSession}
-import org.apache.spark.sql.delta.Snapshot
+import org.apache.spark.sql.delta.{DeltaConfigs, Snapshot}
 import org.apache.spark.sql.delta.actions.{AddFile, DeletionVectorDescriptor, RemoveFile}
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
@@ -36,17 +37,25 @@ private[spark] final class RefreshStartUnavailableException(
   * `delta.deletedFileRetentionDuration`, with or without maintenance in between. A recorded version was the
   * latest during this refresh, so its files were live then, and VACUUM keeps a file a later commit retires for
   * that retention. Reads of a recorded version bind its snapshot directly, after checking that every file later
-  * commits retired still exists. Any other version keeps Delta's time travel and its checks.
+  * commits retired still exists. A checkpoint of this refresh's own commit lets log cleanup delete the log files a
+  * snapshot is read from once they are older than `delta.logRetentionDuration`, so such a snapshot's files are listed
+  * before the refresh writes. Any other version keeps Delta's time travel and its checks.
   */
 private[spark] final class RefreshStartHeads(spark: SparkSession, view: String) {
   private val heads    = mutable.LinkedHashMap.empty[(String, Long), Snapshot]
   private val views    = mutable.Map.empty[(String, Long), String]
   private val verified = mutable.Map.empty[(String, Long), Long]
+  private val listed   = mutable.Map.empty[(String, Long), Seq[AddFile]]
 
   /** The latest snapshot of `location`, recorded for reads after this refresh writes `location`. */
   def head(location: String): Snapshot = synchronized {
     val latest = DeltaTableVersion.requireSnapshot(spark, location)
-    heads.getOrElseUpdate(location -> latest.version, latest)
+    heads.getOrElseUpdate(
+      location -> latest.version, {
+        if (RefreshStartHeads.expiring(latest)) listed(location -> latest.version) = latest.allFiles.collect().toSeq
+        latest
+      }
+    )
   }
 
   def latest(location: String): Long = head(location).version
@@ -55,7 +64,9 @@ private[spark] final class RefreshStartHeads(spark: SparkSession, view: String) 
   def rows(location: String, version: Long): Option[DataFrame] = synchronized {
     heads
       .get(location -> version)
-      .map(snapshot => readable(location, snapshot)(RefreshStartHeads.frame(spark, snapshot)))
+      .map(snapshot =>
+        readable(location, snapshot)(RefreshStartHeads.frame(spark, snapshot, listed.get(location -> version)))
+      )
   }
 
   /** `sql` with each recorded `delta.`location` VERSION AS OF version` relation read from its snapshot. */
@@ -68,7 +79,7 @@ private[spark] final class RefreshStartHeads(spark: SparkSession, view: String) 
           views.getOrElseUpdate(
             key, {
               val created = s"openivm_refresh_start_${UUID.randomUUID().toString.replace("-", "")}"
-              RefreshStartHeads.frame(spark, snapshot).createOrReplaceTempView(created)
+              RefreshStartHeads.frame(spark, snapshot, listed.get(key)).createOrReplaceTempView(created)
               created
             }
           )
@@ -155,10 +166,26 @@ private[spark] object RefreshStartHeads {
         version + "(?![0-9])"
     )
 
-  // The relation Delta's time travel builds for `snapshot`, without its deleted-file retention check.
-  private def frame(spark: SparkSession, snapshot: Snapshot): DataFrame =
-    StreamingDatasetAccess.ofRows(
-      spark,
-      LogicalRelation(snapshot.deltaLog.createRelation(Nil, Some(snapshot), None, true))
-    )
+  // The relation Delta's time travel builds for `snapshot`, without its deleted-file retention check, or one over its
+  // files as listed before the refresh wrote.
+  private def frame(spark: SparkSession, snapshot: Snapshot, files: Option[Seq[AddFile]]): DataFrame =
+    files.fold(
+      StreamingDatasetAccess.ofRows(
+        spark,
+        LogicalRelation(snapshot.deltaLog.createRelation(Nil, Some(snapshot), None, true))
+      )
+    )(snapshot.deltaLog.createDataFrame(snapshot, _))
+
+  /** Whether log cleanup can delete a log file `snapshot` is read from while a refresh writes its table: whether one
+    * is older than the table's `delta.logRetentionDuration`, give or take a day.
+    */
+  private def expiring(snapshot: Snapshot): Boolean = {
+    val metadata = snapshot.metadata
+    DeltaConfigs.ENABLE_EXPIRED_LOG_CLEANUP.fromMetaData(metadata) && {
+      val segment   = snapshot.logSegment
+      val written   = (segment.deltas ++ segment.checkpointProvider.topLevelFiles).map(_.getModificationTime)
+      val retention = DeltaConfigs.getMilliSeconds(DeltaConfigs.LOG_RETENTION.fromMetaData(metadata))
+      written.nonEmpty && written.min < System.currentTimeMillis() - retention + TimeUnit.DAYS.toMillis(1)
+    }
+  }
 }

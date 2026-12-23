@@ -92,7 +92,10 @@ versions: the old side of the signed change set a downstream view consumes, and
 the pre-refresh pins in its own program. A version the refresh recorded as the
 latest of the view's table is read from that snapshot directly, not through
 time travel, so these reads keep working once the view's last commit is older
-than that retention, with or without maintenance. The refresh first checks that
+than that retention, with or without maintenance. When the log files of that
+snapshot are older than the table's `delta.logRetentionDuration`, a checkpoint
+of the refresh's own commit lets log cleanup delete them, so the refresh lists
+the snapshot's files before it writes. The refresh also checks that
 every file later commits retired from that version still exists. If VACUUM
 removed one, the refresh fails with `RefreshStartUnavailableException`.
 Refreshing again under `REFRESH POLICY AUTO` rebuilds the view if the failed
@@ -145,8 +148,9 @@ only the columns its definition produces. The error names the version and its
 change, and the recovery: `RESTORE TABLE` back to the version the view
 recorded, which keeps it incremental, or `DROP MATERIALIZED VIEW` and
 `CREATE`. It names `RESTORE` only while Delta still holds that version with
-the table's column-mapping mode and a protocol the view accepts, and no other
-view or streaming table reads the view: `RESTORE` never downgrades a protocol,
+every file it re-adds, the table's column-mapping mode and a protocol the view
+accepts, and no other view or streaming table reads the view: `VACUUM` deletes
+the files a later `OPTIMIZE` retired, `RESTORE` never downgrades a protocol,
 cannot undo column mapping such as `delta.columnMapping.mode` set to `name`,
 and leaves readers unable to read the view's change feed across the change.
 For a view with readers it names `DROP MATERIALIZED VIEW`, which also drops

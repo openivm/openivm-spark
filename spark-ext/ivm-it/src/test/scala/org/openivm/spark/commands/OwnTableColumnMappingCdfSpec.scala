@@ -6,8 +6,9 @@ import org.openivm.spark.common.{FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** A refresh refused with target_contract_changed names only recoveries that work (#330). RESTORE TABLE back to the
-  * recorded version recovers a view whose own table gained a column. It cannot undo column mapping, which also raises
-  * the table's protocol: Delta 3.2 refuses that RESTORE and Delta 4.2 keeps the protocol, so such a refusal names only
+  * recorded version recovers a view whose own table gained a column, also after OPTIMIZE retired the files that
+  * version holds. It cannot undo column mapping, which also raises the table's protocol: Delta 3.2 refuses that
+  * RESTORE and Delta 4.2 keeps the protocol. Nor can it re-add files VACUUM deleted (#337). Such a refusal names only
   * DROP MATERIALIZED VIEW and CREATE, which rebuild the view exactly.
   */
 class OwnTableColumnMappingCdfSpec extends IvmParitySpecBase("own-table-column-mapping") with CdfMode {
@@ -20,7 +21,31 @@ class OwnTableColumnMappingCdfSpec extends IvmParitySpecBase("own-table-column-m
   private val policies = Seq("a" -> "", "s" -> "REFRESH POLICY INCREMENTAL STRICT")
   private val mapping =
     "SET TBLPROPERTIES ('delta.columnMapping.mode'='name','delta.minReaderVersion'='2','delta.minWriterVersion'='5')"
-  private val triggers = Seq("map" -> mapping, "add" -> "ADD COLUMNS (c6x INT)")
+
+  /** How a trigger changes a view's own table, and whether RESTORE TABLE back to the recorded version undoes it. */
+  private final class Trigger(val name: String, val change: String => Unit, val restores: Boolean)
+
+  private def alter(change: String)(table: String): Unit = spark.sql(s"ALTER TABLE $table $change").collect()
+
+  // OPTIMIZE retires the files the recorded version holds, and VACUUM without retention deletes them.
+  private def compact(table: String): Unit = {
+    alter("ADD COLUMNS (c6x INT)")(table)
+    spark.sql(s"OPTIMIZE $table").collect()
+  }
+
+  private def purge(table: String): Unit = {
+    compact(table)
+    val check = "spark.databricks.delta.retentionDurationCheck.enabled"
+    spark.conf.set(check, "false")
+    try spark.sql(s"VACUUM $table RETAIN 0 HOURS").collect()
+    finally spark.conf.unset(check)
+  }
+
+  private val columnTriggers =
+    Seq(
+      new Trigger("map", alter(mapping), restores = false),
+      new Trigger("add", alter("ADD COLUMNS (c6x INT)"), restores = true)
+    )
 
   private def create(mv: String, policy: String, query: String): Unit =
     sql(
@@ -54,23 +79,23 @@ class OwnTableColumnMappingCdfSpec extends IvmParitySpecBase("own-table-column-m
     sql(s"UPDATE ${p}_lkp SET tag = 'T$n' WHERE id = '${"yx" (n % 2)}'")
   }
 
-  /** AUTO and STRICT views of `query` whose own table gained column mapping, or a column, after a refresh. */
-  private def recovers(p: String, query: String): Unit = {
+  /** AUTO and STRICT views of `query` whose own table each trigger changed after a refresh. */
+  private def recovers(p: String, query: String, triggers: Seq[Trigger] = columnTriggers): Unit = {
     sources(p)
     val views = for {
-      (trigger, alter) <- triggers
+      trigger          <- triggers
       (suffix, policy) <- policies
-    } yield (s"${p}_${trigger}_$suffix", policy, alter)
+    } yield (s"${p}_${trigger.name}_$suffix", policy, trigger)
     views.foreach { case (mv, policy, _) => create(mv, policy, query) }
     change(p, 0)
-    views.foreach { case (mv, _, alter) =>
+    views.foreach { case (mv, _, trigger) =>
       withClue(mv)(refresh(mv) shouldBe "incremental_executed")
       assertMvCorrect(mv, query)
-      spark.sql(s"ALTER TABLE ${ownTable(mv)} $alter").collect()
+      trigger.change(ownTable(mv))
     }
     change(p, 1)
-    views.foreach { case (mv, policy, alter) =>
-      val restores = alter != mapping
+    views.foreach { case (mv, policy, trigger) =>
+      val restores = trigger.restores
       val version  = recorded(mv)
       val before   = state(mv)
       val error    = intercept[Exception](refresh(mv))
@@ -103,9 +128,12 @@ class OwnTableColumnMappingCdfSpec extends IvmParitySpecBase("own-table-column-m
     }
   }
 
+  private val aggregate  = (p: String) => s"SELECT g, COUNT(*) AS n, SUM(v) AS s FROM ${p}_src GROUP BY g"
+  private val projection = (p: String) => s"SELECT id, g, v FROM ${p}_src WHERE v > 15"
+
   Seq(
-    ("agg", "an aggregate", (p: String) => s"SELECT g, COUNT(*) AS n, SUM(v) AS s FROM ${p}_src GROUP BY g"),
-    ("proj", "a filtered projection", (p: String) => s"SELECT id, g, v FROM ${p}_src WHERE v > 15"),
+    ("agg", "an aggregate", aggregate),
+    ("proj", "a filtered projection", projection),
     (
       "ljp",
       "a left-join projection",
@@ -122,5 +150,21 @@ class OwnTableColumnMappingCdfSpec extends IvmParitySpecBase("own-table-column-m
     it(s"names only recoveries that work for $shape after column mapping or ADD COLUMNS on its own table") {
       recovers(s"ocm_$label", query(s"ocm_$label"))
     }
+  }
+
+  // One row per file, so OPTIMIZE has files to compact.
+  Seq(("agg", "an aggregate", aggregate), ("proj", "a filtered projection", projection)).foreach {
+    case (label, shape, query) =>
+      it(s"names RESTORE for $shape only while the files OPTIMIZE retired from its recorded version exist") {
+        val split = "spark.sql.files.maxRecordsPerFile"
+        spark.conf.set(split, "1")
+        try
+          recovers(
+            s"ocv_$label",
+            query(s"ocv_$label"),
+            Seq(new Trigger("opt", compact, restores = true), new Trigger("vac", purge, restores = false))
+          )
+        finally spark.conf.unset(split)
+      }
   }
 }

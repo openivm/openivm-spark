@@ -192,10 +192,11 @@ private[commands] object DeltaInputRefresh {
     SourceColumns.withoutComments(before.metadata.schema) != SourceColumns.withoutComments(after.metadata.schema)
 
   /** The recovery a refusal of `view` names. A RESTORE TABLE back to the version its last refresh recorded keeps the
-    * view incremental only while Delta still holds that version, with columns `holds` accepts, the table's current
-    * column-mapping mode and a protocol a refresh accepts after it, and nothing reads the view: RESTORE never
-    * downgrades a protocol, Delta cannot take a table back out of column mapping, and a reader of the view's change
-    * feed cannot read across the change. DROP and CREATE always rebuild the view, and DROP also drops its readers.
+    * view incremental only while Delta still holds that version with every file it re-adds, columns `holds` accepts,
+    * the table's current column-mapping mode and a protocol a refresh accepts after it, and nothing reads the view:
+    * VACUUM deletes the files later commits such as OPTIMIZE retired, RESTORE never downgrades a protocol, Delta
+    * cannot take a table back out of column mapping, and a reader of the view's change feed cannot read across the
+    * change. DROP and CREATE always rebuild the view, and DROP also drops its readers.
     *
     * @param view  the view, as its errors name it
     * @param meta  the view's recorded state
@@ -217,7 +218,8 @@ private[commands] object DeltaInputRefresh {
         .flatten
         .exists { state =>
           holds(state.metadata.schema) && state.metadata.columnMappingMode == head.metadata.columnMappingMode &&
-          compatibleProtocol(state.protocol, head.protocol)
+          compatibleProtocol(state.protocol, head.protocol) &&
+          scala.util.Try(RefreshCommitEvidence.restorable(spark, state, head)).getOrElse(false)
         }
     if (read)
       s"DROP MATERIALIZED VIEW $view, which also drops the views and streaming tables that read it, and CREATE " +

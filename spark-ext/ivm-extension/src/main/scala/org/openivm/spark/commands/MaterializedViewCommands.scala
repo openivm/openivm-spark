@@ -7495,10 +7495,27 @@ case class RefreshMaterializedViewCommand(
     meta.copy(lastVersion = current.version)
   }
 
+  private def unrestorableSwitch(version: Long): AnalysisException =
+    new AnalysisException(
+      "_LEGACY_ERROR_TEMP_2273",
+      Map(
+        "message" ->
+          (s"Materialized view ${MvCommandHelper.sqlIdent(name)} cannot finish its interrupted refresh policy " +
+            s"change: log cleanup or VACUUM removed version $version of its Delta table, which the change " +
+            "journaled, so neither its committed result nor its layout can be restored. DROP MATERIALIZED VIEW " +
+            s"${MvCommandHelper.sqlIdent(name)} and CREATE it again")
+      )
+    )
+
   private def recoverInterruptedSourceVersionAdvance(spark: SparkSession, meta: MvMetadata): MvMetadata = {
     val preVersionRaw = meta.properties.get(MvMetadata.SourceVersionAdvancePreMvVersionKey)
     val cascadePath   = meta.properties.get(MvMetadata.SourceVersionAdvanceCascadePathKey)
-    if (preVersionRaw.isEmpty && cascadePath.isEmpty) return meta
+    if (preVersionRaw.isEmpty && cascadePath.isEmpty) {
+      meta.properties
+        .get(RefreshPolicyTransition.ViewPinVersionKey)
+        .foreach(raw => throw unrestorableSwitch(raw.toLong))
+      return meta
+    }
     if (preVersionRaw.isEmpty || cascadePath.isEmpty)
       throw new IllegalStateException(
         s"Materialized view ${MvCommandHelper.sqlIdent(name)} has an incomplete source-version advancement journal"
@@ -7515,23 +7532,45 @@ case class RefreshMaterializedViewCommand(
     val fs         = hadoopPath.getFileSystem(spark.sessionState.newHadoopConf())
     if (fs.exists(hadoopPath)) fs.delete(hadoopPath, /* recursive = */ true)
 
+    // Log cleanup can remove the version the interrupted apply started from, and VACUUM can delete files a RESTORE
+    // would re-add (#337). The view then keeps its recorded state, whose lag the next refresh handles: AUTO recomputes
+    // it, INCREMENTAL STRICT refuses, and a pinned view stays repair-required until DROP and CREATE. A switch that
+    // changed the public view's filter or limit leaves no shape that fits the backing rows: its public view stays on
+    // the journaled version, so readers fail rather than read rows of another layout, and every later refresh refuses
+    // until DROP and CREATE, which the journal no longer blocks.
+    val current = DeltaTableVersion.latestOption(spark, meta.location).filter(_ != preVersion)
+    val restorable = current.isEmpty || scala.util
+      .Try {
+        val log = DeltaLog.forTable(spark, new Path(meta.location))
+        RefreshCommitEvidence.restorable(spark, log.getSnapshotAt(preVersion), log.update())
+      }
+      .getOrElse(false)
+    if (!restorable && meta.properties.contains(RefreshPolicyTransition.ViewPinVersionKey)) {
+      MvCatalog.upsert(
+        spark,
+        meta.copy(properties =
+          meta.properties -- Seq(
+            MvMetadata.SourceVersionAdvancePreMvVersionKey,
+            MvMetadata.SourceVersionAdvanceCascadePathKey
+          )
+        )
+      )
+      throw unrestorableSwitch(preVersion)
+    }
     val viewPin = meta.properties.get(RefreshPolicyTransition.ViewPinVersionKey).map { raw =>
       val schema = spark.table(MvCommandHelper.sqlIdent(name)).schema
       RefreshPolicyTransition.pinView(spark, name, meta, schema, raw.toLong)
       schema
     }
-    DeltaTableVersion.latestOption(spark, meta.location).foreach { currentVersion =>
-      if (currentVersion != preVersion) {
-        val escaped = meta.location.replace("`", "``")
-        CommandLocalState.withDmlBypass {
-          spark.sql(s"RESTORE TABLE delta.`$escaped` TO VERSION AS OF $preVersion").collect()
-        }
+    if (restorable) current.foreach { _ =>
+      val escaped = meta.location.replace("`", "``")
+      CommandLocalState.withDmlBypass {
+        spark.sql(s"RESTORE TABLE delta.`$escaped` TO VERSION AS OF $preVersion").collect()
       }
     }
     viewPin.foreach(RefreshPolicyTransition.publishView(spark, name, meta, _))
-    val restoredVersion = DeltaTableVersion.requireLatest(spark, meta.location)
     val recovered = meta.copy(
-      lastVersion = restoredVersion,
+      lastVersion = if (restorable) DeltaTableVersion.requireLatest(spark, meta.location) else meta.lastVersion,
       properties = meta.properties -- Seq(
         MvMetadata.SourceVersionAdvancePreMvVersionKey,
         MvMetadata.SourceVersionAdvanceCascadePathKey,
@@ -7541,7 +7580,9 @@ case class RefreshMaterializedViewCommand(
     MvCatalog.upsert(spark, recovered)
     logWarning(
       s"[openivm-mv] advance_source_versions view='${MvCommandHelper.sqlIdent(name)}' " +
-        s"outcome='recovered_interrupted_apply' restored_version='$preVersion'"
+        (if (restorable) s"outcome='recovered_interrupted_apply' restored_version='$preVersion'"
+         else
+           s"outcome='interrupted_apply_unrestorable' journaled_version='$preVersion' kept_version='${meta.lastVersion}'")
     )
     recovered
   }
