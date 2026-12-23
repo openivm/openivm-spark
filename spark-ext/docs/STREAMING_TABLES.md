@@ -794,7 +794,9 @@ append.
 While the journal is pending, do not create new dependents. CREATE checks
 resolved streaming sources under the lifecycle locks, including Delta aliases
 and path reads. A retry can finish a journaled materialized child whose
-registration, relations and stored data are already gone. To abandon a rebuild
+registration, relations and stored data are already gone, or whose storage
+delete stopped partway and left no Delta table at its location (see DROP in
+[Materialized views](MATERIALIZED_VIEWS.md#refresh-timing)). To abandon a rebuild
 of a still-owned table, use `DROP STREAMING TABLE`. If cleanup is interrupted,
 retry DROP before reusing the name; its receipt remains until the matching
 reset journal has been cleared. A pre-upgrade DROP receipt did not include

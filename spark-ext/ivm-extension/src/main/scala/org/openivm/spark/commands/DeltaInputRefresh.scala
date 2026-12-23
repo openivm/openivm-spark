@@ -122,12 +122,14 @@ private[commands] object DeltaInputRefresh {
     targetContract(before) == targetContract(after) &&
       SourceColumns.withoutComments(before.schema) == SourceColumns.withoutComments(after.schema)
 
-  // ALTER TABLE ... CHANGE COLUMN ... COMMENT: one metadata action that changes only documentation.
-  private def documentsOnly(previous: Metadata, actions: Vector[Action]): Boolean =
+  // ALTER TABLE ... CHANGE COLUMN ... COMMENT: one metadata action that changes only documentation. Only such a
+  // commit reads `previous`: a refresh's own write can let log cleanup remove the state it would rebuild.
+  private def documentsOnly(previous: => Metadata, actions: Vector[Action]): Boolean =
     actions.size == 2 && actions.exists(_.isInstanceOf[CommitInfo]) && actions.exists {
       case m: Metadata =>
-        m.copy(schemaString = previous.schemaString, description = previous.description) == previous &&
-        SourceColumns.withoutComments(m.schema) == SourceColumns.withoutComments(previous.schema)
+        val before = previous
+        m.copy(schemaString = before.schemaString, description = before.description) == before &&
+        SourceColumns.withoutComments(m.schema) == SourceColumns.withoutComments(before.schema)
       case _ => false
     }
 
@@ -276,6 +278,14 @@ private[commands] object DeltaInputRefresh {
 
   private def before(meta: MvMetadata): String =
     RewriteLineage.sha256Utf8(meta.properties(Property) + "\n" + meta.properties(ClockedCdf.Property))
+
+  /** Whether log cleanup removed the first commit that publishing the write `pending` stages must read: the one after
+    * the recorded version or, for a staged rebuild, which needs no older history, the one after its start.
+    */
+  private def publicationCleaned(log: DeltaLog, meta: MvMetadata, pending: JsonNode, head: Long): Boolean = {
+    val start = if (pending.path("reason").asText() == Reset) pending.path("base").asLong(-1L) else meta.lastVersion
+    start >= 0L && start < head && DeltaCommitClassifier.commitRemoved(log, start + 1L)
+  }
 
   // Older drivers prepared the intent before reading the lookup's old image.
   // A verified AUTO repair may supersede it, never clear it ahead of the new write.
@@ -570,6 +580,11 @@ private[commands] object DeltaInputRefresh {
     }
     var superseded = Option.empty[String]
     val unproven = staged match {
+      // Nothing proves the rows a staged write started from once log cleanup removed that history (#327). A rebuild
+      // replaces the write, so only AUTO rebuilds; other policies refuse before writing.
+      case Some((intent, pending)) if recovering && publicationCleaned(target, meta, pending, base) =>
+        superseded = Some(intent)
+        true
       case Some((intent, pending)) if recovering =>
         val start = pending.path("base").asLong(-1L)
         // A rebuild replaces every row, so it needs no proof of the history before it.

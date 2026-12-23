@@ -2088,7 +2088,9 @@ object StreamingTableManager {
       node.copy(unlinked = processed)
     }
     val path = new Path(parent.target.dataPath)
-    if (!parent.unlinked || path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path))
+    // Its descendants were retired before a stopped delete of its storage, which can also have removed its witness.
+    val deleting = records.isEmpty && materializedChildren.isEmpty && deletingMaterialized(spark, parent.target)
+    if (!deleting && (!parent.unlinked || path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path)))
       StreamingDependencyWitness.verify(
         spark,
         parent.target,
@@ -2319,7 +2321,11 @@ object StreamingTableManager {
             .exists(_.equalsIgnoreCase("true"))
         }
     (original +: intent.descendants).foreach { parent =>
-      val registered = StreamingTableMetadata.catalogTableExists(spark, parent.name)
+      // Spark 4.1 analyzes the relation, which fails over storage a stopped DROP left without a Delta table.
+      val registered =
+        if (parent.kind == "materialized")
+          MvCatalog.relationExists(spark, StreamingTableMetadata.quoteMultipart(parent.name))
+        else StreamingTableMetadata.catalogTableExists(spark, parent.name)
       if (registered && parent != original && !completed(parent.identity)) live += parent.identity
       if (completed(parent.identity)) {
         if (!targetAbsent(spark, parent) && !retainedReplacement(parent)) changed(parent.identity)
@@ -2386,6 +2392,11 @@ object StreamingTableManager {
   private def journaledViewGone(spark: SparkSession, descendant: StreamingTableCascadeTarget): Boolean =
     journaledView(spark, descendant).isEmpty
 
+  /** Whether `target` is the generation of a materialized view whose own storage delete stopped partway. */
+  private[streaming] def deletingMaterialized(spark: SparkSession, target: StreamingTableCascadeTarget): Boolean =
+    target.kind == "materialized" &&
+      MaterializedViewLifecycle.deletionStarted(spark, target.dataPath, target.deltaTableId, target.tableId)
+
   /** Verifies a journaled view is still its planned generation or fully removed.
     *
     * @return
@@ -2396,8 +2407,10 @@ object StreamingTableManager {
       descendant: StreamingTableCascadeTarget
   ): Option[StreamingTableCascadeTarget] = {
     val name = tableIdentifier(descendant.name)
-    def refuse(): Nothing =
-      StreamingTableErrors.invalid(s"Cannot verify cleanup of journaled materialized view '${materializedName(name)}'")
+    def refuse(detail: String = ""): Nothing =
+      StreamingTableErrors.invalid(
+        s"Cannot verify cleanup of journaled materialized view '${materializedName(name)}'$detail"
+      )
     if (
       descendant.identity != StreamingDependencyCatalog.materializedIdentity(materializedName(name)) ||
       descendant.deltaTableId.isEmpty || descendant.tableId.isEmpty
@@ -2412,9 +2425,14 @@ object StreamingTableManager {
           case None =>
             val owned = MaterializedViewLifecycle.liveOwnership(spark, name, meta)
             val data  = new Path(descendant.dataPath)
+            // A cascade that stopped while deleting this view's storage leaves a registration that DROP can finish.
+            lazy val unfinished = !owned.dataPresent && MaterializedViewLifecycle.unfinishedDrop(spark, name, meta)
             if (
-              (!owned.dataPresent && data.getFileSystem(spark.sessionState.newHadoopConf()).exists(data)) ||
-              (owned.publicPresent && !owned.publicOwned) ||
+              !owned.dataPresent && data.getFileSystem(spark.sessionState.newHadoopConf()).exists(data) && !unfinished
+            )
+              refuse(s": '$data' holds no Delta table that OpenIVM can prove it was deleting; remove it and retry")
+            if (
+              (owned.publicPresent && !owned.publicOwned && !unfinished) ||
               (owned.dataPresent && (!owned.dataOwned || !owned.dataTableId.contains(descendant.deltaTableId)))
             ) refuse()
             Some(descendant)
@@ -2559,7 +2577,10 @@ object StreamingTableManager {
     val ownership = MaterializedViewLifecycle.liveOwnership(spark, name, meta)
     if (ownership.dataOwned && !ownership.dataTableId.contains(descendant.deltaTableId))
       StreamingTableErrors.invalid(s"Materialized view '${materializedName(name)}' changed physical generation")
-    if (StreamingDependencyWitness.configured(spark) && !ownership.dataOwned && !targetAbsent(spark, descendant))
+    if (
+      StreamingDependencyWitness.configured(spark) && !ownership.dataOwned && !targetAbsent(spark, descendant) &&
+      !MaterializedViewLifecycle.unfinishedDrop(spark, name, meta)
+    )
       StreamingTableErrors.invalid(s"Cannot retire unowned materialized view '${materializedName(name)}'")
     meta -> ownership
   }

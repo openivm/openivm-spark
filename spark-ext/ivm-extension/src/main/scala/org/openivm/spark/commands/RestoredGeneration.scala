@@ -384,9 +384,14 @@ private[commands] object RestoredGeneration {
     unregisteredData(spark, name).foreach { case (path, _) => throw unregisteredError(spark, name, path) }
 
   private def unregisteredError(spark: SparkSession, name: TableIdentifier, path: String): IllegalStateException = {
-    val ident = sqlIdent(name)
+    val ident     = sqlIdent(name)
+    val published = MvCatalog.publishedName(spark, name)
     new IllegalStateException(
-      if (StreamingDependencyWitness.archivedPath(spark, path))
+      // A name a managed lakehouse spells under its internal database is no lost publication.
+      if (published != name)
+        s"$ident names the materialized view ${sqlIdent(published)}, which OpenIVM registers under that name. " +
+          s"Nothing was modified. Address it as ${sqlIdent(published)}"
+      else if (StreamingDependencyWitness.archivedPath(spark, path))
         s"Materialized view $ident exists, but OpenIVM has no registration for it: DROP released the restored " +
           "registration of the view it replaced, and its own CREATE was never published, so its rows can be stale. " +
           s"Nothing was modified. Run CREATE for $ident again; it loads a fresh generation"

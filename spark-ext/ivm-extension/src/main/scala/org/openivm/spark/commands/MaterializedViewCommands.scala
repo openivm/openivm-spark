@@ -3170,19 +3170,41 @@ private[commands] object MvCommandHelper {
     * data written to `_ivm/views/...`, which never reconcile. When
     * `spark.openivm.managedTablesRoot` is set (to the lakehouse `Tables` ABFSS
     * root) the MV's Delta path IS its managed catalog location, so the path
-    * write, the named registration and the catalog probe all agree. */
-  def mvLocation(spark: SparkSession, id: TableIdentifier): String = {
-    val segment = id.database.fold(id.table)(db => s"$db/${id.table}")
+    * write, the named registration and the catalog probe all agree. That
+    * location is in the folder the catalog keeps the database's tables in: a
+    * lakehouse keeps schema `dbo` under an internal database, the current
+    * database of its notebooks, so a view named without a schema still lives
+    * in `Tables/dbo`. */
+  def mvLocation(spark: SparkSession, id: TableIdentifier): String =
     spark.conf
       .getOption("spark.openivm.managedTablesRoot")
       .map(_.trim)
       .filter(_.nonEmpty) match {
-      case Some(root) => s"${root.stripSuffix("/")}/$segment"
+      case Some(root) =>
+        // The catalog keeps a table named without a database in the current database.
+        val folder = id.database match {
+          case Some(db) => Some(managedFolder(spark, root, db).getOrElse(db))
+          case None     => managedFolder(spark, root, spark.catalog.currentDatabase)
+        }
+        s"${root.stripSuffix("/")}/${folder.fold(id.table)(f => s"$f/${id.table}")}"
       case None =>
+        val segment   = id.database.fold(id.table)(db => s"$db/${id.table}")
         val warehouse = spark.conf.get("spark.sql.warehouse.dir").stripSuffix("/")
         s"$warehouse/_ivm/views/$segment"
     }
-  }
+
+  /** The folder directly under the managed `root` that the catalog keeps the tables of `database` in, as its location
+    * reports. None when the catalog does not know the database or keeps it elsewhere.
+    */
+  private def managedFolder(spark: SparkSession, root: String, database: String): Option[String] =
+    Try {
+      val location = new Path(spark.sessionState.catalog.getDatabaseMetadata(database).locationUri)
+      Option(location.getParent)
+        .filter(parent =>
+          StreamingTableMetadata.normalizePath(spark, parent) == StreamingTableMetadata.normalizePath(spark, root)
+        )
+        .map(_ => location.getName)
+    }.toOption.flatten
 
   /** Resolved simple-column window partition key for liquid-clustering
     * WINDOW_PARTITION MV data tables. Skips safely when any window PARTITION BY
@@ -4055,40 +4077,16 @@ private[commands] object MvCommandHelper {
     if (spark.sessionState.conf.caseSensitiveAnalysis) qualified else qualified.toLowerCase(java.util.Locale.ROOT)
   }
 
-  /** The catalog entry `name` resolves to now, as the catalog reports it: its catalog, namespace and table. A managed
-    * lakehouse (Fabric) reports every entry under an internal database, an encoding of workspace, lakehouse and schema.
-    * A view records its sources under that database, while the catalog row of a materialized view keeps the schema it
-    * was published in, such as `dbo`, and both names resolve to the same entry. None when `name` resolves to no entry.
-    */
-  private[commands] def catalogEntry(spark: SparkSession, name: String): Option[Seq[String]] = {
-    def parts(id: TableIdentifier): Seq[String] = {
-      val qualified = MvCatalog.qualifiedName(spark, id)
-      qualified.catalog.toSeq ++ qualified.database.toSeq :+ qualified.table
-    }
-    def entry(plan: LogicalPlan): Option[Seq[String]] = plan match {
-      case alias: SubqueryAlias           => entry(alias.child)
-      case view: View if !view.isTempView => Some(parts(view.desc.identifier))
-      case relation: LogicalRelation      => relation.catalogTable.map(table => parts(table.identifier))
-      case relation: DataSourceV2Relation =>
-        for (catalog <- relation.catalog; id <- relation.identifier)
-          yield (catalog.name +: id.namespace.toSeq) :+ id.name
-      case _ => None
-    }
-    val caseSensitive = spark.sessionState.conf.caseSensitiveAnalysis
-    try
-      entry(spark.table(name).queryExecution.analyzed)
-        .map(_.map(part => if (caseSensitive) part else part.toLowerCase(java.util.Locale.ROOT)))
-    catch { case NonFatal(_) => None }
-  }
-
   /** Whether a stored source name names the view `target`: by its qualified key or, when the key spells another
-    * database for a table of the same name, by the [[catalogEntry]] both resolve to. Each name is resolved once.
+    * database for a table of the same name, by the [[MvCatalog.catalogEntry]] both resolve to. Each name is resolved
+    * once.
     */
   private[commands] final class SourceNames(spark: SparkSession, target: String) extends (String => Boolean) {
     private val key      = qualifiedSourceKey(spark, target)
     private val resolver = spark.sessionState.conf.resolver
     private val entries  = scala.collection.mutable.Map.empty[String, Option[Seq[String]]]
-    private def entry(name: String): Option[Seq[String]] = entries.getOrElseUpdate(name, catalogEntry(spark, name))
+    private def entry(name: String): Option[Seq[String]] =
+      entries.getOrElseUpdate(name, MvCatalog.catalogEntry(spark, name))
     private def leaf(name: String): Option[String] =
       Try(spark.sessionState.sqlParser.parseMultipartIdentifier(name).last).toOption
 
@@ -4101,7 +4099,8 @@ private[commands] object MvCommandHelper {
   }
 
   /** The registered views of the `sources` that [[upstreamMvsByQualifiedSource]] left unbound because their stored
-    * names spell another database than the rows of those views, bound by the [[catalogEntry]] both resolve to. A
+    * names spell another database than the rows of those views, bound by the [[MvCatalog.catalogEntry]] both
+    * resolve to. A
     * source binds only to the one row that names its entry. Fingerprints and CREATE admission keep the binding by
     * stored name they were recorded with.
     */
@@ -4335,6 +4334,9 @@ case class CreateMaterializedViewCommand(
 ) extends LeafRunnableCommand {
 
   override def run(spark: SparkSession): Seq[Row] = {
+    // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
+    val published = MvCatalog.publishedName(spark, name)
+    if (published != name) return copy(name = published).run(spark)
     require(
       !properties.keys.exists { key =>
         val normalized = key.toLowerCase(java.util.Locale.ROOT)
@@ -6717,6 +6719,9 @@ case class RefreshMaterializedViewCommand(
   // The refresh's shuffle files are deleted when it ends instead of when the driver next collects
   // their dependencies; see RefreshShuffleScope.
   override def run(spark: SparkSession): Seq[Row] = {
+    // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
+    val published = MvCatalog.publishedName(spark, name)
+    if (published != name) return copy(name = published).run(spark)
     // Delta skips a write whose app ID and version it has already committed. Refuse before
     // recovery writes anything; the isolated refresh session would inherit both settings.
     val txnAppId   = DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_APP_ID.key
@@ -18192,6 +18197,140 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
     } && absent(data) && absent(viewDeltaDirectory(spark, name))
   }
 
+  private def digest(parts: String*): String =
+    java.security.MessageDigest
+      .getInstance("SHA-256")
+      .digest(parts.map(part => s"${part.length}:$part").mkString.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+      .map("%02x".format(_))
+      .mkString
+
+  // Outside the storage it describes and outside the OpenIVM state tree, so a restore keeps it.
+  private def deletionReceipt(spark: SparkSession, location: String): Path =
+    new Path(
+      new Path(spark.conf.get("spark.sql.warehouse.dir"), "_openivm-materialized-drops-v1"),
+      s"storage-${digest(location)}"
+    )
+
+  /** The generation of `meta` that a deletion receipt names: normalized location, Delta table ID and view identity. */
+  private def generation(spark: SparkSession, meta: MvMetadata, deltaTableId: String): (String, String, String) =
+    (StreamingTableMetadata.normalizePath(spark, meta.location), deltaTableId, MvCatalog.mvIdentity(meta))
+
+  /** Records which generation a recursive delete of owned storage removes, before that delete starts. */
+  private def recordDeletion(spark: SparkSession, meta: MvMetadata, deltaTableId: String): Unit = {
+    val (location, deltaId, tableId) = generation(spark, meta, deltaTableId)
+    val receipt                      = deletionReceipt(spark, location)
+    val fs                           = receipt.getFileSystem(spark.sessionState.newHadoopConf())
+    val parent                       = receipt.getParent
+    val temporary                    = new Path(parent, s".${receipt.getName}.${UUID.randomUUID()}.tmp")
+    if (!fs.exists(parent) && !fs.mkdirs(parent) && !fs.exists(parent))
+      throw new java.io.IOException(s"Cannot create the materialized-view deletion receipt directory $parent")
+    val output = fs.create(temporary, false)
+    try output.write(digest(location, deltaId, tableId).getBytes(java.nio.charset.StandardCharsets.UTF_8))
+    finally output.close()
+    if ((fs.exists(receipt) && !fs.delete(receipt, false)) || !fs.rename(temporary, receipt)) {
+      fs.delete(temporary, false)
+      throw new java.io.IOException(s"Cannot record the deletion of ${meta.location} at $receipt")
+    }
+  }
+
+  private def recordedDeletion(
+      spark: SparkSession,
+      location: String,
+      deltaTableId: String,
+      tableId: String
+  ): Boolean = {
+    val receipt = deletionReceipt(spark, location)
+    val fs      = receipt.getFileSystem(spark.sessionState.newHadoopConf())
+    fs.exists(receipt) && {
+      val input = fs.open(receipt)
+      try
+        new String(input.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8) ==
+          digest(location, deltaTableId, tableId)
+      finally input.close()
+    }
+  }
+
+  private def forgetDeletion(spark: SparkSession, meta: MvMetadata): Unit =
+    meta.properties.get(MvMetadata.TargetDeltaTableIdKey).map(generation(spark, meta, _)).foreach {
+      case (location, deltaId, tableId) =>
+        val receipt = deletionReceipt(spark, location)
+        if (
+          recordedDeletion(spark, location, deltaId, tableId) &&
+          !receipt.getFileSystem(spark.sessionState.newHadoopConf()).delete(receipt, false)
+        )
+          logWarning(s"[openivm] could not remove the deletion receipt $receipt of ${meta.location}")
+    }
+
+  /** Whether a delete of this generation's owned storage stopped partway: the receipt written before that delete
+    * names it, and its normalized `location` remains without a Delta table.
+    */
+  private[spark] def interruptedDeletion(
+      spark: SparkSession,
+      location: String,
+      deltaTableId: String,
+      tableId: String
+  ): Boolean =
+    recordedDeletion(spark, location, deltaTableId, tableId) && {
+      val path = new Path(location)
+      path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path) && MvCatalog.holdsNoDeltaTable(spark, path)
+    }
+
+  /** [[interruptedDeletion]] of the generation `meta` registers. */
+  private[spark] def interruptedDeletion(spark: SparkSession, meta: MvMetadata): Boolean =
+    meta.properties.get(MvMetadata.TargetDeltaTableIdKey).map(generation(spark, meta, _)).exists {
+      case (location, deltaId, tableId) => interruptedDeletion(spark, location, deltaId, tableId)
+    }
+
+  /** Whether a delete of this generation's owned storage started and stopped partway, whether or not its Delta log
+    * survived: the receipt names it, and its normalized `location` holds no Delta table or still this generation's.
+    * Such a delete starts only after the view's dependents are gone, and it can remove witnesses kept in that storage.
+    */
+  private[spark] def deletionStarted(
+      spark: SparkSession,
+      location: String,
+      deltaTableId: String,
+      tableId: String
+  ): Boolean =
+    recordedDeletion(spark, location, deltaTableId, tableId) && {
+      val path = new Path(location)
+      path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path) &&
+      (MvCatalog.holdsNoDeltaTable(spark, path) || DeltaLog.forTable(spark, path).update().metadata.id == deltaTableId)
+    }
+
+  /** Whether finishing a DROP of `meta` that stopped during or after deleting its owned storage deletes nothing else:
+    * no Delta table is at its location, which is absent or [[interruptedDeletion]], and its name holds no relation
+    * but its own registration over that location.
+    */
+  private[spark] def unfinishedDrop(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Boolean = {
+    import MvCommandHelper._
+    val location                           = new Path(meta.location)
+    val relation                           = if (meta.usesBackingDataTable) dataTableId(name) else name
+    def held(id: TableIdentifier): Boolean = MvCatalog.relationExists(spark, sqlIdent(id))
+    def wrapperOnly: Boolean = !meta.usesBackingDataTable || !held(name) ||
+      Try {
+        val existing = spark.sessionState.catalog.getTableMetadata(name)
+        existing.tableType == CatalogTableType.VIEW && existing.viewText.exists(_.contains(relation.table))
+      }.getOrElse(false)
+    val deleted = !location.getFileSystem(spark.sessionState.newHadoopConf()).exists(location)
+    MvCatalog.holdsNoDeltaTable(spark, location) && (deleted || interruptedDeletion(spark, meta)) &&
+    (!held(relation) || MvCatalog.registeredWithoutDeltaTable(spark, relation, meta)) && wrapperOnly
+  }
+
+  /** Finishes the delete an [[interruptedDeletion]] proves, so the registration is left over deleted storage. */
+  private def finishInterruptedDeletion(spark: SparkSession, meta: MvMetadata): Boolean =
+    interruptedDeletion(spark, meta) && {
+      val path = new Path(meta.location)
+      val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
+      fs.delete(path, /* recursive = */ true)
+      if (fs.exists(path))
+        throw new java.io.IOException(
+          s"Could not remove owned MV storage at ${meta.location}; registration retained for retry"
+        )
+      DeltaLog.invalidateCache(spark, path)
+      logWarning(s"[openivm] finished deleting the owned storage of ${MvCommandHelper.metaName(meta.name)}")
+      true
+    }
+
   /** Whether the live relation and storage an MV registration names are still the objects
     * OpenIVM created.
     *
@@ -18440,9 +18579,10 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
         s"Could not remove the replaced data of $viewName at ${outstanding.keys.mkString(", ")}; " +
           "registration retained for retry"
       )
+    val resumed = finishInterruptedDeletion(spark, meta)
     releaseRegistrationOverDeletedStorage(spark, name, meta)
     StreamingDependencyWitness.beforeMaterializedDeletion(spark, meta)
-    if (!ownership.owned) {
+    if (!ownership.owned && !resumed) {
       logWarning(
         s"[openivm] materialized view $viewName was replaced or dropped outside OpenIVM " +
           s"(${ownership.reason}); removing its OpenIVM state without touching objects OpenIVM no longer owns"
@@ -18471,6 +18611,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
       if (!pathExisted) true
       else if (!ownership.dataOwned) false
       else {
+        ownership.dataTableId.foreach(recordDeletion(spark, meta, _))
         fs.delete(hadoopPath, /* recursive = */ true)
         !fs.exists(hadoopPath)
       }
@@ -18624,6 +18765,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
 
     org.openivm.spark.streaming.StreamingDependencyWitness.retireMaterializedEdges(spark, meta)
     MvCatalog.removeStored(spark, meta.name)
+    forgetDeletion(spark, meta)
     StagingCatalog.retireCompletedRefresh(spark, mvQual)
     onCatalogRemoved()
     OpenIvmInsightEvents.action(
@@ -18651,6 +18793,9 @@ case class DropMaterializedViewCommand(
   override def run(spark: SparkSession): Seq[Row] = {
     import MvCommandHelper._
 
+    // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
+    val published = MvCatalog.publishedName(spark, name)
+    if (published != name) return copy(name = published).run(spark)
     val viewName                              = metaName(name)
     var planned                               = Option.empty[StreamingTableManager.CascadePlan]
     def qualified(parts: Seq[String]): String = StreamingTableMetadata.qualifiedNameParts(spark, parts).mkString(".")
