@@ -104,6 +104,13 @@ abstract class OwnLogCleanupScenarios(slug: String) extends IvmParitySpecBase(sl
     }
 
   protected val aggregate = (src: String) => s"SELECT g, COUNT(*) AS n, SUM(v) AS s FROM $src GROUP BY g"
+
+  // The next refresh, a month later, runs in a new process that has verified no exact-text cut yet.
+  protected def newProcess(): Unit = {
+    val verified = ExactTextCdf.getClass.getDeclaredFields.filter(_.getName.endsWith("verified")).head
+    verified.setAccessible(true)
+    verified.get(ExactTextCdf).asInstanceOf[java.util.Set[_]].clear()
+  }
 }
 
 /** Every commit after the last refresh remains. They prove the table still holds its rows, so refresh stays
@@ -116,6 +123,7 @@ class OwnLogCleanupSpec extends OwnLogCleanupScenarios("own-log-cleanup") {
     sql(s"INSERT INTO $src VALUES (5,'a',50)")
     refreshed(views)
     views.foreach { case (mv, _) => month(mv, gone = false) }
+    newProcess()
     sql(s"INSERT INTO $src VALUES (6,'b',60)")
     refreshed(views)
     sql(s"INSERT INTO $src VALUES (7,'a',70)")
@@ -150,6 +158,7 @@ class OwnLogCleanupSpec extends OwnLogCleanupScenarios("own-log-cleanup") {
     sql(s"INSERT INTO $src VALUES (5,'a',50)")
     refreshed(views)
     views.foreach { case (mv, _) => month(mv, gone = false) }
+    newProcess()
     refreshed(views, "no_pending_deltas")
     sql(s"INSERT INTO $src VALUES (6,'b',60)")
     sql("INSERT INTO olc_join_dim VALUES ('b','B')")
@@ -165,6 +174,17 @@ class OwnLogCleanupSpec extends OwnLogCleanupScenarios("own-log-cleanup") {
     create(parent, aggregate(src))
     create(child, s"SELECT g, s FROM $parent WHERE s > 30", strict = true)
     survive(src, Seq(parent -> aggregate(src), child -> s"SELECT g, s FROM (${aggregate(src)}) p WHERE s > 30"))
+  }
+
+  it("keeps exact-text relation-local views incremental after log cleanup removed their last refresh's commit") {
+    val src   = source("olc_local")
+    val local = s"FROM $src WITH ('changeFeedMode'='cdf','skipChangeCommits'='false')"
+    val views = Seq(
+      "olc_local_proj" -> s"SELECT id, g, v FROM $src",
+      "olc_local_rn"   -> s"SELECT id, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM $src"
+    )
+    views.foreach { case (mv, query) => create(mv, query.replace(s"FROM $src", local), strict = mv.endsWith("_rn")) }
+    survive(src, views)
   }
 }
 

@@ -498,15 +498,18 @@ private[commands] object DeltaInputRefresh {
     lazy val committed = validate(meta.properties(Property), legacyExact)()
     if (winner.nonEmpty || program.proofQuery.nonEmpty || windowSources.nonEmpty)
       require(committed.versions == positions, "Delta input cursor differs from the committed cut")
+    // The recorded rows, read at the head when proven maintenance kept them there: log cleanup may have removed
+    // the recorded version's commit (#315).
+    lazy val stored = MvStateLag.readVersion(meta, snapshot)
     lazy val proveWindowBaseline: Unit =
       if (proveWindow) {
-        ClockedCdf.verifyBaseline(spark, DeltaInputs.expanded(query), previous, committed, snapshot, meta.lastVersion)
+        ClockedCdf.verifyBaseline(spark, DeltaInputs.expanded(query), previous, committed, snapshot, stored)
         priorWindow.remember(meta.lastVersion)
       }
     lazy val proveExact: Unit =
       if (legacyExact && program.proofQuery.isEmpty) {
         requireStrictReads()
-        ClockedCdf.verifyBaseline(spark, DeltaInputs.expanded(query), previous, committed, snapshot, meta.lastVersion)
+        ClockedCdf.verifyBaseline(spark, DeltaInputs.expanded(query), previous, committed, snapshot, stored)
       }
     val base = snapshot.version
     val staged =
@@ -531,7 +534,7 @@ private[commands] object DeltaInputRefresh {
       ) {
         require(committed.versions == positions, "Delta input cursor differs from the committed cut")
         val cut = new ExactTextCdf.Cut(meta, pinned)
-        cut.verify(spark, query, meta.lastVersion, positions)
+        cut.verify(spark, query, stored, positions)
         Some(cut)
       } else None
     val exactOutput = exact.nonEmpty || windowSources.nonEmpty || unprovenTarget && exactText
@@ -740,7 +743,7 @@ private[commands] object DeltaInputRefresh {
     // A complete snapshot rebuild replaces the old baseline; other cuts still prove it.
     if (!cut.recoveryReason.exists(Set("delta_input_history_rebuilt", StateLag))) {
       program.proofQuery.foreach { original =>
-        ClockedCdf.verifyBaseline(spark, original, previous, committed, snapshot, meta.lastVersion)
+        ClockedCdf.verifyBaseline(spark, original, previous, committed, snapshot, stored)
       }
       proveWindowBaseline
     }
