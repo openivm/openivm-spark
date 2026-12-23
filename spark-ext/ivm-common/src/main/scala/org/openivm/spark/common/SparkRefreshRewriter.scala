@@ -444,19 +444,24 @@ object SparkRefreshRewriter {
     * decide a match. Returns None for any other pair, or when the insert reads the
     * target without a pinned version.
     *
-    * Delete markers are distinct and the delete clause is conditional, so Delta
-    * refuses the MERGE before writing when one target row matches several markers,
-    * as a row of a FULL OUTER JOIN can through its two keys. An unconditional delete
-    * would be accepted, and with the change data feed on Delta then drops duplicate
-    * deletes by row indexes that an inserted row can share with a copied one, losing
-    * one of them. The caller then runs the delete and the insert as two statements.
+    * Each target row must match one delete marker at most. With the change data
+    * feed on, Delta accepts several matches for an unconditional delete and then
+    * drops duplicate deletes by row indexes that an inserted row can share with a
+    * copied one, losing one of them. Markers are distinct, so an ON clause that
+    * equates each marker key with a target column matches a row once. Any other
+    * clause, such as a FULL OUTER JOIN's two keys, takes its markers from the rows
+    * the delete removes: the distinct values of the target columns it reads, at
+    * `pinnedTarget`, the table's version before the MERGE. The delete clause is
+    * conditional, so Delta refuses, before writing, a MERGE that still matches a
+    * row twice, and the caller then runs the delete and the insert as two statements.
     */
   private[spark] def fuseKeyedReplacement(
       deleteSql: String,
       insertSql: String,
       targets: Seq[String],
       targetColumns: Seq[String],
-      resolver: Resolver
+      resolver: Resolver,
+      pinnedTarget: Option[String] = None
   ): Option[KeyedReplacement] = {
     val delete = mergeParts(stripExecutionMarker(deleteSql)).getOrElse(return None)
     if (!targets.contains(delete.target) || !delete.clauses.matches("(?is)WHEN\\s+MATCHED\\s+THEN\\s+DELETE"))
@@ -551,8 +556,6 @@ object SparkRefreshRewriter {
           Seq.empty[String]
         )
     }
-    val generated = Seq(marker) ++ keys.indices.map(key)
-    if (sourceNames.exists(c => generated.exists(resolver(c, _)))) return None
     // A read of the target's current state would see the delete in one plan and not in the other.
     val readsTarget = targets.exists { target =>
       val pinned = "(?!\\s+(?:VERSION|TIMESTAMP)\\s+AS\\s+OF\\b)"
@@ -561,27 +564,10 @@ object SparkRefreshRewriter {
         .nonEmpty
     }
     if (readsTarget) return None
-    // Program text is joined, never margin-stripped: a body line may begin with `||`.
-    val source = Seq(
-      s"SELECT ${(selected ++ keys.indices.map(i => s"NULL AS ${key(i)}")).mkString(", ")}, false AS $marker",
-      s"FROM $insertFrom",
-      "UNION ALL",
-      s"SELECT DISTINCT ${(selected.map(_ => "NULL") ++ keys.map(k => s"$deleteRows.$k")).mkString(", ")}, true",
-      s"FROM ${delete.source} $deleteRows"
-    ).mkString("\n")
     val d = delete.sourceAlias
-    val sql = Seq(
-      s"MERGE INTO ${delete.target} AS ${delete.targetAlias}",
-      "USING (",
-      source,
-      s") AS $d",
-      s"ON $d.$marker AND ($condition)",
-      s"WHEN MATCHED AND $d.$marker THEN DELETE",
-      s"WHEN NOT MATCHED AND NOT $d.$marker THEN",
-      s"  INSERT (${insertColumns.mkString(", ")}) VALUES (${values.mkString(", ")})"
-    ).mkString("\n")
+    val v = delete.targetAlias
     val targetReferences = (
-      s"(?i)((?<![\\w$$.`])${java.util.regex.Pattern.quote(delete.targetAlias)}\\s*\\.\\s*$SqlColumnIdentifier)|" +
+      s"(?i)((?<![\\w$$.`])${java.util.regex.Pattern.quote(v)}\\s*\\.\\s*($SqlColumnIdentifier))|" +
         s"$SqlDelimitedIdentifier|'(?:''|[^'])*+'"
     ).r
     val nullTarget = targetReferences.replaceAllIn(
@@ -589,7 +575,73 @@ object SparkRefreshRewriter {
       m => java.util.regex.Matcher.quoteReplacement(if (m.group(1) == null) m.matched else "NULL")
     )
     if (nullTarget == delete.condition) return None
-    Some(KeyedReplacement(sql, source, s"SELECT 1 FROM ${delete.source} $d WHERE $nullTarget LIMIT 1"))
+    val stored = targetReferences
+      .findAllMatchIn(delete.condition)
+      .flatMap(m => Option(m.group(2)))
+      .foldLeft(Vector.empty[String]) { (found, column) =>
+        if (found.exists(c => resolver(stripBackticks(c), stripBackticks(column)))) found else found :+ column
+      }
+    val equality = {
+      val (s, t) = (java.util.regex.Pattern.quote(d), java.util.regex.Pattern.quote(v))
+      val column = s"$t\\s*\\.\\s*$SqlColumnIdentifier"
+      (s"(?is)^\\(*\\s*(?:$s\\s*\\.\\s*($SqlColumnIdentifier)\\s*(?:<=>|=)\\s*$column|" +
+        s"$column\\s*(?:<=>|=)\\s*$s\\s*\\.\\s*($SqlColumnIdentifier))\\s*\\)*$$").r
+    }
+    val conjuncts = topLevelConjuncts(delete.condition)
+    val pinned = conjuncts.flatMap(c => equality.findFirstMatchIn(c).map(m => Option(m.group(1)).getOrElse(m.group(2))))
+    val keyed = pinned.size == conjuncts.size &&
+      keys.forall(k => pinned.exists(p => resolver(stripBackticks(p), stripBackticks(k))))
+    val fromRows   = pinnedTarget.filterNot(_ => keyed)
+    val markerKeys = fromRows.fold(keys.size)(_ => stored.size)
+    val generated  = Seq(marker) ++ (0 until markerKeys).map(key)
+    if (sourceNames.exists(c => generated.exists(resolver(c, _)))) return None
+    val (markers, on, nullMarkers) = fromRows match {
+      case Some(table) =>
+        val rows =
+          s"(SELECT ${stored.mkString(", ")} FROM $table) $v LEFT SEMI JOIN ${delete.source} $d ON ${delete.condition}"
+        (
+          s"SELECT DISTINCT ${(selected.map(_ => "NULL") ++ stored.map(c => s"$v.$c")).mkString(", ")}, true\nFROM $rows",
+          stored.indices.map(i => s"$v.${stored(i)} <=> $d.${key(i)}").mkString(" AND "),
+          s"SELECT 1 FROM $rows WHERE ${stored.map(c => s"$v.$c IS NULL").mkString(" AND ")} LIMIT 1"
+        )
+      case None =>
+        (
+          s"SELECT DISTINCT ${(selected.map(_ => "NULL") ++ keys.map(k => s"$deleteRows.$k")).mkString(", ")}, true\n" +
+            s"FROM ${delete.source} $deleteRows",
+          condition,
+          s"SELECT 1 FROM ${delete.source} $d WHERE $nullTarget LIMIT 1"
+        )
+    }
+    // Program text is joined, never margin-stripped: a body line may begin with `||`.
+    val source = Seq(
+      s"SELECT ${(selected ++ (0 until markerKeys).map(i => s"NULL AS ${key(i)}")).mkString(", ")}, false AS $marker",
+      s"FROM $insertFrom",
+      "UNION ALL",
+      markers
+    ).mkString("\n")
+    val sql = Seq(
+      s"MERGE INTO ${delete.target} AS $v",
+      "USING (",
+      source,
+      s") AS $d",
+      s"ON $d.$marker AND ($on)",
+      s"WHEN MATCHED AND $d.$marker THEN DELETE",
+      s"WHEN NOT MATCHED AND NOT $d.$marker THEN",
+      s"  INSERT (${insertColumns.mkString(", ")}) VALUES (${values.mkString(", ")})"
+    ).mkString("\n")
+    Some(KeyedReplacement(sql, source, nullMarkers))
+  }
+
+  private def topLevelConjuncts(condition: String): Seq[String] = {
+    val parts = Vector.newBuilder[String]
+    var from  = 0
+    var at    = findTopLevelSqlKeyword(condition, from, condition.length, "AND")
+    while (at.isDefined) {
+      parts += condition.substring(from, at.get).trim
+      from = at.get + 3
+      at = findTopLevelSqlKeyword(condition, from, condition.length, "AND")
+    }
+    (parts += condition.substring(from).trim).result()
   }
 
   /** Delta refused a MERGE because a target row matched more than one source row, which it checks before writing. */

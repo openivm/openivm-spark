@@ -12992,20 +12992,28 @@ case class RefreshMaterializedViewCommand(
             // With deletion vectors Delta re-tests the ON clause on NULL-padded rows: a
             // delete marker that holds against a target row of NULLs then reaches no
             // clause, which Delta 4 rejects. Only such a MERGE is written copy-on-write.
+            // Markers read from the rows a delete removes use the version this MERGE replaces.
             def keyedReplacement(
                 delete: String,
                 insert: String,
                 scratch: String => String = identity
-            ): Option[(String, Map[String, String])] =
-              SparkRefreshRewriter
-                .fuseKeyedReplacement(
-                  delete,
-                  insert,
-                  Seq(sqlIdent(mergeTargetId), s"delta.${quoteCol(meta.location)}"),
-                  spark.table(sqlIdent(mergeTargetId)).columns.toSeq,
-                  spark.sessionState.conf.resolver
-                )
-                .filter(fused => Try(spark.sql(scratch(fused.source))).isSuccess)
+            ): Option[(String, Map[String, String])] = {
+              def fuse(pinned: Option[String]) =
+                SparkRefreshRewriter
+                  .fuseKeyedReplacement(
+                    delete,
+                    insert,
+                    Seq(sqlIdent(mergeTargetId), s"delta.${quoteCol(meta.location)}"),
+                    spark.table(sqlIdent(mergeTargetId)).columns.toSeq,
+                    spark.sessionState.conf.resolver,
+                    pinned
+                  )
+                  .filter(fused => Try(spark.sql(scratch(fused.source))).isSuccess)
+              Try(
+                s"delta.${quoteCol(meta.location)} VERSION AS OF ${DeltaTableVersion.requireLatest(spark, meta.location)}"
+              ).toOption
+                .flatMap(pinned => fuse(Some(pinned)))
+                .orElse(fuse(None))
                 .map { fused =>
                   val nullMarker = Try(spark.sql(scratch(fused.nullMarkers)).head(1).nonEmpty).getOrElse(true)
                   scratch(fused.sql) -> (
@@ -13013,6 +13021,7 @@ case class RefreshMaterializedViewCommand(
                     else Map.empty[String, String]
                   )
                 }
+            }
             // Delta refuses the MERGE, before writing, when a target row matches more than one
             // delete marker. The delete and the insert then run as two statements.
             def appliedKeyedReplacement(stmtIdx: Int)(merge: => Unit): Boolean =

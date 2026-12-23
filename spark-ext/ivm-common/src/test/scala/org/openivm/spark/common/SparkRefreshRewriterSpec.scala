@@ -1530,6 +1530,29 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       Seq(group, listed, relation).foreach(f => new SparkSqlParser().parsePlan(f.sql))
     }
 
+    it("takes the markers from the deleted rows' keys when one row could match two of them") {
+      val outer = delete.replace(
+        "ON d.openivm_left_key  <=>  v.openivm_left_key",
+        "ON d._k <=> v.openivm_left_key OR d._k <=> v.`openivm_right_key`"
+      )
+      val pinned = s"delta.`$path` VERSION AS OF 7"
+      def rows(d: String) =
+        SparkRefreshRewriter.fuseKeyedReplacement(d, insert, targets, columns, caseInsensitiveResolution, Some(pinned))
+      val fused = rows(outer).get
+      fused.sql should include(
+        "SELECT DISTINCT NULL, NULL, NULL, v.openivm_left_key, v.`openivm_right_key`, true\n" +
+          s"FROM (SELECT openivm_left_key, `openivm_right_key` FROM $pinned) v LEFT SEMI JOIN (\n"
+      )
+      fused.sql should include(") d ON d._k <=> v.openivm_left_key OR d._k <=> v.`openivm_right_key`\n) AS d\n")
+      fused.sql should include(
+        "ON d.__openivm_apply_delete AND (v.openivm_left_key <=> d.__openivm_delete_key_0 AND " +
+          "v.`openivm_right_key` <=> d.__openivm_delete_key_1)"
+      )
+      fused.nullMarkers should endWith("WHERE v.openivm_left_key IS NULL AND v.`openivm_right_key` IS NULL LIMIT 1")
+      Seq(fused.sql, fused.source, fused.nullMarkers).foreach(new SparkSqlParser().parsePlan(_))
+      rows(delete).map(_.sql) shouldBe fuse(delete, insert).map(_.sql)
+    }
+
     it("refuses a pair whose single MERGE could differ from the two statements") {
       fuse(delete.replace("WHEN MATCHED THEN DELETE", "WHEN MATCHED THEN UPDATE SET *"), insert) shouldBe None
       fuse(delete, insert.replace(s"delta.`$path`", "`other`")) shouldBe None

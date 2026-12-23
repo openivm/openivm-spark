@@ -474,12 +474,15 @@ refresh, never between (#331). The bag program uses
 the outer-join key replacement, uses `SparkRefreshRewriter.fuseKeyedReplacement`.
 Delete markers carry the keys the delete's `ON` clause reads, and insert rows
 never match. A pair whose insert reads the live target keeps both statements.
-The markers are distinct and the delete clause is conditional, so Delta refuses
-the `MERGE` before writing when one stored row matches several markers, as a
-`FULL OUTER JOIN` row can through its two keys. Delta would accept an
-unconditional delete there, and with the change data feed on it drops duplicate
-deletes by row indexes that an inserted row can share with a copied one. Such a
-refresh runs its delete and its insert as two statements.
+Each stored row matches one marker at most: with the change data feed on, Delta
+accepts several matches for an unconditional delete and drops duplicate deletes
+by row indexes that an inserted row can share with a copied one. The markers are
+distinct, so an `ON` clause that equates each key with a column matches a row
+once. Any other clause, such as a `FULL OUTER JOIN`'s two keys, takes its
+markers from the stored rows the delete removes, read at the table's version
+before the refresh. The delete clause is conditional, so Delta refuses, before
+writing, a `MERGE` that still matches a row twice, and that refresh runs its
+delete and its insert as two statements.
 
 An `AGGREGATE_GROUP` or `AGGREGATE_HAVING` refresh that recomputes its affected
 groups publishes one `MERGE` as well (#331). The recompute program's delete and
