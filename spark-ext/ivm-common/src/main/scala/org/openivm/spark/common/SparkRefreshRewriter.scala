@@ -866,10 +866,16 @@ object SparkRefreshRewriter {
   private[spark] final case class AtomicGroupApply(
       sql: String,
       recompute: String,
-      keys: Seq[String]
+      keys: Seq[String],
+      // The distinct affected keys the MERGE reads.
+      affected: String
   )
 
-  /** Match the native min/max group's delete and upsert on the same affected key set. */
+  /** Match the native recompute program's keyed delete of the view delta's distinct keys and its upsert from
+    * `openivm_recompute_<v>`, scoped by the same keys. The MERGE that replaces both deletes the groups the recompute
+    * lacks, updates the ones it keeps in place and inserts its new ones. The caller proves the recomputed rows unique
+    * on the keys and that they do not read the target.
+    */
   private[spark] def atomicGroupApply(
       recompute: String,
       delete: String,
@@ -929,7 +935,7 @@ object SparkRefreshRewriter {
                  |WHEN MATCHED THEN UPDATE SET $updates
                  |WHEN NOT MATCHED AND d.$marker IS NOT NULL THEN INSERT (${columns.mkString(", ")}) VALUES ($values)
                  |""".stripMargin
-    Some(AtomicGroupApply(sql, name, keys))
+    Some(AtomicGroupApply(sql, name, keys, affected))
   }
 
   /** Recognize the native three-statement left-join replacement program. */

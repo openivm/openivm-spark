@@ -37,6 +37,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Filter,
   Generate,
   GlobalLimit,
+  InsertIntoStatement,
   Join,
   LocalLimit,
   LogicalPlan,
@@ -14127,19 +14128,26 @@ case class RefreshMaterializedViewCommand(
                     spark.table(sqlIdent(mergeTargetId)).columns.toSeq
                   )
                 else None
+              // The native affected-groups programs delete every affected group, then write the
+              // recomputed groups in a second statement. Readers between the two commits see those
+              // groups missing (#331). Both writes run as one MERGE over the pre-apply table: the
+              // recompute program's upsert updates kept groups in place, and the snapshot program's
+              // insert becomes a keyed replacement. The refresh types this covers are chosen here.
+              val fuseAggregateWrites =
+                (meta.refreshType == RefreshTypeCode.AggregateGroup ||
+                  meta.refreshType == RefreshTypeCode.AggregateHaving) &&
+                  preparedSourceAdvance.isEmpty && signedGroupApply.isEmpty
               val atomicAggregateApply =
-                if (
-                  meta.refreshType == RefreshTypeCode.AggregateGroup && propagation.requiresDmlInterception &&
-                  preparedSourceAdvance.isEmpty &&
-                  spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.atomicGroupRecompute.enabled", false)
-                ) {
+                if (fuseAggregateWrites) {
                   rewrittenSql
                     .sliding(3)
                     .zipWithIndex
                     .flatMap {
                       case (Seq(recompute, delete, upsert), start) =>
+                        // With a consumer, the native affected keys move to their own input path.
+                        val affectedPath = rewritten.aggregateInputPath.getOrElse(viewDeltaPath)
                         SparkRefreshRewriter
-                          .atomicGroupApply(recompute, delete, upsert, mergeTargetId, viewDeltaPath)
+                          .atomicGroupApply(recompute, delete, upsert, mergeTargetId, affectedPath)
                           .map(plan => (start + 1) -> plan)
                       case _ => None
                     }
@@ -15228,12 +15236,44 @@ case class RefreshMaterializedViewCommand(
                       case _                        => false
                     }
 
+                  lazy val target = deltaDataPath(spark.sessionState.newHadoopConf(), meta.location)
                   val atomicApply = atomicAggregateApply.filter(_._1 == idx).map(_._2).filter { candidate =>
-                    val current = spark.table(quoteCol(candidate.recompute)).queryExecution.optimizedPlan
-                    val keys    = current.output.filter(a => candidate.keys.contains(a.name))
-                    keys.size == candidate.keys.size && keys.forall(a => CdfNetChangeGrouping.lossless(a.dataType)) &&
-                    current.distinctKeys.exists(_.forall(key => keys.exists(_.semanticEquals(key))))
+                    val execution = spark.table(quoteCol(candidate.recompute)).queryExecution
+                    val current   = execution.optimizedPlan
+                    val keys      = current.output.filter(a => candidate.keys.contains(a.name))
+                    val rejection =
+                      if (
+                        keys.size != candidate.keys.size || !keys.forall(a => CdfNetChangeGrouping.lossless(a.dataType))
+                      ) Some("group_key_schema")
+                      else if (!current.distinctKeys.exists(_.forall(key => keys.exists(_.semanticEquals(key)))))
+                        Some("group_key_not_unique")
+                      // The native upsert read these rows after its delete; one MERGE reads them before.
+                      else if (readDeltaPaths(execution.analyzed).forall(_.contains(target)))
+                        Some("replacement_reads_target")
+                      else None
+                    rejection.foreach(r => profile.appendStep("atomic_group_apply_eligibility", s"rejected=$r", 0L))
+                    rejection.isEmpty
                   }
+                  // A consumed aggregate's snapshot program deletes its affected groups and then inserts their
+                  // recomputed rows, which must not read the target that delete changed.
+                  lazy val aggregateReplacement =
+                    if (
+                      fuseAggregateWrites && atomicApply.isEmpty && !atomicAggregateApplied.contains(idx) &&
+                      sql.trim.toUpperCase(java.util.Locale.ROOT).endsWith("WHEN MATCHED THEN DELETE")
+                    )
+                      rewritten.statements
+                        .lift(idx + 1)
+                        .map(SparkRefreshRewriter.stripExecutionMarker)
+                        .filter { insert =>
+                          Try(spark.sessionState.sqlParser.parsePlan(insert)).toOption.exists {
+                            case write: InsertIntoStatement =>
+                              readDeltaPaths(spark.sessionState.executePlan(write.query).analyzed)
+                                .exists(paths => !paths.contains(target))
+                            case _ => false
+                          }
+                        }
+                        .flatMap(keyedReplacement(sql, _))
+                    else None
 
                   if (cdfAppendWinners.exists(_.deleteIdxs.contains(idx))) {
                     // Deferred: the stored winners are read before any target write, and a
@@ -15320,8 +15360,33 @@ case class RefreshMaterializedViewCommand(
                   } else if (appliedCountCleanup && atomicCountMerge.exists(_._1 + 1 == idx)) {
                     logSkippedStmt(idx, "empty_group_delete_folded")
                   } else if (atomicApply.isDefined) {
+                    val plan     = atomicApply.get
+                    val schema   = spark.table(sqlIdent(mergeTargetId)).schema
+                    val resolver = spark.sessionState.conf.resolver
+                    // The same null-padded re-test can match a changed group whose keys are all NULL and that
+                    // the target does not hold. Only a batch that changes such a group rewrites the touched files.
+                    val copyOnWrite =
+                      if (
+                        plan.keys.forall(key => schema.find(f => resolver(f.name, key)).forall(_.nullable)) &&
+                        executeSqlRowsAt(
+                          s"SELECT 1 FROM (${plan.affected}) a WHERE ${plan.keys.map(k => s"a.$k IS NULL").mkString(" AND ")} LIMIT 1",
+                          idx
+                        ).nonEmpty
+                      ) Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
+                      else Map.empty[String, String]
                     withPlanTimeBroadcastDisabled {
-                      executeSqlAt(atomicApply.get.sql, idx, sourceDispatchRule = "atomic-group-recompute-apply@1")
+                      withSessionConf(spark, copyOnWrite) {
+                        executeSqlAt(plan.sql, idx, sourceDispatchRule = "atomic-group-recompute-apply@1")
+                      }
+                    }
+                    atomicAggregateApplied = Some(idx + 1)
+                    profile.appendStep("atomic_group_apply_eligibility", "eligible", 0L)
+                  } else if (aggregateReplacement.isDefined) {
+                    val (merge, conf) = aggregateReplacement.get
+                    withPlanTimeBroadcastDisabled {
+                      withSessionConf(spark, conf) {
+                        executeSqlAt(merge, idx, sourceDispatchRule = "keyed-replacement@1")
+                      }
                     }
                     atomicAggregateApplied = Some(idx + 1)
                   } else if (keyedMaxBy.exists(_.currentIndex == idx)) {

@@ -1006,6 +1006,25 @@ MIN/MAX grouped aggregates use the `AGGREGATE_GROUP` affected-groups path
 AGGREGATE_GROUP or SIMPLE_PROJECTION path (`JoinsSpec`). MV-over-MV chains are
 supported at depth ≤ 2 (`ChainedSpec`); depth > 2 is out of scope.
 
+When an `AGGREGATE_GROUP` or `AGGREGATE_HAVING` refresh recomputes its affected
+groups, it applies them to the view's table in one `MERGE`: a group that no
+longer exists is deleted, a remaining group is replaced and a new group is
+inserted, all in one commit. Every committed version of the table therefore holds
+every group, so a reader of any version, such as the SQL analytics endpoint or a
+Direct Lake model framed at it, never sees affected groups missing. In the
+table's change feed a remaining group appears as update images, or, for a view
+with a consumer whose program inserts the recomputed groups, as a deleted and an
+inserted row; both net to the same change. When a refresh changes a group whose
+keys are all NULL, that `MERGE` rewrites the files it touches instead of writing
+deletion vectors. The recompute program keeps its separate delete and upsert, and
+the refresh profile records `atomic_group_apply_eligibility`, when a key is not
+boolean, integral, decimal, string, binary, date or timestamp
+(`rejected=group_key_schema`), when Spark cannot prove the key unique in the
+recomputed groups (`rejected=group_key_not_unique`), or when the recomputed
+groups read the view's own table (`rejected=replacement_reads_target`). The
+snapshot program keeps its separate delete and insert when the inserted rows read
+the view's own table. See `AtomicGroupPublishSpec`.
+
 For single-source `GROUP BY` with non-distinct `COUNT` and `SUM`, a normal
 STRICT CDF refresh folds empty-group cleanup into the signed aggregate `MERGE`
 when it recognizes the native upsert and can verify the `COUNT(*)` alias or

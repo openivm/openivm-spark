@@ -475,6 +475,14 @@ the outer-join key replacement, uses `SparkRefreshRewriter.fuseKeyedReplacement`
 Delete markers carry the keys the delete's `ON` clause reads, and insert rows
 never match. A pair whose insert reads the live target keeps both statements.
 
+An `AGGREGATE_GROUP` or `AGGREGATE_HAVING` refresh that recomputes its affected
+groups publishes one `MERGE` as well (#331). The recompute program's delete and
+upsert become `SparkRefreshRewriter.atomicGroupApply`, which updates kept groups
+in place once Spark proves the recomputed rows unique on the group keys. The
+snapshot program a consumed aggregate compiles to, a delete-only merge and an
+insert from `openivm_new_<view>`, uses `fuseKeyedReplacement`. Refresh chooses
+these refresh types; neither helper reads them.
+
 ### 9.5 InsertAssembler
 
 **Source locations**
