@@ -13,12 +13,13 @@ import org.apache.spark.sql.{AnalysisException, Row, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTableType}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
-import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.openivm.spark.common.{
   CdfWatermarkCatalog,
   ChangeWatermark,
   CreateCatalogPublicationAdmission,
   CreatePublicationLedger,
+  DeltaCommitClassifier,
   DeltaSourcePolicy,
   DeltaTableVersion,
   MvCatalog,
@@ -40,8 +41,10 @@ private[spark] final class SimulatedReplaceCrash extends RuntimeException("simul
   *
   * The same definition (query tokens, layout, user properties, sources and
   * output schema) only transitions the refresh policy, through exactly the
-  * `ALTER MATERIALIZED VIEW ... SET REFRESH POLICY` path. Any other definition
-  * is built completely at fresh physical paths by the CREATE path. Only after
+  * `ALTER MATERIALIZED VIEW ... SET REFRESH POLICY` path, while the view's own
+  * Delta table keeps the columns its last refresh recorded. No refresh writes a
+  * table whose columns changed, so that view and any other definition are built
+  * completely at fresh physical paths by the CREATE path. Only after
   * the new data is committed do we journal the current registrations. Detach
   * them before publishing metadata and register the new relations only after
   * publication. Each generation journals its own desired registrations, so a
@@ -111,7 +114,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
               if (cmd.refreshPolicy != live.refreshPolicy || !sameDefinition(spark, cmd, live))
                 reject(cmd.name, "a Delta subscription requires an explicit lifecycle change")
               Some(cmd.copy(orReplace = false, ifNotExists = true))
-            case Some(live) if sameDefinition(spark, cmd, live) =>
+            case Some(live) if sameDefinition(spark, cmd, live) && changedOwnTable(spark, live).isEmpty =>
               val held = upstream.get
               if (
                 resolveUpstreamMvDependencyLockKeys(spark, cmd.name)._1 != held ||
@@ -140,12 +143,17 @@ private[spark] object MaterializedViewReplacement extends Logging {
 
   /** Admits a redefinition of `meta`, rejecting every view whose state the swap cannot restore. */
   def admit(spark: SparkSession, name: TableIdentifier, meta: MvMetadata, lockedPath: Option[String]): MvMetadata = {
+    // A view whose own table changed its columns cannot refresh either, so its refusal names what recovers it.
+    lazy val recovery = changedOwnTable(spark, meta).fold("") { head =>
+      s", and its own Delta table changed columns after version ${meta.lastVersion}, which its last refresh " +
+        s"recorded: ${DeltaInputRefresh.recovery(spark, sqlIdent(name), meta, head)}"
+    }
     def require(ok: => Boolean, reason: String): Unit =
       if (
         !(try ok
         catch { case NonFatal(_) => false })
       )
-        reject(name, reason)
+        reject(name, reason + recovery)
     val props = meta.properties
     require(!props.contains(JournalKey), "an earlier replacement has not been recovered")
     require(
@@ -166,7 +174,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
       "its data moved while the replacement acquired its locks"
     )
     require(
-      StreamingTableManager.resolveMaterializedCascadeDescendants(spark, meta).isEmpty && !hasReader(spark, meta),
+      !readBy(spark, meta),
       "other materialized views or streaming tables read it"
     )
     val registered = if (meta.usesBackingDataTable) dataTableId(name) else name
@@ -177,6 +185,10 @@ private[spark] object MaterializedViewReplacement extends Logging {
     )
     meta
   }
+
+  /** Whether a materialized view or a streaming table reads `meta`'s Delta table. */
+  private[commands] def readBy(spark: SparkSession, meta: MvMetadata): Boolean =
+    StreamingTableManager.resolveMaterializedCascadeDescendants(spark, meta).nonEmpty || hasReader(spark, meta)
 
   /** Whether another view reads `meta`'s Delta table: through an entry of its direct dependency map, or through
     * what any of its sources resolves to now, which follows catalog aliases and SQL views repointed after that view
@@ -644,6 +656,18 @@ private[spark] object MaterializedViewReplacement extends Logging {
           .map(f => f.name -> f.dataType.catalogString) &&
         samePhysicalSources(spark, meta, analyzed)
     } catch { case NonFatal(_) => false }
+
+  /** The latest snapshot of the view's own Delta table when its columns, without their comments, changed after the
+    * version its last refresh recorded, as ALTER TABLE ... ADD COLUMNS does (#330). Every refresh refuses such a table
+    * with target_contract_changed, so restating the same definition rebuilds the view. History that no longer shows
+    * the recorded version proves no change.
+    */
+  private def changedOwnTable(spark: SparkSession, meta: MvMetadata): Option[Snapshot] =
+    Try(DeltaTableVersion.requireSnapshot(spark, meta.location)).toOption.filter { head =>
+      meta.lastVersion >= 0L && head.version > meta.lastVersion &&
+      Try(DeltaCommitClassifier.stateAt(head.deltaLog, meta.lastVersion, head)).toOption.flatten
+        .exists(DeltaInputRefresh.columnsChanged(_, head))
+    }
 
   /** Whether the view's rows can still follow each source from the version the view last consumed: the source is still
     * the Delta table the view recorded (same data path and table ID), and every source column the definition reads

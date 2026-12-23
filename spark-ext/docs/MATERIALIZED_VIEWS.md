@@ -676,8 +676,8 @@ consumers read that feed. Enable it again; the next refresh treats the disabled
 range as `state_lag`. A change of the table's columns, such as `ALTER TABLE ...
 ADD COLUMNS`, is refused under every policy with `target_contract_changed`,
 because a rebuild writes only the subscription's columns. The error names a
-`RESTORE TABLE` back to the recorded version, which keeps the subscription, or
-`DROP MATERIALIZED VIEW` and `CREATE`.
+`RESTORE TABLE` back to the recorded version, which keeps the subscription,
+where that recovers it, and `DROP MATERIALIZED VIEW` and `CREATE`.
 
 ### Opt-in STRICT correctness repair
 
@@ -913,6 +913,14 @@ registration:
   though the schemas match. Columns the query does not read are not compared.
   Views that pin source snapshots, and views in intercept mode, compare schemas
   only.
+
+The same definition is still rebuilt as a redefinition when the columns of the
+view's own Delta table changed after the version its last refresh recorded, as
+`ALTER TABLE ... ADD COLUMNS` does: no refresh writes such a table again
+(`target_contract_changed`). Other commits to that table, such as `OPTIMIZE` or
+a column comment, keep the restatement in place. A view that cannot be
+redefined, such as one another view reads, refuses with the recovery a refresh
+names.
 
 Any other definition is a redefinition. The new definition is built completely
 at fresh physical paths, so it gets a new location and Delta table identity.

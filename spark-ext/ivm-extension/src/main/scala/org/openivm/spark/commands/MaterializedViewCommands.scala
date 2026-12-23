@@ -1440,7 +1440,8 @@ private[commands] object MvStateLag {
           restored > meta.lastVersion && DeltaInputRefresh.provesMaintenance(log, restored, head)
         }
       // A refresh writes only the columns its definition produces, so it refuses a table whose columns changed.
-      if (DeltaInputRefresh.columnsChanged(base, head)) throw DeltaInputRefresh.changedTarget(name.toString, meta, head)
+      if (DeltaInputRefresh.columnsChanged(base, head))
+        throw DeltaInputRefresh.changedTarget(spark, name.toString, meta, head)
       require(
         DeltaInputRefresh.compatibleTarget(base, head) && (maintained || rolledBack),
         s"Unproven target maintenance for $name from ${meta.lastVersion} to ${head.version}"

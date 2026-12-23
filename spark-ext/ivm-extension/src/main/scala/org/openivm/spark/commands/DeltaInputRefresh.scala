@@ -191,23 +191,64 @@ private[commands] object DeltaInputRefresh {
   private[commands] def columnsChanged(before: Snapshot, after: Snapshot): Boolean =
     SourceColumns.withoutComments(before.metadata.schema) != SourceColumns.withoutComments(after.metadata.schema)
 
+  /** The recovery a refusal of `view` names. A RESTORE TABLE back to the version its last refresh recorded keeps the
+    * view incremental only while Delta still holds that version, with columns `holds` accepts, the table's current
+    * column-mapping mode and a protocol a refresh accepts after it, and nothing reads the view: RESTORE never
+    * downgrades a protocol, Delta cannot take a table back out of column mapping, and a reader of the view's change
+    * feed cannot read across the change. DROP and CREATE always rebuild the view, and DROP also drops its readers.
+    *
+    * @param view  the view, as its errors name it
+    * @param meta  the view's recorded state
+    * @param head  the latest snapshot of its own table
+    * @param holds whether a refresh writes a table with these columns
+    */
+  private[commands] def recovery(
+      spark: SparkSession,
+      view: String,
+      meta: MvMetadata,
+      head: Snapshot,
+      holds: StructType => Boolean = _ => true
+  ): String = {
+    val read = scala.util.Try(MaterializedViewReplacement.readBy(spark, meta)).getOrElse(true)
+    val restorable = !read &&
+      scala.util
+        .Try(DeltaCommitClassifier.stateAt(head.deltaLog, meta.lastVersion, head))
+        .toOption
+        .flatten
+        .exists { state =>
+          holds(state.metadata.schema) && state.metadata.columnMappingMode == head.metadata.columnMappingMode &&
+          compatibleProtocol(state.protocol, head.protocol)
+        }
+    if (read)
+      s"DROP MATERIALIZED VIEW $view, which also drops the views and streaming tables that read it, and CREATE " +
+        "them again"
+    else if (restorable)
+      s"RESTORE TABLE delta.`${meta.location}` TO VERSION AS OF ${meta.lastVersion} keeps the view incremental, " +
+        s"or DROP MATERIALIZED VIEW $view and CREATE it again"
+    else s"DROP MATERIALIZED VIEW $view and CREATE it again"
+  }
+
   /** The refusal of a refresh whose view's own table changed its columns after the version its last refresh recorded,
-    * as ALTER TABLE ... ADD COLUMNS does. A refresh writes only the columns its definition produces, so no policy
-    * rebuilds the table in place: a RESTORE back to the recorded version keeps the view incremental, and DROP and
-    * CREATE rebuild it.
+    * as ALTER TABLE ... ADD COLUMNS or column mapping does. A refresh writes only the columns its definition produces,
+    * so no policy rebuilds the table in place: a RESTORE back to the recorded version keeps the view incremental
+    * where it can, and DROP and CREATE rebuild it.
     *
     * @param view the view, as its errors name it
     * @param meta the view's recorded state
     * @param head the latest snapshot of its own table
     */
-  private[commands] def changedTarget(view: String, meta: MvMetadata, head: Snapshot): UnprovenTarget =
+  private[commands] def changedTarget(
+      spark: SparkSession,
+      view: String,
+      meta: MvMetadata,
+      head: Snapshot
+  ): UnprovenTarget =
     new UnprovenTarget(
       "target_contract_changed",
       s"Materialized view $view cannot refresh: ${unprovenCommit(head.deltaLog, meta.lastVersion, head)} changed the " +
         s"columns of its own Delta table after version ${meta.lastVersion}, which its last refresh recorded, and a " +
-        s"refresh writes only the columns its definition produces. RESTORE TABLE delta.`${meta.location}` TO VERSION " +
-        s"AS OF ${meta.lastVersion} keeps the view incremental, or DROP MATERIALIZED VIEW $view and CREATE it again. " +
-        "No source cursor or target rows were advanced."
+        s"refresh writes only the columns its definition produces. ${recovery(spark, view, meta, head)}. No source cursor " +
+        "or target rows were advanced."
     )
 
   /** The refusal of a refresh of `view` whose own table no longer holds exactly the columns, in order, that the
@@ -248,17 +289,7 @@ private[commands] object DeltaInputRefresh {
           .map(dataType => s"`${field.name}` is ${field.dataType.sql} where the refresh writes ${dataType.sql}")
       }
       val changes = added.map(c => s"added `$c`") ++ removed.map(c => s"removed `$c`") ++ retyped
-      val restorable =
-        scala.util
-          .Try(DeltaCommitClassifier.stateAt(head.deltaLog, meta.lastVersion, head))
-          .toOption
-          .flatten
-          .exists(state => holds(state.metadata.schema))
-      val remedy =
-        if (restorable)
-          s"RESTORE TABLE delta.`${meta.location}` TO VERSION AS OF ${meta.lastVersion} keeps the view incremental, " +
-            s"or DROP MATERIALIZED VIEW $view and CREATE it again"
-        else s"DROP MATERIALIZED VIEW $view and CREATE it again"
+      val remedy  = recovery(spark, view, meta, head, holds)
       Some(
         new UnprovenTarget(
           "target_contract_changed",
@@ -547,7 +578,7 @@ private[commands] object DeltaInputRefresh {
     val planned   = program.plan.frozen.output.map(a => a.name -> a.dataType)
     // Columns changed on the view's own table after its last refresh, by ALTER TABLE ... ADD COLUMNS for example.
     if (sameTable && columns != planned && snapshot.version > meta.lastVersion)
-      throw changedTarget(view, meta, snapshot)
+      throw changedTarget(spark, view, meta, snapshot)
     require(
       sameTable &&
         snapshot.metadata.configuration

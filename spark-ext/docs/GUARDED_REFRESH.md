@@ -139,7 +139,16 @@ before the refresh writes, with `target_contract_changed`: a refresh writes
 only the columns its definition produces. The error names the version and its
 change, and the recovery: `RESTORE TABLE` back to the version the view
 recorded, which keeps it incremental, or `DROP MATERIALIZED VIEW` and
-`CREATE`. For a view without a backing table, `SET REFRESH POLICY FULL`
+`CREATE`. It names `RESTORE` only while Delta still holds that version with
+the table's column-mapping mode and a protocol the view accepts, and no other
+view or streaming table reads the view: `RESTORE` never downgrades a protocol,
+cannot undo column mapping such as `delta.columnMapping.mode` set to `name`,
+and leaves readers unable to read the view's change feed across the change.
+For a view with readers it names `DROP MATERIALIZED VIEW`, which also drops
+them, and `CREATE`. A `CREATE OR REPLACE` that restates the definition also
+rebuilds a view without readers; one with readers refuses before it writes and
+names the same recovery. For a view without a backing table,
+`SET REFRESH POLICY FULL`
 refuses the same way before it changes anything; a view with one rebuilds its
 backing table. A refresh also compares the table's columns with the ones it
 writes, by name as Spark resolves them, so a view whose recorded version
