@@ -730,19 +730,51 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
       files <= 1 || files > Int.MaxValue || scans.exists(_._1 < 0L) ||
       scans.map(s => BigInt(s._1)).sum > conf.filesMaxPartitionBytes
     ) return rows
-    belowCompactionThreshold(rows, meta, files.toInt, checkTargetSize = false)(observe)
+    belowCompactionThreshold(rows, meta, files.toInt, checkTargetSize = false) { (writers, limit) =>
+      mergeLightScans(rows, limit).getOrElse(rows.coalesce(writers) -> writers)
+    }(observe)
   } catch { case NonFatal(_) => rows }
 
-  // A covered grid expands *after* the shuffle. Keep all reducers and cap
-  // only the final writers, using the previous grid's stored size as a hint.
-  def forCoveredGrid(rows: DataFrame, meta: MvMetadata)(observe: Int => Unit): DataFrame = {
-    val reducers = rows.sparkSession.sessionState.conf.numShufflePartitions
-    belowCompactionThreshold(rows, meta, reducers, checkTargetSize = true)(observe)
+  // COALESCE merges neighbors without weighing them. Beside a source with many
+  // tiny files it puts several files of a dense input into one task, and that
+  // task sets the duration of the whole write. Keep the files of the densest
+  // source apart and merge the others, up to about the bytes of one such file.
+  private def mergeLightScans(rows: DataFrame, limit: Int): Option[(DataFrame, Int)] = {
+    val plan    = rows.queryExecution.analyzed
+    val scans   = plan.collectLeaves().flatMap(leaf => scanSize(leaf).filter(_._2 > 0L).map(leaf -> _))
+    val densest = scans.foldLeft(1.0) { case (most, (_, (bytes, files))) => most.max(bytes.toDouble / files) }
+    def tasks(merged: Long): Seq[Long] = scans.map { case (_, (bytes, files)) =>
+      files.min(math.ceil((files.toDouble / merged).max(bytes / densest)).toLong)
+    }
+    // Merge as few files per task as the limit allows.
+    (2L to scans.map(_._2._2).max).iterator.map(tasks).find(_.sum <= limit).map { counts =>
+      val light = scans.zip(counts).collect { case ((leaf, (_, files)), n) if n < files => leaf -> n.toInt }
+      val packed = plan.transformUp { case l: LogicalRelation =>
+        light.collectFirst { case (leaf, n) if leaf eq l => Repartition(n, shuffle = false, l) }.getOrElse(l)
+      }
+      // Spark may still split a large file, so bound the total as well.
+      StreamingDatasetAccess.ofRows(rows.sparkSession, packed).coalesce(limit) -> counts.sum.toInt
+    }
   }
 
+  // A covered grid expands *after* the shuffle, where AQE would already have
+  // merged its reducers. Spread the compact rows over the writers. Without AQE
+  // keep all reducers and cap only the final writers. The previous grid's
+  // stored size is a hint for the new one.
+  def forCoveredGrid(rows: DataFrame, meta: MvMetadata)(observe: Int => Unit): DataFrame = {
+    val conf = rows.sparkSession.sessionState.conf
+    belowCompactionThreshold(rows, meta, conf.numShufflePartitions, checkTargetSize = true) { (writers, _) =>
+      val adaptive = conf.adaptiveExecutionEnabled && conf.coalesceShufflePartitionsEnabled
+      val spread   = if (adaptive) CumulativeGridJoin.spread(rows, writers) else None
+      spread.getOrElse(rows.coalesce(writers)) -> writers
+    }(observe)
+  }
+
+  // `shrink` gets the usual writer budget and the most files that do not
+  // trigger a compaction, and returns its rows with the writers they need.
   private def belowCompactionThreshold(rows: DataFrame, meta: MvMetadata, partitions: Int, checkTargetSize: Boolean)(
-      observe: Int => Unit
-  ): DataFrame = try {
+      shrink: (Int, Int) => (DataFrame, Int)
+  )(observe: Int => Unit): DataFrame = try {
     val spark = rows.sparkSession
     val conf  = spark.sessionState.conf
     if (!spark.sparkContext.isLocal || rows.isStreaming || partitions <= 1) return rows
@@ -757,8 +789,8 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
       !compact.exists(_.equalsIgnoreCase("true")) ||
       (checkTargetSize && target.sizeInBytes > conf.filesMaxPartitionBytes)
     ) return rows
-    val result = rows.coalesce(writers)
-    observe(writers)
+    val (result, tasks) = shrink(writers, conf.getConf(DeltaSQLConf.DELTA_AUTO_COMPACT_MIN_NUM_FILES) - 1)
+    observe(tasks)
     result
   } catch { case NonFatal(_) => rows }
 

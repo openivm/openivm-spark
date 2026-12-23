@@ -38,6 +38,42 @@ class CompactCdfWriteSpec extends IvmParitySpecBase("compact-cdf-write") with Cd
     session.conf.get("spark.sql.shuffle.partitions") shouldBe "8"
   }
 
+  it("merges the light inputs of a tagged union before it merges files of a dense one") {
+    sql("CREATE TABLE dense_cells(tag STRING, id BIGINT) USING DELTA")
+    sql("CREATE TABLE light_cells(tag STRING, id BIGINT) USING DELTA")
+    sql("INSERT INTO dense_cells SELECT 'grid', id FROM range(0, 40000, 1, 4)")
+    sql("INSERT INTO light_cells SELECT 'light', id FROM range(0, 8, 1, 8)")
+    val q = "SELECT * FROM light_cells UNION ALL SELECT * FROM dense_cells"
+    sql(s"CREATE MATERIALIZED VIEW packed_cells AS $q")
+    val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier("packed_cells")).get
+    val inputs =
+      Seq("light_cells", "dense_cells").map(name => DeltaTableVersion.deltaLogOption(spark, name).get.update())
+    inputs.map(_.numOfFiles) shouldBe Seq(8L, 4L)
+    val session = spark.newSession()
+    session.conf.set("spark.sql.shuffle.partitions", "8")
+    session.conf.set("spark.databricks.delta.autoCompact.enabled", "true")
+    // Scan every file in its own task, as with many cores.
+    session.conf.set("spark.sql.files.minPartitionNum", "32")
+    val union = session.sql(q)
+    // The reported writers, and the rows of each task that would really run.
+    def packed(threshold: Int): (Int, Seq[Int]) = {
+      session.conf.set("spark.databricks.delta.autoCompact.minNumFiles", threshold.toString)
+      var writers = 0
+      val output  = CompactCdfWrite.forTaggedUnion(union, meta)(n => writers = n)
+      output.exceptAll(union).take(1) shouldBe empty
+      union.exceptAll(output).take(1) shouldBe empty
+      writers -> output.rdd.mapPartitions(rows => Iterator(rows.size)).collect().toSeq
+    }
+    val dense = Seq.fill(4)(10000)
+    packed(13) shouldBe (0 -> (Seq.fill(8)(1) ++ dense))
+    if (inputs.forall(_.checksumOpt.isDefined)) {
+      packed(12) shouldBe (8 -> (Seq.fill(4)(2) ++ dense))
+      packed(6) shouldBe (5  -> (8 +: dense))
+      // The dense files alone use up this limit, so the plain cap applies.
+      packed(5) shouldBe (4 -> Seq(3, 3, 10002, 30000))
+    }
+  }
+
   it("coalesces a bounded UNION before exact duplicate elimination on key repairs only") {
     sql("CREATE TABLE dup_a(k INT, tag STRING) USING DELTA")
     sql("CREATE TABLE dup_b(k INT, tag STRING) USING DELTA")

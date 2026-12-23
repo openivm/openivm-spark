@@ -2,7 +2,7 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.catalyst.expressions.XxHash64
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, Window}
-import org.openivm.spark.common.{MvCatalog, RefreshProfileCatalog}
+import org.openivm.spark.common.{DeltaTableVersion, MvCatalog, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class CumulativeGridCdfSpec extends IvmParitySpecBase("cumulative-grid") with CdfMode {
@@ -82,6 +82,15 @@ class CumulativeGridCdfSpec extends IvmParitySpecBase("cumulative-grid") with Cd
     restricted.exceptAll(guarded).take(1) shouldBe empty
     rewritten.rows.exceptAll(rows).take(1) shouldBe empty
     rows.exceptAll(rewritten.rows).take(1) shouldBe empty
+    // Moving compact rows before the expansion fixes the number of writers, whatever their size.
+    for ((input, grid) <- Seq(aliased -> initial, restricted -> guarded)) {
+      val spread = CumulativeGridJoin.spread(grid, 5).getOrElse(fail(grid.queryExecution.analyzed.toString))
+      spread.schema shouldBe grid.schema
+      spread.rdd.getNumPartitions shouldBe 5
+      spread.exceptAll(input).take(1) shouldBe empty
+      input.exceptAll(spread).take(1) shouldBe empty
+    }
+    CumulativeGridJoin.spread(restricted, 5) shouldBe None
     val scope    = "xxhash64(k,z) = xxhash64('a','u')"
     val selected = CumulativeGridJoin.restrictInputs(rewritten.rows.where(scope))
     val windows  = selected.queryExecution.optimizedPlan.collect { case w: Window => w }
@@ -126,6 +135,8 @@ class CumulativeGridCdfSpec extends IvmParitySpecBase("cumulative-grid") with Cd
     sql("DELETE FROM grid_h WHERE k='b'")
     sql("UPDATE grid_f SET tag='new' WHERE k='a' AND z='u'")
     sql("INSERT INTO grid_f VALUES ('c','u',1,'empty')")
+    // Enough groups for every writer of the covered refresh below.
+    sql("INSERT INTO grid_f SELECT concat('k',id),'u',CAST(id % 3 AS INT)+1,'many' FROM range(60)")
     refreshMv("grid_edges")
     refreshMv("grid_hours")
     check()
@@ -148,6 +159,10 @@ class CumulativeGridCdfSpec extends IvmParitySpecBase("cumulative-grid") with Cd
     } finally previous.foreach { case (k, v) => v.fold(spark.conf.unset(k))(x => spark.conf.set(k, x)) }
     covered shouldBe 1
     RefreshProfileCatalog.scanAll(spark).count(_.stepName == "grid_compact_writers") shouldBe 1
+    // AQE merges these few shuffled bytes into one reducer, but the budget is four writers.
+    // Read the overwrite's own commit: Delta may compact a table's first eligible commit.
+    val log = DeltaTableVersion.deltaLogOption(spark, mvDataLocation("curve")).get
+    log.getSnapshotAt(start + 1).numOfFiles shouldBe 4L
     assertMvCorrect("curve", query)
     val changes = spark.read
       .format("delta")

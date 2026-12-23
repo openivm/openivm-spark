@@ -1,10 +1,28 @@
 package org.openivm.spark.commands
 
-import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshProfileCatalog}
+import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class ClockedUnionPartitionCdfSpec extends IvmParitySpecBase("union-clock") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.ProfileRefreshKey -> "true")
+
+  private def timedUnion(fixed: String, timed: String): String =
+    s"""WITH live AS (
+       | SELECT cast('a' AS STRING) tag, id, CAST(current_timestamp() AS TIMESTAMP) ts FROM $timed
+       |)
+       |SELECT tag,id,ts FROM (
+       | SELECT * FROM $fixed
+       | UNION ALL SELECT * FROM live
+       |)""".stripMargin
+
+  private def refreshAndCheck(view: String, query: String): Unit = {
+    refreshMv(view)
+    val meta    = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+    val instant = java.time.Instant.parse(meta.properties(ClockedCdf.Property).takeWhile(_ != '|'))
+    val micros  = org.apache.spark.sql.catalyst.util.DateTimeUtils.instantToMicros(instant)
+    assertMvCorrect(view, query.replace("current_timestamp()", s"timestamp_micros($micros)"))
+    meta.properties.contains(ForwardedClock.Property) shouldBe false
+  }
 
   it("finds changed window partitions across UNION ALL arms through both sides of each lookup") {
     sql("CREATE TABLE counts_a (d INT, k INT) USING DELTA")
@@ -52,23 +70,9 @@ class ClockedUnionPartitionCdfSpec extends IvmParitySpecBase("union-clock") with
     sql("INSERT INTO timed_arm VALUES (1), (2)")
     sql("""INSERT INTO fixed_arm VALUES
           | ('a',4,TIMESTAMP '2000-01-01'),('b',5,NULL),('a',4,TIMESTAMP '2000-01-01'),(NULL,6,NULL)""".stripMargin)
-    val sqlText = """WITH live AS (
-                    | SELECT cast('a' AS STRING) tag, id, CAST(current_timestamp() AS TIMESTAMP) ts FROM timed_arm
-                    |)
-                    |SELECT tag,id,ts FROM (
-                    | SELECT * FROM fixed_arm
-                    | UNION ALL SELECT * FROM live
-                    |)""".stripMargin
+    val sqlText = timedUnion(fixed = "fixed_arm", timed = "timed_arm")
     sql(s"CREATE MATERIALIZED VIEW timed_union REFRESH POLICY INCREMENTAL STRICT AS $sqlText")
-    val name = spark.sessionState.sqlParser.parseTableIdentifier("timed_union")
-    def check(): Unit = {
-      refreshMv("timed_union")
-      val meta    = MvCatalog.lookup(spark, name).get
-      val instant = java.time.Instant.parse(meta.properties(ClockedCdf.Property).takeWhile(_ != '|'))
-      val micros  = org.apache.spark.sql.catalyst.util.DateTimeUtils.instantToMicros(instant)
-      assertMvCorrect("timed_union", sqlText.replace("current_timestamp()", s"timestamp_micros($micros)"))
-      meta.properties.contains(ForwardedClock.Property) shouldBe false
-    }
+    def check(): Unit = refreshAndCheck("timed_union", sqlText)
     compactAndVacuum(s"delta.`${mvDataLocation("timed_union")}`")
     val start = mvDataVersion("timed_union")
     check()
@@ -102,5 +106,43 @@ class ClockedUnionPartitionCdfSpec extends IvmParitySpecBase("union-clock") with
       Seq("default.timed_arm", "default.fixed_arm"),
       java.time.Instant.now()
     ) shouldBe None
+  }
+
+  it("rewrites a dense clocked arm file by file without triggering a compaction") {
+    sql("CREATE TABLE dense_arm (id INT) USING DELTA")
+    sql("CREATE TABLE light_arm (tag STRING, id INT, ts TIMESTAMP) USING DELTA")
+    sql("INSERT INTO dense_arm SELECT CAST(id AS INT) FROM range(0, 40000, 1, 4)")
+    // One file per tag. Adding every tag again lets the refresh replace the whole target.
+    val tags = "INSERT INTO light_arm SELECT concat('t',id), CAST(id AS INT), NULL FROM range(0, 8, 1, 8)"
+    sql(tags)
+    val query = timedUnion(fixed = "light_arm", timed = "dense_arm")
+    // CREATE and REFRESH need the same SQL settings. Both also run Delta's compaction hook,
+    // which only counts files from a table's second commit onwards.
+    val settings = Map(
+      "spark.sql.shuffle.partitions"                   -> "8",
+      "spark.sql.files.minPartitionNum"                -> "32",
+      "spark.databricks.delta.autoCompact.enabled"     -> "true",
+      "spark.databricks.delta.autoCompact.minNumFiles" -> "12"
+    )
+    MvCommandHelper.withSessionConf(spark, settings) {
+      sql(s"CREATE MATERIALIZED VIEW dense_union REFRESH POLICY INCREMENTAL STRICT AS $query")
+    }
+    val start = mvDataVersion("dense_union")
+    sql(tags)
+    val measured = Seq("dense_arm", "light_arm").forall { name =>
+      DeltaTableVersion.deltaLogOption(spark, name).get.update().checksumOpt.isDefined
+    }
+    MvCommandHelper.withSessionConf(spark, settings) { refreshAndCheck("dense_union", query) }
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("dense_union"))
+    steps.count(_.stepName == "clocked_tag_all_matched") shouldBe 1
+    if (measured) {
+      mvDataVersion("dense_union") shouldBe start + 1
+      val files = sql(s"SELECT count(*) FROM delta.`${mvDataLocation("dense_union")}` GROUP BY input_file_name()")
+        .collect()
+        .map(_.getLong(0))
+      // One writer for each of the four dense files, and one for up to three of the sixteen tiny ones.
+      files.length shouldBe 10
+      files.max shouldBe 10000L
+    }
   }
 }

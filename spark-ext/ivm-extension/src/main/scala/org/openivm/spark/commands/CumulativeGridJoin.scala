@@ -97,6 +97,23 @@ private[commands] object CumulativeGridJoin extends PredicateHelper {
     case _ => selected
   }
 
+  /** AQE sizes the reducers of the last join by their shuffled bytes. It does
+    * not see the expansion above that join, so a few tasks would compute and
+    * write a dense grid, and every later scan would inherit their few files.
+    * Distribute the compact rows over the writers instead. Only row-local
+    * operators remain above the exchange, so the bag does not change.
+    */
+  def spread(grid: DataFrame, writers: Int): Option[DataFrame] = {
+    def push(node: LogicalPlan): Option[LogicalPlan] = node match {
+      case n @ (_: Project | _: Filter) => push(n.children.head).map(child => n.withNewChildren(Seq(child)))
+      case g @ Generate(_: Explode, _, _, _, _, join: Join) =>
+        val keys = join.left.output.filter(join.references.contains)
+        if (keys.isEmpty) None else Some(g.copy(child = RepartitionByExpression(keys, join, Some(writers))))
+      case _ => None
+    }
+    push(grid.queryExecution.analyzed).map(StreamingDatasetAccess.ofRows(grid.sparkSession, _))
+  }
+
   /** The grid sometimes starts with DISTINCT keys from the same fact scan
     * that consumes the curve. Every matching fact supplies exactly one
     * such tuple. Join the axis to those rows directly and retain the whole
