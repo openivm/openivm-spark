@@ -96,7 +96,9 @@ abstract class TargetMaintenanceScenarios extends IvmParitySpecBase("target-main
     spark.sql(s"ALTER TABLE delta.`${before.location}` ADD COLUMNS (extra INT)").collect()
     val end = mvDataVersion(mv)
     sql(s"INSERT INTO $src VALUES (1)")
-    intercept[IllegalArgumentException](refreshMv(mv)).getMessage should include("Unproven target maintenance")
+    val refused = intercept[DeltaInputRefresh.UnprovenTarget](refreshMv(mv))
+    refused.reason shouldBe "target_contract_changed"
+    refused.getMessage should include("added `extra`")
     meta shouldBe before
     mvDataVersion(mv) shouldBe end
     assertMvCorrect(mv, s"SELECT k,COUNT(*) AS n FROM $src VERSION AS OF 1 GROUP BY k")

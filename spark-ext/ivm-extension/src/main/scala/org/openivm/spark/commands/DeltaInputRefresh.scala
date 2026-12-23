@@ -18,6 +18,7 @@ import org.apache.spark.sql.delta.actions.{
   RemoveFile,
   SetTransaction
 }
+import org.apache.spark.sql.types.{DataType, StructType}
 import org.openivm.spark.analyzer.SourceChangeLedger
 import org.openivm.spark.common._
 
@@ -185,6 +186,89 @@ private[commands] object DeltaInputRefresh {
           s"version $version of its Delta table ($operation$detail)"
         }
         .getOrElse(s"the history of its Delta table after version $recorded, which cannot be read in full")
+
+  /** Whether the columns of a view's own table, without their comments, differ between two of its snapshots. */
+  private[commands] def columnsChanged(before: Snapshot, after: Snapshot): Boolean =
+    SourceColumns.withoutComments(before.metadata.schema) != SourceColumns.withoutComments(after.metadata.schema)
+
+  /** The refusal of a refresh whose view's own table changed its columns after the version its last refresh recorded,
+    * as ALTER TABLE ... ADD COLUMNS does. A refresh writes only the columns its definition produces, so no policy
+    * rebuilds the table in place: a RESTORE back to the recorded version keeps the view incremental, and DROP and
+    * CREATE rebuild it.
+    *
+    * @param view the view, as its errors name it
+    * @param meta the view's recorded state
+    * @param head the latest snapshot of its own table
+    */
+  private[commands] def changedTarget(view: String, meta: MvMetadata, head: Snapshot): UnprovenTarget =
+    new UnprovenTarget(
+      "target_contract_changed",
+      s"Materialized view $view cannot refresh: ${unprovenCommit(head.deltaLog, meta.lastVersion, head)} changed the " +
+        s"columns of its own Delta table after version ${meta.lastVersion}, which its last refresh recorded, and a " +
+        s"refresh writes only the columns its definition produces. RESTORE TABLE delta.`${meta.location}` TO VERSION " +
+        s"AS OF ${meta.lastVersion} keeps the view incremental, or DROP MATERIALIZED VIEW $view and CREATE it again. " +
+        "No source cursor or target rows were advanced."
+    )
+
+  /** The refusal of a refresh of `view` whose own table no longer holds exactly the columns, in order, that the
+    * refresh writes: each by name under the session's resolver, and by type where `expected` gives one. None while it
+    * holds them; a spelling Spark resolves to the same column is no change. A RESTORE recovers the table when the
+    * version the view recorded still holds them, and DROP and CREATE always does.
+    *
+    * @param view     the view, as its errors name it
+    * @param meta     the view's recorded state
+    * @param head     the latest snapshot of its own table
+    * @param expected each column the refresh writes, with its type when the refresh knows it
+    */
+  private[commands] def changedColumns(
+      spark: SparkSession,
+      view: String,
+      meta: MvMetadata,
+      head: Snapshot,
+      expected: Seq[(String, Option[DataType])]
+  ): Option[UnprovenTarget] = {
+    val resolver = spark.sessionState.conf.resolver
+    def sameType(a: DataType, b: DataType): Boolean =
+      if (spark.sessionState.conf.caseSensitiveAnalysis) DataType.equalsIgnoreNullability(a, b)
+      else DataType.equalsIgnoreCaseAndNullability(a, b)
+    def holds(schema: StructType): Boolean =
+      schema.size == expected.size && schema.fields.zip(expected).forall { case (field, (name, dataType)) =>
+        resolver(field.name, name) && dataType.forall(sameType(field.dataType, _))
+      }
+    val actual = head.metadata.schema
+    if (holds(actual)) None
+    else {
+      val added   = actual.fieldNames.toSeq.filterNot(a => expected.exists(e => resolver(a, e._1)))
+      val removed = expected.map(_._1).filterNot(e => actual.fieldNames.exists(resolver(_, e)))
+      val retyped = actual.fields.toSeq.flatMap { field =>
+        expected
+          .find(e => resolver(field.name, e._1))
+          .flatMap(_._2)
+          .filterNot(sameType(field.dataType, _))
+          .map(dataType => s"`${field.name}` is ${field.dataType.sql} where the refresh writes ${dataType.sql}")
+      }
+      val changes = added.map(c => s"added `$c`") ++ removed.map(c => s"removed `$c`") ++ retyped
+      val restorable =
+        scala.util
+          .Try(DeltaCommitClassifier.stateAt(head.deltaLog, meta.lastVersion, head))
+          .toOption
+          .flatten
+          .exists(state => holds(state.metadata.schema))
+      val remedy =
+        if (restorable)
+          s"RESTORE TABLE delta.`${meta.location}` TO VERSION AS OF ${meta.lastVersion} keeps the view incremental, " +
+            s"or DROP MATERIALIZED VIEW $view and CREATE it again"
+        else s"DROP MATERIALIZED VIEW $view and CREATE it again"
+      Some(
+        new UnprovenTarget(
+          "target_contract_changed",
+          s"Materialized view $view cannot refresh: the columns of its own Delta table no longer match the columns " +
+            s"the refresh writes (${if (changes.isEmpty) "reordered" else changes.mkString(", ")}), and a refresh " +
+            s"writes only the columns its definition produces. $remedy. No source cursor or target rows were advanced."
+        )
+      )
+    }
+  }
 
   private def autoRecovery(meta: MvMetadata, view: String): String =
     if (meta.refreshPolicy == RefreshPolicy.Auto) ""
@@ -454,19 +538,22 @@ private[commands] object DeltaInputRefresh {
           recordFingerprint(meta.name, meta.sourceSchemaFingerprint, fingerprint, properties)
       case drift => throw schemaDrift(drift)
     }
-    val program  = DeltaInputs.program(spark, meta.querySql, query, sources, Some(meta))
-    val target   = DeltaLog.forTable(spark, new Path(meta.location))
-    val snapshot = target.update()
-    val tableId  = snapshot.metadata.id
+    val program   = DeltaInputs.program(spark, meta.querySql, query, sources, Some(meta))
+    val target    = DeltaLog.forTable(spark, new Path(meta.location))
+    val snapshot  = target.update()
+    val tableId   = snapshot.metadata.id
+    val sameTable = meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(tableId)
+    val columns   = snapshot.metadata.schema.fields.map(f => f.name -> f.dataType).toSeq
+    val planned   = program.plan.frozen.output.map(a => a.name -> a.dataType)
+    // Columns changed on the view's own table after its last refresh, by ALTER TABLE ... ADD COLUMNS for example.
+    if (sameTable && columns != planned && snapshot.version > meta.lastVersion)
+      throw changedTarget(view, meta, snapshot)
     require(
-      meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(tableId) &&
+      sameTable &&
         snapshot.metadata.configuration
           .get(Property)
           .exists(saved => DeltaInputs.definition(Map(Property -> saved)) == DeltaInputs.definition(meta.properties)) &&
-        meta.refreshType == program.plan.refreshType &&
-        snapshot.metadata.schema.fields.map(f => f.name -> f.dataType).toSeq == program.plan.frozen.output.map(a =>
-          a.name -> a.dataType
-        ),
+        meta.refreshType == program.plan.refreshType && columns == planned,
       "Delta subscription target or maintenance plan changed"
     )
     // Consumers read the view's own change feed: a write without it would hide its rows from them.

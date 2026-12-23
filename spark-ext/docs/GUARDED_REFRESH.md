@@ -133,8 +133,19 @@ proven maintenance follow it. `AUTO` recomputes the view once and later
 refreshes stay incremental. `INCREMENTAL STRICT` refuses with `state_lag`,
 names the first unproven version and its change, and names the in-place
 rebuild: `ALTER MATERIALIZED VIEW ... SET REFRESH POLICY FULL`, then
-`SET REFRESH POLICY INCREMENTAL STRICT`. Other changes to the table's contract
-still fail before the refresh writes.
+`SET REFRESH POLICY INCREMENTAL STRICT`. A change of the table's columns, such
+as one that `ALTER TABLE ... ADD COLUMNS` added, fails under every policy
+before the refresh writes, with `target_contract_changed`: a refresh writes
+only the columns its definition produces. The error names the version and its
+change, and the recovery: `RESTORE TABLE` back to the version the view
+recorded, which keeps it incremental, or `DROP MATERIALIZED VIEW` and
+`CREATE`. For a view without a backing table, `SET REFRESH POLICY FULL`
+refuses the same way before it changes anything; a view with one rebuilds its
+backing table. A refresh also compares the table's columns with the ones it
+writes, by name as Spark resolves them, so a view whose recorded version
+already includes such a change refuses too and names `DROP MATERIALIZED VIEW`
+and `CREATE`. Other changes to the table's contract still fail before the
+refresh writes.
 
 An ahead cursor alone cannot certify a newer input version. A quiet
 promotion must prove that the intervening source history preserved the

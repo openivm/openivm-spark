@@ -12,7 +12,7 @@ import org.apache.spark.sql.delta.skipping.clustering.{ClusteredTableUtils, Clus
 import org.apache.spark.sql.delta.skipping.clustering.temp.ClusterBySpec
 import org.apache.spark.sql.delta.stats.SkippingEligibleDataType
 import org.apache.spark.sql.connector.expressions.Expressions
-import org.apache.spark.sql.types.{DataType, StructType}
+import org.apache.spark.sql.types.{DataType, StructField, StructType}
 import org.openivm.spark.common.{
   DeltaTableVersion,
   FeatureGate,
@@ -1012,10 +1012,24 @@ object StreamingTableMetadata {
       )
     val semantic       = Mapper.readTree(manifest.semanticJson)
     val expectedSchema = requiredText(semantic, "targetSchema", target.sqlIdentifier)
-    if (StreamingTableDefinition.targetSchemaSignature(snapshot.metadata.schema) != expectedSchema)
+    if (StreamingTableDefinition.targetSchemaSignature(snapshot.metadata.schema) != expectedSchema) {
+      // Columns of the target that the stored signature does not list, or lists with another type.
+      def listed(entry: String): Boolean = Seq("[", ",").exists(p => expectedSchema.contains(p + entry))
+      val fields                         = snapshot.metadata.schema.fields.toSeq
+      def named(f: StructField): Boolean = listed(Mapper.writeValueAsString(f.name) + ":")
+      def same(f: StructField): Boolean =
+        Seq(",", "]").exists(s => listed(s"${Mapper.writeValueAsString(f.name)}:${f.dataType.catalogString}$s"))
+      def quoted(names: Seq[String]) = names.map(name => s"`$name`").mkString(", ")
+      val changes = Seq(
+        "added"   -> fields.filterNot(named).map(_.name),
+        "changed" -> fields.filter(f => named(f) && !same(f)).map(_.name)
+      ).collect { case (kind, names) if names.nonEmpty => s"$kind ${quoted(names)}" }
       StreamingTableErrors.invalid(
-        s"Target ${target.sqlIdentifier} schema drifted from its stored streaming-table definition"
+        s"Target ${target.sqlIdentifier} schema drifted from its stored streaming-table definition" +
+          (if (changes.isEmpty) "" else changes.mkString(" (", "; ", ")")) +
+          s". DROP STREAMING TABLE ${target.sqlIdentifier} and CREATE it again to rebuild it from its sources"
       )
+    }
     val partitionNode = requiredNode(semantic, "partitionColumns", target.sqlIdentifier)
     if (!partitionNode.isArray)
       StreamingTableErrors.invalid(s"Stored partition definition for ${target.sqlIdentifier} is corrupt")

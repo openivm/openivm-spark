@@ -673,7 +673,11 @@ MATERIALIZED VIEW` and `CREATE` when a rebuild cannot reproduce the
 subscription, for example with `skipChangeCommits=true`. While the change feed
 of the view's own table is disabled, refresh refuses under every policy because
 consumers read that feed. Enable it again; the next refresh treats the disabled
-range as `state_lag`.
+range as `state_lag`. A change of the table's columns, such as `ALTER TABLE ...
+ADD COLUMNS`, is refused under every policy with `target_contract_changed`,
+because a rebuild writes only the subscription's columns. The error names a
+`RESTORE TABLE` back to the recorded version, which keeps the subscription, or
+`DROP MATERIALIZED VIEW` and `CREATE`.
 
 ### Opt-in STRICT correctness repair
 

@@ -1439,6 +1439,8 @@ private[commands] object MvStateLag {
         DeltaCommitClassifier.unchangedSuffixStart(log, meta.lastVersion, head.version).exists { restored =>
           restored > meta.lastVersion && DeltaInputRefresh.provesMaintenance(log, restored, head)
         }
+      // A refresh writes only the columns its definition produces, so it refuses a table whose columns changed.
+      if (DeltaInputRefresh.columnsChanged(base, head)) throw DeltaInputRefresh.changedTarget(name.toString, meta, head)
       require(
         DeltaInputRefresh.compatibleTarget(base, head) && (maintained || rolledBack),
         s"Unproven target maintenance for $name from ${meta.lastVersion} to ${head.version}"
@@ -10391,6 +10393,21 @@ case class RefreshMaterializedViewCommand(
               MvCommandHelper.fullRefreshReplaceWhereWriterLog(meta.location, fullRefreshSql)
             )
           )
+        // A recompute keeps the columns of a view's own table unless a backing table holds its rows, so a view whose
+        // table no longer has the columns the recompute writes refuses before the journal or any write below.
+        if (!meta.usesBackingDataTable)
+          DeltaInputRefresh
+            .changedColumns(
+              spark,
+              viewLabel,
+              meta,
+              DeltaTableVersion.requireSnapshot(spark, meta.location),
+              fullRefreshRows.schema.fields.toSeq.map(field => field.name -> Some(field.dataType))
+            )
+            .foreach { refusal =>
+              emitEnd("refresh_failed", meta.refreshTypeName, changeBatches.size)
+              throw refusal
+            }
         var stmtCounter     = 0
         var journalPath     = Option.empty[String]
         var rangeRebaseline = Option.empty[RangeAggregateState.Prepared]
@@ -10648,13 +10665,14 @@ case class RefreshMaterializedViewCommand(
                             val df = FixedDurationAdd(grouped)
                             if (df ne grouped) profile.appendStep("full_refresh_fixed_duration", "", 0L)
                             val writer = df.write.format("delta").mode("overwrite")
-                            val schemaChange = policyChange.nonEmpty &&
+                            // Only a backing table changes its columns. A view's own table holds the ones written
+                            // here, by name as Spark resolves them, which the check before the journal proved.
+                            val schemaChange = policyChange.nonEmpty && meta.usesBackingDataTable &&
                               !DataType.equalsIgnoreNullability(
                                 df.schema,
                                 spark.read.format("delta").load(meta.location).schema
                               )
                             if (schemaChange) {
-                              require(meta.usesBackingDataTable, s"Cannot change the public Delta schema of $viewLabel")
                               val target = DeltaLog.forTable(spark, new Path(meta.location)).update().metadata
                               require(
                                 target.partitionColumns.isEmpty && meta.clusterColumns.isEmpty &&
@@ -13569,6 +13587,21 @@ case class RefreshMaterializedViewCommand(
               }
             } else if (leadingProjectionDelta.isDefined) {
               projectionOutput = projectionTarget
+              // The bag INSERT writes its columns by position. A view whose own table no longer holds exactly those
+              // columns, as ALTER TABLE ... ADD COLUMNS leaves it, refuses before any statement here writes.
+              rewritten.statements.tail.view
+                .flatMap(SparkRefreshRewriter.simpleProjectionInsertColumns(_, mergeTargetId).toList)
+                .headOption
+                .flatMap { columns =>
+                  DeltaInputRefresh.changedColumns(
+                    spark,
+                    viewLabel,
+                    meta,
+                    refreshStartHeads.head(meta.location),
+                    columns.map(_ -> None)
+                  )
+                }
+                .foreach(refusal => throw refusal)
               // ── Scratch-CTAS fuse fast path ────────────────────────────────────
               //
               // openivm emits stmt[0] as `CREATE OR REPLACE TABLE delta.\`<path>\`
@@ -16133,6 +16166,11 @@ case class RefreshMaterializedViewCommand(
             // An unreadable refresh-start snapshot carries its own retry guidance.
             case refused: RefreshStartUnavailableException =>
               if (!preserveViewDeltaOnFailure) deletePathIfExists(viewDeltaPath)
+              emitEnd("incremental_failed", meta.refreshTypeName, changeBatches.size)
+              throw refused
+            // So does a target this refresh refused to write before writing it.
+            case refused: DeltaInputRefresh.UnprovenTarget =>
+              discardViewDelta(refused)
               emitEnd("incremental_failed", meta.refreshTypeName, changeBatches.size)
               throw refused
             case t: Throwable =>

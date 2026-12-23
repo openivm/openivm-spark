@@ -600,6 +600,18 @@ object SparkRefreshRewriter {
       .take(32)
       .exists(e => Option(e.getMessage).exists(_.contains("DELTA_MULTIPLE_SOURCE_ROW_MATCHING_TARGET_ROW_IN_MERGE")))
 
+  /** The columns, in order, that the bag INSERT of a SIMPLE_PROJECTION apply writes into `mvName` by position. */
+  private[spark] def simpleProjectionInsertColumns(insertSql: String, mvName: TableIdentifier): Option[Seq[String]] = {
+    val prefix = s"INSERT INTO ${backtickMvName(mvName)}\nSELECT "
+    val end    = insertSql.indexOf('\n', prefix.length)
+    if (!insertSql.startsWith(prefix) || end < 0) None
+    else {
+      val columns = splitTopLevelCsv(insertSql.substring(prefix.length, end)).map(_.trim)
+      if (columns.isEmpty || !columns.forall(c => c.length > 2 && c.startsWith("`") && c.endsWith("`"))) None
+      else Some(columns.map(c => c.substring(1, c.length - 1).replace("``", "`")))
+    }
+  }
+
   private[spark] val RunningWindowFallbackMarker = "/*OPENIVM_RUNNING_WINDOW_FALLBACK*/"
   private[spark] val RunningWindowSuffixMarker   = "/*OPENIVM_RUNNING_WINDOW_SUFFIX*/"
 
