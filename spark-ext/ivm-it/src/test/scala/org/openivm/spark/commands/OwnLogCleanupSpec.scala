@@ -186,6 +186,34 @@ class OwnLogCleanupSpec extends OwnLogCleanupScenarios("own-log-cleanup") {
     views.foreach { case (mv, query) => create(mv, query.replace(s"FROM $src", local), strict = mv.endsWith("_rn")) }
     survive(src, views)
   }
+
+  it("keeps a clocked text-window view incremental after log cleanup removed its last refresh's commit") {
+    sql("CREATE TABLE olc_clock_events (resource STRING, n INT, occurred TIMESTAMP, owner STRING) USING DELTA")
+    sql("INSERT INTO olc_clock_events VALUES ('r',1,TIMESTAMP '2024-01-01','x'), ('r',2,TIMESTAMP '2024-01-02','y')")
+    sql("CREATE TABLE olc_clock_tags (id STRING, tag STRING) USING DELTA")
+    sql("INSERT INTO olc_clock_tags VALUES ('x','A'), ('y','B')")
+    val mv = "olc_clock_mv"
+    val query =
+      """WITH cutoff AS (SELECT current_timestamp() ts),
+        |events AS (SELECT e.* FROM olc_clock_events e CROSS JOIN cutoff WHERE e.occurred <= cutoff.ts),
+        |states AS (SELECT *, lead(n) OVER (PARTITION BY resource ORDER BY n) AS following FROM events)
+        |SELECT coalesce(resource,'-') k, n, following, t.tag FROM states s
+        |LEFT JOIN (SELECT id, first(tag) tag FROM olc_clock_tags GROUP BY id) t ON s.owner=t.id""".stripMargin
+    create(mv, query, strict = true)
+    def clocked(): Unit = {
+      refresh(mv) shouldBe ("incremental_executed" -> "clocked_window_partition")
+      assertMvCorrect(mv, query)
+      meta(mv).lastVersion shouldBe mvDataVersion(mv)
+    }
+    sql("INSERT INTO olc_clock_events VALUES ('r',3,TIMESTAMP '2024-01-03','y')")
+    clocked()
+    month(mv, gone = false)
+    newProcess()
+    sql("INSERT INTO olc_clock_events VALUES ('s',4,TIMESTAMP '2024-01-04','x')")
+    clocked()
+    sql("UPDATE olc_clock_events SET n = 5 WHERE n = 1")
+    clocked()
+  }
 }
 
 /** Log cleanup also removed commits after the last refresh, or a remaining commit changed the table's rows. Nothing
