@@ -502,5 +502,37 @@ class DeltaSourceChangesSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
       publish(6, "Write", second.remove.json, file(3).json)
       intercept[IllegalStateException](plan(table, 5, 6, skip = true)).getMessage should include("Cannot classify")
     }
+
+    it("reads change ranges written before a column-mapped rename or add with their own schema (#320)") {
+      val table = "dsc_mapped_ranges"
+      spark.sql(s"""CREATE TABLE $table (id INT, note STRING) USING DELTA
+                   |TBLPROPERTIES ('delta.enableChangeDataFeed'='true', 'delta.columnMapping.mode'='name',
+                   |'delta.minReaderVersion'='2', 'delta.minWriterVersion'='5')""".stripMargin)
+      spark.sql(s"INSERT INTO $table VALUES (1, 'a')")
+      spark.sql(s"INSERT INTO $table VALUES (2, 'b')")
+      spark.sql(s"UPDATE $table SET note = 'b2' WHERE id = 2")
+      spark.sql(s"ALTER TABLE $table RENAME COLUMN note TO memo")
+      spark.sql(s"ALTER TABLE $table ADD COLUMNS (extra INT)")
+      spark.sql(s"INSERT INTO $table VALUES (3, 'c', 7)")
+      val source = log(table)
+      val changes = DeltaSourceChanges.plan(
+        source,
+        source.update().metadata.id,
+        1,
+        6,
+        "cdf",
+        skip = false,
+        managed = false,
+        readColumns = Some(Set("id"))
+      )
+      val expected = spark.sql(
+        """SELECT * FROM VALUES (2, 'b', CAST(NULL AS INT), 'insert', 2L), (2, 'b', NULL, 'update_preimage', 3L),
+          |(2, 'b2', NULL, 'update_postimage', 3L), (3, 'c', 7, 'insert', 6L) AS c(id, memo, extra, kind, ver)""".stripMargin
+      )
+      Seq(false, true).foreach { byteExact =>
+        val rows = changes.read(spark, byteExact).selectExpr("id", "memo", "extra", "_change_type", "_commit_version")
+        withClue(s"byteExact=$byteExact: ")(assertBag(rows, expected))
+      }
+    }
   }
 }

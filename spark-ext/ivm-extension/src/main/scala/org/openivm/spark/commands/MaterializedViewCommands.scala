@@ -1244,17 +1244,26 @@ private[commands] final class SourceIdentityRebindingException(message: String) 
 
 /** Committed MV data that the MV's recorded state does not describe.
   *
-  * @param liveVersion current Delta version of the MV's data table
+  * @param liveVersion        current Delta version of the MV's data table
+  * @param historyUnavailable whether log cleanup removed the history that proves it, rather than a commit after the
+  *                           recorded version changing it
   */
-private[commands] final case class MvStateLag(liveVersion: Long)
+private[commands] final case class MvStateLag(liveVersion: Long, historyUnavailable: Boolean = false) {
+  def reason: String = if (historyUnavailable) MvStateLag.HistoryUnavailable else "state_lag"
+}
 
 private[commands] object MvStateLag {
+
+  val HistoryUnavailable = "target_history_unavailable"
 
   /** Detect MV rows that differ from the version the MV's state records, as left by a refresh
     * that committed after the newest published state snapshot a restarted driver restored, by a
     * failed refresh that was not rolled back, or by a writer outside OpenIVM. Commits that change
     * no rows (OPTIMIZE, REORG PURGE, VACUUM, property changes) and rollbacks that RESTORE the recorded version
-    * are not a lag. Unreadable history counts as a lag, so the MV recomputes.
+    * are not a lag. A change feed that ALTER TABLE turned off on the MV's table, even if turned on again, is a lag
+    * unless a RESTORE back to the recorded version and only proven maintenance follow it. Unreadable history counts
+    * as a lag, so the MV recomputes. So does history that log cleanup removed, unless every commit after the recorded
+    * version remains and proves its rows (#315).
     *
     * @param spark active session
     * @param meta  the MV's recorded state
@@ -1263,13 +1272,44 @@ private[commands] object MvStateLag {
   def detect(spark: SparkSession, meta: MvMetadata, target: Snapshot): Option[MvStateLag] = {
     MaterializedViewLifecycle.requireRegisteredGeneration(spark, meta.name, meta, target)
     val live = target.version
-    val lagging =
-      live != meta.lastVersion && (
-        live < meta.lastVersion || meta.lastVersion < 0L ||
-          (try !DeltaCommitClassifier.rowsUnchangedSince(spark, meta.location, meta.lastVersion)
-          catch { case NonFatal(_) => true })
-      )
-    if (lagging) Some(MvStateLag(live)) else None
+    if (live == meta.lastVersion) None
+    else if (live < meta.lastVersion || meta.lastVersion < 0L) Some(MvStateLag(live))
+    else
+      try {
+        val log = target.deltaLog
+        if (DeltaCommitClassifier.rowsUnchangedSince(spark, meta.location, meta.lastVersion)) {
+          DeltaCommitClassifier.stateAt(log, meta.lastVersion, target) match {
+            case None => Some(MvStateLag(live, historyUnavailable = true))
+            case Some(recorded) if changeFeedInterrupted(meta, target, recorded) => Some(MvStateLag(live))
+            case Some(_)                                                         => None
+          }
+        } else
+          Some(MvStateLag(live, DeltaCommitClassifier.cleanedHistoryUnchanged(log, meta.lastVersion, live)))
+      } catch { case NonFatal(_) => Some(MvStateLag(live)) }
+  }
+
+  // A SET or UNSET TBLPROPERTIES after the recorded version changed the change feed of the MV's table, and no RESTORE
+  // back to that version made the rest of its history proven maintenance. `recorded` has the recorded version's
+  // state, even after log cleanup removed its commit. Other contract changes fail before writing.
+  private def changeFeedInterrupted(meta: MvMetadata, target: Snapshot, recorded: Snapshot): Boolean = {
+    def enabled(metadata: org.apache.spark.sql.delta.actions.Metadata): Boolean =
+      metadata.configuration.get("delta.enableChangeDataFeed").exists(_.trim.equalsIgnoreCase("true"))
+    val log  = target.deltaLog
+    val feed = enabled(recorded.metadata)
+    try
+      log
+        .getChanges(meta.lastVersion + 1L, failOnDataLoss = true)
+        .takeWhile(_._1 <= target.version)
+        .exists { case (_, actions) =>
+          actions.exists {
+            case info: CommitInfo => Set("SET TBLPROPERTIES", "UNSET TBLPROPERTIES")(info.operation)
+            case _                => false
+          } && actions.exists {
+            case metadata: org.apache.spark.sql.delta.actions.Metadata => enabled(metadata) != feed
+            case _                                                     => false
+          }
+        } && !scala.util.Try(DeltaInputRefresh.continuous(log, meta.lastVersion, target)).getOrElse(false)
+    catch { case NonFatal(_) => false }
   }
 
   /** The live target version when the target's rows may differ from those of the version the MV's state records. Only
@@ -1380,10 +1420,18 @@ private[commands] object MvStateLag {
         meta.lastVersion >= 0L && head.version > meta.lastVersion && (id.exists(_.nonEmpty) || allowMissingId),
         s"Missing target baseline for $name"
       )
-      val log  = head.deltaLog
-      val base = log.getSnapshotAt(meta.lastVersion)
+      val log = head.deltaLog
+      // Log cleanup can remove the recorded version's commit while every later commit remains (#315).
+      val base = DeltaCommitClassifier
+        .stateAt(log, meta.lastVersion, head)
+        .getOrElse(
+          throw new IllegalStateException(
+            s"Unproven target maintenance for $name from ${meta.lastVersion} to ${head.version}: log cleanup " +
+              "removed the history after its last refresh"
+          )
+        )
       lazy val maintained =
-        DeltaInputRefresh.provesTargetInterval(log, meta.lastVersion, head.version, None, Some(base))
+        DeltaInputRefresh.provesInterval(log, meta.lastVersion, head.version, None, Some(base))
       // An exact rollback permits both a quiet refresh and a projection read at the
       // original pin. Only uninterrupted maintenance can advance that pin.
       def rolledBack: Boolean =
@@ -1391,8 +1439,7 @@ private[commands] object MvStateLag {
           restored > meta.lastVersion && DeltaInputRefresh.provesMaintenance(log, restored, head)
         }
       require(
-        base.version == meta.lastVersion && DeltaInputRefresh
-          .compatibleTarget(base, head) && (maintained || rolledBack),
+        DeltaInputRefresh.compatibleTarget(base, head) && (maintained || rolledBack),
         s"Unproven target maintenance for $name from ${meta.lastVersion} to ${head.version}"
       )
       val owner     = MaterializedViewLifecycle.liveOwnership(spark, name, meta)
@@ -4008,6 +4055,78 @@ private[commands] object MvCommandHelper {
     if (spark.sessionState.conf.caseSensitiveAnalysis) qualified else qualified.toLowerCase(java.util.Locale.ROOT)
   }
 
+  /** The catalog entry `name` resolves to now, as the catalog reports it: its catalog, namespace and table. A managed
+    * lakehouse (Fabric) reports every entry under an internal database, an encoding of workspace, lakehouse and schema.
+    * A view records its sources under that database, while the catalog row of a materialized view keeps the schema it
+    * was published in, such as `dbo`, and both names resolve to the same entry. None when `name` resolves to no entry.
+    */
+  private[commands] def catalogEntry(spark: SparkSession, name: String): Option[Seq[String]] = {
+    def parts(id: TableIdentifier): Seq[String] = {
+      val qualified = MvCatalog.qualifiedName(spark, id)
+      qualified.catalog.toSeq ++ qualified.database.toSeq :+ qualified.table
+    }
+    def entry(plan: LogicalPlan): Option[Seq[String]] = plan match {
+      case alias: SubqueryAlias           => entry(alias.child)
+      case view: View if !view.isTempView => Some(parts(view.desc.identifier))
+      case relation: LogicalRelation      => relation.catalogTable.map(table => parts(table.identifier))
+      case relation: DataSourceV2Relation =>
+        for (catalog <- relation.catalog; id <- relation.identifier)
+          yield (catalog.name +: id.namespace.toSeq) :+ id.name
+      case _ => None
+    }
+    val caseSensitive = spark.sessionState.conf.caseSensitiveAnalysis
+    try
+      entry(spark.table(name).queryExecution.analyzed)
+        .map(_.map(part => if (caseSensitive) part else part.toLowerCase(java.util.Locale.ROOT)))
+    catch { case NonFatal(_) => None }
+  }
+
+  /** Whether a stored source name names the view `target`: by its qualified key or, when the key spells another
+    * database for a table of the same name, by the [[catalogEntry]] both resolve to. Each name is resolved once.
+    */
+  private[commands] final class SourceNames(spark: SparkSession, target: String) extends (String => Boolean) {
+    private val key      = qualifiedSourceKey(spark, target)
+    private val resolver = spark.sessionState.conf.resolver
+    private val entries  = scala.collection.mutable.Map.empty[String, Option[Seq[String]]]
+    private def entry(name: String): Option[Seq[String]] = entries.getOrElseUpdate(name, catalogEntry(spark, name))
+    private def leaf(name: String): Option[String] =
+      Try(spark.sessionState.sqlParser.parseMultipartIdentifier(name).last).toOption
+
+    /** The table name `target` spells. */
+    lazy val table: Option[String] = leaf(target)
+
+    override def apply(source: String): Boolean =
+      qualifiedSourceKey(spark, source) == key ||
+        (leaf(source).exists(name => table.exists(resolver(_, name))) && entry(target).exists(entry(source).contains))
+  }
+
+  /** The registered views of the `sources` that [[upstreamMvsByQualifiedSource]] left unbound because their stored
+    * names spell another database than the rows of those views, bound by the [[catalogEntry]] both resolve to. A
+    * source binds only to the one row that names its entry. Fingerprints and CREATE admission keep the binding by
+    * stored name they were recorded with.
+    */
+  private[commands] def entryBoundUpstreams(
+      spark: SparkSession,
+      sources: Seq[String],
+      views: Seq[MvMetadata],
+      bound: Map[String, MvMetadata]
+  ): Map[String, MvMetadata] = {
+    val resolver = spark.sessionState.conf.resolver
+    sources.distinct
+      .filterNot(bound.contains)
+      .iterator
+      .flatMap { source =>
+        val names = new SourceNames(spark, source)
+        views.filter { view =>
+          view.name.database.nonEmpty && names.table.exists(resolver(_, view.name.table)) && names(metaName(view.name))
+        } match {
+          case Seq(only) => Some(source -> only)
+          case _         => None
+        }
+      }
+      .toMap
+  }
+
   /** `Some(detail)` when any upstream MV cannot feed a downstream-consumable
     * `openivm_delta_<view>`, else `None`.
     *
@@ -4556,6 +4675,7 @@ case class CreateMaterializedViewCommand(
               spark,
               metaName(name),
               live,
+              DeltaInputs.recordedReads(meta, live),
               cut,
               meta.properties(DeltaSourcePolicy.Property),
               scope.digest,
@@ -5369,6 +5489,7 @@ case class CreateMaterializedViewCommand(
                 spark,
                 metaName(name),
                 analyzed,
+                SourceReadColumns.recorded(stamp, qualNames).fold(SourceReadColumns.of(analyzed))(_.read),
                 current,
                 saved,
                 scope.digest,
@@ -7708,13 +7829,17 @@ case class RefreshMaterializedViewCommand(
         )
       }
       if (previous.properties.contains(DeltaSourcePolicy.Property)) {
-        val autoRecoveryPolicyChange = previous.refreshPolicy == RefreshPolicy.IncrementalStrict &&
+        // Under AUTO a subscription rebuilds itself when its own table or an input's history cannot be proven.
+        val autoRecoveryPolicyChange = previous.refreshPolicy != RefreshPolicy.Auto &&
           policyChange.contains(RefreshPolicy.Auto)
         require(
           sourceVersionAdvance.isEmpty &&
             (policyChange.forall(_ == previous.refreshPolicy) || autoRecoveryPolicyChange) &&
             staleWitness.isEmpty,
-          "A Delta subscription cannot be repinned, repaired, or switched to a different policy"
+          "A Delta subscription cannot be repinned, repaired, or switched to a different policy. Only ALTER " +
+            s"MATERIALIZED VIEW $viewLabel SET REFRESH POLICY AUTO is allowed: a refresh under AUTO rebuilds it from " +
+            "its inputs' current snapshots when its own table or an input's history cannot be proven. Otherwise " +
+            "DROP and CREATE it"
         )
       }
       if (policyChange.nonEmpty) {
@@ -7795,6 +7920,28 @@ case class RefreshMaterializedViewCommand(
             "expectedNum" -> widened.read.toSeq.sorted.mkString("[", ", ", "]"),
             "actualCols"  -> widened.now.toSeq.sorted.mkString("[", ", ", "]"),
             "suggestion"  -> "CREATE OR REPLACE the materialized view to read the new columns, or DROP and recreate it"
+          )
+        )
+      }
+      // CREATE OR REPLACE cannot redefine a view with a Delta subscription: only DROP and CREATE adopt the change.
+      def subscriptionDrift(verdict: SourceFingerprint.Verdict): AnalysisException = {
+        emitEnd("schema_drift", meta.refreshTypeName, pendingDeltasForFailure)
+        val (column, expected, actual) = verdict match {
+          case SourceFingerprint.Widened(source, read, now) =>
+            (source, read.toSeq.sorted.mkString("[", ", ", "]"), now.toSeq.sorted.mkString("[", ", ", "]"))
+          case SourceFingerprint.Changed(fresh) => ("source schema fingerprint", meta.sourceSchemaFingerprint, fresh)
+          case current: SourceFingerprint.Current =>
+            throw new IllegalStateException(s"Unchanged Delta inputs reported as drift: $current")
+        }
+        new AnalysisException(
+          "INCOMPATIBLE_VIEW_SCHEMA_CHANGE",
+          Map(
+            "viewName"    -> sqlIdent(name),
+            "colName"     -> column,
+            "expectedNum" -> expected,
+            "actualCols"  -> actual,
+            "suggestion" -> ("DROP and recreate the materialized view; CREATE OR REPLACE cannot redefine one with " +
+              "a Delta subscription")
           )
         )
       }
@@ -8077,17 +8224,27 @@ case class RefreshMaterializedViewCommand(
         val query = evidenceQuery.getOrElse(spark.sql(meta.querySql).queryExecution.analyzed)
         evidenceQuery = Some(query)
         val completed =
-          DeltaInputRefresh.run(
-            spark,
-            meta,
-            query,
-            lagBeforeCollection,
-            profile,
-            approval,
-            requireStrictFileReads,
-            recordFingerprint,
-            staging
-          )
+          try
+            DeltaInputRefresh.run(
+              spark,
+              meta,
+              query,
+              lagBeforeCollection,
+              profile,
+              approval,
+              requireStrictFileReads,
+              recordFingerprint,
+              staging,
+              subscriptionDrift
+            )
+          catch {
+            case refused: DeltaInputRefresh.UnprovenTarget =>
+              decisionReason = Some(refused.reason)
+              val strict =
+                refused.reason == DeltaInputRefresh.StateLag && meta.refreshPolicy == RefreshPolicy.IncrementalStrict
+              emitEnd(if (strict) "incremental_strict_rejected" else "refresh_failed", meta.refreshTypeName, 0)
+              throw refused
+          }
         if (propagation.requiresDmlInterception && completed.meta.lastVersion > meta.lastVersion)
           DeltaInputRefresh.publishInterceptCascade(spark, meta, completed)
         evidenceCapture = Some(completed.inputs)
@@ -8344,7 +8501,7 @@ case class RefreshMaterializedViewCommand(
       val publicationBase = initialTarget
       stateLag.foreach { lag =>
         logWarning(
-          s"[openivm-mv] refresh view='${sqlIdent(name)}' outcome='state_lag_full_refresh' " +
+          s"[openivm-mv] refresh view='${sqlIdent(name)}' outcome='${lag.reason}_full_refresh' " +
             s"recorded_version=${meta.lastVersion} live_version=${lag.liveVersion}"
         )
       }
@@ -8378,11 +8535,28 @@ case class RefreshMaterializedViewCommand(
             CdfCreateSnapshots.replacedSources(spark, meta.properties, changeFeedSources, resolvedCdf, inputCut)
           }
         else Map.empty
+      // Log cleanup can remove the commit of a source version this view consumed while every later commit
+      // remains. Commits that change no rows, metadata or protocol then lead to a readable version with the same
+      // rows, which the refresh reads instead (#315).
+      def afterLogCleanup(batch: ChangeBatch): ChangeBatch = batch match {
+        case cdf: CdfChangeBatch
+            if ordinaryCdfCut && cdf.hasBaseline && cdf.startVersionExclusive < cdf.endVersionInclusive =>
+          feedEnds
+            .get(cdf.baseTable)
+            .map(_.deltaLog)
+            .orElse(resolvedCdf.get(cdf.baseTable).map(_.log))
+            .filter(DeltaCommitClassifier.commitRemoved(_, cdf.startVersionExclusive))
+            .flatMap(DeltaCommitClassifier.cleanedEquivalent(_, cdf.startVersionExclusive, cdf.endVersionInclusive))
+            .fold(batch)(start => cdf.copy(startVersionExclusive = start))
+        case other => other
+      }
       val identityCheckedBatches =
-        if (replacedSources.isEmpty) collectedChangeBatches
+        if (replacedSources.isEmpty) collectedChangeBatches.map(afterLogCleanup)
         else {
           val replaced = replacedSources.keySet.map(_.toLowerCase(java.util.Locale.ROOT))
-          collectedChangeBatches.filterNot(b => replaced.contains(b.baseTable.toLowerCase(java.util.Locale.ROOT))) ++
+          collectedChangeBatches
+            .filterNot(b => replaced.contains(b.baseTable.toLowerCase(java.util.Locale.ROOT)))
+            .map(afterLogCleanup) ++
             replacedSources.toSeq.sortBy(_._1).map { case (source, version) =>
               CdfChangeBatch(source, CdfChangeBatch.NoBaseline, version)
             }
@@ -8596,10 +8770,15 @@ case class RefreshMaterializedViewCommand(
           cause
         )
       // Matching a legacy registration analyzes the source, so a substitute that no longer analyzes is unbound.
-      lazy val upstreamBySource = meta.sourceTables.iterator.flatMap { source =>
+      // Source fingerprints keep this binding by stored name, the one CREATE recorded them with.
+      lazy val namedUpstreamBySource = meta.sourceTables.iterator.flatMap { source =>
         try upstreamMvsByQualifiedSource(spark, Seq(source), allMvsCached)
         catch { case e: AnalysisException => throw unboundSource(source, e) }
       }.toMap
+      // A managed lakehouse records a peer under the internal database it reports, which the peer's row does not
+      // spell; the catalog entry both names resolve to binds it.
+      lazy val upstreamBySource =
+        namedUpstreamBySource ++ entryBoundUpstreams(spark, meta.sourceTables, allMvsCached, namedUpstreamBySource)
       // A quiet registered HAVING/Top-K view has no change rows to read, only a definition to verify.
       lazy val quietWrappers =
         if (collectInputs && meta.refreshType == RefreshTypeCode.SimpleProjection) {
@@ -8668,12 +8847,14 @@ case class RefreshMaterializedViewCommand(
         )
         new ExactTextCdf.Cut(meta, captured)
       }
+      // The stored rows of the recorded version, read where proven maintenance kept them after log cleanup (#315).
+      lazy val textTargetVersion = MvStateLag.readVersion(meta, refreshStartHeads.head(meta.location))
 
       // A quiet exit can record target maintenance before it repairs a cursor. Guard both writes up front.
       if (quietCdfRepair.nonEmpty) {
         requireStrictFileReads()
         if (exactText && cdfChangeBatches.isEmpty)
-          directTextCut.verifyBatches(spark, scopeQuery, viewNameStr, Nil)
+          directTextCut.verifyBatches(spark, scopeQuery, viewNameStr, Nil, textTargetVersion)
       }
 
       // The receipt uses max(saved, secondary). A higher offset alone isn't proof
@@ -9004,6 +9185,13 @@ case class RefreshMaterializedViewCommand(
           meta.properties.contains(RangeAggregateState.Property) ||
           (meta.sourceTables.size == 1 && spark.sparkContext.getConf
             .getBoolean(AppendOnlyProjection.EnabledKey, false))))
+      // Even a single-source child binds its parent's public projection at the consumed
+      // watermark during SQL rewriting. That version can be old while the first change is fresh.
+      def readsPrior(source: String): Boolean =
+        clocked || meta.queryHasJoin || meta.refreshType == RefreshTypeCode.WindowPartition ||
+          meta.refreshType == RefreshTypeCode.GroupRecompute || upstreamBySource
+            .get(source)
+            .exists(_.usesBackingDataTable)
       val checkedCdf =
         if (cdfChangeBatches.isEmpty || !readsCdf || stateLag.nonEmpty)
           CdfChangeAvailability.Checked(Map.empty, Map.empty)
@@ -9019,7 +9207,8 @@ case class RefreshMaterializedViewCommand(
                 proveAppend = tryCheckedUnionAppend,
                 resolved = if (collectInputs) inputCut.map { case (s, end) => s -> end.deltaLog }
                 else resolvedCdf.map { case (s, r) => s -> r.log } ++ appendLogs,
-                columns = readColumns
+                columns = readColumns,
+                prior = readsPrior
               )
             }
           }
@@ -9054,12 +9243,7 @@ case class RefreshMaterializedViewCommand(
                   end,
                   projectionRows.getOrElse(source, boundRows(source)),
                   readColumns,
-                  // Even a single-source child binds its parent's public projection at the consumed
-                  // watermark during SQL rewriting. That version can be old while the first change is fresh.
-                  readsPrior = clocked || meta.queryHasJoin || meta.refreshType == RefreshTypeCode.WindowPartition ||
-                    meta.refreshType == RefreshTypeCode.GroupRecompute || upstreamBySource
-                      .get(source)
-                      .exists(_.usesBackingDataTable)
+                  readsPrior = readsPrior(source)
                 )
                 .map(batch -> _)
             } catch {
@@ -9169,7 +9353,7 @@ case class RefreshMaterializedViewCommand(
           exactText && cdfChangeBatches.nonEmpty && cdfChangeBatches.forall(_.hasBaseline) &&
           layoutBatches.isEmpty && wrapperResets.isEmpty
         ) {
-          directTextCut.verifyBatches(spark, scopeQuery, viewNameStr, cdfChangeBatches)
+          directTextCut.verifyBatches(spark, scopeQuery, viewNameStr, cdfChangeBatches, textTargetVersion)
           if (cdfRebaselineReasons.isEmpty) Some(directTextCut) else None
         } else None
       lazy val textSchemas = ClockedCdf.projectedSchemas(spark, scopeQuery, meta.sourceTables)
@@ -9466,7 +9650,7 @@ case class RefreshMaterializedViewCommand(
               source -> schema
             }.toMap
             val identityMap: Map[String, String] = {
-              upstreamBySource.map { case (source, upstream) => source -> MvCatalog.mvIdentity(upstream) }
+              namedUpstreamBySource.map { case (source, upstream) => source -> MvCatalog.mvIdentity(upstream) }
             }
             (schemas, relations.result(), identityMap)
           }
@@ -9544,13 +9728,16 @@ case class RefreshMaterializedViewCommand(
           sourceDeltaShape.values.exists(_ == DeltaShape.InsertOnly) &&
           sourceDeltaShape.values.forall(_ != DeltaShape.General)
 
+      // A consumer records this view under the name its query resolved, which a managed lakehouse spells under the
+      // internal database it reports.
+      lazy val namesThisMv = new SourceNames(spark, metaName(name))
       def downstreamSourceKeysForThisMv: Set[String] = {
         if (forcedFull || initializingPolicy) return RefreshPolicyTransition.consumers(spark, previous, allMvsCached)
         val target = qualifiedSourceKey(spark, metaName(name))
         allMvsCached
           .filterNot(_.refreshPolicy == RefreshPolicy.Full)
           .filter(other => qualifiedSourceKey(spark, metaName(other.name)) != target)
-          .flatMap(_.sourceTables.filter(source => qualifiedSourceKey(spark, source) == target))
+          .flatMap(_.sourceTables.filter(namesThisMv))
           .toSet
       }
 
@@ -9969,12 +10156,28 @@ case class RefreshMaterializedViewCommand(
           emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
           val sources = cdfRebaselineReasons.toSeq.sorted.map { case (source, why) => s"$source: $why" }
           val remedy =
-            if (sources.isEmpty && reason != "replacement_or_unavailable_classifier") ""
+            if (reason == "state_lag")
+              s". Rebuild it in place with ALTER MATERIALIZED VIEW ${sqlIdent(name)} SET REFRESH POLICY FULL, then " +
+                "SET REFRESH POLICY INCREMENTAL STRICT"
+            else if (reason == MvStateLag.HistoryUnavailable)
+              s" (Delta log cleanup removed history of the view's table that proves its rows since version " +
+                s"${meta.lastVersion}, its last refresh). Recompute it in place with ALTER MATERIALIZED VIEW " +
+                s"${sqlIdent(name)} SET REFRESH POLICY FULL, then ALTER MATERIALIZED VIEW ${sqlIdent(name)} SET " +
+                "REFRESH POLICY INCREMENTAL STRICT"
+            else if (sources.isEmpty && reason != "replacement_or_unavailable_classifier") ""
             else
               s". Recreate the view, or run ALTER MATERIALIZED VIEW ${sqlIdent(name)} SET REFRESH POLICY " +
                 "INCREMENTAL so a refresh can recompute it"
+          // Name where the view's own table stopped being provable.
+          val lagDetail =
+            if (reason != "state_lag") ""
+            else {
+              val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
+              s" (${DeltaInputRefresh.unprovenCommit(head.deltaLog, meta.lastVersion, head)} is not proven to keep " +
+                s"the rows of version ${meta.lastVersion})"
+            }
           throw new IllegalStateException(
-            s"INCREMENTAL STRICT refuses a full refresh of ${sqlIdent(name)}: $reason$missingDetail" +
+            s"INCREMENTAL STRICT refuses a full refresh of ${sqlIdent(name)}: $reason$lagDetail$missingDetail" +
               (if (sources.isEmpty) "" else sources.mkString(" (", "; ", ")")) + remedy
           )
         }
@@ -10862,7 +11065,7 @@ case class RefreshMaterializedViewCommand(
         val reason =
           if (forcedFull) "policy_full"
           else if (initializingPolicy) "policy_initialization"
-          else if (stateLag.nonEmpty) "state_lag"
+          else if (stateLag.nonEmpty) stateLag.get.reason
           else if (staticSettingsChanged) "static_settings_changed"
           else if (sqlSettingsChanged) "sql_settings_changed"
           else if (meta.refreshType == RefreshTypeCode.FullRefresh) "persisted_full_refresh"
@@ -11304,6 +11507,17 @@ case class RefreshMaterializedViewCommand(
             decisionReason = Some(s"${kind}_scope_unproven")
             emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
             throw e
+          // AUTO reads the same commit through the ordinary change feed checks, or recomputes the view.
+          case e: WindowPartitionKeys.UnverifiedInput =>
+            decisionReason = Some(WindowPartitionKeys.UnverifiedInputReason)
+            emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
+            throw new IllegalStateException(
+              s"INCREMENTAL STRICT refuses a full refresh of ${sqlIdent(name)}: " +
+                s"${WindowPartitionKeys.UnverifiedInputReason} (${e.getMessage}). ALTER MATERIALIZED VIEW " +
+                s"${sqlIdent(name)} SET REFRESH POLICY AUTO lets the next refresh apply it; set INCREMENTAL STRICT " +
+                "again afterwards. No source cursor or target rows were advanced.",
+              e
+            )
         }
       }
 
@@ -17800,10 +18014,13 @@ case class RefreshMaterializedViewCommand(
 
       if (!meta.emitsCascadeViewDelta && !suppressNonCascadeTrigger) {
         val target = qualifiedSourceKey(spark, viewNameStr)
+        // A consumer records this view under the name its query resolved, which a managed lakehouse spells under the
+        // internal database it reports.
+        val namesThisView = new SourceNames(spark, viewNameStr)
         val downstreamSourceKeys = allMvs
           .filterNot(_.refreshPolicy == RefreshPolicy.Full)
           .filterNot(m => qualifiedSourceKey(spark, metaName(m.name)) == target)
-          .flatMap(_.sourceTables.filter(source => qualifiedSourceKey(spark, source) == target))
+          .flatMap(_.sourceTables.filter(namesThisView))
           .distinct
 
         if (downstreamSourceKeys.nonEmpty) {

@@ -1235,15 +1235,16 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
    * Whether `stored` is the [[schemaFingerprint]] of `sources`, or one recorded before it covered only the columns
    * a view reads. Such a fingerprint hashed every column of each source, with or without comments and defaults, as
    * the source was when it was recorded: as it is now, without comments, or as one of its `earlier` schemas, read
-   * only when the others do not match. A schema counts only when the columns in `readColumns` have the structure
-   * they have now.
+   * only when the others do not match. A fingerprint recorded over the wider `recordedRead` columns of each source
+   * (#319) also counts. A schema counts only when the columns in `readColumns` have the structure they have now.
    */
   def schemaFingerprintMatches(
       stored: String,
       sources: Map[String, StructType],
       mvIdentityBySource: Map[String, String] = Map.empty,
       readColumns: Map[String, Set[String]] = Map.empty,
-      earlier: => Map[String, Seq[StructType]] = Map.empty
+      earlier: => Map[String, Seq[StructType]] = Map.empty,
+      recordedRead: Map[String, Set[String]] = Map.empty
   ): Boolean = {
     def recordedWith(schemas: Map[String, Seq[StructType]]): Boolean = {
       val choices = sources.toSeq.map { case (name, schema) =>
@@ -1252,7 +1253,10 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
         val candidates = schema +: SourceColumns.withoutComments(schema) +: schemas.getOrElse(name, Nil)
         name -> candidates
           .filter(candidate => read(candidate) == structure)
-          .flatMap(candidate => Seq(candidate.toDDL, schemaStructure(candidate)))
+          .flatMap(candidate =>
+            Seq(candidate.toDDL, schemaStructure(candidate)) ++
+              recordedRead.get(name).map(columns => schemaStructure(SourceColumns.readOnly(candidate, Some(columns))))
+          )
           .distinct
       }
       choices.map(_._2.size.toLong).product <= MaxLegacyFingerprints &&
@@ -1785,9 +1789,17 @@ object MvCatalog {
       sources: Map[String, StructType],
       mvIdentityBySource: Map[String, String] = Map.empty,
       readColumns: Map[String, Set[String]] = Map.empty,
-      earlier: => Map[String, Seq[StructType]] = Map.empty
+      earlier: => Map[String, Seq[StructType]] = Map.empty,
+      recordedRead: Map[String, Set[String]] = Map.empty
   ): Boolean =
-    RocksDbMvCatalogBackend.schemaFingerprintMatches(stored, sources, mvIdentityBySource, readColumns, earlier)
+    RocksDbMvCatalogBackend.schemaFingerprintMatches(
+      stored,
+      sources,
+      mvIdentityBySource,
+      readColumns,
+      earlier,
+      recordedRead
+    )
 
   /** Whether two schemas of a source fingerprint alike: they differ at most in comments and defaults. */
   def sameSchemaStructure(left: StructType, right: StructType): Boolean =

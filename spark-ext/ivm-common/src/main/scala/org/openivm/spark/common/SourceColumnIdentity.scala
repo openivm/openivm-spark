@@ -82,13 +82,16 @@ private[spark] object SourceColumnIdentity {
 
   /** Lower-case names of the columns of `source`'s Delta table that `plan` reads, or `None` when that cannot be
     * shown. A public MV projection contributes the backing names of its output columns. An operator that consumes
-    * whole input rows, such as a set operation or DISTINCT, reads every column of its inputs.
+    * whole input rows, such as a set operation or DISTINCT, reads every column of its inputs, and a column that
+    * Spark's column pruning drops, such as one a `SELECT *` in a CTE brings in and a later projection drops, is not
+    * read (#319).
     */
   def referenced(plan: LogicalPlan, source: String): Option[Set[String]] =
     try {
-      val target  = lower(source)
-      val columns = mutable.ArrayBuffer.empty[(Attribute, String)]
-      val used    = mutable.HashSet.empty[ExprId]
+      val target      = lower(source)
+      val columns     = mutable.ArrayBuffer.empty[(Attribute, String)]
+      val used        = mutable.HashSet.empty[ExprId]
+      lazy val pruned = UsedAttributes(plan)
 
       def named(id: TableIdentifier): Boolean = lower(id.database.fold(id.table)(db => s"$db.${id.table}")) == target
       def visit(node: LogicalPlan, root: Boolean): Unit = {
@@ -119,7 +122,10 @@ private[spark] object SourceColumnIdentity {
       }
       visit(plan, root = true)
       if (columns.isEmpty) None
-      else Some(columns.collect { case (attribute, name) if used.contains(attribute.exprId) => lower(name) }.toSet)
+      else
+        Some(columns.collect {
+          case (attribute, name) if used.contains(attribute.exprId) && pruned(attribute.exprId) => lower(name)
+        }.toSet)
     } catch { case NonFatal(_) => None }
 
   private def same(left: StructField, right: StructField): Boolean = {

@@ -8,7 +8,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{CTERelationDef, Except, Inte
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types.StructType
-import org.openivm.spark.common.{MvMetadata, MvProjectionSource}
+import org.openivm.spark.common.{MvMetadata, MvProjectionSource, UsedAttributes}
 
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
@@ -26,10 +26,39 @@ private[spark] object SourceReadColumns {
 
   private val json = new ObjectMapper()
 
-  /** The columns of each source of `analyzed` that an operator, a subquery or the output uses. A set operation or a
-    * CTE definition uses every column of its inputs. Sources are named as `collectSourceSchemas` names them.
+  private val ReferencedKey = "spark.openivm.test.referencedReadColumns"
+
+  /** The columns of each source of `analyzed` that its result depends on: those an operator, a subquery or the output
+    * uses, less those Spark's column pruning drops (#319). A column that a `SELECT *` in a CTE or a subquery brings in
+    * and a later projection drops is not read. Sources are named as `collectSourceSchemas` names them.
     */
   def of(analyzed: LogicalPlan): Map[String, Set[String]] = {
+    val referenced = referencedAttributes(analyzed)
+    if (emulatesReferenced) columns(analyzed, referenced)
+    else {
+      val used = UsedAttributes(analyzed)
+      columns(analyzed, id => referenced(id) && used(id))
+    }
+  }
+
+  /** The columns of each source that an operator, a subquery or the output references, as engines before #319
+    * recorded them. A set operation, a CTE definition and a `SELECT *` reference every column of their inputs.
+    */
+  def referenced(analyzed: LogicalPlan): Map[String, Set[String]] =
+    columns(analyzed, referencedAttributes(analyzed))
+
+  /** Runs `body` deriving read columns as engines before #319 did, to create views as they recorded them. */
+  def withReferencedColumns[A](spark: SparkSession)(body: => A): A = {
+    val previous = spark.sparkContext.getLocalProperty(ReferencedKey)
+    spark.sparkContext.setLocalProperty(ReferencedKey, "true")
+    try body
+    finally spark.sparkContext.setLocalProperty(ReferencedKey, previous)
+  }
+
+  private def emulatesReferenced: Boolean =
+    SparkSession.getActiveSession.exists(_.sparkContext.getLocalProperty(ReferencedKey) == "true")
+
+  private def referencedAttributes(analyzed: LogicalPlan): collection.Set[ExprId] = {
     val used                            = mutable.HashSet.empty[ExprId]
     def useAll(plan: LogicalPlan): Unit = plan.output.foreach(attribute => used += attribute.exprId)
     useAll(analyzed)
@@ -45,10 +74,13 @@ private[spark] object SourceReadColumns {
         case _                            => ()
       })
     }
+    used
+  }
+
+  private def columns(analyzed: LogicalPlan, used: ExprId => Boolean): Map[String, Set[String]] =
     sources(analyzed).groupBy(_._1).map { case (name, leaves) =>
       name -> leaves.flatMap(_._2.output).filter(attribute => used(attribute.exprId)).map(_.name).toSet
     }
-  }
 
   private def sources(plan: LogicalPlan): Seq[(String, LogicalPlan)] = plan match {
     case view: View if MvProjectionSource.isProjection(view) => Seq(qualified(view.desc.identifier) -> view)
@@ -79,11 +111,18 @@ private[spark] object SourceReadColumns {
 
   /** The columns `meta`'s query reads per source: as recorded at CREATE, else as its query reads them now. */
   def ofView(spark: SparkSession, meta: MvMetadata): Map[String, Set[String]] =
-    recorded(meta).fold(of(spark.sql(meta.querySql).queryExecution.analyzed))(_.read)
+    recordedOr(meta, spark.sql(meta.querySql).queryExecution.analyzed)
+
+  /** The columns `meta` recorded its query reads per source, else those `analyzed` reads. */
+  def recordedOr(meta: MvMetadata, analyzed: => LogicalPlan): Map[String, Set[String]] =
+    recorded(meta).fold(of(analyzed))(_.read)
 
   /** The columns recorded for every source of `meta`, or `None` for a view recorded before they were. */
-  def recorded(meta: MvMetadata): Option[Recorded] =
-    meta.properties.get(Property).flatMap { encoded =>
+  def recorded(meta: MvMetadata): Option[Recorded] = recorded(meta.properties, meta.sourceTables)
+
+  /** The columns `properties` record for every one of `sources`, or `None` when they record none for some. */
+  def recorded(properties: Map[String, String], sources: Seq[String]): Option[Recorded] =
+    properties.get(Property).flatMap { encoded =>
       Try {
         val root = json.readTree(encoded)
         val entries = root.fieldNames().asScala.toVector.map { source =>
@@ -95,6 +134,6 @@ private[spark] object SourceReadColumns {
           (source, names("read"), names("columns"))
         }
         Recorded(entries.map(e => e._1 -> e._2).toMap, entries.map(e => e._1 -> e._3).toMap)
-      }.toOption.filter(_.read.keySet == meta.sourceTables.toSet)
+      }.toOption.filter(_.read.keySet == sources.toSet)
     }
 }
