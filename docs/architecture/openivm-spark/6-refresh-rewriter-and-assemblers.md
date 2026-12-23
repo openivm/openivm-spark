@@ -503,8 +503,28 @@ no row, deleting every stored row and inserting the recomputed ones.
 replacement: its source applies each `SET` list to the rows the previous one
 left. Refresh keeps the separate updates unless every `SET` list reads the
 table only through its columns and every level keeps the table's column types,
-because an `UPDATE` casts the value the next one reads. The floating-point
-repair a `FLOAT` or `DOUBLE` sum runs between those updates is not folded.
+because an `UPDATE` casts the value the next one reads. A level casts each
+`DECIMAL` value it sets to its column's type the same way, failing on overflow
+as the `UPDATE` would, so a widened sum keeps one `MERGE`. The floating-point
+repair a `FLOAT` or `DOUBLE` sum runs between those updates (`FloatingRepair`:
+a view of the recomputed row, a `MERGE ... ON true` and a `DROP VIEW`) becomes a
+level too, which takes the recomputed values when the repair returns a row. Its
+scope reads the view delta instead of the target, which refresh proves. An
+`UPDATE` after the repair no longer derives the columns the repair recomputed.
+
+`SparkRefreshRewriter.nativeStatistics` rewrites the repair's recompute, and the
+initial load, so a standard deviation or variance is Spark's `stddev_samp`,
+`stddev_pop`, `var_samp` or `var_pop` of the argument whose count, sum and sum of
+squares OpenIVM's textbook formula reads, added to the same aggregate. That
+formula differs from Spark's result in the last digits for some inputs (#341).
+
+A grouped floating-point sum's program runs the same repair, keyed on the group
+columns, between its upsert `MERGE` and the delete of emptied groups.
+`EmptyGroupDelete.fold` replaces all three with one keyed `MERGE`: the distinct
+keys of the view delta the upsert grouped, left-joined to the recomputed groups,
+update or insert each recomputed group and delete each group the recompute lacks.
+Refresh runs it only once Spark proves the recomputed groups unique on keys that
+compare exactly and free of reads of the target.
 
 ### 9.5 InsertAssembler
 

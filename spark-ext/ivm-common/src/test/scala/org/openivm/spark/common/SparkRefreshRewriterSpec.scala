@@ -4,6 +4,7 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.{caseInsensitiveResolution, caseSensitiveResolution, Resolver}
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.execution.SparkSqlParser
+import org.apache.spark.sql.types.{DataType, DecimalType, DoubleType, LongType}
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -1624,8 +1625,10 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
         "SUM(openivm_multiplicity * openivm_sum_a) FROM delta.`/vd`), 0)"
     val average = "UPDATE `mv_s__ivm_data` SET a = CASE WHEN (n) > (CAST(0 AS BIGINT)) THEN " +
       "(CAST(openivm_sum_a AS DOUBLE) / CAST(n AS DOUBLE)) ELSE CAST(NULL AS DOUBLE) END"
-    def fold(updates: String*) =
-      SparkRefreshRewriter.fuseUpdates(updates, targets, Seq("a", "n", "openivm_sum_a"), caseInsensitiveResolution)
+    val types: Seq[(String, DataType)] = Seq("a" -> DoubleType, "n" -> LongType, "openivm_sum_a" -> DoubleType)
+    def fuseRun(program: Seq[String], columns: Seq[(String, DataType)] = types) =
+      SparkRefreshRewriter.fuseUpdates(new SparkSqlParser(), program, targets, columns, caseInsensitiveResolution)
+    def fold(updates: String*) = fuseRun(updates)
 
     it("replaces the rows of consecutive UPDATEs with their SET lists applied in order") {
       val fused = fold(sums, average).getOrElse(fail("the scalar UPDATEs were not fused"))
@@ -1652,6 +1655,138 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       fold(sums, average.replace("SET a =", "SET missing =")) shouldBe None
       fold(sums, average.replace("THEN (CAST", "THEN (SELECT MAX(a) FROM `mv_s__ivm_data`) + (CAST")) shouldBe None
       fold(sums + ", n = 0", average) shouldBe None
+    }
+
+    val view = "openivm_repair_rows_0123456789abcdef"
+    val repair = Seq(
+      s"CREATE OR REPLACE TEMP VIEW $view AS WITH openivm_repair_scope AS (SELECT 1 FROM `mv_s__ivm_data` " +
+        "openivm_bad WHERE true AND EXISTS (SELECT 1 FROM delta.`/vd` openivm_changed WHERE true)) SELECT " +
+        "openivm_fresh.* FROM (WITH t0_scan (v) AS ( SELECT `v` FROM `default`.`src` WHERE (EXISTS (SELECT 1 " +
+        "FROM openivm_repair_scope)) ), t1_aggregate (count_v, sum_v) AS ( SELECT count(v), sum(v) FROM t0_scan ) " +
+        "SELECT count_v AS `n`, sum_v AS openivm_sum_a FROM t1_aggregate) openivm_fresh WHERE EXISTS (SELECT 1 " +
+        "FROM openivm_repair_scope openivm_bad WHERE true AND true)",
+      s"MERGE INTO `mv_s__ivm_data` openivm_target USING $view openivm_repaired ON true WHEN MATCHED THEN UPDATE " +
+        "SET `n` = openivm_repaired.`n`, openivm_sum_a = openivm_repaired.`openivm_sum_a`",
+      s"DROP VIEW IF EXISTS $view"
+    )
+    val cascade = "INSERT INTO delta.`/vd` SELECT * FROM `mv_s__ivm_data`"
+
+    it("applies a floating-point repair between the UPDATEs and casts each DECIMAL value its write stores") {
+      val fused =
+        fuseRun(Seq(sums) ++ repair ++ Seq(average, cascade), types.updated(2, "openivm_sum_a" -> DecimalType(20, 2)))
+          .getOrElse(fail("the scalar writes were not fused"))
+      fused.statements shouldBe 5
+      fused.repairs shouldBe Seq(
+        repair.head
+          .stripPrefix(s"CREATE OR REPLACE TEMP VIEW $view AS ")
+          .replace(
+            "SELECT 1 FROM `mv_s__ivm_data` openivm_bad WHERE true AND EXISTS (SELECT 1 FROM delta.`/vd` " +
+              "openivm_changed WHERE true)",
+            "SELECT DISTINCT 1 FROM `delta`.`/vd` openivm_changed"
+          )
+      )
+      val guard = "CASE WHEN `openivm_sum_a` IS NULL THEN CAST(NULL AS DECIMAL(20,2)) ELSE COALESCE(CAST(" +
+        "`openivm_sum_a` AS DECIMAL(20,2)), raise_error('openivm: a refreshed DECIMAL value overflows its column')) " +
+        "END AS `openivm_sum_a`"
+      fused.levels.head should (startWith(s"SELECT `a`, `n`, $guard FROM (SELECT `a`, (") and endWith(
+        "FROM `mv_s__ivm_data`) __openivm_cast_0"
+      ))
+      fused.levels(1) shouldBe
+        s"SELECT `a`, `n`, $guard FROM (SELECT __openivm_prior.`a`, CASE WHEN __openivm_repair.__openivm_repaired " +
+        "THEN __openivm_repair.`n` ELSE __openivm_prior.`n` END AS `n`, CASE WHEN __openivm_repair.__openivm_repaired " +
+        "THEN __openivm_repair.`openivm_sum_a` ELSE __openivm_prior.`openivm_sum_a` END AS `openivm_sum_a` FROM " +
+        s"(${fused.levels.head}) __openivm_prior LEFT JOIN (SELECT __openivm_fresh.*, TRUE AS __openivm_repaired " +
+        s"FROM (${fused.repairs.head}) __openivm_fresh) __openivm_repair ON true) __openivm_cast_1"
+      fused.levels(2) should endWith(s"FROM (${fused.levels(1)}) __openivm_update_2")
+      new SparkSqlParser().parsePlan(fused.sql)
+    }
+
+    it("stops at a repair it cannot apply as a level") {
+      def without(statement: Int, from: String, to: String) =
+        fuseRun(Seq(sums) ++ repair.updated(statement, repair(statement).replace(from, to)) :+ average)
+      without(1, "ON true", "ON openivm_target.`n` <=> openivm_repaired.`n`") shouldBe None
+      without(1, "WHEN MATCHED THEN", "WHEN MATCHED AND openivm_repaired.`n` > 0 THEN") shouldBe None
+      without(0, "FROM t0_scan )", "FROM t0_scan JOIN openivm_repair_scope ON true )") shouldBe None
+      without(0, "`mv_s__ivm_data` openivm_bad", "`other` openivm_bad") shouldBe None
+      without(2, view, "openivm_repair_rows_ffffffffffffffff") shouldBe None
+    }
+
+    it("keeps the values a repair recomputed rather than deriving them again") {
+      val recomputed = repair.updated(1, repair(1) + ", `a` = openivm_repaired.`a`")
+      val fused = fuseRun(
+        Seq(sums) ++ recomputed.updated(
+          0,
+          recomputed.head.replace("SELECT count_v", "SELECT 1.0 AS `a`, count_v")
+        ) ++ Seq(average, cascade)
+      )
+        .getOrElse(fail("the scalar writes were not fused"))
+      (fused.statements, fused.levels.size, fused.projections.size) shouldBe ((5, 2, 1))
+      fused.sql should not include "CAST(openivm_sum_a AS DOUBLE) / CAST(n AS DOUBLE)"
+    }
+  }
+
+  describe("native statistics") {
+    val aggregate =
+      "WITH t0_scan (t0_g, vi, d) AS ( SELECT `g`, `vi`, `d` FROM `default`.`src` ), t1_aggregate (t2_g, count, " +
+        "sum, sum_2, count_d, sum_4, sum_d, count_star) AS ( SELECT t0_g, count(CAST(vi AS DOUBLE)), " +
+        "sum((CAST(vi AS DOUBLE) * CAST(vi AS DOUBLE))), sum(CAST(vi AS DOUBLE)), count(d), sum((d * d)), sum(d), " +
+        "count(*) FROM t0_scan GROUP BY t0_g ) SELECT t2_g AS `g`, "
+    def formula(count: String, squares: String, sum: String, sample: Boolean, root: Boolean): String = {
+      val variance = s"greatest((($squares - (($sum * $sum) / CAST($count AS DOUBLE))) / CAST(" +
+        (if (sample) s"($count - 1)" else count) + " AS DOUBLE)), CAST(0.0 AS DOUBLE))"
+      s"CASE WHEN ($count) > (CAST(${if (sample) 1 else 0} AS BIGINT)) THEN " +
+        (if (root) s"sqrt($variance)" else variance) + " ELSE CAST(NULL AS DOUBLE) END"
+    }
+    val query = aggregate + Seq(
+      formula("count", "sum", "sum_2", sample = false, root = true) + " AS `sp`",
+      formula("count", "sum", "sum_2", sample = true, root = false) + " AS `vs`",
+      formula("count_d", "sum_4", "sum_d", sample = false, root = false) + " AS `vp`",
+      formula("count_d", "sum_4", "sum_d", sample = true, root = true) + " AS `ss`",
+      "sum_2 AS openivm_sum_sp FROM t1_aggregate"
+    ).mkString(", ")
+
+    it("computes each standard deviation and variance of a recomputed group with Spark's aggregate") {
+      val native = SparkRefreshRewriter.nativeStatistics(query)
+      native shouldBe query
+        .replace(
+          "count_d, sum_4, sum_d, count_star)",
+          "count_d, sum_4, sum_d, count_star, openivm_native_0, openivm_native_1, openivm_native_2, openivm_native_3)"
+        )
+        .replace(
+          "count(*) FROM t0_scan",
+          "count(*), stddev_pop(CAST(vi AS DOUBLE)), var_samp(CAST(vi AS DOUBLE)), var_pop(d), stddev_samp(d) " +
+            "FROM t0_scan"
+        )
+        .replace(formula("count", "sum", "sum_2", sample = false, root = true), "openivm_native_0")
+        .replace(formula("count", "sum", "sum_2", sample = true, root = false), "openivm_native_1")
+        .replace(formula("count_d", "sum_4", "sum_d", sample = false, root = false), "openivm_native_2")
+        .replace(formula("count_d", "sum_4", "sum_d", sample = true, root = true), "openivm_native_3")
+      SparkRefreshRewriter.nativeStatistics(native) shouldBe native
+    }
+
+    it("computes a standard deviation the initial load derives from inline aggregates with Spark's aggregate") {
+      val (n, squares, sum) =
+        ("count(CAST(v AS DOUBLE))", "sum((CAST(v AS DOUBLE) * CAST(v AS DOUBLE)))", "sum(CAST(v AS DOUBLE))")
+      def inline(sample: Boolean, root: Boolean): String = {
+        val variance = s"greatest((($squares - (($sum * $sum) / CAST($n AS DOUBLE))) / CAST(" +
+          (if (sample) s"($n - CAST(1 AS BIGINT))" else n) + " AS DOUBLE)), CAST(0.0 AS DOUBLE))"
+        s"CASE WHEN ($n) > (${if (sample) 1 else 0}) THEN " + (if (root) s"sqrt($variance)" else variance) +
+          " ELSE CAST(NULL AS DOUBLE) END"
+      }
+      val load = s"SELECT g, COUNT(*) AS n, ${inline(sample = true, root = true)} AS sd, " +
+        s"${inline(sample = false, root = false)} AS vp, $sum AS openivm_sum_sd FROM default.src GROUP BY g"
+      SparkRefreshRewriter.nativeStatistics(load) shouldBe
+        s"SELECT g, COUNT(*) AS n, stddev_samp(CAST(v AS DOUBLE)) AS sd, var_pop(CAST(v AS DOUBLE)) AS vp, " +
+        s"$sum AS openivm_sum_sd FROM default.src GROUP BY g"
+    }
+
+    it("keeps a formula that does not read one argument's count, sum of squares and sum in one aggregate") {
+      Seq(
+        query.replace("sum(CAST(vi AS DOUBLE)), count(d)", "sum(CAST(v AS DOUBLE)), count(d)"),
+        query.replace("count(d), sum((d * d))", "count(*), sum((d * d))"),
+        query.replace("AS ( SELECT t0_g", "AS ( SELECT DISTINCT t0_g"),
+        "UPDATE `mv__ivm_data` SET sd = " + formula("n", "sq", "s", sample = true, root = true)
+      ).foreach(sql => SparkRefreshRewriter.nativeStatistics(sql) shouldBe sql)
     }
   }
 

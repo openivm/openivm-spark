@@ -5,12 +5,33 @@ import java.nio.charset.{CodingErrorAction, StandardCharsets}
 import java.security.MessageDigest
 
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.analysis.{Resolver, UnresolvedAttribute, UnresolvedRelation}
-import org.apache.spark.sql.catalyst.expressions.{And, Cast, EqualTo, Expression, RowOrdering}
-import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
+import org.apache.spark.sql.catalyst.analysis.{Resolver, UnresolvedAttribute, UnresolvedFunction, UnresolvedRelation}
+import org.apache.spark.sql.catalyst.expressions.{
+  And,
+  CaseWhen,
+  Cast,
+  Divide,
+  EqualTo,
+  Expression,
+  GreaterThan,
+  Literal,
+  Multiply,
+  RowOrdering,
+  Subtract
+}
+import org.apache.spark.sql.catalyst.parser.{CatalystSqlParser, ParserInterface}
 import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LogicalPlan, Project, SubqueryAlias}
-import org.apache.spark.sql.types.{ArrayType, DataType, DoubleType, FloatType, StructType}
+import org.apache.spark.sql.types.{
+  ArrayType,
+  DataType,
+  DecimalType,
+  DoubleType,
+  FloatType,
+  IntegerType,
+  LongType,
+  StructType
+}
 
 import scala.util.Try
 import scala.util.matching.Regex
@@ -700,57 +721,158 @@ object SparkRefreshRewriter {
     Some(WholeReplacement(replaceRows(target, source, columns, slots), source))
   }
 
-  /** One MERGE for consecutive UPDATEs of a table. Each projection applies one UPDATE's SET list to a row of the
-    * table's columns, and each level holds the rows that UPDATE leaves: the last is the MERGE source.
+  /** One MERGE for consecutive writes of every row of a table. Each level holds the rows one write leaves and
+    * reads the level before it: the last is the MERGE source.
+    *
+    * @param projections the SET list of each UPDATE, as a projection of the table's columns
+    * @param statements  how many program statements the MERGE replaces
+    * @param repairs     the rows each floating-point repair recomputes
     */
-  private[spark] final case class UpdateReplacement(sql: String, projections: Seq[String], levels: Seq[String])
+  private[spark] final case class UpdateReplacement(
+      sql: String,
+      projections: Seq[String],
+      levels: Seq[String],
+      statements: Int,
+      repairs: Seq[String]
+  )
 
-  /** Fuse consecutive UPDATEs of a table, none with a WHERE clause, into one MERGE.
+  /** Fuse the consecutive writes of every row of a table that start `program` into one MERGE.
     *
     * A scalar aggregate with AVG adds its changes to running sums, then derives the average from them in a
-    * second UPDATE (#338). A reader between the two commits sees the new sums and counts beside the old average.
-    * Each UPDATE reads the rows the one before it left, so the MERGE source applies their SET lists in order, as
-    * nested projections of the stored rows. Like [[fuseWholeReplacement]], the MERGE then replaces every stored
-    * row in one commit. The caller must prove that no projection reads the table except through its columns, and
-    * that each level keeps the table's column types, so no UPDATE casts a value the next one reads. Returns None
-    * for any other statements.
+    * second UPDATE (#338). Over FLOAT or DOUBLE it also recomputes its row from the sources between the two
+    * ([[FloatingRepair]]). A reader between the commits sees new sums and counts beside the old average, or sums
+    * the repair has yet to correct. Each write reads the rows the one before it left, so the MERGE source applies
+    * them in order, as nested levels over the stored rows: an UPDATE without a WHERE clause applies its SET list,
+    * and a repair, which matches on true, sets its columns from the recomputed row when there is one. An UPDATE
+    * after a repair no longer sets the columns the repair recomputed. Like [[fuseWholeReplacement]], the MERGE then
+    * replaces every stored row in one commit.
+    *
+    * A write casts what it stores to its column's type before the next one reads it. A level casts each DECIMAL
+    * column its write sets the same way, and fails when the value overflows the column, as the write fails. The
+    * caller must prove that no projection reads the table except through its columns, that each repair does not
+    * read the table and returns at most one row, and that each level keeps the table's column types. Returns None
+    * unless `program` starts with an UPDATE and at least one more such write.
     */
   private[spark] def fuseUpdates(
-      updates: Seq[String],
+      parser: ParserInterface,
+      program: Seq[String],
       targets: Seq[String],
-      targetColumns: Seq[String],
+      targetColumns: Seq[(String, DataType)],
       resolver: Resolver
   ): Option[UpdateReplacement] = {
-    if (updates.size < 2 || targetColumns.isEmpty) return None
+    if (targetColumns.isEmpty) return None
     val assignment = s"(?s)^\\s*($SqlColumnIdentifier)\\s*=(?!=)(.+)$$".r
-    val parsed = updates.map { update =>
-      val sql       = stripExecutionMarker(update).stripSuffix(";").trim
+    val names      = targetColumns.map(_._1)
+    val update     = "(?is)^UPDATE\\s".r
+    def assigned(statement: String): Option[(String, Map[String, String])] = {
+      val sql       = stripExecutionMarker(statement).stripSuffix(";").trim
       val head      = "(?is)^UPDATE\\s+".r.findPrefixMatchOf(sql).getOrElse(return None)
       val targetEnd = scanSqlTableRef(sql, head.end)
       val target    = sql.substring(head.end, targetEnd)
       val set       = "(?is)^\\s+SET\\s+".r.findPrefixMatchOf(sql.substring(targetEnd)).getOrElse(return None)
       val list      = sql.substring(targetEnd + set.end)
       if (!targets.contains(target) || findTopLevelSqlKeyword(list, 0, list.length, "WHERE").isDefined) return None
-      val assigned = splitTopLevelCsv(list).map {
+      val columns = splitTopLevelCsv(list).map {
         case assignment(column, expression) if !readsLiveTarget(expression, targets) =>
-          targetColumns.find(c => resolver(c, stripBackticks(column))).getOrElse(return None) -> expression.trim
+          names.find(c => resolver(c, stripBackticks(column))).getOrElse(return None) -> expression.trim
         case _ => return None
       }
-      if (assigned.map(_._1).distinct.size != assigned.size) return None
-      target -> assigned.toMap
+      if (columns.map(_._1).distinct.size != columns.size) None else Some(target -> columns.toMap)
     }
-    val target  = parsed.head._1
-    val columns = targetColumns.map(quoteColumnName)
-    val projections = parsed.map { case (_, assigned) =>
-      targetColumns
+    val identifiers = targets.flatMap(t => Try(parser.parseMultipartIdentifier(t)).toOption)
+    def isTarget(parts: Seq[String]): Boolean =
+      identifiers.exists(id => id.size == parts.size && id.zip(parts).forall { case (a, b) => resolver(a, b) })
+
+    // Each write is an UPDATE's target and SET list, or a scalar repair.
+    val writes = Vector.newBuilder[Either[(String, Map[String, String]), FloatingRepair.Block]]
+    var at     = 0
+    var more   = true
+    while (more && at < program.size) {
+      if (update.findPrefixOf(stripExecutionMarker(program(at))).isDefined) {
+        writes += Left(assigned(program(at)).getOrElse(return None))
+        at += 1
+      } else
+        FloatingRepair.block(parser, program.slice(at, at + 3), isTarget).filter(_.matches.isEmpty) match {
+          case Some(repair) =>
+            writes += Right(repair)
+            at += 3
+          case None => more = false
+        }
+    }
+    val consumed = writes.result()
+    // A repair recomputes the columns it sets from the sources. An UPDATE after it would derive them again from the
+    // repaired sums, and for a standard deviation that formula differs from Spark's in the last digits (#341), so
+    // the row keeps the recomputed values.
+    val steps = consumed
+      .foldLeft((Vector.empty[Either[(String, Map[String, String]), FloatingRepair.Block]], Set.empty[String])) {
+        case ((kept, repaired), Left((target, set))) =>
+          val derived = set -- repaired
+          (if (derived.isEmpty) kept else kept :+ Left(target -> derived), repaired)
+        case ((kept, repaired), Right(repair)) =>
+          (
+            kept :+ Right(repair),
+            repaired ++ repair.sets.flatMap { case (column, _) => names.find(resolver(_, column)) }
+          )
+      }
+      ._1
+    val target = steps.headOption match {
+      case Some(Left((target, _))) if consumed.size > 1 && steps.size > 1 => target
+      case _                                                              => return None
+    }
+    val columns = names.map(quoteColumnName)
+    val decimal = targetColumns.collect { case (name, t: DecimalType) => name -> t }.toMap
+    def projection(set: Map[String, String]): String =
+      names
         .zip(columns)
-        .map { case (column, quoted) => assigned.get(column).fold(quoted)(expression => s"($expression) AS $quoted") }
+        .map { case (name, column) => set.get(name).fold(column)(expression => s"($expression) AS $column") }
         .mkString(", ")
+    def cast(level: String, set: Set[String], i: Int): String =
+      if (!set.exists(decimal.contains)) level
+      else {
+        val values = names.zip(columns).map { case (name, column) =>
+          decimal.get(name).filter(_ => set.contains(name)).fold(column) { t =>
+            s"CASE WHEN $column IS NULL THEN CAST(NULL AS ${t.sql}) ELSE COALESCE(CAST($column AS ${t.sql}), " +
+              s"raise_error('openivm: a refreshed DECIMAL value overflows its column')) END AS $column"
+          }
+        }
+        s"SELECT ${values.mkString(", ")} FROM ($level) __openivm_cast_$i"
+      }
+    val levels = steps.zipWithIndex.foldLeft(Vector.empty[String]) { case (built, (step, i)) =>
+      val level = step match {
+        case Left((_, set)) =>
+          val from = built.lastOption.fold(target)(previous => s"($previous) __openivm_update_$i")
+          cast(s"SELECT ${projection(set)} FROM $from", set.keySet, i)
+        case Right(repair) =>
+          val sets = repair.sets.map { case (column, value) =>
+            names.find(resolver(_, column)).getOrElse(return None) -> value
+          }
+          if (sets.map(_._1).distinct.size != sets.size) return None
+          val repaired = sets.toMap
+          val values = names.zip(columns).map { case (name, column) =>
+            repaired.get(name).fold(s"__openivm_prior.$column") { value =>
+              s"CASE WHEN __openivm_repair.__openivm_repaired THEN __openivm_repair.${quoteColumnName(value)} " +
+                s"ELSE __openivm_prior.$column END AS $column"
+            }
+          }
+          val prior = built.lastOption.fold(s"$target __openivm_prior")(previous => s"($previous) __openivm_prior")
+          cast(
+            s"SELECT ${values.mkString(", ")} FROM $prior LEFT JOIN (SELECT __openivm_fresh.*, TRUE AS " +
+              s"__openivm_repaired FROM (${repair.rows}) __openivm_fresh) __openivm_repair ON true",
+            repaired.keySet,
+            i
+          )
+      }
+      built :+ level
     }
-    val levels = projections.zipWithIndex.foldLeft(Vector.empty[String]) { case (built, (projection, i)) =>
-      built :+ s"SELECT $projection FROM ${built.lastOption.fold(target)(previous => s"($previous) __openivm_update_$i")}"
-    }
-    Some(UpdateReplacement(replaceRows(target, levels.last, columns, columns), projections, levels))
+    Some(
+      UpdateReplacement(
+        replaceRows(target, levels.last, columns, columns),
+        steps.collect { case Left((_, set)) => projection(set) },
+        levels,
+        at,
+        steps.collect { case Right(repair) => repair.rows }
+      )
+    )
   }
 
   /** A MERGE that matches no row: it deletes every stored row of `target` and inserts every row of `source`. */
@@ -810,7 +932,205 @@ object SparkRefreshRewriter {
       .replaceAll(s"isnan\\(openivm_bad\\.$ident\\)", "")
       .replaceAll(s"abs\\(openivm_bad\\.$ident\\)\\s*=\\s*CAST\\('Infinity' AS DOUBLE\\)", "")
     if (sql.substring(start, exists).trim.isEmpty || nonFinite.replaceAll("\\bOR\\b|[()\\s]", "").nonEmpty) None
-    else Some(sql.substring(0, start) + "true" + sql.substring(exists))
+    else {
+      val widened = sql.substring(0, start) + "true" + sql.substring(exists)
+      val head    = "(?s)^(CREATE OR REPLACE TEMP VIEW openivm_repair_rows_\\w+ AS )(.+)$".r
+      Some(widened match {
+        case head(view, rows) => view + nativeStatistics(rows)
+        case _                => widened
+      })
+    }
+  }
+
+  private val CaseWhenStart       = "(?i)\\bCASE\\s+WHEN\\b".r
+  private val CaseElseNullDouble  = "(?i)\\bELSE\\s+CAST\\s*\\(\\s*NULL\\s+AS\\s+DOUBLE\\s*\\)\\s+END\\b".r
+  private val ColumnListedCte     = "(?<![\\w`.$])([A-Za-z_][A-Za-z0-9_]*)\\s*\\(([^()]*)\\)\\s+AS\\s*\\(".r
+  private val NativeStatisticName = "openivm_native_"
+
+  private def aggregateArguments(e: Expression, name: String): Option[Seq[Expression]] = e match {
+    case f: UnresolvedFunction
+        if f.nameParts.map(_.toLowerCase(java.util.Locale.ROOT)) == Seq(name) && !f.isDistinct && f.filter.isEmpty =>
+      Some(f.arguments)
+    case _ => None
+  }
+
+  /** OpenIVM's textbook standard deviation or variance: whether it divides by `n - 1`, whether it takes the square
+    * root, and the count, sum of squares and sum it reads.
+    */
+  private def textbookStatistic(e: Expression): Option[(Boolean, Boolean, Expression, Expression, Expression)] = {
+    def double(e: Expression): Option[Expression] = e match {
+      case c: Cast if c.dataType == DoubleType => Some(c.child)
+      case _                                   => None
+    }
+    def integer(e: Expression): Option[Int] = e match {
+      case Literal(v: Int, IntegerType)      => Some(v)
+      case c: Cast if c.dataType == LongType => integer(c.child)
+      case _                                 => None
+    }
+    def zero(e: Expression): Boolean = double(e).exists {
+      case Literal(v, _) => v != null && Try(v.toString.toDouble).toOption.contains(0.0)
+      case _             => false
+    }
+    def nullDouble(e: Expression): Boolean = double(e).exists {
+      case Literal(null, _) => true
+      case _                => false
+    }
+    e match {
+      case CaseWhen(Seq((GreaterThan(count, threshold), value)), Some(otherwise)) if nullDouble(otherwise) =>
+        val sample = integer(threshold) match {
+          case Some(1) => true
+          case Some(0) => false
+          case _       => return None
+        }
+        val (root, variance) = aggregateArguments(value, "sqrt") match {
+          case Some(Seq(argument)) => (true, argument)
+          case _                   => (false, value)
+        }
+        val (spread, divisor) = aggregateArguments(variance, "greatest") match {
+          case Some(Seq(d: Divide, floor)) if zero(floor) => (d.left, double(d.right).getOrElse(return None))
+          case _                                          => return None
+        }
+        val divides = divisor match {
+          case below: Subtract => sample && below.left == count && integer(below.right).contains(1)
+          case other           => !sample && other == count
+        }
+        spread match {
+          case s: Subtract if divides =>
+            s.right match {
+              case mean: Divide if double(mean.right).contains(count) =>
+                mean.left match {
+                  case m: Multiply if m.left == m.right => Some((sample, root, count, s.left, m.left))
+                  case _                                => None
+                }
+              case _ => None
+            }
+          case _ => None
+        }
+      case _ => None
+    }
+  }
+
+  /** The argument X of `count(X)`, `sum((X * X))` and `sum(X)`. */
+  private def statisticArgument(count: Expression, squares: Expression, sum: Expression): Option[Expression] =
+    (aggregateArguments(count, "count"), aggregateArguments(squares, "sum"), aggregateArguments(sum, "sum")) match {
+      case (Some(Seq(x)), Some(Seq(m: Multiply)), Some(Seq(y))) if x == y && m.left == x && m.right == x => Some(x)
+      case _                                                                                             => None
+    }
+
+  /** The text `e` was parsed from in `source`, widened to the backquotes the parser strips from an identifier, if it
+    * parses back to `e`.
+    */
+  private def parsedText(source: String, e: Expression): Option[String] =
+    (for {
+      start <- e.origin.startIndex
+      stop  <- e.origin.stopIndex
+      if start >= 0 && start <= stop && stop < source.length
+    } yield source.substring(
+      if (start > 0 && source.charAt(start - 1) == '`') start - 1 else start,
+      if (stop + 1 < source.length && source.charAt(stop + 1) == '`') stop + 2 else stop + 1
+    )).filter(text => Try(CatalystSqlParser.parseExpression(text)).toOption.contains(e))
+
+  /** OpenIVM derives a standard deviation or a variance from a group's count, sum and sum of squares by the
+    * textbook formula. Spark's STDDEV and VARIANCE accumulate the group's rows one at a time, and the two differ in
+    * the last digits (#341). In a query that aggregates the rows of a group, each such column takes Spark's own
+    * aggregate instead, over the argument whose count and sums the formula reads: `stddev_samp`, `stddev_pop`,
+    * `var_samp` or `var_pop`. The formula reads those aggregates directly, or as columns of a common table expression
+    * with a column list, which gains a column for the aggregate. Returns `sql` unchanged unless every formula reads
+    * the count, sum of squares and sum of one argument and the rewrite parses.
+    */
+  private[spark] def nativeStatistics(sql: String): String = {
+    if (!"(?i)\\bgreatest\\s*\\(".r.findFirstIn(sql).isDefined || sql.contains(NativeStatisticName)) return sql
+    def lower(name: String): String = name.toLowerCase(java.util.Locale.ROOT)
+    final case class GroupedCte(columnsEnd: Int, itemsEnd: Int, items: Map[String, String])
+    lazy val aggregates = ColumnListedCte
+      .findAllMatchIn(sql)
+      .flatMap { cte =>
+        val open  = cte.end - 1
+        val close = findMatchingCloseParen(sql, open)
+        val names = splitTopLevelCsv(cte.group(2)).map(c => lower(stripBackticks(c)))
+        for {
+          select <- "(?is)^\\s*SELECT\\s+".r.findPrefixMatchOf(sql.substring(open + 1, close.max(open + 1)))
+          from   <- findTopLevelSqlKeyword(sql, open + 1 + select.end, close, "FROM")
+          list  = sql.substring(open + 1 + select.end, from)
+          items = splitTopLevelCsv(list)
+          if close > open && items.size == names.size && !"(?i)^DISTINCT\\b".r.findPrefixOf(list.trim).isDefined
+        } yield GroupedCte(
+          cte.end(2),
+          open + 1 + select.end + list.replaceAll("\\s+$", "").length,
+          names.zip(items).toMap
+        )
+      }
+      .toVector
+    val end = CaseElseNullDouble.pattern.matcher(sql)
+    val formulas = CaseWhenStart
+      .findAllMatchIn(sql)
+      .flatMap { start =>
+        end.region(start.start, sql.length)
+        if (!end.find()) None
+        else {
+          val text = sql.substring(start.start, end.end)
+          Try(CatalystSqlParser.parseExpression(text)).toOption
+            .flatMap(textbookStatistic)
+            .map(statistic => (start.start, end.end, text, statistic))
+        }
+      }
+      .toVector
+    if (formulas.isEmpty) return sql
+    // Each formula becomes its native aggregate in place, or a new column of the aggregate whose columns it reads.
+    val natives = formulas.map { case (from, until, text, (sample, root, count, squares, sum)) =>
+      val function = (sample, root) match {
+        case (true, true)   => "stddev_samp"
+        case (false, true)  => "stddev_pop"
+        case (true, false)  => "var_samp"
+        case (false, false) => "var_pop"
+      }
+      statisticArgument(count, squares, sum) match {
+        case Some(x) =>
+          (from, until, None, s"$function(${parsedText(text, x).getOrElse(return sql)})")
+        case None =>
+          val columns = Seq(count, squares, sum).map {
+            case UnresolvedAttribute(Seq(column)) => lower(column)
+            case _                                => return sql
+          }
+          val owner = aggregates.filter(a => columns.forall(a.items.contains)) match {
+            case Seq(only) => only
+            case _         => return sql
+          }
+          val items = columns.map(c => owner.items(c) -> Try(CatalystSqlParser.parseExpression(owner.items(c))))
+          if (items.exists(_._2.isFailure)) return sql
+          val x = statisticArgument(items(0)._2.get, items(1)._2.get, items(2)._2.get).getOrElse(return sql)
+          (from, until, Some(owner), s"$function(${parsedText(items.head._1, x).getOrElse(return sql)})")
+      }
+    }
+    val named = natives
+      .collect { case (_, _, Some(owner), aggregate) => owner -> aggregate }
+      .distinct
+      .zipWithIndex
+      .map { case (key, i) => key -> s"$NativeStatisticName$i" }
+      .toMap
+    val added = named.groupBy(_._1._1).toSeq.flatMap { case (owner, columns) =>
+      val ordered = columns.toSeq.sortBy(_._2)
+      Seq(
+        owner.columnsEnd -> ordered.map(c => s", ${c._2}").mkString,
+        owner.itemsEnd   -> ordered.map(c => s", ${c._1._2}").mkString
+      )
+    }
+    val replaced = natives.map {
+      case (from, until, Some(owner), aggregate) => (from, until, named(owner -> aggregate))
+      case (from, until, None, aggregate)        => (from, until, aggregate)
+    }
+    if (
+      added.exists { case (at, _) => replaced.exists { case (from, until, _) => at > from && at < until } } ||
+      replaced.sortBy(_._1).sliding(2).exists {
+        case Seq((_, until, _), (from, _, _)) => from < until
+        case _                                => false
+      }
+    ) return sql
+    val edits = (added.map { case (at, text) => (at, at, text) } ++ replaced).sortBy { case (from, _, _) => -from }
+    val rewritten = edits.foldLeft(sql) { case (text, (from, until, value)) =>
+      text.substring(0, from) + value + text.substring(until)
+    }
+    if (Try(CatalystSqlParser.parsePlan(rewritten)).isSuccess) rewritten else sql
   }
 
   private[spark] def injectSelectiveBroadcastHints(
@@ -5491,7 +5811,7 @@ object SparkRefreshRewriter {
     * nesting, string literals and delimited identifiers with doubled escapes.
     * Returns -1 if not found.
     */
-  private def findMatchingCloseParen(s: String, openIdx: Int): Int = {
+  private[spark] def findMatchingCloseParen(s: String, openIdx: Int): Int = {
     var depth = 0
     var i     = openIdx
     while (i < s.length) {

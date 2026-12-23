@@ -737,6 +737,7 @@ Source: `MaterializedViewCommands.scala:1860-1863`, `:1906-1911`,
 
 For count-monoid refresh types, REFRESH deletes rows whose count column has reached zero.
 When the program's `MERGE` has one unconditional `UPDATE` and one unconditional `INSERT` and no later statement reads or writes the table, `EmptyGroupDelete.fold` turns that delete into clauses of the `MERGE`, so the refresh publishes one commit; otherwise the delete runs as its own statement.
+A floating-point `SUM`, `AVG` or `STDDEV` recomputes its changed groups between the `MERGE` and the delete; the fold then replaces the `MERGE`, the recompute and the delete with one `MERGE` of the recomputed groups.
 Affected types are:
 
 - `AGGREGATE_GROUP`

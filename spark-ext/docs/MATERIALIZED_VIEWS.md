@@ -1041,11 +1041,14 @@ A `SIMPLE_AGGREGATE` refresh with `MIN` or `MAX` recomputes the view's one row
 from the source, and one with `AVG` derives the average from its running sums
 in a second update. Refresh publishes either as one `MERGE` that replaces the
 stored row (#338), so a reader of any version never sees the view empty, or new
-counts and sums beside the old average. In the table's change feed the refresh
-appears as a deleted and an inserted row. The `AVG` updates stay separate when
-one changes the type of a value the next reads, such as a widened `DECIMAL`
-sum. `SUM`, `AVG` and `STDDEV` over `FLOAT` or `DOUBLE` still repair their sums
-from the source in separate commits. See `ScalarPublishSpec`.
+counts and sums beside the old average. `SUM`, `AVG` and `STDDEV` over `FLOAT`
+or `DOUBLE` also recompute the row from the source between the two updates; that
+recompute joins the same `MERGE`, so no version holds sums it has yet to correct.
+In the table's change feed the refresh appears as a deleted and an inserted row.
+A `DECIMAL` sum that an update widens is cast to its column's type, as the
+update stores it, and a value that overflows its column fails the refresh before
+it writes. The updates stay separate when one changes the type of any other
+value the next reads. See `ScalarPublishSpec` and `FloatScalarPublishSpec`.
 
 A refresh that empties a `GROUP BY` group or a `SELECT DISTINCT` row deletes it
 in the same `MERGE` that applies the change, under every policy and in both
@@ -1061,19 +1064,31 @@ blank totals. A NULL or zero sum or a zero conditional count does not remove a
 nonempty group. When the change touches a group whose keys are all NULL, or the
 `MERGE` deletes rows an earlier version left, it rewrites the files it touches
 instead of writing deletion vectors. A program whose `MERGE` and delete Spark
-cannot combine exactly keeps the separate delete. That includes `SUM` and `AVG`
-over `FLOAT` or `DOUBLE`, whose refresh repairs those sums in a second `MERGE`
-of the view's table. The refresh profile records `empty_group_fold` for each
-combined `MERGE`. These guarantees cover row changes, not catalog publication
-or `state_lag` recovery. See `ZeroCountGroupPublishSpec`.
+cannot combine exactly keeps the separate delete. The refresh profile records
+`empty_group_fold` for each combined `MERGE`. These guarantees cover row changes,
+not catalog publication or `state_lag` recovery. See `ZeroCountGroupPublishSpec`.
 
 Adding signed changes to a stored floating-point sum can give a different
 result from summing the rows, even without deletes. `AGGREGATE_GROUP` and
-`SIMPLE_AGGREGATE` views therefore recompute `SUM` and `AVG` over `FLOAT` or
-`DOUBLE` from the source for every group a refresh changes. Such a refresh
-reads the source again, joined to the changed groups, and rewrites their rows
-a second time; insert-only batches take the same path. Integer and `DECIMAL`
-sums keep the additive update.
+`SIMPLE_AGGREGATE` views therefore recompute `SUM`, `AVG` and `STDDEV` over
+`FLOAT` or `DOUBLE` from the source for every group a refresh changes; insert-only
+batches take the same path. Integer and `DECIMAL` sums keep the additive update.
+The refresh reads the source again for the changed groups and publishes their
+recomputed rows in the one `MERGE` that applies the change, deletes the groups
+it emptied and inserts the new ones, so no version holds a sum the recompute has
+yet to correct or an emptied group (`FloatGroupPublishSpec`). The refresh profile
+records `floating_repair_fold` for that `MERGE`. The recompute runs as a second
+`MERGE`, followed by the delete of emptied groups, when Spark cannot prove the
+recomputed groups unique on keys that compare exactly (`rejected=group_key_schema`
+or `rejected=group_key_not_unique`) or they read the view's own table
+(`rejected=repair_reads_target`).
+
+The recompute, and the initial load at `CREATE`, compute `STDDEV`, `STDDEV_POP`,
+`VARIANCE` and `VAR_POP` with Spark's own aggregates over the group's rows, as
+the definition does. Deriving them from the stored count, sum and sum of squares
+by the textbook formula differs from Spark's result in the last digits for some
+inputs, `INT` among them (#341). A scalar view keeps the recomputed values
+instead of deriving them again from its sums.
 
 A `SIMPLE_PROJECTION` counts and replaces copies of `-0.0` and `0.0`
 separately, so each stored copy keeps the sign of its source value.

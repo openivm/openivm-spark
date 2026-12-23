@@ -3696,7 +3696,8 @@ private[commands] object MvCommandHelper {
         markers.requireAllSeen(
           excludePublicationHaving = publishesHaving(compiled.refreshType, bridge.hasPublicationHaving)
         )
-        OpenIvmCompiler.reattachBareInitialLoadSources(restored, request)
+        // A recomputed standard deviation or variance takes Spark's own aggregate, as the definition does (#341).
+        SparkRefreshRewriter.nativeStatistics(OpenIvmCompiler.reattachBareInitialLoadSources(restored, request))
       } finally markers.resetSeen()
     }
 
@@ -10392,7 +10393,9 @@ case class RefreshMaterializedViewCommand(
                 excludePublicationHaving =
                   publishesHaving(meta.refreshType, meta.properties.contains("_ivm_having_pred"))
               )
-              val bound        = OpenIvmCompiler.reattachBareInitialLoadSources(restored, compileRequest)
+              val bound = SparkRefreshRewriter.nativeStatistics(
+                OpenIvmCompiler.reattachBareInitialLoadSources(restored, compileRequest)
+              )
               val resultSchema = spark.sql(bound).schema
               val targetSchema = spark.read.format("delta").load(meta.location).schema
               if (
@@ -10404,7 +10407,9 @@ case class RefreshMaterializedViewCommand(
                 )
               bound
             case None if meta.refreshType != RefreshTypeCode.FullRefresh && initialLoad.nonEmpty =>
-              restoredInitialLoad.getOrElse(org.openivm.spark.compiler.LptsSparkDialect.translate(initialLoad))
+              SparkRefreshRewriter.nativeStatistics(
+                restoredInitialLoad.getOrElse(org.openivm.spark.compiler.LptsSparkDialect.translate(initialLoad))
+              )
             case None =>
               // UserFullQuery surface at REFRESH: path-bind the user body's pinned
               // reads to their verified Delta paths so the recompute reads the frozen
@@ -14552,20 +14557,20 @@ case class RefreshMaterializedViewCommand(
               var scalarUpdatesFusedThrough = -1
               // A count-monoid program's MERGE leaves each group it empties as a zero-count row, and the program's
               // delete or the cleanup after it removes the row in a second commit. Readers between the two saw the
-              // row (#336). Under every policy and mode, the MERGE deletes those rows itself.
+              // row (#336). Under every policy and mode, the MERGE deletes those rows itself. A floating-point
+              // repair after the MERGE folds into it too, also on an insert-only batch, whose program has no cleanup.
               val atomicCountMerge =
-                if (
-                  isCountMonoid(meta.refreshType) && !insertOnlyAggregate && !distinctPresence &&
-                  signedGroupApply.isEmpty
-                )
-                  EmptyGroupDelete.fold(
-                    spark.sessionState.sqlParser,
-                    rewrittenSql,
-                    mergeTargetId,
-                    countMonoidCleanup.filterNot(
-                      EmptyGroupDelete.programDeletesEmptyGroups(rewritten.statements, mergeTargetId.table, _)
+                if (isCountMonoid(meta.refreshType) && !distinctPresence && signedGroupApply.isEmpty)
+                  EmptyGroupDelete
+                    .fold(
+                      spark.sessionState.sqlParser,
+                      rewrittenSql,
+                      mergeTargetId,
+                      countMonoidCleanup.filterNot(
+                        EmptyGroupDelete.programDeletesEmptyGroups(rewritten.statements, mergeTargetId.table, _)
+                      )
                     )
-                  )
+                    .filter(plan => plan.repair.isDefined || !insertOnlyAggregate)
                 else None
 
               val allowKeyedMaxBy = spark.sparkContext.getConf
@@ -15713,6 +15718,29 @@ case class RefreshMaterializedViewCommand(
                           .exists(paths => !paths.contains(target))
                       case _ => false
                     }
+                  // A fold that absorbs a floating-point repair reads the recomputed groups before its MERGE writes
+                  // the target, so they must not read the target, and each must match at most one of its rows.
+                  // Otherwise the program runs as written.
+                  lazy val countMergeEligible = atomicCountMerge.filter(_.index == idx).forall { plan =>
+                    plan.repair.forall { repair =>
+                      val rejection = Try {
+                        val execution = spark.sql(repair.rows).queryExecution
+                        val current   = execution.optimizedPlan
+                        val resolver  = spark.sessionState.conf.resolver
+                        val keys      = repair.keys.flatMap(k => current.output.find(a => resolver(a.name, k)))
+                        if (
+                          keys.size != repair.keys.size || !keys.forall(a => CdfNetChangeGrouping.lossless(a.dataType))
+                        ) Some("group_key_schema")
+                        else if (!current.distinctKeys.exists(_.forall(key => keys.exists(_.semanticEquals(key)))))
+                          Some("group_key_not_unique")
+                        else if (readDeltaPaths(execution.analyzed).forall(_.contains(target)))
+                          Some("repair_reads_target")
+                        else None
+                      }.getOrElse(Some("repair_unanalyzed"))
+                      rejection.foreach(r => profile.appendStep("floating_repair_fold", s"rejected=$r", 0L))
+                      rejection.isEmpty
+                    }
+                  }
                   // A snapshot program, or a group recompute, deletes its affected groups or rows and then inserts
                   // their recomputed rows, which may read the target only at a pinned version that delete does not
                   // change.
@@ -15753,7 +15781,8 @@ case class RefreshMaterializedViewCommand(
                             .filter(fused => readsNoTarget(insert) && Try(spark.sql(fused.source)).isSuccess)
                         }
                     else None
-                  // AVG: the scalar adds its changes to running sums, then derives the average in another UPDATE.
+                  // AVG: the scalar adds its changes to running sums, then derives the average in another UPDATE. Over
+                  // FLOAT or DOUBLE it also recomputes its row from the sources between the two.
                   lazy val scalarUpdates =
                     if (fuseScalarWrites && !atomicAggregateApplied.contains(idx) && isUpdate(sql)) {
                       val run   = rewritten.statements.drop(idx).map(SparkRefreshRewriter.stripExecutionMarker)
@@ -15765,9 +15794,10 @@ case class RefreshMaterializedViewCommand(
                         .mkString(", ")
                       SparkRefreshRewriter
                         .fuseUpdates(
-                          run.takeWhile(isUpdate),
+                          spark.sessionState.sqlParser,
+                          run,
                           scalarTargets,
-                          scalarSchema.fieldNames.toSeq,
+                          types,
                           spark.sessionState.conf.resolver
                         )
                         .filter { fused =>
@@ -15776,13 +15806,19 @@ case class RefreshMaterializedViewCommand(
                               val probe = spark.sql(s"SELECT $projection FROM (SELECT $row) __openivm_row")
                               readDeltaPaths(probe.queryExecution.analyzed).exists(paths => !paths.contains(target))
                             } &&
+                            // A repair recomputes the row from the sources alone, as one row at most.
+                            fused.repairs.forall { rows =>
+                              val execution = spark.sql(rows).queryExecution
+                              readDeltaPaths(execution.analyzed).exists(paths => !paths.contains(target)) &&
+                              execution.optimizedPlan.maxRows.exists(_ <= 1)
+                            } &&
                             // An UPDATE casts each value to its column's type before the next UPDATE reads it.
                             fused.levels.forall(
                               spark.sql(_).schema.fields.map(f => f.name -> f.dataType).toSeq == types
                             )
                           }.getOrElse(false)
                         }
-                        .map(fused => fused.sql -> fused.levels.size)
+                        .map(fused => fused.sql -> fused.statements)
                     } else None
 
                   if (cdfAppendWinners.exists(_.deleteIdxs.contains(idx))) {
@@ -15854,7 +15890,7 @@ case class RefreshMaterializedViewCommand(
                   } else if (signedGroupApply.exists(_.writeIndex + 2 == idx)) {
                     // The signed stage was written before the target MERGE.
                     ()
-                  } else if (atomicCountMerge.exists(_.index == idx)) {
+                  } else if (atomicCountMerge.exists(_.index == idx) && countMergeEligible) {
                     val plan     = atomicCountMerge.get
                     val schema   = spark.table(sqlIdent(mergeTargetId)).schema
                     val resolver = spark.sessionState.conf.resolver
@@ -15877,14 +15913,23 @@ case class RefreshMaterializedViewCommand(
                           if (stale) plan.stale else plan.merge,
                           idx,
                           sourceIndex = Some(idx),
-                          sourceDispatchRule = "empty-group-fold@1"
+                          sourceDispatchRule =
+                            if (plan.repair.isDefined) "floating-repair-fold@1" else "empty-group-fold@1"
                         )
                       }
                     }
                     appliedCountCleanup = true
-                    profile.appendStep("empty_group_fold", s"stale=$stale;copy_on_write=${copyOnWrite.nonEmpty}", 0L)
+                    profile.appendStep(
+                      if (plan.repair.isDefined) "floating_repair_fold" else "empty_group_fold",
+                      s"stale=$stale;copy_on_write=${copyOnWrite.nonEmpty}",
+                      0L
+                    )
                   } else if (appliedCountCleanup && atomicCountMerge.exists(_.deletes.contains(idx))) {
                     logSkippedStmt(idx, "empty_group_delete_folded")
+                  } else if (
+                    appliedCountCleanup && atomicCountMerge.exists(_.repair.exists(_.statements.contains(idx)))
+                  ) {
+                    logSkippedStmt(idx, "floating_repair_folded")
                   } else if (atomicApply.isDefined) {
                     val plan     = atomicApply.get
                     val schema   = spark.table(sqlIdent(mergeTargetId)).schema
