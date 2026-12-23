@@ -304,6 +304,7 @@ abstract class WindowRunningIncrementalScenarios extends IvmParitySpecBase("wind
       refreshMv("wri_retry_mv")
       refreshMv("wri_retry_child")
       val beforeVersion = mvDataVersion("wri_retry_mv")
+      spark.sharedState.cacheManager.isEmpty shouldBe true
       RefreshProfileCatalog.removeAll(spark)
       sql("INSERT INTO wri_retry_source VALUES ('A',3,6)")
       val log    = new Path(mvDataLocation("wri_retry_mv"), "_delta_log")
@@ -317,6 +318,8 @@ abstract class WindowRunningIncrementalScenarios extends IvmParitySpecBase("wind
         finally PendingCreateWriter.beforeCommit = saved
       Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null).toList should contain(reject)
       mvDataVersion("wri_retry_mv") shouldBe beforeVersion
+      spark.sharedState.cacheManager.isEmpty shouldBe true
+      noException should be thrownBy sql("SHOW OPENIVM QUERY LOG").collect()
       assertMvCorrect("wri_retry_mv", s"$query WHERE t < 3")
       assertMvCorrect("wri_retry_child", childQuery)
       val failedProfile = RefreshProfileCatalog

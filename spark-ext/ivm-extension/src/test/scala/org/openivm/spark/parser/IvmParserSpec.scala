@@ -606,6 +606,7 @@ class IvmParserSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
       cached.cache().count()
       try {
         noException should be thrownBy spark.sql("SHOW OPENIVM REFRESH PROFILE").collect()
+        noException should be thrownBy spark.sql("SHOW OPENIVM QUERY LOG").collect()
       } finally cached.unpersist(blocking = true)
     }
 

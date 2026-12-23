@@ -2822,6 +2822,14 @@ private[commands] object MvCommandHelper {
       s"$sourceLabel:\n$sourceSql"
   }
 
+  private val RunningWindowCache = "(?is)\\s*CACHE\\s+(?:LAZY\\s+)?TABLE\\s+`?(openivm_run_\\w+)`?\\s*".r
+
+  /** The running-window snapshot view that a `CACHE TABLE` statement materializes. */
+  def runningWindowCacheView(sql: String): Option[String] = sql match {
+    case RunningWindowCache(view) => Some(view)
+    case _                        => None
+  }
+
   def createCatalogRegistrationSql(dataIdent: TableIdentifier, location: String): String =
     s"CREATE TABLE IF NOT EXISTS ${sqlIdent(dataIdent)} USING DELTA " +
       s"LOCATION '${location.replace("'", "\\'")}'"
@@ -12060,6 +12068,7 @@ case class RefreshMaterializedViewCommand(
       var checkedWinners = Option.empty[SharedMaxByAggregateRule.CheckedWinners]
 
       val sourceSnapshotTempViews                        = scala.collection.mutable.ArrayBuffer[String]()
+      val runningWindowViews                             = scala.collection.mutable.LinkedHashSet[String]()
       var fusedScratchView: Option[String]               = None
       var fusedScratchRecordedForCascade: Boolean        = false
       var materializedWindowAffectedView: Option[String] = None
@@ -12876,6 +12885,7 @@ case class RefreshMaterializedViewCommand(
                 scratchColumnMapping
               )
               val sql = mappedSql.getOrElse(stageSql)
+              MvCommandHelper.runningWindowCacheView(sql).foreach(runningWindowViews += _)
               advanceStmtCounterPast(stmtIdx)
               val loggedSql = ClusteredReplaceAll.parse(spark, sql).fold(sql)(_.representation)
               val kind      = RefreshPerf.classify(loggedSql, viewDeltaPath)
@@ -16144,6 +16154,11 @@ case class RefreshMaterializedViewCommand(
           sourceSnapshotTempViews.foreach { tempName =>
             try spark.catalog.dropTempView(tempName)
             catch { case _: Throwable => () }
+          }
+          // A program that fails before its trailing DROP VIEW leaves these snapshots cached.
+          runningWindowViews.foreach { view =>
+            try spark.catalog.dropTempView(view)
+            catch { case NonFatal(_) => () }
           }
           tempViewShortNames.foreach { n =>
             val dropSql       = StagingDeltaView.dropSourceDeltaViewSql(n)
