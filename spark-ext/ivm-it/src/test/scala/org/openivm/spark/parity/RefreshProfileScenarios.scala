@@ -332,7 +332,7 @@ abstract class RefreshProfileScenarios extends IvmParitySpecBase("refresh-profil
       }
     }
 
-    it("profiles the compiled empty-group delete without reporting a second cleanup") {
+    it("profiles the compiled empty-group delete inside the MERGE without a second cleanup") {
       sql("CREATE TABLE profile_cleanup_src (k INT, v INT) USING DELTA")
       sql("INSERT INTO profile_cleanup_src VALUES (1, 10), (2, 20)")
       sql("CREATE MATERIALIZED VIEW profile_cleanup_mv AS SELECT k, COUNT(*) AS n FROM profile_cleanup_src GROUP BY k")
@@ -343,14 +343,14 @@ abstract class RefreshProfileScenarios extends IvmParitySpecBase("refresh-profil
       val rows      = showProfile()
       val refreshId = rows.find(_.getString(4) == "query_span").get.getString(0)
       RefreshSqlLogAsyncFlusher.awaitQuiescence(30000) shouldBe true
-      val logs    = RefreshSqlLogCatalog.scanAll(spark).filter(_.refreshId == refreshId)
-      val deletes = logs.filter(r => r.category == "rewritten_stmt" && r.stmtKind == "delete")
-      deletes should have size 1
-      val emptyGroupDelete = """(?i)delete from (?:\w+\.)*profile_cleanup_mv where COALESCE\(n, 0\) = 0;?"""
-      deletes.head.sqlText.replace("`", "").trim should fullyMatch regex emptyGroupDelete
+      val logs   = RefreshSqlLogCatalog.scanAll(spark).filter(_.refreshId == refreshId)
+      val writes = logs.filter(r => r.category == "rewritten_stmt" && Set("merge", "delete")(r.stmtKind))
+      writes.map(_.stmtKind) shouldBe Seq("merge")
+      writes.head.sqlText.replace("`", "") should include("WHEN MATCHED AND (COALESCE((COALESCE(v.n + d.n")
       logs.map(_.category) should not contain "count_monoid_cleanup"
+      detailsForStep(rows, "empty_group_fold") should have size 1
       val attempts = detailsForStep(rows, "execute_refresh_sql_attempt")
-      val compiled = attempts.filter(_.contains(s"query_log_order=${deletes.head.stmtOrder};"))
+      val compiled = attempts.filter(_.contains(s"query_log_order=${writes.head.stmtOrder};"))
       compiled should have size 1
       compiled.head should include("work_class=incremental_sql;")
       compiled.head should include("status=success")

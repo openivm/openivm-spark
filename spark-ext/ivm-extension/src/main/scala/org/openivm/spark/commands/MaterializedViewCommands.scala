@@ -14224,26 +14224,22 @@ case class RefreshMaterializedViewCommand(
                     .headOption
                 } else None
               var atomicAggregateApplied = Option.empty[Int]
+              // A count-monoid program's MERGE leaves each group it empties as a zero-count row, and the program's
+              // delete or the cleanup after it removes the row in a second commit. Readers between the two saw the
+              // row (#336). Under every policy and mode, the MERGE deletes those rows itself.
               val atomicCountMerge =
                 if (
-                  strictCdf && meta.refreshType == RefreshTypeCode.AggregateGroup && !clocked && !insertOnlyAggregate &&
-                  meta.lastVersion >= 0L && cdfChangeBatches.nonEmpty && cdfChangeBatches.size == changeBatches.size &&
-                  cdfChangeBatches.forall(b => b.hasBaseline && meta.sourceTables.contains(b.baseTable)) &&
-                  cdfAppendAllowed && !filteredBackingCascade && wrapperResets.isEmpty &&
-                  !distinctPresence && !meta.queryHasJoin && meta.sourceTables.size == 1
+                  isCountMonoid(meta.refreshType) && !insertOnlyAggregate && !distinctPresence &&
+                  signedGroupApply.isEmpty
                 )
-                  for {
-                    column <- countMonoidColumn(targetStageTypes.keySet, scopeQuery)
-                    if targetStageTypes(column) == LongType
-                    aliases <- additiveCountAliases(originalAnalyzed, column)
-                    merge <- EmptyGroupDelete.atomicMerge(
-                      rewrittenSql,
-                      sqlIdent(mergeTargetId),
-                      viewDeltaPath,
-                      column,
-                      aliases
+                  EmptyGroupDelete.fold(
+                    spark.sessionState.sqlParser,
+                    rewrittenSql,
+                    mergeTargetId,
+                    countMonoidCleanup.filterNot(
+                      EmptyGroupDelete.programDeletesEmptyGroups(rewritten.statements, mergeTargetId.table, _)
                     )
-                  } yield merge
+                  )
                 else None
 
               val allowKeyedMaxBy = spark.sparkContext.getConf
@@ -15412,22 +15408,36 @@ case class RefreshMaterializedViewCommand(
                   } else if (signedGroupApply.exists(_.writeIndex + 2 == idx)) {
                     // The signed stage was written before the target MERGE.
                     ()
-                  } else if (atomicCountMerge.exists(_._1 == idx)) {
-                    val (_, merge, keys) = atomicCountMerge.get
-                    val schema           = spark.table(sqlIdent(mergeTargetId)).schema
-                    val resolver         = spark.sessionState.conf.resolver
+                  } else if (atomicCountMerge.exists(_.index == idx)) {
+                    val plan     = atomicCountMerge.get
+                    val schema   = spark.table(sqlIdent(mergeTargetId)).schema
+                    val resolver = spark.sessionState.conf.resolver
+                    // Only a target that already holds a row the cleanup removes needs the arm that joins every
+                    // unmatched target row.
+                    val stale = executeSqlRowsAt(plan.staleRows, idx).nonEmpty
                     // With deletion vectors Delta re-tests the null-safe ON condition on null-padded
                     // outer rows. A group whose keys are all NULL and that only one side holds can then
                     // appear matched, and Delta 4.2 fails the MERGE when none of its clauses applies.
+                    // Only a batch that changes such a group, or removes stale rows, rewrites the touched files.
                     val copyOnWrite =
-                      if (keys.forall(key => schema.find(f => resolver(f.name, key)).forall(_.nullable)))
-                        Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
+                      if (
+                        plan.keys.forall(key => schema.find(f => resolver(f.name, key)).forall(_.nullable)) &&
+                        (stale || executeSqlRowsAt(plan.nullGroup, idx).nonEmpty)
+                      ) Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
                       else Map.empty[String, String]
                     withPlanTimeBroadcastDisabled {
-                      withSessionConf(spark, copyOnWrite) { executeSqlAt(merge, idx) }
+                      withSessionConf(spark, copyOnWrite) {
+                        executeSqlAt(
+                          if (stale) plan.stale else plan.merge,
+                          idx,
+                          sourceIndex = Some(idx),
+                          sourceDispatchRule = "empty-group-fold@1"
+                        )
+                      }
                     }
                     appliedCountCleanup = true
-                  } else if (appliedCountCleanup && atomicCountMerge.exists(_._1 + 1 == idx)) {
+                    profile.appendStep("empty_group_fold", s"stale=$stale;copy_on_write=${copyOnWrite.nonEmpty}", 0L)
+                  } else if (appliedCountCleanup && atomicCountMerge.exists(_.deletes.contains(idx))) {
                     logSkippedStmt(idx, "empty_group_delete_folded")
                   } else if (atomicApply.isDefined) {
                     val plan     = atomicApply.get
@@ -15871,8 +15881,9 @@ case class RefreshMaterializedViewCommand(
             }
 
             // For count-monoid refresh types, the openivm-emitted MERGE leaves
-            // zero-count rows behind when a group retracts to 0. Clean them up
-            // so the user-visible MV reflects the live aggregate. The column
+            // zero-count rows behind when a group retracts to 0. Unless the MERGE
+            // already deleted them, clean them up so the user-visible MV reflects
+            // the live aggregate. The column
             // used as the bookkeeping count is either openivm_count_star
             // (added by openivm when the user query has no COUNT(*)) or the
             // definition's first unfiltered COUNT(*) alias.
@@ -18311,32 +18322,6 @@ case class RefreshMaterializedViewCommand(
     refreshType == RefreshTypeCode.AggregateGroup ||
       refreshType == RefreshTypeCode.AggregateHaving ||
       refreshType == RefreshTypeCode.DistinctIncremental
-
-  private def additiveCountAliases(plan: LogicalPlan, cardinality: String): Option[Set[String]] = {
-    import org.apache.spark.sql.catalyst.expressions.Literal
-    import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Count, Sum}
-    plan match {
-      case group: Aggregate if group.groupingExpressions.nonEmpty && cardinality != "openivm_distinct_count" =>
-        val additive = group.aggregateExpressions.forall {
-          case Alias(AggregateExpression(_: Count | _: Sum, Complete, false, None, _), _) => true
-          case a: Alias => group.groupingExpressions.exists(_.semanticEquals(a.child))
-          case key      => group.groupingExpressions.exists(_.semanticEquals(key))
-        }
-        if (!additive || !group.aggregateExpressions.exists(_.exists(_.isInstanceOf[AggregateExpression]))) return None
-        val counts = group.aggregateExpressions.collect {
-          case Alias(AggregateExpression(c: Count, Complete, false, None, _), name) => name -> c
-        }.toMap
-        // COUNT(expr) can be zero in a live group. Only a hidden count or an unfiltered
-        // count of a non-null literal measures the number of input rows.
-        val hidden = cardinality == "openivm_count_star" && !group.output.exists(_.name.equalsIgnoreCase(cardinality))
-        val explicit = counts.get(cardinality).exists {
-          case Count(Seq(l: Literal)) => l.value != null
-          case _                      => false
-        }
-        if (hidden || explicit) Some(counts.keySet) else None
-      case _ => None
-    }
-  }
 
   /** SUM and AVG over FLOAT or DOUBLE add values in an order the definition does not fix. */
   private def floatingSums(plan: LogicalPlan): Boolean =

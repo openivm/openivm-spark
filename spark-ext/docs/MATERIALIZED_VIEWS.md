@@ -1037,14 +1037,25 @@ groups read the view's own table (`rejected=replacement_reads_target`). The
 snapshot program keeps its separate delete and insert when the inserted rows read
 the view's own table. See `AtomicGroupPublishSpec`.
 
-For single-source `GROUP BY` with non-distinct `COUNT` and `SUM`, a normal
-STRICT CDF refresh folds empty-group cleanup into the signed aggregate `MERGE`
-when it recognizes the native upsert and can verify the `COUNT(*)` alias or
-hidden `openivm_count_star`. Retracting the last row deletes the group without
-publishing a zero-count row. A NULL or zero sum or a zero conditional count
-does not remove a nonempty group. Other programs retain their existing cleanup.
-Children consume the target's CDF. These guarantees cover row changes, not
-catalog publication or `state_lag` recovery.
+A refresh that empties a `GROUP BY` group or a `SELECT DISTINCT` row deletes it
+in the same `MERGE` that applies the change, under every policy and in both
+change-feed modes. The compiled program ends with a delete of the rows whose
+counts reached zero, and the refresh can follow it with one more; both become
+clauses of that `MERGE`. It deletes a group whose count the change brings to
+zero and does not insert a new group whose change nets to zero. If the table
+already holds such a row, for example from an earlier version that stopped
+between the `MERGE` and the delete, the same `MERGE` deletes it too. Every
+committed version of the view's table therefore holds only the definition's
+groups: a reader never sees an emptied group as a row with a zero count and
+blank totals. A NULL or zero sum or a zero conditional count does not remove a
+nonempty group. When the change touches a group whose keys are all NULL, or the
+`MERGE` deletes rows an earlier version left, it rewrites the files it touches
+instead of writing deletion vectors. A program whose `MERGE` and delete Spark
+cannot combine exactly keeps the separate delete. That includes `SUM` and `AVG`
+over `FLOAT` or `DOUBLE`, whose refresh repairs those sums in a second `MERGE`
+of the view's table. The refresh profile records `empty_group_fold` for each
+combined `MERGE`. These guarantees cover row changes, not catalog publication
+or `state_lag` recovery. See `ZeroCountGroupPublishSpec`.
 
 Adding signed changes to a stored floating-point sum can give a different
 result from summing the rows, even without deletes. `AGGREGATE_GROUP` and

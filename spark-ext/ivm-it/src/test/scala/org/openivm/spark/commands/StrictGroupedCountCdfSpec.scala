@@ -1,6 +1,7 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.{DataFrame, Row}
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.openivm.spark.common.{EmptyGroupDelete, FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -113,10 +114,13 @@ class StrictGroupedCountCdfSpec extends IvmParitySpecBase("strict-grouped-count"
                    |MERGE INTO $target v USING refresh_cte d ON v.k IS NOT DISTINCT FROM d.k
                    |WHEN MATCHED THEN UPDATE SET n = COALESCE(v.n + d.n, v.n, d.n)
                    |WHEN NOT MATCHED THEN INSERT (k, n) VALUES (d.k, d.n)""".stripMargin
-    val (_, write, _) = EmptyGroupDelete.atomicMerge(Seq(stage, merge), target, path, "n", Set("n")).get
+    val fold = EmptyGroupDelete
+      .fold(spark.sessionState.sqlParser, Seq(stage, merge), TableIdentifier("sgc_fallback"), Some("n"))
+      .get
     spark.sql(stage)
     val start = sql(s"DESCRIBE HISTORY $target").head().getAs[Long]("version")
-    sql(write)
+    sql(fold.staleRows).count() shouldBe 1L
+    sql(fold.stale)
     sql(s"DESCRIBE HISTORY $target").where(s"version > $start").select("operation").collect().toList shouldBe
       List(Row("MERGE"))
     assertMvCorrect(target, "SELECT * FROM VALUES (3,2L),(5,1L),(6,NULL) AS expected(k,n)")
