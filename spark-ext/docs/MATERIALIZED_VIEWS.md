@@ -1140,7 +1140,13 @@ certification, as described in [Streaming tables](STREAMING_TABLES.md).
 DROP deletes the storage it owns before the catalog entry. If that location
 remains, DROP fails and keeps the registration, so the same DROP can be retried.
 If DROP stops after the storage is gone, the retried DROP first removes the
-registration it left, once the stopped DROP's retirement is proven.
+registration it left, once the stopped DROP's retirement is proven. Before the
+delete starts, DROP records the generation it deletes under
+`_openivm-materialized-drops-v1` in the warehouse. If the delete stops partway
+and leaves the location without a Delta table (an empty or missing
+`_delta_log`), the retried DROP, or a retried streaming rebuild that cascades
+to the view, finishes deleting that location first. A location that lost its
+Delta log without such a record is never deleted.
 
 In async mode, `state_backup_enqueue` measures submission, replacing `state_backup`.
 `command_span` excludes the later remote upload and cleanup. The state-sync log

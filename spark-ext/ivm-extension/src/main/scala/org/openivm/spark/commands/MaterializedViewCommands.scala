@@ -18197,6 +18197,140 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
     } && absent(data) && absent(viewDeltaDirectory(spark, name))
   }
 
+  private def digest(parts: String*): String =
+    java.security.MessageDigest
+      .getInstance("SHA-256")
+      .digest(parts.map(part => s"${part.length}:$part").mkString.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+      .map("%02x".format(_))
+      .mkString
+
+  // Outside the storage it describes and outside the OpenIVM state tree, so a restore keeps it.
+  private def deletionReceipt(spark: SparkSession, location: String): Path =
+    new Path(
+      new Path(spark.conf.get("spark.sql.warehouse.dir"), "_openivm-materialized-drops-v1"),
+      s"storage-${digest(location)}"
+    )
+
+  /** The generation of `meta` that a deletion receipt names: normalized location, Delta table ID and view identity. */
+  private def generation(spark: SparkSession, meta: MvMetadata, deltaTableId: String): (String, String, String) =
+    (StreamingTableMetadata.normalizePath(spark, meta.location), deltaTableId, MvCatalog.mvIdentity(meta))
+
+  /** Records which generation a recursive delete of owned storage removes, before that delete starts. */
+  private def recordDeletion(spark: SparkSession, meta: MvMetadata, deltaTableId: String): Unit = {
+    val (location, deltaId, tableId) = generation(spark, meta, deltaTableId)
+    val receipt                      = deletionReceipt(spark, location)
+    val fs                           = receipt.getFileSystem(spark.sessionState.newHadoopConf())
+    val parent                       = receipt.getParent
+    val temporary                    = new Path(parent, s".${receipt.getName}.${UUID.randomUUID()}.tmp")
+    if (!fs.exists(parent) && !fs.mkdirs(parent) && !fs.exists(parent))
+      throw new java.io.IOException(s"Cannot create the materialized-view deletion receipt directory $parent")
+    val output = fs.create(temporary, false)
+    try output.write(digest(location, deltaId, tableId).getBytes(java.nio.charset.StandardCharsets.UTF_8))
+    finally output.close()
+    if ((fs.exists(receipt) && !fs.delete(receipt, false)) || !fs.rename(temporary, receipt)) {
+      fs.delete(temporary, false)
+      throw new java.io.IOException(s"Cannot record the deletion of ${meta.location} at $receipt")
+    }
+  }
+
+  private def recordedDeletion(
+      spark: SparkSession,
+      location: String,
+      deltaTableId: String,
+      tableId: String
+  ): Boolean = {
+    val receipt = deletionReceipt(spark, location)
+    val fs      = receipt.getFileSystem(spark.sessionState.newHadoopConf())
+    fs.exists(receipt) && {
+      val input = fs.open(receipt)
+      try
+        new String(input.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8) ==
+          digest(location, deltaTableId, tableId)
+      finally input.close()
+    }
+  }
+
+  private def forgetDeletion(spark: SparkSession, meta: MvMetadata): Unit =
+    meta.properties.get(MvMetadata.TargetDeltaTableIdKey).map(generation(spark, meta, _)).foreach {
+      case (location, deltaId, tableId) =>
+        val receipt = deletionReceipt(spark, location)
+        if (
+          recordedDeletion(spark, location, deltaId, tableId) &&
+          !receipt.getFileSystem(spark.sessionState.newHadoopConf()).delete(receipt, false)
+        )
+          logWarning(s"[openivm] could not remove the deletion receipt $receipt of ${meta.location}")
+    }
+
+  /** Whether a delete of this generation's owned storage stopped partway: the receipt written before that delete
+    * names it, and its normalized `location` remains without a Delta table.
+    */
+  private[spark] def interruptedDeletion(
+      spark: SparkSession,
+      location: String,
+      deltaTableId: String,
+      tableId: String
+  ): Boolean =
+    recordedDeletion(spark, location, deltaTableId, tableId) && {
+      val path = new Path(location)
+      path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path) && MvCatalog.holdsNoDeltaTable(spark, path)
+    }
+
+  /** [[interruptedDeletion]] of the generation `meta` registers. */
+  private[spark] def interruptedDeletion(spark: SparkSession, meta: MvMetadata): Boolean =
+    meta.properties.get(MvMetadata.TargetDeltaTableIdKey).map(generation(spark, meta, _)).exists {
+      case (location, deltaId, tableId) => interruptedDeletion(spark, location, deltaId, tableId)
+    }
+
+  /** Whether a delete of this generation's owned storage started and stopped partway, whether or not its Delta log
+    * survived: the receipt names it, and its normalized `location` holds no Delta table or still this generation's.
+    * Such a delete starts only after the view's dependents are gone, and it can remove witnesses kept in that storage.
+    */
+  private[spark] def deletionStarted(
+      spark: SparkSession,
+      location: String,
+      deltaTableId: String,
+      tableId: String
+  ): Boolean =
+    recordedDeletion(spark, location, deltaTableId, tableId) && {
+      val path = new Path(location)
+      path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path) &&
+      (MvCatalog.holdsNoDeltaTable(spark, path) || DeltaLog.forTable(spark, path).update().metadata.id == deltaTableId)
+    }
+
+  /** Whether finishing a DROP of `meta` that stopped during or after deleting its owned storage deletes nothing else:
+    * no Delta table is at its location, which is absent or [[interruptedDeletion]], and its name holds no relation
+    * but its own registration over that location.
+    */
+  private[spark] def unfinishedDrop(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Boolean = {
+    import MvCommandHelper._
+    val location                           = new Path(meta.location)
+    val relation                           = if (meta.usesBackingDataTable) dataTableId(name) else name
+    def held(id: TableIdentifier): Boolean = MvCatalog.relationExists(spark, sqlIdent(id))
+    def wrapperOnly: Boolean = !meta.usesBackingDataTable || !held(name) ||
+      Try {
+        val existing = spark.sessionState.catalog.getTableMetadata(name)
+        existing.tableType == CatalogTableType.VIEW && existing.viewText.exists(_.contains(relation.table))
+      }.getOrElse(false)
+    val deleted = !location.getFileSystem(spark.sessionState.newHadoopConf()).exists(location)
+    MvCatalog.holdsNoDeltaTable(spark, location) && (deleted || interruptedDeletion(spark, meta)) &&
+    (!held(relation) || MvCatalog.registeredWithoutDeltaTable(spark, relation, meta)) && wrapperOnly
+  }
+
+  /** Finishes the delete an [[interruptedDeletion]] proves, so the registration is left over deleted storage. */
+  private def finishInterruptedDeletion(spark: SparkSession, meta: MvMetadata): Boolean =
+    interruptedDeletion(spark, meta) && {
+      val path = new Path(meta.location)
+      val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
+      fs.delete(path, /* recursive = */ true)
+      if (fs.exists(path))
+        throw new java.io.IOException(
+          s"Could not remove owned MV storage at ${meta.location}; registration retained for retry"
+        )
+      DeltaLog.invalidateCache(spark, path)
+      logWarning(s"[openivm] finished deleting the owned storage of ${MvCommandHelper.metaName(meta.name)}")
+      true
+    }
+
   /** Whether the live relation and storage an MV registration names are still the objects
     * OpenIVM created.
     *
@@ -18445,9 +18579,10 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
         s"Could not remove the replaced data of $viewName at ${outstanding.keys.mkString(", ")}; " +
           "registration retained for retry"
       )
+    val resumed = finishInterruptedDeletion(spark, meta)
     releaseRegistrationOverDeletedStorage(spark, name, meta)
     StreamingDependencyWitness.beforeMaterializedDeletion(spark, meta)
-    if (!ownership.owned) {
+    if (!ownership.owned && !resumed) {
       logWarning(
         s"[openivm] materialized view $viewName was replaced or dropped outside OpenIVM " +
           s"(${ownership.reason}); removing its OpenIVM state without touching objects OpenIVM no longer owns"
@@ -18476,6 +18611,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
       if (!pathExisted) true
       else if (!ownership.dataOwned) false
       else {
+        ownership.dataTableId.foreach(recordDeletion(spark, meta, _))
         fs.delete(hadoopPath, /* recursive = */ true)
         !fs.exists(hadoopPath)
       }
@@ -18629,6 +18765,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
 
     org.openivm.spark.streaming.StreamingDependencyWitness.retireMaterializedEdges(spark, meta)
     MvCatalog.removeStored(spark, meta.name)
+    forgetDeletion(spark, meta)
     StagingCatalog.retireCompletedRefresh(spark, mvQual)
     onCatalogRemoved()
     OpenIvmInsightEvents.action(

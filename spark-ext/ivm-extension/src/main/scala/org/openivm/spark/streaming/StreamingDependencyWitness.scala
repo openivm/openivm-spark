@@ -1081,7 +1081,10 @@ private[spark] object StreamingDependencyWitness {
         case (target, source) if source.parentIdentity == identity =>
           child(target.identity, target.tableId, target.deltaTableId)
       }.toSet
-      if (exists)
+      // A view whose own storage delete stopped partway retired its children first; that delete can take its witness.
+      val deleting =
+        required.isEmpty && knownTargets.get(identity).exists(StreamingTableManager.deletingMaterialized(spark, _))
+      if (exists && !deleting)
         verifyMarkers(
           spark,
           identity,

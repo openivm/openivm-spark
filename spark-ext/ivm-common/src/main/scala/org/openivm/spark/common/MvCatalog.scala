@@ -1406,11 +1406,39 @@ object MvCatalog {
       relation: TableIdentifier,
       meta: MvMetadata
   ): Boolean = {
+    val location = new org.apache.hadoop.fs.Path(meta.location)
+    !location.getFileSystem(spark.sessionState.newHadoopConf()).exists(location) &&
+    registeredAt(spark, relation, location)
+  }
+
+  /** [[registeredOverDeletedStorage]], also when the delete stopped partway and left files without a Delta table. */
+  private[spark] def registeredWithoutDeltaTable(
+      spark: SparkSession,
+      relation: TableIdentifier,
+      meta: MvMetadata
+  ): Boolean = {
+    val location = new org.apache.hadoop.fs.Path(meta.location)
+    holdsNoDeltaTable(spark, location) && registeredAt(spark, relation, location)
+  }
+
+  /** True when no Delta table is at `location`: it is absent, or it has no `_delta_log` directory or no committed
+    * version in it. A `_delta_log` that cannot be read fails instead.
+    */
+  private[spark] def holdsNoDeltaTable(spark: SparkSession, location: org.apache.hadoop.fs.Path): Boolean = {
+    val fs = location.getFileSystem(spark.sessionState.newHadoopConf())
+    !fs.exists(location) || !fs.exists(new org.apache.hadoop.fs.Path(location, "_delta_log")) ||
+    DeltaLog.forTable(spark, location).update().version < 0L
+  }
+
+  private def registeredAt(
+      spark: SparkSession,
+      relation: TableIdentifier,
+      location: org.apache.hadoop.fs.Path
+  ): Boolean = {
     val hconf = spark.sessionState.newHadoopConf()
     def qualified(path: org.apache.hadoop.fs.Path): java.net.URI =
       path.getFileSystem(hconf).makeQualified(path).toUri.normalize()
-    val location = new org.apache.hadoop.fs.Path(meta.location)
-    !location.getFileSystem(hconf).exists(location) && relation.catalog.forall(_.equalsIgnoreCase("spark_catalog")) &&
+    relation.catalog.forall(_.equalsIgnoreCase("spark_catalog")) &&
     Try {
       val registered = spark.sessionState.catalog.getTableMetadata(TableIdentifier(relation.table, relation.database))
       qualified(new org.apache.hadoop.fs.Path(registered.location)) == qualified(location)
@@ -1443,10 +1471,16 @@ object MvCatalog {
     val publicExists = relationExists(spark, target)
     if (!publicExists && !(meta.usesBackingDataTable && relationExists(spark, backing))) return None
     // A stopped DROP's registration has nothing to analyze, but it still names this view's location.
-    if (registeredOverDeletedStorage(spark, if (meta.usesBackingDataTable) backingId else name, meta)) return Some(true)
+    val relation = if (meta.usesBackingDataTable) backingId else name
+    if (registeredOverDeletedStorage(spark, relation, meta)) return Some(true)
     val log =
-      if (publicExists) DeltaTableVersion.analyzedDeltaLogOption(spark, target)
-      else DeltaTableVersion.registeredDeltaLogOption(spark, backing)
+      try
+        if (publicExists) DeltaTableVersion.analyzedDeltaLogOption(spark, target)
+        else DeltaTableVersion.registeredDeltaLogOption(spark, backing)
+      catch {
+        // So does one whose DROP stopped partway through deleting the storage and left no Delta table there.
+        case _: AnalysisException if registeredWithoutDeltaTable(spark, relation, meta) => return Some(true)
+      }
     Some(
       log.exists { deltaLog =>
         val matches = sameBackingPath(spark, meta, deltaLog)
