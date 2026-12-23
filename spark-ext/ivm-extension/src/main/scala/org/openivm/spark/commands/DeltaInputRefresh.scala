@@ -377,6 +377,9 @@ private[commands] object DeltaInputRefresh {
     else captured.atVersions(versions)
   }
 
+  /** Refreshes a view with a Delta subscription. `schemaDrift` reports a changed or widened read of its inputs, which
+    * only DROP and CREATE can adopt: CREATE OR REPLACE cannot redefine a subscription.
+    */
   def run(
       spark: SparkSession,
       meta: MvMetadata,
@@ -386,9 +389,22 @@ private[commands] object DeltaInputRefresh {
       expectedScope: Option[String],
       requireStrictReads: () => Unit,
       recordFingerprint: (TableIdentifier, String, String, Map[String, String]) => Unit,
-      staging: AgedCdf
+      staging: AgedCdf,
+      schemaDrift: SourceFingerprint.Verdict => Throwable
   ): Result =
-    try refresh(spark, meta, query, lag, profile, expectedScope, requireStrictReads, recordFingerprint, staging)
+    try
+      refresh(
+        spark,
+        meta,
+        query,
+        lag,
+        profile,
+        expectedScope,
+        requireStrictReads,
+        recordFingerprint,
+        staging,
+        schemaDrift
+      )
     catch {
       case change: DeltaSourceChanges.ReadContractChange if change.subscription.isEmpty =>
         val path = MvCommandHelper.normalizeDeltaPath(new Path(change.path))
@@ -411,7 +427,8 @@ private[commands] object DeltaInputRefresh {
       expectedScope: Option[String],
       requireStrictReads: () => Unit,
       recordFingerprint: (TableIdentifier, String, String, Map[String, String]) => Unit,
-      staging: AgedCdf
+      staging: AgedCdf,
+      schemaDrift: SourceFingerprint.Verdict => Throwable
   ): Result = {
     val view                     = metaName(meta.name)
     val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(query)
@@ -419,14 +436,12 @@ private[commands] object DeltaInputRefresh {
     val inventory  = MvCatalog.list(spark)
     val upstream   = MvCommandHelper.upstreamMvsByQualifiedSource(spark, sources, inventory)
     val identities = upstream.map { case (s, m) => s -> MvCatalog.mvIdentity(m) }
-    SourceFingerprint.verify(spark, meta, schemas, identities, () => query) match {
+    // The subscription's identity covers the input columns its view recorded, so a read set stays as recorded.
+    SourceFingerprint.verify(spark, meta, schemas, identities, () => query, narrow = false) match {
       case SourceFingerprint.Current(fingerprint, properties, _) =>
         if (fingerprint != meta.sourceSchemaFingerprint || properties.nonEmpty)
           recordFingerprint(meta.name, meta.sourceSchemaFingerprint, fingerprint, properties)
-      case SourceFingerprint.Widened(source, _, _) =>
-        throw new IllegalArgumentException(s"Delta input query now reads more columns of $source")
-      case SourceFingerprint.Changed(_) =>
-        throw new IllegalArgumentException("Delta input schema or upstream definition changed")
+      case drift => throw schemaDrift(drift)
     }
     val program  = DeltaInputs.program(spark, meta.querySql, query, sources, Some(meta))
     val target   = DeltaLog.forTable(spark, new Path(meta.location))
@@ -488,6 +503,7 @@ private[commands] object DeltaInputRefresh {
         spark,
         view,
         query,
+        DeltaInputs.recordedReads(meta, query),
         pinned,
         encoded,
         scope.digest,

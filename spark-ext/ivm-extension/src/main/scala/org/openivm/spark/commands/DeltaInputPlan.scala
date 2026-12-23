@@ -179,6 +179,9 @@ object DeltaInputPlan {
     val views = RefreshEvidence
       .viewDefinitions(query)
       .getOrElse(throw new IllegalArgumentException("Delta inputs require replayable view definitions"))
+    // A registered view's scope covers the input columns it recorded it reads (#319).
+    val recordedRead =
+      registered.flatMap(SourceReadColumns.recorded(_, cut.sources.map(_.name))).map(_.read).getOrElse(Map.empty)
     val inputs = cut.sources.map { s =>
       require(s.tracked, "Untracked Delta input")
       val rule = rules(s.name)
@@ -192,7 +195,7 @@ object DeltaInputPlan {
         rule.managed,
         s.schema,
         rule.projection,
-        read = rule.read
+        read = recordedRead.get(s.name).orElse(rule.read)
       )
     }
     val clockPlan = if (registered.isEmpty) query else DeltaInputs.expanded(query)

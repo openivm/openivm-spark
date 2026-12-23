@@ -25,15 +25,17 @@ private[commands] object SourceFingerprint {
   final case class Widened(source: String, read: Set[String], now: Set[String]) extends Verdict
 
   /** Checks the `schemas` and upstream `identities` of `meta`'s sources against its fingerprint. `analyzed` is the
-    * view's query analyzed now; it is needed only for a view recorded before its read columns were, or when a
-    * source gained a column.
+    * view's query analyzed now; it is needed only for a view recorded before its read columns were, when a source
+    * gained a column, or to narrow read columns an older engine recorded. With `narrow` unset, a recorded read set
+    * stays as it is, e.g. while a Delta subscription's identity covers it.
     */
   def verify(
       spark: SparkSession,
       meta: MvMetadata,
       schemas: Map[String, StructType],
       identities: Map[String, String],
-      analyzed: () => LogicalPlan
+      analyzed: () => LogicalPlan,
+      narrow: Boolean = true
   ): Verdict = {
     val recorded = SourceReadColumns.recorded(meta)
     lazy val now = SourceReadColumns.of(analyzed()).filter { case (source, _) => schemas.contains(source) }
@@ -43,7 +45,10 @@ private[commands] object SourceFingerprint {
     val read        = recorded.map(_.read).orElse(legacyRead).getOrElse(Map.empty)
     val fingerprint = MvCatalog.schemaFingerprint(schemas, identities, read)
     if (fingerprint != meta.sourceSchemaFingerprint && !matches(spark, meta, schemas, identities, read))
-      Changed(fingerprint)
+      recorded
+        .filter(_ => narrow)
+        .flatMap(columns => narrowed(spark, meta, schemas, identities, columns.read, legacyRead))
+        .getOrElse(Changed(fingerprint))
     else
       recorded match {
         case None =>
@@ -64,6 +69,30 @@ private[commands] object SourceFingerprint {
       }
   }
 
+  // An engine before #319 recorded every column a `SELECT *` in a CTE or a subquery brought in. The query reads fewer,
+  // `now`; fingerprint only those once they are proven unchanged since `recorded` was: some schema the sources had
+  // then, read through `recorded`, fingerprints to the stored value and has the columns read `now` as they are.
+  private def narrowed(
+      spark: SparkSession,
+      meta: MvMetadata,
+      schemas: Map[String, StructType],
+      identities: Map[String, String],
+      recorded: Map[String, Set[String]],
+      now: Option[Map[String, Set[String]]]
+  ): Option[Verdict] =
+    now
+      .filter { read =>
+        read != recorded && read.forall { case (source, names) => recorded.get(source).exists(names.subsetOf) } &&
+        matches(spark, meta, schemas, identities, read, recorded)
+      }
+      .map(read =>
+        Current(
+          MvCatalog.schemaFingerprint(schemas, identities, read),
+          SourceReadColumns.properties(read, schemas),
+          read
+        )
+      )
+
   /** The first source the query now reads more columns of than `meta` recorded, e.g. `SELECT *` over a source that
     * gained a column. `analyzed` is the view's query analyzed now.
     */
@@ -77,22 +106,25 @@ private[commands] object SourceFingerprint {
     }
 
   /** [[MvCatalog.schemaFingerprintMatches]] for `meta`'s fingerprint. One recorded before it covered only the columns
-    * a view reads covered every column with the comments it had then. Those may need a source's schema as the view
-    * last read it: at its CREATE snapshot or Delta watermark, or when the view was created.
+    * a view reads covered every column with the comments it had then, and one an engine before #319 recorded covered
+    * the wider `recorded` columns. Those may need a source's schema as the view last read it: at its CREATE snapshot
+    * or Delta watermark, or when the view was created.
     */
   def matches(
       spark: SparkSession,
       meta: MvMetadata,
       schemas: Map[String, StructType],
       identities: Map[String, String],
-      read: Map[String, Set[String]]
+      read: Map[String, Set[String]],
+      recorded: Map[String, Set[String]] = Map.empty
   ): Boolean =
     MvCatalog.schemaFingerprintMatches(
       meta.sourceSchemaFingerprint,
       schemas,
       identities,
       read,
-      schemas.keys.map(source => source -> history(spark, meta, source)).toMap
+      schemas.keys.map(source => source -> history(spark, meta, source)).toMap,
+      recorded
     )
 
   // Read from each source's Delta log: a Delta 3.2 DataFrameReader time-travel read keeps the live schema.

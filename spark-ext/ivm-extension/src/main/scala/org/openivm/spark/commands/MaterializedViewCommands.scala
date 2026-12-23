@@ -4603,6 +4603,7 @@ case class CreateMaterializedViewCommand(
               spark,
               metaName(name),
               live,
+              DeltaInputs.recordedReads(meta, live),
               cut,
               meta.properties(DeltaSourcePolicy.Property),
               scope.digest,
@@ -5416,6 +5417,7 @@ case class CreateMaterializedViewCommand(
                 spark,
                 metaName(name),
                 analyzed,
+                SourceReadColumns.recorded(stamp, qualNames).fold(SourceReadColumns.of(analyzed))(_.read),
                 current,
                 saved,
                 scope.digest,
@@ -7849,6 +7851,28 @@ case class RefreshMaterializedViewCommand(
           )
         )
       }
+      // CREATE OR REPLACE cannot redefine a view with a Delta subscription: only DROP and CREATE adopt the change.
+      def subscriptionDrift(verdict: SourceFingerprint.Verdict): AnalysisException = {
+        emitEnd("schema_drift", meta.refreshTypeName, pendingDeltasForFailure)
+        val (column, expected, actual) = verdict match {
+          case SourceFingerprint.Widened(source, read, now) =>
+            (source, read.toSeq.sorted.mkString("[", ", ", "]"), now.toSeq.sorted.mkString("[", ", ", "]"))
+          case SourceFingerprint.Changed(fresh) => ("source schema fingerprint", meta.sourceSchemaFingerprint, fresh)
+          case current: SourceFingerprint.Current =>
+            throw new IllegalStateException(s"Unchanged Delta inputs reported as drift: $current")
+        }
+        new AnalysisException(
+          "INCOMPATIBLE_VIEW_SCHEMA_CHANGE",
+          Map(
+            "viewName"    -> sqlIdent(name),
+            "colName"     -> column,
+            "expectedNum" -> expected,
+            "actualCols"  -> actual,
+            "suggestion" -> ("DROP and recreate the materialized view; CREATE OR REPLACE cannot redefine one with " +
+              "a Delta subscription")
+          )
+        )
+      }
       val sourceVersionsAlreadyApplied =
         preparedSourceAdvance.exists(_.changeBatches.isEmpty)
       preparedSourceAdvance.foreach { advance =>
@@ -8138,7 +8162,8 @@ case class RefreshMaterializedViewCommand(
               approval,
               requireStrictFileReads,
               recordFingerprint,
-              staging
+              staging,
+              subscriptionDrift
             )
           catch {
             case refused: DeltaInputRefresh.UnprovenTarget =>

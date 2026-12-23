@@ -595,6 +595,21 @@ part of this contract. The error names the view, the input, the version and
 each change, and leaves the view and its cursors as they were. To read the new
 contract, run `DROP MATERIALIZED VIEW` and `CREATE` the view again.
 
+A view reads the source columns its result depends on, as Spark's column
+pruning keeps them. A column that a `SELECT *` in a CTE or a subquery brings in
+and a later projection drops, as dbt's import CTEs do, is not read: adding,
+renaming or dropping it keeps the view incremental. A column that reaches the
+view's output, a `DISTINCT`, `INTERSECT`, `EXCEPT` or `UNION` without `ALL`, a
+filter or a join condition is read. A refresh whose query would read a column
+the view did not read when it was created fails with
+`INCOMPATIBLE_VIEW_SCHEMA_CHANGE`; for a view with a relation-local input it
+names `DROP` and `CREATE`, because `CREATE OR REPLACE` cannot redefine a
+subscription. Engines before this rule recorded every column a `SELECT *`
+brought in. A refresh narrows such a record once it proves the columns the view
+reads unchanged since the view last recorded its fingerprint. A relation-local
+subscription keeps the record as its identity, so renaming or dropping one of
+those columns stops it until the view is recreated.
+
 Turning an input's change feed off leaves no new contract to adopt, only
 commits without change data. While the change feed of a `cdf` input is off,
 refresh refuses under every policy and names the input and the `ALTER TABLE

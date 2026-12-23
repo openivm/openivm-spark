@@ -363,9 +363,13 @@ private[commands] object DeltaInputs {
     }
   }
 
-  private def rulesFor(query: LogicalPlan, entries: Seq[JsonNode]): Map[String, Rule] = {
+  // `read` holds the input columns the view recorded it reads, which its subscription identity covers.
+  private def rulesFor(
+      query: LogicalPlan,
+      entries: Seq[JsonNode],
+      read: Map[String, Set[String]]
+  ): Map[String, Rule] = {
     lazy val retained = projections(query)
-    val read          = SourceReadColumns.of(query)
     entries.map { node =>
       val name = node.get("name").asText()
       require(node.path("skip_change_commits").isBoolean && node.path("managed").isBoolean)
@@ -452,10 +456,11 @@ private[commands] object DeltaInputs {
       cut: Captured,
       nodes: Seq[JsonNode],
       winner: Option[String],
-      provenExact: Boolean = false
+      provenExact: Boolean,
+      read: Map[String, Set[String]]
   ): Seq[Point] = {
     val byName = nodes.map(n => n.get("name").asText() -> n).toMap
-    val rules  = rulesFor(query, nodes)
+    val rules  = rulesFor(query, nodes, read)
     require(
       nodes.size == byName.size && byName.keySet == cut.versions.keySet && cut.sources.forall(_.tracked),
       "Delta input vector does not cover the defining query"
@@ -488,7 +493,7 @@ private[commands] object DeltaInputs {
           .plan(spark, expanded(query), meta.sourceTables)
           .flatMap(LatestDistinctSnapshot.textSource)
       else None
-    val points = vector(spark, view, query, cut, nodes, winner)
+    val points = vector(spark, view, query, cut, nodes, winner, provenExact = false, recordedReads(meta, query))
     val rules  = points.map(p => p.name -> p.rule).toMap
     val scope  = DeltaInputPlan.batch(spark, meta.name, meta.querySql, query, cut, rules, Some(meta.properties))
     require(meta.properties.get(MvMetadata.DefinitionIdentityKey).contains(scope.digest), "Replay input scope changed")
@@ -544,7 +549,7 @@ private[commands] object DeltaInputs {
   def currentScope(spark: SparkSession, meta: MvMetadata, query: LogicalPlan, cut: Captured): DeltaInputPlan.Scope = {
     requireLiveInputs(query)
     val state = readCut(meta.properties(Property))
-    val rules = rulesFor(query, state.get("sources").elements().asScala.toVector)
+    val rules = rulesFor(query, state.get("sources").elements().asScala.toVector, recordedReads(meta, query))
     val scope = DeltaInputPlan.batch(spark, meta.name, meta.querySql, query, cut, rules, Some(meta.properties))
     if (state.path("definition").asText() != scope.digest) requireReadContracts(spark, state, cut, rules)
     require(
@@ -577,10 +582,17 @@ private[commands] object DeltaInputs {
       }
     }
 
+  /** The input columns `meta` recorded its query reads, which its subscription identity covers: those an engine
+    * before #319 recorded include every column a `SELECT *` brought in. Else the columns `query` reads.
+    */
+  private[commands] def recordedReads(meta: MvMetadata, query: LogicalPlan): Map[String, Set[String]] =
+    SourceReadColumns.recordedOr(meta, query)
+
   def recorded(
       spark: SparkSession,
       view: String,
       query: LogicalPlan,
+      read: Map[String, Set[String]],
       captured: Captured,
       encoded: String,
       digest: String,
@@ -588,13 +600,14 @@ private[commands] object DeltaInputs {
       proveRetained: Boolean = false,
       provenExact: Boolean = false
   ): Captured =
-    validateRecorded(spark, view, query, captured, encoded, digest, winner, proveRetained, provenExact)()
+    validateRecorded(spark, view, query, read, captured, encoded, digest, winner, proveRetained, provenExact)()
 
   // Validate the vector eagerly. Only a committed cut owns the retained segments it references.
   def validateRecorded(
       spark: SparkSession,
       view: String,
       query: LogicalPlan,
+      read: Map[String, Set[String]],
       captured: Captured,
       encoded: String,
       digest: String,
@@ -611,7 +624,7 @@ private[commands] object DeltaInputs {
       CdfChangeBatch(source.name, version, source.version)
     }
     val cut    = captured.before(intervals)
-    val points = vector(spark, view, query, cut, entries, winner, provenExact)
+    val points = vector(spark, view, query, cut, entries, winner, provenExact, read)
     require(state.get("definition").asText() == digest, "Recovered Delta input definition changed")
     () =>
       cut
@@ -659,8 +672,12 @@ private[commands] object DeltaInputs {
       provenExact: Boolean,
       superseded: Option[String] = None
   ): Option[String] = {
-    val view  = MvCommandHelper.metaName(meta.name)
-    val rules = rulesFor(query, readCut(meta.properties(Property)).get("sources").elements().asScala.toVector)
+    val view = MvCommandHelper.metaName(meta.name)
+    val rules = rulesFor(
+      query,
+      readCut(meta.properties(Property)).get("sources").elements().asScala.toVector,
+      recordedReads(meta, query)
+    )
     if (program.usesRanges) Some("the refresh plan has range state")
     else if (winner.nonEmpty || checkWinner.nonEmpty || provenExact)
       Some("the refresh requires winner or exact-input proofs")
@@ -694,7 +711,7 @@ private[commands] object DeltaInputs {
       superseded: Option[String] = None
   ): Either[String, Cut] = {
     val view  = MvCommandHelper.metaName(meta.name)
-    val rules = rulesFor(query, entries)
+    val rules = rulesFor(query, entries, recordedReads(meta, query))
     val unsupported =
       rebuildRefusal(spark, meta, target, query, captured, program, winner, checkWinner, provenExact, superseded)
 
@@ -852,7 +869,7 @@ private[commands] object DeltaInputs {
       if (start == source.version) None else Some(CdfChangeBatch(source.name, start, source.version))
     }
     val prior     = captured.before(intervals)
-    val points    = vector(spark, view, analyzed, prior, entries, winner, provenExact)
+    val points    = vector(spark, view, analyzed, prior, entries, winner, provenExact, recordedReads(meta, analyzed))
     val signature = state.get("definition").asText()
     val old       = points.map(p => p.name -> p).toMap
     val logs = captured.sources.map { s =>
