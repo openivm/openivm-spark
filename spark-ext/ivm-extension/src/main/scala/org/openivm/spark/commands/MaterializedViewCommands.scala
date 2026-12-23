@@ -7,7 +7,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.SparkContext
 import org.apache.spark.sql.{AnalysisException, DataFrame, Row, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.catalog.CatalogTable
+import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTableType}
 import org.apache.spark.sql.catalyst.analysis.{
   NoSuchDatabaseException,
   NoSuchTableException,
@@ -3234,6 +3234,65 @@ private[commands] object MvCommandHelper {
     }
   }
 
+  /** The metastore entry registered as `ident`, read without resolving the relation, or None when nothing is.
+    *
+    * A managed lakehouse (Fabric) registers every table folder that holds a `_delta_log`; while that log holds no
+    * commit, resolving the name fails and only this read sees the entry. The lakehouse keys its metastore by the
+    * namespace name `spark.catalog.getDatabase` reports, which elsewhere is the plain database name.
+    */
+  def registeredCatalogEntry(spark: SparkSession, ident: TableIdentifier): Option[CatalogTable] = {
+    val namespace = (ident.catalog.toSeq ++ ident.database.toSeq).map(part => s"`${part.replace("`", "``")}`")
+    val database  = if (namespace.isEmpty) None else Some(spark.catalog.getDatabase(namespace.mkString(".")).name)
+    try Some(spark.sessionState.catalog.getTableMetadata(TableIdentifier(ident.table, database)))
+    catch { case _: NoSuchTableException => None }
+  }
+
+  /** Clears what a CREATE cancelled before its first Delta commit left at `location`, the storage of the view's
+    * backing table `dataIdent`.
+    *
+    * A managed lakehouse registers any table folder that holds a `_delta_log`, so a CREATE cancelled before its first
+    * commit leaves `dataIdent` registered over a log without a commit, next to whatever the lakehouse derives from it
+    * (OneLake writes a failed table format conversion under `metadata/`). Reading that table fails, and so would every
+    * later CREATE of the view. Nothing there was committed, published or readable, so the location is removed, and
+    * the registration is dropped when it is a Delta table at exactly `location`. A log that holds any file (a commit,
+    * a checkpoint or a staged commit), a catalog row that uses the location, another relation registered under
+    * `dataIdent` or the view's own name keeps everything. Call it under the view's CREATE locks, for a CREATE that
+    * found neither a catalog row nor a public relation.
+    *
+    * @return the dropped registration, or `location` when nothing was registered there
+    */
+  def reclaimUncommittedCreate(
+      spark: SparkSession,
+      name: TableIdentifier,
+      dataIdent: TableIdentifier,
+      location: String
+  ): Option[String] = {
+    val conf                             = spark.sessionState.newHadoopConf()
+    val path                             = new Path(location)
+    val fs                               = path.getFileSystem(conf)
+    val log                              = new Path(path, "_delta_log")
+    def qualified(p: Path): java.net.URI = p.getFileSystem(conf).makeQualified(p).toUri.normalize()
+    // Lists each directory itself: a lakehouse's recursive listing can omit folders.
+    def holdsFile(dir: Path): Boolean =
+      fs.listStatus(dir).exists(status => !status.isDirectory || holdsFile(status.getPath))
+    if (
+      dataIdent == name || !fs.exists(log) || holdsFile(log) ||
+      MvCatalog.list(spark).exists(meta => qualified(new Path(meta.location)) == qualified(path))
+    ) return None
+    // An unreadable catalog drops nothing; removing the folder alone deregisters it in a lakehouse.
+    val registered = Try(registeredCatalogEntry(spark, dataIdent)).getOrElse(None)
+    val ours = registered.forall { entry =>
+      entry.tableType != CatalogTableType.VIEW && entry.provider.exists(_.equalsIgnoreCase("delta")) &&
+      qualified(new Path(entry.location)) == qualified(path)
+    }
+    if (!ours) return None
+    registered.foreach(_ => spark.sql(s"DROP TABLE IF EXISTS ${sqlIdent(dataIdent)}"))
+    if (fs.exists(path) && !(fs.exists(log) && holdsFile(log)) && !fs.delete(path, true) && fs.exists(path))
+      throw new java.io.IOException(s"Could not remove $location, which an interrupted CREATE left without a commit")
+    DeltaLog.invalidateCache(spark, path)
+    Some(registered.fold(location)(_ => sqlIdent(dataIdent)))
+  }
+
   def cleanupFailedCreatePublicView(
       spark: SparkSession,
       name: TableIdentifier,
@@ -4382,8 +4441,10 @@ case class CreateMaterializedViewCommand(
                   if (
                     name.database.isEmpty && MvCatalog.lookupForRelation(isolated, name).isEmpty &&
                     MvCatalog.lookupStored(isolated, TableIdentifier(name.table)).isDefined
-                  ) copy(name = MvCatalog.qualifiedName(isolated, name))
-                  else this
+                  ) {
+                    RestoredGeneration.requireQualifiable(isolated, name)
+                    copy(name = MvCatalog.qualifiedName(isolated, name))
+                  } else this
                 // Reserved `openivm_` user aliases compile and persist under physical names;
                 // the public view restores the user's names.
                 val create =
@@ -5134,6 +5195,13 @@ case class CreateMaterializedViewCommand(
     }
     if (replaced.isEmpty && archived.isEmpty && usesBackingDataTable && spark.catalog.tableExists(sqlIdent(name)))
       throw new AnalysisException("TABLE_OR_VIEW_ALREADY_EXISTS", Map("relationName" -> sqlIdent(name)))
+    if (replaced.isEmpty && archived.isEmpty && recovery.isEmpty)
+      reclaimUncommittedCreate(spark, name, dataIdent, dataLocation).foreach { reclaimed =>
+        logWarning(
+          s"[openivm] CREATE of ${sqlIdent(name)} removed $reclaimed, which an interrupted CREATE left at " +
+            s"$dataLocation without a committed Delta version"
+        )
+      }
 
     // Persist internal metadata alongside any user-provided properties.
     val baseProps  = if (forceFull) Map.empty[String, String] else Map("_ivm_group_keys" -> groupKeys.mkString(","))
@@ -6599,7 +6667,9 @@ case class RefreshMaterializedViewCommand(
   private def runRefresh(spark: SparkSession, approval: Option[String]): Seq[Row] = {
     import MvCommandHelper._
 
-    val foundMeta   = MvCatalog.lookupForRelation(spark, name)
+    val foundMeta =
+      try MvCatalog.lookupForRelation(spark, name)
+      catch { case failure: IllegalStateException => throw RestoredGeneration.releasable(spark, name, failure) }
     val initialMeta = MaterializedViewReplacement.recoverInterrupted(spark, name, foundMeta)
     initialMeta match {
       case Some(meta) if metaName(meta.name) != metaName(name) =>
@@ -7519,6 +7589,7 @@ case class RefreshMaterializedViewCommand(
         .orElse(MvCatalog.lookup(spark, name))
         .getOrElse {
           emitEnd("metadata_not_found", "UNKNOWN", 0)
+          RestoredGeneration.requireRegistered(spark, name)
           throw new AnalysisException(
             "TABLE_OR_VIEW_NOT_FOUND",
             Map("relationName" -> sqlIdent(name))
@@ -7596,12 +7667,14 @@ case class RefreshMaterializedViewCommand(
         }
       }
       // Interrupted apply and unacknowledged refresh recovery can both write to the registered path.
-      MaterializedViewLifecycle.requireRegisteredGeneration(
-        spark,
-        name,
-        loadedMeta,
-        DeltaLog.forTable(spark, new Path(loadedMeta.location)).update()
-      )
+      try
+        MaterializedViewLifecycle.requireRegisteredGeneration(
+          spark,
+          name,
+          loadedMeta,
+          DeltaLog.forTable(spark, new Path(loadedMeta.location)).update()
+        )
+      catch { case failure: IllegalStateException => throw RestoredGeneration.releasable(spark, name, failure) }
       if (!loadedMeta.properties.contains(DeltaSourcePolicy.Property)) DeltaInputPlan.validate(spark, approval, None)
       val advanced = recoverInterruptedSourceVersionAdvance(spark, loadedMeta)
       // A RESTORE is itself a target mutation. A clocked retry must check the actual collected
@@ -8744,24 +8817,37 @@ case class RefreshMaterializedViewCommand(
           }
         // A pinned body binds no input before collection, so a public projection has no earlier lookup to
         // compare with. The stored catalog row of the locked upstream proves its layout instead.
-        def peerLayoutProven(source: String, view: Option[View], head: Snapshot): Boolean =
+        // Why the peer's backing and public view do not prove its layout, or None when they do.
+        def peerLayoutGap(source: String, view: Option[View], head: Snapshot): Option[String] =
           lockedUpstream(source) match {
-            case None => view.isEmpty
+            case None => view.map(projection => s"view ${projection.desc.identifier} has no locked upstream")
             case Some(dep) =>
-              normalizeDeltaPath(head.deltaLog.dataPath) == dep.deltaLogDataPath &&
-              head.metadata.id == dep.deltaTableMetadataId &&
-              upstreamRow(dep).exists { upstream =>
-                mvBackingIdentity(spark, upstream).contains((dep.deltaLogDataPath, dep.deltaTableMetadataId)) &&
-                view.fold(!upstream.usesBackingDataTable) { projection =>
-                  PublicProjectionLayout.verdict(spark, projection, upstream) match {
-                    case PublicProjectionLayout.Generated   => true
-                    case PublicProjectionLayout.Unproved    => unproved += source; true
-                    case PublicProjectionLayout.Substituted => false
-                  }
+              val live = (normalizeDeltaPath(head.deltaLog.dataPath), head.metadata.id)
+              if (live != ((dep.deltaLogDataPath, dep.deltaTableMetadataId)))
+                Some(s"its backing $live is not locked upstream ${dep.key}")
+              else
+                upstreamRow(dep) match {
+                  case None => Some(s"locked upstream ${dep.key} has no catalog row")
+                  case Some(upstream) =>
+                    val stored = mvBackingIdentity(spark, upstream)
+                    if (!stored.contains(live)) Some(s"the catalog row of ${dep.key} stores backing $stored")
+                    else
+                      view match {
+                        case None =>
+                          if (upstream.usesBackingDataTable) Some(s"${dep.key} reads through a view, not its table")
+                          else None
+                        case Some(projection) =>
+                          PublicProjectionLayout.verdict(spark, projection, upstream) match {
+                            case PublicProjectionLayout.Generated => None
+                            case PublicProjectionLayout.Unproved  => unproved += source; None
+                            case PublicProjectionLayout.Substituted(reason) =>
+                              Some(s"view ${projection.desc.identifier} is not the generated projection: $reason")
+                          }
+                      }
                 }
-              }
           }
-        def resolvePeer(source: String): Option[(DataFrame, Snapshot)] = {
+        def resolvePeer(source: String): Either[IllegalStateException, (DataFrame, Snapshot)] = {
+          def gap(reason: String, cause: Throwable = null) = Left(new IllegalStateException(reason, cause))
           // The locked upstream's catalog row, not the object found now, says whether the peer is a view,
           // so a substitute is rejected before Spark expands its SQL.
           val expectsView =
@@ -8779,24 +8865,29 @@ case class RefreshMaterializedViewCommand(
                 case _: ResolvedPersistentView
                     if expectsView.contains(true) && (previous.nonEmpty || started.isEmpty) =>
                   expanded = true
-                case _ => return None
+                case other =>
+                  val expected = expectsView.fold("no catalog row")(isView => if (isView) "a view" else "a table")
+                  return gap(s"it resolves to ${other.nodeName} where its catalog row expects $expected")
               }
               val current = spark.table(source)
               current -> current.queryExecution.analyzed
             } catch {
               // A view whose inputs changed under it can fail analysis in any way, none of which proves it.
-              case e: AnalysisException if expanded || peerBindingFailure(e) => return None
+              case e: AnalysisException if expanded || peerBindingFailure(e) => return gap("it no longer analyzes", e)
             }
           val view = MvProjectionSource.projection(plan)
           val backing = view match {
             case Some(projection) if previous.forall(_.desc == projection.desc) => projection.child
             case None if previous.isEmpty && !plan.exists(_.isInstanceOf[View]) => plan
-            case _                                                              => return None
+            case _ => return gap("its view is not the one the input cut read")
           }
-          DeltaTableVersion
-            .registeredDeltaLogOption(backing)
-            .map(log => rows -> log.update())
-            .filter { case (_, head) => peerLayoutProven(source, view, head) }
+          DeltaTableVersion.registeredDeltaLogOption(backing) match {
+            case None => gap("it has no registered Delta backing")
+            case Some(log) =>
+              val head = log.update()
+              peerLayoutGap(source, view, head)
+                .fold[Either[IllegalStateException, (DataFrame, Snapshot)]](Right(rows -> head))(gap(_))
+          }
         }
         def preservesCut(rows: DataFrame, head: Snapshot, batch: CdfChangeBatch): Boolean =
           try unchangedCdfInterval(spark, rows, head, batch)
@@ -8808,22 +8899,40 @@ case class RefreshMaterializedViewCommand(
                   .exists(CdfChangeAvailability.isMissingDeltaHistory) =>
               false
           }
-        def verified(source: String): Boolean =
-          watermarksBySource.get(source).exists { saved =>
-            val offset  = offsets.getOrElse(source, saved)
-            val through = math.max(saved, offset)
-            if (offset < 0L || saved < 0L) false
-            else if (wrapperProven(source)) true
-            else if (frozenSources.contains(source.toLowerCase)) through == saved
-            else if (ambiguous(source)) { unproved += source; true }
-            else
-              resolvePeer(source).exists { case (rows, head) =>
-                head.version >= through &&
-                CdfCreateSnapshots
-                  .trackedAtCreate(meta.properties, source, head.deltaLog.dataPath.toString, head.metadata.id, saved) &&
-                (through == saved || preservesCut(rows, head, CdfChangeBatch(source, saved, through)))
-              }
+        // Why a peer is not proven quiet since its saved cut, or None when it is.
+        def unverified(source: String): Option[IllegalStateException] = {
+          def gap(reason: String) = Some(new IllegalStateException(reason))
+          watermarksBySource.get(source) match {
+            case None => gap("it has no recorded change watermark")
+            case Some(saved) =>
+              val offset  = offsets.getOrElse(source, saved)
+              val through = math.max(saved, offset)
+              if (offset < 0L || saved < 0L) gap(s"its watermark $saved or cursor $offset is negative")
+              else if (wrapperProven(source)) None
+              else if (frozenSources.contains(source.toLowerCase)) {
+                if (through == saved) None else gap(s"it is pinned at $saved with a cursor at $offset")
+              } else if (ambiguous(source)) { unproved += source; None }
+              else
+                resolvePeer(source) match {
+                  case Left(missing) => Some(missing)
+                  case Right((rows, head)) =>
+                    if (head.version < through) gap(s"its backing version ${head.version} is behind cursor $through")
+                    else if (
+                      !CdfCreateSnapshots
+                        .trackedAtCreate(
+                          meta.properties,
+                          source,
+                          head.deltaLog.dataPath.toString,
+                          head.metadata.id,
+                          saved
+                        )
+                    ) gap(s"its backing ${head.deltaLog.dataPath} (${head.metadata.id}) is not tracked at CREATE")
+                    else if (through != saved && !preservesCut(rows, head, CdfChangeBatch(source, saved, through)))
+                      gap(s"versions $saved to $through are not proven unchanged")
+                    else None
+                }
           }
+        }
         // On publication verifyProjectionBinding already proved a quiet wrapper's registered definition and
         // backing at its cut. A cursor already at that cut leaves no interval this proof must cover.
         def wrapperProven(source: String): Boolean =
@@ -8834,9 +8943,15 @@ case class RefreshMaterializedViewCommand(
           }
         def covered(source: String): Boolean =
           frozenSources.contains(source.toLowerCase) || !filteredPublicView(source) || wrapperProven(source)
-        peers.find(source => covered(source) && !verified(source)) match {
-          case Some(source) if publishing =>
-            throw new IllegalArgumentException(s"Cannot verify the committed CDF source $source for $viewLabel")
+        peers.iterator
+          .filter(covered)
+          .map(source => source -> unverified(source))
+          .collectFirst { case (source, Some(gap)) => source -> gap } match {
+          case Some((source, gap)) if publishing =>
+            throw new IllegalArgumentException(
+              s"Cannot verify the committed CDF source $source for $viewLabel: ${gap.getMessage}",
+              gap
+            )
           case Some(_) => None
           case None if peers.exists(source => !covered(source) || unproved(source)) =>
             logInfo(s"[openivm-mv] refresh view='${sqlIdent(name)}' quiet_peer='uncovered' state='unchanged'")
@@ -18684,6 +18799,13 @@ case class DropMaterializedViewCommand(
         .dropLookup(spark, name)
         .orElse(StreamingTableManager.archivedMaterializedRoot(spark, name))
 
+    // A CREATE whose publication was lost can hold the name, even over a restored row whose DROP retired it.
+    // Removing it first leaves only that retired row, which the rest of this DROP releases.
+    val removedUnpublished = RestoredGeneration.holdsUnregistered(spark, name) &&
+      RefreshMutex.withLocks(RestoredGeneration.unpublishedLocks(spark, name)) {
+        MvCatalog.withLifecycle(spark, name)(RestoredGeneration.dropUnregistered(spark, name))
+      }
+
     val retired = RestoredGeneration.stale(spark, name)
     val initialMeta = retired.map(_.meta).orElse {
       try
@@ -18768,9 +18890,9 @@ case class DropMaterializedViewCommand(
         }
         else
           lookupRoot() match {
-            case None if preflight.isEmpty && MvCatalog.withLifecycle(spark, name) {
+            case None if preflight.isEmpty && (removedUnpublished || MvCatalog.withLifecycle(spark, name) {
                   CreateRecoveryProof.dropWrapper(spark, name)
-                } =>
+                }) =>
               OpenIvmStateSync.retryDropBackup(spark)
             case None if ifExists =>
               outcome = "drop_missing_ignored"

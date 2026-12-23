@@ -196,13 +196,19 @@ REFRESH refuses a changed Delta ID or a public registration that points
 to a different generation, even when the old Delta log is intact. For an
 external leaf in the Spark session catalog with RocksDB state sync, use
 `DROP MATERIALIZED VIEW` (also `IF EXISTS`) to release the stale row, then
-CREATE again. DROP requires the old retirement receipt and a new registration
+CREATE again; REFRESH names that DROP when the evidence below proves it.
+DROP requires the old retirement receipt and a new registration
 seal for same-path reuse, or a seal that identifies both sides of an
-interrupted swap. A surviving local swap journal takes precedence.
+interrupted swap. A surviving local swap journal takes precedence. The seal
+of a public view binds the Delta version its CREATE loaded. A refresh before
+the publication was lost only adds row changes to that Delta table, so DROP
+also accepts the seal of one of its first 32 versions when every later commit
+only changed rows, under unchanged view and backing descriptors.
 
 DROP records the retained paths and Delta IDs as inert `mv-orphan-v1`
 entries in the warehouse reset index. It leaves the deployed data in
-place. CREATE publishes the stale row's removal before reusing the name
+place. Until CREATE runs, REFRESH refuses the deployed view and names that
+CREATE. CREATE publishes the stale row's removal before reusing the name
 and computes the result at a fresh location. For a direct table it switches
 the external registration after loading. For a public view it first
 rechecks the exact view and backing table, detaches only those registrations,
@@ -213,6 +219,24 @@ This procedure does not adopt rows, infer an intercept load boundary, or
 delete orphan data. It does not authorize automatic orphan collection.
 If registration evidence is missing, readers exist, or managed parents
 are involved, restore the matching catalog instead.
+
+### When a lost re-CREATE holds the name of a restored row
+
+A DROP followed by a CREATE of the same name under another definition, as dbt
+runs when a model's SQL changes, can lose both publications, for example when
+the driver stops before an asynchronous publication. The next application then
+restores the dropped view's row while the name holds the new view, which no row
+registers. A new view at the old location follows the previous section. When
+it keeps its rows elsewhere, for example a GROUP BY that no longer needs a
+backing table or one that now needs it, REFRESH and CREATE refuse it and name
+the DROP that recovers it. In the Spark session catalog with RocksDB and
+`spark.openivm.stateSync.uri`, `DROP MATERIALIZED VIEW [IF EXISTS]` removes it
+with its data when its CREATE proved it: the registration seal of a direct
+table, or the receipt of a CDF public view described below. No catalog row,
+other relation or dependency marker may use that location. The same DROP then
+releases the restored row whose retirement receipt shows that its DROP
+completed, so the next publication names neither, and CREATE starts again. A
+direct table whose first CREATE publication was lost is removed the same way.
 
 ### When CREATE publication fails
 
@@ -226,7 +250,7 @@ entry, the outcome depends on where the CREATE stopped:
 | Loading, before the proof | CREATE fails with "Missing the original CREATE proof". Drop any table registered at that location, remove the location and run CREATE again. |
 | The proof, before the public view | The original CREATE reuses the stored rows. |
 | The public view, before its receipt | `DROP MATERIALIZED VIEW` cannot prove ownership. Remove the view with `DROP VIEW`, then run the original CREATE again. |
-| The receipt, before publication | Direct table: run the original CREATE again. Public view: `DROP MATERIALIZED VIEW [IF EXISTS] <name>` removes it, then CREATE starts again; `DROP VIEW` and the original CREATE also recover it. |
+| The receipt, before publication | Direct table: run the original CREATE again, or remove it with `DROP MATERIALIZED VIEW [IF EXISTS] <name>`. Public view: `DROP MATERIALIZED VIEW [IF EXISTS] <name>` removes it, then CREATE starts again; `DROP VIEW` and the original CREATE also recover it. |
 
 The first load records a 64-byte digest in `_openivm-direct-create-v1`, or
 `_openivm-backed-create-v1` for a backing table, under its Delta location
@@ -266,10 +290,13 @@ refuses an unregistered public view that CREATE marked; remove it with
 `DROP VIEW` and run the original CREATE again. A load and every reuse of its
 rows bind both relations to one generation. `_openivm-wrapper-v1` verifies
 the public SQL and properties, backing registration, physical Delta ID and
-version, and sync destination. DROP refuses altered or unproved marked
-wrappers and never cascades from an unregistered view. These checks assume
-trusted storage, not authentication against writers with access to both
-catalog and files.
+the version CREATE loaded, and sync destination. A refresh before the
+publication was lost only adds row changes, so DROP accepts the receipt of one
+of the first 32 versions of the same Delta table when every later commit only
+changed rows. DROP refuses altered or unproved marked wrappers, including a
+metadata or protocol change since CREATE, and never cascades from an
+unregistered view. These checks assume trusted storage, not authentication
+against writers with access to both catalog and files.
 
 ## Native checkpoint byte reuse
 
