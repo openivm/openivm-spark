@@ -91,7 +91,15 @@ any changes. This keeps refresh incremental while the required history is
 readable, even when Delta's ordinary batch reader rejects the starting date.
 A child reading a parent view's public projection can also stay incremental
 when its last consumed parent version is older than retention but the
-first pending change is recent.
+first pending change is recent. A range that crosses a parent view's switch
+to or from `FULL`, when the parent has no `HAVING` filter or Top-K limit, and
+any range of a parent with one while it is maintained incrementally (see
+[Switching a filtered or limited view](#switching-a-filtered-or-limited-view)),
+compares the parent's public rows at the range's two versions instead of
+reading change rows. Age alone again keeps such a child incremental. If log
+cleanup or `VACUUM` removed either version, the child is handled as below,
+and an `INCREMENTAL STRICT` refusal names `policy_layout_unavailable` or
+`public_view_history_unavailable`.
 
 If required history is already missing, an `AUTO` or `INCREMENTAL` view
 recomputes from the current source snapshots and re-baselines the source, with outcome
