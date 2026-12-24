@@ -1,6 +1,7 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.{AnalysisException, SparkSession}
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
 import org.apache.spark.sql.catalyst.expressions.{
   Attribute,
@@ -13,11 +14,13 @@ import org.apache.spark.sql.catalyst.expressions.{
   WindowExpression
 }
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LogicalPlan, Sample, Sort, Window}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LogicalPlan, Sample, Sort, Union, Window}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
-import org.apache.spark.sql.types.{DataType, DateType, LongType, StringType, TimestampType}
-import org.openivm.spark.common.{ChangePropagation, RefreshPolicy, RefreshTypeCode}
+import org.apache.spark.sql.types.{DataType, DateType, LongType, StringType, StructType, TimestampType}
+import org.openivm.spark.common.{ChangePropagation, FeatureGate, RefreshPolicy, RefreshTypeCode, SparkRefreshRewriter}
+
+import scala.util.Try
 
 /** Reasons a definition cannot be refreshed incrementally under a policy, in the form both
   * `EXPLAIN CREATE MATERIALIZED VIEW` and a refused CREATE report them: one `CODE: message` per reason.
@@ -472,6 +475,63 @@ private[spark] object Incrementalization {
   ): Boolean =
     ordinaryCut && policy == RefreshPolicy.IncrementalStrict && refreshType == RefreshTypeCode.WindowPartition &&
       propagation.requiresMvCdf && !propagation.requiresDmlInterception
+
+  /** A partitioned window that the STRICT refresh of its program repairs through the window partitions a change reaches,
+    * but that can't trace a change to one of its inputs there (see [[WindowPartitionKeys.untraced]]). The first refresh
+    * after such a change would refuse and leave the view stale, so CREATE and EXPLAIN refuse it with the same reason.
+    */
+  def untracedWindow(
+      spark: SparkSession,
+      analyzed: LogicalPlan,
+      policy: RefreshPolicy,
+      refreshType: Int,
+      propagation: ChangePropagation,
+      ordinaryCut: Boolean,
+      view: TableIdentifier,
+      program: Seq[String],
+      sources: Seq[String],
+      schemas: Map[String, StructType],
+      prefix: Seq[String]
+  ): Seq[Finding] =
+    if (
+      !scopedWindowRefresh(policy, refreshType, propagation, ordinaryCut) ||
+      !WindowPartitionKeys.partitioned(analyzed) || !scopedProgram(spark, view, program)
+    ) Nil
+    else {
+      // A joined or unioned window can also be repaired from a keyed change feed, which picks its own owners.
+      val fixedOwners = !analyzed.exists(n => n.isInstanceOf[Join] || n.isInstanceOf[Union])
+      Try(
+        WindowPartitionKeys.untraced(spark, analyzed, refreshType, sources, schemas, prefix, fixedOwners)
+      ).toOption.flatten.toSeq
+        .map { case (inputs, reason) =>
+          val change =
+            if (inputs.size == 1) s"a change to ${inputs.head}" else s"changes to ${inputs.mkString(", ")} together"
+          Finding(
+            OperatorCode,
+            s"INCREMENTAL STRICT refreshes this view by the window partitions a change reaches, and can't trace " +
+              s"$change to them: $reason. Its first refresh after such a change would refuse and leave the view " +
+              "stale. Rewrite that part of the query, or use REFRESH POLICY AUTO, which recomputes what it can't trace."
+          )
+        }
+    }
+
+  // The refresh traces a STRICT window's changed partitions when its program would delete the whole window or diff the
+  // whole result, and keeps no running window state of its own, unless grouped window state maintains the view.
+  private def scopedProgram(spark: SparkSession, view: TableIdentifier, program: Seq[String]): Boolean = {
+    // CREATE's dry rewrite materializes the old snapshot that a refresh reads as a view pinned to the target's version.
+    val materialized = """(?is)^\s*CREATE\s+TABLE\s+(`?openivm_old_[A-Za-z0-9_]+`?)\s+USING\s+DELTA\s+AS\s+(.*)$""".r
+    val statements = program.map(SparkRefreshRewriter.stripExecutionMarker).map {
+      case materialized(snapshot, body) => s"CREATE OR REPLACE TEMPORARY VIEW $snapshot AS $body"
+      case other                        => other
+    }
+    val running = """(?is)\s*CREATE\s+OR\s+REPLACE\s+TEMPORARY\s+VIEW\s+`?openivm_run_.*""".r.pattern
+    val targets = Seq(view, MvCommandHelper.dataTableId(view)).map(MvCommandHelper.sqlIdent)
+    !FeatureGate.groupedWindowStateEnabled(spark) && !statements.exists(running.matcher(_).matches()) &&
+    targets.exists { target =>
+      statements.exists(_.trim.stripSuffix(";").trim.equalsIgnoreCase(s"DELETE FROM $target")) ||
+      WindowResultDiffProgram.affectedSnapshot(statements, view.table, target).nonEmpty
+    }
+  }
 
   private def windowCall(w: Window): String = {
     def named(f: Expression): String = f match {
