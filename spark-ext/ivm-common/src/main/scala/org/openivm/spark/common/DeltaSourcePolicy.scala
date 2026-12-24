@@ -46,6 +46,6 @@ object DeltaSourcePolicy {
     require(metadata.id == tableId, "Delta source changed identity while resolving change-feed options")
     val keys = metadata.configuration.keySet
     keys.contains("_ivm_create_watermarks_v1") || keys.exists(_.startsWith("openivm.streaming.")) ||
-    MvCatalog.list(spark).exists(_.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(tableId))
+    MvCatalog.listReadOnly(spark).exists(_.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(tableId))
   }
 }

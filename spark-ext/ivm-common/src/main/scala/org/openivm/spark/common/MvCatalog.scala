@@ -1800,6 +1800,10 @@ object MvCatalog {
   def list(spark: SparkSession): Seq[MvMetadata] =
     committedCatalog(spark).fold(backend(spark).list(spark))(_.views)
 
+  /** [[list]] that creates nothing, so a statement can read it before it refuses without initializing the catalog. */
+  def listReadOnly(spark: SparkSession): Seq[MvMetadata] =
+    committedCatalog(spark).fold(backend(spark).listReadOnly(spark))(_.views)
+
   def viewsForSource(spark: SparkSession, table: String): Seq[MvMetadata] =
     OpenIvmStateBarrier.withMutation(spark) { backend(spark).viewsForSource(spark, table) }
 
