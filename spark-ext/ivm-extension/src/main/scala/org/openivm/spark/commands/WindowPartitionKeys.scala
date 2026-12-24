@@ -2320,6 +2320,20 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       case _ => throw new Unproven("Cannot bound the aggregate lookup key")
     }
 
+    /** The input column that one row of each group of `a` holds wherever the group's key `term` does, so that row
+      * selects the group, or None. A NULL key needs a row that holds NULL there too: a grouped MIN or MAX is NULL only
+      * when all of its group's values are, and a MAX_BY or MIN_BY field is its winner's own. A CASE that is NULL
+      * outside one branch, or an aggregate over all rows, can be NULL with no such row.
+      */
+    private def witness(a: Aggregate, term: Expression, nonNull: Boolean): Option[Expression] =
+      scala.util.Try(candidate(term)).toOption.filter { _ =>
+        nonNull || a.groupingExpressions.nonEmpty && (term match {
+          case AggregateExpression(_: Min | _: Max, Complete, false, None, _)                   => true
+          case GetStructField(AggregateExpression(_: MaxMinBy, Complete, false, None, _), _, _) => true
+          case _                                                                                => false
+        })
+      }
+
     private def input(node: LogicalPlan, old: Boolean): LogicalPlan =
       if (old) previous(sources.get(node) -> node.output.head.exprId) else node
 
@@ -2453,13 +2467,16 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             else {
               // Independent extrema need not occur on one row. Use one witness
               // plus group-invariant terms, then check the complete tuple above.
-              val witnesses = mapped.indices.filterNot(common.contains).map { i =>
-                prove(d.nonNull(i), "Nullable aggregate lookup")
-                i -> candidate(mapped(i))
-              }
-              val seed  = witnesses.find(_._2.references.nonEmpty).toSeq
-              val probe = d.subset(common ++ seed.map(_._1)).copy(terms = common.map(mapped) ++ seed.map(_._2))
-              val all   = completeGroups(a.child, a.groupingExpressions, probe, old)
+              // A key that no row holds (see witness) can't select its groups, so read them all.
+              val witnesses =
+                mapped.indices.filterNot(common.contains).map(i => i -> witness(a, mapped(i), d.nonNull(i)))
+              val seed = witnesses.collectFirst { case (i, Some(c)) if c.references.nonEmpty => i -> c }.toSeq
+              val all =
+                if (witnesses.exists(_._2.isEmpty) || common.isEmpty && seed.isEmpty) sharedSnapshot(a.child, old)
+                else {
+                  val probe = d.subset(common ++ seed.map(_._1)).copy(terms = common.map(mapped) ++ seed.map(_._2))
+                  completeGroups(a.child, a.groupingExpressions, probe, old)
+                }
               val checked = winnerOwners(mapped).fold(all) { case (by, owners) =>
                 val name = by.prettyName.toUpperCase(java.util.Locale.ROOT)
                 unsplit(all, d.copy(terms = owners), a.groupingExpressions, by.orderingExpr, name, extremum(by))
