@@ -371,6 +371,46 @@ class SharedLakehouseWriterSpec extends IvmParitySpecBase("shared-lakehouse-writ
     assertMvCorrect(view, query)
     recorded("slx_b.slx_b_mv") should not be empty
   }
+
+  it("names the remedy when a driver restarts on local state that another application has outdated") {
+    val target = Files.createDirectories(Paths.get(warehouseDir, "root-outdated"))
+    val named  = extraSparkConf + (FeatureGate.StateSyncUriKey -> s"file:$target")
+    val view   = "sls_a.sls_a_mv"
+    val query  = "SELECT k, COUNT(*) AS n FROM sls_a.sls_a_src GROUP BY k"
+    stopSpark()
+    deleteDir(new File(stateA))
+    startSpark(named)
+    sql("CREATE DATABASE sls_a")
+    sql("CREATE TABLE sls_a.sls_a_src (k INT) USING DELTA")
+    sql("INSERT INTO sls_a.sls_a_src VALUES (1), (2)")
+    sql(s"CREATE MATERIALIZED VIEW $view AS $query")
+    stopSpark()
+    withApplication("sls-b", Map(FeatureGate.StateSyncUriKey -> s"file:$target")) { b =>
+      b.run("CREATE DATABASE sls_b")
+      b.run("CREATE TABLE sls_b.sls_b_src (k INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')")
+      b.run("INSERT INTO sls_b.sls_b_src VALUES (1)")
+      b.run("CREATE MATERIALIZED VIEW sls_b.sls_b_mv AS SELECT k, COUNT(*) AS n FROM sls_b.sls_b_src GROUP BY k")
+    }
+
+    // This driver kept its local state, which the other application's publication has since outdated.
+    startSpark(named)
+    val refused = refusal(refreshMv(view))
+    withClue(s"$refused: ") {
+      refused.errorClass shouldBe StaleLocalState
+      refused.retryable shouldBe false
+      refused.getMessage should include(stateA)
+      refused.getMessage should include("spark.openivm.statePath")
+    }
+
+    // Following the remedy restores the newest state, the other application's view included.
+    stopSpark()
+    deleteDir(new File(stateA))
+    startSpark(named)
+    sql("INSERT INTO sls_a.sls_a_src VALUES (3)")
+    refreshMv(view)
+    assertMvCorrect(view, query)
+    recorded("sls_b.sls_b_mv") should not be empty
+  }
 }
 
 private[rocksdb] object SharedLakehouseWriterSpec {
