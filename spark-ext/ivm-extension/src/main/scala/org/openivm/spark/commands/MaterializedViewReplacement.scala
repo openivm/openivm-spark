@@ -271,45 +271,69 @@ private[spark] object MaterializedViewReplacement extends Logging {
             s"recorded: ${DeltaInputRefresh.recovery(spark, sqlIdent(name), meta, head)}"
         }
     }
-    def require(ok: => Boolean, reason: String): Unit =
-      if (
-        !(try ok
-        catch { case NonFatal(_) => false })
-      )
-        reject(name, reason + recovery)
-    val props = meta.properties
-    require(!props.contains(JournalKey), "an earlier replacement has not been recovered")
-    require(
-      LakehouseRoots.managedTablesRoot(spark, name.database).isEmpty,
-      if (LakehouseRoots.explicitManagedTablesRoot(spark).nonEmpty) "spark.openivm.managedTablesRoot is set"
-      else "its database is a lakehouse that manages table locations"
-    )
-    require(!props.contains(GroupedWindowInputKey), "it maintains grouped-window state")
-    require(meta.timeTravelPins.isEmpty && !hasPinnedOperationGuard(spark, name), "it pins source snapshots")
-    // A switch whose pinned version no RESTORE returns to can never finish; replacing the view rebuilds it (#344).
-    require(
-      !props.contains(MvMetadata.SourceVersionAdvancePreMvVersionKey) &&
-        !props.contains(MvMetadata.SourceVersionAdvanceCascadePathKey) && !props.contains(PinRebindRepairRequiredKey) &&
-        (!props.contains(RefreshPolicyTransition.ViewPinVersionKey) ||
-          RefreshPolicyTransition.wedgedPin(spark, meta).nonEmpty),
-      "a source-version advance or pin repair is pending"
-    )
-    require(MaterializedViewLifecycle.liveOwnership(spark, name, meta).publicOwned, "OpenIVM does not own it")
-    require(
-      lockedPath.isDefined && mvBackingIdentity(spark, meta).map(_._1) == lockedPath,
-      "its data moved while the replacement acquired its locks"
-    )
-    require(
-      !readBy(spark, meta),
-      "other materialized views or streaming tables read it"
-    )
-    val registered = if (meta.usesBackingDataTable) dataTableId(name) else name
-    require(
-      spark.sessionState.catalog.getTableMetadata(registered).tableType == CatalogTableType.EXTERNAL &&
-        registrationResolvesTo(spark, registered, meta.location),
-      "its catalog registration is not an external table at its data location"
-    )
+    refusal(spark, name, meta, Some(lockedPath)).foreach(reason => reject(name, reason + recovery))
     meta
+  }
+
+  /** The first reason a replacement refuses to redefine `meta`. A replacement checks it under its locks, which hold
+    * `locked`. Without them, as when a refusal names what rebuilds a view, the two checks that resolve the live view
+    * are skipped: OpenIVM's ownership of it and the data location the locks hold.
+    */
+  private[commands] def refusal(
+      spark: SparkSession,
+      name: TableIdentifier,
+      meta: MvMetadata,
+      locked: Option[Option[String]] = None
+  ): Option[String] = {
+    def check(ok: => Boolean, reason: => String): Option[String] =
+      if (
+        try ok
+        catch { case NonFatal(_) => false }
+      ) None
+      else Some(reason)
+    val props      = meta.properties
+    val registered = if (meta.usesBackingDataTable) dataTableId(name) else name
+    check(!props.contains(JournalKey), "an earlier replacement has not been recovered")
+      .orElse(
+        check(
+          LakehouseRoots.managedTablesRoot(spark, name.database).isEmpty,
+          if (LakehouseRoots.explicitManagedTablesRoot(spark).nonEmpty) "spark.openivm.managedTablesRoot is set"
+          else "its database is a lakehouse that manages table locations"
+        )
+      )
+      .orElse(check(!props.contains(GroupedWindowInputKey), "it maintains grouped-window state"))
+      .orElse(check(meta.timeTravelPins.isEmpty && !hasPinnedOperationGuard(spark, name), "it pins source snapshots"))
+      // A switch whose pinned version no RESTORE returns to can never finish; replacing the view rebuilds it (#344).
+      .orElse(
+        check(
+          !props.contains(MvMetadata.SourceVersionAdvancePreMvVersionKey) &&
+            !props.contains(MvMetadata.SourceVersionAdvanceCascadePathKey) &&
+            !props.contains(PinRebindRepairRequiredKey) &&
+            (!props.contains(RefreshPolicyTransition.ViewPinVersionKey) ||
+              RefreshPolicyTransition.wedgedPin(spark, meta).nonEmpty),
+          "a source-version advance or pin repair is pending"
+        )
+      )
+      .orElse(
+        check(
+          locked.isEmpty || MaterializedViewLifecycle.liveOwnership(spark, name, meta).publicOwned,
+          "OpenIVM does not own it"
+        )
+      )
+      .orElse(
+        check(
+          locked.forall(path => path.isDefined && mvBackingIdentity(spark, meta).map(_._1) == path),
+          "its data moved while the replacement acquired its locks"
+        )
+      )
+      .orElse(check(!readBy(spark, meta), "other materialized views or streaming tables read it"))
+      .orElse(
+        check(
+          spark.sessionState.catalog.getTableMetadata(registered).tableType == CatalogTableType.EXTERNAL &&
+            registrationResolvesTo(spark, registered, meta.location),
+          "its catalog registration is not an external table at its data location"
+        )
+      )
   }
 
   /** Whether a materialized view or a streaming table reads `meta`'s Delta table. */

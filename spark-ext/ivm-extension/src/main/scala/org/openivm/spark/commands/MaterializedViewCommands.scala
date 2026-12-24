@@ -7863,7 +7863,7 @@ case class RefreshMaterializedViewCommand(
       version,
       s"Materialized view $view cannot finish its interrupted refresh policy change: log cleanup or VACUUM removed " +
         s"version $version of its Delta table, which the change journaled, so neither its committed result nor its " +
-        s"layout can be restored. ${RefreshPolicyTransition.wedgedRecovery(spark, view, meta)}"
+        s"layout can be restored. ${RefreshPolicyTransition.pinnedRecovery(spark, view, meta)}"
     )
   }
 
