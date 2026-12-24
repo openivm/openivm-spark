@@ -15,7 +15,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 
-/** Global MIN/MAX fields carried alongside partitioned rankings. They must be
+/** Global totals (MIN, MAX, COUNT, SUM or DECIMAL AVG) carried alongside partitioned rankings. They must be
   * output labels only. Re-evaluate the scalars over the pinned input, rank just
   * the affected partitions and patch the retained rows if a label changed.
   */

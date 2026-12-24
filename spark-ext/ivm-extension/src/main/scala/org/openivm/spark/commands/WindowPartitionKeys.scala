@@ -223,11 +223,6 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       case _         => false
     }
 
-  /** The window over all rows that the STRICT change-feed refresh of a WINDOW_PARTITION view can't scope. With a
-    * partitioned window, that refresh repairs the changed window partitions. Before it does, it takes out a
-    * ROW_NUMBER over all rows the view only outputs (OrdinalSuffix), MIN or MAX over all rows beside one ranking
-    * (WindowExtrema) and a ROW_NUMBER that never leaves its owners (PrivateOrdinal), and refuses any other one.
-    */
   /** The unique prefix of a window's ordering as CREATE and EXPLAIN prove it from the catalog. REFRESH and ALTER read
     * the columns CREATE recorded ([[OrdinalSuffix.UniquePrefixKey]]) instead: a refresh binds each input to a pinned
     * snapshot that no longer names an upstream view, and can run a program that spells the ordering differently.
@@ -255,6 +250,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       .toOption
       .flatten
 
+  /** The window over all rows that the STRICT change-feed refresh of a WINDOW_PARTITION view can't scope. With a
+    * partitioned window, that refresh repairs the changed window partitions. Before it does, it takes out a
+    * ROW_NUMBER over all rows the view only outputs (OrdinalSuffix), an exact MIN, MAX, COUNT, SUM or DECIMAL AVG over
+    * all rows beside one ranking (WindowExtrema) and a ROW_NUMBER that never leaves its owners (PrivateOrdinal), and
+    * refuses any other one. A check that fails counts the window as unscoped.
+    */
   def unscopedWindow(analyzed: LogicalPlan, prefix: OrdinalSuffix.Prefix): Option[Window] = {
     val whole = analyzed.exists {
       case w: Window => w.partitionSpec.isEmpty
