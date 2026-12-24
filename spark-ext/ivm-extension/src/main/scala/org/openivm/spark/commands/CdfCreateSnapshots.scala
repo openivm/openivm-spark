@@ -2,6 +2,8 @@ package org.openivm.spark.commands
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
   Attribute,
@@ -14,6 +16,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan, 
 import org.apache.spark.sql.delta.{DeltaLog, DeltaTable, Snapshot}
 import org.apache.spark.sql.delta.files.{TahoeFileIndex, TahoeLogFileIndex}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.functions.lit
 import org.apache.spark.sql.types.{DataType, StructType}
 import org.openivm.spark.common.{
@@ -37,6 +40,29 @@ private[spark] object CdfCreateSnapshots {
 
   private def path(value: String): String =
     new org.apache.hadoop.fs.Path(value).toUri.normalize().toString.stripSuffix("/")
+
+  /** Whether a relation in `plan`, or in a subquery of it, names `source` or reads its Delta table. A definition can
+    * name a table only in a common table expression it never uses, which leaves no relation for it in the plan.
+    */
+  private def reads(plan: LogicalPlan, source: Source): Boolean = {
+    def named(identifier: TableIdentifier): Boolean =
+      identifier.database.fold(identifier.table)(db => s"$db.${identifier.table}").equalsIgnoreCase(source.name)
+    plan
+      .collectWithSubqueries {
+        case relation: LogicalRelation =>
+          relation.catalogTable.exists(table => named(table.identifier)) || (relation.relation match {
+            case files: HadoopFsRelation =>
+              files.location.rootPaths.exists(root => path(root.toString) == path(source.dataPath))
+            case _ => false
+          })
+        case relation: HiveTableRelation => named(relation.tableMeta.identifier)
+        case relation: DataSourceV2Relation =>
+          relation.identifier.exists(id => (id.namespace :+ id.name).mkString(".").equalsIgnoreCase(source.name)) ||
+          relation.table.name.equalsIgnoreCase(source.name)
+        case view: View => named(view.desc.identifier)
+      }
+      .contains(true)
+  }
 
   final case class Source(
       name: String,
@@ -280,7 +306,13 @@ private[spark] object CdfCreateSnapshots {
           }
       }
       val bound = bind(plan)
-      require(sources.forall(s => used.contains(s.name)), "CREATE initial plan did not bind every source snapshot")
+      // A source the plan never reads has nothing to bind. One it reads through a relation the binding does not know
+      // would read the live table instead of its snapshot.
+      val unbound = sources.filter(s => !used.contains(s.name) && reads(plan, s))
+      require(
+        unbound.isEmpty,
+        s"CREATE initial plan did not bind every source snapshot: ${unbound.map(_.name).mkString(", ")}"
+      )
       bound
     }
   }
