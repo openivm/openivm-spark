@@ -273,6 +273,39 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       case _ => None
     }
 
+  /** Whether the output column `name` holds a literal in every row, possibly a different one in each UNION branch,
+    * such as a scope label. It can't split or move a window owner, so the refresh traces owners through the
+    * ordinal's next key instead (#405).
+    */
+  private[commands] def labelColumn(plan: LogicalPlan, name: String): Boolean = {
+    def literal(node: LogicalPlan, e: Expression): Boolean = e match {
+      case _: Literal                  => true
+      case a: Alias                    => literal(node, a.child)
+      case c: Cast                     => literal(node, c.child)
+      case _ if e.references.isEmpty   => e.foldable && e.deterministic && scala.util.Try(e.eval()).isSuccess
+      case _ if e.references.size != 1 => false
+      case _ if !e.references.subsetOf(node.outputSet) => false
+      case _ =>
+        node match {
+          case p: Project => literal(p.child, through(e, p.output, p.projectList))
+          case a: Aggregate =>
+            val term = through(e, a.output, a.aggregateExpressions)
+            (term.references.isEmpty || functionOf(term, a.groupingExpressions)) && literal(a.child, term)
+          case u: Union  => u.children.forall(c => literal(c, through(e, u.output, c.output)))
+          case w: Window => e.references.subsetOf(w.child.outputSet) && literal(w.child, e)
+          case _: Filter | _: SubqueryAlias | _: Sort | _: Distinct => literal(node.children.head, e)
+          case _                                                    => false
+        }
+    }
+    plan.output.find(_.name == name).exists(literal(plan, _))
+  }
+
+  /** The column the refresh traces window owners through: the grouped owner, or else the first key of the global
+    * ordinal's order that isn't a [[labelColumn]]. A dry run of the refresh must trace the same one.
+    */
+  private[commands] def leadingOwner(ordinal: Option[OrdinalSuffix], groupedOwner: Option[String]): Option[String] =
+    groupedOwner.orElse(ordinal.map(o => o.order.find(c => !labelColumn(o.unnumbered, c)).getOrElse(o.order.head)))
+
   /** The window over all rows that the STRICT change-feed refresh of a WINDOW_PARTITION view can't scope. With a
     * partitioned window, that refresh repairs the changed window partitions. Before it does, it takes out a
     * ROW_NUMBER over all rows the view only outputs (OrdinalSuffix), an exact MIN, MAX, COUNT, SUM or DECIMAL AVG over
@@ -3498,7 +3531,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         return
       }
       val Slice(keys, scoped, writeFields) =
-        planner.scoped(table.schema, groupedOwner.orElse(ordinal.map(_.order.head)), emptyOrdinal)
+        planner.scoped(table.schema, leadingOwner(ordinal, groupedOwner), emptyOrdinal)
       planner.lookupNet.foreach(detail => profile.appendStep(s"${kind}_lookup_net", detail, 0L))
       prove(comparableResult(stored.schema, writeFields), "Unsupported window result schema")
       val optimized =
