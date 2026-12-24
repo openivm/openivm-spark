@@ -20,7 +20,7 @@ import org.openivm.spark.common.{
   StagingCatalog,
   StagingDelta
 }
-import org.openivm.spark.common.rocksdb.{OpenIvmRocksDBConf, OpenIvmStateSync}
+import org.openivm.spark.common.rocksdb.{OpenIvmRocksDBConf, OpenIvmStateSync, StateSyncWriterLeaseSpec}
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -87,6 +87,7 @@ private[commands] object UnpublishedRefreshDriver {
       .config(FeatureGate.GcEnabledKey, "false")
       .config(FeatureGate.StateSyncAsyncEnabledKey, "false")
       .config(OpenIvmRocksDBConf.MultiProcessKey, "false")
+      .config(FeatureGate.StateSyncWriterLeaseTtlKey, StateSyncWriterLeaseSpec.CrashTtl)
     val synced = c.sync || c.catalog == "delta"
     val spark =
       (if (synced) builder.config(FeatureGate.StateSyncUriKey, root.resolve("remote").toUri.toString) else builder)
@@ -415,6 +416,8 @@ abstract class UnpublishedRefreshCrashBase extends AnyFunSpec with Matchers {
     val root = Paths.get("target").toAbsolutePath.resolve(s"$prefix-${UUID.randomUUID().toString.take(8)}")
     Files.createDirectories(root)
     for ((phase, exit) <- Seq("crash" -> 73, "recover" -> 0)) {
+      // The halted driver's writer lease must expire before a fresh driver may write its state-sync root.
+      if (phase == "recover") StateSyncWriterLeaseSpec.awaitExpiry(root.resolve("remote"))
       val log = root.resolve(s"$phase.log")
       val process = new ProcessBuilder(
         (Seq(java, "-Xmx2g") ++ modules ++ Seq(
