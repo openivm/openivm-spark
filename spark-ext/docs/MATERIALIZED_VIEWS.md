@@ -1407,7 +1407,13 @@ ALTER MATERIALIZED VIEW historical_sales
 
 -- Drop
 DROP MATERIALIZED VIEW IF EXISTS sales_summary;
+
+-- Check the latest refresh against the query at the source versions it recorded
+VERIFY MATERIALIZED VIEW sales_summary;
 ```
+
+[`VERIFY MATERIALIZED VIEW`](VERIFY_MATERIALIZED_VIEW.md) is read-only and
+returns `PASS`, `FAIL` or `UNAVAILABLE` with a reason.
 
 `DROP MATERIALIZED VIEW` cascades to all dependent materialized views and
 streaming tables, leaves first.
@@ -1536,5 +1542,6 @@ V2 catalogs and multipart namespaces when their cloned state differs.
 
 - [Guarded refresh](GUARDED_REFRESH.md) describes query-hash and physical-table identity checks.
 - [Lakehouse defaults](LAKEHOUSE_DEFAULTS.md) describes the settings OpenIVM derives from each lakehouse.
+- [Verify a materialized view](VERIFY_MATERIALIZED_VIEW.md) compares a refresh's committed rows with its recorded evidence.
 - [State synchronization](STATE_SYNCHRONIZATION.md) describes checkpoint publication and restore.
 - [Generated SQL](GENERATED_SQL.md) describes native-to-Spark dialect translation.

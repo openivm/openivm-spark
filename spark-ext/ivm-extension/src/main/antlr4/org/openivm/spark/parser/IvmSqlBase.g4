@@ -16,6 +16,8 @@
  *
  *   DROP MATERIALIZED VIEW [IF EXISTS] <multipart_identifier>
  *
+ *   VERIFY MATERIALIZED VIEW <multipart_identifier> [AT REFRESH '<refresh-id>']
+ *
  *   EXPLAIN CREATE MATERIALIZED VIEW ... AS <query>       (dry-run verdict)
  *
  *   SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW ... AS <query>  (dry-run SQL)
@@ -80,6 +82,7 @@ ivmStatement
       | setMaterializedViewRefreshPolicy
       | advanceMaterializedViewSourceVersions
       | dropMaterializedView
+      | verifyMaterializedView
       | showOpenivmRefreshEligibility
       | showOpenivmRefreshProfile
       | showOpenivmQueryLog
@@ -146,6 +149,10 @@ sourceVersionEntry
 
 dropMaterializedView
     : DROP MATERIALIZED VIEW (IF EXISTS)? multipartIdentifier
+    ;
+
+verifyMaterializedView
+    : VERIFY MATERIALIZED VIEW multipartIdentifier (AT REFRESH refreshId=STRING)?
     ;
 
 showOpenivmRefreshEligibility
@@ -254,7 +261,7 @@ nonReserved
     | SOURCE | VERSIONS | STREAMING | TABLE | TABLES | LOCATION | OPTIONS | IN | STOP | LIKE
     | INSIGHTS | BEGIN | REQUEST | RUN | NODE | AFTER | LIMIT | END | STATUS | SUCCEEDED | FAILED | RELEASE
     | MATERIALIZATION | TARGET | ERROR_CLASS | ERROR_CODE | ANNOTATE | HASH | OLD | NEW | POLICY | DECISION | REASON
-    | ELIGIBILITY | ID | SET | AUTO | FULL | INCREMENTAL | STRICT | OR | REPLACE
+    | ELIGIBILITY | ID | SET | AUTO | FULL | INCREMENTAL | STRICT | OR | REPLACE | VERIFY | AT
     ;
 
 CREATE        : [Cc][Rr][Ee][Aa][Tt][Ee];
@@ -273,6 +280,8 @@ ADVANCE       : [Aa][Dd][Vv][Aa][Nn][Cc][Ee];
 SOURCE        : [Ss][Oo][Uu][Rr][Cc][Ee];
 VERSIONS      : [Vv][Ee][Rr][Ss][Ii][Oo][Nn][Ss];
 DROP          : [Dd][Rr][Oo][Pp];
+VERIFY        : [Vv][Ee][Rr][Ii][Ff][Yy];
+AT            : [Aa][Tt];
 IF            : [Ii][Ff];
 NOT           : [Nn][Oo][Tt];
 EXISTS        : [Ee][Xx][Ii][Ss][Tt][Ss];
