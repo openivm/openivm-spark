@@ -76,4 +76,43 @@ class LatestSnapshotWindowCdfSpec extends IvmParitySpecBase("latest-snapshot-win
       "DELETE FROM lsw_s WHERE dt = DATE'2026-12-02'"
     )
   }
+
+  // The view's final join: a target dimension keyed by a code computed from the latest statuses (#417).
+  it("keeps the target of a code computed from the latest statuses as the dimension changes") {
+    sql("CREATE TABLE lsw_t (id STRING, dt DATE, ks ARRAY<STRING>) USING DELTA")
+    sql("CREATE TABLE lsw_m (k STRING, t TIMESTAMP, pa STRING, pb STRING) USING DELTA")
+    sql("CREATE TABLE lsw_target (code STRING, target_key INT) USING DELTA")
+    sql("INSERT INTO lsw_target VALUES ('PA', 1), ('PB', 2), ('UNKNOWN', 4)")
+    sql("INSERT INTO lsw_t VALUES ('i1', DATE'2026-12-20', array('k1')), ('i2', DATE'2026-12-20', array('k2'))")
+    sql(
+      "INSERT INTO lsw_m VALUES ('k1', TIMESTAMP'2026-12-19 00:00:00', 'Yes', 'No'), " +
+        "('k2', TIMESTAMP'2026-12-19 00:00:00', 'No', 'Yes')"
+    )
+    maintains(
+      "lsw_targets",
+      """WITH di AS (SELECT d.id, d.dt, d.ks FROM lsw_t d INNER JOIN (SELECT MAX(dt) AS mdt FROM lsw_t) l
+        |  ON d.dt = l.mdt),
+        |kd AS (SELECT DISTINCT id, dt, EXPLODE(ks) AS k FROM di),
+        |mc AS (SELECT kd.id, kd.dt, m.t, m.pa, m.pb FROM lsw_m m INNER JOIN kd ON m.k = kd.k
+        |  WHERE m.t <= CAST(kd.dt AS TIMESTAMP)),
+        |pit AS (SELECT DISTINCT id, dt,
+        |  FIRST_VALUE(pa, true) OVER (PARTITION BY id, dt ORDER BY t DESC NULLS LAST, STRUCT(*)
+        |   ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS pa,
+        |  FIRST_VALUE(pb, true) OVER (PARTITION BY id, dt ORDER BY t DESC NULLS LAST, STRUCT(*)
+        |   ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS pb
+        |  FROM mc),
+        |classified AS (SELECT di.id, di.dt,
+        |  CASE WHEN LOWER(COALESCE(p.pa, '')) = 'yes' THEN 'PA'
+        |   WHEN LOWER(COALESCE(p.pb, '')) = 'yes' THEN 'PB' ELSE 'UNKNOWN' END AS code
+        |  FROM di LEFT JOIN pit p ON di.id = p.id AND di.dt = p.dt)
+        |SELECT c.id, c.dt, c.code, t.target_key FROM classified c INNER JOIN lsw_target t ON c.code = t.code""".stripMargin,
+      // The target dimension alone changes.
+      "UPDATE lsw_target SET target_key = 11 WHERE code = 'PA'",
+      // A newer status moves an instance to another code.
+      "INSERT INTO lsw_m VALUES ('k1', TIMESTAMP'2026-12-19 12:00:00', 'No', 'Yes')",
+      // A target no instance has yet, then one every instance loses.
+      "INSERT INTO lsw_target VALUES ('PC', 3)",
+      "DELETE FROM lsw_target WHERE code = 'PB'"
+    )
+  }
 }
