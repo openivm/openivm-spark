@@ -6,6 +6,7 @@ import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.openivm.spark.common.{
   DeltaTableVersion,
+  FeatureGate,
   MvCatalog,
   RefreshTypeCode,
   SparkRefreshRewriter,
@@ -18,9 +19,14 @@ class CreateCompilerRegressionCdfSpec extends IvmParitySpecBase("create-compiler
   override protected def extraSparkConf: Map[String, String] = Map("spark.sql.ansi.enabled" -> "false")
 
   private def createClockView(name: String, query: String, clock: String): Unit = {
-    val error = intercept[AnalysisException] {
-      sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY INCREMENTAL STRICT AS $query")
-    }
+    // With clock windows off, STRICT keeps refusing these views as it did before them.
+    spark.conf.set(FeatureGate.ClockWindowEnabledKey, "false")
+    val error =
+      try
+        intercept[AnalysisException] {
+          sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY INCREMENTAL STRICT AS $query")
+        }
+      finally spark.conf.unset(FeatureGate.ClockWindowEnabledKey)
     error.getMessage should include(s"`$name` cannot use INCREMENTAL STRICT: NONDETERMINISTIC_EXPRESSION")
     error.getMessage should include(s"$clock in the SELECT list changes the view's rows as time passes")
     sql(s"CREATE MATERIALIZED VIEW $name AS $query")

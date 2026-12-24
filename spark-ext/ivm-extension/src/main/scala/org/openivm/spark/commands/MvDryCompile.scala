@@ -139,7 +139,8 @@ object MvDryCompile {
 
   /** The dry-compile result surfaced to the two introspection commands. `frozen` is `analyzed` with any clock
     * the classification binds already fixed, as CREATE checks it for random or time-dependent expressions, and
-    * `clocked` says whether the view refreshes through that clock binding.
+    * `clocked` says whether the view refreshes through that clock binding. `clockWindow` is the
+    * CLOCK_WINDOW_RECOMPUTE analysis of a definition that reads the clock and no exact recognizer claims.
     */
   final case class DryCompileResult(
       name: TableIdentifier,
@@ -150,7 +151,8 @@ object MvDryCompile {
       outputSchema: StructType,
       analyzed: LogicalPlan,
       frozen: LogicalPlan,
-      clocked: Boolean = false
+      clocked: Boolean = false,
+      clockWindow: Option[Either[ClockWindow.Refusal, ClockWindow.Admission]] = None
   )
 
   /** The reason recorded when relation-local Delta inputs admit no signed incremental plan. */
@@ -237,7 +239,35 @@ object MvDryCompile {
           outputSchema,
           analyzed,
           p.plan.frozen,
-          clocked = true
+          clocked = true,
+          clockWindow = p.plan match {
+            case window: ClockWindow.Recompute => Some(scala.util.Right(window.admission))
+            case _                             => None
+          }
+        )
+      case None =>
+    }
+    // Intercept mode has no clocked CDF program. As CREATE does, INCREMENTAL and INCREMENTAL STRICT recompute a view
+    // whose clock reads only bounded inputs at the instant of each refresh.
+    val intercepted =
+      if (
+        signed.isEmpty && ChangePropagationFactory.forSession(spark).requiresDmlInterception &&
+        (policy == RefreshPolicy.Incremental || policy == RefreshPolicy.IncrementalStrict) &&
+        pinBinding.resolvedPins.isEmpty && ClockWindow.clocked(analyzed) && FeatureGate.clockWindowEnabled(spark)
+      ) ClockWindow.admit(spark, analyzed, qualNames).toOption
+      else None
+    intercepted match {
+      case Some(admission) =>
+        return DryCompileResult(
+          name,
+          ClockWindow.classification,
+          CompiledRefresh(RefreshTypeCode.ClockWindowRecompute, RefreshTypeCode.ClockWindowRecomputeName, "", ""),
+          qualNames,
+          Seq.empty,
+          outputSchema,
+          analyzed,
+          analyzed,
+          clockWindow = Some(scala.util.Right(admission))
         )
       case None =>
     }
@@ -354,7 +384,33 @@ object MvDryCompile {
           pathBindUserFullQuery(name, queryText, pinBinding, qualNames, pinBinding.resolvedPins)
         )
     )
-    DryCompileResult(name, verdict, compiled, qualNames, rewrittenStatements, outputSchema, analyzed, analyzed)
+    // The verdict above is the default policy's. Under INCREMENTAL or INCREMENTAL STRICT, CREATE recomputes a bounded
+    // clock-reading view at each refresh's instant, unless an exact clocked CDF recognizer claims it first.
+    val clockWindow =
+      if (
+        !ClockWindow.clocked(analyzed) || qualNames.isEmpty || pinBinding.resolvedPins.nonEmpty ||
+        !FeatureGate.clockWindowEnabled(spark)
+      ) None
+      else {
+        val claimed = ChangePropagationFactory.forSession(spark).mode == ChangeFeedMode.Cdf &&
+          scala.util
+            .Try(ClockedCdf.prepare(spark, queryText, analyzed, qualNames))
+            .toOption
+            .flatten
+            .exists(program => !program.plan.isInstanceOf[ClockWindow.Recompute])
+        if (claimed) None else Some(ClockWindow.admit(spark, analyzed, qualNames, refuseOversized = false))
+      }
+    DryCompileResult(
+      name,
+      verdict,
+      compiled,
+      qualNames,
+      rewrittenStatements,
+      outputSchema,
+      analyzed,
+      analyzed,
+      clockWindow = clockWindow
+    )
   }
 
   /** A refresh statement that Spark cannot run: it does not parse, or it calls a table function or generator that does

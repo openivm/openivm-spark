@@ -2,7 +2,9 @@ package org.openivm.spark.commands
 
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
 import org.apache.spark.sql.catalyst.expressions.{CurrentDate, CurrentTimestamp, Literal}
+import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, PushDownPredicates}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.delta.Snapshot
@@ -286,7 +288,13 @@ private[commands] object ClockedCdf {
     )
   }
 
-  final case class Program(plan: Plan, now: Instant, signature: String, proofQuery: Option[LogicalPlan]) {
+  final case class Program(
+      plan: Plan,
+      now: Instant,
+      signature: String,
+      proofQuery: Option[LogicalPlan],
+      pushedIntoUnions: Boolean = false
+  ) {
     def usesRanges: Boolean = plan.isInstanceOf[RangeGroups]
 
     def classification: MvCommandHelper.EffectiveClassification =
@@ -301,7 +309,13 @@ private[commands] object ClockedCdf {
     // The executable program is the typed Catalyst plan, not native SQL.
     def compiled: CompiledRefresh = CompiledRefresh(plan.refreshType, plan.refreshTypeName, "", "")
 
-    def state: Map[String, String] = Map(Property -> s"$now|$signature")
+    def state: Map[String, String] =
+      Map(Property -> s"$now|$signature") ++
+        (if (pushedIntoUnions) Map(UnionPushdownProperty -> "true") else Map.empty) ++
+        (plan match {
+          case window: ClockWindow.Recompute => ClockWindow.state(window.spark, window.admission)
+          case _                             => Map.empty
+        })
 
     def idle(meta: MvMetadata): Boolean =
       recordedInstant(meta).exists { instant =>
@@ -617,6 +631,25 @@ private[commands] object ClockedCdf {
       .getOrElse(live)
   }
 
+  /** Marks a view whose plan was recognized only after each filter above a UNION ALL was pushed into its branches. */
+  val UnionPushdownProperty = "_ivm_clocked_union_pushdown"
+
+  /** `analyzed` with each filter pushed into the branches of a UNION ALL below it and merged with the filters there,
+    * as Spark's optimizer does. A branch then has one clock filter, which per-branch recognizers accept.
+    */
+  def pushedIntoUnions(analyzed: LogicalPlan): Option[LogicalPlan] = Try {
+    var current = EliminateSubqueryAliases(InlineCTE(alwaysInline = true)(analyzed))
+    var changed = true
+    var rounds  = 0
+    while (changed && rounds < 16) {
+      val next = PushDownPredicates(current)
+      changed = !next.fastEquals(current)
+      current = next
+      rounds += 1
+    }
+    current
+  }.toOption.filter(pushed => !pushed.fastEquals(analyzed) && pushed.output == analyzed.output)
+
   def prepare(
       spark: SparkSession,
       sql: String,
@@ -627,53 +660,70 @@ private[commands] object ClockedCdf {
       sourceLocal: Boolean = false,
       registered: Option[MvMetadata] = None
   ): Option[Program] = {
-    if (sources.isEmpty) return None
-    val timed = ClockedCdf.timed(analyzed)
+    if (sources.isEmpty || SparkTimeTravelSql.hasSnapshotPin(sql)) return None
     // A strict keyed plan can reuse the same pinned source and target checks.
     // These plans need no work on a clock tick without a source commit.
     val now = instant.truncatedTo(ChronoUnit.MICROS)
-    val keyed =
-      if (!timed && staticKeys)
-        KeyedMembership
-          .plan(spark, analyzed, sources)
-          .orElse(LatestDistinctSnapshot.plan(spark, analyzed, sources))
-          .orElse(CalendarKeyed.static(spark, analyzed, sources, instant))
-          .orElse {
-            if (!sourceLocal) None
-            else
-              CalendarProjection
-                .plan(spark, analyzed, sources, now, static = true)
-                .orElse(ScalarCountProduct.plan(spark, analyzed, sources, now, direct = true))
-                .orElse(CalendarKeyed.sourceKeys(spark, analyzed, sources, now))
-          }
-      else None
-    if ((!timed && keyed.isEmpty) || SparkTimeTravelSql.hasSnapshotPin(sql)) return None
-    // Test the history proof on the shared CTE graph before other recognizers
-    // inline it once per consumer. A time axis may feed every step in the query.
-    keyed
-      .orElse(CalendarHistory.plan(spark, analyzed, sources, now))
-      .orElse(CalendarProjection.plan(spark, analyzed, sources, now))
-      .orElse(InventorySnapshot.plan(spark, analyzed, sources, now))
-      .orElse(CalendarAggregate.plan(spark, analyzed, sources, now))
-      .orElse(CalendarRanking.plan(spark, analyzed, sources, now))
-      .orElse(CalendarKeyed.plan(spark, analyzed, sources, now))
-      .orElse(ClockedUnionPartition.plan(spark, analyzed, sources, now))
-      .orElse(RankedAggregateSpine.plan(spark, analyzed, sources, now))
-      .orElse(ClockedLookupWindows.plan(spark, analyzed, sources, now))
-      .orElse(CalendarSpan.plan(spark, analyzed, now))
-      .orElse(ScalarCountProduct.plan(spark, analyzed, sources, now))
-      // Range groups open their own physical CDF instead of using the subscription's accepted input.
-      .orElse(if (sourceLocal) None else ranges(spark, analyzed, sources, now))
-      .filter { p =>
-        p.frozen.output.map(a => a.name -> a.dataType) == analyzed.output.map(a => a.name -> a.dataType) &&
+    def recognized(query: LogicalPlan): Option[Plan] = {
+      val timed = ClockedCdf.timed(query)
+      val keyed =
+        if (!timed && staticKeys)
+          KeyedMembership
+            .plan(spark, query, sources)
+            .orElse(LatestDistinctSnapshot.plan(spark, query, sources))
+            .orElse(CalendarKeyed.static(spark, query, sources, instant))
+            .orElse {
+              if (!sourceLocal) None
+              else
+                CalendarProjection
+                  .plan(spark, query, sources, now, static = true)
+                  .orElse(ScalarCountProduct.plan(spark, query, sources, now, direct = true))
+                  .orElse(CalendarKeyed.sourceKeys(spark, query, sources, now))
+            }
+        else None
+      if (!timed && keyed.isEmpty) None
+      else
+        // Test the history proof on the shared CTE graph before other recognizers
+        // inline it once per consumer. A time axis may feed every step in the query.
+        keyed
+          .orElse(CalendarHistory.plan(spark, query, sources, now))
+          .orElse(CalendarProjection.plan(spark, query, sources, now))
+          .orElse(InventorySnapshot.plan(spark, query, sources, now))
+          .orElse(CalendarAggregate.plan(spark, query, sources, now))
+          .orElse(CalendarRanking.plan(spark, query, sources, now))
+          .orElse(CalendarKeyed.plan(spark, query, sources, now))
+          .orElse(ClockedUnionPartition.plan(spark, query, sources, now))
+          .orElse(RankedAggregateSpine.plan(spark, query, sources, now))
+          .orElse(ClockedLookupWindows.plan(spark, query, sources, now))
+          .orElse(CalendarSpan.plan(spark, query, now))
+          .orElse(ScalarCountProduct.plan(spark, query, sources, now))
+          // Range groups open their own physical CDF instead of using the subscription's accepted input.
+          .orElse(if (sourceLocal) None else ranges(spark, query, sources, now))
+          .filter(valid)
+    }
+    def valid(p: Plan): Boolean =
+      p.frozen.output.map(a => a.name -> a.dataType) == analyzed.output.map(a => a.name -> a.dataType) &&
         MvDeterminism.varyingExpressions(p.frozen).isEmpty &&
         !p.frozen.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
-      }
-      .map { p =>
-        val signed = settings(spark, sql, analyzed, analyzed, registered.map(_.properties))
-        val conf   = spark.sessionState.conf
-        val prove  = signed.lenient && registered.nonEmpty && !conf.ignoreCorruptFiles && !conf.ignoreMissingFiles
-        Program(p, now, signed.signature, if (prove) Some(analyzed) else None)
-      }
+    def windowed: Option[Plan] =
+      ClockWindow.plan(spark, analyzed, sources, now, refuseOversized = registered.isEmpty).filter(valid)
+    // A registered view keeps the plan family it was created with; only a new one tries the later fallbacks.
+    val chosen: Option[(Plan, Boolean)] = registered match {
+      case Some(meta) if meta.refreshType == RefreshTypeCode.ClockWindowRecompute => windowed.map(_ -> false)
+      case Some(meta) if meta.properties.contains(UnionPushdownProperty) =>
+        pushedIntoUnions(analyzed).flatMap(recognized).map(_ -> true)
+      case Some(_) => recognized(analyzed).map(_ -> false)
+      case None =>
+        recognized(analyzed)
+          .map(_ -> false)
+          .orElse(pushedIntoUnions(analyzed).flatMap(recognized).map(_ -> true))
+          .orElse(if (FeatureGate.clockWindowEnabled(spark)) windowed.map(_ -> false) else None)
+    }
+    chosen.map { case (p, pushed) =>
+      val signed = settings(spark, sql, analyzed, analyzed, registered.map(_.properties))
+      val conf   = spark.sessionState.conf
+      val prove  = signed.lenient && registered.nonEmpty && !conf.ignoreCorruptFiles && !conf.ignoreMissingFiles
+      Program(p, now, signed.signature, if (prove) Some(analyzed) else None, pushed)
+    }
   }
 }

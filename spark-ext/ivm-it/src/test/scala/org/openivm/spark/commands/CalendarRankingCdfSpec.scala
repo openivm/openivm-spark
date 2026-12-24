@@ -140,10 +140,13 @@ class CalendarRankingCdfSpec extends IvmParitySpecBase("calendar-ranking") with 
     val update   = action.collect { case u: ClockedCdf.Update => u }.get
     CommandLocalState.withDmlBypass(update.write())
     assertMvCorrect(name, sqlText.replace("current_date()", "date_add(current_date(),1)"))
-    def supports(q: String) = ClockedCdf.prepare(spark, q, sql(q).queryExecution.analyzed, meta.sourceTables).nonEmpty
-    supports(sqlText.replace("PARTITION BY k, segment ", "")) shouldBe false
-    supports(sqlText.replace("SELECT key_name, id", "SELECT id")) shouldBe false
-    supports(sqlText.replace("position=1 AND", "position=1 OR")) shouldBe false
-    supports(sqlText.replace("SELECT key_name, id", "SELECT key_name, id, current_date() AS d")) shouldBe false
+    // The ranking repair refuses these shapes; only the exact clock-window recompute takes them.
+    def reason(q: String) =
+      ClockedCdf.prepare(spark, q, sql(q).queryExecution.analyzed, meta.sourceTables).map(_.plan.reason)
+    reason(sqlText.replace("PARTITION BY k, segment ", "")) shouldBe Some(ClockWindow.Reason)
+    reason(sqlText.replace("SELECT key_name, id", "SELECT id")) shouldBe Some(ClockWindow.Reason)
+    reason(sqlText.replace("position=1 AND", "position=1 OR")) shouldBe Some(ClockWindow.Reason)
+    reason(sqlText.replace("SELECT key_name, id", "SELECT key_name, id, current_date() AS d")) shouldBe
+      Some(ClockWindow.Reason)
   }
 }

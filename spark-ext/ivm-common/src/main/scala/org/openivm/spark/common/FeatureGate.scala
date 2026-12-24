@@ -523,6 +523,21 @@ object FeatureGate {
     */
   val ExplainStandInsKey: String = "spark.openivm.explain.standIns"
 
+  /** Whether CREATE may maintain a view that reads the clock as CLOCK_WINDOW_RECOMPUTE when no exact clocked strategy
+    * accepts it. When false, such a view gets the verdict it had without that strategy; views already created with it
+    * keep refreshing. Read from the session conf. Default true.
+    */
+  val ClockWindowEnabledKey: String = "spark.openivm.clockWindow.enabled"
+
+  /** Largest input, in bytes of its current Delta snapshot, that a CLOCK_WINDOW_RECOMPUTE view reads whole at each
+    * refresh because no lower-bound clock window bounds it (a lookup such as a small dimension). CREATE refuses a
+    * larger one. A refresh always runs and records an input that has since outgrown it in its refresh evidence.
+    * Accepts byte strings such as `16m`. Default 16 MiB.
+    */
+  val ClockWindowMaxLookupBytesKey: String = "spark.openivm.clockWindow.maxLookupBytes"
+
+  val ClockWindowMaxLookupBytesDefault: Long = 16L * 1024L * 1024L
+
   /** Compile-time cost model observability. Default OFF: when opted in, REFRESH
     * records the deterministic WorkloadFacts-derived cost hint in MV metadata.
     */
@@ -912,6 +927,20 @@ object FeatureGate {
       .getOption(ExplainStandInsKey)
       .orElse(spark.sparkContext.getConf.getOption(ExplainStandInsKey))
       .exists(_.trim.equalsIgnoreCase("true"))
+
+  def clockWindowEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(ClockWindowEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(ClockWindowEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
+
+  def clockWindowMaxLookupBytes(spark: SparkSession): Long =
+    spark.conf
+      .getOption(ClockWindowMaxLookupBytesKey)
+      .orElse(spark.sparkContext.getConf.getOption(ClockWindowMaxLookupBytesKey))
+      .flatMap(value => scala.util.Try(org.apache.spark.network.util.JavaUtils.byteStringAsBytes(value.trim)).toOption)
+      .filter(_ >= 0L)
+      .getOrElse(ClockWindowMaxLookupBytesDefault)
 
   def costModelEnabled(conf: SparkConf): Boolean =
     boolConf(conf, CostModelEnabledKey, default = false)

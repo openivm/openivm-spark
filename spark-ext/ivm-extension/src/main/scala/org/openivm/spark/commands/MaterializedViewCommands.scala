@@ -5019,9 +5019,22 @@ case class CreateMaterializedViewCommand(
           }
         )
       else clockedCdf
+    // Intercept mode has no clocked CDF program. A view whose clock reads only bounded inputs is recomputed at the
+    // instant of each refresh instead.
+    lazy val clockWindowVerdict: Option[Either[ClockWindow.Refusal, ClockWindow.Admission]] =
+      if (
+        clocked.isEmpty && sourceRules.isEmpty && propagation.requiresDmlInterception &&
+        (refreshPolicy == RefreshPolicy.Incremental || refreshPolicy == RefreshPolicy.IncrementalStrict) &&
+        pinBinding.resolvedPins.isEmpty && ClockWindow.clocked(analyzed) && FeatureGate.clockWindowEnabled(spark)
+      ) Some(ClockWindow.admit(spark, analyzed, qualNames))
+      else None
+    val clockWindow = clockWindowVerdict.flatMap(_.toOption)
     val compiled: CompiledRefresh = if (clocked.isDefined) {
       authoritativeClassification = clocked.map(_.classification)
       clocked.get.compiled
+    } else if (clockWindow.isDefined) {
+      authoritativeClassification = Some(ClockWindow.classification)
+      CompiledRefresh(RefreshTypeCode.ClockWindowRecompute, RefreshTypeCode.ClockWindowRecomputeName, "", "")
     } else if (forceFull) {
       authoritativeClassification = Some(
         authoritativeFullRefreshClassification(RefreshTypeCode.FullRefreshName, "policy_full")
@@ -5286,6 +5299,10 @@ case class CreateMaterializedViewCommand(
           s"effective_refresh_type='FULL_REFRESH' reason='${MvDryCompile.RefreshSqlInvalidReason}' cause=$cause"
       )
     }
+    // Why CLOCK_WINDOW_RECOMPUTE cannot bound a view that reads the clock, reported beside the clock reasons.
+    lazy val clockWindowRefusal: Option[ClockWindow.Refusal] =
+      if (!ClockWindow.clocked(analyzed) || qualNames.isEmpty || !FeatureGate.clockWindowEnabled(spark)) None
+      else clockWindowVerdict.getOrElse(ClockWindow.admit(spark, analyzed, qualNames)).swap.toOption
     val fullRecompute = incrementalRequired && classification.refreshType == RefreshTypeCode.FullRefresh
     // STRICT also refuses a definition whose rows a recompute need not reproduce. The most specific reasons come first.
     val recompute =
@@ -5311,7 +5328,10 @@ case class CreateMaterializedViewCommand(
             MvDeterminism.varyingExpressions(clocked.fold(analyzed)(_.plan.frozen)),
             tieMemo
           )
-          .filterNot(f => f.clock && recompute.exists(_.clock))
+          // A clock-window view binds every clock to the instant of each refresh, so only its clock reasons go.
+          .filterNot(f =>
+            f.clock && (recompute.exists(_.clock) || classification.refreshType == RefreshTypeCode.ClockWindowRecompute)
+          )
     val unscopedWindows = Incrementalization.windowOverWindow(
       analyzed,
       refreshPolicy,
@@ -5321,7 +5341,7 @@ case class CreateMaterializedViewCommand(
       prefix = WindowPartitionKeys.provenPrefix(spark, tieMemo)
     )
     if (recompute.nonEmpty || nondeterminism.nonEmpty || unscopedWindows.nonEmpty) {
-      val findings = nondeterminism ++ recompute ++ unscopedWindows
+      val findings = ClockWindow.withFinding(nondeterminism ++ recompute ++ unscopedWindows, clockWindowRefusal)
       throw Incrementalization.refusal(sqlIdent(name), refreshPolicy, findings.head.code, findings)
     }
     // Checked once here for the evidence of every refresh. A STRICT view that got this far has no ties.
@@ -5380,8 +5400,12 @@ case class CreateMaterializedViewCommand(
 
     // Incremental maintenance evaluates an expression only for the rows, groups or partitions a
     // refresh touches, so a random or time-dependent one leaves the view diverging from a
-    // recompute of its query. A FULL_REFRESH view is recomputed on every refresh and unaffected.
-    if (effectiveRefreshType != RefreshTypeCode.FullRefresh) {
+    // recompute of its query. A FULL_REFRESH view is recomputed on every refresh and unaffected,
+    // and so is a CLOCK_WINDOW_RECOMPUTE view, which binds its clock to the instant of each refresh.
+    if (
+      effectiveRefreshType != RefreshTypeCode.FullRefresh &&
+      effectiveRefreshType != RefreshTypeCode.ClockWindowRecompute
+    ) {
       val varying = MvDeterminism.varyingExpressions(clocked.fold(analyzed)(_.plan.frozen))
       if (varying.nonEmpty) {
         val described = varying.map(MvDeterminism.describe).mkString(", ")
@@ -5398,7 +5422,10 @@ case class CreateMaterializedViewCommand(
                 s"incrementally ($effectiveRefreshTypeName), but its query contains random or time-dependent " +
                 s"expressions: $described. Incremental maintenance evaluates them only for the rows a refresh " +
                 "touches, so the view would diverge from a recompute of its query. Remove them, or set " +
-                s"${FeatureGate.AllowNonDeterministicKey}=true to accept that divergence.")
+                s"${FeatureGate.AllowNonDeterministicKey}=true to accept that divergence" +
+                clockWindowRefusal.fold("")(r =>
+                  s". It reads the clock, and ${RefreshTypeCode.ClockWindowRecomputeName} cannot bound it: ${r.message}"
+                ) + ".")
             )
           )
       }
@@ -5870,6 +5897,7 @@ case class CreateMaterializedViewCommand(
           .map(_ => MvMetadata.DefinitionIdentityKey -> DeltaInputs.definition(watermarkProps)) ++
         publicOutputs.properties ++ distinctPresenceProps ++ MvMetadata.refreshPolicyProperties(refreshPolicy) ++
         readColumnProps ++ tieProps ++ ordinalProps ++ MvColumnContract.verifiedProperties(declaredKey) ++
+        clockWindow.toSeq.flatMap(ClockWindow.state(spark, _)) ++
         staticSettings.map(_ => FullSourceSnapshot.StaticIgnoresBinaryStyleKey -> staticIgnoresBinaryStyle.toString) +
         (MvMetadata.CreateRefreshIdKey -> profile.refreshId) + RecomputeDiff.InternalNames
     val now = new Timestamp(System.currentTimeMillis())
@@ -6274,6 +6302,22 @@ case class CreateMaterializedViewCommand(
                     initialQuery = s"SELECT * FROM `$temp`"
                   }
                   profile.appendStep("create_distinct_count_predicates", "", 0L)
+                }
+                // A CLOCK_WINDOW_RECOMPUTE view without a captured cut binds its clock to the CREATE instant too.
+                if (
+                  groupedInitial.isEmpty && cdfInitialView.isEmpty &&
+                  effectiveRefreshType == RefreshTypeCode.ClockWindowRecompute
+                ) {
+                  val temp = "openivm_clock_window_initial_" + UUID.randomUUID().toString.replace("-", "")
+                  val (rows, clock) = EvaluationClock.bindFrame(
+                    spark,
+                    org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, physicalInitialPlan),
+                    createClockMicros
+                  )
+                  createClock = clock
+                  rows.createOrReplaceTempView(temp)
+                  cdfInitialView = Some(temp)
+                  initialQuery = s"SELECT * FROM `$temp`"
                 }
                 val ctasStmtKind = RefreshPerf.classify(dataWriteSql, "")
                 val loadShape    = CreateLoadShape.parallelismDetail(spark)
@@ -9475,9 +9519,11 @@ case class RefreshMaterializedViewCommand(
 
       // Defensive backstop: the cheap existence probe above and the full collect
       // can diverge if another refresh consumes the same rows before we collect.
+      // A CLOCK_WINDOW_RECOMPUTE view also changes as the clock advances, so it always recomputes.
       if (
         !initializingPolicy && !forcedFull && meta.refreshType != RefreshTypeCode.FullRefresh && changeBatches.isEmpty &&
-        stateLag.isEmpty && !staticSettingsChanged && !clocked && storedRowsChanged.isEmpty
+        stateLag.isEmpty && !staticSettingsChanged && !clocked && storedRowsChanged.isEmpty &&
+        meta.refreshType != RefreshTypeCode.ClockWindowRecompute
       ) {
         // No source-consuming mutation, but the frozen deltas are still consumed
         // here: gate on pinned identity first so a rebound pinned MV never reports
@@ -10577,7 +10623,12 @@ case class RefreshMaterializedViewCommand(
             s" (staged changes of $stages no longer exist; recompute the view with ALTER MATERIALIZED VIEW " +
               s"${sqlIdent(name)} SET REFRESH POLICY FULL, then set its policy back)"
           }
-        if (meta.refreshPolicy == RefreshPolicy.IncrementalStrict && !initializingPolicy && strictRepair.isEmpty) {
+        // A CLOCK_WINDOW_RECOMPUTE view is maintained by recomputing it at one instant over bounded inputs, which is
+        // exact whatever routed the refresh here.
+        if (
+          meta.refreshPolicy == RefreshPolicy.IncrementalStrict && !initializingPolicy && strictRepair.isEmpty &&
+          meta.refreshType != RefreshTypeCode.ClockWindowRecompute
+        ) {
           emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
           val sources = cdfRebaselineReasons.toSeq.sorted.map { case (source, why) => s"$source: $why" }
           val remedy =
@@ -10643,7 +10694,7 @@ case class RefreshMaterializedViewCommand(
           val recompileBridge =
             if (
               !clocked && !initializingPolicy && meta.refreshType != RefreshTypeCode.FullRefresh &&
-              meta.refreshType != RefreshTypeCode.Static &&
+              meta.refreshType != RefreshTypeCode.Static && meta.refreshType != RefreshTypeCode.ClockWindowRecompute &&
               (restoredInitialLoad.isEmpty || refreshResolvedPins.nonEmpty) &&
               ((expressionBridge.supportsNativeCompile && expressionBridge.sql != meta.querySql) ||
                 refreshResolvedPins.nonEmpty)
@@ -10708,9 +10759,18 @@ case class RefreshMaterializedViewCommand(
               WindowRefreshSources.identifier(df.queryExecution.analyzed).isDefined
             }
           else Map.empty[String, DataFrame]
+        // An intercept-mode CLOCK_WINDOW_RECOMPUTE reads each bounded input through its clock window. A refresh never
+        // fails on the analysis: without it, the recompute reads the inputs whole and is still exact.
+        lazy val clockWindowAdmission =
+          if (meta.refreshType != RefreshTypeCode.ClockWindowRecompute || clocked) None
+          else
+            ClockWindow
+              .admit(spark, fullRefreshRows.queryExecution.analyzed, meta.sourceTables, refuseOversized = false)
+              .toOption
         lazy val fullRefreshPlan =
           if (clocked)
             clockedProgram.getOrElse(throw new IllegalStateException("Clocked CDF plan no longer valid")).plan.frozen
+          else if (clockWindowAdmission.isDefined) clockWindowAdmission.get.plan
           else if (policyInputs.isEmpty) fullRefreshRows.queryExecution.analyzed
           else
             AppendOnlyProjection
@@ -11017,6 +11077,7 @@ case class RefreshMaterializedViewCommand(
             FullSourceSnapshot.StaticSettingsKey -> settings.head
           )
           policyBaselineProperties ++= clockedProgram.toSeq.flatMap(_.state)
+          policyBaselineProperties ++= clockWindowAdmission.toSeq.flatMap(ClockWindow.state(spark, _))
           val publicSchema = spark.table(sqlIdent(name)).schema
           val publicNames  = PublicOutputNames.of(meta.properties)
           // HAVING and Top-K change the public view's filter or limit together with the backing rows.
@@ -11295,7 +11356,9 @@ case class RefreshMaterializedViewCommand(
           // commit all succeeded -> clear the write-ahead guard.
           clearPinnedGuardOnSuccess()
           emitEnd(
-            if (strictRepair.nonEmpty) "correctness_repair_executed" else "full_refresh_executed",
+            if (strictRepair.nonEmpty) "correctness_repair_executed"
+            else if (meta.refreshType == RefreshTypeCode.ClockWindowRecompute) "incremental_executed"
+            else "full_refresh_executed",
             meta.refreshTypeName,
             changeBatches.size
           )
@@ -11536,10 +11599,24 @@ case class RefreshMaterializedViewCommand(
       lazy val sqlSettingsChanged =
         meta.refreshPolicy != RefreshPolicy.IncrementalStrict && !clocked && preparedSourceAdvance.isEmpty &&
           settingsDrift.nonEmpty && WindowPartitionKeys.readsSessionZone(scopeQuery)
+      // An intercept-mode CLOCK_WINDOW_RECOMPUTE view binds its clock in the session time zone CREATE recorded.
+      val clockWindowRecompute = meta.refreshType == RefreshTypeCode.ClockWindowRecompute && !clocked
+      if (clockWindowRecompute && meta.refreshPolicy == RefreshPolicy.IncrementalStrict)
+        ClockWindow
+          .recordedZone(meta.properties)
+          .filter(_ != spark.sessionState.conf.sessionLocalTimeZone)
+          .foreach { zone =>
+            emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
+            throw new IllegalStateException(
+              s"INCREMENTAL STRICT refuses to refresh ${sqlIdent(name)} in session time zone " +
+                s"${spark.sessionState.conf.sessionLocalTimeZone}: its clock binds in $zone, which CREATE recorded. " +
+                s"Set spark.sql.session.timeZone to $zone"
+            )
+          }
       if (
         forcedFull || initializingPolicy || meta.refreshType == RefreshTypeCode.FullRefresh ||
         stateLag.nonEmpty || staticSettingsChanged || sqlSettingsChanged || storedRowsChanged.nonEmpty ||
-        (checkedUnionAppends.isEmpty && replaceBatch) || missingStages.nonEmpty
+        (checkedUnionAppends.isEmpty && replaceBatch) || missingStages.nonEmpty || clockWindowRecompute
       ) {
         val reason =
           if (forcedFull) "policy_full"
@@ -11549,6 +11626,7 @@ case class RefreshMaterializedViewCommand(
           else if (staticSettingsChanged) "static_settings_changed"
           else if (sqlSettingsChanged) "sql_settings_changed"
           else if (meta.refreshType == RefreshTypeCode.FullRefresh) "persisted_full_refresh"
+          else if (clockWindowRecompute) ClockWindow.Reason
           else if (missingStages.nonEmpty) "missing_staged_changes"
           else if (cdfRebaselineReasons.nonEmpty) "cdf_rebaseline"
           else "replacement_or_unavailable_classifier"
