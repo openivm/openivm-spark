@@ -2601,19 +2601,25 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             // A key over the window's own result cannot be probed below it. When the
             // domain carries every partition term, those terms alone select complete
             // partitions; otherwise probe with the key terms that exist below the window
-            // (a superset) and complete their groups. The restriction above still applies
-            // the whole key.
+            // (a superset) and complete their groups. With neither, any partition can hold
+            // a selected row, so replay them all, but only from a window-free input, since
+            // nothing here checks the ties of an inner window. The restriction above still
+            // applies the whole key.
             val byPartition = w.partitionSpec.map(p => d.terms.indexWhere(_.semanticEquals(p)))
             val below       = d.terms.indices.filter(i => d.terms(i).references.subsetOf(w.child.outputSet))
             val direct      = w.partitionSpec.nonEmpty && byPartition.forall(_ >= 0)
+            val whole       = !direct && below.isEmpty
             val scope =
-              if (local || below.size == d.terms.size || (!direct && below.isEmpty)) d
+              if (local || below.size == d.terms.size || whole) d
               else if (direct) d.subset(byPartition)
               else d.subset(below)
             val input =
               if (local) read(w.child, d, old)
               else if ((scope ne d) && direct) read(w.child, scope, old)
-              else
+              else if (whole) {
+                prove(!w.child.exists(_.isInstanceOf[Window]), "Window key crosses a computed boundary")
+                sharedSnapshot(w.child, old)
+              } else
                 zeroWindow(w, scope.terms) match {
                   case Some(zero) =>
                     val field = scope.terms.head
@@ -2622,8 +2628,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
                     completeGroups(w.child, w.partitionSpec :+ only, scope.copy(beforeRank = true), old)
                   case None => completeGroups(w.child, w.partitionSpec, scope.copy(beforeRank = true), old)
                 }
+            // With every partition replayed, the repair boundary lies above the window, where
+            // unsplit can't compare its sides: tied ROW_NUMBER peers must agree on their payload.
             def checkPeers(rows: LogicalPlan): LogicalPlan =
-              if ((d.sharedLookup && numbered) || calls.exists(positionSensitive)) {
+              if (((d.sharedLookup || whole) && numbered) || calls.exists(positionSensitive)) {
                 val payload = if (firstOnly.get(w) == java.lang.Boolean.TRUE) {
                   val fields = required.get(w) ++ AttributeSet(d.terms.flatMap(_.references))
                   w.child.output.filter(fields.contains)
@@ -2877,7 +2885,6 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
     private def withoutLookup(j: Join, pair: Link, d: Domain, old: Boolean): LogicalPlan = {
       prove(exactLookup(j, pair), "Residual lookup predicate on a missing lookup row")
-      prove(!j.right.exists(_.isInstanceOf[Window]), "Cannot bound owners without a lookup row")
       def carried(node: LogicalPlan, terms: Terms): Option[LogicalPlan] =
         if (!node.exists(_.isInstanceOf[Window]))
           if (terms.forall(safeProbe)) Some(project(sharedSnapshot(node, old), terms)) else None
@@ -2903,8 +2910,21 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               }
             case _ => None
           }
-      val keys   = carried(j.left, pair.left).getOrElse(throw new Unproven("Cannot bound owners without a lookup row"))
-      val lookup = project(sharedSnapshot(j.right, old), pair.right)
+      // The lookup's keys, exactly. A window keeps its input's rows one for one, and a projection, DISTINCT or sort
+      // above it neither drops nor adds a key, so its input holds the same keys. Any other operator above a window,
+      // such as a filter on its result, can drop a key that its input holds.
+      def present(node: LogicalPlan, terms: Terms): Option[LogicalPlan] =
+        if (!node.exists(_.isInstanceOf[Window])) Some(project(sharedSnapshot(node, old), terms))
+        else
+          node match {
+            case p: Project => present(p.child, terms.map(through(_, p.output, p.projectList)))
+            case w: Window if terms.forall(_.references.subsetOf(w.child.outputSet)) => present(w.child, terms)
+            case _: SubqueryAlias | _: Distinct | _: Sort => present(node.children.head, terms)
+            case _                                        => None
+          }
+      val keys = carried(j.left, pair.left).getOrElse(throw new Unproven("Cannot bound owners without a lookup row"))
+      val lookup =
+        present(j.right, pair.right).getOrElse(throw new Unproven("Cannot bound owners without a lookup row"))
       val matched = pair.left.indices
         .map { i =>
           if (pair.ordinary(i)) EqualTo(keys.output(i), lookup.output(i)): Expression
