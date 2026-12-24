@@ -276,6 +276,19 @@ class OpenIvmRocksDBSpec extends AnyFunSpec with Matchers {
       }
     }
 
+    it("keeps a bounded number of earlier info logs as a store reopens") {
+      val dir = newDbDir("info-logs")
+
+      try {
+        (1 to OpenIvmRocksDB.InfoLogFiles.toInt + 5).foreach { round =>
+          val db = new OpenIvmRocksDB(dir.getAbsolutePath, OpenIvmRocksDBConf.default, Seq("meta"))
+          try db.withBatch(batch => db.put(batch, "meta", RocksDBCodec.utf8("k"), RocksDBCodec.utf8(round.toString)))
+          finally db.close()
+        }
+        dir.list().count(_.startsWith("LOG.old.")) should be <= OpenIvmRocksDB.InfoLogFiles.toInt
+      } finally deleteRecursively(dir)
+    }
+
     it("flushes only the column families touched by the batch") {
       val dir  = newDbDir("flush-targets")
       val conf = OpenIvmRocksDBConf.default.copy(walEnabled = false)
