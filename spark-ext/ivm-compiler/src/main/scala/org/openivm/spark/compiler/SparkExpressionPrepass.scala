@@ -48,6 +48,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   Greatest,
   ILike,
   If,
+  In,
   LambdaFunction,
   Least,
   Like,
@@ -90,6 +91,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Project,
   Sort,
   SubqueryAlias,
+  Union,
   UnresolvedWith,
   Window,
   WithWindowDefinition
@@ -158,11 +160,15 @@ private[spark] object SparkExpressionPrepass {
       roundedHaving: Boolean
   )
 
-  /** A cast Spark's analysis adds to or from a string, for the operand it converts: written out around the operand,
-    * innermost type first, or, for a constant, as the value Spark computes for it.
+  /** A cast Spark's analysis adds, for the operand it converts: written out around the operand, innermost type first,
+    * or, for a constant, as the value Spark computes for it, keeping a set operation branch's column `name`.
     */
-  private final case class ImplicitCast(types: Seq[String], value: Option[String]) {
-    def render(operand: String): String = types.foldLeft(operand)((text, dataType) => s"CAST($text AS $dataType)")
+  private final case class ImplicitCast(types: Seq[String], value: Option[String], name: Option[String] = None) {
+    private def named(text: String): String = name.fold(text)(n => s"$text AS `${n.replace("`", "``")}`")
+    def render(operand: String): String = named(
+      types.foldLeft(operand)((text, dataType) => s"CAST($text AS $dataType)")
+    )
+    def constant: Option[String] = value.map(named)
   }
 
   private val resultTypes: Map[String, ResultType] = Map(
@@ -2100,15 +2106,17 @@ private[spark] object SparkExpressionPrepass {
     }
     val leafEdits = (replacements ++ structuralEdits ++ generators).toMap
     // Spark converts a string compared, computed or combined with another type, and a value passed where a string is
-    // expected, through casts its analysis adds. The native compiler binds the definition by its own rules: it rejects
-    // most of these mixes and converts the others its own way, parsing a constant itself. So each cast Spark adds to
-    // or from a string reaches it written out at the type Spark gives it, around the edits in its operand, and a
-    // constant operand as the value Spark computes for it. A marker keeps its Spark SQL, which Spark casts itself.
+    // expected, through casts its analysis adds, and widens a DECIMAL compared with, listed with or unioned with an
+    // integer or another DECIMAL to one type, rounding a fraction that no longer fits. The native compiler binds the
+    // definition by its own rules: it rejects most of these string mixes, converts the others its own way, parsing a
+    // constant itself, and widens DECIMALs to its own type. So each such cast reaches it written out at the type Spark
+    // gives it, around the edits in its operand, and a constant operand as the value Spark computes for it. A marker
+    // keeps its Spark SQL, which Spark casts itself.
     val castEdits: Map[Span, String => String] = {
       def overlaps(left: Span, right: Span): Boolean = left.start < right.end && right.start < left.end
       def inside(span: Span, outer: Span): Boolean   = span.start >= outer.start && span.end <= outer.end
       analyzedPlan
-        .flatMap(plan => scala.util.Try(implicitStringCasts(sql, parsed, plan, caseSensitive)).toOption)
+        .flatMap(plan => scala.util.Try(implicitCasts(sql, parsed, plan, caseSensitive)).toOption)
         .getOrElse(Map.empty[Span, ImplicitCast])
         .flatMap { case (span, cast) =>
           val held = leafEdits.keys.filter(overlaps(_, span)).toSeq
@@ -2116,7 +2124,7 @@ private[spark] object SparkExpressionPrepass {
             lateralGenerators.values.forall(edit => !overlaps(edit.span, span) || inside(span, edit.input))
           if (!placed) None
           else
-            cast.value
+            cast.constant
               .filter(_ => held.isEmpty)
               .map(value => span -> ((_: String) => value))
               .orElse(if (cast.types.nonEmpty) Some(span -> ((operand: String) => cast.render(operand))) else None)
@@ -2537,14 +2545,6 @@ private[spark] object SparkExpressionPrepass {
     case _ => None
   }
 
-  /** The casts Spark's analysis adds to or from a string in `sql`, by the span of the operand each converts.
-    *
-    * The analyzer gives a cast it adds the source span of the expression it adds it to, and a column it resolves the
-    * span of wherever it first resolved that column, so a cast is found by its place in that expression: the written
-    * operand there that is the same column, or has the converted operand's own span. Spark 4 shares an operand some
-    * expressions repeat, such as BETWEEN's, as a common expression, which is found as the expression it shares. A
-    * cast that no single written operand matches is left out.
-    */
   /** The written argument of each aggregate AVG, without DISTINCT, whose argument Spark resolves to an integral type.
     * A DISTINCT average keeps its values as written, since two integers can cast to one DOUBLE. Spark resolves an
     * average in HAVING or ORDER BY that equals one its aggregate computes to that one, so such an average has no place
@@ -2619,7 +2619,17 @@ private[spark] object SparkExpressionPrepass {
       .toSet
   }
 
-  private def implicitStringCasts(
+  /** The casts Spark's analysis adds to or from a string in `sql`, and the DECIMAL widening it adds where its type
+    * rounds or can't hold an operand, by the span of the operand each converts.
+    *
+    * The analyzer gives a cast it adds the source span of the expression it adds it to, and a column it resolves the
+    * span of wherever it first resolved that column, so a cast is found by its place in that expression: the written
+    * operand there that is the same column, or has the converted operand's own span. Spark 4 shares an operand some
+    * expressions repeat, such as BETWEEN's, as a common expression, which is found as the expression it shares. A
+    * cast that no single written operand matches is left out. A set operation's widening is found by the branch's
+    * place in its written set operation and the column's in the branch's select list.
+    */
+  private def implicitCasts(
       sql: String,
       parsed: LogicalPlan,
       analyzed: LogicalPlan,
@@ -2631,6 +2641,7 @@ private[spark] object SparkExpressionPrepass {
 
     val written      = mutable.Map.empty[(Int, Int), mutable.ArrayBuffer[Expression]]
     val writtenPlans = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
+    val unions       = mutable.Map.empty[(Int, Int), Union]
     def indexExpression(expr: Expression): Unit = {
       location(expr).foreach(at => written.getOrElseUpdate(at, mutable.ArrayBuffer.empty) += expr)
       expr match {
@@ -2642,6 +2653,11 @@ private[spark] object SparkExpressionPrepass {
     def indexPlan(plan: LogicalPlan): Unit =
       if (!writtenPlans.containsKey(plan)) {
         writtenPlans.put(plan, java.lang.Boolean.TRUE)
+        plan match {
+          case union: Union =>
+            for (start <- union.origin.startIndex; stop <- union.origin.stopIndex) unions.update((start, stop), union)
+          case _ =>
+        }
         plan.expressions.foreach(indexExpression)
         plan.children.foreach(indexPlan)
         plan.innerChildren.collect { case child: LogicalPlan => child }.foreach(indexPlan)
@@ -2667,6 +2683,19 @@ private[spark] object SparkExpressionPrepass {
       castTypeSql(from).isDefined && castTypeSql(cast.dataType).isDefined &&
       (from == StringType) != (cast.dataType == StringType)
     }
+    // Spark compares, lists or unions a DECIMAL with an integer or another DECIMAL at one type, which can round a
+    // column's fraction (Spark 4 keeps the integer digits) or hold fewer integer digits than a column needs (Spark
+    // 3.5 keeps the fraction). The native compiler widens them its own way. A constant keeps its value at either type.
+    val integralDigits: Map[DataType, Int] = Map(ByteType -> 3, ShortType -> 5, IntegerType -> 10, LongType -> 19)
+    def widensDecimal(cast: Cast): Boolean =
+      cast.dataType.isInstanceOf[DecimalType] &&
+        (cast.child.dataType.isInstanceOf[DecimalType] || integralDigits.contains(cast.child.dataType))
+    def narrows(cast: Cast): Boolean = !cast.child.foldable && ((cast.child.dataType, cast.dataType) match {
+      case (from: DecimalType, to: DecimalType) =>
+        to.scale < from.scale || to.precision - to.scale < from.precision - from.scale
+      case (from, to: DecimalType) => integralDigits.get(from).exists(_ > to.precision - to.scale)
+      case _                       => false
+    })
 
     val shared = mutable.Map.empty[Any, Expression]
     def operand(expr: Expression): Expression =
@@ -2712,6 +2741,7 @@ private[spark] object SparkExpressionPrepass {
     }
 
     val analyzedPlans = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
+    val widenedUnions = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
     def visitExpression(expr: Expression): Unit = implicitChain(expr) match {
       case Nil =>
         expr match {
@@ -2722,16 +2752,98 @@ private[spark] object SparkExpressionPrepass {
           expr.children.drop(1).filter(_.getClass.getSimpleName == "CommonExpressionDef").foreach { definition =>
             shared.update(definition.productElement(1), definition.children.head)
           }
-        expr.children.zipWithIndex.foreach { case (child, index) =>
-          val chain = implicitChain(child)
-          if (chain.exists(converts)) scala.util.Try(record(expr, index, chain)).getOrElse(())
+        val chains = expr.children.map(implicitChain)
+        val widened = (expr match {
+          case _: BinaryComparison | _: In => true
+          case _                           => false
+        }) && chains.exists(_.exists(narrows))
+        expr.children.zip(chains).zipWithIndex.foreach { case ((child, chain), index) =>
+          if (chain.exists(converts) || widened && chain.exists(widensDecimal))
+            scala.util.Try(record(expr, index, chain)).getOrElse(())
           visitExpression(chain.lastOption.fold(child)(_.child))
         }
       case chain => visitExpression(chain.last.child)
     }
+
+    // The select lists of a written set operation's branches, through nested ones.
+    def branches(plan: LogicalPlan): Option[Seq[Seq[Expression]]] = plan match {
+      case union: Union =>
+        val lists = union.children.map(branches)
+        if (lists.forall(_.isDefined)) Some(lists.flatMap(_.get)) else None
+      case project: Project     => Some(Seq(project.projectList))
+      case aggregate: Aggregate => Some(Seq(aggregate.aggregateExpressions))
+      case distinct: Distinct   => branches(distinct.child)
+      case _                    => None
+    }
+    // Each written branch column of `analyzed`, with the casts Spark adds to it there and above, `after`.
+    def unionColumns(
+        analyzed: Union,
+        written: Union,
+        after: Seq[List[Cast]]
+    ): Option[Seq[(Seq[Expression], Seq[List[Cast]])]] =
+      if (analyzed.children.size != written.children.size) None
+      else {
+        widenedUnions.put(analyzed, java.lang.Boolean.TRUE)
+        val columns = analyzed.children.zip(written.children).map { case (child, branch) =>
+          val (input, own) = child match {
+            case Project(list, input) if list.size == input.output.size =>
+              val own = list.zip(input.output).map {
+                case (attribute: Attribute, column) if attribute.exprId == column.exprId => Some(Nil)
+                case (Alias(cast: Cast, _), column) =>
+                  val chain = implicitChain(cast)
+                  chain.lastOption.map(_.child).collect {
+                    case attribute: Attribute if attribute.exprId == column.exprId => chain.reverse
+                  }
+                case _ => None
+              }
+              if (own.forall(_.isDefined) && own.exists(_.exists(_.nonEmpty))) (input, own.flatten) else (child, Nil)
+            case _ => (child, Nil)
+          }
+          val chains = input.output.indices.map(k => own.lift(k).getOrElse(Nil) ++ after.lift(k).getOrElse(Nil))
+          (input, branch) match {
+            case (inner: Union, nested: Union) => unionColumns(inner, nested, chains)
+            case _                             => branches(branch).map(_.map(_ -> chains))
+          }
+        }
+        if (columns.forall(_.isDefined)) Some(columns.flatMap(_.get)) else None
+      }
+    def widenUnion(analyzed: Union): Unit =
+      for {
+        start   <- analyzed.origin.startIndex
+        stop    <- analyzed.origin.stopIndex
+        written <- unions.get((start, stop))
+        columns <- unionColumns(analyzed, written, Nil)
+        width = analyzed.output.size
+        if columns.forall { case (list, chains) => list.size == width && chains.size == width }
+        k <- 0 until width
+        if columns.exists(_._2(k).exists(narrows))
+        targets = columns.zipWithIndex.map { case ((list, chains), branch) =>
+          (list(k) match {
+            case alias: Alias              => Some(alias.child -> None)
+            case name: UnresolvedAttribute => Some(name -> Some(name.nameParts.last))
+            // A later branch's column takes the first branch's name.
+            case unnamed: UnresolvedAlias if branch > 0 => Some(unnamed.child -> None)
+            case _                                      => None
+          }) -> chains(k)
+        }
+        if targets.forall(_._1.isDefined)
+        ((operand, name), chain) <- targets.map { case (target, chain) => target.get -> chain }
+        if chain.nonEmpty
+      } {
+        val types = chain.map(cast => castTypeSql(cast.dataType))
+        if (types.forall(_.isDefined)) {
+          val span = expressionSpan(sql, operand)
+          if (!casts.contains(span) && !conflicts(span)) casts.update(span, ImplicitCast(types.flatten, None, name))
+        }
+      }
+
     def visitPlan(plan: LogicalPlan): Unit =
       if (!analyzedPlans.containsKey(plan)) {
         analyzedPlans.put(plan, java.lang.Boolean.TRUE)
+        plan match {
+          case union: Union if !widenedUnions.containsKey(union) => scala.util.Try(widenUnion(union)).getOrElse(())
+          case _                                                 =>
+        }
         plan.expressions.foreach(visitExpression)
         plan.children.foreach(visitPlan)
         plan.innerChildren.collect { case child: LogicalPlan => child }.foreach(visitPlan)
