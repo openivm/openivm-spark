@@ -1,6 +1,6 @@
 package org.openivm.spark.commands
 
-import org.openivm.spark.common.{CdfChangeBatch, ChangeWatermark, MvCatalog, RefreshTypeCode}
+import org.openivm.spark.common.{CdfChangeBatch, ChangeWatermark, FeatureGate, MvCatalog, RefreshTypeCode}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import java.time.{Instant, LocalDate, ZoneId, ZoneOffset}
@@ -245,7 +245,15 @@ class CalendarFilteredAppendCdfSpec extends IvmParitySpecBase("calendar-filtered
     sql(s"UPDATE $source SET d = date_add(current_date(), 1) WHERE id = 1")
     checkClock()
     val invalid = s"SELECT id FROM $source WHERE CAST(d AS TIMESTAMP) <= current_timestamp()"
-    intercept[Exception](sql(s"CREATE MATERIALIZED VIEW unknown_clock REFRESH POLICY INCREMENTAL STRICT AS $invalid"))
+    // No lower-bound clock window bounds the input, so only a lookup within the size limit could serve it.
+    spark.conf.set(FeatureGate.ClockWindowMaxLookupBytesKey, "1")
+    try {
+      val refused =
+        intercept[Exception](
+          sql(s"CREATE MATERIALIZED VIEW unknown_clock REFRESH POLICY INCREMENTAL STRICT AS $invalid")
+        )
+      refused.getMessage should include(ClockWindow.UnboundedInput)
+    } finally spark.conf.unset(FeatureGate.ClockWindowMaxLookupBytesKey)
     spark.catalog.tableExists("unknown_clock") shouldBe false
   }
 }
