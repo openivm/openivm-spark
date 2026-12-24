@@ -31,6 +31,11 @@ private[common] trait MvCatalogBackend {
       properties: Map[String, String]
   ): Unit
   def remove(spark: SparkSession, name: TableIdentifier): Unit
+
+  /** The metadata a view last published, read without claiming its state: for a statement that only reads another
+    * view, which the application maintaining it may hold.
+    */
+  def lookupPublished(spark: SparkSession, name: TableIdentifier): Option[MvMetadata] = lookupReadOnly(spark, name)
 }
 
 private[common] object MvCatalogBackend {
