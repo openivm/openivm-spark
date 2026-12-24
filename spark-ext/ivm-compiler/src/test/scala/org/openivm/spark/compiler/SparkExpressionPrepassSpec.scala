@@ -6,6 +6,7 @@ import java.nio.file.Files
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.types.StructType
+import org.openivm.spark.common.ExactDecimalAverage
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -112,6 +113,62 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
       prepared.markers.requireAllSeen()
       restored should include("raise_error('low')")
       restored should include("raise_error('high')")
+      spark.sql(restored).collect().toSeq shouldBe spark.sql(query).collect().toSeq
+    } finally spark.stop()
+  }
+
+  it should "hand each DECIMAL product and quotient to the native compiler as Spark types it" in {
+    val spark = SparkSession.builder().master("local[1]").appName("DecimalArithmeticSpec").getOrCreate()
+    try {
+      val query =
+        """SELECT x * -1 AS m, n * x AS p, x / 2 AS q, 7 % (x * 3) AS r, x + 1 AS s
+          |FROM VALUES (2, CAST('1234567890123456789.123456789012345678' AS DECIMAL(38,18))) AS t(n, x)""".stripMargin
+      val plan     = spark.sql(query).queryExecution.analyzed
+      val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false, analyzedPlan = Some(plan))
+      Seq("DECIMAL(38,16)), x) AS m", "DECIMAL(38,7)), n, x) AS p", "DECIMAL(38,18)), x) AS q").foreach { marker =>
+        prepared.sql should include(s"CAST(NULL AS $marker")
+      }
+      prepared.sql should include("x + 1 AS s")
+      // DuckDB prints a marker without the parentheses the definition put around it.
+      val native   = prepared.sql.replace("7 % (", "7 % ").replace(", x)) AS r", ", x) AS r")
+      val restored = prepared.markers.restore(native)
+      prepared.markers.requireAllSeen()
+      spark.sql(restored).schema shouldBe spark.sql(query).schema
+      spark.sql(restored).collect().toSeq shouldBe spark.sql(query).collect().toSeq
+
+      // A grouping key spelled with other spacing, case or qualification takes the marker of the selected product.
+      val grouped =
+        "SELECT t.n*X AS p, COUNT(*) AS c FROM VALUES (2, CAST(1.5 AS DECIMAL(38,18))) AS t(n, x) GROUP BY n * x"
+      val keyed = SparkExpressionPrepass.prepare(
+        grouped,
+        caseSensitive = false,
+        analyzedPlan = Some(spark.sql(grouped).queryExecution.analyzed)
+      )
+      markerId.findAllIn(keyed.sql).toSet.size shouldBe 1
+      spark.sql(keyed.markers.restore(keyed.sql)).collect().toSeq shouldBe spark.sql(grouped).collect().toSeq
+    } finally spark.stop()
+  }
+
+  it should "hand arithmetic over aggregates to the native compiler with an exact DECIMAL average" in {
+    val spark = SparkSession.builder().master("local[1]").appName("DecimalAggregateArithmeticSpec").getOrCreate()
+    try {
+      val (name, info, builder) = ExactDecimalAverage.Function
+      spark.sessionState.functionRegistry.registerFunction(name, info, builder)
+      val query =
+        """SELECT g, AVG(x) * 100 AS a, SUM(x) / COUNT(*) AS r
+          |FROM VALUES ('a', CAST('0.123456789012345678' AS DECIMAL(38,18))), ('a', CAST('2' AS DECIMAL(38,18)))
+          |AS t(g, x) GROUP BY g""".stripMargin
+      val plan     = spark.sql(query).queryExecution.analyzed
+      val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false, analyzedPlan = Some(plan))
+      prepared.sql should include(", AVG(x)) AS a")
+      prepared.sql should not include "__openivm_row_local_expr"
+      // The native compiler derives the average from the sum and count it keeps, in DOUBLE.
+      val derived =
+        "CASE WHEN (COUNT(x)) > (0) THEN (CAST(SUM(x) AS DOUBLE) / CAST(COUNT(x) AS DOUBLE)) ELSE CAST(NULL AS DOUBLE) END"
+      val restored = prepared.markers.restore(prepared.sql.replace(", AVG(x)) AS a", s", $derived) AS a"))
+      prepared.markers.requireAllSeen()
+      restored should include(s"${ExactDecimalAverage.FunctionName}((SUM(x)), (COUNT(x)), 'DECIMAL(38,18)')")
+      spark.sql(restored).schema shouldBe spark.sql(query).schema
       spark.sql(restored).collect().toSeq shouldBe spark.sql(query).collect().toSeq
     } finally spark.stop()
   }

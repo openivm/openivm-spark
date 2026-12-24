@@ -27,6 +27,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   DateAdd,
   DateSub,
   Descending,
+  Divide,
   ElementAt,
   Expression,
   Explode,
@@ -40,6 +41,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   LambdaFunction,
   Like,
   Literal,
+  Multiply,
   NamePlaceholder,
   RaiseError,
   RLike,
@@ -55,6 +57,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   UnresolvedNamedLambdaVariable,
   UserDefinedExpression
 }
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average}
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.{NaturalJoin, UsingJoin}
 import org.apache.spark.sql.catalyst.plans.logical.{
@@ -82,6 +85,8 @@ import org.apache.spark.sql.types.{
   CalendarIntervalType,
   DateType,
   DayTimeIntervalType,
+  Decimal,
+  DecimalType,
   DoubleType,
   IntegerType,
   LongType,
@@ -92,6 +97,7 @@ import org.apache.spark.sql.types.{
   TimestampType
 }
 import org.apache.spark.unsafe.types.{CalendarInterval, UTF8String}
+import org.openivm.spark.common.ExactDecimalAverage
 import org.openivm.spark.compiler.SparkExpressionMarker._
 
 private[spark] object SparkExpressionPrepass {
@@ -113,6 +119,20 @@ private[spark] object SparkExpressionPrepass {
   private final case class Span(start: Int, end: Int)
   private final case class Edit(span: Span, render: Seq[String] => String)
   private final case class LateralEdit(span: Span, input: Span, render: String => String)
+
+  /** Spark's type for a DECIMAL product or quotient of the definition, whether it computes over aggregates, and its
+    * canonical form, which is the same for every spelling of the same arithmetic.
+    */
+  private final case class DecimalArithmetic(dataType: DecimalType, overAggregates: Boolean, canonical: Expression)
+
+  /** The definition's DECIMAL products and quotients, the argument type of each `AVG` of a DECIMAL and the type of each
+    * other DECIMAL aggregate, by span.
+    */
+  private final case class DecimalAnalysis(
+      arithmetic: Map[(Int, Int), DecimalArithmetic],
+      averages: Map[(Int, Int), DecimalType],
+      aggregates: Map[(Int, Int), DecimalType]
+  )
 
   private val resultTypes: Map[String, ResultType] = Map(
     "regexp_replace"  -> Text,
@@ -371,6 +391,75 @@ private[spark] object SparkExpressionPrepass {
       spans.toSet
     }
 
+    // DuckDB types a DECIMAL product or quotient by its own rules: it widens an operand to the other's width, which
+    // can drop fraction digits Spark keeps, and it divides DECIMALs as DOUBLEs. Each one, over rows or over
+    // aggregates, therefore reaches it as a marker of the type Spark gives it, and Spark evaluates it as written. An
+    // `AVG` of a DECIMAL inside one stays exact as Spark's average of its native sum and count, not OpenIVM's DOUBLE.
+    lazy val decimalAnalysis: DecimalAnalysis = {
+      val arithmetic = mutable.Map.empty[(Int, Int), DecimalArithmetic]
+      val averages   = mutable.Map.empty[(Int, Int), DecimalType]
+      val aggregates = mutable.Map.empty[(Int, Int), DecimalType]
+      val visited    = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
+      def span(expr: Expression): Option[(Int, Int)] =
+        for (start <- expr.origin.startIndex; stop <- expr.origin.stopIndex) yield (start, stop)
+      def opaque(expr: Expression): Boolean = !expr.deterministic || expr.exists {
+        case _: WindowExpression | _: SubqueryExpression | _: UserDefinedExpression => true
+        case _                                                                      => false
+      }
+      def visitExpression(expr: Expression): Unit = {
+        expr match {
+          case subquery: SubqueryExpression => visitPlan(subquery.plan)
+          case aggregate: AggregateExpression =>
+            (aggregate.aggregateFunction, span(aggregate).orElse(span(aggregate.aggregateFunction))) match {
+              case (average: Average, Some(location)) if average.child.dataType.isInstanceOf[DecimalType] =>
+                averages.update(location, average.child.dataType.asInstanceOf[DecimalType])
+              case (function, Some(location)) if function.resolved =>
+                function.dataType match {
+                  case decimal: DecimalType => aggregates.update(location, decimal)
+                  case _                    =>
+                }
+              case _ =>
+            }
+          case _: Multiply | _: Divide if expr.resolved && !opaque(expr) =>
+            (expr.dataType, span(expr)) match {
+              case (decimal: DecimalType, Some(location)) =>
+                arithmetic.update(
+                  location,
+                  DecimalArithmetic(decimal, expr.exists(_.isInstanceOf[AggregateExpression]), expr.canonicalized)
+                )
+              case _ =>
+            }
+          case _ =>
+        }
+        expr.children.foreach(visitExpression)
+      }
+      def visitPlan(plan: LogicalPlan): Unit = {
+        if (!visited.containsKey(plan)) {
+          visited.put(plan, java.lang.Boolean.TRUE)
+          plan.expressions.foreach(visitExpression)
+          plan.children.foreach(visitPlan)
+          plan.innerChildren.collect { case child: LogicalPlan => child }.foreach(visitPlan)
+        }
+      }
+      analyzedPlan.foreach(visitPlan)
+      DecimalAnalysis(arithmetic.toMap, averages.toMap, aggregates.toMap)
+    }
+
+    def sourceSpan(expr: Expression): Option[(Int, Int)] =
+      for (start <- expr.origin.startIndex; stop <- expr.origin.stopIndex) yield (start, stop)
+
+    def decimalArithmetic(expr: Expression): Option[DecimalArithmetic] =
+      sourceSpan(expr).flatMap(decimalAnalysis.arithmetic.get)
+
+    // The template splices every other call it cannot rewrite as a native input of the marker.
+    def canTemplateArithmetic(expr: Expression): Boolean = expr match {
+      case _: UnresolvedAttribute                                           => true
+      case f: UnresolvedFunction if isTemplateFunction(f, inLambda = false) => f.children.forall(canTemplateArithmetic)
+      case _: UnresolvedFunction                                            => true
+      case other if allowedNodes.contains(other.getClass.getSimpleName) => other.children.forall(canTemplateArithmetic)
+      case _                                                            => false
+    }
+
     def normalized(name: String): String = if (caseSensitive) name else name.toLowerCase(Locale.ROOT)
     val keyRefs                          = mutable.Set.empty[String]
     val otherRefs                        = mutable.Set.empty[String]
@@ -540,6 +629,9 @@ private[spark] object SparkExpressionPrepass {
     }
 
     def targetCandidate(expr: Expression): Option[ResultType] = expr match {
+      case arithmetic @ (_: Multiply | _: Divide)
+          if !hasRelationalOperand(arithmetic) && canTemplateArithmetic(arithmetic) =>
+        decimalArithmetic(arithmetic).map(found => DecimalNumber(found.dataType.precision, found.dataType.scale))
       case trim: String2TrimExpression if !trim.exists(_.isInstanceOf[WindowExpression]) => Some(Text)
       case _: RLike                                                                      => Some(Boolean)
       case like: Like if needsSparkPattern(like, like.right, like.escapeChar)            => Some(Boolean)
@@ -1347,6 +1439,7 @@ private[spark] object SparkExpressionPrepass {
       }
     }
     val encodedExpressions = mutable.Map.empty[(Int, String, ResultType, Vector[String]), (Expression, String)]
+    val arithmeticMarkers  = mutable.Map.empty[(Int, Expression, ResultType), String]
     val orderedTargets     = uniqueTargets.toSeq.sortBy { case (span, _) => (span.start, -span.end) }
 
     def validateNativeInput(expr: Expression): Unit = {
@@ -1371,6 +1464,28 @@ private[spark] object SparkExpressionPrepass {
       validateNativeInput(expr)
       renderTargets(expressionSpan(sql, expr), includeRoot = false)
     }
+
+    // The native compiler keeps each aggregate an arithmetic marker takes, but its refresh adds the stored and the
+    // changed sums in a wider DECIMAL, which changes the scale Spark gives a quotient of them, and derives an average
+    // in DOUBLE. Each DECIMAL aggregate takes the type Spark gives it in the definition, and an average of a DECIMAL
+    // is Spark's own, of the sum and count the native compiler keeps for it.
+    def exactAggregate(call: UnresolvedFunction): Option[(Seq[String], Seq[String] => String)] =
+      sourceSpan(call).flatMap { location =>
+        decimalAnalysis.averages
+          .get(location)
+          .map { argument =>
+            (
+              Seq(nativeInput(call)),
+              (values: Seq[String]) =>
+                ExactDecimalAverage
+                  .exactDerivation(CatalystSqlParser, values.head, argument)
+                  .getOrElse(throw new IllegalStateException("Native compiler derived a DECIMAL average in DOUBLE"))
+            )
+          }
+          .orElse(decimalAnalysis.aggregates.get(location).map { dataType =>
+            (Seq(nativeInput(call)), (values: Seq[String]) => s"CAST((${values.head}) AS ${dataType.sql})")
+          })
+      }
 
     def encode(span: Span, expr: Expression, result: ResultType, scope: Int): String =
       seedLiterals.getOrElse(span, encodeMarker(span, expr, result, scope))
@@ -1402,24 +1517,46 @@ private[spark] object SparkExpressionPrepass {
           case None          =>
         }
       }
-      foldSparkConstant(expr) match {
+      (result match {
+        case decimal: DecimalNumber => foldSparkDecimal(expr, decimal)
+        case _                      => foldSparkConstant(expr)
+      }) match {
         case Some(literal) => return literal
         case None          =>
       }
       val arguments = mutable.ArrayBuffer.empty[String]
-      val body      = template(sql, expr, span, arguments, caseSensitive, nativeInput)
-      val inputs    = if (arguments.isEmpty) Seq("0") else arguments.toSeq
+      val spliced = result match {
+        case _: DecimalNumber =>
+          template(sql, expr, span, arguments, caseSensitive, nativeInput, nativeAggregate = exactAggregate)
+        case _ => template(sql, expr, span, arguments, caseSensitive, nativeInput)
+      }
+      // An arithmetic body keeps its own precedence inside the native expression that holds it.
+      val body: Seq[String] => String =
+        if (result.isInstanceOf[DecimalNumber]) args => s"(${spliced(args)})" else spliced
+      val inputs = if (arguments.isEmpty) Seq("0") else arguments.toSeq
       val spelling = expr match {
         case trim: String2TrimExpression => trim.sql
         case _                           => sql.substring(span.start, span.end)
       }
-      def rowLocal = canTemplate(expr) && !expr.exists {
+      def rowLocal = (result match {
+        case _: DecimalNumber => decimalArithmetic(expr).exists(!_.overAggregates)
+        case _                => canTemplate(expr)
+      }) && !expr.exists {
         case function: UnresolvedFunction =>
           val name = function.nameParts.head.toLowerCase(Locale.ROOT)
           name == "unix_timestamp" || name == "raise_error"
         case _ => false
       }
-      share(spelling, inputs, rowLocal)(body)
+      decimalArithmetic(expr).filter(_ => result.isInstanceOf[DecimalNumber]) match {
+        // A GROUP BY key spelled otherwise than the selected arithmetic, as `X*3` or `t.x * 3` for `x * 3`, must take
+        // its marker; Spark's analysis decides that both are the same.
+        case Some(found) =>
+          arithmeticMarkers.getOrElseUpdate(
+            (scope, found.canonical, result),
+            markers.encode(inputs, result, publicationHavingScope.contains(scope), rowLocal)(body)
+          )
+        case None => share(spelling, inputs, rowLocal)(body)
+      }
     }
 
     // Native inputs retain their scalar/aggregate structure; only their Spark-specific descendants are opaque.
@@ -1498,7 +1635,8 @@ private[spark] object SparkExpressionPrepass {
       arguments: mutable.ArrayBuffer[String],
       caseSensitive: Boolean,
       nativeInput: Expression => String,
-      initialBindings: Set[String] = Set.empty
+      initialBindings: Set[String] = Set.empty,
+      nativeAggregate: UnresolvedFunction => Option[(Seq[String], Seq[String] => String)] = _ => None
   ): Seq[String] => String = {
     val edits = mutable.ArrayBuffer.empty[Edit]
     def attribute(node: Expression, parts: Seq[String], bound: Set[String]): Unit = {
@@ -1572,7 +1710,7 @@ private[spark] object SparkExpressionPrepass {
             case other        => other
           }
           val valueSpan = expressionSpan(sql, inner)
-          template(sql, inner, valueSpan, arguments, caseSensitive, nativeInput, bound)
+          template(sql, inner, valueSpan, arguments, caseSensitive, nativeInput, bound, nativeAggregate)
         }
         edits += Edit(
           location,
@@ -1584,6 +1722,17 @@ private[spark] object SparkExpressionPrepass {
       case f: UnresolvedFunction
           if f.nameParts.size == 1 && f.nameParts.head.equalsIgnoreCase("date_format") &&
             f.arguments.forall(isSparkConstant) =>
+      case f: UnresolvedFunction if bound.isEmpty && nativeAggregate(f).isDefined =>
+        val (inputs, render) = nativeAggregate(f).get
+        val indices = inputs.map { value =>
+          val existing = arguments.indexOf(value)
+          if (existing >= 0) existing
+          else {
+            arguments += value
+            arguments.size - 1
+          }
+        }
+        edits += Edit(expressionSpan(sql, f), args => render(indices.map(args)))
       case f: UnresolvedFunction =>
         if (!isTemplateFunction(f, bound.nonEmpty)) {
           if (bound.nonEmpty) throw new IllegalArgumentException("Unsupported function inside Spark lambda")
@@ -1666,6 +1815,18 @@ private[spark] object SparkExpressionPrepass {
         case _ => None
       }
     } yield sql
+
+  /** A constant DECIMAL product or quotient takes the value Spark computes for it, at the type Spark gives it. */
+  private def foldSparkDecimal(expr: Expression, decimal: DecimalNumber): Option[String] =
+    for {
+      bound <- bindSparkConstant(expr)
+      value <- scala.util.Try(Option(bound.eval())).toOption
+      text <- value match {
+        case Some(number: Decimal) => Some(s"'${number.toJavaBigDecimal.toPlainString}'")
+        case None                  => Some("NULL")
+        case _                     => None
+      }
+    } yield s"CAST($text AS DECIMAL(${decimal.precision},${decimal.scale}))"
 
   /** Calls Spark reports as foldable that read the clock or the session. Spark fixes them once per
     * query; folding them here would fix them once per MV definition instead.

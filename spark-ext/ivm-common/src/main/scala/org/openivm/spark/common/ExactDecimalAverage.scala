@@ -385,6 +385,20 @@ object ExactDecimalAverage {
   def rewrite(parser: ParserInterface, sql: String, columns: => Map[String, DecimalType]): String =
     rewriteWith(parser, sql, columns, initialLoad = false)
 
+  /** An average of an `argument` value as `text` computes it, exactly: Spark's own `AVG` of the sum and count of one of
+    * OpenIVM's DOUBLE derivations, and `text` itself when it derives nothing in DOUBLE. None when `text` derives the
+    * average in DOUBLE some other way.
+    */
+  def exactDerivation(parser: ParserInterface, text: String, argument: DecimalType): Option[String] =
+    if (DoubleWord.findFirstIn(text).isEmpty) Some(text)
+    else
+      for {
+        derived <- Try(parser.parseExpression(text)).toOption
+        m       <- mean(derived)
+        sum     <- SparkRefreshRewriter.parsedText(text, m.sum, parser)
+        count   <- SparkRefreshRewriter.parsedText(text, m.count, parser)
+      } yield s"$FunctionName(($sum), ($count), '${argument.sql}')"
+
   private def rewriteWith(
       parser: ParserInterface,
       sql: String,

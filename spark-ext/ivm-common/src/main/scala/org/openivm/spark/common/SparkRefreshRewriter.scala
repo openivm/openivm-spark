@@ -332,6 +332,13 @@ object SparkRefreshRewriter {
       .toSet
   }
 
+  /** Lower-case names of DECIMAL and floating-point columns, with the type each stores. */
+  private[spark] def storedNumericTypes(schema: StructType): Map[String, DataType] =
+    schema.fields.collect {
+      case f if f.dataType.isInstanceOf[DecimalType] || f.dataType == DoubleType || f.dataType == FloatType =>
+        f.name.toLowerCase(java.util.Locale.ROOT) -> f.dataType
+    }.toMap
+
   /** Backticked bag-apply columns whose values contain floating-point numbers. */
   private def signedZeroColumns(columns: Seq[String], floatingColumns: Set[String]): Set[String] =
     columns.filter { c =>
@@ -2020,7 +2027,8 @@ object SparkRefreshRewriter {
       materializeUnpinnedOldSnapshot: Boolean = false,
       caseSensitive: Boolean = false,
       sourceCurrentRelations: Map[String, String] = Map.empty,
-      floatingColumns: Set[String] = Set.empty
+      floatingColumns: Set[String] = Set.empty,
+      storedTypes: Map[String, DataType] = Map.empty
   ): RewrittenRefresh = {
     val _                      = sourceTempViews // reserved for future passes
     val materializeOldSnapshot = materializeUnpinnedOldSnapshot && mvVersionBeforeRefresh.isEmpty
@@ -2119,7 +2127,8 @@ object SparkRefreshRewriter {
               mvLocation,
               inputPath,
               mvVersionBeforeRefresh,
-              floatingColumns
+              floatingColumns,
+              storedTypes
             )
           case StatementKind.ScalarUpdate =>
             Seq(rewriteScalarUpdate(stmt, viewLogicalName, mvName, inputPath))
@@ -4397,7 +4406,8 @@ object SparkRefreshRewriter {
       mvLocation: String,
       viewDeltaPath: String,
       mvVersionBeforeRefresh: Option[Long],
-      floatingColumns: Set[String] = Set.empty
+      floatingColumns: Set[String] = Set.empty,
+      storedTypes: Map[String, DataType] = Map.empty
   ): Seq[String] = {
     val mv          = backtickMvName(mvName)
     val escapedPath = viewDeltaPath.replace("`", "``")
@@ -4431,17 +4441,28 @@ object SparkRefreshRewriter {
     // NULL-safe value-equality (mirrors DuckDB's `IS NOT DISTINCT FROM`)
     val signedZero = signedZeroColumns(userCols, floatingColumns)
     val nullSafeEq = (lhs: String, rhs: String) => bagRowEquality(lhs, rhs, userCols, signedZero)
+    // A change row carries the refresh program's type for its value, which a view created before its DECIMAL product
+    // or quotient took Spark's type (#353) does not store. Net and match change rows at the stored type, the value
+    // each stored copy holds, however the Spark line widens a comparison.
+    def stored(c: String): String =
+      storedTypes
+        .get(c.stripPrefix("`").stripSuffix("`").replace("``", "`").toLowerCase(java.util.Locale.ROOT))
+        .fold(c)(dataType => s"CAST($c AS ${dataType.sql})")
     // Spark's grouping turns -0.0 into 0.0. Group floating-point values by their text,
     // which differs for the two zeros, and keep the stored value of each group.
-    def grouped(prefix: String): (String, String) = {
+    def grouped(prefix: String, value: String => String): (String, String) = {
       val selected = userCols.map { c =>
-        if (signedZero(c)) s"MAX($prefix$c) AS $c" else if (prefix.isEmpty) c else s"$prefix$c AS $c"
+        val v = value(s"$prefix$c")
+        if (signedZero(c)) s"MAX($v) AS $c" else if (v == c) c else s"$v AS $c"
       }
-      val keys = userCols.map(c => if (signedZero(c)) s"CAST($prefix$c AS STRING)" else s"$prefix$c")
+      val keys = userCols.map { c =>
+        val v = value(s"$prefix$c")
+        if (signedZero(c)) s"CAST($v AS STRING)" else v
+      }
       (selected.mkString(", "), keys.mkString(", "))
     }
-    val (netColumns, netKeys)     = grouped("")
-    val (currentColumns, curKeys) = grouped("v.")
+    val (netColumns, netKeys)     = grouped("", stored)
+    val (currentColumns, curKeys) = grouped("v.", identity)
 
     // ─── Statement A: consolidate the view-delta into one net row per group ───
     val createNetView =

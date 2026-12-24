@@ -336,6 +336,13 @@ Spark calls in the emitted SQL. `XXHASH64` uses a typed opaque planning marker
 instead of a DuckDB hash; Spark evaluates the original call with all its arguments,
 including nulls, and Spark's seed of 42.
 
+A `DECIMAL` product or quotient, of row values or of aggregates, uses a marker
+typed as Spark's result: DuckDB widens an operand of a product to the other's
+width and divides `DECIMAL` values as `DOUBLE` (#353). The marker restores
+Spark's arithmetic in parentheses, with each `DECIMAL` aggregate it takes cast
+to Spark's type for it and an `AVG` of a `DECIMAL` as `openivm_decimal_average`
+of the sum and count the program keeps.
+
 ### 6.1 Rename rules
 
 The scanner stores rename rules by top-level comma count.

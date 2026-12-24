@@ -44,32 +44,34 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
       val seed = result match {
         case Text => "CAST(NULL AS STRING)"
         // Native Spark serialization does not support a typed NULL BLOB cast.
-        case Binary               => "encode('')"
-        case Integer              => "CAST(NULL AS INTEGER)"
-        case Long                 => "CAST(NULL AS BIGINT)"
-        case Float64              => "CAST(NULL AS DOUBLE)"
-        case Boolean              => "CAST(NULL AS BOOLEAN)"
-        case TextArray            => "string_split('openivm_type', ',')"
-        case Timestamp            => "CAST(NULL AS TIMESTAMP)"
-        case DateBound            => "CAST(NULL AS DATE)"
-        case DateValue            => "CAST(NULL AS DATE)"
-        case Struct(seed)         => seed
-        case GeneratorArray(seed) => seed
+        case Binary                          => "encode('')"
+        case Integer                         => "CAST(NULL AS INTEGER)"
+        case Long                            => "CAST(NULL AS BIGINT)"
+        case Float64                         => "CAST(NULL AS DOUBLE)"
+        case Boolean                         => "CAST(NULL AS BOOLEAN)"
+        case TextArray                       => "string_split('openivm_type', ',')"
+        case Timestamp                       => "CAST(NULL AS TIMESTAMP)"
+        case DateBound                       => "CAST(NULL AS DATE)"
+        case DateValue                       => "CAST(NULL AS DATE)"
+        case Struct(seed)                    => seed
+        case GeneratorArray(seed)            => seed
+        case DecimalNumber(precision, scale) => s"CAST(NULL AS DECIMAL($precision,$scale))"
       }
       s"__openivm_spark_expression('$id', $seed, ${args.mkString(", ")})"
     } else {
       val payload = s"concat('$id', CAST(row(${args.mkString(", ")}) AS VARCHAR))"
       result match {
-        case Text                          => payload
-        case Binary                        => s"CAST($payload AS BLOB)"
-        case Integer                       => s"CAST($payload AS INTEGER)"
-        case Long                          => s"CAST($payload AS BIGINT)"
-        case Float64                       => s"CAST($payload AS DOUBLE)"
-        case Boolean                       => s"CAST($payload AS BOOLEAN)"
-        case TextArray                     => s"string_split($payload, '${id}separator')"
-        case Timestamp                     => s"CAST($payload AS TIMESTAMP)"
-        case DateBound                     => s"CAST($payload AS DATE)"
-        case DateValue                     => s"CAST($payload AS DATE)"
+        case Text                            => payload
+        case Binary                          => s"CAST($payload AS BLOB)"
+        case Integer                         => s"CAST($payload AS INTEGER)"
+        case Long                            => s"CAST($payload AS BIGINT)"
+        case Float64                         => s"CAST($payload AS DOUBLE)"
+        case Boolean                         => s"CAST($payload AS BOOLEAN)"
+        case TextArray                       => s"string_split($payload, '${id}separator')"
+        case Timestamp                       => s"CAST($payload AS TIMESTAMP)"
+        case DateBound                       => s"CAST($payload AS DATE)"
+        case DateValue                       => s"CAST($payload AS DATE)"
+        case DecimalNumber(precision, scale) => s"CAST($payload AS DECIMAL($precision,$scale))"
         case _: Struct | _: GeneratorArray => throw new IllegalArgumentException("Complex markers require opaque mode")
       }
     }
@@ -216,6 +218,9 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
                     case Timestamp => Set("CAST(NULLASTIMESTAMP)").contains(seed)
                     case DateBound => Set("CAST(NULLASDATE)").contains(seed)
                     case DateValue => Set("CAST(NULLASDATE)").contains(seed)
+                    case DecimalNumber(precision, scale) =>
+                      Set(s"CAST(NULLASDECIMAL($precision,$scale))", s"CAST(NULLASNUMERIC($precision,$scale))")
+                        .contains(seed)
                     case TextArray =>
                       Set(
                         "STRING_SPLIT('OPENIVM_TYPE',',')",
@@ -318,18 +323,19 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
 
 private[compiler] object SparkExpressionMarker {
   sealed trait ResultType
-  case object Text                              extends ResultType
-  case object Float64                           extends ResultType
-  case object Binary                            extends ResultType
-  case object Integer                           extends ResultType
-  case object Long                              extends ResultType
-  case object Boolean                           extends ResultType
-  case object TextArray                         extends ResultType
-  case object Timestamp                         extends ResultType
-  case object DateBound                         extends ResultType
-  case object DateValue                         extends ResultType
-  final case class Struct(seed: String)         extends ResultType
-  final case class GeneratorArray(seed: String) extends ResultType
+  case object Text                                           extends ResultType
+  case object Float64                                        extends ResultType
+  case object Binary                                         extends ResultType
+  case object Integer                                        extends ResultType
+  case object Long                                           extends ResultType
+  case object Boolean                                        extends ResultType
+  case object TextArray                                      extends ResultType
+  case object Timestamp                                      extends ResultType
+  case object DateBound                                      extends ResultType
+  case object DateValue                                      extends ResultType
+  final case class Struct(seed: String)                      extends ResultType
+  final case class GeneratorArray(seed: String)              extends ResultType
+  final case class DecimalNumber(precision: Int, scale: Int) extends ResultType
 
   private final case class Marker(
       arity: Int,
