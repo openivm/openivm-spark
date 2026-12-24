@@ -228,12 +228,25 @@ private[commands] object DeltaInputs extends Logging {
     val listing = view.map(new Listing(spark, _))
     val leaves  = occurrences(query).groupBy(_._1)
     require(leaves.keySet == sources.toSet, "Every Delta subscription must have a resolved physical input")
+    // A default names the input it was derived from, so resolving its name again would only list that input's log.
+    def derived(declaration: Declaration): Option[String] =
+      if (!declaration.defaulted) None
+      else
+        leaves.keys.filter { name =>
+          WindowRefreshSources
+            .identifier(leaves(name).head._2)
+            .exists(id => (id.catalog.toSeq ++ id.database.toSeq :+ id.table) == declaration.identifier)
+        }.toList match {
+          case only :: Nil => Some(only)
+          case _           => None
+        }
     val declared = declarations
       .flatMap { declaration =>
-        val name  = declaration.identifier.map(quote).mkString(".")
-        val input = occurrences(spark.table(name).queryExecution.analyzed)
+        val name = declaration.identifier.map(quote).mkString(".")
+        val input =
+          derived(declaration).fold(occurrences(spark.table(name).queryExecution.analyzed).map(_._1))(Seq(_))
         require(input.nonEmpty, s"Delta options on $name did not resolve to a table")
-        input.map { case (physical, _) => physical -> declaration.policy }
+        input.map(physical => physical -> declaration.policy)
       }
       .groupBy(_._1)
     require(declared.keySet.subsetOf(leaves.keySet), "Delta options cannot be attached to a CTE or unresolved relation")
@@ -251,7 +264,7 @@ private[commands] object DeltaInputs extends Logging {
       val log = DeltaTableVersion
         .deltaLogOption(spark, name)
         .getOrElse(throw new IllegalArgumentException(s"Delta source ${PathInputs.display(name)} has no physical log"))
-      val snapshot = log.update()
+      val snapshot = StatementSnapshots.latest(log)
       require(snapshot.version >= 0L, s"Delta source $name has no committed version")
       val managed = DeltaSourcePolicy.isManaged(snapshot.metadata, snapshot.metadata.id, maintained)
       require(!managed || options.isEmpty, s"Raw Delta options are not allowed on managed input $name")
@@ -461,7 +474,7 @@ private[commands] object DeltaInputs extends Logging {
   ): String =
     try {
       val sql    = PublicOutputNames.plan(spark, queryText).fold(queryText)(_.physicalSql)
-      val query  = spark.sql(sql).queryExecution.analyzed
+      val query  = StatementSnapshots.analyzed(spark, sql)
       val leaves = occurrences(query).groupBy(_._1).toSeq.sortBy(_._1)
       val implied =
         if (declarations.nonEmpty || !defaults) Nil
@@ -488,7 +501,7 @@ private[commands] object DeltaInputs extends Logging {
               else {
                 val log = DeltaTableVersion.deltaLogOption(spark, name).get
                 val cdf = CdfChangePropagation.logHasCdf(log)
-                defaultChoice(rule.managed, cdf, uses.head._2, log, log.update(), listing)._2
+                defaultChoice(rule.managed, cdf, uses.head._2, log, StatementSnapshots.latest(log), listing)._2
               }
             node
               .put("managed", rule.managed)
@@ -535,7 +548,7 @@ private[commands] object DeltaInputs extends Logging {
     // A definition this path cannot read keeps the usual path, which reports its own errors.
     lazy val analyzed = Try {
       val sql   = PublicOutputNames.plan(spark, queryText).fold(queryText)(_.physicalSql)
-      val query = spark.sql(sql).queryExecution.analyzed
+      val query = StatementSnapshots.analyzed(spark, sql)
       requireLiveInputs(query)
       sql -> query
     }.toOption
@@ -550,7 +563,7 @@ private[commands] object DeltaInputs extends Logging {
             log <- DeltaTableVersion.deltaLogOption(spark, name)
             id  <- WindowRefreshSources.identifier(uses.head._2)
           } yield {
-            val snapshot = log.update()
+            val snapshot = StatementSnapshots.latest(log)
             val managed  = DeltaSourcePolicy.isManaged(snapshot.metadata, snapshot.metadata.id, maintained)
             val cdf      = CdfChangePropagation.logHasCdf(log)
             val chosen = recorded

@@ -461,7 +461,7 @@ private[spark] object RefreshMutex {
       }
 
     // Source admission is not a same-MV wait or a managed target acquisition.
-    if (key.startsWith(InterceptSourcePrefix)) return acquire(body)
+    if (key.startsWith(InterceptSourcePrefix)) return acquire { StatementSnapshots.locked(); body }
     OpenIvmMetrics.RefreshQueued.incrementAndGet()
     val waitStarted      = System.nanoTime()
     val requestedEpochMs = System.currentTimeMillis()
@@ -474,6 +474,7 @@ private[spark] object RefreshMutex {
       acquiredEpochMs = System.currentTimeMillis()
       OpenIvmMetrics.RefreshQueued.decrementAndGet()
       OpenIvmMetrics.updateTimer("refresh.lock.wait", acquiredAtNanos - waitStarted)
+      StatementSnapshots.locked()
       body
     }
     try acquire(entered)
@@ -1636,7 +1637,7 @@ private[commands] object MvCommandHelper {
   def deltaPhysicalIdentity(spark: SparkSession, tableRef: String): Option[(String, String)] =
     DeltaTableVersion.deltaLogOption(spark, tableRef).flatMap { deltaLog =>
       try {
-        val snapshot = deltaLog.update()
+        val snapshot = StatementSnapshots.latest(deltaLog)
         if (snapshot.version < 0L) None
         else Some((normalizeDeltaPath(deltaLog.dataPath), snapshot.metadata.id))
       } catch { case NonFatal(_) => None }
@@ -4448,7 +4449,9 @@ case class CreateMaterializedViewCommand(
     inputDefaults: Boolean = true
 ) extends LeafRunnableCommand {
 
-  override def run(spark: SparkSession): Seq[Row] = {
+  override def run(spark: SparkSession): Seq[Row] = StatementSnapshots(statement(spark))
+
+  private def statement(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Materialized view")
     // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
     val published = MvCatalog.publishedName(spark, name)
@@ -4599,8 +4602,10 @@ case class CreateMaterializedViewCommand(
                 (Seq.empty[String], Seq.empty[String], Seq.empty[StreamingDependencySource])
               else {
                 lazy val listed = MvCatalog.list(isolated)
+                // The clone resolves the body as the caller's session does, which declared its inputs' options
+                // from the same analysis moments ago.
                 val first =
-                  try isolated.sql(originalQueryText).queryExecution.analyzed
+                  try StatementSnapshots.analyzed(spark, originalQueryText)
                   catch {
                     case e: AnalysisException
                         if SparkCommandCompat.errorCondition(e).exists(_.startsWith("UNRESOLVED_COLUMN")) &&
@@ -7018,7 +7023,9 @@ case class RefreshMaterializedViewCommand(
 
   // The refresh's shuffle files are deleted when it ends instead of when the driver next collects
   // their dependencies; see RefreshShuffleScope.
-  override def run(spark: SparkSession): Seq[Row] = {
+  override def run(spark: SparkSession): Seq[Row] = StatementSnapshots(statement(spark))
+
+  private def statement(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Materialized view")
     // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
     val published = MvCatalog.publishedName(spark, name)

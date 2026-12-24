@@ -28,6 +28,7 @@ import org.openivm.spark.common.{
   LifecycleLockTimeoutException,
   MvCatalog,
   MvMetadata,
+  StatementSnapshots,
   StreamingDependencyCatalog,
   StreamingDependencySource,
   StreamingDependencyTarget
@@ -2778,7 +2779,7 @@ object StreamingTableManager {
     def available(identity: String, path: String): Unit =
       if (admitted) requireAvailableSource(spark, identity, path, dependent)
     val resolved = logs.flatten.distinct.flatMap { log =>
-      val head = log.update()
+      val head = StatementSnapshots.latest(log)
       val path = StreamingTableMetadata.normalizePath(spark, log.dataPath)
       streamingSource(spark, path, head.metadata.id, head).map { source =>
         available(source.parentIdentity, source.parentPath)
