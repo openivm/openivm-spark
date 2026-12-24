@@ -349,6 +349,8 @@ class FreshDriverInterceptWitnessSpec extends IvmParitySpecBase("fresh-driver-in
       source -> view
     }
     OpenIvmStateSync.backupNow(spark)
+    // This application stops writing, as one that ended would, so that each fresh driver may write the root.
+    OpenIvmStateSync.releaseWriterLeases(Some(spark.sparkContext.applicationId))
     // Each view is the first one its driver refreshes.
     views.foreach { case (source, view) =>
       val profile = refreshInFreshDriver(source, view)

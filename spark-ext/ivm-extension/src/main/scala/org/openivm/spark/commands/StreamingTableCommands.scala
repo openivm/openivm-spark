@@ -5,6 +5,7 @@ import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference}
 import org.apache.spark.sql.execution.command.LeafRunnableCommand
 import org.apache.spark.sql.types.{BooleanType, StringType}
 import org.openivm.spark.common.LakehouseRoots
+import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 import org.openivm.spark.streaming.{
   StreamingTableManager,
   StreamingTableMetadata,
@@ -20,6 +21,7 @@ case class CreateStreamingTableCommand(spec: StreamingTableSpec, statementHash: 
 
   override def run(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, spec.name, "Streaming table")
+    OpenIvmStateSync.checkWriter(spark)
     // A statement may name a table the way a managed lakehouse reports it; act on the name CREATE recorded.
     val published = StreamingTableMetadata.publishedName(spark, spec.name)
     if (published != spec.name) copy(spec = spec.copy(name = published)).run(spark)
@@ -37,6 +39,7 @@ case class StopStreamingTableCommand(name: Seq[String]) extends LeafRunnableComm
 
   override def run(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Streaming table")
+    OpenIvmStateSync.checkWriter(spark)
     val published = StreamingTableMetadata.publishedName(spark, name)
     if (published != name) copy(name = published).run(spark)
     else Seq(StreamingTableCommands.lifecycleRow(StreamingTableManager.stop(spark, name)))
@@ -49,6 +52,7 @@ case class DropStreamingTableCommand(name: Seq[String], ifExists: Boolean) exten
 
   override def run(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Streaming table")
+    OpenIvmStateSync.checkWriter(spark)
     val published = StreamingTableMetadata.publishedName(spark, name)
     if (published != name) copy(name = published).run(spark)
     else Seq(StreamingTableCommands.lifecycleRow(StreamingTableManager.drop(spark, name, ifExists)))

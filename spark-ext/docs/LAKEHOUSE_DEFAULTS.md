@@ -65,7 +65,9 @@ several lakehouses. Reading inputs from other lakehouses is unaffected.
 One application at a time may maintain views in a home lakehouse. Two
 applications that share a home lakehouse, or the same
 `spark.openivm.stateSync.uri`, must run one after another, or each set its own
-`spark.openivm.stateSync.uri`.
+`spark.openivm.stateSync.uri`. OpenIVM refuses a second writer before it changes
+anything; see
+[one writer application per state-sync root](STATE_SYNCHRONIZATION.md#one-writer-application-per-state-sync-root).
 
 On OneLake, an application that does not set `spark.openivm.stateSync.uri` can
 keep its state only in a lakehouse. A command for a view or streaming table in

@@ -1852,7 +1852,7 @@ object MvCatalog {
     committedCatalog(spark).fold(backend(spark).listReadOnly(spark))(_.views)
 
   def viewsForSource(spark: SparkSession, table: String): Seq[MvMetadata] =
-    OpenIvmStateBarrier.withMutation(spark) { backend(spark).viewsForSource(spark, table) }
+    OpenIvmStateBarrier.withMutation(spark, writer = false) { backend(spark).viewsForSource(spark, table) }
 
   def advance(spark: SparkSession, name: TableIdentifier, newVersion: Long): Unit =
     backend(spark).advance(spark, lookup(spark, name).map(_.name).getOrElse(name), newVersion)
