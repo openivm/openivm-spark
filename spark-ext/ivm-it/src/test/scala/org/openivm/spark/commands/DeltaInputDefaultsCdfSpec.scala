@@ -12,6 +12,7 @@ import scala.jdk.CollectionConverters._
   * change commits.
   */
 class DeltaInputDefaultsCdfSpec extends IvmParitySpecBase("delta-input-defaults") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.ProfileRefreshKey -> "true")
 
   private val Listed = FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey
   private val Cdf    = "TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
@@ -184,20 +185,44 @@ class DeltaInputDefaultsCdfSpec extends IvmParitySpecBase("delta-input-defaults"
     assertMvCorrect("did_marked_mv", "SELECT * FROM VALUES (1, 10), (2, 20) AS t(id, v)")
   }
 
-  it("refuses a list naming the view's own or an unknown database, and a table property that is not a boolean") {
+  it("refuses a list naming the view's own database, and a table property that is not a boolean") {
     table("did_own_src", "id INT", Cdf)("(1)")
     spark.sql("CREATE DATABASE IF NOT EXISTS did_src")
     val create = "CREATE MATERIALIZED VIEW did_own_mv AS SELECT id FROM did_own_src"
     withConf(Listed -> "did_src, default") {
       messages(intercept[Exception](sql(create))) should (include(Listed) and include("did_own_mv"))
     }
-    withConf(Listed -> "did_missing_db") {
-      messages(intercept[Exception](sql(create))) should include("did_missing_db")
-    }
     table("did_bad", "id INT", "TBLPROPERTIES ('openivm.skipChangeCommits'='maybe')")("(1)")
     messages(intercept[Exception](sql("CREATE MATERIALIZED VIEW did_bad_mv AS SELECT id FROM did_bad"))) should
       include("openivm.skipChangeCommits")
     Seq("did_own_mv", "did_bad_mv").foreach(view => MvCatalog.lookup(spark, TableIdentifier(view)) shouldBe None)
+  }
+
+  it("leaves out a listed database that does not exist and names it") {
+    table("did_src.did_clicks", "id INT, v INT", Cdf)("(1, 10), (2, 20)")
+    val body = "AS SELECT id, v FROM did_src.did_clicks"
+    def unresolved(node: JsonNode): Seq[String] =
+      Option(node.get("unresolved_listed_databases")).toSeq.flatMap(_.elements().asScala.map(_.asText()))
+    val mapper = new ObjectMapper()
+    withConf(Listed -> "did_absent_db, did_src") {
+      val explained = sql(s"EXPLAIN CREATE MATERIALIZED VIEW did_clicks_preview_mv $body").head().getString(0)
+      unresolved(mapper.readTree(explained).get("delta_inputs")) shouldBe Seq("did_absent_db")
+      sql(s"CREATE MATERIALIZED VIEW did_clicks_mv $body")
+      // Only a read in the missing database fails, as Spark reports any missing table.
+      messages(
+        intercept[Exception](sql("CREATE MATERIALIZED VIEW did_lost_mv AS SELECT id FROM did_absent_db.t"))
+      ) should
+        (include("TABLE_OR_VIEW_NOT_FOUND") and not include (Listed))
+    }
+    inputs("did_clicks_mv") shouldBe Map("did_clicks" -> ("cdf" -> true))
+    val created =
+      RefreshEvidence.evidence(spark, "did_clicks_mv", RefreshEvidence.createRefreshId(spark, "did_clicks_mv"))
+    unresolved(mapper.readTree(created)) shouldBe Seq("did_absent_db")
+
+    spark.sql("UPDATE did_src.did_clicks SET v = 11 WHERE id = 1")
+    spark.sql("INSERT INTO did_src.did_clicks VALUES (3, 30)")
+    refreshMv("did_clicks_mv")
+    assertMvCorrect("did_clicks_mv", "SELECT * FROM VALUES (1, 10), (2, 20), (3, 30) AS t(id, v)")
   }
 
   it("lets a written option win, with or without a change-feed mode, and keeps FULL views on the usual path") {

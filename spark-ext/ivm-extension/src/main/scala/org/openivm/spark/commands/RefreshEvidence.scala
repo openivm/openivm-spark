@@ -385,6 +385,8 @@ object RefreshEvidence extends Logging {
     suffix.fold(node.putNull("public_suffix"))(node.put("public_suffix", _))
     node.put("session_time_zone", spark.conf.get("spark.sql.session.timeZone"))
     node.put("settings_digest", sha256(FullSourceSnapshot.settings(spark)))
+    // CREATE is the statement that consults the session's list of databases.
+    if (operation == "create") DeltaInputs.putUnresolvedListedDatabases(spark, node)
     if (analyzed.isEmpty) {
       node.putNull("clock_dependent")
       node.putNull("nondeterministic")

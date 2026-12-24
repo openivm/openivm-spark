@@ -579,7 +579,12 @@ current lakehouse, and `other.dbo` the `dbo` schema of lakehouse `other`. A
 Delta input, including each table under a stored view, matches when its
 database or its folder has a listed location. CREATE refuses a list that names
 the view's own database, whose tables a project writes and reads exactly, or an
-entry the catalog cannot resolve. The setting is read for each statement, so
+entry the catalog cannot resolve for any reason other than that it does not
+exist. A listed database that does not exist, as when one environment lacks a
+database another has, holds no input: CREATE leaves it out, and EXPLAIN
+CREATE's `delta_inputs` and the refresh evidence CREATE records name it in
+`unresolved_listed_databases`. A read of a table in that database fails as
+Spark reports any missing table. The setting is read for each statement, so
 each notebook can carry its own list in `SET` or its session configuration.
 Streaming tables never read the list or the table property; their readers keep
 their own options.

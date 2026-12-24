@@ -5,8 +5,10 @@ import com.fasterxml.jackson.databind.node.ObjectNode
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.analysis.{NoSuchDatabaseException, NoSuchNamespaceException}
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
 import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.connector.catalog.CatalogNotFoundException
 import org.apache.spark.sql.delta.{DeltaLog, DeltaTable, Snapshot}
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.files.TahoeLogFileIndex
@@ -264,30 +266,73 @@ private[commands] object DeltaInputs {
 
   // The location this session's catalog gives a namespace, as `DESCRIBE SCHEMA` resolves it: `dbo` in the current
   // lakehouse, `other.dbo` in lakehouse `other`.
-  private def namespaceLocation(spark: SparkSession, parts: Seq[String]): Option[String] =
-    Try {
-      spark.sql(s"DESCRIBE SCHEMA EXTENDED ${parts.map(quote).mkString(".")}").collect().collectFirst {
+  private def describedLocation(spark: SparkSession, parts: Seq[String]): String =
+    spark
+      .sql(s"DESCRIBE SCHEMA EXTENDED ${parts.map(quote).mkString(".")}")
+      .collect()
+      .collectFirst {
         case row if row.getString(0).equalsIgnoreCase("Location") => normalizedLocation(new Path(row.getString(1)))
       }
-    }.toOption.flatten
+      .getOrElse(throw new IllegalStateException(s"DESCRIBE SCHEMA gives ${parts.mkString(".")} no location"))
+
+  private def namespaceLocation(spark: SparkSession, parts: Seq[String]): Option[String] =
+    Try(describedLocation(spark, parts)).toOption
+
+  // The catalog's report that a database, or the catalog that would hold it, does not exist, as when one environment
+  // lacks a database another has.
+  private def missingDatabase(error: Throwable): Boolean =
+    Iterator.iterate(error)(_.getCause).takeWhile(_ != null).take(8).exists { cause =>
+      cause.isInstanceOf[NoSuchDatabaseException] || cause.isInstanceOf[NoSuchNamespaceException] ||
+      cause.isInstanceOf[CatalogNotFoundException] ||
+      Option(cause.getMessage).exists(m => m.contains("[SCHEMA_NOT_FOUND]") || m.contains("[CATALOG_NOT_FOUND]"))
+    }
+
+  /** Each entry of [[FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey]] with the location the session's catalog
+    * gives it, or None when the catalog reports it missing. An entry that is not a database name, or that the catalog
+    * cannot resolve for any other reason, fails the statement.
+    */
+  private def listedEntries(spark: SparkSession): Seq[(String, Option[String])] = {
+    val key = FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey
+    FeatureGate.deltaInputsSkipChangeCommitsDatabases(spark).map { entry =>
+      val parts = Try(spark.sessionState.sqlParser.parseMultipartIdentifier(entry)).getOrElse(
+        throw new IllegalArgumentException(s"$key lists '$entry', which is not a database name")
+      )
+      val location =
+        try Some(describedLocation(spark, parts))
+        catch {
+          case NonFatal(error) if missingDatabase(error) => None
+          case NonFatal(error) =>
+            throw new IllegalArgumentException(
+              s"$key lists '$entry', which this session's catalog cannot resolve",
+              error
+            )
+        }
+      entry -> location
+    }
+  }
+
+  /** Names in `node`, as `unresolved_listed_databases`, each listed database the session's catalog reports missing.
+    * No input can lie in one, so CREATE leaves it out of the list. Nothing when the list itself cannot be read: a
+    * CREATE that consults it reports why.
+    */
+  def putUnresolvedListedDatabases(spark: SparkSession, node: ObjectNode): Unit = {
+    val missing = Try(listedEntries(spark).collect { case (entry, None) => entry }).getOrElse(Nil)
+    if (missing.nonEmpty) {
+      val array = node.putArray("unresolved_listed_databases")
+      missing.foreach(array.add)
+    }
+  }
 
   /** The databases whose inputs a CREATE of `view` reads skipping change commits, as
-    * [[FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey]] lists them. Each entry resolves through the session
-    * catalog; one it cannot resolve, or one that resolves to the view's own database, fails the statement.
+    * [[FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey]] lists them and [[listedEntries]] resolves them. One the
+    * catalog reports missing holds no input and is left out; one that resolves to the view's own database fails the
+    * statement.
     */
   private final class Listing(spark: SparkSession, view: TableIdentifier) {
     private val key = FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey
 
     private lazy val locations: Set[String] = {
-      val entries = FeatureGate.deltaInputsSkipChangeCommitsDatabases(spark)
-      val resolved = entries.map { entry =>
-        val parts = Try(spark.sessionState.sqlParser.parseMultipartIdentifier(entry)).getOrElse(
-          throw new IllegalArgumentException(s"$key lists '$entry', which is not a database name")
-        )
-        entry -> namespaceLocation(spark, parts).getOrElse(
-          throw new IllegalArgumentException(s"$key lists '$entry', which this session's catalog cannot resolve")
-        )
-      }
+      val resolved = listedEntries(spark).collect { case (entry, Some(location)) => entry -> location }
       val own = view.catalog.toSeq ++ view.database.toSeq match {
         case Seq() => Seq(spark.catalog.currentDatabase)
         case parts => parts
@@ -353,7 +398,8 @@ private[commands] object DeltaInputs {
   /** How CREATE reads each Delta input of `queryText` in this session, as EXPLAIN reports it: whether the inputs are
     * relation-local and, per input, its change-feed mode, whether it skips change commits and what chose that:
     * `sql` (written in the definition), `table_property`, `listed_database`, `default`, `managed`, or `session` when
-    * the view reads its inputs the usual way. `declarations` are the options the definition writes.
+    * the view reads its inputs the usual way, and each listed database the catalog reports missing. `declarations` are
+    * the options the definition writes.
     */
   def explain(
       spark: SparkSession,
@@ -397,6 +443,7 @@ private[commands] object DeltaInputs {
             node.put("change_feed_mode", mode).put("skip_change_commits", false).put("options", "session")
         }
       }
+      putUnresolvedListedDatabases(spark, root)
       json.writeValueAsString(root)
     } catch {
       case NonFatal(error) =>
