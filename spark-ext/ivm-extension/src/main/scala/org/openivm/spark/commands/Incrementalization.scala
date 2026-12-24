@@ -233,12 +233,13 @@ private[spark] object Incrementalization {
       policy: RefreshPolicy,
       refreshType: Int,
       propagation: ChangePropagation,
-      ordinaryCut: Boolean
+      ordinaryCut: Boolean,
+      prefix: OrdinalSuffix.Prefix
   ): Seq[Finding] = {
     val scoped = ordinaryCut && policy == RefreshPolicy.IncrementalStrict &&
       refreshType == RefreshTypeCode.WindowPartition && propagation.requiresMvCdf &&
       !propagation.requiresDmlInterception
-    val window = if (scoped) WindowPartitionKeys.unscopedWindow(analyzed) else None
+    val window = if (scoped) WindowPartitionKeys.unscopedWindow(analyzed, prefix) else None
     window.toSeq.map { w =>
       val calls = w.windowExpressions.flatMap(_.collect { case e: WindowExpression => e.windowFunction })
       def named(f: Expression): String = f match {
@@ -248,15 +249,17 @@ private[spark] object Incrementalization {
       val call = calls.headOption.fold("A window")(f => s"${named(f)}()")
       val supported =
         if (calls.nonEmpty && calls.forall(_.isInstanceOf[RowNumber]))
-          "It renumbers rows over all rows only for a ROW_NUMBER() the view outputs as is, ordered ASC NULLS FIRST " +
-            "by columns the view also outputs, of type STRING, INT, BIGINT, DATE or TIMESTAMP, without struct(...) " +
-            "or other expressions. Order it that way, for example by a unique key alone, or split the view in two: "
+          "It renumbers rows over all rows only for a ROW_NUMBER() the view outputs as is, ordered by columns the " +
+            "view also outputs, of type STRING, INT, BIGINT, DATE or TIMESTAMP, or by a struct(...) of such " +
+            "columns. Sort keys after a key the engine proves unique, such as an appended struct(*), are left out. " +
+            "Order it that way, or split the view in two: "
         else if (calls.nonEmpty && calls.forall(_.isInstanceOf[AggregateExpression]))
-          "Beside one ranking, it keeps only MIN or MAX of a column over all rows, output as is. Split the view in two: "
+          "Beside one ranking, it keeps only MIN, MAX, COUNT or SUM of a column, or AVG of a DECIMAL column, over " +
+            "all rows and output as is, when the result isn't FLOAT or DOUBLE. Split the view in two: "
         else
-          "Over all rows, it keeps only a ROW_NUMBER() the view outputs as is, ordered ASC NULLS FIRST by columns of " +
-            "type STRING, INT, BIGINT, DATE or TIMESTAMP, and MIN or MAX of a column beside one ranking. Split the " +
-            "view in two: "
+          "Over all rows, it keeps only a ROW_NUMBER() the view outputs as is, ordered by columns of type STRING, " +
+            "INT, BIGINT, DATE or TIMESTAMP that it also outputs, and, beside one ranking, MIN, MAX, COUNT, SUM or " +
+            "AVG output as is. Split the view in two: "
       Finding(
         OperatorCode,
         s"$call over all rows sits in a view with a partitioned window, and INCREMENTAL STRICT refreshes such a " +

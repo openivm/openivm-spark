@@ -92,7 +92,8 @@ case class ExplainCreateMaterializedViewCommand(
         refreshPolicy,
         classification.refreshType,
         ChangePropagationFactory.forSession(spark),
-        ordinaryCut = !result.clocked && sourceOptions.isEmpty
+        ordinaryCut = !result.clocked && sourceOptions.isEmpty,
+        prefix = WindowPartitionKeys.provenPrefix(spark, tieMemo)
       )
       val blockers     = Incrementalization.inputs(result.analyzed) ++ refused ++ recompute ++ unscopedWindows
       val warnings     = determinism.filterNot(refused.contains)

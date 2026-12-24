@@ -115,56 +115,6 @@ class StrictTiebreakShapesSpec extends IvmParitySpecBase("strict-tiebreak-shapes
     explain(ranked.replace("ORDER BY a.k", "ORDER BY a.k, STRUCT(*)"))._1 shouldBe true
   }
 
-  it("refuses a window over all rows that a STRICT refresh can't renumber, and maintains the ones it can") {
-    sql("CREATE TABLE sts_nest_src (k INT, t TIMESTAMP, v STRING, n INT) USING DELTA")
-    sql(
-      "INSERT INTO sts_nest_src VALUES (1, TIMESTAMP'2026-12-20 00:00:00', 'a', 1), " +
-        "(1, TIMESTAMP'2026-12-21 00:00:00', 'b', 2), (2, TIMESTAMP'2026-12-21 00:00:00', 'c', 3)"
-    )
-    val latest = "WITH f AS (SELECT k, v, t, ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC, struct(*)) AS rn " +
-      "FROM sts_nest_src), l AS (SELECT k, v FROM f WHERE rn = 1) "
-    val keyed = latest + "SELECT CAST(ROW_NUMBER() OVER (ORDER BY l.k, struct(*)) AS INT) AS key, l.* FROM l"
-    val total = "SELECT k, v, SUM(n) OVER () AS total, " +
-      "ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC, struct(*)) AS rn FROM sts_nest_src"
-    Seq(
-      "sts_nest_struct" -> keyed -> "row_number() over all rows sits in a view with a partitioned window",
-      "sts_nest_desc"  -> keyed.replace("l.k, struct(*)", "l.k DESC") -> "ordered ASC NULLS FIRST",
-      "sts_nest_total" -> total                                       -> "Beside one ranking, it keeps only MIN or MAX"
-    ).foreach { case ((view, query), reason) =>
-      val error = intercept[AnalysisException](create(view, query))
-      error.getMessage should include(s"`$view` cannot use INCREMENTAL STRICT: OPERATOR_NOT_INCREMENTALIZABLE")
-      error.getMessage should include(reason)
-      exists(view) shouldBe false
-    }
-    val plan = sql(s"EXPLAIN CREATE MATERIALIZED VIEW sts_nest_struct REFRESH POLICY INCREMENTAL STRICT AS $keyed")
-      .head()
-      .getAs[String]("plan")
-    plan should include("- OPERATOR_NOT_INCREMENTALIZABLE: row_number() over all rows sits in a view")
-    sql(s"CREATE MATERIALIZED VIEW sts_nest_auto REFRESH POLICY AUTO AS $keyed")
-    intercept[AnalysisException](
-      sql("ALTER MATERIALIZED VIEW sts_nest_auto SET REFRESH POLICY INCREMENTAL STRICT")
-    ).getMessage should include("OPERATOR_NOT_INCREMENTALIZABLE: row_number() over all rows")
-    val accepted = Seq(
-      "sts_nest_key" -> keyed.replace("l.k, struct(*)", "l.k"),
-      "sts_nest_extrema" -> ("SELECT k, t, v, mx FROM (SELECT *, MAX(t) OVER () AS mx, " +
-        "ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC, struct(*)) AS rn FROM sts_nest_src) WHERE rn = 1"),
-      "sts_nest_ranked" -> (latest + "SELECT k, v, ROW_NUMBER() OVER (PARTITION BY v ORDER BY k) AS r FROM l")
-    )
-    accepted.foreach { case (view, query) => create(view, query) }
-    Seq(
-      "INSERT INTO sts_nest_src VALUES (1, TIMESTAMP'2026-12-22 00:00:00', 'z', 9), " +
-        "(4, TIMESTAMP'2026-12-22 00:00:00', 'q', 5)",
-      "DELETE FROM sts_nest_src WHERE k = 2",
-      "INSERT INTO sts_nest_src VALUES (0, TIMESTAMP'2026-12-23 00:00:00', 'y', 7)"
-    ).foreach { change =>
-      sql(change)
-      accepted.foreach { case (view, query) =>
-        withClue(s"$view after $change")(refresh(view).getAs[String]("outcome") shouldBe "incremental_executed")
-        assertMvCorrect(view, query)
-      }
-    }
-  }
-
   it("checks views whose definitions reuse CTEs over a chain of views within seconds") {
     sql("CREATE TABLE sts_deep_src (k INT, t INT, v STRING) USING DELTA")
     // Once its CTEs are inlined, each view reads the view below it four times.

@@ -5281,7 +5281,8 @@ case class CreateMaterializedViewCommand(
       refreshPolicy,
       classification.refreshType,
       propagation,
-      ordinaryCut = clocked.isEmpty && sourceOptions.isEmpty
+      ordinaryCut = clocked.isEmpty && sourceOptions.isEmpty,
+      prefix = WindowPartitionKeys.provenPrefix(spark, tieMemo)
     )
     if (recompute.nonEmpty || nondeterminism.nonEmpty || unscopedWindows.nonEmpty) {
       val findings = nondeterminism ++ recompute ++ unscopedWindows
@@ -5294,6 +5295,15 @@ case class CreateMaterializedViewCommand(
         (if (refreshPolicy == RefreshPolicy.IncrementalStrict) Some(false)
          else Try(TieOrder.findings(spark, analyzed, tieMemo).nonEmpty).toOption)
           .map(tied => TieOrder.DependentKey -> tied.toString)
+          .toMap
+    // Proved here from the catalog for every refresh, whose plan binds pinned snapshots that no longer name an
+    // upstream view (see WindowPartitionKeys.provenPrefix).
+    val ordinalProps =
+      if (classification.refreshType != RefreshTypeCode.WindowPartition) Map.empty[String, String]
+      else
+        WindowPartitionKeys
+          .ordinalPrefix(spark, analyzed, tieMemo)
+          .map(columns => OrdinalSuffix.UniquePrefixKey -> OrdinalSuffix.encodePrefix(columns))
           .toMap
     val effectiveRefreshType     = classification.refreshType
     val classifyReason           = classification.reason
@@ -5807,7 +5817,7 @@ case class CreateMaterializedViewCommand(
           .get(DeltaSourcePolicy.Property)
           .map(_ => MvMetadata.DefinitionIdentityKey -> DeltaInputs.definition(watermarkProps)) ++
         publicOutputs.properties ++ distinctPresenceProps ++ MvMetadata.refreshPolicyProperties(refreshPolicy) ++
-        readColumnProps ++ tieProps ++
+        readColumnProps ++ tieProps ++ ordinalProps ++
         staticSettings.map(_ => FullSourceSnapshot.StaticIgnoresBinaryStyleKey -> staticIgnoresBinaryStyle.toString) +
         (MvMetadata.CreateRefreshIdKey -> profile.refreshId) + RecomputeDiff.InternalNames
     val now = new Timestamp(System.currentTimeMillis())

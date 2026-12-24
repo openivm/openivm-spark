@@ -1,6 +1,6 @@
 package org.openivm.spark.commands
 
-import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.{Column, DataFrame}
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Count, Sum}
@@ -20,7 +20,16 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.expressions.{Window => Ordered}
 import org.apache.spark.sql.functions.{col, lit, row_number}
-import org.apache.spark.sql.types.{BinaryType, DateType, IntegerType, LongType, NullType, StringType, TimestampType}
+import org.apache.spark.sql.types.{
+  BinaryType,
+  DataType,
+  DateType,
+  IntegerType,
+  LongType,
+  NullType,
+  StringType,
+  TimestampType
+}
 import org.openivm.spark.common.DeltaCommitClassifier
 import org.openivm.spark.compiler.RedundantSortKeys
 
@@ -34,9 +43,22 @@ private[commands] final case class OrdinalSuffix(
     unnumbered: LogicalPlan,
     clock: Option[RetainedClock],
     hasConstant: Boolean,
-    fixedRanks: Long = 0L
+    fixedRanks: Long = 0L,
+    descending: Seq[Boolean] = Nil,
+    nullsLast: Seq[Boolean] = Nil,
+    uniquePrefix: Option[Int] = None
 ) {
   import DistinctPresence.quote
+
+  private def ascending(i: Int): Boolean  = !descending.lift(i).getOrElse(false)
+  private def nullsFirst(i: Int): Boolean = !nullsLast.lift(i).getOrElse(false)
+
+  private def sorted(key: Column, i: Int): Column = (ascending(i), nullsFirst(i)) match {
+    case (true, true)   => key.asc_nulls_first
+    case (true, false)  => key.asc_nulls_last
+    case (false, true)  => key.desc_nulls_first
+    case (false, false) => key.desc_nulls_last
+  }
 
   private def publish(rows: DataFrame, input: ClockedCdf.Inputs, filter: String): Unit =
     rows.write
@@ -54,7 +76,7 @@ private[commands] final case class OrdinalSuffix(
   }
 
   private def numbered(saved: DataFrame, changed: DataFrame, offset: Long): DataFrame = {
-    val sort     = order.map(k => col(quote(k)).asc_nulls_first)
+    val sort     = order.zipWithIndex.map { case (k, i) => sorted(col(quote(k)), i) }
     val combined = clock.fold(saved)(_.update(saved)).unionByName(changed)
     val suffix   = if (clock.isEmpty) CompactCdfWrite.forRankedSuffix(combined) else combined
     suffix.withColumn(
@@ -80,11 +102,16 @@ private[commands] final case class OrdinalSuffix(
     val key     = col(quote(order.head))
     val leading = if (rows.schema(order.head).dataType == StringType) key.cast(BinaryType) else key
     val prefix = if (clock.isEmpty && keys.columns.contains(order.head)) {
-      keys.orderBy(key.asc_nulls_first).select(leading).take(1).headOption.map(first => Option(first.get(0)))
+      keys.orderBy(sorted(key, 0)).select(leading).take(1).headOption.map(first => Option(first.get(0)))
     } else Some(None)
     prefix.map { first =>
-      val old    = if (hasConstant) previous.where(col(quote(rank)) > fixedRanks) else previous
-      val before = first.fold(lit(false))(v => key.isNull || leading < lit(v))
+      val old = if (hasConstant) previous.where(col(quote(rank)) > fixedRanks) else previous
+      // The rows that sort strictly before the earliest changed leading key, in the window's own direction. An
+      // unknown or NULL boundary renumbers every row.
+      val before = first.fold(lit(false)) { v =>
+        val earlier = if (ascending(0)) leading < lit(v) else leading > lit(v)
+        if (nullsFirst(0)) key.isNull || earlier else key.isNotNull && earlier
+      }
       val offset = fixedRanks + (if (first.isEmpty) 0L else old.where(before).count())
       val tail   = old.where(!before)
       // A hash collision can widen the suffix repair, but cannot pull a row
@@ -153,11 +180,15 @@ private[commands] final case class OrdinalSuffix(
 private[commands] object OrdinalSuffix extends PredicateHelper {
   // Above the window the rank must only be copied, never used to select
   // rows or calculate another column. The ordering key must survive too.
+  // With `prefix`, an ordering that isn't plain ascending columns the view outputs can still qualify: keys after a
+  // unique prefix are left out, a struct key is spelled as its fields, and keys may sort in either direction with
+  // NULLs at either end.
   def analyze(
       root: LogicalPlan,
       clock: Option[RetainedClock] = None,
       composite: Boolean = false,
-      scopedInputs: Boolean = false
+      scopedInputs: Boolean = false,
+      prefix: Option[Prefix] = None
   ): Option[OrdinalSuffix] = scala.util.Try {
     // A UNION ALL may append a fixed dimension member. Its rank must be
     // disjoint from ROW_NUMBER, even if its order key also occurs in the data.
@@ -201,14 +232,7 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
     // literal in every UNION branch. Number only the data branch after it.
     val defaultMember =
       if (scopedInputs && extra.isEmpty) effective.headOption.flatMap(leadingMember(win, _)) else None
-    val ordering = if (defaultMember.isDefined) effective.tail else effective
-    val keys = ordering.collect { case SortOrder(a: Attribute, Ascending, NullsFirst, _) =>
-      a
-    }
-    require(keys.nonEmpty && keys.size == ordering.size && (composite || clock.nonEmpty || keys.size == 1))
-    require(keys.forall { key =>
-      key.dataType == StringType || key.dataType == IntegerType || key.dataType == LongType || key.dataType == DateType || (composite && key.dataType == TimestampType)
-    })
+    val written = if (defaultMember.isDefined) effective.tail else effective
     val rank = win.windowExpressions match {
       case Seq(a @ Alias(WindowExpression(_: RowNumber, _), _)) => a.toAttribute
       case _                                                    => return None
@@ -219,7 +243,7 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
       case c: Cast if c.child.dataType == c.dataType => original(c.child)
       case _                                         => e
     }
-    def exposed(p: LogicalPlan): (Seq[AttributeSet], AttributeSet) = p match {
+    def exposed(p: LogicalPlan, keys: Seq[Attribute]): (Seq[AttributeSet], AttributeSet) = p match {
       case w if w eq win =>
         // A rename in the SELECT list can live below the window. Spark
         // keeps the original too for ORDER BY, then projects it away.
@@ -235,9 +259,9 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
         }
         def origin(a: Attribute) = aliases.getOrElse(a.exprId, a.exprId)
         keys.map(k => AttributeSet(win.child.output.filter(a => origin(a) == origin(k)))) -> AttributeSet(Seq(rank))
-      case a: SubqueryAlias => exposed(a.child)
+      case a: SubqueryAlias => exposed(a.child, keys)
       // A presentation sort only permutes the published rows. It cannot change rank membership.
-      case s: Sort if scopedInputs && s.order.forall(_.child.isInstanceOf[Attribute]) => exposed(s.child)
+      case s: Sort if scopedInputs && s.order.forall(_.child.isInstanceOf[Attribute]) => exposed(s.child, keys)
       // Independent rolling totals are repaired by complete partition.
       // UnionRepairKeys proves the repair key is constant in each partition.
       case w: Window if composite && w.partitionSpec.nonEmpty && w.windowExpressions.forall {
@@ -245,11 +269,11 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
               a.aggregateFunction.isInstanceOf[Sum] && a.dataType == LongType && !a.isDistinct
             case _ => false
           } =>
-        val prior = exposed(w.child)
+        val prior = exposed(w.child, keys)
         require(w.references.intersect(prior._2).isEmpty)
         prior
       case p: Project =>
-        val (k, r) = exposed(p.child)
+        val (k, r) = exposed(p.child, keys)
         def direct(e: Expression, a: Attribute): Boolean = original(e) match {
           case x: Attribute => x.exprId == a.exprId
           case c: Cast if composite && r.contains(a) && a.dataType == IntegerType && c.dataType == LongType =>
@@ -263,7 +287,35 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
         ) -> AttributeSet(outputs.map(_.toAttribute))
       case _ => throw new IllegalArgumentException("rank is consumed")
     }
-    val (visibleKey, visibleRank) = exposed(branch)
+    // Each sort key's column in the view's output, when the view outputs it.
+    def names(ordering: Seq[SortOrder]): Seq[Option[String]] = {
+      val attributes = ordering.collect { case SortOrder(a: Attribute, _, _, _) => a }
+      if (attributes.size != ordering.size) ordering.map(_ => None)
+      else exposed(branch, attributes)._1.map(columns => root.output.find(columns.contains).map(_.name))
+    }
+    // A program can spell the same ordering differently, such as struct(*) as its fields, so a recorded prefix
+    // is found by the columns it names.
+    val (ordering, unique) = prefix match {
+      case Some(how) if !plain(written, composite, widened = false) || names(written).exists(_.isEmpty) =>
+        val length = how match {
+          case Proven(lengthOf) => lengthOf(win, written)
+          case Recorded(columns) if columns.nonEmpty =>
+            val shown = names(written)
+            (1 to written.size).find(n =>
+              shown.take(n).forall(_.isDefined) && shown.take(n).flatten.distinct == columns
+            )
+          case _ => None
+        }
+        val proven = length.filter(n => n > 0 && n < written.size)
+        fields(win, proven.fold(written)(written.take)) -> proven
+      case _ => written -> None
+    }
+    val keys = ordering.collect { case SortOrder(a: Attribute, _, _, _) => a }
+    require(
+      plain(ordering, composite, widened = prefix.isDefined) &&
+        (composite || clock.nonEmpty || keys.size == 1)
+    )
+    val (visibleKey, visibleRank) = exposed(branch, keys)
     extra.foreach { cols =>
       val index = branch.output.indexWhere(visibleRank.contains)
       require(index >= 0 && (cols(index).eval() match {
@@ -302,9 +354,85 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
       unnumbered,
       clock,
       extra.isDefined || defaultMember.isDefined,
-      if (defaultMember.isDefined) 1L else 0L
+      if (defaultMember.isDefined) 1L else 0L,
+      ordering.map(_.direction == Descending),
+      ordering.map(_.nullOrdering == NullsLast),
+      unique
     )
   }.toOption
+
+  /** The output columns of a widened ordering's unique prefix, as a JSON array, that CREATE proved and recorded for
+    * every refresh.
+    */
+  val UniquePrefixKey = "_ivm_ordinal_unique_prefix"
+
+  /** How a widened ordering finds its unique prefix: proved from the plan's keys at CREATE and EXPLAIN, or by the
+    * columns CREATE recorded ([[UniquePrefixKey]]).
+    */
+  sealed trait Prefix
+  final case class Proven(length: (Window, Seq[SortOrder]) => Option[Int]) extends Prefix
+  final case class Recorded(columns: Seq[String])                          extends Prefix
+
+  private val json = new com.fasterxml.jackson.databind.ObjectMapper()
+
+  def encodePrefix(columns: Seq[String]): String = json.writeValueAsString(columns.toArray)
+
+  def decodePrefix(value: String): Seq[String] =
+    scala.util.Try(json.readValue(value, classOf[Array[String]]).toSeq).getOrElse(Nil)
+
+  private def supported(dataType: DataType, composite: Boolean): Boolean =
+    dataType == StringType || dataType == IntegerType || dataType == LongType || dataType == DateType ||
+      (composite && dataType == TimestampType)
+
+  // Plain sort keys are columns of a type the suffix compares exactly. Only a widened ordering may sort
+  // descending or put NULLs last.
+  private def plain(ordering: Seq[SortOrder], composite: Boolean, widened: Boolean): Boolean =
+    ordering.nonEmpty && ordering.forall {
+      case SortOrder(a: Attribute, direction, nulls, _) =>
+        (widened || (direction == Ascending && nulls == NullsFirst)) && supported(a.dataType, composite)
+      case _ => false
+    }
+
+  /** The length of the shortest proper prefix of `ordering` that covers one of `keys`. Sort keys after it never
+    * change the order.
+    */
+  def uniquePrefix(keys: => Set[ExpressionSet], ordering: Seq[SortOrder]): Option[Int] = {
+    lazy val known = keys.filter(_.nonEmpty)
+    (1 until ordering.size).find { n =>
+      val fixed = ExpressionSet(ordering.take(n).map(_.child))
+      known.exists(_.forall(fixed.contains))
+    }
+  }
+
+  // Spark orders a struct field by field, each ascending with NULLs first, or each reversed when the struct sorts
+  // descending. A repeated key never changes the order.
+  private def fields(win: Window, ordering: Seq[SortOrder]): Seq[SortOrder] = {
+    val extracted = computed(win.child)
+    def expand(e: Expression, direction: SortDirection): Seq[SortOrder] = e match {
+      case a: Attribute if extracted.contains(a.exprId) => expand(extracted(a.exprId), direction)
+      case struct: CreateNamedStruct                    => struct.valExprs.flatMap(expand(_, direction))
+      case other => Seq(SortOrder(other, direction, direction.defaultNullOrdering, Seq.empty))
+    }
+    ordering
+      .flatMap { order =>
+        order.child match {
+          case a: Attribute if extracted.get(a.exprId).exists(_.isInstanceOf[CreateNamedStruct]) =>
+            expand(a, order.direction)
+          case struct: CreateNamedStruct => expand(struct, order.direction)
+          case _                         => Seq(order)
+        }
+      }
+      .foldLeft(Seq.empty[SortOrder]) { (kept, order) =>
+        if (kept.exists(_.child.semanticEquals(order.child))) kept else kept :+ order
+      }
+  }
+
+  // Spark computes a sort key that isn't a column, such as struct(*), in a projection below the window.
+  private def computed(plan: LogicalPlan): Map[ExprId, Expression] = plan match {
+    case project: Project => project.projectList.collect { case alias: Alias => alias.exprId -> alias.child }.toMap
+    case window: Window   => computed(window.child)
+    case _                => Map.empty
+  }
 
   // Proves that `order` sorts exactly one constant UNION row before every data row
   // and that the row survives each rank-one dedupe on the way up, so it always
