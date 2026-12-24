@@ -1304,11 +1304,12 @@ table's history log cleanup removed (`target_history_unavailable`; see
 no longer compiles or a pending policy or layout change, is still rejected with
 `incremental_strict_rejected`. Target commits that the view's own refresh wrote
 but never published, because its driver stopped, are not a `state_lag` when
-the next refresh can prove them as described below: it restores the recorded
-version, withdraws the changes it staged for downstream views and applies the
-change again incrementally. Until then, a `REFRESH` or `CREATE` of a view that
-reads it fails with `Upstream materialized view <name> has unpublished
-changes`; refresh the upstream view first.
+the next refresh can prove them as described below: when the stopped refresh
+had written its final rows it publishes them as they are, and otherwise it
+restores the recorded version, withdraws the changes it staged for downstream
+views and applies the change again incrementally. Until then, a `REFRESH` or
+`CREATE` of a view that reads it fails with `Upstream materialized view <name>
+has unpublished changes`; refresh the upstream view first.
 
 A refresh can commit target rows and then lose its state publication, or its
 driver can stop between two target commits. The restored state then records an
@@ -1339,7 +1340,46 @@ meanwhile makes it refuse. This needs no `strictRepair` setting. Any other
 history remains `state_lag`, including a foreign commit, a tag without this
 evidence, and the commits of a later refresh that started from a state its
 predecessor's evidence does not determine, such as one with other property
-changes that were never published.
+changes that were never published. The binding leaves out what a refresh
+records for its own planning while it runs, its compiled program and measured
+costs, so a refresh that stopped after recording them still proves its chain.
+
+Any reader can read those commits before the refresh publishes them, and a
+restore would then show it older rows until the replay committed newer ones
+(#389). So a refresh that publishes only its new target version and the end of
+each interval it consumed marks its last write to the view's table as final
+(`f` in its evidence): the last statement of its program that writes the table,
+or a write that stands in for that statement and every later one, such as one
+MERGE for a delete and its insert, an overwrite or a writer's `replaceWhere`.
+A write that a cleanup of the rows it emptied may follow is not final, and a
+refresh that fails marks nothing, not even the writes that restore the rows it
+had replaced. When such a refresh cannot tell which of its writes is the last,
+it adds a commit that changes nothing (`Manual Update`) to carry the mark
+instead and logs `sealed_unmarked_refresh`. A recompute, a refresh policy
+change, a source-version advance and drifted session settings each publish
+another state, so their writes stay unmarked. Under a state-sync writer lease
+the mark also carries the lease's fencing token (`s`). When the chain above
+ends with a refresh whose last commit that changes rows, metadata or protocol,
+or a later commit of that refresh, carries
+the mark, the next refresh records that refresh's state rather than restoring
+the recorded version: the head version and, in Delta CDF mode, the end of each
+interval it states as that source's cursor and change watermark. Commits after
+that refresh that only maintain the table, such as `OPTIMIZE` or `VACUUM`, keep
+its rows, so they do not stop it. A token in the
+mark must not exceed the one the next refresh's application holds on the same
+root: the stamping application then lost or released the root, or is this one,
+and otherwise the next refresh restores as below. It writes nothing to the
+view's table and logs `unpublished_refresh_adopted`, so a reader
+only ever moves on to newer rows. This needs no file of the recorded version. In
+DML-intercept mode with the RocksDB catalog, the chain must be that one refresh,
+and its evidence also names the staged records it consumed: the digest of their
+staging paths and, for each source, the latest stamp among them. The next
+refresh finds exactly those records among the pending ones, or restores as
+below; it records them as consumed together with the published version and
+replaces whatever the stopped refresh staged for the views that read this one
+with the change of the view's rows from the recorded version to the published
+one, which needs the recorded version's rows. A stop between two writes of one
+refresh is restored as below.
 
 In DML-intercept mode with the RocksDB catalog, or with the Delta catalog and
 state synchronization, the binding of an `INCREMENTAL STRICT` refresh also
