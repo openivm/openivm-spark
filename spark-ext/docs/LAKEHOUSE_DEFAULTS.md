@@ -82,3 +82,13 @@ wrapper view cannot be built. A new view in a lakehouse database therefore
 keeps its mixed-case columns in its own table. The choice is part of each
 view's recorded layout, so existing views keep the layout they were created
 with.
+
+## Defaults for view definitions
+
+A session setting lets a project, such as a dbt project, set a view option once
+instead of on every model. It is read when CREATE runs, and CREATE records what
+it used, so changing it never changes an existing view.
+
+| Setting | Effect when a CREATE does not say | Default |
+| --- | --- | --- |
+| `spark.openivm.create.defaultRefreshPolicy` | The [refresh policy](MATERIALIZED_VIEWS.md#per-view-refresh-policy) | `AUTO` |

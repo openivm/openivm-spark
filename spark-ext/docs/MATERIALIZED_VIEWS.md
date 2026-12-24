@@ -42,7 +42,12 @@ the source-history checks or the guards on relation-local subscriptions.
 
 A refresh policy applies to one materialized view, not to its sources or its
 consumers. Put `REFRESH POLICY` after any table clauses and immediately before
-`AS`. Omit it to keep the existing `AUTO` behavior.
+`AS`. Omit it to use the session's `spark.openivm.create.defaultRefreshPolicy`
+(`AUTO`, `FULL`, `INCREMENTAL` or `INCREMENTAL STRICT`), which keeps the
+existing `AUTO` behavior when unset. CREATE records the policy it used, so
+changing the setting never changes an existing view; `ALTER ... SET REFRESH
+POLICY` always names its policy. A dbt project can set the default once in its
+session settings instead of on every model.
 
 ```sql
 CREATE MATERIALIZED VIEW sales_summary USING delta
