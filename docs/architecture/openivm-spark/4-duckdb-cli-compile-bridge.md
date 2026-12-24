@@ -350,6 +350,11 @@ constant. Spark folds such a constant, or `abs` of one, to a literal of its
 type, and a negation compared with a constant becomes a marker that restores as
 `(-(...))`.
 
+A `COALESCE`, `IFNULL`, `IF` or `CASE` whose Spark type rounds the fraction of a
+`DECIMAL` value uses a marker of that type (#364): Spark 4 widens a `DECIMAL`
+and an integer to keep the integer's digits, while DuckDB keeps the `DECIMAL`'s
+scale. The marker restores the call itself, so Spark types it on each line.
+
 ### 6.1 Rename rules
 
 The scanner stores rename rules by top-level comma count.

@@ -26,6 +26,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   BinaryComparison,
   CaseWhen,
   Cast,
+  Coalesce,
   CreateNamedStruct,
   DateAdd,
   DateSub,
@@ -411,6 +412,24 @@ private[spark] object SparkExpressionPrepass {
         case _: WindowExpression | _: SubqueryExpression | _: UserDefinedExpression => true
         case _                                                                      => false
       }
+      // Whether Spark's type for a COALESCE, IF or CASE rounds the fraction of one of its DECIMAL values.
+      def roundsValue(conditional: Expression, result: DecimalType): Boolean = {
+        val values = conditional match {
+          case coalesce: Coalesce => coalesce.children
+          case branch: If         => Seq(branch.trueValue, branch.falseValue)
+          case branch: CaseWhen   => branch.branches.map(_._2) ++ branch.elseValue.toSeq
+          case _                  => Nil
+        }
+        values.exists { value =>
+          (value match {
+            case cast: Cast => cast.child.dataType
+            case other      => other.dataType
+          }) match {
+            case decimal: DecimalType => decimal.scale > result.scale
+            case _                    => false
+          }
+        }
+      }
       def visitExpression(expr: Expression): Unit = {
         expr match {
           case subquery: SubqueryExpression => visitPlan(subquery.plan)
@@ -441,6 +460,18 @@ private[spark] object SparkExpressionPrepass {
           case _: UnaryMinus | _: Abs if expr.resolved && !opaque(expr) =>
             (expr.dataType, span(expr)) match {
               case (decimal: DecimalType, Some(location)) if decimal.precision > MathContext.DECIMAL128.getPrecision =>
+                arithmetic.update(
+                  location,
+                  DecimalArithmetic(decimal, expr.exists(_.isInstanceOf[AggregateExpression]), expr.canonicalized)
+                )
+              case _ =>
+            }
+          // Spark 4 widens a DECIMAL and an integer to keep the integer's digits, rounding a DECIMAL fraction that
+          // no longer fits 38 digits (SPARK-45905); Spark 3.5 and the native compiler keep the fraction. So a
+          // COALESCE, IF or CASE whose type rounds one of its values reaches the compiler as a marker of Spark's type.
+          case _: Coalesce | _: If | _: CaseWhen if expr.resolved && !opaque(expr) =>
+            (expr.dataType, span(expr)) match {
+              case (decimal: DecimalType, Some(location)) if roundsValue(expr, decimal) =>
                 arithmetic.update(
                   location,
                   DecimalArithmetic(decimal, expr.exists(_.isInstanceOf[AggregateExpression]), expr.canonicalized)
@@ -688,6 +719,23 @@ private[spark] object SparkExpressionPrepass {
               isSparkConstant(other)
           )
           .map(found => negation -> DecimalNumber(found.dataType.precision, found.dataType.scale))
+      case _ => None
+    }
+
+    def conditionalCall(expr: Expression): Boolean = expr match {
+      case f: UnresolvedFunction =>
+        f.nameParts.size == 1 && Set("coalesce", "ifnull", "if").contains(f.nameParts.head.toLowerCase(Locale.ROOT)) &&
+        !f.isDistinct && f.filter.isEmpty && !f.ignoreNulls
+      case _ => false
+    }
+
+    // A COALESCE, IFNULL, IF or CASE whose Spark type rounds one of its DECIMAL values.
+    def widenedConditional(expr: Expression): Option[ResultType] = expr match {
+      case _: CaseWhen | _: If | _: UnresolvedFunction
+          if !expr.isInstanceOf[UnresolvedFunction] || conditionalCall(expr) =>
+        decimalArithmetic(expr)
+          .filter(_ => !hasRelationalOperand(expr) && expr.children.forall(canTemplateArithmetic))
+          .map(found => DecimalNumber(found.dataType.precision, found.dataType.scale))
       case _ => None
     }
 
@@ -1019,6 +1067,9 @@ private[spark] object SparkExpressionPrepass {
           case Some(series) => generators.update(originSpan(sql, explode), series)
           case _            => explode.children.foreach(child => expressions(child, scope))
         }
+      case conditional if widenedConditional(conditional).isDefined =>
+        targets += ((conditional, widenedConditional(conditional).get, scope))
+        conditional.children.foreach(child => expressions(child, scope))
       case branch: CaseWhen
           if coercedCaseCandidate(branch) &&
             branch.origin.startIndex.isDefined && branch.origin.stopIndex.isDefined &&
@@ -1567,7 +1618,16 @@ private[spark] object SparkExpressionPrepass {
       val arguments = mutable.ArrayBuffer.empty[String]
       val spliced = result match {
         case _: DecimalNumber =>
-          template(sql, expr, span, arguments, caseSensitive, nativeInput, nativeAggregate = exactAggregate)
+          template(
+            sql,
+            expr,
+            span,
+            arguments,
+            caseSensitive,
+            nativeInput,
+            nativeAggregate = exactAggregate,
+            templateRoot = conditionalCall(expr)
+          )
         case _ => template(sql, expr, span, arguments, caseSensitive, nativeInput)
       }
       // An arithmetic body keeps its own precedence inside the native expression that holds it.
@@ -1676,7 +1736,8 @@ private[spark] object SparkExpressionPrepass {
       caseSensitive: Boolean,
       nativeInput: Expression => String,
       initialBindings: Set[String] = Set.empty,
-      nativeAggregate: UnresolvedFunction => Option[(Seq[String], Seq[String] => String)] = _ => None
+      nativeAggregate: UnresolvedFunction => Option[(Seq[String], Seq[String] => String)] = _ => None,
+      templateRoot: Boolean = false
   ): Seq[String] => String = {
     val edits = mutable.ArrayBuffer.empty[Edit]
     def attribute(node: Expression, parts: Seq[String], bound: Set[String]): Unit = {
@@ -1762,6 +1823,9 @@ private[spark] object SparkExpressionPrepass {
       case f: UnresolvedFunction
           if f.nameParts.size == 1 && f.nameParts.head.equalsIgnoreCase("date_format") &&
             f.arguments.forall(isSparkConstant) =>
+      // A marker for a conditional call keeps the call itself, so Spark types it.
+      case f: UnresolvedFunction if templateRoot && (f eq expr) =>
+        f.children.foreach(child => visit(child, bound))
       case f: UnresolvedFunction if bound.isEmpty && nativeAggregate(f).isDefined =>
         val (inputs, render) = nativeAggregate(f).get
         val indices = inputs.map { value =>

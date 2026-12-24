@@ -1613,6 +1613,17 @@ under `REFRESH POLICY FULL`. A view created on Spark 4.1 before this change keep
 the rows it stored until `DROP` and `CREATE` rebuild it. See
 `DecimalNegationRefreshSpec`.
 
+On Spark 4.1 a `COALESCE`, `IFNULL`, `IF` or `CASE` of a `DECIMAL` with more
+than 28 fractional digits and an integer holds the value Spark 4.1 computes
+(#364). Spark 4 types `COALESCE(x, 0)` over `DECIMAL(38,30)` as
+`DECIMAL(38,28)`, keeping the integer's digits, so it rounds each row before a
+`SUM`; Spark 3.5 and the compiler keep `x`'s scale. So on Spark 4.1 a view that
+sums `COALESCE(x, 0)` stored another last digit than its query, or failed
+`CREATE` with an overflow where Spark's `DECIMAL(38,28)` holds the sum. Each such
+expression now reaches the compiler as a value of Spark's type, so the initial
+load and every refresh evaluate it as Spark does. See
+`DecimalCoalesceRefreshSpec`.
+
 A `SIMPLE_PROJECTION` counts and replaces copies of `-0.0` and `0.0`
 separately, so each stored copy keeps the sign of its source value.
 
