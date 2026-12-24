@@ -2688,7 +2688,15 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         else
           node match {
             case p: Project => carried(p.child, terms.map(through(_, p.output, p.projectList)))
+            // A window keeps its input's rows, and a filter or group above it only drops or merges them, so the keys
+            // below carry every key above. A key no row above holds selects no preserved row when read.
+            case w: Window if terms.forall(_.references.subsetOf(w.child.outputSet)) => carried(w.child, terms)
             case _: SubqueryAlias | _: Filter | _: Distinct | _: Sort => carried(node.children.head, terms)
+            case a: Aggregate if grouped(a, terms).forall(functionOf(_, a.groupingExpressions)) =>
+              carried(a.child, grouped(a, terms))
+            case u: Union if !u.byName && !u.allowMissingCol =>
+              val arms = u.children.map(c => carried(c, terms.map(through(_, u.output, c.output))))
+              if (arms.forall(_.isDefined)) Some(Union(arms.flatten)) else None
             case Join(l, r, jt, _, _) =>
               def from(side: LogicalPlan) =
                 if (terms.forall(_.references.subsetOf(side.outputSet))) carried(side, terms) else None
