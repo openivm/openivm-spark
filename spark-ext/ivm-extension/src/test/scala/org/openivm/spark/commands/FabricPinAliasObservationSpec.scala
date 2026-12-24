@@ -185,13 +185,13 @@ class FabricPinAliasObservationSpec extends AnyFunSpec with Matchers with Before
           MvCatalog.upsert(spark, metadata)
           MvCatalog.lookup(spark, metadata.name) shouldBe Some(metadata)
           CdfWatermarkCatalog.put(spark, metadata.name.table, source, 7L)
-          OpenIvmRocksDBRegistry.close(dependencyPath)
-          MvCatalog.viewsForSource(spark, source).map(_.name) should contain(metadata.name)
-          CdfWatermarkCatalog.get(spark, metadata.name.table, source) shouldBe Some(7L)
           val captured = new com.fasterxml.jackson.databind.ObjectMapper()
             .readTree(OpenIvmMetadataSnapshot.captureIfOpenJson(spark, dependencyPath))
           captured.path("available").asBoolean() shouldBe true
           captured.path("column_families").path("dependent_mvs").size() shouldBe 1
+          OpenIvmRocksDBRegistry.close(dependencyPath)
+          MvCatalog.viewsForSource(spark, source).map(_.name) should contain(metadata.name)
+          CdfWatermarkCatalog.get(spark, metadata.name.table, source) shouldBe Some(7L)
         } finally {
           CdfWatermarkCatalog.removeForView(spark, metadata.name.table)
           MvCatalog.remove(spark, metadata.name)

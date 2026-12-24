@@ -1,0 +1,151 @@
+package org.openivm.spark.common.rocksdb
+
+import org.apache.spark.sql.SparkSession
+import org.openivm.spark.common.OpenIvmStatePaths
+import org.scalatest.BeforeAndAfterEach
+import org.scalatest.funspec.AnyFunSpec
+import org.scalatest.matchers.should.Matchers
+
+import java.io.File
+import java.nio.file.{Files, Path}
+import java.util.UUID
+import scala.collection.mutable.ArrayBuffer
+import scala.jdk.CollectionConverters._
+
+class OpenIvmStateIsolationSpec extends AnyFunSpec with BeforeAndAfterEach with Matchers {
+  private val dirs   = ArrayBuffer.empty[File]
+  private val sparks = ArrayBuffer.empty[SparkSession]
+  private val Key    = RocksDBCodec.utf8("name")
+
+  override def afterEach(): Unit = {
+    OpenIvmRocksDBRegistry.closeAll()
+    sparks.foreach(_.stop())
+    sparks.clear()
+    dirs.foreach(deleteRecursively)
+    dirs.clear()
+  }
+
+  private def deleteRecursively(file: File): Unit = {
+    if (file.isDirectory) Option(file.listFiles()).foreach(_.foreach(deleteRecursively))
+    file.delete()
+    ()
+  }
+
+  private def newDir(prefix: String): File = {
+    val dir = new File(s"target/test-state-isolation-$prefix-${UUID.randomUUID().toString.take(8)}").getAbsoluteFile
+    dir.mkdirs()
+    dirs += dir
+    dir
+  }
+
+  /** The store directory of view `view` under a state root, as the catalogs lay it out. */
+  private def viewStore(root: File, view: String): String =
+    root.toPath.resolve("_openivm/mvs").resolve(RocksDBCodec.safePathSegment(view)).resolve("rocksdb").toString
+
+  /** Every file of a store with its size and modification time. */
+  private def files(store: String): Map[String, (Long, Long)] = {
+    val paths = Files.walk(java.nio.file.Paths.get(store))
+    try
+      paths
+        .iterator()
+        .asScala
+        .filter(Files.isRegularFile(_))
+        .map((p: Path) => p.toString -> (Files.size(p) -> Files.getLastModifiedTime(p).toMillis))
+        .toMap
+    finally paths.close()
+  }
+
+  private def put(db: OpenIvmRocksDB, family: String, key: Array[Byte], value: String): Unit = {
+    db.withBatch(batch => OpenIvmRocksDBBatchOps.put(db, batch, family, key, RocksDBCodec.utf8(value)))
+    ()
+  }
+
+  private def readName(store: String): OpenIvmRocksDB.CommittedRead[Option[String]] =
+    OpenIvmRocksDB.readCommitted(store, Set("meta"))(_.get("meta", Key).map(RocksDBCodec.fromUtf8))
+
+  describe("A committed read of a store another handle holds") {
+    it("takes no lock and writes nothing to the store") {
+      val store = viewStore(newDir("snapshot"), "db.owned")
+      val owner = new OpenIvmRocksDB(store, OpenIvmRocksDBConf.default, Seq("meta"))
+      try {
+        put(owner, "meta", Key, "first")
+        val before = files(store)
+        readName(store) shouldBe OpenIvmRocksDB.CommittedRead.Read(Some("first"))
+        files(store) shouldBe before
+        put(owner, "meta", Key, "second")
+        readName(store) shouldBe OpenIvmRocksDB.CommittedRead.Read(Some("second"))
+      } finally owner.close()
+    }
+
+    it("waits only for an unpublished transaction that changed a family it reads") {
+      val store = viewStore(newDir("in-flight"), "db.busy")
+      // Every change reaches RocksDB in its own physical batch, before the transaction publishes its manifest.
+      val owner = new OpenIvmRocksDB(store, OpenIvmRocksDBConf.default.copy(maxWriteBatchBytes = 1L), Seq("meta"))
+      try {
+        put(owner, "meta", Key, "committed")
+        owner.withBatch { batch =>
+          OpenIvmRocksDBBatchOps.put(owner, batch, "default", RocksDBCodec.utf8("bulk"), RocksDBCodec.utf8("state"))
+          readName(store) shouldBe OpenIvmRocksDB.CommittedRead.Read(Some("committed"))
+          OpenIvmRocksDBBatchOps.put(owner, batch, "meta", Key, RocksDBCodec.utf8("unpublished"))
+          readName(store) shouldBe an[OpenIvmRocksDB.CommittedRead.InFlight]
+        }
+        readName(store) shouldBe OpenIvmRocksDB.CommittedRead.Read(Some("unpublished"))
+      } finally owner.close()
+    }
+  }
+
+  describe("A read-write open of a view store that is already held") {
+    it("fails with a typed, retryable error that names the view and leaves the holder working") {
+      val store = viewStore(newDir("held"), "db.held_view")
+      val owner = new OpenIvmRocksDB(store, OpenIvmRocksDBConf.default, Seq("meta"))
+      try {
+        put(owner, "meta", Key, "kept")
+        val error = intercept[OpenIvmStateLockedException] {
+          new OpenIvmRocksDB(store, OpenIvmRocksDBConf.default, Seq("meta"), lockWait = 50L).load()
+        }
+        error.condition shouldBe OpenIvmStateLockedException.Locked
+        error.view shouldBe Some("db.held_view")
+        error.retryable shouldBe true
+        error.getMessage should include("materialized view db.held_view")
+        put(owner, "meta", Key, "still writable")
+        owner.get("meta", Key).map(RocksDBCodec.fromUtf8) shouldBe Some("still writable")
+      } finally owner.close()
+    }
+  }
+
+  describe("A registry read") {
+    it("keeps no handle open and reuses its result until the store commits") {
+      val warehouse = newDir("registry")
+      val spark = SparkSession
+        .builder()
+        .master("local[1]")
+        .appName("state-isolation")
+        .config("spark.ui.enabled", "false")
+        .config("spark.driver.host", "localhost")
+        .config("spark.driver.bindAddress", "127.0.0.1")
+        .config("spark.sql.warehouse.dir", warehouse.getAbsolutePath)
+        .getOrCreate()
+      sparks += spark
+      val store = OpenIvmStatePaths.perMvDbPath(spark, "db.read_only")
+      put(OpenIvmRocksDBRegistry.getOrOpen(spark, store, Seq("meta")), "meta", Key, "first")
+      OpenIvmRocksDBRegistry.close(store)
+
+      var decoded = 0
+      def read(): Option[Option[String]] =
+        OpenIvmRocksDBRegistry.read(spark, store, Set("meta"), Some("isolation-test")) { reader =>
+          decoded += 1
+          reader.get("meta", Key).map(RocksDBCodec.fromUtf8)
+        }
+
+      read() shouldBe Some(Some("first"))
+      read() shouldBe Some(Some("first"))
+      decoded shouldBe 1
+      OpenIvmRocksDBRegistry.handleSnapshotForTesting.liveHandleCount shouldBe 0
+
+      OpenIvmRocksDBRegistry.withTransient(spark, store, Seq("meta"))(put(_, "meta", Key, "second"))
+      OpenIvmRocksDBRegistry.handleSnapshotForTesting.liveHandleCount shouldBe 0
+      read() shouldBe Some(Some("second"))
+      decoded shouldBe 2
+    }
+  }
+}
