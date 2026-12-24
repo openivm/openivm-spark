@@ -222,6 +222,9 @@ takeover starts a new tenure whose number is the fencing token. A publication
 records its token beside its archive. A commit that lands after a takeover, for
 example a rename held up in storage retries, is ignored by the new writer and
 sorts below everything the new writer publishes. Restore ignores the folder.
+A refresh also stamps the token on its last write to a view's table, so the
+next refresh publishes that write after a stop only under the same lease or a
+later one (see [Materialized views](MATERIALIZED_VIEWS.md)).
 
 The lease lives in the root's folder, not in the text of its URI. Applications
 that name one folder differently, such as a lakehouse's GUID form and its name
