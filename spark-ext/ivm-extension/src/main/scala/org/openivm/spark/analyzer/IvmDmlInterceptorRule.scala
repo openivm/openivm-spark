@@ -10,7 +10,7 @@ import org.apache.spark.sql.delta.UpdateExpressionsSupport
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.internal.SQLConf
-import org.openivm.spark.common.{DeltaSourcePolicy, FeatureGate, MvCatalog, MvMetadata, RefreshPolicy}
+import org.openivm.spark.common.{DeltaSourcePolicy, FeatureGate, LakehouseRoots, MvCatalog, MvMetadata, RefreshPolicy}
 import org.rocksdb.RocksDBException
 
 import java.time.format.DateTimeFormatter
@@ -389,7 +389,7 @@ object IvmDmlInterceptorRule {
     * @param opType    one of [[org.openivm.spark.common.StagingDelta.OpTypes]]
     */
   private[analyzer] def stagingPath(spark: SparkSession, tableName: String, opType: String): String = {
-    val warehouse = spark.conf.get("spark.sql.warehouse.dir").stripSuffix("/")
+    val warehouse = LakehouseRoots.workRoot(spark).stripSuffix("/")
     val safeTable = tableName.replace(".", "_").replace(" ", "_")
     val txnTs = DateTimeFormatter
       .ofPattern("yyyy-MM-dd'T'HH-mm-ss.SSS'Z'")

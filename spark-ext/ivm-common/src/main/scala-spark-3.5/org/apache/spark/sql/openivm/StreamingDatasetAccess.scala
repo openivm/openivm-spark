@@ -62,6 +62,7 @@ object StreamingDatasetAccess {
   private def fabricLakehouseTablesRoot(spark: SparkSession): Option[Path] = {
     val explicit = Seq(
       spark.conf.getOption("spark.openivm.managedTablesRoot"),
+      org.openivm.spark.common.LakehouseRoots.home(spark).map(_ + "/Tables"),
       spark.conf.getOption("spark.sql.warehouse.dir")
     ).flatten
     val sqlConf    = spark.sessionState.conf.getAllConfs.values
