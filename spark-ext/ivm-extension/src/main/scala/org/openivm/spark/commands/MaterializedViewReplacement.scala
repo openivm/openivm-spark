@@ -731,8 +731,9 @@ private[spark] object MaterializedViewReplacement extends Logging {
           .filter(f => visible(f.name))
           .map(f => f.name -> f.dataType.catalogString) &&
         samePhysicalSources(spark, meta, analyzed) &&
-        // A view an earlier build recorded with another CREATE projection is rebuilt (#363).
-        RecordedProjection.rederived(spark, meta).isEmpty
+        // A view an earlier build recorded with another CREATE projection, or whose stored rows are not its
+        // definition's at the cut its last refresh recorded, is rebuilt (#363).
+        RecordedProjection.rederived(spark, meta).isEmpty && !ExactTextCdf.storedRowsChanged(spark, meta)
     } catch { case NonFatal(_) => false }
 
   /** The latest snapshot of the view's own Delta table when its columns, without their comments, changed after the

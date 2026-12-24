@@ -137,7 +137,10 @@ recomputes, with outcome `full_refresh_executed` and reason
 `cdf_rebaseline`. `INCREMENTAL STRICT` refuses before writing with
 `MATERIALIZED_VIEW_REQUIRES_RECOMPUTE`, and `SET REFRESH POLICY AUTO`,
 `SET REFRESH POLICY FULL` followed by `SET REFRESH POLICY INCREMENTAL STRICT`,
-or `DROP` and `CREATE` recovers it (#363). A Delta subscription rebuilds such
+a same-SQL `CREATE OR REPLACE MATERIALIZED VIEW`, or `DROP` and `CREATE`
+recovers it (#363). A same-SQL `CREATE OR REPLACE`, which dbt's
+`--full-refresh` issues, makes the same proof without writing and rebuilds a
+view that fails it under every policy. A Delta subscription rebuilds such
 rows under `AUTO` and refuses them otherwise, as rows it cannot prove. A view
 an earlier build created with a DECIMAL `AVG` derived in DOUBLE keeps that
 derivation in every refresh: `AUTO` and `INCREMENTAL` rebuild it once with
