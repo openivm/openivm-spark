@@ -176,7 +176,7 @@ object MvDryCompile {
       PublicOutputNames.plan(spark, userQueryText).fold(userQueryText)(_.physicalSql)
 
     val (qualNames, qualSchemas, compileSchemas, shortToQual) =
-      collectSourceSchemas(spark, queryText)
+      collectSourceSchemas(StatementSnapshots.analyzed(spark, queryText))
 
     // Same centralized VALIDATED binding the CREATE/REFRESH paths use, so the dry
     // classification resolves, validates, and compiles against the SQL-visible
@@ -191,8 +191,8 @@ object MvDryCompile {
       shortToQual,
       Map.empty
     )
-    val analyzed     = spark.sql(queryText).queryExecution.analyzed
-    val outputSchema = spark.sql(userQueryText).schema
+    val analyzed     = StatementSnapshots.analyzed(spark, queryText)
+    val outputSchema = StatementSnapshots.analyzed(spark, userQueryText).schema
     if (qualNames.isEmpty && FullSourceSnapshot.isConstant(analyzed))
       return DryCompileResult(
         name,
