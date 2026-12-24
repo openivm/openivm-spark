@@ -287,11 +287,16 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
         ) -> AttributeSet(outputs.map(_.toAttribute))
       case _ => throw new IllegalArgumentException("rank is consumed")
     }
-    // Each sort key's column in the view's output, when the view outputs it.
+    // Each sort key's column in the view's output, when the view outputs it. An analyzer may keep a computed key,
+    // such as struct(*), in the window rather than below it (Fabric's Spark does): that key names no column, and
+    // the columns before it still do.
     def names(ordering: Seq[SortOrder]): Seq[Option[String]] = {
       val attributes = ordering.collect { case SortOrder(a: Attribute, _, _, _) => a }
-      if (attributes.size != ordering.size) ordering.map(_ => None)
-      else exposed(branch, attributes)._1.map(columns => root.output.find(columns.contains).map(_.name))
+      val shown = exposed(branch, attributes)._1.map(columns => root.output.find(columns.contains).map(_.name)).iterator
+      ordering.map {
+        case SortOrder(_: Attribute, _, _, _) => shown.next()
+        case _                                => None
+      }
     }
     // A program can spell the same ordering differently, such as struct(*) as its fields, so a recorded prefix
     // is found by the columns it names.

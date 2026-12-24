@@ -5410,6 +5410,21 @@ case class CreateMaterializedViewCommand(
     val usesBackingDataTable =
       forceFull || isHavingViewIncremental || topKViewSuffix.nonEmpty || requiresPublicProjection ||
         requiresCasePreservingView || publicOutputs.nonEmpty
+    // REFRESH of a backed view runs this initial load (RestoredInitialLoadProperty), not the definition, and finds the
+    // ordinal's unique prefix there only by the columns recorded above.
+    if (usesBackingDataTable) {
+      val unrecorded = Incrementalization.unrecordedWindow(
+        analyzed,
+        refreshPolicy,
+        classification.refreshType,
+        propagation,
+        ordinaryCut = clocked.isEmpty && sourceOptions.isEmpty,
+        prefix = WindowPartitionKeys.provenPrefix(spark, tieMemo),
+        refreshed = Some(physicalInitialPlan)
+      )
+      if (unrecorded.nonEmpty)
+        throw Incrementalization.refusal(sqlIdent(name), refreshPolicy, unrecorded.head.code, unrecorded)
+    }
     val dataIdent: TableIdentifier =
       if (usesBackingDataTable) dataTableId(name) else name
     // A managed lakehouse catalog (Fabric) ignores the `LOCATION` clause and

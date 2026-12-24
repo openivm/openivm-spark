@@ -236,17 +236,11 @@ private[spark] object Incrementalization {
       ordinaryCut: Boolean,
       prefix: OrdinalSuffix.Prefix
   ): Seq[Finding] = {
-    val scoped = ordinaryCut && policy == RefreshPolicy.IncrementalStrict &&
-      refreshType == RefreshTypeCode.WindowPartition && propagation.requiresMvCdf &&
-      !propagation.requiresDmlInterception
+    val scoped = scopedWindowRefresh(policy, refreshType, propagation, ordinaryCut)
     val window = if (scoped) WindowPartitionKeys.unscopedWindow(analyzed, prefix) else None
-    window.toSeq.map { w =>
+    window.fold(unrecordedWindow(analyzed, policy, refreshType, propagation, ordinaryCut, prefix)) { w =>
       val calls = w.windowExpressions.flatMap(_.collect { case e: WindowExpression => e.windowFunction })
-      def named(f: Expression): String = f match {
-        case aggregate: AggregateExpression => aggregate.aggregateFunction.prettyName
-        case other                          => other.prettyName
-      }
-      val call = calls.headOption.fold("A window")(f => s"${named(f)}()")
+      val call  = windowCall(w)
       val supported =
         if (calls.nonEmpty && calls.forall(_.isInstanceOf[RowNumber]))
           "It renumbers rows over all rows only for a ROW_NUMBER() the view outputs as is, ordered by columns the " +
@@ -260,14 +254,67 @@ private[spark] object Incrementalization {
           "Over all rows, it keeps only a ROW_NUMBER() the view outputs as is, ordered by columns of type STRING, " +
             "INT, BIGINT, DATE or TIMESTAMP that it also outputs, and, beside one ranking, MIN, MAX, COUNT, SUM or " +
             "AVG output as is. Split the view in two: "
-      Finding(
-        OperatorCode,
-        s"$call over all rows sits in a view with a partitioned window, and INCREMENTAL STRICT refreshes such a " +
-          s"view by its changed window partitions. $supported" + "a materialized view with the partitioned window, " +
-          s"such as the latest row per key, and one that computes $call over all rows from it."
+      Seq(
+        Finding(
+          OperatorCode,
+          s"$call over all rows sits in a view with a partitioned window, and INCREMENTAL STRICT refreshes such a " +
+            s"view by its changed window partitions. $supported" + splitView(call)
+        )
       )
     }
   }
+
+  /** A window over all rows that CREATE takes out with the unique prefix of its ordering it proves, but that REFRESH
+    * can't take out of the plan it runs, `refreshed` (by default the definition), with the columns CREATE records for
+    * that prefix. REFRESH never proves the prefix again, so accepting such a view would leave it unable to refresh.
+    */
+  def unrecordedWindow(
+      analyzed: LogicalPlan,
+      policy: RefreshPolicy,
+      refreshType: Int,
+      propagation: ChangePropagation,
+      ordinaryCut: Boolean,
+      prefix: OrdinalSuffix.Prefix,
+      refreshed: Option[LogicalPlan] = None
+  ): Seq[Finding] =
+    (if (scopedWindowRefresh(policy, refreshType, propagation, ordinaryCut))
+       WindowPartitionKeys.unrecordedWindow(analyzed, prefix, refreshed)
+     else None).toSeq.map { case (w, columns) =>
+      val call  = windowCall(w)
+      val named = if (columns.isEmpty) "none" else columns.mkString(", ")
+      Finding(
+        OperatorCode,
+        s"$call over all rows sits in a view with a partitioned window, and INCREMENTAL STRICT refreshes such a " +
+          "view by its changed window partitions. The engine proves the start of its ORDER BY unique and leaves the " +
+          "sort keys after it out, but a refresh finds that start only by the output columns it names " +
+          s"($named), and can't in the query it runs. Order it by columns the view outputs, up to a key the engine " +
+          "proves unique, or split the view in two: " + splitView(call)
+      )
+    }
+
+  private def scopedWindowRefresh(
+      policy: RefreshPolicy,
+      refreshType: Int,
+      propagation: ChangePropagation,
+      ordinaryCut: Boolean
+  ): Boolean =
+    ordinaryCut && policy == RefreshPolicy.IncrementalStrict && refreshType == RefreshTypeCode.WindowPartition &&
+      propagation.requiresMvCdf && !propagation.requiresDmlInterception
+
+  private def windowCall(w: Window): String = {
+    def named(f: Expression): String = f match {
+      case aggregate: AggregateExpression => aggregate.aggregateFunction.prettyName
+      case other                          => other.prettyName
+    }
+    w.windowExpressions
+      .flatMap(_.collect { case e: WindowExpression => e.windowFunction })
+      .headOption
+      .fold("A window")(f => s"${named(f)}()")
+  }
+
+  private def splitView(call: String): String =
+    "a materialized view with the partitioned window, such as the latest row per key, and one that computes " +
+      s"$call over all rows from it."
 
   /** Clock calls outside WHERE, by function name, with where each sits. */
   private def clockPlaces(analyzed: LogicalPlan): Seq[(String, String)] =

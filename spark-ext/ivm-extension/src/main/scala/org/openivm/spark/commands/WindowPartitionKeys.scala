@@ -239,16 +239,35 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
   /** The columns of the unique prefix CREATE records for the refresh's global ordinal, when the ordinal needs one. */
   def ordinalPrefix(spark: SparkSession, analyzed: LogicalPlan, memo: UniqueKeys.Memo): Option[Seq[String]] =
+    recordedColumns(analyzed, provenPrefix(spark, memo))
+
+  private def recordedColumns(analyzed: LogicalPlan, proven: OrdinalSuffix.Prefix): Option[Seq[String]] =
     scala.util
       .Try {
         val query = WindowActiveKeys.decorrelateLookup(InlineCTE(alwaysInline = true)(analyzed), membership = true)
         OrdinalSuffix
-          .analyze(query, composite = true, scopedInputs = true, prefix = Some(provenPrefix(spark, memo)))
+          .analyze(query, composite = true, scopedInputs = true, prefix = Some(proven))
           .filter(_.uniquePrefix.isDefined)
           .map(_.order)
       }
       .toOption
       .flatten
+
+  /** A window over all rows that the prefix CREATE and EXPLAIN prove takes out of `analyzed`, but that the columns
+    * CREATE records for that prefix don't take out of `refreshed`, the plan REFRESH runs (by default the definition
+    * itself). REFRESH doesn't prove the prefix again, so CREATE must refuse such a view, with the recorded columns.
+    */
+  def unrecordedWindow(
+      analyzed: LogicalPlan,
+      proven: OrdinalSuffix.Prefix,
+      refreshed: Option[LogicalPlan] = None
+  ): Option[(Window, Seq[String])] =
+    proven match {
+      case _: OrdinalSuffix.Proven =>
+        val columns = recordedColumns(analyzed, proven).getOrElse(Nil)
+        unscopedWindow(refreshed.getOrElse(analyzed), OrdinalSuffix.Recorded(columns)).map(_ -> columns)
+      case _ => None
+    }
 
   /** The window over all rows that the STRICT change-feed refresh of a WINDOW_PARTITION view can't scope. With a
     * partitioned window, that refresh repairs the changed window partitions. Before it does, it takes out a
