@@ -48,6 +48,7 @@ import org.apache.spark.sql.types.{
   NumericType,
   StringType,
   StructType,
+  TimestampType,
   UserDefinedType
 }
 import org.apache.spark.storage.StorageLevel
@@ -57,6 +58,7 @@ import org.openivm.spark.optimizer.PrefixRangeMin
 
 import java.time.Instant
 import scala.collection.mutable
+import scala.util.control.NonFatal
 
 /** Trace signed changes up to a stored key, then push that domain back down the defining query.
   * A lookup can use a different key from its owner. In that case first find the matching
@@ -204,7 +206,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     case _                                => "window"
   }
 
-  final class Unproven(reason: String) extends IllegalArgumentException(s"INCREMENTAL STRICT: $reason")
+  final class Unproven(val reason: String) extends IllegalArgumentException(s"INCREMENTAL STRICT: $reason")
 
   val UnverifiedInputReason = "unverified_input_history"
 
@@ -510,7 +512,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       rawChanges: Map[String, () => DataFrame] = Map.empty,
       strictLookup: Boolean = false,
       profile: RefreshProfile = RefreshProfile.NoOp,
-      joinedOwner: Set[String] = Set.empty
+      joinedOwner: Set[String] = Set.empty,
+      dry: Boolean = false
   ) {
     val kind: String          = WindowPartitionKeys.kind(refreshType)
     private val groupedInput  = refreshType == RefreshTypeCode.GroupRecompute && cut.hasLogicalInputs
@@ -805,7 +808,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     }))
 
     lazy val extrema: Option[WindowExtrema] =
-      if (refreshType == RefreshTypeCode.WindowPartition) WindowExtrema.lift(spark, bound, singleSourceInput) else None
+      if (refreshType == RefreshTypeCode.WindowPartition)
+        WindowExtrema.lift(spark, bound, singleSourceInput, evaluate = !dry)
+      else None
 
     private lazy val root = extrema.fold(bound)(_.plan)
     private lazy val previous = {
@@ -821,6 +826,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     // Stage the bounded data once, with its own observable SQL execution. Keep
     // recoverable RDD lineage, but never inline both copies at each lookup fork.
     def stage(frame: DataFrame, name: String, forWrite: Boolean = false, forKeys: Boolean = false): Staged = {
+      // A dry run reads no rows: what it would stage stays an unread relation of the same columns.
+      if (dry) return Staged(unread(spark, frame.schema), 1L, singleWriter = false)
       val start     = System.nanoTime()
       val execution = frame.queryExecution
       SQLExecution.withNewExecutionId(execution, Some(name)) {
@@ -2366,7 +2373,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       val payload = if (singleContributor) values else values.filterNot(functionOf(_, peers))
       if (payload.isEmpty || input.maxRows.contains(0L)) return input
       val selected = share(input)
-      if (!selected.maxRows.contains(0L)) {
+      if (!dry && !selected.maxRows.contains(0L)) {
         val data           = rows(project(predicate.fold(selected)(Filter(_, selected)), peers ++ payload))
         val (keys, fields) = data.schema.fields.toSeq.splitAt(peers.size)
         val measure =
@@ -2453,7 +2460,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     ): LogicalPlan = {
       import org.apache.spark.sql.functions.{col, when}
       val selected = share(input)
-      if (selected.maxRows.contains(0L)) return selected
+      if (dry || selected.maxRows.contains(0L)) return selected
       val member  = AttributeReference("openivm_selected", BooleanType, nullable = false)()
       val marked  = Join(selected, owners.keys, ExistenceJoin(member), Some(owners.condition), JoinHint.NONE)
       val data    = rows(project(marked, groups ++ Seq(order, member)))
@@ -2886,7 +2893,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             else EqualNullSafe(keys.output(i), value): Expression
           }
           .reduce(And(_, _))
-        Some(d.copy(keys = keys) -> !(keys.maxRows.contains(0L) || rows(Filter(hit, keys)).isEmpty))
+        Some(d.copy(keys = keys) -> (dry || !(keys.maxRows.contains(0L) || rows(Filter(hit, keys)).isEmpty)))
       }
     }
 
@@ -3063,8 +3070,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
     private lazy val validateRoot: Unit = validate(root, root.outputSet)
 
+    // Whether ownerKeys has picked the owner columns its trace follows, which a refresh from a keyed feed can pick
+    // otherwise (see untraced).
+    var pickedOwners = false
+
     private def ownerKeys(leading: Option[String], emptyOrdinal: => Boolean): (Domain, Seq[String]) = {
       validateRoot
+      pickedOwners = true
       // A folded extremum looks constant within each partition. It changes
       // between versions, so it must never become part of the repair key.
       val labels = extrema.toSeq.flatMap(_.labels.keys).map(root.output).map(_.exprId).toSet
@@ -3246,7 +3258,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       }
       // ROW_NUMBER uses an Int. The input to DISTINCT is a projection/filter
       // of one pinned source, so its row count bounds the largest ordinal.
-      prove(rows(scope.numbered).count() <= Int.MaxValue, "Private ordinal can overflow")
+      if (!dry) prove(rows(scope.numbered).count() <= Int.MaxValue, "Private ordinal can overflow")
       val inputs = root.collect { case n if sources.containsKey(n) => n }.groupBy(n => sources.get(n))
       val images = inputs.values.toSeq.flatMap(ns => affected(ns.head, Seq(field(ns.head))))
       prove(images.nonEmpty, "Missing private ordinal input")
@@ -3524,6 +3536,60 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         }
       )
     )
+  }
+
+  private def unread(spark: SparkSession, schema: StructType): DataFrame =
+    StreamingDatasetAccess.fromInternalRows(spark, spark.sparkContext.emptyRDD[InternalRow], schema)
+
+  /** The inputs whose change the STRICT refresh of `definition` couldn't trace to the window partitions it repairs, with
+    * the refresh's reason. CREATE and EXPLAIN build the owner trace and the read a refresh builds, for a change to each
+    * input alone and then to every input together, so a refusal names a single input wherever one suffices. They read
+    * no rows: a change, and each set of keys a refresh would stage, is an unread relation of the same columns, and a
+    * key with no lookup row is taken to reach an owner. A check of the
+    * rows themselves, such as a tie between shared values, stays with the refresh. Unless `fixedOwners` says every
+    * refresh picks the window's owners as this trace does, only a refusal that doesn't depend on them counts.
+    */
+  def untraced(
+      spark: SparkSession,
+      definition: LogicalPlan,
+      refreshType: Int,
+      sources: Seq[String],
+      schemas: Map[String, StructType],
+      prefix: Seq[String],
+      fixedOwners: Boolean
+  ): Option[(Seq[String], String)] = {
+    val query = WindowActiveKeys.decorrelateLookup(InlineCTE(alwaysInline = true)(definition), membership = true)
+    val cut   = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, query)
+    val ordinal =
+      if (refreshType != RefreshTypeCode.WindowPartition) None
+      else
+        OrdinalSuffix.analyze(
+          query,
+          composite = true,
+          scopedInputs = true,
+          prefix = Some(OrdinalSuffix.Recorded(prefix))
+        )
+    val inputs = cut.sources.filter(_.tracked)
+    (inputs.map(Seq(_)) :+ inputs).distinct.iterator
+      .map { changed =>
+        val feeds = changed.map { source =>
+          val feed = source.schema
+            .add("_change_type", StringType)
+            .add("_commit_version", LongType)
+            .add("_commit_timestamp", TimestampType)
+          source.name -> unread(spark, feed)
+        }.toMap
+        try {
+          val planner = new Planner(spark, ordinal.fold(query)(_.unnumbered), cut, cut, feeds, refreshType, dry = true)
+          try {
+            planner.scoped(query.schema, leadingOwner(ordinal, None))
+            None
+          } catch {
+            case e: Unproven if fixedOwners || !planner.pickedOwners => Some(changed.map(_.name) -> e.reason)
+          }
+        } catch { case NonFatal(_) => None }
+      }
+      .collectFirst { case Some(found) => found }
   }
 
   def refresh(
