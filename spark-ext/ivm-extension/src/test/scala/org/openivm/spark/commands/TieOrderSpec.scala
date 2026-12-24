@@ -212,6 +212,12 @@ class TieOrderSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
     ) should contain(Set("k"))
     keyed("SELECT * FROM (SELECT k, MAX(t) AS t FROM tie_src GROUP BY k) a CROSS JOIN tie_wide") shouldBe empty
     keyed("SELECT * FROM VALUES ('a', 1), ('b', 1) AS l(c, n)") shouldBe Seq(Set("c"))
+    // Unique only in pairs, each of which a cross join keeps beside the other side's key.
+    val pairs = "VALUES ('a', 'x', 1), ('a', 'y', 2), ('b', 'x', 2) AS l(c, d, n)"
+    keyed(s"SELECT * FROM $pairs").map(_.size).distinct shouldBe Seq(2)
+    keyed(s"SELECT * FROM $pairs CROSS JOIN (SELECT EXPLODE(SEQUENCE(1, 3)) AS e)") should
+      contain allOf (Set("c", "d", "e"), Set("c", "n", "e"), Set("d", "n", "e"))
+    keyed("SELECT * FROM VALUES ('a', 'x'), ('a', 'x') AS l(c, d)") shouldBe empty
   }
 
   it("keeps a CTE's keys at its references when the definition is too large to inline (#371)") {

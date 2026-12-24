@@ -568,7 +568,9 @@ The engine proves these keys:
   such as a date spine over `MIN` and `MAX` of its source, when the step adds
   whole units of one field (an integer, `INTERVAL 1 DAY`, `INTERVAL 1 MONTH`),
   and the position of `POSEXPLODE`;
-- a column of a `VALUES` list that never repeats;
+- the fewest columns of a `VALUES` list on which no two of its rows are equal,
+  such as `(family, variant)` of a list of kinds where each repeats alone,
+  and all of its columns when no row repeats;
 - a CTE's keys at each of its references, also in a definition too large to
   inline ([#371](https://github.com/openivm/openivm-spark/issues/371));
 - the same keys of an upstream materialized view's definition, including one

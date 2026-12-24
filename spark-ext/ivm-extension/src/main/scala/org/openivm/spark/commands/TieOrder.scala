@@ -675,8 +675,9 @@ private[commands] final class UniqueKeys(
           key.toSeq.collect { case a: Attribute => a }
       }
 
-  // The shortest key of `plan` that is all columns.
-  private def attributeKey(plan: LogicalPlan): Option[Seq[Attribute]] = attributeKeys(plan).sortBy(_.size).headOption
+  // The shortest keys of `plan` that are all columns.
+  private def attributeKeys(plan: LogicalPlan, limit: Int): Seq[Seq[Attribute]] =
+    attributeKeys(plan).sortBy(_.size).take(limit)
 
   private def single(plan: LogicalPlan): Boolean = Try(plan.maxRows).toOption.flatten.exists(_ <= 1)
 
@@ -704,10 +705,11 @@ private[commands] final class UniqueKeys(
         case RightOuter | _: InnerLike => unique(join.left, leftColumns)
         case _                         => single(join.left)
       }
-      val both = (attributeKey(join.left), attributeKey(join.right)) match {
-        case (Some(l), Some(r)) => Seq(l ++ r)
-        case _                  => Nil
-      }
+      // A key of each side, of any that are shortest, which a window's order may name only one of.
+      val both = for {
+        l <- attributeKeys(join.left, MaxPairedKeys)
+        r <- attributeKeys(join.right, MaxPairedKeys)
+      } yield l ++ r
       (if (left) attributeKeys(join.left) else Nil) ++ (if (right) attributeKeys(join.right) else Nil) ++ both
     case _ => Nil
   }
@@ -897,17 +899,25 @@ private[commands] final class UniqueKeys(
   private def constant(e: Expression): Boolean =
     e.foldable && e.deterministic && !e.exists(MvDeterminism.isTimeDependent)
 
-  // Columns whose values a VALUES list never repeats.
-  private def localKeys(local: LocalRelation): Seq[Seq[Attribute]] =
-    if (local.data.size < 2) Nil
-    else
-      local.output.zipWithIndex.collect {
-        case (a, i) if comparable(a.dataType) && {
-              val column = local.data.map(row => copied(row.get(i, a.dataType)))
-              column.distinct.size == column.size
-            } =>
-          Seq(a)
-      }
+  // The smallest sets of columns on which a VALUES list repeats no row. The list is all of its rows, so a key of them
+  // holds. Sets of up to three columns are tried, and all columns; of a wide list, only single columns and all of them.
+  private def localKeys(local: LocalRelation): Seq[Seq[Attribute]] = {
+    val columns = local.output.zipWithIndex.filter { case (a, _) => comparable(a.dataType) }
+    if (local.data.size < 2 || columns.isEmpty) Nil
+    else {
+      val rows                  = local.data.map(row => columns.map { case (a, i) => copied(row.get(i, a.dataType)) })
+      def unique(set: Seq[Int]) = rows.map(row => set.map(row)).distinct.size == rows.size
+      val small                 = if (columns.size <= MaxLocalKeyColumns) 1 to math.min(3, columns.size) else Seq(1)
+      val widths                = (small :+ columns.size).distinct
+      widths
+        .foldLeft(Seq.empty[Seq[Int]]) { (found, width) =>
+          found ++ columns.indices
+            .combinations(width)
+            .filter(set => !found.exists(_.forall(set.contains)) && unique(set))
+        }
+        .map(_.map(i => columns(i)._1))
+    }
+  }
 
   /** A generator over at most one row is unique on what keeps its rows apart: POSEXPLODE's position, and the element
     * of a SEQUENCE whose step moves in one unit, or of a constant array without repeats.
@@ -994,6 +1004,10 @@ private[commands] object UniqueKeys {
   // Combinations of branch keys a UNION ALL is checked for, and how deep a column's constants are traced.
   private val MaxUnionKeys  = 16
   private val MaxValueDepth = 64
+  // A VALUES list this wide is searched for keys of one column or all of them only.
+  private val MaxLocalKeyColumns = 16
+  // The keys of each side a join pairs into its own.
+  private val MaxPairedKeys = 4
 
   /** Tags the aggregate that only marks a proven key of its input (see `withKeys`). */
   val Marker: TreeNodeTag[Unit] = TreeNodeTag[Unit]("openivm.uniqueKeys.marker")

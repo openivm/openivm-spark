@@ -503,10 +503,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     private val sources       = new java.util.IdentityHashMap[LogicalPlan, String]()
     private val reducedGroups = new java.util.IdentityHashMap[LogicalPlan, Aggregate]()
     // A REPARTITION, COALESCE or REBALANCE hint only redistributes the rows below it, so the refresh traces and reads
-    // the plan without it.
+    // the plan without it. An inner join on no condition, as a restored program can spell a cross join, is one.
     private val query = definition.transformUp {
       case r: RepartitionOperation => r.child
       case r: RebalancePartitions  => r.child
+      case j @ Join(_, _, Inner, condition, _) if condition.forall(_ == Literal.TrueLiteral) =>
+        j.copy(joinType = Cross, condition = None)
     }
     private val bound =
       cut.bind(spark, query, (leaf, s) => sources.put(leaf, s.name), pinSmallInputs = true).transformUp {
@@ -955,7 +957,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       }
       node.children.foreach { child =>
         val used = node match {
-          case _: Project | _: Aggregate              => node.references
+          // A projection reads only what its needed columns are computed from.
+          case p: Project =>
+            AttributeSet(p.projectList.filter(e => needed.contains(e.toAttribute)).flatMap(_.references))
+          case _: Aggregate                           => node.references
           case _: Filter | _: SubqueryAlias | _: Sort => needed ++ node.references
           case _                                      => child.outputSet
         }
@@ -2101,6 +2106,17 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
                   if (changedInput(right)) Some(project(LocalRelation(left.output), terms)) else None
                 }
             }
+          // A cross join pairs each row on its right with every row on its left, so any change to the left's rows, even
+          // to how many there are, reaches every owner on the right. Only an image of the columns read above the join
+          // that nets to no change reaches none.
+          case j @ Join(left, right, Cross, None, _) if terms.forall(_.references.subsetOf(right.outputSet)) =>
+            val reached = changedInput(left) &&
+              boundary(left, left.output.filter(required.get(j).contains)).forall(!_.maxRows.contains(0L))
+            if (reached) Some(allOwners(right, terms))
+            else
+              affected(right, terms).orElse {
+                if (changedInput(left)) Some(project(LocalRelation(right.output), terms)) else None
+              }
           case u: Union =>
             val arms = u.children.flatMap(c => affected(c, terms.map(through(_, u.output, c.output))))
             arms.headOption.map(first => if (arms.size == 1) first else Union(arms))
@@ -2484,9 +2500,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               d.restrict(sharedSnapshot(g, old))
             }
           case j @ Join(left, right, Cross, None, _) =>
-            val owners = d.terms.indices.filter(i => d.terms(i).references.subsetOf(left.outputSet))
+            def keys(side: LogicalPlan) = d.terms.indices.filter(i => d.terms(i).references.subsetOf(side.outputSet))
+            val onLeft                  = keys(left).nonEmpty
+            val owners                  = if (onLeft) keys(left) else keys(right)
             prove(owners.nonEmpty, "A grid requires a key on the varying side")
-            def grid(domain: Domain) = j.copy(left = read(left, domain, old), right = sharedSnapshot(right, old))
+            def grid(domain: Domain) =
+              if (onLeft) j.copy(left = read(left, domain, old), right = sharedSnapshot(right, old))
+              else j.copy(left = sharedSnapshot(left, old), right = read(right, domain, old))
             if (owners.size == d.terms.size) grid(d) else d.restrict(grid(d.subset(owners)))
           case u: Union => u.withNewChildren(u.children.map(c => throughChild(c, c.output, allowPeers)))
           case w: Window =>
