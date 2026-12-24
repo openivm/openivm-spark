@@ -188,7 +188,10 @@ abstract class ClockWindowScenarios(slug: String, p: String) extends IvmParitySp
         .get
     val bounded = (0 until window.get("bounds").size()).map(i => window.get("bounds").get(i).get("input").asText())
     bounded.map(_.split('.').last).toSet shouldBe Set(events, deletes)
-    window.get("lookups").get(0).get("input").asText().split('.').last shouldBe horizon
+    // The horizon reaches the result only through the resource types of bounded events.
+    window.get("lookups").size() shouldBe 0
+    window.get("probes").get(0).get("input").asText().split('.').last shouldBe horizon
+    window.get("probes").get(0).get("keys").get(0).asText() shouldBe "resource_type"
     assertMvCorrect(view, frozen(query, T0))
 
     check(view, query, hours(3), refresh(view, hours(3)))
