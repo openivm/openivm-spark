@@ -12,9 +12,8 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
   * INCREMENTAL STRICT refuses before any write and names remedies that work (#363). A same-SQL CREATE OR REPLACE,
   * as dbt's --full-refresh issues, makes the same proof without writing: it rebuilds such a view under every policy
   * and keeps one whose rows hold. A Delta subscription rebuilds such rows under AUTO and refuses them otherwise, as
-  * rows it cannot prove. Rows the compiler types differently from Spark, as a DECIMAL product with a constant (#353),
-  * fail the proof again on each first refresh of a new session: AUTO recomputes them then, not on every refresh, and
-  * INCREMENTAL STRICT refuses.
+  * rows it cannot prove. DECIMAL products keep Spark's type (#353), so a new session proves them and refreshes
+  * incrementally, and products an earlier build rounded recompute once, as the sums do.
   */
 class StoredRowsChangedCdfSpec extends IvmParitySpecBase("stored-rows-changed") with CdfMode {
 
@@ -188,7 +187,7 @@ class StoredRowsChangedCdfSpec extends IvmParitySpecBase("stored-rows-changed") 
     assertMvCorrect(auto, sums(src))
   }
 
-  it("recomputes a projection whose stored DECIMAL products differ from Spark's once a session, not every refresh") {
+  it("keeps DECIMAL products exact across sessions, and recomputes once products an earlier build rounded") {
     val src            = "srcp_src"
     val (auto, strict) = ("srcp_auto", "srcp_strict")
     val query          = s"SELECT id, name, x * -1 AS m FROM $src"
@@ -196,23 +195,42 @@ class StoredRowsChangedCdfSpec extends IvmParitySpecBase("stored-rows-changed") 
     sql(s"INSERT INTO $src VALUES (1, 'a', 0.123456789012345678), (2, 'b', 1234567890123456789.123456789012345678)")
     create(auto, "AUTO", query)
     create(strict, "INCREMENTAL STRICT", query)
-    sql(s"INSERT INTO $src VALUES (3, 'c', 0.987654321098765432)")
-    Seq(auto, strict).foreach(view => refresh(view)._1 shouldBe "incremental_executed")
-
-    // A new session proves the stored rows again. A commit the view records as its own changes the version it proves.
-    Seq(auto, strict).foreach { view =>
-      sql(s"ALTER TABLE delta.`${meta(view).location}` SET TBLPROPERTIES ('openivm.test.session' = '2')")
+    // A commit the view records as its own changes the version a new session proves.
+    def newSession(n: Int): Unit = Seq(auto, strict).foreach { view =>
+      sql(s"ALTER TABLE delta.`${meta(view).location}` SET TBLPROPERTIES ('openivm.test.session' = '$n')")
       acknowledge(view)
     }
+    def incremental(): Unit = Seq(auto, strict).foreach { view =>
+      withClue(s"$view: ") {
+        refresh(view)._1 shouldBe "incremental_executed"
+        assertMvCorrect(view, query)
+      }
+    }
+    sql(s"INSERT INTO $src VALUES (3, 'c', 0.987654321098765432)")
+    incremental()
+
+    // The products keep Spark's type (#353), so the stored rows hold in a new session.
+    newSession(2)
     sql(s"INSERT INTO $src VALUES (4, 'd', 0.5)")
+    incremental()
+
+    // Products an earlier build rounded to 6 places fail the proof once.
+    Seq(auto, strict).foreach { view =>
+      CommandLocalState.withDmlBypass {
+        sql(s"UPDATE delta.`${meta(view).location}` SET m = CAST(ROUND(m, 6) AS DECIMAL(38,16))").collect()
+      }
+      acknowledge(view)
+    }
+    sql(s"INSERT INTO $src VALUES (5, 'e', 0.25)")
     refresh(auto) shouldBe ("full_refresh_executed" -> "cdf_rebaseline")
     intercept[AnalysisException](refresh(strict)).getMessage should include(RecordedProjection.ErrorClass)
     sql(s"ALTER MATERIALIZED VIEW $strict SET REFRESH POLICY AUTO")
     refresh(strict) shouldBe ("full_refresh_executed" -> "cdf_rebaseline")
     sql(s"ALTER MATERIALIZED VIEW $strict SET REFRESH POLICY INCREMENTAL STRICT")
-    sql(s"INSERT INTO $src VALUES (5, 'e', 0.25)")
-    Seq(auto, strict).foreach(view => refresh(view)._1 shouldBe "incremental_executed")
+    Seq(auto, strict).foreach(assertMvCorrect(_, query))
+
+    newSession(3)
     sql(s"DELETE FROM $src WHERE id = 1")
-    Seq(auto, strict).foreach(view => refresh(view)._1 shouldBe "incremental_executed")
+    incremental()
   }
 }
