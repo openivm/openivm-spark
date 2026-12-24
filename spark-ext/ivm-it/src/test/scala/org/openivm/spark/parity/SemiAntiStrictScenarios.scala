@@ -6,7 +6,7 @@ import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshTypeCode}
 import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParityMode, IvmParitySpecBase}
 
 /** INCREMENTAL STRICT views with semi- and anti-joins, maintained as joins to their subqueries' distinct keys. Each
-  * view reads Delta tables through STRICT materialized views, as the monitoring models do.
+  * view reads Delta tables through STRICT materialized views, as views over Delta sources commonly do.
   */
 abstract class SemiAntiStrictScenarios(slug: String) extends IvmParitySpecBase(slug) {
   self: IvmParityMode =>
