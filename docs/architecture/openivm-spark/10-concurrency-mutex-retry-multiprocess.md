@@ -450,7 +450,10 @@ view's definition, as STRICT's check of an upstream view's keys does, reads it t
 
 Writes outside a command's own view are made only when needed and never keep a store open. Pruning another
 source's staging and deleting tombstoned locations happen only in a JVM that holds that source's store. The
-CREATE publication ledger is opened for each write and closed again.
+CREATE publication ledger is opened for each write and closed again. So are the refresh profile and the refresh SQL
+log, which every application on a shared root writes: their writes are best-effort, so one that cannot open the store
+in time logs a warning instead of failing the command, and SHOW, query-log export and VERIFY read them from read-only
+snapshots.
 
 A read-write open of a store another process holds waits up to two seconds, then fails with
 `OpenIvmStateLockedException`. Its message starts with `[OPENIVM_STATE_LOCKED]`, it names the view (or the
