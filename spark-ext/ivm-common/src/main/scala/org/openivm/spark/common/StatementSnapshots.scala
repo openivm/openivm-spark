@@ -1,0 +1,66 @@
+package org.openivm.spark.common
+
+import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
+
+import scala.collection.mutable
+
+/** One look for new commits of each Delta table per statement.
+  *
+  * Reading a table's latest snapshot lists its `_delta_log`, a remote round trip on object storage. A statement reads
+  * each input many times: to classify the definition, measure its clock window, bind its reads and check identities.
+  * While a statement runs on this thread, [[latest]] lists a table's log only when no snapshot of it has been loaded
+  * since the statement began or last took a lock, whether by an earlier read, an analysis or a commit, and otherwise
+  * returns that snapshot. A lock serializes the statement with the writers it excludes, so a snapshot loaded before
+  * the lock never stands in for one after it. Outside a statement every read lists.
+  */
+object StatementSnapshots {
+  private final class Scope(var since: Long) {
+    val plans = mutable.ArrayBuffer.empty[(SparkSession, String, LogicalPlan)]
+  }
+
+  private val scope = new ThreadLocal[Scope]
+
+  /** Runs `body` as one statement, or as part of the statement this thread is already running. */
+  def apply[T](body: => T): T =
+    if (scope.get != null) body
+    else {
+      scope.set(new Scope(System.currentTimeMillis()))
+      try body
+      finally scope.remove()
+    }
+
+  /** Marks a lock just taken: the reads that follow look for commits again, even one that a read in the same
+    * millisecond, before the lock, missed.
+    */
+  def locked(): Unit = Option(scope.get).foreach { current =>
+    current.since = System.currentTimeMillis() + 1L
+    current.plans.clear()
+  }
+
+  /** `log`'s latest snapshot, as the running statement sees it. */
+  def latest(log: DeltaLog): Snapshot = {
+    val snapshot =
+      Option(scope.get).fold(log.update())(current => log.update(checkIfUpdatedSinceTs = Some(current.since)))
+    afterReadForTesting(log)
+    snapshot
+  }
+
+  /** Called with each log [[latest]] read, after the read. Tests stage a concurrent writer there, at the point where a
+    * statement has looked at a table whether or not that look listed its log.
+    */
+  @volatile private[spark] var afterReadForTesting: DeltaLog => Unit = (_: DeltaLog) => ()
+
+  /** `sql` as `spark` analyzes it. Each analysis resolves every Delta input again, which lists its log, so a statement
+    * analyzes one text once in a session until it takes a lock.
+    */
+  def analyzed(spark: SparkSession, sql: String): LogicalPlan =
+    Option(scope.get).fold(spark.sql(sql).queryExecution.analyzed) { current =>
+      current.plans.collectFirst { case (session, text, plan) if (session eq spark) && text == sql => plan }.getOrElse {
+        val plan = spark.sql(sql).queryExecution.analyzed
+        current.plans += ((spark, sql, plan))
+        plan
+      }
+    }
+}

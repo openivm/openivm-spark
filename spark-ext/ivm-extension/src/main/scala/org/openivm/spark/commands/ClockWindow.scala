@@ -25,7 +25,8 @@ import org.openivm.spark.common.{
   FeatureGate,
   MvCatalog,
   MvMetadata,
-  RefreshTypeCode
+  RefreshTypeCode,
+  StatementSnapshots
 }
 
 import java.time.Instant
@@ -684,7 +685,7 @@ private[commands] object ClockWindow extends PredicateHelper {
 
   /** The bytes of `input`'s current Delta snapshot. */
   def bytes(spark: SparkSession, input: String): Option[Long] =
-    Try(DeltaTableVersion.deltaLogOption(spark, input).map(_.update().sizeInBytes)).toOption.flatten
+    Try(DeltaTableVersion.deltaLogOption(spark, input).map(StatementSnapshots.latest(_).sizeInBytes)).toOption.flatten
 
   /** The lookup limit of a view with `properties`: its [[LookupLimitProperty]] when set, else the session's. */
   def lookupLimit(spark: SparkSession, properties: Map[String, String]): Long =

@@ -252,19 +252,31 @@ object CdfChangePropagation {
    * the table cannot be resolved (caller handles that as a "missing source"
    * upstream).
    */
-  def tableHasCdf(spark: SparkSession, name: String): Boolean = {
-    val plan =
-      try spark.table(name).queryExecution.analyzed
-      catch { case _: AnalysisException => return false }
-    // Only the persisted row-local MV projection contract allows CDF through a
-    // VIEW. Other views may filter/join rows and cannot expose the backing feed.
-    if (plan.exists(_.isInstanceOf[View]) && MvProjectionSource.projection(plan).isEmpty)
-      return false
-    DeltaTableVersion.deltaLogFromPlan(plan).exists(logHasCdf)
-  }
+  def tableHasCdf(spark: SparkSession, name: String): Boolean =
+    DeltaTableVersion.catalogTable(spark, name).filter(_.provider.exists(_.equalsIgnoreCase("delta"))) match {
+      // A Delta table of the session catalog needs no analysis, which would list its log once more.
+      case Some(table) =>
+        scala.util
+          .Try(org.apache.spark.sql.delta.DeltaLog.forTable(spark, table))
+          .toOption
+          .exists(log => log.tableExists && logHasCdf(log))
+      case None =>
+        val plan =
+          try spark.table(name).queryExecution.analyzed
+          catch { case _: AnalysisException => return false }
+        // Only the persisted row-local MV projection contract allows CDF through a
+        // VIEW. Other views may filter/join rows and cannot expose the backing feed.
+        if (plan.exists(_.isInstanceOf[View]) && MvProjectionSource.projection(plan).isEmpty) false
+        else DeltaTableVersion.deltaLogFromPlan(plan).exists(logHasCdf)
+    }
 
   private[spark] def logHasCdf(log: org.apache.spark.sql.delta.DeltaLog): Boolean =
-    log.update().metadata.configuration.get("delta.enableChangeDataFeed").exists(_.trim.equalsIgnoreCase("true"))
+    StatementSnapshots
+      .latest(log)
+      .metadata
+      .configuration
+      .get("delta.enableChangeDataFeed")
+      .exists(_.trim.equalsIgnoreCase("true"))
 
   /** Current Delta `version` of `name`, or `None` if the table cannot be loaded as Delta. */
   def tableLatestVersion(spark: SparkSession, name: String): Option[Long] =

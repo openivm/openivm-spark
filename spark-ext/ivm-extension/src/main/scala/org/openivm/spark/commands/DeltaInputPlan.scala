@@ -164,7 +164,7 @@ object DeltaInputPlan {
     val sources = node.putArray("sources")
     val entries = inputs.toVector.sortBy(s => (s.name, s.role, s.path)).map { input =>
       val entry    = sources.addObject()
-      val snapshot = DeltaLog.forTable(spark, new Path(input.path)).update()
+      val snapshot = StatementSnapshots.latest(DeltaLog.forTable(spark, new Path(input.path)))
       require(
         snapshot.metadata.id == input.tableId && input.version >= 0 && snapshot.version >= input.version,
         s"Delta input ${input.name} changed physical identity"

@@ -333,7 +333,7 @@ object DeltaSourceChanges {
       case _     => throw new IllegalArgumentException(s"Unknown Delta replay mode '$mode'")
     }
     // The table ID can change in the interval, at a whole-table replacement. It is checked against the end below.
-    val live = log.update()
+    val live = StatementSnapshots.latest(log)
     require(
       tableId.nonEmpty && live.version >= end,
       s"Delta table $tableId at ${log.dataPath} no longer contains version $end"
@@ -534,7 +534,7 @@ object DeltaSourceChanges {
   }
 
   private def checkIdentity(log: DeltaLog, tableId: String, end: Long): Snapshot = {
-    val live = log.update()
+    val live = StatementSnapshots.latest(log)
     require(
       tableId.nonEmpty && live.metadata.id == tableId && live.version >= end,
       s"Delta table $tableId at ${log.dataPath} no longer contains version $end"

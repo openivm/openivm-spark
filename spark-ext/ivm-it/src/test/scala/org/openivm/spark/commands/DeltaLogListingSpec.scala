@@ -1,0 +1,124 @@
+package org.openivm.spark.commands
+
+import org.apache.hadoop.fs.Path
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations}
+import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshTypeCode, StatementSnapshots}
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+import java.time.{Instant, ZoneOffset}
+import java.time.format.DateTimeFormatter
+
+/** A statement looks for new commits of each Delta input once before it takes its locks and once after, not once per
+  * step that reads the input. Each look lists the input's `_delta_log`, which [[DeltaLogListings]] counts.
+  */
+class DeltaLogListingSpec extends IvmParitySpecBase("delta-log-listing") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] = Map(
+    FeatureGate.StateSyncAsyncEnabledKey                 -> "false",
+    FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey -> "dll_landing",
+    "spark.sql.session.timeZone"                         -> "UTC"
+  ) ++ DeltaLogListings.SparkConf
+
+  private val Inputs    = (0 until 4).map(i => s"dll_t$i")
+  private val Tables    = Inputs :+ "dll_dim"
+  private val T0        = Instant.parse("2026-03-05T10:30:00Z")
+  private val timestamp = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSSSSS").withZone(ZoneOffset.UTC)
+
+  // A staging view over many feeds: inputs whose change commits the view skips, bounded by the clock, combined with UNION ALL and
+  // joined to a dimension by key.
+  private val rows: String = {
+    val branches = Inputs.map { input =>
+      s"""SELECT '$input' AS feed_name, s.id, TRY_CAST(s.logged_at AS TIMESTAMP) AS event_time
+         |FROM dll_landing.$input AS s
+         |WHERE s.ingested_at >= DATE_TRUNC('HOUR', current_timestamp()) - INTERVAL 48 HOURS""".stripMargin
+    }
+    s"""WITH source_rows AS (
+       |${branches.mkString("\nUNION ALL\n")}
+       |)
+       |SELECT r.feed_name, r.id, r.event_time,
+       |  CASE WHEN d.feed_name IS NULL THEN 'unmatched' ELSE 'staged' END AS outcome
+       |FROM source_rows AS r
+       |LEFT JOIN dll_dim AS d ON r.feed_name = d.feed_name
+       |WHERE r.event_time >= DATE_TRUNC('HOUR', current_timestamp()) - INTERVAL 24 HOURS""".stripMargin
+  }
+
+  private def frozen(at: Instant): String =
+    rows.replaceAll("(?i)current_timestamp\\(\\)", s"TIMESTAMP '${timestamp.format(at)}'")
+
+  private lazy val seeded: Unit = {
+    spark.sql("CREATE DATABASE IF NOT EXISTS dll_landing")
+    sql("CREATE TABLE dll_dim (feed_name STRING) USING DELTA")
+    sql("INSERT INTO dll_dim VALUES ('dll_t0'), ('dll_t2')")
+    Inputs.foreach { input =>
+      sql(
+        s"CREATE TABLE dll_landing.$input (id STRING, logged_at STRING, ingested_at TIMESTAMP) USING DELTA"
+      )
+      sql(s"INSERT INTO dll_landing.$input VALUES ('a', '2026-03-05 09:00:00', TIMESTAMP '2026-03-05 09:10:00')")
+      sql(s"INSERT INTO dll_landing.$input VALUES ('b', '2026-03-04 20:00:00', TIMESTAMP '2026-03-04 20:10:00')")
+    }
+  }
+
+  /** How many times `statement` listed each input's and the dimension's log. */
+  private def listings(statement: => Unit): Seq[Int] = {
+    val (_, counts) = DeltaLogListings.counted(statement)
+    Tables.map(counts.getOrElse(_, 0))
+  }
+
+  private def create(view: String): Unit =
+    EvaluationClock.withFixedClock(T0) {
+      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $rows").collect()
+    }
+
+  it("lists each input's log once when EXPLAIN CREATE classifies a view over many inputs") {
+    seeded
+    listings {
+      EvaluationClock.withFixedClock(T0) {
+        sql(s"EXPLAIN CREATE MATERIALIZED VIEW dll_plan REFRESH POLICY INCREMENTAL STRICT AS $rows").collect()
+      }
+    } shouldBe Seq.fill(Tables.size)(1)
+  }
+
+  it("lists each input's log once before CREATE takes its locks and once after") {
+    seeded
+    listings(create("dll_rows")) shouldBe Seq.fill(Tables.size)(2)
+    MvCatalog
+      .lookup(spark, TableIdentifier("dll_rows"))
+      .get
+      .refreshTypeName shouldBe RefreshTypeCode.ClockWindowRecomputeName
+    assertMvCorrect("dll_rows", frozen(T0))
+  }
+
+  it("lists each input's log once per refresh, and once more to read its new commits") {
+    seeded
+    create("dll_refreshed")
+    Inputs.foreach { input =>
+      sql(s"INSERT INTO dll_landing.$input VALUES ('c', '2026-03-05 11:00:00', TIMESTAMP '2026-03-05 11:05:00')")
+    }
+    val later = T0.plusSeconds(3600L)
+    listings {
+      EvaluationClock.withFixedClock(later)(sql("REFRESH MATERIALIZED VIEW dll_refreshed").collect())
+    } shouldBe Seq.fill(Inputs.size)(2) :+ 1
+    assertMvCorrect("dll_refreshed", frozen(later))
+    listings {
+      EvaluationClock.withFixedClock(later)(sql("REFRESH MATERIALIZED VIEW dll_refreshed").collect())
+    } shouldBe Seq.fill(Tables.size)(1)
+  }
+
+  it("looks for commits again once a statement takes a lock") {
+    seeded
+    val path =
+      new Path(spark.sessionState.catalog.getTableMetadata(TableIdentifier("dll_t3", Some("dll_landing"))).location)
+    val log = DeltaLog.forTable(spark, path)
+    // A log opened with other options is another instance, so its commit reaches `log` only through the log, as one
+    // from another driver does.
+    val writer = DeltaLog.forTable(spark, path, Map("fs.openivm.listing.writer" -> "other"))
+    val start  = log.update().version
+    StatementSnapshots {
+      StatementSnapshots.latest(log).version shouldBe start
+      writer.startTransaction(None, None).commit(Nil, DeltaOperations.ManualUpdate)
+      StatementSnapshots.latest(log).version shouldBe start
+      StatementSnapshots.locked()
+      StatementSnapshots.latest(log).version shouldBe start + 1
+    }
+  }
+}
