@@ -461,6 +461,62 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
     } finally spark.stop()
   }
 
+  it should "write out the DECIMAL widening Spark adds where its type rounds or can't hold an operand" in {
+    val spark = SparkSession.builder().master("local[1]").appName("DecimalWideningCastSpec").getOrCreate()
+    try {
+      spark.conf.set("spark.sql.ansi.enabled", "false")
+      def decimal(text: String) = new java.math.BigDecimal(text)
+      val rows = Seq(
+        Row(1, decimal("0.000000000000000000000000000001"), decimal("0.5"), 0),
+        Row(2, decimal("1.000000000000000000000000000001"), decimal("0.25"), 1),
+        Row(3, decimal("12345678.999999999999999999999999999999"), null, 12345679),
+        Row(4, null, decimal("0.99"), 2147483647)
+      )
+      spark
+        .createDataFrame(
+          spark.sparkContext.parallelize(rows, 1),
+          StructType.fromDDL("id INT, w DECIMAL(38,30), v DECIMAL(38,38), i INT")
+        )
+        .createOrReplaceTempView("dw_src")
+      val queries = Seq(
+        "SELECT id FROM dw_src WHERE w > i OR w IN (0, 1) OR v < i",
+        "SELECT id, w AS c FROM dw_src UNION ALL SELECT id, i AS c FROM dw_src",
+        "SELECT id FROM dw_src WHERE w > 0"
+      )
+      def prepared(query: String): String = {
+        val bridge = SparkExpressionPrepass.prepare(
+          query,
+          caseSensitive = false,
+          analyzedPlan = Some(spark.sql(query).queryExecution.analyzed)
+        )
+        bridge.markers.restore(bridge.sql)
+      }
+      queries.foreach { query =>
+        withClue(s"$query: ") {
+          val actual   = spark.sql(prepared(query))
+          val expected = spark.sql(query)
+          actual.schema.map(_.dataType) shouldBe expected.schema.map(_.dataType)
+          actual.collect().map(_.toString).sorted shouldBe expected.collect().map(_.toString).sorted
+        }
+      }
+      // Spark 4 rounds `w` to DECIMAL(38,28) to keep the INT's digits; Spark 3.5 keeps DECIMAL(38,30), where the INT
+      // overflows.
+      if (spark.version.startsWith("4.")) {
+        prepared(queries.head) should include(
+          "CAST(w AS DECIMAL(38,28)) > CAST(CAST(i AS DECIMAL(10,0)) AS DECIMAL(38,28))"
+        )
+        prepared(queries(1)) shouldBe
+          "SELECT id, CAST(w AS DECIMAL(38,28)) AS c FROM dw_src UNION ALL SELECT id, CAST(i AS DECIMAL(38,28)) AS c " +
+          "FROM dw_src"
+      } else {
+        prepared(queries.head) should include("w > CAST(CAST(i AS DECIMAL(10,0)) AS DECIMAL(38,30))")
+        prepared(queries(1)) shouldBe
+          "SELECT id, w AS c FROM dw_src UNION ALL SELECT id, CAST(i AS DECIMAL(38,30)) AS c FROM dw_src"
+      }
+      prepared(queries(2)) shouldBe queries(2)
+    } finally spark.stop()
+  }
+
   "Spark expression prepass" should "produce Spark-parseable SQL with pinned sources" in {
     val query    = "SELECT lower(d.label) FROM dim VERSION AS OF 1 d JOIN fact f ON d.id = f.id"
     val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false)
