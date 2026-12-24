@@ -302,27 +302,31 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
     // is found by the columns it names.
     val (ordering, unique) = prefix match {
       case Some(how) if !plain(written, composite, widened = false) || names(written).exists(_.isEmpty) =>
+        // Spark compares a struct key field by field, so a unique field inside it, such as the key an appended
+        // struct(*) carries, ends the prefix too, and the struct's later fields, which a view needn't output, are
+        // left out (#374).
+        val spelled = fields(win, written)
         val length = how match {
           // A unique key the view declares holds on every row it publishes, since CREATE and each refresh check it,
           // and each of the window's rows is one of them, so a prefix the view outputs as that key is unique too.
           case Proven(lengthOf, declared) =>
-            lengthOf(win, written).orElse {
-              lazy val shown = names(written)
+            lengthOf(win, spelled).orElse {
+              lazy val shown = names(spelled)
               if (declared.isEmpty) None
               else
-                (1 to written.size).find(n =>
+                (1 to spelled.size).find(n =>
                   shown.take(n).forall(_.isDefined) && declared.forall(shown.take(n).flatten.contains)
                 )
             }
           case Recorded(columns) if columns.nonEmpty =>
-            val shown = names(written)
-            (1 to written.size).find(n =>
+            val shown = names(spelled)
+            (1 to spelled.size).find(n =>
               shown.take(n).forall(_.isDefined) && shown.take(n).flatten.distinct == columns
             )
           case _ => None
         }
-        val proven = length.filter(n => n > 0 && n < written.size)
-        fields(win, proven.fold(written)(written.take)) -> proven
+        val proven = length.filter(n => n > 0 && n < spelled.size)
+        proven.fold(spelled)(spelled.take) -> proven
       case _ => written -> None
     }
     val keys = ordering.collect { case SortOrder(a: Attribute, _, _, _) => a }
