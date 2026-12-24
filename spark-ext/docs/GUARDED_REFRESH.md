@@ -85,7 +85,10 @@ commits of the view's own refresh that stopped before publishing them, once log
 cleanup removed the recorded version (a checkpoint of one of those commits can
 run it) or `VACUUM` deleted files it holds: no `RESTORE` can return to that
 version, so `AUTO` recomputes the view and `INCREMENTAL STRICT` refuses and
-names the same recovery. A refresh that can restore that version restores it
+names the same recovery, unless that refresh marked its final commit: then the
+next refresh publishes its commits as they are, which in Delta CDF mode needs no
+file of the recorded version (see [Materialized views](MATERIALIZED_VIEWS.md)). A refresh
+that can restore that version restores it
 in one commit directly after the stopped refresh's commits, not through time
 travel, which Delta 4.2 refuses once the version is older than
 `delta.deletedFileRetentionDuration`. It checks the restore from that commit on,

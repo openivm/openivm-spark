@@ -8,6 +8,7 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common._
+import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 import org.openivm.spark.compiler.SparkTimeTravelSql
 
 /** Recovers a materialized view from a refresh that committed target rows but stopped before publishing them.
@@ -15,7 +16,9 @@ import org.openivm.spark.compiler.SparkTimeTravelSql
   * A refresh tags its target commits with its binding, the target's Delta table ID and its refresh id (see
   * [[RefreshCommitEvidence.tag]]) and records the new target version in the catalog only when it finalizes. A driver
   * that stops in between leaves target commits above the recorded version while the catalog and the source cursors
-  * still describe the earlier version. When every commit above that version is this view's own, from a refresh that
+  * still describe the earlier version. Readers may already have read those commits, so when the refresh that wrote
+  * them marked its final one, the next refresh publishes them as they are ([[adopt]]). Otherwise, when every commit
+  * above that version is this view's own, from a refresh that
   * started from the recorded state, or changes no rows, restoring the recorded rows and recording the restore commit
   * lets the ordinary refresh replay the same inputs. The changes that refresh staged for downstream views are
   * withdrawn first, since the replay stages them again. Under the intercept witness a recompute from the recorded
@@ -48,6 +51,130 @@ private[commands] object UnpublishedRefreshRecovery extends Logging {
     val label = MvCommandHelper.sqlIdent(name)
     stopped(spark, label, meta, Some(binding)).fold(meta)(restore(spark, name, label, meta, _))
   }
+
+  /** Publish the refreshes that committed after `meta`'s recorded version but stopped before publishing, instead of
+    * restoring that version, when their commits prove a chain from the recorded state whose last refresh marked its
+    * final commit (see [[RefreshCommitEvidence.adoptable]]). Readers may already have read those commits, and a
+    * restore would show them older rows until the replay published newer ones (#389). Only a view whose stored state a
+    * restore could also return to is published; any other is left to [[recover]] or the STRICT restore. An intercept
+    * refresh is published only when the chain is that one refresh and its evidence names the staged changes it
+    * consumed, which `publishIntercept` records as consumed together with its version, after it stages the change of
+    * this view's rows for the views that read it. It returns false when it cannot, having changed nothing.
+    *
+    * @param spark   per-refresh session holding the view's refresh lock
+    * @param name    view identifier
+    * @param meta    recorded view state
+    * @param binding binding of a refresh that starts from `meta` (see [[RefreshCommitEvidence.binding]])
+    * @param cursors acknowledged source cursors of `meta` (see [[RefreshCommitEvidence.cursors]])
+    * @return the published state and its source cursors
+    */
+  def adopt(
+      spark: SparkSession,
+      name: TableIdentifier,
+      meta: MvMetadata,
+      binding: String,
+      cursors: Map[String, Long]
+  )(publishIntercept: StoppedIntercept => Boolean): Option[(MvMetadata, Map[String, Long])] = {
+    val propagation = ChangePropagationFactory.forSession(spark)
+    val tableId     = meta.properties.get(MvMetadata.TargetDeltaTableIdKey).filter(_.nonEmpty)
+    val intercept   = propagation.requiresDmlInterception
+    if (tableId.isEmpty || meta.lastVersion < 0L) return None
+    val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
+    if (head.version <= meta.lastVersion || head.metadata.id != tableId.get || !adoptable(spark, name, meta))
+      return None
+    val owner = MaterializedViewLifecycle.liveOwnership(spark, name, meta)
+    if (!owner.owned || !owner.dataTableId.contains(tableId.get)) return None
+    val label = MvCommandHelper.sqlIdent(name)
+    RefreshCommitEvidence.adoptable(spark, meta, binding, cursors, head).filter(writerAdopts(spark, label, _)).flatMap {
+      proven =>
+        val published =
+          if (intercept) adoptIntercept(spark, label, meta, binding, proven, publishIntercept)
+          else {
+            // Source cursors are kept under the name the refresh reads them by, as its own publication records them.
+            val view = MvCommandHelper.metaName(name)
+            val watermarks = proven.state.changeWatermarks.collect { case (source, ChangeWatermark.DeltaVersion(v)) =>
+              source -> v
+            }
+            val version = proven.state.lastVersion
+            if (
+              !MvCatalog
+                .advanceStoredWithCdfWatermarksAndConsumed(spark, meta.name, view, version, watermarks, proven.cursors)
+            ) {
+              MvCatalog.advanceStoredWithCdfWatermarks(spark, meta.name, version, watermarks)
+              CdfWatermarkCatalog.putAll(spark, view, proven.cursors)
+            }
+            true
+          }
+        if (published)
+          logWarning(
+            s"[openivm-mv] refresh view='$label' outcome='unpublished_refresh_adopted' " +
+              s"recorded_version=${meta.lastVersion} adopted_version=${proven.state.lastVersion}"
+          )
+        if (published) Some(proven.state -> proven.cursors) else None
+    }
+  }
+
+  /** An intercept refresh that stopped after its final write: the state it would have recorded, the staged changes it
+    * consumed and its refresh id, which names the changes staged for the views that read this one.
+    */
+  final case class StoppedIntercept(state: MvMetadata, batches: Seq[ChangeBatch], producer: String)
+
+  /** Whether this application may publish a stopped refresh whose final commit `proven` carries: one stamped with a
+    * writer lease's fencing token only under that lease or a later one of the same state-sync root, which the
+    * stamping application then lost or released, or holds here as this application under its refresh lock (#366). An
+    * unstamped commit, written where no writer lease applied, keeps the refresh lock as its only guard.
+    */
+  private def writerAdopts(spark: SparkSession, label: String, proven: RefreshCommitEvidence.Adoptable): Boolean =
+    proven.writer.forall { stamp =>
+      OpenIvmStateSync.requireWriter(spark)
+      val own     = OpenIvmStateSync.writerToken(spark)
+      val adopted = Try(stamp.toLong).toOption.exists(token => own.exists(token <= _))
+      if (!adopted)
+        logWarning(
+          s"[openivm-mv] refresh view='$label' outcome='unpublished_refresh_not_adopted' " +
+            s"reason='writer_token' stamped_token=$stamp writer_token=${own.fold("none")(_.toString)}"
+        )
+      adopted
+    }
+
+  /** Whether [[adopt]] can publish a refresh of `meta` that stopped after its final write: a refresh of any other view
+    * leaves its writes unmarked.
+    */
+  def adoptable(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Boolean = {
+    val propagation = ChangePropagationFactory.forSession(spark)
+    // Under the Delta catalog an intercept refresh publishes through its completed-refresh witness, which this does not
+    // reproduce, so its recovery stays with the witness.
+    val supported =
+      if (propagation.requiresDmlInterception)
+        !FeatureGate.deltaCatalogEnabled(spark) && InterceptRefreshInput.eligible(meta)
+      else propagation.mode == ChangeFeedMode.Cdf
+    supported && !meta.properties.contains(DeltaSourcePolicy.Property) && recoverable(spark, name, meta)
+  }
+
+  private def adoptIntercept(
+      spark: SparkSession,
+      label: String,
+      meta: MvMetadata,
+      binding: String,
+      proven: RefreshCommitEvidence.Adoptable,
+      publish: StoppedIntercept => Boolean
+  ): Boolean =
+    proven.runs == 1 && {
+      val view = MvCommandHelper.metaName(meta.name)
+      val pending =
+        ChangePropagationFactory.forSession(spark).collectChanges(spark, view, meta.sourceTables, meta.changeWatermarks)
+      RefreshCommitEvidence.consumedStages(meta.sourceTables, proven.fields, pending).exists { batches =>
+        // As for a restore, a stage that names no producer refuses, and one a consumer already read keeps the commits.
+        stopped(spark, label, meta, Some(binding)).exists(_.orphans == Set(proven.refresh)) &&
+        StagingCatalog.consumedProducedBy(spark, Set(proven.refresh)).isEmpty &&
+        publish(StoppedIntercept(proven.state, batches, proven.refresh))
+      }
+    }
+
+  // A restore returns this view's stored state to its recorded version, and a stopped refresh can be published.
+  private def recoverable(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Boolean =
+    meta.refreshPolicy != RefreshPolicy.Full && !VersionStampedProperties.exists(meta.properties.contains) &&
+      !SparkTimeTravelSql.hasSnapshotPin(meta.querySql) && !MvCommandHelper.hasPinnedOperationGuard(spark, name)
 
   /** Withdraw the stages of a stopped refresh before the intercept witness recomputes `meta`'s target and stages the
     * interval after the recorded version again. Refuses, without changes, stages it cannot attribute or that a view
@@ -203,13 +330,10 @@ private[commands] object UnpublishedRefreshRecovery extends Logging {
       meta: MvMetadata,
       stop: Stopped
   ): MvMetadata = {
-    val log     = stop.log
-    val orphans = stop.orphans
-    val recoverable = meta.refreshPolicy != RefreshPolicy.Full &&
-      !VersionStampedProperties.exists(meta.properties.contains) &&
-      !SparkTimeTravelSql.hasSnapshotPin(meta.querySql) && !MvCommandHelper.hasPinnedOperationGuard(spark, name)
+    val log            = stop.log
+    val orphans        = stop.orphans
     val owner          = MaterializedViewLifecycle.liveOwnership(spark, name, meta)
-    val blocked        = !recoverable || !owner.owned || !owner.dataTableId.contains(stop.tableId)
+    val blocked        = !recoverable(spark, name, meta) || !owner.owned || !owner.dataTableId.contains(stop.tableId)
     lazy val unchanged = DeltaCommitClassifier.unchangedSuffixStart(log, meta.lastVersion, stop.head).isDefined
     lazy val head      = log.getSnapshotAt(stop.head)
     // Cleanup can leave no way back to the recorded version: log cleanup can remove it, even the cleanup after a
