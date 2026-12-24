@@ -1752,8 +1752,26 @@ private[spark] object SparkExpressionPrepass {
               .orElse(if (cast.types.nonEmpty) Some(span -> ((operand: String) => cast.render(operand))) else None)
         }
     }
-    val edits =
-      (leafEdits.keySet ++ lateralGenerators.keySet ++ castEdits.keySet).toSeq.sortBy(span => (span.start, -span.end))
+    // Spark sums the values of an AVG in DOUBLE unless they are DECIMAL. The native compiler keeps an integral
+    // argument's own type for the average's sum, which wraps past BIGINT's range (#390). So the argument of such an AVG
+    // reaches it cast to DOUBLE, as Spark's AVG casts each value it adds.
+    val averageCasts: Map[Span, String => String] = {
+      def overlaps(left: Span, right: Span): Boolean = left.start < right.end && right.start < left.end
+      def inside(span: Span, outer: Span): Boolean   = span.start >= outer.start && span.end <= outer.end
+      analyzedPlan
+        .flatMap(plan => scala.util.Try(integralAverages(sql, parsed, plan, caseSensitive)).toOption)
+        .getOrElse(Set.empty[Span])
+        .filter { span =>
+          !castEdits.contains(span) &&
+          castEdits.keys.forall(edit => !overlaps(edit, span) || inside(edit, span) || inside(span, edit)) &&
+          leafEdits.keys.forall(edit => !overlaps(edit, span) || inside(edit, span)) &&
+          lateralGenerators.values.forall(edit => !overlaps(edit.span, span) || inside(span, edit.input))
+        }
+        .map(span => span -> ((operand: String) => s"CAST($operand AS DOUBLE)"))
+        .toMap
+    }
+    val edits = (leafEdits.keySet ++ lateralGenerators.keySet ++ castEdits.keySet ++ averageCasts.keySet).toSeq
+      .sortBy(span => (span.start, -span.end))
     // A cast's operand is rendered at the cast's own span, with the edits it holds.
     def renderFragment(fragment: Span, operand: Boolean = false): String = {
       var cursor = fragment.start
@@ -1766,7 +1784,7 @@ private[spark] object SparkExpressionPrepass {
           if (!owner.exists(held => span.start >= held.start && span.end <= held.end)) {
             if (span.start < cursor) throw new IllegalArgumentException("Overlapping Spark expression spans")
             output ++= sql.substring(cursor, span.start)
-            castEdits.get(span).filterNot(_ => operand && span == fragment) match {
+            castEdits.get(span).orElse(averageCasts.get(span)).filterNot(_ => operand && span == fragment) match {
               case Some(cast) =>
                 output ++= cast(renderFragment(span, operand = true))
                 owner = Some(span)
@@ -2136,6 +2154,80 @@ private[spark] object SparkExpressionPrepass {
     * expressions repeat, such as BETWEEN's, as a common expression, which is found as the expression it shares. A
     * cast that no single written operand matches is left out.
     */
+  /** The written argument of each aggregate AVG, without DISTINCT, whose argument Spark resolves to an integral type.
+    * A DISTINCT average keeps its values as written, since two integers can cast to one DOUBLE. Spark resolves an
+    * average in HAVING or ORDER BY that equals one its aggregate computes to that one, so such an average has no place
+    * of its own in the analyzed plan: it follows the averages of the same argument when all of them sum integers.
+    */
+  private def integralAverages(
+      sql: String,
+      parsed: LogicalPlan,
+      analyzed: LogicalPlan,
+      caseSensitive: Boolean
+  ): Set[Span] = {
+    // A view's definition is not the text being compiled.
+    def location(expr: Expression): Option[(Int, Int)] =
+      if (expr.origin.objectType.exists(_.nonEmpty)) None
+      else for (start <- expr.origin.startIndex; stop <- expr.origin.stopIndex) yield (start, stop)
+    def plans(root: LogicalPlan): Seq[LogicalPlan] = {
+      val seen  = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
+      val found = mutable.ArrayBuffer.empty[LogicalPlan]
+      def visit(plan: LogicalPlan): Unit =
+        if (!seen.containsKey(plan)) {
+          seen.put(plan, java.lang.Boolean.TRUE)
+          found += plan
+          plan.expressions.foreach(_.foreach {
+            case subquery: SubqueryExpression => visit(subquery.plan)
+            case _                            =>
+          })
+          plan.children.foreach(visit)
+          plan.innerChildren.collect { case child: LogicalPlan => child }.foreach(visit)
+        }
+      visit(root)
+      found.toSeq
+    }
+    def integral(average: Average): Boolean = average.child.dataType match {
+      case ByteType | ShortType | IntegerType | LongType => true
+      case _                                             => false
+    }
+    // Each average Spark resolved, by its place, and whether it is an aggregate's AVG of integral values.
+    val averaged: Map[(Int, Int), Boolean] = plans(analyzed)
+      .flatMap { plan =>
+        plan.expressions.flatMap(_.collect {
+          case expr: AggregateExpression if expr.aggregateFunction.isInstanceOf[Average] =>
+            val average = expr.aggregateFunction.asInstanceOf[Average]
+            location(expr)
+              .orElse(location(average))
+              .map(_ -> (plan.isInstanceOf[Aggregate] && !expr.isDistinct && integral(average)))
+        }.flatten)
+      }
+      .groupBy(_._1)
+      .map { case (at, places) => at -> places.forall(_._2) }
+    def argument(function: UnresolvedFunction): Expression =
+      if (caseSensitive) function.arguments.head
+      else
+        function.arguments.head.transformUp { case name: UnresolvedAttribute =>
+          UnresolvedAttribute(name.nameParts.map(_.toLowerCase(Locale.ROOT)))
+        }
+    val functions = plans(parsed).flatMap(_.expressions.flatMap(_.collect {
+      case function: UnresolvedFunction
+          if function.arguments.size == 1 &&
+            Set("avg", "mean").contains(function.nameParts.last.toLowerCase(Locale.ROOT)) =>
+        function
+    }))
+    val (placed, unplaced) = functions.partition(function => location(function).exists(averaged.contains))
+    val integralArguments = placed
+      .groupBy(argument)
+      .collect {
+        case (written, same) if same.forall(function => location(function).exists(averaged)) => written
+      }
+      .toSet
+    (placed.filter(function => location(function).exists(averaged)) ++
+      unplaced.filter(function => !function.isDistinct && integralArguments.contains(argument(function))))
+      .flatMap(function => scala.util.Try(expressionSpan(sql, function.arguments.head)).toOption)
+      .toSet
+  }
+
   private def implicitStringCasts(
       sql: String,
       parsed: LogicalPlan,
