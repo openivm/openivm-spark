@@ -49,6 +49,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Sort,
   SubqueryAlias,
   Tail,
+  Union,
   View,
   WithCTE
 }
@@ -3786,6 +3787,48 @@ private[commands] object MvCommandHelper {
     */
   val DecimalHavingReason = "decimal_having_rounded"
 
+  /** The reason a view is recomputed in full when WHERE, HAVING or UNION ALL above its aggregate without GROUP BY
+    * decides which rows it outputs: the SIMPLE_AGGREGATE program maintains only the aggregate's values.
+    */
+  val WholeAggregateOperatorReason = "whole_aggregate_operator"
+
+  /** Whether the view outputs its aggregate without GROUP BY through WHERE or HAVING, or a UNION ALL of such
+    * aggregates. Projections of the one row stay maintained.
+    */
+  def wholeAggregateOperator(plan: LogicalPlan): Boolean = {
+    def whole(p: LogicalPlan): Boolean = p match {
+      case a: Aggregate     => a.groupingExpressions.isEmpty
+      case Project(_, c)    => whole(c)
+      case s: SubqueryAlias => whole(s.child)
+      case _                => false
+    }
+    def top(p: LogicalPlan): Boolean = p match {
+      case Filter(_, c)     => whole(c) || top(c)
+      case u: Union         => u.children.forall(whole)
+      case Project(_, c)    => top(c)
+      case s: SubqueryAlias => top(s.child)
+      case d: Distinct      => top(d.child)
+      case s: Sort          => top(s.child)
+      case _                => false
+    }
+    top(Try(InlineCTE(alwaysInline = true)(plan)).getOrElse(plan))
+  }
+
+  /** Reasons a view is recomputed in full because the row-level program misses how a LEFT JOIN's NULL test changes:
+    * a test of a column the join doesn't compare, or more than one such anti-join.
+    */
+  val OuterJoinNullTestReason = "outer_join_null_test"
+  val SeveralAntiJoinsReason  = "several_anti_joins"
+
+  /** Why the program compiled as `refreshType` would miss changes to a view of `plan`. */
+  def unmaintained(plan: LogicalPlan)(refreshType: Int): Option[String] = refreshType match {
+    case RefreshTypeCode.SimpleAggregate if wholeAggregateOperator(plan) => Some(WholeAggregateOperatorReason)
+    case RefreshTypeCode.SimpleProjection if SemiJoins.nullTestedOuterColumn(plan).nonEmpty =>
+      Some(OuterJoinNullTestReason)
+    case RefreshTypeCode.SimpleProjection if SemiJoins.antiJoins(plan) > 1 => Some(SeveralAntiJoinsReason)
+    case _                                                                 => None
+  }
+
   /** A FULL_REFRESH verdict's reason, naming the HAVING the backing table cannot evaluate when that is the cause. */
   def classificationReason(classification: EffectiveClassification, unboundGroupHaving: Option[String]): String =
     unboundGroupHaving
@@ -4294,9 +4337,11 @@ private[commands] object MvCommandHelper {
       aggregateHavingDataColumns: Option[Set[String]],
       authoritativeClassification: Option[EffectiveClassification] = None,
       unboundGroupHaving: Option[String] = None,
-      roundedHaving: Boolean = false
+      roundedHaving: Boolean = false,
+      unmaintained: Int => Option[String] = _ => None
   ): EffectiveClassification =
     authoritativeClassification.getOrElse {
+      lazy val unmaintainedReason = unmaintained(compiled.refreshType)
       val (classifiedType, classifiedReason) = {
         if (topKViewSpec.detected && topKViewSpec.suffixSql.isEmpty)
           (RefreshTypeCode.FullRefresh, "top_k_unsupported")
@@ -4315,6 +4360,7 @@ private[commands] object MvCommandHelper {
             .exists(pred => aggregateHavingDataColumns.forall(cols => !havingPredicateIsSafe(pred, cols)))
         )
           (RefreshTypeCode.FullRefresh, "having_pred_hidden_agg")
+        else if (unmaintainedReason.nonEmpty) (RefreshTypeCode.FullRefresh, unmaintainedReason.get)
         else if (!SparkRefreshRewriter.hasRealDelta(compiled.sql, compiled.maintenanceViewName(viewShortName)))
           (RefreshTypeCode.FullRefresh, "no_real_delta")
         else if (topKViewSpec.detected) (compiled.refreshType, "top_k_kept")
@@ -4672,7 +4718,7 @@ case class CreateMaterializedViewCommand(
                   } else this
                 // Reserved `openivm_` user aliases compile and persist under physical names;
                 // the public view restores the user's names.
-                val create =
+                val named =
                   if (qualified.publicOutputs.nonEmpty) qualified
                   else
                     PublicOutputNames.plan(isolated, qualified.originalQueryText).fold(qualified) { mapped =>
@@ -4683,6 +4729,18 @@ case class CreateMaterializedViewCommand(
                         publicOutputs = mapped.names
                       )
                     }
+                // A fully recomputed semi- or anti-join is maintained as a join to its subquery's distinct keys when
+                // that is incremental.
+                val create = MvDryCompile
+                  .semiJoinDefinition(
+                    isolated,
+                    named.name,
+                    named.originalQueryText,
+                    refreshPolicy,
+                    sourceOptions,
+                    named.properties
+                  )
+                  .fold(named)(definition => named.copy(originalQueryText = definition))
                 // Held from before the first reverse-index write until publication or rollback cleans up.
                 MvCatalog.withLifecycle(isolated, create.name) {
                   create.runCreate(
@@ -5277,7 +5335,8 @@ case class CreateMaterializedViewCommand(
         rawHavingPred = rawHavingPred,
         aggregateHavingDataColumns = aggregateHavingDataColumns,
         unboundGroupHaving = publicationHaving.swap.toOption,
-        roundedHaving = expressionBridge.roundedHaving
+        roundedHaving = expressionBridge.roundedHaving,
+        unmaintained = MvCommandHelper.unmaintained(analyzed)
       )
     )
     lazy val fullQuery = MvCommandHelper.pathBindUserFullQuery(
