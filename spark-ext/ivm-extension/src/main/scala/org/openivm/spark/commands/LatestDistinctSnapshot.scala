@@ -1,7 +1,7 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.{Column, DataFrame, Row, SparkSession}
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, EqualTo}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, EqualTo, Expression, Literal, NamedExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, Max}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.Inner
@@ -23,8 +23,8 @@ import java.time.Instant
 import java.util.Arrays
 import scala.util.Try
 
-/** DISTINCT projection of all rows tied at the maximum sequence within the
-  * maximum partition. Both maxima must be over the same unfiltered relation.
+/** Projection of all rows tied at the maximum sequence within the maximum partition: a bag, or a set under DISTINCT
+  * or a GROUP BY of every column, filtered or not. Both maxima must be over the same unfiltered relation.
   */
 private[commands] object LatestDistinctSnapshot {
   import ClockedCdf.{Inputs, Plan, Update}
@@ -44,16 +44,33 @@ private[commands] object LatestDistinctSnapshot {
       }
       .collect { case Max(key: Attribute) if CdfNetChangeGrouping.lossless(key.dataType) => key }
 
+  // A GROUP BY of exactly the output columns, with no aggregate, is DISTINCT over them.
+  private def groupsEveryColumn(groups: Seq[Expression], fields: Seq[NamedExpression]): Boolean = {
+    val outputs = fields.map {
+      case Alias(child, _) => child
+      case other           => other
+    }
+    outputs.forall(e => !e.exists(_.isInstanceOf[AggregateExpression]) && groups.exists(_.semanticEquals(e))) &&
+    groups.forall(g => outputs.exists(_.semanticEquals(g)))
+  }
+
   def plan(spark: SparkSession, query: LogicalPlan, sources: Seq[String]): Option[Plan] = {
-    if (sources.size != 1 || !query.exists(_.isInstanceOf[Distinct]) || !query.exists(_.isInstanceOf[Aggregate]))
-      return None
+    if (sources.size != 1 || !query.exists(_.isInstanceOf[Aggregate])) return None
     Try {
       val source   = sources.head
       val sourceOf = WindowRefreshSources.resolve(spark, sources).get
       val root     = InlineCTE(alwaysInline = true)(query)
-      val (columns, predicate, outer) = root match {
-        case Distinct(Project(fields, Filter(condition, join: Join))) => (fields, condition, join)
-        case _ => throw new IllegalArgumentException("expected a DISTINCT snapshot projection")
+      val (fields, body, set) = root match {
+        case Distinct(Project(fields, body)) => (fields, body, true)
+        case a: Aggregate if groupsEveryColumn(a.groupingExpressions, a.aggregateExpressions) =>
+          (a.aggregateExpressions, a.child, true)
+        case Project(fields, body) => (fields, body, false)
+        case _                     => throw new IllegalArgumentException("expected a latest-snapshot projection")
+      }
+      val (columns, predicate, outer) = body match {
+        case Filter(condition, join: Join) => (fields, condition, join)
+        case join: Join                    => (fields, Literal.TrueLiteral, join)
+        case _                             => throw new IllegalArgumentException("expected a latest-snapshot join")
       }
       val grouped = base(outer.right).asInstanceOf[Aggregate]
       val inner   = grouped.child.asInstanceOf[Join]
@@ -80,7 +97,7 @@ private[commands] object LatestDistinctSnapshot {
       require(root.output.forall(a => CdfNetChangeGrouping.lossless(a.dataType)))
       val names = root.output.map(_.name.toLowerCase(java.util.Locale.ROOT))
       require(names.distinct == names && !names.exists(_.startsWith("openivm_")))
-      Snapshot(root, source, Project(columns, Filter(predicate, outer.left)), outer.left, major.name, minor.name)
+      Snapshot(root, source, Project(columns, Filter(predicate, outer.left)), outer.left, major.name, minor.name, set)
     }.toOption
   }
 
@@ -125,7 +142,8 @@ private[commands] object LatestDistinctSnapshot {
       projection: Project,
       raw: LogicalPlan,
       partition: String,
-      sequence: String
+      sequence: String,
+      set: Boolean
   ) extends Plan {
     val reason                                         = "latest_distinct_snapshot_cdf"
     val refreshType                                    = RefreshTypeCode.GroupRecompute
@@ -172,7 +190,9 @@ private[commands] object LatestDistinctSnapshot {
             rows.filter(compare(part, partType, row(0))(_ === _) && compare(seq, seqType, row(1))(_ === _))
           case _ => rows.limit(0)
         }
-        AppendOnlyProjection.projectCdfAppends(input.spark, projection, source, atKey).get.distinct()
+        // A bag keeps every row of the winning pull; restricting both sides to the same rows keeps it exact.
+        val projected = AppendOnlyProjection.projectCdfAppends(input.spark, projection, source, atKey).get
+        if (set) projected.distinct() else projected
       }
       def applyDelta(old: DataFrame, next: DataFrame): Unit = {
         def signed(rows: DataFrame, sign: Int): DataFrame =
