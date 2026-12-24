@@ -730,7 +730,9 @@ private[spark] object MaterializedViewReplacement extends Logging {
           .schema
           .filter(f => visible(f.name))
           .map(f => f.name -> f.dataType.catalogString) &&
-        samePhysicalSources(spark, meta, analyzed)
+        samePhysicalSources(spark, meta, analyzed) &&
+        // A view an earlier build recorded with another CREATE projection is rebuilt (#363).
+        RecordedProjection.rederived(spark, meta).isEmpty
     } catch { case NonFatal(_) => false }
 
   /** The latest snapshot of the view's own Delta table when its columns, without their comments, changed after the

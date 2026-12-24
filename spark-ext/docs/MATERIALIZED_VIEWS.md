@@ -127,6 +127,24 @@ the attempt fails without changing the view or consuming the range under
 either policy. Retry under `AUTO` to recover. Once staged, the change rows
 do not depend on the original files.
 
+A view a `STRING` input feeds also proves, on its first refresh in each
+session, that the rows it stores are the rows its definition gives at the
+input versions its last refresh recorded. Rows an earlier build wrote
+differently, such as a DECIMAL `AVG` derived in DOUBLE (#343) or a DECIMAL
+`SUM` rounded to 6 places (#345), and rows the compiler types differently
+from Spark (#353), fail that proof. An `AUTO` or `INCREMENTAL` view then
+recomputes, with outcome `full_refresh_executed` and reason
+`cdf_rebaseline`. `INCREMENTAL STRICT` refuses before writing with
+`MATERIALIZED_VIEW_REQUIRES_RECOMPUTE`, and `SET REFRESH POLICY AUTO`,
+`SET REFRESH POLICY FULL` followed by `SET REFRESH POLICY INCREMENTAL STRICT`,
+or `DROP` and `CREATE` recovers it (#363). A Delta subscription rebuilds such
+rows under `AUTO` and refuses them otherwise, as rows it cannot prove. A view
+an earlier build created with a DECIMAL `AVG` derived in DOUBLE keeps that
+derivation in every refresh: `AUTO` and `INCREMENTAL` rebuild it once with
+this build's projection, with reason `projection_changed`,
+`INCREMENTAL STRICT` refuses with the same error, and a same-SQL
+`CREATE OR REPLACE MATERIALIZED VIEW` rebuilds it.
+
 Delta can skip unreadable files when the session enables
 `spark.sql.files.ignoreCorruptFiles` or `spark.sql.files.ignoreMissingFiles`,
 even if the reader sets the option to `false`. In CDF mode, refresh refuses
