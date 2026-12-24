@@ -628,6 +628,19 @@ before `struct(*)`. Otherwise split the view: one materialized view computes
 the partitioned window, such as the latest row per key, and a second computes
 the window over all rows from it.
 
+A refresh that repairs a view by its changed window partitions traces each
+change on an input to the partitions it reaches. CREATE and `EXPLAIN` build
+that same trace for a change to each input, without reading rows, and refuse
+a view whose change the refresh couldn't trace, with
+`OPERATOR_NOT_INCREMENTALIZABLE`, the input and the refresh's reason. One
+example is a window over a join whose only condition is a range
+([#406](https://github.com/openivm/openivm-spark/issues/406)). Such a view
+would otherwise be created, and its first refresh after that change would
+refuse it and leave the view stale. A check that depends on the rows, such as
+a tie between shared values, stays with the refresh. `ALTER MATERIALIZED VIEW
+... SET REFRESH POLICY INCREMENTAL STRICT` doesn't build the trace: such a
+view's refresh refuses the change without writing.
+
 The engine proves these keys:
 
 - the `GROUP BY` columns or `DISTINCT` output of a subquery, and fewer of
@@ -743,7 +756,7 @@ MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE: `latest_orders` cannot use INCREMENTAL 
 | `NONDETERMINISTIC_LIMIT_ORDER` | A `LIMIT`, `OFFSET` or `tail` can cut within ties. |
 | `NONDETERMINISTIC_EXPRESSION` | A random function, or a clock that the engine can't bind. |
 | `NONDETERMINISTIC_SAMPLE` | `TABLESAMPLE` reads a different sample each time. |
-| `OPERATOR_NOT_INCREMENTALIZABLE` | The definition compiles only to a full recompute, for example a datetime function such as `to_timestamp_ntz` that reads its format from each row into a `TIMESTAMP_NTZ` ([#361](https://github.com/openivm/openivm-spark/issues/361)), or has a window over all rows that the refresh can't repair beside a partitioned window. The message names the operator and its rewrite. |
+| `OPERATOR_NOT_INCREMENTALIZABLE` | The definition compiles only to a full recompute, for example a datetime function such as `to_timestamp_ntz` that reads its format from each row into a `TIMESTAMP_NTZ` ([#361](https://github.com/openivm/openivm-spark/issues/361)), has a window over all rows that the refresh can't repair beside a partitioned window, or has a window whose changed partitions the refresh can't trace from a change to an input. The message names the operator and its rewrite. |
 | `INPUT_NOT_IN_DELTA` | A source isn't a Delta table, so its changes can't be read. `INCREMENTAL` also refuses it. |
 
 `spark.openivm.create.allowNonDeterministic` doesn't apply to

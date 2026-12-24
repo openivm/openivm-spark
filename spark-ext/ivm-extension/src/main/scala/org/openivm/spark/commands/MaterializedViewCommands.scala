@@ -5484,12 +5484,12 @@ case class CreateMaterializedViewCommand(
     val incrementalRequired =
       refreshPolicy == RefreshPolicy.Incremental || refreshPolicy == RefreshPolicy.IncrementalStrict
     // Spark cannot run every program the compiler emits. One it cannot run is handled like a failed compile.
-    val (classification, refreshSqlFailure) =
+    val (classification, refreshSqlFailure, refreshProgram) =
       if (incrementalRequired && candidateClassification.refreshType == RefreshTypeCode.FullRefresh)
-        (candidateClassification, None)
+        (candidateClassification, None, Seq.empty[String])
       else
         profile.timeStep("create_validate_refresh_sql") {
-          val (verdict, _, failure) = MvDryCompile.validatedProgram(
+          val (verdict, statements, failure) = MvDryCompile.validatedProgram(
             spark,
             name,
             candidateClassification,
@@ -5510,7 +5510,7 @@ case class CreateMaterializedViewCommand(
                 fullQuery
               )
           )
-          (verdict, failure)
+          (verdict, failure, statements)
         }
     refreshSqlFailure.foreach { cause =>
       profile.timeStep("create_refresh_sql_invalid", s"cause=$cause") { () }
@@ -5729,6 +5729,23 @@ case class CreateMaterializedViewCommand(
       if (unrecorded.nonEmpty)
         throw Incrementalization.refusal(sqlIdent(name), refreshPolicy, unrecorded.head.code, unrecorded)
     }
+    // REFRESH traces a change to the partitions it repairs in the plan it runs. CREATE builds the same trace and refuses
+    // the view if it can't, so the first refresh after that change doesn't leave the view stale.
+    val untraced = Incrementalization.untracedWindow(
+      spark,
+      if (usesBackingDataTable) physicalInitialPlan else analyzed,
+      refreshPolicy,
+      classification.refreshType,
+      propagation,
+      ordinaryCut = clocked.isEmpty && sourceOptions.isEmpty,
+      name,
+      refreshProgram,
+      qualNames,
+      qualSchemas,
+      ordinalProps.get(OrdinalSuffix.UniquePrefixKey).fold(Seq.empty[String])(OrdinalSuffix.decodePrefix)
+    )
+    if (untraced.nonEmpty)
+      throw Incrementalization.refusal(sqlIdent(name), refreshPolicy, untraced.head.code, untraced)
     val dataIdent: TableIdentifier =
       if (usesBackingDataTable) dataTableId(name) else name
     // A managed lakehouse catalog (Fabric) ignores the `LOCATION` clause and
