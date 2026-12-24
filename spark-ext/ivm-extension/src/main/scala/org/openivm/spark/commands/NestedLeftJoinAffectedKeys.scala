@@ -257,7 +257,7 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     def sourceOf(node: LogicalPlan): Option[String] = Option(pinned.get(node)).orElse {
       val id = node match {
         case v: View if MvProjectionSource.isProjection(v) => Some(v.desc.identifier)
-        case r: LogicalRelation                            => r.catalogTable.map(_.identifier)
+        case r: LogicalRelation                            => WindowRefreshSources.identifier(r)
         case _                                             => None
       }
       id.flatMap(i =>

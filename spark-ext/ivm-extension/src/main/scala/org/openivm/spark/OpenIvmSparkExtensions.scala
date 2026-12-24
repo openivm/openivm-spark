@@ -42,6 +42,7 @@ class OpenIvmSparkExtensions extends (SparkSessionExtensions => Unit) {
     // Refreshes of a DECIMAL AVG evaluate it with Spark's own AVG arithmetic (#343).
     ext.injectFunction(ExactDecimalAverage.Function)
     ext.injectResolutionRule(session => new analyzer.ResolveStreamingWatermark(session))
+    ext.injectResolutionRule(_ => analyzer.ResolvePathInputs)
     ext.injectResolutionRule { session =>
       if (ChangePropagationFactory.forSession(session).requiresDmlInterception)
         new analyzer.IvmDmlInterceptorRule(session)

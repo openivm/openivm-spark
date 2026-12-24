@@ -86,22 +86,29 @@ object DeltaTableVersion {
   }
 
   private[common] def deltaLogFor(spark: SparkSession, tableNameOrPath: String): DeltaLog =
-    if (looksLikePath(tableNameOrPath)) DeltaLog.forTable(spark, new Path(tableNameOrPath))
-    else
-      sessionCatalogDeltaLog(spark, tableNameOrPath)
-        .orElse(analyzerDeltaLog(spark, tableNameOrPath))
-        .getOrElse(DeltaLog.forTable(spark, CatalystSqlParser.parseTableIdentifier(tableNameOrPath)))
+    PathInputs.pathOf(tableNameOrPath) match {
+      case Some(path)                             => DeltaLog.forTable(spark, path)
+      case None if looksLikePath(tableNameOrPath) => DeltaLog.forTable(spark, new Path(tableNameOrPath))
+      case None =>
+        sessionCatalogDeltaLog(spark, tableNameOrPath)
+          .orElse(analyzerDeltaLog(spark, tableNameOrPath))
+          .getOrElse(DeltaLog.forTable(spark, CatalystSqlParser.parseTableIdentifier(tableNameOrPath)))
+    }
 
   /** The committed `DeltaLog` `tableNameOrPath` names, or `None` when it is not
     * a readable committed Delta table. Same resolution as [[deltaLogFor]] with
     * the terminal throw replaced by `None`.
     */
   def deltaLogOption(spark: SparkSession, tableNameOrPath: String): Option[DeltaLog] = {
-    val log =
-      if (looksLikePath(tableNameOrPath))
+    val log = PathInputs.pathOf(tableNameOrPath) match {
+      case Some(path) =>
+        try Some(DeltaLog.forTable(spark, path))
+        catch { case NonFatal(_) => None }
+      case None if looksLikePath(tableNameOrPath) =>
         try Some(DeltaLog.forTable(spark, new Path(tableNameOrPath)))
         catch { case NonFatal(_) => None }
-      else sessionCatalogDeltaLog(spark, tableNameOrPath).orElse(analyzerDeltaLog(spark, tableNameOrPath))
+      case None => sessionCatalogDeltaLog(spark, tableNameOrPath).orElse(analyzerDeltaLog(spark, tableNameOrPath))
+    }
     log.filter { candidate =>
       try candidate.tableExists
       catch { case NonFatal(_) => false }
@@ -194,7 +201,9 @@ object DeltaTableVersion {
     val tables = names.distinct.flatMap { name =>
       try {
         val id = CatalystSqlParser.parseTableIdentifier(name)
-        if (!looksLikePath(name) && id.database.nonEmpty && id.catalog.isEmpty) Some(id -> name) else None
+        if (!looksLikePath(name) && !PathInputs.isName(name) && id.database.nonEmpty && id.catalog.isEmpty)
+          Some(id -> name)
+        else None
       } catch { case NonFatal(_) => None }
     }.toMap
     val batches = tables.keys.toSeq.groupBy(_.database).values

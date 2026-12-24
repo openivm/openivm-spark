@@ -102,6 +102,8 @@ private[spark] object SourceColumnIdentity {
             view.output.foreach(attribute => columns += attribute -> names.physical(attribute.name))
           case relation: LogicalRelation if relation.catalogTable.exists(table => named(table.identifier)) =>
             relation.output.foreach(attribute => columns += attribute -> attribute.name)
+          case scan @ PathInputs.Scan(path) if lower(PathInputs.name(path)) == target =>
+            scan.output.foreach(attribute => columns += attribute -> attribute.name)
           case relation: DataSourceV2Relation
               if relation.identifier.exists(id => lower((id.namespace() :+ id.name()).mkString(".")) == target) =>
             relation.output.foreach(attribute => columns += attribute -> attribute.name)
