@@ -5,7 +5,7 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference}
 import org.apache.spark.sql.execution.command.LeafRunnableCommand
 import org.apache.spark.sql.types._
-import org.openivm.spark.common.{LakehouseRoots, RefreshTypeCode}
+import org.openivm.spark.common.{FeatureGate, LakehouseRoots, RefreshTypeCode}
 
 import java.util.UUID
 
@@ -71,6 +71,12 @@ case class ExplainCreateMaterializedViewCommand(
           s""""refresh_type_name":${ExplainCreateMaterializedViewCommand.jsonStr(classification.refreshTypeName)},""" +
           s""""reason":${ExplainCreateMaterializedViewCommand.jsonStr(classification.reason)},""" +
           s""""source_tables":${ExplainCreateMaterializedViewCommand.jsonStrArray(result.sourceTables)},""" +
+          s""""delta_inputs":${DeltaInputs.explain(
+              spark,
+              name,
+              queryText,
+              FeatureGate.createDefaultRefreshPolicy(spark)
+            )},""" +
           classification.upstreamSnapshotTrigger.fold("")(detail =>
             s""""upstream_snapshot_trigger":${ExplainCreateMaterializedViewCommand.jsonStr(detail)},"""
           ) +

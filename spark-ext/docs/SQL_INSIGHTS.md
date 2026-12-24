@@ -185,7 +185,9 @@ events and never launches a Spark job.
 `EXPLAIN CREATE MATERIALIZED VIEW` keeps every existing JSON field and also
 adds `graph_version`, `operation`, `materialized_view`,
 `compile_refresh_type_name`, `direct_dependencies`, and
-`cascade_capability` for DAG rendering.
+`cascade_capability` for DAG rendering, and `delta_inputs`, which shows how
+CREATE would read each Delta input (see
+[Materialized views](MATERIALIZED_VIEWS.md#inputs-without-annotations)).
 
 Retention settings use the `spark.openivm.insights.` prefix and are read from
 SparkContext configuration when the application's first request begins:

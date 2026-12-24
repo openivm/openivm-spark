@@ -85,6 +85,8 @@ class DeltaInputSubscriptionSpec extends IvmParitySpecBase("delta-input-subscrip
     val evidence = new ObjectMapper().readTree(RefreshEvidence.evidence(spark, kept, skip.getString(4)))
     val src      = evidence.get("sources").get(0)
     src.get("skipped_ranges").toString shouldBe "[[2,3]]"
+    src.get("skipped_commits").asLong() shouldBe 2L
+    src.get("first_skipped").toString shouldBe """{"version":2,"operation":"UPDATE"}"""
     src.get("accepted_ranges").size() shouldBe 0
     guarded(kept).getString(5) shouldBe "no_pending_deltas"
     sql(s"INSERT INTO $raw VALUES (1,'a',true)")

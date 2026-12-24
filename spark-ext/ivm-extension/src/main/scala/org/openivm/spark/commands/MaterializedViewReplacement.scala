@@ -636,7 +636,11 @@ private[spark] object MaterializedViewReplacement extends Logging {
     }.toMap
   }
 
-  private def sameDefinition(spark: SparkSession, cmd: CreateMaterializedViewCommand, meta: MvMetadata): Boolean =
+  private[commands] def sameDefinition(
+      spark: SparkSession,
+      cmd: CreateMaterializedViewCommand,
+      meta: MvMetadata
+  ): Boolean =
     try {
       val (querySql, names) =
         if (cmd.publicOutputs.nonEmpty) (cmd.originalQueryText, cmd.publicOutputs)
