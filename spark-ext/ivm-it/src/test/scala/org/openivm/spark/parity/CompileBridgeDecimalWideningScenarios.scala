@@ -98,6 +98,35 @@ abstract class CompileBridgeDecimalWideningScenarios(name: String) extends Compi
     }
   }
 
+  it("compares, lists and unions a DECIMAL with a constant Spark rounds to the column's scale") {
+    modes { mode =>
+      val prefix = s"cdw_k$mode"
+      val src    = s"${prefix}_src"
+      val rounds = source(prefix)
+      sql(
+        s"INSERT INTO $src VALUES (9, 'e', 0, 0, 0.123456789012345679, 0, 0), " +
+          "(10, 'e', 0, 0, 0.123456789012345678, 0, 0)"
+      )
+      check(
+        prefix,
+        Seq(
+          ("v1", s"SELECT id FROM $src WHERE x = 0.1234567890123456789", "SIMPLE_PROJECTION"),
+          ("v2", s"SELECT id FROM $src WHERE x > 0.1234567890123456785 AND x < 1", "SIMPLE_PROJECTION"),
+          ("v3", s"SELECT id FROM $src WHERE x IN (0.1234567890123456789, 2)", "SIMPLE_PROJECTION"),
+          (
+            "v4",
+            s"SELECT id, x AS c FROM $src UNION ALL SELECT id, 0.1234567890123456789 AS c FROM $src WHERE id = 1",
+            "SIMPLE_PROJECTION"
+          )
+        ),
+        rounds :+ Seq(
+          s"INSERT INTO $src VALUES (11, 'e', 0, 0, 0.123456789012345679, 0, 0)",
+          s"DELETE FROM $src WHERE id = 9"
+        )
+      )
+    }
+  }
+
   it("compares a DECIMAL with a string as Spark does") {
     modes { mode =>
       val prefix = s"cdw_s$mode"

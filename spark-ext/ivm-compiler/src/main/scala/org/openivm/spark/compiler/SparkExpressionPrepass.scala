@@ -2656,18 +2656,33 @@ private[spark] object SparkExpressionPrepass {
       (from == StringType) != (cast.dataType == StringType)
     }
     // Spark compares, lists or unions a DECIMAL with an integer or another DECIMAL at one type, which can round a
-    // column's fraction (Spark 4 keeps the integer digits) or hold fewer integer digits than a column needs (Spark
-    // 3.5 keeps the fraction). The native compiler widens them its own way. A constant keeps its value at either type.
+    // fraction (Spark 4 keeps the integer digits) or hold fewer integer digits than an operand needs (Spark 3.5 keeps
+    // the fraction). The native compiler widens them its own way. A constant narrows only where Spark's cast changes
+    // its value, as a literal with more fraction digits than the column it meets.
     val integralDigits: Map[DataType, Int] = Map(ByteType -> 3, ShortType -> 5, IntegerType -> 10, LongType -> 19)
     def widensDecimal(cast: Cast): Boolean =
       cast.dataType.isInstanceOf[DecimalType] &&
         (cast.child.dataType.isInstanceOf[DecimalType] || integralDigits.contains(cast.child.dataType))
-    def narrows(cast: Cast): Boolean = !cast.child.foldable && ((cast.child.dataType, cast.dataType) match {
+    def number(value: Any): Option[java.math.BigDecimal] = value match {
+      case decimal: Decimal           => Some(decimal.toJavaBigDecimal)
+      case integral: java.lang.Number => Some(new java.math.BigDecimal(integral.toString))
+      case _                          => None
+    }
+    def changesConstant(cast: Cast): Boolean =
+      !cast.child.deterministic || readsQueryTime(cast.child) || scala.util
+        .Try((Option(cast.child.eval()), Option(cast.eval())))
+        .toOption
+        .forall {
+          case (Some(before), Some(after)) =>
+            !number(before).zip(number(after)).exists { case (b, a) => b.compareTo(a) == 0 }
+          case (before, after) => before.isDefined != after.isDefined
+        }
+    def narrows(cast: Cast): Boolean = ((cast.child.dataType, cast.dataType) match {
       case (from: DecimalType, to: DecimalType) =>
         to.scale < from.scale || to.precision - to.scale < from.precision - from.scale
       case (from, to: DecimalType) => integralDigits.get(from).exists(_ > to.precision - to.scale)
       case _                       => false
-    })
+    }) && (!cast.child.foldable || changesConstant(cast))
 
     val shared = mutable.Map.empty[Any, Expression]
     def operand(expr: Expression): Expression =
