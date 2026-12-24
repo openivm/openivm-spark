@@ -124,20 +124,22 @@ object ExactDecimalAverage {
 
   /** The averaged argument type of each column of `schema` that stores an exact DECIMAL average, by lowercase
     * name: a DECIMAL column in the result type of Spark's `AVG` over some DECIMAL argument, beside its DECIMAL
-    * `openivm_sum_` and BIGINT `openivm_count_`. Only the result and sum types of that `AVG` decide the average, and
-    * both follow from the result type, so the argument type returned evaluates it exactly whatever precision and
-    * scale the stored sum keeps: a sum of the argument's values casts to `AVG`'s sum type without rounding.
+    * `openivm_sum_` and BIGINT `openivm_count_`. Only the result and sum types of that `AVG` decide the average.
+    * Below a result scale of 38 both follow from the result type, so the argument type returned evaluates it exactly
+    * whatever precision and scale the stored sum keeps: a sum of the argument's values casts to `AVG`'s sum type
+    * without rounding. Every argument scale from 34 to 38 gives the result scale 38, so there the argument's scale is
+    * the stored sum's: `SUM` keeps its argument's scale, and no refresh changes the sum's type.
     */
   def storedColumns(schema: StructType): Map[String, DecimalType] = {
     val types = schema.fields.map(f => f.name.toLowerCase(Locale.ROOT) -> f.dataType).toMap
     schema.fields.flatMap { field =>
       val name = field.name.toLowerCase(Locale.ROOT)
       (field.dataType, types.get(s"openivm_sum_$name"), types.get(s"openivm_count_$name")) match {
-        case (result: DecimalType, Some(_: DecimalType), Some(LongType)) =>
+        case (result: DecimalType, Some(sum: DecimalType), Some(LongType)) =>
           Try {
             val precision =
               if (result.precision < DecimalType.MAX_PRECISION) result.precision - 4 else DecimalType.MAX_PRECISION
-            DecimalType(precision, result.scale - 4)
+            DecimalType(precision, if (result.scale < DecimalType.MAX_SCALE) result.scale - 4 else sum.scale)
           }.toOption
             .filter(argument => argument.precision > 0 && average(argument).dataType == result)
             .map(name -> _)

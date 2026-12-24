@@ -5,7 +5,7 @@ import org.apache.spark.sql.catalyst.analysis.{caseInsensitiveResolution, caseSe
 import org.apache.spark.sql.catalyst.expressions.Literal
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.execution.SparkSqlParser
-import org.apache.spark.sql.types.{DataType, DecimalType, DoubleType, LongType, StructField, StructType}
+import org.apache.spark.sql.types.{DataType, Decimal, DecimalType, DoubleType, LongType, StructField, StructType}
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -1876,6 +1876,25 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       average("30000000000000000000000000000.04", 3L, DecimalType(38, 2)).toString shouldBe
         "10000000000000000000000000000.013333"
       average("0.00", 0L, DecimalType(18, 2)) shouldBe (null: Any)
+    }
+
+    it("reads a saturated DECIMAL(38,38) average's argument scale from its stored sum") {
+      // Spark's AVG of a DECIMAL with any scale from 34 to 38 is DECIMAL(38,38), and its SUM keeps the scale.
+      val scales = 34 to 38
+      val stored = StructType(scales.flatMap { scale =>
+        Seq(
+          StructField(s"a$scale", DecimalType(38, 38)),
+          StructField(s"openivm_sum_a$scale", DecimalType(38, scale)),
+          StructField(s"openivm_count_a$scale", LongType)
+        )
+      })
+      val arguments = ExactDecimalAverage.storedColumns(stored)
+      arguments shouldBe scales.map(scale => s"a$scale" -> DecimalType(38, scale)).toMap
+      // One value of 1e-35 averages to itself; read at scale 34, its sum would round to 0.
+      val average = ExactDecimalAverage
+        .build(Seq(Literal(BigDecimal("1E-35")), Literal(1L), Literal(arguments("a35").sql)))
+        .eval()
+      average.asInstanceOf[Decimal].toJavaBigDecimal.toPlainString shouldBe "0.00000000000000000000000000000000001000"
     }
   }
 

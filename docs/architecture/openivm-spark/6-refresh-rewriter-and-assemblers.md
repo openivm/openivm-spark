@@ -529,9 +529,11 @@ exactly `AVG(<decimal>)` in the initial load with
 that function: it evaluates Spark's own `Average` from a sum and a count, so the
 backing table stores the average in Spark's result type. Refresh recognises
 those columns from the backing table's schema (`storedColumns`: a column in
-`AVG`'s result type beside a `DECIMAL` sum and a `BIGINT` count; the result type
-alone decides the evaluation, whatever precision and scale the sum keeps)
-and rewrites every program statement the same way, including the stages that
+`AVG`'s result type beside a `DECIMAL` sum and a `BIGINT` count). Below a result
+scale of 38 the result type alone decides the evaluation, whatever precision and
+scale the sum keeps. Every argument scale from 34 to 38 averages to
+`DECIMAL(38,38)`, so there the argument's scale is the sum's, which `SUM` keeps.
+Refresh rewrites every program statement the same way, including the stages that
 restore the average as `DOUBLE` for the view delta. A derivation belongs to the
 column it writes; inside a larger value, to the hidden sum and count it reads.
 A statement that would still derive a stored `DECIMAL` average in `DOUBLE`

@@ -186,4 +186,82 @@ abstract class DecimalAverageScenarios extends IvmParitySpecBase("decimal-averag
     assertMvCorrect(view, select)
     storesSparkTypes(view, select)
   }
+
+  // Spark's AVG of a DECIMAL with any scale from 34 to 38 is DECIMAL(38,38), and its SUM keeps the scale.
+  private val saturated = Seq(("s34", 38, 34), ("s35", 38, 35), ("t35", 35, 35), ("s36", 37, 36), ("s38", 38, 38))
+
+  /** A row of group `g` with `whole` plus `units` of the last digit of each saturated column. */
+  private def tinyRow(id: Int, g: String, whole: String, units: Long): String =
+    saturated
+      .map { case (_, precision, scale) =>
+        val value = new java.math.BigDecimal(whole).add(java.math.BigDecimal.valueOf(units, scale))
+        s"CAST('${value.toPlainString}' AS DECIMAL($precision,$scale))"
+      }
+      .mkString(s"($id, '$g', ", ", ", ")")
+
+  /** Views of `policy` over values at the 34/35 boundary, 1e-34 and 1e-35, inserted and deleted. Each hidden sum keeps
+    * its column's scale. Only an AUTO view averages the DECIMAL(38,38) column: its sum has no exact form for a deleted
+    * value, so that view may recompute instead.
+    */
+  private def maintainSaturated(prefix: String, policy: String): Unit = {
+    val src     = s"${prefix}_src"
+    val scales  = saturated.map { case (column, _, scale) => column -> scale }.toMap
+    val columns = saturated.map { case (column, precision, scale) => s"$column DECIMAL($precision,$scale)" }
+    sql(s"CREATE TABLE $src (id INT, g STRING, ${columns.mkString(", ")}) USING DELTA")
+    val seed = Seq(tinyRow(1, "a", "1E-34", 1), tinyRow(2, "a", "1E-34", 2), tinyRow(3, "b", "0", 1))
+    sql(s"INSERT INTO $src VALUES ${seed.mkString(", ")}")
+    val narrower = Seq("s34", "s35", "t35", "s36")
+    val views = Seq(("g", narrower, true), ("c", narrower, false)) ++
+      (if (policy == "AUTO") Seq(("x", Seq("s38"), true)) else Nil)
+    def select(averaged: Seq[String], grouped: Boolean): String =
+      s"SELECT ${if (grouped) "g, " else ""}${averaged.map(c => s"AVG($c) AS a_$c").mkString(", ")}, COUNT(*) AS n " +
+        s"FROM $src${if (grouped) " GROUP BY g" else ""}"
+    def storesSums(view: String, averaged: Seq[String]): Unit = {
+      val stored = spark.read.format("delta").load(mvDataLocation(view)).schema
+      averaged.foreach { c =>
+        withClue(s"$view.openivm_sum_a_$c: ") {
+          stored(s"openivm_sum_a_$c").dataType.sql shouldBe s"DECIMAL(38,${scales(c)})"
+        }
+      }
+    }
+    views.foreach { case (code, averaged, grouped) =>
+      val view = s"${prefix}_$code"
+      create(view, policy, select(averaged, grouped))
+      MvCatalog
+        .lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view))
+        .get
+        .refreshTypeName shouldBe (if (grouped) "AGGREGATE_GROUP" else "SIMPLE_AGGREGATE")
+      storesSparkTypes(view, select(averaged, grouped))
+      storesSums(view, averaged)
+      assertMvCorrect(view, select(averaged, grouped))
+    }
+    Seq(
+      Seq(s"INSERT INTO $src VALUES ${tinyRow(4, "a", "0", 1)}, ${tinyRow(5, "b", "1E-34", 0)}"),
+      Seq(s"DELETE FROM $src WHERE id = 1"),
+      Seq(s"DELETE FROM $src WHERE g = 'b'", s"INSERT INTO $src VALUES ${tinyRow(6, "c", "0", 1)}"),
+      Seq(s"DELETE FROM $src WHERE id = 4", s"INSERT INTO $src VALUES ${tinyRow(7, "c", "1E-34", 3)}")
+    ).zipWithIndex.foreach { case (statements, round) =>
+      statements.foreach(statement => sql(statement))
+      views.foreach { case (code, averaged, grouped) =>
+        val view = s"${prefix}_$code"
+        withClue(s"$view round ${round + 1}: ") {
+          val outcomes =
+            if (averaged.contains("s38")) Set("incremental_executed", "full_refresh_executed")
+            else Set("incremental_executed")
+          outcomes should contain(refresh(view))
+          assertMvCorrect(view, select(averaged, grouped))
+        }
+      }
+    }
+    views.foreach { case (code, averaged, grouped) =>
+      storesSparkTypes(s"${prefix}_$code", select(averaged, grouped))
+      storesSums(s"${prefix}_$code", averaged)
+    }
+  }
+
+  Seq("AUTO" -> "dav_t", "INCREMENTAL STRICT" -> "dav_u").foreach { case (policy, prefix) =>
+    it(s"keeps DECIMAL averages that Spark's AVG saturates at DECIMAL(38,38) exact ($policy)") {
+      maintainSaturated(prefix, policy)
+    }
+  }
 }
