@@ -13,9 +13,10 @@ class StrictMixedLookupWindowCdfSpec extends IvmParitySpecBase("strict-mixed-loo
   private def canonical(e: String) =
     s"NULLIF(REGEXP_REPLACE(REGEXP_REPLACE(LOWER(TRIM(CAST($e AS STRING))), '/+', '/'), '/$$', ''), '')"
 
-  private def ranked(p: String, table: String, key: String, cols: String) =
-    s"""SELECT $cols FROM (
-       |  SELECT src.*, ROW_NUMBER() OVER (PARTITION BY src.$key ORDER BY src.sel_time DESC, src.pk DESC) AS rnk
+  private def ranked(p: String, table: String, key: String, value: String) =
+    s"""SELECT $key, $value FROM (
+       |  SELECT src.*, ROW_NUMBER() OVER (PARTITION BY src.$key
+       |    ORDER BY src.sel_time DESC, src.pk DESC, src.$value) AS rnk
        |  FROM ${p}_$table AS src WHERE src.$key IS NOT NULL
        |) AS ranked WHERE rnk = 1""".stripMargin
 
@@ -28,13 +29,14 @@ class StrictMixedLookupWindowCdfSpec extends IvmParitySpecBase("strict-mixed-loo
        |    SELECT src.a, src.b, src.ver, src.attr, COALESCE(src.is_del, FALSE) AS del,
        |      ROW_NUMBER() OVER (PARTITION BY ${canonical("src.a")}
        |        ORDER BY src.ev_time DESC, COALESCE(src.is_del, FALSE) DESC,
-       |          COALESCE(CAST(src.ver AS STRING), '') DESC, COALESCE(CAST(src.id AS STRING), '') DESC) AS rnk
+       |          COALESCE(CAST(src.ver AS STRING), '') DESC, COALESCE(CAST(src.id AS STRING), '') DESC,
+       |          struct(*)) AS rnk
        |    FROM ${p}_events AS src WHERE src.a IS NOT NULL AND src.ev_time IS NOT NULL
        |  ) AS ranked WHERE rnk = 1 AND NOT del),
        |r1 AS (SELECT a, b, x FROM ${p}_one_current),
        |r2 AS (SELECT a, y FROM ${p}_two_current),
-       |r3 AS (${ranked(p, "three_current", "b", "b, c")}),
-       |r4 AS (${ranked(p, "four_current", "c", "c, name")})
+       |r3 AS (${ranked(p, "three_current", "b", "c")}),
+       |r4 AS (${ranked(p, "four_current", "c", "name")})
        |SELECT DISTINCT
        |  COALESCE(CAST(SHA2(${canonical("r0.a")}, 256) AS STRING), '-1') AS primary_key,
        |  CAST($key AS STRING) AS b,

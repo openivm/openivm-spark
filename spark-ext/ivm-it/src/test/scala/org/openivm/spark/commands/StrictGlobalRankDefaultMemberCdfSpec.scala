@@ -1,5 +1,6 @@
 package org.openivm.spark.commands
 
+import org.apache.spark.sql.AnalysisException
 import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -31,7 +32,8 @@ class StrictGlobalRankDefaultMemberCdfSpec extends IvmParitySpecBase("strict-glo
       | FROM normalized
       |), final AS (
       | SELECT TRY_CAST(ROW_NUMBER() OVER (
-      |   ORDER BY is_default $global, preference_type NULLS FIRST, preference_sku NULLS FIRST) AS INT) AS preference_key,
+      |   ORDER BY is_default $global, preference_type NULLS FIRST, preference_sku NULLS FIRST, preference_name)
+      |   AS INT) AS preference_key,
       |  preference_name, preference_type, preference_sku
       | FROM deduped WHERE rn = 1
       |)
@@ -119,12 +121,9 @@ class StrictGlobalRankDefaultMemberCdfSpec extends IvmParitySpecBase("strict-glo
     sql("CREATE TABLE sgq_hist (preference_type STRING, preference_sku STRING) USING DELTA")
     sql("INSERT INTO sgq_hist VALUES ('email','A'),('phone','B')")
     sql("CREATE MATERIALIZED VIEW sgq_stage AS SELECT preference_type, preference_sku FROM sgq_hist")
-    sql(s"CREATE MATERIALIZED VIEW sgq_dim $strict AS ${define("sgq", "ASC")}")
-    sql("INSERT INTO sgq_hist VALUES ('chat','Z')")
-    refreshMv("sgq_stage")
-    val error = intercept[Exception](sql(s"REFRESH MATERIALIZED VIEW sgq_dim EXPECT QUERY HASH '$hash' IF EXISTS"))
-    Iterator.iterate[Throwable](error)(_.getCause).takeWhile(_ != null).map(_.getMessage).mkString should include(
-      "INCREMENTAL STRICT"
-    )
+    // CREATE refuses the global rank that a refresh couldn't renumber.
+    val error =
+      intercept[AnalysisException](sql(s"CREATE MATERIALIZED VIEW sgq_dim $strict AS ${define("sgq", "ASC")}"))
+    error.getMessage should include("OPERATOR_NOT_INCREMENTALIZABLE: row_number() over all rows sits in a view")
   }
 }

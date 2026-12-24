@@ -13,7 +13,7 @@ class StrictWindowLookupPartitionCdfSpec extends IvmParitySpecBase("strict-windo
   // DISTINCT over ROW_NUMBER whose partition reads the nullable side of LEFT JOINs.
   private def query(p: String, partition: String): String =
     s"""SELECT DISTINCT e.id, a.region, b.tier,
-       | ROW_NUMBER() OVER (PARTITION BY $partition ORDER BY e.ts DESC, e.id) AS rn
+       | ROW_NUMBER() OVER (PARTITION BY $partition ORDER BY e.ts DESC, e.id, b.tier) AS rn
        |FROM ${p}_events e LEFT JOIN ${p}_accounts_current a ON e.k = a.k
        |LEFT JOIN ${p}_tiers_current b ON e.j = b.j""".stripMargin
 

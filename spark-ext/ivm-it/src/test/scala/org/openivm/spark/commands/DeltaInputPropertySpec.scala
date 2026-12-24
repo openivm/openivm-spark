@@ -41,7 +41,7 @@ class DeltaInputPropertySpec extends IvmParitySpecBase("delta-input-property") w
   private def log(table: String): DeltaLog = DeltaLog.forTable(spark, location(table))
 
   private def query(p: String): String =
-    s"SELECT d.id, d.n, l.tag FROM ${p}_driver d LEFT JOIN (SELECT id, first(tag) tag FROM ${p}_lookup GROUP BY id) l " +
+    s"SELECT d.id, d.n, l.tag FROM ${p}_driver d LEFT JOIN (SELECT id, max(tag) tag FROM ${p}_lookup GROUP BY id) l " +
       "ON d.owner = l.id"
 
   private def createView(p: String, mode: String, policy: String): Unit = {

@@ -3,7 +3,7 @@ package org.openivm.spark.parity
 import org.apache.logging.log4j.{Level, LogManager}
 import org.apache.logging.log4j.core.config.Configurator
 import org.openivm.spark.common.{FeatureGate, MvCatalog, MvMetadata, RefreshTypeCode}
-import org.openivm.spark.compiler.{OpenIvmCompileException, SparkExpressionPrepass}
+import org.openivm.spark.compiler.SparkExpressionPrepass
 import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParityMode, IvmParitySpecBase}
 
 abstract class SparkExpressionIntegrationScenarios extends IvmParitySpecBase("expression-bridge") {
@@ -331,9 +331,8 @@ abstract class SparkExpressionIntegrationScenarios extends IvmParitySpecBase("ex
       sql("CREATE TABLE expr_bad_source (id INT) USING DELTA")
       sql("INSERT INTO expr_bad_source VALUES (1)")
       val query = "SELECT id, reflect('java.lang.Math', 'abs', id) AS v FROM expr_bad_source"
-      intercept[OpenIvmCompileException] {
-        sql(s"EXPLAIN CREATE MATERIALIZED VIEW expr_bad_explain AS $query").collect()
-      }
+      sql(s"EXPLAIN CREATE MATERIALIZED VIEW expr_bad_explain AS $query").head().getAs[String]("plan") should
+        include("OPERATOR_NOT_INCREMENTALIZABLE: The query compiles only to a full recompute (reason: compile_failed)")
       val logger        = "org.openivm.spark.commands.CreateMaterializedViewCommand"
       val previousLevel = LogManager.getLogger(logger).getLevel
       Configurator.setLevel(logger, Level.FATAL)

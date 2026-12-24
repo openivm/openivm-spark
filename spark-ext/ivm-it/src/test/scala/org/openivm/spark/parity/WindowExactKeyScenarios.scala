@@ -27,8 +27,8 @@ abstract class WindowExactKeyScenarios extends IvmParitySpecBase("window-exact-k
       sql("CREATE TABLE wxk_zero (id INT, fk DOUBLE, amt INT) USING DELTA")
       sql("""INSERT INTO wxk_zero VALUES (1, CAST('-0.0' AS DOUBLE), 3), (2, 1.0, 5),
             |(3, CAST('-0.0' AS DOUBLE), 1)""".stripMargin)
-      val body = """SELECT id, fk, amt, COUNT(*) OVER (PARTITION BY fk) AS n,
-                   |ROW_NUMBER() OVER (PARTITION BY fk ORDER BY amt, id) AS rn FROM wxk_zero""".stripMargin
+      val body = """SELECT id, fk, amt, ROW_NUMBER() OVER (PARTITION BY fk ORDER BY amt, id) AS rn,
+                   |COUNT(*) OVER (PARTITION BY fk) AS n FROM wxk_zero""".stripMargin
       val views = createViews("wxk_zero_mv", body)
       sql("UPDATE wxk_zero SET amt = 9 WHERE id = 1")
       refreshAndCheck(views, body)

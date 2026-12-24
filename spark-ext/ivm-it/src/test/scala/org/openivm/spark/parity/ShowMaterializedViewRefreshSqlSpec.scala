@@ -20,7 +20,8 @@ import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
   */
 class ShowMaterializedViewRefreshSqlSpec extends IvmParitySpecBase("show-refresh-sql") with InterceptMode {
 
-  override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
+  override protected def extraSparkConf: Map[String, String] =
+    Map(FeatureGate.StateSyncAsyncEnabledKey -> "false", FeatureGate.ExplainStandInsKey -> "true")
 
   private def refreshSql(sqlText: String): String = {
     val rows = spark.sql(sqlText).collect()
@@ -199,7 +200,7 @@ class ShowMaterializedViewRefreshSqlSpec extends IvmParitySpecBase("show-refresh
       val query = "SELECT EXPLODE(SEQUENCE(CURRENT_DATE(), DATE_ADD(CURRENT_DATE(), 2), INTERVAL 1 DAY)) AS day"
       sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY FULL AS $query")
       intercept[AnalysisException] {
-        sql(s"ALTER MATERIALIZED VIEW $name SET REFRESH POLICY INCREMENTAL STRICT")
+        sql(s"ALTER MATERIALIZED VIEW $name SET REFRESH POLICY INCREMENTAL")
       }.getMessage should include("no_real_delta")
       sql(s"ALTER MATERIALIZED VIEW $name SET REFRESH POLICY AUTO")
       val id   = spark.sessionState.sqlParser.parseTableIdentifier(name)

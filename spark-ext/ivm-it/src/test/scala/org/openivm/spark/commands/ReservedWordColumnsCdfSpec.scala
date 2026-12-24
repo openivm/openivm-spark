@@ -108,7 +108,9 @@ class ReservedWordColumnsCdfSpec extends IvmParitySpecBase("reserved-word-column
     maintained(
       "win",
       sources,
-      Seq(s"SELECT id, `Group`, ROW_NUMBER() OVER (PARTITION BY `Order` ORDER BY v, id) AS rn FROM ${sources.src}")
+      Seq(
+        s"SELECT id, `Group`, ROW_NUMBER() OVER (PARTITION BY `Order` ORDER BY v, id, `Group`) AS rn FROM ${sources.src}"
+      )
     )
   }
 

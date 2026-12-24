@@ -509,6 +509,13 @@ object FeatureGate {
     */
   val AllowNonDeterministicKey: String = "spark.openivm.create.allowNonDeterministic"
 
+  /** Let `EXPLAIN CREATE MATERIALIZED VIEW` and `SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW` register an empty
+    * table under the view's name, so a later dry run in the session can read a view that was only explained.
+    * Default OFF: a dry run then leaves no catalog object or file behind. Turn it on only in a throwaway session,
+    * such as an offline check of a whole DAG. Read from the session conf.
+    */
+  val ExplainStandInsKey: String = "spark.openivm.explain.standIns"
+
   /** Compile-time cost model observability. Default OFF: when opted in, REFRESH
     * records the deterministic WorkloadFacts-derived cost hint in MV metadata.
     */
@@ -885,6 +892,12 @@ object FeatureGate {
     spark.conf
       .getOption(AllowNonDeterministicKey)
       .orElse(spark.sparkContext.getConf.getOption(AllowNonDeterministicKey))
+      .exists(_.trim.equalsIgnoreCase("true"))
+
+  def explainStandIns(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(ExplainStandInsKey)
+      .orElse(spark.sparkContext.getConf.getOption(ExplainStandInsKey))
       .exists(_.trim.equalsIgnoreCase("true"))
 
   def costModelEnabled(conf: SparkConf): Boolean =

@@ -223,6 +223,51 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       case _         => false
     }
 
+  /** The window over all rows that the STRICT change-feed refresh of a WINDOW_PARTITION view can't scope. With a
+    * partitioned window, that refresh repairs the changed window partitions. Before it does, it takes out a
+    * ROW_NUMBER over all rows the view only outputs (OrdinalSuffix), MIN or MAX over all rows beside one ranking
+    * (WindowExtrema) and a ROW_NUMBER that never leaves its owners (PrivateOrdinal), and refuses any other one.
+    */
+  def unscopedWindow(analyzed: LogicalPlan): Option[Window] = {
+    val whole = analyzed.exists {
+      case w: Window => w.partitionSpec.isEmpty
+      case _         => false
+    }
+    if (!whole || !partitioned(analyzed)) return None
+    scala.util
+      .Try {
+        val query    = WindowActiveKeys.decorrelateLookup(InlineCTE(alwaysInline = true)(analyzed), membership = true)
+        val ordinal  = OrdinalSuffix.analyze(query, composite = true, scopedInputs = true)
+        val numbered = ordinal.fold(query)(_.unnumbered)
+        def single(n: LogicalPlan): Boolean = leafSource(n).isDefined || (stableInput(n) && (n match {
+          case _: Project | _: Filter | _: SubqueryAlias => single(n.children.head)
+          case _                                         => false
+        }))
+        val root = WindowExtrema.lifts(numbered, single).fold(numbered) { global =>
+          val labels = global.windowExpressions
+            .map(a => Alias(Literal.create(null, a.dataType), a.name)(exprId = a.exprId, qualifier = a.qualifier))
+          numbered.transformDown { case n if n eq global => Project(global.child.output ++ labels, global.child) }
+        }
+        if (ordinal.isEmpty && PrivateOrdinal.analyze(root, leafSource, stableInput).isDefined) None
+        else
+          root.collectFirst {
+            case w: Window if w.partitionSpec.isEmpty => w
+          }
+      }
+      .getOrElse(None)
+  }
+
+  // The source a leaf of an analyzed definition reads, as the refresh binds it: a table or a materialized view.
+  private def leafSource(n: LogicalPlan): Option[String] = n match {
+    case r: org.apache.spark.sql.execution.datasources.LogicalRelation =>
+      Some(r.catalogTable.fold(r.relation.toString)(_.identifier.unquotedString))
+    case r: org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation =>
+      Some(r.identifier.fold(r.table.name())(_.toString))
+    case r: org.apache.spark.sql.catalyst.catalog.HiveTableRelation => Some(r.tableMeta.identifier.unquotedString)
+    case v: View if !v.isTempView                                   => Some(v.desc.identifier.unquotedString)
+    case _                                                          => None
+  }
+
   def joinedGroup(query: LogicalPlan): Boolean = {
     val plan = InlineCTE(alwaysInline = true)(query)
     !plan.exists(n => n.isInstanceOf[Window] || n.isInstanceOf[Union]) && plan.exists {

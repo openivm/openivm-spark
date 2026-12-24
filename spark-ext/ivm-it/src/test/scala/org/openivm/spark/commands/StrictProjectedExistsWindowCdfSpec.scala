@@ -30,7 +30,7 @@ class StrictProjectedExistsWindowCdfSpec extends IvmParitySpecBase("strict-proje
   // The latest event per key from a CTE, deduplicated before the LEFT JOIN.
   private def latest(p: String): String =
     s"""WITH ranked AS (
-       |  SELECT id, k, code, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, id DESC) AS rn
+       |  SELECT id, k, code, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, id DESC, code, v) AS rn
        |  FROM ${p}_events
        |)
        |SELECT x.k, x.id, x.region, x.v,
