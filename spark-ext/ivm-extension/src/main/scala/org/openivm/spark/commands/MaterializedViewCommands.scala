@@ -8533,7 +8533,7 @@ case class RefreshMaterializedViewCommand(
           !forcedFull && clocked && !initializingPolicy && refreshResolvedPins.isEmpty,
           "Delta subscription has no incremental baseline"
         )
-        val query = evidenceQuery.getOrElse(spark.sql(meta.querySql).queryExecution.analyzed)
+        val query = evidenceQuery.getOrElse(DeltaInputRefresh.analyzed(spark, meta))
         evidenceQuery = Some(query)
         val completed =
           try

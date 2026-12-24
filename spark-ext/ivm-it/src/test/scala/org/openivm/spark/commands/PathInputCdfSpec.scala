@@ -244,4 +244,21 @@ class PathInputCdfSpec extends IvmParitySpecBase("path-input-cdf") with CdfMode 
     (verified.getAs[String]("status"), verified.getAs[String]("reason")) shouldBe (("PASS", null))
     verified.getAs[scala.collection.Map[String, Any]]("source_versions").keySet shouldBe Set(input(ledger))
   }
+
+  it("resets a path input when a replacement gives its folder a new table ID, then follows its appends") {
+    val sales = at("pin_sales")
+    table(sales, "tpid INT, alias STRING")("(1, 'a'), (2, 'b')")
+    val query = s"SELECT tpid, UPPER(alias) AS alias FROM DELTA.`$sales` WHERE tpid > 0"
+    sql(s"CREATE MATERIALIZED VIEW pin_sales_mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val created = DeltaLog.forTable(spark, sales).update().metadata.id
+    spark.sql(
+      s"CREATE OR REPLACE TABLE delta.`$sales` USING DELTA AS SELECT * FROM VALUES (3, 'c'), (4, 'd') AS t(tpid, alias)"
+    )
+    DeltaLog.forTable(spark, sales).update().metadata.id should not be created
+    refreshMv("pin_sales_mv")
+    assertMvCorrect("pin_sales_mv", query)
+    spark.sql(s"INSERT INTO delta.`$sales` VALUES (5, 'e')")
+    refreshMv("pin_sales_mv")
+    assertMvCorrect("pin_sales_mv", query)
+  }
 }

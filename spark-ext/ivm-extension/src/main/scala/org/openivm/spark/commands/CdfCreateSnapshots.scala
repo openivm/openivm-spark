@@ -74,6 +74,18 @@ private[spark] object CdfCreateSnapshots {
     def atVersions(versions: Map[String, Long]): Captured =
       new Captured(sources.map(s => s.copy(version = versions.getOrElse(s.name, s.version))), locked)
 
+    /** This cut with the table IDs a view last recorded for its sources, by name. A whole-table replacement since then
+      * gave a source another; the source's history proves the replacement.
+      */
+    private[commands] def withTableIds(ids: Map[String, String]): Captured =
+      new Captured(
+        sources.map(s => ids.get(s.name).filter(_ => s.tracked).fold(s)(id => s.copy(tableId = id))),
+        locked,
+        emptySources,
+        retained,
+        previous
+      )
+
     // A clocked lookup may need the old side as well as its signed feed. Bind only
     // proven CDF inputs; never substitute a physical snapshot for a retained bag.
     def withCollectedHistory(spark: SparkSession, aged: Set[String]): Captured = {
@@ -398,6 +410,28 @@ private[spark] object CdfCreateSnapshots {
         m.path("tableId").asText() == id && path(m.path("path").asText()) == path(location)
       }
     }
+
+  /** `properties`' CREATE vector with `ids` as the table IDs of its tracked sources, by name, once a refresh proved
+    * that whole-table replacements gave them those IDs; empty while every ID is unchanged.
+    */
+  private[commands] def adopt(properties: Map[String, String], ids: Map[String, String]): Map[String, String] =
+    properties
+      .get(Property)
+      .map(decode)
+      .filter(_.exists(r => r.tracked && ids.get(r.name).exists(_ != r.tableId)))
+      .map { recorded =>
+        val array = json.createArrayNode()
+        recorded.foreach { r =>
+          val node = array.addObject()
+          node.put("source", r.name)
+          node.put("path", r.dataPath)
+          node.put("tableId", if (r.tracked) ids.getOrElse(r.name, r.tableId) else r.tableId)
+          node.put("version", r.version)
+          node.put("tracked", r.tracked)
+        }
+        Property -> json.writeValueAsString(array)
+      }
+      .toMap
 
   private[commands] def decode(encoded: String): Seq[Recorded] =
     recordsFor(encoded).map { node =>
