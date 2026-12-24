@@ -1,0 +1,696 @@
+package org.openivm.spark.commands
+
+import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
+import com.fasterxml.jackson.databind.node.ObjectNode
+import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.optimizer.InlineCTE
+import org.apache.spark.sql.catalyst.plans.{
+  Cross,
+  ExistenceJoin,
+  FullOuter,
+  Inner,
+  LeftAnti,
+  LeftOuter,
+  LeftSemi,
+  RightOuter
+}
+import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.apache.spark.sql.types.{DataType, DateType, IntegerType, LongType, StringType, TimestampType}
+import org.openivm.spark.common.{
+  DeltaCommitClassifier,
+  DeltaTableVersion,
+  FeatureGate,
+  MvCatalog,
+  MvMetadata,
+  RefreshTypeCode
+}
+
+import java.time.Instant
+import scala.collection.mutable
+import scala.util.Try
+
+/** Decides whether a view that reads the clock can be refreshed by recomputing it at one recorded instant without
+  * reading the history of its inputs (CLOCK_WINDOW_RECOMPUTE).
+  *
+  * An input is bounded when its rows reach the result only through a lower-bound clock window: a predicate
+  * `row >= floor` (or `>`, `= floor`, `BETWEEN floor AND ...`) whose `floor` reads only the clock and never decreases
+  * as the clock advances, such as `t >= current_timestamp() - INTERVAL 168 HOURS`. Clock values a one-row CTE defines
+  * and a join brings in count as clock values. The proof follows each window down to the scans whose rows it
+  * restricts: through projections, filters, UNION ALL branches, joins, GROUP BY keys, window partition keys, windows
+  * that only read later rows of their ordering, and inequality join conditions (`i.t >= L AND i.t <= d.t` bounds `d`).
+  * A refresh reads each bounded scan through its window, so Delta skips the files outside it.
+  *
+  * An input that no window bounds is a lookup, read whole at each refresh. CREATE refuses one larger than
+  * [[FeatureGate.ClockWindowMaxLookupBytesKey]]; a refresh always runs and records a lookup that outgrew it.
+  */
+private[commands] object ClockWindow extends PredicateHelper {
+  val Reason         = "clock_window_recompute"
+  val Property       = "_ivm_clock_window_v1"
+  val UnboundedInput = "CLOCK_WINDOW_LOOKUP_TOO_LARGE"
+  val Unsupported    = "CLOCK_WINDOW_UNSUPPORTED"
+
+  private val json = new ObjectMapper()
+
+  /** A proven floor of one read of `input`: its rows whose `row` is below `floor` cannot affect the result. */
+  final case class Bound(input: String, row: Expression, floor: Expression, strict: Boolean) {
+    def sql: String = s"${render(row)} ${if (strict) ">" else ">="} ${render(floor)}"
+  }
+
+  /** An input that no clock window bounds, with the bytes of its current Delta snapshot. */
+  final case class Lookup(input: String, bytes: Long)
+
+  final case class Refusal(code: String, detail: String) {
+    def message: String = s"$code: $detail"
+  }
+
+  /** How CREATE classifies a view it maintains as CLOCK_WINDOW_RECOMPUTE. */
+  val classification: MvCommandHelper.EffectiveClassification = MvCommandHelper.EffectiveClassification(
+    RefreshTypeCode.ClockWindowRecomputeName,
+    RefreshTypeCode.ClockWindowRecompute,
+    RefreshTypeCode.ClockWindowRecomputeName,
+    Reason,
+    emitsCascadeViewDelta = true
+  )
+
+  /** The refusal CREATE gives an admission whose lookup exceeds the size limit. */
+  def oversizedRefusal(admission: Admission): Option[Refusal] =
+    admission.oversized.headOption.map { large =>
+      Refusal(
+        UnboundedInput,
+        s"input ${large.input} is not bounded by a lower-bound clock window such as " +
+          "`event_time >= current_timestamp() - INTERVAL 168 HOURS`, so each refresh would read it whole, and its " +
+          s"${human(large.bytes)} exceed ${FeatureGate.ClockWindowMaxLookupBytesKey} (${human(admission.limit)}). " +
+          "Bound its rows by such a window, read it through a smaller view, or raise the limit."
+      )
+    }
+
+  /** Why CREATE would not choose this strategy, given a verdict computed without refusing oversized lookups. */
+  def refusal(verdict: Either[Refusal, Admission]): Option[Refusal] = verdict.fold(Some(_), oversizedRefusal)
+
+  /** `findings` with `refusal` as a reason of its own, right after the first clock reason or else last. */
+  def withFinding(findings: Seq[Finding], refusal: Option[Refusal]): Seq[Finding] =
+    refusal.fold(findings) { r =>
+      val (before, after) = findings.splitAt(findings.indexWhere(_.clock) + 1 match {
+        case 0  => findings.size
+        case at => at
+      })
+      (before :+ Finding(r.code, r.detail)) ++ after
+    }
+
+  /** `plan` is the query with each proven window applied directly above the scan it bounds. `views` are inputs read
+    * whole without a size limit because they are materialized views whose own clock window bounds every row.
+    */
+  final case class Admission(
+      plan: LogicalPlan,
+      bounds: Seq[Bound],
+      lookups: Seq[Lookup],
+      limit: Long,
+      views: Seq[String] = Nil
+  ) {
+    def oversized: Seq[Lookup] = lookups.filter(_.bytes > limit)
+
+    def report: ObjectNode = {
+      val node = json.createObjectNode()
+      node.put("strategy", RefreshTypeCode.ClockWindowRecomputeName)
+      val windows = node.putArray("bounds")
+      bounds.map(b => b.input -> b.sql).distinct.foreach { case (input, sql) =>
+        windows.addObject().put("input", input).put("bound", sql)
+      }
+      val windowed = node.putArray("windowed_views")
+      views.foreach(windowed.add)
+      val reads = node.putArray("lookups")
+      lookups.foreach { lookup =>
+        reads
+          .addObject()
+          .put("input", lookup.input)
+          .put("lookup_bytes", lookup.bytes)
+          .put("max_lookup_bytes", limit)
+          .put("oversized", lookup.bytes > limit)
+      }
+      node
+    }
+
+    def describe: String = json.writeValueAsString(report)
+  }
+
+  private[commands] final case class Demand(row: Expression, floor: Expression, strict: Boolean) {
+    def predicate: Expression = if (strict) GreaterThan(row, floor) else GreaterThanOrEqual(row, floor)
+  }
+
+  private def clock(e: Expression): Boolean = e match {
+    case _: CurrentTimestamp | _: Now | _: CurrentDate => true
+    case _                                             => false
+  }
+
+  /** Whether `plan` reads the clock: `current_timestamp()`, `now()`, `current_date()` or `localtimestamp()`. */
+  def clocked(plan: LogicalPlan): Boolean =
+    plan
+      .collectWithSubqueries { case node =>
+        node.expressions.exists(_.exists(e => clock(e) || e.isInstanceOf[LocalTimestamp]))
+      }
+      .contains(true)
+
+  private def constant(e: Expression): Boolean =
+    e.references.isEmpty && e.deterministic && !e.exists(MvDeterminism.isTimeDependent) &&
+      !SubqueryExpression.hasSubquery(e)
+
+  private sealed trait Trend
+  private case object Flat    extends Trend
+  private case object Rising  extends Trend
+  private case object Sinking extends Trend
+
+  private def sum(a: Option[Trend], b: Option[Trend]): Option[Trend] = (a, b) match {
+    case (Some(Flat), other)          => other
+    case (other, Some(Flat))          => other
+    case (Some(x), Some(y)) if x == y => Some(x)
+    case _                            => None
+  }
+
+  private def negate(t: Option[Trend]): Option[Trend] = t.map {
+    case Rising  => Sinking
+    case Sinking => Rising
+    case Flat    => Flat
+  }
+
+  // Only date-level or hour-level patterns: a finer one repeats wall-clock minutes when daylight saving time ends.
+  private val SortableFormats =
+    Set("yyyy", "yyyyMM", "yyyy-MM", "yyyyMMdd", "yyyy-MM-dd", "yyyy/MM/dd", "yyyyMMddHH", "yyyy-MM-dd HH")
+
+  private def sortableFormat(format: Expression, input: DataType): Boolean =
+    (input == DateType || input == TimestampType) && constant(format) &&
+      Try(format.eval()).toOption.exists(value => value != null && SortableFormats.contains(value.toString))
+
+  private def digitFormat(e: Expression): Boolean = e match {
+    case d: DateFormatClass =>
+      sortableFormat(d.right, d.left.dataType) &&
+      Try(d.right.eval()).toOption.exists(value => value != null && value.toString.forall(_.isLetter))
+    case _ => false
+  }
+
+  private def orderPreserving(from: DataType, to: DataType): Boolean = (from, to) match {
+    case (a, b) if a == b                                      => true
+    case (TimestampType, DateType) | (DateType, TimestampType) => true
+    case (DateType, StringType)                                => true
+    case _                                                     => Cast.canUpCast(from, to)
+  }
+
+  private def scaled(value: Expression, factor: Expression): Option[Trend] =
+    if (!constant(factor)) None
+    else
+      Try(factor.eval()).toOption.flatMap {
+        case n: java.lang.Number if n.doubleValue() > 0              => trend(value)
+        case n: java.lang.Number if n.doubleValue() < 0              => negate(trend(value))
+        case d: org.apache.spark.sql.types.Decimal if d.toDouble > 0 => trend(value)
+        case d: org.apache.spark.sql.types.Decimal if d.toDouble < 0 => negate(trend(value))
+        case _                                                       => None
+      }
+
+  /** How `e`, which reads no column, moves as the clock advances, when that is known. */
+  private def trend(e: Expression): Option[Trend] =
+    if (constant(e)) Some(Flat)
+    else
+      e match {
+        case c if clock(c)                                            => Some(Rising)
+        case a: Alias                                                 => trend(a.child)
+        case c: Cast if orderPreserving(c.child.dataType, c.dataType) => trend(c.child)
+        // An all-digit date format such as 'yyyyMMdd' read as a number keeps its order.
+        case c: Cast if digitFormat(c.child) && (c.dataType == IntegerType || c.dataType == LongType) => trend(c.child)
+        case Add(left, right, _)      => sum(trend(left), trend(right))
+        case Subtract(left, right, _) => sum(trend(left), negate(trend(right)))
+        case u: UnaryMinus            => negate(trend(u.child))
+        case t: BinaryExpression if TimestampPlusInterval(t.getClass.getSimpleName) && constant(t.right) =>
+          trend(t.left)
+        case d: DateAdd if constant(d.days)                                 => trend(d.startDate)
+        case d: DateSub if constant(d.days)                                 => trend(d.startDate)
+        case d: DateAddInterval if constant(d.interval)                     => trend(d.start)
+        case t: TimestampAddYMInterval if constant(t.interval)              => trend(t.timestamp)
+        case t: TruncTimestamp if constant(t.format)                        => trend(t.timestamp)
+        case t: TruncDate if constant(t.format)                             => trend(t.date)
+        case u: UnixSeconds                                                 => trend(u.child)
+        case u: UnixMillis                                                  => trend(u.child)
+        case u: UnixMicros                                                  => trend(u.child)
+        case u: UnixDate                                                    => trend(u.child)
+        case u: UnixTimestamp if u.timeExp.dataType != StringType           => trend(u.timeExp)
+        case u: ToUnixTimestamp if u.timeExp.dataType != StringType         => trend(u.timeExp)
+        case d: DateFormatClass if sortableFormat(d.right, d.left.dataType) => trend(d.left)
+        case f: Floor                                                       => trend(f.child)
+        case c: Ceil                                                        => trend(c.child)
+        case Multiply(left, right, _) => scaled(left, right).orElse(scaled(right, left))
+        case Divide(left, right, _)   => scaled(left, right)
+        case g: Greatest              => g.children.map(trend).reduceOption(sum).flatten
+        case l: Least                 => l.children.map(trend).reduceOption(sum).flatten
+        case r: RuntimeReplaceable    => trend(r.replacement)
+        case _                        => None
+      }
+
+  /** Whether `e` reads only the clock and constants and never decreases as the clock advances. */
+  def monotone(e: Expression): Boolean =
+    e.references.isEmpty && e.deterministic && e.exists(clock) && trend(e).contains(Rising)
+
+  private def row(e: Expression): Boolean =
+    e.references.nonEmpty && e.deterministic && !e.exists(MvDeterminism.isTimeDependent) &&
+      !SubqueryExpression.hasSubquery(e)
+
+  private def demands(conjunct: Expression): Seq[Demand] = conjunct match {
+    case GreaterThanOrEqual(r, f) if row(r) && monotone(f) => Seq(Demand(r, f, strict = false))
+    case GreaterThan(r, f) if row(r) && monotone(f)        => Seq(Demand(r, f, strict = true))
+    case LessThanOrEqual(f, r) if row(r) && monotone(f)    => Seq(Demand(r, f, strict = false))
+    case LessThan(f, r) if row(r) && monotone(f)           => Seq(Demand(r, f, strict = true))
+    case EqualTo(r, f) if row(r) && monotone(f)            => Seq(Demand(r, f, strict = false))
+    case EqualTo(f, r) if row(r) && monotone(f)            => Seq(Demand(r, f, strict = false))
+    case And(left, right)                                  => demands(left) ++ demands(right)
+    // Spark 4 keeps BETWEEN as one expression. CTE inlining rebinds its children but not its parameter list.
+    case b: RuntimeReplaceable with InheritAnalysisRules if b.prettyName == "between" && b.parameters.length == 3 =>
+      val value = b.parameters.head match {
+        case _: Attribute if b.references.size == 1 => b.references.head
+        case other                                  => other
+      }
+      demands(GreaterThanOrEqual(value, b.parameters(1)))
+    case _ => Nil
+  }
+
+  // Null in any column makes the expression null, so a null-extended join row never passes `row >= floor`.
+  private def nullsOut(e: Expression): Boolean =
+    e.references.nonEmpty && !e.exists {
+      case _: Attribute | _: Literal | _: Alias | _: Cast | _: Add | _: Subtract | _: Multiply | _: Divide |
+          _: UnaryMinus | _: DateAdd | _: DateSub | _: DateAddInterval | _: TimestampAddYMInterval | _: TruncTimestamp |
+          _: TruncDate | _: UnixSeconds | _: UnixMillis | _: UnixMicros | _: UnixDate | _: DateFormatClass | _: Floor |
+          _: Ceil | _: Upper | _: Lower | _: Substring =>
+        false
+      case other => !TimestampPlusInterval(other.getClass.getSimpleName)
+    }
+
+  /** `timestamp + interval`: `TimeAdd` on Spark 3.5, `TimestampAddInterval` on Spark 4. */
+  private val TimestampPlusInterval = Set("TimeAdd", "TimestampAddInterval")
+
+  /** Clock values that one-row projections define and joins bring in, by attribute. A UNION reuses the attribute IDs
+    * of its first branch for values of every branch, so its outputs are never constant.
+    */
+  private def clockConstants(plan: LogicalPlan): Map[ExprId, Expression] = {
+    val known = mutable.Map.empty[ExprId, Expression]
+    def bind(e: Expression): Expression = e.transform {
+      case a: Attribute if known.contains(a.exprId) => known(a.exprId)
+    }
+    def visit(node: LogicalPlan): Unit = {
+      node.children.foreach(visit)
+      node match {
+        case p: Project =>
+          p.projectList.foreach {
+            case a: Alias =>
+              // Datetime arithmetic such as `ts - INTERVAL 1 HOUR` is runtime-replaceable and never foldable.
+              val value = bind(a.child)
+              if (
+                value.references.isEmpty && value.deterministic && !SubqueryExpression.hasSubquery(value) &&
+                !value.isInstanceOf[Literal]
+              )
+                known(a.exprId) = value
+            case _ => ()
+          }
+        case _: Union | _: Expand => node.output.foreach(a => known.remove(a.exprId))
+        case _                    => ()
+      }
+    }
+    visit(plan)
+    known.toMap
+  }
+
+  private final class Proof(
+      sourceOf: LogicalPlan => Option[String],
+      constants: Map[ExprId, Expression],
+      windowedView: String => Boolean
+  ) {
+    val bounds    = mutable.ArrayBuffer.empty[Bound]
+    val lookups   = mutable.ArrayBuffer.empty[String]
+    val views     = mutable.ArrayBuffer.empty[String]
+    val unhandled = mutable.ArrayBuffer.empty[String]
+
+    private def bind(e: Expression): Expression = e.transform {
+      case a: Attribute if constants.contains(a.exprId) => constants(a.exprId)
+    }
+
+    private def conjuncts(condition: Expression): Seq[Expression] =
+      splitConjunctivePredicates(condition).map(bind)
+
+    private def within(d: Demand, plan: LogicalPlan): Boolean = d.row.references.subsetOf(plan.outputSet)
+
+    private def remap(d: Demand, mapping: Map[ExprId, Expression], to: LogicalPlan): Option[Demand] =
+      if (!d.row.references.forall(a => mapping.contains(a.exprId))) None
+      else {
+        val mapped = d.row.transform { case a: Attribute if mapping.contains(a.exprId) => mapping(a.exprId) }
+        if (row(mapped) && mapped.references.subsetOf(to.outputSet)) Some(d.copy(row = mapped)) else None
+      }
+
+    private def projected(p: Project): Map[ExprId, Expression] =
+      p.projectList.map {
+        case a: Alias => a.exprId     -> a.child
+        case other    => other.exprId -> (other: Expression)
+      }.toMap
+
+    /** Windows that every output row of `plan` satisfies. */
+    def facts(plan: LogicalPlan): Seq[Demand] = plan match {
+      case f: Filter => (facts(f.child) ++ conjuncts(f.condition).flatMap(demands)).filter(within(_, f))
+      case p: Project =>
+        val passed = p.projectList.collect {
+          case a: Attribute                => a.exprId -> (a: Expression)
+          case al @ Alias(a: Attribute, _) => a.exprId -> (al.toAttribute: Expression)
+        }.toMap
+        facts(p.child).flatMap(remap(_, passed, p))
+      case j: Join =>
+        j.joinType match {
+          case Inner | Cross =>
+            facts(j.left) ++ facts(j.right) ++ j.condition.toSeq.flatMap(conjuncts).flatMap(demands)
+          case LeftOuter | LeftAnti | ExistenceJoin(_) => facts(j.left)
+          case LeftSemi =>
+            facts(j.left) ++ j.condition.toSeq.flatMap(conjuncts).flatMap(demands).filter(within(_, j.left))
+          case RightOuter => facts(j.right)
+          case _          => Nil
+        }
+      case a: Aggregate =>
+        val keys = a.aggregateExpressions.collect {
+          case k: Attribute if a.groupingExpressions.exists(_.semanticEquals(k)) => k.exprId -> (k: Expression)
+        }.toMap
+        facts(a.child).flatMap(remap(_, keys, a))
+      case _: SubqueryAlias | _: View | _: Sort | _: Distinct | _: ResolvedHint | _: Window | _: Generate |
+          _: RepartitionOperation | _: RebalancePartitions | _: Deduplicate =>
+        facts(plan.children.head).filter(within(_, plan))
+      case _ => Nil
+    }
+
+    /** Whether a clock window bounds every output row of `plan`: a window filters it, or it comes from a materialized
+      * view that holds only the rows of its own window. Unlike a fact, this never filters a read, because such a view
+      * keeps the window of its last refresh, which can trail this one.
+      */
+    def windowed(plan: LogicalPlan): Boolean =
+      facts(plan).nonEmpty || (sourceOf(plan) match {
+        case Some(input) => windowedView(input)
+        case None =>
+          plan match {
+            case j: Join =>
+              j.joinType match {
+                case Inner | Cross                                      => windowed(j.left) || windowed(j.right)
+                case LeftOuter | LeftSemi | LeftAnti | ExistenceJoin(_) => windowed(j.left)
+                case RightOuter                                         => windowed(j.right)
+                case _                                                  => windowed(j.left) && windowed(j.right)
+              }
+            case u: Union => u.children.forall(windowed)
+            case _: Filter | _: Project | _: Aggregate | _: SubqueryAlias | _: View | _: Sort | _: Distinct |
+                _: ResolvedHint | _: Window | _: Generate | _: RepartitionOperation | _: RebalancePartitions |
+                _: Deduplicate | _: GlobalLimit | _: LocalLimit =>
+              windowed(plan.children.head)
+            case _ => false
+          }
+      })
+
+    // `x <= y` (or `<`, `=`) with every row of x's side above a floor bounds the rows of y's side that can match.
+    private def transitive(condition: Seq[Expression], from: Seq[Demand], to: LogicalPlan): Seq[Demand] = {
+      def ordered(c: Expression): Seq[(Expression, Expression, Boolean)] = c match {
+        case LessThanOrEqual(a, b)    => Seq((a, b, false))
+        case LessThan(a, b)           => Seq((a, b, true))
+        case GreaterThanOrEqual(a, b) => Seq((b, a, false))
+        case GreaterThan(a, b)        => Seq((b, a, true))
+        case EqualTo(a, b)            => Seq((a, b, false), (b, a, false))
+        case _                        => Nil
+      }
+      for {
+        c                        <- condition
+        (lower, upper, strictly) <- ordered(c)
+        if row(upper) && upper.references.subsetOf(to.outputSet)
+        fact <- from if fact.row.semanticEquals(lower)
+      } yield Demand(upper, fact.floor, fact.strict || strictly)
+    }
+
+    private def windowSafe(w: Window)(d: Demand): Boolean =
+      d.row.references.subsetOf(w.child.outputSet) && (
+        d.row.references.forall(r => w.partitionSpec.exists(_.semanticEquals(r))) || forwardOnly(w, d)
+      )
+
+    // Rows sorted after a row of the window never precede it, so a frame starting at or after the current row of an
+    // ascending first key reads no row below that row's key.
+    private def forwardOnly(w: Window, d: Demand): Boolean =
+      w.orderSpec.headOption.exists { first =>
+        first.direction == Ascending && (first.nullOrdering == NullsFirst || !first.child.nullable) &&
+        first.child.semanticEquals(d.row)
+      } && w.windowExpressions.forall(_.collect { case e: WindowExpression => e }.forall { e =>
+        e.windowSpec.frameSpecification match {
+          case SpecifiedWindowFrame(_, lower, _) =>
+            lower match {
+              case CurrentRow | UnboundedFollowing => true
+              case l: Literal =>
+                l.value match {
+                  case n: java.lang.Number => n.longValue() >= 0L
+                  case _                   => false
+                }
+              case _ => false
+            }
+          case _ => false
+        }
+      })
+
+    def visit(plan: LogicalPlan, wanted: Seq[Demand]): LogicalPlan = {
+      val visited = sourceOf(plan) match {
+        case Some(input) =>
+          val usable = wanted.filter(within(_, plan)).distinct
+          if (usable.isEmpty) {
+            if (windowedView(input)) views += input else lookups += input
+            plan
+          } else {
+            bounds ++= usable.map(d => Bound(input, d.row, d.floor, d.strict))
+            Filter(usable.map(_.predicate).reduce(And), plan)
+          }
+        case None =>
+          plan match {
+            case _: OneRowRelation | _: LocalRelation | _: Range => plan
+            case leaf: LeafNode =>
+              unhandled += leaf.nodeName
+              plan
+            case f: Filter => f.copy(child = visit(f.child, wanted ++ conjuncts(f.condition).flatMap(demands)))
+            case p: Project =>
+              val mapping = projected(p)
+              p.copy(child = visit(p.child, wanted.flatMap(remap(_, mapping, p.child))))
+            case u: Union if !u.byName && !u.allowMissingCol =>
+              u.withNewChildren(u.children.map { branch =>
+                val mapping = u.output.map(_.exprId).zip(branch.output.map(a => a: Expression)).toMap
+                visit(branch, wanted.flatMap(remap(_, mapping, branch)))
+              })
+            case j: Join =>
+              val condition = j.condition.toSeq.flatMap(conjuncts)
+              val local     = condition.flatMap(demands)
+              val (leftNulls, rightNulls) = j.joinType match {
+                case LeftOuter  => (false, true)
+                case RightOuter => (true, false)
+                case FullOuter  => (true, true)
+                case _          => (false, false)
+              }
+              val (leftOn, rightOn) = j.joinType match {
+                case Inner | Cross | LeftSemi                => (true, true)
+                case LeftOuter | LeftAnti | ExistenceJoin(_) => (false, true)
+                case RightOuter                              => (true, false)
+                case _                                       => (false, false)
+              }
+              val fromLeft = j.joinType match {
+                case Inner | Cross | LeftOuter | LeftSemi | LeftAnti | ExistenceJoin(_) => true
+                case _                                                                  => false
+              }
+              val fromRight = j.joinType match {
+                case Inner | Cross | RightOuter => true
+                case _                          => false
+              }
+              def side(out: LogicalPlan, nulls: Boolean, on: Boolean): Seq[Demand] =
+                wanted.filter(d => within(d, out) && (!nulls || nullsOut(d.row))) ++
+                  (if (on) local.filter(within(_, out)) else Nil)
+              val left =
+                side(j.left, leftNulls, leftOn) ++ (if (fromRight) transitive(condition, facts(j.right), j.left)
+                                                    else Nil)
+              val right =
+                side(j.right, rightNulls, rightOn) ++ (if (fromLeft) transitive(condition, facts(j.left), j.right)
+                                                       else Nil)
+              j.copy(left = visit(j.left, left), right = visit(j.right, right))
+            case a: Aggregate =>
+              val keys = a.aggregateExpressions.collect {
+                case k: Attribute if a.groupingExpressions.exists(_.semanticEquals(k))   => k.exprId -> (k: Expression)
+                case k: Alias if a.groupingExpressions.exists(_.semanticEquals(k.child)) => k.exprId -> k.child
+              }.toMap
+              a.withNewChildren(Seq(visit(a.child, wanted.flatMap(remap(_, keys, a.child)))))
+            case w: Window => w.withNewChildren(Seq(visit(w.child, wanted.filter(windowSafe(w)))))
+            case d: Deduplicate =>
+              val keys = AttributeSet(d.keys)
+              d.withNewChildren(Seq(visit(d.child, wanted.filter(_.row.references.subsetOf(keys)))))
+            case _: SubqueryAlias | _: View | _: Sort | _: Distinct | _: ResolvedHint | _: Generate |
+                _: RepartitionOperation | _: RebalancePartitions =>
+              val child = plan.children.head
+              plan.withNewChildren(Seq(visit(child, wanted.filter(within(_, child)))))
+            case other => other.withNewChildren(other.children.map(visit(_, Nil)))
+          }
+      }
+      visited.transformExpressions { case s: SubqueryExpression => s.withNewPlan(visit(s.plan, Nil)) }
+    }
+  }
+
+  private def human(bytes: Long): String =
+    if (bytes < 1024L) s"$bytes B"
+    else {
+      val units = Seq("KiB", "MiB", "GiB", "TiB", "PiB")
+      val exp   = math.min((math.log(bytes.toDouble) / math.log(1024.0)).toInt, units.size)
+      f"${bytes / math.pow(1024.0, exp.toDouble)}%.1f ${units(exp - 1)}"
+    }
+
+  private def render(e: Expression): String =
+    Try(e.transform { case a: AttributeReference => a.withQualifier(Nil) }.sql).getOrElse(e.toString)
+
+  /** The bytes of `input`'s current Delta snapshot. */
+  def bytes(spark: SparkSession, input: String): Option[Long] =
+    Try(DeltaTableVersion.deltaLogOption(spark, input).map(_.update().sizeInBytes)).toOption.flatten
+
+  /** The proven windows of `analyzed`, which reads `sources`, or why it has none. Lookups are measured now: CREATE
+    * (`refuseOversized`) refuses one over the limit; a refresh admits it and records it as oversized.
+    */
+  def admit(
+      spark: SparkSession,
+      analyzed: LogicalPlan,
+      sources: Seq[String],
+      refuseOversized: Boolean = true
+  ): Either[Refusal, Admission] = {
+    if (!clocked(analyzed)) return scala.util.Left(Refusal(Unsupported, "the query reads no clock"))
+    if (sources.isEmpty) return scala.util.Left(Refusal(Unsupported, "the query reads no table to maintain"))
+    val varying = MvDeterminism
+      .varyingExpressions(analyzed)
+      .filterNot(e => clock(e) || e.isInstanceOf[LocalTimestamp] || e.isInstanceOf[CurrentTimeZone])
+    if (varying.nonEmpty)
+      return scala.util.Left(
+        Refusal(Unsupported, s"the query also reads ${varying.map(MvDeterminism.describe).mkString(", ")}")
+      )
+    if (analyzed.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit))))
+      return scala.util.Left(Refusal(Unsupported, "the query reads a session value or a user-defined function"))
+    val sourceOf = WindowRefreshSources
+      .resolve(spark, sources)
+      .getOrElse(return scala.util.Left(Refusal(Unsupported, "two inputs share one table name")))
+    val inlined = InlineCTE(alwaysInline = true)(analyzed)
+    val proof   = new Proof(sourceOf, clockConstants(inlined), windowedView(spark, _, Set.empty))
+    val plan    = proof.visit(inlined, Nil)
+    if (proof.unhandled.nonEmpty)
+      return scala.util.Left(
+        Refusal(Unsupported, s"the query reads ${proof.unhandled.distinct.mkString(", ")}, not a Delta table")
+      )
+    val limit = FeatureGate.clockWindowMaxLookupBytes(spark)
+    val lookups = proof.lookups.distinct.map { input =>
+      Lookup(
+        input,
+        bytes(spark, input).getOrElse(return scala.util.Left(Refusal(Unsupported, s"$input is not a Delta table")))
+      )
+    }
+    val admission = Admission(plan, proof.bounds.distinct.toSeq, lookups.toSeq, limit, proof.views.distinct.toSeq)
+    oversizedRefusal(admission).filter(_ => refuseOversized) match {
+      case Some(refused) => scala.util.Left(refused)
+      case None          => scala.util.Right(admission)
+    }
+  }
+
+  /** Whether `input` is a materialized view whose own clock window bounds every row, directly or through the views it
+    * reads. Such a view holds only its window's rows, so reading it whole costs about as much as reading the window.
+    */
+  private def windowedView(spark: SparkSession, input: String, seen: Set[String]): Boolean =
+    !seen.contains(input) && seen.size < 4 && Try {
+      val parts = input.split('.')
+      MvCatalog
+        .lookup(spark, TableIdentifier(parts.last, parts.dropRight(1).lastOption))
+        .exists { meta =>
+          val inlined  = InlineCTE(alwaysInline = true)(spark.sql(meta.querySql).queryExecution.analyzed)
+          val sourceOf = WindowRefreshSources.resolve(spark, meta.sourceTables)
+          sourceOf.exists { of =>
+            new Proof(of, clockConstants(inlined), windowedView(spark, _, seen + input)).windowed(inlined)
+          }
+        }
+    }.getOrElse(false)
+
+  /** `plan` with every clock expression folded to its value at `micros`, as one statement at that instant reads it. */
+  def freeze(spark: SparkSession, plan: LogicalPlan, micros: Long): Option[LogicalPlan] = {
+    def at(e: Expression): Option[Expression] =
+      EvaluationClock.bind(spark, Project(Seq(Alias(e, "clock")()), OneRowRelation()), micros).collect {
+        case Project(Seq(Alias(bound, _)), _) => bound
+      }
+    val folded = plan.transformDownWithSubqueries { case node =>
+      node.transformExpressionsDown {
+        case e
+            if e.foldable && !e.isInstanceOf[Literal] && e.exists(x => clock(x) || MvDeterminism.isTimeDependent(x)) =>
+          at(e).flatMap(bound => Try(Literal(bound.eval(), e.dataType)).toOption).getOrElse(e)
+      }
+    }
+    EvaluationClock.bind(spark, folded, micros)
+  }
+
+  /** A view that reads only bounded inputs, recomputed at the instant of each refresh. */
+  private[commands] final case class Recompute(
+      spark: SparkSession,
+      admission: Admission,
+      frozen: LogicalPlan
+  ) extends ClockedCdf.Plan {
+    val reason          = Reason
+    val refreshType     = RefreshTypeCode.ClockWindowRecompute
+    val refreshTypeName = RefreshTypeCode.ClockWindowRecomputeName
+
+    // Without input changes the result moves only when a clock expression folds to another value.
+    override def unchanged(previous: Instant): Boolean =
+      freeze(spark, admission.plan, DateTimeUtils.instantToMicros(previous)).exists(_.fastEquals(frozen))
+
+    def changes(input: ClockedCdf.Inputs): Option[ClockedCdf.Result] =
+      Some(
+        ClockedCdf.Update(Reason, () => write(input.spark, input.meta, input.pinned.initialRows(input.spark, frozen)))
+      )
+  }
+
+  def plan(
+      spark: SparkSession,
+      analyzed: LogicalPlan,
+      sources: Seq[String],
+      now: Instant,
+      refuseOversized: Boolean
+  ): Option[ClockedCdf.Plan] =
+    admit(spark, analyzed, sources, refuseOversized).toOption.flatMap { admission =>
+      freeze(spark, admission.plan, DateTimeUtils.instantToMicros(now)).map(Recompute(spark, admission, _))
+    }
+
+  /** Replaces the rows of `meta`'s table by `rows`, writing only those that changed. Each attempt compares with the
+    * table's head, so a retry after a committed attempt writes nothing.
+    */
+  def write(spark: SparkSession, meta: MvMetadata, rows: DataFrame): Unit = {
+    val head  = DeltaTableVersion.requireLatest(spark, meta.location)
+    val prior = StatementClockProjection.previousRows(spark, meta.copy(lastVersion = head))
+    if (RecomputeDiff.supports(prior.schema)) {
+      val changed = RecomputeDiff.changes(rows, prior, prior.schema).persist()
+      try RecomputeDiff.write(spark, meta.location, changed, prior.schema)
+      finally changed.unpersist()
+    } else
+      rows.write
+        .format("delta")
+        .mode("overwrite")
+        .option("replaceWhere", "true")
+        .option("partitionOverwriteMode", "static")
+        .option("userMetadata", DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.FullRecomputeCdfCommit))
+        .save(meta.location)
+  }
+
+  /** The analysis an intercept-mode CREATE records, with the session time zone its clock binds in. Base64 keeps the
+    * bounds' SQL literals out of the quoted table property.
+    */
+  def state(spark: SparkSession, admission: Admission): Map[String, String] = {
+    val node = admission.report
+    node.put("session_time_zone", spark.sessionState.conf.sessionLocalTimeZone)
+    val encoded = java.util.Base64.getEncoder.encodeToString(
+      json.writeValueAsString(node).getBytes(java.nio.charset.StandardCharsets.UTF_8)
+    )
+    Map(Property -> encoded)
+  }
+
+  /** The analysis a view recorded in its properties, for its refresh evidence. */
+  def recorded(properties: Map[String, String]): Option[JsonNode] =
+    properties.get(Property).flatMap { encoded =>
+      Try(json.readTree(new String(java.util.Base64.getDecoder.decode(encoded), "UTF-8"))).toOption
+    }
+
+  /** The session time zone a view recorded at CREATE, when it records one. */
+  def recordedZone(properties: Map[String, String]): Option[String] =
+    recorded(properties).map(_.path("session_time_zone").asText("")).filter(_.nonEmpty)
+}
