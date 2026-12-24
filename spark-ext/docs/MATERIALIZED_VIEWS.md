@@ -2397,6 +2397,15 @@ The trailing `+` selects its descendants so dbt re-creates them after `p`.
 `dbt-fabricspark` ignores the DROP result rows, so `dbt run --select p` alone
 can leave the dependent views missing after a rebuild.
 
+Remove a materialized view with `DROP MATERIALIZED VIEW`, not with `DROP VIEW`
+and `DROP TABLE` of its public view and backing table. Those leave its
+registration, so `CREATE`, `CREATE OR REPLACE`, `REFRESH`,
+`ALTER ... SET REFRESH POLICY`, `SHOW OPENIVM REFRESH ELIGIBILITY` and the
+refresh of a view that reads it refuse with `[OPENIVM_ORPHANED_REGISTRATION]`
+before they change anything. The refusal names `DROP MATERIALIZED VIEW`, which
+releases the registration together with the views that read it. A bare-name
+`CREATE` refuses the same way rather than register the view a second time.
+
 A cascade of materialized views needs no streaming checkpoint archive.
 If it includes a streaming table, configure
 [`spark.openivm.streaming.checkpointArchive.uri`](STREAMING_TABLES.md) first.
