@@ -39,11 +39,23 @@ private[commands] object WindowExtrema {
   /** The window over all rows that `lift` folds into labels, without evaluating it. */
   def lifts(root: LogicalPlan, input: LogicalPlan => Boolean): Option[Window] = shape(root, input).map(_.global)
 
-  def lift(spark: SparkSession, root: LogicalPlan, input: LogicalPlan => Boolean): Option[WindowExtrema] =
+  /** The window over all rows folded into labels of its values over `root`'s pinned input. With `evaluate` off, as in a
+    * dry run that reads no rows, each label is a default value of its type instead.
+    */
+  def lift(
+      spark: SparkSession,
+      root: LogicalPlan,
+      input: LogicalPlan => Boolean,
+      evaluate: Boolean = true
+  ): Option[WindowExtrema] =
     shape(root, input).map { case Shape(global, calls, names) =>
-      val scalar = StreamingDatasetAccess.ofRows(spark, Aggregate(Nil, calls, global.child))
-      val row    = scalar.queryExecution.toRdd.map(_.copy()).first()
-      val values = calls.zipWithIndex.map { case (a, i) => Literal(row.get(i, a.dataType), a.dataType) }
+      val values =
+        if (!evaluate) calls.map(a => Literal.default(a.dataType))
+        else {
+          val scalar = StreamingDatasetAccess.ofRows(spark, Aggregate(Nil, calls, global.child))
+          val row    = scalar.queryExecution.toRdd.map(_.copy()).first()
+          calls.zipWithIndex.map { case (a, i) => Literal(row.get(i, a.dataType), a.dataType) }
+        }
       val projected = global.windowExpressions.zip(values).map { case (a, v) =>
         Alias(v, a.name)(exprId = a.exprId, qualifier = a.qualifier)
       }

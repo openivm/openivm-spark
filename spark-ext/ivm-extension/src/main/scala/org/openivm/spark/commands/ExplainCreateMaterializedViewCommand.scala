@@ -121,7 +121,24 @@ case class ExplainCreateMaterializedViewCommand(
         classification.refreshType,
         ChangePropagationFactory.forSession(spark)
       )
-      val listed     = Incrementalization.inputs(result.analyzed) ++ refused ++ recompute ++ unscopedWindows
+      val untracedWindows =
+        if (unscopedWindows.nonEmpty) Nil
+        else
+          Incrementalization.untracedWindow(
+            spark,
+            result.analyzed,
+            refreshPolicy,
+            classification.refreshType,
+            ChangePropagationFactory.forSession(spark),
+            ordinaryCut = !result.clocked && sourceOptions.isEmpty,
+            name,
+            result.rewrittenStatements,
+            result.sourceTables,
+            result.sourceSchemas,
+            WindowPartitionKeys.ordinalPrefix(spark, result.analyzed, tieMemo).getOrElse(Nil)
+          )
+      val listed =
+        Incrementalization.inputs(result.analyzed) ++ refused ++ recompute ++ unscopedWindows ++ untracedWindows
       val maintained = refreshPolicy == RefreshPolicy.Incremental || refreshPolicy == RefreshPolicy.IncrementalStrict
       // As CREATE does, a refused definition that reads the clock also says why CLOCK_WINDOW_RECOMPUTE cannot bound it.
       val blockers =
