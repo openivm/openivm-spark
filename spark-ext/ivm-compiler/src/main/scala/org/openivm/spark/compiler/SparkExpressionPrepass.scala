@@ -576,6 +576,7 @@ private[spark] object SparkExpressionPrepass {
       case _: UnresolvedAttribute                                           => true
       case f: UnresolvedFunction if isTemplateFunction(f, inLambda = false) => f.children.forall(canTemplateArithmetic)
       case _: UnresolvedFunction                                            => true
+      case _: WindowExpression | _: UnresolvedWindowExpression              => true
       case other if allowedNodes.contains(other.getClass.getSimpleName) => other.children.forall(canTemplateArithmetic)
       case _                                                            => false
     }
@@ -748,9 +749,21 @@ private[spark] object SparkExpressionPrepass {
       case _                                                                           => false
     }
 
+    // The native compiler types DECIMAL arithmetic over a window aggregate by its own rules, dividing in DOUBLE, while
+    // Spark keeps a DECIMAL (#398). Such arithmetic takes a marker of Spark's type whose native inputs are the window
+    // aggregates themselves, so the native compiler still computes each window and Spark evaluates the arithmetic.
+    def windowArithmetic(expr: Expression): Boolean =
+      (expr.isInstanceOf[Multiply] || expr.isInstanceOf[Divide] || expr.isInstanceOf[Add] ||
+        expr.isInstanceOf[Subtract]) &&
+        !expr.exists(_.isInstanceOf[SubqueryExpression]) && expr.exists {
+          case _: WindowExpression | _: UnresolvedWindowExpression => true
+          case _                                                   => false
+        }
+
     def targetCandidate(expr: Expression): Option[ResultType] = expr match {
       case arithmetic @ (_: Multiply | _: Divide | _: Add | _: Subtract)
-          if !hasRelationalOperand(arithmetic) && canTemplateArithmetic(arithmetic) =>
+          if (!hasRelationalOperand(arithmetic) || windowArithmetic(arithmetic)) &&
+            canTemplateArithmetic(arithmetic) =>
         decimalArithmetic(arithmetic).map(found => DecimalNumber(found.dataType.precision, found.dataType.scale))
       case negation
           if (negation.isInstanceOf[UnaryMinus] || isAbsCall(negation)) && decimalArithmetic(negation).isDefined &&
@@ -1191,7 +1204,7 @@ private[spark] object SparkExpressionPrepass {
       case _: LambdaFunction =>
       case _ =>
         targetCandidate(expr) match {
-          case Some(_) if hasRelationalOperand(expr) =>
+          case Some(_) if hasRelationalOperand(expr) && !windowArithmetic(expr) =>
             unsupportedNativeCompile = true
           case Some(result) =>
             targets += ((expr, result, scope))
@@ -1711,7 +1724,7 @@ private[spark] object SparkExpressionPrepass {
         case _                           => sql.substring(span.start, span.end)
       }
       def rowLocal = (result match {
-        case _: DecimalNumber => decimalArithmetic(expr).exists(!_.overAggregates)
+        case _: DecimalNumber => decimalArithmetic(expr).exists(!_.overAggregates) && !hasRelationalOperand(expr)
         case _                => canTemplate(expr)
       }) && !expr.exists {
         case function: UnresolvedFunction =>
@@ -1836,6 +1849,8 @@ private[spark] object SparkExpressionPrepass {
   private def expressionSpan(sql: String, expr: Expression): Span = {
     val origin = originSpan(sql, expr)
     expr match {
+      // A window's own origin covers its function and its whole OVER clause, whose frame bounds have none of their own.
+      case _: WindowExpression | _: UnresolvedWindowExpression => origin
       case like: RLike =>
         val left = expressionSpan(sql, like.left)
         if (
@@ -1981,6 +1996,18 @@ private[spark] object SparkExpressionPrepass {
             }
           edits += Edit(location, args => s"(${args(index)})")
         } else f.children.foreach(child => visit(child, bound))
+      // A window aggregate reaches the native compiler as written, which computes it, and the marker takes its value.
+      case window @ (_: WindowExpression | _: UnresolvedWindowExpression) =>
+        if (bound.nonEmpty) throw new IllegalArgumentException("Unsupported window inside Spark lambda")
+        val value    = nativeInput(window)
+        val existing = arguments.indexOf(value)
+        val index =
+          if (existing >= 0) existing
+          else {
+            arguments += value
+            arguments.size - 1
+          }
+        edits += Edit(expressionSpan(sql, window), args => s"(${args(index)})")
       // A negation spliced before a negative argument would start a `--` comment.
       case negation: UnaryMinus =>
         val operand = template(
