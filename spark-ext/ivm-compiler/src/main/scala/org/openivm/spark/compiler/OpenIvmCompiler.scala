@@ -91,10 +91,13 @@ final case class CompileRequest(
   // native compiler also names a file after a hex encoding of the view's
   // catalog, schema and name, which a file name of 255 bytes can't hold for a
   // name over 95 bytes, so such a view plans under an alias of fixed length.
+  // The bridge writes the view's name bare, so a name DuckDB reads as a
+  // keyword plans under an alias too.
   def planningViewAlias: Option[String] = {
+    val lower = viewName.toLowerCase(Locale.ROOT)
     val names = sources.keySet.map(_.toLowerCase(Locale.ROOT))
     val long  = viewName.getBytes("UTF-8").length > OpenIvmCompiler.NativeViewNameBytes
-    if (!names(viewName.toLowerCase(Locale.ROOT)) && !long) None
+    if (!names(lower) && !long && !OpenIvmCompiler.DuckdbUnquotableKeywords(lower)) None
     else {
       val definition                                       = viewSql.toLowerCase(Locale.ROOT)
       def fieldNames(struct: StructType): Iterator[String] = struct.fields.iterator.map(_.name.toLowerCase(Locale.ROOT))
