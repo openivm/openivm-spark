@@ -135,8 +135,8 @@ abstract class DecimalAggregateArithmeticScenarios(name: String) extends IvmPari
         ("w1", "SELECT g, SUM(e) + SUM(f) AS w, SUM(e) - SUM(f) AS u FROM SRC GROUP BY g", grouped, false),
         (
           "t1",
-          "SELECT COUNT(*) AS n, SUM(a) + SUM(b) + SUM(c) AS s, (SUM(a) + SUM(b)) * 2 AS m, SUM(a) + AVG(d) AS v " +
-            "FROM SRC",
+          "SELECT COUNT(*) AS n, SUM(a) + SUM(b) + SUM(c) AS s, (SUM(a) + SUM(b)) * 2 AS m, SUM(a) + AVG(d) AS v, " +
+            "SUM(e) - SUM(f) AS w FROM SRC",
           "SIMPLE_AGGREGATE",
           true
         ),

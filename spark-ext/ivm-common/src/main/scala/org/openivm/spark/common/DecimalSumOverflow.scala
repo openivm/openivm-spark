@@ -224,7 +224,8 @@ private[spark] object DecimalSumOverflow {
     *
     * Each addition of a batch to a sum Spark would round becomes exact at the sum's scale, in any assignment and in
     * any column a MERGE's source derives, and fails the write when it cannot be. Arithmetic between values stays as
-    * written. An assignment of `sum` that adds to it, and an insert of it, also fail on an overflow.
+    * written, and reads each such sum at the sum's own type, as the query reads SUM. An assignment of `sum` that adds
+    * to it, and an insert of it, also fail on an overflow.
     */
   private def replacement(
       sql: String,
@@ -248,16 +249,28 @@ private[spark] object DecimalSumOverflow {
       case (Some(Batch), Some(Stored(_, column))) => sums.find(_.column.equalsIgnoreCase(column))
       case _                                      => None
     }
+    // A batch sum is DECIMAL(38, s). A column derived from sums reads each narrower one at the sum's own type, as the
+    // query reads SUM: beside a batch sum, such a sum rounds SUM(e) - SUM(f) where the query does not.
+    def retyped(u: UnresolvedAttribute): Option[Sum] =
+      if (sum.nonEmpty) None
+      else
+        sums.find(s =>
+          lossy(s) && s.dataType.precision < DecimalType.MAX_PRECISION && s.column.equalsIgnoreCase(u.nameParts.last)
+        )
     def exact(e: Expression): Boolean = e.exists {
-      case a: Add => added(a).exists(lossy)
-      case _      => false
+      case a: Add                 => added(a).exists(lossy)
+      case u: UnresolvedAttribute => retyped(u).nonEmpty
+      case _                      => false
     }
-    // The text of `e` with each addition to a sum Spark would round, at any depth, computed exactly.
+    // The text of `e` with each addition to a sum Spark would round, at any depth, computed exactly, and each sum a
+    // derived column reads at its own type.
     def render(e: Expression): Option[String] = span(sql, e).flatMap { case (from, until) =>
       e match {
         case a: Add if added(a).exists(lossy) =>
           val into = added(a).get
           for (l <- operand(a.left, into); r <- operand(a.right, into)) yield exactAdd(l, r, into)
+        case u: UnresolvedAttribute if retyped(u).nonEmpty =>
+          Some(s"CAST(${sql.substring(from, until)} AS ${retyped(u).get.dataType.sql})")
         case _ =>
           val parts = e.children.filter(exact).map(child => span(sql, child).map(child -> _))
           if (parts.contains(None)) None

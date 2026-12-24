@@ -594,7 +594,10 @@ subquery and the `CAST(... AS DOUBLE)` a `DECIMAL` `AVG` divides. Where no form
 is exact, the addition fails with the marker, as for an overflow. A `DECIMAL`
 column beside the `openivm_sum_*` it divides is an `AVG` derived from that sum,
 and the guard leaves it as written. So does arithmetic between values, such as
-a definition's `SUM(a) + SUM(b)`: Spark rounds each of its steps (#375).
+a definition's `SUM(a) + SUM(b)`: Spark rounds each of its steps (#375). Such
+arithmetic reads each sum at the sum's own type, as the query reads `SUM`: a
+batch sum is `DECIMAL(38, s)`, and a narrower sum beside it would round where
+the query does not.
 
 ### 9.5 InsertAssembler
 
