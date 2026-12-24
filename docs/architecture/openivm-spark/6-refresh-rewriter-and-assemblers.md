@@ -436,6 +436,12 @@ AND v.c2 IS NOT DISTINCT FROM d.c2
 WHEN MATCHED THEN DELETE
 ```
 
+The rewriter nets the change rows in a temporary view first, at the types the
+view's table stores for its `DECIMAL` and floating-point columns. A change row
+then matches the stored copy it replaces however the Spark line widens a
+`DECIMAL` comparison, also in a view whose table stores a type from before its
+products and quotients took Spark's types (#353).
+
 **Input template: window partition delete**
 
 ```sql
@@ -570,8 +576,9 @@ the batch's lost the sum's last digits at every refresh. The batch aggregate
 subtracts a value whose multiplicity is -1 from 0 instead of multiplying it, as
 Spark 4 negates a `DECIMAL` through a Scala `BigDecimal` that rounds it to 34
 digits, and multiplies a multiplicity of at most k digits with the value cast to
-`DECIMAL(37 - k, scale)`. Each addition to such a sum, in any assignment, adds
-its operands cast to `DECIMAL(37, scale)`, cast back to a narrower column's
+`DECIMAL(37 - k, scale)`. Each addition to such a sum, in any assignment and in
+any column a `MERGE` source derives from the stored and changed sums, such as a
+product or quotient of aggregates (#353), adds its operands cast to `DECIMAL(37, scale)`, cast back to a narrower column's
 type, or, for a column of 38 digits where an operand does not fit, keeps the
 other operand when one is 0 and otherwise adds the way Spark does when the
 operands' last digits sum to a multiple of 10. At scale 38 Spark adds even the

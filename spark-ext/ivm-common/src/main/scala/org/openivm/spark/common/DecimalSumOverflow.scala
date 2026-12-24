@@ -5,13 +5,14 @@ import java.util.regex.{Matcher, Pattern}
 
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.{UnresolvedAttribute, UnresolvedFunction, UnresolvedRelation}
-import org.apache.spark.sql.catalyst.expressions.{Add, Expression, Literal}
+import org.apache.spark.sql.catalyst.expressions.{Add, Alias, Expression, Literal}
 import org.apache.spark.sql.catalyst.parser.ParserInterface
 import org.apache.spark.sql.catalyst.plans.logical.{
   Assignment,
   InsertAction,
   LogicalPlan,
   MergeIntoTable,
+  Project,
   SubqueryAlias,
   UnresolvedWith,
   UpdateAction,
@@ -164,7 +165,8 @@ private[spark] object DecimalSumOverflow {
       case (statement, Some((sql, assigned))) =>
         val spliced = assigned
           .map { w =>
-            val sum = name(w.assignment).flatMap(c => byColumn.get(c.toLowerCase(Locale.ROOT)))
+            val sum =
+              if (w.derived) None else name(w.assignment).flatMap(c => byColumn.get(c.toLowerCase(Locale.ROOT)))
             replacement(sql, w, sum, sums).getOrElse(return None)
           }
           .flatten
@@ -183,8 +185,15 @@ private[spark] object DecimalSumOverflow {
     Some(Guarded(guarded, sums))
   }
 
-  /** An assignment of a write to the target, the qualifier of the target's stored columns, and whether it updates. */
-  private final case class Write(assignment: Assignment, qualifier: Option[String], update: Boolean)
+  /** An assignment of a write to the target, the qualifier of the target's stored columns, whether it updates, and
+    * whether it is a column the write's source derives rather than a stored one.
+    */
+  private final case class Write(
+      assignment: Assignment,
+      qualifier: Option[String],
+      update: Boolean,
+      derived: Boolean = false
+  )
 
   private def assignments(plan: LogicalPlan, isTarget: LogicalPlan => Boolean): Option[Seq[Write]] = plan match {
     case u: UpdateTable if isTarget(u.table) =>
@@ -192,6 +201,12 @@ private[spark] object DecimalSumOverflow {
     case w: UnresolvedWith => assignments(w.child, isTarget)
     case m: MergeIntoTable if isTarget(m.targetTable) =>
       val stored = alias(m.targetTable)
+      // A source can derive a column from the stored and the changed sums, such as a product or quotient of them.
+      val derived = m.sourceTable.collect { case p: Project =>
+        p.projectList.collect { case a: Alias =>
+          Write(Assignment(UnresolvedAttribute(Seq(a.name)), a.child), None, update = false, derived = true)
+        }
+      }.flatten
       Some(
         m.matchedActions.flatMap {
           case u: UpdateAction => u.assignments.map(Write(_, stored, update = true))
@@ -199,7 +214,7 @@ private[spark] object DecimalSumOverflow {
         } ++ m.notMatchedActions.flatMap {
           case i: InsertAction => i.assignments.map(Write(_, None, update = false))
           case _               => Nil
-        }
+        } ++ derived
       )
     case _ => None
   }
@@ -207,8 +222,9 @@ private[spark] object DecimalSumOverflow {
   /** The span of an assignment's value and its rewritten value, None when it stays as written. Fails the whole guard
     * (an outer None) when it cannot locate the text of the value or of an addition in it.
     *
-    * Each addition to a sum Spark would round becomes exact at the sum's scale, in any assignment, and fails the write
-    * when it cannot be. An assignment of `sum` that adds to it, and an insert of it, also fail on an overflow.
+    * Each addition to a sum Spark would round becomes exact at the sum's scale, in any assignment and in any column a
+    * MERGE's source derives, and fails the write when it cannot be. An assignment of `sum` that adds to it, and an
+    * insert of it, also fail on an overflow.
     */
   private def replacement(
       sql: String,

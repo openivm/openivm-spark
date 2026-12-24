@@ -1582,6 +1582,23 @@ the same argument keep `DOUBLE`. A refresh statement that would still derive a
 stored `DECIMAL` average in `DOUBLE` fails before it writes. See
 `DecimalAverageSpec`.
 
+A `DECIMAL` product or quotient stores the type and digits Spark gives it
+(#353). The compiler typed them by DuckDB's rules: it widened one operand of a
+product to the other's width, so `x * -1` over `DECIMAL(38,18)` was
+`DECIMAL(38,6)` where Spark's is `DECIMAL(38,16)`, and it divided `DECIMAL`
+values as `DOUBLE`. `CREATE` stored those types, so a view held fewer digits
+than its query returns and a filter on a product kept rows the query rejects; on
+Spark 3.5, which compares the stored `DECIMAL(38,6)` with a refresh's
+`DECIMAL(38,16)` at the latter, each delete or update also left the old row
+behind. Each product and quotient of row values or of aggregates now reaches the
+compiler as a value of Spark's type, and the initial load and every refresh
+compute it with Spark's arithmetic: each `DECIMAL` aggregate at the type Spark
+gives it, and an `AVG` of a `DECIMAL` as Spark's average of the exact sum and
+count. A projection refresh nets and removes changed rows at the types its table
+stores, so a view created before keeps removing the rows a change replaces, and
+keeps its stored types and digits until `DROP` and `CREATE` rebuild it. See
+`DecimalArithmeticRefreshSpec`.
+
 A `SIMPLE_PROJECTION` counts and replaces copies of `-0.0` and `0.0`
 separately, so each stored copy keeps the sign of its source value.
 

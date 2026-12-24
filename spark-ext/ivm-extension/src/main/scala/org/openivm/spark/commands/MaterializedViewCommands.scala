@@ -13043,6 +13043,10 @@ case class RefreshMaterializedViewCommand(
                       })
                   }
               }
+              val projectionSchema =
+                if (meta.refreshType == RefreshTypeCode.SimpleProjection)
+                  Some(spark.table(sqlIdent(mergeTargetId)).schema)
+                else None
               SparkRefreshRewriter.rewrite(
                 compiledSql = compiled.sql,
                 mvName = mergeTargetId,
@@ -13108,10 +13112,8 @@ case class RefreshMaterializedViewCommand(
                     )
                   else None,
                 caseSensitive = spark.sessionState.conf.caseSensitiveAnalysis,
-                floatingColumns =
-                  if (meta.refreshType == RefreshTypeCode.SimpleProjection)
-                    SparkRefreshRewriter.floatingColumns(spark.table(sqlIdent(mergeTargetId)).schema)
-                  else Set.empty
+                floatingColumns = projectionSchema.map(SparkRefreshRewriter.floatingColumns).getOrElse(Set.empty),
+                storedTypes = projectionSchema.map(SparkRefreshRewriter.storedNumericTypes).getOrElse(Map.empty)
               )
             }
           }
