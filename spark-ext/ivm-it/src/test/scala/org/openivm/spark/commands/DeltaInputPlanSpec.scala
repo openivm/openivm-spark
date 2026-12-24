@@ -161,7 +161,7 @@ class DeltaInputPlanSpec extends IvmParitySpecBase("delta-scope") with CdfMode {
     assertMvCorrect(target, "SELECT * FROM VALUES (1),(2),(8),(9) AS t(id)")
   }
 
-  it("checks decorated SQL and session at execution, pruning through a star view without freezing a rolling filter") {
+  it("checks decorated SQL and session at execution, pruning through a star view to a rolling filter's floor") {
     val src  = "dip_raw"
     val view = "dip_visible"
     val mv   = "dip_projection"
@@ -215,7 +215,9 @@ class DeltaInputPlanSpec extends IvmParitySpecBase("delta-scope") with CdfMode {
     val leaf      = reference.queryExecution.analyzed.collect { case r: LogicalRDD => r }.head
     val stored    = StreamingDatasetAccess.ofRows(spark, leaf)
     stored.columns.toSet shouldBe Set("id", "region", "observed")
-    val expected = spark.sql(s"SELECT id,region,observed FROM $src WHERE region='east'")
+    // The rolling filter is frozen only as the input's floor, which EXPLAIN reports, never in its static filter.
+    val floor    = approved.get("sources").get(0).get("retained_floor").get("bound").asText()
+    val expected = spark.sql(s"SELECT id,region,observed FROM $src WHERE region='east' AND $floor")
     stored.exceptAll(expected).count() shouldBe 0L
     expected.exceptAll(stored).count() shouldBe 0L
   }

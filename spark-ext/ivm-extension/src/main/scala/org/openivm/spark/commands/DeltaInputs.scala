@@ -1,34 +1,56 @@
 package org.openivm.spark.commands
 
+import com.fasterxml.jackson.core.SerializableString
+import com.fasterxml.jackson.core.io.CharacterEscapes
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import com.fasterxml.jackson.databind.node.ObjectNode
 import org.apache.hadoop.fs.Path
+import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
+import org.apache.spark.sql.catalyst.expressions.{Expression, SubqueryExpression}
 import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.delta.{DeltaLog, DeltaTable, Snapshot}
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.files.TahoeLogFileIndex
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.functions.lit
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StructType
 import org.openivm.spark.common._
 
 import java.io.FileNotFoundException
+import java.time.Instant
 import scala.jdk.CollectionConverters._
 import scala.util.Try
 import scala.util.control.NonFatal
 
 /** One subscription per physical input and MV, independent of the session's staging ledger. */
-private[commands] object DeltaInputs {
+private[commands] object DeltaInputs extends Logging {
   import CdfCreateSnapshots.{Captured, Source}
   import DeltaSourcePolicy.{Declaration, Property}
   import DistinctPresence.quote
   import RewriteLineage.sha256Utf8
 
   private val json = new ObjectMapper()
+
+  // A cut also travels as a Delta table property in SQL, so its JSON spells a quote as an escape. Signatures hash
+  // the plain encoding they were recorded with.
+  private val cutJson = {
+    val mapper = new ObjectMapper()
+    mapper.getFactory.setCharacterEscapes(new CharacterEscapes {
+      private val ascii = {
+        val codes = CharacterEscapes.standardAsciiEscapesForJSON()
+        codes('\'') = CharacterEscapes.ESCAPE_STANDARD
+        codes
+      }
+      override def getEscapeCodesForAscii: Array[Int]             = ascii
+      override def getEscapeSequence(ch: Int): SerializableString = null
+    })
+    mapper
+  }
 
   private final class MissingDeltaInputHistoryException(message: String, cause: Throwable)
       extends FileNotFoundException(message) {
@@ -112,16 +134,47 @@ private[commands] object DeltaInputs {
     def columns: Seq[String] = projection.toSeq.flatMap(_.columns)
   }
 
+  private val inputOf: LogicalPlan => Option[String] = {
+    case leaf @ (_: LogicalRelation | _: DataSourceV2Relation) =>
+      WindowRefreshSources.identifier(leaf).map(MvCommandHelper.metaName)
+    case v: View if MvProjectionSource.isProjection(v) => Some(MvCommandHelper.metaName(v.desc.identifier))
+    case _                                             => None
+  }
+
   private def projections(query: LogicalPlan): Map[String, RetainedProjection] =
-    RetainedProjection.derive(
-      query,
-      {
-        case leaf @ (_: LogicalRelation | _: DataSourceV2Relation) =>
-          WindowRefreshSources.identifier(leaf).map(MvCommandHelper.metaName)
-        case v: View if MvProjectionSource.isProjection(v) => Some(MvCommandHelper.metaName(v.desc.identifier))
-        case _                                             => None
-      }
-    )
+    RetainedProjection.derive(query, inputOf)
+
+  private def floors(query: LogicalPlan): Map[String, Expression] = RetainedProjection.floors(query, inputOf)
+
+  // A subscription keeps exactly the floor its capture froze. One recorded without a floor never gains one.
+  private def recordedFloor(projection: RetainedProjection, derived: Option[Expression], node: JsonNode) = {
+    val saved = node.path("retained_floor")
+    if (saved.isMissingNode) projection
+    else {
+      require(
+        derived.exists(_.sql == saved.path("predicate").asText()) && saved.path("micros").isIntegralNumber,
+        "Retained input clock floor changed"
+      )
+      projection.copy(floor = derived.map(RetainedFloor(_, Some(saved.get("micros").asLong()))))
+    }
+  }
+
+  private def floorReport(floor: RetainedFloor): ObjectNode = {
+    val node = json.createObjectNode()
+    node.put("predicate", floor.sql)
+    node.put("margin_micros", RetainedFloor.MarginMicros)
+    floor.micros match {
+      case Some(micros) =>
+        node.put("micros", micros)
+        node.put("instant", DateTimeUtils.microsToInstant(micros).toString)
+        floor.bound(SQLConf.get.sessionLocalTimeZone).foreach(bound => node.put("bound", bound.sql))
+      case None => node.put("frozen", "at capture, minus the margin")
+    }
+    node
+  }
+
+  private[commands] def floorReport(projection: Option[RetainedProjection]): Option[ObjectNode] =
+    projection.flatMap(_.floor).map(floorReport)
 
   private def occurrences(query: LogicalPlan): Seq[(String, LogicalPlan)] = {
     def visit(plan: LogicalPlan): Seq[(String, LogicalPlan)] = plan match {
@@ -186,7 +239,9 @@ private[commands] object DeltaInputs {
       .groupBy(_._1)
     require(declared.keySet.subsetOf(leaves.keySet), "Delta options cannot be attached to a CTE or unresolved relation")
     lazy val retained = projections(query)
-    val read          = SourceReadColumns.of(query)
+    lazy val bounded =
+      if (FeatureGate.retainedClockFloorEnabled(spark)) floors(query) else Map.empty[String, Expression]
+    val read = SourceReadColumns.of(query)
     val resolved = sources.map { name =>
       val options = declared.getOrElse(name, Nil).map(_._2)
       require(
@@ -214,10 +269,12 @@ private[commands] object DeltaInputs {
         ),
         s"Source $name conflicts with Delta change metadata"
       )
+      // A new subscription freezes this floor when it captures its input.
+      def projection = retained(name).copy(floor = bounded.get(name).map(RetainedFloor(_, None)))
       (
         name,
         snapshot.metadata.id,
-        Rule(policy, managed, if (policy.skip) Some(retained(name)) else None, read.get(name))
+        Rule(policy, managed, if (policy.skip) Some(projection) else None, read.get(name))
       )
     }
     resolved.groupBy(_._2).values.foreach { same =>
@@ -428,6 +485,7 @@ private[commands] object DeltaInputs {
               .put("change_feed_mode", rule.policy.mode)
               .put("skip_change_commits", rule.policy.skip)
               .put("options", origin)
+            floorReport(rule.projection).foreach(node.set[JsonNode]("retained_floor", _))
           case None =>
             val mode = if (policy == RefreshPolicy.Full) "snapshot" else ChangeFeedMode.fromSession(spark).value
             node.put("change_feed_mode", mode).put("skip_change_commits", false).put("options", "session")
@@ -566,20 +624,23 @@ private[commands] object DeltaInputs {
   private val RawWinner     = "bytes_v1"
 
   // `legacy` is the source schema a recorded signature hashed whole, comments included, before signatures covered
-  // only the columns a view reads. It keeps a retained chain's identity until the chain restarts.
+  // only the columns a view reads. It keeps a retained chain's identity until the chain restarts. `released` holds
+  // the frozen floor and the refresh clock before it that made this refresh recapture the input without a floor.
   private final case class Point(
       source: Source,
       rule: Rule,
       baseline: Long,
       head: Option[RetainedDeltaRows.Head],
       rawWinner: Boolean = false,
-      legacy: Option[StructType] = None
+      legacy: Option[StructType] = None,
+      released: Option[(Long, Long)] = None
   ) {
     val name: String = source.name
     require(
       head.forall(h => baseline <= h.version && h.version <= source.version),
       "Invalid accepted input cut"
     )
+    private def floor: Option[RetainedFloor] = rule.projection.flatMap(_.floor).filter(_.micros.nonEmpty)
     def signature: String = sha256Utf8(
       json.writeValueAsString(
         Array(
@@ -592,7 +653,7 @@ private[commands] object DeltaInputs {
           rule.managed.toString,
           json.writeValueAsString(rule.columns.asJava),
           rule.projection.flatMap(_.filterSql).getOrElse("")
-        )
+        ) ++ floor.toSeq.flatMap(f => Seq(f.sql, f.micros.get.toString))
       )
     )
     def identity: String = sha256Utf8(s"$signature:$baseline")
@@ -607,43 +668,69 @@ private[commands] object DeltaInputs {
     def retain(view: String, rows: DataFrame, version: Long): Point =
       copy(head = Some(RetainedDeltaRows.append(rule.projection.get.select(rows), view, identity, version, head)))
 
+    // The rows accepted since the last reset, projected: the snapshot there and every later append.
+    private def accepted(spark: SparkSession, projection: RetainedProjection): DataFrame = {
+      val raw  = CdfCreateSnapshots.readSnapshot(spark, source.copy(version = baseline))
+      val seed = projection.select(raw)
+      if (baseline == source.version) seed
+      else {
+        val log = DeltaTableVersion.deltaLogOption(spark, name).get
+        val replay = DeltaSourceChanges.plan(
+          log,
+          source.tableId,
+          baseline,
+          source.version,
+          rule.policy.mode,
+          skip = true,
+          managed = rule.managed,
+          readColumns = rule.read
+        )
+        require(replay.overwrites.isEmpty, "Retained input baseline predates the last reset")
+        if (replay.accepted.isEmpty) seed
+        else {
+          val changes = replay.read(spark, byteExact = rawWinner, collected = replay.agedFeed)
+          seed.unionByName(projection.select(acceptedInserts(changes)))
+        }
+      }
+    }
+
     def retained(spark: SparkSession, view: String, prove: Boolean = false): Option[(String, () => DataFrame)] =
       head.map { state =>
         RetainedDeltaRows.verify(spark, view, state, identity)
         val projection = rule.projection.get
         lazy val rows =
           RetainedDeltaRows.read(spark, view, state, identity, proof(view), projection.schema(source.schema))
-        if (prove) {
-          // Replaying the MV against retained rows alone cannot reveal a skipped input file.
-          // Start at the last reset, not today's snapshot, which may have lost skipped deletes.
-          val raw  = CdfCreateSnapshots.readSnapshot(spark, source.copy(version = baseline))
-          val seed = projection.select(raw)
-          val expected =
-            if (baseline == source.version) seed
-            else {
-              val log = DeltaTableVersion.deltaLogOption(spark, name).get
-              val replay = DeltaSourceChanges.plan(
-                log,
-                source.tableId,
-                baseline,
-                source.version,
-                rule.policy.mode,
-                skip = true,
-                managed = rule.managed,
-                readColumns = rule.read
-              )
-              require(replay.overwrites.isEmpty, "Retained input baseline predates the last reset")
-              if (replay.accepted.isEmpty) seed
-              else {
-                val changes = replay.read(spark, byteExact = rawWinner, collected = replay.agedFeed)
-                seed.unionByName(projection.select(acceptedInserts(changes)))
-              }
-            }
-          ClockedCdf.requireComplete(rows, expected)
-        }
+        // Replaying the MV against retained rows alone cannot reveal a skipped input file.
+        // Start at the last reset, not today's snapshot, which may have lost skipped deletes.
+        if (prove) ClockedCdf.requireComplete(rows, accepted(spark, projection))
         lazy val frame = projection.restore(rows, source.schema)
         name -> (() => frame)
       }
+
+    /** Whether evaluating at `clock` can select rows this input's frozen floor left out of its capture. */
+    def floorAfter(clock: Long): Boolean = floor.exists(!_.covers(clock))
+
+    // Recapture every accepted row without the floor, so an evaluation before it sees all of them.
+    def release(spark: SparkSession, view: String, clock: Long): Point = {
+      val projection = rule.projection.get.copy(floor = None)
+      val open       = copy(rule = rule.copy(projection = Some(projection)), head = None, legacy = None)
+      val rows =
+        try open.accepted(spark, projection)
+        catch {
+          case NonFatal(missing) =>
+            throw new IllegalStateException(
+              s"The refresh clock ${DateTimeUtils.microsToInstant(clock)} of materialized view '$view' is too far " +
+                s"behind the floor ${DateTimeUtils.microsToInstant(floor.get.micros.get)} its input $name retains rows " +
+                "from, " +
+                s"and that input's accepted history since version $baseline is unreadable: ${missing.getMessage}. " +
+                "Correct the driver clock, or DROP and CREATE the view again. No source cursor or target rows " +
+                "were advanced.",
+              missing
+            )
+        }
+      val chain = RetainedDeltaRows.append(rows, view, open.identity, source.version, None)
+      open.copy(head = Some(chain), released = Some(floor.get.micros.get -> clock))
+    }
 
     def entry(view: String, start: Long, change: Option[DeltaSourceChanges.Plan]): ObjectNode = {
       val node = json.createObjectNode()
@@ -667,6 +754,12 @@ private[commands] object DeltaInputs {
         node.put("retained_scan", proof(view))
         val names = node.putArray("retained_columns")
         rule.columns.foreach(names.add(_))
+        floor.foreach(f => node.set[JsonNode]("retained_floor", floorReport(f)))
+        released.foreach { case (micros, clock) =>
+          val note = node.putObject("retained_floor_released")
+          note.put("floor_instant", DateTimeUtils.microsToInstant(micros).toString)
+          note.put("clock_instant", DateTimeUtils.microsToInstant(clock).toString)
+        }
       }
       def ranges(key: String, intervals: Seq[(Long, Long)]): Unit = {
         val array = node.putArray(key)
@@ -702,12 +795,13 @@ private[commands] object DeltaInputs {
       read: Map[String, Set[String]]
   ): Map[String, Rule] = {
     lazy val retained = projections(query)
+    lazy val bounded  = floors(query)
     entries.map { node =>
       val name = node.get("name").asText()
       require(node.path("skip_change_commits").isBoolean && node.path("managed").isBoolean)
       val policy =
         DeltaSourcePolicy(node.path("change_feed_mode").asText(), node.get("skip_change_commits").asBoolean())
-      val projection = if (policy.skip) Some(retained(name)) else None
+      val projection = if (policy.skip) Some(recordedFloor(retained(name), bounded.get(name), node)) else None
       val rule       = Rule(policy, node.get("managed").asBoolean(), projection, read.get(name))
       require(
         !policy.skip || (node.path("retained_columns").isArray &&
@@ -837,18 +931,26 @@ private[commands] object DeltaInputs {
     cut.withInputs(points.flatMap(_.retained(spark, view)).toMap)
   }
 
+  /** Captures each skipping input. `clock` is the instant the view's first evaluation reads: a floor is frozen
+    * `RetainedFloor.MarginMicros` before it. Without a clock the input is captured whole.
+    */
   def create(
       spark: SparkSession,
       view: String,
       rules: Map[String, Rule],
       captured: Captured,
-      scope: DeltaInputPlan.Scope
+      scope: DeltaInputPlan.Scope,
+      clock: Option[Instant]
   ): Map[String, String] = {
     require(captured.sources.forall(_.tracked) && captured.versions.keySet == rules.keySet, "Untracked Delta input")
     RetainedDeltaRows.reclaim(spark, view, Set.empty)
+    val floorMicros = clock.map(now => DateTimeUtils.instantToMicros(now) - RetainedFloor.MarginMicros)
     val points = captured.sources.sortBy(_.name).map { source =>
       val rule = rules(source.name)
-      val base = Point(source, rule, source.version, None)
+      val frozen = rule.projection.map { projection =>
+        projection.copy(floor = for (floor <- projection.floor; micros <- floorMicros) yield floor.at(micros))
+      }
+      val base = Point(source, rule.copy(projection = frozen), source.version, None)
       if (rule.policy.skip) base.retain(view, CdfCreateSnapshots.readSnapshot(spark, source), source.version)
       else base
     }
@@ -857,7 +959,7 @@ private[commands] object DeltaInputs {
     state.putNull("previous_clock_micros")
     val entries = state.putArray("sources")
     points.foreach(p => entries.add(p.entry(view, p.source.version, None)))
-    Map(Property -> json.writeValueAsString(state))
+    Map(Property -> cutJson.writeValueAsString(state))
   }
 
   private def readCut(encoded: String): JsonNode = {
@@ -1107,7 +1209,7 @@ private[commands] object DeltaInputs {
                 insertOnly = false,
                 overwrite = true,
                 skipped = false,
-                encoded = json.writeValueAsString(next),
+                encoded = cutJson.writeValueAsString(next),
                 originalTables = Set.empty,
                 reconcileOwners = false,
                 recoveryReason = Some("delta_input_history_rebuilt")
@@ -1220,8 +1322,19 @@ private[commands] object DeltaInputs {
         throw new DeltaSourceChanges.RecreatedTable(source.dataPath, start, recorded, source.tableId)
           .named(view, source.name)
     }
-    val prior     = captured.before(intervals).withTableIds(ids)
-    val points    = vector(spark, view, analyzed, prior, entries, winner, provenExact, recordedReads(meta, analyzed))
+    val prior = captured.before(intervals).withTableIds(ids)
+    val clock = DateTimeUtils.instantToMicros(program.now)
+    val points =
+      vector(spark, view, analyzed, prior, entries, winner, provenExact, recordedReads(meta, analyzed)).map { p =>
+        if (!p.floorAfter(clock)) p
+        else {
+          logWarning(
+            s"[openivm-mv] view='$view' input='${p.name}': the refresh clock ${program.now} is too far behind the " +
+              "frozen floor of its retained rows, so this refresh recaptures that input without a floor"
+          )
+          p.release(spark, view, clock)
+        }
+      }
     val signature = state.get("definition").asText()
     val old       = points.map(p => p.name -> p).toMap
     val logs = captured.sources.map { s =>
@@ -1561,7 +1674,7 @@ private[commands] object DeltaInputs {
       insertOnly,
       overwrite,
       changes.values.exists(_.skipped.nonEmpty),
-      json.writeValueAsString(next),
+      cutJson.writeValueAsString(next),
       originalTables,
       reconcile
     )

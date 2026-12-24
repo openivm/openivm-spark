@@ -23,6 +23,8 @@ class RetainedCaptureSpec extends IvmParitySpecBase("retained-capture") with Cdf
   override protected def sparkMaster: String = "local[4]"
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.DeltaAutoCompactKey -> "false",
+    // These cases capture whole inputs, not the rows above a clock floor.
+    FeatureGate.RetainedClockFloorEnabledKey -> "false",
     // Every input file is its own scan partition, as with large source files. A clocked view pins its SQL
     // settings, so this holds for the whole suite.
     "spark.sql.files.openCostInBytes" -> "1g",
