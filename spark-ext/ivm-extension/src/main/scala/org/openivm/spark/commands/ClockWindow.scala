@@ -108,7 +108,9 @@ private[commands] object ClockWindow extends PredicateHelper {
 
   /** `plan` is the query with each proven window applied directly above the scan it bounds. `views` are inputs read
     * whole without a size limit because they are materialized views whose own clock window bounds every row.
-    * `limitSetting` names the setting that set `limit`.
+    * `limitSetting` names the setting that set `limit`. `windows` holds, for each input that a window bounds at every
+    * read, the disjunction of those windows: a row of the input that fails it at some instant affects no result from
+    * that instant on.
     */
   final case class Admission(
       plan: LogicalPlan,
@@ -116,7 +118,8 @@ private[commands] object ClockWindow extends PredicateHelper {
       lookups: Seq[Lookup],
       limit: Long,
       views: Seq[String] = Nil,
-      limitSetting: String = FeatureGate.ClockWindowMaxLookupBytesKey
+      limitSetting: String = FeatureGate.ClockWindowMaxLookupBytesKey,
+      windows: Map[String, Expression] = Map.empty
   ) {
     def oversized: Seq[Lookup] = lookups.filter(_.bytes > limit)
 
@@ -334,6 +337,15 @@ private[commands] object ClockWindow extends PredicateHelper {
     val lookups   = mutable.ArrayBuffer.empty[String]
     val views     = mutable.ArrayBuffer.empty[String]
     val unhandled = mutable.ArrayBuffer.empty[String]
+    // The window of each read of an input, or None for a read that no window bounds.
+    val reads = mutable.LinkedHashMap.empty[String, Vector[Option[Expression]]]
+
+    /** Each input that a window bounds at every read, with the disjunction of its windows. */
+    def windows: Map[String, Expression] = reads.collect {
+      case (input, each) if each.forall(_.nonEmpty) =>
+        val distinct = each.flatten.map(_.transform { case a: AttributeReference => a.withQualifier(Nil) })
+        input -> distinct.groupBy(_.sql).toSeq.sortBy(_._1).map(_._2.head).reduce(Or)
+    }.toMap
 
     private def bind(e: Expression): Expression = e.transform {
       case a: Attribute if constants.contains(a.exprId) => constants(a.exprId)
@@ -461,12 +473,15 @@ private[commands] object ClockWindow extends PredicateHelper {
       val visited = sourceOf(plan) match {
         case Some(input) =>
           val usable = wanted.filter(within(_, plan)).distinct
-          if (usable.isEmpty) {
-            if (windowedView(input)) views += input else lookups += input
-            plan
-          } else {
-            bounds ++= usable.map(d => Bound(input, d.row, d.floor, d.strict))
-            Filter(usable.map(_.predicate).reduce(And), plan)
+          val window = usable.map(_.predicate).reduceOption(And)
+          reads(input) = reads.getOrElse(input, Vector.empty) :+ window
+          window match {
+            case None =>
+              if (windowedView(input)) views += input else lookups += input
+              plan
+            case Some(condition) =>
+              bounds ++= usable.map(d => Bound(input, d.row, d.floor, d.strict))
+              Filter(condition, plan)
           }
         case None =>
           plan match {
@@ -602,8 +617,15 @@ private[commands] object ClockWindow extends PredicateHelper {
     }
     val setting =
       if (properties.contains(LookupLimitProperty)) LookupLimitProperty else FeatureGate.ClockWindowMaxLookupBytesKey
-    val admission =
-      Admission(plan, proof.bounds.distinct.toSeq, lookups.toSeq, limit, proof.views.distinct.toSeq, setting)
+    val admission = Admission(
+      plan,
+      proof.bounds.distinct.toSeq,
+      lookups.toSeq,
+      limit,
+      proof.views.distinct.toSeq,
+      setting,
+      proof.windows
+    )
     oversizedRefusal(admission).filter(_ => refuseOversized) match {
       case Some(refused) => scala.util.Left(refused)
       case None          => scala.util.Right(admission)

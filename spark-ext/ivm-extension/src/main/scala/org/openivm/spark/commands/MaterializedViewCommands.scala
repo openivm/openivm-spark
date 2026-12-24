@@ -5764,7 +5764,15 @@ case class CreateMaterializedViewCommand(
               else {
                 val scope = DeltaInputPlan.batch(spark, name, originalQueryText, analyzed, captured, sourceRules)
                 DeltaInputPlan.validate(spark, approval, Some(scope))
-                DeltaInputs.create(spark, metaName(name), sourceRules, captured, scope, clocked.map(_.now))
+                DeltaInputs.create(
+                  spark,
+                  metaName(name),
+                  sourceRules,
+                  captured,
+                  scope,
+                  clocked.map(_.now),
+                  snapshotInputs = clocked.exists(_.plan.isInstanceOf[ClockWindow.Recompute])
+                )
               }
             MvMetadata.changeWatermarkProperties(
               captured.versions.map { case (source, version) => source -> ChangeWatermark.DeltaVersion(version) }
@@ -19852,6 +19860,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
     RangeAggregateState.retireStored(spark, meta)
     val mvQual  = metaName(meta.name)
     val mvShort = meta.name.identifier
+    if (meta.properties.contains(DeltaSourcePolicy.Property)) SkippedCompensation.retire(spark, meta.location)
     if (meta.properties.contains(DeltaSourcePolicy.Property) && FeatureGate.deltaCatalogEnabled(spark))
       RetainedDeltaRows.retire(spark, mvQual)
     val shortOwnedByAnother = mvShort != mvQual &&
