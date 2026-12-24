@@ -830,7 +830,8 @@ DataFrame, or a definition that relation-local inputs cannot serve keeps the
 usual path, so in CDF mode its inputs still need a change feed. So does `ALTER
 ... SET REFRESH POLICY` from `FULL`.
 
-`EXPLAIN CREATE MATERIALIZED VIEW` reports these choices in `delta_inputs`:
+`EXPLAIN CREATE MATERIALIZED VIEW` reports these choices in `delta_inputs`,
+under the policy its CREATE would get:
 `relation_local` says whether CREATE declares options, and each entry of
 `inputs` gives an input's `change_feed_mode`, `skip_change_commits` and the
 `options` that chose them: `sql` (written in the definition),

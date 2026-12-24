@@ -51,8 +51,7 @@ case class ExplainCreateMaterializedViewCommand(
     // As CREATE does, give a definition that writes no options those the session's defaults declare, so every verdict
     // below classifies a defaulted input exactly as a written one. `delta_inputs` reports a default CREATE would refuse.
     if (sourceOptions.isEmpty) {
-      val policy   = FeatureGate.createDefaultRefreshPolicy(spark)
-      val declared = Try(DeltaInputs.implicitDeclarations(spark, name, queryText, policy, None)).getOrElse(Nil)
+      val declared = Try(DeltaInputs.implicitDeclarations(spark, name, queryText, refreshPolicy, None)).getOrElse(Nil)
       if (declared.nonEmpty) return copy(sourceOptions = declared).run(spark)
     }
     val operationId = s"preflight-${UUID.randomUUID()}"
@@ -132,7 +131,7 @@ case class ExplainCreateMaterializedViewCommand(
               spark,
               name,
               queryText,
-              FeatureGate.createDefaultRefreshPolicy(spark),
+              refreshPolicy,
               sourceOptions
             )},""" +
           classification.upstreamSnapshotTrigger.fold("")(detail =>
