@@ -3929,6 +3929,7 @@ private[commands] object MvCommandHelper {
     * back to FULL_REFRESH with an explicit warning.
     */
   def extractHavingPredicateSql(analyzed: LogicalPlan): Option[String] = {
+    import org.apache.spark.sql.catalyst.expressions.{Cast, Literal, UnaryMinus}
     analyzed
       .collectFirst { case Filter(cond, agg: Aggregate) =>
         (cond, agg)
@@ -3948,7 +3949,12 @@ private[commands] object MvCommandHelper {
               nullable = true
             )()
         }
-        rewritten.sql
+        // Spark prints a negated DECIMAL literal as a negative literal, which Spark 4.1 does not round past 34 digits
+        // as it rounds the negation (#350). A cast to its own type keeps the negation when the view parses it back.
+        rewritten.transformUp {
+          case minus: UnaryMinus if minus.child.isInstanceOf[Literal] && minus.dataType.isInstanceOf[DecimalType] =>
+            minus.withNewChildren(Seq(Cast(minus.child, minus.child.dataType)))
+        }.sql
       }
   }
 

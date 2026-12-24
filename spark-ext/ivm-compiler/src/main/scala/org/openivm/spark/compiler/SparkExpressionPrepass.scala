@@ -1,5 +1,6 @@
 package org.openivm.spark.compiler
 
+import java.math.MathContext
 import java.nio.charset.StandardCharsets
 import java.time.LocalDate
 import java.util.Locale
@@ -19,8 +20,10 @@ import org.apache.spark.sql.catalyst.analysis.{
   UnresolvedStar
 }
 import org.apache.spark.sql.catalyst.expressions.{
+  Abs,
   Alias,
   Attribute,
+  BinaryComparison,
   CaseWhen,
   Cast,
   CreateNamedStruct,
@@ -51,6 +54,8 @@ import org.apache.spark.sql.catalyst.expressions.{
   StringTrim,
   SubqueryExpression,
   TimestampAdd,
+  UnaryMinus,
+  UnaryPositive,
   UnresolvedWindowExpression,
   WindowExpression,
   WindowSpecDefinition,
@@ -429,6 +434,19 @@ private[spark] object SparkExpressionPrepass {
                 )
               case _ =>
             }
+          // Spark 4.1 negates a DECIMAL through Scala 2.13's BigDecimal, whose 34-digit context rounds a wider value
+          // (SPARK-45438); Spark 3.5 negates exactly. The native compiler negates exactly: it folds a negated constant
+          // and moves a negation compared with a constant onto the constant. So a wide negation or `abs` of a constant
+          // reaches it as the value Spark computes, and a wide negation compared with a constant as a marker.
+          case _: UnaryMinus | _: Abs if expr.resolved && !opaque(expr) =>
+            (expr.dataType, span(expr)) match {
+              case (decimal: DecimalType, Some(location)) if decimal.precision > MathContext.DECIMAL128.getPrecision =>
+                arithmetic.update(
+                  location,
+                  DecimalArithmetic(decimal, expr.exists(_.isInstanceOf[AggregateExpression]), expr.canonicalized)
+                )
+              case _ =>
+            }
           case _ =>
         }
         expr.children.foreach(visitExpression)
@@ -632,6 +650,10 @@ private[spark] object SparkExpressionPrepass {
       case arithmetic @ (_: Multiply | _: Divide)
           if !hasRelationalOperand(arithmetic) && canTemplateArithmetic(arithmetic) =>
         decimalArithmetic(arithmetic).map(found => DecimalNumber(found.dataType.precision, found.dataType.scale))
+      case negation
+          if (negation.isInstanceOf[UnaryMinus] || isAbsCall(negation)) && decimalArithmetic(negation).isDefined &&
+            isSparkConstant(negation) =>
+        decimalArithmetic(negation).map(found => DecimalNumber(found.dataType.precision, found.dataType.scale))
       case trim: String2TrimExpression if !trim.exists(_.isInstanceOf[WindowExpression]) => Some(Text)
       case _: RLike                                                                      => Some(Boolean)
       case like: Like if needsSparkPattern(like, like.right, like.escapeChar)            => Some(Boolean)
@@ -653,6 +675,19 @@ private[spark] object SparkExpressionPrepass {
         else if (name == "initcap" && f.arguments.size == 1 && f.arguments.forall(isSparkConstant)) Some(Text)
         else if (Set("date_add", "date_sub").contains(name) && canTemplate(f)) Some(DateValue)
         else resultTypes.get(name)
+      case _ => None
+    }
+
+    // A wide negation compared with a constant reaches the native compiler as a marker it cannot move.
+    def comparedNegation(operand: Expression, other: Expression): Option[(Expression, ResultType)] = operand match {
+      case positive: UnaryPositive => comparedNegation(positive.child, other)
+      case negation: UnaryMinus =>
+        decimalArithmetic(negation)
+          .filter(_ =>
+            !hasRelationalOperand(negation) && canTemplateArithmetic(negation) && !isSparkConstant(negation) &&
+              isSparkConstant(other)
+          )
+          .map(found => negation -> DecimalNumber(found.dataType.precision, found.dataType.scale))
       case _ => None
     }
 
@@ -1025,6 +1060,11 @@ private[spark] object SparkExpressionPrepass {
           case _ =>
             branch.arguments.tail.foreach(child => expressions(child, scope))
         }
+      case comparison: BinaryComparison =>
+        comparedNegation(comparison.left, comparison.right)
+          .orElse(comparedNegation(comparison.right, comparison.left))
+          .foreach { case (negation, result) => targets += ((negation, result, scope)) }
+        comparison.children.foreach(child => expressions(child, scope))
       case _: LambdaFunction =>
       case _ =>
         targetCandidate(expr) match {
@@ -1747,6 +1787,19 @@ private[spark] object SparkExpressionPrepass {
             }
           edits += Edit(location, args => s"(${args(index)})")
         } else f.children.foreach(child => visit(child, bound))
+      // A negation spliced before a negative argument would start a `--` comment.
+      case negation: UnaryMinus =>
+        val operand = template(
+          sql,
+          negation.child,
+          expressionSpan(sql, negation.child),
+          arguments,
+          caseSensitive,
+          nativeInput,
+          bound,
+          nativeAggregate
+        )
+        edits += Edit(expressionSpan(sql, negation), args => s"(-(${operand(args)}))")
       case other =>
         val name = other.getClass.getSimpleName
         if (!allowedNodes.contains(name))
@@ -1796,6 +1849,13 @@ private[spark] object SparkExpressionPrepass {
 
   private def isSparkConstant(expr: Expression): Boolean = bindSparkConstant(expr).isDefined
 
+  private def isAbsCall(expr: Expression): Boolean = expr match {
+    case f: UnresolvedFunction =>
+      f.nameParts.size == 1 && f.nameParts.head.equalsIgnoreCase("abs") && f.arguments.size == 1 && !f.isDistinct &&
+      f.filter.isEmpty && !f.ignoreNulls
+    case _ => false
+  }
+
   /** A constant marker reaches DuckDB as a constant call, which DuckDB folds at bind time and
     * cannot evaluate. Fold it with Spark's own semantics instead and emit the literal. Only
     * types whose Spark literal syntax DuckDB reads identically are folded.
@@ -1816,7 +1876,9 @@ private[spark] object SparkExpressionPrepass {
       }
     } yield sql
 
-  /** A constant DECIMAL product or quotient takes the value Spark computes for it, at the type Spark gives it. */
+  /** A constant DECIMAL product, quotient or wide negation takes the value Spark computes for it, at the type Spark
+    * gives it.
+    */
   private def foldSparkDecimal(expr: Expression, decimal: DecimalNumber): Option[String] =
     for {
       bound <- bindSparkConstant(expr)

@@ -173,6 +173,57 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
     } finally spark.stop()
   }
 
+  it should "hand a DECIMAL negation wider than 34 digits to the native compiler as Spark evaluates it" in {
+    val spark = SparkSession.builder().master("local[1]").appName("DecimalNegationSpec").getOrCreate()
+    try {
+      def value(constant: String) = spark.sql(s"SELECT $constant").head().getDecimal(0).toPlainString
+      val query =
+        """SELECT x, -x AS nx, -(1234567890123456789.123456789012345678) AS c,
+          |  abs(-6000000000000000000.000000000000000001) AS a
+          |FROM VALUES (CAST('6000000000000000000.000000000000000001' AS DECIMAL(38,18)), CAST(2 AS DECIMAL(10,2)))
+          |AS t(x, w)
+          |WHERE -x < -6000000000000000000 OR -6000000000000000000 = -x OR -w < -1 OR -x < w""".stripMargin
+      val prepared =
+        SparkExpressionPrepass.prepare(
+          query,
+          caseSensitive = false,
+          analyzedPlan = Some(spark.sql(query).queryExecution.analyzed)
+        )
+      // Spark 4.1 rounds both constants to 34 digits; Spark 3.5 keeps them exact.
+      prepared.sql should include(
+        s"CAST('${value("-(1234567890123456789.123456789012345678)")}' AS DECIMAL(37,18)) AS c"
+      )
+      prepared.sql should include(
+        s"CAST('${value("abs(-6000000000000000000.000000000000000001)")}' AS DECIMAL(37,18)) AS a"
+      )
+      // Only the wide negations compared with a constant become markers the native compiler cannot move.
+      markerId.findAllIn(prepared.sql).size shouldBe 2
+      prepared.sql should include("DECIMAL(38,18)), x) < -6000000000000000000")
+      prepared.sql should include("-6000000000000000000 = __openivm_")
+      Seq("-x AS nx", "-w < -1", "-x < w").foreach(kept => prepared.sql should include(kept))
+      val restored = prepared.markers.restore(prepared.sql)
+      prepared.markers.requireAllSeen()
+      restored should include("(-(x))")
+      // A folded constant reaches Spark as a cast, which Spark types as nullable.
+      spark.sql(restored).schema.map(_.dataType) shouldBe spark.sql(query).schema.map(_.dataType)
+      spark.sql(restored).collect().toSeq shouldBe spark.sql(query).collect().toSeq
+
+      val having =
+        """SELECT g, MIN(x) AS mn FROM VALUES ('a', CAST('-6000000000000000000.000000000000000001' AS DECIMAL(38,18)))
+          |AS t(g, x) GROUP BY g HAVING -MIN(x) > 6000000000000000000""".stripMargin
+      val grouped =
+        SparkExpressionPrepass.prepare(
+          having,
+          caseSensitive = false,
+          analyzedPlan = Some(spark.sql(having).queryExecution.analyzed)
+        )
+      grouped.sql should include("DECIMAL(38,18)), MIN(x)) > 6000000000000000000")
+      val regrouped = grouped.markers.restore(grouped.sql)
+      grouped.markers.requireAllSeen()
+      spark.sql(regrouped).collect().toSeq shouldBe spark.sql(having).collect().toSeq
+    } finally spark.stop()
+  }
+
   "Spark expression prepass" should "produce Spark-parseable SQL with pinned sources" in {
     val query    = "SELECT lower(d.label) FROM dim VERSION AS OF 1 d JOIN fact f ON d.id = f.id"
     val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false)

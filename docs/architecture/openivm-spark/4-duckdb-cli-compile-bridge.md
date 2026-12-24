@@ -343,6 +343,13 @@ Spark's arithmetic in parentheses, with each `DECIMAL` aggregate it takes cast
 to Spark's type for it and an `AVG` of a `DECIMAL` as `openivm_decimal_average`
 of the sum and count the program keeps.
 
+A negation of a `DECIMAL` wider than 34 digits follows the Spark line (#350):
+Spark 4.1 rounds it to 34 significant digits, while DuckDB negates exactly,
+folds a negated constant and moves a negation compared with a constant onto the
+constant. Spark folds such a constant, or `abs` of one, to a literal of its
+type, and a negation compared with a constant becomes a marker that restores as
+`(-(...))`.
+
 ### 6.1 Rename rules
 
 The scanner stores rename rules by top-level comma count.
