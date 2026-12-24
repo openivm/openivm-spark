@@ -501,6 +501,13 @@ object FeatureGate {
     */
   val StrictRepairEnabledKey: String = "spark.openivm.refresh.strictRepair.enabled"
 
+  /** Let CREATE freeze a skipping Delta input's lower clock bound, such as
+    * `ymd >= date_format(date_sub(current_date(), 7), 'yyyyMMdd')`, so its retained-row capture reads only rows a
+    * later evaluation can select. Default ON. Off, a new view retains its whole input as before. Views keep what
+    * they recorded at CREATE either way.
+    */
+  val RetainedClockFloorEnabledKey: String = "spark.openivm.deltaInputs.retainedClockFloor.enabled"
+
   /** Let CREATE MATERIALIZED VIEW accept an incrementally maintained query that contains a random or
     * time-dependent expression (`rand()`, `uuid()`, `current_date()`, …). Default OFF: incremental
     * maintenance evaluates such an expression only for changed rows, so the view diverges from a
@@ -887,6 +894,12 @@ object FeatureGate {
       .getOption(StrictRepairEnabledKey)
       .orElse(spark.sparkContext.getConf.getOption(StrictRepairEnabledKey))
       .exists(_.trim.equalsIgnoreCase("true"))
+
+  def retainedClockFloorEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(RetainedClockFloorEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(RetainedClockFloorEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
 
   def allowNonDeterministic(spark: SparkSession): Boolean =
     spark.conf

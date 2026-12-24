@@ -5731,7 +5731,7 @@ case class CreateMaterializedViewCommand(
               else {
                 val scope = DeltaInputPlan.batch(spark, name, originalQueryText, analyzed, captured, sourceRules)
                 DeltaInputPlan.validate(spark, approval, Some(scope))
-                DeltaInputs.create(spark, metaName(name), sourceRules, captured, scope)
+                DeltaInputs.create(spark, metaName(name), sourceRules, captured, scope, clocked.map(_.now))
               }
             MvMetadata.changeWatermarkProperties(
               captured.versions.map { case (source, version) => source -> ChangeWatermark.DeltaVersion(version) }

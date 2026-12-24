@@ -7,6 +7,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   CurrentDate,
   CurrentTimeZone,
   CurrentTimestamp,
+  Expression,
   Literal,
   LocalTimestamp,
   Now
@@ -30,7 +31,20 @@ private[spark] object EvaluationClock {
   val NotEvaluated = EvaluationClock(dependent = false, micros = None, binding = "not_evaluated")
   val UnboundClock = EvaluationClock(dependent = true, micros = None, binding = Unbound)
 
-  def now(): Long = DateTimeUtils.instantToMicros(Instant.now())
+  @volatile private var fixedClock: Option[Instant] = None
+
+  /** Runs `body` with the clock of every CREATE and REFRESH fixed at `instant`. For tests. */
+  def withFixedClock[A](instant: Instant)(body: => A): A = synchronized {
+    val previous = fixedClock
+    fixedClock = Some(instant)
+    try body
+    finally fixedClock = previous
+  }
+
+  /** The instant a CREATE or REFRESH evaluates its clock at. */
+  def instant(): Instant = fixedClock.getOrElse(Instant.now())
+
+  def now(): Long = DateTimeUtils.instantToMicros(instant())
 
   def dependsOn(plan: LogicalPlan): Boolean =
     plan
@@ -41,22 +55,29 @@ private[spark] object EvaluationClock {
     * does for one statement; `None` when a clock read has no replay rule.
     */
   def bind(spark: SparkSession, plan: LogicalPlan, micros: Long): Option[LogicalPlan] = {
-    val sessionZone                      = spark.sessionState.conf.sessionLocalTimeZone
+    val clock = values(spark.sessionState.conf.sessionLocalTimeZone, micros)
+    val bound = plan.transformDownWithSubqueries { case node => node.transformExpressionsDown(clock) }
+    if (dependsOn(bound)) None else Some(bound)
+  }
+
+  /** `expression` with each clock read replaced by its value at `micros`. */
+  def bind(expression: Expression, sessionZone: String, micros: Long): Expression =
+    expression.transformDown(values(sessionZone, micros))
+
+  private def values(sessionZone: String, micros: Long): PartialFunction[Expression, Expression] = {
     val instant                          = DateTimeUtils.microsToInstant(micros)
     def zone(id: Option[String]): ZoneId = DateTimeUtils.getZoneId(id.getOrElse(sessionZone))
-    val bound = plan.transformDownWithSubqueries { case node =>
-      node.transformExpressionsDown {
-        case date: CurrentDate => Literal.create(DateTimeUtils.microsToDays(micros, zone(date.timeZoneId)), DateType)
-        case CurrentTimestamp() | Now() => Literal.create(micros, TimestampType)
-        case CurrentTimeZone()          => Literal.create(sessionZone, StringType)
-        case local: LocalTimestamp =>
-          Literal.create(
-            DateTimeUtils.localDateTimeToMicros(LocalDateTime.ofInstant(instant, zone(local.timeZoneId))),
-            TimestampNTZType
-          )
-      }
+
+    {
+      case date: CurrentDate => Literal.create(DateTimeUtils.microsToDays(micros, zone(date.timeZoneId)), DateType)
+      case CurrentTimestamp() | Now() => Literal.create(micros, TimestampType)
+      case CurrentTimeZone()          => Literal.create(sessionZone, StringType)
+      case local: LocalTimestamp =>
+        Literal.create(
+          DateTimeUtils.localDateTimeToMicros(LocalDateTime.ofInstant(instant, zone(local.timeZoneId))),
+          TimestampNTZType
+        )
     }
-    if (dependsOn(bound)) None else Some(bound)
   }
 
   /** `plan` evaluated at `micros`, with the clock record for its refresh evidence. */

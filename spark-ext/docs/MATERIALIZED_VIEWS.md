@@ -1000,6 +1000,24 @@ and VACUUM. The published result remains in Delta. Keep state sync enabled
 when moving between drivers. Changing the input policy requires a new
 definition, not an offset edit.
 
+When every use of a skipping input keeps only rows at or above a bound that
+rises with the clock, as a top-level conjunct filtering that input before any
+join, aggregate, window or union (for example
+`WHERE ymd >= date_format(date_sub(current_date(), 7), 'yyyyMMdd')`), CREATE
+freezes that bound 48 hours before its clock and retains only the rows it
+admits, so the capture prunes partitions below it. The bound compares a
+date, timestamp or string column with the clock shifted by constant
+intervals, truncated, cast between dates and timestamps, or rendered with a
+zero-padded format from `yyyy` to `yyyy-MM-dd HH:mm:ss`. An evaluation at
+least a day after the frozen floor never selects a row it rejects, even
+across a daylight-saving change. `EXPLAIN` and refresh evidence report it as
+`retained_floor`. A refresh whose clock is more than a day behind its CREATE
+recaptures the input without the floor from its last reset, reported as
+`retained_floor_released`, or fails if that history is gone. A view keeps
+the floor it recorded at CREATE, and one recorded without a floor never
+gains one. `spark.openivm.deltaInputs.retainedClockFloor.enabled=false` makes
+new views retain their whole input.
+
 A latest-snapshot read selects the rows of one input's newest pull (its
 maximum sequence) within its newest partition (its maximum partition), both
 maxima over the same unfiltered input. It refreshes incrementally in every
