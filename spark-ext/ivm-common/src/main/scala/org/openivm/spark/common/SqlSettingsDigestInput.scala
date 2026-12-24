@@ -1,7 +1,26 @@
 package org.openivm.spark.common
 
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
+import org.apache.spark.sql.catalyst.expressions.{ApplyFunctionExpression, Expression}
+import org.apache.spark.sql.catalyst.expressions.objects.{Invoke, StaticInvoke}
+import org.apache.spark.sql.catalyst.plans.logical.{
+  CTERelationRef,
+  LeafNode,
+  LocalRelation,
+  LogicalPlan,
+  OneRowRelation,
+  Range,
+  SubqueryAlias,
+  View
+}
+import org.apache.spark.sql.connector.catalog.functions.BoundFunction
+import org.apache.spark.sql.execution.datasources.LogicalRelation
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.ObjectType
+
+import java.util.Locale
 
 /** Every SQL setting of a session, defaulted or set, as persisted-state digests hash it. */
 private[spark] object SqlSettingsDigestInput {
@@ -12,6 +31,12 @@ private[spark] object SqlSettingsDigestInput {
 
   private val Unset     = "unset"
   private val SetPrefix = "set:"
+
+  // The warehouse only places tables that a statement creates. A view's rows come from the tables it reads, whose
+  // identities and versions the view checks on its own.
+  private val Placement      = "spark.sql.warehouse.dir"
+  private val CatalogPrefix  = "spark.sql.catalog."
+  private val SessionCatalog = "spark_catalog"
 
   private def raw(spark: SparkSession): Map[String, String] = {
     val state = spark.sessionState
@@ -32,10 +57,15 @@ private[spark] object SqlSettingsDigestInput {
   /** A [[limitMarker]] as a plain value for telemetry: the inherited value, or `unset`. */
   def markerValue(marker: String): String = marker.stripPrefix(SetPrefix)
 
+  /** [[complete]] without the warehouse location and the `ignored` keys, which [[unusedCatalogOptions]] names. */
+  def apply(spark: SparkSession, ignored: Set[String] = Set.empty): Map[String, String] =
+    complete(spark) -- ignored - Placement
+
   /** The settings of `spark`, with the projection-candidate cap a REFRESH clone injected replaced by the
     * state it inherited (see [[limitMarker]]), so a digest taken under the cap equals the one taken without it.
+    * Grouped-distinct state hashes all of them, so an earlier version still reads the identity it writes.
     */
-  def apply(spark: SparkSession): Map[String, String] = {
+  def complete(spark: SparkSession): Map[String, String] = {
     val all = raw(spark)
     val key = FeatureGate.ProjectionCandidateLimitSparkKey
     all.get(FeatureGate.ProjectionCandidateLimitInheritedKey) match {
@@ -45,17 +75,84 @@ private[spark] object SqlSettingsDigestInput {
     }
   }
 
+  /** The options of the catalogs that none of `plans` reads: each `spark.sql.catalog.<name>.<option>` of a catalog
+    * other than the session catalog that resolves no table in the plans. None when a plan calls a function a catalog
+    * provides, which could read its catalog's options, or reads a table no catalog can be named for. The registration
+    * `spark.sql.catalog.<name>` itself always counts, because registering a catalog changes how names resolve.
+    */
+  def unusedCatalogOptions(spark: SparkSession, plans: Seq[LogicalPlan]): Set[String] = {
+    def lower(name: String) = name.toLowerCase(Locale.ROOT)
+    def catalogFunction(expression: Expression): Boolean = expression.exists {
+      case _: ApplyFunctionExpression                                        => true
+      case aggregate if aggregate.getClass.getName.endsWith(".V2Aggregator") => true
+      case invoke: StaticInvoke => classOf[BoundFunction].isAssignableFrom(invoke.staticObject)
+      case invoke: Invoke =>
+        invoke.targetObject.dataType match {
+          case ObjectType(cls) => classOf[BoundFunction].isAssignableFrom(cls)
+          case _               => false
+        }
+      case _ => false
+    }
+    val callsCatalogFunction = plans.exists(_.collectWithSubqueries {
+      case node if node.expressions.exists(catalogFunction) => true
+    }.nonEmpty)
+    val read = plans.foldLeft(Option(Set.empty[String])) { (found, plan) =>
+      for (catalogs <- found; more <- readCatalogs(plan, None)) yield catalogs ++ more.map(lower)
+    }
+    read.filterNot(_ => callsCatalogFunction).fold(Set.empty[String]) { catalogs =>
+      val settings = raw(spark)
+      val registered = settings.keySet.collect {
+        case key if key.startsWith(CatalogPrefix) && !key.stripPrefix(CatalogPrefix).contains('.') =>
+          key.stripPrefix(CatalogPrefix)
+      }
+      val unused = registered.filterNot { name =>
+        lower(name) == SessionCatalog || catalogs(lower(name))
+      }
+      settings.keySet.filter(key => unused.exists(name => key.startsWith(s"$CatalogPrefix$name.")))
+    }
+  }
+
+  // The catalogs that resolve the tables `plan` reads: a relation's own catalog and the first part of the alias the
+  // analyzer gives a table it resolves, `<catalog>.<namespace>.<table>`, which remains when Delta reads a catalog's
+  // table as files. None when a table relation names no catalog, or for a leaf this does not know.
+  private def readCatalogs(plan: LogicalPlan, alias: Option[String]): Option[Set[String]] = {
+    val scope = plan match {
+      case named: SubqueryAlias if named.identifier.qualifier.nonEmpty => named.identifier.qualifier.headOption
+      case _: View                                                     => None
+      case _                                                           => alias
+    }
+    def named(catalogs: Iterable[String]): Option[Set[String]] = Some(catalogs.toSet).filter(_.nonEmpty)
+    val own = plan match {
+      case relation: DataSourceV2Relation => named(relation.catalog.map(_.name()) ++ scope)
+      case relation: LogicalRelation      => named(relation.catalogTable.flatMap(_.identifier.catalog) ++ scope)
+      case relation: HiveTableRelation    => named(relation.tableMeta.identifier.catalog ++ scope)
+      case _: LocalRelation | _: OneRowRelation | _: Range | _: CTERelationRef => Some(Set.empty[String])
+      case _: LeafNode                                                         => None
+      case _                                                                   => Some(Set.empty[String])
+    }
+    (plan.children ++ plan.subqueries).foldLeft(own) { (found, next) =>
+      for (catalogs <- found; more <- readCatalogs(next, scope)) yield catalogs ++ more
+    }
+  }
+
   // Public settings a Spark line declares lazily, with their defaults. Spark 4.1 registers the map-key
   // collation default on first use, e.g. on a session's first ALTER TABLE ADD COLUMNS.
   private val LazyDefaults = Seq(("4.1.", "spark.sql.collation.allowInMapKeys", "false"))
 
   /** `input` as a digest should record it, then as one captured before Spark registered a lazily declared
-    * default may have: without that default.
+    * default may have: without that default. Each is followed by the form an earlier version recorded, which also
+    * hashed the warehouse location and the options of catalogs the view does not read.
     */
-  def registrations(spark: SparkSession, input: Map[String, String]): List[Map[String, String]] =
-    LazyDefaults.foldLeft(List(input)) { case (inputs, (line, key, default)) =>
+  def registrations(spark: SparkSession, input: Map[String, String]): List[Map[String, String]] = {
+    val current = LazyDefaults.foldLeft(List(input)) { case (inputs, (line, key, default)) =>
       if (spark.version.startsWith(line) && input.get(key).forall(_ == default))
         inputs.map(_.updated(key, default)) ++ inputs.map(_ - key)
       else inputs
     }
+    val restored = raw(spark).filter { case (key, _) =>
+      !input.contains(key) &&
+      (key == Placement || (key.startsWith(CatalogPrefix) && key.stripPrefix(CatalogPrefix).contains('.')))
+    }
+    if (restored.isEmpty) current else (current ++ current.map(_ ++ restored)).distinct
+  }
 }

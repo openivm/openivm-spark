@@ -150,7 +150,11 @@ private[commands] object StatementClockProjection {
       if column.dataType == TimestampType && eligible(plan, date)
       sources = inputs.sources if sources.nonEmpty && sources.forall(_.tracked)
       settings = date.fold[Seq[String]](
-        FullSourceSnapshot.settingsCandidates(spark, ignoreBinaryOutputStyle = !FullSourceSnapshot.usesBinary(plan))
+        FullSourceSnapshot.settingsCandidates(
+          spark,
+          ignoreBinaryOutputStyle = !FullSourceSnapshot.usesBinary(plan),
+          plans = Seq(plan)
+        )
       )(d => (d.settings +: d.earlier).map(_ + ":" + d.day))
       signature = ":" + RewriteLineage.sha256Utf8(querySql) + ":" + column.name
       versions  = sources.sortBy(_.name).map(s => FullSourceSnapshot.Source(s.name, s.dataPath, s.tableId, s.version))

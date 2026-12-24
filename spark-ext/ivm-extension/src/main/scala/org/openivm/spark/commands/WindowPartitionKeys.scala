@@ -76,8 +76,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
   // Spark 4.1 registers a public default lazily, even during SHOW REFRESH SQL.
   // Write the effective value; also recognize older cuts captured before registration.
-  private def settingsInputs(spark: SparkSession): List[Map[String, String]] =
-    SqlSettingsDigestInput.registrations(spark, SqlSettingsDigestInput(spark))
+  private def settingsInputs(spark: SparkSession, query: Option[LogicalPlan] = None): List[Map[String, String]] = {
+    val ignored = query.fold(Set.empty[String])(plan => SqlSettingsDigestInput.unusedCatalogOptions(spark, Seq(plan)))
+    SqlSettingsDigestInput.registrations(spark, SqlSettingsDigestInput(spark, ignored))
+  }
 
   private def digest(spark: SparkSession, input: Map[String, String], ignoreBinaryStyle: Boolean): String =
     FullSourceSnapshot.settingsDigest(spark.version, input, ignoreBinaryStyle, ignorePartitionSizing = true)
@@ -141,7 +143,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   // The physical initial load may include a binary helper that the public
   // repair plan does not expose. The full digest is always sufficient.
   def matchesSettings(spark: SparkSession, baseline: String, query: => LogicalPlan): Boolean =
-    settingsInputs(spark).exists { input =>
+    settingsInputs(spark, Some(query)).exists { input =>
       baseline == digest(spark, input, ignoreBinaryStyle = false) ||
       (baseline == digest(spark, input, ignoreBinaryStyle = true) && !formatsBinary(query))
     }
@@ -184,7 +186,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       Some(
         key -> digest(
           spark,
-          settingsInputs(spark).head,
+          settingsInputs(spark, Some(query)).head,
           !formatsBinary(query) && !repairQuery.exists(formatsBinary)
         )
       )

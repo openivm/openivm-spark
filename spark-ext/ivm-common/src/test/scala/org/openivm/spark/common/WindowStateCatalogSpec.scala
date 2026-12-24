@@ -368,7 +368,7 @@ class WindowStateCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
         val key     = RocksDBCodec.utf8("grouped_distinct:v1:header")
         val mapper  = new ObjectMapper()
         val header  = mapper.readTree(db.get("default", key).get)
-        val input   = SqlSettingsDigestInput(spark)
+        val input   = SqlSettingsDigestInput.complete(spark)
         val written = fingerprint(input)
         val earlier = fingerprint(input - "spark.sql.collation.allowInMapKeys")
         header.get(0).asText() should endWith("\n" + written)

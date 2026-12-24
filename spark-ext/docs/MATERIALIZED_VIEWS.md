@@ -363,6 +363,19 @@ matches NaN, and only `<=>` matches NULL to NULL. The row comparison
 still checks the original floating-point bits, so a sign-only payload
 change is not lost.
 
+**Settings a view records.** The SQL settings a view records, for STRICT
+subscriptions, windows, `FULL` skips and calendar appends, cover every
+`spark.sql.*` setting except two that cannot change its rows:
+`spark.sql.warehouse.dir`, which only places tables a statement creates, and
+the options `spark.sql.catalog.<name>.<option>` of a registered catalog whose
+tables and functions the view's query never uses. The registration
+`spark.sql.catalog.<name>` always counts, because it changes how names
+resolve. A view recorded before this rule keeps matching while those settings
+keep their values; after it is recreated or rebuilt they can change freely.
+The opt-in grouped window state still hashes every setting, so an earlier
+release can read it; after either kind changes, its view refreshes through the
+ordinary incremental window path.
+
 **Upgrading incremental views.**
 Views created before the SQL settings record was introduced lack that record.
 A metadata-only or net-zero cut records the consumed versions without changing

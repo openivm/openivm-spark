@@ -8,8 +8,8 @@ import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** An insights_raw-shaped deployment names every OpenIVM location inside its lakehouse. Dropping those settings must
-  * leave each location, and so each view's relation-local subscription identity, exactly as it was. The warehouse
-  * setting is part of the SQL settings a STRICT subscription records, so the environment keeps it.
+  * leave each location, and so each view's relation-local subscription identity, exactly as it was. The SQL
+  * settings a view records leave out the warehouse location, so the environment can drop that setting too.
   */
 class LakehouseRootsRestartSpec extends IvmParitySpecBase("lakehouse-roots-restart") with CdfMode {
 
@@ -20,20 +20,20 @@ class LakehouseRootsRestartSpec extends IvmParitySpecBase("lakehouse-roots-resta
   private def common = Map(
     "spark.sql.catalogImplementation"             -> "hive",
     "spark.hadoop.javax.jdo.option.ConnectionURL" -> s"jdbc:derby:;databaseName=$warehouseDir/metastore;create=true",
-    "spark.sql.warehouse.dir"                     -> s"$lakehouse/Files/_ivm-warehouse",
     FeatureGate.StatePathKey                      -> driverRoot,
     FeatureGate.StateSyncAsyncEnabledKey          -> "false"
   )
 
   private def named = common ++ Map(
+    "spark.sql.warehouse.dir"                    -> s"$lakehouse/Files/_ivm-warehouse",
     FeatureGate.StateSyncUriKey                  -> s"$lakehouse/Files/_openivm-state-sync",
     LakehouseRoots.ManagedTablesRootKey          -> s"$lakehouse/Tables",
     FeatureGate.StreamingCheckpointArchiveUriKey -> s"$lakehouse/Files/_openivm-archive",
     FeatureGate.OneLakeTelemetryDirKey           -> s"$lakehouse/Files/_openivm-telemetry"
   )
 
-  // A shared environment that names none of OpenIVM's locations.
-  private def shared = common
+  // A shared environment, whose own warehouse lies outside every lakehouse.
+  private def shared = common + ("spark.sql.warehouse.dir" -> s"$warehouseDir/environment-warehouse")
 
   override protected def extraSparkConf: Map[String, String] = named
 

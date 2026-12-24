@@ -77,14 +77,21 @@ private[commands] object FullSourceSnapshot {
 
   /** Digest of every SQL setting, defaulted or set, that a recompute's rows can depend on (the
     * session time zone, ANSI mode, parser and datetime policies, ...), so changing any of them
-    * forces a recompute.
+    * forces a recompute. With the query's `plans`, the options of catalogs it does not read are left
+    * out (see [[SqlSettingsDigestInput.unusedCatalogOptions]]).
     */
   def settings(
       spark: SparkSession,
       ignoreBinaryOutputStyle: Boolean = false,
-      ignorePartitionSizing: Boolean = false
+      ignorePartitionSizing: Boolean = false,
+      plans: Seq[LogicalPlan] = Nil
   ): String =
-    settingsDigest(spark.version, SqlSettingsDigestInput(spark), ignoreBinaryOutputStyle, ignorePartitionSizing)
+    settingsDigest(
+      spark.version,
+      SqlSettingsDigestInput(spark, ignoredBy(spark, plans)),
+      ignoreBinaryOutputStyle,
+      ignorePartitionSizing
+    )
 
   /** [[settings]], then each digest the same settings have in a JVM that has, or has not, registered a lazily
     * declared default (see [[SqlSettingsDigestInput.registrations]]), which another refresh may have recorded.
@@ -92,13 +99,17 @@ private[commands] object FullSourceSnapshot {
   def settingsCandidates(
       spark: SparkSession,
       ignoreBinaryOutputStyle: Boolean = false,
-      ignorePartitionSizing: Boolean = false
+      ignorePartitionSizing: Boolean = false,
+      plans: Seq[LogicalPlan] = Nil
   ): List[String] = {
-    val input = SqlSettingsDigestInput(spark)
+    val input = SqlSettingsDigestInput(spark, ignoredBy(spark, plans))
     (input :: SqlSettingsDigestInput.registrations(spark, input))
       .map(settingsDigest(spark.version, _, ignoreBinaryOutputStyle, ignorePartitionSizing))
       .distinct
   }
+
+  private def ignoredBy(spark: SparkSession, plans: Seq[LogicalPlan]): Set[String] =
+    if (plans.isEmpty) Set.empty else SqlSettingsDigestInput.unusedCatalogOptions(spark, plans)
 
   def settingsDigest(
       version: String,
@@ -133,7 +144,7 @@ private[commands] object FullSourceSnapshot {
       scopePlan: LogicalPlan
   ): Iterator[(String, String, Boolean)] = {
     val conf                        = spark.sessionState.conf
-    val raw                         = SqlSettingsDigestInput(spark)
+    val raw                         = SqlSettingsDigestInput(spark, ignoredBy(spark, Seq(clockPlan, scopePlan)))
     val corrupt                     = "spark.sql.files.ignoreCorruptFiles"
     val missing                     = "spark.sql.files.ignoreMissingFiles"
     val lenient                     = conf.ignoreCorruptFiles || conf.ignoreMissingFiles
@@ -292,7 +303,7 @@ private[commands] object FullSourceSnapshot {
             require(indexes.forall(_.metadata.id == snapshot.metadata.id), s"$path changed Delta identity")
             Source(tracked.getOrElse(path, path), path, snapshot.metadata.id, versions.head)
           }
-          val digests = settingsCandidates(spark)
+          val digests = settingsCandidates(spark, plans = Seq(plan))
           Some(Snapshot(digests.head, sources, digests.tail))
         }
       }

@@ -66,7 +66,7 @@ private[spark] final class GroupedDistinctState(
     val encoded = mapper.writeValueAsBytes(sql.map { case (k, v) => Array(k, v) }.toArray)
     spark.version + ":" + MessageDigest.getInstance("SHA-256").digest(encoded).map(b => f"${b & 255}%02x").mkString
   }
-  private def settingsFingerprint: String = fingerprint(SqlSettingsDigestInput(spark))
+  private def settingsFingerprint: String = fingerprint(SqlSettingsDigestInput.complete(spark))
   private val settings                    = settingsFingerprint
   private def requireSettings(): Unit     = require(settingsFingerprint == settings, "group-state SQL settings changed")
   private def identityOf(input: StructType, summary: StructType, sql: String): String =
@@ -78,7 +78,7 @@ private[spark] final class GroupedDistinctState(
   // this state; the next publication re-signs it.
   private val identity = identityOf(uncommented._1, uncommented._2, settings)
   private val accepted = (for {
-    sql              <- SqlSettingsDigestInput.registrations(spark, SqlSettingsDigestInput(spark)).map(fingerprint)
+    sql <- SqlSettingsDigestInput.registrations(spark, SqlSettingsDigestInput.complete(spark)).map(fingerprint)
     (input, summary) <- Seq(uncommented, inputSchema -> summarySchema)
   } yield identityOf(input, summary, sql)).toSet + identity
   private val g = "__rd_g"; private val ch = "__rd_ch"; private val value = "__rd_v"; private val weight = "__rd_w"

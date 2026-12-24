@@ -55,7 +55,11 @@ private[commands] final class CreateRecoveryProof(
         command.provider.getOrElse("delta"),
         fingerprint,
         views,
-        FullSourceSnapshot.settings(spark, ignoreBinaryOutputStyle = !FullSourceSnapshot.usesBinary(plan))
+        FullSourceSnapshot.settings(
+          spark,
+          ignoreBinaryOutputStyle = !FullSourceSnapshot.usesBinary(plan),
+          plans = Seq(plan)
+        )
       ),
       sorted(command.publicOutputs.properties),
       command.clusterColumns.toArray,

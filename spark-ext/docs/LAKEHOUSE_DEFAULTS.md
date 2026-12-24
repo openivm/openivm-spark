@@ -38,6 +38,12 @@ example, schema `dbo` of a lakehouse reported at
 `abfss://<workspace>@msit-onelake.dfs.fabric.microsoft.com/<lakehouse>/Tables/dbo`
 derives `…/<lakehouse>/Tables` and `…/<lakehouse>/Files/_openivm-state-sync`.
 
+`spark.sql.warehouse.dir` and the options of catalogs a view never reads, such
+as a warehouse of an unused Iceberg catalog, are not part of the SQL settings a
+view records (see [Materialized views](MATERIALIZED_VIEWS.md)). A view recorded
+by an earlier release still includes them, so keep them unchanged until the
+view is recreated or rebuilt.
+
 ## One home lakehouse per Spark application
 
 A Spark application keeps one OpenIVM state tree. With the default `rocksdb`
