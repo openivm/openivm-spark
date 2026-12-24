@@ -199,13 +199,14 @@ class RefreshProjectionCandidateLimitSpec extends AnyFunSpec with Matchers with 
   }
 
   describe("persisted-state digests under the cap") {
-    // The settings digest as frozen main computed it, before the cap existed.
+    // The settings digest as frozen main computed it, before the cap existed, without the warehouse location, which
+    // persisted digests leave out (see SqlSettingsDigestInput).
     def frozenDigest(session: SparkSession): String = {
       val conf    = session.sessionState.conf
       val defined = conf.getAllDefinedConfs.map(entry => entry._1 -> entry._2).toMap
       val sql = (defined ++ conf.getAllConfs).toVector
         .filter { case (key, _) =>
-          key.startsWith("spark.sql.") &&
+          key.startsWith("spark.sql.") && key != "spark.sql.warehouse.dir" &&
           !Seq("spark.sql.adaptive.", "spark.sql.autoBroadcastJoinThreshold", "spark.sql.optimizer.runtime")
             .exists(key.startsWith)
         }
