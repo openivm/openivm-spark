@@ -7,7 +7,7 @@ import java.util.regex.{Matcher, Pattern}
 
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SparkSession}
-import org.apache.spark.sql.delta.{DeltaConfigs, Snapshot}
+import org.apache.spark.sql.delta.{DeltaConfigs, DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.actions.{AddFile, DeletionVectorDescriptor, RemoveFile}
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
@@ -121,40 +121,17 @@ private[spark] final class RefreshStartHeads(spark: SparkSession, view: String) 
     if (!verified.get(location -> snapshot.version).contains(latest.version)) {
       if (latest.metadata.id != snapshot.metadata.id)
         throw new RefreshStartUnavailableException(view, location, snapshot.version, "the table was replaced", null)
-      val commits =
-        if (latest.version == snapshot.version) Vector.empty
-        else
-          log
-            .getChanges(snapshot.version + 1L, failOnDataLoss = true)
-            .takeWhile(_._1 <= latest.version)
-            .map(_._2)
-            .toVector
-      val added = commits.flatMap(_.collect { case add: AddFile => add.path }).toSet
-      val retired = commits
-        .flatMap(_.collect { case remove: RemoveFile => remove })
-        .flatMap { remove =>
-          val data = if (added.contains(remove.path)) Nil else Seq(absolute(log.dataPath, remove.path))
-          data ++ Option(remove.deletionVector)
-            .filter(_.storageType != DeletionVectorDescriptor.INLINE_DV_MARKER)
-            .map(_.absolutePath(log.dataPath))
-        }
-        .distinct
-      val missing = CdfChangeAvailability.missingFiles(retired, log.newDeltaHadoopConf())
+      val (missing, retired) = RefreshStartHeads.missingRetired(log, snapshot.version, latest.version)
       if (missing.nonEmpty)
         throw new RefreshStartUnavailableException(
           view,
           location,
           snapshot.version,
-          s"${missing.size} of the ${retired.size} files later commits retired no longer exist, e.g. ${missing.head}",
+          s"${missing.size} of the $retired files later commits retired no longer exist, e.g. ${missing.head}",
           null
         )
       verified(location -> snapshot.version) = latest.version
     }
-  }
-
-  private def absolute(dataPath: Path, path: String): Path = {
-    val parsed = new Path(new URI(path))
-    if (parsed.isAbsolute) parsed else new Path(dataPath, parsed)
   }
 }
 
@@ -175,6 +152,32 @@ private[spark] object RefreshStartHeads {
         LogicalRelation(snapshot.deltaLog.createRelation(Nil, Some(snapshot), None, true))
       )
     )(snapshot.deltaLog.createDataFrame(snapshot, _))
+
+  /** The rows of `snapshot`, read without Delta's deleted-file retention check. */
+  private[spark] def read(spark: SparkSession, snapshot: Snapshot): DataFrame = frame(spark, snapshot, None)
+
+  /** The files of `version` that commits up to `latest` retired and that no longer exist, and how many they retired. */
+  private[spark] def missingRetired(log: DeltaLog, version: Long, latest: Long): (Seq[Path], Int) = {
+    val commits =
+      if (latest <= version) Vector.empty
+      else log.getChanges(version + 1L, failOnDataLoss = true).takeWhile(_._1 <= latest).map(_._2).toVector
+    val added = commits.flatMap(_.collect { case add: AddFile => add.path }).toSet
+    val retired = commits
+      .flatMap(_.collect { case remove: RemoveFile => remove })
+      .flatMap { remove =>
+        val data = if (added.contains(remove.path)) Nil else Seq(absolute(log.dataPath, remove.path))
+        data ++ Option(remove.deletionVector)
+          .filter(_.storageType != DeletionVectorDescriptor.INLINE_DV_MARKER)
+          .map(_.absolutePath(log.dataPath))
+      }
+      .distinct
+    (CdfChangeAvailability.missingFiles(retired, log.newDeltaHadoopConf()), retired.size)
+  }
+
+  private def absolute(dataPath: Path, path: String): Path = {
+    val parsed = new Path(new URI(path))
+    if (parsed.isAbsolute) parsed else new Path(dataPath, parsed)
+  }
 
   /** Whether log cleanup can delete a log file `snapshot` is read from while a refresh writes its table: whether one
     * is older than the table's `delta.logRetentionDuration`, give or take a day.
