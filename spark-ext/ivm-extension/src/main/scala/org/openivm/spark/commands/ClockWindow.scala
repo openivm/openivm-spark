@@ -45,18 +45,28 @@ import scala.util.Try
   *
   * An input that no window bounds is a lookup, read whole at each refresh. CREATE refuses one larger than the view's
   * [[LookupLimitProperty]] or else [[FeatureGate.ClockWindowMaxLookupBytesKey]]; a refresh always runs and records a
-  * lookup that outgrew it.
+  * lookup that outgrew it. A lookup whose rows reach the result only by matching keys is a probe: it is equi-joined to
+  * a side that reads no input whole, as an inner join, the optional side of an outer join or a semi or anti join, or a
+  * filter keeps only constant keys of it. Its keys pass through projections, filters, UNION ALL branches, and GROUP
+  * BY, window partition and deduplication keys. A refresh still scans a probe, so its limit is its own:
+  * [[ProbeLimitProperty]] or else [[FeatureGate.ClockWindowMaxProbeBytesKey]].
   */
 private[commands] object ClockWindow extends PredicateHelper {
   val Reason         = "clock_window_recompute"
   val Property       = "_ivm_clock_window_v1"
   val UnboundedInput = "CLOCK_WINDOW_LOOKUP_TOO_LARGE"
+  val ProbeTooLarge  = "CLOCK_WINDOW_PROBE_TOO_LARGE"
   val Unsupported    = "CLOCK_WINDOW_UNSUPPORTED"
 
   /** A view's own lookup limit in its TBLPROPERTIES, which CREATE, EXPLAIN and each refresh read before the session's
     * [[FeatureGate.ClockWindowMaxLookupBytesKey]].
     */
   val LookupLimitProperty = "openivm.clockWindow.maxLookupBytes"
+
+  /** A view's own probe limit in its TBLPROPERTIES, read before the session's
+    * [[FeatureGate.ClockWindowMaxProbeBytesKey]].
+    */
+  val ProbeLimitProperty = "openivm.clockWindow.maxProbeBytes"
 
   private val json = new ObjectMapper()
 
@@ -67,6 +77,11 @@ private[commands] object ClockWindow extends PredicateHelper {
 
   /** An input that no clock window bounds, with the bytes of its current Delta snapshot. */
   final case class Lookup(input: String, bytes: Long)
+
+  /** An input that no clock window bounds and whose rows reach the result only by matching `keys`, with the bytes of
+    * its current Delta snapshot.
+    */
+  final case class Probe(input: String, keys: Seq[String], bytes: Long)
 
   final case class Refusal(code: String, detail: String) {
     def message: String = s"$code: $detail"
@@ -81,17 +96,27 @@ private[commands] object ClockWindow extends PredicateHelper {
     emitsCascadeViewDelta = true
   )
 
-  /** The refusal CREATE gives an admission whose lookup exceeds the size limit. */
+  /** The refusal CREATE gives an admission whose lookup or probe exceeds its size limit. */
   def oversizedRefusal(admission: Admission): Option[Refusal] =
-    admission.oversized.headOption.map { large =>
-      Refusal(
-        UnboundedInput,
-        s"input ${large.input} is not bounded by a lower-bound clock window such as " +
-          "`event_time >= current_timestamp() - INTERVAL 168 HOURS`, so each refresh would read it whole, and its " +
-          s"${human(large.bytes)} exceed ${admission.limitSetting} (${human(admission.limit)}). " +
-          "Bound its rows by such a window, read it through a smaller view, or raise the limit."
-      )
-    }
+    admission.oversized.headOption
+      .map { large =>
+        Refusal(
+          UnboundedInput,
+          s"input ${large.input} is not bounded by a lower-bound clock window such as " +
+            "`event_time >= current_timestamp() - INTERVAL 168 HOURS`, so each refresh would read it whole, and its " +
+            s"${human(large.bytes)} exceed ${admission.limitSetting} (${human(admission.limit)}). " +
+            "Bound its rows by such a window, read it through a smaller view, or raise the limit."
+        )
+      }
+      .orElse(admission.oversizedProbes.headOption.map { large =>
+        Refusal(
+          ProbeTooLarge,
+          s"input ${large.input} reaches the result only through its keys ${large.keys.mkString(", ")}, but each " +
+            s"refresh still scans it, and its ${human(large.bytes)} exceed ${admission.probeLimitSetting} " +
+            s"(${human(admission.probeLimit)}). Bound its rows by a clock window, read it through a smaller view, or " +
+            "raise the limit."
+        )
+      })
 
   /** Why CREATE would not choose this strategy, given a verdict computed without refusing oversized lookups. */
   def refusal(verdict: Either[Refusal, Admission]): Option[Refusal] = verdict.fold(Some(_), oversizedRefusal)
@@ -110,7 +135,8 @@ private[commands] object ClockWindow extends PredicateHelper {
     * whole without a size limit because they are materialized views whose own clock window bounds every row.
     * `limitSetting` names the setting that set `limit`. `windows` holds, for each input that a window bounds at every
     * read, the disjunction of those windows: a row of the input that fails it at some instant affects no result from
-    * that instant on.
+    * that instant on. `probes` are read like lookups under `probeLimit`, the larger of the probe and lookup limits,
+    * which `probeLimitSetting` set.
     */
   final case class Admission(
       plan: LogicalPlan,
@@ -119,9 +145,13 @@ private[commands] object ClockWindow extends PredicateHelper {
       limit: Long,
       views: Seq[String] = Nil,
       limitSetting: String = FeatureGate.ClockWindowMaxLookupBytesKey,
-      windows: Map[String, Expression] = Map.empty
+      windows: Map[String, Expression] = Map.empty,
+      probes: Seq[Probe] = Nil,
+      probeLimit: Long = FeatureGate.ClockWindowMaxProbeBytesDefault,
+      probeLimitSetting: String = FeatureGate.ClockWindowMaxProbeBytesKey
   ) {
-    def oversized: Seq[Lookup] = lookups.filter(_.bytes > limit)
+    def oversized: Seq[Lookup]      = lookups.filter(_.bytes > limit)
+    def oversizedProbes: Seq[Probe] = probes.filter(_.bytes > probeLimit)
 
     def report: ObjectNode = {
       val node = json.createObjectNode()
@@ -140,6 +170,16 @@ private[commands] object ClockWindow extends PredicateHelper {
           .put("lookup_bytes", lookup.bytes)
           .put("max_lookup_bytes", limit)
           .put("oversized", lookup.bytes > limit)
+      }
+      val keyed = node.putArray("probes")
+      probes.foreach { probe =>
+        val entry = keyed.addObject().put("input", probe.input)
+        val keys  = entry.putArray("keys")
+        probe.keys.foreach(keys.add)
+        entry
+          .put("probe_bytes", probe.bytes)
+          .put("max_probe_bytes", probeLimit)
+          .put("oversized", probe.bytes > probeLimit)
       }
       node
     }
@@ -343,6 +383,8 @@ private[commands] object ClockWindow extends PredicateHelper {
     val lookups   = mutable.ArrayBuffer.empty[String]
     val views     = mutable.ArrayBuffer.empty[String]
     val unhandled = mutable.ArrayBuffer.empty[String]
+    // Each read that no window bounds but keys restrict, with its keys over the input's columns.
+    val probes = mutable.ArrayBuffer.empty[(String, Seq[Expression])]
     // The window of each read of an input, or None for a read that no window bounds.
     val reads = mutable.LinkedHashMap.empty[String, Vector[Option[Expression]]]
 
@@ -368,6 +410,36 @@ private[commands] object ClockWindow extends PredicateHelper {
         val mapped = d.row.transform { case a: Attribute if mapping.contains(a.exprId) => mapping(a.exprId) }
         if (row(mapped) && mapped.references.subsetOf(to.outputSet)) Some(d.copy(row = mapped)) else None
       }
+
+    // Probe keys over a node's output, rewritten over `to`, when every key maps to a row expression of it.
+    private def rekey(keys: Seq[Expression], mapping: Map[ExprId, Expression], to: LogicalPlan) = {
+      val mapped = keys.flatMap { key =>
+        if (!key.references.forall(a => mapping.contains(a.exprId))) None
+        else Some(key.transform { case a: Attribute if mapping.contains(a.exprId) => mapping(a.exprId) })
+      }
+      Some(mapped).filter(m => m.size == keys.size && m.forall(k => row(k) && k.references.subsetOf(to.outputSet)))
+    }
+
+    private def keysWithin(keys: Seq[Expression], plan: LogicalPlan) =
+      Some(keys).filter(_.forall(_.references.subsetOf(plan.outputSet)))
+
+    // Conjuncts `row = literal` and `row IN (literals)`: the filter keeps only the rows of those constant keys.
+    private def pinned(terms: Seq[Expression], child: LogicalPlan): Option[Seq[Expression]] = {
+      def key(r: Expression) = row(r) && r.references.subsetOf(child.outputSet)
+      Some(terms.collect {
+        case EqualTo(r, c) if c.foldable && key(r)                             => r
+        case EqualTo(c, r) if c.foldable && key(r)                             => r
+        case In(r, list) if list.nonEmpty && list.forall(_.foldable) && key(r) => r
+        case InSet(r, _) if key(r)                                             => r
+      }).filter(_.nonEmpty)
+    }
+
+    /** Whether `plan`, given `wanted`, reads no input whole, so the keys of its rows are bounded. */
+    private def anchored(plan: LogicalPlan, wanted: Seq[Demand]): Boolean = {
+      val trial = new Proof(sourceOf, constants, windowedView)
+      trial.visit(plan, wanted)
+      trial.lookups.isEmpty && trial.unhandled.isEmpty
+    }
 
     private def projected(p: Project): Map[ExprId, Expression] =
       p.projectList.map {
@@ -475,7 +547,7 @@ private[commands] object ClockWindow extends PredicateHelper {
         }
       })
 
-    def visit(plan: LogicalPlan, wanted: Seq[Demand]): LogicalPlan = {
+    def visit(plan: LogicalPlan, wanted: Seq[Demand], probe: Option[Seq[Expression]] = None): LogicalPlan = {
       val visited = sourceOf(plan) match {
         case Some(input) =>
           val usable = wanted.filter(within(_, plan)).distinct
@@ -483,7 +555,12 @@ private[commands] object ClockWindow extends PredicateHelper {
           reads(input) = reads.getOrElse(input, Vector.empty) :+ window
           window match {
             case None =>
-              if (windowedView(input)) views += input else lookups += input
+              if (windowedView(input)) views += input
+              else
+                probe.flatMap(keysWithin(_, plan)) match {
+                  case Some(keys) => probes += input -> keys
+                  case None       => lookups += input
+                }
               plan
             case Some(condition) =>
               bounds ++= usable.map(d => Bound(input, d.row, d.floor, d.strict))
@@ -495,14 +572,18 @@ private[commands] object ClockWindow extends PredicateHelper {
             case leaf: LeafNode =>
               unhandled += leaf.nodeName
               plan
-            case f: Filter => f.copy(child = visit(f.child, wanted ++ conjuncts(f.condition).flatMap(demands)))
+            case f: Filter =>
+              val terms = conjuncts(f.condition)
+              f.copy(child = visit(f.child, wanted ++ terms.flatMap(demands), probe.orElse(pinned(terms, f.child))))
             case p: Project =>
               val mapping = projected(p)
-              p.copy(child = visit(p.child, wanted.flatMap(remap(_, mapping, p.child))))
+              p.copy(child =
+                visit(p.child, wanted.flatMap(remap(_, mapping, p.child)), probe.flatMap(rekey(_, mapping, p.child)))
+              )
             case u: Union if !u.byName && !u.allowMissingCol =>
               u.withNewChildren(u.children.map { branch =>
                 val mapping = u.output.map(_.exprId).zip(branch.output.map(a => a: Expression)).toMap
-                visit(branch, wanted.flatMap(remap(_, mapping, branch)))
+                visit(branch, wanted.flatMap(remap(_, mapping, branch)), probe.flatMap(rekey(_, mapping, branch)))
               })
             case j: Join =>
               val condition = j.condition.toSeq.flatMap(conjuncts)
@@ -536,21 +617,53 @@ private[commands] object ClockWindow extends PredicateHelper {
               val right =
                 side(j.right, rightNulls, rightOn) ++ (if (fromLeft) transitive(condition, facts(j.left), j.right)
                                                        else Nil)
-              j.copy(left = visit(j.left, left), right = visit(j.right, right))
+              // A side whose rows reach the result only by matching the keys of a side that reads no input whole is
+              // read through those keys.
+              val keys = condition.collect {
+                case EqualTo(l, r)
+                    if row(l) && row(r) && l.references.subsetOf(j.left.outputSet) &&
+                      r.references.subsetOf(j.right.outputSet) =>
+                  l -> r
+                case EqualTo(r, l)
+                    if row(l) && row(r) && l.references.subsetOf(j.left.outputSet) &&
+                      r.references.subsetOf(j.right.outputSet) =>
+                  l -> r
+              }
+              val probeRight = keys.nonEmpty && fromLeft && anchored(j.left, left)
+              val probeLeft  = keys.nonEmpty && fromRight && !probeRight && anchored(j.right, right)
+              j.copy(
+                left = visit(j.left, left, if (probeLeft) Some(keys.map(_._1)) else None),
+                right = visit(j.right, right, if (probeRight) Some(keys.map(_._2)) else None)
+              )
             case a: Aggregate =>
               val keys = a.aggregateExpressions.collect {
                 case k: Attribute if a.groupingExpressions.exists(_.semanticEquals(k))   => k.exprId -> (k: Expression)
                 case k: Alias if a.groupingExpressions.exists(_.semanticEquals(k.child)) => k.exprId -> k.child
               }.toMap
-              a.withNewChildren(Seq(visit(a.child, wanted.flatMap(remap(_, keys, a.child)))))
-            case w: Window => w.withNewChildren(Seq(visit(w.child, wanted.filter(windowSafe(w)))))
+              a.withNewChildren(
+                Seq(visit(a.child, wanted.flatMap(remap(_, keys, a.child)), probe.flatMap(rekey(_, keys, a.child))))
+              )
+            case w: Window =>
+              val partitioned =
+                probe.filter(_.forall(_.references.forall(r => w.partitionSpec.exists(_.semanticEquals(r)))))
+              w.withNewChildren(Seq(visit(w.child, wanted.filter(windowSafe(w)), partitioned)))
             case d: Deduplicate =>
               val keys = AttributeSet(d.keys)
-              d.withNewChildren(Seq(visit(d.child, wanted.filter(_.row.references.subsetOf(keys)))))
+              d.withNewChildren(
+                Seq(
+                  visit(
+                    d.child,
+                    wanted.filter(_.row.references.subsetOf(keys)),
+                    probe.filter(_.forall(_.references.subsetOf(keys)))
+                  )
+                )
+              )
             case _: SubqueryAlias | _: View | _: Sort | _: Distinct | _: ResolvedHint | _: Generate |
                 _: RepartitionOperation | _: RebalancePartitions =>
               val child = plan.children.head
-              plan.withNewChildren(Seq(visit(child, wanted.filter(within(_, child)))))
+              plan.withNewChildren(
+                Seq(visit(child, wanted.filter(within(_, child)), probe.flatMap(keysWithin(_, child))))
+              )
             case other => other.withNewChildren(other.children.map(visit(_, Nil)))
           }
       }
@@ -575,16 +688,23 @@ private[commands] object ClockWindow extends PredicateHelper {
 
   /** The lookup limit of a view with `properties`: its [[LookupLimitProperty]] when set, else the session's. */
   def lookupLimit(spark: SparkSession, properties: Map[String, String]): Long =
-    properties.get(LookupLimitProperty).fold(FeatureGate.clockWindowMaxLookupBytes(spark)) { raw =>
+    limitOf(properties, LookupLimitProperty, FeatureGate.clockWindowMaxLookupBytes(spark))
+
+  /** The probe limit of a view with `properties`: its [[ProbeLimitProperty]] when set, else the session's. */
+  def probeLimit(spark: SparkSession, properties: Map[String, String]): Long =
+    limitOf(properties, ProbeLimitProperty, FeatureGate.clockWindowMaxProbeBytes(spark))
+
+  private def limitOf(properties: Map[String, String], property: String, session: => Long): Long =
+    properties.get(property).fold(session) { raw =>
       val parsed =
         Try(org.apache.spark.network.util.JavaUtils.byteStringAsBytes(raw.trim)).toOption.filter(_ >= 0L)
-      require(parsed.isDefined, s"$LookupLimitProperty must be a size in bytes, such as 64m or 1g, not '$raw'")
+      require(parsed.isDefined, s"$property must be a size in bytes, such as 64m or 1g, not '$raw'")
       parsed.get
     }
 
-  /** The proven windows of `analyzed`, which reads `sources`, or why it has none. Lookups are measured now: CREATE
-    * (`refuseOversized`) refuses one over the limit of a view with `properties`; a refresh admits it and records it
-    * as oversized.
+  /** The proven windows of `analyzed`, which reads `sources`, or why it has none. Lookups and probes are measured now:
+    * CREATE (`refuseOversized`) refuses one over the limit of a view with `properties`; a refresh admits it and
+    * records it as oversized.
     */
   def admit(
       spark: SparkSession,
@@ -607,22 +727,42 @@ private[commands] object ClockWindow extends PredicateHelper {
     val sourceOf = WindowRefreshSources
       .resolve(spark, sources)
       .getOrElse(return scala.util.Left(Refusal(Unsupported, "two inputs share one table name")))
-    val inlined = InlineCTE(alwaysInline = true)(analyzed)
-    val proof   = new Proof(sourceOf, clockConstants(inlined), windowedView(spark, _, Set.empty))
-    val plan    = proof.visit(inlined, Nil)
+    val inlined  = InlineCTE(alwaysInline = true)(analyzed)
+    val windowed = mutable.Map.empty[String, Boolean]
+    val proof =
+      new Proof(
+        sourceOf,
+        clockConstants(inlined),
+        input => windowed.getOrElseUpdate(input, windowedView(spark, input, Set.empty))
+      )
+    val plan = proof.visit(inlined, Nil)
     if (proof.unhandled.nonEmpty)
       return scala.util.Left(
         Refusal(Unsupported, s"the query reads ${proof.unhandled.distinct.mkString(", ")}, not a Delta table")
       )
-    val limit = lookupLimit(spark, properties)
-    val lookups = proof.lookups.distinct.map { input =>
-      Lookup(
-        input,
-        bytes(spark, input).getOrElse(return scala.util.Left(Refusal(Unsupported, s"$input is not a Delta table")))
-      )
+    // A read of an input whole makes it a lookup, whatever keys its other reads use.
+    val whole = proof.lookups.distinct
+    val keyed = proof.probes.filterNot(p => whole.contains(p._1))
+    val read  = (whole ++ keyed.map(_._1)).distinct
+    val sizes = read.map(input => input -> bytes(spark, input)).toMap
+    read.find(sizes(_).isEmpty) match {
+      case Some(input) => return scala.util.Left(Refusal(Unsupported, s"$input is not a Delta table"))
+      case None        => ()
     }
+    val lookups = whole.map(input => Lookup(input, sizes(input).get))
+    val probes = keyed.map(_._1).distinct.map { input =>
+      Probe(input, keyed.filter(_._1 == input).flatMap(_._2).map(render).distinct.toVector, sizes(input).get)
+    }
+    val limit = lookupLimit(spark, properties)
     val setting =
       if (properties.contains(LookupLimitProperty)) LookupLimitProperty else FeatureGate.ClockWindowMaxLookupBytesKey
+    // A probe reads no more of its input than a lookup would, so the larger of the two limits admits it.
+    val (keyedLimit, keyedSetting) = probeLimit(spark, properties) match {
+      case own if own >= limit =>
+        own -> (if (properties.contains(ProbeLimitProperty)) ProbeLimitProperty
+                else FeatureGate.ClockWindowMaxProbeBytesKey)
+      case _ => limit -> setting
+    }
     val admission = Admission(
       plan,
       proof.bounds.distinct.toSeq,
@@ -630,7 +770,10 @@ private[commands] object ClockWindow extends PredicateHelper {
       limit,
       proof.views.distinct.toSeq,
       setting,
-      proof.windows
+      proof.windows,
+      probes.toSeq,
+      keyedLimit,
+      keyedSetting
     )
     oversizedRefusal(admission).filter(_ => refuseOversized) match {
       case Some(refused) => scala.util.Left(refused)
