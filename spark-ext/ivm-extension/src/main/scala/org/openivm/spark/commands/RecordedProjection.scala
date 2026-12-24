@@ -2,20 +2,34 @@ package org.openivm.spark.commands
 
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{AnalysisException, SparkSession}
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.delta.DeltaLog
-import org.openivm.spark.common.{ExactDecimalAverage, MvMetadata, RefreshTypeCode}
+import org.apache.spark.sql.types.{DataType, DecimalType, StructType}
+import org.openivm.spark.common.{
+  ExactDecimalAverage,
+  MvMetadata,
+  PublicOutputNames,
+  RefreshPolicy,
+  RefreshTypeCode,
+  SparkRefreshRewriter
+}
 import org.openivm.spark.compiler.SparkExpressionPrepass
+
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 import scala.util.Try
 
 /** The CREATE projection a view records, as this build records it.
   *
   * A view's rows follow the projection its CREATE recorded, and every refresh maintains them with it. An earlier build
-  * recorded some projections differently, such as a DECIMAL `AVG` derived in DOUBLE (#343): no refresh of such a view
-  * can make it exact, and its proof against Spark's own result fails whenever a new session re-checks its rows
-  * (#363). AUTO and INCREMENTAL rebuild such a view once with this build's projection, and a same-SQL CREATE OR
-  * REPLACE rebuilds it. INCREMENTAL STRICT never recomputes a view, so it refuses.
+  * recorded some projections differently. It derived a DECIMAL `AVG` in DOUBLE (#343), and typed DECIMAL products,
+  * quotients and averages inside sums of aggregates as DuckDB does, so that its backing table stores such a column at
+  * another type than Spark gives it, such as DECIMAL(38,6) or DOUBLE for Spark's DECIMAL(38,14) (#353, #375). No
+  * refresh of such a view can make it exact, and its proof against Spark's own result fails whenever a new session
+  * re-checks its rows (#363). AUTO and INCREMENTAL rebuild such a view once with this build's projection, and a
+  * same-SQL CREATE OR REPLACE rebuilds it. INCREMENTAL STRICT never recomputes a view, so it refuses.
   */
 private[commands] object RecordedProjection {
 
@@ -25,25 +39,119 @@ private[commands] object RecordedProjection {
   /** The error class of a refresh that refuses to keep a view it can only keep exact by recomputing it. */
   val ErrorClass = "MATERIALIZED_VIEW_REQUIRES_RECOMPUTE"
 
+  /** This build's recording of a view's definition.
+    *
+    * @param properties the projection properties this build records for the definition
+    * @param earlier    what the projection the view recorded does instead, as its refusal names it
+    */
+  final case class Rederived(properties: Map[String, String], earlier: String)
+
   private val DoubleWord = "(?i)\\bDOUBLE\\b".r
 
-  /** The projection this build records for `meta`'s definition, when it differs from the one `meta` recorded. */
-  def rederived(spark: SparkSession, meta: MvMetadata): Option[String] =
+  // Backing tables whose column types this build's projection keeps, by location, definition, recorded projection
+  // and stored columns: recompiling such a definition again changes nothing.
+  private val kept = ConcurrentHashMap.newKeySet[Seq[String]]()
+
+  /** This build's recording of the definition of the view `name`, when it differs from the one `meta` recorded. */
+  def rederived(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Option[Rederived] =
     if (meta.refreshType == RefreshTypeCode.FullRefresh || meta.refreshType == RefreshTypeCode.Static) None
+    else averaged(spark, meta).orElse(retyped(spark, name, meta))
+
+  private def averaged(spark: SparkSession, meta: MvMetadata): Option[Rederived] =
+    meta.properties
+      .get(SparkExpressionPrepass.RestoredInitialLoadProperty)
+      .filter(DoubleWord.findFirstIn(_).nonEmpty)
+      .flatMap { recorded =>
+        Try {
+          val plan = spark.sql(meta.querySql).queryExecution.analyzed
+          ExactDecimalAverage.rewriteInitialLoad(
+            CatalystSqlParser,
+            recorded,
+            ExactDecimalAverage.definitionColumns(plan)
+          )
+        }.toOption.filter(_ != recorded)
+      }
+      .map(projection =>
+        Rederived(
+          Map(SparkExpressionPrepass.RestoredInitialLoadProperty -> projection),
+          "derives a DECIMAL AVG in DOUBLE"
+        )
+      )
+
+  /** Each DECIMAL column of the public view that `stored` holds at another type, as `(column, stored, public)`. */
+  private def retypedColumns(
+      meta: MvMetadata,
+      visible: StructType,
+      stored: StructType
+  ): Seq[(String, DataType, DecimalType)] = {
+    val names = PublicOutputNames.of(meta.properties)
+    val types = stored.fields.map(f => f.name.toLowerCase(Locale.ROOT) -> f.dataType).toMap
+    visible.fields.toSeq.flatMap { field =>
+      field.dataType match {
+        case decimal: DecimalType =>
+          types
+            .get(names.physical(field.name).toLowerCase(Locale.ROOT))
+            .filterNot(DataType.equalsIgnoreNullability(_, decimal))
+            .map(storedType => (field.name, storedType, decimal))
+        case _ => None
+      }
+    }
+  }
+
+  /** This build's projection of a view whose backing table stores a DECIMAL column of its public view at another type
+    * (#353, #375), when that projection keeps the view's refresh type and stores the public view's types. It
+    * recompiles the definition as a switch from FULL does, at most once a session for a table it would not change.
+    */
+  private def retyped(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Option[Rederived] =
+    if (!meta.usesBackingDataTable) None
     else
-      meta.properties
-        .get(SparkExpressionPrepass.RestoredInitialLoadProperty)
-        .filter(DoubleWord.findFirstIn(_).nonEmpty)
-        .flatMap { recorded =>
-          Try {
-            val plan = spark.sql(meta.querySql).queryExecution.analyzed
-            ExactDecimalAverage.rewriteInitialLoad(
-              CatalystSqlParser,
-              recorded,
-              ExactDecimalAverage.definitionColumns(plan)
+      Try {
+        val stored  = DeltaLog.forTable(spark, new Path(meta.location)).update().metadata.schema
+        val visible = spark.table(MvCommandHelper.sqlIdent(name)).schema
+        val drifted = retypedColumns(meta, visible, stored)
+        val key = Seq(
+          meta.location,
+          meta.querySql,
+          meta.properties.getOrElse(SparkExpressionPrepass.RestoredInitialLoadProperty, ""),
+          stored.json
+        )
+        if (drifted.isEmpty || kept.contains(key)) None
+        else {
+          val rebuilt = Try {
+            val full = meta.copy(properties = meta.properties ++ MvMetadata.refreshPolicyProperties(RefreshPolicy.Full))
+            val recompiled = RefreshPolicyTransition.prepare(spark, full, RefreshPolicy.Incremental)
+            val recording =
+              Seq(MvMetadata.CompiledInitialLoadSqlKey, SparkExpressionPrepass.RestoredInitialLoadProperty)
+                .flatMap(property => recompiled.properties.get(property).filter(_.nonEmpty).map(property -> _))
+                .toMap
+            recording
+              .get(SparkExpressionPrepass.RestoredInitialLoadProperty)
+              .filter { projection =>
+                recompiled.refreshType == meta.refreshType && recording.size == 2 &&
+                retypedColumns(
+                  meta,
+                  visible,
+                  spark.sql(SparkRefreshRewriter.nativeStatistics(projection)).schema
+                ).isEmpty
+              }
+              .map(_ => recording)
+          }.toOption.flatten
+          if (rebuilt.isEmpty) {
+            if (kept.size() >= 4096) kept.clear()
+            kept.add(key)
+          }
+          rebuilt.map { properties =>
+            Rederived(
+              properties,
+              drifted
+                .map { case (column, storedType, publicType) =>
+                  s"stores `$column` as ${storedType.sql} where Spark gives ${publicType.sql}"
+                }
+                .mkString(", ")
             )
-          }.toOption.filter(_ != recorded)
+          }
         }
+      }.toOption.flatten
 
   /** Whether a refresh can rewrite `meta`'s backing table with new column types: as a policy switch does, only a
     * backing table without partition columns, clustering, NOT NULL columns or CHECK constraints.
@@ -55,8 +163,11 @@ private[commands] object RecordedProjection {
       !target.configuration.keys.exists(_.startsWith("delta.constraints."))
     }.getOrElse(false)
 
-  /** The refusal of a refresh of `view` whose rows follow a projection this build no longer records. */
-  def refusal(view: String, strict: Boolean, inPlace: Boolean): AnalysisException = {
+  /** The refusal of a refresh of `view` whose rows follow a projection this build no longer records.
+    *
+    * @param earlier what that projection does, as [[Rederived.earlier]] names it
+    */
+  def refusal(view: String, strict: Boolean, inPlace: Boolean, earlier: String): AnalysisException = {
     val why =
       if (strict) "INCREMENTAL STRICT never recomputes a view"
       else
@@ -64,13 +175,13 @@ private[commands] object RecordedProjection {
           "clustering or constraints"
     val remedy =
       if (inPlace)
-        s"Rebuild it in place with ALTER MATERIALIZED VIEW $view SET REFRESH POLICY FULL, then ALTER MATERIALIZED " +
-          s"VIEW $view SET REFRESH POLICY INCREMENTAL STRICT, or restate it with CREATE OR REPLACE MATERIALIZED VIEW"
+        s"Let its next refresh rebuild it with ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO, rebuild it in " +
+          s"place with ALTER MATERIALIZED VIEW $view SET REFRESH POLICY FULL, then ALTER MATERIALIZED VIEW $view SET " +
+          "REFRESH POLICY INCREMENTAL STRICT, or restate it with CREATE OR REPLACE MATERIALIZED VIEW"
       else s"Restate it with CREATE OR REPLACE MATERIALIZED VIEW, or DROP MATERIALIZED VIEW $view and CREATE it again"
     error(
-      s"$view was created by an earlier build whose CREATE projection derives a DECIMAL AVG in DOUBLE, and its rows " +
-        s"follow that projection, so no refresh can make them exact, and $why. $remedy. No source cursor or target " +
-        "rows were advanced."
+      s"$view was created by an earlier build whose CREATE projection $earlier, and its rows follow that projection, " +
+        s"so no refresh can make them exact, and $why. $remedy. No source cursor or target rows were advanced."
     )
   }
 
