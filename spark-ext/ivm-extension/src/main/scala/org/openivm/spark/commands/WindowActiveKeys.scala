@@ -136,12 +136,14 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
   def decorrelateLookup(query: LogicalPlan): LogicalPlan = decorrelateLookup(query, membership = false)
 
   def decorrelateLookup(query: LogicalPlan, membership: Boolean): LogicalPlan = {
+    // An IN subquery a filter reads is the equality semi join it rewrites to. NOT IN, or IN in a projection, rewrites to
+    // a null-aware join, which a refresh that traces membership refuses.
     val hasLookup = query.exists {
       case n @ (_: Project | _: Filter) =>
         n.expressions.exists(_.exists {
           case Not(_: Exists) if n.isInstanceOf[Filter] => true
           case _: Exists if membership                  => true
-          case InSubquery(_, q) if membership           => !q.isCorrelated && FullSourceSnapshot.isConstant(q.plan)
+          case _: InSubquery if membership              => true
           case _                                        => false
         })
       case _ => false
