@@ -1,20 +1,37 @@
 package org.openivm.spark.commands
 
+import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.openivm.spark.common.{MvCatalog, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
-import java.time.{LocalDate, ZoneOffset}
+import java.time.{Instant, LocalDate, ZoneOffset}
+import java.time.temporal.ChronoUnit
 
 class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfMode {
   override protected def extraSparkConf: Map[String, String] =
     Map("spark.sql.session.timeZone" -> "UTC", "spark.openivm.profile.refresh" -> "true")
 
+  /** `query` with its clock reads at `instant` in the session time zone, as a refresh at `instant` reads them. */
+  private def atInstant(query: String, instant: Instant): String = {
+    val micros = DateTimeUtils.instantToMicros(instant)
+    query
+      .replace("current_timestamp()", s"timestamp_micros($micros)")
+      .replace("current_date()", s"CAST(timestamp_micros($micros) AS DATE)")
+  }
+
+  /** `query` at the instant the view's last refresh read the clock. Reading the clock again can cross midnight. */
+  private def atRefreshClock(view: String, query: String): String = {
+    val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+    atInstant(query, Instant.parse(meta.properties(ClockedCdf.Property).takeWhile(_ != '|')))
+  }
+
+  /** Refreshes `name` at the start of the day `days` after today, checks it there and returns that instant. */
   private def checkNextDay(
       name: String,
       query: String,
       reason: String = "calendar_keyed_repair",
       days: Int = 1,
       keyPredicate: org.apache.spark.sql.DataFrame => Option[String] = _ => None
-  ): Unit = {
+  ): Instant = {
     val table   = spark.sessionState.sqlParser.parseTableIdentifier(name)
     val meta    = MvCatalog.lookup(spark, table).get
     val instant = LocalDate.now(ZoneOffset.UTC).plusDays(days).atStartOfDay(ZoneOffset.UTC).toInstant
@@ -25,11 +42,8 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     val schemas = meta.sourceTables.map(n => n -> spark.table(n).schema).toMap
     val update  = program.refresh(spark, meta, schemas, Nil, Map.empty, insertOnly = false, keyPredicate = keyPredicate)
     CommandLocalState.withDmlBypass(update.collect { case u: ClockedCdf.Update => u }.get.write())
-    val next = query.replace("current_date()", s"date_add(current_date(),$days)")
-    assertMvCorrect(
-      name,
-      next.replace("current_timestamp()", s"timestamp_micros(${instant.getEpochSecond * 1000000L})")
-    )
+    assertMvCorrect(name, atInstant(query, instant))
+    instant
   }
 
   it("repairs window partitions through derived lookups and a second matching hop") {
@@ -54,13 +68,9 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
       .get
       .reason shouldBe "clocked_lookup_windows"
     sql(s"CREATE MATERIALIZED VIEW timed_hops REFRESH POLICY INCREMENTAL STRICT AS $query")
-    val table = spark.sessionState.sqlParser.parseTableIdentifier("timed_hops")
     def check(): Unit = {
       refreshMv("timed_hops")
-      val meta    = MvCatalog.lookup(spark, table).get
-      val instant = java.time.Instant.parse(meta.properties(ClockedCdf.Property).takeWhile(_ != '|'))
-      val micros  = instant.getEpochSecond * 1000000L + instant.getNano / 1000
-      assertMvCorrect("timed_hops", query.replace("current_timestamp()", s"timestamp_micros($micros)"))
+      assertMvCorrect("timed_hops", atRefreshClock("timed_hops", query))
     }
     sql("UPDATE titles SET manager=7 WHERE manager=8")
     check()
@@ -137,13 +147,9 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
         |)
         |SELECT owner, status, status='active' AS ready FROM flags""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW live_status REFRESH POLICY INCREMENTAL STRICT AS $query")
-    val name = spark.sessionState.sqlParser.parseTableIdentifier("live_status")
     def check(): Unit = {
       refreshMv("live_status")
-      val meta    = MvCatalog.lookup(spark, name).get
-      val instant = java.time.Instant.parse(meta.properties(ClockedCdf.Property).takeWhile(_ != '|'))
-      val micros  = instant.getEpochSecond * 1000000L + instant.getNano / 1000
-      assertMvCorrect("live_status", query.replace("current_timestamp()", s"timestamp_micros($micros)"))
+      assertMvCorrect("live_status", atRefreshClock("live_status", query))
     }
     check()
     sql("INSERT INTO b_times VALUES (current_timestamp()-interval 1 hour)")
@@ -173,13 +179,9 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
           | current_timestamp() AS refreshed
           |FROM aliased SORT BY area, pos""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW offer_rank REFRESH POLICY INCREMENTAL STRICT AS $ranked")
-    val table = spark.sessionState.sqlParser.parseTableIdentifier("offer_rank")
     def check(): Unit = {
       refreshMv("offer_rank")
-      val meta    = MvCatalog.lookup(spark, table).get
-      val instant = java.time.Instant.parse(meta.properties(ClockedCdf.Property).takeWhile(_ != '|'))
-      val micros  = instant.getEpochSecond * 1000000L + instant.getNano / 1000
-      assertMvCorrect("offer_rank", ranked.replace("current_timestamp()", s"timestamp_micros($micros)"))
+      assertMvCorrect("offer_rank", atRefreshClock("offer_rank", ranked))
     }
     check()
     sql("UPDATE offers SET region='a' WHERE item=3")
@@ -200,8 +202,11 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     sql(s"CREATE MATERIALIZED VIEW tenant_ages REFRESH POLICY INCREMENTAL STRICT AS $q")
     sql("INSERT INTO inventory VALUES ('a',current_date()),('c',current_date()-60)")
     refreshMv("tenant_ages")
-    checkNextDay("tenant_ages", q, "calendar_flag_repair")
-    sql("SELECT age FROM tenant_ages WHERE tenant='a'").head().getInt(0) shouldBe 1
+    val next = checkNextDay("tenant_ages", q, "calendar_flag_repair").atZone(ZoneOffset.UTC).toLocalDate
+    val seen = sql("SELECT max(seen) FROM inventory WHERE tenant='a'").head().getDate(0).toLocalDate
+    // A day after the insert that saw 'a', or more if midnight passed before the next-day refresh started.
+    val age = ChronoUnit.DAYS.between(seen, next).toInt
+    sql("SELECT age FROM tenant_ages WHERE tenant='a'").head().getInt(0) shouldBe age
   }
 
   it("rejects a projected day flag with lost inputs, lost rows, or date-dependent partition identity") {
@@ -406,11 +411,9 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
       sql(dml)
       refreshMv("running_grid")
       val meta     = MvCatalog.lookup(spark, id).get
-      val instant  = java.time.Instant.parse(meta.properties(ClockedCdf.Property).takeWhile(_ != '|'))
-      val micros   = org.apache.spark.sql.catalyst.util.DateTimeUtils.instantToMicros(instant)
       val analyzed = sql(q).queryExecution.analyzed
       ClockedCdf.prepare(spark, q, analyzed, meta.sourceTables).get.plan.reason shouldBe "calendar_grid_repair"
-      assertMvCorrect("running_grid", q.replace("current_timestamp()", s"timestamp_micros($micros)"))
+      assertMvCorrect("running_grid", atRefreshClock("running_grid", q))
     }
     check("INSERT INTO red_events VALUES (6,2)")
     // Both sources changed, but 'missing' has no source. A coverage test
@@ -440,7 +443,7 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     sql(s"CREATE MATERIALIZED VIEW finding_age REFRESH POLICY INCREMENTAL STRICT AS $query")
     def check(): Unit = {
       refreshMv("finding_age")
-      assertMvCorrect("finding_age", query)
+      assertMvCorrect("finding_age", atRefreshClock("finding_age", query))
     }
     sql("INSERT INTO images VALUES (8,'b'),(7,'c')")
     check()
@@ -462,10 +465,7 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     val id = spark.sessionState.sqlParser.parseTableIdentifier("live_age")
     def check(): Unit = {
       refreshMv("live_age")
-      val meta    = MvCatalog.lookup(spark, id).get
-      val instant = java.time.Instant.parse(meta.properties(ClockedCdf.Property).takeWhile(_ != '|'))
-      val micros  = instant.getEpochSecond * 1000000L + instant.getNano / 1000
-      assertMvCorrect("live_age", query.replace("current_timestamp()", s"timestamp_micros($micros)"))
+      assertMvCorrect("live_age", atRefreshClock("live_age", query))
     }
     check()
     sql("UPDATE work_items SET active = (id != 1)")
@@ -496,7 +496,7 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
       sql("INSERT INTO hashed_history VALUES ('a',3,current_date())")
       spark.conf.set(key, "UTF-8")
       refreshMv("hashed_result")
-      assertMvCorrect("hashed_result", query)
+      assertMvCorrect("hashed_result", atRefreshClock("hashed_result", query))
       // A separate aggregate window can sit between the ordered row
       // number and the input Project that computes the encoded sort key.
       val stacked = query.replace("rev, row_number()", "rev, max(rev) OVER (PARTITION BY k) AS hi, row_number()")
@@ -533,10 +533,10 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     val start = mvDataVersion("history_intervals")
     sql("UPDATE history SET k='moved' WHERE stamp=2")
     refreshMv("history_intervals")
-    assertMvCorrect("history_intervals", q)
+    assertMvCorrect("history_intervals", atRefreshClock("history_intervals", q))
     sql("DELETE FROM history WHERE stamp=3")
     refreshMv("history_intervals")
-    assertMvCorrect("history_intervals", q)
+    assertMvCorrect("history_intervals", atRefreshClock("history_intervals", q))
     spark.read
       .format("delta")
       .option("readChangeFeed", "true")
@@ -576,12 +576,10 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
       val before = carried
       refreshMv("timed_view")
       (carried - before) shouldBe (if (clockOnly) 0 else 1)
-      val meta    = MvCatalog.lookup(spark, id).get
-      val instant = java.time.Instant.parse(meta.properties(ClockedCdf.Property).takeWhile(_ != '|'))
-      val micros  = org.apache.spark.sql.catalyst.util.DateTimeUtils.instantToMicros(instant)
+      val meta = MvCatalog.lookup(spark, id).get
       mvDataVersion("timed_view") shouldBe start + 1
       meta.properties.contains(ForwardedClock.Property) shouldBe clockOnly
-      assertMvCorrect("timed_view", q.replace("current_timestamp()", s"timestamp_micros($micros)"))
+      assertMvCorrect("timed_view", atRefreshClock("timed_view", q))
       refreshMv("timed_child")
       assertMvCorrect("timed_child", child)
     }
@@ -628,13 +626,9 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
                |)
                |SELECT k,label,metric,CAST(current_timestamp() AS TIMESTAMP) AS stamp FROM metrics""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW live_rollups REFRESH POLICY INCREMENTAL STRICT AS $q")
-    val name = spark.sessionState.sqlParser.parseTableIdentifier("live_rollups")
     def check(): Unit = {
       refreshMv("live_rollups")
-      val meta    = MvCatalog.lookup(spark, name).get
-      val instant = java.time.Instant.parse(meta.properties(ClockedCdf.Property).takeWhile(_ != '|'))
-      val micros  = org.apache.spark.sql.catalyst.util.DateTimeUtils.instantToMicros(instant)
-      assertMvCorrect("live_rollups", q.replace("current_timestamp()", s"timestamp_micros($micros)"))
+      assertMvCorrect("live_rollups", atRefreshClock("live_rollups", q))
     }
     sql("UPDATE rollup_excluded SET k='A',id=1 WHERE id=2")
     check()
@@ -656,11 +650,11 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     sql(s"CREATE MATERIALIZED VIEW priced REFRESH POLICY INCREMENTAL STRICT AS $q")
     sql("INSERT INTO prices VALUES ('a',7),('A',8)")
     refreshMv("priced")
-    assertMvCorrect("priced", q)
+    assertMvCorrect("priced", atRefreshClock("priced", q))
     sql("UPDATE sales SET id=11 WHERE id=1")
     sql("DELETE FROM prices WHERE lower(code)='a'")
     refreshMv("priced")
-    assertMvCorrect("priced", q)
+    assertMvCorrect("priced", atRefreshClock("priced", q))
     checkNextDay("priced", q)
     val unsafe = q.replace("s.d BETWEEN", "date_add(DATE'2020-01-01',coalesce(p.p,0)) BETWEEN")
     CalendarKeyed.plan(
@@ -683,32 +677,32 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
       |   date_add(current_date(),greatest(0,hi)), INTERVAL 1 DAY)) d FROM bounds)
       | SELECT d, year(d) y, dayofweek(d) w FROM calendar""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $q")
-    val first = mvDataVersion(mv)
-    def refresh(): Unit = {
+    assertMvCorrect(mv, atRefreshClock(mv, q))
+    def days(): Set[LocalDate] = spark.table(mv).collect().map(_.getDate(0).toLocalDate).toSet
+    // A refresh deletes the days that leave the calendar, inserts the days that enter it and commits nothing when
+    // neither happens. Both calendars are the view's checked rows around the refresh, so a refresh on a later day
+    // than the previous one also writes the days that turned, and only those.
+    def refresh(dml: String): Unit = {
+      val (version, before) = (mvDataVersion(mv), days())
+      sql(dml)
       refreshMv(mv)
-      assertMvCorrect(mv, q)
+      assertMvCorrect(mv, atRefreshClock(mv, q))
+      val after   = days()
+      val changes = (before -- after).toSeq.map("delete" -> _) ++ (after -- before).toSeq.map("insert" -> _)
+      if (changes.isEmpty) mvDataVersion(mv) shouldBe version
+      else
+        spark.read
+          .format("delta")
+          .option("readChangeFeed", "true")
+          .option("startingVersion", version + 1)
+          .load(mvDataLocation(mv))
+          .collect()
+          .map(r => r.getAs[String]("_change_type") -> r.getAs[java.sql.Date]("d").toLocalDate)
+          .toSeq should contain theSameElementsAs changes
     }
-    sql(s"INSERT INTO $source VALUES (0,NULL),(-2,-2)")
-    refresh()
-    mvDataVersion(mv) shouldBe first
-    sql(s"INSERT INTO $source VALUES (-4,NULL),(NULL,2)")
-    refresh()
-    def changes(version: Long, change: String): Unit = {
-      val feed = spark.read
-        .format("delta")
-        .option("readChangeFeed", "true")
-        .option("startingVersion", version + 1)
-        .load(mvDataLocation(mv))
-      feed
-        .filter(s"_change_type <> '$change' OR d BETWEEN date_add(current_date(), -2) AND current_date()")
-        .count() shouldBe 0L
-      feed.count() shouldBe 4L
-    }
-    changes(first, "insert")
-    val grown = mvDataVersion(mv)
-    sql(s"DELETE FROM $source WHERE k < -2 OR alternate > 0")
-    refresh()
-    changes(grown, "delete")
+    refresh(s"INSERT INTO $source VALUES (0,NULL),(-2,-2)")
+    refresh(s"INSERT INTO $source VALUES (-4,NULL),(NULL,2)")
+    refresh(s"DELETE FROM $source WHERE k < -2 OR alternate > 0")
     checkNextDay(mv, q, "calendar_span_repair")
   }
 
@@ -741,11 +735,7 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     sql(s"CREATE MATERIALIZED VIEW last_release REFRESH POLICY INCREMENTAL STRICT AS $q")
     def check(): Unit = {
       refreshMv("last_release")
-      val id    = spark.sessionState.sqlParser.parseTableIdentifier("last_release")
-      val state = MvCatalog.lookup(spark, id).get.properties(ClockedCdf.Property)
-      val now   = java.time.Instant.parse(state.takeWhile(_ != '|'))
-      val us    = org.apache.spark.sql.catalyst.util.DateTimeUtils.instantToMicros(now)
-      assertMvCorrect("last_release", q.replace("current_timestamp()", s"timestamp_micros($us)"))
+      assertMvCorrect("last_release", atRefreshClock("last_release", q))
     }
     sql("INSERT INTO released VALUES ('a', 1, timestamp '2024-06-11 00:00:00'), (null, 1, null)")
     check()
@@ -785,11 +775,7 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $q")
     def check(): Unit = {
       refreshMv(view)
-      val id    = spark.sessionState.sqlParser.parseTableIdentifier(view)
-      val state = MvCatalog.lookup(spark, id).get.properties(ClockedCdf.Property)
-      val us = org.apache.spark.sql.catalyst.util.DateTimeUtils
-        .instantToMicros(java.time.Instant.parse(state.takeWhile(_ != '|')))
-      assertMvCorrect(view, q.replace("current_timestamp()", s"timestamp_micros($us)"))
+      assertMvCorrect(view, atRefreshClock(view, q))
     }
     sql("INSERT INTO release_labels VALUES (2,'east')")
     check()
@@ -838,7 +824,7 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     recognized(query.replace("duration IS NOT NULL", "day <= current_date()")) shouldBe false
     def check(): Unit = {
       refreshMv("daily_cells")
-      assertMvCorrect("daily_cells", query)
+      assertMvCorrect("daily_cells", atRefreshClock("daily_cells", query))
     }
     sql("UPDATE events SET state=2 WHERE day=current_date()")
     check()
@@ -879,7 +865,7 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     def check(change: String): Unit = {
       sql(change)
       refreshMv("history0")
-      assertMvCorrect("history0", q)
+      assertMvCorrect("history0", atRefreshClock("history0", q))
     }
     def skips = RefreshProfileCatalog
       .scanAll(spark)
@@ -977,7 +963,7 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     def check(dml: String): Unit = {
       sql(dml)
       refreshMv(mv)
-      assertMvCorrect(mv, q)
+      assertMvCorrect(mv, atRefreshClock(mv, q))
     }
     val labels = ClockedCdf.KeySlice(
       Seq(sql("SELECT DATE '2020-01-03' AS d"), sql("SELECT 'a' AS subject")),
