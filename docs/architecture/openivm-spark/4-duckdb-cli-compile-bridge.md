@@ -354,9 +354,20 @@ A `DECIMAL` sum or difference of aggregates that reads an `AVG` of a `DECIMAL`
 uses the same marker among the view's output rows (#375), so the average is
 Spark's own rather than OpenIVM's `DOUBLE` derivation. Under a `HAVING`,
 `ORDER BY` or `LIMIT` it stays native, so DuckDB still relates the clause to the
-column. Other sums and differences of aggregates stay native: refresh derives
-them from the aggregates the program keeps, and Spark rounds each of their
-steps.
+column. Other sums and differences of aggregates stay native unless DuckDB's
+types make Spark compute them at another scale (#388). DuckDB sums a
+`DECIMAL(p, s)` in `DECIMAL(38, s)` and integers in `HUGEINT`, and adds or
+subtracts at a common type of the most integer digits and the larger scale with
+a carry digit, of at most 38 digits, to which it casts an operand of another
+scale or stored in fewer bits. Spark adds its own carry digit to such a cast
+operand, so where the common type has 38 digits it computes the result with a
+fractional digit fewer. The prepass replays both typings for each addition and
+subtraction, over rows anywhere and over aggregates among the output rows or in
+a projection of window or subquery sums, and gives one that Spark would compute
+at another scale the marker, which also covers the arithmetic around it. An
+output that a `HAVING` repeats keeps the native arithmetic, which DuckDB relates
+to the clause (#411). Refresh derives the others from the aggregates the program
+keeps, and Spark rounds each of their steps.
 
 A negation of a `DECIMAL` wider than 34 digits follows the Spark line (#350):
 Spark 4.1 rounds it to 34 significant digits, while DuckDB negates exactly,

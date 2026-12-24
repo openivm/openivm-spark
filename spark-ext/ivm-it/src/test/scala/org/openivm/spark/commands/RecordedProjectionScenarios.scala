@@ -12,8 +12,8 @@ import scala.util.matching.Regex
 
 /** A view an earlier build created keeps the CREATE projection that build recorded, and its rows follow it: such a
   * build derived a DECIMAL AVG in DOUBLE (#343), stored DECIMAL products and averages inside sums of aggregates at
-  * the types DuckDB gives them (#353, #375), and summed an AVG of integral values in their own type, which wraps past
-  * BIGINT's range (#390). AUTO and INCREMENTAL rebuild the view once with this build's
+  * the types DuckDB gives them (#353, #375), computed sums and differences of different scales a fractional digit
+  * short (#388), and summed an AVG of integral values in their own type, which wraps past BIGINT's range (#390). AUTO and INCREMENTAL rebuild the view once with this build's
   * projection and maintain it exactly from then on, INCREMENTAL STRICT refuses before any write and names rebuilds
   * that work, and a same-SQL CREATE OR REPLACE rebuilds it (#363). Each such view is put in the state the earlier
   * build left: its recorded projection, a backing table that stores that projection's rows at its types, and a public
@@ -431,5 +431,84 @@ abstract class RecordedProjectionScenarios extends IvmParitySpecBase("recorded-p
         }
       }
     } finally spark.conf.set("spark.sql.ansi.enabled", ansi)
+  }
+
+  it("rebuilds once sums of different scales an earlier build stored a digit short, and refuses STRICT until then") {
+    val src = "rpm_src"
+    sql(s"CREATE TABLE $src (id INT, g STRING, e DECIMAL(20,10), p DECIMAL(18,8)) USING DELTA")
+    sql(
+      s"INSERT INTO $src VALUES (1, 'x', 0.0000000004, 0.00000004), (2, 'y', 1.2345678901, 1.23456789), " +
+        "(3, 'y', 0.0000000002, 0.00000000)"
+    )
+    val grouped = s"SELECT g, COUNT(*) AS n, SUM(e) - SUM(p) AS u FROM $src GROUP BY g"
+    val w       = "(PARTITION BY g ORDER BY id)"
+    val window  = s"SELECT g, id, SUM(e) OVER $w - SUM(p) OVER $w AS u FROM $src"
+    val sums =
+      (
+        "(CAST((sum(e)) AS DECIMAL(30,10)) - CAST((sum(p)) AS DECIMAL(28,8)))",
+        "(sum(e) - CAST(sum(p) AS DECIMAL(38,10)))"
+      )
+    val windows = "((window_0) - (window_1))"
+    val digit   = DecimalType(38, 9)
+    // Each view, its policy and query, how this build and the earlier build record its difference, the type that
+    // build stored it at where Spark gives DECIMAL(31,10), and whether its rows differ from Spark's there. An earlier
+    // build's window kept the backing table it started with, as a window #398 typed in DOUBLE did.
+    val views = Seq(
+      ("rpm_auto", "AUTO", grouped, sums._1, sums._2, digit, true),
+      (
+        "rpm_recompute",
+        "INCREMENTAL",
+        s"SELECT g, SUM(p) - MAX(e) AS u FROM $src GROUP BY g",
+        "(CAST((sum(p)) AS DECIMAL(28,8)) - CAST((max(e)) AS DECIMAL(20,10)))",
+        "(CAST(sum(p) AS DECIMAL(38,10)) - max(e))",
+        digit,
+        true
+      ),
+      ("rpm_window", "AUTO", window, windows, "(window_0 - CAST(window_1 AS DECIMAL(38,10)))", digit, true),
+      ("rpm_double", "AUTO", window, windows, s"CAST($windows AS DOUBLE)", DoubleType, false),
+      ("rpm_strict", "INCREMENTAL STRICT", grouped, sums._1, sums._2, digit, true)
+    )
+    views.foreach { case (view, policy, query, current, _, _, _) =>
+      if (current == windows) {
+        ddl(view, "FULL", query)
+        sql(s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY $policy")
+      } else ddl(view, policy, query)
+    }
+    views.foreach { case (view, _, query, current, older, stored, differs) =>
+      withClue(s"$view: ") {
+        assertMvCorrect(view, query)
+        typedByEarlierBuild(view, current, older)
+        storedType(view, "u") shouldBe stored
+        if (differs) differsFromSpark(view, query)
+      }
+    }
+    sql(s"INSERT INTO $src VALUES (4, 'x', 0.0000000001, 0.00000001)")
+    views.init.foreach { case (view, _, _, _, _, _, _) =>
+      withClue(s"$view: ")(refresh(view) shouldBe ("full_refresh_executed" -> RecordedProjection.Reason))
+    }
+    val (version, recorded) = (backingVersion("rpm_strict"), meta("rpm_strict").lastVersion)
+    val refused             = intercept[AnalysisException](refresh("rpm_strict"))
+    refused.getMessage should include(RecordedProjection.ErrorClass)
+    refused.getMessage should include("stores `u` as DECIMAL(38,9) where Spark gives DECIMAL(31,10)")
+    refused.getMessage should include("SET REFRESH POLICY AUTO")
+    backingVersion("rpm_strict") shouldBe version
+    meta("rpm_strict").lastVersion shouldBe recorded
+    sql("ALTER MATERIALIZED VIEW rpm_strict SET REFRESH POLICY AUTO")
+    refresh("rpm_strict") shouldBe ("full_refresh_executed" -> RecordedProjection.Reason)
+    views.foreach { case (view, _, query, _, _, _, _) =>
+      withClue(s"$view after its rebuild: ") {
+        assertMvCorrect(view, query)
+        storedType(view, "u") shouldBe DecimalType(31, 10)
+      }
+    }
+
+    sql(s"UPDATE $src SET e = e + 0.0000000001 WHERE id = 2")
+    sql(s"DELETE FROM $src WHERE id = 1")
+    views.foreach { case (view, _, query, _, _, _, _) =>
+      withClue(s"$view after its rebuild and a change: ") {
+        refresh(view)._1 shouldBe "incremental_executed"
+        assertMvCorrect(view, query)
+      }
+    }
   }
 }

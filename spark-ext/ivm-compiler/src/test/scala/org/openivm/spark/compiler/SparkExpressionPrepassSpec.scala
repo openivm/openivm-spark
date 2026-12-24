@@ -202,6 +202,40 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
     } finally spark.stop()
   }
 
+  it should "hand a sum or difference that the native types make Spark round to the native compiler as Spark types it" in {
+    val spark = SparkSession.builder().master("local[1]").appName("DecimalMixedScaleSpec").getOrCreate()
+    try {
+      // The native compiler sums e in DECIMAL(38,10) and p in DECIMAL(38,8), and casts p's sum to DECIMAL(38,10), at
+      // which Spark subtracts in DECIMAL(38,9). The sums of e and f meet uncast, and Spark keeps their scale, as it
+      // keeps the 4 fractional digits of the sums of m and c.
+      val grouped =
+        """SELECT g, SUM(e) - SUM(p) AS u, SUM(e) - SUM(f) AS s, SUM(m) + SUM(c) AS o
+          |FROM VALUES ('a', CAST('0.0000000004' AS DECIMAL(20,10)), CAST('0.0000000003' AS DECIMAL(20,10)),
+          |CAST('0.00000004' AS DECIMAL(18,8)), CAST('1.25' AS DECIMAL(18,2)), CAST('1.2345' AS DECIMAL(20,4)))
+          |AS t(g, e, f, p, m, c) GROUP BY g""".stripMargin
+      // The native compiler casts y to DECIMAL(38,10) beside x, while e and p meet at DECIMAL(21,10).
+      val rows =
+        """SELECT x - y AS d, e - p AS r
+          |FROM VALUES (CAST('0.0000000004' AS DECIMAL(37,10)), CAST('0' AS DECIMAL(27,8)),
+          |CAST('0.0000000004' AS DECIMAL(20,10)), CAST('0.00000004' AS DECIMAL(18,8))) AS t(x, y, e, p)""".stripMargin
+      Seq(grouped -> Seq("SUM(e) - SUM(f) AS s", "SUM(m) + SUM(c) AS o"), rows -> Seq("e - p AS r")).foreach {
+        case (query, kept) =>
+          val prepared =
+            SparkExpressionPrepass.prepare(
+              query,
+              caseSensitive = false,
+              analyzedPlan = Some(spark.sql(query).queryExecution.analyzed)
+            )
+          markerId.findAllIn(prepared.sql).size shouldBe 1
+          kept.foreach(text => prepared.sql should include(text))
+          val restored = prepared.markers.restore(prepared.sql)
+          prepared.markers.requireAllSeen()
+          spark.sql(restored).schema.map(_.dataType) shouldBe spark.sql(query).schema.map(_.dataType)
+          spark.sql(restored).collect().toSeq shouldBe spark.sql(query).collect().toSeq
+      }
+    } finally spark.stop()
+  }
+
   it should "hand a DECIMAL negation wider than 34 digits to the native compiler as Spark evaluates it" in {
     val spark = SparkSession.builder().master("local[1]").appName("DecimalNegationSpec").getOrCreate()
     try {
