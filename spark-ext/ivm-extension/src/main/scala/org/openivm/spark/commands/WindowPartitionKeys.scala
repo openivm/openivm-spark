@@ -488,7 +488,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
   private final class Planner(
       val spark: SparkSession,
-      query: LogicalPlan,
+      definition: LogicalPlan,
       val cut: CdfCreateSnapshots.Captured,
       before: CdfCreateSnapshots.Captured,
       feeds: Map[String, DataFrame],
@@ -502,6 +502,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     private val groupedInput  = refreshType == RefreshTypeCode.GroupRecompute && cut.hasLogicalInputs
     private val sources       = new java.util.IdentityHashMap[LogicalPlan, String]()
     private val reducedGroups = new java.util.IdentityHashMap[LogicalPlan, Aggregate]()
+    // A REPARTITION, COALESCE or REBALANCE hint only redistributes the rows below it, so the refresh traces and reads
+    // the plan without it.
+    private val query = definition.transformUp {
+      case r: RepartitionOperation => r.child
+      case r: RebalancePartitions  => r.child
+    }
     private val bound =
       cut.bind(spark, query, (leaf, s) => sources.put(leaf, s.name), pinSmallInputs = true).transformUp {
         case a: Aggregate
