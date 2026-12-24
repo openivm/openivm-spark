@@ -7,14 +7,14 @@ import org.openivm.spark.common.{DeltaSourcePolicy, FeatureGate, LakehouseRoots,
 import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
-/** An insights_raw-shaped deployment names every OpenIVM location inside its lakehouse. Dropping those settings must
+/** A single-lakehouse deployment names every OpenIVM location inside its lakehouse. Dropping those settings must
   * leave each location, and so each view's relation-local subscription identity, exactly as it was. The SQL
   * settings a view records leave out the warehouse location, so the environment can drop that setting too.
   */
 class LakehouseRootsRestartSpec extends IvmParitySpecBase("lakehouse-roots-restart") with CdfMode {
 
   // As the catalog reports it, like the abfss location of a Fabric schema.
-  private def lakehouse  = s"file:$warehouseDir/insights_raw"
+  private def lakehouse  = s"file:$warehouseDir/lhrs_lakehouse"
   private def driverRoot = s"$warehouseDir/driver-state"
 
   private def common = Map(
