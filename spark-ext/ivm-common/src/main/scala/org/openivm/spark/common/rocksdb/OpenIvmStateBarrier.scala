@@ -267,10 +267,14 @@ private[openivm] object OpenIvmStateBarrier {
     }
   }
 
-  def withMutation[A](spark: SparkSession)(body: => A): A =
+  /** Runs a state mutation under the root barrier. A synchronized root's writer lease is taken first, so a second
+    * application fails before it changes anything; `writer = false` is only for reads that need the barrier.
+    */
+  def withMutation[A](spark: SparkSession, writer: Boolean = true)(body: => A): A =
     if (OpenIvmStateSync.guardedSqlEnabled(spark) || stateSyncConfigured(spark)) {
       OpenIvmStateSync.maybeRestore(spark)
       val state = forRoot(root(spark))
+      if (writer) OpenIvmStateSync.requireWriter(spark, state.path)
       state.trackingEnabled = state.trackingEnabled || trackingEnabled(spark)
       withRootMutation(state)(body)
     } else body
@@ -360,12 +364,14 @@ private[openivm] object OpenIvmStateBarrier {
     else if (spark.conf.get(OwnedAdmissionKey, "true").toBoolean) {
       OpenIvmStateSync.maybeRestore(spark)
       val state = forRoot(root(spark))
+      OpenIvmStateSync.requireWriter(spark, state.path)
       state.trackingEnabled = state.trackingEnabled || trackingEnabled(spark)
       withAdmission(state, if (measured) Some(report) else None)(body)
     } else if (!measured) withMutation(spark)(body)
     else {
       OpenIvmStateSync.maybeRestore(spark)
       val state = forRoot(root(spark))
+      OpenIvmStateSync.requireWriter(spark, state.path)
       state.trackingEnabled = state.trackingEnabled || trackingEnabled(spark)
       val lock             = state.lock.readLock()
       val requestedEpochMs = System.currentTimeMillis()

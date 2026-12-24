@@ -726,7 +726,9 @@ object OpenIvmRocksDBRegistry {
       val drainMs = FeatureGate.stateSyncDrainTimeoutMs(spark)
       val hook: Runnable = () =>
         try {
-          OpenIvmStateSync.drainAtSessionEnd(None, drainMs)
+          // Publications drained here still need the writer lease, so it is released only afterwards.
+          try OpenIvmStateSync.drainAtSessionEnd(None, drainMs)
+          finally OpenIvmStateSync.releaseWriterLeases(None)
           ()
         } finally closeAll()
       try
@@ -749,7 +751,8 @@ object OpenIvmRocksDBRegistry {
       spark.sparkContext.addSparkListener(new SparkListener {
         override def onApplicationEnd(applicationEnd: SparkListenerApplicationEnd): Unit =
           try {
-            OpenIvmStateSync.drainAtSessionEnd(Some(appId), drainMs)
+            try OpenIvmStateSync.drainAtSessionEnd(Some(appId), drainMs)
+            finally OpenIvmStateSync.releaseWriterLeases(Some(appId))
             ()
           } finally OpenIvmRocksDBRegistry.closeAllForSparkContext(appId)
       })
