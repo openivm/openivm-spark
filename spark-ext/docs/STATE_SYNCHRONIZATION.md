@@ -54,7 +54,10 @@ publishing local state. Corrupt committed snapshots fail closed, without falling
 back to older or empty state. Incomplete generations are ignored.
 
 On first use of `spark.openivm.stateSync.uri`, an empty local root restores
-the latest committed snapshot. A nonempty root must cover every committed
+the latest committed snapshot. Without the setting, the first command that names
+a view or streaming table in a lakehouse binds the application to that
+lakehouse's `Files/_openivm-state-sync`; see
+[Lakehouse defaults](LAKEHOUSE_DEFAULTS.md). A nonempty root must cover every committed
 RocksDB store, including source dependencies. OpenIVM verifies the V2 archive
 once per application and state root, extracting only the manifests and
 `CURRENT` files for this check. It opens the required local column families

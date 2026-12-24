@@ -5,7 +5,7 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference}
 import org.apache.spark.sql.execution.command.LeafRunnableCommand
 import org.apache.spark.sql.types._
-import org.openivm.spark.common.RefreshTypeCode
+import org.openivm.spark.common.{LakehouseRoots, RefreshTypeCode}
 
 import java.util.UUID
 
@@ -34,6 +34,7 @@ case class ExplainCreateMaterializedViewCommand(
   )
 
   override def run(spark: SparkSession): Seq[Row] = {
+    LakehouseRoots.bind(spark, name, "Materialized view")
     val operationId = s"preflight-${UUID.randomUUID()}"
     val viewName    = MvCommandHelper.metaName(name)
     val startedAt   = System.nanoTime()

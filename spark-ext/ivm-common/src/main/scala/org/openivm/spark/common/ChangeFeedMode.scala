@@ -31,6 +31,12 @@ object ChangeFeedMode {
   def fromConf(conf: SparkConf): ChangeFeedMode =
     parse(conf.get(FeatureGate.ChangeFeedModeKey, Default.value))
 
+  /** The [[FeatureGate.ChangeFeedModeKey]] setting, else `cdf` on OneLake and [[Default]] elsewhere. Writers outside
+    * a session bypass DML interception, which on OneLake would miss their changes; no intercept deployment runs there.
+    */
   def fromSession(spark: SparkSession): ChangeFeedMode =
-    fromConf(spark.sparkContext.getConf)
+    spark.sparkContext.getConf
+      .getOption(FeatureGate.ChangeFeedModeKey)
+      .map(parse)
+      .getOrElse(if (LakehouseRoots.onOneLake(spark.sparkContext)) Cdf else Default)
 }

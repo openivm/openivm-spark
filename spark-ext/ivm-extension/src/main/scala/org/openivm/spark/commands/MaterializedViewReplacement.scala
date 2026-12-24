@@ -22,6 +22,7 @@ import org.openivm.spark.common.{
   DeltaCommitClassifier,
   DeltaSourcePolicy,
   DeltaTableVersion,
+  LakehouseRoots,
   MvCatalog,
   MvMetadata,
   PublicOutputNames,
@@ -171,8 +172,9 @@ private[spark] object MaterializedViewReplacement extends Logging {
     val props = meta.properties
     require(!props.contains(JournalKey), "an earlier replacement has not been recovered")
     require(
-      spark.conf.getOption("spark.openivm.managedTablesRoot").forall(_.trim.isEmpty),
-      "spark.openivm.managedTablesRoot is set"
+      LakehouseRoots.managedTablesRoot(spark, name.database).isEmpty,
+      if (LakehouseRoots.explicitManagedTablesRoot(spark).nonEmpty) "spark.openivm.managedTablesRoot is set"
+      else "its database is a lakehouse that manages table locations"
     )
     require(!props.contains(GroupedWindowInputKey), "it maintains grouped-window state")
     require(meta.timeTravelPins.isEmpty && !hasPinnedOperationGuard(spark, name), "it pins source snapshots")

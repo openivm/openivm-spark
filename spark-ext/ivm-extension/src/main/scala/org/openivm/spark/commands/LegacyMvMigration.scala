@@ -9,6 +9,7 @@ import org.openivm.spark.common.{
   DeltaSourcePolicy,
   DeltaTableVersion,
   FeatureGate,
+  LakehouseRoots,
   MvCatalog,
   MvMetadata,
   StreamingDependencyCatalog,
@@ -91,7 +92,7 @@ object LegacyMvMigration {
     require(
       spark.catalog.currentCatalog() == "spark_catalog" && spark.catalog.currentDatabase == "default" &&
         catalog.listDatabases().toSet == Set("default") && spark.sessionState.catalog.getTempViewNames().isEmpty &&
-        spark.conf.getOption("spark.openivm.managedTablesRoot").forall(_.trim.isEmpty) &&
+        LakehouseRoots.managedTablesRoot(spark, None).isEmpty &&
         !StreamingDependencyCatalog.exists(spark),
       "Expected an isolated default warehouse with no streaming catalog"
     )

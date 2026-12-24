@@ -1426,7 +1426,8 @@ ALTER MATERIALIZED VIEW sales_summary SET REFRESH POLICY AUTO; -- or its policy
 
 ## Managed initial CTAS namespaces
 
-When `spark.openivm.managedTablesRoot` is set, initial CREATE data writes use the
+When `spark.openivm.managedTablesRoot` is set, or the view's database is a
+[lakehouse database](LAKEHOUSE_DEFAULTS.md), initial CREATE data writes use the
 logical qualified target identifier plus LOCATION, not a `delta.<path>` CTAS
 identifier. This keeps Fabric auto-discovery in the target's real namespace.
 An absolute local root and its `file:/` or `file:///` URI spellings identify the
@@ -1434,7 +1435,9 @@ same managed parents for CREATE locks and the child's direct dependency map.
 Non-managed deployments retain concurrent path CTAS. Ownership, table identity,
 precommit cleanup, committed-path reuse and subsequent registration are unchanged.
 
-A view's managed path is `<managedTablesRoot>/<folder>/<table>`. `<folder>` is the
+A view's managed path is `<managedTablesRoot>/<folder>/<table>`. Without the
+setting, `<managedTablesRoot>` is the `Tables` folder of the view's lakehouse.
+`<folder>` is the
 folder directly under the root that the catalog reports as the location of the view's
 database, or of the current database when the name has none. Otherwise it is the
 database name, and a name without one has no folder. A Fabric lakehouse keeps schema
@@ -1452,5 +1455,6 @@ V2 catalogs and multipart namespaces when their cloned state differs.
 ## Related contracts
 
 - [Guarded refresh](GUARDED_REFRESH.md) describes query-hash and physical-table identity checks.
+- [Lakehouse defaults](LAKEHOUSE_DEFAULTS.md) describes the settings OpenIVM derives from each lakehouse.
 - [State synchronization](STATE_SYNCHRONIZATION.md) describes checkpoint publication and restore.
 - [Generated SQL](GENERATED_SQL.md) describes native-to-Spark dialect translation.

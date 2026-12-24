@@ -207,7 +207,7 @@ object OpenIvmGarbageCollector {
       if (isSweepDue(spark, now, last) && lastSweepMs.compareAndSet(last, now)) {
         val sweep = Sweep(
           spark.sessionState.newHadoopConf(),
-          new Path(spark.conf.get("spark.sql.warehouse.dir")),
+          new Path(LakehouseRoots.workRoot(spark)),
           OpenIvmStateBarrier.root(spark).toString,
           candidates.referenced ++ candidates.tombstoned,
           candidates.orphanCutoff(spark, now),
@@ -238,7 +238,7 @@ object OpenIvmGarbageCollector {
   private[openivm] def sweepNow(spark: SparkSession, plan: Plan, nowMs: Long): Unit = {
     val sweep = Sweep(
       spark.sessionState.newHadoopConf(),
-      new Path(spark.conf.get("spark.sql.warehouse.dir")),
+      new Path(LakehouseRoots.workRoot(spark)),
       OpenIvmStateBarrier.root(spark).toString,
       plan.referenced ++ plan.tombstoned,
       plan.orphanCutoff(spark, nowMs),
