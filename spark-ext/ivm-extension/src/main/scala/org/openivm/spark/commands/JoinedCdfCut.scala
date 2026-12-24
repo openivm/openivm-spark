@@ -1,11 +1,13 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, Count, Sum}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.delta.Snapshot
 import org.apache.spark.sql.delta.files.TahoeLogFileIndex
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
+import org.openivm.spark.common.RefreshTypeCode
 
 /** Execution-only current images. Keep the analyzed aliases, column IDs and public view
   * projections intact; only replace the underlying unversioned Delta scans.
@@ -62,4 +64,26 @@ private[commands] final class JoinedCdfCut(spark: SparkSession, val snapshots: M
       CdfCreateSnapshots.verifyRead(pinned, name, source.dataPath, source.tableId, source.version)
       pinned
     }
+}
+
+private[commands] object JoinedCdfCut {
+
+  /** Whether a refresh of `refreshType` reads its inputs again after it collects their changes: it recomputes the rows
+    * of the affected keys, or the affected groups of an aggregate other than SUM, COUNT or AVG.
+    */
+  def rereadsInputs(refreshType: Int, query: => Option[LogicalPlan]): Boolean = refreshType match {
+    case RefreshTypeCode.AggregateHaving | RefreshTypeCode.WindowPartition | RefreshTypeCode.GroupRecompute |
+        RefreshTypeCode.SemiAntiRecompute =>
+      true
+    case RefreshTypeCode.AggregateGroup | RefreshTypeCode.SimpleAggregate =>
+      query.exists(_.exists(_.expressions.exists(_.exists {
+        case aggregate: AggregateExpression =>
+          aggregate.isDistinct || !(aggregate.aggregateFunction match {
+            case _: Sum | _: Count | _: Average => true
+            case _                              => false
+          })
+        case _ => false
+      })))
+    case _ => false
+  }
 }
