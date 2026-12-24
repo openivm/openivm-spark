@@ -7,6 +7,7 @@ import org.scalatest.matchers.should.Matchers
 
 class BundledCompilerAssetsSpec extends AnyFunSuite with Matchers {
   private val binaries = Map("duckdb" -> "cli", "openivm.duckdb_extension" -> "extension")
+  private val runtime  = Seq("libstdc++.so.6", "libgcc_s.so.1")
 
   private def extract(assets: Map[String, String])(check: ((String, String)) => Unit): Unit = {
     val dir = Files.createTempDirectory("bundled-compiler-test").toFile
@@ -27,16 +28,18 @@ class BundledCompilerAssetsSpec extends AnyFunSuite with Matchers {
   }
 
   test("extract the shipped C++ runtime beside the executable") {
-    extract(binaries + ("libstdc++.so.6" -> "cxx")) { case (_, cli) =>
+    extract(binaries ++ runtime.map(name => name -> name)) { case (_, cli) =>
       new java.io.File(cli).canExecute shouldBe true
-      val runtime = java.nio.file.Paths.get(new java.io.File(cli).getParent, "libstdc++.so.6")
-      new String(Files.readAllBytes(runtime), "UTF-8") shouldBe "cxx"
+      runtime.foreach { name =>
+        val library = java.nio.file.Paths.get(new java.io.File(cli).getParent, name)
+        new String(Files.readAllBytes(library), "UTF-8") shouldBe name
+      }
     }
   }
 
-  test("older bundles without the runtime keep the host's libstdc++") {
+  test("older bundles without the runtime keep the host's") {
     extract(binaries) { case (_, cli) =>
-      new java.io.File(new java.io.File(cli).getParentFile, "libstdc++.so.6").exists shouldBe false
+      runtime.foreach(name => new java.io.File(new java.io.File(cli).getParentFile, name).exists shouldBe false)
     }
   }
 

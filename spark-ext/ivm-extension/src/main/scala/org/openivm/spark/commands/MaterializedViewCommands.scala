@@ -246,7 +246,7 @@ private[commands] object OpenIvmCompilers {
     )
   }
 
-  /** The CLI's directory carries the libstdc++ the assembly ships, so hosts whose own C++
+  /** The CLI's directory carries the C++ runtime the assembly ships, so hosts whose own
     * runtime is older or missing need no setting. An explicit library path is searched
     * first, never instead of it. Applies to the CLI subprocess only, never the JVM.
     */
@@ -290,8 +290,8 @@ private[commands] object OpenIvmCompilers {
 
     val ext = extract("openivm.duckdb_extension", required = true)
     val cli = extract("duckdb", required = true)
-    // Assemblies built before the runtime shipped keep using the host's libstdc++.
-    extract("libstdc++.so.6", required = false)
+    // Assemblies built before the runtime shipped keep using the host's C++ runtime.
+    Seq("libstdc++.so.6", "libgcc_s.so.1").foreach(extract(_, required = false))
     cli.setExecutable(true, /* ownerOnly = */ false)
     (ext.getAbsolutePath, cli.getAbsolutePath)
   }

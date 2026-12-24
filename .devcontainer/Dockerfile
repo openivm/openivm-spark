@@ -102,18 +102,22 @@ RUN mkdir -p /artifacts /opt/downloads \
     && sha256sum openivm.duckdb_extension duckdb > SHA256SUMS \
     && rm -rf /opt/downloads
 
+# Ubuntu 20.04's libgcc_s.so.1 (GCC 10) needs glibc 2.14; later builds need 2.35.
+FROM ubuntu:20.04@sha256:8feb4d8ca5354def3d8fce243717141ce31e2c428701f6682bd2fafe15388214 AS native-gcc-runtime
+
 FROM ubuntu:22.04@sha256:f64b2ffc2f10ab8f8505aa56b2664bd846cbb9df87c7e2532e30f7667021c0e6 AS native-runtime-check
 ARG DUCKDB_CLI_VERSION
 COPY --from=openivm-builder /artifacts/ /artifacts/
+COPY --from=native-gcc-runtime /usr/lib/x86_64-linux-gnu/libgcc_s.so.1 /artifacts/libgcc_s.so.1
 # Ship the C++ runtime this probe runs on beside the CLI. Spark puts that
 # directory first on the CLI's LD_LIBRARY_PATH, so hosts with an older or no
-# libstdc++ need no library-path setting. The host's libgcc_s.so.1 already
-# covers it (GCC_4.2.0); a bundled one would raise the glibc floor to 2.35.
+# C++ runtime need no library-path setting. The shipped files need only
+# GCC_4.2.0 from libgcc_s.so.1, so Ubuntu 20.04's keeps the glibc floor at 2.34.
 RUN glibc_version="$(getconf GNU_LIBC_VERSION | cut -d" " -f2)" \
     && test "${glibc_version}" = 2.35 \
     && grep -aq 'GLIBCXX_3.4.30' /usr/lib/x86_64-linux-gnu/libstdc++.so.6 \
     && cp -L /usr/lib/x86_64-linux-gnu/libstdc++.so.6 /artifacts/ \
-    && (cd /artifacts && sha256sum openivm.duckdb_extension duckdb libstdc++.so.6 > SHA256SUMS) \
+    && (cd /artifacts && sha256sum openivm.duckdb_extension duckdb libstdc++.so.6 libgcc_s.so.1 > SHA256SUMS) \
     && test "$(LD_LIBRARY_PATH=/artifacts /artifacts/duckdb --version | awk '{print $1; exit}')" = "${DUCKDB_CLI_VERSION}" \
     && mkdir -p /artifacts/runtime \
     && LD_LIBRARY_PATH=/artifacts /artifacts/duckdb -unsigned -noheader -csv -c "LOAD '/artifacts/openivm.duckdb_extension'; \
@@ -123,13 +127,13 @@ RUN glibc_version="$(getconf GNU_LIBC_VERSION | cut -d" " -f2)" \
        '{\"target_dialect\":\"spark\",\"compile_only\":true}');" | grep -Fx SIMPLE_PROJECTION
 
 # RHEL 9 pairs the documented glibc floor (2.34) with a libstdc++ too old for
-# the extension, like Fabric Runtime 1.3. Delete the host libstdc++ and require
-# the shipped one to compile on its own.
+# the extension, like Fabric Runtime 1.3. Delete the host libstdc++ and
+# libgcc_s and require the shipped pair to compile on its own.
 FROM registry.access.redhat.com/ubi9/ubi-minimal:9.9-1798010985@sha256:66d1fdeeb28ccb47a769750494fddba2b23ddbca7dc3958f67ede3ff1d501b3d AS native-portability-check
 COPY --from=native-runtime-check /artifacts/ /artifacts/
 RUN test "$(getconf GNU_LIBC_VERSION | cut -d" " -f2)" = 2.34 \
     && ! grep -aq 'GLIBCXX_3.4.30' /usr/lib64/libstdc++.so.6 \
-    && rm -f /usr/lib64/libstdc++.so.6* \
+    && rm -f /usr/lib64/libstdc++.so.6* /usr/lib64/libgcc_s* \
     && ! /artifacts/duckdb --version \
     && mkdir -p /tmp/openivm-portability \
     && LD_LIBRARY_PATH=/artifacts /artifacts/duckdb -unsigned -noheader -csv -c "LOAD '/artifacts/openivm.duckdb_extension'; \
