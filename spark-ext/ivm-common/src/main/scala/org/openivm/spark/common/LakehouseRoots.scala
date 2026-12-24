@@ -1,0 +1,258 @@
+package org.openivm.spark.common
+
+import java.io.File
+import java.net.URI
+import java.util.Locale
+
+import org.apache.hadoop.fs.Path
+import org.apache.spark.SparkContext
+import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.analysis.{NoSuchDatabaseException, NoSuchNamespaceException}
+import org.apache.spark.sql.connector.catalog.CatalogNotFoundException
+import org.apache.spark.sql.openivm.SparkSessionAccess
+
+import scala.util.{Failure, Try}
+
+/** A view or streaming table on OneLake whose database is no lakehouse schema the session's catalog can locate, in an
+  * application that names no state-sync location: OpenIVM could keep its state nowhere that outlives the session.
+  */
+final class LakehouseHomeUnresolvedException(message: String, cause: Throwable)
+    extends IllegalStateException(message, cause)
+
+/** Where OpenIVM keeps its files when no setting names them, so one Spark environment serves any number of
+  * lakehouses.
+  *
+  * A database is a lakehouse database when the catalog reports its location as `<root>/Tables` or
+  * `<root>/Tables/<schema>`; `<root>` is its lakehouse. A view or streaming table in such a database keeps its data
+  * where the catalog keeps the database's tables. A Spark application keeps one OpenIVM state tree, so the locations
+  * of that tree (state sync, the telemetry mirror, the checkpoint archive and the work area) follow one home
+  * lakehouse: the lakehouse of the first view or streaming table the application maintains. An application that
+  * names its state-sync location derives none of them, and every explicit setting wins.
+  */
+object LakehouseRoots {
+  val ManagedTablesRootKey: String = "spark.openivm.managedTablesRoot"
+  val StateSyncFolder: String      = "Files/_openivm-state-sync"
+  val ArchiveFolder: String        = "Files/_openivm-archive"
+  val TelemetryFolder: String      = "Files/_openivm-telemetry"
+  val WorkFolder: String           = "Files/_ivm-warehouse"
+
+  /** The state directory of an application whose warehouse is not on the local filesystem, as Fabric uses it. */
+  val LocalStatePath: String = "/tmp/openivm-state"
+
+  private val Tables = "Tables"
+
+  /** The lakehouse of a catalog location `<root>/Tables` or `<root>/Tables/<schema>`. */
+  def rootOf(location: String): Option[String] =
+    Try {
+      val path   = new Path(location)
+      val tables = if (path.getName == Tables) Some(path) else Option(path.getParent).filter(_.getName == Tables)
+      tables.flatMap(folder => Option(folder.getParent)).filterNot(_.isRoot).map(_.toString)
+    }.toOption.flatten
+
+  def ofDatabase(spark: SparkSession, database: String): Option[String] =
+    databaseLocation(spark, database).toOption.flatMap(rootOf)
+
+  /** The location the session catalog reports for `database`. A Fabric lakehouse catalog refuses a schema's own name
+    * in this lookup ("Failed to decode multipart name") although SQL resolves it, so after any refusal but a missing
+    * database the location is the one `DESCRIBE SCHEMA` reports, while the session catalog is the current catalog that
+    * SQL resolves the name in.
+    */
+  def databaseLocation(spark: SparkSession, database: String): Try[String] =
+    Try(spark.sessionState.catalog.getDatabaseMetadata(database).locationUri.toString).recoverWith {
+      case refused
+          if !missingDatabase(refused) && Try(spark.catalog.currentCatalog()).toOption.contains("spark_catalog") =>
+        Try(describedLocation(spark, Seq(database))).recoverWith { case error =>
+          error.addSuppressed(refused)
+          Failure(error)
+        }
+    }
+
+  /** The location `DESCRIBE SCHEMA` reports for the namespace `parts` names, resolved as SQL resolves it: `dbo` in the
+    * current lakehouse, `other.dbo` in lakehouse `other`.
+    */
+  def describedLocation(spark: SparkSession, parts: Seq[String]): String =
+    spark
+      .sql(s"DESCRIBE SCHEMA EXTENDED ${parts.map(part => s"`${part.replace("`", "``")}`").mkString(".")}")
+      .collect()
+      .collectFirst { case row if row.getString(0).equalsIgnoreCase("Location") => row.getString(1) }
+      .getOrElse(throw new IllegalStateException(s"DESCRIBE SCHEMA gives ${parts.mkString(".")} no location"))
+
+  /** Whether `error` is the catalog's report that a database, or the catalog that would hold it, does not exist, as
+    * when one environment lacks a database another has.
+    */
+  def missingDatabase(error: Throwable): Boolean =
+    Iterator.iterate(error)(_.getCause).takeWhile(_ != null).take(8).exists { cause =>
+      cause.isInstanceOf[NoSuchDatabaseException] || cause.isInstanceOf[NoSuchNamespaceException] ||
+      cause.isInstanceOf[CatalogNotFoundException] ||
+      Option(cause.getMessage).exists(m => m.contains("[SCHEMA_NOT_FOUND]") || m.contains("[CATALOG_NOT_FOUND]"))
+    }
+
+  /** The lakehouse of the database `id` names, or of the current database when it names none. */
+  def ofObject(spark: SparkSession, id: TableIdentifier): Option[String] =
+    Try(id.database.getOrElse(spark.catalog.currentDatabase)).toOption.flatMap(ofDatabase(spark, _))
+
+  def explicitManagedTablesRoot(spark: SparkSession): Option[String] =
+    spark.conf.getOption(ManagedTablesRootKey).map(_.trim).filter(_.nonEmpty)
+
+  /** The `Tables` folder the catalog manages for `database` (the current one when None): the explicit root, else the
+    * `Tables` folder of the database's lakehouse.
+    */
+  def managedTablesRoot(spark: SparkSession, database: Option[String]): Option[String] =
+    explicitManagedTablesRoot(spark).orElse(
+      Try(database.getOrElse(spark.catalog.currentDatabase)).toOption
+        .flatMap(ofDatabase(spark, _))
+        .map(root => s"$root/$Tables")
+    )
+
+  /** Whether the application names where its state is published; then nothing application-wide is derived. */
+  def stateSyncNamed(spark: SparkSession): Boolean =
+    Seq(FeatureGate.StateSyncUriKey, FeatureGate.GuardedStateSyncUriKey).exists { key =>
+      SparkSessionAccess.contextConfOption(spark, key).exists(_.trim.nonEmpty)
+    }
+
+  private val homes     = new java.util.WeakHashMap[SparkContext, String]()
+  private val workRoots = new java.util.WeakHashMap[SparkContext, String]()
+  private val stateDirs = new java.util.WeakHashMap[SparkContext, Option[String]]()
+  private val oneLake   = new java.util.WeakHashMap[SparkContext, java.lang.Boolean]()
+
+  private def memo[A](cache: java.util.WeakHashMap[SparkContext, A], context: SparkContext)(compute: => A): A =
+    cache.synchronized {
+      val known = cache.get(context)
+      if (known != null) known
+      else {
+        val value = compute
+        cache.put(context, value)
+        value
+      }
+    }
+
+  /** The application's home lakehouse, once a view or streaming table in a lakehouse has bound it (see [[bind]]). */
+  def home(spark: SparkSession): Option[String] =
+    if (stateSyncNamed(spark)) None else homes.synchronized(Option(homes.get(spark.sparkContext)))
+
+  /** Binds the application's home lakehouse to the lakehouse of `id` the first time the application maintains an
+    * object in one, before that command opens any state. Afterwards it fails, before any change, for an object kept
+    * in another lakehouse: its state would land in a state tree that the object's own lakehouse never restores. On
+    * OneLake it also fails for an object in a database that is no lakehouse schema, whose state would not outlive the
+    * session.
+    */
+  def bind(spark: SparkSession, id: TableIdentifier, kind: String): Unit =
+    if (!stateSyncNamed(spark)) {
+      val database = Try(id.database.getOrElse(spark.catalog.currentDatabase))
+      val location = database.flatMap(databaseLocation(spark, _))
+      location.toOption.flatMap(rootOf) match {
+        case Some(own) =>
+          val root = memo(homes, spark.sparkContext)(own)
+          if (!same(spark, own, root))
+            throw new IllegalStateException(
+              s"$kind ${id.unquotedString} is in the lakehouse at $own, but this Spark application keeps its OpenIVM " +
+                s"state in the lakehouse at $root, the lakehouse of the first view or streaming table it maintained. " +
+                s"Maintain it from another Spark application, or set ${FeatureGate.StateSyncUriKey} to keep one " +
+                "state location for several lakehouses. Nothing was changed."
+            )
+        case None if onOneLake(spark.sparkContext) =>
+          val where = location.fold(
+            _ => "which this session's catalog cannot locate",
+            at => s"which this session's catalog places at $at, outside any lakehouse Tables folder"
+          )
+          throw new LakehouseHomeUnresolvedException(
+            s"$kind ${id.unquotedString} is in database ${database.getOrElse("<current>")}, $where. On OneLake, an " +
+              s"application that does not set ${FeatureGate.StateSyncUriKey} keeps its OpenIVM state in the " +
+              "lakehouse of its views, so this one's state would not outlive the session. Create it in a lakehouse " +
+              s"schema, or set ${FeatureGate.StateSyncUriKey} and $ManagedTablesRootKey. Nothing was changed.",
+            location.failed.toOption.orNull
+          )
+        case None => ()
+      }
+    }
+
+  def bind(spark: SparkSession, name: Seq[String], kind: String): Unit =
+    name.reverse.toList match {
+      case table :: database :: _ => bind(spark, TableIdentifier(table, Some(database)), kind)
+      case table :: Nil           => bind(spark, TableIdentifier(table), kind)
+      case _                      => ()
+    }
+
+  def stateSyncUri(spark: SparkSession): Option[String] = home(spark).map(root => s"$root/$StateSyncFolder")
+
+  def telemetryDir(spark: SparkSession): Option[String] = home(spark).map(root => s"$root/$TelemetryFolder")
+
+  def checkpointArchive(spark: SparkSession): Option[String] = home(spark).map(root => s"$root/$ArchiveFolder")
+
+  /** The directory OpenIVM's own work files live under: the warehouse, unless the application's home lakehouse is
+    * derived and its `Files` folder does not contain the warehouse; then `<home>/Files/_ivm-warehouse`.
+    */
+  def workRoot(spark: SparkSession): String = {
+    val warehouse = spark.conf.get("spark.sql.warehouse.dir")
+    home(spark).fold(warehouse) { root =>
+      memo(workRoots, spark.sparkContext) {
+        if (within(spark, s"$root/Files", warehouse)) warehouse else s"$root/$WorkFolder"
+      }
+    }
+  }
+
+  /** `spark.openivm.statePath` when it is not set: [[LocalStatePath]] when the warehouse is not on the local
+    * filesystem, where RocksDB cannot keep its files.
+    */
+  def localStatePath(spark: SparkSession): Option[String] =
+    memo(stateDirs, spark.sparkContext) {
+      localStatePath(
+        spark.conf.get("spark.sql.warehouse.dir"),
+        Option(spark.sparkContext.hadoopConfiguration.get("fs.defaultFS")),
+        new File("/tmp").isDirectory
+      )
+    }
+
+  /** [[localStatePath]] for a warehouse URI and the default filesystem a scheme-less warehouse lives on. */
+  def localStatePath(warehouse: String, defaultFs: Option[String], tmpExists: Boolean): Option[String] = {
+    val scheme = Try(Option(new Path(warehouse).toUri.getScheme)).toOption.flatten
+      .orElse(defaultFs.flatMap(fs => Try(Option(new URI(fs).getScheme)).toOption.flatten))
+    if (scheme.forall(_.equalsIgnoreCase("file"))) None
+    else if (tmpExists) Some(LocalStatePath)
+    else Some(new File(System.getProperty("java.io.tmpdir"), "openivm-state").getPath)
+  }
+
+  /** Whether the application runs on OneLake: its default filesystem or its configured warehouse is on a OneLake
+    * host. Reads only application settings, so a session may ask while its own state is being built.
+    */
+  def onOneLake(context: SparkContext): Boolean =
+    memo(oneLake, context) {
+      java.lang.Boolean.valueOf(
+        onOneLake(
+          Option(context.hadoopConfiguration.get("fs.defaultFS")),
+          context.getConf.getOption("spark.sql.warehouse.dir")
+        )
+      )
+    }.booleanValue
+
+  def onOneLake(defaultFs: Option[String], warehouse: Option[String]): Boolean =
+    (defaultFs.toSeq ++ warehouse).exists(value => Try(new URI(value).getHost).toOption.exists(isOneLakeHost))
+
+  def isOneLakeHost(host: String): Boolean =
+    Option(host).map(_.toLowerCase(Locale.ROOT)).exists { name =>
+      name == "onelake.dfs.fabric.microsoft.com" || name.endsWith("-onelake.dfs.fabric.microsoft.com")
+    }
+
+  private def qualified(spark: SparkSession, path: String): URI = {
+    val hadoop = new Path(path)
+    hadoop.getFileSystem(spark.sessionState.newHadoopConf()).makeQualified(hadoop).toUri.normalize()
+  }
+
+  private def same(spark: SparkSession, left: String, right: String): Boolean =
+    Try {
+      val (a, b) = (qualified(spark, left), qualified(spark, right))
+      sameAuthority(a, b) && a.getPath.stripSuffix("/") == b.getPath.stripSuffix("/")
+    }.getOrElse(left == right)
+
+  private def within(spark: SparkSession, parent: String, child: String): Boolean =
+    Try {
+      val (a, b) = (qualified(spark, parent), qualified(spark, child))
+      sameAuthority(a, b) && (b.getPath.stripSuffix("/") + "/").startsWith(a.getPath.stripSuffix("/") + "/")
+    }.getOrElse(false)
+
+  private def sameAuthority(a: URI, b: URI): Boolean = {
+    def lower(value: String): Option[String] = Option(value).map(_.toLowerCase(Locale.ROOT))
+    lower(a.getScheme) == lower(b.getScheme) && lower(a.getAuthority) == lower(b.getAuthority)
+  }
+}

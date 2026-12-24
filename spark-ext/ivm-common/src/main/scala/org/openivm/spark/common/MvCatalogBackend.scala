@@ -11,6 +11,9 @@ private[common] trait MvCatalogBackend {
   def lookup(spark: SparkSession, name: TableIdentifier): Option[MvMetadata]
   def lookupReadOnly(spark: SparkSession, name: TableIdentifier): Option[MvMetadata]
   def list(spark: SparkSession): Seq[MvMetadata]
+
+  /** [[list]] without creating a missing catalog: a catalog no view was published to lists none. */
+  def listReadOnly(spark: SparkSession): Seq[MvMetadata] = list(spark)
   def viewsForSource(spark: SparkSession, table: String): Seq[MvMetadata]
   def advance(spark: SparkSession, name: TableIdentifier, newVersion: Long): Unit
   def advanceWithCdfWatermarks(

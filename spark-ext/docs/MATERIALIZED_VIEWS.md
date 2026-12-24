@@ -42,7 +42,12 @@ the source-history checks or the guards on relation-local subscriptions.
 
 A refresh policy applies to one materialized view, not to its sources or its
 consumers. Put `REFRESH POLICY` after any table clauses and immediately before
-`AS`. Omit it to keep the existing `AUTO` behavior.
+`AS`. Omit it to use the session's `spark.openivm.create.defaultRefreshPolicy`
+(`AUTO`, `FULL`, `INCREMENTAL` or `INCREMENTAL STRICT`), which keeps the
+existing `AUTO` behavior when unset. CREATE records the policy it used, so
+changing the setting never changes an existing view; `ALTER ... SET REFRESH
+POLICY` always names its policy. A dbt project can set the default once in its
+session settings instead of on every model.
 
 ```sql
 CREATE MATERIALIZED VIEW sales_summary USING delta
@@ -358,6 +363,19 @@ matches NaN, and only `<=>` matches NULL to NULL. The row comparison
 still checks the original floating-point bits, so a sign-only payload
 change is not lost.
 
+**Settings a view records.** The SQL settings a view records, for STRICT
+subscriptions, windows, `FULL` skips and calendar appends, cover every
+`spark.sql.*` setting except two that cannot change its rows:
+`spark.sql.warehouse.dir`, which only places tables a statement creates, and
+the options `spark.sql.catalog.<name>.<option>` of a registered catalog whose
+tables and functions the view's query never uses. The registration
+`spark.sql.catalog.<name>` always counts, because it changes how names
+resolve. A view recorded before this rule keeps matching while those settings
+keep their values; after it is recreated or rebuilt they can change freely.
+The opt-in grouped window state still hashes every setting, so an earlier
+release can read it; after either kind changes, its view refreshes through the
+ordinary incremental window path.
+
 **Upgrading incremental views.**
 Views created before the SQL settings record was introduced lack that record.
 A metadata-only or net-zero cut records the consumed versions without changing
@@ -540,9 +558,69 @@ stored view applies to its physical inputs. For a CTE, annotate the table
 inside its definition, not the CTE reference. If any input is annotated,
 all inputs must be live: `VERSION AS OF` and `TIMESTAMP AS OF` are rejected
 even inside a stored view or on an unannotated branch. Never annotate managed
-MVs, streaming tables or their aliases: these remain exact. A definition
-without annotations retains the existing session behavior. See also
+MVs, streaming tables or their aliases: these remain exact. See also
 [streaming input options](STREAMING_TABLES.md).
+
+#### Inputs without annotations
+
+**The contract of `spark.openivm.deltaInputs.skipChangeCommits.databases`:** a
+new view reads every unmanaged Delta input in a listed database as an
+append-only log. Appends and proven insert-only MERGEs reach the view. A commit
+that updates, deletes or merges rows is ignored entirely, including any rows it
+also inserts, even when it empties the table. Only a single-commit overwrite or
+replacement of the whole table restarts the input exactly. Every other input,
+including every input in the view's own database, is read exactly. Set
+`openivm.skipChangeCommits='false'` on a table to keep every view reading it
+exactly. The list is empty by default.
+
+The setting is a comma-separated list of databases, resolved by the session
+catalog as `DESCRIBE SCHEMA` resolves them: `dbo` is the `dbo` schema of the
+current lakehouse, and `other.dbo` the `dbo` schema of lakehouse `other`. A
+Delta input, including each table under a stored view, matches when its
+database or its folder has a listed location. CREATE refuses a list that names
+the view's own database, whose tables a project writes and reads exactly, or an
+entry the catalog cannot resolve for any reason other than that it does not
+exist. A listed database that does not exist, as when one environment lacks a
+database another has, holds no input: CREATE leaves it out, and EXPLAIN
+CREATE's `delta_inputs` and the refresh evidence CREATE records name it in
+`unresolved_listed_databases`. A read of a table in that database fails as
+Spark reports any missing table. The setting is read for each statement, so
+each notebook can carry its own list in `SET` or its session configuration.
+Streaming tables never read the list or the table property; their readers keep
+their own options.
+
+An input the definition does not annotate reads its change data feed when
+`delta.enableChangeDataFeed` is `true`, and its Delta log otherwise. A
+definition with no annotations keeps the session's usual path unless CREATE,
+under any policy except `FULL`, declares the options itself. It does so for
+every unmanaged input when one of them skips change commits, and in CDF mode
+when one has no change feed, which only its log can serve. An input skips
+change commits when its table property `openivm.skipChangeCommits` is `'true'`,
+or when it has no such property and its database is listed; otherwise it is
+exact.
+
+A definition can also pin an input exact with `WITH ('skipChangeCommits'='false')`
+alone, without `changeFeedMode`. The view then reads the input's change data
+feed when it is enabled, and its log otherwise. Refresh evidence counts the
+commits each skipping input ignored (see [Guarded refresh](GUARDED_REFRESH.md)).
+
+CREATE records the options it chose, exactly as written ones. Changing the
+setting or a table property later never changes an existing view: `CREATE ...
+IF NOT EXISTS` and `CREATE OR REPLACE` with the same definition keep the
+options that the view recorded. `CREATE OR REPLACE` with another definition
+takes the current defaults, as a new view does; when they declare options it
+refuses like written options do, so DROP and CREATE the view. A time-travel
+scan, an input that is not a Delta table, a temporary view built from a
+DataFrame, or a definition that relation-local inputs cannot serve keeps the
+usual path, so in CDF mode its inputs still need a change feed. So does `ALTER
+... SET REFRESH POLICY` from `FULL`.
+
+`EXPLAIN CREATE MATERIALIZED VIEW` reports these choices in `delta_inputs`:
+`relation_local` says whether CREATE declares options, and each entry of
+`inputs` gives an input's `change_feed_mode`, `skip_change_commits` and the
+`options` that chose them: `sql` (written in the definition),
+`table_property`, `listed_database`, `default`, `managed`, or `session` for an
+input read the usual way.
 
 For a skipping input, the MV's synchronized RocksDB shard retains projected
 rows from the initial snapshot and accepted appends. Lookup changes, clock
@@ -1428,7 +1506,8 @@ ALTER MATERIALIZED VIEW sales_summary SET REFRESH POLICY AUTO; -- or its policy
 
 ## Managed initial CTAS namespaces
 
-When `spark.openivm.managedTablesRoot` is set, initial CREATE data writes use the
+When `spark.openivm.managedTablesRoot` is set, or the view's database is a
+[lakehouse database](LAKEHOUSE_DEFAULTS.md), initial CREATE data writes use the
 logical qualified target identifier plus LOCATION, not a `delta.<path>` CTAS
 identifier. This keeps Fabric auto-discovery in the target's real namespace.
 An absolute local root and its `file:/` or `file:///` URI spellings identify the
@@ -1436,7 +1515,9 @@ same managed parents for CREATE locks and the child's direct dependency map.
 Non-managed deployments retain concurrent path CTAS. Ownership, table identity,
 precommit cleanup, committed-path reuse and subsequent registration are unchanged.
 
-A view's managed path is `<managedTablesRoot>/<folder>/<table>`. `<folder>` is the
+A view's managed path is `<managedTablesRoot>/<folder>/<table>`. Without the
+setting, `<managedTablesRoot>` is the `Tables` folder of the view's lakehouse.
+`<folder>` is the
 folder directly under the root that the catalog reports as the location of the view's
 database, or of the current database when the name has none. Otherwise it is the
 database name, and a name without one has no folder. A Fabric lakehouse keeps schema
@@ -1454,5 +1535,6 @@ V2 catalogs and multipart namespaces when their cloned state differs.
 ## Related contracts
 
 - [Guarded refresh](GUARDED_REFRESH.md) describes query-hash and physical-table identity checks.
+- [Lakehouse defaults](LAKEHOUSE_DEFAULTS.md) describes the settings OpenIVM derives from each lakehouse.
 - [State synchronization](STATE_SYNCHRONIZATION.md) describes checkpoint publication and restore.
 - [Generated SQL](GENERATED_SQL.md) describes native-to-Spark dialect translation.

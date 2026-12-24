@@ -1927,7 +1927,7 @@ private[commands] object MvCommandHelper {
       spark: SparkSession,
       viewName: TableIdentifier
   ): org.apache.hadoop.fs.Path = {
-    val warehouse = spark.conf.get("spark.sql.warehouse.dir").stripSuffix("/")
+    val warehouse = LakehouseRoots.workRoot(spark).stripSuffix("/")
     new org.apache.hadoop.fs.Path(s"$warehouse/_ivm/pin_guard/${sha256Hex(serializeGuardIdentity(viewName))}.guard")
   }
 
@@ -3106,13 +3106,14 @@ private[commands] object MvCommandHelper {
     * `CREATE OR REPLACE VIEW` cannot even express the catalog's own multi-part
     * identifier — Spark folds it into `spark_catalog`.`default`.`<whole name>`
     * and then fails TABLE_OR_VIEW_ALREADY_EXISTS — so the wrapper is both
-    * unnecessary and unbuildable. Off by default: only a deployment that knows
-    * its catalog is case-exact opts in via
-    * `spark.openivm.catalogPreservesColumnCase=true`. */
-  def catalogPreservesColumnCase(spark: SparkSession): Boolean =
-    spark.conf
-      .getOption("spark.openivm.catalogPreservesColumnCase")
-      .exists(_.trim.equalsIgnoreCase("true"))
+    * unnecessary and unbuildable. `spark.openivm.catalogPreservesColumnCase`
+    * decides when set; otherwise a view in a lakehouse database (see
+    * [[LakehouseRoots]]) needs no wrapper and any other view keeps it. */
+  def catalogPreservesColumnCase(spark: SparkSession, name: TableIdentifier): Boolean =
+    spark.conf.getOption("spark.openivm.catalogPreservesColumnCase").map(_.trim).filter(_.nonEmpty) match {
+      case Some(value) => value.equalsIgnoreCase("true")
+      case None        => LakehouseRoots.ofObject(spark, name).nonEmpty
+    }
 
   /** True when `ident` resolves to a relation whose physical path is exactly
     * `location` — used to prove ownership before reaping a registration. */
@@ -3249,17 +3250,15 @@ private[commands] object MvCommandHelper {
     * `_ivm/views/...` ends up with its catalog entry at `Tables/...` and its
     * data written to `_ivm/views/...`, which never reconcile. When
     * `spark.openivm.managedTablesRoot` is set (to the lakehouse `Tables` ABFSS
-    * root) the MV's Delta path IS its managed catalog location, so the path
+    * root), or the view's database is a lakehouse database (see [[LakehouseRoots]]),
+    * the MV's Delta path IS its managed catalog location, so the path
     * write, the named registration and the catalog probe all agree. That
     * location is in the folder the catalog keeps the database's tables in: a
     * lakehouse keeps schema `dbo` under an internal database, the current
     * database of its notebooks, so a view named without a schema still lives
     * in `Tables/dbo`. */
   def mvLocation(spark: SparkSession, id: TableIdentifier): String =
-    spark.conf
-      .getOption("spark.openivm.managedTablesRoot")
-      .map(_.trim)
-      .filter(_.nonEmpty) match {
+    LakehouseRoots.managedTablesRoot(spark, id.database) match {
       case Some(root) =>
         // The catalog keeps a table named without a database in the current database.
         val folder = id.database match {
@@ -3501,7 +3500,7 @@ private[commands] object MvCommandHelper {
       catch { case _: Throwable => () }
     }
 
-    val warehouse       = spark.conf.get("spark.sql.warehouse.dir").stripSuffix("/")
+    val warehouse       = LakehouseRoots.workRoot(spark).stripSuffix("/")
     val safeMvName      = viewDeltaNamespace(name)
     val viewDeltaNsPath = new Path(s"$warehouse/_ivm/view_deltas/$safeMvName")
     try {
@@ -4423,9 +4422,14 @@ case class CreateMaterializedViewCommand(
 ) extends LeafRunnableCommand {
 
   override def run(spark: SparkSession): Seq[Row] = {
+    LakehouseRoots.bind(spark, name, "Materialized view")
     // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
     val published = MvCatalog.publishedName(spark, name)
     if (published != name) return copy(name = published).run(spark)
+    if (sourceOptions.isEmpty && replacing.isEmpty) {
+      val declared = DeltaInputs.implicitDeclarations(spark, this)
+      if (declared.nonEmpty) return copy(sourceOptions = declared).run(spark)
+    }
     require(
       !properties.keys.exists { key =>
         val normalized = key.toLowerCase(java.util.Locale.ROOT)
@@ -4745,8 +4749,9 @@ case class CreateMaterializedViewCommand(
           )
           val live                     = spark.sql(originalQueryText).queryExecution.analyzed
           val (sources, schemas, _, _) = collectSourceSchemas(live)
-          val rules                    = DeltaInputs.resolve(spark, live, sourceOptions, sources)
-          val cut                      = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, live)
+          val rules =
+            DeltaInputs.resolve(spark, live, sourceOptions, sources, Some(name), DeltaInputs.recordedPolicies(meta))
+          val cut   = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, live)
           val scope = DeltaInputPlan.batch(spark, meta.name, originalQueryText, live, cut, rules, Some(meta.properties))
           DeltaInputPlan.validate(spark, approval, Some(scope))
           require(
@@ -4884,7 +4889,7 @@ case class CreateMaterializedViewCommand(
           "Delta source options require an incremental, unpinned definition"
         )
         profile.timeStep("create_validate_sources") {
-          DeltaInputs.resolve(spark, analyzed, sourceOptions, qualNames)
+          DeltaInputs.resolve(spark, analyzed, sourceOptions, qualNames, Some(name))
         }
       }
     if (refreshPolicy != RefreshPolicy.Full && sourceRules.isEmpty)
@@ -5345,7 +5350,7 @@ case class CreateMaterializedViewCommand(
       analyzed.output.exists { column =>
         val public = publicOutputs.publicName(column.name)
         public != public.toLowerCase(java.util.Locale.ROOT)
-      } && !catalogPreservesColumnCase(spark)
+      } && !catalogPreservesColumnCase(spark, name)
     // A policy switch may add hidden maintenance columns. Keep the public schema
     // stable across switches without a second materialization or a new Delta ID.
     val usesBackingDataTable =
@@ -5848,7 +5853,7 @@ case class CreateMaterializedViewCommand(
       if (tblProps.nonEmpty) s"TBLPROPERTIES (${tblProps.mkString(", ")}) " else ""
     }
     val managedDataTarget =
-      spark.conf.getOption("spark.openivm.managedTablesRoot").map(_.trim).filter(_.nonEmpty).map(_ => dataIdent)
+      LakehouseRoots.managedTablesRoot(spark, dataIdent.database).map(_ => dataIdent)
     var initialQuery = viewBodySql
     val target       = physicalDataTarget(dataLocation, managedDataTarget)
     def declareSchema: Option[String] =
@@ -6737,6 +6742,7 @@ case class ShowRefreshEligibilityCommand(name: TableIdentifier, expectedQueryHas
 
   override def run(spark: SparkSession): Seq[Row] = {
     import MvCommandHelper._
+    LakehouseRoots.bind(spark, name, "Materialized view")
     val target = sqlIdent(name)
     def decline(reason: String, policy: String): Seq[Row] =
       Seq(Row("lifecycle_required", expectedQueryHash, target, null, reason, policy))
@@ -6834,6 +6840,7 @@ case class RefreshMaterializedViewCommand(
   // The refresh's shuffle files are deleted when it ends instead of when the driver next collects
   // their dependencies; see RefreshShuffleScope.
   override def run(spark: SparkSession): Seq[Row] = {
+    LakehouseRoots.bind(spark, name, "Materialized view")
     // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
     val published = MvCatalog.publishedName(spark, name)
     if (published != name) return copy(name = published).run(spark)
@@ -10675,7 +10682,7 @@ case class RefreshMaterializedViewCommand(
               })
           // Write-ahead guard BEFORE the recompute INSERT OVERWRITE (the first
           // source-consuming MV write); abort before mutation if it can't be set.
-          val warehouse   = spark.conf.get("spark.sql.warehouse.dir").stripSuffix("/")
+          val warehouse   = LakehouseRoots.workRoot(spark).stripSuffix("/")
           val safeMvName  = viewDeltaNamespace(meta.name)
           val cascadePath = s"$warehouse/_ivm/view_deltas/$safeMvName/${UUID.randomUUID()}"
           CommandConcurrencyInjection.maybePauseBeforeRefreshCapture()
@@ -12421,7 +12428,7 @@ case class RefreshMaterializedViewCommand(
       // The fully-qualified MV name (db.table) is used (not just the short
       // name) so two MVs with the same short name in different databases
       // don't collide on disk.
-      val warehouse     = spark.conf.get("spark.sql.warehouse.dir").stripSuffix("/")
+      val warehouse     = LakehouseRoots.workRoot(spark).stripSuffix("/")
       val safeMvName    = viewDeltaNamespace(meta.name)
       val viewDeltaPath = s"$warehouse/_ivm/view_deltas/$safeMvName/${java.util.UUID.randomUUID()}"
       preparedSourceAdvance.foreach(_.trackPath(viewDeltaPath))
@@ -18900,7 +18907,7 @@ case class RefreshMaterializedViewCommand(
 
         if (downstreamSourceKeys.nonEmpty) {
           OpenIvmStateBarrier.admitStateWrite(spark)
-          val warehouse   = spark.conf.get("spark.sql.warehouse.dir").stripSuffix("/")
+          val warehouse   = LakehouseRoots.workRoot(spark).stripSuffix("/")
           val safeName    = viewNameStr.replaceAll("[^A-Za-z0-9_.-]", "_")
           val triggerPath = s"$warehouse/_openivm/triggers/$safeName/${UUID.randomUUID().toString}"
           // The actual write goes through the DataFrame API (Delta needs the
@@ -19028,7 +19035,7 @@ case class RefreshMaterializedViewCommand(
 private[spark] object MaterializedViewLifecycle extends org.apache.spark.internal.Logging {
 
   def viewDeltaDirectory(spark: SparkSession, storedName: TableIdentifier): Path = {
-    val warehouse = spark.conf.get("spark.sql.warehouse.dir").stripSuffix("/")
+    val warehouse = LakehouseRoots.workRoot(spark).stripSuffix("/")
     new Path(s"$warehouse/_ivm/view_deltas/${MvCommandHelper.viewDeltaNamespace(storedName)}")
   }
 
@@ -19051,7 +19058,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
   // Outside the storage it describes and outside the OpenIVM state tree, so a restore keeps it.
   private def deletionReceipt(spark: SparkSession, location: String): Path =
     new Path(
-      new Path(spark.conf.get("spark.sql.warehouse.dir"), "_openivm-materialized-drops-v1"),
+      new Path(LakehouseRoots.workRoot(spark), "_openivm-materialized-drops-v1"),
       s"storage-${digest(location)}"
     )
 
@@ -19661,6 +19668,7 @@ case class DropMaterializedViewCommand(
   override def run(spark: SparkSession): Seq[Row] = {
     import MvCommandHelper._
 
+    LakehouseRoots.bind(spark, name, "Materialized view")
     // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
     val published = MvCatalog.publishedName(spark, name)
     if (published != name) return copy(name = published).run(spark)

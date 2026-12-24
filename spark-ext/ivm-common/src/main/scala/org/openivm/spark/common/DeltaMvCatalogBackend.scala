@@ -163,6 +163,12 @@ private[common] object DeltaMvCatalogBackend extends MvCatalogBackend with Delta
     committedRows(spark).orderBy(col(Name)).collect().toSeq.map(decode)
   }
 
+  override def listReadOnly(spark: SparkSession): Seq[MvMetadata] = {
+    val catalogPath = new org.apache.hadoop.fs.Path(path(spark))
+    if (!catalogPath.getFileSystem(spark.sessionState.newHadoopConf()).exists(catalogPath)) Nil
+    else committedRows(spark).orderBy(col(Name)).collect().toSeq.map(decode)
+  }
+
   override def viewsForSource(spark: SparkSession, table: String): Seq[MvMetadata] = {
     ensureTables(spark)
     committedRows(spark)

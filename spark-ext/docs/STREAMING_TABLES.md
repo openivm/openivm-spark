@@ -346,6 +346,10 @@ SET spark.openivm.streaming.checkpointArchive.uri =
   'abfss://<workspace>@<onelake-endpoint>/<lakehouse>/Files/_openivm-archive';
 ```
 
+Without this setting, an application whose streaming tables live in a lakehouse
+uses that lakehouse's `Files/_openivm-archive`; see
+[Lakehouse defaults](LAKEHOUSE_DEFAULTS.md).
+
 Each archived checkpoint is written under
 `<archive-root>/<catalog>/<namespace>/<table>/_openivm-checkpoint-<utc-epoch-ms>`.
 Its `_openivm-archive-event.json` records the lifecycle action, operation ID,

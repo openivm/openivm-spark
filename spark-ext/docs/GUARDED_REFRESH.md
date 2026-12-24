@@ -276,6 +276,9 @@ clock, and a `snapshot_bound` source vector. For each source the inclusive
 `accepted_ranges`, `skipped_ranges`, `maintenance_ranges` and individual
 `overwrites[].version` values cover `(start_version, version]`. Each reset
 records its operation, scope, previous active files, removals and additions.
+When a skipping input ignored data-changing commits in that interval, its
+entry also gives their count in `skipped_commits` and the version and
+operation of the first one in `first_skipped`.
 `baseline_version` identifies the initial or most recent reset snapshot.
 Use `RefreshEvidence.expected` for comparison: a `logical` input reads the
 recorded retained history, **not** the raw snapshot at the end version.

@@ -261,22 +261,31 @@ object DeltaInputPlan {
   }
 
   private def inspect(spark: SparkSession, command: LogicalPlan): Option[Scope] = command match {
-    case c: CreateMaterializedViewCommand if c.sourceOptions.nonEmpty =>
-      val sql   = PublicOutputNames.plan(spark, c.originalQueryText).fold(c.originalQueryText)(_.physicalSql)
-      val query = spark.sql(sql).queryExecution.analyzed
-      val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(query)
-      val rules                    = DeltaInputs.resolve(spark, query, c.sourceOptions, sources)
-      val cut                      = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, query)
-      Some(createScope(spark, c.name)(batch(spark, c.name, sql, query, cut, rules, _)))
+    case c: CreateMaterializedViewCommand =>
+      LakehouseRoots.bind(spark, c.name, "Materialized view")
+      val options = if (c.sourceOptions.nonEmpty) c.sourceOptions else DeltaInputs.implicitDeclarations(spark, c)
+      Option(options).filter(_.nonEmpty).map { declared =>
+        val sql   = PublicOutputNames.plan(spark, c.originalQueryText).fold(c.originalQueryText)(_.physicalSql)
+        val query = spark.sql(sql).queryExecution.analyzed
+        val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(query)
+        val recorded =
+          DeltaInputs.kept(spark, c).fold(Map.empty[String, DeltaSourcePolicy])(DeltaInputs.recordedPolicies)
+        val rules = DeltaInputs.resolve(spark, query, declared, sources, Some(c.name), recorded)
+        val cut   = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, query)
+        createScope(spark, c.name)(batch(spark, c.name, sql, query, cut, rules, _))
+      }
     case c: RefreshMaterializedViewCommand =>
+      LakehouseRoots.bind(spark, c.name, "Materialized view")
       MvCatalog.lookupReadOnly(spark, c.name).filter(_.properties.contains(DeltaSourcePolicy.Property)).map { meta =>
         val query                    = spark.sql(meta.querySql).queryExecution.analyzed
         val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(query)
         val cut                      = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, query)
         DeltaInputs.currentScope(spark, meta, query, cut)
       }
-    case c: CreateStreamingTableCommand => StreamingTableManager.inputPlan(spark, c.spec)
-    case _                              => None
+    case c: CreateStreamingTableCommand =>
+      LakehouseRoots.bind(spark, c.spec.name, "Streaming table")
+      StreamingTableManager.inputPlan(spark, c.spec)
+    case _ => None
   }
 
   private final case class Permit(

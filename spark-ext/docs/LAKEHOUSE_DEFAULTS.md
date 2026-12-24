@@ -1,0 +1,117 @@
+# Lakehouse defaults
+
+One Spark environment can serve any number of lakehouses. When a setting is not
+set, OpenIVM derives it from the lakehouse that holds each view or streaming
+table. On Microsoft Fabric the environment then needs only the OpenIVM JAR,
+`spark.sql.extensions` and `spark.openivm.enabled=true`.
+
+Every explicit setting still wins. An application that sets
+`spark.openivm.stateSync.uri` (or the guarded state-sync URI) derives nothing
+that belongs to its state tree, so its paths and its relation-local
+subscriptions stay byte-for-byte as before.
+
+## Lakehouse databases
+
+A database is a lakehouse database when the catalog reports its location as
+`<root>/Tables` or `<root>/Tables/<schema>`. `<root>` is its lakehouse, for
+example `abfss://<workspace>@onelake.dfs.fabric.microsoft.com/<lakehouse>`.
+OpenIVM reads that location from the database a view or streaming table names,
+or from the current database when the name has none. A Fabric session catalog
+refuses to look a schema up by the schema's own name, although SQL resolves it,
+so OpenIVM then reads the location `DESCRIBE SCHEMA` reports.
+
+## What OpenIVM derives
+
+| Setting | Derived when unset | Scope |
+| --- | --- | --- |
+| `spark.openivm.managedTablesRoot` | `<root>/Tables`, so a view is stored at `<database location>/<view>` | each view and streaming table, from its own database |
+| `spark.openivm.stateSync.uri` | `<root>/Files/_openivm-state-sync` | the Spark application |
+| `spark.openivm.streaming.checkpointArchive.uri` | `<root>/Files/_openivm-archive` | the Spark application |
+| `spark.openivm.telemetry.oneLakeDir` | `<root>/Files/_openivm-telemetry` | the Spark application |
+| OpenIVM work area (view deltas, guards, drop receipts, the Delta catalog default) | `spark.sql.warehouse.dir` when it is inside `<root>/Files`, else `<root>/Files/_ivm-warehouse` | the Spark application |
+| `spark.openivm.statePath` | `/tmp/openivm-state` when `spark.sql.warehouse.dir` is not on the local filesystem | the Spark application |
+| `spark.openivm.changeFeed.mode` | `cdf` when the default filesystem or the configured warehouse is on a OneLake host, else `intercept` | the Spark application |
+| `spark.openivm.catalogPreservesColumnCase` | `true` for a view in a lakehouse database, else `false` | each new view |
+
+These are the values a single-lakehouse Fabric deployment sets by hand, so an
+existing deployment that drops its settings keeps the same strings. For
+example, schema `dbo` of a lakehouse reported at
+`abfss://<workspace>@msit-onelake.dfs.fabric.microsoft.com/<lakehouse>/Tables/dbo`
+derives `…/<lakehouse>/Tables` and `…/<lakehouse>/Files/_openivm-state-sync`.
+
+`spark.sql.warehouse.dir` and the options of catalogs a view never reads, such
+as a warehouse of an unused Iceberg catalog, are not part of the SQL settings a
+view records (see [Materialized views](MATERIALIZED_VIEWS.md)). A view recorded
+by an earlier release still includes them, so keep them unchanged until the
+view is recreated or rebuilt.
+
+## One home lakehouse per Spark application
+
+A Spark application keeps one OpenIVM state tree. With the default `rocksdb`
+catalog backend that tree holds the view catalog itself, and state sync
+publishes it whole. So when `spark.openivm.stateSync.uri` is not set, the first
+command that names a view or streaming table in a lakehouse binds the
+application's **home lakehouse**, before it opens any state. The state-sync,
+archive, telemetry and work-area defaults then follow that lakehouse for the
+rest of the application.
+
+A later CREATE, REFRESH, ALTER, DROP, EXPLAIN or `SHOW REFRESH SQL` of a view,
+or a streaming-table command, for an object in another lakehouse fails before
+it changes anything. Its state would land in a tree that the object's own
+lakehouse never restores. Maintain it from another Spark application, one per
+lakehouse, or set `spark.openivm.stateSync.uri` to keep one state location for
+several lakehouses. Reading inputs from other lakehouses is unaffected.
+
+One application at a time may maintain views in a home lakehouse. Two
+applications that share a home lakehouse, or the same
+`spark.openivm.stateSync.uri`, must run one after another, or each set its own
+`spark.openivm.stateSync.uri`.
+
+On OneLake, an application that does not set `spark.openivm.stateSync.uri` can
+keep its state only in a lakehouse. A command for a view or streaming table in
+a database that is not a lakehouse schema, or that the catalog cannot locate,
+fails with `LakehouseHomeUnresolvedException` before it changes anything. Set
+`spark.openivm.stateSync.uri` and `spark.openivm.managedTablesRoot` to maintain
+one there.
+
+`SHOW OPENIVM REFRESH PROFILE` and `SHOW OPENIVM QUERY LOG` name no object.
+Before an application's first view or streaming-table command they read only
+local state, so run them after it.
+
+## Runtime and startup settings
+
+`spark.openivm.managedTablesRoot`, `spark.openivm.streaming.checkpointArchive.uri`,
+`spark.openivm.telemetry.oneLakeDir` and `spark.openivm.catalogPreservesColumnCase`
+are read per statement and can be changed with `SET`. `spark.openivm.statePath`,
+`spark.openivm.stateSync.uri` and `spark.openivm.changeFeed.mode` are read from
+the Spark application's configuration when it starts. Their derived values are
+computed once per application and do not change afterwards.
+
+## Change-feed mode on OneLake
+
+Writers outside a Spark session (pipelines, other engines, other notebooks)
+bypass DML interception, so on OneLake only `cdf` sees every change. No
+intercept deployment runs there, and every other environment keeps the
+`intercept` default.
+
+## Column case
+
+A lakehouse catalog stores column names verbatim, and there the case-preserving
+wrapper view cannot be built. A new view in a lakehouse database therefore
+keeps its mixed-case columns in its own table. The choice is part of each
+view's recorded layout, so existing views keep the layout they were created
+with.
+
+## Defaults for view definitions
+
+Two session settings let a project, such as a dbt project, set view options
+once instead of on every model. Each is read when CREATE runs, and CREATE
+records what it used, so changing them never changes an existing view.
+
+| Setting | Effect when a CREATE does not say | Default |
+| --- | --- | --- |
+| `spark.openivm.create.defaultRefreshPolicy` | The [refresh policy](MATERIALIZED_VIEWS.md#per-view-refresh-policy) | `AUTO` |
+| `spark.openivm.deltaInputs.skipChangeCommits.databases` | Which databases' [unannotated inputs](MATERIALIZED_VIEWS.md#inputs-without-annotations) skip change commits | empty: every input is exact |
+
+In CDF mode an unmanaged input without a change feed no longer fails CREATE: the
+view reads it through its Delta log.

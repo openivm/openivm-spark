@@ -24,7 +24,7 @@ import org.openivm.spark.commands.ShowMaterializedViewRefreshSqlCommand
 import org.openivm.spark.commands.ShowOpenIvmInsightsCommand
 import org.openivm.spark.commands.ShowRefreshProfileCommand
 import org.openivm.spark.commands.ShowRefreshEligibilityCommand
-import org.openivm.spark.common.RefreshPolicy
+import org.openivm.spark.common.{FeatureGate, RefreshPolicy}
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
@@ -304,6 +304,23 @@ class IvmParserSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
       }
       val default = parser.parsePlan(s"$create AS $body").asInstanceOf[CreateMaterializedViewCommand]
       default.refreshPolicy shouldBe RefreshPolicy.Auto
+    }
+
+    it("gives a CREATE without a clause the session's default policy, which a clause overrides") {
+      val parser              = spark.sessionState.sqlParser
+      def policy(sql: String) = parser.parsePlan(sql).asInstanceOf[CreateMaterializedViewCommand].refreshPolicy
+      val key                 = FeatureGate.CreateDefaultRefreshPolicyKey
+      try {
+        spark.conf.set(key, " incremental   Strict ")
+        policy("CREATE MATERIALIZED VIEW v AS SELECT 1") shouldBe RefreshPolicy.IncrementalStrict
+        policy("CREATE OR REPLACE MATERIALIZED VIEW v AS SELECT 1") shouldBe RefreshPolicy.IncrementalStrict
+        policy("CREATE MATERIALIZED VIEW v REFRESH POLICY AUTO AS SELECT 1") shouldBe RefreshPolicy.Auto
+        parser.parsePlan("ALTER MATERIALIZED VIEW v SET REFRESH POLICY FULL") shouldBe
+          AlterMaterializedViewSetRefreshPolicyCommand(TableIdentifier("v"), RefreshPolicy.Full)
+        spark.conf.set(key, "SOMETIMES")
+        intercept[IllegalArgumentException](policy("CREATE MATERIALIZED VIEW v AS SELECT 1")).getMessage should
+          include(key)
+      } finally spark.conf.unset(key)
     }
 
     it("rejects unknown, repeated and misplaced policies, including unsupported policy dry runs") {
