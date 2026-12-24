@@ -712,7 +712,8 @@ private[commands] object RefreshPolicyTransition {
         computeAggregateHavingDataColumns(spark, compiled, meta.querySql),
         overrideClass,
         publicationHaving.swap.toOption,
-        bridge.roundedHaving
+        bridge.roundedHaving,
+        unmaintained(plan)
       )
       if (needsIncremental && classification.refreshType == RefreshTypeCode.FullRefresh)
         reject(meta, policy, classificationReason(classification, publicationHaving.swap.toOption))

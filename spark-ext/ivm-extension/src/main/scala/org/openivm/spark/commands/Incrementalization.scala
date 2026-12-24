@@ -146,13 +146,57 @@ private[spark] object Incrementalization {
             "whole view. Compute it in the query that reads the view, or use REFRESH POLICY AUTO or FULL."
         )
       )
-    else
-      clocks :+ Finding(
-        OperatorCode,
-        s"The query compiles only to a full recompute (reason: $reason). Rewrite it into an incrementally " +
-          "maintainable shape, or use REFRESH POLICY AUTO or FULL."
-      )
+    else if (reason == MvCommandHelper.WholeAggregateOperatorReason) clocks :+ wholeAggregateOperator
+    else if (reason == MvCommandHelper.SeveralAntiJoinsReason) clocks :+ severalAntiJoins(SemiJoins.antiJoins(analyzed))
+    else {
+      val specific =
+        if (reason == MvCommandHelper.OuterJoinNullTestReason)
+          SemiJoins.nullTestedOuterColumn(analyzed).map(outerJoinNullTest).toSeq
+        else if (RecomputeReasons(reason) || reason == "compile_failed") SemiJoins.findings(analyzed)
+        else Nil
+      if (specific.nonEmpty) clocks ++ specific
+      else
+        clocks :+ Finding(
+          OperatorCode,
+          s"The query compiles only to a full recompute (reason: $reason). Rewrite it into an incrementally " +
+            "maintainable shape, or use REFRESH POLICY AUTO or FULL."
+        )
+    }
   }
+
+  /** Tracks maintaining the LEFT JOIN NULL tests the row-level program gets wrong. */
+  private[spark] val LeftJoinIssue = "https://github.com/openivm/openivm-spark/issues/383"
+
+  /** Tracks the changes a DML-log refresh misses in an anti-join that compares more than one column. */
+  private[spark] val MultiColumnAntiJoinIssue = "https://github.com/openivm/openivm-spark/issues/392"
+
+  private[commands] def outerJoinNullTest(tested: (String, String)): Finding = {
+    val (column, side) = tested
+    Finding(
+      OperatorCode,
+      s"$side.$column IS NULL tests a column that the LEFT JOIN to $side doesn't compare, over rows that side " +
+        s"deduplicates or groups, and the incremental plan misses how changes to $side change that test " +
+        s"($LeftJoinIssue), so every refresh would recompute the whole view. Test a column the join compares " +
+        "instead, or use REFRESH POLICY AUTO or FULL."
+    )
+  }
+
+  private def severalAntiJoins(count: Int): Finding =
+    Finding(
+      OperatorCode,
+      s"The query tests the right sides of $count LEFT JOINs for NULL without DISTINCT or GROUP BY above them, and " +
+        s"the incremental plan maintains such rows through only one ($LeftJoinIssue), so every refresh would " +
+        "recompute the whole view. Keep one of them in this view and apply the others in a view that reads it, " +
+        "deduplicate the rows with DISTINCT, or use REFRESH POLICY AUTO or FULL."
+    )
+
+  private val wholeAggregateOperator = Finding(
+    OperatorCode,
+    "WHERE, HAVING or UNION ALL over an aggregate without GROUP BY decides whether its one row is output, and the " +
+      "incremental plan maintains only the aggregate's values, so every refresh would recompute the whole view. " +
+      "Output the aggregate as it is, and filter or combine it in the query that reads the view, or use REFRESH " +
+      "POLICY AUTO or FULL."
+  )
 
   private val RecomputeReasons = Set("signed_delta_recompute_verified", "no_real_delta")
 
