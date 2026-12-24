@@ -85,7 +85,12 @@ commits of the view's own refresh that stopped before publishing them, once log
 cleanup removed the recorded version (a checkpoint of one of those commits can
 run it) or `VACUUM` deleted files it holds: no `RESTORE` can return to that
 version, so `AUTO` recomputes the view and `INCREMENTAL STRICT` refuses and
-names the same recovery.
+names the same recovery. A refresh that can restore that version restores it
+in one commit directly after the stopped refresh's commits, not through time
+travel, which Delta 4.2 refuses once the version is older than
+`delta.deletedFileRetentionDuration`. It checks the restore from that commit on,
+since the commit's own checkpoint can let log cleanup remove the history before
+it, and then replays the change incrementally.
 
 A refresh also reads the view's rows from when it started after it writes newer
 versions: the old side of the signed change set a downstream view consumes, and

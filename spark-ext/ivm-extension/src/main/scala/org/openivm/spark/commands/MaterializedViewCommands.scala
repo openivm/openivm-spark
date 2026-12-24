@@ -2659,6 +2659,18 @@ private[commands] object MvCommandHelper {
   private[commands] def requireAcknowledgedUpstream(spark: SparkSession, viewMeta: String, upstream: MvMetadata): Unit =
     if (!CommandConcurrencyInjection.legacyUpstreamReads)
       MvStateLag.unacknowledged(spark, upstream).foreach { live =>
+        RefreshPolicyTransition.wedgedPin(spark, upstream).foreach { version =>
+          throw new AnalysisException(
+            "_LEGACY_ERROR_TEMP_2273",
+            Map(
+              "message" ->
+                (s"Materialized view '$viewMeta' cannot read upstream materialized view " +
+                  s"'${metaName(upstream.name)}': log cleanup or VACUUM removed version $version of its Delta table, " +
+                  "which its interrupted refresh policy change journaled, so that change cannot finish. DROP " +
+                  s"MATERIALIZED VIEW ${sqlIdent(upstream.name)}, which also drops '$viewMeta', and CREATE both again")
+            )
+          )
+        }
         throw new IllegalStateException(
           s"Upstream materialized view '${metaName(upstream.name)}' is at Delta version $live, which its recorded " +
             s"version ${upstream.lastVersion} does not acknowledge; refresh it before '$viewMeta'"
@@ -7504,9 +7516,12 @@ case class RefreshMaterializedViewCommand(
         }
       }
     val current = log.update()
+    // The restore commit holds the recorded version's files and metadata, and its own checkpoint can let log cleanup
+    // remove the history before it (#348), so a restore is checked from that commit on.
+    val from = if (restored > head.version) restored else meta.lastVersion
     require(
       current.version >= restored && current.metadata.id == head.metadata.id &&
-        DeltaCommitClassifier.unchangedSuffixStart(log, meta.lastVersion, current.version).isDefined,
+        DeltaCommitClassifier.unchangedSuffixStart(log, from, current.version).isDefined,
       s"Target of $view does not match its recorded version ${meta.lastVersion}"
     )
     UnpublishedRefreshRecovery.withdrawProducers(spark, name, meta, producers)
@@ -7518,15 +7533,15 @@ case class RefreshMaterializedViewCommand(
     meta.copy(lastVersion = current.version)
   }
 
-  private def unrestorableSwitch(version: Long): AnalysisException =
+  private def unrestorableSwitch(spark: SparkSession, meta: MvMetadata, version: Long): AnalysisException =
     new AnalysisException(
       "_LEGACY_ERROR_TEMP_2273",
       Map(
         "message" ->
           (s"Materialized view ${MvCommandHelper.sqlIdent(name)} cannot finish its interrupted refresh policy " +
             s"change: log cleanup or VACUUM removed version $version of its Delta table, which the change " +
-            "journaled, so neither its committed result nor its layout can be restored. DROP MATERIALIZED VIEW " +
-            s"${MvCommandHelper.sqlIdent(name)} and CREATE it again")
+            "journaled, so neither its committed result nor its layout can be restored. " +
+            RefreshPolicyTransition.wedgedRecovery(spark, MvCommandHelper.sqlIdent(name), meta))
       )
     )
 
@@ -7536,7 +7551,7 @@ case class RefreshMaterializedViewCommand(
     if (preVersionRaw.isEmpty && cascadePath.isEmpty) {
       meta.properties
         .get(RefreshPolicyTransition.ViewPinVersionKey)
-        .foreach(raw => throw unrestorableSwitch(raw.toLong))
+        .foreach(raw => throw unrestorableSwitch(spark, meta, raw.toLong))
       return meta
     }
     if (preVersionRaw.isEmpty || cascadePath.isEmpty)
@@ -7561,13 +7576,8 @@ case class RefreshMaterializedViewCommand(
     // changed the public view's filter or limit leaves no shape that fits the backing rows: its public view stays on
     // the journaled version, so readers fail rather than read rows of another layout, and every later refresh refuses
     // until DROP and CREATE, which the journal no longer blocks.
-    val current = DeltaTableVersion.latestOption(spark, meta.location).filter(_ != preVersion)
-    val restorable = current.isEmpty || scala.util
-      .Try {
-        val log = DeltaLog.forTable(spark, new Path(meta.location))
-        RefreshCommitEvidence.restorable(spark, log.getSnapshotAt(preVersion), log.update())
-      }
-      .getOrElse(false)
+    val current    = DeltaTableVersion.latestOption(spark, meta.location).filter(_ != preVersion)
+    val restorable = current.isEmpty || RefreshPolicyTransition.restorable(spark, meta.location, preVersion)
     if (!restorable && meta.properties.contains(RefreshPolicyTransition.ViewPinVersionKey)) {
       MvCatalog.upsert(
         spark,
@@ -7578,7 +7588,7 @@ case class RefreshMaterializedViewCommand(
           )
         )
       )
-      throw unrestorableSwitch(preVersion)
+      throw unrestorableSwitch(spark, meta, preVersion)
     }
     val viewPin = meta.properties.get(RefreshPolicyTransition.ViewPinVersionKey).map { raw =>
       val schema = spark.table(MvCommandHelper.sqlIdent(name)).schema
@@ -7909,7 +7919,11 @@ case class RefreshMaterializedViewCommand(
         )
       catch { case failure: IllegalStateException => throw RestoredGeneration.releasable(spark, name, failure) }
       if (!loadedMeta.properties.contains(DeltaSourcePolicy.Property)) DeltaInputPlan.validate(spark, approval, None)
-      val advanced = recoverInterruptedSourceVersionAdvance(spark, loadedMeta)
+      val advanced = {
+        val recovered = recoverInterruptedSourceVersionAdvance(spark, loadedMeta)
+        // A switch pins and journals the latest version of the view's table, which cleanup must not remove (#344).
+        if (policyChange.nonEmpty) RefreshPolicyTransition.anchor(spark, recovered) else recovered
+      }
       // A RESTORE is itself a target mutation. A clocked retry must check the actual collected
       // snapshots (including quiet and locked aliases) before it can undo an unpublished write, and
       // an intercept retry the staged changes it collected.
@@ -9415,8 +9429,18 @@ case class RefreshMaterializedViewCommand(
               )
             }
           }
+      // A layout batch reads its upstream's rows at both ends of its range instead of a change feed (#347).
+      val layoutReasons: Map[String, String] =
+        if (!readsCdf || stateLag.nonEmpty || forcedFull || initializingPolicy) Map.empty
+        else
+          layoutBatches.flatMap { case (source, layout) =>
+            RefreshPolicyTransition.unavailableReason(spark, layout).map(source -> _)
+          }
+      lazy val agedLayouts: Set[String] =
+        layoutBatches.collect { case (source, layout) if RefreshPolicyTransition.aged(spark, layout) => source }.toSet
       val cdfRebaselineReasons: Map[String, String] =
-        checkedCdf.reasons ++ replacedSources.map { case (source, _) => source -> "source_identity_changed" }
+        checkedCdf.reasons ++ layoutReasons ++
+          replacedSources.map { case (source, _) => source -> "source_identity_changed" }
       def refuseLostHistory(input: String, error: Throwable): Nothing = {
         decisionReason = Some("cdf_rebaseline")
         if (meta.refreshPolicy == RefreshPolicy.IncrementalStrict)
@@ -9514,8 +9538,8 @@ case class RefreshMaterializedViewCommand(
             val startVersion = batches.map(_.startVersionExclusive).min
             val verdict =
               if (replacedSources.contains(source)) BatchVerdict.Replace
-              else if (layoutBatches.contains(source)) BatchVerdict.Mutating
               else if (cdfRebaselineReasons.contains(source) || wrapperResets.contains(source)) BatchVerdict.Replace
+              else if (layoutBatches.contains(source)) BatchVerdict.Mutating
               else
                 try
                   profile.timeObservedStep("cdf_commit_classify", s"source=$source") {
@@ -10657,12 +10681,14 @@ case class RefreshMaterializedViewCommand(
           val cascadeKeys: Set[String] =
             if (emitsSignedDelta) downstreamSourceKeysForThisMv else Set.empty
           // Consumers reflect this MV at its recorded version, which a state lag places before the
-          // live one, so the signed delta starts there.
+          // live one, so the signed delta starts there. The live one is recorded before this refresh writes, so
+          // the diff after the write reads its snapshot even once log cleanup or Delta's retention check would
+          // refuse time travel to it (#346).
           val cascadePreRefreshVersion: Option[Long] =
             if (!emitsSignedDelta || ((forcedFull || initializingPolicy) && cascadeKeys.isEmpty)) None
             else
               Some(profile.timeStep("pin_full_refresh_cascade_version", "source=delta_log_snapshot") {
-                if (stateLag.nonEmpty) meta.lastVersion else DeltaTableVersion.requireLatest(spark, meta.location)
+                if (stateLag.nonEmpty) meta.lastVersion else refreshStartHeads.latest(meta.location)
               })
           // Write-ahead guard BEFORE the recompute INSERT OVERWRITE (the first
           // source-consuming MV write); abort before mutation if it can't be set.
@@ -10994,16 +11020,25 @@ case class RefreshMaterializedViewCommand(
               try {
                 try {
                   val signed = if (forcedFull || initializingPolicy) {
-                    val oldRows =
-                      RefreshPolicyTransition.publicSnapshot(spark, previous, publicSchema, publicNames, preVersion)
+                    val oldRows = RefreshPolicyTransition.publicSnapshot(
+                      spark,
+                      previous,
+                      publicSchema,
+                      publicNames,
+                      preVersion,
+                      refreshStartHeads.bind
+                    )
                     val newRows = spark.table(sqlIdent(name))
                     RefreshPolicyTransition.signedRows(oldRows, newRows)
-                  } else spark.sql(cascadeSelect)
+                  } else spark.sql(refreshStartHeads.bind(cascadeSelect))
                   writeDeltaStage(signed, cascadePath)
                 } catch {
-                  // The lagging recorded version may no longer be readable (e.g. vacuumed); an
-                  // empty OVERWRITE makes every consumer recompute instead.
-                  case NonFatal(unreadable) if stateLag.nonEmpty && !forcedFull && !initializingPolicy =>
+                  // The recorded version may no longer be readable: a lagging one (e.g. vacuumed), or the one this
+                  // refresh started from once VACUUM removed a file it holds. An empty OVERWRITE makes every
+                  // consumer recompute instead, so the refresh does not fail after its write.
+                  case NonFatal(unreadable)
+                      if (stateLag.nonEmpty && !forcedFull && !initializingPolicy) ||
+                        unreadable.isInstanceOf[RefreshStartUnavailableException] =>
                     logWarning(
                       s"[openivm-mv] refresh view='${sqlIdent(name)}' cannot diff from recorded version " +
                         s"$preVersion; consumers refresh fully",
@@ -12467,8 +12502,13 @@ case class RefreshMaterializedViewCommand(
                     case None =>
                       propagation match {
                         case _: CdfChangePropagation if layoutBatches.contains(qualTable) =>
-                          val layout   = layoutBatches(qualTable)
-                          val coverage = RefreshPolicyTransition.registerLayoutDelta(spark, layout, schema)
+                          val layout = layoutBatches(qualTable)
+                          val coverage = RefreshPolicyTransition.registerLayoutDelta(
+                            spark,
+                            layout,
+                            schema,
+                            rows => if (agedLayouts(qualTable)) staging.detach(rows) else rows
+                          )
                           if (
                             projectedLayoutAllowed && tableBatches == Seq(
                               layout.batch
@@ -12835,7 +12875,7 @@ case class RefreshMaterializedViewCommand(
             RefreshPerf.timePhase(refreshId, viewLabel, "rewrite") {
               // Keep the compiler's signed old-state union for staged inputs. Substituting
               // VERSION AS OF would reopen history that Delta refuses solely for age.
-              val stagedSources = agedFeeds.keysIterator.map(_.baseTable).toSet
+              val stagedSources = agedFeeds.keysIterator.map(_.baseTable).toSet ++ agedLayouts
               val snapshotVersions = sourceSnapshotWatermarks.collect {
                 case (source, ChangeWatermark.DeltaVersion(version)) if !stagedSources(source) => source -> version
               }
@@ -19227,9 +19267,11 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
       directDelta match {
         case Some(table) => qualified(table.deltaLog.dataPath) == registeredData
         case None =>
-          analyzed.exists { plan =>
-            plan.exists(_.isInstanceOf[View]) == meta.usesBackingDataTable &&
-            DeltaTableVersion.deltaLogFromPlan(plan).exists(log => qualified(log.dataPath) == registeredData)
+          analyzed match {
+            case Some(plan) =>
+              plan.exists(_.isInstanceOf[View]) == meta.usesBackingDataTable &&
+              DeltaTableVersion.deltaLogFromPlan(plan).exists(log => qualified(log.dataPath) == registeredData)
+            case None => pinnedWrapper(spark, name, meta)
           }
       }
     }
@@ -19266,6 +19308,28 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
       publicView.filter(MvProjectionSource.isProjection).flatMap(DeltaTableVersion.deltaLogFromPlan)
     )
   }
+
+  /** A refresh policy switch pins the public view to a version of its backing table
+    * ([[RefreshPolicyTransition.pinView]]). Once log cleanup removed that version nothing resolves the view, so its
+    * catalog entry proves it instead: a session-catalog view that reads this view's backing table as of the version
+    * the registration records as the pin, with that backing table registered at the registration's location.
+    */
+  private def pinnedWrapper(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Boolean =
+    meta.usesBackingDataTable && name.catalog.forall(_.equalsIgnoreCase("spark_catalog")) &&
+      meta.properties.get(RefreshPolicyTransition.ViewPinVersionKey).exists { pin =>
+        import MvCommandHelper._
+
+        val public  = MvCatalog.qualifiedName(spark, name).copy(catalog = None)
+        val backing = dataTableId(public)
+        scala.util
+          .Try {
+            val view = spark.sessionState.catalog.getTableMetadata(public)
+            view.tableType == CatalogTableType.VIEW &&
+            view.viewText.exists(_.contains(s"${sqlIdent(TableIdentifier(backing.table))} VERSION AS OF $pin")) &&
+            registrationResolvesTo(spark, backing, meta.location)
+          }
+          .getOrElse(false)
+      }
 
   /** Refuse to maintain a registration whose recorded Delta table ID is not the table at its location. OpenIVM state
     * restored from before a DROP and re-CREATE at the same path names such a generation, and maintaining it would
@@ -19699,6 +19763,13 @@ case class DropMaterializedViewCommand(
           targetRelation = Some(viewName)
         )
       )
+      // A journal whose version cleanup removed can never be recovered, and would refuse the identity below (#344).
+      if (retired.isEmpty)
+        initialMeta.foreach { meta =>
+          RefreshMutex.withLocks(mvLockKeys(spark, name, Some(meta)), admissionDeadline) {
+            StreamingDependencyWitness.dropLookup(spark, name).foreach(RefreshPolicyTransition.releaseJournal(spark, _))
+          }
+        }
       // With the dependency witness configured, a stopped DROP's retirement is proven only once no registration is
       // left, and the cascade plan below checks it.
       if (retired.isEmpty && StreamingDependencyWitness.configured(spark))

@@ -1,9 +1,12 @@
 package org.openivm.spark.commands
 
+import java.util.UUID
+
+import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
-import org.apache.spark.sql.delta.Snapshot
+import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.types.StructType
 import org.openivm.spark.common._
 import org.openivm.spark.compiler.{
@@ -13,6 +16,8 @@ import org.openivm.spark.compiler.{
   SparkExpressionPrepass,
   SparkTimeTravelSql
 }
+
+import scala.util.control.NonFatal
 
 private[commands] object RefreshPolicyTransition {
   import MvCommandHelper._
@@ -108,18 +113,71 @@ private[commands] object RefreshPolicyTransition {
     removed.withColumn("openivm_multiplicity", lit(-1)).unionByName(added.withColumn("openivm_multiplicity", lit(1)))
   }
 
+  private def deltaLog(spark: SparkSession, layout: LayoutBatch): DeltaLog = layout.wrapped match {
+    case Some(upstream) => DeltaTableVersion.requireSnapshot(spark, upstream.location).deltaLog
+    case None =>
+      val source = layout.batch.baseTable
+      DeltaTableVersion
+        .deltaLogFromPlan(spark.table(source).queryExecution.analyzed)
+        .getOrElse(throw new IllegalStateException(s"Source '$source' has no committed Delta backing"))
+  }
+
+  /** Why the rows at either end of `layout`'s range can no longer be read, or `None` when they can: log cleanup no
+    * longer rebuilds that version, or VACUUM removed a file it holds. Age alone is no loss, since
+    * [[registerLayoutDelta]] reads each version's snapshot without Delta's time-travel retention check (#347).
+    */
+  def unavailableReason(spark: SparkSession, layout: LayoutBatch): Option[String] = {
+    val b      = layout.batch
+    val log    = deltaLog(spark, layout)
+    val latest = log.update().version
+    val (code, route) = layout.wrapped match {
+      case None    => ("policy_layout_unavailable", "across that view's refresh-policy change")
+      case Some(_) => ("public_view_history_unavailable", "through that view's HAVING or LIMIT filter")
+    }
+    Seq(b.startVersionExclusive, b.endVersionInclusive).distinct.iterator
+      .flatMap { version =>
+        val gap =
+          try {
+            log.getSnapshotAt(version)
+            val (missing, retired) = RefreshStartHeads.missingRetired(log, version, latest)
+            missing.headOption.map(file =>
+              s"VACUUM removed ${missing.size} of the $retired files later commits retired, e.g. $file"
+            )
+          } catch {
+            case NonFatal(error) if CdfChangeAvailability.isChangeDataUnavailable(error) =>
+              val detail = Option(error.getMessage).getOrElse("").split('\n').headOption.getOrElse("")
+              Some(s"the Delta log no longer rebuilds it: ${error.getClass.getSimpleName}: $detail")
+          }
+        gap.map(why => s"$code (${b.baseTable} at version $version, which this view reads $route: $why)")
+      }
+      .toSeq
+      .headOption
+  }
+
+  /** Whether the start of `layout`'s range is older than `delta.deletedFileRetentionDuration`. Delta 4.2 refuses time
+    * travel to such a version, and VACUUM may remove its files during the refresh.
+    */
+  def aged(spark: SparkSession, layout: LayoutBatch): Boolean = {
+    val log = deltaLog(spark, layout)
+    try CollectedChangeFeed.pastRetention(log.update(), layout.batch.startVersionExclusive)
+    catch { case NonFatal(error) if CdfChangeAvailability.isChangeDataUnavailable(error) => true }
+  }
+
+  /** `detach` materializes the delta before the refresh writes, for a range whose start [[aged]]. */
   def registerLayoutDelta(
       spark: SparkSession,
       layout: LayoutBatch,
-      schema: StructType
+      schema: StructType,
+      detach: DataFrame => DataFrame
   ): CdfChangePropagation.RegisteredDeltaView = {
-    val b = layout.batch
-    def snapshot(version: Long) = layout.wrapped match {
-      case Some(upstream) => publicSnapshot(spark, upstream, schema, PublicOutputNames.of(upstream.properties), version)
-      case None           => MvProjectionSource.read(spark, b.baseTable, Map("versionAsOf" -> version.toString))
+    val b   = layout.batch
+    val log = deltaLog(spark, layout)
+    def snapshot(version: Long) = {
+      val rows = RefreshStartHeads.read(spark, log.getSnapshotAt(version))
+      layout.wrapped.fold(MvProjectionSource.projectRows(spark, b.baseTable, rows))(publicRows(spark, _, schema, rows))
     }
     val name = StagingDeltaView.deltaViewName(b.baseTable)
-    signedRows(snapshot(b.startVersionExclusive), snapshot(b.endVersionInclusive))
+    detach(signedRows(snapshot(b.startVersionExclusive), snapshot(b.endVersionInclusive)))
       .withColumn("openivm_timestamp", org.apache.spark.sql.functions.current_timestamp())
       .createOrReplaceTempView(name)
     CdfChangePropagation.RegisteredDeltaView(b, name, schema)
@@ -186,16 +244,141 @@ private[commands] object RefreshPolicyTransition {
       names: PublicOutputNames,
       version: Long,
       bind: String => String = identity
+  ): DataFrame =
+    publicView(spark, meta, schema, names, s"delta.`${meta.location.replace("`", "``")}` VERSION AS OF $version", bind)
+
+  /** `meta`'s public view over `rows`, the rows of its backing table at one version. */
+  private def publicRows(spark: SparkSession, meta: MvMetadata, schema: StructType, rows: DataFrame): DataFrame = {
+    val view = s"openivm_layout_rows_${UUID.randomUUID().toString.replace("-", "")}"
+    rows.createOrReplaceTempView(view)
+    // The returned plan is analyzed, so it no longer looks the view up by name.
+    try publicView(spark, meta, schema, PublicOutputNames.of(meta.properties), s"`$view`", identity)
+    finally spark.catalog.dropTempView(view)
+  }
+
+  private def publicView(
+      spark: SparkSession,
+      meta: MvMetadata,
+      schema: StructType,
+      names: PublicOutputNames,
+      relation: String,
+      bind: String => String
   ): DataFrame = {
-    val path   = meta.location.replace("`", "``")
     val filter = meta.properties.get("_ivm_having_pred").map(p => s" WHERE ($p)").getOrElse("")
     val suffix = meta.backingViewSuffix.getOrElse("")
-    val raw    = spark.sql(bind(s"SELECT * FROM delta.`$path` VERSION AS OF $version$filter $suffix"))
+    val raw    = spark.sql(bind(s"SELECT * FROM $relation$filter $suffix"))
     MvProjectionSource.project(raw, schema, names = names)
   }
 
   /** Journaled backing version that the public view was pinned to while its filter or limit changes. */
   val ViewPinVersionKey = "_ivm_policy_view_pin_version"
+
+  /** Whether a RESTORE of the view's own table at `location` to `version` returns every file that version holds: log
+    * cleanup removes the version and VACUUM the files it re-adds (#337).
+    */
+  def restorable(spark: SparkSession, location: String, version: Long): Boolean =
+    scala.util
+      .Try {
+        val log = DeltaLog.forTable(spark, new Path(location))
+        RefreshCommitEvidence.restorable(spark, log.getSnapshotAt(version), log.update())
+      }
+      .getOrElse(false)
+
+  /** The version a stopped switch pinned the public view to, once no RESTORE returns to it. The switch can never
+    * finish, and only DROP and CREATE, or CREATE OR REPLACE, rebuild the view (#344).
+    */
+  def wedgedPin(spark: SparkSession, meta: MvMetadata): Option[Long] =
+    meta.properties
+      .get(ViewPinVersionKey)
+      .flatMap(raw => scala.util.Try(raw.toLong).toOption)
+      .filterNot(restorable(spark, meta.location, _))
+
+  /** What rebuilds a view whose interrupted switch can never finish: DROP, which also drops the views and streaming
+    * tables that read it, and CREATE.
+    */
+  def wedgedRecovery(spark: SparkSession, view: String, meta: MvMetadata): String =
+    if (scala.util.Try(MaterializedViewReplacement.readBy(spark, meta)).getOrElse(true))
+      s"DROP MATERIALIZED VIEW $view, which also drops the views and streaming tables that read it, and CREATE " +
+        "them again"
+    else s"DROP MATERIALIZED VIEW $view and CREATE it again"
+
+  /** Clears the journal of an interrupted apply whose journaled version no RESTORE returns to, as recovery does, so
+    * that DROP and CREATE OR REPLACE do not wait on it. A pin stays, as the marker that the public view cannot return
+    * to its committed layout. Returns the registration as it is now.
+    */
+  def releaseJournal(spark: SparkSession, meta: MvMetadata): MvMetadata = {
+    val keys      = Seq(MvMetadata.SourceVersionAdvancePreMvVersionKey, MvMetadata.SourceVersionAdvanceCascadePathKey)
+    val journaled = meta.properties.get(keys.head).flatMap(raw => scala.util.Try(raw.toLong).toOption)
+    if (journaled.forall(restorable(spark, meta.location, _))) return meta
+    meta.properties.get(keys(1)).foreach { path =>
+      StagingCatalog.removeStagingPathEverywhere(spark, path)
+      val staged = new Path(path)
+      val fs     = staged.getFileSystem(spark.sessionState.newHadoopConf())
+      if (fs.exists(staged)) fs.delete(staged, /* recursive = */ true)
+    }
+    val released = meta.copy(properties = meta.properties -- keys)
+    MvCatalog.upsert(spark, released)
+    released
+  }
+
+  /** A switch journals, and for a HAVING or Top-K view pins its public view to, the latest version of the view's own
+    * table, and reads that version again after it rewrites the table. Once that version's log is older than the
+    * table's log retention, cleanup at the checkpoint of the rewrite's commit removes it and wedges the view (#344).
+    * Such a table first gets a commit that changes nothing, re-setting OpenIVM's own marker, and a checkpoint at that
+    * commit, so the version the switch pins stays readable until the retention passes again. That checkpoint can let
+    * cleanup remove the version the view records, so when the rows at the head were proven to be the recorded rows
+    * before it, the view records the new commit instead. Returns the registration as it is now.
+    */
+  def anchor(spark: SparkSession, meta: MvMetadata): MvMetadata = {
+    val log    = DeltaLog.forTable(spark, new Path(meta.location))
+    val head   = log.update()
+    val marker = head.metadata.configuration.get(CreateRecoveryWatermarksMarker)
+    if (head.version < 0L || marker.isEmpty || !RefreshStartHeads.expiring(head)) return meta
+    val view = metaName(meta.name)
+    // None: no completed-refresh witness to keep. Some(None): a stale witness, which a refresh must handle as a lag.
+    val witness =
+      if (!interceptWitnessEnabled(spark)) None
+      else
+        meta.properties.get(StagingCatalog.CompletedRefreshTokenKey).map { token =>
+          StagingCatalog
+            .completedRefreshWitness(spark, view)
+            .filter(w => w.token == token && w.dataVersion == meta.lastVersion)
+        }
+    val recorded = witness.forall(_.nonEmpty) && (head.version == meta.lastVersion ||
+      scala.util.Try(DeltaInputRefresh.provesMaintenance(log, meta.lastVersion, head)).getOrElse(false))
+    CommandLocalState.withDmlBypass {
+      spark
+        .sql(
+          s"ALTER TABLE delta.`${meta.location.replace("`", "``")}` SET TBLPROPERTIES " +
+            s"('$CreateRecoveryWatermarksMarker' = '${marker.get.replace("'", "\\'")}')"
+        )
+        .collect()
+    }
+    val anchored = log.update()
+    def checkpointed: Boolean = {
+      val fs = log.logPath.getFileSystem(spark.sessionState.newHadoopConf())
+      Option(fs.globStatus(new Path(log.logPath, f"${anchored.version}%020d.checkpoint*"))).exists(_.nonEmpty)
+    }
+    if (!checkpointed) log.checkpoint(anchored)
+    if (!checkpointed)
+      throw new AnalysisException(
+        "_LEGACY_ERROR_TEMP_2273",
+        Map(
+          "message" ->
+            (s"Materialized view ${sqlIdent(meta.name)} cannot change its refresh policy: the log of its Delta table " +
+              s"is older than its log retention and checkpointing version ${anchored.version} failed, so log cleanup " +
+              "could remove the version the change pins. Nothing was rewritten; retry the change")
+        )
+      )
+    if (!recorded) return meta
+    // Recorded before the witness, so a stop in between leaves a stale witness, which a refresh handles as a lag.
+    val acknowledged = meta.copy(lastVersion = anchored.version)
+    MvCatalog.upsert(spark, acknowledged)
+    witness.flatten.foreach(w =>
+      StagingCatalog.recordCompletedRefresh(spark, view, w.token, anchored.version, w.tableId)
+    )
+    acknowledged
+  }
 
   /** The read-time HAVING filter and Top-K suffix that the public view applies over the backing table. */
   def wrapper(meta: MvMetadata): (Option[String], Option[String]) =

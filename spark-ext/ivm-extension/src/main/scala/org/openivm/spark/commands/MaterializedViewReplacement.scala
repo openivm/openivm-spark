@@ -108,13 +108,17 @@ private[spark] object MaterializedViewReplacement extends Logging {
         val upstream = Try(resolveUpstreamMvDependencyLockKeys(spark, cmd.name)._1)
         val viewKeys = mvLockKeys(spark, cmd.name, Some(meta))
         val next = RefreshMutex.withLocks(upstream.getOrElse(Nil), viewKeys) {
-          MvCatalog.lookupForRelation(spark, cmd.name).map(recoverHeld(spark, _)) match {
+          MvCatalog
+            .lookupForRelation(spark, cmd.name)
+            .map(meta => RefreshPolicyTransition.releaseJournal(spark, recoverHeld(spark, meta))) match {
             case None => Some(cmd.copy(orReplace = false))
             case Some(live) if cmd.sourceOptions.nonEmpty || live.properties.contains(DeltaSourcePolicy.Property) =>
               if (cmd.refreshPolicy != live.refreshPolicy || !sameDefinition(spark, cmd, live))
                 reject(cmd.name, "a Delta subscription requires an explicit lifecycle change")
               Some(cmd.copy(orReplace = false, ifNotExists = true))
-            case Some(live) if sameDefinition(spark, cmd, live) && changedOwnTable(spark, live).isEmpty =>
+            case Some(live)
+                if sameDefinition(spark, cmd, live) && changedOwnTable(spark, live).isEmpty &&
+                  RefreshPolicyTransition.wedgedPin(spark, live).isEmpty =>
               val held = upstream.get
               if (
                 resolveUpstreamMvDependencyLockKeys(spark, cmd.name)._1 != held ||
@@ -122,6 +126,9 @@ private[spark] object MaterializedViewReplacement extends Logging {
               ) Some(cmd)
               else {
                 AlterMaterializedViewSetRefreshPolicyCommand(cmd.name, cmd.refreshPolicy).run(spark)
+                // A refresh that stopped after writing leaves the view stale until a refresh recovers it (#348).
+                if (MvCatalog.lookupForRelation(spark, cmd.name).exists(unacknowledged(spark, _)))
+                  RefreshMaterializedViewCommand(cmd.name).run(spark)
                 None
               }
             case Some(live) =>
@@ -143,10 +150,17 @@ private[spark] object MaterializedViewReplacement extends Logging {
 
   /** Admits a redefinition of `meta`, rejecting every view whose state the swap cannot restore. */
   def admit(spark: SparkSession, name: TableIdentifier, meta: MvMetadata, lockedPath: Option[String]): MvMetadata = {
-    // A view whose own table changed its columns cannot refresh either, so its refusal names what recovers it.
-    lazy val recovery = changedOwnTable(spark, meta).fold("") { head =>
-      s", and its own Delta table changed columns after version ${meta.lastVersion}, which its last refresh " +
-        s"recorded: ${DeltaInputRefresh.recovery(spark, sqlIdent(name), meta, head)}"
+    // A view that cannot refresh either names in its refusal what recovers it: one whose interrupted refresh policy
+    // change can never finish (#344), and one whose own table changed its columns.
+    lazy val recovery = RefreshPolicyTransition.wedgedPin(spark, meta) match {
+      case Some(version) =>
+        s", and log cleanup or VACUUM removed version $version of its Delta table, which its interrupted refresh " +
+          s"policy change journaled: ${RefreshPolicyTransition.wedgedRecovery(spark, sqlIdent(name), meta)}"
+      case None =>
+        changedOwnTable(spark, meta).fold("") { head =>
+          s", and its own Delta table changed columns after version ${meta.lastVersion}, which its last refresh " +
+            s"recorded: ${DeltaInputRefresh.recovery(spark, sqlIdent(name), meta, head)}"
+        }
     }
     def require(ok: => Boolean, reason: String): Unit =
       if (
@@ -162,10 +176,12 @@ private[spark] object MaterializedViewReplacement extends Logging {
     )
     require(!props.contains(GroupedWindowInputKey), "it maintains grouped-window state")
     require(meta.timeTravelPins.isEmpty && !hasPinnedOperationGuard(spark, name), "it pins source snapshots")
+    // A switch whose pinned version no RESTORE returns to can never finish; replacing the view rebuilds it (#344).
     require(
       !props.contains(MvMetadata.SourceVersionAdvancePreMvVersionKey) &&
         !props.contains(MvMetadata.SourceVersionAdvanceCascadePathKey) && !props.contains(PinRebindRepairRequiredKey) &&
-        !props.contains(RefreshPolicyTransition.ViewPinVersionKey),
+        (!props.contains(RefreshPolicyTransition.ViewPinVersionKey) ||
+          RefreshPolicyTransition.wedgedPin(spark, meta).nonEmpty),
       "a source-version advance or pin repair is pending"
     )
     require(MaterializedViewLifecycle.liveOwnership(spark, name, meta).publicOwned, "OpenIVM does not own it")
@@ -669,6 +685,12 @@ private[spark] object MaterializedViewReplacement extends Logging {
       Try(DeltaCommitClassifier.stateAt(head.deltaLog, meta.lastVersion, head)).toOption.flatten
         .exists(DeltaInputRefresh.columnsChanged(_, head))
     }
+
+  /** Whether the view's own Delta table holds commits that its recorded state does not acknowledge, such as those of a
+    * refresh that stopped after writing them.
+    */
+  private def unacknowledged(spark: SparkSession, meta: MvMetadata): Boolean =
+    Try(MvStateLag.unacknowledged(spark, meta)).toOption.flatten.isDefined
 
   /** Whether the view's rows can still follow each source from the version the view last consumed: the source is still
     * the Delta table the view recorded (same data path and table ID), and every source column the definition reads

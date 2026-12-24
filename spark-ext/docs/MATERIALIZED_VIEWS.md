@@ -91,7 +91,15 @@ any changes. This keeps refresh incremental while the required history is
 readable, even when Delta's ordinary batch reader rejects the starting date.
 A child reading a parent view's public projection can also stay incremental
 when its last consumed parent version is older than retention but the
-first pending change is recent.
+first pending change is recent. A range that crosses a parent view's switch
+to or from `FULL`, when the parent has no `HAVING` filter or Top-K limit, and
+any range of a parent with one while it is maintained incrementally (see
+[Switching a filtered or limited view](#switching-a-filtered-or-limited-view)),
+compares the parent's public rows at the range's two versions instead of
+reading change rows. Age alone again keeps such a child incremental. If log
+cleanup or `VACUUM` removed either version, the child is handled as below,
+and an `INCREMENTAL STRICT` refusal names `policy_layout_unavailable` or
+`public_view_history_unavailable`.
 
 If required history is already missing, an `AUTO` or `INCREMENTAL` view
 recomputes from the current source snapshots and re-baselines the source, with outcome
@@ -814,7 +822,10 @@ unchanged, or history after that version that cannot be read in full. Only
 commits that change no rows (OPTIMIZE, VACUUM, property changes), after the
 recorded version or after a RESTORE back to it, are acknowledged. A partial or
 unpublished refresh and a write outside OpenIVM are not, whatever their tag.
-This check cannot protect an upstream omitted from the dependency map.
+This check cannot protect an upstream omitted from the dependency map. A view
+whose upstream's refresh policy switch can never finish, because the version
+that switch pinned is gone, refuses instead and names the `DROP` of that
+upstream, which also drops the view, and the `CREATE` of both.
 CREATE compares each managed view's location with its sources in the form Delta
 reports for the table, so a local `spark.openivm.managedTablesRoot` written
 without a scheme, as `file:/` or as `file:///` records the same upstream and its
@@ -875,15 +886,24 @@ Readers see the committed result until step 3 and the new result after it, so
 an `OFFSET` is never applied to an already limited result. A failed switch, or a
 later command that finds the journal, restores the backing table and the public
 view's committed shape, and a retry converges. `ADVANCE SOURCE VERSIONS`
-journals its apply the same way. When log cleanup or `VACUUM` removed the
-journaled version, no `RESTORE` can return to it. A switch that changed the
-public view's filter or limit then keeps the public view on the journaled
-version, so readers fail instead of reading rows of another layout, and every
-later refresh refuses and names `DROP` and `CREATE`, since neither its
-committed result nor its layout can be restored. Otherwise the view keeps the
-version it recorded, which the next refresh treats as a lag: `AUTO` recomputes
-the view, `INCREMENTAL STRICT` refuses and names its rebuild, and a pinned view
-stays repair-required until `DROP` and `CREATE`.
+journals its apply the same way. A switch of a view whose own log is older than
+its log retention first commits a change to nothing and checkpoints it, so log
+cleanup at the checkpoint of the switch's own commit cannot remove the version
+the switch journals and pins. When log cleanup or `VACUUM` removed the journaled
+version anyway, no `RESTORE` can return to it. A switch that changed the public
+view's filter or limit then keeps the public view on the journaled version, so
+readers fail instead of reading rows of another layout, and every later refresh
+of the view, or of a view that reads it, refuses and names `DROP` and `CREATE`,
+since neither its committed result nor its layout can be restored. That
+`DROP` also drops the views that read it. `DROP` and `CREATE` rebuild such a
+view by any name a statement gives it, including dbt's three-part name and the
+internal database a managed lakehouse reports, even though nothing resolves it:
+its catalog entry still reads the backing table as of the version the switch
+pinned. A `CREATE OR REPLACE` with the same definition rebuilds it where it can
+redefine the view, and otherwise refuses and names `DROP` and `CREATE`. Any
+other view keeps the version it recorded, which the next refresh treats as a
+lag: `AUTO` recomputes the view, `INCREMENTAL STRICT` refuses and names its
+rebuild, and a pinned view stays repair-required until `DROP` and `CREATE`.
 
 An incremental consumer of the public view stays exact. In intercept mode a
 consumer of a `HAVING` view receives the public diff of each refresh, while a
@@ -901,7 +921,11 @@ view, so an omitted policy clause means `AUTO`. It cannot be combined with
 
 If the view exists with the same definition, only its refresh policy changes, in
 place, through the same path as `ALTER ... SET REFRESH POLICY`. The Delta table
-and its identity are kept. Restating the current policy commits nothing.
+and its identity are kept. Restating the current policy commits nothing while
+the view's recorded state acknowledges every commit to its Delta table.
+Otherwise, as after a refresh that stopped after writing, the restatement
+refreshes the view as the next `REFRESH` would: `AUTO` restores or recomputes
+it, and `INCREMENTAL STRICT` restores it or refuses with that refresh's error.
 Switching between `AUTO`, `INCREMENTAL` and `INCREMENTAL STRICT` normally
 retains the rows; switching to or from `FULL` rebuilds them.
 The definition is the same only when all of these match the
@@ -971,7 +995,11 @@ snapshots or keeps grouped-window state, when a source-version advance, policy
 switch or pin repair is pending, when the new definition reads the view itself,
 when OpenIVM does not own the view's catalog registration, or when
 `spark.openivm.managedTablesRoot` is set. Use `ALTER ... SET REFRESH POLICY` or
-`DROP` followed by `CREATE` for those views. A `CREATE MATERIALIZED VIEW` whose
+`DROP` followed by `CREATE` for those views. A switch whose pinned version no
+`RESTORE` returns to can never finish, so it rejects no redefinition, which
+rebuilds the view; a rejection for another reason, such as views that read it,
+names `DROP`, which also drops them, and `CREATE`. A
+`CREATE MATERIALIZED VIEW` whose
 sources resolve to the view's Delta table, under any name, waits for a running
 redefinition and fails if that redefinition retired the table, and a
 redefinition waits for such a `CREATE` to finish. A source that is a non-Delta
