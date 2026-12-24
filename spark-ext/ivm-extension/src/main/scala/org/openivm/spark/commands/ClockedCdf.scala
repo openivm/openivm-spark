@@ -622,7 +622,7 @@ private[commands] object ClockedCdf {
       sql: String,
       analyzed: LogicalPlan,
       sources: Seq[String],
-      instant: Instant = Instant.now(),
+      instant: Instant = EvaluationClock.instant(),
       staticKeys: Boolean = true,
       sourceLocal: Boolean = false,
       registered: Option[MvMetadata] = None
