@@ -30,15 +30,20 @@ abstract class CompileBridgeRefreshScenarios(name: String) extends IvmParitySpec
   /** Creates each `(code, query, refresh type)` view as `<prefix>_<code>_a` under AUTO and `<prefix>_<code>_s` under
     * INCREMENTAL STRICT, then runs each round's statements and refreshes every view.
     */
-  protected def check(prefix: String, views: Seq[(String, String, String)], rounds: Seq[Seq[String]]): Unit = {
-    val created = for {
-      (code, query, refreshType) <- views
-      (policy, suffix)           <- Seq("AUTO" -> "a", "INCREMENTAL STRICT" -> "s")
-    } yield {
-      val mv = s"${prefix}_${code}_$suffix"
-      withClue(s"$mv CREATE: ")(create(mv, policy, query))
-      (mv, query, refreshType)
-    }
+  protected def check(prefix: String, views: Seq[(String, String, String)], rounds: Seq[Seq[String]]): Unit =
+    checkNamed(
+      for {
+        (code, query, refreshType) <- views
+        (policy, suffix)           <- Seq("AUTO" -> "a", "INCREMENTAL STRICT" -> "s")
+      } yield (s"${prefix}_${code}_$suffix", policy, query, refreshType),
+      rounds
+    )
+
+  /** Creates each `(view, policy, query, refresh type)` view, then runs each round's statements and refreshes every
+    * view. Each view keeps its refresh type, stores Spark's types and returns Spark's rows at CREATE and after each round.
+    */
+  protected def checkNamed(views: Seq[(String, String, String, String)], rounds: Seq[Seq[String]]): Unit = {
+    views.foreach { case (mv, policy, query, _) => withClue(s"$mv CREATE: ")(create(mv, policy, query)) }
     def exact(mv: String, query: String, refreshType: String): Unit = {
       MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get.refreshTypeName shouldBe
         refreshType
@@ -52,10 +57,10 @@ abstract class CompileBridgeRefreshScenarios(name: String) extends IvmParitySpec
       actual.exceptAll(expected).count() shouldBe 0L
       expected.exceptAll(actual).count() shouldBe 0L
     }
-    created.foreach { case (mv, query, refreshType) => withClue(s"$mv at CREATE: ")(exact(mv, query, refreshType)) }
+    views.foreach { case (mv, _, query, refreshType) => withClue(s"$mv at CREATE: ")(exact(mv, query, refreshType)) }
     rounds.zipWithIndex.foreach { case (statements, round) =>
       statements.foreach(statement => sql(statement))
-      created.foreach { case (mv, query, refreshType) =>
+      views.foreach { case (mv, _, query, refreshType) =>
         withClue(s"$mv round ${round + 1}: ") {
           refresh(mv).getAs[String]("outcome") should not be "full_refresh_executed"
           exact(mv, query, refreshType)
