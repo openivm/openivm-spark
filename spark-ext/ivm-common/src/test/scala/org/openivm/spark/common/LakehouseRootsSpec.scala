@@ -5,13 +5,15 @@ import org.scalatest.matchers.should.Matchers
 
 class LakehouseRootsSpec extends AnyFunSpec with Matchers {
 
-  // insights_raw in ETL Dev, as `DESCRIBE SCHEMA EXTENDED dbo` reports it.
+  // Synthetic identifiers in the forms OneLake uses: a workspace and an item, each by GUID or by name.
+  private val workspace = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+
+  // A lakehouse in the GUID form `DESCRIBE SCHEMA EXTENDED dbo` reports.
   private val lakehouse =
-    "abfss://bad96f24-0f18-4f15-9c7e-b9bf33b908c8@msit-onelake.dfs.fabric.microsoft.com/" +
-      "8005f5bb-eec7-4574-818a-06852687b622"
+    s"abfss://$workspace@msit-onelake.dfs.fabric.microsoft.com/5f0e2b1c-7a3d-4e9f-8b6a-2c4d6e8f0a1b"
 
   describe("LakehouseRoots.rootOf") {
-    it("derives the live insights_raw settings from the location of its dbo schema") {
+    it("derives a lakehouse's settings from the location of its dbo schema") {
       val root = LakehouseRoots.rootOf(s"$lakehouse/Tables/dbo")
       root shouldBe Some(lakehouse)
       LakehouseRoots.rootOf(s"$lakehouse/Tables") shouldBe root
@@ -31,13 +33,55 @@ class LakehouseRootsSpec extends AnyFunSpec with Matchers {
     }
   }
 
+  describe("LakehouseRoots.lakehouseOf") {
+    it("finds the lakehouse of a location in its Tables or Files folder, and none elsewhere") {
+      Seq("Tables", "Tables/dbo", "Tables/dbo/orders", "Files/_openivm-state-sync", "Files/_openivm-archive/stream")
+        .map(rest => LakehouseRoots.lakehouseOf(s"$lakehouse/$rest")) shouldBe Seq.fill(5)(Some(lakehouse))
+      LakehouseRoots.lakehouseOf("file:/tmp/house/Files/state/Tables/t") shouldBe Some("file:/tmp/house")
+      LakehouseRoots.lakehouseOf("file:/tmp/warehouse/state-sync") shouldBe None
+      LakehouseRoots.lakehouseOf("abfss://ws@onelake.dfs.fabric.microsoft.com/Files") shouldBe None
+    }
+  }
+
+  describe("LakehouseRoots.differentOnOneLake") {
+    // Another lakehouse of the same workspace, and the workspace by name.
+    val other = s"abfss://$workspace@msit-onelake.dfs.fabric.microsoft.com/9c8b7a6d-5e4f-4a3b-9c2d-1e0f2a3b4c5d"
+    val named = "abfss://ContosoSales@msit-onelake.dfs.fabric.microsoft.com"
+
+    it("tells two lakehouses apart by item GUIDs, by item names in one workspace, and by workspaces") {
+      LakehouseRoots.differentOnOneLake(lakehouse, other) shouldBe Some(true)
+      LakehouseRoots.differentOnOneLake(s"$named/bronze.Lakehouse", s"$named/gold.Lakehouse") shouldBe Some(true)
+      LakehouseRoots.differentOnOneLake(
+        s"abfss://$workspace@onelake.dfs.fabric.microsoft.com/bronze.Lakehouse",
+        "abfss://0c1f2e3d-4b5a-6978-8a9b-acbdcedf0f1e@onelake.dfs.fabric.microsoft.com/bronze.Lakehouse"
+      ) shouldBe Some(true)
+    }
+
+    it("never tells one lakehouse from itself under another spelling, host or form") {
+      val item = lakehouse.split('/').last
+      LakehouseRoots.differentOnOneLake(lakehouse, lakehouse.replace(item, item.toUpperCase)) shouldBe Some(false)
+      LakehouseRoots.differentOnOneLake(lakehouse, s"$named/$item") shouldBe Some(false)
+      LakehouseRoots.differentOnOneLake(lakehouse, s"$named/bronze.Lakehouse") shouldBe Some(false)
+      LakehouseRoots.differentOnOneLake(
+        lakehouse,
+        lakehouse.replace("@msit-onelake", "@onelake").replace(workspace, "ContosoSales")
+      ) shouldBe Some(false)
+      LakehouseRoots.differentOnOneLake(
+        lakehouse,
+        "abfss://Contoso Sales@msit-onelake.dfs.fabric.microsoft.com/gold.Lakehouse"
+      ) shouldBe Some(false)
+      LakehouseRoots.differentOnOneLake(lakehouse, "abfss://c@account.dfs.core.windows.net/house") shouldBe Some(false)
+    }
+
+    it("leaves locations off OneLake to a path comparison") {
+      LakehouseRoots.differentOnOneLake("file:/tmp/north", "file:/tmp/south") shouldBe None
+    }
+  }
+
   describe("LakehouseRoots.onOneLake") {
     it("recognizes a OneLake default filesystem or warehouse, including the msit host") {
-      // fs.defaultFS of a Fabric Livy session in ETL Dev.
-      LakehouseRoots.onOneLake(
-        Some("abfss://bad96f24-0f18-4f15-9c7e-b9bf33b908c8@msit-onelake.dfs.fabric.microsoft.com/"),
-        None
-      ) shouldBe true
+      // fs.defaultFS of a Fabric Livy session.
+      LakehouseRoots.onOneLake(Some(s"abfss://$workspace@msit-onelake.dfs.fabric.microsoft.com/"), None) shouldBe true
       LakehouseRoots.onOneLake(Some("abfss://ws@onelake.dfs.fabric.microsoft.com/"), None) shouldBe true
       LakehouseRoots.onOneLake(Some("file:///"), Some(s"$lakehouse/Files/_ivm-warehouse")) shouldBe true
     }

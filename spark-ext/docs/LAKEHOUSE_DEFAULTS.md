@@ -5,10 +5,12 @@ set, OpenIVM derives it from the lakehouse that holds each view or streaming
 table. On Microsoft Fabric the environment then needs only the OpenIVM JAR,
 `spark.sql.extensions` and `spark.openivm.enabled=true`.
 
-Every explicit setting still wins. An application that sets
-`spark.openivm.stateSync.uri` (or the guarded state-sync URI) derives nothing
-that belongs to its state tree, so its paths and its relation-local
-subscriptions stay byte-for-byte as before.
+Every explicit setting still wins, inside the lakehouse of the view or
+streaming table it serves (see
+[Explicit settings stay in the view's lakehouse](#explicit-settings-stay-in-the-views-lakehouse)).
+An application that sets `spark.openivm.stateSync.uri` (or the guarded
+state-sync URI) derives nothing that belongs to its state tree, so its paths and
+its relation-local subscriptions stay byte-for-byte as before.
 
 ## Lakehouse databases
 
@@ -59,8 +61,9 @@ A later CREATE, REFRESH, ALTER, DROP, EXPLAIN or `SHOW REFRESH SQL` of a view,
 or a streaming-table command, for an object in another lakehouse fails before
 it changes anything. Its state would land in a tree that the object's own
 lakehouse never restores. Maintain it from another Spark application, one per
-lakehouse, or set `spark.openivm.stateSync.uri` to keep one state location for
-several lakehouses. Reading inputs from other lakehouses is unaffected.
+lakehouse, or set `spark.openivm.stateSync.uri` to a location outside every
+lakehouse to keep one state location for several lakehouses. Reading inputs from
+other lakehouses is unaffected.
 
 One application at a time may maintain views in a home lakehouse. Two
 applications that share a home lakehouse, or the same
@@ -75,6 +78,36 @@ a database that is not a lakehouse schema, or that the catalog cannot locate,
 fails with `LakehouseHomeUnresolvedException` before it changes anything. Set
 `spark.openivm.stateSync.uri` and `spark.openivm.managedTablesRoot` to maintain
 one there.
+
+## Explicit settings stay in the view's lakehouse
+
+A CREATE, REFRESH, ALTER, DROP, EXPLAIN or `SHOW REFRESH SQL` of a view, or a
+streaming-table command, fails with `LakehouseRootMismatchException` before it
+changes anything when one of these settings names a location in another
+lakehouse than the object's own:
+
+- `spark.openivm.managedTablesRoot`: OpenIVM would create the object's Delta
+  table in that lakehouse's `Tables` folder, which registers it as one of that
+  lakehouse's own tables.
+- `spark.openivm.stateSync.uri` and the guarded state-sync URI: the object's
+  state would land in a tree its own lakehouse never restores.
+- `spark.openivm.streaming.checkpointArchive.uri` and
+  `spark.openivm.telemetry.oneLakeDir`.
+
+The error names the setting, both lakehouses and the fix: unset the setting so
+OpenIVM derives it from the lakehouse of each view, or point it at the object's
+lakehouse. A setting inside the object's own lakehouse keeps working, so a
+single-lakehouse deployment keeps its paths, and a location outside every
+lakehouse is not compared. A location's lakehouse is the folder that holds its
+outermost `Tables` or `Files` folder. OneLake names a lakehouse's workspace and
+item by GUID or by name, so OpenIVM compares two of them only in the same form,
+and never refuses two spellings of one lakehouse.
+
+On OneLake, an object in a database that is not a lakehouse schema has no
+lakehouse of its own. Unless `spark.openivm.managedTablesRoot` is set, its table
+would land under `spark.sql.warehouse.dir`, so when that is in a lakehouse the
+command fails with the same exception. Create the object in a lakehouse schema,
+or set `spark.openivm.managedTablesRoot` to the `Tables` folder of its lakehouse.
 
 `SHOW OPENIVM REFRESH PROFILE` and `SHOW OPENIVM QUERY LOG` name no object.
 Before an application's first view or streaming-table command they read only
