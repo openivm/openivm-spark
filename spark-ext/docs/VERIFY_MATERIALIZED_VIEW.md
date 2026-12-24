@@ -14,7 +14,7 @@ VERIFY MATERIALIZED VIEW lakehouse.dbo.sales_summary AT REFRESH '<refresh_id>';
 
 VERIFY returns one row. `status` is `PASS`, `FAIL` or `UNAVAILABLE`. It never
 returns `PASS` unless it compared the committed rows with the query at pinned
-versions.
+versions. An error while reading the rows it compares fails the statement.
 
 ## Before you verify
 
@@ -124,7 +124,7 @@ depend on how other orderings break ties.
 | `TARGET_VERSION_UNAVAILABLE` | `UNAVAILABLE` | log cleanup removed the commits of the view's version |
 | `TARGET_FILES_UNAVAILABLE` | `UNAVAILABLE` | VACUUM deleted files of the view's version |
 | `NONDETERMINISTIC_QUERY` | `UNAVAILABLE` | the query uses a random function or `TABLESAMPLE` |
-| `CLOCK_NOT_RECORDED` / `CLOCK_NOT_REPLAYABLE` | `UNAVAILABLE` | the query reads the clock, and the refresh recorded no clock or VERIFY cannot bind it |
+| `CLOCK_NOT_RECORDED` / `CLOCK_NOT_REPLAYABLE` | `UNAVAILABLE` | the query reads the clock and the refresh recorded none, or VERIFY cannot bind the clock the refresh recorded |
 | `SESSION_DEPENDENT_QUERY` | `UNAVAILABLE` | the query reads a session value, such as `CURRENT_DATABASE()`, that evidence does not record |
 | `SETTINGS_CHANGED` | `UNAVAILABLE` | the session's Spark version or SQL settings differ from the refresh's |
 | `SESSION_TIME_ZONE_MISMATCH` | `UNAVAILABLE` | set `spark.sql.session.timeZone` to the value in `message` |

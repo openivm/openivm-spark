@@ -9,6 +9,8 @@ import org.openivm.spark.parity.base.CdfMode
 
 class VerifyMaterializedViewCdfSpec extends VerifyMaterializedViewSpecBase("verify-mv-cdf") with CdfMode {
 
+  private val json = new ObjectMapper()
+
   /** Appends a copy of the view's stored rows matching `where`, with `v` set to `value`, as the view's own commit. */
   private def corrupt(mv: String, where: String, value: Int): Unit = {
     val location = mvDataLocation(mv)
@@ -22,6 +24,19 @@ class VerifyMaterializedViewCdfSpec extends VerifyMaterializedViewSpecBase("veri
       .mode("append")
       .save(location)
     acknowledgeTarget(mv)
+  }
+
+  /** Records a copy of the evidence of refresh `refreshId`, changed by `edit`, as refresh `<refreshId>_<suffix>`. */
+  private def rerecord(refreshId: String, suffix: String)(edit: ObjectNode => Unit): String = {
+    val evidence = RefreshProfileCatalog
+      .scanAll(spark)
+      .find(row => row.refreshId == refreshId && row.stepName == RefreshEvidence.StepName)
+      .getOrElse(fail(s"No evidence of refresh $refreshId"))
+    val copied = s"${refreshId}_$suffix"
+    val node   = json.readTree(evidence.detail).asInstanceOf[ObjectNode].put("refresh_id", copied)
+    edit(node)
+    RefreshProfileCatalog.record(spark, Seq(evidence.copy(refreshId = copied, detail = json.writeValueAsString(node))))
+    copied
   }
 
   it("passes CREATE and an incremental refresh at the source versions each recorded") {
@@ -60,18 +75,37 @@ class VerifyMaterializedViewCdfSpec extends VerifyMaterializedViewSpecBase("veri
     counts(failed) shouldBe ((true, 0L, 1L, "exact"))
 
     // Evidence that marks the query tie-dependent turns a difference VERIFY cannot attribute into UNAVAILABLE.
-    val json     = new ObjectMapper()
-    val recorded = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == failed.getAs[String]("refresh_id"))
-    val evidence = recorded.find(_.stepName == RefreshEvidence.StepName).getOrElse(fail("no evidence"))
-    val tied     = json.readTree(evidence.detail).asInstanceOf[ObjectNode]
-    tied.put("refresh_id", s"${evidence.refreshId}_tied").put("tie_dependent", true)
-    RefreshProfileCatalog.record(
-      spark,
-      Seq(evidence.copy(refreshId = s"${evidence.refreshId}_tied", detail = json.writeValueAsString(tied)))
-    )
-    val unsupported = verify("vmv_bad", Some(s"${evidence.refreshId}_tied"))
+    val tied        = rerecord(failed.getAs[String]("refresh_id"), "tied")(_.put("tie_dependent", true))
+    val unsupported = verify("vmv_bad", Some(tied))
     outcome(unsupported) shouldBe (("UNAVAILABLE", "TIE_DEPENDENT_SHAPE_UNSUPPORTED"))
     counts(unsupported) shouldBe ((true, 0L, 1L, "exact"))
+  }
+
+  it("refuses a recorded clock the replay cannot bind, building the answer or the tied first rows") {
+    sql("CREATE TABLE vmv_clk_src (k INT, ts INT, v INT) USING DELTA")
+    sql("INSERT INTO vmv_clk_src VALUES (1, 5, 20), (1, 5, 30), (2, 1, 7)")
+    sql("CREATE MATERIALIZED VIEW vmv_clk AS SELECT k, ts, v FROM vmv_clk_src WHERE v > 0")
+    sql(
+      "CREATE MATERIALIZED VIEW vmv_clk_tie AS WITH ranked AS (" +
+        "SELECT k, ts, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) AS rn FROM vmv_clk_src) " +
+        "SELECT k, ts, v FROM ranked WHERE rn = 1"
+    )
+    Seq("vmv_clk" -> "exact", "vmv_clk_tie" -> "tie_aware").foreach { case (mv, handling) =>
+      withClue(s"$mv: ") {
+        val created = verify(mv)
+        outcome(created) shouldBe (("PASS", null))
+        counts(created) shouldBe ((true, 0L, 0L, handling))
+        // The query reads no clock, so a clock recorded for it cannot be bound into its replay.
+        val clocked = rerecord(created.getAs[String]("refresh_id"), "clocked") { evidence =>
+          evidence.putObject("evaluation_clock").put("micros", 1700000000000000L).put("instant", "2023-11-14T22:13:20Z")
+          evidence.put("clock_binding", EvaluationClock.Bound)
+        }
+        val refused = verify(mv, Some(clocked))
+        outcome(refused) shouldBe (("UNAVAILABLE", "CLOCK_NOT_REPLAYABLE"))
+        counts(refused) shouldBe ((null, null, null, null))
+        refused.getAs[String]("message") should include("Cannot bind the recorded clock")
+      }
+    }
   }
 
   it("compares tied latest rows on their partition and order columns") {

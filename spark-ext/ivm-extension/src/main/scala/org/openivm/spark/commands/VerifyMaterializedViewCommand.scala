@@ -188,23 +188,28 @@ private[commands] object VerifyMaterializedView {
     unpinned(spark, row, target, refreshId) match {
       case Some((code, why)) => recorded.refused(code, why)
       case None =>
-        val prepared =
-          try
-            Right(
-              RefreshEvidence.replay(spark, meta, row, target, refreshId) ->
-                RefreshEvidence.committed(spark, meta, row, target, refreshId)
-            )
-          catch {
-            case refused: Unreplayable => Left(refused.code -> refused.reason)
-            case error @ (_: IllegalArgumentException | _: IllegalStateException | _: AnalysisException) =>
-              Left(ReplayRefused -> describe(error))
-          }
-        prepared match {
+        replayable(
+          RefreshEvidence.replay(spark, meta, row, target, refreshId) ->
+            RefreshEvidence.committed(spark, meta, row, target, refreshId)
+        ) match {
           case Left((code, why))          => recorded.refused(code, why)
           case Right((replay, committed)) => compare(spark, recorded, row, replay, committed)
         }
     }
   }
+
+  /** `build`, or the refusal it raised while binding a refresh's evidence into rows to compare: an [[Unreplayable]]
+    * keeps its code, and an argument, state or analysis error is [[ReplayRefused]]. Building analyzes plans and binds
+    * the recorded snapshots and clock without reading a row, so an error from reading or comparing rows is not
+    * caught here and still fails the statement.
+    */
+  private def replayable[A](build: => A): Either[(String, String), A] =
+    try Right(build)
+    catch {
+      case refused: Unreplayable => Left(refused.code -> refused.reason)
+      case error @ (_: IllegalArgumentException | _: IllegalStateException | _: AnalysisException) =>
+        Left(ReplayRefused -> describe(error))
+    }
 
   /** Why an input, or the view's own committed version, cannot be read at the version `row` recorded for it. */
   private def unpinned(
@@ -305,62 +310,76 @@ private[commands] object VerifyMaterializedView {
       row: JsonNode,
       replay: RefreshEvidence.Replay,
       committed: DataFrame
-  ): Result = {
-    val expected    = replay.rows()
-    val schemaEqual = sameSchema(spark, expected.schema, committed.schema)
-    val compared    = recorded.copy(schemaEqual = Some(schemaEqual))
-    (expected.schema.fields ++ committed.schema.fields).find(field => !RowOrdering.isOrderable(field.dataType)) match {
-      case Some(field) =>
-        compared.refused(
-          UncomparableColumnType,
-          s"Column ${field.name} has type ${field.dataType.sql}, which a multiset comparison cannot group"
-        )
-      case None if !schemaEqual =>
-        compared.failed(
-          SchemaMismatch,
-          s"The query returns ${expected.schema.catalogString} but the view holds ${committed.schema.catalogString}"
-        )
-      case None =>
-        try {
-          val ties = WindowRankOne.withTies(replay.query).flatMap { case (shape, plan) =>
-            val keys      = (shape.keys ++ shape.orderBy.map(_.column)).map(replay.publicName).distinct
-            val positions = keys.map(key => expected.columns.indexOf(key))
-            if (positions.contains(-1)) None else Some(positions -> plan)
-          }
-          ties match {
-            case Some((keys, plan)) =>
-              val (missing, extra, answer, candidates) = tieAware(expected, committed, replay.rows(plan), keys)
-              val tied                                 = candidates > answer
-              val counted = verdict(compared.copy(tieHandling = Some(if (tied) TieAware else Exact)), missing, extra)
-              if (tied && counted.status == Pass)
-                counted.copy(message =
-                  Some(
-                    s"${candidates - answer} row(s) tie for first place in their partition at this cut; every row " +
-                      "of the view is one of its partition's tied first rows"
-                  )
-                )
-              else counted
-            case None =>
-              val (missing, extra) = difference(expected, committed)
-              val counted          = verdict(compared.copy(tieHandling = Some(Exact)), missing, extra)
-              if (counted.status == Fail && tieDependent(row))
-                counted.refused(
-                  TieDependentShapeUnsupported,
-                  s"The view's rows depend on how ties in its ordering break, and VERIFY compares tied rows only " +
-                    s"for a ROW_NUMBER() = 1 view that returns its partition and order columns. The exact " +
-                    s"comparison found $missing missing and $extra extra row(s)"
-                )
-              else counted
-          }
-        } catch {
-          case NonFatal(error) if CdfChangeAvailability.isChangeDataUnavailable(error) =>
-            val detail = describe(error)
-            val code =
-              if (text(row, "mv_path").exists(path => detail.contains(new Path(path).toUri.getPath)))
-                TargetFilesUnavailable
-              else InputFilesUnavailable
-            compared.refused(code, s"A file this refresh's versions read no longer exists: $detail")
+  ): Result =
+    replayable(replayed(replay)) match {
+      case Left((code, why)) => recorded.refused(code, why)
+      case Right((expected, ties)) =>
+        val schemaEqual = sameSchema(spark, expected.schema, committed.schema)
+        val compared    = recorded.copy(schemaEqual = Some(schemaEqual))
+        (expected.schema.fields ++ committed.schema.fields).find(field =>
+          !RowOrdering.isOrderable(field.dataType)
+        ) match {
+          case Some(field) =>
+            compared.refused(
+              UncomparableColumnType,
+              s"Column ${field.name} has type ${field.dataType.sql}, which a multiset comparison cannot group"
+            )
+          case None if !schemaEqual =>
+            compared.failed(
+              SchemaMismatch,
+              s"The query returns ${expected.schema.catalogString} but the view holds ${committed.schema.catalogString}"
+            )
+          case None =>
+            try {
+              ties match {
+                case Some((keys, candidates)) =>
+                  val (missing, extra, answered, tiedFirst) = tieAware(expected, committed, candidates, keys)
+                  val tied                                  = tiedFirst > answered
+                  val counted =
+                    verdict(compared.copy(tieHandling = Some(if (tied) TieAware else Exact)), missing, extra)
+                  if (tied && counted.status == Pass)
+                    counted.copy(message =
+                      Some(
+                        s"${tiedFirst - answered} row(s) tie for first place in their partition at this cut; every " +
+                          "row of the view is one of its partition's tied first rows"
+                      )
+                    )
+                  else counted
+                case None =>
+                  val (missing, extra) = difference(expected, committed)
+                  val counted          = verdict(compared.copy(tieHandling = Some(Exact)), missing, extra)
+                  if (counted.status == Fail && tieDependent(row))
+                    counted.refused(
+                      TieDependentShapeUnsupported,
+                      s"The view's rows depend on how ties in its ordering break, and VERIFY compares tied rows only " +
+                        s"for a ROW_NUMBER() = 1 view that returns its partition and order columns. The exact " +
+                        s"comparison found $missing missing and $extra extra row(s)"
+                    )
+                  else counted
+              }
+            } catch {
+              case NonFatal(error) if CdfChangeAvailability.isChangeDataUnavailable(error) =>
+                val detail = describe(error)
+                val code =
+                  if (text(row, "mv_path").exists(path => detail.contains(new Path(path).toUri.getPath)))
+                    TargetFilesUnavailable
+                  else InputFilesUnavailable
+                compared.refused(code, s"A file this refresh's versions read no longer exists: $detail")
+            }
         }
+    }
+
+  /** Every replay VERIFY compares, built before it reads a row: for a ROW_NUMBER() = 1 view, every tied first row,
+    * then the query's answer, with the positions of the view's partition and order columns in it when it returns
+    * them all.
+    */
+  private def replayed(replay: RefreshEvidence.Replay): (DataFrame, Option[(Seq[Int], DataFrame)]) = {
+    val tied     = WindowRankOne.withTies(replay.query).map { case (shape, plan) => shape -> replay.rows(plan) }
+    val expected = replay.rows()
+    expected -> tied.flatMap { case (shape, candidates) =>
+      val keys      = (shape.keys ++ shape.orderBy.map(_.column)).map(replay.publicName).distinct
+      val positions = keys.map(key => expected.columns.indexOf(key))
+      if (positions.contains(-1)) None else Some(positions -> candidates)
     }
   }
 
