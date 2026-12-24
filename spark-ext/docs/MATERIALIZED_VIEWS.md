@@ -1650,6 +1650,24 @@ expression now reaches the compiler as a value of Spark's type, so the initial
 load and every refresh evaluate it as Spark does. See
 `DecimalCoalesceRefreshSpec`.
 
+A view that compares, computes or combines a `STRING` with a number, date or
+boolean returns the rows its query returns. Spark converts such a mix through
+casts it adds, at types that depend on ANSI mode, but the compiler bound the
+definition by DuckDB's rules. It refused most such mixes, so
+`INCREMENTAL STRICT` refused `WHERE branchid > 0` over a `STRING` column
+(`compile_failed`) and `AUTO` recomputed the view in full. It cast the others
+its own way: without ANSI mode, `k IN (1, 2)` compared numbers where Spark
+compares the strings `'1'` and `'2'`, and a refresh matched `n = '5.7'` with 6
+where the initial load, like Spark, matched 5. Each such cast now reaches the
+compiler written out at Spark's type, and a constant as the value Spark
+computes. The initial load and every refresh evaluate filters, join keys,
+projections and aggregates as the query does: an invalid string becomes `NULL`,
+or fails the statement under ANSI mode, where it does in the query. Rows an
+earlier build stored with other casts stay until `SET REFRESH POLICY FULL`
+followed by an incremental policy, a same-SQL `CREATE OR REPLACE`, or `DROP` and
+`CREATE` rebuilds the view. See `ImplicitCastFilterRefreshSpec` and
+`ImplicitCastProjectionRefreshSpec`.
+
 A `SIMPLE_PROJECTION` counts and replaces copies of `-0.0` and `0.0`
 separately, so each stored copy keeps the sign of its source value.
 

@@ -3,7 +3,7 @@ package org.openivm.spark.compiler
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{Row, SparkSession}
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.types.{DecimalType, StructType}
 import org.openivm.spark.common.ExactDecimalAverage
@@ -279,6 +279,77 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
           .foreach(call => restored should include(call))
       spark.sql(restored).schema.map(_.dataType) shouldBe expected.schema.map(_.dataType)
       spark.sql(restored).collect().toSeq shouldBe expected.collect().toSeq
+    } finally spark.stop()
+  }
+
+  it should "write out each cast Spark adds to or from a string at Spark's type, and fold a constant one as Spark does" in {
+    val spark = SparkSession.builder().master("local[1]").appName("ImplicitStringCastSpec").getOrCreate()
+    try {
+      def table(name: String, schema: String, rows: Seq[Row]): Unit =
+        spark
+          .createDataFrame(spark.sparkContext.parallelize(rows, 1), StructType.fromDDL(schema))
+          .createOrReplaceTempView(name)
+      val valid = Seq(
+        Row(1, "1", 1, "2024-01-05"),
+        Row(2, " 3 ", 3, "2024-1-7"),
+        Row(3, "04", 4, null),
+        Row(4, "-2", -2, "2024-03-01"),
+        Row(5, null, null, "2023-12-31"),
+        Row(6, "99999999999", 7, "2024-02-01 10:00:00")
+      )
+      val invalid = Seq(Row(7, "1.9", 1, "not a date"), Row(8, "abc", 2, "2024-02-30"))
+      table("ics_dim", "id INT, code STRING", Seq(Row(1, "1"), Row(3, "03"), Row(4, "4"), Row(-2, "-2"), Row(7, "7")))
+      val queries = Seq(
+        "SELECT id, k FROM ics_src WHERE k > 0 OR k IN (4, 7) OR k BETWEEN -3 AND -1 OR n = '7' OR " +
+          "ds > DATE '2024-02-15'",
+        "SELECT s.id, d.code FROM ics_src s JOIN ics_dim d ON s.k = d.id AND s.n = d.code",
+        "SELECT id, k + 1 AS p, k / 2 AS q, COALESCE(k, 0) AS c, CASE WHEN n > 0 THEN k ELSE n END AS w, " +
+          "CONCAT(n, '-', k) AS t, k = n AS e FROM ics_src",
+        "SELECT n, SUM(k) AS s, COUNT(*) AS c FROM ics_src GROUP BY n HAVING n > '0'"
+      )
+      def prepared(query: String): String = {
+        val bridge = SparkExpressionPrepass.prepare(
+          query,
+          caseSensitive = false,
+          analyzedPlan = Some(spark.sql(query).queryExecution.analyzed)
+        )
+        val restored = bridge.markers.restore(bridge.sql)
+        bridge.markers.requireAllSeen()
+        restored
+      }
+      Seq(false, true).foreach { ansi =>
+        spark.conf.set("spark.sql.ansi.enabled", ansi.toString)
+        table("ics_src", "id INT, k STRING, n INT, ds STRING", if (ansi) valid else valid ++ invalid)
+        queries.foreach { query =>
+          withClue(s"ANSI $ansi, $query: ") {
+            val rewritten = prepared(query)
+            val expected  = spark.sql(query)
+            val actual    = spark.sql(rewritten)
+            actual.schema.map(_.dataType) shouldBe expected.schema.map(_.dataType)
+            actual.collect().map(_.toString).sorted shouldBe expected.collect().map(_.toString).sorted
+          }
+        }
+        val integral = if (ansi) "BIGINT" else "INTEGER"
+        prepared(queries.head) should include(s"CAST(k AS $integral) > 0")
+        prepared(queries.head) should include(if (ansi) "CAST(k AS BIGINT) IN (4, 7)" else "k IN ('4', '7')")
+        prepared(queries.head) should include(s"n = CAST(7 AS $integral)")
+        prepared(queries.head) should include("CAST(ds AS DATE) > DATE '2024-02-15'")
+        prepared(queries(1)) should include(s"ON CAST(s.k AS $integral) = d.id AND s.n = CAST(d.code AS $integral)")
+        prepared(queries(2)) should include(
+          if (ansi) "CAST(CAST(k AS BIGINT) AS DOUBLE) / 2" else "CAST(k AS DOUBLE) / 2"
+        )
+        prepared(queries(3)) should include("SUM(CAST(k AS DOUBLE))")
+        if (ansi) {
+          // An invalid string fails the definition and its written-out casts alike.
+          table("ics_src", "id INT, k STRING, n INT, ds STRING", valid ++ invalid)
+          queries.foreach { query =>
+            withClue(s"$query: ") {
+              scala.util.Try(spark.sql(prepared(query)).collect()).isFailure shouldBe
+                scala.util.Try(spark.sql(query).collect()).isFailure
+            }
+          }
+        }
+      }
     } finally spark.stop()
   }
 

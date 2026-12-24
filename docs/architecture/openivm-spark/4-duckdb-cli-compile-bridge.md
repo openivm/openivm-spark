@@ -363,6 +363,19 @@ A `COALESCE`, `IFNULL`, `IF` or `CASE` whose Spark type rounds the fraction of a
 and an integer to keep the integer's digits, while DuckDB keeps the `DECIMAL`'s
 scale. The marker restores the call itself, so Spark types it on each line.
 
+Spark converts a string that is compared, computed or combined with another
+type, and a value passed where a string is expected, through casts its analysis
+adds. Their types depend on ANSI mode: `k > 0` over a `STRING` `k` casts `k` to
+`INT`, or both sides to `BIGINT` under ANSI mode, and `k IN (1, 2)` compares
+strings unless ANSI mode is on. DuckDB rejects most of these mixes and casts
+the rest its own way, parsing a constant itself. So the prepass writes each cast
+Spark adds to or from a string around the operand it converts, at Spark's type,
+and folds a constant operand to the value Spark computes for it. It finds the
+operand by its place in the expression the analyzer gave the cast's span to,
+because the analyzer gives a resolved column the span where it first resolved
+it. The emitted SQL keeps each cast, so Spark evaluates it in the session's ANSI
+mode. A marker's Spark SQL keeps Spark's own casts.
+
 ### 6.1 Rename rules
 
 The scanner stores rename rules by top-level comma count.
