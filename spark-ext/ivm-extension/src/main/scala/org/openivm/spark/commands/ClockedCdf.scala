@@ -12,7 +12,7 @@ import org.apache.spark.sql.delta.files.TahoeFileIndex
 import org.apache.spark.sql.execution.FileSourceScanExec
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.functions.{col, expr}
-import org.apache.spark.sql.types.{StructType, TimestampType}
+import org.apache.spark.sql.types.{DataType, StructType, TimestampType}
 import org.openivm.spark.common._
 import org.openivm.spark.compiler.{CompiledRefresh, SparkTimeTravelSql}
 
@@ -243,6 +243,14 @@ private[commands] object ClockedCdf {
         RangeAggregateState.analyze(spark, snapshots, frozen).map(_ => RangeGroups(frozen))
       }.toOption.flatten
 
+  /** Whether a table's columns hold the columns a plan writes, by name and type in order. Delta stores every nested
+    * type nullable, so array elements, map values or struct fields that the plan never makes null are no difference.
+    */
+  def sameColumns(stored: Seq[(String, DataType)], written: Seq[(String, DataType)]): Boolean =
+    stored.size == written.size && stored.zip(written).forall { case ((name, kind), (other, planned)) =>
+      name == other && DataType.equalsIgnoreNullability(kind, planned)
+    }
+
   def requireComplete(
       actual: DataFrame,
       expected: DataFrame,
@@ -252,7 +260,7 @@ private[commands] object ClockedCdf {
   /** Whether `actual` and `expected`, two frames of the same columns, hold different bags of rows. */
   def differs(actual: DataFrame, expected: DataFrame): Boolean = {
     def columns(frame: DataFrame) = frame.schema.fields.map(f => f.name -> f.dataType).toSeq
-    require(columns(actual) == columns(expected), "Cannot verify a changed clocked baseline schema")
+    require(sameColumns(columns(actual), columns(expected)), "Cannot verify a changed clocked baseline schema")
     val (left, right) = (FloatingPointBits.comparable(actual), FloatingPointBits.comparable(expected))
     val difference    = left.exceptAll(right).union(right.exceptAll(left)).select().limit(1)
     require(
@@ -415,16 +423,22 @@ private[commands] object ClockedCdf {
       val target = DeltaTableVersion.deltaLogOption(spark, meta.location).get
       val head   = target.update()
       require(meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(head.metadata.id))
+      // A change of the table's columns refuses first and names them. Delta stores every nested type nullable, so
+      // nested nullability is no change.
+      DeltaInputRefresh
+        .changedColumns(
+          spark,
+          MvCommandHelper.metaName(meta.name),
+          meta,
+          head,
+          plan.frozen.output.map(a => a.name -> Some(a.dataType))
+        )
+        .foreach(refused => throw refused)
       require(
         DeltaInputRefresh.provesMaintenance(target, meta.lastVersion, head),
         "Unproven clocked target maintenance"
       )
       val current = meta.copy(lastVersion = head.version)
-      require(
-        head.metadata.schema.fields.map(f => f.name -> f.dataType).toSeq == plan.frozen.output.map(a =>
-          a.name -> a.dataType
-        )
-      )
       proofQuery.foreach { query =>
         require(!usesRanges, "Cannot verify a lenient range-state baseline")
         verifyBaseline(
