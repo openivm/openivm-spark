@@ -98,6 +98,7 @@ import org.openivm.spark.compiler.{
 }
 import org.openivm.spark.insights.OpenIvmInsightsBroker
 import org.openivm.spark.optimizer.{
+  BroadcastBoundedSides,
   DistinctCountPredicates,
   FixedDurationAdd,
   GroupedIntegerCount,
@@ -7699,6 +7700,9 @@ case class RefreshMaterializedViewCommand(
       // multiplicity and would auto-broadcast a relation that explodes past the
       // 8 GiB build cap at execution.
       overrides += (key -> "-1")
+      // A side whose size is measured or bounded by its base scans is still safe to broadcast.
+      val threshold = spark.sessionState.conf.autoBroadcastJoinThreshold
+      if (threshold > 0L) overrides += (BroadcastBoundedSides.BudgetKey -> threshold.toString)
       // (2) But let AQE convert the small-side SCD2 dimension sort-merge joins
       // to broadcast-hash joins at RUNTIME, keyed on the ACTUAL materialised
       // shuffle size — safe against the explosion (AQE measures the exploding
@@ -12967,8 +12971,11 @@ case class RefreshMaterializedViewCommand(
             publishesHaving(meta.refreshType, meta.properties.contains("_ivm_having_pred"))
           )
           var literalPruneApplied = false
+          // The key-scoped outer join refresh below plans its own reads and never runs these statements.
+          val scopedLookup = strictLookup && !rewrittenBase.hasRunningWindowProgram &&
+            SparkRefreshRewriter.leftJoinRepairSource(rewrittenBase.statements, viewDeltaPath).isDefined
           val rewrittenPruned =
-            if (FeatureGate.regularNtermLiteralPruneEnabled(spark)) {
+            if (FeatureGate.regularNtermLiteralPruneEnabled(spark) && !scopedLookup) {
               val pruning  = rewrittenBase.statements.map(SparkRefreshRewriter.planRegularNtermPruning)
               val requests = pruning.flatMap(_.requests).distinct
               val literals = collectRegularNtermLiteralKeys(spark, requests, freshSchemas)

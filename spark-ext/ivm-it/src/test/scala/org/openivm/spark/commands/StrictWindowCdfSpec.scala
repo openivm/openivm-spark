@@ -126,6 +126,25 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     WindowPartitionKeys.measuredKeys(keys, 5L, 0L, 0L) should be theSameInstanceAs keys
   }
 
+  it("broadcasts only a join side whose size does not depend on a join estimate") {
+    import org.apache.spark.sql.catalyst.plans.logical.{BROADCAST, HintInfo, Join, JoinHint}
+    import org.openivm.spark.optimizer.BroadcastBoundedSides
+    val source               = spark.range(1000).selectExpr("id k")
+    val keys                 = spark.createDataFrame(Seq(Tuple1(1L), Tuple1(2L))).toDF("k")
+    val right                = JoinHint(None, Some(HintInfo(strategy = Some(BROADCAST))))
+    def hints(df: DataFrame) = df.queryExecution.optimizedPlan.collect { case j: Join => j.hint }
+    hints(source.join(keys, "k")) shouldBe Seq(JoinHint.NONE)
+    spark.conf.set(BroadcastBoundedSides.BudgetKey, "1048576")
+    try {
+      hints(source.join(keys, "k")) shouldBe Seq(right)
+      // A semi-join returns no more than its left input. Any other join can multiply its inputs.
+      hints(source.join(keys.join(keys, Seq("k"), "left_semi"), "k")) shouldBe Seq(right, right)
+      hints(source.join(keys.join(keys, Seq("k"), "left_outer"), "k")) shouldBe Seq(JoinHint.NONE, right)
+      spark.conf.set(BroadcastBoundedSides.BudgetKey, "1")
+      hints(source.join(keys, "k")) shouldBe Seq(JoinHint.NONE)
+    } finally spark.conf.unset(BroadcastBoundedSides.BudgetKey)
+  }
+
   it("finds historical owners through grouped period keys and a nullable customer lookup") {
     sql(
       "CREATE TABLE sw_seen (sku INT, host INT, sub STRING, yr INT, plan STRING, day_id INT, person STRING) USING DELTA"

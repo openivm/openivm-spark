@@ -53,7 +53,7 @@ import org.apache.spark.sql.types.{
 import org.apache.spark.storage.StorageLevel
 import org.openivm.spark.common._
 import org.openivm.spark.compiler.SparkTimeTravelSql
-import org.openivm.spark.optimizer.PrefixRangeMin
+import org.openivm.spark.optimizer.{BroadcastBoundedSides, PrefixRangeMin}
 
 import java.time.Instant
 import scala.collection.mutable
@@ -339,13 +339,15 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     )
 
   // A fresh LogicalRDD normally loses the statistics of its producer. Give only
-  // a fully measured key set back to Catalyst. No hints or session overrides.
-  private[commands] def measuredKeys(frame: DataFrame, count: Long, bytes: Long, limit: Long): DataFrame = {
-    if (count <= 0L || bytes <= 0L || bytes >= limit) return frame
+  // a fully measured relation back to Catalyst, where BroadcastBoundedSides reads it.
+  private[commands] def measuredKeys(frame: DataFrame, count: Long, bytes: Long, limit: Long): DataFrame =
+    if (count <= 0L || bytes <= 0L || bytes >= limit) frame
+    else sized(frame, Statistics(sizeInBytes = BigInt(bytes), rowCount = Some(BigInt(count))))
+
+  private def sized(frame: DataFrame, stats: Statistics): DataFrame = {
     val plan = frame.queryExecution
     plan.analyzed match {
       case leaf: LogicalRDD =>
-        val stats = Statistics(sizeInBytes = BigInt(bytes), rowCount = Some(BigInt(count)))
         StreamingDatasetAccess.ofRows(plan.sparkSession, leaf.copy()(plan.sparkSession, Some(stats), None))
       case _ => frame
     }
@@ -657,6 +659,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       before.bind(spark, query, (leaf, s) => byId(s.name -> leaf.output.head.exprId) = leaf, pinSmallInputs = true)
       byId
     }
+    private val broadcastBudget         = BroadcastBoundedSides.budget(spark.sessionState.conf)
     private val cached                  = mutable.ArrayBuffer.empty[RDD[InternalRow]]
     private val shared                  = mutable.Map.empty[LogicalPlan, LogicalPlan]
     private def rows(plan: LogicalPlan) = StreamingDatasetAccess.ofRows(spark, plan)
@@ -664,21 +667,20 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     // An SQL cache still embeds its producer in every physical plan and AQE event.
     // Stage the bounded data once, with its own observable SQL execution. Keep
     // recoverable RDD lineage, but never inline both copies at each lookup fork.
-    def stage(frame: DataFrame, name: String, forWrite: Boolean = false, forKeys: Boolean = false): Staged = {
+    def stage(frame: DataFrame, name: String, forWrite: Boolean = false): Staged = {
       val start     = System.nanoTime()
       val execution = frame.queryExecution
       SQLExecution.withNewExecutionId(execution, Some(name)) {
         val data = execution.toRdd.map(_.copy()).setName(name).persist(StorageLevel.MEMORY_AND_DISK)
         cached += data
-        // Staging hides the scan estimates used by CompactCdfWrite. Measure the
-        // actual output during the existing count, before any further filtering.
+        // Staging hides the scan estimates used by CompactCdfWrite and by broadcast
+        // planning. Measure the actual output during the existing count.
         val conf = spark.sessionState.conf
-        val budget =
-          if (
-            (forWrite || (forKeys && conf.autoBroadcastJoinThreshold > 0L)) && spark.sparkContext.isLocal && conf.numShufflePartitions > 1
-          )
-            math.min(conf.filesOpenCostInBytes, conf.filesMaxPartitionBytes).min(Int.MaxValue.toLong)
+        val writeBudget =
+          if (forWrite && spark.sparkContext.isLocal && conf.numShufflePartitions > 1)
+            math.min(conf.filesOpenCostInBytes, conf.filesMaxPartitionBytes)
           else 0L
+        val budget = math.max(writeBudget, broadcastBudget).min(Int.MaxValue.toLong)
         val (size, bytes) =
           if (budget <= 0) data.count() -> 0L
           else
@@ -697,9 +699,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               }
               .fold(0L -> 0L)((a, b) => (a._1 + b._1) -> math.min(budget, a._2 + b._2))
         profile.appendStep(s"${name}_stage", s"rows=$size", (System.nanoTime() - start) / 1000000L)
-        val result   = StreamingDatasetAccess.fromInternalRows(spark, data, frame.schema)
-        val relation = if (forKeys) measuredKeys(result, size, bytes, budget) else result
-        Staged(relation, size, forWrite && bytes < budget)
+        val result = StreamingDatasetAccess.fromInternalRows(spark, data, frame.schema)
+        Staged(measuredKeys(result, size, bytes, broadcastBudget), size, bytes < writeBudget)
       }
     }
 
@@ -708,7 +709,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       if (plan.maxRows.contains(0L)) return LocalRelation(plan.output)
       val reused = shared.getOrElseUpdate(
         plan.canonicalized, {
-          val Staged(frame, size, _) = stage(rows(plan), s"${kind}_domain", forKeys = true)
+          val Staged(frame, size, _) = stage(rows(plan), s"${kind}_domain")
           if (size == 0L) LocalRelation(plan.output) else frame.queryExecution.analyzed
         }
       )
@@ -726,6 +727,15 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         reused
       )
     }
+
+    // Keys that are themselves joined have no size until they run. Count them
+    // first, so a small set is broadcast and the input it restricts is not sorted.
+    private def counted(d: Domain): Domain =
+      if (
+        broadcastBudget <= 0L || !d.keys.exists(_.isInstanceOf[Join]) ||
+        BroadcastBoundedSides.bound(d.keys).exists(_ <= broadcastBudget)
+      ) d
+      else d.copy(keys = share(d.keys))
 
     def release(): Unit = cached.reverseIterator.foreach(_.unpersist())
 
@@ -1537,7 +1547,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             // A fact preimage covers a removed or moved fact. Only a dimension
             // change needs to fetch its surviving facts, with both registry images.
             val linked = affected(dimension, pair.right).map { changed =>
-              project(probe(pair.left, changed, pair.ordinary).restrict(f), factFields)
+              project(counted(probe(pair.left, changed, pair.ordinary)).restrict(f), factFields)
             }
             union(affected(f, factFields), linked).map { probes =>
               val held = if (changedInput(r)) share(probes) else probes
@@ -2218,7 +2228,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       else if (sources.containsKey(node)) {
         // Keep the key semi-join below DISTINCT and Sort, but above the
         // source predicates that make its expressions safe to evaluate.
-        d.restrict(guards.foldLeft(input(node, old))((rows, guard) => Filter(guard, rows)))
+        counted(d).restrict(guards.foldLeft(input(node, old))((rows, guard) => Filter(guard, rows)))
       } else
         node match {
           case p: Project                          => p.copy(child = throughChild(p.child, p.projectList, allowPeers))
@@ -2979,8 +2989,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       val image = UnsafeProjection.create(schema)
       rows.map(row => image(row).copy() -> row.getLong(schema.size))
     }
-    val net = images.reduceByKey((a, b) => Math.addExact(a, b)).filter(_._2 != 0L)
-    StreamingDatasetAccess.fromInternalRows(changes.sparkSession, net.map[InternalRow](_._1), schema)
+    val net   = images.reduceByKey((a, b) => Math.addExact(a, b)).filter(_._2 != 0L)
+    val frame = StreamingDatasetAccess.fromInternalRows(changes.sparkSession, net.map[InternalRow](_._1), schema)
+    // Netting only drops rows, so the images are no larger than the changes read.
+    BroadcastBoundedSides
+      .bound(signed.queryExecution.optimizedPlan)
+      .fold(frame)(bytes => sized(frame, Statistics(bytes)))
   }
 
   def requireWindowBaseline(meta: MvMetadata): String =
