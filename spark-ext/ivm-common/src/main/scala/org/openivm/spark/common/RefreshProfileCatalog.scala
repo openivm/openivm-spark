@@ -58,14 +58,14 @@ object RefreshProfileCatalog {
   def dbPath(spark: SparkSession): String =
     warehouseRoot(spark).resolve("_openivm").resolve("refresh_profile").resolve("rocksdb").toString
 
-  private def openDb(spark: SparkSession): OpenIvmRocksDB =
-    OpenIvmRocksDBRegistry.getOrOpen(spark, dbPath(spark), ColumnFamilies)
+  // Applications that share a state root all write here. Each write opens the store for itself alone and each read
+  // takes a read-only snapshot, so no application keeps the store, or its lock, from another.
+  private def withStore[A](spark: SparkSession)(body: OpenIvmRocksDB => A): A =
+    OpenIvmRocksDBRegistry.withTransient(spark, dbPath(spark), ColumnFamilies)(body)
 
-  /** Idempotent — opens the DB and registers the column family if absent. */
-  def ensureTables(spark: SparkSession): Unit = {
-    openDb(spark)
-    ()
-  }
+  /** Idempotent — creates the DB and its column family if absent, without keeping it open. */
+  def ensureTables(spark: SparkSession): Unit =
+    if (!new File(dbPath(spark), "CURRENT").isFile) withStore(spark)(_ => ())
 
   private def tsToMicros(ts: Timestamp): Long =
     ts.getTime * 1000L + ((ts.getNanos.toLong % 1000000L) / 1000L)
@@ -123,9 +123,11 @@ object RefreshProfileCatalog {
     */
   def record(spark: SparkSession, rows: Seq[RefreshProfileRow]): Unit = {
     if (rows.isEmpty) return
-    openDb(spark).appendUnsynced(
-      CfName,
-      rows.map(row => encodeKey(row.refreshId, tsToMicros(row.profileTimestamp), row.stepOrder) -> encodeValue(row))
+    withStore(spark)(
+      _.appendUnsynced(
+        CfName,
+        rows.map(row => encodeKey(row.refreshId, tsToMicros(row.profileTimestamp), row.stepOrder) -> encodeValue(row))
+      )
     )
   }
 
@@ -133,16 +135,14 @@ object RefreshProfileCatalog {
     * `(profile_timestamp, refresh_id, step_order)` to match DuckDB's
     * `SELECT * FROM openivm_refresh_profile ORDER BY ...`.
     */
-  def scanAll(spark: SparkSession): Seq[RefreshProfileRow] = {
-    val db  = openDb(spark)
-    val it  = db.prefixScan(CfName, Array.emptyByteArray)
-    val out = scala.collection.mutable.ArrayBuffer.empty[RefreshProfileRow]
-    try {
-      while (it.hasNext) {
-        val (k, v)                                   = it.next()
+  def scanAll(spark: SparkSession): Seq[RefreshProfileRow] =
+    OpenIvmRocksDBRegistry
+      .read(spark, dbPath(spark), Set(CfName), cacheKey = None)(_.scan(CfName, Array.emptyByteArray))
+      .getOrElse(Vector.empty)
+      .map { case (k, v) =>
         val (tsMicros, refreshId, stepOrder)         = decodeKey(k)
         val (viewName, stepName, durationMs, detail) = decodeValue(v)
-        out += RefreshProfileRow(
+        RefreshProfileRow(
           refreshId = refreshId,
           viewName = viewName,
           profileTimestamp = microsToTs(tsMicros),
@@ -152,33 +152,24 @@ object RefreshProfileCatalog {
           detail = detail
         )
       }
-    } finally {
-      it match {
-        case c: AutoCloseable =>
-          try c.close()
-          catch { case _: Throwable => () }
-        case _ => ()
-      }
-    }
-    // Composite key encoding preserves the natural ordering of the BE-Long
-    // timestamp prefix, so the iterator already yields rows in
-    // (ts, refresh_id, step_order) order. Make the contract explicit with a
-    // defensive sort here — it is cheap (≤ thousands of rows in the bench).
-    out.sortBy(r => (r.profileTimestamp.getTime, r.refreshId, r.stepOrder)).toSeq
-  }
+      // Composite key encoding preserves the natural ordering of the BE-Long
+      // timestamp prefix, so the scan already yields rows in
+      // (ts, refresh_id, step_order) order. Make the contract explicit with a
+      // defensive sort here — it is cheap (≤ thousands of rows in the bench).
+      .sortBy(r => (r.profileTimestamp.getTime, r.refreshId, r.stepOrder))
 
   /** Test helper — purge every row in the column family. */
-  def removeAll(spark: SparkSession): Unit = {
-    val db = openDb(spark)
-    db.withBatch { batch =>
-      OpenIvmRocksDBBatchOps.deleteRange(
-        db,
-        batch,
-        CfName,
-        Array.emptyByteArray,
-        Array.fill(128)(0xff.toByte)
-      )
+  def removeAll(spark: SparkSession): Unit =
+    withStore(spark) { db =>
+      db.withBatch { batch =>
+        OpenIvmRocksDBBatchOps.deleteRange(
+          db,
+          batch,
+          CfName,
+          Array.emptyByteArray,
+          Array.fill(128)(0xff.toByte)
+        )
+      }
+      ()
     }
-    ()
-  }
 }

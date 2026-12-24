@@ -3,7 +3,15 @@ package org.openivm.spark.common.rocksdb
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
-import org.openivm.spark.common.{DeltaSourcePolicy, MvCatalog, MvMetadata, OpenIvmStatePaths, RocksDbMvCatalogBackend}
+import org.openivm.spark.common.{
+  DeltaSourcePolicy,
+  FeatureGate,
+  MvCatalog,
+  OpenIvmStatePaths,
+  RefreshProfileCatalog,
+  RefreshSqlLogCatalog,
+  RocksDbMvCatalogBackend
+}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import java.lang.management.ManagementFactory
@@ -14,10 +22,26 @@ import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
 
 /** The second application of [[StateIsolationCreateSpec]], over the same warehouse and state root. It creates `views`
-  * views over its own source, refreshes them until `creator-stop` appears, then creates one more. It records every
-  * statement that failed and every view of the first application whose store it keeps open.
+  * views over its own source, refreshes them until `creator-stop` appears, then creates one more, profiling and
+  * logging every statement. It records every statement that failed and every store it keeps open of the first
+  * application's views or of the shared refresh logs.
   */
 private[rocksdb] object StateIsolationCreator {
+
+  /** Each view `include` accepts, and each shared refresh log, whose store this JVM keeps open. */
+  def held(spark: SparkSession, include: String => Boolean): Seq[String] = {
+    val views = MvCatalog.list(spark).filter(meta => include(meta.name.table)).map { meta =>
+      meta.name.table -> OpenIvmStatePaths.perMvDbPath(spark, RocksDbMvCatalogBackend.serializeName(meta.name))
+    }
+    val logs = Seq(
+      "refresh_profile" -> RefreshProfileCatalog.dbPath(spark),
+      "refresh_sql_log" -> RefreshSqlLogCatalog.dbPath(spark)
+    )
+    (views ++ logs).collect {
+      case (name, store) if OpenIvmRocksDBRegistry.liveHandleForTesting(store).isDefined => name
+    }
+  }
+
   def main(args: Array[String]): Unit = {
     val Array(root, views) = args
     val spark = SparkSession
@@ -35,6 +59,8 @@ private[rocksdb] object StateIsolationCreator {
       .config("spark.sql.ansi.enabled", "false")
       .config("spark.openivm.enabled", "true")
       .config("spark.openivm.changeFeed.mode", "cdf")
+      .config(FeatureGate.ProfileRefreshKey, "true")
+      .config(FeatureGate.QueryLogEnabledKey, "true")
       .getOrCreate()
     val failures = Seq.newBuilder[String]
     def run(statement: String): Unit =
@@ -62,14 +88,7 @@ private[rocksdb] object StateIsolationCreator {
           failures += s"$view differs from its query"
       }
     } finally {
-      val held = MvCatalog
-        .list(spark)
-        .filterNot(_.name.table.startsWith("sic_b_"))
-        .filter { meta =>
-          val store = OpenIvmStatePaths.perMvDbPath(spark, RocksDbMvCatalogBackend.serializeName(meta.name))
-          OpenIvmRocksDBRegistry.liveHandleForTesting(store).isDefined
-        }
-        .map(_.name.table)
+      val held    = StateIsolationCreator.held(spark, !_.startsWith("sic_b_"))
       val outcome = Seq(s"rounds=$rounds", s"held=${held.mkString(",")}") ++ failures.result().map("failure=" + _)
       Files.write(Paths.get(root, "creator-outcome"), outcome.mkString("\n").getBytes(UTF_8))
       spark.stop()
@@ -80,10 +99,15 @@ private[rocksdb] object StateIsolationCreator {
 /** Two applications share one warehouse and state root without `spark.openivm.rocksdb.multiProcess`, as parallel dbt
   * projects do. In CDF mode every CREATE lists all views to decide whether each input is a view's table, while each
   * application keeps its own views' stores open. Listing them must neither take nor keep the other application's.
+  * Both applications profile and log every statement into the same refresh logs, which neither may keep either.
   */
 class StateIsolationCreateSpec extends IvmParitySpecBase("state-isolation-create") with CdfMode {
 
-  override protected def extraSparkConf: Map[String, String] = Map("spark.sql.ansi.enabled" -> "false")
+  override protected def extraSparkConf: Map[String, String] = Map(
+    "spark.sql.ansi.enabled"       -> "false",
+    FeatureGate.ProfileRefreshKey  -> "true",
+    FeatureGate.QueryLogEnabledKey -> "true"
+  )
 
   private val query = "SELECT id, SUM(v) AS s FROM sic_a_src GROUP BY id"
 
@@ -100,14 +124,8 @@ class StateIsolationCreateSpec extends IvmParitySpecBase("state-isolation-create
 
   private def tail(log: Path): String = Files.readAllLines(log).asScala.takeRight(40).mkString("\n")
 
-  /** The second application's views whose stores this application keeps open. */
-  private def held(views: Seq[MvMetadata]): Seq[String] =
-    views
-      .filter { meta =>
-        val store = OpenIvmStatePaths.perMvDbPath(spark, RocksDbMvCatalogBackend.serializeName(meta.name))
-        OpenIvmRocksDBRegistry.liveHandleForTesting(store).isDefined
-      }
-      .map(_.name.table)
+  /** The second application's views, and the shared refresh logs, whose stores this application keeps open. */
+  private def held(): Seq[String] = StateIsolationCreator.held(spark, _.startsWith("sic_b_"))
 
   it("creates and refreshes views while another application creates and refreshes its own over the same root") {
     sql("CREATE TABLE sic_a_src (id INT, v INT) USING DELTA")
@@ -124,12 +142,20 @@ class StateIsolationCreateSpec extends IvmParitySpecBase("state-isolation-create
       val others = MvCatalog.list(spark).filter(_.name.table.startsWith("sic_b_"))
       others.map(_.name.table) should contain allOf ("sic_b_mv_1", "sic_b_mv_2", "sic_b_mv_3")
 
-      (1 to 3).foreach { round =>
+      // VERIFY reads the shared refresh profile, which the other application keeps writing.
+      val verified = (1 to 3).map { round =>
         sql(s"CREATE MATERIALIZED VIEW sic_a_mv_$round AS $query")
         sql(s"INSERT INTO sic_a_src VALUES ($round, $round)")
         (0 to round).foreach(i => refreshMv(s"sic_a_mv_$i"))
-        held(others) shouldBe empty
+        held() shouldBe empty
+        sql(s"VERIFY MATERIALIZED VIEW sic_a_mv_$round").head().getAs[String]("status")
       }
+      // A profile write that meets another application's is dropped with a warning, never failing the command.
+      verified should not contain "FAIL"
+      verified should contain("PASS")
+      val profiled = RefreshProfileCatalog.scanAll(spark).map(_.viewName)
+      profiled.exists(_.contains("sic_a_mv_")) shouldBe true
+      profiled.exists(_.contains("sic_b_mv_")) shouldBe true
       // The managed-input check CREATE makes, and the read of another view's definition STRICT makes. The second
       // application's views are not in this application's session catalog, so the backend reads them by name.
       val source = DeltaLog.forTable(spark, TableIdentifier("sic_a_src", Some("default")))
@@ -137,7 +163,7 @@ class StateIsolationCreateSpec extends IvmParitySpecBase("state-isolation-create
       others.foreach { meta =>
         RocksDbMvCatalogBackend.lookupPublished(spark, meta.name).map(_.querySql) shouldBe Some(meta.querySql)
       }
-      held(others) shouldBe empty
+      held() shouldBe empty
     } finally Files.write(Paths.get(warehouseDir, "creator-stop"), Array.emptyByteArray)
 
     try {
