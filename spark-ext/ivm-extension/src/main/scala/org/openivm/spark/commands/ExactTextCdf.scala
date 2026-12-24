@@ -18,9 +18,11 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 import org.apache.spark.sql.functions.{col, count, lit}
 import org.apache.spark.sql.types.StringType
 import org.openivm.spark.common._
-import org.openivm.spark.compiler.SparkExpressionPrepass
+import org.openivm.spark.compiler.{SparkExpressionPrepass, SparkTimeTravelSql}
 
 import java.util.concurrent.ConcurrentHashMap
+
+import scala.util.control.NonFatal
 
 /** STRING inputs must stay in Catalyst until the projection, key or extremum has been evaluated. */
 private[commands] object ExactTextCdf {
@@ -117,10 +119,42 @@ private[commands] object ExactTextCdf {
         s"$view cannot refresh incrementally: ${changed.getMessage}, so no change can be applied to them, and " +
           "INCREMENTAL STRICT never recomputes a view. Let a refresh recompute it with ALTER MATERIALIZED VIEW " +
           s"$view SET REFRESH POLICY AUTO, recompute it once in place with ALTER MATERIALIZED VIEW $view SET " +
-          s"REFRESH POLICY FULL, then ALTER MATERIALIZED VIEW $view SET REFRESH POLICY INCREMENTAL STRICT, or DROP " +
-          s"MATERIALIZED VIEW $view and CREATE it again. No source cursor or target rows were advanced."
+          s"REFRESH POLICY FULL, then ALTER MATERIALIZED VIEW $view SET REFRESH POLICY INCREMENTAL STRICT, rebuild " +
+          s"it with CREATE OR REPLACE MATERIALIZED VIEW and the same definition, or DROP MATERIALIZED VIEW $view and " +
+          "CREATE it again. No source cursor or target rows were advanced."
       )
   }
+
+  /** Whether the rows `meta` stores are not the rows its definition gives at the input versions its last refresh
+    * recorded (#363). This is the proof the view's next refresh makes first, made without collecting a change or
+    * writing anything, so that a same-SQL CREATE OR REPLACE, as dbt's --full-refresh issues, rebuilds such a view.
+    * A passing proof is remembered for that refresh. False wherever the refresh would not make the proof or it cannot
+    * be made here: the next refresh decides those views itself.
+    */
+  def storedRowsChanged(spark: SparkSession, meta: MvMetadata): Boolean =
+    ChangePropagationFactory.forSession(spark).mode == ChangeFeedMode.Cdf && meta.lastVersion >= 0L &&
+      meta.refreshPolicy != RefreshPolicy.Full && meta.timeTravelPins.isEmpty &&
+      !meta.properties.contains(ClockedCdf.Property) && !meta.properties.contains(DeltaSourcePolicy.Property) &&
+      !SparkTimeTravelSql.hasSnapshotPin(meta.querySql) &&
+      (try {
+        val query = spark.sql(meta.querySql).queryExecution.analyzed
+        (applies(meta, query) || window(meta, query)) && {
+          val schemas  = MvCommandHelper.collectSourceSchemas(query)._2
+          val captured = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, query)
+          // The cursor a refresh starts from: the later of the recorded watermark and its receipt.
+          val receipts = CdfWatermarkCatalog.getAll(spark, MvCommandHelper.metaName(meta.name), meta.sourceTables)
+          val versions = meta.sourceTables.map { source =>
+            val saved = meta.changeWatermarks.get(source).collect { case ChangeWatermark.DeltaVersion(v) => v }
+            source -> (receipts.get(source).toSeq ++ saved).max
+          }.toMap
+          val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
+          new Cut(meta, captured).verify(spark, query, MvStateLag.readVersion(meta, head), versions)
+          false
+        }
+      } catch {
+        case _: StoredRowsChanged => true
+        case NonFatal(_)          => false
+      })
 
   private def record(key: Key): Unit = {
     if (verified.size() >= 4096) verified.clear()

@@ -3,16 +3,18 @@ package org.openivm.spark.commands
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.delta.DeltaLog
-import org.openivm.spark.common.{FeatureGate, MvCatalog}
+import org.openivm.spark.common.{FeatureGate, MvCatalog, MvMetadata}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** A view a STRING input feeds proves, on its first refresh in a session, that the rows it stores are the rows its
   * definition gives at the cut its last refresh recorded. Rows an earlier build left, such as DECIMAL sums it rounded
   * to 6 places (#345), fail that proof: AUTO and INCREMENTAL recompute the view once and maintain it from then on, and
-  * INCREMENTAL STRICT refuses before any write and names remedies that work (#363). A Delta subscription rebuilds
-  * such rows under AUTO and refuses them otherwise, as rows it cannot prove. Rows the compiler types differently from
-  * Spark, as a DECIMAL product with a constant (#353), fail the proof again on each first refresh of a new session:
-  * AUTO recomputes them then, not on every refresh, and INCREMENTAL STRICT refuses.
+  * INCREMENTAL STRICT refuses before any write and names remedies that work (#363). A same-SQL CREATE OR REPLACE,
+  * as dbt's --full-refresh issues, makes the same proof without writing: it rebuilds such a view under every policy
+  * and keeps one whose rows hold. A Delta subscription rebuilds such rows under AUTO and refuses them otherwise, as
+  * rows it cannot prove. Rows the compiler types differently from Spark, as a DECIMAL product with a constant (#353),
+  * fail the proof again on each first refresh of a new session: AUTO recomputes them then, not on every refresh, and
+  * INCREMENTAL STRICT refuses.
   */
 class StoredRowsChangedCdfSpec extends IvmParitySpecBase("stored-rows-changed") with CdfMode {
 
@@ -28,10 +30,10 @@ class StoredRowsChangedCdfSpec extends IvmParitySpecBase("stored-rows-changed") 
   private def meta(view: String)           = MvCatalog.lookup(spark, ident(view)).get
   private def backingVersion(view: String) = DeltaLog.forTable(spark, new Path(meta(view).location)).update().version
 
-  private def create(view: String, policy: String, query: String): Unit =
+  private def create(view: String, policy: String, query: String, orReplace: Boolean = false): Unit =
     sql(
-      s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
-        s"REFRESH POLICY $policy AS $query"
+      s"CREATE ${if (orReplace) "OR REPLACE " else ""}MATERIALIZED VIEW $view " +
+        s"TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') REFRESH POLICY $policy AS $query"
     )
 
   private def refresh(view: String): (String, String) = {
@@ -103,6 +105,7 @@ class StoredRowsChangedCdfSpec extends IvmParitySpecBase("stored-rows-changed") 
         refused.getMessage should include("historical CDF text cut")
         refused.getMessage should include("SET REFRESH POLICY AUTO")
         refused.getMessage should include("SET REFRESH POLICY FULL")
+        refused.getMessage should include("CREATE OR REPLACE MATERIALIZED VIEW")
         refused.getMessage should include("DROP MATERIALIZED VIEW")
         (backingVersion(view), meta(view)) shouldBe before
       }
@@ -118,6 +121,39 @@ class StoredRowsChangedCdfSpec extends IvmParitySpecBase("stored-rows-changed") 
     sql(s"INSERT INTO $src VALUES (6, 'a', 0.5555555555)")
     Seq(inPlace, auto).foreach { view =>
       withClue(s"$view after the recompute: ") {
+        refresh(view)._1 shouldBe "incremental_executed"
+        assertMvCorrect(view, sums(src))
+      }
+    }
+  }
+
+  it("rebuilds on a same-SQL CREATE OR REPLACE a view whose stored rows changed, and keeps one whose rows hold") {
+    val src     = "srcr_src"
+    val changed = Seq("srcr_auto" -> "AUTO", "srcr_strict" -> "INCREMENTAL STRICT")
+    val current = "srcr_current" -> "INCREMENTAL STRICT"
+    val views   = changed :+ current
+    seed(src)
+    views.foreach { case (view, policy) => create(view, policy, sums(src)) }
+    sql(s"INSERT INTO $src VALUES (4, 'a', 0.3333333333)")
+    views.foreach { case (view, _) => refresh(view)._1 shouldBe "incremental_executed" }
+    changed.foreach { case (view, _) => roundedByEarlierBuild(view, sums(src)) }
+    // The proof checks the cut the last refresh recorded, whatever the sources hold since.
+    sql(s"INSERT INTO $src VALUES (5, 'b', 0.0000004444)")
+    val created = views.map { case (view, _) => view -> meta(view).properties(MvMetadata.CreateRefreshIdKey) }.toMap
+
+    // dbt's --full-refresh restates the same definition.
+    views.foreach { case (view, policy) => create(view, policy, sums(src), orReplace = true) }
+    changed.foreach { case (view, _) =>
+      withClue(s"$view: ") {
+        meta(view).properties(MvMetadata.CreateRefreshIdKey) should not be created(view)
+        assertMvCorrect(view, sums(src))
+      }
+    }
+    meta(current._1).properties(MvMetadata.CreateRefreshIdKey) shouldBe created(current._1)
+
+    sql(s"INSERT INTO $src VALUES (6, 'a', 0.5555555555)")
+    views.foreach { case (view, _) =>
+      withClue(s"$view after the replacement: ") {
         refresh(view)._1 shouldBe "incremental_executed"
         assertMvCorrect(view, sums(src))
       }
