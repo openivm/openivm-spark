@@ -24,6 +24,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   Add,
   Alias,
   Attribute,
+  AttributeReference,
   BinaryComparison,
   CaseWhen,
   Cast,
@@ -89,6 +90,8 @@ import org.apache.spark.sql.catalyst.analysis.{UnresolvedHaving, UnresolvedRelat
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.types.{
   ArrayType,
+  BooleanType,
+  ByteType,
   DataType,
   CalendarIntervalType,
   DateType,
@@ -96,9 +99,11 @@ import org.apache.spark.sql.types.{
   Decimal,
   DecimalType,
   DoubleType,
+  FloatType,
   IntegerType,
   LongType,
   NullType,
+  ShortType,
   StringType,
   StructField,
   StructType,
@@ -142,6 +147,13 @@ private[spark] object SparkExpressionPrepass {
       averages: Map[(Int, Int), DecimalType],
       aggregates: Map[(Int, Int), DecimalType]
   )
+
+  /** A cast Spark's analysis adds to or from a string, for the operand it converts: written out around the operand,
+    * innermost type first, or, for a constant, as the value Spark computes for it.
+    */
+  private final case class ImplicitCast(types: Seq[String], value: Option[String]) {
+    def render(operand: String): String = types.foldLeft(operand)((text, dataType) => s"CAST($text AS $dataType)")
+  }
 
   private val resultTypes: Map[String, ResultType] = Map(
     "regexp_replace"  -> Text,
@@ -1717,20 +1729,60 @@ private[spark] object SparkExpressionPrepass {
       }
     }
     val leafEdits = (replacements ++ structuralEdits ++ generators).toMap
-    val edits     = (leafEdits.keySet ++ lateralGenerators.keySet).toSeq.sortBy(span => (span.start, -span.end))
-    def renderFragment(fragment: Span): String = {
-      var cursor = fragment.start
-      var owner  = Option.empty[LateralEdit]
-      val output = new StringBuilder
-      edits.iterator.filter(span => span.start >= fragment.start && span.end <= fragment.end).foreach { span =>
-        if (!owner.exists(edit => span.start >= edit.input.start && span.end <= edit.input.end)) {
-          if (span.start < cursor) throw new IllegalArgumentException("Overlapping Spark expression spans")
-          output ++= sql.substring(cursor, span.start)
-          owner = lateralGenerators.get(span)
-          output ++= owner.map(edit => edit.render(renderFragment(edit.input))).getOrElse(leafEdits(span))
-          cursor = span.end
+    // Spark converts a string compared, computed or combined with another type, and a value passed where a string is
+    // expected, through casts its analysis adds. The native compiler binds the definition by its own rules: it rejects
+    // most of these mixes and converts the others its own way, parsing a constant itself. So each cast Spark adds to
+    // or from a string reaches it written out at the type Spark gives it, around the edits in its operand, and a
+    // constant operand as the value Spark computes for it. A marker keeps its Spark SQL, which Spark casts itself.
+    val castEdits: Map[Span, String => String] = {
+      def overlaps(left: Span, right: Span): Boolean = left.start < right.end && right.start < left.end
+      def inside(span: Span, outer: Span): Boolean   = span.start >= outer.start && span.end <= outer.end
+      analyzedPlan
+        .flatMap(plan => scala.util.Try(implicitStringCasts(sql, parsed, plan, caseSensitive)).toOption)
+        .getOrElse(Map.empty[Span, ImplicitCast])
+        .flatMap { case (span, cast) =>
+          val held = leafEdits.keys.filter(overlaps(_, span)).toSeq
+          val placed = held.forall(inside(_, span)) &&
+            lateralGenerators.values.forall(edit => !overlaps(edit.span, span) || inside(span, edit.input))
+          if (!placed) None
+          else
+            cast.value
+              .filter(_ => held.isEmpty)
+              .map(value => span -> ((_: String) => value))
+              .orElse(if (cast.types.nonEmpty) Some(span -> ((operand: String) => cast.render(operand))) else None)
         }
-      }
+    }
+    val edits =
+      (leafEdits.keySet ++ lateralGenerators.keySet ++ castEdits.keySet).toSeq.sortBy(span => (span.start, -span.end))
+    // A cast's operand is rendered at the cast's own span, with the edits it holds.
+    def renderFragment(fragment: Span, operand: Boolean = false): String = {
+      var cursor = fragment.start
+      var owner  = Option.empty[Span]
+      val output = new StringBuilder
+      edits.iterator
+        .filter(span => span.start >= fragment.start && span.end <= fragment.end)
+        .filterNot(span => operand && span == fragment && !leafEdits.contains(span))
+        .foreach { span =>
+          if (!owner.exists(held => span.start >= held.start && span.end <= held.end)) {
+            if (span.start < cursor) throw new IllegalArgumentException("Overlapping Spark expression spans")
+            output ++= sql.substring(cursor, span.start)
+            castEdits.get(span).filterNot(_ => operand && span == fragment) match {
+              case Some(cast) =>
+                output ++= cast(renderFragment(span, operand = true))
+                owner = Some(span)
+              case None =>
+                lateralGenerators.get(span) match {
+                  case Some(edit) =>
+                    output ++= edit.render(renderFragment(edit.input))
+                    owner = Some(edit.input)
+                  case None =>
+                    output ++= leafEdits(span)
+                    owner = None
+                }
+            }
+            cursor = span.end
+          }
+        }
       output ++= sql.substring(cursor, fragment.end)
       output.toString
     }
@@ -2030,5 +2082,178 @@ private[spark] object SparkExpressionPrepass {
       .toOption
       .collect { case Project(Seq(alias: Alias), _) => alias.child }
       .filter(b => b.resolved && b.deterministic && b.foldable && !readsQueryTime(b))
+  }
+
+  /** The names a cast can be written with: `CAST`, `TRY_CAST` and `::` parse to a cast, the others call one. */
+  private val castFunctions =
+    Set("boolean", "tinyint", "smallint", "int", "bigint", "float", "double", "decimal", "date", "timestamp", "string")
+
+  /** A type a string converts to or from, spelled as the native compiler and Spark both read it. */
+  private def castTypeSql(dataType: DataType): Option[String] = dataType match {
+    case StringType           => Some("STRING")
+    case BooleanType          => Some("BOOLEAN")
+    case ByteType             => Some("TINYINT")
+    case ShortType            => Some("SMALLINT")
+    case IntegerType          => Some("INTEGER")
+    case LongType             => Some("BIGINT")
+    case FloatType            => Some("FLOAT")
+    case DoubleType           => Some("DOUBLE")
+    case decimal: DecimalType => Some(s"DECIMAL(${decimal.precision},${decimal.scale})")
+    case DateType             => Some("DATE")
+    case TimestampType        => Some("TIMESTAMP")
+    case _                    => None
+  }
+
+  /** A constant of `dataType` as the native compiler and Spark both read it, without the native compiler parsing a
+    * string. A timestamp stays a cast: Spark reads it in the session's time zone.
+    */
+  private def castValueSql(value: Any, dataType: DataType): Option[String] = (value, dataType) match {
+    case (null, _)                      => castTypeSql(dataType).map(name => s"CAST(NULL AS $name)")
+    case (text: UTF8String, StringType) => Some("'" + text.toString.replace("\\", "\\\\").replace("'", "''") + "'")
+    case (flag: Boolean, BooleanType)   => Some(if (flag) "TRUE" else "FALSE")
+    case (number: Byte, ByteType)       => Some(s"CAST($number AS TINYINT)")
+    case (number: Short, ShortType)     => Some(s"CAST($number AS SMALLINT)")
+    case (number: Int, IntegerType)     => Some(s"CAST($number AS INTEGER)")
+    case (number: Long, LongType)       => Some(s"CAST($number AS BIGINT)")
+    case (number: Float, FloatType) if !number.isNaN && !number.isInfinite =>
+      Some(s"CAST('$number' AS FLOAT)")
+    case (number: Double, DoubleType) if !number.isNaN && !number.isInfinite =>
+      Some(s"CAST('$number' AS DOUBLE)")
+    case (number: Decimal, decimal: DecimalType) =>
+      Some(s"CAST('${number.toJavaBigDecimal.toPlainString}' AS DECIMAL(${decimal.precision},${decimal.scale}))")
+    case (days: Int, DateType) =>
+      Some(LocalDate.ofEpochDay(days.toLong)).filter(date => date.getYear >= 1 && date.getYear <= 9999).map { date =>
+        s"DATE '$date'"
+      }
+    case _ => None
+  }
+
+  /** The casts Spark's analysis adds to or from a string in `sql`, by the span of the operand each converts.
+    *
+    * The analyzer gives a cast it adds the source span of the expression it adds it to, and a column it resolves the
+    * span of wherever it first resolved that column, so a cast is found by its place in that expression: the written
+    * operand there that is the same column, or has the converted operand's own span. Spark 4 shares an operand some
+    * expressions repeat, such as BETWEEN's, as a common expression, which is found as the expression it shares. A
+    * cast that no single written operand matches is left out.
+    */
+  private def implicitStringCasts(
+      sql: String,
+      parsed: LogicalPlan,
+      analyzed: LogicalPlan,
+      caseSensitive: Boolean
+  ): Map[Span, ImplicitCast] = {
+    def location(expr: Expression): Option[(Int, Int)] =
+      for (start <- expr.origin.startIndex; stop <- expr.origin.stopIndex) yield (start, stop)
+    def same(left: String, right: String): Boolean = if (caseSensitive) left == right else left.equalsIgnoreCase(right)
+
+    val written      = mutable.Map.empty[(Int, Int), mutable.ArrayBuffer[Expression]]
+    val writtenPlans = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
+    def indexExpression(expr: Expression): Unit = {
+      location(expr).foreach(at => written.getOrElseUpdate(at, mutable.ArrayBuffer.empty) += expr)
+      expr match {
+        case subquery: SubqueryExpression => indexPlan(subquery.plan)
+        case _                            =>
+      }
+      expr.children.foreach(indexExpression)
+    }
+    def indexPlan(plan: LogicalPlan): Unit =
+      if (!writtenPlans.containsKey(plan)) {
+        writtenPlans.put(plan, java.lang.Boolean.TRUE)
+        plan.expressions.foreach(indexExpression)
+        plan.children.foreach(indexPlan)
+        plan.innerChildren.collect { case child: LogicalPlan => child }.foreach(indexPlan)
+      }
+    indexPlan(parsed)
+
+    def explicit(cast: Cast): Boolean = location(cast).exists(at =>
+      written
+        .get(at)
+        .exists(_.exists {
+          case _: Cast => true
+          case function: UnresolvedFunction =>
+            function.nameParts.size == 1 && castFunctions.contains(function.nameParts.head.toLowerCase(Locale.ROOT))
+          case _ => false
+        })
+    )
+    def implicitChain(expr: Expression): List[Cast] = expr match {
+      case cast: Cast if cast.resolved && !explicit(cast) => cast :: implicitChain(cast.child)
+      case _                                              => Nil
+    }
+    def converts(cast: Cast): Boolean = {
+      val from = cast.child.dataType
+      castTypeSql(from).isDefined && castTypeSql(cast.dataType).isDefined &&
+      (from == StringType) != (cast.dataType == StringType)
+    }
+
+    val shared = mutable.Map.empty[Any, Expression]
+    def operand(expr: Expression): Expression =
+      if (expr.getClass.getSimpleName == "CommonExpressionRef") shared.getOrElse(expr.productElement(0), expr) else expr
+    def matches(writtenOperand: Expression, converted: Expression): Boolean = (writtenOperand, converted) match {
+      case (name: UnresolvedAttribute, attribute: AttributeReference) =>
+        val qualifier = name.nameParts.init
+        same(name.nameParts.last, attribute.name) && qualifier.size <= attribute.qualifier.size &&
+        qualifier.zip(attribute.qualifier.takeRight(qualifier.size)).forall { case (l, r) => same(l, r) }
+      case (_, _: AttributeReference) => false
+      case _ => location(converted).isDefined && location(writtenOperand) == location(converted)
+    }
+
+    val casts     = mutable.Map.empty[Span, ImplicitCast]
+    val conflicts = mutable.Set.empty[Span]
+    def record(parent: Expression, index: Int, chain: List[Cast]): Unit = {
+      // A view's definition is not the text being compiled.
+      if (parent.origin.objectType.exists(_.nonEmpty)) return
+      val converted = operand(chain.last.child)
+      val candidates =
+        location(parent).toSeq.flatMap(at => written.getOrElse(at, mutable.ArrayBuffer.empty[Expression]))
+      val positional = candidates.flatMap(_.children.lift(index)).filter(matches(_, converted))
+      val found =
+        if (positional.nonEmpty) positional else candidates.flatMap(_.children).filter(matches(_, converted))
+      found.map(expressionSpan(sql, _)).distinct match {
+        case Seq(span) if !conflicts(span) =>
+          val outer = chain.head
+          val value =
+            if (outer.foldable && outer.deterministic && !readsQueryTime(outer))
+              scala.util.Try(outer.eval()).toOption.flatMap(castValueSql(_, outer.dataType))
+            else None
+          val types = chain.reverse.map(cast => castTypeSql(cast.dataType))
+          val cast  = ImplicitCast(if (types.forall(_.isDefined)) types.flatten else Nil, value)
+          casts.get(span) match {
+            case Some(existing) if existing != cast =>
+              casts.remove(span)
+              conflicts += span
+            case _ if cast.types.nonEmpty || cast.value.nonEmpty => casts.update(span, cast)
+            case _                                               =>
+          }
+        case _ =>
+      }
+    }
+
+    val analyzedPlans = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
+    def visitExpression(expr: Expression): Unit = implicitChain(expr) match {
+      case Nil =>
+        expr match {
+          case subquery: SubqueryExpression => visitPlan(subquery.plan)
+          case _                            =>
+        }
+        if (expr.getClass.getSimpleName == "With")
+          expr.children.drop(1).filter(_.getClass.getSimpleName == "CommonExpressionDef").foreach { definition =>
+            shared.update(definition.productElement(1), definition.children.head)
+          }
+        expr.children.zipWithIndex.foreach { case (child, index) =>
+          val chain = implicitChain(child)
+          if (chain.exists(converts)) scala.util.Try(record(expr, index, chain)).getOrElse(())
+          visitExpression(chain.lastOption.fold(child)(_.child))
+        }
+      case chain => visitExpression(chain.last.child)
+    }
+    def visitPlan(plan: LogicalPlan): Unit =
+      if (!analyzedPlans.containsKey(plan)) {
+        analyzedPlans.put(plan, java.lang.Boolean.TRUE)
+        plan.expressions.foreach(visitExpression)
+        plan.children.foreach(visitPlan)
+        plan.innerChildren.collect { case child: LogicalPlan => child }.foreach(visitPlan)
+      }
+    visitPlan(analyzed)
+    casts.toMap
   }
 }

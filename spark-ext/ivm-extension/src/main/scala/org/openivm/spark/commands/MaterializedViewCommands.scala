@@ -3949,11 +3949,15 @@ private[commands] object MvCommandHelper {
               nullable = true
             )()
         }
+        // The view reads a grouping column the query selects from the backing table, so it names the column
+        // without the qualifier of the source it came from.
+        val selected = agg.aggregateExpressions.collect { case column: AttributeReference => column.exprId }.toSet
         // Spark prints a negated DECIMAL literal as a negative literal, which Spark 4.1 does not round past 34 digits
         // as it rounds the negation (#350). A cast to its own type keeps the negation when the view parses it back.
         rewritten.transformUp {
           case minus: UnaryMinus if minus.child.isInstanceOf[Literal] && minus.dataType.isInstanceOf[DecimalType] =>
             minus.withNewChildren(Seq(Cast(minus.child, minus.child.dataType)))
+          case column: AttributeReference if selected.contains(column.exprId) => column.withQualifier(Nil)
         }.sql
       }
   }
