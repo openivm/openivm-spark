@@ -2659,6 +2659,18 @@ private[commands] object MvCommandHelper {
   private[commands] def requireAcknowledgedUpstream(spark: SparkSession, viewMeta: String, upstream: MvMetadata): Unit =
     if (!CommandConcurrencyInjection.legacyUpstreamReads)
       MvStateLag.unacknowledged(spark, upstream).foreach { live =>
+        RefreshPolicyTransition.wedgedPin(spark, upstream).foreach { version =>
+          throw new AnalysisException(
+            "_LEGACY_ERROR_TEMP_2273",
+            Map(
+              "message" ->
+                (s"Materialized view '$viewMeta' cannot read upstream materialized view " +
+                  s"'${metaName(upstream.name)}': log cleanup or VACUUM removed version $version of its Delta table, " +
+                  "which its interrupted refresh policy change journaled, so that change cannot finish. DROP " +
+                  s"MATERIALIZED VIEW ${sqlIdent(upstream.name)}, which also drops '$viewMeta', and CREATE both again")
+            )
+          )
+        }
         throw new IllegalStateException(
           s"Upstream materialized view '${metaName(upstream.name)}' is at Delta version $live, which its recorded " +
             s"version ${upstream.lastVersion} does not acknowledge; refresh it before '$viewMeta'"
@@ -7518,15 +7530,15 @@ case class RefreshMaterializedViewCommand(
     meta.copy(lastVersion = current.version)
   }
 
-  private def unrestorableSwitch(version: Long): AnalysisException =
+  private def unrestorableSwitch(spark: SparkSession, meta: MvMetadata, version: Long): AnalysisException =
     new AnalysisException(
       "_LEGACY_ERROR_TEMP_2273",
       Map(
         "message" ->
           (s"Materialized view ${MvCommandHelper.sqlIdent(name)} cannot finish its interrupted refresh policy " +
             s"change: log cleanup or VACUUM removed version $version of its Delta table, which the change " +
-            "journaled, so neither its committed result nor its layout can be restored. DROP MATERIALIZED VIEW " +
-            s"${MvCommandHelper.sqlIdent(name)} and CREATE it again")
+            "journaled, so neither its committed result nor its layout can be restored. " +
+            RefreshPolicyTransition.wedgedRecovery(spark, MvCommandHelper.sqlIdent(name), meta))
       )
     )
 
@@ -7536,7 +7548,7 @@ case class RefreshMaterializedViewCommand(
     if (preVersionRaw.isEmpty && cascadePath.isEmpty) {
       meta.properties
         .get(RefreshPolicyTransition.ViewPinVersionKey)
-        .foreach(raw => throw unrestorableSwitch(raw.toLong))
+        .foreach(raw => throw unrestorableSwitch(spark, meta, raw.toLong))
       return meta
     }
     if (preVersionRaw.isEmpty || cascadePath.isEmpty)
@@ -7561,13 +7573,8 @@ case class RefreshMaterializedViewCommand(
     // changed the public view's filter or limit leaves no shape that fits the backing rows: its public view stays on
     // the journaled version, so readers fail rather than read rows of another layout, and every later refresh refuses
     // until DROP and CREATE, which the journal no longer blocks.
-    val current = DeltaTableVersion.latestOption(spark, meta.location).filter(_ != preVersion)
-    val restorable = current.isEmpty || scala.util
-      .Try {
-        val log = DeltaLog.forTable(spark, new Path(meta.location))
-        RefreshCommitEvidence.restorable(spark, log.getSnapshotAt(preVersion), log.update())
-      }
-      .getOrElse(false)
+    val current    = DeltaTableVersion.latestOption(spark, meta.location).filter(_ != preVersion)
+    val restorable = current.isEmpty || RefreshPolicyTransition.restorable(spark, meta.location, preVersion)
     if (!restorable && meta.properties.contains(RefreshPolicyTransition.ViewPinVersionKey)) {
       MvCatalog.upsert(
         spark,
@@ -7578,7 +7585,7 @@ case class RefreshMaterializedViewCommand(
           )
         )
       )
-      throw unrestorableSwitch(preVersion)
+      throw unrestorableSwitch(spark, meta, preVersion)
     }
     val viewPin = meta.properties.get(RefreshPolicyTransition.ViewPinVersionKey).map { raw =>
       val schema = spark.table(MvCommandHelper.sqlIdent(name)).schema
@@ -7909,7 +7916,11 @@ case class RefreshMaterializedViewCommand(
         )
       catch { case failure: IllegalStateException => throw RestoredGeneration.releasable(spark, name, failure) }
       if (!loadedMeta.properties.contains(DeltaSourcePolicy.Property)) DeltaInputPlan.validate(spark, approval, None)
-      val advanced = recoverInterruptedSourceVersionAdvance(spark, loadedMeta)
+      val advanced = {
+        val recovered = recoverInterruptedSourceVersionAdvance(spark, loadedMeta)
+        // A switch pins and journals the latest version of the view's table, which cleanup must not remove (#344).
+        if (policyChange.nonEmpty) RefreshPolicyTransition.anchor(spark, recovered) else recovered
+      }
       // A RESTORE is itself a target mutation. A clocked retry must check the actual collected
       // snapshots (including quiet and locked aliases) before it can undo an unpublished write, and
       // an intercept retry the staged changes it collected.
@@ -19227,9 +19238,11 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
       directDelta match {
         case Some(table) => qualified(table.deltaLog.dataPath) == registeredData
         case None =>
-          analyzed.exists { plan =>
-            plan.exists(_.isInstanceOf[View]) == meta.usesBackingDataTable &&
-            DeltaTableVersion.deltaLogFromPlan(plan).exists(log => qualified(log.dataPath) == registeredData)
+          analyzed match {
+            case Some(plan) =>
+              plan.exists(_.isInstanceOf[View]) == meta.usesBackingDataTable &&
+              DeltaTableVersion.deltaLogFromPlan(plan).exists(log => qualified(log.dataPath) == registeredData)
+            case None => pinnedWrapper(spark, name, meta)
           }
       }
     }
@@ -19266,6 +19279,28 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
       publicView.filter(MvProjectionSource.isProjection).flatMap(DeltaTableVersion.deltaLogFromPlan)
     )
   }
+
+  /** A refresh policy switch pins the public view to a version of its backing table
+    * ([[RefreshPolicyTransition.pinView]]). Once log cleanup removed that version nothing resolves the view, so its
+    * catalog entry proves it instead: a session-catalog view that reads this view's backing table as of the version
+    * the registration records as the pin, with that backing table registered at the registration's location.
+    */
+  private def pinnedWrapper(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Boolean =
+    meta.usesBackingDataTable && name.catalog.forall(_.equalsIgnoreCase("spark_catalog")) &&
+      meta.properties.get(RefreshPolicyTransition.ViewPinVersionKey).exists { pin =>
+        import MvCommandHelper._
+
+        val public  = MvCatalog.qualifiedName(spark, name).copy(catalog = None)
+        val backing = dataTableId(public)
+        scala.util
+          .Try {
+            val view = spark.sessionState.catalog.getTableMetadata(public)
+            view.tableType == CatalogTableType.VIEW &&
+            view.viewText.exists(_.contains(s"${sqlIdent(TableIdentifier(backing.table))} VERSION AS OF $pin")) &&
+            registrationResolvesTo(spark, backing, meta.location)
+          }
+          .getOrElse(false)
+      }
 
   /** Refuse to maintain a registration whose recorded Delta table ID is not the table at its location. OpenIVM state
     * restored from before a DROP and re-CREATE at the same path names such a generation, and maintaining it would
@@ -19699,6 +19734,13 @@ case class DropMaterializedViewCommand(
           targetRelation = Some(viewName)
         )
       )
+      // A journal whose version cleanup removed can never be recovered, and would refuse the identity below (#344).
+      if (retired.isEmpty)
+        initialMeta.foreach { meta =>
+          RefreshMutex.withLocks(mvLockKeys(spark, name, Some(meta)), admissionDeadline) {
+            StreamingDependencyWitness.dropLookup(spark, name).foreach(RefreshPolicyTransition.releaseJournal(spark, _))
+          }
+        }
       // With the dependency witness configured, a stopped DROP's retirement is proven only once no registration is
       // left, and the cascade plan below checks it.
       if (retired.isEmpty && StreamingDependencyWitness.configured(spark))

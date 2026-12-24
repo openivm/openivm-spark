@@ -179,7 +179,7 @@ private[spark] object RefreshStartHeads {
   /** Whether log cleanup can delete a log file `snapshot` is read from while a refresh writes its table: whether one
     * is older than the table's `delta.logRetentionDuration`, give or take a day.
     */
-  private def expiring(snapshot: Snapshot): Boolean = {
+  private[spark] def expiring(snapshot: Snapshot): Boolean = {
     val metadata = snapshot.metadata
     DeltaConfigs.ENABLE_EXPIRED_LOG_CLEANUP.fromMetaData(metadata) && {
       val segment   = snapshot.logSegment

@@ -51,8 +51,31 @@ private[spark] final class MaterializedCascadeSources(spark: SparkSession) {
       case e: AnalysisException
           if SparkCommandCompat.errorCondition(e).exists(Set("TABLE_OR_VIEW_NOT_FOUND", "SCHEMA_NOT_FOUND")) =>
         None
+      case e: AnalysisException => Some(wedged(source).getOrElse(throw e))
     }
   )
+
+  /** The public view of a HAVING or Top-K view whose stopped switch pinned a version that no RESTORE returns to
+    * resolves nothing, but it reads that view's backing table (#344). A source may name the view by the database a
+    * managed lakehouse reports for it, rather than the one its row was published in.
+    */
+  private def wedged(source: String): Option[Relation] =
+    scala.util
+      .Try {
+        val name = spark.sessionState.sqlParser.parseMultipartIdentifier(source) match {
+          case Seq(catalog, database, table) => TableIdentifier(table, Some(database), Some(catalog))
+          case Seq(database, table)          => TableIdentifier(table, Some(database))
+          case Seq(table)                    => TableIdentifier(table)
+        }
+        MvCatalog.lookupForRelation(spark, MvCatalog.publishedName(spark, name))
+      }
+      .toOption
+      .flatten
+      .filter(meta => meta.usesBackingDataTable && RefreshPolicyTransition.wedgedPin(spark, meta).nonEmpty)
+      .map { meta =>
+        val log = DeltaLog.forTable(spark, new Path(meta.location))
+        new Relation(Set(normalizeDeltaPath(log.dataPath)), Some(log.update()))
+      }
 
   private def ledger(source: String): Option[SourceLedgerEntry] =
     ledgers.getOrElseUpdate(source, StagingCatalog.ledger(spark, source))
