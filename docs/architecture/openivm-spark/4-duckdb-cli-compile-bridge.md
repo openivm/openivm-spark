@@ -343,6 +343,14 @@ Spark's arithmetic in parentheses, with each `DECIMAL` aggregate it takes cast
 to Spark's type for it and an `AVG` of a `DECIMAL` as `openivm_decimal_average`
 of the sum and count the program keeps.
 
+A `DECIMAL` sum or difference of aggregates that reads an `AVG` of a `DECIMAL`
+uses the same marker among the view's output rows (#375), so the average is
+Spark's own rather than OpenIVM's `DOUBLE` derivation. Under a `HAVING`,
+`ORDER BY` or `LIMIT` it stays native, so DuckDB still relates the clause to the
+column. Other sums and differences of aggregates stay native: refresh derives
+them from the aggregates the program keeps, and Spark rounds each of their
+steps.
+
 A negation of a `DECIMAL` wider than 34 digits follows the Spark line (#350):
 Spark 4.1 rounds it to 34 significant digits, while DuckDB negates exactly,
 folds a negated constant and moves a negation compared with a constant onto the

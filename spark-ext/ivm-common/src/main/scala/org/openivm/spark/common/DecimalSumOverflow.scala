@@ -5,7 +5,7 @@ import java.util.regex.{Matcher, Pattern}
 
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.{UnresolvedAttribute, UnresolvedFunction, UnresolvedRelation}
-import org.apache.spark.sql.catalyst.expressions.{Add, Alias, Expression, Literal}
+import org.apache.spark.sql.catalyst.expressions.{Add, Alias, Cast, Expression, Literal, ScalarSubquery}
 import org.apache.spark.sql.catalyst.parser.ParserInterface
 import org.apache.spark.sql.catalyst.plans.logical.{
   Assignment,
@@ -222,9 +222,9 @@ private[spark] object DecimalSumOverflow {
   /** The span of an assignment's value and its rewritten value, None when it stays as written. Fails the whole guard
     * (an outer None) when it cannot locate the text of the value or of an addition in it.
     *
-    * Each addition to a sum Spark would round becomes exact at the sum's scale, in any assignment and in any column a
-    * MERGE's source derives, and fails the write when it cannot be. An assignment of `sum` that adds to it, and an
-    * insert of it, also fail on an overflow.
+    * Each addition of a batch to a sum Spark would round becomes exact at the sum's scale, in any assignment and in
+    * any column a MERGE's source derives, and fails the write when it cannot be. Arithmetic between values stays as
+    * written. An assignment of `sum` that adds to it, and an insert of it, also fail on an overflow.
     */
   private def replacement(
       sql: String,
@@ -237,7 +237,17 @@ private[spark] object DecimalSumOverflow {
       case u: UnresolvedAttribute => u.nameParts.last.equalsIgnoreCase(column)
       case _                      => false
     }
-    def added(a: Add): Option[Sum] = sums.find(s => mentions(a.left, s.column) || mentions(a.right, s.column))
+    // An addition to a sum adds a batch to the stored value: `v.s + d.s` in a MERGE, `COALESCE(s, 0) + (SELECT ...)`
+    // in the scalar program. Arithmetic between values, such as a definition's SUM(a) + SUM(b), stays Spark's own,
+    // which rounds each step of it.
+    def added(a: Add): Option[Sum] = (read(a.left), read(a.right)) match {
+      case (Some(Stored(stored, column)), Some(Stored(changed, other)))
+          if stored != changed && column.equalsIgnoreCase(other) =>
+        sums.find(_.column.equalsIgnoreCase(column))
+      case (Some(Stored(_, column)), Some(Batch)) => sums.find(_.column.equalsIgnoreCase(column))
+      case (Some(Batch), Some(Stored(_, column))) => sums.find(_.column.equalsIgnoreCase(column))
+      case _                                      => None
+    }
     def exact(e: Expression): Boolean = e.exists {
       case a: Add => added(a).exists(lossy)
       case _      => false
@@ -319,6 +329,21 @@ private[spark] object DecimalSumOverflow {
   private def isZero(e: Expression): Boolean = e match {
     case Literal(value: Number, IntegerType | LongType) => value.longValue == 0L
     case _                                              => false
+  }
+
+  /** What an operand of an addition reads: a stored column with its qualifier, or the scalar program's batch. */
+  private sealed trait Read
+  private final case class Stored(qualifier: Seq[String], column: String) extends Read
+  private case object Batch                                               extends Read
+
+  /** The column or batch `e` reads, through `COALESCE(.., 0)` or a cast. */
+  private def read(e: Expression): Option[Read] = e match {
+    case u: UnresolvedAttribute =>
+      Some(Stored(u.nameParts.init.map(_.toLowerCase(Locale.ROOT)), u.nameParts.last))
+    case f: UnresolvedFunction if isCoalesce(f) => f.arguments.headOption.flatMap(read)
+    case c: Cast                                => read(c.child)
+    case _: ScalarSubquery                      => Some(Batch)
+    case _                                      => None
   }
 
   /** A zero a DECIMAL of scale `scale` compares with exactly. Spark 4 widens a DECIMAL beside an INT 0 to keep the
