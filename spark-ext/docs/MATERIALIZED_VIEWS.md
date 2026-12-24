@@ -1489,9 +1489,15 @@ view's filter or limit then keeps the public view on the journaled version, so
 readers fail instead of reading rows of another layout: once `VACUUM` removed
 that version's files, a read refuses with `[OPENIVM_PINNED_VERSION_REMOVED]`
 before it scans a file. Every later refresh of the view, or of a view that reads
-it, refuses with the same condition and names `DROP` and `CREATE`,
-since neither its committed result nor its layout can be restored. That
-`DROP` also drops the views that read it. `VACUUM` at its default retention keeps
+it, refuses with the same condition, since neither its committed result nor its
+layout can be restored. The refusals of the view's own reads and refreshes name
+`CREATE OR REPLACE`, which dbt's `--full-refresh` runs, only where it would
+accept the view. It refuses, for example, a view that another view or streaming
+table reads, or whose table locations a lakehouse manages. Otherwise they name
+`DROP` and `CREATE`, and that `DROP` also drops the views that read it. A refresh
+with `spark.openivm.refresh.strictRepair.enabled` refuses the same way: that
+setting repairs lost source history, not the view's own table. `VACUUM` at its
+default retention keeps
 the pinned files for seven days, so `OPTIMIZE` and `VACUUM` between refreshes
 leave a stopped switch readable, and the next refresh recovers it. `DROP` and
 `CREATE` rebuild such a
