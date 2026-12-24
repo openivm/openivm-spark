@@ -19,6 +19,7 @@ import org.openivm.spark.commands.ShowRefreshProfileCommand
 import org.openivm.spark.commands.ShowRefreshEligibilityCommand
 import org.openivm.spark.commands.ShowStreamingTablesCommand
 import org.openivm.spark.commands.StopStreamingTableCommand
+import org.openivm.spark.commands.VerifyMaterializedViewCommand
 import org.openivm.spark.commands.BeginOpenIvmInsightsRequestCommand
 import org.openivm.spark.commands.AnnotateOpenIvmMvQueryHashCommand
 import org.openivm.spark.commands.EndOpenIvmInsightsRequestCommand
@@ -166,6 +167,14 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
     val name     = toTableIdentifier(ctx.multipartIdentifier())
     val ifExists = ctx.IF() != null
     DropMaterializedViewCommand(name, ifExists)
+  }
+
+  override def visitVerifyMaterializedView(
+      ctx: IvmSqlBaseParser.VerifyMaterializedViewContext
+  ): AnyRef = {
+    val refreshId = Option(ctx.refreshId).map(token => StreamingQuerySql.parseStringLiteral(token.getText, sqlText))
+    if (refreshId.exists(_.trim.isEmpty)) parseError("AT REFRESH requires a refresh id")
+    VerifyMaterializedViewCommand(toTableIdentifier(ctx.multipartIdentifier()), refreshId)
   }
 
   override def visitShowOpenivmRefreshProfile(

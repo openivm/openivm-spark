@@ -1,0 +1,477 @@
+package org.openivm.spark.commands
+
+import java.io.File
+
+import scala.jdk.CollectionConverters._
+import scala.util.{Failure, Success, Try}
+import scala.util.control.NonFatal
+
+import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
+import org.apache.hadoop.fs.Path
+import org.apache.spark.sql.{AnalysisException, Column, DataFrame, Row, SparkSession}
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, RowOrdering}
+import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.execution.command.LeafRunnableCommand
+import org.apache.spark.sql.functions.{coalesce, col, least, lit, sum, when}
+import org.apache.spark.sql.types._
+import org.openivm.spark.common.{
+  CdfChangeAvailability,
+  DeltaTableVersion,
+  FeatureGate,
+  MvCatalog,
+  MvMetadata,
+  RefreshProfileCatalog
+}
+import org.openivm.spark.common.rocksdb.OpenIvmStateSync
+
+/** `VERIFY MATERIALIZED VIEW <name> [AT REFRESH '<refresh-id>']`: whether the rows one refresh of a materialized view
+  * committed equal its defining query evaluated at the source versions and statement clock that refresh recorded.
+  * It writes nothing. See docs/VERIFY_MATERIALIZED_VIEW.md.
+  */
+case class VerifyMaterializedViewCommand(name: TableIdentifier, refreshId: Option[String]) extends LeafRunnableCommand {
+  override val output: Seq[Attribute] = VerifyMaterializedView.schema
+
+  override def run(spark: SparkSession): Seq[Row] = Seq(VerifyMaterializedView.verify(spark, name, refreshId))
+}
+
+private[commands] object VerifyMaterializedView {
+  import RefreshEvidence.Unreplayable
+
+  val Pass        = "PASS"
+  val Fail        = "FAIL"
+  val Unavailable = "UNAVAILABLE"
+
+  val Exact    = "exact"
+  val TieAware = "tie_aware"
+
+  val EvidenceNotFound             = "REFRESH_EVIDENCE_NOT_FOUND"
+  val InputNotDelta                = "INPUT_NOT_DELTA"
+  val InputBindingLogical          = "INPUT_BINDING_LOGICAL"
+  val InputReplaced                = "INPUT_REPLACED"
+  val InputVersionUnavailable      = "INPUT_VERSION_UNAVAILABLE"
+  val InputFilesUnavailable        = "INPUT_FILES_UNAVAILABLE"
+  val TargetVersionUnavailable     = "TARGET_VERSION_UNAVAILABLE"
+  val TargetFilesUnavailable       = "TARGET_FILES_UNAVAILABLE"
+  val UncomparableColumnType       = "UNCOMPARABLE_COLUMN_TYPE"
+  val TieDependentShapeUnsupported = "TIE_DEPENDENT_SHAPE_UNSUPPORTED"
+  val ReplayRefused                = "REPLAY_REFUSED"
+  val SchemaMismatch               = "SCHEMA_MISMATCH"
+  val RowsDiffer                   = "ROWS_DIFFER"
+
+  private val Pinned = Set("exact", "consumed")
+  private val json   = new ObjectMapper()
+
+  def schema: Seq[Attribute] = Seq(
+    AttributeReference("status", StringType, nullable = false)(),
+    AttributeReference("target", StringType, nullable = false)(),
+    AttributeReference("target_table_id", StringType, nullable = true)(),
+    AttributeReference("refresh_id", StringType, nullable = true)(),
+    AttributeReference("target_version", LongType, nullable = true)(),
+    AttributeReference("source_versions", MapType(StringType, LongType, valueContainsNull = true), nullable = true)(),
+    AttributeReference("schema_equal", BooleanType, nullable = true)(),
+    AttributeReference("missing_rows", LongType, nullable = true)(),
+    AttributeReference("extra_rows", LongType, nullable = true)(),
+    AttributeReference("tie_handling", StringType, nullable = true)(),
+    AttributeReference("reason", StringType, nullable = true)(),
+    AttributeReference("message", StringType, nullable = true)()
+  )
+
+  private final case class Result(
+      status: String,
+      target: String,
+      targetTableId: Option[String] = None,
+      refreshId: Option[String] = None,
+      targetVersion: Option[Long] = None,
+      sourceVersions: Option[Map[String, Option[Long]]] = None,
+      schemaEqual: Option[Boolean] = None,
+      missing: Option[Long] = None,
+      extra: Option[Long] = None,
+      tieHandling: Option[String] = None,
+      reason: Option[String] = None,
+      message: Option[String] = None
+  ) {
+    def refused(code: String, why: String): Result =
+      copy(status = Unavailable, reason = Some(code), message = Some(why))
+
+    def failed(code: String, why: String): Result = copy(status = Fail, reason = Some(code), message = Some(why))
+
+    def row: Row = Row(
+      status,
+      target,
+      targetTableId.orNull,
+      refreshId.orNull,
+      targetVersion.map(Long.box).orNull,
+      sourceVersions.map(_.map { case (source, version) => source -> version.map(Long.box).orNull }).orNull,
+      schemaEqual.map(Boolean.box).orNull,
+      missing.map(Long.box).orNull,
+      extra.map(Long.box).orNull,
+      tieHandling.orNull,
+      reason.orNull,
+      message.orNull
+    )
+  }
+
+  def verify(spark: SparkSession, name: TableIdentifier, requested: Option[String]): Row = {
+    val target = MvCommandHelper.sqlIdent(name)
+    val meta = MvCatalog
+      .lookupReadOnly(spark, MvCatalog.publishedName(spark, name))
+      .getOrElse(throw new AnalysisException("TABLE_OR_VIEW_NOT_FOUND", Map("relationName" -> target)))
+    val result = select(spark, meta, target, requested) match {
+      case Left((code, why))       => Result(Unavailable, target, refreshId = requested).refused(code, why)
+      case Right((refreshId, row)) => check(spark, meta, target, refreshId, row)
+    }
+    result.row
+  }
+
+  /** The evidence of the requested refresh, or of the refresh that committed the view's current version. */
+  private def select(
+      spark: SparkSession,
+      meta: MvMetadata,
+      target: String,
+      requested: Option[String]
+  ): Either[(String, String), (String, JsonNode)] = {
+    val recorded = evidence(spark, MvCommandHelper.metaName(meta.name))
+    requested match {
+      case Some(id) =>
+        recorded.filter(_._1 == id) match {
+          case Seq(only) => Right(only)
+          case Seq()     => Left(EvidenceNotFound -> s"Refresh $id of $target recorded no refresh evidence")
+          case _         => Left(Unreplayable.EvidenceUnsupported -> s"Refresh $id of $target has duplicate evidence")
+        }
+      case None =>
+        def wroteCurrentVersion(row: JsonNode): Boolean =
+          row.path("mv_version").asLong(-1L) == meta.lastVersion && text(row, "mv_path").contains(meta.location)
+        recorded.lastOption match {
+          case Some(latest @ (_, row)) if wroteCurrentVersion(row) => Right(latest)
+          case Some((id, _)) =>
+            Left(
+              EvidenceNotFound -> (s"The refresh that committed version ${meta.lastVersion} of $target recorded no " +
+                s"refresh evidence; the newest evidence is of refresh $id. Refresh with " +
+                s"${FeatureGate.ProfileRefreshKey}=true, or name a refresh with AT REFRESH")
+            )
+          case None =>
+            Left(
+              EvidenceNotFound ->
+                s"No refresh of $target recorded refresh evidence. Refresh with ${FeatureGate.ProfileRefreshKey}=true"
+            )
+        }
+    }
+  }
+
+  /** Every refresh evidence row recorded for `view`, oldest first, by refresh id. Opening a refresh profile that does
+    * not exist would create it, so none is read then.
+    */
+  private def evidence(spark: SparkSession, view: String): Seq[(String, JsonNode)] = {
+    OpenIvmStateSync.maybeRestore(spark)
+    if (!new File(RefreshProfileCatalog.dbPath(spark), "CURRENT").isFile) Seq.empty
+    else
+      RefreshProfileCatalog.scanAll(spark).flatMap { row =>
+        if (row.stepName != RefreshEvidence.StepName) None
+        else
+          Try(json.readTree(row.detail)).toOption
+            .filter(node => text(node, "view").contains(view))
+            .map(row.refreshId -> _)
+      }
+  }
+
+  private def check(spark: SparkSession, meta: MvMetadata, target: String, refreshId: String, row: JsonNode): Result = {
+    val recorded = Result(
+      Unavailable,
+      target,
+      targetTableId = text(row, "mv_table_id"),
+      refreshId = Some(refreshId),
+      targetVersion = long(row, "mv_version"),
+      sourceVersions =
+        Some(sources(row).map(source => text(source, "name").getOrElse("") -> long(source, "version")).toMap)
+    )
+    unpinned(spark, row, target, refreshId) match {
+      case Some((code, why)) => recorded.refused(code, why)
+      case None =>
+        val prepared =
+          try
+            Right(
+              RefreshEvidence.replay(spark, meta, row, target, refreshId) ->
+                RefreshEvidence.committed(spark, meta, row, target, refreshId)
+            )
+          catch {
+            case refused: Unreplayable => Left(refused.code -> refused.reason)
+            case error @ (_: IllegalArgumentException | _: IllegalStateException | _: AnalysisException) =>
+              Left(ReplayRefused -> describe(error))
+          }
+        prepared match {
+          case Left((code, why))          => recorded.refused(code, why)
+          case Right((replay, committed)) => compare(spark, recorded, row, replay, committed)
+        }
+    }
+  }
+
+  /** Why an input, or the view's own committed version, cannot be read at the version `row` recorded for it. */
+  private def unpinned(
+      spark: SparkSession,
+      row: JsonNode,
+      target: String,
+      refreshId: String
+  ): Option[(String, String)] = {
+    val inputs = sources(row).iterator.map { source =>
+      val name    = text(source, "name").getOrElse("")
+      val binding = text(source, "binding")
+      (text(source, "path"), text(source, "table_id"), long(source, "version")) match {
+        case _ if binding.contains("logical") =>
+          Some(
+            InputBindingLogical -> (s"Refresh $refreshId reads $name with skipChangeCommits, from rows the view " +
+              "retained rather than from a Delta version")
+          )
+        case (None, _, _) | (_, None, _) =>
+          Some(InputNotDelta -> s"$name is not a Delta table, so refresh $refreshId recorded no version of it")
+        case (Some(path), Some(tableId), Some(version)) if binding.exists(Pinned) =>
+          val identity = renamed(spark, source, name, path, tableId)
+          identity.orElse(unreadable(spark, name, path, tableId, version, input = true))
+        case _ =>
+          Some(Unreplayable.InputNotPinned -> s"Refresh $refreshId did not record which version of $name it read")
+      }
+    }
+    inputs.collectFirst { case Some(refusal) => refusal }.orElse {
+      (text(row, "mv_path"), text(row, "mv_table_id"), long(row, "mv_version")) match {
+        case (Some(path), Some(tableId), Some(version)) =>
+          unreadable(spark, target, path, tableId, version, input = false)
+        case _ =>
+          Some(
+            Unreplayable.EvidenceIncomplete -> s"Refresh $refreshId did not record the version of $target it committed"
+          )
+      }
+    }
+  }
+
+  /** Why a tracked input's name no longer resolves to the Delta table the refresh read, if it does not. */
+  private def renamed(
+      spark: SparkSession,
+      source: JsonNode,
+      name: String,
+      path: String,
+      tableId: String
+  ): Option[(String, String)] =
+    if (!source.path("tracked").asBoolean(false)) None
+    else
+      DeltaTableVersion.deltaLogOption(spark, name) match {
+        case None => Some(InputReplaced -> s"$name no longer names a Delta table")
+        case Some(log) if normalize(log.dataPath.toString) == normalize(path) && log.update().metadata.id == tableId =>
+          None
+        case Some(_) =>
+          Some(InputReplaced -> s"$name now names a different table than the Delta table $tableId the refresh read")
+      }
+
+  /** Why the Delta table `tableId` at `path` cannot be read at `version`: another table is there now, log cleanup
+    * removed the commits that version is read from, or VACUUM deleted a file that version reads.
+    */
+  private def unreadable(
+      spark: SparkSession,
+      label: String,
+      path: String,
+      tableId: String,
+      version: Long,
+      input: Boolean
+  ): Option[(String, String)] = {
+    val (replaced, retired, vacuumed) =
+      if (input) (InputReplaced, InputVersionUnavailable, InputFilesUnavailable)
+      else (Unreplayable.TargetReplaced, TargetVersionUnavailable, TargetFilesUnavailable)
+    Try(DeltaLog.forTable(spark, new Path(path))).flatMap(log => Try(log -> log.update())) match {
+      case Failure(error) => Some(retired -> s"The Delta log of $label at $path is unreadable: ${describe(error)}")
+      case Success((_, head)) if head.version < 0L || head.metadata.id != tableId =>
+        Some(replaced -> s"$path no longer holds the Delta table $tableId that the refresh read as $label")
+      case Success((log, head)) =>
+        Try(log.getSnapshotAt(version)) match {
+          case Failure(error) =>
+            Some(
+              retired -> (s"Version $version of $label is no longer readable, as log cleanup removed the commits " +
+                s"it is read from: ${describe(error)}")
+            )
+          case Success(snapshot) =>
+            RefreshCommitEvidence.vacuumed(spark, snapshot, head) match {
+              case Seq() => None
+              case missing =>
+                Some(
+                  vacuumed -> (s"VACUUM deleted ${missing.size} file(s) that version $version of $label reads, " +
+                    s"such as ${missing.head}")
+                )
+            }
+        }
+    }
+  }
+
+  private def compare(
+      spark: SparkSession,
+      recorded: Result,
+      row: JsonNode,
+      replay: RefreshEvidence.Replay,
+      committed: DataFrame
+  ): Result = {
+    val expected    = replay.rows()
+    val schemaEqual = sameSchema(spark, expected.schema, committed.schema)
+    val compared    = recorded.copy(schemaEqual = Some(schemaEqual))
+    (expected.schema.fields ++ committed.schema.fields).find(field => !RowOrdering.isOrderable(field.dataType)) match {
+      case Some(field) =>
+        compared.refused(
+          UncomparableColumnType,
+          s"Column ${field.name} has type ${field.dataType.sql}, which a multiset comparison cannot group"
+        )
+      case None if !schemaEqual =>
+        compared.failed(
+          SchemaMismatch,
+          s"The query returns ${expected.schema.catalogString} but the view holds ${committed.schema.catalogString}"
+        )
+      case None =>
+        try {
+          val ties = WindowRankOne.withTies(replay.query).flatMap { case (shape, plan) =>
+            val keys      = (shape.keys ++ shape.orderBy.map(_.column)).map(replay.publicName).distinct
+            val positions = keys.map(key => expected.columns.indexOf(key))
+            if (positions.contains(-1)) None else Some(positions -> plan)
+          }
+          ties match {
+            case Some((keys, plan)) =>
+              val (missing, extra, answer, candidates) = tieAware(expected, committed, replay.rows(plan), keys)
+              val tied                                 = candidates > answer
+              val counted = verdict(compared.copy(tieHandling = Some(if (tied) TieAware else Exact)), missing, extra)
+              if (tied && counted.status == Pass)
+                counted.copy(message =
+                  Some(
+                    s"${candidates - answer} row(s) tie for first place in their partition at this cut; every row " +
+                      "of the view is one of its partition's tied first rows"
+                  )
+                )
+              else counted
+            case None =>
+              val (missing, extra) = difference(expected, committed)
+              val counted          = verdict(compared.copy(tieHandling = Some(Exact)), missing, extra)
+              if (counted.status == Fail && tieDependent(row))
+                counted.refused(
+                  TieDependentShapeUnsupported,
+                  s"The view's rows depend on how ties in its ordering break, and VERIFY compares tied rows only " +
+                    s"for a ROW_NUMBER() = 1 view that returns its partition and order columns. The exact " +
+                    s"comparison found $missing missing and $extra extra row(s)"
+                )
+              else counted
+          }
+        } catch {
+          case NonFatal(error) if CdfChangeAvailability.isChangeDataUnavailable(error) =>
+            val detail = describe(error)
+            val code =
+              if (text(row, "mv_path").exists(path => detail.contains(new Path(path).toUri.getPath)))
+                TargetFilesUnavailable
+              else InputFilesUnavailable
+            compared.refused(code, s"A file this refresh's versions read no longer exists: $detail")
+        }
+    }
+  }
+
+  private def verdict(result: Result, missing: Long, extra: Long): Result = {
+    val counted = result.copy(missing = Some(missing), extra = Some(extra))
+    if (missing == 0L && extra == 0L) counted.copy(status = Pass)
+    else
+      counted.failed(
+        RowsDiffer,
+        s"$missing row(s) of the query's result are missing from the view, and $extra row(s) of the view are not " +
+          "in it"
+      )
+  }
+
+  /** `expected EXCEPT ALL actual` and `actual EXCEPT ALL expected`, counted by one aggregation that reads each side
+    * once, so a replay that can break ties either way still agrees with itself.
+    */
+  private def difference(expected: DataFrame, actual: DataFrame): (Long, Long) = {
+    val names = positional(expected)
+    val net = expected
+      .toDF(names: _*)
+      .withColumn("s", lit(1L))
+      .union(actual.toDF(names: _*).withColumn("s", lit(-1L)))
+      .groupBy(names.map(col): _*)
+      .agg(sum(col("s")).as("d"))
+    val totals = net
+      .agg(
+        coalesce(sum(when(col("d") > 0L, col("d"))), lit(0L)),
+        coalesce(sum(when(col("d") < 0L, -col("d"))), lit(0L))
+      )
+      .head()
+    (totals.getLong(0), totals.getLong(1))
+  }
+
+  /** Counts for a ROW_NUMBER() = 1 view whose ordering can tie. `answer` is one evaluation of the query and
+    * `candidates` holds every row tied first in its partition. For each value of the partition and order columns at
+    * `keys`, the view must hold as many rows as the answer, each one a candidate. Returns the fewest rows to add and
+    * to remove for that, then the row counts of the answer and of the candidates.
+    */
+  private def tieAware(
+      answer: DataFrame,
+      actual: DataFrame,
+      candidates: DataFrame,
+      keys: Seq[Int]
+  ): (Long, Long, Long, Long) = {
+    val names                 = positional(answer)
+    val all                   = names.map(col)
+    val key                   = keys.map(position => col(names(position)))
+    val (zero, one)           = (lit(0L), lit(1L))
+    val (rows, view, tiedSet) = (answer.toDF(names: _*), actual.toDF(names: _*), candidates.toDF(names: _*))
+    val matched = view
+      .select(all :+ one.as("va") :+ zero.as("vc"): _*)
+      .union(tiedSet.select(all :+ zero.as("va") :+ one.as("vc"): _*))
+      .groupBy(all: _*)
+      .agg(sum(col("va")).as("va"), sum(col("vc")).as("vc"))
+    def measures(frame: DataFrame, ne: Column, na: Column, placed: Column, nc: Column): DataFrame =
+      frame.select(key ++ Seq(ne.as("ne"), na.as("na"), placed.as("i"), nc.as("nc")): _*)
+    val perKey = measures(rows, one, zero, zero, zero)
+      .union(measures(view, zero, one, zero, zero))
+      .union(measures(matched, zero, zero, least(col("va"), col("vc")), zero))
+      .union(measures(tiedSet, zero, zero, zero, one))
+      .groupBy(key: _*)
+      .agg(sum(col("ne")).as("ne"), sum(col("na")).as("na"), sum(col("i")).as("i"), sum(col("nc")).as("nc"))
+    val placed = least(col("i"), col("ne"))
+    val totals = perKey
+      .agg(
+        coalesce(sum(col("ne") - placed), zero),
+        coalesce(sum(col("na") - placed), zero),
+        coalesce(sum(col("ne")), zero),
+        coalesce(sum(col("nc")), zero)
+      )
+      .head()
+    (totals.getLong(0), totals.getLong(1), totals.getLong(2), totals.getLong(3))
+  }
+
+  private def positional(frame: DataFrame): Seq[String] = frame.columns.indices.map(i => s"c$i")
+
+  private def sameSchema(spark: SparkSession, expected: StructType, actual: StructType): Boolean = {
+    val resolver = spark.sessionState.conf.resolver
+    expected.length == actual.length && expected.fields.zip(actual.fields).forall { case (left, right) =>
+      resolver(left.name, right.name) && structural(left.dataType) == structural(right.dataType)
+    }
+  }
+
+  /** `dataType` with every nullability flag set and no field metadata, so types compare by structure alone. */
+  private def structural(dataType: DataType): DataType = dataType match {
+    case struct: StructType =>
+      StructType(struct.fields.map(field => StructField(field.name, structural(field.dataType), nullable = true)))
+    case array: ArrayType => ArrayType(structural(array.elementType), containsNull = true)
+    case map: MapType     => MapType(structural(map.keyType), structural(map.valueType), valueContainsNull = true)
+    case other            => other
+  }
+
+  private def tieDependent(row: JsonNode): Boolean =
+    Option(row.get("tie_dependent")).exists(value => value.isBoolean && value.asBoolean())
+
+  private def sources(row: JsonNode): Seq[JsonNode] =
+    Option(row.get("sources")).filter(_.isArray).toSeq.flatMap(_.elements().asScala)
+
+  private def text(node: JsonNode, field: String): Option[String] =
+    Option(node.get(field)).filter(_.isTextual).map(_.asText())
+
+  private def long(node: JsonNode, field: String): Option[Long] =
+    Option(node.get(field)).filter(_.isIntegralNumber).map(_.asLong())
+
+  private def normalize(path: String): String = new Path(path).toUri.normalize().toString.stripSuffix("/")
+
+  private def describe(error: Throwable): String = {
+    val causes  = Iterator.iterate(error)(_.getCause).takeWhile(_ != null).take(32).toSeq
+    val cause   = causes.reverse.find(_.isInstanceOf[java.io.FileNotFoundException]).getOrElse(error)
+    val message = Option(cause.getMessage).getOrElse("").split('\n').headOption.getOrElse("")
+    s"${cause.getClass.getSimpleName}: ${message.stripPrefix("requirement failed: ")}"
+  }
+}
