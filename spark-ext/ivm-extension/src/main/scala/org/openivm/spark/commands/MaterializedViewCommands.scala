@@ -3557,6 +3557,8 @@ private[commands] object MvCommandHelper {
           val id        = view.desc.identifier
           val qualified = id.database.fold(id.table)(db => s"$db.${id.table}")
           Seq((qualified, id.table, view.schema))
+        case scan @ PathInputs.Scan(path) =>
+          Seq((PathInputs.name(path), PathInputs.short(path), scan.schema))
         case r: LogicalRelation if r.catalogTable.isDefined =>
           val id        = r.catalogTable.get.identifier
           val qualified = id.database.fold(id.table)(db => s"$db.${id.table}")

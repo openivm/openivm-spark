@@ -230,7 +230,10 @@ object WorkloadFactsRegistry {
         case Some(view) if view.tableType == CatalogTableType.VIEW && view.storage.locationUri.isEmpty =>
           return Map.empty
         case Some(resolved) => DeltaLog.forTable(spark, resolved)
-        case None           => DeltaLog.forTable(spark, parseTableIdentifier(spark, table))
+        case None =>
+          PathInputs
+            .pathOf(table)
+            .fold(DeltaLog.forTable(spark, parseTableIdentifier(spark, table)))(DeltaLog.forTable(spark, _))
       }
       log.update().metadata.configuration
     } catch {

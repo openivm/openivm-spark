@@ -8,7 +8,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{CTERelationDef, Except, Inte
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types.StructType
-import org.openivm.spark.common.{MvMetadata, MvProjectionSource, UsedAttributes}
+import org.openivm.spark.common.{MvMetadata, MvProjectionSource, PathInputs, UsedAttributes}
 
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
@@ -84,6 +84,7 @@ private[spark] object SourceReadColumns {
 
   private def sources(plan: LogicalPlan): Seq[(String, LogicalPlan)] = plan match {
     case view: View if MvProjectionSource.isProjection(view) => Seq(qualified(view.desc.identifier) -> view)
+    case scan @ PathInputs.Scan(path)                        => Seq(PathInputs.name(path) -> scan)
     case relation: LogicalRelation if relation.catalogTable.isDefined =>
       Seq(qualified(relation.catalogTable.get.identifier) -> relation)
     case relation: DataSourceV2Relation if relation.identifier.isDefined =>
