@@ -22,6 +22,8 @@ import org.apache.spark.sql.types.{DataType, StructType}
 import org.openivm.spark.analyzer.SourceChangeLedger
 import org.openivm.spark.common._
 
+import scala.util.control.NonFatal
+
 /** The only path from a source-local subscription to a write. Ordinary CDF repair,
   * staging and the live-snapshot shortcuts must never see this subscription.
   */
@@ -676,6 +678,8 @@ private[commands] object DeltaInputRefresh {
     // Rows that are not Spark's result of the definition at the committed cut, such as rows an earlier build wrote,
     // cannot be proven either (#363).
     var changedRows = Option.empty[ExactTextCdf.StoredRowsChanged]
+    // Nor can rows at a cut whose files VACUUM removed (#413).
+    var unreadableCut = Option.empty[String]
     val exact =
       if (
         !unprovenTarget &&
@@ -691,9 +695,12 @@ private[commands] object DeltaInputRefresh {
           case changed: ExactTextCdf.StoredRowsChanged =>
             changedRows = Some(changed)
             None
+          case NonFatal(missing) if CdfChangeAvailability.isChangeDataUnavailable(missing) =>
+            unreadableCut = Some(CdfChangeAvailability.unreadableCut(missing))
+            None
         }
       } else None
-    val unprovenRows = unprovenTarget || changedRows.nonEmpty
+    val unprovenRows = unprovenTarget || changedRows.nonEmpty || unreadableCut.nonEmpty
     val exactOutput  = exact.nonEmpty || windowSources.nonEmpty || unprovenRows && exactText
     lazy val checkChild = LatestDistinctSnapshot.textOutput(program.plan) &&
       RefreshPolicyTransition.consumers(spark, meta, inventory).nonEmpty
@@ -774,10 +781,13 @@ private[commands] object DeltaInputRefresh {
     val rebuild =
       if (!unproven) None
       else {
-        val detail = changedRows.fold(
-          s"${unprovenCommit(target, meta.lastVersion, snapshot)} is not proven to keep the rows of " +
-            s"version ${meta.lastVersion}"
-        )(_.getMessage)
+        val detail = changedRows
+          .map(_.getMessage)
+          .orElse(unreadableCut)
+          .getOrElse(
+            s"${unprovenCommit(target, meta.lastVersion, snapshot)} is not proven to keep the rows of " +
+              s"version ${meta.lastVersion}"
+          )
         if (meta.refreshPolicy != RefreshPolicy.Auto) {
           val recovery =
             DeltaInputs.rebuildRefusal(

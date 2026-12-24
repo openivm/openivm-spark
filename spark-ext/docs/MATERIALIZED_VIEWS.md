@@ -140,7 +140,12 @@ view then recomputes, with outcome `full_refresh_executed` and reason
 a same-SQL `CREATE OR REPLACE MATERIALIZED VIEW`, or `DROP` and `CREATE`
 recovers it (#363). A same-SQL `CREATE OR REPLACE`, which dbt's
 `--full-refresh` issues, makes the same proof without writing and rebuilds a
-view that fails it under every policy. A view an earlier build created with
+view that fails it under every policy. A refresh that already lacks a source's
+pending change rows recomputes without the proof, and a proof that cannot read
+the recorded versions because `VACUUM` removed their files counts as such lost
+history, `cdf_change_data_unavailable`: `AUTO` and `INCREMENTAL` recompute,
+`INCREMENTAL STRICT` refuses, and a same-SQL `CREATE OR REPLACE` rebuilds the
+view (#413). A view an earlier build created with
 a DECIMAL `AVG` derived in DOUBLE (#343), whose backing table stores a
 DECIMAL column at another type than Spark gives it, as an earlier build's
 DECIMAL products, quotients and averages inside sums of aggregates can
@@ -1364,7 +1369,11 @@ The same definition is still rebuilt as a redefinition when the columns of the
 view's own Delta table changed after the version its last refresh recorded, as
 `ALTER TABLE ... ADD COLUMNS` does: no refresh writes such a table again
 (`target_contract_changed`). Other commits to that table, such as `OPTIMIZE` or
-a column comment, keep the restatement in place. A view that cannot be
+a column comment, keep the restatement in place. In Delta CDF mode it is also
+rebuilt when a source no longer holds change rows the view has not consumed,
+because `VACUUM` or log cleanup removed them or its change feed was turned off:
+each refresh could only recompute the view or, under `INCREMENTAL STRICT`,
+refuse with `cdf_change_data_unavailable` (#413, #419). A view that cannot be
 redefined, such as one another view reads, refuses with the recovery a refresh
 names.
 
