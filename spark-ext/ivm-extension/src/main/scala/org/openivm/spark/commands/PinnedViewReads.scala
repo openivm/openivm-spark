@@ -79,7 +79,7 @@ private[spark] object PinnedViewReads {
         version,
         s"Materialized view $ident cannot be read: its refresh policy change stopped after rewriting its Delta table " +
           s"and left the view on version $version of that table, whose files VACUUM has since removed. Nothing was " +
-          s"read. ${RefreshPolicyTransition.wedgedRecovery(spark, ident, meta)}"
+          s"read. ${RefreshPolicyTransition.pinnedRecovery(spark, ident, meta)}"
       )
     }
   }
