@@ -150,7 +150,8 @@ object MvDryCompile {
       outputSchema: StructType,
       analyzed: LogicalPlan,
       frozen: LogicalPlan,
-      clocked: Boolean = false
+      clocked: Boolean = false,
+      physicalLoad: () => String = () => ""
   )
 
   /** The reason recorded when relation-local Delta inputs admit no signed incremental plan. */
@@ -352,7 +353,22 @@ object MvDryCompile {
           pathBindUserFullQuery(name, queryText, pinBinding, qualNames, pinBinding.resolvedPins)
         )
     )
-    DryCompileResult(name, verdict, compiled, qualNames, rewrittenStatements, outputSchema, analyzed, analyzed)
+    // The physical load CREATE would store: the compiled initial load, or the definition when there is none.
+    val physicalLoad = () =>
+      if (verdict.refreshType == RefreshTypeCode.FullRefresh || compiled.initialLoadSql.isEmpty)
+        pathBindUserFullQuery(name, queryText, pinBinding, qualNames, pinBinding.resolvedPins)
+      else sparkInitialLoadSql
+    DryCompileResult(
+      name,
+      verdict,
+      compiled,
+      qualNames,
+      rewrittenStatements,
+      outputSchema,
+      analyzed,
+      analyzed,
+      physicalLoad = physicalLoad
+    )
   }
 
   /** A refresh statement that Spark cannot run: it does not parse, or it calls a table function or generator that does

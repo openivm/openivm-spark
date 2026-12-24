@@ -257,6 +257,17 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       .toOption
       .flatten
 
+  /** The sort keys of the global ROW_NUMBER's ordering, up to the prefix CREATE proves unique, that `analyzed` doesn't
+    * output, when they alone keep the refresh from taking the ordinal out (#374).
+    */
+  def hiddenOrdinalKeys(analyzed: LogicalPlan, proven: OrdinalSuffix.Prefix): Seq[Attribute] =
+    scala.util
+      .Try {
+        val query = WindowActiveKeys.decorrelateLookup(InlineCTE(alwaysInline = true)(analyzed), membership = true)
+        OrdinalSuffix.hiddenKeys(query, composite = true, scopedInputs = true, prefix = Some(proven))
+      }
+      .getOrElse(Nil)
+
   /** A window over all rows that the prefix CREATE and EXPLAIN prove takes out of `analyzed`, but that the columns
     * CREATE records for that prefix don't take out of `refreshed`, the plan REFRESH runs (by default the definition
     * itself). REFRESH doesn't prove the prefix again, so CREATE must refuse such a view, with the recorded columns.

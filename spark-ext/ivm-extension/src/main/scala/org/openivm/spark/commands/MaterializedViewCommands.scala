@@ -5279,14 +5279,31 @@ case class CreateMaterializedViewCommand(
             tieMemo
           )
           .filterNot(f => f.clock && recompute.exists(_.clock))
-    val unscopedWindows = Incrementalization.windowOverWindow(
-      analyzed,
-      refreshPolicy,
-      classification.refreshType,
-      propagation,
-      ordinaryCut = clocked.isEmpty && sourceOptions.isEmpty,
-      prefix = WindowPartitionKeys.provenPrefix(spark, tieMemo)
-    )
+    val provenPrefix = WindowPartitionKeys.provenPrefix(spark, tieMemo)
+    def unscoped(plan: LogicalPlan): Seq[Finding] =
+      Incrementalization.windowOverWindow(
+        plan,
+        refreshPolicy,
+        classification.refreshType,
+        propagation,
+        ordinaryCut = clocked.isEmpty && sourceOptions.isEmpty,
+        prefix = provenPrefix
+      )
+    val definitionWindows = unscoped(analyzed)
+    // A global ROW_NUMBER ordered by columns the view doesn't output keeps them as hidden columns of a backing table,
+    // when the physical load can carry them and the refresh can then take the ordinal out (#374).
+    val carriedKeys =
+      if (definitionWindows.isEmpty) None
+      else
+        HiddenOrdinalKeys
+          .carry(
+            spark,
+            if (classification.refreshType == RefreshTypeCode.FullRefresh || compiled.initialLoadSql.isEmpty) fullQuery
+            else sparkInitialLoadSql,
+            provenPrefix
+          )
+          .filter(carried => unscoped(carried.plan).isEmpty)
+    val unscopedWindows = if (carriedKeys.isDefined) Nil else definitionWindows
     if (recompute.nonEmpty || nondeterminism.nonEmpty || unscopedWindows.nonEmpty) {
       val findings = nondeterminism ++ recompute ++ unscopedWindows
       throw Incrementalization.refusal(sqlIdent(name), refreshPolicy, findings.head.code, findings)
@@ -5305,7 +5322,7 @@ case class CreateMaterializedViewCommand(
       if (classification.refreshType != RefreshTypeCode.WindowPartition) Map.empty[String, String]
       else
         WindowPartitionKeys
-          .ordinalPrefix(spark, analyzed, tieMemo)
+          .ordinalPrefix(spark, carriedKeys.fold(analyzed)(_.plan), tieMemo)
           .map(columns => OrdinalSuffix.UniquePrefixKey -> OrdinalSuffix.encodePrefix(columns))
           .toMap
     val effectiveRefreshType     = classification.refreshType
@@ -5374,9 +5391,10 @@ case class CreateMaterializedViewCommand(
     // Analyze the physical initial load, not column-name prefixes: user projections
     // can legitimately use openivm_* names, while native maintenance adds counts,
     // join keys and null state that must never become public result columns.
-    val viewBodySql =
+    val viewBodySql = carriedKeys.fold(
       if (effectiveRefreshType == RefreshTypeCode.FullRefresh || compiled.initialLoadSql.isEmpty) fullQuery
       else sparkInitialLoadSql
+    )(_.sql)
     val physicalInitialPlan = profile.timeStep("create_analyze_physical_schema") {
       clocked.fold(spark.sql(viewBodySql).queryExecution.analyzed)(_.plan.frozen)
     }
@@ -5423,12 +5441,12 @@ case class CreateMaterializedViewCommand(
     // ordinal's unique prefix there only by the columns recorded above.
     if (usesBackingDataTable) {
       val unrecorded = Incrementalization.unrecordedWindow(
-        analyzed,
+        carriedKeys.fold(analyzed)(_.plan),
         refreshPolicy,
         classification.refreshType,
         propagation,
         ordinaryCut = clocked.isEmpty && sourceOptions.isEmpty,
-        prefix = WindowPartitionKeys.provenPrefix(spark, tieMemo),
+        prefix = provenPrefix,
         refreshed = Some(physicalInitialPlan)
       )
       if (unrecorded.nonEmpty)
@@ -5519,12 +5537,19 @@ case class CreateMaterializedViewCommand(
     // independent of the compile-cache feature flag. Only the per-(fingerprint,tier)
     // cache properties are gated by the flag.
     val initialLoadProps =
-      if (compiled.initialLoadSql.nonEmpty)
-        Map(MvMetadata.CompiledInitialLoadSqlKey -> compiled.initialLoadSql) ++
-          (if (effectiveRefreshType != RefreshTypeCode.FullRefresh)
-             Map(SparkExpressionPrepass.RestoredInitialLoadProperty -> viewBodySql)
-           else Map.empty[String, String])
-      else Map.empty[String, String]
+      (if (compiled.initialLoadSql.nonEmpty)
+         Map(MvMetadata.CompiledInitialLoadSqlKey -> compiled.initialLoadSql) ++
+           (if (effectiveRefreshType != RefreshTypeCode.FullRefresh)
+              Map(SparkExpressionPrepass.RestoredInitialLoadProperty -> viewBodySql)
+            else Map.empty[String, String])
+       else Map.empty[String, String]) ++
+        // A refresh of the backed view runs the load that carries the hidden keys, even when the compiler gave none.
+        carriedKeys.fold(Map.empty[String, String]) { carried =>
+          Map(
+            SparkExpressionPrepass.RestoredInitialLoadProperty -> carried.sql,
+            HiddenOrdinalKeys.Property                         -> HiddenOrdinalKeys.encode(carried.columns)
+          )
+        }
     val cacheCompiledProps =
       if (
         !FeatureGate.compileClassificationCacheEnabled(spark) || effectiveRefreshType == RefreshTypeCode.FullRefresh ||

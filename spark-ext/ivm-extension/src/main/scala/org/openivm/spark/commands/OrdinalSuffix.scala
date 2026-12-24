@@ -189,7 +189,21 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
       composite: Boolean = false,
       scopedInputs: Boolean = false,
       prefix: Option[Prefix] = None
-  ): Option[OrdinalSuffix] = scala.util.Try {
+  ): Option[OrdinalSuffix] = inspect(root, clock, composite, scopedInputs, prefix).flatMap(_.toOption)
+
+  /** The sort keys of the ordering the view doesn't output, when they alone keep [[analyze]] from taking the ordinal
+    * out. The view can keep them as hidden columns of its backing table ([[HiddenOrdinalKeys]], #374).
+    */
+  def hiddenKeys(root: LogicalPlan, composite: Boolean, scopedInputs: Boolean, prefix: Option[Prefix]): Seq[Attribute] =
+    inspect(root, None, composite, scopedInputs, prefix).flatMap(_.left.toOption).getOrElse(Nil)
+
+  private def inspect(
+      root: LogicalPlan,
+      clock: Option[RetainedClock],
+      composite: Boolean,
+      scopedInputs: Boolean,
+      prefix: Option[Prefix]
+  ): Option[Either[Seq[Attribute], OrdinalSuffix]] = scala.util.Try {
     // A UNION ALL may append a fixed dimension member. Its rank must be
     // disjoint from ROW_NUMBER, even if its order key also occurs in the data.
     @scala.annotation.tailrec
@@ -343,7 +357,7 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
         case _       => false
       }))
     }
-    require(visibleKey.forall(_.nonEmpty) && root.output.count(visibleRank.contains) == 1)
+    require(root.output.count(visibleRank.contains) == 1)
     require(root.output.map(_.name.toLowerCase(java.util.Locale.ROOT)).distinct.size == root.output.size)
     // Retain the output schema and Catalyst attribute identities for key tracing.
     // The placeholder is replaced by the suffix rank before anything is written.
@@ -367,17 +381,22 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
         case _ => false
       }
     }))
-    OrdinalSuffix(
-      visibleKey.map(attrs => root.output.find(attrs.contains).get.name),
-      visibleRank.head.name,
-      unnumbered,
-      clock,
-      extra.isDefined || defaultMember.isDefined,
-      if (defaultMember.isDefined) 1L else 0L,
-      ordering.map(_.direction == Descending),
-      ordering.map(_.nullOrdering == NullsLast),
-      unique
-    )
+    val hidden = keys.zip(visibleKey).collect { case (key, shown) if shown.isEmpty => key }
+    if (hidden.nonEmpty) scala.util.Left(hidden)
+    else
+      scala.util.Right(
+        OrdinalSuffix(
+          visibleKey.map(attrs => root.output.find(attrs.contains).get.name),
+          visibleRank.head.name,
+          unnumbered,
+          clock,
+          extra.isDefined || defaultMember.isDefined,
+          if (defaultMember.isDefined) 1L else 0L,
+          ordering.map(_.direction == Descending),
+          ordering.map(_.nullOrdering == NullsLast),
+          unique
+        )
+      )
   }.toOption
 
   /** The output columns of a widened ordering's unique prefix, as a JSON array, that CREATE proved and recorded for
