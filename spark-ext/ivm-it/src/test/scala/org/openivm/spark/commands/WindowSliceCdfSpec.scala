@@ -150,7 +150,7 @@ class WindowSliceCdfSpec extends IvmParitySpecBase("window-slice") with CdfMode 
     sql("INSERT INTO observations VALUES ('A',1),(' a ',2),('untouched',3),(NULL,9)")
     sql(s"CREATE MATERIALIZED VIEW observation_feed $policy AS SELECT * FROM observations")
     val q = """WITH ranked AS (
-      | SELECT *,ROW_NUMBER() OVER (PARTITION BY LOWER(TRIM(code)) ORDER BY ts DESC) rn FROM observation_feed
+      | SELECT *,ROW_NUMBER() OVER (PARTITION BY LOWER(TRIM(code)) ORDER BY ts DESC, code) rn FROM observation_feed
       |) SELECT LOWER(TRIM(code)) AS k,ts FROM ranked WHERE rn=1""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW normalized_latest $policy AS $q")
     val start = mvDataVersion("normalized_latest")
@@ -173,7 +173,7 @@ class WindowSliceCdfSpec extends IvmParitySpecBase("window-slice") with CdfMode 
     sql("INSERT INTO slice_snapshots VALUES ('x','a',1,5),('x','b',2,3),('x','b',3,2),('y','keep',1,8)")
     sql(s"CREATE MATERIALIZED VIEW snapshot_feed $policy AS SELECT * FROM slice_snapshots")
     val q = """WITH ranked AS (
-      | SELECT k,owner,n,ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC) AS rn FROM snapshot_feed
+      | SELECT k,owner,n,ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC, owner, n) AS rn FROM snapshot_feed
       |) SELECT owner,SUM(n) AS units,0 AS failed FROM ranked WHERE rn=1 GROUP BY owner""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW owner_rollup $policy AS $q")
     val start = mvDataVersion("owner_rollup")
@@ -205,11 +205,11 @@ class WindowSliceCdfSpec extends IvmParitySpecBase("window-slice") with CdfMode 
     sql(s"CREATE MATERIALIZED VIEW role_feed $policy AS SELECT * FROM roles")
     sql(s"CREATE MATERIALIZED VIEW label_feed $policy AS SELECT * FROM labels")
     val q = """WITH a AS (
-      | SELECT id,tag,ROW_NUMBER() OVER(PARTITION BY id ORDER BY t DESC) AS rn FROM requests
+      | SELECT id,tag,ROW_NUMBER() OVER(PARTITION BY id ORDER BY t DESC, tag) AS rn FROM requests
       |), b AS (
-      | SELECT tag,team,ROW_NUMBER() OVER(PARTITION BY tag ORDER BY t DESC) AS rn FROM role_feed
+      | SELECT tag,team,ROW_NUMBER() OVER(PARTITION BY tag ORDER BY t DESC, team) AS rn FROM role_feed
       |), c AS (
-      | SELECT team,label,ROW_NUMBER() OVER(PARTITION BY team ORDER BY t DESC) AS rn FROM label_feed
+      | SELECT team,label,ROW_NUMBER() OVER(PARTITION BY team ORDER BY t DESC, label) AS rn FROM label_feed
       |), active AS (
       | SELECT b.tag,c.label FROM (SELECT * FROM b WHERE rn=1) b LEFT JOIN (SELECT * FROM c WHERE rn=1) c ON b.team=c.team
       |)

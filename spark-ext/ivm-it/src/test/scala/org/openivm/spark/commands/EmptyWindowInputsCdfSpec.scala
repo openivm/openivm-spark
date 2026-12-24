@@ -26,7 +26,7 @@ class EmptyWindowInputsCdfSpec extends IvmParitySpecBase("empty-window-inputs") 
         sql(s"CREATE TABLE $source(k STRING, v INT) USING DELTA")
         sql(s"INSERT INTO $source VALUES ('a',1),('b',1)")
         val query = s"""WITH ranked AS (
-          | SELECT *,ROW_NUMBER() OVER(PARTITION BY LOWER(TRIM(k)) ORDER BY v DESC) rn FROM $source
+          | SELECT *,ROW_NUMBER() OVER(PARTITION BY LOWER(TRIM(k)) ORDER BY v DESC,k) rn FROM $source
           |) SELECT LOWER(TRIM(k)) AS owner,v FROM ranked WHERE rn=1""".stripMargin
         sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
         def metadata = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
@@ -82,17 +82,19 @@ class EmptyWindowInputsCdfSpec extends IvmParitySpecBase("empty-window-inputs") 
     sql("INSERT INTO param_events VALUES ('east',DATE'2026-01-02')")
     sql("CREATE TABLE param_dates(ref INT, d DATE) USING DELTA")
     sql("INSERT INTO param_dates VALUES (1,DATE'2026-01-01'),(1,DATE'2026-01-02')")
-    def query(pick: String, join: String) = s"""WITH ranked AS (
-      | SELECT *,ROW_NUMBER() OVER(PARTITION BY LOWER(owner) ORDER BY d) rn FROM param_events
+    def query(pick: String, join: String, order: String = "d") = s"""WITH ranked AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY LOWER(owner) ORDER BY $order) rn FROM param_events
       |), picked AS (SELECT ref,$pick(d) v FROM param_dates GROUP BY ref),
       |bounds AS (SELECT MAX(v) hi FROM picked)
       |SELECT LOWER(r.owner) owner,p.hi FROM ranked r $join WHERE r.rn=1""".stripMargin
     val cross  = "CROSS JOIN bounds p"
     val days   = "LEFT JOIN (SELECT EXPLODE(ARRAY(hi)) AS hi FROM bounds) p ON r.d=p.hi"
-    val safe   = query("MAX", cross)
+    val safe   = query("MAX", cross, "d,owner")
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
-    sql(s"CREATE MATERIALIZED VIEW param_cross $policy AS ${query("FIRST", cross)}")
-    sql(s"CREATE MATERIALIZED VIEW param_days $policy AS ${query("FIRST", days)}")
+    Incrementalization.asOlderEngine {
+      sql(s"CREATE MATERIALIZED VIEW param_cross $policy AS ${query("FIRST", cross)}")
+      sql(s"CREATE MATERIALIZED VIEW param_days $policy AS ${query("FIRST", days)}")
+    }
     sql(s"CREATE MATERIALIZED VIEW param_stable $policy AS $safe")
 
     def reject(view: String): Unit = {
@@ -162,7 +164,7 @@ class EmptyWindowInputsCdfSpec extends IvmParitySpecBase("empty-window-inputs") 
       |  UNION ALL
       |  SELECT k, d, 'archived' AS label FROM archive WHERE d < DATE'2025-01-01'
       |)
-      |SELECT k, d, label, ROW_NUMBER() OVER (PARTITION BY k ORDER BY d) AS rn FROM events
+      |SELECT k, d, label, ROW_NUMBER() OVER (PARTITION BY k ORDER BY d, label) AS rn FROM events
       |""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW history REFRESH POLICY INCREMENTAL STRICT AS $query")
     def skips = RefreshProfileCatalog.scanAll(spark).count(_.stepName == "window_empty_input_skip")

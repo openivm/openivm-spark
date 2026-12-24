@@ -496,9 +496,13 @@ object RefreshEvidence extends Logging {
     if (analyzed.isEmpty) {
       node.putNull("clock_dependent")
       node.putNull("nondeterministic")
+      node.putNull("tie_dependent")
     } else {
       node.put("clock_dependent", dependent)
       node.put("nondeterministic", varying.exists(e => !MvDeterminism.isTimeDependent(e)) || analyzed.exists(sampled))
+      // Whether a recompute can return other rows for the same input because ties break either way.
+      Try(analyzed.exists(plan => TieOrder.findings(spark, plan).nonEmpty)).toOption
+        .fold(node.putNull("tie_dependent"))((tied: Boolean) => node.put("tie_dependent", tied))
     }
     micros match {
       case Some(micros) =>

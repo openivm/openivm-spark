@@ -3,6 +3,7 @@ package org.openivm.spark.commands
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.OpenIvmCostCountBus
 import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent, SparkListenerTaskEnd}
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.execution.SparkPlanInfo
 import org.apache.spark.sql.execution.ui.{SparkListenerSQLAdaptiveExecutionUpdate, SparkListenerSQLExecutionStart}
 import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
@@ -52,7 +53,7 @@ class DeltaInputWinnersSpec extends IvmParitySpecBase("delta-input-winners") wit
          | FROM changes
          |), winners AS (
          | SELECT *, row_number() OVER(PARTITION BY key_id ORDER BY seq DESC NULLS LAST,ordinal DESC NULLS LAST,
-         | removed DESC,payload DESC NULLS LAST) AS rn FROM keyed
+         | removed DESC,payload DESC NULLS LAST,k) AS rn FROM keyed
          |) SELECT key_id,k,ordinal,payload,removed FROM winners WHERE rn=1""".stripMargin
     create(mv, query(s"$live $options", s"$tomb $options"))
     sql(s"DELETE FROM $live WHERE id='B'")
@@ -214,12 +215,14 @@ class DeltaInputWinnersSpec extends IvmParitySpecBase("delta-input-winners") wit
     def query(table: String): String =
       s"""WITH events AS (SELECT lower(trim(id)) AS k, reading, version,
          | cast(nullif(lower(trim(link)),'') AS STRING) AS computed_alias FROM $table WHERE zone IN ('east','west') AND true),
-         | all_events AS (SELECT k, max_by(named_struct('v',version,'n',reading),named_struct('v',version,'k',k)) AS best
+         | all_events AS (SELECT k, max_by(named_struct('v',version,'n',reading),
+         | named_struct('v',version,'k',k,'n',reading)) AS best
          | FROM events GROUP BY k),
-         | positive AS (SELECT k, max_by(named_struct('v',version,'n',reading),named_struct('v',version,'k',k)) AS best
+         | positive AS (SELECT k, max_by(named_struct('v',version,'n',reading),
+         | named_struct('v',version,'k',k,'n',reading)) AS best
          | FROM events WHERE coalesce(reading,0)>0 GROUP BY k),
          | linked AS (SELECT k, max_by(named_struct('v',version,'link',computed_alias),
-         | named_struct('priority',reading,'rank',named_struct('v',version,'k',k))) AS best
+         | named_struct('priority',reading,'rank',named_struct('v',version,'k',k),'link',computed_alias)) AS best
          | FROM events WHERE nullif(trim(computed_alias),'') IS NOT NULL GROUP BY k)
          | SELECT a.k,a.best.v AS version,a.best.n AS latest,p.best.n AS positive,l.best.link AS link
          | FROM all_events a LEFT JOIN positive p ON a.k=p.k LEFT JOIN linked l ON a.k=l.k""".stripMargin
@@ -257,15 +260,15 @@ class DeltaInputWinnersSpec extends IvmParitySpecBase("delta-input-winners") wit
     sql(s"INSERT INTO $raw SELECT IF(id=0,' A ',concat('idle',id)),1,4,8 FROM range(9)")
     def query(table: String, owner: String = "k") = s"""WITH obs AS (
       | SELECT lower(trim(tag)) AS k,rev,x,y FROM $table
-      |), current_values AS (SELECT k,max_by(x,rev) AS latest FROM obs GROUP BY k),
+      |), current_values AS (SELECT k,max_by(x,struct(rev,x)) AS latest FROM obs GROUP BY k),
       | channels AS (SELECT k,rev,stack(2,k,x,upper(k),y) AS (channel,score) FROM obs),
       | peaks AS (SELECT $owner AS id,count(*) AS n,max_by(score,named_struct('r',rev,'v',score)) AS peak
       | FROM channels WHERE score>0 GROUP BY $owner),
-      | positive AS (SELECT k,max_by(x,rev) AS pos FROM obs WHERE x>0 GROUP BY k)
+      | positive AS (SELECT k,max_by(x,struct(rev,x)) AS pos FROM obs WHERE x>0 GROUP BY k)
       | SELECT a.k,a.latest,p.peak,p.n,b.pos FROM current_values a LEFT JOIN peaks p ON a.k=p.id
       | LEFT JOIN positive b ON a.k=b.k""".stripMargin
     val source = s"$raw WITH ('changeFeedMode'='cdf','skipChangeCommits'='$skip')"
-    intercept[IllegalStateException](create(s"${mv}_generated", query(source, "channel"))).getMessage should include(
+    intercept[AnalysisException](create(s"${mv}_generated", query(source, "channel"))).getMessage should include(
       "MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE"
     )
     create(mv, query(source))
@@ -297,10 +300,10 @@ class DeltaInputWinnersSpec extends IvmParitySpecBase("delta-input-winners") wit
            |('b',1,3,true),(NULL,1,6,true),('gone',2,5,true),('hidden',2,9,true)""".stripMargin)
     def query(table: String) = s"""WITH s AS (
       | SELECT lower(regexp_replace(trim(tag),'-','')) AS k,rev,score FROM $table WHERE active
-      |), all_scores AS (SELECT k AS owner, count(*) AS n, max_by(score,rev) AS v FROM s GROUP BY k),
-      | positive AS (SELECT k, max_by(score,rev) AS v FROM s WHERE score>0 GROUP BY k),
-      | recent AS (SELECT k, max_by(score,rev) AS v FROM s WHERE rev>=3 GROUP BY k),
-      | earlier AS (SELECT k, max_by(score,rev) AS v FROM s WHERE rev<3 GROUP BY k)
+      |), all_scores AS (SELECT k AS owner, count(*) AS n, max_by(score,struct(rev,score)) AS v FROM s GROUP BY k),
+      | positive AS (SELECT k, max_by(score,struct(rev,score)) AS v FROM s WHERE score>0 GROUP BY k),
+      | recent AS (SELECT k, max_by(score,struct(rev,score)) AS v FROM s WHERE rev>=3 GROUP BY k),
+      | earlier AS (SELECT k, max_by(score,struct(rev,score)) AS v FROM s WHERE rev<3 GROUP BY k)
       | SELECT a.owner,a.n,a.v,p.v AS positive,r.v AS recent,e.v AS earlier FROM all_scores a
       | LEFT JOIN positive p ON p.k=a.owner LEFT JOIN recent r ON a.owner=r.k LEFT JOIN earlier e ON a.owner=e.k""".stripMargin
     create(mv, query(s"$raw $exact"))

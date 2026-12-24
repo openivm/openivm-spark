@@ -60,7 +60,7 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
     |  SELECT explode(sequence(lo,to_date(hi),interval 1 day)) AS day FROM bounds
     |),
     |states AS (
-    |  SELECT *, lead(occurred) OVER (PARTITION BY resource ORDER BY occurred, n) AS following FROM events
+    |  SELECT *, lead(occurred) OVER (PARTITION BY resource ORDER BY occurred, n, struct(*)) AS following FROM events
     |),
     |periods AS (
     |  SELECT s.*, to_date(occurred) AS first_day,
@@ -266,7 +266,8 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
       values: String,
       deleted: String,
       body: String,
-      split: Boolean = false
+      split: Boolean = false,
+      refreshPolicy: String = "INCREMENTAL STRICT"
   ): Unit = {
     val drivers = s"${mv}_events"
     val owners  = s"${mv}_owners"
@@ -276,7 +277,7 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
     sql(s"INSERT INTO $owners VALUES $values")
     val text   = body.replace("drivers", drivers).replace("owners", owners)
     val policy = text.replace(owners, s"$owners WITH ('changeFeedMode'='$mode','skipChangeCommits'='false')")
-    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $policy")
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY $refreshPolicy AS $policy")
     val table   = spark.sessionState.sqlParser.parseTableIdentifier(mv)
     def meta    = MvCatalog.lookup(spark, table).get
     val name    = MvCommandHelper.metaName(meta.name)
@@ -330,11 +331,11 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
       |LEFT JOIN (SELECT id, first(tag) tag FROM owners GROUP BY id) o ON s.owner=o.id""".stripMargin
 
   it("keeps the recorded FIRST lookup across a reordered compaction and log deletion") {
-    reorder("invfirst", "log", "('x','A',2),('x','B',1)", "A", firstLookup)
+    reorder("invfirst", "log", "('x','A',2),('x','B',1)", "A", firstLookup, refreshPolicy = "INCREMENTAL")
   }
 
   it("compares the reordered FIRST lookup before advancing a maintenance-only cut") {
-    reorder("invsplit", "cdf", "('x','A',2),('x','B',1)", "A", firstLookup, split = true)
+    reorder("invsplit", "cdf", "('x','A',2),('x','B',1)", "A", firstLookup, split = true, refreshPolicy = "INCREMENTAL")
   }
 
   it("keeps a shared scalar sum across a reordered compaction and CDF deletion") {
@@ -343,7 +344,7 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
       "cdf",
       "('x','1e16',3),('x','-1e16',1),('x','1',2)",
       "1",
-      orderedEvents +
+      orderedEvents.replace("ORDER BY n)", "ORDER BY n, struct(*))") +
         """, amounts AS (SELECT * FROM owners)
         |SELECT coalesce(resource,'-') k, n, following, o.tag, b.total FROM states s
         |LEFT JOIN amounts o ON s.resource=o.id
@@ -360,7 +361,8 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
       """WITH ranked AS (SELECT *, row_number() OVER (PARTITION BY resource ORDER BY n) AS pos FROM drivers),
         |names AS (SELECT *, row_number() OVER (PARTITION BY length(tag) ORDER BY id) AS rn FROM owners)
         |SELECT d.resource, d.pos, o.tag, current_timestamp() AS checked FROM ranked d
-        |LEFT JOIN (SELECT id,tag FROM names WHERE rn=1) o ON d.owner=o.id""".stripMargin
+        |LEFT JOIN (SELECT id,tag FROM names WHERE rn=1) o ON d.owner=o.id""".stripMargin,
+      refreshPolicy = "INCREMENTAL"
     )
   }
 

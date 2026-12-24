@@ -19,7 +19,7 @@ abstract class CompileBridgeScalarScenarios extends IvmParitySpecBase("compile-b
       |  UNION ALL
       |  SELECT id, regexp_replace(label, '(?<=a)1', '_') AS label FROM $src
       |)
-      |SELECT id, label, ROW_NUMBER() OVER (ORDER BY id) AS pos FROM seeded""".stripMargin
+      |SELECT id, label, ROW_NUMBER() OVER (ORDER BY id, label) AS pos FROM seeded""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $body")
     assertMvCorrect(mv, body)
 

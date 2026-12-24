@@ -24,7 +24,7 @@ class PrefixRangeMinCdfSpec extends IvmParitySpecBase("prefix-range-min") with C
       ('c', 1, 0, TRUE, NULL, NULL), (NULL, 1, 0, TRUE, NULL, NULL), (NULL, 2, 0, FALSE, NULL, 8)""")
     val query        = """
       WITH ranked AS (
-        SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS seq FROM observations
+        SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY id, struct(*)) AS seq FROM observations
       ), episodes AS (
         SELECT k, episode, MAX(seq) AS threshold FROM ranked WHERE stopped GROUP BY k,episode
       ), recovery AS (

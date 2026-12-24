@@ -16,12 +16,13 @@ class StrictEncodedOrderSettingsSpec extends IvmParitySpecBase("strict-encoded-o
   private val query =
     """WITH ev AS (
       |  SELECT k, v, t,
-      |    ROW_NUMBER() OVER (PARTITION BY k ORDER BY ENCODE(v, 'UTF-8') DESC, t DESC) AS rn,
+      |    ROW_NUMBER() OVER (PARTITION BY k ORDER BY ENCODE(v, 'UTF-8') DESC, t DESC, v) AS rn,
       |    RANK() OVER (PARTITION BY k ORDER BY ENCODE(v, 'UTF-8'), t) AS rk
       |  FROM seo_events),
       |lk AS (
       |  SELECT k, label FROM (
-      |    SELECT k, label, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ENCODE(label, 'UTF-8') DESC, rev DESC) AS rn
+      |    SELECT k, label,
+      |      ROW_NUMBER() OVER (PARTITION BY k ORDER BY ENCODE(label, 'UTF-8') DESC, rev DESC, label) AS rn
       |    FROM seo_names) AS r WHERE rn = 1)
       |SELECT COALESCE(CAST(SHA2(NULLIF(LOWER(TRIM(CAST(ev.k AS STRING))), ''), 256) AS STRING), '-1') AS pk,
       |  ev.v, ev.rk, lk.label

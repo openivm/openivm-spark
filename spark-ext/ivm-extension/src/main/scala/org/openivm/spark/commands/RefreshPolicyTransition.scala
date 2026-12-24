@@ -471,6 +471,16 @@ private[commands] object RefreshPolicyTransition {
       if (meta.refreshType == RefreshTypeCode.FullRefresh && needsIncremental)
         ClockedCdf.admit(spark, policy, meta.querySql, plan, meta.sourceTables)
       else None
+    if (policy == RefreshPolicy.IncrementalStrict) {
+      // A registered view keeps the clock binding CREATE gave it, so only an unbound clock counts.
+      val bound = clocked.nonEmpty || meta.properties.contains(ClockedCdf.Property) ||
+        meta.properties.contains(DeltaSourcePolicy.Property)
+      val varying = MvDeterminism
+        .varyingExpressions(clocked.fold(plan)(_.plan.frozen))
+        .filterNot(e => bound && MvDeterminism.isTimeDependent(e))
+      val findings = Incrementalization.determinism(spark, plan, varying)
+      if (findings.nonEmpty) reject(meta, policy, findings.head.code + Incrementalization.lines(findings))
+    }
     if (policy == RefreshPolicy.Full) {
       val obsolete = Set(
         MvMetadata.CompiledInitialLoadSqlKey,

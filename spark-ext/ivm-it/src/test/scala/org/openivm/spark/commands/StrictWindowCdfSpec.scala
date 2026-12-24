@@ -170,7 +170,7 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       |    min(ts) OVER(PARTITION BY sensor) AS first_time
       |  FROM sw_sensor_events WHERE active
       |), ranked AS (
-      |  SELECT *,row_number() OVER(PARTITION BY status_id ORDER BY ts DESC) AS position,
+      |  SELECT *,row_number() OVER(PARTITION BY status_id ORDER BY ts DESC, struct(*)) AS position,
       |    count(*) OVER(PARTITION BY status_id) AS copies
       |  FROM observed
       |)
@@ -220,7 +220,7 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     sql("INSERT INTO sw_ops VALUES (1,1,0,1,1),(2,1,1,5,1),(3,1,1,8,1),(4,1,0,9,1),(5,NULL,0,1,1),(6,NULL,1,2,1)")
     val body = """WITH tagged AS (
                  |  SELECT *,MIN(ts) OVER (PARTITION BY op) started,
-                 |    ROW_NUMBER() OVER (PARTITION BY op ORDER BY rev DESC, ts DESC) ver FROM sw_ops
+                 |    ROW_NUMBER() OVER (PARTITION BY op ORDER BY rev DESC, ts DESC, struct(*)) ver FROM sw_ops
                  |), attempts AS (
                  |  SELECT op, client, ts, started FROM tagged WHERE step=0 AND ver=1
                  |), choices AS (
@@ -343,7 +343,7 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       | SELECT DATE_ADD(DATE '2026-01-01',day_id) AS d,amount+COALESCE(bonus,0) AS v,score
       | FROM sw_facts f LEFT JOIN sw_lookup l ON f.id=l.id AND score<=cutoff
       |)
-      |SELECT d,v,ROW_NUMBER() OVER (PARTITION BY d ORDER BY score) AS rn,
+      |SELECT d,v,ROW_NUMBER() OVER (PARTITION BY d ORDER BY score,v) AS rn,
       |SUM(v) OVER (PARTITION BY d ORDER BY score ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS total
       |FROM j""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW $parent $strict AS $query")
@@ -497,8 +497,11 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
         |AND p.moment<COALESCE(s.finish,99)""".stripMargin
       val query      = intervals("moment")
       val orderedLag = intervals("moment,amount")
-      sql(s"CREATE MATERIALIZED VIEW sw_intervals $strict AS $query")
-      sql(s"CREATE MATERIALIZED VIEW sw_ordered_lag $strict AS $orderedLag")
+      // Covers tied STRICT views created before the determinism check.
+      Incrementalization.asOlderEngine {
+        sql(s"CREATE MATERIALIZED VIEW sw_intervals $strict AS $query")
+        sql(s"CREATE MATERIALIZED VIEW sw_ordered_lag $strict AS $orderedLag")
+      }
       sql("INSERT INTO sw_events VALUES (17,'e',1,'k1')")
       rejectWithoutProgress("sw_intervals").getMessage should include("shared")
       rejectWithoutProgress("sw_ordered_lag").getMessage should include("shared")
@@ -536,9 +539,12 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       s"SUM(amount) OVER ($order RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) + " +
         s"SUM(amount) OVER ($order ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)"
     )
-    sql(s"CREATE MATERIALIZED VIEW sw_running $strict AS $running")
-    sql(s"CREATE MATERIALIZED VIEW sw_last $strict AS $last")
-    sql(s"CREATE MATERIALIZED VIEW sw_whole $strict AS $whole")
+    // Covers tied STRICT views created before the determinism check.
+    Incrementalization.asOlderEngine {
+      sql(s"CREATE MATERIALIZED VIEW sw_running $strict AS $running")
+      sql(s"CREATE MATERIALIZED VIEW sw_last $strict AS $last")
+      sql(s"CREATE MATERIALIZED VIEW sw_whole $strict AS $whole")
+    }
     sql("INSERT INTO sw_frame_facts VALUES (2,2,1)")
     rejectWithoutProgress("sw_running").getMessage should include("shared")
     rejectWithoutProgress("sw_last").getMessage should include("shared")
@@ -554,7 +560,7 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     sql("CREATE TABLE sw_samples (g INT,x INT) USING DELTA")
     sql("INSERT INTO sw_samples VALUES (1,11),(1,13),(2,21),(2,23),(3,11),(3,17)")
     val query = """WITH a AS (
-      | SELECT *,ROW_NUMBER() OVER (PARTITION BY id ORDER BY rev DESC) rn FROM sw_bounds
+      | SELECT *,ROW_NUMBER() OVER (PARTITION BY id ORDER BY rev DESC,lo,hi) rn FROM sw_bounds
       |), b AS (SELECT g,MIN(x) lo,MAX(x) hi FROM sw_samples GROUP BY g)
       |SELECT a.id,a.rev,b.g FROM a LEFT JOIN b ON a.lo=b.lo AND a.hi=b.hi WHERE a.rn=1""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW sw_bound_matches $strict AS $query")
@@ -579,8 +585,11 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       |SELECT a.k,a.rev,b.amount FROM ranked a LEFT JOIN votes b ON a.ref=b.ref WHERE a.rn=1""".stripMargin
     val counts = query("COUNT(*)")
     val values = query("SUM(v)")
-    sql(s"CREATE MATERIALIZED VIEW sw_counts $strict AS $counts")
-    sql(s"CREATE MATERIALIZED VIEW sw_values $strict AS $values")
+    // Covers tied STRICT views created before the determinism check.
+    Incrementalization.asOlderEngine {
+      sql(s"CREATE MATERIALIZED VIEW sw_counts $strict AS $counts")
+      sql(s"CREATE MATERIALIZED VIEW sw_values $strict AS $values")
+    }
     sql("INSERT INTO sw_orders VALUES (1,9,2)")
     refresh("sw_counts", counts, "k<>1")
     rejectWithoutProgress("sw_values").getMessage should include("ROW_NUMBER")
@@ -600,8 +609,11 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       |)
       |SELECT i.k,i.rev,p.price FROM items i LEFT JOIN prices p ON i.ref=p.ref WHERE i.rn=1""".stripMargin
     val projected = query("")
-    sql(s"CREATE MATERIALIZED VIEW sw_projected $strict AS $projected")
-    sql(s"CREATE MATERIALIZED VIEW sw_filtered $strict AS ${query("AND seller=1")}")
+    // Covers tied STRICT views created before the determinism check.
+    Incrementalization.asOlderEngine {
+      sql(s"CREATE MATERIALIZED VIEW sw_projected $strict AS $projected")
+      sql(s"CREATE MATERIALIZED VIEW sw_filtered $strict AS ${query("AND seller=1")}")
+    }
     sql("INSERT INTO sw_winner_items VALUES (1,9,2)")
     refresh("sw_projected", projected, "k<>1")
     rejectWithoutProgress("sw_filtered").getMessage should include("ROW_NUMBER")
@@ -623,8 +635,11 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       |)
       |SELECT i.k,i.rev,p.price FROM items i LEFT JOIN prices p ON i.ref=p.ref WHERE i.rn=1""".stripMargin
     val safe = query("ref")
-    sql(s"CREATE MATERIALIZED VIEW sw_available $strict AS $safe")
-    sql(s"CREATE MATERIALIZED VIEW sw_by_seller $strict AS ${query("seller")}")
+    // Covers tied STRICT views created before the determinism check.
+    Incrementalization.asOlderEngine {
+      sql(s"CREATE MATERIALIZED VIEW sw_available $strict AS $safe")
+      sql(s"CREATE MATERIALIZED VIEW sw_by_seller $strict AS ${query("seller")}")
+    }
     sql("INSERT INTO sw_stock VALUES (1,9,2)")
     refresh("sw_available", safe, "k<>1")
     rejectWithoutProgress("sw_by_seller").getMessage should include("ROW_NUMBER")
@@ -651,8 +666,11 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       |SELECT d.id,d.ts,t.n FROM devices d LEFT JOIN totals t ON d.room=t.room WHERE d.rn=1""".stripMargin
     val count = query("COUNT(*)")
     val sum   = query("SUM(amount)")
-    sql(s"CREATE MATERIALIZED VIEW sw_device_count $strict AS $count")
-    sql(s"CREATE MATERIALIZED VIEW sw_device_amount $strict AS $sum")
+    // Covers tied STRICT views created before the determinism check.
+    Incrementalization.asOlderEngine {
+      sql(s"CREATE MATERIALIZED VIEW sw_device_count $strict AS $count")
+      sql(s"CREATE MATERIALIZED VIEW sw_device_amount $strict AS $sum")
+    }
     sql("INSERT INTO sw_devices_by_room VALUES (1,1,2)")
     refresh("sw_device_count", count, "id<>1")
     rejectWithoutProgress("sw_device_amount").getMessage should include("ROW_NUMBER")
@@ -669,7 +687,7 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     sql("INSERT INTO sw_readers VALUES (1,1,1),(2,2,1)")
     sql("INSERT INTO sw_history VALUES (7,2,1,1,'old'),(7,1,2,1,'new'),(8,1,1,0,'hidden'),(9,2,1,1,'other')")
     val query = """WITH history AS (
-      | SELECT *,ROW_NUMBER() OVER (PARTITION BY meter ORDER BY seq DESC) pos FROM sw_history
+      | SELECT *,ROW_NUMBER() OVER (PARTITION BY meter ORDER BY seq DESC,struct(*)) pos FROM sw_history
       |), members AS (
       | SELECT meter,COALESCE(room,-1) AS room,seq FROM history WHERE pos=1 AND active=1
       |), chosen AS (
@@ -677,7 +695,7 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       |), totals AS (
       | SELECT room,COUNT(*) AS n FROM chosen WHERE best=1 GROUP BY room
       |), readers AS (
-      | SELECT *,ROW_NUMBER() OVER (PARTITION BY id ORDER BY ts DESC) rn FROM sw_readers
+      | SELECT *,ROW_NUMBER() OVER (PARTITION BY id ORDER BY ts DESC,room) rn FROM sw_readers
       |)
       |SELECT r.id,r.ts,t.n FROM readers r LEFT JOIN totals t ON r.room=t.room WHERE r.rn=1""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW sw_reader_count $strict AS $query")
@@ -770,7 +788,7 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       "INSERT INTO sw_late_raw VALUES (6,'private',1,1),(6,'private',3,2),(7,'shared',1,1),(8,'Private',2,1)"
     )
     def query(filter: String) = s"""WITH latest AS (
-      | SELECT *,ROW_NUMBER() OVER(PARTITION BY id,team ORDER BY seq DESC) pos FROM sw_late_raw
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY id,team ORDER BY seq DESC,rev) pos FROM sw_late_raw
       |), items AS (
       | SELECT id,team,rev FROM sw_late_a
       | UNION SELECT id,team,rev FROM sw_late_b
@@ -817,14 +835,14 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     sql("INSERT INTO sw_meter_history VALUES (7,1,1),(7,2,2),(8,NULL,1),(9,4,1)")
     sql("INSERT INTO sw_meter_exclusions VALUES (8)")
     val q = """WITH readings AS (
-      | SELECT h.*,ROW_NUMBER() OVER(PARTITION BY h.meter ORDER BY h.rev DESC) pos
+      | SELECT h.*,ROW_NUMBER() OVER(PARTITION BY h.meter ORDER BY h.rev DESC,h.room) pos
       | FROM sw_meter_history h LEFT ANTI JOIN sw_meter_exclusions x ON x.meter=h.meter
       |), shown AS (
       | SELECT r.meter,coalesce(r.room,-1) AS room FROM readings r WHERE pos=1
       |), totals AS (
       | SELECT room,COUNT(*) n FROM shown GROUP BY room
       |), devices AS (
-      | SELECT *,ROW_NUMBER() OVER(PARTITION BY id ORDER BY version_id DESC) pos FROM sw_meter_hosts
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY id ORDER BY version_id DESC,room) pos FROM sw_meter_hosts
       |)
       |SELECT d.id,d.room,t.n FROM devices d LEFT JOIN totals t ON d.room=t.room WHERE d.pos=1""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW sw_meter_counts $strict AS $q")
@@ -845,7 +863,7 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       |('b','crowd',1,1),('B',NULL,2,1),('c','three',1,1)""".stripMargin)
     sql("INSERT INTO sw_past_reported VALUES ('c')")
     val q = """WITH latest AS (
-      | SELECT *,ROW_NUMBER() OVER(PARTITION BY LOWER(meter) ORDER BY rev DESC) pos
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY LOWER(meter) ORDER BY rev DESC,meter,room,active) pos
       | FROM sw_past_log WHERE active=1
       |), shown AS (
       | SELECT LOWER(COALESCE(l.room,'NONE')) AS room
@@ -853,7 +871,7 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       |), totals AS (
       | SELECT room,COUNT(*) n FROM shown GROUP BY room
       |), hosts AS (
-      | SELECT *,ROW_NUMBER() OVER(PARTITION BY id ORDER BY rev DESC) pos FROM sw_past_hosts
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY id ORDER BY rev DESC,room) pos FROM sw_past_hosts
       |)
       |SELECT h.id,h.room,t.n FROM hosts h LEFT JOIN totals t ON h.room=t.room WHERE h.pos=1""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW sw_past_counts $strict AS $q")
@@ -887,7 +905,8 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       | ON LOWER(q.ref)=b.ref WHERE q.pos=1
       |)
       |SELECT i.k,i.rev,p.seller FROM items i LEFT JOIN prices p ON i.ref=p.ref WHERE i.rn=1""".stripMargin
-    sql(s"CREATE MATERIALIZED VIEW sw_eligible_sellers $strict AS $query")
+    // Covers a tied STRICT view created before the determinism check.
+    Incrementalization.asOlderEngine(sql(s"CREATE MATERIALIZED VIEW sw_eligible_sellers $strict AS $query"))
     sql("INSERT INTO sw_jobs VALUES (1,'a',2)")
     refresh("sw_eligible_sellers", query, "k<>1")
     sql("DELETE FROM sw_hidden WHERE ref='a'")
@@ -972,7 +991,7 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       | SELECT shard,points,ROW_NUMBER() OVER (PARTITION BY shard ORDER BY points $order) AS rn FROM sw_scores
       |), best AS (SELECT shard, points FROM votes WHERE rn=1),
       |requests AS (
-      | SELECT r.item,r.shard,b.points,ROW_NUMBER() OVER (PARTITION BY r.item ORDER BY r.shard) pos
+      | SELECT r.item,r.shard,b.points,ROW_NUMBER() OVER (PARTITION BY r.item ORDER BY r.shard,b.points) pos
       | FROM sw_requests r LEFT JOIN best b ON r.shard=b.shard
       |)
       |SELECT item,shard,points FROM requests WHERE pos=1""".stripMargin
@@ -998,7 +1017,7 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     )
     sql("INSERT INTO sw_flags VALUES ('x',1),('x',1),('z',3)")
     val q = """WITH r AS (
-      | SELECT *,ROW_NUMBER() OVER (PARTITION BY REGEXP_REPLACE(LOWER(url),'/$','') ORDER BY ts DESC) rn
+      | SELECT *,ROW_NUMBER() OVER (PARTITION BY REGEXP_REPLACE(LOWER(url),'/$','') ORDER BY ts DESC,struct(*)) rn
       | FROM sw_urls WHERE alive
       |)
       | SELECT DISTINCT r.url,r.ts,r.v,f.n
@@ -1032,7 +1051,7 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     sql("INSERT INTO sw_devices VALUES ('A',1,NULL),('a',2,'x'),('B',1,NULL),('c',1,NULL),(NULL,4,'missing')")
     sql("INSERT INTO sw_detail VALUES ('a',11), ('a',11), ('b',20), ('c',30)")
     val query = """WITH ranked AS (
-      | SELECT *,ROW_NUMBER() OVER (PARTITION BY LOWER(id) ORDER BY ts DESC) pos FROM sw_devices
+      | SELECT *,ROW_NUMBER() OVER (PARTITION BY LOWER(id) ORDER BY ts DESC,id,alt) pos FROM sw_devices
       | WHERE id IS NOT NULL
       |)
       |SELECT DISTINCT COALESCE(r.id,d.id) AS k, COALESCE(r.alt,d.id) AS details,d.v
@@ -1092,7 +1111,7 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     sql("INSERT INTO sw_patch_jobs SELECT id,10, NULL FROM range(18)")
     val query = """SELECT k,ts,t,mx AS last_seen,mn AS first_seen,rn FROM (
       | SELECT *,MAX(t) OVER () AS mx,MIN(t) OVER () AS mn,
-      | ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) rn FROM sw_patch_jobs
+      | ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC,struct(*)) rn FROM sw_patch_jobs
       |) WHERE rn=1""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW sw_job_status $strict AS $query")
     sql(s"CREATE MATERIALIZED VIEW sw_latest_only $strict AS $query AND mx IS NOT NULL")
@@ -1110,7 +1129,8 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     sql("CREATE TABLE sw_health(id INT,v INT) USING DELTA")
     sql("INSERT INTO sw_groups VALUES (1,1,array(7)),(1,2,array(8)),(2,1,array(7,7)),(3,1,array(4))")
     sql("INSERT INTO sw_health VALUES (7,1),(8,2),(4,5)")
-    val query = """WITH ranked AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) rn FROM sw_groups),
+    val query = """WITH ranked AS (
+      | SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, members) rn FROM sw_groups),
       |members AS (SELECT k,member FROM ranked LATERAL VIEW EXPLODE(members) m AS member WHERE rn=1),
       |scored AS (SELECT k,member,h.v,ROW_NUMBER() OVER (PARTITION BY k,member ORDER BY v DESC) chosen
       | FROM members m LEFT JOIN sw_health h ON m.member=h.id)
@@ -1204,7 +1224,7 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       sql("CREATE TABLE sw_labels(d DATE, label STRING) USING DELTA")
       sql("INSERT INTO sw_labels VALUES (DATE '2026-01-01','first'),(DATE '2026-01-03','stable')")
       val query = """WITH ranked AS (
-        | SELECT id,CAST(ts AS DATE) d,ROW_NUMBER() OVER(PARTITION BY CAST(ts AS DATE) ORDER BY id DESC) rn
+        | SELECT id,CAST(ts AS DATE) d,ROW_NUMBER() OVER(PARTITION BY CAST(ts AS DATE) ORDER BY id DESC,ts) rn
         | FROM sw_moments
         |), labels AS (
         | SELECT *,ROW_NUMBER() OVER(PARTITION BY d ORDER BY label) rn FROM sw_labels
@@ -1225,7 +1245,7 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     sql("CREATE TABLE sw_text (id INT, v STRING) USING DELTA")
     sql("INSERT INTO sw_input_rows VALUES (1,1,2),(2,2,3)")
     sql("INSERT INTO sw_text VALUES (1,'old'),(2,'same')")
-    val q = """WITH a AS (SELECT k,fk,ROW_NUMBER() OVER(PARTITION BY k ORDER BY t) r FROM sw_input_rows)
+    val q = """WITH a AS (SELECT k,fk,ROW_NUMBER() OVER(PARTITION BY k ORDER BY t,fk) r FROM sw_input_rows)
       |SELECT a.k,b.v FROM a LEFT JOIN sw_text b ON a.fk<b.id WHERE a.r=1""".stripMargin
     val view = "sw_no_owner"
     sql(s"CREATE MATERIALIZED VIEW $view $strict AS $q")
@@ -1244,7 +1264,7 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     val query = """WITH ranked AS (
       | SELECT *,ROW_NUMBER() OVER(PARTITION BY account ORDER BY rev DESC) AS rn FROM sw_accounts
       |), chosen AS (
-      | SELECT MAX_BY(STRUCT(account,amount),STRUCT(ts,seq)) AS entry FROM sw_items GROUP BY LOWER(item)
+      | SELECT MAX_BY(STRUCT(account,amount),STRUCT(ts,seq,account,amount)) AS entry FROM sw_items GROUP BY LOWER(item)
       |), totals AS (
       | SELECT entry.account AS parent,SUM(CASE WHEN entry.amount>0 THEN entry.amount END) AS units,
       | COUNT(CASE WHEN entry.amount>0 THEN 1 END) AS n FROM chosen GROUP BY entry.account
@@ -1287,8 +1307,11 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     val left = combined(
       s"SELECT b.owner,l.ref,MIN(l.label) AS label FROM $labels LEFT JOIN $bids ON b.ref=l.ref GROUP BY b.owner,l.ref"
     )
-    sql(s"CREATE MATERIALIZED VIEW sw_tuple $strict AS $right")
-    sql(s"CREATE MATERIALIZED VIEW sw_left_tuple $strict AS $left")
+    // Covers tied STRICT views created before the determinism check.
+    Incrementalization.asOlderEngine {
+      sql(s"CREATE MATERIALIZED VIEW sw_tuple $strict AS $right")
+      sql(s"CREATE MATERIALIZED VIEW sw_left_tuple $strict AS $left")
+    }
     sql("INSERT INTO sw_tuple_extras VALUES ('west',1,'extra')")
     rejectWithoutProgress("sw_tuple").getMessage should include("ROW_NUMBER")
     rejectWithoutProgress("sw_left_tuple").getMessage should include("ROW_NUMBER")
@@ -1301,8 +1324,10 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     // One extra at each possible old tuple makes incomplete discovery observable
     // even when replay happens to pick the same winner as CREATE.
     sql("INSERT INTO sw_tuple_extras VALUES ('gone',17,'extra'),('gone',18,'extra')")
-    sql(s"CREATE MATERIALIZED VIEW sw_removed $strict AS $right")
-    sql(s"CREATE MATERIALIZED VIEW sw_left_removed $strict AS $left")
+    Incrementalization.asOlderEngine {
+      sql(s"CREATE MATERIALIZED VIEW sw_removed $strict AS $right")
+      sql(s"CREATE MATERIALIZED VIEW sw_left_removed $strict AS $left")
+    }
     sql("DELETE FROM sw_tuple_bids WHERE owner='gone'")
     // The only changed owner was deleted: no current bid ranks, and its labels are reached
     // only through that owner, so neither ranking has input while both extras survive.
@@ -1350,9 +1375,9 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     val q = """WITH pool AS (
       | SELECT code,lane,ts FROM sw_routes WHERE shown UNION ALL SELECT code,lane,ts FROM sw_spares
       |), best AS (
-      | SELECT *,ROW_NUMBER() OVER(PARTITION BY lower(trim(code)) ORDER BY ts DESC) AS rn FROM pool
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY lower(trim(code)) ORDER BY ts DESC,struct(*)) AS rn FROM pool
       |), latest AS (
-      | SELECT *,ROW_NUMBER() OVER(PARTITION BY lane ORDER BY ts DESC) AS rn FROM sw_routes
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY lane ORDER BY ts DESC,struct(*)) AS rn FROM sw_routes
       |)
       |SELECT lower(trim(b.code)) AS k, l.code AS marker FROM best b
       |LEFT JOIN latest l ON b.lane=l.lane AND l.rn=1 WHERE b.rn=1""".stripMargin
@@ -1422,7 +1447,8 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
         | SELECT a.g,a.start,l.v,ROW_NUMBER() OVER (PARTITION BY a.g,a.start ORDER BY l.v) AS pos
         | FROM a LEFT JOIN sw_first_labels l ON l.g=a.g AND l.v>a.last_n
         |), resolved AS (SELECT * FROM candidates WHERE pos=1)
-        | SELECT ROW_NUMBER() OVER (ORDER BY a.g,a.start) AS ord,a.g,a.start,a.last_n,r.v,end_label.v AS end_v
+        | SELECT ROW_NUMBER() OVER (ORDER BY a.g,a.start,end_label.v) AS ord,
+        | a.g,a.start,a.last_n,r.v,end_label.v AS end_v
         | FROM a LEFT JOIN resolved r ON a.g=r.g AND a.start=r.start
         | LEFT JOIN sw_first_labels end_label ON a.last_n=end_label.g""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW sw_first $strict AS $q")

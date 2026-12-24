@@ -282,6 +282,12 @@ operation of the first one in `first_skipped`.
 `baseline_version` identifies the initial or most recent reset snapshot.
 Use `RefreshEvidence.expected` for comparison: a `logical` input reads the
 recorded retained history, **not** the raw snapshot at the end version.
+`tie_dependent` is `true` when the view's result depends on how rows that tie
+on a window, aggregate or limit ordering are ordered (see
+[deterministic definitions](MATERIALIZED_VIEWS.md#deterministic-definitions-under-incremental-strict)),
+and `null` when it couldn't be determined. Two correct evaluations of such a
+view can return different rows, so a row-for-row comparison with a recompute
+can fail without a defect. `nondeterministic` doesn't cover ties.
 `RefreshEvidence.verifyRetainedInput(spark, view, refreshId, source, rdd)`
 checks a replay scan against its evidence. A plan that only names an RDD
 like the recorded `retained_scan` does not pass this check. Each of these

@@ -19,7 +19,7 @@ class TargetChangeFeedToggleSpec extends IvmParitySpecBase("target-cdf-toggle") 
     "agg"  -> ((s, _) => s"SELECT g, COUNT(*) AS n, SUM(v) AS s FROM $s GROUP BY g"),
     "scal" -> ((s, _) => s"SELECT COUNT(*) AS n, SUM(v) AS s, MAX(v) AS m FROM $s"),
     "hav"  -> ((s, _) => s"SELECT g, SUM(v) AS s FROM $s GROUP BY g HAVING SUM(v) > 25"),
-    "rn"   -> ((s, _) => s"SELECT id, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM $s"),
+    "rn"   -> ((s, _) => s"SELECT id, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id, v) AS rn FROM $s"),
     "rank" -> ((s, _) => s"SELECT id, g, v, RANK() OVER (PARTITION BY g ORDER BY v) AS r FROM $s"),
     "rn1" -> ((s, _) =>
       s"SELECT id, g, v FROM (SELECT id, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY ts DESC, id) AS rn " +

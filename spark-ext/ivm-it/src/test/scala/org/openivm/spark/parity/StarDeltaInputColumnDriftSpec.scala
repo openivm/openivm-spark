@@ -39,9 +39,9 @@ class StarDeltaInputColumnDriftSpec extends IvmParitySpecBase("star-delta-input-
     (events, lookup)
   }
 
-  private def lookup(table: String, relationLocal: Boolean): String = {
+  private def lookup(table: String, relationLocal: Boolean, aggregate: String = "first"): String = {
     val options = if (relationLocal) " WITH ('changeFeedMode' = 'cdf', 'skipChangeCommits' = 'false')" else ""
-    s"(SELECT id, first(tag) AS tag FROM $table$options GROUP BY id)"
+    s"(SELECT id, $aggregate(tag) AS tag FROM $table$options GROUP BY id)"
   }
 
   private def importing(events: String, o: String): String =
@@ -59,7 +59,12 @@ class StarDeltaInputColumnDriftSpec extends IvmParitySpecBase("star-delta-input-
     val (local, plain) = (lookup(table, relationLocal = true), lookup(table, relationLocal = false))
     Seq(
       View(s"${prefix}_imp", importing(events, local), importing(events, plain)),
-      View(s"${prefix}_imp_strict", importing(events, local), importing(events, plain), strict = true),
+      View(
+        s"${prefix}_imp_strict",
+        importing(events, lookup(table, relationLocal = true, aggregate = "max")),
+        importing(events, lookup(table, relationLocal = false, aggregate = "max")),
+        strict = true
+      ),
       View(s"${prefix}_sub", subquery(local), subquery(plain)),
       View(s"${prefix}_clocked", clocked(local), clocked(plain)),
       View(s"${prefix}_full", importing(events, plain), importing(events, plain), outcome = "full_refresh_executed")

@@ -175,7 +175,7 @@ class NativeCdfReaderSpec extends IvmParitySpecBase("native-cdf-reader") with Cd
         s"""WITH ranked AS (
            |  SELECT event_id, event_time, natural_key, tpid, customer_name,
            |         ROW_NUMBER() OVER (PARTITION BY natural_key ORDER BY event_time DESC NULLS LAST,
-           |                            event_id ASC NULLS LAST) AS selection_rank
+           |                            event_id ASC NULLS LAST, struct(*)) AS selection_rank
            |  FROM $changes
            |),
            |priority AS (

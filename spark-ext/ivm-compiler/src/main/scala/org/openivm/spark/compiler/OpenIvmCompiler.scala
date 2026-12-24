@@ -689,7 +689,9 @@ class OpenIvmCompiler private (
     val countIfRewritten  = SparkFunctionShimSql.rewriteCountIf(distinctRewritten)
     val renamedFns =
       SparkFunctionShimSql.rewriteStructAggregateInputs(
-        SparkFunctionShimSql.rewriteStructMaxBy(OpenIvmCompiler.renameSparkFunctionShimCalls(countIfRewritten))
+        SparkFunctionShimSql.rewriteStructMaxBy(
+          OpenIvmCompiler.renameSparkFunctionShimCalls(SparkFunctionShimSql.rewriteCollectSet(countIfRewritten))
+        )
       )
     leftAnti.replaceAllIn(
       leftSemi.replaceAllIn(renamedFns, "SEMI JOIN"),

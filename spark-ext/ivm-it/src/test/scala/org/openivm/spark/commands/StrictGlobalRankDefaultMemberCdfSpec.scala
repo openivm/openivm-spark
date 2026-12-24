@@ -31,7 +31,8 @@ class StrictGlobalRankDefaultMemberCdfSpec extends IvmParitySpecBase("strict-glo
       | FROM normalized
       |), final AS (
       | SELECT TRY_CAST(ROW_NUMBER() OVER (
-      |   ORDER BY is_default $global, preference_type NULLS FIRST, preference_sku NULLS FIRST) AS INT) AS preference_key,
+      |   ORDER BY is_default $global, preference_type NULLS FIRST, preference_sku NULLS FIRST, preference_name)
+      |   AS INT) AS preference_key,
       |  preference_name, preference_type, preference_sku
       | FROM deduped WHERE rn = 1
       |)
