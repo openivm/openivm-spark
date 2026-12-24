@@ -173,6 +173,35 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
     } finally spark.stop()
   }
 
+  it should "hand a DECIMAL sum or difference of aggregates with an average to the native compiler as Spark types it" in {
+    val spark = SparkSession.builder().master("local[1]").appName("DecimalAggregateSumSpec").getOrCreate()
+    try {
+      val (name, info, builder) = ExactDecimalAverage.Function
+      spark.sessionState.functionRegistry.registerFunction(name, info, builder)
+      // SUM(a) + SUM(b) ends in 45 at its 17th and 18th digits, which Spark rounds up before it adds SUM(c). Refresh
+      // derives that sum from the aggregates the native compiler keeps, and Spark evaluates it as written.
+      val query =
+        """SELECT a + b AS k, SUM(a) + SUM(b) + SUM(c) AS s, SUM(a) - AVG(b) AS d, SUM(a) + AVG(b) AS m
+          |FROM VALUES (CAST('0.000000000000000025' AS DECIMAL(38,18)), CAST('0.00000000000000002' AS DECIMAL(38,18)),
+          |CAST('0' AS DECIMAL(38,18))) AS t(a, b, c) GROUP BY a + b""".stripMargin
+      val plan     = spark.sql(query).queryExecution.analyzed
+      val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false, analyzedPlan = Some(plan))
+      Seq("d", "m").foreach(c => prepared.sql should include(s"CAST(NULL AS DECIMAL(38,17)), SUM(a), AVG(b)) AS $c"))
+      prepared.sql should include("SUM(a) + SUM(b) + SUM(c) AS s")
+      prepared.sql should include("a + b AS k")
+      // The native compiler derives the average from the sum and count it keeps, in DOUBLE.
+      val derived =
+        "CASE WHEN (COUNT(b)) > (0) THEN (CAST(SUM(b) AS DOUBLE) / CAST(COUNT(b) AS DOUBLE)) ELSE CAST(NULL AS DOUBLE) END"
+      val native =
+        Seq("d", "m").foldLeft(prepared.sql)((text, c) => text.replace(s", AVG(b)) AS $c", s", $derived) AS $c"))
+      val restored = prepared.markers.restore(native)
+      prepared.markers.requireAllSeen()
+      restored should include(s"${ExactDecimalAverage.FunctionName}((SUM(b)), (COUNT(b)), 'DECIMAL(38,18)')")
+      spark.sql(restored).schema shouldBe spark.sql(query).schema
+      spark.sql(restored).collect().toSeq shouldBe spark.sql(query).collect().toSeq
+    } finally spark.stop()
+  }
+
   it should "hand a DECIMAL negation wider than 34 digits to the native compiler as Spark evaluates it" in {
     val spark = SparkSession.builder().master("local[1]").appName("DecimalNegationSpec").getOrCreate()
     try {

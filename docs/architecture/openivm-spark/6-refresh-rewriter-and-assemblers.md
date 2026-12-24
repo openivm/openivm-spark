@@ -576,9 +576,10 @@ the batch's lost the sum's last digits at every refresh. The batch aggregate
 subtracts a value whose multiplicity is -1 from 0 instead of multiplying it, as
 Spark 4 negates a `DECIMAL` through a Scala `BigDecimal` that rounds it to 34
 digits, and multiplies a multiplicity of at most k digits with the value cast to
-`DECIMAL(37 - k, scale)`. Each addition to such a sum, in any assignment and in
-any column a `MERGE` source derives from the stored and changed sums, such as a
-product or quotient of aggregates (#353), adds its operands cast to `DECIMAL(37, scale)`, cast back to a narrower column's
+`DECIMAL(37 - k, scale)`. Each addition of a batch to such a sum, the stored
+value plus the change, in any assignment and in any column a `MERGE` source
+derives from the stored and changed sums, such as a product or quotient of
+aggregates (#353), adds its operands cast to `DECIMAL(37, scale)`, cast back to a narrower column's
 type, or, for a column of 38 digits where an operand does not fit, keeps the
 other operand when one is 0 and otherwise adds the way Spark does when the
 operands' last digits sum to a multiple of 10. At scale 38 Spark adds even the
@@ -592,7 +593,8 @@ fraction of every branch. That covers the fold's `COALESCE`, the scalar update's
 subquery and the `CAST(... AS DOUBLE)` a `DECIMAL` `AVG` divides. Where no form
 is exact, the addition fails with the marker, as for an overflow. A `DECIMAL`
 column beside the `openivm_sum_*` it divides is an `AVG` derived from that sum,
-and the guard leaves it as written.
+and the guard leaves it as written. So does arithmetic between values, such as
+a definition's `SUM(a) + SUM(b)`: Spark rounds each of its steps (#375).
 
 ### 9.5 InsertAssembler
 

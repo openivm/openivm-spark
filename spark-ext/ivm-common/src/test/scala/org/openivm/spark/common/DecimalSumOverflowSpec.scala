@@ -189,6 +189,47 @@ class DecimalSumOverflowSpec extends AnyFunSpec with Matchers {
       average.statements(1) should include("sum(openivm_multiplicity * a) as a")
     }
 
+    it("adds each sum's batch exactly in a column a MERGE source derives, and leaves arithmetic between sums") {
+      def stored(n: Int): String = {
+        val (sum, count) = (s"openivm_aggregate_input_$n", s"openivm_nonnull_sum_count_$n")
+        s"CASE WHEN COALESCE(v.$count + d.$count, v.$count, d.$count) = 0 THEN NULL ELSE " +
+          s"COALESCE(v.$sum + d.$sum, v.$sum, d.$sum) END"
+      }
+      val batch = Seq(
+        "n",
+        "openivm_aggregate_input_1",
+        "openivm_aggregate_input_2",
+        "openivm_nonnull_sum_count_1",
+        "openivm_nonnull_sum_count_2"
+      ).map(c => s"sum(openivm_multiplicity * $c) as $c")
+      val upsert = s"WITH refresh_cte AS (select grp, ${batch.mkString(", ")} from delta.`/vd` group by grp) " +
+        "MERGE INTO `mv__ivm_data` v USING (SELECT d.*, CASE WHEN COALESCE(v.n + d.n, v.n, d.n) > 0 THEN " +
+        s"(${stored(1)}) + (${stored(2)}) ELSE NULL END AS s FROM refresh_cte d LEFT JOIN `mv__ivm_data` v ON " +
+        "v.grp <=> d.grp) d ON v.grp <=> d.grp WHEN MATCHED THEN UPDATE SET n = COALESCE(v.n + d.n, v.n, d.n), " +
+        s"s = d.s, openivm_aggregate_input_1 = ${stored(1)}, openivm_aggregate_input_2 = ${stored(2)} " +
+        "WHEN NOT MATCHED THEN INSERT (grp, n, s, openivm_aggregate_input_1, openivm_aggregate_input_2) VALUES " +
+        "(d.grp, d.n, d.s, d.openivm_aggregate_input_1, d.openivm_aggregate_input_2)"
+      val columns = schema(
+        "grp"                         -> StringType,
+        "n"                           -> LongType,
+        "s"                           -> DecimalType(38, 17),
+        "openivm_aggregate_input_1"   -> DecimalType(38, 18),
+        "openivm_aggregate_input_2"   -> DecimalType(38, 18),
+        "openivm_nonnull_sum_count_1" -> LongType,
+        "openivm_nonnull_sum_count_2" -> LongType
+      )
+      val guarded = DecimalSumOverflow.guard(parser, Seq(upsert), target, "/mv", columns).get
+      guarded.sums.map(_.column) shouldBe Seq("openivm_aggregate_input_1", "openivm_aggregate_input_2")
+      val merge = guarded.statements.head
+      // Each sum adds its batch exactly; Spark adds the two sums, rounding as the definition's SUM(a) + SUM(b) does.
+      Seq(1, 2).foreach { n =>
+        merge should not include s"v.openivm_aggregate_input_$n + d.openivm_aggregate_input_$n"
+        merge should include(s"try_cast((v.openivm_aggregate_input_$n) AS DECIMAL(37,18))")
+      }
+      merge should include("END) + (CASE WHEN")
+      parser.parsePlan(merge)
+    }
+
     it("adds a scalar sum through a zero of its own type, and fails a DECIMAL(38,38) addition it cannot check") {
       val update = "UPDATE `mv_s__ivm_data` SET s = COALESCE(s, 0) + " +
         "COALESCE((SELECT SUM(openivm_multiplicity * s) FROM delta.`/vd`), 0)"

@@ -21,6 +21,7 @@ import org.apache.spark.sql.catalyst.analysis.{
 }
 import org.apache.spark.sql.catalyst.expressions.{
   Abs,
+  Add,
   Alias,
   Attribute,
   BinaryComparison,
@@ -54,6 +55,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   String2TrimExpression,
   StringTrim,
   SubqueryExpression,
+  Subtract,
   TimestampAdd,
   UnaryMinus,
   UnaryPositive,
@@ -126,8 +128,9 @@ private[spark] object SparkExpressionPrepass {
   private final case class Edit(span: Span, render: Seq[String] => String)
   private final case class LateralEdit(span: Span, input: Span, render: String => String)
 
-  /** Spark's type for a DECIMAL product or quotient of the definition, whether it computes over aggregates, and its
-    * canonical form, which is the same for every spelling of the same arithmetic.
+  /** Spark's type for a DECIMAL product or quotient of the definition, or a sum or difference of its aggregates that
+    * reads a DECIMAL average, whether it computes over aggregates, and its canonical form, which is the same for
+    * every spelling of the same arithmetic.
     */
   private final case class DecimalArithmetic(dataType: DecimalType, overAggregates: Boolean, canonical: Expression)
 
@@ -412,6 +415,14 @@ private[spark] object SparkExpressionPrepass {
         case _: WindowExpression | _: SubqueryExpression | _: UserDefinedExpression => true
         case _                                                                      => false
       }
+      def averagesDecimal(expr: Expression): Boolean = expr.exists {
+        case aggregate: AggregateExpression =>
+          aggregate.aggregateFunction match {
+            case average: Average => average.child.dataType.isInstanceOf[DecimalType]
+            case _                => false
+          }
+        case _ => false
+      }
       // Whether Spark's type for a COALESCE, IF or CASE rounds the fraction of one of its DECIMAL values.
       def roundsValue(conditional: Expression, result: DecimalType): Boolean = {
         val values = conditional match {
@@ -491,6 +502,29 @@ private[spark] object SparkExpressionPrepass {
         }
       }
       analyzedPlan.foreach(visitPlan)
+      // Refresh derives a sum or difference of aggregates from the aggregates the native compiler keeps, and Spark
+      // evaluates it, rounding each step as the definition does. An AVG of a DECIMAL among them is OpenIVM's DOUBLE
+      // derivation from its sum and count, though. So such a sum or difference among the view's own output rows
+      // reaches the native compiler as a marker of Spark's type, like a product, which restores Spark's average.
+      // Under a HAVING, ORDER BY or other operator it keeps the native arithmetic, which the native compiler
+      // relates to the same arithmetic in the clause.
+      def outputAggregate(plan: LogicalPlan): Option[Aggregate] = plan match {
+        case aggregate: Aggregate => Some(aggregate)
+        case project: Project     => outputAggregate(project.child)
+        case alias: SubqueryAlias => outputAggregate(alias.child)
+        case _                    => None
+      }
+      analyzedPlan
+        .flatMap(outputAggregate)
+        .foreach(_.aggregateExpressions.foreach(_.foreach {
+          case expr @ (_: Add | _: Subtract) if expr.resolved && !opaque(expr) && averagesDecimal(expr) =>
+            (expr.dataType, span(expr)) match {
+              case (decimal: DecimalType, Some(location)) =>
+                arithmetic.update(location, DecimalArithmetic(decimal, overAggregates = true, expr.canonicalized))
+              case _ =>
+            }
+          case _ =>
+        }))
       DecimalAnalysis(arithmetic.toMap, averages.toMap, aggregates.toMap)
     }
 
@@ -678,7 +712,7 @@ private[spark] object SparkExpressionPrepass {
     }
 
     def targetCandidate(expr: Expression): Option[ResultType] = expr match {
-      case arithmetic @ (_: Multiply | _: Divide)
+      case arithmetic @ (_: Multiply | _: Divide | _: Add | _: Subtract)
           if !hasRelationalOperand(arithmetic) && canTemplateArithmetic(arithmetic) =>
         decimalArithmetic(arithmetic).map(found => DecimalNumber(found.dataType.precision, found.dataType.scale))
       case negation

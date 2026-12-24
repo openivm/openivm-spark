@@ -142,8 +142,10 @@ recovers it (#363). A same-SQL `CREATE OR REPLACE`, which dbt's
 `--full-refresh` issues, makes the same proof without writing and rebuilds a
 view that fails it under every policy. A recompute replays the CREATE
 projection the view recorded. A view an earlier build compiled with other
-DECIMAL products, quotients, negations or conditionals (#353, #350, #364)
-keeps them, so each new session recomputes it again, until
+DECIMAL products, quotients, averages inside sums of aggregates, negations or
+conditionals (#353, #375, #350, #364) keeps them, so each new session
+recomputes it again,
+until
 `SET REFRESH POLICY FULL` followed by an incremental policy, a same-SQL
 `CREATE OR REPLACE`, or `DROP` and `CREATE` compiles it with this build. A
 Delta subscription rebuilds such rows under `AUTO` and refuses them
@@ -1601,6 +1603,21 @@ count. A projection refresh nets and removes changed rows at the types its table
 stores, so a view created before keeps removing the rows a change replaces, and
 keeps its stored types and digits until `DROP` and `CREATE` rebuild it. See
 `DecimalArithmeticRefreshSpec`.
+
+A `DECIMAL` sum or difference of aggregates holds the value Spark computes
+(#375). Spark rounds each step: two sums of `DECIMAL(38,18)` add in
+`DECIMAL(38,17)`, and adding a third rounds to `DECIMAL(38,16)`. A refresh
+derives such a column from the aggregates the view's table keeps, and the
+`DECIMAL` sum guard added all of them exactly and rounded once, so
+`SUM(a) + SUM(b) + SUM(c)`, or `(SUM(a) + SUM(b)) * 2`, could differ from the
+query in its last digit. The guard now computes exactly only each aggregate's
+own addition of a change, and Spark evaluates the arithmetic between them as
+the query does. An `AVG` of a `DECIMAL` inside one, as in `SUM(a) + AVG(b)`,
+was derived in `DOUBLE` from `CREATE` on. Among a view's output rows such a sum
+or difference now reaches the compiler as a value of Spark's type, like a
+product, so the average is Spark's own; under a `HAVING`, `ORDER BY` or `LIMIT`
+it keeps the `DOUBLE` derivation, as `ROUND(AVG(x), 2)` does. See
+`DecimalAggregateArithmeticSpec`.
 
 On Spark 4.1 a negated `DECIMAL` wider than 34 digits holds the value Spark
 4.1 computes (#350). Spark 4.1 rounds `-x` and `abs(x)` of such a value to 34
