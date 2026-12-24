@@ -21,10 +21,16 @@ abstract class InterceptStrictLagSpecBase(slug: String) extends IvmParitySpecBas
 
   protected def publication: Map[String, String] = Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
 
+  // `RefreshCommitEvidence.UnmarkedKey`: these views recover a lost refresh by restoring it, as they do the commits of
+  // a release before #389, which marked no write final. A refresh that marks one is published instead (see `publishes
+  // a STRICT intercept refresh ...`).
+  protected val unmarkedRefreshes = "spark.openivm.test.unmarkedRefreshes"
+
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.StateSyncUriKey                   -> remote.toURI.toString,
     FeatureGate.CatalogBackendKey                 -> "rocksdb",
     FeatureGate.StrictRepairEnabledKey            -> "false",
+    unmarkedRefreshes                             -> "true",
     "spark.sql.catalogImplementation"             -> "hive",
     "spark.hadoop.javax.jdo.option.ConnectionURL" -> s"jdbc:derby:;databaseName=$warehouseDir/metastore;create=true"
   ) ++ publication
@@ -224,6 +230,39 @@ abstract class InterceptStrictLagSpecBase(slug: String) extends IvmParitySpecBas
 }
 
 class InterceptStrictRecoverySpec extends InterceptStrictLagSpecBase("intercept-strict-recovery") {
+  it("publishes a STRICT intercept refresh whose state publication was lost instead of restoring it") {
+    val src   = "default.isp_orders"
+    val views = Seq("isp_group" -> group(src), "isp_total" -> total(src))
+    source(src)
+    views.foreach { case (view, query) => strict(view, query) }
+    val recorded = views.map { case (view, _) => view -> meta(view).lastVersion }.toMap
+    batch1(src)
+    // A stopped intercept refresh is published only when the next one finds exactly the staged records it consumed,
+    // so they are published before it, as a driver's earlier publication would. Records a restart recaptures instead
+    // are new records, and the next refresh restores.
+    OpenIvmStateSync.backupNow(spark)
+    spark.conf.set(unmarkedRefreshes, "false")
+    views.foreach { case (view, _) => losePublication(view) }
+    val lost = views.map { case (view, _) => view -> commits(view, recorded(view)) }.toMap
+
+    coldStart()
+    batch2(src)
+    views.foreach { case (view, query) =>
+      withClue(s"$view: ") {
+        meta(view).lastVersion shouldBe recorded(view)
+        guarded(view) shouldBe "incremental_executed"
+        assertMvCorrect(view, query)
+        meta(view).lastVersion shouldBe mvDataVersion(view)
+        // The lost commits stay the history a reader moves on from: no RESTORE takes it back to the recorded rows.
+        val written = commits(view, recorded(view))
+        written.take(lost(view).size) shouldBe lost(view)
+        written.drop(lost(view).size) should not be empty
+        written.map(_._1) should not contain "RESTORE"
+        pending(view) shouldBe empty
+      }
+    }
+  }
+
   it("replays each STRICT aggregate whose state publication was lost without recomputing it") {
     val src   = "default.isr_orders"
     val views = Seq("isr_group" -> group(src), "isr_total" -> total(src))

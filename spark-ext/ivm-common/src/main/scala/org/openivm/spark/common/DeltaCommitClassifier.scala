@@ -71,7 +71,7 @@ object DeltaCommitClassifier {
   private[spark] def refreshIdField(refreshId: String): String =
     java.net.URLEncoder.encode(refreshId, java.nio.charset.StandardCharsets.UTF_8.name())
 
-  private def refreshIdOf(field: String): Option[String] =
+  private[spark] def refreshIdOf(field: String): Option[String] =
     scala.util.Try(java.net.URLDecoder.decode(field, java.nio.charset.StandardCharsets.UTF_8.name())).toOption
 
   /** The evidence fields that follow an OpenIVM refresh tag's marker, or `None` for another tag or a repeated field.
@@ -82,6 +82,83 @@ object DeltaCommitClassifier {
     val fields   = evidence.toMap
     if (refreshTagged(parts.head) && fields.size == evidence.length) Some(fields) else None
   }
+
+  /** Evidence field of a refresh's final commit to its view's table: none of that refresh's writes to the table
+    * follows it, so a refresh that stopped after it had written every row it would publish.
+    */
+  private[spark] val FinalCommitField = "f"
+
+  /** Evidence field of a final commit: the fencing token of the writer lease that the refreshing application held on
+    * its state-sync root when it wrote the commit, absent when no writer lease applied.
+    */
+  private[spark] val WriterTokenField = "s"
+
+  private def commitEvidence(actions: Seq[Action]): Option[Map[String, String]] =
+    actions.collectFirst { case info: CommitInfo => info }.flatMap(_.userMetadata).flatMap(refreshEvidence)
+
+  private def changesTable(actions: Seq[Action]): Boolean =
+    actions.exists {
+      case _: Metadata | _: Protocol => true
+      case _                         => false
+    }
+
+  /** How one refresh's commits to a table carry the final mark (see [[finalMarked]]).
+    *
+    * @param changed   how many of them change rows, metadata or protocol
+    * @param marked    whether the last of those, or a later commit, carries the mark
+    * @param premature whether an earlier one that a changing commit follows carries it too
+    */
+  private[spark] final case class OwnWrites(changed: Int, marked: Boolean, premature: Boolean)
+
+  /** How the commits after `version` that the transactions `own` made carry the final mark; `None` when none of them
+    * changes rows, metadata or protocol.
+    *
+    * @param deltaLog target log
+    * @param version  version before the first of those commits
+    * @param own      ids of the Delta transactions a refresh started
+    */
+  private[spark] def ownWrites(deltaLog: DeltaLog, version: Long, own: Set[String]): Option[OwnWrites] = {
+    val latest = deltaLog.update().version
+    val commits = deltaLog
+      .getChanges(version + 1L, failOnDataLoss = true)
+      .takeWhile(_._1 <= latest)
+      .map(_._2.toVector)
+      .filter(_.exists {
+        case info: CommitInfo => info.txnId.exists(own.contains)
+        case _                => false
+      })
+      .toVector
+    val last = commits.lastIndexWhere(changes)
+    if (last < 0) None
+    else {
+      def marked(actions: Seq[Action]) = commitEvidence(actions).exists(_.contains(FinalCommitField))
+      Some(OwnWrites(commits.count(changes), finalMarked(commits), commits.take(last).exists(marked)))
+    }
+  }
+
+  /** Whether one refresh's `commits`, in order, carry the final mark (see [[FinalCommitField]]) on the last of them
+    * that changes rows, metadata or protocol, or on a later one of them, or anywhere when none of them changes any.
+    */
+  private[spark] def finalMarked(commits: Seq[Seq[Action]]): Boolean =
+    commits
+      .drop(math.max(commits.lastIndexWhere(changes), 0))
+      .exists(commitEvidence(_).exists(_.contains(FinalCommitField)))
+
+  private def changes(actions: Seq[Action]): Boolean = classifyCommit(actions) != Noop || changesTable(actions)
+
+  /** Whether a commit keeps the table's rows, metadata and protocol, as OPTIMIZE and VACUUM do. */
+  private[spark] def maintains(actions: Seq[Action]): Boolean = !changes(actions)
+
+  /** Whether a commit is a refresh's seal (see `RefreshCommitEvidence.seal`): nothing but its commit information,
+    * carrying the refresh's final mark. It keeps the table's rows and contract.
+    */
+  private[spark] def isRefreshSeal(actions: Seq[Action]): Boolean =
+    actions match {
+      case Seq(info: CommitInfo) =>
+        info.operation == "Manual Update" &&
+        info.userMetadata.flatMap(refreshEvidence).exists(_.contains(FinalCommitField))
+      case _ => false
+    }
 
   def latestVersion(spark: SparkSession, tableNameOrPath: String): Long = {
     val version = DeltaTableVersion.latest(spark, tableNameOrPath)
@@ -261,17 +338,11 @@ object DeltaCommitClassifier {
       .toVector
     if (commits.map(_._1) != (version + 1L to latest)) return None
     Some(commits.map { case (commitVersion, actions) =>
-      val evidence = actions
-        .collectFirst { case info: CommitInfo => info }
-        .flatMap(_.userMetadata)
-        .flatMap(refreshEvidence)
+      val evidence = commitEvidence(actions)
       val own =
         evidence.exists(fields => fields.get("mv").contains(targetTableId) && binding.forall(fields.get("b").contains))
-      val table = actions.exists {
-        case _: Metadata | _: Protocol => true
-        case _                         => false
-      }
-      val id = evidence.flatMap(_.get("id")).filter(_.nonEmpty).flatMap(refreshIdOf)
+      val table = changesTable(actions)
+      val id    = evidence.flatMap(_.get("id")).filter(_.nonEmpty).flatMap(refreshIdOf)
       AttributedCommit(commitVersion, own, classifyCommit(actions) != Noop, table, id)
     })
   }

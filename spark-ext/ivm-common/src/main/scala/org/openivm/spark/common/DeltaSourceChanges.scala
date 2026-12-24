@@ -697,10 +697,10 @@ object DeltaSourceChanges {
   }
 
   /** Whether one commit after metadata `base` keeps the same row bag: a `dataChange=false` OPTIMIZE whose metadata
-    * differs only in read-neutral properties, VACUUM START or END, or (with `allowProperties`) a property-only SET or
-    * UNSET TBLPROPERTIES that keeps the read contract and the openivm bindings. A clock may use newer files for the
-    * same row bag, never a new table or a changed reader contract. A reader of only the `read` columns also keeps
-    * its bag when another column is added, renamed or dropped.
+    * differs only in read-neutral properties, VACUUM START or END, a refresh's seal, or (with `allowProperties`) a
+    * property-only SET or UNSET TBLPROPERTIES that keeps the read contract and the openivm bindings. A clock may use
+    * newer files for the same row bag, never a new table or a changed reader contract. A reader of only the `read`
+    * columns also keeps its bag when another column is added, renamed or dropped.
     */
   private[spark] def preservesSnapshot(
       base: Metadata,
@@ -711,6 +711,7 @@ object DeltaSourceChanges {
     def bindings(m: Metadata) = m.configuration.filter { case (key, _) =>
       key.startsWith("_ivm_") || key.startsWith("openivm.streaming.")
     }
+    val seal = DeltaCommitClassifier.isRefreshSeal(actions)
     actions.collect { case info: CommitInfo => info.operation } match {
       case Seq("OPTIMIZE") =>
         actions.count(_.isInstanceOf[Metadata]) <= 1 && actions.forall {
@@ -721,6 +722,7 @@ object DeltaSourceChanges {
           case _             => false
         }
       case Seq("VACUUM START" | "VACUUM END") => actions.size == 1
+      case _ if seal                          => true
       case Seq("SET TBLPROPERTIES" | "UNSET TBLPROPERTIES") =>
         allowProperties && actions.size == 2 && actions.exists {
           case m: Metadata => compatible(base, m) && bindings(base) == bindings(m)

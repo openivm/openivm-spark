@@ -14,6 +14,7 @@ import org.apache.spark.sql.catalyst.analysis.{
   ResolvedPersistentView,
   ResolvedTable,
   UnresolvedAttribute,
+  UnresolvedRelation,
   UnresolvedTableOrView
 }
 import org.apache.spark.sql.catalyst.expressions.{
@@ -35,6 +36,7 @@ import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.FullOuter
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
+  DeleteFromTable,
   Distinct,
   Filter,
   Generate,
@@ -45,11 +47,14 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   LogicalPlan,
   MergeIntoTable,
   Offset,
+  OverwriteByExpression,
   Project,
   Sort,
   SubqueryAlias,
   Tail,
   Union,
+  UnresolvedWith,
+  UpdateTable,
   View,
   WithCTE
 }
@@ -770,6 +775,25 @@ private[spark] object CommandConcurrencyInjection {
     }
 
   @volatile private var beforeRefreshPublication: () => Unit = null
+
+  @volatile private var beforeLaterTargetWrite: () => Unit = null
+
+  /** Fires before a REFRESH writes the view's table again after an earlier write of the same refresh, so a test can
+    * stop a refresh between two of its writes to that table.
+    */
+  def withBeforeLaterTargetWrite[A](hook: => Unit)(body: => A): A = synchronized {
+    val previous = beforeLaterTargetWrite
+    beforeLaterTargetWrite = () => hook
+    try body
+    finally beforeLaterTargetWrite = previous
+  }
+
+  private[commands] def watchesLaterTargetWrites: Boolean = beforeLaterTargetWrite != null
+
+  private[commands] def maybePauseBeforeLaterTargetWrite(): Unit = {
+    val hook = beforeLaterTargetWrite
+    if (hook != null) asAnotherWriter(hook())
+  }
 
   /** Fires after a REFRESH recorded its downstream changes, before it proves and
     * publishes its target. Lets a test stop the driver, or write as another
@@ -8167,7 +8191,7 @@ case class RefreshMaterializedViewCommand(
         else Map.empty[String, Long]
       // A STRICT intercept refresh is bound to the staging records its view had consumed when it started, also when the
       // intercept witness ties them to the Delta catalog.
-      val interceptCut =
+      var interceptCut =
         if (
           propagation.requiresDmlInterception &&
           (!FeatureGate.deltaCatalogEnabled(spark) || interceptWitnessEnabled(spark)) &&
@@ -8261,12 +8285,110 @@ case class RefreshMaterializedViewCommand(
         // A switch pins and journals the latest version of the view's table, which cleanup must not remove (#344).
         if (policyChange.nonEmpty) RefreshPolicyTransition.anchor(spark, recovered) else recovered
       }
+      // Publishes a stopped intercept refresh as its own finalization would have. The views that read this one read its
+      // rows, so they get the change of its public rows from the recorded version to the published one.
+      def publishStoppedIntercept(stopped: UnpublishedRefreshRecovery.StoppedIntercept): Boolean = {
+        val view          = metaName(loadedMeta.name)
+        val namesThisView = new SourceNames(spark, view)
+        val self          = qualifiedSourceKey(spark, view)
+        val consumers =
+          if (!loadedMeta.emitsCascadeViewDelta) Seq.empty[String]
+          else
+            MvCatalog
+              .list(spark)
+              .filterNot(_.refreshPolicy == RefreshPolicy.Full)
+              .filterNot(other => qualifiedSourceKey(spark, metaName(other.name)) == self)
+              .flatMap(_.sourceTables.filter(namesThisView))
+              .distinct
+        val staged = Try(consumers.headOption.map { _ =>
+          OpenIvmStateBarrier.admitStateWrite(spark)
+          val schema              = spark.table(sqlIdent(name)).schema
+          val names               = PublicOutputNames.of(loadedMeta.properties)
+          def rows(version: Long) = RefreshPolicyTransition.publicSnapshot(spark, loadedMeta, schema, names, version)
+          val path = s"${LakehouseRoots.workRoot(spark).stripSuffix("/")}/_ivm/view_deltas/" +
+            s"${viewDeltaNamespace(loadedMeta.name)}/${UUID.randomUUID()}"
+          val writer = RefreshPolicyTransition
+            .signedRows(rows(loadedMeta.lastVersion), rows(stopped.state.lastVersion))
+            .write
+            .format("delta")
+            .mode("overwrite")
+          DeltaTableVersion
+            .committedColumnMappingMode(spark, loadedMeta.location)
+            .foreach(mode => writer.option("delta.columnMapping.mode", mode))
+          writer.save(path)
+          path
+        })
+        staged.failed.foreach { unreadable =>
+          logWarning(
+            s"[openivm-mv] refresh view='${sqlIdent(name)}' cannot stage its stopped refresh's change",
+            unreadable
+          )
+        }
+        staged.toOption.exists { path =>
+          StagingCatalog.withdrawProducedBy(spark, Set(stopped.producer))
+          val txnTs = new Timestamp(System.currentTimeMillis())
+          for (stage <- path; consumer <- consumers)
+            StagingCatalog.record(
+              spark,
+              StagingDelta(
+                baseTable = consumer,
+                opType = StagingDelta.OpTypes.MvViewDelta,
+                stagingPath = stage,
+                txnTs = txnTs,
+                consumedBy = Seq.empty,
+                producerRefreshId = Some(stopped.producer)
+              )
+            )
+          postRefreshCleanup(
+            spark,
+            name,
+            loadedMeta,
+            stopped.batches,
+            view,
+            profile,
+            sqlLog,
+            qlogOrder,
+            Some(stopped.state.lastVersion),
+            producerRefreshId = Some(stopped.producer)
+          )
+          true
+        }
+      }
+      // A stopped refresh that marked its final commit is published rather than restored (#389): readers may have
+      // read its rows. This refresh then starts from the published state, so its commits carry that state's binding.
+      val adopted =
+        if (
+          (advanced ne loadedMeta) || policyChange.nonEmpty || sourceVersionAdvance.nonEmpty ||
+          interceptWitnessEnabled(spark)
+        ) None
+        else
+          profile.timeObservedStep("unpublished_refresh_adoption") {
+            UnpublishedRefreshRecovery.adopt(spark, name, loadedMeta, commitBinding, acknowledgedCursors)(
+              publishStoppedIntercept
+            )
+          }
+      adopted.foreach { case (state, cursors) =>
+        // The published refresh consumed staged records, which the cut this refresh starts from includes.
+        interceptCut = interceptCut.map(_ => InterceptRefreshInput.cut(spark, metaName(loadedMeta.name)))
+        commitBinding = RefreshCommitEvidence.binding(state, cursors, interceptCut)
+        commitToken = startToken(state)
+        RefreshCommitEvidence.tag(
+          spark,
+          commitBinding,
+          state.sourceTables,
+          None,
+          targetIdentity,
+          refreshId,
+          interceptCut,
+          commitToken
+        )
+      }
       // A RESTORE is itself a target mutation. A clocked retry must check the actual collected
       // snapshots (including quiet and locked aliases) before it can undo an unpublished write, and
       // an intercept retry the staged changes it collected.
       val interceptReplay = interceptCut.nonEmpty && InterceptRefreshInput.eligible(loadedMeta)
-      val restoreAfterCut = (advanced eq loadedMeta) && policyChange.isEmpty && sourceVersionAdvance.isEmpty &&
-        loadedMeta.refreshPolicy == RefreshPolicy.IncrementalStrict &&
+      val restoreAfterCut = adopted.isEmpty && (advanced eq loadedMeta) && policyChange.isEmpty &&
+        sourceVersionAdvance.isEmpty && loadedMeta.refreshPolicy == RefreshPolicy.IncrementalStrict &&
         !loadedMeta.properties.contains(DeltaSourcePolicy.Property) && (interceptReplay || recoverableCdf &&
           loadedMeta.properties.contains(ClockedCdf.Property) && loadedMeta.sourceTables.size > 1)
       def recoverTarget(collected: Seq[ChangeBatch] = Seq.empty, from: MvMetadata = loadedMeta): MvMetadata =
@@ -8278,7 +8400,7 @@ case class RefreshMaterializedViewCommand(
           interceptCut.filter(_ => interceptReplay).map(InterceptRefreshInput.Replay(_, collected))
         )
       val recoveredMeta =
-        if ((advanced ne loadedMeta) || restoreAfterCut) advanced else recoverTarget()
+        adopted.map(_._1).getOrElse(if ((advanced ne loadedMeta) || restoreAfterCut) advanced else recoverTarget())
       val staleWitness =
         if (!interceptWitnessEnabled(spark)) None
         else
@@ -9162,6 +9284,12 @@ case class RefreshMaterializedViewCommand(
         }
       // The lag check classified the target up to this snapshot. Any later commit must be this refresh's.
       val publicationBase = initialTarget
+      // Whether this refresh will publish only its target version with the end of each interval it consumed: the state
+      // the next refresh publishes in its place when this one stops after its last write (#389). Decided before the
+      // writes; a refresh that publishes any other state leaves its writes unmarked, and a stop restores them.
+      var adoptablePublication = false
+      def markFinal[A](write: => A): A =
+        if (adoptablePublication) RefreshCommitEvidence.finalWrite(spark)(write) else write
       stateLag.foreach { lag =>
         logWarning(
           s"[openivm-mv] refresh view='${sqlIdent(name)}' outcome='${lag.reason}_full_refresh' " +
@@ -9297,6 +9425,13 @@ case class RefreshMaterializedViewCommand(
       // handler. A failed rollback persists the repair-required journal and
       // surfaces both the identity mismatch and the rollback failure coherently.
       def enforcePinnedSourceIdentityGate(cleanupMeta: MvMetadata): Unit = {
+        if (adoptablePublication)
+          RefreshCommitEvidence.seal(
+            spark,
+            publicationBase.deltaLog,
+            publicationBase.version,
+            targetWrites.transactions.keySet
+          )
         CommandConcurrencyInjection.maybePauseBeforeRefreshFinalize()
         if (refreshPinnedIdentities.isEmpty) return
         val mismatch: Option[SourceIdentityRebindingException] =
@@ -10767,9 +10902,10 @@ case class RefreshMaterializedViewCommand(
         beginPinnedGuardBeforeMutation()
         profile.timeStep(step) {
           CommandLocalState.withDmlBypass {
+            // Each body writes the view's table at most once, so that write is the refresh's final one.
             def run(): Unit =
               RetryPolicy.DeltaConflicts.executeWithAttempt { _ =>
-                withPlanTimeBroadcastDisabled { write }
+                withPlanTimeBroadcastDisabled { markFinal(write) }
               }
             // Direct appends bypass executeSqlAt. Give all attempts of this one write the same transaction.
             if (projectionAppend) {
@@ -10877,6 +11013,8 @@ case class RefreshMaterializedViewCommand(
 
       def executeFull(reason: String): Seq[Row] = {
         decisionReason = Some(reason)
+        // A recompute publishes the snapshots it captured, which its commits do not record (#389).
+        adoptablePublication = false
         val strictRepair =
           if (meta.refreshPolicy != RefreshPolicy.IncrementalStrict || initializingPolicy) None
           else if (reason == "cdf_rebaseline" || reason == "replacement_or_unavailable_classifier")
@@ -11932,6 +12070,12 @@ case class RefreshMaterializedViewCommand(
       }
       // Decide before any write. An input replaced after the write must not be analyzed again.
       settledSettingsDrift = Some(settingsDrift)
+      // A recompute, a policy change, a source advance and drifted settings each publish a replacement state.
+      adoptablePublication = preparedSourceAdvance.isEmpty && policyChange.isEmpty &&
+        !WindowPartitionKeys.SettingsKeys.exists(key =>
+          settingsDrift.contains(key) && refreshProperties.contains(key)
+        ) &&
+        UnpublishedRefreshRecovery.adoptable(spark, name, meta)
 
       // Direct writers bypass the scoped planner. An append cannot repair
       // retained rows produced under different SQL settings before promotion.
@@ -13919,15 +14063,62 @@ case class RefreshMaterializedViewCommand(
                   }
                 }
             }
+            // Whether `sql` writes the view's table, which the program names by `mergeTargetId` or by its Delta path.
+            def writesTarget(sql: String): Boolean = {
+              def written(plan: LogicalPlan): Option[LogicalPlan] = plan match {
+                case merge: MergeIntoTable       => Some(merge.targetTable)
+                case insert: InsertIntoStatement => Some(insert.table)
+                // INSERT INTO ... REPLACE WHERE
+                case replace: OverwriteByExpression => Some(replace.table)
+                case delete: DeleteFromTable        => Some(delete.table)
+                case update: UpdateTable            => Some(update.table)
+                case ctes: UnresolvedWith           => written(ctes.child)
+                case _                              => None
+              }
+              Try(spark.sessionState.sqlParser.parsePlan(sql)).toOption.flatMap(written).exists { table =>
+                table
+                  .collectFirst { case relation: UnresolvedRelation => relation.multipartIdentifier }
+                  .exists {
+                    case Seq(format, path) if format.equalsIgnoreCase("delta") =>
+                      normalizeDeltaPath(new Path(path)) == normalizeDeltaPath(new Path(meta.location))
+                    case parts =>
+                      parts.last.equalsIgnoreCase(mergeTargetId.table) &&
+                      (parts.size < 2 || mergeTargetId.database.forall(_.equalsIgnoreCase(parts(parts.size - 2))))
+                  }
+              }
+            }
+            // The program's last statement that writes the view's table, whose write is the refresh's final one when no
+            // write after the program follows it: the count-monoid cleanup until a MERGE folds it in.
+            lazy val lastTargetStatement =
+              rewritten.statements.lastIndexWhere(stmt => writesTarget(SparkRefreshRewriter.stripExecutionMarker(stmt)))
+            var trailingTargetWrites = countMonoidCleanup.exists { column =>
+              !EmptyGroupDelete.programDeletesEmptyGroups(rewritten.statements, mergeTargetId.table, column)
+            }
+            var targetWritesExecuted = 0
+            // A write that replaces the program is the refresh's final one unless a write after the program follows it.
+            def programWrite[A](write: => A): A = if (trailingTargetWrites) write else markFinal(write)
+            // A write covering this index stands in for every statement of the program.
+            lazy val wholeProgram = rewritten.statements.size - 1
+            // Whether a target write at `stmtIdx`, standing in for the statements through `covers`, is the refresh's
+            // final one: no later statement of the program and no write after the program writes the view's table.
+            def finalTargetWrite(stmtIdx: Int, covers: Int): Boolean =
+              !trailingTargetWrites && {
+                val through = math.max(covers, stmtIdx)
+                through >= wholeProgram || lastTargetStatement >= 0 && through >= lastTargetStatement
+              }
+            // Marks a target write that bypasses `executeSqlAt`, such as a DataFrame writer's, like one that does not.
+            def finalAt[A](stmtIdx: Int, covers: Int = -1)(write: => A): A =
+              if (finalTargetWrite(stmtIdx, covers)) markFinal(write) else write
             def executeSqlAt(
                 sql: String,
                 stmtIdx: Int,
                 sourceIndex: Option[Int] = None,
                 fusedAggregateSources: Seq[Int] = Seq.empty,
-                sourceDispatchRule: String = "strip-execution-marker@1"
+                sourceDispatchRule: String = "strip-execution-marker@1",
+                covers: Int = -1
             ): Unit = {
               def run(): Unit = {
-                executeSqlRowsAt(sql, stmtIdx, sourceIndex, fusedAggregateSources, sourceDispatchRule)
+                executeSqlRowsAt(sql, stmtIdx, sourceIndex, fusedAggregateSources, sourceDispatchRule, covers)
                 ()
               }
               // The projection program also creates a signed scratch table and
@@ -13943,7 +14134,8 @@ case class RefreshMaterializedViewCommand(
                 stmtIdx: Int,
                 sourceIndex: Option[Int] = None,
                 fusedAggregateSources: Seq[Int] = Seq.empty,
-                sourceDispatchRule: String = "strip-execution-marker@1"
+                sourceDispatchRule: String = "strip-execution-marker@1",
+                covers: Int = -1
             ): Array[Row] = {
               val typedSql = typeScalarDeltaStage(plannedSql)
               val stageSql = typedSql.getOrElse(plannedSql)
@@ -13992,7 +14184,18 @@ case class RefreshMaterializedViewCommand(
                       val result = profile.timeObservedStep("spark_sql", s"query_log_order=$qOrder;attempt=0") {
                         GeneratedActionOwnership.withTrace(spark, traceAction, "sql") {
                           val bound = refreshStartHeads.bind(sql)
-                          ClusteredReplaceAll.parse(spark, bound).fold(TempViewSql.execute(spark, bound))(_.run(spark))
+                          def execute() =
+                            ClusteredReplaceAll
+                              .parse(spark, bound)
+                              .fold(TempViewSql.execute(spark, bound))(_.run(spark))
+                          val counted = CommandConcurrencyInjection.watchesLaterTargetWrites && writesTarget(sql)
+                          if (counted && targetWritesExecuted > 0)
+                            CommandConcurrencyInjection.maybePauseBeforeLaterTargetWrite()
+                          val written =
+                            if (finalTargetWrite(stmtIdx, covers) && writesTarget(sql)) markFinal(execute())
+                            else execute()
+                          if (counted) targetWritesExecuted += 1
+                          written
                         }
                       }
                       val rows = profile.timeObservedStep("spark_collect", s"query_log_order=$qOrder;attempt=0") {
@@ -14030,11 +14233,11 @@ case class RefreshMaterializedViewCommand(
               val idx = stmtCounter.getAndIncrement()
               executeSqlAt(sql, idx)
             }
-            def executeCdfWindowWrite(sql: String, idx: Int): Unit = {
+            def executeCdfWindowWrite(sql: String, idx: Int, covers: Int = -1): Unit = {
               val key      = DeltaCommitClassifier.CommitUserMetadataKey
               val previous = spark.conf.getOption(key)
               spark.conf.set(key, DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.WindowCdfCommit))
-              try executeSqlAt(sql, idx)
+              try executeSqlAt(sql, idx, covers = covers)
               finally
                 previous match {
                   case Some(value) => spark.conf.set(key, value)
@@ -14101,11 +14304,18 @@ case class RefreshMaterializedViewCommand(
                   profile.appendStep("keyed_replacement_split", s"statement=${stmtIdx + 1};reason=multiple_matches", 0L)
                   false
               }
-            def executeKeyedReplacement(delete: String, insert: String, stmtIdx: Int)(split: => Unit): Unit = {
+            def executeKeyedReplacement(delete: String, insert: String, stmtIdx: Int, covers: Int = -1)(
+                split: => Unit
+            ): Unit = {
               val fused = keyedReplacement(delete, insert).exists { case (merge, conf) =>
                 appliedKeyedReplacement(stmtIdx) {
                   withSessionConf(spark, conf) {
-                    executeSqlAt(merge, stmtIdx, sourceDispatchRule = "keyed-replacement@1")
+                    executeSqlAt(
+                      merge,
+                      stmtIdx,
+                      sourceDispatchRule = "keyed-replacement@1",
+                      covers = math.max(covers, stmtIdx + 1)
+                    )
                   }
                 }
               }
@@ -14431,14 +14641,15 @@ case class RefreshMaterializedViewCommand(
                    |WHEN MATCHED AND d.$sign < 0 THEN DELETE
                    |WHEN NOT MATCHED AND d.$sign > 0 THEN INSERT ($targetColumns) VALUES ($values)""".stripMargin
               }
-              executeSqlAt(write, if (staged) 1 else 0)
+              executeSqlAt(write, if (staged) 1 else 0, covers = wholeProgram)
               profile.appendStep("distinct_presence", s"append_only=$batchInsertOnly;staged=$staged", 0L)
             } else if (groupedWindowRefresh.nonEmpty) {
               val update = groupedWindowRefresh.get
               val select = update.register(); sourceSnapshotTempViews += update.temporaryView
               executeCdfWindowWrite(
                 s"INSERT INTO TABLE delta.`${meta.location.replace("`", "``")}` REPLACE WHERE true $select",
-                0
+                0,
+                covers = wholeProgram
               )
               groupedWindowStateUpdate = Some(update)
               profile.appendStep("window_grouped_applied", s"hits=${update.hits};misses=${update.misses}", 0L)
@@ -14479,7 +14690,10 @@ case class RefreshMaterializedViewCommand(
               }
               withPlanTimeBroadcastDisabled {
                 withSessionConf(spark, smallTargetWriteConf(spark, meta.location, "merge")) {
-                  executeSqlAt(prunedMerge, 1, fusedAggregateSources = Seq(0, 1))
+                  // An insert-only batch only raises counts and empties no group, so a cleanup after it can delete
+                  // only rows that the recorded state already held.
+                  trailingTargetWrites = false
+                  executeSqlAt(prunedMerge, 1, fusedAggregateSources = Seq(0, 1), covers = wholeProgram)
                 }
               }
               if (appendPublicAggregate) profile.appendStep("public_aggregate_append_merge", "", 0L)
@@ -14506,7 +14720,8 @@ case class RefreshMaterializedViewCommand(
                 executeSqlAt(
                   s"INSERT INTO ${sqlIdent(mergeTargetId)} ($columns) $targetRows",
                   if (stagedInsertOnly) 1 else 0,
-                  sourceDispatchRule = if (union) "append-distinct-union@1" else "append-only-projection@1"
+                  sourceDispatchRule = if (union) "append-distinct-union@1" else "append-only-projection@1",
+                  covers = wholeProgram
                 )
               }
               if (union) withPlanTimeBroadcastDisabled { appendProjectedRows() }
@@ -14539,7 +14754,8 @@ case class RefreshMaterializedViewCommand(
                      |WHEN NOT MATCHED AND d.$count > 0 THEN INSERT (${columns.mkString(
                       ", "
                     )}) VALUES ($values)""".stripMargin,
-                  if (staged) 2 else 0
+                  if (staged) 2 else 0,
+                  covers = wholeProgram
                 )
               }
               exactStagedPublicCascade = staged
@@ -14549,7 +14765,7 @@ case class RefreshMaterializedViewCommand(
               withPlanTimeBroadcastDisabled {
                 executeSqlAt(stage, 0)
                 logSkippedStmt(1, "counted_distinct_companion_folded")
-                executeSqlAt(apply, 2)
+                executeSqlAt(apply, 2, covers = wholeProgram)
                 logSkippedStmt(3, "counted_distinct_cleanup_folded")
               }
               profile.appendStep("counted_distinct_writes", "", 0L)
@@ -14561,13 +14777,25 @@ case class RefreshMaterializedViewCommand(
                 withPlanTimeBroadcastDisabled {
                   atomic match {
                     case Some(merge) =>
-                      executeSqlAt(merge, 0, sourceIndex = Some(0), sourceDispatchRule = "left-join-keyed-replace@1")
+                      executeSqlAt(
+                        merge,
+                        0,
+                        sourceIndex = Some(0),
+                        sourceDispatchRule = "left-join-keyed-replace@1",
+                        covers = wholeProgram
+                      )
                       cascadeProducedChanges = false
                     case None =>
                       executeSqlAt(stage, 0, sourceIndex = Some(0), sourceDispatchRule = "left-join-affected-keys@1")
-                      executeKeyedReplacement(delete, insert, 1) {
+                      executeKeyedReplacement(delete, insert, 1, covers = wholeProgram) {
                         executeSqlAt(delete, 1, sourceIndex = Some(1))
-                        executeSqlAt(insert, 2, sourceIndex = Some(2), sourceDispatchRule = "left-join-staged-insert@1")
+                        executeSqlAt(
+                          insert,
+                          2,
+                          sourceIndex = Some(2),
+                          sourceDispatchRule = "left-join-staged-insert@1",
+                          covers = wholeProgram
+                        )
                       }
                   }
                 }
@@ -14579,7 +14807,8 @@ case class RefreshMaterializedViewCommand(
               // A joined lookup defers its pin guard to the writer that mutates.
               if (joinedLookup) beginPinnedGuardBeforeMutation()
               val t0 = System.nanoTime()
-              profile.timeStep("recompute_diff_write")(writeRecomputeDiff(current, target))
+              // The diff publishes in one commit and replaces the program.
+              profile.timeStep("recompute_diff_write")(finalAt(0, wholeProgram)(writeRecomputeDiff(current, target)))
               recomputeDiffMs = Some((System.nanoTime() - t0) / 1000000L)
               // Downstream views read this view's change feed.
               cascadeProducedChanges = false
@@ -14646,9 +14875,9 @@ case class RefreshMaterializedViewCommand(
                     current.createOrReplaceTempView(replacement)
                     logSkippedStmt(0, "left_join_owner_keys")
                     if (joinedLookup) beginPinnedGuardBeforeMutation()
-                    executeKeyedReplacement(delete, insert, 1) {
+                    executeKeyedReplacement(delete, insert, 1, covers = wholeProgram) {
                       executeSqlAt(delete, 1)
-                      executeSqlAt(insert, 2)
+                      executeSqlAt(insert, 2, covers = wholeProgram)
                     }
                   }
                 finally {
@@ -14890,7 +15119,7 @@ case class RefreshMaterializedViewCommand(
                     s"skipped_tail_stmts=${rewritten.statements.size - 1}"
                 )
                 withPlanTimeBroadcastDisabled {
-                  executeSqlAt(insertOnlyInsertSql.get, 1)
+                  executeSqlAt(insertOnlyInsertSql.get, 1, covers = rewritten.statements.size - 1)
                 }
               } else {
                 var atomicApplyInsertIdx = Option.empty[Int]
@@ -14978,7 +15207,12 @@ case class RefreshMaterializedViewCommand(
                       if (SparkRefreshRewriter.isMergeStatement(sqlForExec)) {
                         withPlanTimeBroadcastDisabled {
                           withSessionConf(spark, conf) {
-                            executeSqlAt(sqlForExec, stmtIdx, sourceIndex = directSourceIndex)
+                            executeSqlAt(
+                              sqlForExec,
+                              stmtIdx,
+                              sourceIndex = directSourceIndex,
+                              covers = if (atomic) stmtIdx + 1 else stmtIdx
+                            )
                           }
                         }
                       } else {
@@ -14986,7 +15220,8 @@ case class RefreshMaterializedViewCommand(
                           sqlForExec,
                           stmtIdx,
                           sourceIndex = directSourceIndex,
-                          sourceDispatchRule = dispatchRule
+                          sourceDispatchRule = dispatchRule,
+                          covers = if (atomic) stmtIdx + 1 else stmtIdx
                         )
                       }
                     }
@@ -15712,15 +15947,18 @@ case class RefreshMaterializedViewCommand(
                       hashedKeyPredicate(probe.getOrElse(keys))
                     }
                     withPlanTimeBroadcastDisabled {
-                      predicate match {
-                        case Some(filter) =>
-                          profile.timeStep("window_slice_replace") {
-                            if (filter != "false") overwriteKeySlice(restrict(filter), filter)
-                          }
-                        case None =>
-                          profile.timeStep("window_slice_merge") {
-                            WindowActiveKeys.replaceKeys(target, keys, UnionRepairKeys.restrict(current, keys))
-                          }
+                      // The slice replaces the delete and the insert it stands in for in one write.
+                      finalAt(idx) {
+                        predicate match {
+                          case Some(filter) =>
+                            profile.timeStep("window_slice_replace") {
+                              if (filter != "false") overwriteKeySlice(restrict(filter), filter)
+                            }
+                          case None =>
+                            profile.timeStep("window_slice_merge") {
+                              WindowActiveKeys.replaceKeys(target, keys, UnionRepairKeys.restrict(current, keys))
+                            }
+                        }
                       }
                     }
                     advanceStmtCounterPast(idx)
@@ -16029,18 +16267,21 @@ case class RefreshMaterializedViewCommand(
                             .exists(_.update().metadata.partitionColumns.isEmpty)
                         )
                         if (compact.isDefined) profile.appendStep("window_interval_grid", "", 0L)
-                        compact
-                          .map(_.rows)
-                          .getOrElse(original)
-                          .write
-                          .format("delta")
-                          .mode("overwrite")
-                          .option("replaceWhere", "true")
-                          .option(
-                            "userMetadata",
-                            DeltaCommitClassifier.tagged(original.sparkSession, DeltaCommitClassifier.WindowCdfCommit)
-                          )
-                          .save(meta.location)
+                        // One overwrite stands in for the window's delete and insert.
+                        finalAt(idx) {
+                          compact
+                            .map(_.rows)
+                            .getOrElse(original)
+                            .write
+                            .format("delta")
+                            .mode("overwrite")
+                            .option("replaceWhere", "true")
+                            .option(
+                              "userMetadata",
+                              DeltaCommitClassifier.tagged(original.sparkSession, DeltaCommitClassifier.WindowCdfCommit)
+                            )
+                            .save(meta.location)
+                        }
                         if (profile.isActive) compact.foreach { grid =>
                           val shape  = CreateLoadShape.parallelismDetail(spark)
                           val layout = CreateLoadShape.outputLayout(spark, meta.location)
@@ -16312,12 +16553,12 @@ case class RefreshMaterializedViewCommand(
                     true
                   case SharedMaxByAggregateRule.Append =>
                     profile.timeStep("max_by_append") {
-                      checked.rows.write.format("delta").mode("append").save(meta.location)
+                      programWrite(checked.rows.write.format("delta").mode("append").save(meta.location))
                     }
                     true
                   case SharedMaxByAggregateRule.Replace(writers, _) =>
                     profile.timeStep("max_by_checked_winners", s"writers=$writers") {
-                      CompactCdfWrite.publishTerminal(checked.rows, meta, profile, writers)
+                      programWrite(CompactCdfWrite.publishTerminal(checked.rows, meta, profile, writers))
                     }
                     true
                   case SharedMaxByAggregateRule.Merge =>
@@ -16334,7 +16575,7 @@ case class RefreshMaterializedViewCommand(
                 val changed = RecomputeDiff.changes(current, prior, target).persist()
                 try {
                   val (shrunk, appended) = profile.timeStep("recompute_diff_write") {
-                    RecomputeDiff.write(spark, meta.location, changed, target, Some(output))
+                    programWrite(RecomputeDiff.write(spark, meta.location, changed, target, Some(output)))
                   }
                   projectionOutput = Some(output)
                   profile.appendStep("group_recompute_diff", s"shrunk_rows=$shrunk;appended_rows=$appended", 0L)
@@ -16359,7 +16600,8 @@ case class RefreshMaterializedViewCommand(
                     2,
                     sourceIndex = Some(2),
                     sourceDispatchRule =
-                      if (winnerMerge.isDefined) "max-by-winner-merge@1" else "terminal-current-diff-merge@1"
+                      if (winnerMerge.isDefined) "max-by-winner-merge@1" else "terminal-current-diff-merge@1",
+                    covers = rewritten.statements.size - 1
                   )
                 }
                 cascadeProducedChanges = false
@@ -16647,7 +16889,7 @@ case class RefreshMaterializedViewCommand(
                     }
                   } else if (terminalUnionApply.isDefined && idx == 1) {
                     withPlanTimeBroadcastDisabled {
-                      executeSqlAt(terminalUnionApply.get, idx)
+                      executeSqlAt(terminalUnionApply.get, idx, covers = 2)
                     }
                     profile.appendStep("terminal_union_apply", "", 0L)
                   } else if (terminalUnionApply.isDefined && idx == 2) {
@@ -16664,7 +16906,8 @@ case class RefreshMaterializedViewCommand(
                         plan.merge,
                         idx,
                         sourceIndex = Some(idx),
-                        sourceDispatchRule = "signed-group-recompute-apply@1"
+                        sourceDispatchRule = "signed-group-recompute-apply@1",
+                        covers = idx + 2
                       )
                     }
                     if (diagnosticsEnabled) logViewDeltaDiagnostics(spark, name, viewDeltaPath, idx + 2)
@@ -16698,6 +16941,8 @@ case class RefreshMaterializedViewCommand(
                         (stale || executeSqlRowsAt(plan.nullGroup, idx).nonEmpty)
                       ) Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
                       else Map.empty[String, String]
+                    // The fold deletes the emptied groups itself, so no cleanup follows it.
+                    trailingTargetWrites = false
                     withPlanTimeBroadcastDisabled {
                       withSessionConf(spark, copyOnWrite) {
                         executeSqlAt(
@@ -16705,7 +16950,8 @@ case class RefreshMaterializedViewCommand(
                           idx,
                           sourceIndex = Some(idx),
                           sourceDispatchRule =
-                            if (plan.repair.isDefined) "floating-repair-fold@1" else "empty-group-fold@1"
+                            if (plan.repair.isDefined) "floating-repair-fold@1" else "empty-group-fold@1",
+                          covers = (Seq(idx) ++ plan.deletes ++ plan.repair.toSeq.flatMap(_.statements)).max
                         )
                       }
                     }
@@ -16738,7 +16984,15 @@ case class RefreshMaterializedViewCommand(
                       else Map.empty[String, String]
                     withPlanTimeBroadcastDisabled {
                       withSessionConf(spark, copyOnWrite) {
-                        executeSqlAt(plan.sql, idx, sourceDispatchRule = "atomic-group-recompute-apply@1")
+                        // It replaces each group it touches with that group's recomputed row and leaves no empty
+                        // group, so a cleanup after it can delete only rows that the recorded state already held.
+                        trailingTargetWrites = false
+                        executeSqlAt(
+                          plan.sql,
+                          idx,
+                          sourceDispatchRule = "atomic-group-recompute-apply@1",
+                          covers = idx + 1
+                        )
                       }
                     }
                     atomicAggregateApplied = Some(idx + 1)
@@ -16748,7 +17002,10 @@ case class RefreshMaterializedViewCommand(
                       appliedKeyedReplacement(idx) {
                         withPlanTimeBroadcastDisabled {
                           withSessionConf(spark, conf) {
-                            executeSqlAt(merge, idx, sourceDispatchRule = "keyed-replacement@1")
+                            // Like the group apply above, it replaces each group it touches with that group's
+                            // recomputed row, so a cleanup after it can delete only rows the recorded state held.
+                            trailingTargetWrites = false
+                            executeSqlAt(merge, idx, sourceDispatchRule = "keyed-replacement@1", covers = idx + 1)
                           }
                         }
                       }
@@ -16758,7 +17015,12 @@ case class RefreshMaterializedViewCommand(
                   } else if (scalarReplacement.isDefined) {
                     withPlanTimeBroadcastDisabled {
                       withSessionConf(spark, smallTargetWriteConf(spark, meta.location, "merge")) {
-                        executeSqlAt(scalarReplacement.get.sql, idx, sourceDispatchRule = "whole-replacement@1")
+                        executeSqlAt(
+                          scalarReplacement.get.sql,
+                          idx,
+                          sourceDispatchRule = "whole-replacement@1",
+                          covers = idx + 1
+                        )
                       }
                     }
                     atomicAggregateApplied = Some(idx + 1)
@@ -16766,7 +17028,12 @@ case class RefreshMaterializedViewCommand(
                     val (merge, statements) = scalarUpdates.get
                     withPlanTimeBroadcastDisabled {
                       withSessionConf(spark, smallTargetWriteConf(spark, meta.location, "merge")) {
-                        executeSqlAt(merge, idx, sourceDispatchRule = "update-replacement@1")
+                        executeSqlAt(
+                          merge,
+                          idx,
+                          sourceDispatchRule = "update-replacement@1",
+                          covers = idx + statements - 1
+                        )
                       }
                     }
                     scalarUpdatesFusedThrough = idx + statements - 1
@@ -17095,6 +17362,9 @@ case class RefreshMaterializedViewCommand(
                             }
                           } catch {
                             case targetError: Throwable =>
+                              // This refresh fails: its compensating writes restore the recorded rows, so neither
+                              // they nor any later write may be marked as a final write that recovery could adopt.
+                              adoptablePublication = false
                               try {
                                 withPlanTimeBroadcastDisabled {
                                   executeSqlAt(plan.deleteSql, plan.deleteStmtIdx)
@@ -17214,7 +17484,8 @@ case class RefreshMaterializedViewCommand(
                               s"action_id=$qOrder:${attempt - 1}:statement;origin_class=executor_helper;" +
                               "credit_ns=0;credit_reason=cleanup"
                           ) {
-                            val result = spark.sql(deleteSql)
+                            if (targetWritesExecuted > 0) CommandConcurrencyInjection.maybePauseBeforeLaterTargetWrite()
+                            val result = markFinal(spark.sql(deleteSql))
                             result -> result.collect()
                           }
                           sqlLog.recordExecutedStatement(deleteSql)
@@ -19472,7 +19743,8 @@ case class RefreshMaterializedViewCommand(
       qlogOrder: java.util.concurrent.atomic.AtomicInteger = new java.util.concurrent.atomic.AtomicInteger(0),
       committedDataVersion: Option[Long] = None,
       replacementMeta: Option[MvMetadata] = None,
-      suppressNonCascadeTrigger: Boolean = false
+      suppressNonCascadeTrigger: Boolean = false,
+      producerRefreshId: Option[String] = None
   ): Unit = {
     import MvCommandHelper._
     val sourceLocal = meta.properties.contains(DeltaSourcePolicy.Property)
@@ -19613,7 +19885,7 @@ case class RefreshMaterializedViewCommand(
                 stagingPath = triggerPath,
                 txnTs = txnTs,
                 consumedBy = Seq.empty,
-                producerRefreshId = Some(profile.refreshId)
+                producerRefreshId = producerRefreshId.orElse(Some(profile.refreshId))
               )
             )
           }
