@@ -5,7 +5,7 @@ import java.nio.file.Files
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{DecimalType, StructType}
 import org.openivm.spark.common.ExactDecimalAverage
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -221,6 +221,35 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
       val regrouped = grouped.markers.restore(grouped.sql)
       grouped.markers.requireAllSeen()
       spark.sql(regrouped).collect().toSeq shouldBe spark.sql(having).collect().toSeq
+    } finally spark.stop()
+  }
+
+  it should "hand a COALESCE, IFNULL, IF or CASE that rounds a DECIMAL value to the native compiler as Spark types it" in {
+    val spark = SparkSession.builder().master("local[1]").appName("DecimalWideningSpec").getOrCreate()
+    try {
+      val query =
+        """SELECT COALESCE(x, 0) AS c, IFNULL(x, 1) AS i, IF(x IS NULL, 0, x) AS f,
+          |  CASE WHEN x IS NULL THEN 0 ELSE x END AS k, COALESCE(y, 0) AS n
+          |FROM VALUES (CAST('0.111234567890123456789012345678' AS DECIMAL(38,30)), CAST(1.5 AS DECIMAL(10,2)))
+          |AS t(x, y)""".stripMargin
+      val expected = spark.sql(query)
+      val prepared =
+        SparkExpressionPrepass.prepare(
+          query,
+          caseSensitive = false,
+          analyzedPlan = Some(expected.queryExecution.analyzed)
+        )
+      // Spark 4 rounds `x` to DECIMAL(38,28) to keep the INT's digits; Spark 3.5 keeps DECIMAL(38,30), as DuckDB does.
+      val rounds = expected.schema("c").dataType == DecimalType(38, 28)
+      markerId.findAllIn(prepared.sql).size shouldBe (if (rounds) 4 else 0)
+      prepared.sql should include("COALESCE(y, 0) AS n")
+      val restored = prepared.markers.restore(prepared.sql)
+      prepared.markers.requireAllSeen()
+      if (rounds)
+        Seq("(IFNULL(x, 1))", "(IF(x IS NULL, 0, x))", "(CASE WHEN x IS NULL THEN 0 ELSE x END)")
+          .foreach(call => restored should include(call))
+      spark.sql(restored).schema.map(_.dataType) shouldBe expected.schema.map(_.dataType)
+      spark.sql(restored).collect().toSeq shouldBe expected.collect().toSeq
     } finally spark.stop()
   }
 
