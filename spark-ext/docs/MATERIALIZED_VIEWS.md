@@ -1599,6 +1599,23 @@ stores, so a view created before keeps removing the rows a change replaces, and
 keeps its stored types and digits until `DROP` and `CREATE` rebuild it. See
 `DecimalArithmeticRefreshSpec`.
 
+On Spark 4.1 a negated `DECIMAL` wider than 34 digits holds the value Spark
+4.1 computes (#350). Spark 4.1 rounds `-x` and `abs(x)` of such a value to 34
+significant digits (SPARK-45438), while Spark 3.5 and the compiler negate
+exactly. The compiler folded a negated constant to its exact value and moved a
+negation compared with a constant onto the constant, and a view that applies its
+`HAVING` when read printed a negated literal there as a negative literal. So on
+Spark 4.1 a filter, `HAVING`, `CASE` or join condition on `-x` or on
+`-(<literal>)`, and a constant column of one, kept other rows than the query; a
+change-feed projection with a negated constant also failed every refresh after
+its first delete. Spark now folds each such constant, a negation compared with a
+constant reaches the compiler as a value it cannot move, and the view's `HAVING`
+keeps the negation, so the initial load, every refresh and every read evaluate
+it as Spark does. A definition Spark cannot evaluate fails `CREATE`, as
+under `REFRESH POLICY FULL`. A view created on Spark 4.1 before this change keeps
+the rows it stored until `DROP` and `CREATE` rebuild it. See
+`DecimalNegationRefreshSpec`.
+
 A `SIMPLE_PROJECTION` counts and replaces copies of `-0.0` and `0.0`
 separately, so each stored copy keeps the sign of its source value.
 
