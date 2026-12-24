@@ -118,7 +118,10 @@ private[spark] object MaterializedViewReplacement extends Logging {
         val next = RefreshMutex.withLocks(upstream.getOrElse(Nil), viewKeys) {
           MvCatalog
             .lookupForRelation(spark, cmd.name)
-            .map(meta => RefreshPolicyTransition.releaseJournal(spark, recoverHeld(spark, meta))) match {
+            .map { meta =>
+              val held = MaterializedViewLifecycle.requireAttached(spark, cmd.name, recoverHeld(spark, meta))
+              RefreshPolicyTransition.releaseJournal(spark, held)
+            } match {
             case None => Some(cmd.copy(orReplace = false))
             case Some(live) if cmd.sourceOptions.nonEmpty || live.properties.contains(DeltaSourcePolicy.Property) =>
               if (cmd.refreshPolicy != live.refreshPolicy || !sameDefinition(spark, cmd, live))

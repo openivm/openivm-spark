@@ -2632,6 +2632,8 @@ private[commands] object MvCommandHelper {
       upstreamMeta match {
         case None =>
           mvDependencyMapFailClosed(viewMeta, s"upstream managed materialized view '${dep.key}' no longer exists")
+        case Some(meta) if MaterializedViewLifecycle.detached(spark, upstreamKey, meta) =>
+          throw MaterializedViewLifecycle.orphanedUpstream(viewMeta, upstreamKey)
         case Some(meta) =>
           mvBackingIdentity(spark, meta) match {
             case Some((path, id)) if path == dep.deltaLogDataPath && id == dep.deltaTableMetadataId =>
@@ -4746,6 +4748,7 @@ case class CreateMaterializedViewCommand(
                     name.database.isEmpty && MvCatalog.lookupForRelation(isolated, name).isEmpty &&
                     MvCatalog.lookupStored(isolated, TableIdentifier(name.table)).isDefined
                   ) {
+                    MaterializedViewLifecycle.requireNoDetachedBareRow(isolated, name)
                     RestoredGeneration.requireQualifiable(isolated, name)
                     copy(name = MvCatalog.qualifiedName(isolated, name))
                   } else this
@@ -4867,7 +4870,9 @@ case class CreateMaterializedViewCommand(
 
     // Existence guard
     val replaced = profile.timeStep("create_catalog_lookup") {
-      MaterializedViewReplacement.recoverHeld(spark, name, MvCatalog.lookupForRelation(spark, name))
+      MaterializedViewReplacement
+        .recoverHeld(spark, name, MvCatalog.lookupForRelation(spark, name))
+        .map(MaterializedViewLifecycle.requireAttached(spark, name, _))
     } match {
       case Some(meta) if replacing.isDefined =>
         if (
@@ -7076,6 +7081,7 @@ case class ShowRefreshEligibilityCommand(name: TableIdentifier, expectedQueryHas
               meta,
               reuseResolution = FeatureGate.guardResolutionReuseEnabled(spark)
             )
+          if (!ownership.publicPresent) MaterializedViewLifecycle.requireAttached(spark, name, meta)
           if (!ownership.dataOwned)
             throw new IllegalStateException(s"Materialized view $target has unsafe backing: ${ownership.reason}")
           val tableId = ownership.dataTableId.getOrElse {
@@ -7258,6 +7264,7 @@ case class RefreshMaterializedViewCommand(
         val currentMeta = MvCatalog.lookupForRelation(spark, name)
         if (currentMeta.exists(meta => !viewLockKeys.contains(metaName(meta.name))))
           throw new IllegalStateException(s"Materialized view ${sqlIdent(name)} changed while acquiring locks")
+        currentMeta.foreach(MaterializedViewLifecycle.requireAttached(spark, name, _))
         if (expectedQueryHash.isEmpty && sourceVersionAdvance.isEmpty && policyChange.isEmpty) {
           // The direct map includes both the lock keys and the physical identities they protect.
           if (upstreamMvDependencies(viewMeta, currentMeta) != upstreamMvDeps)
@@ -19929,6 +19936,79 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
           }
           .getOrElse(false)
       }
+
+  /** Whether the public relation of `meta`, registered as `name`, and its backing table no longer exist: DDL outside
+    * OpenIVM dropped them, or a DROP stopped after removing them (#377). The registration then names nothing but its
+    * Delta data, which only DROP MATERIALIZED VIEW releases. A pending replacement is left to its own recovery.
+    */
+  def detached(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Boolean = {
+    import MvCommandHelper._
+    // A metastore lookup, never an analysis of the view: this runs before every refresh.
+    def registered(id: TableIdentifier): Boolean =
+      if (id.catalog.forall(_.equalsIgnoreCase("spark_catalog")))
+        spark.sessionState.catalog.tableExists(id.copy(catalog = None))
+      else MvCatalog.relationExists(spark, sqlIdent(id))
+    val public = MvCatalog.qualifiedName(spark, name)
+    !meta.properties.contains(MaterializedViewReplacement.JournalKey) && !registered(public) &&
+    (!meta.usesBackingDataTable || !registered(dataTableId(public)))
+  }
+
+  /** Refuses a statement on a [[detached]] registration before it changes anything. */
+  def requireAttached(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): MvMetadata =
+    if (detached(spark, name, meta)) throw orphaned(spark, name, meta) else meta
+
+  def orphaned(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): OpenIvmOrphanedRegistrationException = {
+    val view = MvCommandHelper.sqlIdent(name)
+    val gone =
+      if (meta.usesBackingDataTable) "its public view and backing table no longer exist"
+      else "its table no longer exists"
+    new OpenIvmOrphanedRegistrationException(
+      view,
+      s"Materialized view $view is still registered with OpenIVM, but $gone, for example because DROP VIEW and DROP " +
+        "TABLE removed them instead of DROP MATERIALIZED VIEW. Nothing was modified. Run " +
+        RefreshPolicyTransition.wedgedRecovery(spark, view, meta)
+    )
+  }
+
+  /** Refuses a refresh of `reader` that reads the [[detached]] registration `upstream`. */
+  def orphanedUpstream(reader: String, upstream: TableIdentifier): OpenIvmOrphanedRegistrationException = {
+    val view = MvCommandHelper.sqlIdent(upstream)
+    new OpenIvmOrphanedRegistrationException(
+      view,
+      s"Materialized view '$reader' reads materialized view $view, which is still registered with OpenIVM, but whose " +
+        "public view and backing table no longer exist, for example because DROP VIEW and DROP TABLE removed them " +
+        s"instead of DROP MATERIALIZED VIEW. Nothing was modified. Run DROP MATERIALIZED VIEW $view, which also drops " +
+        s"'$reader', and CREATE both again"
+    )
+  }
+
+  /** The bare row of `name`'s table that is that name's own [[detached]] registration: its data is where a bare CREATE
+    * of `name` puts it, no relation holds `name` here, and no database registers that data any more (#377). A bare
+    * CREATE would otherwise register the view a second time past it, and a DROP would not find it.
+    */
+  def detachedBareRow(spark: SparkSession, name: TableIdentifier): Option[MvMetadata] = {
+    import MvCommandHelper._
+    val bare = TableIdentifier(name.table)
+    MvCatalog.lookupStored(spark, bare).filter { meta =>
+      val data                           = if (meta.usesBackingDataTable) dataTableId(bare) else bare
+      def home(location: String): String = StreamingTableMetadata.normalizePath(spark, new Path(location))
+      val catalog                        = spark.sessionState.catalog
+      scala.util
+        .Try {
+          home(meta.location) == home(mvLocation(spark, data)) && detached(spark, bare, meta) &&
+          !catalog.listDatabases().exists { database =>
+            val registered = data.copy(database = Some(database))
+            catalog.tableExists(registered) &&
+            home(catalog.getTableMetadata(registered).location.toString) == home(meta.location)
+          }
+        }
+        .getOrElse(false)
+    }
+  }
+
+  /** A bare CREATE of `name` refuses this name's [[detachedBareRow]] rather than register the view a second time. */
+  def requireNoDetachedBareRow(spark: SparkSession, name: TableIdentifier): Unit =
+    detachedBareRow(spark, name).foreach(meta => throw orphaned(spark, TableIdentifier(name.table), meta))
 
   /** Refuse to maintain a registration whose recorded Delta table ID is not the table at its location. OpenIVM state
     * restored from before a DROP and re-CREATE at the same path names such a generation, and maintaining it would
