@@ -2103,6 +2103,12 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
       "SELECT \"Order\", \"group\", \"Left\", Order_Id FROM db.src GROUP BY \"Order\""
   }
 
+  it should "keep a back-quoted CTE name or column alias DuckDB reads as a keyword there quoted" in {
+    val sql = "WITH `recursive` AS (SELECT k `year`, v `filter`, `month`, `k` FROM t) SELECT * FROM `recursive`"
+    sharedCompiler.stripSparkBacktickIdentifiers(sql) shouldBe
+      "WITH \"recursive\" AS (SELECT k \"year\", v \"filter\", \"month\", k FROM t) SELECT * FROM \"recursive\""
+  }
+
   it should "honor `` as an escaped backtick inside an identifier" in {
     val sql = "SELECT `a``b` FROM t"
     sharedCompiler.stripSparkBacktickIdentifiers(sql) shouldBe
