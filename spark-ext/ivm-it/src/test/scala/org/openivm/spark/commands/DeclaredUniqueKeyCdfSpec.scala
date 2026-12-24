@@ -277,4 +277,25 @@ class DeclaredUniqueKeyCdfSpec extends IvmParitySpecBase("declared-unique-key") 
         "openivm.contract.uniqueKey"
       ) shouldBe Some("""["alias"]""")
   }
+
+  it("checks a key an older engine stored without checking it, before anything relies on it") {
+    tables("duk_h")
+    create("duk_h_owner", owners("duk_h"))
+    val id   = spark.sessionState.sqlParser.parseTableIdentifier("duk_h_owner")
+    val fact = numbered("duk_h", "duk_h_owner")
+    // An engine before declared keys stored the property as written, over rows that repeat it.
+    sql("INSERT INTO duk_h_seed VALUES ('cy', 'gray'), ('cy', 'pink')")
+    refreshMv("duk_h_owner")
+    val meta = MvCatalog.lookup(spark, id).get
+    MvCatalog.updateProperties(spark, id, meta.properties + ("openivm.contract.uniqueKey" -> """["alias"]"""))
+    intercept[AnalysisException](create("duk_h_fact", fact)).getMessage should include("OPERATOR_NOT_INCREMENTALIZABLE")
+    intercept[AnalysisException](
+      create("IF NOT EXISTS duk_h_owner", owners("duk_h"), Some("""["alias"]"""))
+    ).getMessage should include("so the key was not declared and the view is unchanged")
+    sql("DELETE FROM duk_h_seed WHERE team = 'pink'")
+    refreshMv("duk_h_owner")
+    create("IF NOT EXISTS duk_h_owner", owners("duk_h"), Some("""["alias"]"""))
+    create("duk_h_fact", fact)
+    assertMvCorrect("duk_h_fact", fact)
+  }
 }

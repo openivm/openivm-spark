@@ -162,7 +162,9 @@ private[commands] object MvColumnContract {
     */
   def redeclare(spark: SparkSession, meta: MvMetadata, properties: Map[String, String]): Unit = {
     val wanted = properties.get(UniqueKeyProperty)
-    if (wanted == meta.properties.get(UniqueKeyProperty)) return
+    // A key an older engine stored without checking it isn't relied on until it is checked here.
+    val checked = meta.properties.contains(VerifiedUniqueKey)
+    if (wanted == meta.properties.get(UniqueKeyProperty) && (wanted.isEmpty || checked)) return
     val view = MvCommandHelper.sqlIdent(meta.name)
     if (meta.properties.contains(VerifiedUniqueKey) && MaterializedViewReplacement.readBy(spark, meta))
       MaterializedViewReplacement.reject(

@@ -617,6 +617,10 @@ declared this way when the view reads a separate backing table; a view that is
 its own Delta table records it only in OpenIVM's catalog, which would otherwise
 need a commit to the view's table.
 
+An engine without declared keys stores the property as written, without
+checking it. No view relies on a key stored that way: restating the view with
+the same key checks its rows and declares it, as above.
+
 The older `spark.openivm.unique_key` and `spark.openivm.pk` table properties
 are unverified join hints for the compiler, and `INCREMENTAL STRICT` doesn't
 rely on them ([#354](https://github.com/openivm/openivm-spark/issues/354)).

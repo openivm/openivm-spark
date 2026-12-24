@@ -150,8 +150,12 @@ private[spark] object MaterializedViewReplacement extends Logging {
     * another definition leaves the view as it is, as IF NOT EXISTS does.
     */
   def declare(spark: SparkSession, cmd: CreateMaterializedViewCommand): Unit = {
-    def stated(meta: MvMetadata): Boolean =
-      cmd.properties.get(MvColumnContract.UniqueKeyProperty) != meta.properties.get(MvColumnContract.UniqueKeyProperty)
+    // An older engine stored a key without checking it, so restating that key checks it too.
+    def stated(meta: MvMetadata): Boolean = {
+      val key = cmd.properties.get(MvColumnContract.UniqueKeyProperty)
+      key != meta.properties.get(MvColumnContract.UniqueKeyProperty) ||
+      key.nonEmpty && !meta.properties.contains(MvColumnContract.VerifiedUniqueKey)
+    }
     Try(MvCatalog.lookupReadOnly(spark, cmd.name)).toOption.flatten.filter(stated).foreach { meta =>
       val upstream = Try(resolveUpstreamMvDependencyLockKeys(spark, cmd.name)._1)
       val viewKeys = mvLockKeys(spark, cmd.name, Some(meta))
