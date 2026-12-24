@@ -196,7 +196,8 @@ object MvDryCompile {
       analyzed: LogicalPlan,
       frozen: LogicalPlan,
       clocked: Boolean = false,
-      clockWindow: Option[Either[ClockWindow.Refusal, ClockWindow.Admission]] = None
+      clockWindow: Option[Either[ClockWindow.Refusal, ClockWindow.Admission]] = None,
+      sourceSchemas: Map[String, StructType] = Map.empty
   )
 
   /** The reason recorded when relation-local Delta inputs admit no signed incremental plan. */
@@ -520,7 +521,8 @@ object MvDryCompile {
       outputSchema,
       analyzed,
       analyzed,
-      clockWindow = clockWindow
+      clockWindow = clockWindow,
+      sourceSchemas = qualSchemas
     )
   }
 
