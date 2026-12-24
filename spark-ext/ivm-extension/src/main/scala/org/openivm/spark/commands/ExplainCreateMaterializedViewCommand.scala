@@ -51,8 +51,9 @@ case class ExplainCreateMaterializedViewCommand(
   override def run(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Materialized view")
     if (properties.contains(MvColumnContract.UniqueKeyProperty)) MvColumnContract.declaredKey(properties)
-    // An invalid lookup limit fails here as it fails CREATE.
+    // An invalid lookup or probe limit fails here as it fails CREATE.
     if (properties.contains(ClockWindow.LookupLimitProperty)) ClockWindow.lookupLimit(spark, properties)
+    if (properties.contains(ClockWindow.ProbeLimitProperty)) ClockWindow.probeLimit(spark, properties)
     // As CREATE does, give a definition that writes no options those the session's defaults declare, so every verdict
     // below classifies a defaulted input exactly as a written one. `delta_inputs` reports a default CREATE would refuse.
     if (sourceOptions.isEmpty && inputDefaults) {
@@ -148,6 +149,12 @@ case class ExplainCreateMaterializedViewCommand(
               warnings.add(
                 s"Lookup ${lookup.input} has ${lookup.bytes} bytes, more than " +
                   s"${admission.limitSetting} (${admission.limit}); CREATE refuses this definition."
+              )
+            }
+            admission.oversizedProbes.foreach { probe =>
+              warnings.add(
+                s"Probe ${probe.input} has ${probe.bytes} bytes, more than " +
+                  s"${admission.probeLimitSetting} (${admission.probeLimit}); CREATE refuses this definition."
               )
             }
             report
