@@ -199,14 +199,13 @@ class RefreshProjectionCandidateLimitSpec extends AnyFunSpec with Matchers with 
   }
 
   describe("persisted-state digests under the cap") {
-    // The settings digest as frozen main computed it, before the cap existed, without the warehouse location, which
-    // persisted digests leave out (see SqlSettingsDigestInput).
-    def frozenDigest(session: SparkSession): String = {
+    // The settings digest as frozen main computed it, before the cap existed, leaving out the keys in `without`.
+    def frozenDigest(session: SparkSession, without: Set[String] = Set.empty): String = {
       val conf    = session.sessionState.conf
       val defined = conf.getAllDefinedConfs.map(entry => entry._1 -> entry._2).toMap
       val sql = (defined ++ conf.getAllConfs).toVector
         .filter { case (key, _) =>
-          key.startsWith("spark.sql.") && key != "spark.sql.warehouse.dir" &&
+          key.startsWith("spark.sql.") && !without(key) &&
           !Seq("spark.sql.adaptive.", "spark.sql.autoBroadcastJoinThreshold", "spark.sql.optimizer.runtime")
             .exists(key.startsWith)
         }
@@ -221,6 +220,10 @@ class RefreshProjectionCandidateLimitSpec extends AnyFunSpec with Matchers with 
         .map(_.settings)
         .get
 
+    // Every recorded settings digest a FULL snapshot taken in `session` matches.
+    def accepted(session: SparkSession): List[String] =
+      FullSourceSnapshot.settingsCandidates(session, plans = Seq(session.table("pcl_t_snap").queryExecution.analyzed))
+
     val callerLimits = Seq(None, Some("31"))
 
     it("keeps the FULL snapshot digest of frozen main, with the gate off or on and the key unset or explicit") {
@@ -231,20 +234,25 @@ class RefreshProjectionCandidateLimitSpec extends AnyFunSpec with Matchers with 
         explicit.foreach(caller.conf.set(LimitKey, _))
         val actual = digest(caller)
         val frozen = frozenDigest(caller)
-        actual shouldBe frozen
+        // A new digest leaves out only the warehouse location, and a view main recorded still matches.
+        actual shouldBe frozenDigest(caller, without = Set("spark.sql.warehouse.dir"))
+        accepted(caller) should contain(frozen)
         SparkSessionAccess.withIsolatedSession(caller) { clone =>
           clone.conf.set(GateKey, "true")
           RefreshProjectionCandidateLimit(clone).applied shouldBe true
           clone.conf.get(LimitKey) shouldBe "1"
-          digest(clone) shouldBe frozen
+          digest(clone) shouldBe actual
+          accepted(clone) should contain(frozen)
           SparkSessionAccess.withIsolatedSession(clone) { nested =>
             RefreshProjectionCandidateLimit(nested).applied shouldBe true
-            digest(nested) shouldBe frozen
+            digest(nested) shouldBe actual
+            accepted(nested) should contain(frozen)
           }
         }
         SparkSessionAccess.withIsolatedSession(caller) { clone =>
           RefreshProjectionCandidateLimit(clone).applied shouldBe false
-          digest(clone) shouldBe frozen
+          digest(clone) shouldBe actual
+          accepted(clone) should contain(frozen)
         }
       }
     }
