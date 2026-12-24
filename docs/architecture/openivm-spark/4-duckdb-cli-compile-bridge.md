@@ -419,6 +419,17 @@ average. An average in `HAVING` or `ORDER BY` that the analyzer resolved to one
 the aggregate already computes has no span of its own; it follows the other
 averages of the same written argument when all of them sum integers.
 
+A datetime parse that reads its format from each row, `to_timestamp`,
+`try_to_timestamp`, `to_timestamp_ltz` or `to_date` with a format that isn't a
+constant, uses a row-local marker of the type Spark gives it (#361): DuckDB's
+`strptime` takes one constant format. The marker restores the call itself, so
+Spark parses each row in the session's ANSI mode and parser policy.
+`to_unix_timestamp` and `from_unixtime`, which DuckDB doesn't have, use a marker
+for any format, as `unix_timestamp` and `date_format` do. A `TIMESTAMP_NTZ`
+result has no marker type, so its call still fails the compile, and INCREMENTAL
+STRICT refuses it with that reason. A constant format keeps the `__sparkfn_*`
+macros below.
+
 DuckDB reads some words as keywords where Spark reads names (#368): a relation,
 column or CTE named `do`, a CTE named `recursive`, or a column alias such as
 `year` or `filter` written without `AS`. The prepass finds each such name the

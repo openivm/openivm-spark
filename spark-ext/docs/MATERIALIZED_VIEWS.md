@@ -746,7 +746,7 @@ MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE: `latest_orders` cannot use INCREMENTAL 
 | `NONDETERMINISTIC_LIMIT_ORDER` | A `LIMIT`, `OFFSET` or `tail` can cut within ties. |
 | `NONDETERMINISTIC_EXPRESSION` | A random function, or a clock that the engine can't bind. |
 | `NONDETERMINISTIC_SAMPLE` | `TABLESAMPLE` reads a different sample each time. |
-| `OPERATOR_NOT_INCREMENTALIZABLE` | The definition compiles only to a full recompute, for example a datetime function such as `try_to_timestamp` that reads its format from each row ([#361](https://github.com/openivm/openivm-spark/issues/361)), or has a window over all rows that the refresh can't repair beside a partitioned window. The message names the operator and its rewrite. |
+| `OPERATOR_NOT_INCREMENTALIZABLE` | The definition compiles only to a full recompute, for example a datetime function such as `to_timestamp_ntz` that reads its format from each row into a `TIMESTAMP_NTZ` ([#361](https://github.com/openivm/openivm-spark/issues/361)), or has a window over all rows that the refresh can't repair beside a partitioned window. The message names the operator and its rewrite. |
 | `INPUT_NOT_IN_DELTA` | A source isn't a Delta table, so its changes can't be read. `INCREMENTAL` also refuses it. |
 
 `spark.openivm.create.allowNonDeterministic` doesn't apply to
