@@ -141,10 +141,11 @@ a same-SQL `CREATE OR REPLACE MATERIALIZED VIEW`, or `DROP` and `CREATE`
 recovers it (#363). A same-SQL `CREATE OR REPLACE`, which dbt's
 `--full-refresh` issues, makes the same proof without writing and rebuilds a
 view that fails it under every policy. A view an earlier build created with
-a DECIMAL `AVG` derived in DOUBLE (#343), or whose backing table stores a
+a DECIMAL `AVG` derived in DOUBLE (#343), whose backing table stores a
 DECIMAL column at another type than Spark gives it, as an earlier build's
 DECIMAL products, quotients and averages inside sums of aggregates can
-(#353, #375), keeps that projection in every refresh. `AUTO` and
+(#353, #375), or that sums an `AVG` of integral values in their own type
+(#390), keeps that projection in every refresh. `AUTO` and
 `INCREMENTAL` rebuild it once with this build's projection and column types,
 with reason `projection_changed`. `INCREMENTAL STRICT` refuses with the same
 error and names `SET REFRESH POLICY AUTO` among its remedies, and a same-SQL
@@ -1558,7 +1559,9 @@ Adding signed changes to a stored floating-point sum can give a different
 result from summing the rows, even without deletes. `AGGREGATE_GROUP` and
 `SIMPLE_AGGREGATE` views therefore recompute `SUM`, `AVG` and `STDDEV` over
 `FLOAT` or `DOUBLE` from the source for every group a refresh changes; insert-only
-batches take the same path. Integer and `DECIMAL` sums keep the additive update.
+batches take the same path. Integer and `DECIMAL` sums keep the additive update,
+while an `AVG` of integers sums them in `DOUBLE`, as Spark does (#390), and is
+recomputed like an `AVG` of `DOUBLE` values.
 The refresh reads the source again for the changed groups and publishes their
 recomputed rows in the one `MERGE` that applies the change, deletes the groups
 it emptied and inserts the new ones, so no version holds a sum the recompute has
@@ -1592,6 +1595,19 @@ inside a larger expression, such as `ROUND(AVG(x), 2)`, and a second `AVG` of
 the same argument keep `DOUBLE`. A refresh statement that would still derive a
 stored `DECIMAL` average in `DOUBLE` fails before it writes. See
 `DecimalAverageSpec`.
+
+`AVG` over an integral value, from `TINYINT` to `BIGINT`, sums the values in
+`DOUBLE`, as Spark's `AVG` does (#390). The compiler kept that sum in the
+values' own type. With ANSI mode off, a group whose `BIGINT` total passed the
+type's range, such as six epoch-nanosecond timestamps, stored an average with
+the wrong sign; with ANSI mode on, `CREATE` failed with an overflow. A view now
+stores the sum in `DOUBLE` and recomputes every group a refresh changes, as for
+an `AVG` of `DOUBLE` values, so a deletion that brings a group's total back into
+range returns Spark's average too. An average in `HAVING` or `ORDER BY` that
+Spark resolves to one in the select list sums the same way. A `DISTINCT`
+average keeps its values as written, since two integers can cast to one
+`DOUBLE`. A view created before is rebuilt once, as described above. See
+`AverageIntegralSpec`.
 
 A `DECIMAL` product or quotient stores the type and digits Spark gives it
 (#353). The compiler typed them by DuckDB's rules: it widened one operand of a

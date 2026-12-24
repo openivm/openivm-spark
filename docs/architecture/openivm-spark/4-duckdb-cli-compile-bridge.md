@@ -376,6 +376,15 @@ because the analyzer gives a resolved column the span where it first resolved
 it. The emitted SQL keeps each cast, so Spark evaluates it in the session's ANSI
 mode. A marker's Spark SQL keeps Spark's own casts.
 
+Spark's `AVG` sums an integral argument in `DOUBLE`, while DuckDB keeps the
+argument's type for the average's sum, which wraps past `BIGINT`'s range
+(#390). So the prepass casts the argument of each aggregate `AVG`, without
+`DISTINCT`, whose analyzed argument is integral to `DOUBLE`, as Spark's `AVG`
+casts each value it adds. It finds the call by the span the analyzer gave the
+average. An average in `HAVING` or `ORDER BY` that the analyzer resolved to one
+the aggregate already computes has no span of its own; it follows the other
+averages of the same written argument when all of them sum integers.
+
 ### 6.1 Rename rules
 
 The scanner stores rename rules by top-level comma count.

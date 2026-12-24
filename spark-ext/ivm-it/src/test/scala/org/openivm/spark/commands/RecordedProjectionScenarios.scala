@@ -3,7 +3,7 @@ package org.openivm.spark.commands
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.delta.DeltaLog
-import org.apache.spark.sql.types.{DecimalType, DoubleType}
+import org.apache.spark.sql.types.{DecimalType, DoubleType, LongType}
 import org.openivm.spark.common.{FeatureGate, MvCatalog, MvMetadata}
 import org.openivm.spark.compiler.SparkExpressionPrepass
 import org.openivm.spark.parity.base.{IvmParityMode, IvmParitySpecBase}
@@ -11,8 +11,9 @@ import org.openivm.spark.parity.base.{IvmParityMode, IvmParitySpecBase}
 import scala.util.matching.Regex
 
 /** A view an earlier build created keeps the CREATE projection that build recorded, and its rows follow it: such a
-  * build derived a DECIMAL AVG in DOUBLE (#343), and stored DECIMAL products and averages inside sums of aggregates
-  * at the types DuckDB gives them (#353, #375). AUTO and INCREMENTAL rebuild the view once with this build's
+  * build derived a DECIMAL AVG in DOUBLE (#343), stored DECIMAL products and averages inside sums of aggregates at
+  * the types DuckDB gives them (#353, #375), and summed an AVG of integral values in their own type, which wraps past
+  * BIGINT's range (#390). AUTO and INCREMENTAL rebuild the view once with this build's
   * projection and maintain it exactly from then on, INCREMENTAL STRICT refuses before any write and names rebuilds
   * that work, and a same-SQL CREATE OR REPLACE rebuilds it (#363). Each such view is put in the state the earlier
   * build left: its recorded projection, a backing table that stores that projection's rows at its types, and a public
@@ -367,5 +368,68 @@ abstract class RecordedProjectionScenarios extends IvmParitySpecBase("recorded-p
         assertMvCorrect(view, query)
       }
     }
+  }
+
+  it(
+    "rebuilds once an AVG an earlier build summed in BIGINT under AUTO and INCREMENTAL, and refuses STRICT until then"
+  ) {
+    val src     = "rpi_src"
+    val grouped = s"SELECT g, COUNT(*) AS n, AVG(b) AS m FROM $src GROUP BY g"
+    val doubled = s"SELECT g, AVG(b) * 2 AS m FROM $src GROUP BY g"
+    val ansi    = spark.conf.get("spark.sql.ansi.enabled")
+    // As Fabric runs Spark, where the earlier build's sum wraps past BIGINT's range.
+    spark.conf.set("spark.sql.ansi.enabled", "false")
+    try {
+      sql(s"CREATE TABLE $src (id INT, g STRING, b BIGINT) USING DELTA")
+      sql(s"INSERT INTO $src VALUES (1, 'a', 9223372036854775807), (2, 'a', 1), (3, 'b', 5)")
+      ddl("rpi_auto", "AUTO", grouped)
+      ddl("rpi_twice", "INCREMENTAL", doubled)
+      ddl("rpi_strict", "INCREMENTAL STRICT", grouped)
+      val views = Seq(
+        ("rpi_auto", grouped, "openivm_sum_m"),
+        ("rpi_twice", doubled, "openivm_sum_avg_CAST_b_AS_DOUBLE"),
+        ("rpi_strict", grouped, "openivm_sum_m")
+      )
+      views.foreach { case (view, query, _) =>
+        typedByEarlierBuild(view, "CAST(b AS DOUBLE)", "b")
+        differsFromSpark(view, query)
+      }
+      // The earlier build named the sum of an average inside an expression after its written argument.
+      typedByEarlierBuild("rpi_twice", "_CAST_b_AS_DOUBLE", "_b")
+      Seq("rpi_auto" -> "openivm_sum_m", "rpi_twice" -> "openivm_sum_avg_b", "rpi_strict" -> "openivm_sum_m").foreach {
+        case (view, sum) => storedType(view, sum) shouldBe LongType
+      }
+
+      sql(s"INSERT INTO $src VALUES (4, 'b', 9223372036854775807)")
+      Seq("rpi_auto", "rpi_twice").foreach { view =>
+        withClue(s"$view: ")(refresh(view) shouldBe ("full_refresh_executed" -> RecordedProjection.Reason))
+      }
+      val (version, recorded) = (backingVersion("rpi_strict"), meta("rpi_strict").lastVersion)
+      val refused             = intercept[AnalysisException](refresh("rpi_strict"))
+      refused.getMessage should include(RecordedProjection.ErrorClass)
+      refused.getMessage should include(
+        "keeps the sum `openivm_sum_m` of an AVG in BIGINT where Spark sums it in DOUBLE"
+      )
+      refused.getMessage should include("SET REFRESH POLICY AUTO")
+      backingVersion("rpi_strict") shouldBe version
+      meta("rpi_strict").lastVersion shouldBe recorded
+      sql("ALTER MATERIALIZED VIEW rpi_strict SET REFRESH POLICY AUTO")
+      refresh("rpi_strict") shouldBe ("full_refresh_executed" -> RecordedProjection.Reason)
+      views.foreach { case (view, query, sum) =>
+        withClue(s"$view after its rebuild: ") {
+          assertMvCorrect(view, query)
+          storedType(view, sum) shouldBe DoubleType
+        }
+      }
+
+      // Back inside BIGINT's range, where the earlier build's sum would have wrapped back too.
+      sql(s"DELETE FROM $src WHERE b = 9223372036854775807")
+      views.foreach { case (view, query, _) =>
+        withClue(s"$view after its rebuild and a deletion: ") {
+          refresh(view)._1 shouldBe "incremental_executed"
+          assertMvCorrect(view, query)
+        }
+      }
+    } finally spark.conf.set("spark.sql.ansi.enabled", ansi)
   }
 }
