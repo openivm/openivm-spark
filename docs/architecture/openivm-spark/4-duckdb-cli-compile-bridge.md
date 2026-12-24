@@ -419,6 +419,17 @@ average. An average in `HAVING` or `ORDER BY` that the analyzer resolved to one
 the aggregate already computes has no span of its own; it follows the other
 averages of the same written argument when all of them sum integers.
 
+Spark also compares, lists (`IN`) or unions a `DECIMAL` with an integer or
+another `DECIMAL` at one type of its own. Spark 4 keeps the integer digits and
+rounds the fraction past 38 digits, so a `DECIMAL(38,30)` beside an `INT`
+compares at `DECIMAL(38,28)`; Spark 3.5 keeps the fraction, so a large `INT`
+overflows to `NULL`. DuckDB casts the integer to the `DECIMAL`'s own type
+instead (#364). So where Spark's type rounds an operand or can't hold its
+integer digits, the prepass writes out the `DECIMAL` casts Spark adds to each
+operand of the comparison or the list, and to each branch's column of a
+`UNION`, keeping a bare column's name. A constant beside a `DECIMAL` keeps its
+written form, because Spark types it by its own digits.
+
 A datetime parse that reads its format from each row, `to_timestamp`,
 `try_to_timestamp`, `to_timestamp_ltz` or `to_date` with a format that isn't a
 constant, uses a row-local marker of the type Spark gives it (#361): DuckDB's
