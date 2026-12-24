@@ -67,7 +67,9 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
       queryText,
       clusterColumns(create),
       createPolicy(create),
-      sourceOptions
+      sourceOptions,
+      properties =
+        if (create.tableProperties() != null) buildProperties(create.tableProperties()) else Map.empty[String, String]
     )
   }
 

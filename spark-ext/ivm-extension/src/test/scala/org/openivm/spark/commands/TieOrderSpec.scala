@@ -1,7 +1,7 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.catalyst.plans.logical.{CTERelationRef, LogicalPlan}
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
@@ -162,5 +162,65 @@ class TieOrderSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
         "ON a.k = b.k)"
     codes(numbered("FULL JOIN")) shouldBe Seq(TieOrder.WindowCode)
     codes(numbered("LEFT JOIN")) shouldBe Nil
+  }
+
+  private def keyed(query: String): Seq[Set[String]] = TieOrder.outputKeys(spark, plan(query)).map(_.toSet)
+
+  it("keeps a UNION ALL's key when its branches can't share a key value, and claims none when they can") {
+    def unknown(filter: String) =
+      s"SELECT v, MAX(t) AS t FROM tie_src $filter GROUP BY v UNION ALL SELECT 'Unknown' AS v, -1 AS t"
+    keyed(unknown("WHERE v <> 'Unknown'")) should contain(Set("v"))
+    keyed(unknown("WHERE v NOT IN ('Unknown', 'n/a')")) should contain(Set("v"))
+    keyed(unknown("")) shouldBe empty
+    // A column that holds a different constant in each branch completes a key.
+    val tagged = "SELECT 'a' AS src, k FROM (SELECT DISTINCT k FROM tie_src) UNION ALL " +
+      "SELECT 'b' AS src, k FROM (SELECT DISTINCT k FROM tie_wide)"
+    keyed(tagged) should contain(Set("src", "k"))
+    keyed(tagged.replace("'b' AS src", "'a' AS src")) shouldBe empty
+    // A key compares NULLs as equal: a NULL member is apart only from rows that can't be NULL.
+    val member = " UNION ALL SELECT CAST(NULL AS INT) AS k"
+    keyed("SELECT DISTINCT k FROM tie_src WHERE k IS NOT NULL" + member) should contain(Set("k"))
+    keyed("SELECT DISTINCT k FROM tie_src" + member) shouldBe empty
+  }
+
+  it("keys a SEQUENCE exploded over at most one row by its element, and POSEXPLODE by its position") {
+    val bounds = "(SELECT MIN(k) AS lo, MAX(k) AS hi, DATE'2026-12-01' AS d0 FROM tie_src)"
+    keyed(s"SELECT EXPLODE(SEQUENCE(lo, hi)) AS n FROM $bounds") should contain(Set("n"))
+    keyed(s"SELECT EXPLODE(SEQUENCE(d0, DATE_ADD(d0, hi), INTERVAL 1 DAY)) AS d FROM $bounds") should
+      contain(Set("d"))
+    keyed(s"SELECT EXPLODE(SEQUENCE(d0, DATE_ADD(d0, hi), INTERVAL 1 MONTH)) AS d FROM $bounds") should
+      contain(Set("d"))
+    keyed(s"SELECT POSEXPLODE(ARRAY(lo, lo, hi)) AS (p, n) FROM $bounds") shouldBe Seq(Set("p"))
+    keyed(s"SELECT EXPLODE(ARRAY('a', 'b')) AS c FROM $bounds") should contain(Set("c"))
+    // Over more rows, with a step whose month and days can cancel, or over a repeated value, elements can repeat.
+    keyed("SELECT EXPLODE(SEQUENCE(1, k)) AS n FROM tie_src") shouldBe empty
+    keyed(s"SELECT EXPLODE(SEQUENCE(d0, DATE_ADD(d0, hi), make_interval(0, 1, 0, -30))) AS d FROM $bounds") shouldBe
+      empty
+    keyed(s"SELECT EXPLODE(ARRAY('a', 'a')) AS c FROM $bounds") shouldBe empty
+  }
+
+  it("keeps a DISTINCT input's key, a GROUP BY fixed through a keyed join, a join to one row and VALUES columns") {
+    keyed("SELECT DISTINCT k, m, c FROM (SELECT k, MAX(v) AS m, COUNT(*) AS c FROM tie_src GROUP BY k)") should
+      contain(Set("k"))
+    keyed("SELECT DISTINCT k, v FROM tie_src") shouldBe Seq(Set("k", "v"))
+    val grouped = (side: String) =>
+      s"SELECT s.k, p.region, s.v, COUNT(*) AS n FROM tie_src s JOIN $side p ON s.k = p.k GROUP BY s.k, p.region, s.v"
+    keyed(grouped("(SELECT k, MAX(region) AS region FROM tie_wide GROUP BY k)")) shouldBe Seq(Set("k", "v"))
+    keyed(grouped("tie_wide")) shouldBe Seq(Set("k", "region", "v"))
+    keyed(
+      "SELECT * FROM (SELECT k, MAX(t) AS t FROM tie_src GROUP BY k) a CROSS JOIN (SELECT MAX(w) AS m FROM tie_src)"
+    ) should contain(Set("k"))
+    keyed("SELECT * FROM (SELECT k, MAX(t) AS t FROM tie_src GROUP BY k) a CROSS JOIN tie_wide") shouldBe empty
+    keyed("SELECT * FROM VALUES ('a', 1), ('b', 1) AS l(c, n)") shouldBe Seq(Set("c"))
+  }
+
+  it("keeps a CTE's keys at its references when the definition is too large to inline (#371)") {
+    val query = "WITH g AS (SELECT k, MAX(t) AS t FROM tie_src GROUP BY k) " +
+      "SELECT g.k, g.t, ROW_NUMBER() OVER (PARTITION BY g.t ORDER BY g.k) AS rn FROM g"
+    TieOrder.withInlineLimit(1) {
+      TieOrder.inline(plan(query)).collectFirst { case ref: CTERelationRef => ref } should not be empty
+      codes(query) shouldBe Nil
+      keyed(query) should contain(Set("k"))
+    }
   }
 }

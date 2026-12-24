@@ -39,6 +39,7 @@ case class ExplainCreateMaterializedViewCommand(
     clusterColumns: Seq[String] = Seq.empty,
     refreshPolicy: RefreshPolicy = RefreshPolicy.Auto,
     sourceOptions: Seq[DeltaSourcePolicy.Declaration] = Nil,
+    properties: Map[String, String] = Map.empty,
     inputDefaults: Boolean = true
 ) extends LeafRunnableCommand {
 
@@ -49,6 +50,7 @@ case class ExplainCreateMaterializedViewCommand(
 
   override def run(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Materialized view")
+    if (properties.contains(MvColumnContract.UniqueKeyProperty)) MvColumnContract.declaredKey(properties)
     // As CREATE does, give a definition that writes no options those the session's defaults declare, so every verdict
     // below classifies a defaulted input exactly as a written one. `delta_inputs` reports a default CREATE would refuse.
     if (sourceOptions.isEmpty && inputDefaults) {
@@ -74,7 +76,10 @@ case class ExplainCreateMaterializedViewCommand(
       val recompute =
         if (incremental) Nil
         else Incrementalization.fullRecompute(classification.reason, result.analyzed, result.sourceTables)
-      val tieMemo = new UniqueKeys.Memo
+      // A unique key the view declares counts as CREATE counts it: CREATE and every refresh check it on the rows.
+      val declaredKey =
+        MvColumnContract.uniqueKey(spark, properties, result.analyzed.output.map(a => a.name -> a.dataType))
+      val tieMemo = new UniqueKeys.Memo(declaredKey)
       val determinism = Incrementalization
         .determinism(spark, result.analyzed, MvDeterminism.varyingExpressions(result.frozen), tieMemo)
         .filterNot(f => f.clock && recompute.exists(_.clock))
@@ -117,7 +122,8 @@ case class ExplainCreateMaterializedViewCommand(
         spark,
         name,
         result.outputSchema,
-        Try(TieOrder.outputKeys(spark, result.analyzed, memo = tieMemo)).getOrElse(Seq.empty)
+        Try(TieOrder.outputKeys(spark, result.analyzed, memo = tieMemo)).getOrElse(Seq.empty) ++
+          Seq(declaredKey).filter(_.nonEmpty)
       )
 
       val json =

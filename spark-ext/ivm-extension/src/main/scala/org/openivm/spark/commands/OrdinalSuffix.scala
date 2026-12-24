@@ -303,7 +303,17 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
     val (ordering, unique) = prefix match {
       case Some(how) if !plain(written, composite, widened = false) || names(written).exists(_.isEmpty) =>
         val length = how match {
-          case Proven(lengthOf) => lengthOf(win, written)
+          // A unique key the view declares holds on every row it publishes, since CREATE and each refresh check it,
+          // and each of the window's rows is one of them, so a prefix the view outputs as that key is unique too.
+          case Proven(lengthOf, declared) =>
+            lengthOf(win, written).orElse {
+              lazy val shown = names(written)
+              if (declared.isEmpty) None
+              else
+                (1 to written.size).find(n =>
+                  shown.take(n).forall(_.isDefined) && declared.forall(shown.take(n).flatten.contains)
+                )
+            }
           case Recorded(columns) if columns.nonEmpty =>
             val shown = names(written)
             (1 to written.size).find(n =>
@@ -371,12 +381,13 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
     */
   val UniquePrefixKey = "_ivm_ordinal_unique_prefix"
 
-  /** How a widened ordering finds its unique prefix: proved from the plan's keys at CREATE and EXPLAIN, or by the
-    * columns CREATE recorded ([[UniquePrefixKey]]).
+  /** How a widened ordering finds its unique prefix: proved from the plan's keys, or from the unique key the view
+    * declares (`declared`, by output name), at CREATE and EXPLAIN, or by the columns CREATE recorded
+    * ([[UniquePrefixKey]]).
     */
   sealed trait Prefix
-  final case class Proven(length: (Window, Seq[SortOrder]) => Option[Int]) extends Prefix
-  final case class Recorded(columns: Seq[String])                          extends Prefix
+  final case class Proven(length: (Window, Seq[SortOrder]) => Option[Int], declared: Seq[String] = Nil) extends Prefix
+  final case class Recorded(columns: Seq[String])                                                       extends Prefix
 
   private val json = new com.fasterxml.jackson.databind.ObjectMapper()
 

@@ -548,12 +548,73 @@ before `struct(*)`. Otherwise split the view: one materialized view computes
 the partitioned window, such as the latest row per key, and a second computes
 the window over all rows from it.
 
-The engine proves these keys: the `GROUP BY` columns or `DISTINCT` output of
-a subquery, the `PARTITION BY` columns of `WHERE rn = 1` over `ROW_NUMBER`,
-the keys of both sides of an inner, cross, left or right join together, and
-the same keys of an upstream materialized view's definition, including
-one that `EXPLAIN` only registered. It doesn't trust a key that it can't
-verify ([#354](https://github.com/openivm/openivm-spark/issues/354)).
+The engine proves these keys:
+
+- the `GROUP BY` columns or `DISTINCT` output of a subquery, and fewer of
+  them when the rest follow from those through a join to a side unique on
+  its join key: `GROUP BY s.build_id, p.definition_id, s.test` over
+  `s JOIN p ON s.build_id = p.build_id`, with `p` unique on `build_id`, is
+  unique on `(build_id, test)`;
+- the keys of a `DISTINCT`'s input;
+- the `PARTITION BY` columns of `WHERE rn = 1` over `ROW_NUMBER`;
+- the keys of both sides of an inner, cross, left or right join together,
+  and one side's keys when the other side has at most one row or is unique
+  on the columns that the join compares;
+- a `UNION ALL` whose branches are each unique on a key and can't share its
+  values: an Unknown member row `SELECT 'Unknown' AS d, ...` beside a branch
+  filtered with `WHERE d <> 'Unknown'`, or a column that holds a different
+  constant in each branch;
+- the element of `EXPLODE(SEQUENCE(lo, hi [, step]))` over at most one row,
+  such as a date spine over `MIN` and `MAX` of its source, when the step adds
+  whole units of one field (an integer, `INTERVAL 1 DAY`, `INTERVAL 1 MONTH`),
+  and the position of `POSEXPLODE`;
+- a column of a `VALUES` list that never repeats;
+- a CTE's keys at each of its references, also in a definition too large to
+  inline ([#371](https://github.com/openivm/openivm-spark/issues/371));
+- the same keys of an upstream materialized view's definition, including one
+  that `EXPLAIN` only registered;
+- a unique key that a view declares and the engine verifies (see below).
+
+It claims no key it can't prove. For example, `DATE_FORMAT(d, 'yyyyMMdd')` of
+a unique `d` isn't a key, because the session's datetime parser policy can
+format two dates alike. Declare such a key instead.
+
+#### Declared unique keys
+
+When a view's rows are unique on a key the engine can't prove, such as a
+dimension that joins a seed table, declare it in its `TBLPROPERTIES`:
+
+```sql
+CREATE MATERIALIZED VIEW dim_owner
+  TBLPROPERTIES ('openivm.contract.uniqueKey' = '["owner_alias"]')
+  REFRESH POLICY INCREMENTAL STRICT AS ...
+```
+
+The value is a JSON array of the view's output columns, in the format of
+`openivm.contract.notNullColumns`. CREATE checks the key on the rows it
+loads, and every refresh, under every policy, on the rows it is about to
+publish. Each check is one aggregate over the view's rows, and NULLs compare
+equal. When rows repeat the key, the statement fails with
+`MATERIALIZED_VIEW_UNIQUE_KEY_VIOLATED`, names the repeated value, and
+publishes nothing: CREATE creates nothing, and a refresh takes its own commits
+back out, so neither readers nor downstream views see them. Each later refresh
+fails the same way until no rows repeat the key.
+
+Because the key always holds, `INCREMENTAL STRICT` relies on it as on a key it
+proves: the views that read the view are unique where they join it on the
+key, and the view's own surrogate key `ROW_NUMBER() OVER (ORDER BY <key>,
+struct(*))` renumbers by it. `EXPLAIN` takes the property and counts the key as
+CREATE would.
+
+To declare a key on an existing view, restate it with the property. A CREATE
+OR REPLACE with the same definition checks the view's current rows and
+records the key without rebuilding the view, also when other views read it.
+CREATE OR REPLACE can't change or remove a declared key that views reading
+the view may rely on.
+
+The older `spark.openivm.unique_key` and `spark.openivm.pk` table properties
+are unverified join hints for the compiler, and `INCREMENTAL STRICT` doesn't
+rely on them ([#354](https://github.com/openivm/openivm-spark/issues/354)).
 
 `max_by` and `min_by` skip rows whose ranking is NULL, but a `struct` ranking is
 never NULL. With `max_by(status, struct(updated_at, *))`, a group whose
