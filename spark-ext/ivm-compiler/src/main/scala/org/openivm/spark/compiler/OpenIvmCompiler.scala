@@ -87,15 +87,24 @@ final case class CompileRequest(
     facts: WorkloadFacts = WorkloadFacts()
 ) {
   // Source and target deltas share a prefix, so keep the target distinct
-  // until Spark's refresh rewriter has bound each delta to its own path.
+  // until Spark's refresh rewriter has bound each delta to its own path. The
+  // native compiler also names a file after a hex encoding of the view's
+  // catalog, schema and name, which a file name of 255 bytes can't hold for a
+  // name over 95 bytes, so such a view plans under an alias of fixed length.
   def planningViewAlias: Option[String] = {
     val names = sources.keySet.map(_.toLowerCase(Locale.ROOT))
-    if (!names(viewName.toLowerCase(Locale.ROOT))) None
+    val long  = viewName.getBytes("UTF-8").length > OpenIvmCompiler.NativeViewNameBytes
+    if (!names(viewName.toLowerCase(Locale.ROOT)) && !long) None
     else {
       val definition                                       = viewSql.toLowerCase(Locale.ROOT)
       def fieldNames(struct: StructType): Iterator[String] = struct.fields.iterator.map(_.name.toLowerCase(Locale.ROOT))
       val fields                                           = sources.valuesIterator.flatMap(fieldNames).toVector
-      Iterator.from(0).map(i => s"__openivm_planning_mv_$i").find { alias =>
+      val candidates =
+        if (long) {
+          val base = s"__openivm_planning_mv_${OpenIvmCompiler.nameDigest(viewName)}"
+          Iterator.single(base) ++ Iterator.from(1).map(i => s"${base}_$i")
+        } else Iterator.from(0).map(i => s"__openivm_planning_mv_$i")
+      candidates.find { alias =>
         !names(alias) && !definition.contains(alias) && !fields.exists(_.contains(alias))
       }
     }
@@ -1095,7 +1104,7 @@ class OpenIvmCompiler private (
   ): Unit =
     failureBundleDir.foreach { rootDir =>
       try {
-        val safeName  = req.viewName.replaceAll("[^A-Za-z0-9_.-]", "_")
+        val safeName  = OpenIvmCompiler.fileName(req.viewName.replaceAll("[^A-Za-z0-9_.-]", "_"), req.viewName)
         val bundleDir = Paths.get(rootDir, s"$safeName-${System.nanoTime()}")
         Files.createDirectories(bundleDir)
         val stage = OpenIvmCompiler.classifyCompileFailureStage(stdout)
@@ -1123,6 +1132,20 @@ class OpenIvmCompiler private (
 }
 
 object OpenIvmCompiler {
+
+  /** The longest view name, in UTF-8 bytes, whose native file name fits 255 bytes: the native compiler writes
+    * `openivm_compiled_queries___openivm_mv_<hex catalog>_<hex schema>_<hex name>_.sql`, 65 bytes plus two per byte of
+    * the name.
+    */
+  private[compiler] val NativeViewNameBytes = 95
+
+  /** A fixed-length digest of a view's name: the first 8 bytes of its SHA-256, in hex. */
+  private[compiler] def nameDigest(name: String): String =
+    MessageDigest.getInstance("SHA-256").digest(name.getBytes("UTF-8")).take(8).map(b => f"${b & 0xff}%02x").mkString
+
+  /** `safe`, a file-name spelling of `name`, kept to 80 bytes: a longer one as its first 63 bytes and the digest. */
+  private[compiler] def fileName(safe: String, name: String): String =
+    if (safe.getBytes("UTF-8").length <= 80) safe else s"${safe.take(63)}_${nameDigest(name)}"
 
   /** Quotes an identifier for DuckDB DDL using double quotes, escaping any
     * embedded double quote by doubling it.  Source columns may be named with
