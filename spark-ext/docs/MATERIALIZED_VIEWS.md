@@ -1615,7 +1615,10 @@ derives such a column from the aggregates the view's table keeps, and the
 `SUM(a) + SUM(b) + SUM(c)`, or `(SUM(a) + SUM(b)) * 2`, could differ from the
 query in its last digit. The guard now computes exactly only each aggregate's
 own addition of a change, and Spark evaluates the arithmetic between them as
-the query does. An `AVG` of a `DECIMAL` inside one, as in `SUM(a) + AVG(b)`,
+the query does, reading each aggregate at the type Spark gives it. A change's
+sum is `DECIMAL(38, s)`, so `SUM(e) - SUM(f)` over `DECIMAL(20,10)` rounded to
+9 places after an `INSERT` even before. An `AVG` of a `DECIMAL` inside one, as
+in `SUM(a) + AVG(b)`,
 was derived in `DOUBLE` from `CREATE` on. Among a view's output rows such a sum
 or difference now reaches the compiler as a value of Spark's type, like a
 product, so the average is Spark's own; under a `HAVING`, `ORDER BY` or `LIMIT`
