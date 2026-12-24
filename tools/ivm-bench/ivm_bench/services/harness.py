@@ -17,13 +17,14 @@ from typing import Any
 
 from ivm_bench.adapters.docker import Docker
 from ivm_bench.adapters.git import SAFE, Git
+from ivm_bench.adapters.github import GitHubApi
 from ivm_bench.cli import log
 from ivm_bench.context import RunLayout
-from ivm_bench.domain.comparison import BATCHES, DBT_THREADS, SOURCE_REPO, Comparison
+from ivm_bench.domain.comparison import BATCHES, DBT_THREADS, RUN_ID, SOURCE_REPO, Comparison
 from ivm_bench.domain.documents import file_sha256, json_object, read_bounded, read_json_object
 from ivm_bench.domain.errors import BUSY, Ineligible, IvmBenchError, require
 from ivm_bench.services.engine import HARNESS as HARNESS_WORKLOAD
-from ivm_bench.services.engine import RUN_LABEL, require_idle
+from ivm_bench.services.engine import CI_ATTEMPT, CONTROLLER, RUN_LABEL, exclusive, require_finished, require_idle
 
 HARNESS = "src/.scripts/paired-benchmark.sh"
 STAGES = {"build", "inputs", "warmup", "main", "pr", "verify", "convert"}
@@ -34,6 +35,19 @@ OWNER = "org.openivm.ivm-bench.owner"
 LIVENESS_S = 120.0
 # How long a stopped harness may take to exit before it is killed.
 STOP_GRACE_S = 60.0
+
+
+@dataclass(frozen=True)
+class PairedOwner:
+    """The pinned harness binds its random Docker UUID to one comparison in mount/.paired-owner."""
+
+    run: str
+    attempt: int
+    docker_id: str
+
+    @property
+    def comparison(self) -> str:
+        return f"{self.run}.{self.attempt}"
 
 
 @dataclass(frozen=True)
@@ -68,36 +82,53 @@ class PairedHarness:
         """This checkout's identity on the engine host: its work directory's host path."""
         return str(self.docker.host_path(self.work))
 
-    def _dead_run(self) -> str:
-        """This workspace's last paired run once nothing holds its lock, or "" when it recorded none."""
-        mount = self.bench / "mount"
-        lock = mount / "paired" / ".lock"
-        if lock.is_file():
-            with lock.open("rb") as handle:
-                try:
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    raise IvmBenchError("A live paired benchmark still holds this machine's workspace", BUSY) from None
-        marker = mount / ".paired-owner"
-        run = str(read_json_object(marker, 64 << 10).get("ivm_bench_run_id", "")) if marker.is_file() else ""
-        return run if re.fullmatch(r"[0-9a-f]{32}", run) else ""
+    def _marker(self) -> PairedOwner | None:
+        marker = self.bench / "mount" / ".paired-owner"
+        try:
+            if any(path.is_symlink() for path in (self.work, self.bench, marker.parent, marker)):
+                raise IvmBenchError("Linked paired ownership marker", BUSY)
+            if not marker.exists():
+                return None
+            data = read_json_object(marker, 64 << 10)
+        except (IvmBenchError, OSError, ValueError) as error:
+            raise IvmBenchError("Cannot verify the paired workspace owner", BUSY) from error
+        run, attempt, ident = data.get("run"), data.get("attempt"), data.get("ivm_bench_run_id")
+        if not (isinstance(run, str) and RUN_ID.fullmatch(run) and type(attempt) is int and 1 <= attempt <= 1000
+                and isinstance(ident, str) and re.fullmatch(r"[0-9a-f]{32}", ident)):
+            raise IvmBenchError("Invalid paired workspace owner", BUSY)
+        return PairedOwner(run, attempt, ident)
 
-    def reclaim(self) -> None:
+    def _dead_run(self) -> PairedOwner | None:
+        """This workspace's last paired run, once nothing holds its lock."""
+        lock = self.bench / "mount" / "paired" / ".lock"
+        try:
+            if lock.is_symlink() or lock.parent.is_symlink() or (lock.exists() and not lock.is_file()):
+                raise IvmBenchError("Cannot verify the paired workspace lock", BUSY)
+            if not lock.exists():
+                return self._marker()
+            with lock.open("rb") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self._marker()
+        except OSError as error:
+            raise IvmBenchError("Cannot acquire the paired workspace lock", BUSY) from error
+
+    def _reclaim(self, owner: PairedOwner | None) -> None:
         """Remove what an earlier, never-cleaned attempt left on this machine, unless one is still live.
 
         Ownership marker and inventory stay in place until every owned container, network and image is gone.
         """
         mount = self.bench / "mount"
-        run = self._dead_run()
-        if run:
-            label = f"{RUN_LABEL}={run}"
-            self.docker.discard("container", *self.docker.labelled("container", label))
+        if owner:
+            label = f"{RUN_LABEL}={owner.docker_id}"
+            self.docker.stop_and_remove(*self.docker.labelled("container", label))
             self.docker.discard("network", *self.docker.labelled("network", label))
-        if (mount / ".paired-owner").is_file():
-            images = set()
-            for owned in (mount / "paired").glob("*/work/owned-images.txt"):
-                images.update(line for line in owned.read_text().split() if re.fullmatch(OWNED_IMAGE, line))
-            self.docker.discard("image", *sorted(images))
+            if self.docker.labelled("container", label) or self.docker.labelled("network", label):
+                raise IvmBenchError("Paired resources survived cleanup", BUSY)
+            owned = mount / "paired" / owner.comparison / "work" / "owned-images.txt"
+            if (mount / ".paired-owner").is_file() and owned.is_file():
+                images = {line for line in owned.read_text().split() if re.fullmatch(OWNED_IMAGE, line)}
+                self.docker.discard("image", *sorted(images))
+        require_idle(self.docker)
         if self.work.exists():
             self.docker.root_remove(self.work)
         self.work.mkdir(parents=True)
@@ -109,6 +140,7 @@ class PairedHarness:
         environment = {"HOME": str(host_work / "home"), **SAFE, **env}
         argv = ["run", "--rm", "--init", "--name", name, "--network", "host",
                 "--label", HARNESS_WORKLOAD, "--label", f"{OWNER}={self.owner}",
+                "--label", f"{CONTROLLER}={self.docker.container['id']}",
                 "--user", f"{os.getuid()}:{os.getgid()}",
                 "--group-add", str(self.docker.socket_gid()),
                 "--volume", f"{self.docker.host_socket()}:/var/run/docker.sock",
@@ -178,23 +210,89 @@ class PairedHarness:
         if reasons:
             raise Ineligible(f"Measurement stopped: superseded or no longer eligible ({reasons[0]})")
 
-    def admit(self) -> None:
-        """Refuse, before anything is written or removed, while any measurement on this engine may be live.
+    def _labels(self, comparison: str) -> tuple[str, ...]:
+        return (f"{OWNER}={self.owner}", f"{CI_ATTEMPT}={comparison}",
+                f"{CONTROLLER}={self.docker.container['id']}")
 
-        A live harness or another workspace's running benchmark refuses; this workspace's own dead run is reclaimed.
-        Admission is what entitles the caller to clean up afterwards: a busy caller owns nothing on the engine.
-        """
+    def _inventory(self, owner: PairedOwner | None, current: str | None = None) -> list[str]:
+        """Match the whole inventory before stopping any wrapper. Only the owning job may clean up pre-marker."""
+        comparison = current or (owner.comparison if owner else None)
+        wrappers = self.docker.labelled("container", HARNESS_WORKLOAD)
+        for ident in wrappers:
+            if not comparison or self.docker.label(ident, OWNER) != self.owner:
+                raise IvmBenchError("Another paired harness owns this Docker engine", BUSY)
+            name = "/" + self.container_name(comparison)
+            if self.docker.inspect("container", ident, "{{.Name}}") not in (name, name + "-cleanup"):
+                raise IvmBenchError("Cannot verify the paired harness attempt", BUSY)
+            controller = self.docker.label(ident, CONTROLLER)
+            if current:
+                if controller != self.docker.container["id"]:
+                    raise IvmBenchError("Another job owns this harness", BUSY)
+            elif controller and (not re.fullmatch(r"[0-9a-f]{64}", controller)
+                                 or self.docker.exists("container", controller)):
+                raise IvmBenchError("The paired harness controller may still be running", BUSY)
+        for kind in ("container", "network"):
+            resources = set(self.docker.labelled(kind, RUN_LABEL))
+            if not resources:
+                continue
+            if not owner or resources != set(self.docker.labelled(kind, f"{RUN_LABEL}={owner.docker_id}")):
+                raise IvmBenchError("Another paired measurement is still running on this Docker engine", BUSY)
+        return wrappers
+
+    def _previous(self, api: GitHubApi, holder: str | None = None) -> tuple[PairedOwner | None, list[str]]:
+        owner = self._marker()
+        if holder:
+            # A cancelled job or an old workspace alone cannot identify the live lease holder.
+            controller = self.docker.label(holder, CONTROLLER)
+            if (not owner or self.docker.label(holder, OWNER) != self.owner
+                    or self.docker.label(holder, CI_ATTEMPT) != owner.comparison
+                    or not controller or not re.fullmatch(r"[0-9a-f]{64}", controller)
+                    or self.docker.exists("container", controller)):
+                raise IvmBenchError("Cannot prove the previous engine lease was abandoned", BUSY)
+        wrappers = self._inventory(owner)
+        if not owner:
+            return None, wrappers
+        job = require_finished(api, owner.run, owner.attempt)
+        # Waiting for Actions can outlast teardown. Do not follow a replaced marker or a reused name.
+        if self._marker() != owner or set(self._inventory(owner)) != set(wrappers):
+            raise IvmBenchError("Paired workspace owner changed during verification", BUSY)
+        log(f"verified terminal measurement {owner.comparison} (job {job}) before reclaiming its resources")
+        return owner, wrappers
+
+    @contextmanager
+    def admission(self, comparison_id: str, api: GitHubApi | None) -> Iterator[None]:
+        """Keep the engine lease from admission through measurement and cleanup."""
+        def release_orphan(ident: str) -> None:
+            assert api is not None
+            self._previous(api, ident)
+            self.docker.stop_and_remove(ident)
+
+        labels = self._labels(comparison_id) if api else ()
+        with exclusive(self.docker, labels=labels, on_contention=release_orphan if api else None):
+            if api:
+                prior, wrappers = self._previous(api)
+                self.docker.stop_and_remove(*wrappers)
+                # The stopped harness may have completed its own EXIT trap and removed the marker.
+                current = self._dead_run()
+                if current is not None and current != prior:
+                    raise IvmBenchError("Paired workspace owner changed during recovery", BUSY)
+            else:
+                prior = self._local_owner()
+            self._reclaim(prior)
+            yield
+
+    def _local_owner(self) -> PairedOwner | None:
         require_idle(self.docker, (HARNESS_WORKLOAD,))
         own = self._dead_run()
         running = self.docker.run("container", "ls", "--filter", f"label={RUN_LABEL}",
                                   "--format", f'{{{{.Label "{RUN_LABEL}"}}}}').split()
-        if any(run != own for run in running):
+        if any(not own or run != own.docker_id for run in running):
             raise IvmBenchError("Another paired measurement is still running on this Docker engine", BUSY)
-        self.reclaim()
+        return own
 
     def measure(self, comparison: Comparison, metadata: RunMetadata, layout: RunLayout,
                 still_current: Callable[[], None] | None = None) -> None:
-        """Build both revisions, warm up, measure main then PR once, and keep the verified outputs; admit() first."""
+        """Build both revisions, warm up, measure main then PR once, and keep the verified outputs under admission."""
         Git.checkout(comparison.benchmark, self.bench)
         output = self.work / "output" / comparison.id
         output.mkdir(parents=True)
@@ -262,16 +360,45 @@ class PairedHarness:
             shutil.copyfile(output / name, layout.measurement / name)
         log(f"measured: {layout.parquet(comparison)} ({size} bytes, {json.dumps(result.get('status'))})")
 
+    def release(self, comparison_id: str, ci: bool) -> None:
+        """The always() step can race its own cancelled measurement. Wait for that holder, never evict it."""
+        labels = self._labels(comparison_id) if ci else ()
+
+        def drain(ident: str) -> None:
+            if not all(ident in self.docker.labelled("container", label) for label in labels):
+                if self.docker.exists("container", ident):
+                    raise IvmBenchError("Another command holds the engine lease", BUSY)
+                return
+            try:
+                self.docker.run("container", "wait", ident, check=False, timeout=60)
+            except IvmBenchError as error:
+                raise IvmBenchError("Measurement controller did not release its lease", BUSY) from error
+            if self.docker.inspect("container", ident, "{{.State.Status}}") not in (None, "exited", "dead", "removing"):
+                raise IvmBenchError("Measurement controller still holds its lease", BUSY)
+
+        with exclusive(self.docker, labels=labels, on_contention=drain if ci else None):
+            if not ci:
+                require_idle(self.docker, (HARNESS_WORKLOAD,))
+            self.cleanup(comparison_id)
+
     def cleanup(self, comparison_id: str) -> None:
         """Release this attempt's containers, networks, volumes and mutable state; idempotent.
 
         A harness container is removed only when its label proves this checkout started it.
         """
+        owner = self._marker()
+        if owner and owner.comparison != comparison_id:
+            raise IvmBenchError("Another attempt owns the paired workspace", BUSY)
         run_id, _, attempt = comparison_id.partition(".")
         name = self.container_name(comparison_id)
-        if self.docker.label(name, OWNER) == self.owner:
-            self.docker.discard("container", name)
-        if (self.bench / HARNESS).is_file():
-            code = self._sibling(f"{name}-cleanup", "cleanup", {"PAIRED_RUN_ID": run_id, "PAIRED_RUN_ATTEMPT": attempt})
-            require(code == 0, f"Paired harness cleanup failed with exit code {code}")
-        self.reclaim()
+        self.docker.stop_and_remove(*self._inventory(owner, current=comparison_id))
+        try:
+            if (self.bench / HARNESS).is_file():
+                env = {"PAIRED_RUN_ID": run_id, "PAIRED_RUN_ATTEMPT": attempt}
+                code = self._sibling(f"{name}-cleanup", "cleanup", env)
+                require(code == 0, f"Paired harness cleanup failed with exit code {code}")
+        finally:
+            remaining = self._dead_run()
+            if remaining is not None and remaining != owner:
+                raise IvmBenchError("Paired workspace owner changed during cleanup", BUSY)
+            self._reclaim(owner)
