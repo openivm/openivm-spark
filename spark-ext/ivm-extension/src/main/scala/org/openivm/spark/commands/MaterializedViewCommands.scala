@@ -1051,6 +1051,15 @@ private[commands] object CommandLocalState {
     try body
     finally IvmDmlInterceptorRule.bypass.set(previous)
   }
+
+  /** Runs `body` like [[withDmlBypass]]. When a DECIMAL sum overflow ends it ([[DecimalSumOverflow.Recompute]]),
+    * runs `recompute` once the bypass and `body`'s own cleanup have ended, and returns its rows.
+    */
+  def withDmlBypassOrRecompute[A](recompute: => Seq[Row])(body: => A): Option[Seq[Row]] =
+    try {
+      withDmlBypass(body)
+      None
+    } catch { case _: DecimalSumOverflow.Recompute => Some(recompute) }
 }
 
 /** Whether a source's change feed over a version range nets to any row change. Sibling views
@@ -12410,7 +12419,7 @@ case class RefreshMaterializedViewCommand(
         materializedWindowAffectedView = None
       }
 
-      CommandLocalState.withDmlBypass {
+      val recomputed = CommandLocalState.withDmlBypassOrRecompute(executeFull("decimal_sum_overflow")) {
         try {
           // Register a delta temp view for every source table.  Tables that have
           // pending staging deltas get a real view; tables with no pending deltas
@@ -12934,12 +12943,27 @@ case class RefreshMaterializedViewCommand(
           // not only the NaN and infinite ones. Each such refresh rereads those groups' rows.
           val floatingRepair        = rewrittenPruned.statements.map(SparkRefreshRewriter.repairChangedFloatingGroups)
           val floatingRepairApplied = floatingRepair.exists(_.isDefined)
-          val rewrittenLiteral =
+          val rewrittenRepaired =
             if (!floatingRepairApplied) rewrittenPruned
             else
               rewrittenPruned.copy(statements = rewrittenPruned.statements.zip(floatingRepair).map {
                 case (statement, repair) => repair.getOrElse(statement)
               })
+          // A DECIMAL sum that overflows, or that an earlier overflow left unknown, fails its write instead of
+          // storing a wrong sum. The failure below recomputes the view, or refuses under INCREMENTAL STRICT.
+          val rewrittenLiteral =
+            DecimalSumOverflow
+              .guard(
+                spark.sessionState.sqlParser,
+                rewrittenRepaired.statements,
+                mergeTargetId,
+                meta.location,
+                spark.table(sqlIdent(mergeTargetId)).schema
+              )
+              .fold(rewrittenRepaired) { guarded =>
+                profile.appendStep("decimal_sum_guard", s"sums=${guarded.sums.size}", 0L)
+                rewrittenRepaired.copy(statements = guarded.statements)
+              }
           lazy val groupedWindowRefresh =
             if (
               FeatureGate.groupedWindowStateEnabled(spark) && meta.refreshType == RefreshTypeCode.WindowPartition &&
@@ -16734,6 +16758,21 @@ case class RefreshMaterializedViewCommand(
               discardViewDelta(refused)
               emitEnd("incremental_failed", meta.refreshTypeName, changeBatches.size)
               throw refused
+            // A DECIMAL sum overflowed, or an earlier overflow left a stored sum unknown, before the program wrote
+            // the view, which is still at the version the refresh started from: recompute it from its query, which
+            // keeps it exact, or refuse under INCREMENTAL STRICT.
+            case overflow: Throwable
+                if DecimalSumOverflow.raised(overflow) && preparedSourceAdvance.isEmpty &&
+                  refreshPinnedIdentities.isEmpty &&
+                  Try(DeltaTableVersion.requireLatest(spark, meta.location) == preApplyVersion)
+                    .getOrElse(false) =>
+              discardViewDelta(overflow)
+              profile.appendStep("decimal_sum_overflow", s"policy=${meta.refreshPolicy}", 0L)
+              if (meta.refreshPolicy == RefreshPolicy.IncrementalStrict && !initializingPolicy) {
+                emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
+                throw DecimalSumOverflow.refusal(sqlIdent(name), overflow)
+              }
+              throw new DecimalSumOverflow.Recompute(overflow)
             case t: Throwable =>
               // An unrecorded partial view-delta goes now; the orphan sweep is the long-tail safety net.
               discardViewDelta(t)
@@ -16856,7 +16895,7 @@ case class RefreshMaterializedViewCommand(
         }
       }
 
-      Seq.empty
+      recomputed.getOrElse(Seq.empty)
     } catch {
       case t: OpenIvmTelemetryExportException =>
         throw t

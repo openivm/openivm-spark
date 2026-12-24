@@ -1686,8 +1686,8 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
           )
       )
       val guard = "CASE WHEN `openivm_sum_a` IS NULL THEN CAST(NULL AS DECIMAL(20,2)) ELSE COALESCE(CAST(" +
-        "`openivm_sum_a` AS DECIMAL(20,2)), raise_error('openivm: a refreshed DECIMAL value overflows its column')) " +
-        "END AS `openivm_sum_a`"
+        "`openivm_sum_a` AS DECIMAL(20,2)), raise_error('OPENIVM_DECIMAL_SUM_OVERFLOW: a refreshed DECIMAL value " +
+        "overflows its column')) END AS `openivm_sum_a`"
       fused.levels.head should (startWith(s"SELECT `a`, `n`, $guard FROM (SELECT `a`, (") and endWith(
         "FROM `mv_s__ivm_data`) __openivm_cast_0"
       ))

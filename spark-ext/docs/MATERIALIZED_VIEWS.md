@@ -1055,9 +1055,26 @@ or `DOUBLE` also recompute the row from the source between the two updates; that
 recompute joins the same `MERGE`, so no version holds sums it has yet to correct.
 In the table's change feed the refresh appears as a deleted and an inserted row.
 A `DECIMAL` sum that an update widens is cast to its column's type, as the
-update stores it, and a value that overflows its column fails the refresh before
-it writes. The updates stay separate when one changes the type of any other
+update stores it. The updates stay separate when one changes the type of any other
 value the next reads. See `ScalarPublishSpec` and `FloatScalarPublishSpec`.
+
+A `DECIMAL` `SUM`, and the sum behind a `DECIMAL` `AVG`, keeps its additive
+update until it passes its type's range. With `spark.sql.ansi.enabled=false` the
+view's query then returns NULL, and the exact sum once the sum is back in range;
+a refresh used to read the NULL an overflowing addition returns as no change, and
+silently stored the old sum or restarted it from the next batch. Every write of
+such a sum now fails before the refresh writes when a batch's sum or the new sum
+overflows, when the new sum does not fit its column, or when the stored sum is a
+NULL that an earlier overflow, or `CREATE`, left beside a non-zero count. An
+`AUTO` view then recomputes from its query in one commit, storing the NULL the
+query returns, and recomputes again while a refresh changes a group whose stored
+sum is unknown; once the sum is back, it applies its changes again. An
+`INCREMENTAL STRICT` view refuses with `DecimalSumOverflowException`, keeps its
+rows and its pending changes, and refreshes again once they bring the sum back in
+range, unless `CREATE` stored it unknown. With ANSI on, Spark fails the
+overflowing addition itself, as it fails the query, and the view keeps its rows.
+The refresh profile records `decimal_sum_guard` for a guarded program and
+`decimal_sum_overflow` for a refresh it stopped. See `DecimalOverflowRefreshSpec`.
 
 A refresh that empties a `GROUP BY` group or a `SELECT DISTINCT` row deletes it
 in the same `MERGE` that applies the change, under every policy and in both

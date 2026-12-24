@@ -832,7 +832,7 @@ object SparkRefreshRewriter {
         val values = names.zip(columns).map { case (name, column) =>
           decimal.get(name).filter(_ => set.contains(name)).fold(column) { t =>
             s"CASE WHEN $column IS NULL THEN CAST(NULL AS ${t.sql}) ELSE COALESCE(CAST($column AS ${t.sql}), " +
-              s"raise_error('openivm: a refreshed DECIMAL value overflows its column')) END AS $column"
+              s"raise_error('${DecimalSumOverflow.Marker}: a refreshed DECIMAL value overflows its column')) END AS $column"
           }
         }
         s"SELECT ${values.mkString(", ")} FROM ($level) __openivm_cast_$i"

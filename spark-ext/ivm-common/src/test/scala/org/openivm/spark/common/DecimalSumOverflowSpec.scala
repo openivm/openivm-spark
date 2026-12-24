@@ -1,0 +1,135 @@
+package org.openivm.spark.common
+
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.analysis.caseInsensitiveResolution
+import org.apache.spark.sql.execution.SparkSqlParser
+import org.apache.spark.sql.types.{DataType, DecimalType, DoubleType, LongType, StringType, StructField, StructType}
+import org.scalatest.funspec.AnyFunSpec
+import org.scalatest.matchers.should.Matchers
+
+class DecimalSumOverflowSpec extends AnyFunSpec with Matchers {
+
+  private val parser = new SparkSqlParser()
+  private val marker = s"raise_error('${DecimalSumOverflow.Marker}: the DECIMAL sum"
+
+  private def schema(columns: (String, DataType)*) =
+    StructType(columns.map { case (name, dataType) => StructField(name, dataType) })
+
+  it("recognizes a guard's error, but not Spark's own error quoting the guard's SQL") {
+    val sql   = s"SELECT CASE WHEN x IS NULL THEN $marker x overflowed its type') ELSE x END"
+    val ansi  = new ArithmeticException(s"[NUMERIC_VALUE_OUT_OF_RANGE] 1e36 cannot be represented. == SQL ==\n$sql")
+    val guard = new RuntimeException(s"[USER_RAISED_EXCEPTION] ${DecimalSumOverflow.Marker}: the DECIMAL sum x")
+    DecimalSumOverflow.raised(new RuntimeException("Incremental refresh failed", ansi)) shouldBe false
+    DecimalSumOverflow.raised(new RuntimeException(s"Incremental refresh failed: $sql", guard)) shouldBe true
+  }
+
+  describe("guard") {
+    val target = TableIdentifier("mv__ivm_data", Some("db"))
+    val ctas   = "CREATE OR REPLACE TABLE delta.`/vd` USING DELTA AS SELECT grp, s, k, cnt FROM `mv__ivm_data`"
+    val counted = "COALESCE(v.openivm_nonnull_sum_count_1 + d.openivm_nonnull_sum_count_1, " +
+      "v.openivm_nonnull_sum_count_1, d.openivm_nonnull_sum_count_1)"
+    val merge =
+      "WITH refresh_cte AS (select grp, sum(openivm_multiplicity * s) as s, sum(openivm_multiplicity * " +
+        "openivm_nonnull_sum_count_1) as openivm_nonnull_sum_count_1, sum(openivm_multiplicity * cnt) as cnt from " +
+        "delta.`/vd` group by grp) MERGE INTO `mv__ivm_data` v USING refresh_cte d ON v.grp <=> d.grp " +
+        s"WHEN MATCHED THEN UPDATE SET s = CASE WHEN $counted = 0 THEN NULL ELSE COALESCE(v.s + d.s, v.s, d.s) END, " +
+        s"openivm_nonnull_sum_count_1 = $counted, cnt = COALESCE(v.cnt + d.cnt, v.cnt, d.cnt) " +
+        "WHEN NOT MATCHED THEN INSERT (grp, s, openivm_nonnull_sum_count_1, cnt) VALUES (d.grp, CASE WHEN " +
+        "d.openivm_nonnull_sum_count_1 = 0 THEN NULL ELSE d.s END, d.openivm_nonnull_sum_count_1, d.cnt)"
+    val remove = "delete from `mv__ivm_data` where COALESCE(cnt, 0) = 0"
+    val grouped = schema(
+      "grp"                         -> StringType,
+      "s"                           -> DecimalType(38, 2),
+      "openivm_nonnull_sum_count_1" -> LongType,
+      "cnt"                         -> LongType
+    )
+
+    it("fails a grouped sum's write on an overflow or a lost stored sum, and the MERGE still folds") {
+      val guarded = DecimalSumOverflow.guard(parser, Seq(ctas, merge, remove), target, "/mv", grouped).get
+      guarded.sums shouldBe Seq(DecimalSumOverflow.Sum("s", Some("openivm_nonnull_sum_count_1"), DecimalType(38, 2)))
+      (guarded.statements.head, guarded.statements(2)) shouldBe ((ctas, remove))
+      val upsert = guarded.statements(1)
+      upsert should include(
+        "WHEN MATCHED THEN UPDATE SET s = CASE WHEN (`v`.`s` IS NULL AND " +
+          "COALESCE(`v`.`openivm_nonnull_sum_count_1`, 0) <> 0) OR ((v.s) IS NOT NULL AND (d.s) IS NOT NULL AND " +
+          "(((v.s) + (d.s)) IS NULL OR CAST(((v.s) + (d.s)) AS DECIMAL(38,2)) IS NULL)) OR ((CASE WHEN"
+      )
+      upsert should include(s"openivm_nonnull_sum_count_1 = $counted, cnt = COALESCE(v.cnt + d.cnt, v.cnt, d.cnt)")
+      val inserted = "CASE WHEN d.openivm_nonnull_sum_count_1 = 0 THEN NULL ELSE d.s END"
+      upsert should include(
+        s"VALUES (d.grp, CASE WHEN (($inserted) IS NOT NULL AND CAST(($inserted) AS DECIMAL(38,2)) IS NULL) THEN " +
+          s"$marker s overflowed its type') ELSE ($inserted) END, d.openivm_nonnull_sum_count_1, d.cnt)"
+      )
+      upsert should include(
+        "(CASE WHEN count_if((openivm_multiplicity * `s`) IS NULL AND " +
+          "COALESCE(`openivm_nonnull_sum_count_1`, 0) <> 0) > 0 OR (sum(openivm_multiplicity * `s`) IS NULL AND " +
+          s"count_if(COALESCE(`openivm_nonnull_sum_count_1`, 0) <> 0) > 0) THEN $marker s overflowed its type') " +
+          "ELSE sum(openivm_multiplicity * `s`) END) as s"
+      )
+      upsert should include("sum(openivm_multiplicity * cnt) as cnt")
+      EmptyGroupDelete.fold(parser, guarded.statements, target, None).map(_.index) shouldBe Some(1)
+    }
+
+    it("leaves a write that sets a sum without adding to it, and a program without DECIMAL sums, as written") {
+      val view = "openivm_repair_rows_0123456789abcdef"
+      val repair = Seq(
+        s"CREATE OR REPLACE TEMP VIEW $view AS SELECT grp, sum(x) AS s, count(x) AS openivm_nonnull_sum_count_1, " +
+          "count(*) AS cnt FROM `default`.`src` GROUP BY grp",
+        s"MERGE INTO `mv__ivm_data` openivm_target USING $view openivm_repaired ON openivm_target.`grp` <=> " +
+          "openivm_repaired.`grp` WHEN MATCHED THEN UPDATE SET `s` = openivm_repaired.`s`, " +
+          "`openivm_nonnull_sum_count_1` = openivm_repaired.`openivm_nonnull_sum_count_1`, `cnt` = " +
+          "openivm_repaired.`cnt`",
+        s"DROP VIEW IF EXISTS $view"
+      )
+      DecimalSumOverflow
+        .guard(parser, Seq(ctas, merge) ++ repair, target, "/mv", grouped)
+        .get
+        .statements
+        .drop(2) shouldBe
+        repair
+      val counts =
+        schema("grp" -> StringType, "s" -> DoubleType, "openivm_nonnull_sum_count_1" -> LongType, "cnt" -> LongType)
+      DecimalSumOverflow.guard(parser, Seq(ctas, merge, remove), target, "/mv", counts) shouldBe None
+    }
+
+    it("fails a scalar sum's UPDATE the same way, and the UPDATEs still fuse into one MERGE") {
+      val sum = (c: String) => s"COALESCE((SELECT SUM(openivm_multiplicity * $c) FROM delta.`/vd`), 0)"
+      val sums = s"UPDATE `mv_s__ivm_data` SET n = COALESCE(n, 0) + ${sum("n")}, s = CASE WHEN " +
+        s"COALESCE(openivm_nonnull_sum_count_1, 0) + ${sum("openivm_nonnull_sum_count_1")} = 0 THEN NULL ELSE " +
+        s"COALESCE(s, 0) + ${sum("s")} END, openivm_sum_a = COALESCE(openivm_sum_a, 0) + ${sum("openivm_sum_a")}, " +
+        s"openivm_count_a = COALESCE(openivm_count_a, 0) + ${sum("openivm_count_a")}, openivm_nonnull_sum_count_1 = " +
+        s"COALESCE(openivm_nonnull_sum_count_1, 0) + ${sum("openivm_nonnull_sum_count_1")}"
+      val average = "UPDATE `mv_s__ivm_data` SET a = CASE WHEN (openivm_count_a) > (CAST(0 AS BIGINT)) THEN " +
+        "(CAST(openivm_sum_a AS DOUBLE) / CAST(openivm_count_a AS DOUBLE)) ELSE CAST(NULL AS DOUBLE) END"
+      val columns: Seq[(String, DataType)] = Seq(
+        "n"                           -> LongType,
+        "s"                           -> DecimalType(38, 2),
+        "a"                           -> DoubleType,
+        "openivm_sum_a"               -> DecimalType(20, 2),
+        "openivm_count_a"             -> LongType,
+        "openivm_nonnull_sum_count_1" -> LongType
+      )
+      val guarded = DecimalSumOverflow
+        .guard(parser, Seq(sums, average), TableIdentifier("mv_s__ivm_data"), "/mv_s", schema(columns: _*))
+        .get
+      guarded.sums.map(s => s.column -> s.count) shouldBe
+        Seq("s" -> Some("openivm_nonnull_sum_count_1"), "openivm_sum_a" -> Some("openivm_count_a"))
+      guarded.statements(1) shouldBe average
+      guarded.statements.head should include(
+        "openivm_sum_a = CASE WHEN (`openivm_sum_a` IS NULL AND " +
+          "COALESCE(`openivm_count_a`, 0) <> 0) OR ((COALESCE(openivm_sum_a, 0)) IS NOT NULL AND (COALESCE((SELECT"
+      )
+      guarded.statements.head should include(" OR ((COALESCE(openivm_sum_a, 0) + COALESCE((SELECT (CASE WHEN")
+      guarded.statements.head should include(
+        s"AS DECIMAL(20,2)) IS NULL) THEN $marker openivm_sum_a overflowed its type')"
+      )
+      guarded.statements.head should include(s"n = COALESCE(n, 0) + ${sum("n")}")
+      val fused = SparkRefreshRewriter
+        .fuseUpdates(parser, guarded.statements, Seq("`mv_s__ivm_data`"), columns, caseInsensitiveResolution)
+        .getOrElse(fail("the guarded UPDATEs were not fused"))
+      fused.statements shouldBe 2
+      fused.sql should include(marker)
+      parser.parsePlan(fused.sql)
+    }
+  }
+}

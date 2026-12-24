@@ -505,7 +505,7 @@ left. Refresh keeps the separate updates unless every `SET` list reads the
 table only through its columns and every level keeps the table's column types,
 because an `UPDATE` casts the value the next one reads. A level casts each
 `DECIMAL` value it sets to its column's type the same way, failing on overflow
-as the `UPDATE` would, so a widened sum keeps one `MERGE`. The floating-point
+with `DecimalSumOverflow.Marker`, so a widened sum keeps one `MERGE`. The floating-point
 repair a `FLOAT` or `DOUBLE` sum runs between those updates (`FloatingRepair`:
 a view of the recomputed row, a `MERGE ... ON true` and a `DROP VIEW`) becomes a
 level too, which takes the recomputed values when the repair returns a row. Its
@@ -525,6 +525,21 @@ keys of the view delta the upsert grouped, left-joined to the recomputed groups,
 update or insert each recomputed group and delete each group the recompute lacks.
 Refresh runs it only once Spark proves the recomputed groups unique on keys that
 compare exactly and free of reads of the target.
+
+`DecimalSumOverflow.guard` rewrites every program that maintains a `DECIMAL` sum
+before these folds read it, so each fold carries the guard. A sum is a `DECIMAL`
+column the program adds up as `sum(openivm_multiplicity * column)`, paired with
+the column that counts its non-NULL inputs (`openivm_count_*` beside
+`openivm_sum_*`, or the `openivm_nonnull_sum_count_*` its `SET` reads). The batch
+aggregate fails when a signed value or the aggregate overflows, or a row holds a
+NULL sum beside a non-zero count. Each `UPDATE` or `MERGE` assignment that adds to
+the sum fails when the stored sum is such a NULL, when the addition overflows, or
+when the result does not fit the column; an inserted sum fails when it does not
+fit. A repair's assignment, which sets the sum without adding to it, stays as
+written. The failure carries `DecimalSumOverflow.Marker`, and it arrives before
+the program writes the view: refresh then recomputes the view from its query
+(`decimal_sum_overflow`), or refuses under `INCREMENTAL STRICT` with
+`DecimalSumOverflowException`.
 
 ### 9.5 InsertAssembler
 
