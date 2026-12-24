@@ -94,15 +94,19 @@ class CalendarAggregateCdfSpec extends IvmParitySpecBase("calendar-aggregate") w
     spark.conf.get("spark.databricks.delta.merge.deletionVectors.persistent") shouldBe "true"
     assertMvCorrect(view, query.replace("current_date()", "date_add(current_date(),1)"))
 
-    def accepts(sqlText: String): Boolean =
-      ClockedCdf.prepare(spark, sqlText, spark.sql(sqlText).queryExecution.analyzed, meta.sourceTables).nonEmpty
-    accepts(s"SELECT sum(amount) AS total FROM $source WHERE d = current_date() GROUP BY id") shouldBe false
-    accepts(
+    // The group repair refuses these shapes; only the exact clock-window recompute takes them.
+    def reason(sqlText: String): Option[String] =
+      ClockedCdf
+        .prepare(spark, sqlText, spark.sql(sqlText).queryExecution.analyzed, meta.sourceTables)
+        .map(_.plan.reason)
+    reason(s"SELECT sum(amount) AS total FROM $source WHERE d = current_date() GROUP BY id") shouldBe
+      Some(ClockWindow.Reason)
+    reason(
       s"SELECT id, sum(amount) AS total FROM $source WHERE d = current_date() GROUP BY id HAVING sum(amount) > 1"
-    ) shouldBe false
-    accepts(
+    ) shouldBe Some(ClockWindow.Reason)
+    reason(
       s"SELECT id, max(current_timestamp()) AS latest FROM $source WHERE d = current_date() GROUP BY id"
-    ) shouldBe false
+    ) shouldBe Some(ClockWindow.Reason)
   }
 
   it("restores the user's deletion vector setting after a failed nullable-key merge") {

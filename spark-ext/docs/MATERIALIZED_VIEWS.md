@@ -1596,6 +1596,7 @@ everything, and the CREATE fails.
 | `TOP_K`                | 7    | Explicit demote to `FULL_REFRESH`                | `TopKSpec`             |
 | `DISTINCT_INCREMENTAL` | 8    | COUNT(\*)-monoid MERGE                           | `DistinctSpec`         |
 | `SEMI_ANTI_RECOMPUTE`  | 9    | Currently fallbacks to FULL_REFRESH (documented) | `SemiAntiSpec`         |
+| `CLOCK_WINDOW_RECOMPUTE` | 101 | Recompute at one recorded instant over bounded inputs, write changed rows | `ClockWindowCdfSpec` |
 
 MIN/MAX grouped aggregates use the `AGGREGATE_GROUP` affected-groups path
 (`AggregateMinMaxSpec`). N-way INNER/LEFT/RIGHT/FULL OUTER joins ride on the
@@ -1897,6 +1898,62 @@ cannot change which partition it replaces. A `FLOAT` or `DOUBLE` key is typed
 exactly, and a zero key is matched as the range from `-0.0` to `0.0`: Spark
 puts both zeros in one partition, but a Parquet dictionary filter on an
 equality treats them as different values and would skip rows holding `-0.0`.
+
+## Clock windows (`CLOCK_WINDOW_RECOMPUTE`)
+
+A view that reads `current_timestamp()`, `now()` or `current_date()` anywhere
+(its SELECT list, joins, GROUP BY, windows or filters) can use `INCREMENTAL` and
+`INCREMENTAL STRICT` as a last resort. Every exact clocked strategy above is
+tried first and keeps the views it accepts. Otherwise the view qualifies when
+every input is bounded:
+
+- **By a clock window**: the input's rows reach the result only through a lower
+  bound that reads only the clock and never decreases as it advances, such as
+  `t >= current_timestamp() - INTERVAL 168 HOURS`,
+  `t >= CAST(current_date() AS TIMESTAMP) - INTERVAL 12 HOURS`,
+  `day_key >= DATE_FORMAT(DATE_SUB(current_date(), 7), 'yyyyMMdd')` or
+  `BETWEEN ... AND current_timestamp()`. Clock values of a one-row CTE joined to
+  the input count too. The bound reaches each scan through projections, filters,
+  UNION ALL branches, joins, GROUP BY keys, window partition keys, windows whose
+  frame starts at the current row of an ascending first key (such as `LEAD`), and
+  inequality join conditions (`i.t >= L AND i.t <= d.deleted_at` bounds `d`).
+- **As a lookup**: an input that no window bounds, such as a dimension or a
+  small state view, is read whole. `CREATE` refuses one whose current Delta
+  snapshot is larger than `spark.openivm.clockWindow.maxLookupBytes` (default
+  `16m`) with `CLOCK_WINDOW_LOOKUP_TOO_LARGE`, naming the input and its size. A
+  refresh always runs; refresh evidence records each lookup's `lookup_bytes`
+  and marks one that has since outgrown the limit `oversized`.
+- **As a windowed view**: an input that is itself a materialized view whose
+  own clock window bounds every row, directly or through the views it reads,
+  holds only that window's rows. It is read whole without the size limit and
+  listed under `windowed_views`. Its window is not applied to the reading view,
+  because it holds the window of its own last refresh.
+
+Each `CREATE` and `REFRESH` evaluates the view at one instant: every clock call
+binds to it in the session time zone `CREATE` recorded, and refresh evidence
+records it (`evaluation_clock`), so `RefreshEvidence.expected` replays the view
+at that instant and the recorded source versions. STRICT refuses a refresh in
+another session time zone. The refresh recomputes the view over one captured cut
+of its inputs, with each proven bound applied directly above its scan so Delta
+skips files outside the window, and writes only the rows that changed, so
+downstream views keep consuming its change feed incrementally. In CDF and
+log-mode (`WITH (...)`) views, a refresh without input changes whose clock
+expressions all keep their values (such as `DATE_TRUNC('HOUR', now())` within one
+hour) writes nothing. `EXPLAIN CREATE MATERIALIZED VIEW` keeps its default-policy
+verdict and reports under `clock_window` how `INCREMENTAL` and
+`INCREMENTAL STRICT` maintain the view: the strategy, each bound and each lookup,
+with a warning for an oversized lookup. A view that fails the rule keeps its
+refusal, which now names the first unbounded input. A `skipChangeCommits` input
+reads its retained rows in full.
+
+A clock window above a UNION ALL is pushed into each branch and merged with the
+branch's own filters when no exact clocked strategy accepts the view as written,
+and the strategies are tried again, so a day window above log-mode reads that
+carry month windows stays exact.
+
+Set `spark.openivm.clockWindow.enabled=false` to stop `CREATE` from choosing
+`CLOCK_WINDOW_RECOMPUTE`: a view then gets the verdict it would have without
+it, and views already created with it keep refreshing.
 
 ## Opt-in running-window refresh
 

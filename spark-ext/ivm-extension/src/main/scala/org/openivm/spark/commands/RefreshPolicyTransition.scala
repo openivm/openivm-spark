@@ -588,6 +588,8 @@ private[commands] object RefreshPolicyTransition {
         MvMetadata.LastCostModelHintKey,
         CdfCreateSnapshots.Property,
         ClockedCdf.Property,
+        ClockedCdf.UnionPushdownProperty,
+        ClockWindow.Property,
         "_ivm_grouped_window_input_v1",
         "_ivm_group_keys",
         "_ivm_count_col",
@@ -612,8 +614,8 @@ private[commands] object RefreshPolicyTransition {
       meta.copy(
         refreshType = c.refreshType,
         refreshTypeName = c.refreshTypeName,
-        properties = meta.properties ++ requested ++ program.state ++
-          MvMetadata.cascadeViewDeltaProperties(c.emitsCascadeViewDelta) ++
+        properties = meta.properties -- Seq(ClockedCdf.UnionPushdownProperty, ClockWindow.Property) ++ requested ++
+          program.state ++ MvMetadata.cascadeViewDeltaProperties(c.emitsCascadeViewDelta) ++
           MvMetadata.refreshClassificationProperties(c.compileRefreshTypeName, c.reason)
       )
     } else if (sourceFreeClassification.nonEmpty) {

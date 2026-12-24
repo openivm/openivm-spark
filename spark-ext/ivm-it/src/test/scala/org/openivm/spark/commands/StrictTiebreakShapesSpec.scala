@@ -2,7 +2,7 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.openivm.spark.common.{FeatureGate, MvCatalog}
+import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshTypeCode}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class StrictTiebreakShapesSpec extends IvmParitySpecBase("strict-tiebreak-shapes") with CdfMode {
@@ -81,18 +81,21 @@ class StrictTiebreakShapesSpec extends IvmParitySpecBase("strict-tiebreak-shapes
 
   it("names a clock in the SELECT list and keeps accepting a clock in WHERE") {
     source("sts_clock")
-    val error = intercept[AnalysisException](
-      create(
-        "sts_clock_age",
-        "SELECT k, unix_timestamp(current_timestamp()) - unix_timestamp(t) AS age FROM sts_clock_latest"
-      )
-    )
+    val query = "SELECT k, unix_timestamp(current_timestamp()) - unix_timestamp(t) AS age FROM sts_clock_latest"
+    // Clock windows maintain this view; with them off, STRICT names the clock it cannot bind.
+    spark.conf.set(FeatureGate.ClockWindowEnabledKey, "false")
+    val error =
+      try intercept[AnalysisException](create("sts_clock_age", query))
+      finally spark.conf.unset(FeatureGate.ClockWindowEnabledKey)
     error.getMessage should include(
       "- NONDETERMINISTIC_EXPRESSION: current_timestamp() in the SELECT list changes the view's rows as time passes"
     )
     error.getMessage should include("A clock in WHERE, such as a lookback")
     error.getMessage should not include "signed_delta_recompute_verified"
     exists("sts_clock_age") shouldBe false
+    create("sts_clock_age", query)
+    MvCatalog.lookup(spark, TableIdentifier("sts_clock_age")).get.refreshTypeName shouldBe
+      RefreshTypeCode.ClockWindowRecomputeName
     create("sts_clock_recent", s"SELECT k, t, v FROM ${raw("sts_clock")} WHERE t >= date_sub(current_date(), 7)")
     exists("sts_clock_recent") shouldBe true
   }

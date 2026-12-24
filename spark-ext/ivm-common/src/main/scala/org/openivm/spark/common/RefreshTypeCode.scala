@@ -21,6 +21,13 @@ object RefreshTypeCode {
   val Static     = 100
   val StaticName = "STATIC"
 
+  /** Spark-only strategy for a view that reads the clock: each refresh recomputes it at one recorded instant over
+    * inputs that a lower-bound clock window (such as `t >= current_timestamp() - INTERVAL 168 HOURS`) or a size
+    * limit bounds, and writes only the rows that changed.
+    */
+  val ClockWindowRecompute     = 101
+  val ClockWindowRecomputeName = "CLOCK_WINDOW_RECOMPUTE"
+
   /** True for refresh types whose compiled SQL shape CAN write an
     * `INSERT INTO openivm_delta_<view>` statement carrying a USABLE signed
     * multiset delta — i.e. a persisted view-delta that downstream MVs can

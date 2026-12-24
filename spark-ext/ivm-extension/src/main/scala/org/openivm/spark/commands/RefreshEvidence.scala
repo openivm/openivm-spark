@@ -535,6 +535,8 @@ object RefreshEvidence extends Logging {
           entry.put("binding", source.binding)
         }
     }
+    // A clock-window recompute records its bounds and each lookup's size, flagging one that outgrew its limit.
+    ClockWindow.recorded(meta.properties).foreach(window => node.set[JsonNode]("clock_window", window))
     profile.recordNow(StepName, json.writeValueAsString(node))
   }
 

@@ -79,10 +79,12 @@ case class ExplainCreateMaterializedViewCommand(
       // A unique key the view declares counts as CREATE counts it: CREATE and every refresh check it on the rows.
       val declaredKey =
         MvColumnContract.uniqueKey(spark, properties, result.analyzed.output.map(a => a.name -> a.dataType))
-      val tieMemo = new UniqueKeys.Memo(declaredKey)
+      val tieMemo  = new UniqueKeys.Memo(declaredKey)
+      val windowed = classification.refreshType == RefreshTypeCode.ClockWindowRecompute
       val determinism = Incrementalization
         .determinism(spark, result.analyzed, MvDeterminism.varyingExpressions(result.frozen), tieMemo)
-        .filterNot(f => f.clock && recompute.exists(_.clock))
+        // A clock-window view binds every clock to the instant of each refresh, so only its clock reasons go.
+        .filterNot(f => f.clock && (recompute.exists(_.clock) || windowed))
       // The same refusals CREATE applies under this policy, most specific first: non-Delta inputs refuse every
       // maintained policy, STRICT refuses every nondeterministic definition, and the others refuse random or
       // unbound clock expressions in a maintained view unless explicitly allowed.
@@ -99,7 +101,12 @@ case class ExplainCreateMaterializedViewCommand(
         ordinaryCut = !result.clocked && sourceOptions.isEmpty,
         prefix = WindowPartitionKeys.provenPrefix(spark, tieMemo)
       )
-      val blockers     = Incrementalization.inputs(result.analyzed) ++ refused ++ recompute ++ unscopedWindows
+      val listed     = Incrementalization.inputs(result.analyzed) ++ refused ++ recompute ++ unscopedWindows
+      val maintained = refreshPolicy == RefreshPolicy.Incremental || refreshPolicy == RefreshPolicy.IncrementalStrict
+      // As CREATE does, a refused definition that reads the clock also says why CLOCK_WINDOW_RECOMPUTE cannot bound it.
+      val blockers =
+        if (listed.isEmpty || !maintained || windowed) listed
+        else ClockWindow.withFinding(listed, result.clockWindow.flatMap(ClockWindow.refusal))
       val warnings     = determinism.filterNot(refused.contains)
       val eligible     = blockers.isEmpty
       val tieCodes     = Set(TieOrder.WindowCode, TieOrder.AggregateCode, TieOrder.LimitCode)
@@ -126,6 +133,31 @@ case class ExplainCreateMaterializedViewCommand(
           Seq(declaredKey).filter(_.nonEmpty)
       )
 
+      // How INCREMENTAL and INCREMENTAL STRICT maintain a view that reads the clock; the verdict above is the default
+      // policy's. A lookup over the limit is a warning: CREATE refuses it, and a refresh records one that outgrows it.
+      val clockWindow = result.clockWindow.fold("") { verdict =>
+        val node = verdict match {
+          case Right(admission) =>
+            val report   = admission.report
+            val warnings = report.putArray("warnings")
+            admission.oversized.foreach { lookup =>
+              warnings.add(
+                s"Lookup ${lookup.input} has ${lookup.bytes} bytes, more than " +
+                  s"${org.openivm.spark.common.FeatureGate.ClockWindowMaxLookupBytesKey} (${admission.limit}); " +
+                  "CREATE refuses this definition."
+              )
+            }
+            report
+          case Left(refusal) =>
+            ExplainCreateMaterializedViewCommand.mapper
+              .createObjectNode()
+              .put("strategy", RefreshTypeCode.ClockWindowRecomputeName)
+              .put("refusal", refusal.message)
+        }
+        node.putArray("policies").add(RefreshPolicy.Incremental.sql).add(RefreshPolicy.IncrementalStrict.sql)
+        s""""clock_window":${ExplainCreateMaterializedViewCommand.mapper.writeValueAsString(node)},"""
+      }
+
       val json =
         s"""{"view":${ExplainCreateMaterializedViewCommand.jsonStr(viewName)},""" +
           s""""policy":${ExplainCreateMaterializedViewCommand.jsonStr(refreshPolicy.sql)},""" +
@@ -136,6 +168,7 @@ case class ExplainCreateMaterializedViewCommand(
           s""""refresh_type":${classification.refreshType},""" +
           s""""refresh_type_name":${ExplainCreateMaterializedViewCommand.jsonStr(classification.refreshTypeName)},""" +
           s""""reason":${ExplainCreateMaterializedViewCommand.jsonStr(classification.reason)},""" +
+          clockWindow +
           s""""source_tables":${ExplainCreateMaterializedViewCommand.jsonStrArray(result.sourceTables)},""" +
           s""""delta_inputs":${DeltaInputs.explain(
               spark,
@@ -185,6 +218,8 @@ case class ExplainCreateMaterializedViewCommand(
 }
 
 object ExplainCreateMaterializedViewCommand {
+
+  private[commands] val mapper = new com.fasterxml.jackson.databind.ObjectMapper()
 
   /** Minimal JSON string encoder (escapes `"` `\` and control chars). Avoids a
     * JSON library dependency; mirrors the manual emitter in `WorkloadFacts`.
