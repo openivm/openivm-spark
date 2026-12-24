@@ -9426,8 +9426,18 @@ case class RefreshMaterializedViewCommand(
               )
             }
           }
+      // A layout batch reads its upstream's rows at both ends of its range instead of a change feed (#347).
+      val layoutReasons: Map[String, String] =
+        if (!readsCdf || stateLag.nonEmpty || forcedFull || initializingPolicy) Map.empty
+        else
+          layoutBatches.flatMap { case (source, layout) =>
+            RefreshPolicyTransition.unavailableReason(spark, layout).map(source -> _)
+          }
+      lazy val agedLayouts: Set[String] =
+        layoutBatches.collect { case (source, layout) if RefreshPolicyTransition.aged(spark, layout) => source }.toSet
       val cdfRebaselineReasons: Map[String, String] =
-        checkedCdf.reasons ++ replacedSources.map { case (source, _) => source -> "source_identity_changed" }
+        checkedCdf.reasons ++ layoutReasons ++
+          replacedSources.map { case (source, _) => source -> "source_identity_changed" }
       def refuseLostHistory(input: String, error: Throwable): Nothing = {
         decisionReason = Some("cdf_rebaseline")
         if (meta.refreshPolicy == RefreshPolicy.IncrementalStrict)
@@ -9525,8 +9535,8 @@ case class RefreshMaterializedViewCommand(
             val startVersion = batches.map(_.startVersionExclusive).min
             val verdict =
               if (replacedSources.contains(source)) BatchVerdict.Replace
-              else if (layoutBatches.contains(source)) BatchVerdict.Mutating
               else if (cdfRebaselineReasons.contains(source) || wrapperResets.contains(source)) BatchVerdict.Replace
+              else if (layoutBatches.contains(source)) BatchVerdict.Mutating
               else
                 try
                   profile.timeObservedStep("cdf_commit_classify", s"source=$source") {
@@ -10668,12 +10678,14 @@ case class RefreshMaterializedViewCommand(
           val cascadeKeys: Set[String] =
             if (emitsSignedDelta) downstreamSourceKeysForThisMv else Set.empty
           // Consumers reflect this MV at its recorded version, which a state lag places before the
-          // live one, so the signed delta starts there.
+          // live one, so the signed delta starts there. The live one is recorded before this refresh writes, so
+          // the diff after the write reads its snapshot even once log cleanup or Delta's retention check would
+          // refuse time travel to it (#346).
           val cascadePreRefreshVersion: Option[Long] =
             if (!emitsSignedDelta || ((forcedFull || initializingPolicy) && cascadeKeys.isEmpty)) None
             else
               Some(profile.timeStep("pin_full_refresh_cascade_version", "source=delta_log_snapshot") {
-                if (stateLag.nonEmpty) meta.lastVersion else DeltaTableVersion.requireLatest(spark, meta.location)
+                if (stateLag.nonEmpty) meta.lastVersion else refreshStartHeads.latest(meta.location)
               })
           // Write-ahead guard BEFORE the recompute INSERT OVERWRITE (the first
           // source-consuming MV write); abort before mutation if it can't be set.
@@ -11005,16 +11017,25 @@ case class RefreshMaterializedViewCommand(
               try {
                 try {
                   val signed = if (forcedFull || initializingPolicy) {
-                    val oldRows =
-                      RefreshPolicyTransition.publicSnapshot(spark, previous, publicSchema, publicNames, preVersion)
+                    val oldRows = RefreshPolicyTransition.publicSnapshot(
+                      spark,
+                      previous,
+                      publicSchema,
+                      publicNames,
+                      preVersion,
+                      refreshStartHeads.bind
+                    )
                     val newRows = spark.table(sqlIdent(name))
                     RefreshPolicyTransition.signedRows(oldRows, newRows)
-                  } else spark.sql(cascadeSelect)
+                  } else spark.sql(refreshStartHeads.bind(cascadeSelect))
                   writeDeltaStage(signed, cascadePath)
                 } catch {
-                  // The lagging recorded version may no longer be readable (e.g. vacuumed); an
-                  // empty OVERWRITE makes every consumer recompute instead.
-                  case NonFatal(unreadable) if stateLag.nonEmpty && !forcedFull && !initializingPolicy =>
+                  // The recorded version may no longer be readable: a lagging one (e.g. vacuumed), or the one this
+                  // refresh started from once VACUUM removed a file it holds. An empty OVERWRITE makes every
+                  // consumer recompute instead, so the refresh does not fail after its write.
+                  case NonFatal(unreadable)
+                      if (stateLag.nonEmpty && !forcedFull && !initializingPolicy) ||
+                        unreadable.isInstanceOf[RefreshStartUnavailableException] =>
                     logWarning(
                       s"[openivm-mv] refresh view='${sqlIdent(name)}' cannot diff from recorded version " +
                         s"$preVersion; consumers refresh fully",
@@ -12478,8 +12499,13 @@ case class RefreshMaterializedViewCommand(
                     case None =>
                       propagation match {
                         case _: CdfChangePropagation if layoutBatches.contains(qualTable) =>
-                          val layout   = layoutBatches(qualTable)
-                          val coverage = RefreshPolicyTransition.registerLayoutDelta(spark, layout, schema)
+                          val layout = layoutBatches(qualTable)
+                          val coverage = RefreshPolicyTransition.registerLayoutDelta(
+                            spark,
+                            layout,
+                            schema,
+                            rows => if (agedLayouts(qualTable)) staging.detach(rows) else rows
+                          )
                           if (
                             projectedLayoutAllowed && tableBatches == Seq(
                               layout.batch
@@ -12846,7 +12872,7 @@ case class RefreshMaterializedViewCommand(
             RefreshPerf.timePhase(refreshId, viewLabel, "rewrite") {
               // Keep the compiler's signed old-state union for staged inputs. Substituting
               // VERSION AS OF would reopen history that Delta refuses solely for age.
-              val stagedSources = agedFeeds.keysIterator.map(_.baseTable).toSet
+              val stagedSources = agedFeeds.keysIterator.map(_.baseTable).toSet ++ agedLayouts
               val snapshotVersions = sourceSnapshotWatermarks.collect {
                 case (source, ChangeWatermark.DeltaVersion(version)) if !stagedSources(source) => source -> version
               }
