@@ -23,7 +23,7 @@ private object DecimalScaleRefreshScenarios {
     }
   }
 
-  /** A view's query over SRC, and the DECIMAL AVG it stores as a DOUBLE from a sum and count it keeps. */
+  /** A view's query over SRC, and the DECIMAL AVG whose hidden sum and count it keeps. */
   final case class View(code: String, select: String, grouped: Boolean, average: Option[String])
 }
 
@@ -67,8 +67,7 @@ abstract class DecimalScaleRefreshScenarios(name: String) extends IvmParitySpecB
 
   /** The view holds what its query returns, and an AVG's stored sum and count what the query's SUM and COUNT do. */
   private def exact(mv: String, view: View, src: String): Unit = {
-    def visible(rows: DataFrame) = view.average.fold(rows)(rows.drop(_))
-    sameRows(visible(spark.table(mv)), visible(spark.sql(view.select.replace("SRC", src))))
+    sameRows(spark.table(mv), spark.sql(view.select.replace("SRC", src)))
     view.average.foreach { a =>
       val keys   = if (view.grouped) Seq("g") else Nil
       val stored = Seq(s"openivm_count_$a", s"CASE WHEN openivm_count_$a <> 0 THEN openivm_sum_$a END")
