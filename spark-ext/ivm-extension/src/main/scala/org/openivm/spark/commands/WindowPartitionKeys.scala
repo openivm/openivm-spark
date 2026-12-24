@@ -492,11 +492,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
                 .fold(j)(q => j.copy(right = q))
             } else j
           partitionMembership(membership, on).getOrElse(membership)
-        // Keep the owner side of a grid on the left. Attribute identities and
-        // output order still match the original projection.
+        // Keep the owner side of a grid on the left, and a one-row parameter, such as the bounds of a calendar, on
+        // the right. Attribute identities and output order still match the original projection.
         case j @ Join(l, r, Inner | Cross, condition, _)
-            if condition.forall(_ == Literal.TrueLiteral) && r.exists(_.isInstanceOf[Window]) &&
-              !l.exists(_.isInstanceOf[Window]) && !changedInput(l) =>
+            if condition.forall(_ == Literal.TrueLiteral) && (r.exists(_.isInstanceOf[Window]) &&
+              !l.exists(_.isInstanceOf[Window]) && !changedInput(l) ||
+              CalendarDomain.singleton(l) && !CalendarDomain.singleton(r)) =>
           Project(j.output, j.copy(left = r, right = l, joinType = Cross, condition = None))
       }
 
@@ -1175,16 +1176,45 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     }
 
     // If a shared parameter itself moves, every owner on either side can
-    // depend on it. Enumerate their raw keys without running any windows.
-    private def allOwners(node: LogicalPlan, terms: Terms): LogicalPlan =
+    // depend on it. Enumerate their raw keys without running any windows
+    // wherever the keys come from one input. Any other owner keys are read
+    // from both images of the node, which INCREMENTAL STRICT proved deterministic.
+    private def allOwners(node: LogicalPlan, terms: Terms): LogicalPlan = {
+      def within(side: LogicalPlan) = terms.forall(_.references.subsetOf(side.outputSet))
       if (sourceRows(node, terms)) Union(Seq(true, false).map(old => project(snapshot(node, old), terms)))
       else
         node match {
-          case p: Project => allOwners(p.child, terms.map(through(_, p.output, p.projectList)))
-          case _: SubqueryAlias | _: Filter | _: Sort | _: Window => allOwners(node.children.head, terms)
-          case Join(left, _, Cross, None, _)                      => allOwners(left, terms)
-          case _ => throw new Unproven("Cannot trace a changing calendar parameter")
+          case p: Project                    => allOwners(p.child, terms.map(through(_, p.output, p.projectList)))
+          case w: Window if !within(w.child) => images(node, terms)
+          case _: SubqueryAlias | _: Filter | _: Sort | _: Distinct | _: Window => allOwners(node.children.head, terms)
+          case u: Union if !u.byName && !u.allowMissingCol =>
+            Union(u.children.map(c => allOwners(c, terms.map(through(_, u.output, c.output)))))
+          case a: Aggregate
+              if a.groupingExpressions.nonEmpty && grouped(a, terms).forall(functionOf(_, a.groupingExpressions)) =>
+            allOwners(a.child, grouped(a, terms).map(ownerTerm(a, _)))
+          case g: Generate if within(g.child) => allOwners(g.child, terms)
+          // A joined row holds a row of each side it keeps, and NULL in every column of a side it null-extends.
+          case j: Join if within(j.left) =>
+            nullExtended(allOwners(j.left, terms), j.left, terms, j.joinType == RightOuter || j.joinType == FullOuter)
+          case j: Join if within(j.right) =>
+            nullExtended(allOwners(j.right, terms), j.right, terms, j.joinType == LeftOuter || j.joinType == FullOuter)
+          case _ => images(node, terms)
         }
+    }
+
+    // The owner keys of rows that null-extend `side`, beside those of its own rows.
+    private def nullExtended(owners: LogicalPlan, side: LogicalPlan, terms: Terms, extended: Boolean): LogicalPlan =
+      if (!extended) owners
+      else {
+        val nulls = side.output.map(a => Alias(Literal.create(null, a.dataType), a.name)())
+        val bound = side.output.map(_.exprId).zip(nulls.map(_.toAttribute)).toMap
+        val keys  = terms.map(_.transform { case a: Attribute if bound.contains(a.exprId) => bound(a.exprId) })
+        Union(Seq(owners, project(Project(nulls, OneRowRelation()), keys)))
+      }
+
+    // The owner keys of both images of `node`, read whole.
+    private def images(node: LogicalPlan, terms: Terms): LogicalPlan =
+      Union(Seq(true, false).map(old => project(sharedSnapshot(node, old), terms)))
 
     // A replay supplies keys, not rows for publication. A different winner
     // can hide a tuple even if both winners lie inside the same restriction.
