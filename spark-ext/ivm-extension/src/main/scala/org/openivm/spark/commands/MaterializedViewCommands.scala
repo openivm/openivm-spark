@@ -8851,13 +8851,29 @@ case class RefreshMaterializedViewCommand(
         Seq.empty
       }
 
+      // A strategy that recomputes the rows of affected keys reads its inputs again after collection. It reads them
+      // where the changes it applies end, as a join does, so a commit made after collection stays pending. An upstream
+      // view read under its lock keeps its version until the refresh ends, so a view that reads only such inputs is
+      // left as it is. Each snapshot is read through a temporary view named after its input, so the input names must
+      // differ.
+      val lockedKeys = lockedUpstreams.map(dep => qualifiedSourceKey(spark, dep.key)).toSet
+      val recomputesKeys = preparedSourceAdvance.isEmpty && !forcedFull && !initializingPolicy && !clocked &&
+        lagBeforeCollection.isEmpty &&
+        !changeFeedSources.forall(source => lockedKeys.contains(qualifiedSourceKey(spark, source))) &&
+        meta.sourceTables.map(_.split("\\.").last.toLowerCase(java.util.Locale.ROOT)).distinct.size ==
+        meta.sourceTables.distinct.size &&
+        JoinedCdfCut.rereadsInputs(meta.refreshType, Try(spark.sql(meta.querySql).queryExecution.analyzed).toOption)
       // Retain the snapshots that determined the change ranges, including quiet
       // inputs. A later lookup can observe a commit outside this refresh, or a
       // name that now resolves to another physical table.
       val collectInputs = propagation.mode == ChangeFeedMode.Cdf && !clocked && !forcedFull &&
         !initializingPolicy && lagBeforeCollection.isEmpty && meta.refreshType != RefreshTypeCode.FullRefresh &&
-        (meta.queryHasJoin || (meta.refreshType == RefreshTypeCode.SimpleProjection && preparedSourceAdvance.isEmpty))
-      val collectJoin    = collectInputs && meta.queryHasJoin
+        (meta.queryHasJoin || recomputesKeys ||
+          (meta.refreshType == RefreshTypeCode.SimpleProjection && preparedSourceAdvance.isEmpty))
+      val collectJoin      = collectInputs && meta.queryHasJoin
+      val collectRecompute = collectInputs && !meta.queryHasJoin && recomputesKeys
+      // Under interception the cut is the version each source's ledger records when its staged changes are collected.
+      val captureStaged  = propagation.requiresDmlInterception && recomputesKeys && !distinctPresence
       val inputSnapshots = Map.newBuilder[String, Snapshot]
 
       // Resolve a managed CDF input once under its upstream read lock. Only the exact
@@ -9079,7 +9095,29 @@ case class RefreshMaterializedViewCommand(
               propagation.collectChanges(spark, viewNameStr, changeFeedSources, collectWatermarks)
             }
           } else if (initializingPolicy && !propagation.requiresDmlInterception) Seq.empty[ChangeBatch]
-          else
+          else if (captureStaged) {
+            // An intercepted write waits for these locks, so the changes collected here are exactly those staged up
+            // to the version each ledger records, and an upstream view keeps its version under its read lock. A write
+            // committed after collection stays pending. An input without such a position leaves every input unbound.
+            val live      = changeFeedSources.filterNot(source => frozenSources.contains(source.toLowerCase))
+            val upstreams = lockedUpstreams.map(dep => dep.deltaLogDataPath -> dep.deltaTableMetadataId).toSet
+            PolicyBaselineLocks.withLocks(live) {
+              SourceChangeLedger.reconcile(spark, live)
+              val cut = live.flatMap { source =>
+                DeltaTableVersion.deltaLogOption(spark, source).flatMap { log =>
+                  val head = log.update()
+                  if (upstreams.contains(normalizeDeltaPath(log.dataPath) -> head.metadata.id)) Some(source -> head)
+                  else
+                    StagingCatalog
+                      .ledger(spark, source)
+                      .filter(_.tableId == head.metadata.id)
+                      .map(entry => source -> log.getSnapshotAt(entry.version))
+                }
+              }
+              if (cut.size == live.size) inputSnapshots ++= cut
+              collectRegular()
+            }
+          } else
             preparedSourceAdvance match {
               case Some(advance) =>
                 val pendingRegular = collectRegular()
@@ -9105,9 +9143,11 @@ case class RefreshMaterializedViewCommand(
       val collectedCut = if (collectCut || exactText) feedEnds else Map.empty[String, Snapshot]
       val inputCut     = if (collectInputs || exactText) collectedCut else Map.empty[String, Snapshot]
       val clockedCut   = if (collectClocked) collectedCut else Map.empty[String, Snapshot]
-      // Recompute the selected partitions at the same end version as their signed images.
-      val bindCurrent = collectJoin || (exactText && meta.refreshType == RefreshTypeCode.WindowPartition)
-      val joinedCut   = new JoinedCdfCut(spark, if (bindCurrent) inputCut else Map.empty)
+      // Recompute the selected partitions, groups or keys at the same end version as their signed images.
+      val bindCurrent = collectJoin || collectRecompute || captureStaged ||
+        (exactText && meta.refreshType == RefreshTypeCode.WindowPartition)
+      val joinedCut =
+        new JoinedCdfCut(spark, if (captureStaged) feedEnds else if (bindCurrent) inputCut else Map.empty)
       // Check the full cut: quiet aliases have no batch and locked inputs are filtered out before capture.
       if (clockedCut.size > 1) ClockedCdf.verifyCollectedAliases(clockedCut)
       val stateLag =
@@ -9138,7 +9178,7 @@ case class RefreshMaterializedViewCommand(
             s"recorded_version=${meta.lastVersion} live_version=${lag.liveVersion}"
         )
       }
-      if (collectJoin) {
+      if (collectJoin || collectRecompute) {
         require(joinedCut.snapshots.keySet == changeFeedSources.toSet, "Incomplete joined CDF input cut")
         require(
           meta.sourceTables.map(_.split("\\.").last.toLowerCase(java.util.Locale.ROOT)).distinct.size ==
@@ -9959,14 +9999,15 @@ case class RefreshMaterializedViewCommand(
       // An unchanged join input has the same before and after image at collection,
       // not at the later instant when the native SQL is assembled.
       lazy val sourceSnapshotWatermarks: Map[String, ChangeWatermark] =
-        if (cdfChangeBatches.nonEmpty || joinedCut.snapshots.nonEmpty) {
+        if (cdfChangeBatches.nonEmpty || (joinedCut.snapshots.nonEmpty && !captureStaged)) {
           val changed = cdfChangeBatches
             .groupBy(_.baseTable)
             .map { case (source, batches) =>
               source -> ChangeWatermark.DeltaVersion(batches.map(_.startVersionExclusive).min)
             }
           val current =
-            if (collectJoin) joinedCut.snapshots.map { case (s, end) => s -> ChangeWatermark.DeltaVersion(end.version) }
+            if (collectJoin || collectRecompute)
+              joinedCut.snapshots.map { case (s, end) => s -> ChangeWatermark.DeltaVersion(end.version) }
             else propagation.currentWatermarks(spark, changeFeedSources.filterNot(changed.contains))
           current ++ sourceWatermarks.filter { case (source, _) =>
             frozenSources.contains(source.toLowerCase)
@@ -14149,7 +14190,8 @@ case class RefreshMaterializedViewCommand(
                       meta.querySql,
                       query,
                       meta.sourceTables,
-                      spark.table(sqlIdent(mergeTargetId))
+                      spark.table(sqlIdent(mergeTargetId)),
+                      currentRelations
                     )
                     if batchInsertOnly || profile.timeStep("append_signed_distinct_union_probe") {
                       AppendOnlyProjection.signedUnionIsAppendOnly(spark, signedInputs)
