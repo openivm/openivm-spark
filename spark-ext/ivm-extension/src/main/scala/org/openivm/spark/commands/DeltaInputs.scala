@@ -399,7 +399,7 @@ private[commands] object DeltaInputs {
     * relation-local and, per input, its change-feed mode, whether it skips change commits and what chose that:
     * `sql` (written in the definition), `table_property`, `listed_database`, `default`, `managed`, or `session` when
     * the view reads its inputs the usual way, and each listed database the catalog reports missing. `declarations` are
-    * the options the definition writes.
+    * the options the definition writes, or those the session's defaults give it.
     */
   def explain(
       spark: SparkSession,
@@ -413,9 +413,12 @@ private[commands] object DeltaInputs {
       val query   = spark.sql(sql).queryExecution.analyzed
       val leaves  = occurrences(query).groupBy(_._1).toSeq.sortBy(_._1)
       val implied = if (declarations.nonEmpty) Nil else implicitDeclarations(spark, view, queryText, policy, None)
-      val written = declarations.flatMap { declaration =>
-        occurrences(spark.table(declaration.identifier.map(quote).mkString(".")).queryExecution.analyzed).map(_._1)
-      }.toSet
+      val written = declarations
+        .filterNot(_.defaulted)
+        .flatMap { declaration =>
+          occurrences(spark.table(declaration.identifier.map(quote).mkString(".")).queryExecution.analyzed).map(_._1)
+        }
+        .toSet
       val rules =
         if (declarations.isEmpty && implied.isEmpty) Map.empty[String, Rule]
         else resolve(spark, query, declarations ++ implied, leaves.map(_._1), Some(view))
@@ -506,7 +509,9 @@ private[commands] object DeltaInputs {
           // Written options annotate each occurrence of an input, so the defaults declare one per occurrence too.
           val counts = leaves.map { case (name, uses) => name -> uses.size }.toMap
           unmanaged.flatMap { case (name, id, _, _, inputPolicy) =>
-            Seq.fill(counts(name))(Declaration(id.catalog.toSeq ++ id.database.toSeq :+ id.table, inputPolicy))
+            Seq.fill(counts(name))(
+              Declaration(id.catalog.toSeq ++ id.database.toSeq :+ id.table, inputPolicy, defaulted = true)
+            )
           }
         }
       }

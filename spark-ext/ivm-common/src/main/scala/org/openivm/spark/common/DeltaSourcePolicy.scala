@@ -19,7 +19,11 @@ final case class DeltaSourcePolicy(mode: String, skip: Boolean) {
 object DeltaSourcePolicy {
   val Property = "_ivm_delta_inputs_v1"
   val Auto     = "auto"
-  final case class Declaration(identifier: Seq[String], policy: DeltaSourcePolicy)
+
+  /** The options a definition declares for one relation. `defaulted` marks options CREATE derived from the session's
+    * defaults rather than read from the definition; every check treats both alike.
+    */
+  final case class Declaration(identifier: Seq[String], policy: DeltaSourcePolicy, defaulted: Boolean = false)
 
   /** Options of one relation. With `inferMode`, as a materialized view's inputs allow, an input pinned exact by
     * `skipChangeCommits='false'` may omit `changeFeedMode`, and the view picks the mode.
