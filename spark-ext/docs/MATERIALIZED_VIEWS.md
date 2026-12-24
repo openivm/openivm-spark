@@ -1631,13 +1631,51 @@ everything, and the CREATE fails.
 | `GROUP_RECOMPUTE`      | 6    | Affected-keys DELETE+INSERT                      | `GroupRecomputeSpec`   |
 | `TOP_K`                | 7    | Explicit demote to `FULL_REFRESH`                | `TopKSpec`             |
 | `DISTINCT_INCREMENTAL` | 8    | COUNT(\*)-monoid MERGE                           | `DistinctSpec`         |
-| `SEMI_ANTI_RECOMPUTE`  | 9    | Currently fallbacks to FULL_REFRESH (documented) | `SemiAntiSpec`         |
+| `SEMI_ANTI_RECOMPUTE`  | 9    | Rewritten as joins to distinct keys (see below)  | `SemiJoinStrictSpec`   |
 | `CLOCK_WINDOW_RECOMPUTE` | 101 | Recompute at one recorded instant over bounded inputs, write changed rows | `ClockWindowCdfSpec` |
 
 MIN/MAX grouped aggregates use the `AGGREGATE_GROUP` affected-groups path
 (`AggregateMinMaxSpec`). N-way INNER/LEFT/RIGHT/FULL OUTER joins ride on the
 AGGREGATE_GROUP or SIMPLE_PROJECTION path (`JoinsSpec`). MV-over-MV chains are
 supported at depth ≤ 2 (`ChainedSpec`); depth > 2 is out of scope.
+
+`IN (SELECT ...)`, `EXISTS`, `NOT EXISTS`, `NOT IN`, `LEFT SEMI JOIN` and
+`LEFT ANTI JOIN` are maintained as joins (`SemiJoinStrictSpec`,
+`AntiJoinStrictSpec`). CREATE writes each one as a join of the one table it
+filters to the distinct keys of its subquery: an inner join for a semi-join, and
+a left join that keeps the rows without a match for an anti-join. The table keeps
+its alias and columns, so `*` and `struct(*)` read the same columns, and
+duplicate subquery rows never repeat a row. `NOT IN` keeps SQL's NULL rules: a
+NULL in the subquery removes every row, and a NULL value is removed while the
+subquery returns any row. When the query as written would be recomputed in full,
+CREATE keeps this form as the view's query if it is incrementally maintainable. A
+query that already refreshes incrementally, or that reads the clock, keeps its
+own form. `EXPLAIN` reports the same verdict.
+
+A subquery can be correlated only through equalities, which may compare
+expressions such as `b.k = lower(a.k)` or match NULLs with `<=>`. `INCREMENTAL
+STRICT` refuses with `OPERATOR_NOT_INCREMENTALIZABLE`, naming the fix, a semi- or
+anti-join that correlates through anything else, sits under `OR`, `NOT` or
+`CASE` or in `HAVING`, compares columns of more than one table or of a table an
+outer join pads with NULLs, correlates a subquery that aggregates, deduplicates
+or limits rows, compares subquery values as a type that can make two of them
+equal or through an implicit cast, or is an anti-join or `NOT IN` that compares
+more than one column, including a correlated `NOT IN`
+([#392](https://github.com/openivm/openivm-spark/issues/392)), or matches NULLs
+with `<=>` between two nullable columns. It also refuses a query that keeps rows
+through more than one anti-join or `NOT IN` that the compiler can't maintain
+together, as in a query without `DISTINCT` or `GROUP BY` above them; split it
+into a view per anti-join.
+
+A row-level (`SIMPLE_PROJECTION`) view also recomputes in full under `AUTO`, and
+`INCREMENTAL STRICT` refuses it, when it tests a `LEFT JOIN`'s right side for
+`NULL` in a way its program misses: a column the join doesn't compare, of a right
+side that deduplicates or groups (`outer_join_null_test`), or the right sides of
+more than one `LEFT JOIN` (`several_anti_joins`). Test a column the join compares
+instead, or keep one such join per view; `DISTINCT` or `GROUP BY` above the joins
+keeps the view incremental.
+[#383](https://github.com/openivm/openivm-spark/issues/383) tracks maintaining
+them exactly.
 
 When an `AGGREGATE_GROUP` or `AGGREGATE_HAVING` refresh recomputes its affected
 groups, it applies them to the view's table in one `MERGE`: a group that no
@@ -1657,6 +1695,14 @@ recomputed groups (`rejected=group_key_not_unique`), or when the recomputed
 groups read the view's own table (`rejected=replacement_reads_target`). The
 snapshot program keeps its separate delete and insert when the inserted rows read
 the view's own table. See `AtomicGroupPublishSpec`.
+
+An aggregate without `GROUP BY` keeps its one row, and any projection of it,
+incrementally. A `WHERE` or `HAVING` that filters that row, or a `UNION ALL` of
+such aggregates, decides whether the row is output at all, which the
+`SIMPLE_AGGREGATE` program can't maintain: `INCREMENTAL STRICT` refuses it, and
+`AUTO` recomputes it in full with reason `whole_aggregate_operator`
+(`SimpleAggregateFilterSpec`). Filter the aggregate in the query that reads the
+view instead.
 
 A `SIMPLE_AGGREGATE` refresh with `MIN` or `MAX` recomputes the view's one row
 from the source, and one with `AVG` derives the average from its running sums

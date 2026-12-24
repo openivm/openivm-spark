@@ -3174,10 +3174,11 @@ class MaterializedViewCommandsSpec extends AnyFunSpec with Matchers with BeforeA
       spark.sql("INSERT INTO anti_accounts_t10 VALUES (10, 1), (11, 1), (20, 2)")
       spark.sql("INSERT INTO anti_trades_t10 VALUES (10), (10), (11)")
 
+      // A range keeps the full-recompute anti-join this checks; an equality is maintained as a join instead.
       val query =
         "SELECT b.id, b.name FROM anti_brokers_t10 b WHERE NOT EXISTS (" +
           "SELECT 1 FROM anti_accounts_t10 a JOIN anti_trades_t10 t ON a.id = t.account_id " +
-          "WHERE a.broker_id = b.id)"
+          "WHERE a.broker_id >= b.id AND a.broker_id <= b.id)"
       spark.sql(s"CREATE MATERIALIZED VIEW anti_mv_t10 AS $query")
       val dry = MvDryCompile.dryCompile(spark, TableIdentifier("anti_mv_dry_t10"), query)
       dry.compiled.refreshType shouldBe RefreshTypeCode.SemiAntiRecompute
