@@ -28,8 +28,7 @@ class LatestSnapshotWindowCdfSpec extends IvmParitySpecBase("latest-snapshot-win
     }
   }
 
-  // insights' int_arc_sql_instance_migration_readiness_current: the latest instances, their keys exploded, and the
-  // latest history row of each instance at its date.
+  // The latest instances, their keys exploded, and the latest history row of each instance at its date.
   it("maintains the latest snapshot's point-in-time windows as the latest date moves") {
     sql("CREATE TABLE lsw_d (id STRING, dt DATE, ks ARRAY<STRING>) USING DELTA")
     sql("CREATE TABLE lsw_h (k STRING, t TIMESTAMP, a STRING, b STRING) USING DELTA")
