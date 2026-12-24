@@ -11,12 +11,13 @@ import org.apache.spark.sql.catalyst.expressions.{Alias, Expression, NamedExpres
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical._
 
-/** Public output names of an MV whose user aliases fall in native OpenIVM's reserved `openivm_` namespace.
+/** Public output names of an MV whose user aliases fall in native OpenIVM's reserved `openivm_` namespace, or whose
+  * outputs are not plain identifiers.
   *
   * Native OpenIVM rejects explicit output aliases starting with `openivm_` (openivm/openivm#193) because its
-  * column hider owns that namespace. Spark MVs keep accepting such user names: the compiled query and backing
-  * table use distinct physical names, and the public view projects every physical column back to its user name.
-  * Pairs are `(public, physical)`.
+  * column hider owns that namespace, and its compiled program renames an output such as `Order-Id` to `Order_Id`.
+  * Spark MVs keep accepting such user names: the compiled query and backing table use distinct physical names, and
+  * the public view projects every physical column back to its user name. Pairs are `(public, physical)`.
   */
 final case class PublicOutputNames(pairs: Seq[(String, String)]) {
   def isEmpty: Boolean  = pairs.isEmpty
@@ -46,6 +47,7 @@ object PublicOutputNames {
   private val Json            = new ObjectMapper()
   private val VerifyAttempts  = 3
   private val IdentifierToken = "[A-Za-z0-9_]+".r
+  private val PlainIdentifier = "[A-Za-z_][A-Za-z0-9_]*"
 
   final case class Plan(physicalSql: String, names: PublicOutputNames)
 
@@ -71,6 +73,15 @@ object PublicOutputNames {
   private def reserved(name: String): Boolean = {
     val lower = name.toLowerCase(Locale.ROOT)
     lower.startsWith(ReservedPrefix) && !NativeAppended(lower)
+  }
+
+  /** An output name the compiled program and backing table cannot carry as written. */
+  private def mapped(name: String): Boolean = reserved(name) || !name.matches(PlainIdentifier)
+
+  /** The name an output of the parsed plan gets: an alias's, or the last part of a column read as written. */
+  private def outputName(output: NamedExpression): String = output match {
+    case attribute: UnresolvedAttribute => attribute.nameParts.last
+    case named                          => named.name
   }
 
   private def outputs(plan: LogicalPlan): Seq[NamedExpression] = plan match {
@@ -134,7 +145,9 @@ object PublicOutputNames {
     }
 
   private def physicalName(ordinal: Int, public: String, taken: String => Boolean): String = {
-    val rest = public.drop(ReservedPrefix.length).toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9_]", "_")
+    val rest = (if (reserved(public)) public.drop(ReservedPrefix.length) else public)
+      .toLowerCase(Locale.ROOT)
+      .replaceAll("[^a-z0-9_]", "_")
     val base =
       if (rest.isEmpty || rest.contains("openivm")) s"$PhysicalPrefix$ordinal" else s"$PhysicalPrefix${ordinal}_$rest"
     Iterator.from(1).map(n => if (n == 1) base else s"${base}_$n").find(candidate => !taken(candidate)).get
@@ -146,13 +159,16 @@ object PublicOutputNames {
   def plan(spark: SparkSession, sql: String): Option[Plan] = {
     val parsed = Try(CatalystSqlParser.parsePlan(sql)).toOption
     parsed.flatMap { tree =>
-      val aliases = outputs(tree).collect { case alias: Alias if reserved(alias.name) => alias }
-      if (aliases.isEmpty) None
-      else Try(build(spark, sql, tree, aliases)).toOption.flatten
+      val named = outputs(tree).collect {
+        case alias: Alias if mapped(alias.name)                                 => alias
+        case attribute: UnresolvedAttribute if mapped(attribute.nameParts.last) => attribute
+      }
+      if (named.isEmpty) None
+      else Try(build(spark, sql, tree, named)).toOption.flatten
     }
   }
 
-  private def build(spark: SparkSession, sql: String, tree: LogicalPlan, aliases: Seq[Alias]): Option[Plan] = {
+  private def build(spark: SparkSession, sql: String, tree: LogicalPlan, named: Seq[NamedExpression]): Option[Plan] = {
     val original    = spark.sql(sql).queryExecution.analyzed
     val outputNames = original.output.map(_.name)
     val duplicateOutputs =
@@ -164,21 +180,40 @@ object PublicOutputNames {
         .map(_.toLowerCase(Locale.ROOT))
         .toSet
     val assigned = scala.collection.mutable.LinkedHashMap.empty[String, (String, String)]
-    aliases.foreach { alias =>
-      val key = alias.name.toLowerCase(Locale.ROOT)
+    named.map(outputName).foreach { name =>
+      val key = name.toLowerCase(Locale.ROOT)
       if (!assigned.contains(key)) {
-        val ordinal = outputNames.indexWhere(_.equalsIgnoreCase(alias.name)) + 1
+        val ordinal = outputNames.indexWhere(_.equalsIgnoreCase(name)) + 1
         val taken = (candidate: String) =>
           knownNames(candidate) || assigned.valuesIterator.exists(_._2.equalsIgnoreCase(candidate))
-        assigned(key) = alias.name -> physicalName(math.max(ordinal, 1), alias.name, taken)
+        assigned(key) = name -> physicalName(math.max(ordinal, 1), name, taken)
       }
     }
-    val physicalOf = assigned.map { case (key, (_, physical)) => key -> physical }.toMap
-    val aliasEdits = aliases.map { alias =>
-      nameSpan(sql, alias.name, alias.origin.startIndex, alias.origin.stopIndex)
-        .map(span => (span, physicalOf(alias.name.toLowerCase(Locale.ROOT))))
+    val physicalOf                           = assigned.map { case (key, (_, physical)) => key -> physical }.toMap
+    def physicalFor(output: NamedExpression) = physicalOf(outputName(output).toLowerCase(Locale.ROOT))
+    // A column read as written gains an alias after it. The baseline gives it its own name, which changes nothing,
+    // so its plan differs from the rewrite only in names.
+    def appended(output: NamedExpression, alias: String) =
+      output.origin.stopIndex.filter(stop => stop >= 0 && stop < sql.length).map(stop => ((stop + 1, stop + 1), alias))
+    val aliasEdits = named.map {
+      case alias: Alias =>
+        nameSpan(sql, alias.name, alias.origin.startIndex, alias.origin.stopIndex).map(span =>
+          (span, physicalFor(alias))
+        )
+      case column => appended(column, s" AS ${physicalFor(column)}")
     }
     if (aliasEdits.exists(_.isEmpty)) return None
+    val selfAliases = named.collect { case column: UnresolvedAttribute =>
+      appended(column, s" AS `${outputName(column).replace("`", "``")}`")
+    }
+    if (selfAliases.exists(_.isEmpty)) return None
+    val baseline =
+      if (selfAliases.isEmpty) Some(sql)
+      else
+        rewrite(sql, selfAliases.flatten).filter { self =>
+          Try(spark.sql(self).queryExecution.analyzed.output.map(_.name) == outputNames).getOrElse(false)
+        }
+    if (baseline.isEmpty) return None
     val referenceEdits = aliasReferences(tree).flatMap { expression =>
       val found = scala.collection.mutable.ArrayBuffer.empty[Option[((Int, Int), String)]]
       expression.foreach {
@@ -196,7 +231,9 @@ object PublicOutputNames {
     val names    = PublicOutputNames(assigned.values.toSeq)
     Seq(aliasEdits.flatten ++ referenceEdits.flatten, aliasEdits.flatten).distinct.iterator
       .map(edits => rewrite(sql, edits))
-      .collectFirst { case Some(rewritten) if verified(spark, sql, rewritten, expected) => Plan(rewritten, names) }
+      .collectFirst {
+        case Some(rewritten) if verified(spark, baseline.get, rewritten, expected) => Plan(rewritten, names)
+      }
   }
 
   private def rewrite(sql: String, edits: Seq[((Int, Int), String)]): Option[String] = {

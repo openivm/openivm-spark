@@ -673,7 +673,11 @@ MATERIALIZED VIEW` and `CREATE` when a rebuild cannot reproduce the
 subscription, for example with `skipChangeCommits=true`. While the change feed
 of the view's own table is disabled, refresh refuses under every policy because
 consumers read that feed. Enable it again; the next refresh treats the disabled
-range as `state_lag`.
+range as `state_lag`. A change of the table's columns, such as `ALTER TABLE ...
+ADD COLUMNS`, is refused under every policy with `target_contract_changed`,
+because a rebuild writes only the subscription's columns. The error names a
+`RESTORE TABLE` back to the recorded version, which keeps the subscription,
+where that recovers it, and `DROP MATERIALIZED VIEW` and `CREATE`.
 
 ### Opt-in STRICT correctness repair
 
@@ -870,7 +874,16 @@ direction, including back to a view created incremental:
 Readers see the committed result until step 3 and the new result after it, so
 an `OFFSET` is never applied to an already limited result. A failed switch, or a
 later command that finds the journal, restores the backing table and the public
-view's committed shape, and a retry converges.
+view's committed shape, and a retry converges. `ADVANCE SOURCE VERSIONS`
+journals its apply the same way. When log cleanup or `VACUUM` removed the
+journaled version, no `RESTORE` can return to it. A switch that changed the
+public view's filter or limit then keeps the public view on the journaled
+version, so readers fail instead of reading rows of another layout, and every
+later refresh refuses and names `DROP` and `CREATE`, since neither its
+committed result nor its layout can be restored. Otherwise the view keeps the
+version it recorded, which the next refresh treats as a lag: `AUTO` recomputes
+the view, `INCREMENTAL STRICT` refuses and names its rebuild, and a pinned view
+stays repair-required until `DROP` and `CREATE`.
 
 An incremental consumer of the public view stays exact. In intercept mode a
 consumer of a `HAVING` view receives the public diff of each refresh, while a
@@ -909,6 +922,14 @@ registration:
   though the schemas match. Columns the query does not read are not compared.
   Views that pin source snapshots, and views in intercept mode, compare schemas
   only.
+
+The same definition is still rebuilt as a redefinition when the columns of the
+view's own Delta table changed after the version its last refresh recorded, as
+`ALTER TABLE ... ADD COLUMNS` does: no refresh writes such a table again
+(`target_contract_changed`). Other commits to that table, such as `OPTIMIZE` or
+a column comment, keep the restatement in place. A view that cannot be
+redefined, such as one another view reads, refuses with the recovery a refresh
+names.
 
 Any other definition is a redefinition. The new definition is built completely
 at fresh physical paths, so it gets a new location and Delta table identity.
@@ -1025,22 +1046,75 @@ groups read the view's own table (`rejected=replacement_reads_target`). The
 snapshot program keeps its separate delete and insert when the inserted rows read
 the view's own table. See `AtomicGroupPublishSpec`.
 
-For single-source `GROUP BY` with non-distinct `COUNT` and `SUM`, a normal
-STRICT CDF refresh folds empty-group cleanup into the signed aggregate `MERGE`
-when it recognizes the native upsert and can verify the `COUNT(*)` alias or
-hidden `openivm_count_star`. Retracting the last row deletes the group without
-publishing a zero-count row. A NULL or zero sum or a zero conditional count
-does not remove a nonempty group. Other programs retain their existing cleanup.
-Children consume the target's CDF. These guarantees cover row changes, not
-catalog publication or `state_lag` recovery.
+A `SIMPLE_AGGREGATE` refresh with `MIN` or `MAX` recomputes the view's one row
+from the source, and one with `AVG` derives the average from its running sums
+in a second update. Refresh publishes either as one `MERGE` that replaces the
+stored row (#338), so a reader of any version never sees the view empty, or new
+counts and sums beside the old average. `SUM`, `AVG` and `STDDEV` over `FLOAT`
+or `DOUBLE` also recompute the row from the source between the two updates; that
+recompute joins the same `MERGE`, so no version holds sums it has yet to correct.
+In the table's change feed the refresh appears as a deleted and an inserted row.
+A `DECIMAL` sum that an update widens is cast to its column's type, as the
+update stores it. The updates stay separate when one changes the type of any other
+value the next reads. See `ScalarPublishSpec` and `FloatScalarPublishSpec`.
+
+A `DECIMAL` `SUM`, and the sum behind a `DECIMAL` `AVG`, keeps its additive
+update until it passes its type's range. With `spark.sql.ansi.enabled=false` the
+view's query then returns NULL, and the exact sum once the sum is back in range;
+a refresh used to read the NULL an overflowing addition returns as no change, and
+silently stored the old sum or restarted it from the next batch. Every write of
+such a sum now fails before the refresh writes when a batch's sum or the new sum
+overflows, when the new sum does not fit its column, or when the stored sum is a
+NULL that an earlier overflow, or `CREATE`, left beside a non-zero count. An
+`AUTO` view then recomputes from its query in one commit, storing the NULL the
+query returns, and recomputes again while a refresh changes a group whose stored
+sum is unknown; once the sum is back, it applies its changes again. An
+`INCREMENTAL STRICT` view refuses with `DecimalSumOverflowException`, keeps its
+rows and its pending changes, and refreshes again once they bring the sum back in
+range, unless `CREATE` stored it unknown. With ANSI on, Spark fails the
+overflowing addition itself, as it fails the query, and the view keeps its rows.
+The refresh profile records `decimal_sum_guard` for a guarded program and
+`decimal_sum_overflow` for a refresh it stopped. See `DecimalOverflowRefreshSpec`.
+
+A refresh that empties a `GROUP BY` group or a `SELECT DISTINCT` row deletes it
+in the same `MERGE` that applies the change, under every policy and in both
+change-feed modes. The compiled program ends with a delete of the rows whose
+counts reached zero, and the refresh can follow it with one more; both become
+clauses of that `MERGE`. It deletes a group whose count the change brings to
+zero and does not insert a new group whose change nets to zero. If the table
+already holds such a row, for example from an earlier version that stopped
+between the `MERGE` and the delete, the same `MERGE` deletes it too. Every
+committed version of the view's table therefore holds only the definition's
+groups: a reader never sees an emptied group as a row with a zero count and
+blank totals. A NULL or zero sum or a zero conditional count does not remove a
+nonempty group. When the change touches a group whose keys are all NULL, or the
+`MERGE` deletes rows an earlier version left, it rewrites the files it touches
+instead of writing deletion vectors. A program whose `MERGE` and delete Spark
+cannot combine exactly keeps the separate delete. The refresh profile records
+`empty_group_fold` for each combined `MERGE`. These guarantees cover row changes,
+not catalog publication or `state_lag` recovery. See `ZeroCountGroupPublishSpec`.
 
 Adding signed changes to a stored floating-point sum can give a different
 result from summing the rows, even without deletes. `AGGREGATE_GROUP` and
-`SIMPLE_AGGREGATE` views therefore recompute `SUM` and `AVG` over `FLOAT` or
-`DOUBLE` from the source for every group a refresh changes. Such a refresh
-reads the source again, joined to the changed groups, and rewrites their rows
-a second time; insert-only batches take the same path. Integer and `DECIMAL`
-sums keep the additive update.
+`SIMPLE_AGGREGATE` views therefore recompute `SUM`, `AVG` and `STDDEV` over
+`FLOAT` or `DOUBLE` from the source for every group a refresh changes; insert-only
+batches take the same path. Integer and `DECIMAL` sums keep the additive update.
+The refresh reads the source again for the changed groups and publishes their
+recomputed rows in the one `MERGE` that applies the change, deletes the groups
+it emptied and inserts the new ones, so no version holds a sum the recompute has
+yet to correct or an emptied group (`FloatGroupPublishSpec`). The refresh profile
+records `floating_repair_fold` for that `MERGE`. The recompute runs as a second
+`MERGE`, followed by the delete of emptied groups, when Spark cannot prove the
+recomputed groups unique on keys that compare exactly (`rejected=group_key_schema`
+or `rejected=group_key_not_unique`) or they read the view's own table
+(`rejected=repair_reads_target`).
+
+The recompute, and the initial load at `CREATE`, compute `STDDEV`, `STDDEV_POP`,
+`VARIANCE` and `VAR_POP` with Spark's own aggregates over the group's rows, as
+the definition does. Deriving them from the stored count, sum and sum of squares
+by the textbook formula differs from Spark's result in the last digits for some
+inputs, `INT` among them (#341). A scalar view keeps the recomputed values
+instead of deriving them again from its sums.
 
 A `SIMPLE_PROJECTION` counts and replaces copies of `-0.0` and `0.0`
 separately, so each stored copy keeps the sign of its source value.

@@ -59,17 +59,16 @@ abstract class TargetMaintenanceScenarios extends IvmParitySpecBase("target-main
       ).foreach { statement =>
         val before = meta
         val purge  = statement.startsWith("REORG")
-        // The CDF STRICT count MERGE runs copy-on-write over its nullable keys, so that target has no deletion
-        // vectors and Delta 3.2 commits nothing for REORG PURGE. Every other variant has deletion vectors to purge.
-        val purges = !(kind == "strict" && modeLabel == "cdf")
+        // Every variant's target holds deletion vectors here, which REORG PURGE rewrites in a commit of its own. The
+        // count MERGE runs copy-on-write only for a batch that touches an all-NULL key group or stale rows (#336).
         if (purge) withClue("deletion vectors before REORG PURGE: ") {
           val files = DeltaLog.forTable(spark, before.location).update().allFiles
-          files.where("deletionVector IS NOT NULL").isEmpty shouldBe !purges
+          files.where("deletionVector IS NOT NULL").isEmpty shouldBe false
         }
         spark.sql(statement).collect()
         val end = mvDataVersion(mv)
         withClue(statement) {
-          if (purge && !purges) end should be >= before.lastVersion else end should be > before.lastVersion
+          end should be > before.lastVersion
           guarded(mv) shouldBe "no_pending_deltas"
           refreshMv(mv)
           meta shouldBe before.copy(lastVersion = end)
@@ -96,7 +95,9 @@ abstract class TargetMaintenanceScenarios extends IvmParitySpecBase("target-main
     spark.sql(s"ALTER TABLE delta.`${before.location}` ADD COLUMNS (extra INT)").collect()
     val end = mvDataVersion(mv)
     sql(s"INSERT INTO $src VALUES (1)")
-    intercept[IllegalArgumentException](refreshMv(mv)).getMessage should include("Unproven target maintenance")
+    val refused = intercept[DeltaInputRefresh.UnprovenTarget](refreshMv(mv))
+    refused.reason shouldBe "target_contract_changed"
+    refused.getMessage should include("added `extra`")
     meta shouldBe before
     mvDataVersion(mv) shouldBe end
     assertMvCorrect(mv, s"SELECT k,COUNT(*) AS n FROM $src VERSION AS OF 1 GROUP BY k")

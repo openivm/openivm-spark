@@ -173,7 +173,10 @@ class TargetContractRefusalSpec extends TargetReadNeutralScenarios("refusal") {
       withClue(s"$mv: ") {
         val before = meta(mv)
         val end    = mvDataVersion(mv)
-        intercept[IllegalArgumentException](guarded(mv)).getMessage should include("Unproven target maintenance")
+        // A changed column is refused with its own reason and recovery.
+        if (recover)
+          intercept[IllegalArgumentException](guarded(mv)).getMessage should include("Unproven target maintenance")
+        else intercept[DeltaInputRefresh.UnprovenTarget](guarded(mv)).reason shouldBe "target_contract_changed"
         meta(mv) shouldBe before
         mvDataVersion(mv) shouldBe end
         if (recover) {

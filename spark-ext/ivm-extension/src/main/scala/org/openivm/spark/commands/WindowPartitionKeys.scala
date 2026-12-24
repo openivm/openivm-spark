@@ -3264,13 +3264,27 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       .getOrElse(throw new Unproven("Missing Delta window target"))
     val head     = log.update()
     val identity = MvCommandHelper.normalizeDeltaPath(log.dataPath) -> head.metadata.id
+    // A RESTORE back to the recorded version returns the target to that version's rows and contract, as the
+    // refresh's target check accepts, so only the commits after it need proof (#330).
+    val provenFrom = scala.util
+      .Try(
+        DeltaCommitClassifier
+          .unchangedSuffixStart(log, meta.lastVersion, head.version)
+          .filter(restored =>
+            restored > meta.lastVersion &&
+              DeltaInputRefresh.compatibleTarget(log.getSnapshotAt(meta.lastVersion), log.getSnapshotAt(restored))
+          )
+      )
+      .toOption
+      .flatten
+      .getOrElse(meta.lastVersion)
     require(
       meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(head.metadata.id) &&
         MvCommandHelper.deltaPhysicalIdentity(spark, meta.location).contains(identity) &&
         CdfCreateSnapshots.verifyChanges(
           log,
           head.metadata.id,
-          meta.lastVersion,
+          provenFrom,
           head.version,
           allowMaintenance = true
         ) == head.version,

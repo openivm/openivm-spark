@@ -569,8 +569,9 @@ class OpenIvmCompiler private (
     * reduce the relation to the short table registered in DuckDB.
     *
     * A simple bare identifier (`[A-Za-z_][A-Za-z0-9_]*`) is emitted unquoted so
-    * `db.table` needs no quotes; anything else is emitted double-quoted (with internal
-    * double-quotes escaped). Backticks inside single-quoted string literals are
+    * `db.table` needs no quotes, unless DuckDB never takes it as a bare name, as
+    * `order` or `group` ([[OpenIvmCompiler.DuckdbUnquotableKeywords]]); anything else
+    * is emitted double-quoted (with internal double-quotes escaped). Backticks inside single-quoted string literals are
     * left untouched. `` `` `` (a doubled backtick) is the Spark escape for a
     * literal backtick within an identifier.
     */
@@ -634,7 +635,10 @@ class OpenIvmCompiler private (
             }
           }
           val id = ident.toString
-          if (id.matches("[A-Za-z_][A-Za-z0-9_]*")) out ++= id
+          if (
+            id.matches("[A-Za-z_][A-Za-z0-9_]*") &&
+            !OpenIvmCompiler.DuckdbUnquotableKeywords(id.toLowerCase(Locale.ROOT))
+          ) out ++= id
           else { out += '"'; out ++= id.replace("\"", "\"\""); out += '"' }
         case other =>
           out += other
@@ -1115,6 +1119,20 @@ object OpenIvmCompiler {
     */
   private[compiler] def quoteDuckdbIdent(name: String): String =
     "\"" + name.replace("\"", "\"\"") + "\""
+
+  /** Keywords DuckDB's parser never takes as a bare column name: the `reserved` and `type_function` keywords of the
+    * pinned DuckDB, as `SELECT keyword_name FROM duckdb_keywords() WHERE keyword_category IN ('reserved',
+    * 'type_function')` lists them. A Spark identifier back-quoted as one of them stays quoted in the compile text.
+    */
+  private[compiler] val DuckdbUnquotableKeywords: Set[String] = Seq(
+    "all analyse analyze and anti any array as asc asof asymmetric at authorization binary both by case cast check",
+    "collate collation column columns concurrently constraint create cross default deferrable desc describe distinct",
+    "do else end except false fetch for foreign freeze from full generated glob group having ilike in initially",
+    "inner intersect into is isnull join lambda lateral leading left like limit map natural not notnull null offset",
+    "on only or order outer overlaps pivot pivot_longer pivot_wider placing positional primary qualify references",
+    "returning right select semi show similar some struct summarize symmetric table tablesample then to trailing true",
+    "try_cast tuple union unique unpack unpivot using variadic verbose when where window with"
+  ).flatMap(_.split(' ')).toSet
 
   /** Maps a Spark [[DataType]] to its DuckDB SQL type string.
     *

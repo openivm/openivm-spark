@@ -494,6 +494,53 @@ snapshot program a consumed aggregate compiles to, a delete-only merge and an
 insert from `openivm_new_<view>`, uses `fuseKeyedReplacement`. Refresh chooses
 these refresh types; neither helper reads them.
 
+A `SIMPLE_AGGREGATE` refresh publishes its one row in one `MERGE` too (#338).
+`SparkRefreshRewriter.fuseWholeReplacement` turns the `MIN`/`MAX` recompute, an
+unconditional delete and an insert from the sources, into a `MERGE` that matches
+no row, deleting every stored row and inserting the recomputed ones.
+`SparkRefreshRewriter.fuseUpdates` folds the `AVG` program's consecutive
+`UPDATE`s, running sums and then the average derived from them, into the same
+replacement: its source applies each `SET` list to the rows the previous one
+left. Refresh keeps the separate updates unless every `SET` list reads the
+table only through its columns and every level keeps the table's column types,
+because an `UPDATE` casts the value the next one reads. A level casts each
+`DECIMAL` value it sets to its column's type the same way, failing on overflow
+with `DecimalSumOverflow.Marker`, so a widened sum keeps one `MERGE`. The floating-point
+repair a `FLOAT` or `DOUBLE` sum runs between those updates (`FloatingRepair`:
+a view of the recomputed row, a `MERGE ... ON true` and a `DROP VIEW`) becomes a
+level too, which takes the recomputed values when the repair returns a row. Its
+scope reads the view delta instead of the target, which refresh proves. An
+`UPDATE` after the repair no longer derives the columns the repair recomputed.
+
+`SparkRefreshRewriter.nativeStatistics` rewrites the repair's recompute, and the
+initial load, so a standard deviation or variance is Spark's `stddev_samp`,
+`stddev_pop`, `var_samp` or `var_pop` of the argument whose count, sum and sum of
+squares OpenIVM's textbook formula reads, added to the same aggregate. That
+formula differs from Spark's result in the last digits for some inputs (#341).
+
+A grouped floating-point sum's program runs the same repair, keyed on the group
+columns, between its upsert `MERGE` and the delete of emptied groups.
+`EmptyGroupDelete.fold` replaces all three with one keyed `MERGE`: the distinct
+keys of the view delta the upsert grouped, left-joined to the recomputed groups,
+update or insert each recomputed group and delete each group the recompute lacks.
+Refresh runs it only once Spark proves the recomputed groups unique on keys that
+compare exactly and free of reads of the target.
+
+`DecimalSumOverflow.guard` rewrites every program that maintains a `DECIMAL` sum
+before these folds read it, so each fold carries the guard. A sum is a `DECIMAL`
+column the program adds up as `sum(openivm_multiplicity * column)`, paired with
+the column that counts its non-NULL inputs (`openivm_count_*` beside
+`openivm_sum_*`, or the `openivm_nonnull_sum_count_*` its `SET` reads). The batch
+aggregate fails when a signed value or the aggregate overflows, or a row holds a
+NULL sum beside a non-zero count. Each `UPDATE` or `MERGE` assignment that adds to
+the sum fails when the stored sum is such a NULL, when the addition overflows, or
+when the result does not fit the column; an inserted sum fails when it does not
+fit. A repair's assignment, which sets the sum without adding to it, stays as
+written. The failure carries `DecimalSumOverflow.Marker`, and it arrives before
+the program writes the view: refresh then recomputes the view from its query
+(`decimal_sum_overflow`), or refuses under `INCREMENTAL STRICT` with
+`DecimalSumOverflowException`.
+
 ### 9.5 InsertAssembler
 
 **Source locations**

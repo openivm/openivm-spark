@@ -70,6 +70,7 @@ abstract class ProjectionSingleCommitScenarios(slug: String) extends IvmParitySp
       queries: Seq[(String, String)],
       rounds: Seq[Seq[String]],
       backed: String => Boolean = _ => true,
+      refreshType: String = "SIMPLE_PROJECTION",
       watch: Boolean = false
   ): Unit = {
     val views = for {
@@ -83,7 +84,7 @@ abstract class ProjectionSingleCommitScenarios(slug: String) extends IvmParitySp
       )
       val meta = MvCatalog.lookupStored(spark, TableIdentifier(mv)).get
       withClue(s"$mv: ") {
-        meta.refreshTypeName shouldBe "SIMPLE_PROJECTION"
+        meta.refreshTypeName shouldBe refreshType
         meta.usesBackingDataTable shouldBe backed(mv)
       }
     }
@@ -312,6 +313,34 @@ class OuterJoinSingleCommitCdfSpec extends ProjectionSingleCommitScenarios("oute
       ),
       rounds("c331c"),
       backed = _ => false
+    )
+  }
+}
+
+/** A group recompute deletes its affected groups and inserts their recomputed rows in one commit, under AUTO and
+  * INCREMENTAL STRICT.
+  */
+class GroupRecomputeSingleCommitCdfSpec
+    extends ProjectionSingleCommitScenarios("group-recompute-single-commit")
+    with CdfMode {
+
+  it("publishes a MAX over a left join in one commit per refresh") {
+    sources("c331m")
+    publishesEachRefreshOnce(
+      Seq(
+        "c331m_mv" -> "SELECT l.tag, MAX(d.v) AS mx FROM c331m_src d LEFT JOIN c331m_lkp l ON d.owner = l.id GROUP BY l.tag"
+      ),
+      rounds("c331m"),
+      refreshType = "GROUP_RECOMPUTE"
+    )
+  }
+
+  it("publishes a COUNT DISTINCT in one commit per refresh") {
+    sources("c331d")
+    publishesEachRefreshOnce(
+      Seq("c331d_mv" -> "SELECT g, COUNT(DISTINCT owner) AS n FROM c331d_src GROUP BY g"),
+      rounds("c331d"),
+      refreshType = "GROUP_RECOMPUTE"
     )
   }
 }

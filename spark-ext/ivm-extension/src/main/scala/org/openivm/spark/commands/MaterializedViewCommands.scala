@@ -31,6 +31,7 @@ import org.apache.spark.sql.catalyst.expressions.{
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, Sum}
 import org.apache.spark.sql.catalyst.expressions.WindowExpression
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
+import org.apache.spark.sql.catalyst.plans.FullOuter
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
   Distinct,
@@ -1050,6 +1051,15 @@ private[commands] object CommandLocalState {
     try body
     finally IvmDmlInterceptorRule.bypass.set(previous)
   }
+
+  /** Runs `body` like [[withDmlBypass]]. When a DECIMAL sum overflow ends it ([[DecimalSumOverflow.Recompute]]),
+    * runs `recompute` once the bypass and `body`'s own cleanup have ended, and returns its rows.
+    */
+  def withDmlBypassOrRecompute[A](recompute: => Seq[Row])(body: => A): Option[Seq[Row]] =
+    try {
+      withDmlBypass(body)
+      None
+    } catch { case _: DecimalSumOverflow.Recompute => Some(recompute) }
 }
 
 /** Whether a source's change feed over a version range nets to any row change. Sibling views
@@ -1440,6 +1450,9 @@ private[commands] object MvStateLag {
         DeltaCommitClassifier.unchangedSuffixStart(log, meta.lastVersion, head.version).exists { restored =>
           restored > meta.lastVersion && DeltaInputRefresh.provesMaintenance(log, restored, head)
         }
+      // A refresh writes only the columns its definition produces, so it refuses a table whose columns changed.
+      if (DeltaInputRefresh.columnsChanged(base, head))
+        throw DeltaInputRefresh.changedTarget(spark, name.toString, meta, head)
       require(
         DeltaInputRefresh.compatibleTarget(base, head) && (maintained || rolledBack),
         s"Unproven target maintenance for $name from ${meta.lastVersion} to ${head.version}"
@@ -3692,7 +3705,8 @@ private[commands] object MvCommandHelper {
         markers.requireAllSeen(
           excludePublicationHaving = publishesHaving(compiled.refreshType, bridge.hasPublicationHaving)
         )
-        OpenIvmCompiler.reattachBareInitialLoadSources(restored, request)
+        // A recomputed standard deviation or variance takes Spark's own aggregate, as the definition does (#341).
+        SparkRefreshRewriter.nativeStatistics(OpenIvmCompiler.reattachBareInitialLoadSources(restored, request))
       } finally markers.resetSeen()
     }
 
@@ -7490,10 +7504,27 @@ case class RefreshMaterializedViewCommand(
     meta.copy(lastVersion = current.version)
   }
 
+  private def unrestorableSwitch(version: Long): AnalysisException =
+    new AnalysisException(
+      "_LEGACY_ERROR_TEMP_2273",
+      Map(
+        "message" ->
+          (s"Materialized view ${MvCommandHelper.sqlIdent(name)} cannot finish its interrupted refresh policy " +
+            s"change: log cleanup or VACUUM removed version $version of its Delta table, which the change " +
+            "journaled, so neither its committed result nor its layout can be restored. DROP MATERIALIZED VIEW " +
+            s"${MvCommandHelper.sqlIdent(name)} and CREATE it again")
+      )
+    )
+
   private def recoverInterruptedSourceVersionAdvance(spark: SparkSession, meta: MvMetadata): MvMetadata = {
     val preVersionRaw = meta.properties.get(MvMetadata.SourceVersionAdvancePreMvVersionKey)
     val cascadePath   = meta.properties.get(MvMetadata.SourceVersionAdvanceCascadePathKey)
-    if (preVersionRaw.isEmpty && cascadePath.isEmpty) return meta
+    if (preVersionRaw.isEmpty && cascadePath.isEmpty) {
+      meta.properties
+        .get(RefreshPolicyTransition.ViewPinVersionKey)
+        .foreach(raw => throw unrestorableSwitch(raw.toLong))
+      return meta
+    }
     if (preVersionRaw.isEmpty || cascadePath.isEmpty)
       throw new IllegalStateException(
         s"Materialized view ${MvCommandHelper.sqlIdent(name)} has an incomplete source-version advancement journal"
@@ -7510,23 +7541,45 @@ case class RefreshMaterializedViewCommand(
     val fs         = hadoopPath.getFileSystem(spark.sessionState.newHadoopConf())
     if (fs.exists(hadoopPath)) fs.delete(hadoopPath, /* recursive = */ true)
 
+    // Log cleanup can remove the version the interrupted apply started from, and VACUUM can delete files a RESTORE
+    // would re-add (#337). The view then keeps its recorded state, whose lag the next refresh handles: AUTO recomputes
+    // it, INCREMENTAL STRICT refuses, and a pinned view stays repair-required until DROP and CREATE. A switch that
+    // changed the public view's filter or limit leaves no shape that fits the backing rows: its public view stays on
+    // the journaled version, so readers fail rather than read rows of another layout, and every later refresh refuses
+    // until DROP and CREATE, which the journal no longer blocks.
+    val current = DeltaTableVersion.latestOption(spark, meta.location).filter(_ != preVersion)
+    val restorable = current.isEmpty || scala.util
+      .Try {
+        val log = DeltaLog.forTable(spark, new Path(meta.location))
+        RefreshCommitEvidence.restorable(spark, log.getSnapshotAt(preVersion), log.update())
+      }
+      .getOrElse(false)
+    if (!restorable && meta.properties.contains(RefreshPolicyTransition.ViewPinVersionKey)) {
+      MvCatalog.upsert(
+        spark,
+        meta.copy(properties =
+          meta.properties -- Seq(
+            MvMetadata.SourceVersionAdvancePreMvVersionKey,
+            MvMetadata.SourceVersionAdvanceCascadePathKey
+          )
+        )
+      )
+      throw unrestorableSwitch(preVersion)
+    }
     val viewPin = meta.properties.get(RefreshPolicyTransition.ViewPinVersionKey).map { raw =>
       val schema = spark.table(MvCommandHelper.sqlIdent(name)).schema
       RefreshPolicyTransition.pinView(spark, name, meta, schema, raw.toLong)
       schema
     }
-    DeltaTableVersion.latestOption(spark, meta.location).foreach { currentVersion =>
-      if (currentVersion != preVersion) {
-        val escaped = meta.location.replace("`", "``")
-        CommandLocalState.withDmlBypass {
-          spark.sql(s"RESTORE TABLE delta.`$escaped` TO VERSION AS OF $preVersion").collect()
-        }
+    if (restorable) current.foreach { _ =>
+      val escaped = meta.location.replace("`", "``")
+      CommandLocalState.withDmlBypass {
+        spark.sql(s"RESTORE TABLE delta.`$escaped` TO VERSION AS OF $preVersion").collect()
       }
     }
     viewPin.foreach(RefreshPolicyTransition.publishView(spark, name, meta, _))
-    val restoredVersion = DeltaTableVersion.requireLatest(spark, meta.location)
     val recovered = meta.copy(
-      lastVersion = restoredVersion,
+      lastVersion = if (restorable) DeltaTableVersion.requireLatest(spark, meta.location) else meta.lastVersion,
       properties = meta.properties -- Seq(
         MvMetadata.SourceVersionAdvancePreMvVersionKey,
         MvMetadata.SourceVersionAdvanceCascadePathKey,
@@ -7536,7 +7589,9 @@ case class RefreshMaterializedViewCommand(
     MvCatalog.upsert(spark, recovered)
     logWarning(
       s"[openivm-mv] advance_source_versions view='${MvCommandHelper.sqlIdent(name)}' " +
-        s"outcome='recovered_interrupted_apply' restored_version='$preVersion'"
+        (if (restorable) s"outcome='recovered_interrupted_apply' restored_version='$preVersion'"
+         else
+           s"outcome='interrupted_apply_unrestorable' journaled_version='$preVersion' kept_version='${meta.lastVersion}'")
     )
     recovered
   }
@@ -9910,8 +9965,14 @@ case class RefreshMaterializedViewCommand(
         meta.usesBackingDataTable && targetLog.isEmpty && !MvProjectionSource.isProjection(spark, sqlIdent(name))
       lazy val publicAggregateCascade: Boolean =
         !distinctPresence && propagation.requiresDmlInterception && meta.refreshType == RefreshTypeCode.AggregateGroup &&
-          meta.emitsCascadeViewDelta && meta.usesBackingDataTable && !filteredBackingCascade &&
-          downstreamSourceKeysForThisMv.nonEmpty
+          meta.emitsCascadeViewDelta && !filteredBackingCascade && downstreamSourceKeysForThisMv.nonEmpty
+      // A FULL OUTER JOIN view's native delta leaves out the null-extended rows that change because of
+      // the other side, though its affected-key replacement applies them.
+      lazy val fullOuterProjectionCascade: Boolean =
+        propagation.requiresDmlInterception && meta.refreshType == RefreshTypeCode.SimpleProjection &&
+          meta.emitsCascadeViewDelta && !filteredBackingCascade && downstreamSourceKeysForThisMv.nonEmpty &&
+          Try(originalAnalyzed.collectWithSubqueries { case join: Join if join.joinType == FullOuter => join })
+            .fold(_ => true, _.nonEmpty)
       lazy val appendPublicAggregate: Boolean =
         spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.appendPublicAggregate.enabled", false) &&
           publicAggregateCascade && preparedSourceAdvance.isEmpty && stateLag.isEmpty && layoutBatches.isEmpty &&
@@ -10382,7 +10443,9 @@ case class RefreshMaterializedViewCommand(
                 excludePublicationHaving =
                   publishesHaving(meta.refreshType, meta.properties.contains("_ivm_having_pred"))
               )
-              val bound        = OpenIvmCompiler.reattachBareInitialLoadSources(restored, compileRequest)
+              val bound = SparkRefreshRewriter.nativeStatistics(
+                OpenIvmCompiler.reattachBareInitialLoadSources(restored, compileRequest)
+              )
               val resultSchema = spark.sql(bound).schema
               val targetSchema = spark.read.format("delta").load(meta.location).schema
               if (
@@ -10394,7 +10457,9 @@ case class RefreshMaterializedViewCommand(
                 )
               bound
             case None if meta.refreshType != RefreshTypeCode.FullRefresh && initialLoad.nonEmpty =>
-              restoredInitialLoad.getOrElse(org.openivm.spark.compiler.LptsSparkDialect.translate(initialLoad))
+              SparkRefreshRewriter.nativeStatistics(
+                restoredInitialLoad.getOrElse(org.openivm.spark.compiler.LptsSparkDialect.translate(initialLoad))
+              )
             case None =>
               // UserFullQuery surface at REFRESH: path-bind the user body's pinned
               // reads to their verified Delta paths so the recompute reads the frozen
@@ -10527,6 +10592,21 @@ case class RefreshMaterializedViewCommand(
               MvCommandHelper.fullRefreshReplaceWhereWriterLog(meta.location, fullRefreshSql)
             )
           )
+        // A recompute keeps the columns of a view's own table unless a backing table holds its rows, so a view whose
+        // table no longer has the columns the recompute writes refuses before the journal or any write below.
+        if (!meta.usesBackingDataTable)
+          DeltaInputRefresh
+            .changedColumns(
+              spark,
+              viewLabel,
+              meta,
+              DeltaTableVersion.requireSnapshot(spark, meta.location),
+              fullRefreshRows.schema.fields.toSeq.map(field => field.name -> Some(field.dataType))
+            )
+            .foreach { refusal =>
+              emitEnd("refresh_failed", meta.refreshTypeName, changeBatches.size)
+              throw refusal
+            }
         var stmtCounter     = 0
         var journalPath     = Option.empty[String]
         var rangeRebaseline = Option.empty[RangeAggregateState.Prepared]
@@ -10790,13 +10870,14 @@ case class RefreshMaterializedViewCommand(
                             val df = FixedDurationAdd(grouped)
                             if (df ne grouped) profile.appendStep("full_refresh_fixed_duration", "", 0L)
                             val writer = df.write.format("delta").mode("overwrite")
-                            val schemaChange = policyChange.nonEmpty &&
+                            // Only a backing table changes its columns. A view's own table holds the ones written
+                            // here, by name as Spark resolves them, which the check before the journal proved.
+                            val schemaChange = policyChange.nonEmpty && meta.usesBackingDataTable &&
                               !DataType.equalsIgnoreNullability(
                                 df.schema,
                                 spark.read.format("delta").load(meta.location).schema
                               )
                             if (schemaChange) {
-                              require(meta.usesBackingDataTable, s"Cannot change the public Delta schema of $viewLabel")
                               val target = DeltaLog.forTable(spark, new Path(meta.location)).update().metadata
                               require(
                                 target.partitionColumns.isEmpty && meta.clusterColumns.isEmpty &&
@@ -12338,7 +12419,7 @@ case class RefreshMaterializedViewCommand(
         materializedWindowAffectedView = None
       }
 
-      CommandLocalState.withDmlBypass {
+      val recomputed = CommandLocalState.withDmlBypassOrRecompute(executeFull("decimal_sum_overflow")) {
         try {
           // Register a delta temp view for every source table.  Tables that have
           // pending staging deltas get a real view; tables with no pending deltas
@@ -12597,11 +12678,14 @@ case class RefreshMaterializedViewCommand(
               )
             else None
 
-          // Native grouped-aggregate deltas are additive maintenance state, not
-          // old/new public rows. A logical projection boundary needs actual row
-          // changes from the backing table, just as CDF consumers receive.
-          val publicAggregateVersionBeforeRefresh: Option[Long] =
-            if (publicAggregateCascade) Some(refreshStartHeads.latest(meta.location))
+          // Some native deltas are not the view's old and new rows. A grouped
+          // aggregate's is additive maintenance state (an unbacked COUNT(*) view's
+          // holds count increments), and a FULL OUTER JOIN view's omits null-extended
+          // rows that change because of the other side. Their consumers need the
+          // actual row changes of the view's table, backed or not, just as CDF
+          // consumers receive.
+          val publicRowsVersionBeforeRefresh: Option[Long] =
+            if (publicAggregateCascade || fullOuterProjectionCascade) Some(refreshStartHeads.latest(meta.location))
             else None
           // A consumer of a filtered or limited public view sees only the rows the wrapper keeps, so
           // it needs the public diff instead of the backing table's maintenance delta.
@@ -12859,12 +12943,27 @@ case class RefreshMaterializedViewCommand(
           // not only the NaN and infinite ones. Each such refresh rereads those groups' rows.
           val floatingRepair        = rewrittenPruned.statements.map(SparkRefreshRewriter.repairChangedFloatingGroups)
           val floatingRepairApplied = floatingRepair.exists(_.isDefined)
-          val rewrittenLiteral =
+          val rewrittenRepaired =
             if (!floatingRepairApplied) rewrittenPruned
             else
               rewrittenPruned.copy(statements = rewrittenPruned.statements.zip(floatingRepair).map {
                 case (statement, repair) => repair.getOrElse(statement)
               })
+          // A DECIMAL sum that overflows, or that an earlier overflow left unknown, fails its write instead of
+          // storing a wrong sum. The failure below recomputes the view, or refuses under INCREMENTAL STRICT.
+          val rewrittenLiteral =
+            DecimalSumOverflow
+              .guard(
+                spark.sessionState.sqlParser,
+                rewrittenRepaired.statements,
+                mergeTargetId,
+                meta.location,
+                spark.table(sqlIdent(mergeTargetId)).schema
+              )
+              .fold(rewrittenRepaired) { guarded =>
+                profile.appendStep("decimal_sum_guard", s"sums=${guarded.sums.size}", 0L)
+                rewrittenRepaired.copy(statements = guarded.statements)
+              }
           lazy val groupedWindowRefresh =
             if (
               FeatureGate.groupedWindowStateEnabled(spark) && meta.refreshType == RefreshTypeCode.WindowPartition &&
@@ -13873,6 +13972,21 @@ case class RefreshMaterializedViewCommand(
               }
             } else if (leadingProjectionDelta.isDefined) {
               projectionOutput = projectionTarget
+              // The bag INSERT writes its columns by position. A view whose own table no longer holds exactly those
+              // columns, as ALTER TABLE ... ADD COLUMNS leaves it, refuses before any statement here writes.
+              rewritten.statements.tail.view
+                .flatMap(SparkRefreshRewriter.simpleProjectionInsertColumns(_, mergeTargetId).toList)
+                .headOption
+                .flatMap { columns =>
+                  DeltaInputRefresh.changedColumns(
+                    spark,
+                    viewLabel,
+                    meta,
+                    refreshStartHeads.head(meta.location),
+                    columns.map(_ -> None)
+                  )
+                }
+                .foreach(refusal => throw refusal)
               // ── Scratch-CTAS fuse fast path ────────────────────────────────────
               //
               // openivm emits stmt[0] as `CREATE OR REPLACE TABLE delta.\`<path>\`
@@ -14475,6 +14589,14 @@ case class RefreshMaterializedViewCommand(
                 (meta.refreshType == RefreshTypeCode.AggregateGroup ||
                   meta.refreshType == RefreshTypeCode.AggregateHaving) &&
                   preparedSourceAdvance.isEmpty && signedGroupApply.isEmpty
+              // A group recompute's program deletes its affected groups and inserts their recomputed rows the
+              // same way, in a delete and an INSERT that the keyed replacement below publishes as one MERGE.
+              val fuseGroupRecomputeWrites =
+                meta.refreshType == RefreshTypeCode.GroupRecompute && signedGroupApply.isEmpty
+              // A scalar aggregate publishes its one row in two writes: MIN or MAX recompute it with a delete and an
+              // INSERT, and AVG derives the average from its running sums in a second UPDATE (#338). A reader between
+              // the commits sees the view empty, or new sums and counts beside the old average.
+              val fuseScalarWrites = meta.refreshType == RefreshTypeCode.SimpleAggregate
               // A projection's snapshot program, such as a FULL OUTER JOIN of a view with a table, deletes the rows
               // that changed and inserts their recomputed rows the same way.
               val fuseProjectionWrites =
@@ -14496,27 +14618,24 @@ case class RefreshMaterializedViewCommand(
                     .toSeq
                     .headOption
                 } else None
-              var atomicAggregateApplied = Option.empty[Int]
+              var atomicAggregateApplied    = Option.empty[Int]
+              var scalarUpdatesFusedThrough = -1
+              // A count-monoid program's MERGE leaves each group it empties as a zero-count row, and the program's
+              // delete or the cleanup after it removes the row in a second commit. Readers between the two saw the
+              // row (#336). Under every policy and mode, the MERGE deletes those rows itself. A floating-point
+              // repair after the MERGE folds into it too, also on an insert-only batch, whose program has no cleanup.
               val atomicCountMerge =
-                if (
-                  strictCdf && meta.refreshType == RefreshTypeCode.AggregateGroup && !clocked && !insertOnlyAggregate &&
-                  meta.lastVersion >= 0L && cdfChangeBatches.nonEmpty && cdfChangeBatches.size == changeBatches.size &&
-                  cdfChangeBatches.forall(b => b.hasBaseline && meta.sourceTables.contains(b.baseTable)) &&
-                  cdfAppendAllowed && !filteredBackingCascade && wrapperResets.isEmpty &&
-                  !distinctPresence && !meta.queryHasJoin && meta.sourceTables.size == 1
-                )
-                  for {
-                    column <- countMonoidColumn(targetStageTypes.keySet, scopeQuery)
-                    if targetStageTypes(column) == LongType
-                    aliases <- additiveCountAliases(originalAnalyzed, column)
-                    merge <- EmptyGroupDelete.atomicMerge(
+                if (isCountMonoid(meta.refreshType) && !distinctPresence && signedGroupApply.isEmpty)
+                  EmptyGroupDelete
+                    .fold(
+                      spark.sessionState.sqlParser,
                       rewrittenSql,
-                      sqlIdent(mergeTargetId),
-                      viewDeltaPath,
-                      column,
-                      aliases
+                      mergeTargetId,
+                      countMonoidCleanup.filterNot(
+                        EmptyGroupDelete.programDeletesEmptyGroups(rewritten.statements, mergeTargetId.table, _)
+                      )
                     )
-                  } yield merge
+                    .filter(plan => plan.repair.isDefined || !insertOnlyAggregate)
                 else None
 
               val allowKeyedMaxBy = spark.sparkContext.getConf
@@ -15656,11 +15775,44 @@ case class RefreshMaterializedViewCommand(
                     rejection.foreach(r => profile.appendStep("atomic_group_apply_eligibility", s"rejected=$r", 0L))
                     rejection.isEmpty
                   }
-                  // A snapshot program deletes its affected groups or rows and then inserts their recomputed
-                  // rows, which may read the target only at a pinned version that delete does not change.
+                  // The INSERT after a fused delete must not read the target that delete changed.
+                  def readsNoTarget(insert: String): Boolean =
+                    Try(spark.sessionState.sqlParser.parsePlan(insert)).toOption.exists {
+                      case write: InsertIntoStatement =>
+                        readDeltaPaths(spark.sessionState.executePlan(write.query).analyzed)
+                          .exists(paths => !paths.contains(target))
+                      case _ => false
+                    }
+                  // A fold that absorbs a floating-point repair reads the recomputed groups before its MERGE writes
+                  // the target, so they must not read the target, and each must match at most one of its rows.
+                  // Otherwise the program runs as written.
+                  lazy val countMergeEligible = atomicCountMerge.filter(_.index == idx).forall { plan =>
+                    plan.repair.forall { repair =>
+                      val rejection = Try {
+                        val execution = spark.sql(repair.rows).queryExecution
+                        val current   = execution.optimizedPlan
+                        val resolver  = spark.sessionState.conf.resolver
+                        val keys      = repair.keys.flatMap(k => current.output.find(a => resolver(a.name, k)))
+                        if (
+                          keys.size != repair.keys.size || !keys.forall(a => CdfNetChangeGrouping.lossless(a.dataType))
+                        ) Some("group_key_schema")
+                        else if (!current.distinctKeys.exists(_.forall(key => keys.exists(_.semanticEquals(key)))))
+                          Some("group_key_not_unique")
+                        else if (readDeltaPaths(execution.analyzed).forall(_.contains(target)))
+                          Some("repair_reads_target")
+                        else None
+                      }.getOrElse(Some("repair_unanalyzed"))
+                      rejection.foreach(r => profile.appendStep("floating_repair_fold", s"rejected=$r", 0L))
+                      rejection.isEmpty
+                    }
+                  }
+                  // A snapshot program, or a group recompute, deletes its affected groups or rows and then inserts
+                  // their recomputed rows, which may read the target only at a pinned version that delete does not
+                  // change.
                   lazy val aggregateReplacement =
                     if (
-                      (fuseAggregateWrites || fuseProjectionWrites) && atomicApply.isEmpty &&
+                      (fuseAggregateWrites || fuseGroupRecomputeWrites || fuseProjectionWrites) &&
+                      atomicApply.isEmpty &&
                       !atomicAggregateApplied.contains(idx) &&
                       sql.trim.toUpperCase(java.util.Locale.ROOT).endsWith("WHEN MATCHED THEN DELETE")
                     )
@@ -15676,6 +15828,63 @@ case class RefreshMaterializedViewCommand(
                         }
                         .flatMap(keyedReplacement(sql, _))
                     else None
+                  lazy val scalarTargets          = Seq(sqlIdent(mergeTargetId), s"delta.${quoteCol(meta.location)}")
+                  lazy val scalarSchema           = spark.table(sqlIdent(mergeTargetId)).schema
+                  def isUpdate(statement: String) = "(?is)^UPDATE\\s".r.findPrefixOf(statement).isDefined
+                  // MIN or MAX: the scalar's recompute deletes its row, then inserts it from the sources.
+                  lazy val scalarReplacement =
+                    if (
+                      fuseScalarWrites && !atomicAggregateApplied.contains(idx) &&
+                      "(?is)^DELETE\\s+FROM\\s".r.findPrefixOf(sql).isDefined
+                    )
+                      rewritten.statements
+                        .lift(idx + 1)
+                        .map(SparkRefreshRewriter.stripExecutionMarker)
+                        .flatMap { insert =>
+                          SparkRefreshRewriter
+                            .fuseWholeReplacement(sql, insert, scalarTargets, scalarSchema.fieldNames.toSeq)
+                            .filter(fused => readsNoTarget(insert) && Try(spark.sql(fused.source)).isSuccess)
+                        }
+                    else None
+                  // AVG: the scalar adds its changes to running sums, then derives the average in another UPDATE. Over
+                  // FLOAT or DOUBLE it also recomputes its row from the sources between the two.
+                  lazy val scalarUpdates =
+                    if (fuseScalarWrites && !atomicAggregateApplied.contains(idx) && isUpdate(sql)) {
+                      val run   = rewritten.statements.drop(idx).map(SparkRefreshRewriter.stripExecutionMarker)
+                      val types = scalarSchema.fields.map(f => f.name -> f.dataType).toSeq
+                      // A row of the target's columns that is not the target. Each SET list must read the target
+                      // only through such a row: one MERGE source reads the target before every UPDATE changes it.
+                      val row = scalarSchema.fields
+                        .map(f => s"CAST(NULL AS ${f.dataType.sql}) AS ${quoteCol(f.name)}")
+                        .mkString(", ")
+                      SparkRefreshRewriter
+                        .fuseUpdates(
+                          spark.sessionState.sqlParser,
+                          run,
+                          scalarTargets,
+                          types,
+                          spark.sessionState.conf.resolver
+                        )
+                        .filter { fused =>
+                          Try {
+                            fused.projections.forall { projection =>
+                              val probe = spark.sql(s"SELECT $projection FROM (SELECT $row) __openivm_row")
+                              readDeltaPaths(probe.queryExecution.analyzed).exists(paths => !paths.contains(target))
+                            } &&
+                            // A repair recomputes the row from the sources alone, as one row at most.
+                            fused.repairs.forall { rows =>
+                              val execution = spark.sql(rows).queryExecution
+                              readDeltaPaths(execution.analyzed).exists(paths => !paths.contains(target)) &&
+                              execution.optimizedPlan.maxRows.exists(_ <= 1)
+                            } &&
+                            // An UPDATE casts each value to its column's type before the next UPDATE reads it.
+                            fused.levels.forall(
+                              spark.sql(_).schema.fields.map(f => f.name -> f.dataType).toSeq == types
+                            )
+                          }.getOrElse(false)
+                        }
+                        .map(fused => fused.sql -> fused.statements)
+                    } else None
 
                   if (cdfAppendWinners.exists(_.deleteIdxs.contains(idx))) {
                     // Deferred: the stored winners are read before any target write, and a
@@ -15719,6 +15928,8 @@ case class RefreshMaterializedViewCommand(
                     logSkippedStmt(idx, "terminal_union_insert_skipped")
                   } else if (atomicAggregateApplied.contains(idx)) {
                     logSkippedStmt(idx, "atomic_group_recompute_upsert_skipped")
+                  } else if (idx <= scalarUpdatesFusedThrough) {
+                    logSkippedStmt(idx, "scalar_update_fused")
                   } else if (signedGroupApply.exists(_.writeIndex == idx)) {
                     val plan = signedGroupApply.get
                     withPlanTimeBroadcastDisabled {
@@ -15733,7 +15944,7 @@ case class RefreshMaterializedViewCommand(
                     if (diagnosticsEnabled) logViewDeltaDiagnostics(spark, name, viewDeltaPath, idx + 2)
                     // The staged old/new rows are the exact signed replacement.
                     // The count cleanup below can invalidate this if it deletes additional rows.
-                    exactStagedPublicCascade = publicAggregateVersionBeforeRefresh.nonEmpty &&
+                    exactStagedPublicCascade = publicRowsVersionBeforeRefresh.nonEmpty &&
                       spark.sparkContext.getConf
                         .getBoolean("spark.openivm.refresh.reuseSignedGroupCascade.enabled", false)
                     profile.appendStep("signed_group_apply", "", 0L)
@@ -15744,23 +15955,46 @@ case class RefreshMaterializedViewCommand(
                   } else if (signedGroupApply.exists(_.writeIndex + 2 == idx)) {
                     // The signed stage was written before the target MERGE.
                     ()
-                  } else if (atomicCountMerge.exists(_._1 == idx)) {
-                    val (_, merge, keys) = atomicCountMerge.get
-                    val schema           = spark.table(sqlIdent(mergeTargetId)).schema
-                    val resolver         = spark.sessionState.conf.resolver
+                  } else if (atomicCountMerge.exists(_.index == idx) && countMergeEligible) {
+                    val plan     = atomicCountMerge.get
+                    val schema   = spark.table(sqlIdent(mergeTargetId)).schema
+                    val resolver = spark.sessionState.conf.resolver
+                    // Only a target that already holds a row the cleanup removes needs the arm that joins every
+                    // unmatched target row.
+                    val stale = executeSqlRowsAt(plan.staleRows, idx).nonEmpty
                     // With deletion vectors Delta re-tests the null-safe ON condition on null-padded
                     // outer rows. A group whose keys are all NULL and that only one side holds can then
                     // appear matched, and Delta 4.2 fails the MERGE when none of its clauses applies.
+                    // Only a batch that changes such a group, or removes stale rows, rewrites the touched files.
                     val copyOnWrite =
-                      if (keys.forall(key => schema.find(f => resolver(f.name, key)).forall(_.nullable)))
-                        Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
+                      if (
+                        plan.keys.forall(key => schema.find(f => resolver(f.name, key)).forall(_.nullable)) &&
+                        (stale || executeSqlRowsAt(plan.nullGroup, idx).nonEmpty)
+                      ) Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
                       else Map.empty[String, String]
                     withPlanTimeBroadcastDisabled {
-                      withSessionConf(spark, copyOnWrite) { executeSqlAt(merge, idx) }
+                      withSessionConf(spark, copyOnWrite) {
+                        executeSqlAt(
+                          if (stale) plan.stale else plan.merge,
+                          idx,
+                          sourceIndex = Some(idx),
+                          sourceDispatchRule =
+                            if (plan.repair.isDefined) "floating-repair-fold@1" else "empty-group-fold@1"
+                        )
+                      }
                     }
                     appliedCountCleanup = true
-                  } else if (appliedCountCleanup && atomicCountMerge.exists(_._1 + 1 == idx)) {
+                    profile.appendStep(
+                      if (plan.repair.isDefined) "floating_repair_fold" else "empty_group_fold",
+                      s"stale=$stale;copy_on_write=${copyOnWrite.nonEmpty}",
+                      0L
+                    )
+                  } else if (appliedCountCleanup && atomicCountMerge.exists(_.deletes.contains(idx))) {
                     logSkippedStmt(idx, "empty_group_delete_folded")
+                  } else if (
+                    appliedCountCleanup && atomicCountMerge.exists(_.repair.exists(_.statements.contains(idx)))
+                  ) {
+                    logSkippedStmt(idx, "floating_repair_folded")
                   } else if (atomicApply.isDefined) {
                     val plan     = atomicApply.get
                     val schema   = spark.table(sqlIdent(mergeTargetId)).schema
@@ -15795,6 +16029,21 @@ case class RefreshMaterializedViewCommand(
                     }
                   ) {
                     atomicAggregateApplied = Some(idx + 1)
+                  } else if (scalarReplacement.isDefined) {
+                    withPlanTimeBroadcastDisabled {
+                      withSessionConf(spark, smallTargetWriteConf(spark, meta.location, "merge")) {
+                        executeSqlAt(scalarReplacement.get.sql, idx, sourceDispatchRule = "whole-replacement@1")
+                      }
+                    }
+                    atomicAggregateApplied = Some(idx + 1)
+                  } else if (scalarUpdates.isDefined) {
+                    val (merge, statements) = scalarUpdates.get
+                    withPlanTimeBroadcastDisabled {
+                      withSessionConf(spark, smallTargetWriteConf(spark, meta.location, "merge")) {
+                        executeSqlAt(merge, idx, sourceDispatchRule = "update-replacement@1")
+                      }
+                    }
+                    scalarUpdatesFusedThrough = idx + statements - 1
                   } else if (keyedMaxBy.exists(_.currentIndex == idx)) {
                     val plan = keyedMaxBy.get
                     sourceSnapshotTempViews ++= Seq(plan.currentName, plan.affectedName)
@@ -16205,8 +16454,9 @@ case class RefreshMaterializedViewCommand(
             }
 
             // For count-monoid refresh types, the openivm-emitted MERGE leaves
-            // zero-count rows behind when a group retracts to 0. Clean them up
-            // so the user-visible MV reflects the live aggregate. The column
+            // zero-count rows behind when a group retracts to 0. Unless the MERGE
+            // already deleted them, clean them up so the user-visible MV reflects
+            // the live aggregate. The column
             // used as the bookkeeping count is either openivm_count_star
             // (added by openivm when the user query has no COUNT(*)) or the
             // definition's first unfiltered COUNT(*) alias.
@@ -16347,10 +16597,10 @@ case class RefreshMaterializedViewCommand(
             // Only matters for the intercept mode: under CDF the downstream MV
             // discovers our update via the MV data table's own change feed, so
             // there is no need to write an MV_VIEW_DELTA staging row.
-            if (exactStagedPublicCascade && publicAggregateVersionBeforeRefresh.nonEmpty)
+            if (exactStagedPublicCascade && publicRowsVersionBeforeRefresh.nonEmpty)
               profile.appendStep("public_signed_stage_reused", "", 0L)
             val publicProjectionCascadeVersion =
-              publicAggregateVersionBeforeRefresh.filterNot(_ => exactStagedPublicCascade)
+              publicRowsVersionBeforeRefresh.filterNot(_ => exactStagedPublicCascade)
             if (
               propagation.requiresDmlInterception &&
               meta.emitsCascadeViewDelta &&
@@ -16437,7 +16687,7 @@ case class RefreshMaterializedViewCommand(
                       val signedRows = RefreshPolicyTransition.signedRows(oldRows, spark.table(sqlIdent(name)))
                       writeDeltaStage(signedRows, viewDeltaPath, overwriteSchema = true)
                     }
-                  } else if (publicAggregateVersionBeforeRefresh.nonEmpty) {
+                  } else if (publicRowsVersionBeforeRefresh.nonEmpty) {
                     val endVersion = DeltaTableVersion.requireLatest(spark, meta.location)
                     val source     = metaName(name)
                     val deltaView  = StagingDeltaView.deltaViewName(source)
@@ -16503,6 +16753,26 @@ case class RefreshMaterializedViewCommand(
               if (!preserveViewDeltaOnFailure) deletePathIfExists(viewDeltaPath)
               emitEnd("incremental_failed", meta.refreshTypeName, changeBatches.size)
               throw refused
+            // So does a target this refresh refused to write before writing it.
+            case refused: DeltaInputRefresh.UnprovenTarget =>
+              discardViewDelta(refused)
+              emitEnd("incremental_failed", meta.refreshTypeName, changeBatches.size)
+              throw refused
+            // A DECIMAL sum overflowed, or an earlier overflow left a stored sum unknown, before the program wrote
+            // the view, which is still at the version the refresh started from: recompute it from its query, which
+            // keeps it exact, or refuse under INCREMENTAL STRICT.
+            case overflow: Throwable
+                if DecimalSumOverflow.raised(overflow) && preparedSourceAdvance.isEmpty &&
+                  refreshPinnedIdentities.isEmpty &&
+                  Try(DeltaTableVersion.requireLatest(spark, meta.location) == preApplyVersion)
+                    .getOrElse(false) =>
+              discardViewDelta(overflow)
+              profile.appendStep("decimal_sum_overflow", s"policy=${meta.refreshPolicy}", 0L)
+              if (meta.refreshPolicy == RefreshPolicy.IncrementalStrict && !initializingPolicy) {
+                emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
+                throw DecimalSumOverflow.refusal(sqlIdent(name), overflow)
+              }
+              throw new DecimalSumOverflow.Recompute(overflow)
             case t: Throwable =>
               // An unrecorded partial view-delta goes now; the orphan sweep is the long-tail safety net.
               discardViewDelta(t)
@@ -16625,7 +16895,7 @@ case class RefreshMaterializedViewCommand(
         }
       }
 
-      Seq.empty
+      recomputed.getOrElse(Seq.empty)
     } catch {
       case t: OpenIvmTelemetryExportException =>
         throw t
@@ -18646,32 +18916,6 @@ case class RefreshMaterializedViewCommand(
     refreshType == RefreshTypeCode.AggregateGroup ||
       refreshType == RefreshTypeCode.AggregateHaving ||
       refreshType == RefreshTypeCode.DistinctIncremental
-
-  private def additiveCountAliases(plan: LogicalPlan, cardinality: String): Option[Set[String]] = {
-    import org.apache.spark.sql.catalyst.expressions.Literal
-    import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Count, Sum}
-    plan match {
-      case group: Aggregate if group.groupingExpressions.nonEmpty && cardinality != "openivm_distinct_count" =>
-        val additive = group.aggregateExpressions.forall {
-          case Alias(AggregateExpression(_: Count | _: Sum, Complete, false, None, _), _) => true
-          case a: Alias => group.groupingExpressions.exists(_.semanticEquals(a.child))
-          case key      => group.groupingExpressions.exists(_.semanticEquals(key))
-        }
-        if (!additive || !group.aggregateExpressions.exists(_.exists(_.isInstanceOf[AggregateExpression]))) return None
-        val counts = group.aggregateExpressions.collect {
-          case Alias(AggregateExpression(c: Count, Complete, false, None, _), name) => name -> c
-        }.toMap
-        // COUNT(expr) can be zero in a live group. Only a hidden count or an unfiltered
-        // count of a non-null literal measures the number of input rows.
-        val hidden = cardinality == "openivm_count_star" && !group.output.exists(_.name.equalsIgnoreCase(cardinality))
-        val explicit = counts.get(cardinality).exists {
-          case Count(Seq(l: Literal)) => l.value != null
-          case _                      => false
-        }
-        if (hidden || explicit) Some(counts.keySet) else None
-      case _ => None
-    }
-  }
 
   /** SUM and AVG over FLOAT or DOUBLE add values in an order the definition does not fix. */
   private def floatingSums(plan: LogicalPlan): Boolean =

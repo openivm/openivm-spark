@@ -33,14 +33,20 @@ object RefreshTypeCode {
     *
     * Enabled for:
     *   - **AGGREGATE_GROUP / AGGREGATE_HAVING** (with
-    *     `force_view_delta_cascade=true`): openivm adds the per-key
-    *     retract+add companions in `refresh_sql.cpp` so the view-delta carries
-    *     SIGNED multiset semantics. Downstream COUNT(*)/DISTINCT cascade works.
+    *     `force_view_delta_cascade=true`): openivm's view-delta holds additive
+    *     per-group state, such as COUNT(*) increments, plus retract companions,
+    *     not the view's old and new rows. An intercept refresh with consumers
+    *     therefore publishes the exact row changes of the view's table between
+    *     its pre- and post-refresh versions instead; CDF consumers read the
+    *     table's change feed.
     *   - **SIMPLE_PROJECTION**: openivm's `GenerateRefreshSQL` always
     *     prepends a `delta_query` block that INSERTs into
     *     `openivm_delta_<view>`. The Spark side rewrites this into a CTAS
     *     into the per-refresh view-delta path. Downstream SIMPLE_PROJECTION
-    *     / AGGREGATE_GROUP cascade picks up the +1/-1 rows directly.
+    *     / AGGREGATE_GROUP cascade picks up the +1/-1 rows directly, except
+    *     over a FULL OUTER JOIN: its view-delta leaves out null-extended rows
+    *     that change because of the other side, so an intercept refresh with
+    *     consumers publishes the exact row changes of the view's table.
     *   - **WINDOW_PARTITION / GROUP_RECOMPUTE** (with
     *     `force_view_delta_cascade=true`, which is what openivm-spark always
     *     sets in its CompileFacts payload): openivm

@@ -80,14 +80,22 @@ rows: `AUTO` and `INCREMENTAL` recompute the view with reason
 `INCREMENTAL STRICT` refuses with that reason, without writing, and names the
 in-place recovery: `ALTER MATERIALIZED VIEW ... SET REFRESH POLICY FULL`, then
 `ALTER MATERIALIZED VIEW ... SET REFRESH POLICY INCREMENTAL STRICT`. A remaining
-commit that changes the table's rows is still `state_lag`.
+commit that changes the table's rows is still `state_lag`. That includes the
+commits of the view's own refresh that stopped before publishing them, once log
+cleanup removed the recorded version (a checkpoint of one of those commits can
+run it) or `VACUUM` deleted files it holds: no `RESTORE` can return to that
+version, so `AUTO` recomputes the view and `INCREMENTAL STRICT` refuses and
+names the same recovery.
 
 A refresh also reads the view's rows from when it started after it writes newer
 versions: the old side of the signed change set a downstream view consumes, and
 the pre-refresh pins in its own program. A version the refresh recorded as the
 latest of the view's table is read from that snapshot directly, not through
 time travel, so these reads keep working once the view's last commit is older
-than that retention, with or without maintenance. The refresh first checks that
+than that retention, with or without maintenance. When the log files of that
+snapshot are older than the table's `delta.logRetentionDuration`, a checkpoint
+of the refresh's own commit lets log cleanup delete them, so the refresh lists
+the snapshot's files before it writes. The refresh also checks that
 every file later commits retired from that version still exists. If VACUUM
 removed one, the refresh fails with `RefreshStartUnavailableException`.
 Refreshing again under `REFRESH POLICY AUTO` rebuilds the view if the failed
@@ -133,8 +141,29 @@ proven maintenance follow it. `AUTO` recomputes the view once and later
 refreshes stay incremental. `INCREMENTAL STRICT` refuses with `state_lag`,
 names the first unproven version and its change, and names the in-place
 rebuild: `ALTER MATERIALIZED VIEW ... SET REFRESH POLICY FULL`, then
-`SET REFRESH POLICY INCREMENTAL STRICT`. Other changes to the table's contract
-still fail before the refresh writes.
+`SET REFRESH POLICY INCREMENTAL STRICT`. A change of the table's columns, such
+as one that `ALTER TABLE ... ADD COLUMNS` added, fails under every policy
+before the refresh writes, with `target_contract_changed`: a refresh writes
+only the columns its definition produces. The error names the version and its
+change, and the recovery: `RESTORE TABLE` back to the version the view
+recorded, which keeps it incremental, or `DROP MATERIALIZED VIEW` and
+`CREATE`. It names `RESTORE` only while Delta still holds that version with
+every file it re-adds, the table's column-mapping mode and a protocol the view
+accepts, and no other view or streaming table reads the view: `VACUUM` deletes
+the files a later `OPTIMIZE` retired, `RESTORE` never downgrades a protocol,
+cannot undo column mapping such as `delta.columnMapping.mode` set to `name`,
+and leaves readers unable to read the view's change feed across the change.
+For a view with readers it names `DROP MATERIALIZED VIEW`, which also drops
+them, and `CREATE`. A `CREATE OR REPLACE` that restates the definition also
+rebuilds a view without readers; one with readers refuses before it writes and
+names the same recovery. For a view without a backing table,
+`SET REFRESH POLICY FULL`
+refuses the same way before it changes anything; a view with one rebuilds its
+backing table. A refresh also compares the table's columns with the ones it
+writes, by name as Spark resolves them, so a view whose recorded version
+already includes such a change refuses too and names `DROP MATERIALIZED VIEW`
+and `CREATE`. Other changes to the table's contract still fail before the
+refresh writes.
 
 An ahead cursor alone cannot certify a newer input version. A quiet
 promotion must prove that the intervening source history preserved the

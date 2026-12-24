@@ -891,6 +891,14 @@ wrapper, edge or independent inventory cannot be proved, recover the original
 evidence instead. Never manufacture markers or use this procedure to repair
 a lost witness or an interrupted synchronized CREATE.
 
+### Changing a streaming table's target columns
+
+A column added to a streaming table's target outside its stream, for example
+with `ALTER TABLE ... ADD COLUMNS`, or one whose type changed, stops it.
+Declaring it again reports that the target's schema drifted from its stored
+definition, names those columns and the recovery: `DROP STREAMING TABLE` and
+`CREATE` it again, which rebuilds it from its sources.
+
 ### Restoring a streaming table's target
 
 Do not use `RESTORE TABLE` on a streaming table, by name or by Delta path, to

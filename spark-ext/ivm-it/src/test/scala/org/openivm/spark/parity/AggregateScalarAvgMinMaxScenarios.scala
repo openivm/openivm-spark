@@ -433,17 +433,16 @@ abstract class AggregateScalarAvgMinMaxScenarios extends IvmParitySpecBase("aggr
           case _                  => false
         }
         hasAffectedGroups shouldBe true
+        // The affected groups' delete and their scoped insert publish one MERGE (#331).
         statements.exists(s =>
-          s.startsWith("MERGE INTO ") && s.contains(
-            s" USING $affected AS D ON D.GRP <=> V.GRP WHEN MATCHED THEN DELETE"
-          )
-        ) shouldBe true
-        statements.exists(s =>
-          s.startsWith("INSERT INTO DELTA.") &&
+          s.startsWith("MERGE INTO ") &&
+            s.contains(s"FROM (SELECT * FROM $affected) __OPENIVM_DELETE_ROWS") &&
+            s.contains("ON D.__OPENIVM_APPLY_DELETE AND (D.__OPENIVM_DELETE_KEY_0 <=> V.GRP)") &&
             s.contains(
               s"WHERE EXISTS ( SELECT 1 FROM $affected AS OPENIVM_AFF WHERE OPENIVM_AFF.GRP <=> OPENIVM_TGT.GRP"
             )
         ) shouldBe true
+        statements.exists(_.startsWith("INSERT INTO DELTA.")) shouldBe false
       }
     }
   }

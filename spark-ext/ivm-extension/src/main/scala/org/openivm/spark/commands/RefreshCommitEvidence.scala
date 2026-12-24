@@ -213,12 +213,9 @@ private[commands] object RefreshCommitEvidence {
       }
       if (commits.map(_._1) != (first to head.version) || tagged.size != commits.size || chained.isEmpty) None
       else {
-        val base       = log.getSnapshotAt(meta.lastVersion)
-        val (added, _) = difference(base, head)
-        val conf       = spark.sessionState.newHadoopConf()
-        val available =
-          added.forall(file => required(log.dataPath, file).forall(path => path.getFileSystem(conf).exists(path)))
-        if (base.version == meta.lastVersion && base.metadata.id == head.metadata.id && available) Some(base)
+        val base = log.getSnapshotAt(meta.lastVersion)
+        if (base.version == meta.lastVersion && base.metadata.id == head.metadata.id && restorable(spark, base, head))
+          Some(base)
         else None
       }
     }.toOption.flatten
@@ -239,6 +236,16 @@ private[commands] object RefreshCommitEvidence {
           .commitLarge(spark, actions, None, DeltaOperations.Restore(Some(base.version), None), Map.empty, Map.empty)
           ._1
       }
+    }
+  }
+
+  /** Whether every file, and deletion vector, that restoring `base` over `head` re-adds still exists. VACUUM can
+    * delete them once `head` no longer holds them.
+    */
+  private[commands] def restorable(spark: SparkSession, base: Snapshot, head: Snapshot): Boolean = {
+    val conf = spark.sessionState.newHadoopConf()
+    difference(base, head)._1.forall { file =>
+      required(head.deltaLog.dataPath, file).forall(path => path.getFileSystem(conf).exists(path))
     }
   }
 
