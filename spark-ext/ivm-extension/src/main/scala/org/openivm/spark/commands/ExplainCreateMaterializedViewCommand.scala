@@ -5,7 +5,7 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference}
 import org.apache.spark.sql.execution.command.LeafRunnableCommand
 import org.apache.spark.sql.types._
-import org.openivm.spark.common.{FeatureGate, LakehouseRoots, RefreshTypeCode}
+import org.openivm.spark.common.{DeltaSourcePolicy, FeatureGate, LakehouseRoots, RefreshTypeCode}
 
 import java.util.UUID
 
@@ -26,7 +26,8 @@ import java.util.UUID
 case class ExplainCreateMaterializedViewCommand(
     name: TableIdentifier,
     queryText: String,
-    clusterColumns: Seq[String] = Seq.empty
+    clusterColumns: Seq[String] = Seq.empty,
+    sourceOptions: Seq[DeltaSourcePolicy.Declaration] = Nil
 ) extends LeafRunnableCommand {
 
   override val output: Seq[Attribute] = Seq(
@@ -75,7 +76,8 @@ case class ExplainCreateMaterializedViewCommand(
               spark,
               name,
               queryText,
-              FeatureGate.createDefaultRefreshPolicy(spark)
+              FeatureGate.createDefaultRefreshPolicy(spark),
+              sourceOptions
             )},""" +
           classification.upstreamSnapshotTrigger.fold("")(detail =>
             s""""upstream_snapshot_trigger":${ExplainCreateMaterializedViewCommand.jsonStr(detail)},"""

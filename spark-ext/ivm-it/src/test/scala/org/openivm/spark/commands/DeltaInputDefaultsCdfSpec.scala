@@ -65,6 +65,36 @@ class DeltaInputDefaultsCdfSpec extends IvmParitySpecBase("delta-input-defaults"
     assertMvCorrect("did_events_mv", "SELECT * FROM VALUES (1, 10), (2, 20), (3, 30) AS t(id, v)")
     assertMvCorrect("did_seed_mv", "SELECT k, label FROM did_seed")
     assertMvCorrect("did_rates_mv", "SELECT id, v FROM did_ref.did_rates")
+
+    // A definition that reads a listed table more than once declares its options at every occurrence.
+    table("did_src.did_pulls", "id INT, part INT, stamp INT", Cdf)("(1, 1, 1), (2, 1, 1), (3, 0, 9)")
+    val latest =
+      """WITH p AS (SELECT MAX(part) AS part FROM did_src.did_pulls),
+        | s AS (SELECT a.part, MAX(a.stamp) AS stamp FROM did_src.did_pulls a JOIN p ON a.part = p.part GROUP BY a.part)
+        | SELECT DISTINCT t.id, t.part, t.stamp FROM did_src.did_pulls t JOIN s ON t.part = s.part AND t.stamp = s.stamp
+        | WHERE t.id > 0""".stripMargin
+    withConf(Listed -> "did_src") {
+      sql(s"CREATE MATERIALIZED VIEW did_pulls_mv REFRESH POLICY INCREMENTAL STRICT AS $latest")
+    }
+    inputs("did_pulls_mv") shouldBe Map("did_pulls" -> ("cdf" -> true))
+    spark.sql("INSERT INTO did_src.did_pulls VALUES (4, 1, 2), (5, 1, 2)")
+    refreshMv("did_pulls_mv")
+    assertMvCorrect("did_pulls_mv", latest)
+
+    // Every occurrence of an input agrees: an exact annotation on each read overrides the list, and a
+    // definition that annotates only some reads is refused.
+    val exact = latest.replace("FROM did_src.did_pulls", "FROM did_src.did_pulls WITH ('skipChangeCommits'='false')")
+    val mixed = latest.replace("did_src.did_pulls t", "did_src.did_pulls WITH ('skipChangeCommits'='false') t")
+    withConf(Listed -> "did_src") {
+      sql(s"CREATE MATERIALIZED VIEW did_pulls_exact_mv REFRESH POLICY INCREMENTAL STRICT AS $exact")
+      messages(intercept[Exception](sql(s"CREATE MATERIALIZED VIEW did_pulls_mixed_mv AS $mixed"))) should
+        include("did_src.did_pulls")
+    }
+    inputs("did_pulls_exact_mv") shouldBe Map("did_pulls" -> ("cdf" -> false))
+    MvCatalog.lookup(spark, TableIdentifier("did_pulls_mixed_mv")) shouldBe None
+    spark.sql("UPDATE did_src.did_pulls SET id = 40 WHERE id = 4")
+    refreshMv("did_pulls_exact_mv")
+    assertMvCorrect("did_pulls_exact_mv", latest)
   }
 
   it("matches the listed databases against each Delta table a stored view reads") {
@@ -255,6 +285,16 @@ class DeltaInputDefaultsCdfSpec extends IvmParitySpecBase("delta-input-defaults"
       "did_far_events" -> (("cdf", false, "session")),
       "did_near_seed"  -> (("cdf", false, "session"))
     )
+    val written = new ObjectMapper()
+      .readTree(
+        sql(
+          "EXPLAIN CREATE MATERIALIZED VIEW did_written_mv AS SELECT k, label FROM did_near_seed " +
+            "WITH ('changeFeedMode'='log', 'skipChangeCommits'='true')"
+        ).head().getString(0)
+      )
+      .get("delta_inputs")
+    written.get("relation_local").asBoolean() shouldBe true
+    entries(written) shouldBe Map("did_near_seed" -> (("log", true, "sql")))
   }
 
   it("leaves streaming tables as they were") {

@@ -59,10 +59,12 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
   ): AnyRef = {
     val create = ctx.createMaterializedView()
     rejectDryRunPolicy(create)
+    val (queryText, sourceOptions) = StreamingQuerySql.batch(extractQueryBody(create.queryBody()), delegate)
     ExplainCreateMaterializedViewCommand(
       toTableIdentifier(create.multipartIdentifier()),
-      extractQueryBody(create.queryBody()),
-      clusterColumns(create)
+      queryText,
+      clusterColumns(create),
+      sourceOptions
     )
   }
 

@@ -455,10 +455,13 @@ private[commands] object DeltaInputs {
               ClockedCdf.prepare(spark, sql, expanded(query), inputs.map(_._1), sourceLocal = true)
             ).toOption.flatten.nonEmpty
         if (!declared || (recorded.isEmpty && !servable)) Nil
-        else
-          unmanaged.map { case (_, id, _, _, inputPolicy) =>
-            Declaration(id.catalog.toSeq ++ id.database.toSeq :+ id.table, inputPolicy)
+        else {
+          // Written options annotate each occurrence of an input, so the defaults declare one per occurrence too.
+          val counts = leaves.map { case (name, uses) => name -> uses.size }.toMap
+          unmanaged.flatMap { case (name, id, _, _, inputPolicy) =>
+            Seq.fill(counts(name))(Declaration(id.catalog.toSeq ++ id.database.toSeq :+ id.table, inputPolicy))
           }
+        }
       }
   }
 
