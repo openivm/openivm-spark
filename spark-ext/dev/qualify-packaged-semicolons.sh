@@ -93,7 +93,7 @@ for name in (
 assets = (out / "new-assets.txt").read_text().splitlines()
 assert assets, "No new embedded-native extraction directory observed"
 with zipfile.ZipFile(assembly) as jar:
-    for name in ("duckdb", "openivm.duckdb_extension"):
+    for name in ("duckdb", "openivm.duckdb_extension", "libstdc++.so.6"):
         expected = hashlib.sha256(jar.read(f"openivm-native/{name}")).hexdigest()
         for directory in assets:
             path = pathlib.Path(directory) / name
