@@ -49,10 +49,11 @@ final class StateSyncWriterException private[rocksdb] (
 ) extends IOException(s"[$errorClass] $detail SQLSTATE: $sqlState")
 
 object StateSyncWriterException {
-  val WriterConflict: String = "OPENIVM_STATE_SYNC_WRITER_CONFLICT"
-  val LeaseLost: String      = "OPENIVM_STATE_SYNC_WRITER_LEASE_LOST"
-  val StaleState: String     = "OPENIVM_STATE_SYNC_STALE_STATE"
-  val Unsupported: String    = "OPENIVM_STATE_SYNC_WRITER_LEASE_UNSUPPORTED"
+  val WriterConflict: String  = "OPENIVM_STATE_SYNC_WRITER_CONFLICT"
+  val LeaseLost: String       = "OPENIVM_STATE_SYNC_WRITER_LEASE_LOST"
+  val StaleState: String      = "OPENIVM_STATE_SYNC_STALE_STATE"
+  val StaleLocalState: String = "OPENIVM_STATE_SYNC_STALE_LOCAL_STATE"
+  val Unsupported: String     = "OPENIVM_STATE_SYNC_WRITER_LEASE_UNSUPPORTED"
 
   private val Restart = "Restart the application to restore the newest published state, then rerun the command."
 
@@ -110,6 +111,29 @@ object StateSyncWriterException {
         "exclusive write access. Use OneLake or ADLS Gen2 (abfss://), HDFS or a local path, or set " +
         "spark.openivm.stateSync.writerLease.enabled=false if only one application ever writes this root."
     )
+
+  /** Restore found local state it cannot reconcile with the root's newest generation; only a fresh restore can. */
+  private[rocksdb] def staleLocalState(
+      root: String,
+      local: String,
+      generation: Option[String],
+      cause: IOException
+  ): StateSyncWriterException = {
+    val refused = new StateSyncWriterException(
+      StaleLocalState,
+      "55000",
+      retryable = false,
+      root,
+      None,
+      s"The local OpenIVM state at $local does not match the newest state published to $root" +
+        generation.fold("")(name => s" (generation $name)") + ": another application published there after this " +
+        s"state was last synchronized, or this state is incomplete (${cause.getMessage}). Nothing was changed. " +
+        s"Delete $local, or set spark.openivm.statePath to an empty directory, then restart the application to " +
+        "restore the newest published state."
+    )
+    refused.initCause(cause)
+    refused
+  }
 }
 
 /** One application's writer lease on a state-sync root.

@@ -1878,30 +1878,36 @@ object OpenIvmStateSync {
           throw new java.io.IOException("openivm state-sync: incomplete local state for an MV dependency")
         // Edges precede the registration. Extra entries from an interrupted CREATE are
         // harmless, but every registered view must be reachable through every source.
-        (views.iterator ++ others.iterator).foreach { store =>
-          OpenIvmSnapshotArchive.checkInterrupted()
-          OpenIvmRocksDB.verifyLocalStore(
-            if (stores(store)) Some(proof.resolve(store)) else None,
-            local.toPath,
-            store,
-            generation,
-            hasBaseline,
-            recoverCopy(new File(local, store), proof)
-          ) { read =>
-            if (views(store))
-              RocksDbMvCatalogBackend.registration(read).foreach { case (name, sources) =>
-                sources.foreach { source =>
-                  val path = OpenIvmStatePaths.sourceDependencyDbPath(spark, source)
-                  required(path) = required.getOrElse(path, Set.empty[String]) + name
+        try {
+          (views.iterator ++ others.iterator).foreach { store =>
+            OpenIvmSnapshotArchive.checkInterrupted()
+            OpenIvmRocksDB.verifyLocalStore(
+              if (stores(store)) Some(proof.resolve(store)) else None,
+              local.toPath,
+              store,
+              generation,
+              hasBaseline,
+              recoverCopy(new File(local, store), proof)
+            ) { read =>
+              if (views(store))
+                RocksDbMvCatalogBackend.registration(read).foreach { case (name, sources) =>
+                  sources.foreach { source =>
+                    val path = OpenIvmStatePaths.sourceDependencyDbPath(spark, source)
+                    required(path) = required.getOrElse(path, Set.empty[String]) + name
+                  }
                 }
-              }
-            else
-              required.remove(new File(local, store).getPath).foreach { names =>
-                if (!names.forall(name => RocksDbMvCatalogBackend.hasDependent(read, name))) missingEdge()
-              }
+              else
+                required.remove(new File(local, store).getPath).foreach { names =>
+                  if (!names.forall(name => RocksDbMvCatalogBackend.hasDependent(read, name))) missingEdge()
+                }
+            }
           }
+          if (required.nonEmpty) missingEdge()
+        } catch {
+          // Only a fresh restore reconciles this local state with the root, so the refusal names that remedy.
+          case error: java.io.IOException if !error.isInstanceOf[java.io.InterruptedIOException] =>
+            throw StateSyncWriterException.staleLocalState(uri, local.getPath, generation, error)
         }
-        if (required.nonEmpty) missingEdge()
       } finally deleteStagedTree(proof.toFile)
     }
     OpenIvmStateBarrier.verifiedPublication(spark, generation)
