@@ -25,11 +25,13 @@ object OpenIvmRocksDBConf {
   /** Multi-process mode: when true, every catalog operation acquires a POSIX
     * file lock on `<dbPath>/openivm-jvm.lock`, opens RocksDB, performs the
     * operation, then closes RocksDB and releases the lock. This is required
-    * when multiple JVMs (e.g. multiple Livy session drivers) share a single
-    * openivm warehouse directory because RocksDB itself rejects concurrent
-    * multi-process opens with `IOError: Resource temporarily unavailable`.
-    * Default `false` — single-JVM deployments keep handles open for the
-    * lifetime of the Spark application (registry-cached).
+    * when multiple JVMs (e.g. multiple Livy session drivers) write the same
+    * stores of a single openivm warehouse directory, because RocksDB itself
+    * rejects concurrent multi-process opens with `IOError: Resource temporarily
+    * unavailable`, which OpenIVM reports as [[OpenIvmStateLockedException]].
+    * Scans of other views' and sources' stores never need it: they read a
+    * read-only snapshot. Default `false` — single-JVM deployments keep handles
+    * open for the lifetime of the Spark application (registry-cached).
     */
   val MultiProcessKey = "spark.openivm.rocksdb.multiProcess"
 

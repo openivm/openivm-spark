@@ -3,7 +3,7 @@ package org.openivm.spark.common
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.openivm.spark.common.rocksdb.{OpenIvmRocksDB, OpenIvmRocksDBBatchOps, OpenIvmRocksDBRegistry, RocksDBCodec}
+import org.openivm.spark.common.rocksdb.{OpenIvmRocksDBBatchOps, OpenIvmRocksDBRegistry, RocksDBCodec}
 
 /** Records that CREATE reached catalog publication for one target Delta table.
   *
@@ -19,9 +19,6 @@ private[spark] object CreatePublicationLedger {
 
   private def dbPath(spark: SparkSession): String = OpenIvmStatePaths.createPublicationDbPath(spark)
 
-  private def db(spark: SparkSession): OpenIvmRocksDB =
-    OpenIvmRocksDBRegistry.getOrOpen(spark, dbPath(spark), Seq(Cf))
-
   private def marker(location: String): Path = new Path(location, Marker)
 
   def record(spark: SparkSession, location: String, targetId: String): Unit =
@@ -30,19 +27,23 @@ private[spark] object CreatePublicationLedger {
       val out  = path.getFileSystem(spark.sessionState.newHadoopConf()).create(path, true)
       try out.write(RocksDBCodec.utf8(targetId))
       finally out.close()
-    } else {
-      val ledger = db(spark)
-      ledger.withBatch { batch =>
-        OpenIvmRocksDBBatchOps.put(ledger, batch, Cf, RocksDBCodec.utf8(targetId), RocksDBCodec.utf8(location))
+    } else
+      // Every CREATE and DROP writes this one store, so no application keeps it open between them.
+      OpenIvmRocksDBRegistry.withTransient(spark, dbPath(spark), Seq(Cf)) { ledger =>
+        ledger.withBatch { batch =>
+          OpenIvmRocksDBBatchOps.put(ledger, batch, Cf, RocksDBCodec.utf8(targetId), RocksDBCodec.utf8(location))
+        }
+        ()
       }
-      ()
-    }
 
   def requireUnpublished(spark: SparkSession, location: String, targetId: String): Unit = {
     val published =
       if (FeatureGate.deltaCatalogEnabled(spark))
         marker(location).getFileSystem(spark.sessionState.newHadoopConf()).exists(marker(location))
-      else OpenIvmStatePaths.isExistingDb(dbPath(spark)) && db(spark).get(Cf, RocksDBCodec.utf8(targetId)).isDefined
+      else
+        OpenIvmRocksDBRegistry
+          .read(spark, dbPath(spark), Set(Cf), cacheKey = None)(_.get(Cf, RocksDBCodec.utf8(targetId)).isDefined)
+          .contains(true)
     if (published)
       throw new IllegalStateException(
         s"The Delta data at $location was published by an earlier materialized view, so CREATE will not adopt " +
@@ -55,11 +56,11 @@ private[spark] object CreatePublicationLedger {
       val path = marker(location)
       path.getFileSystem(spark.sessionState.newHadoopConf()).delete(path, false)
       ()
-    } else if (OpenIvmStatePaths.isExistingDb(dbPath(spark))) {
-      val ledger = db(spark)
-      ledger.withBatch(batch => OpenIvmRocksDBBatchOps.delete(ledger, batch, Cf, RocksDBCodec.utf8(targetId)))
-      ()
-    }
+    } else if (OpenIvmStatePaths.isExistingDb(dbPath(spark)))
+      OpenIvmRocksDBRegistry.withTransient(spark, dbPath(spark), Seq(Cf)) { ledger =>
+        ledger.withBatch(batch => OpenIvmRocksDBBatchOps.delete(ledger, batch, Cf, RocksDBCodec.utf8(targetId)))
+        ()
+      }
 
   /** Withdraws the record of a publication that failed before its catalog row named the target. */
   def forgetUnpublished(spark: SparkSession, name: TableIdentifier, location: String, targetId: String): Unit =
