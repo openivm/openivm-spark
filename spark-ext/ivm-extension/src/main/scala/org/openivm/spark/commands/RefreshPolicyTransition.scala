@@ -313,6 +313,23 @@ private[commands] object RefreshPolicyTransition {
     }
   }
 
+  /** What rebuilds a view whose stopped switch can never finish, as its refused reads and refreshes name it (#379):
+    * CREATE OR REPLACE, which dbt's --full-refresh runs, where a replacement would accept the view once it releases the
+    * stale journal, otherwise [[wedgedRecovery]].
+    */
+  def pinnedRecovery(spark: SparkSession, view: String, meta: MvMetadata): String = {
+    val read = readers(spark, meta)
+    if (read) s"Other views or streaming tables read it, so CREATE OR REPLACE refuses it: ${dropAndCreate(view, read)}"
+    else if (
+      scala.util
+        .Try(MaterializedViewReplacement.refusal(spark, meta.name, withoutStaleJournal(spark, meta)).isEmpty)
+        .getOrElse(false)
+    )
+      s"Run CREATE OR REPLACE MATERIALIZED VIEW $view with its definition, as dbt run --full-refresh does, or " +
+        dropAndCreate(view, read)
+    else dropAndCreate(view, read)
+  }
+
   private def readers(spark: SparkSession, meta: MvMetadata): Boolean =
     scala.util.Try(MaterializedViewReplacement.readBy(spark, meta)).getOrElse(true)
 
@@ -322,21 +339,31 @@ private[commands] object RefreshPolicyTransition {
         "them again"
     else s"DROP MATERIALIZED VIEW $view and CREATE it again"
 
+  private val JournalKeys =
+    Seq(MvMetadata.SourceVersionAdvancePreMvVersionKey, MvMetadata.SourceVersionAdvanceCascadePathKey)
+
+  /** `meta` without the journal of an interrupted apply whose journaled version no RESTORE returns to, as
+    * [[releaseJournal]] leaves it.
+    */
+  def withoutStaleJournal(spark: SparkSession, meta: MvMetadata): MvMetadata = {
+    val journaled = meta.properties.get(JournalKeys.head).flatMap(raw => scala.util.Try(raw.toLong).toOption)
+    if (journaled.forall(restorable(spark, meta.location, _))) meta
+    else meta.copy(properties = meta.properties -- JournalKeys)
+  }
+
   /** Clears the journal of an interrupted apply whose journaled version no RESTORE returns to, as recovery does, so
     * that DROP and CREATE OR REPLACE do not wait on it. A pin stays, as the marker that the public view cannot return
     * to its committed layout. Returns the registration as it is now.
     */
   def releaseJournal(spark: SparkSession, meta: MvMetadata): MvMetadata = {
-    val keys      = Seq(MvMetadata.SourceVersionAdvancePreMvVersionKey, MvMetadata.SourceVersionAdvanceCascadePathKey)
-    val journaled = meta.properties.get(keys.head).flatMap(raw => scala.util.Try(raw.toLong).toOption)
-    if (journaled.forall(restorable(spark, meta.location, _))) return meta
-    meta.properties.get(keys(1)).foreach { path =>
+    val released = withoutStaleJournal(spark, meta)
+    if (released eq meta) return meta
+    meta.properties.get(JournalKeys(1)).foreach { path =>
       StagingCatalog.removeStagingPathEverywhere(spark, path)
       val staged = new Path(path)
       val fs     = staged.getFileSystem(spark.sessionState.newHadoopConf())
       if (fs.exists(staged)) fs.delete(staged, /* recursive = */ true)
     }
-    val released = meta.copy(properties = meta.properties -- keys)
     MvCatalog.upsert(spark, released)
     released
   }
