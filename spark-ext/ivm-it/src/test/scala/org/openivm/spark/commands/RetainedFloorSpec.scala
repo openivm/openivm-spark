@@ -116,6 +116,12 @@ class RetainedFloorSpec extends IvmParitySpecBase("retained-floor") with CdfMode
       frame
     }
 
+    /** A temporary view of the rows the input must show. */
+    def ledgerName: String = {
+      ledger
+      s"${prefix}_ledger"
+    }
+
     // The view as of `day`, over the rows the input must show.
     def check(day: LocalDate, days: Int): Unit = {
       ledger
@@ -208,6 +214,49 @@ class RetainedFloorSpec extends IvmParitySpecBase("retained-floor") with CdfMode
     input.append(today.plusDays(2))
     input.refreshAt(today.plusDays(2)).getString(5) shouldBe "incremental_executed"
     input.check(today.plusDays(2), 30)
+  }
+
+  it("trims each UNION ALL branch by a floor above the union") {
+    val inputs = Seq(new Input("rflr_union_a"), new Input("rflr_union_b"))
+    inputs.foreach(input => (0 until 40).foreach(back => input.append(today.minusDays(back.toLong))))
+    inputs.foreach(_.snapshot())
+    val mv = "rflr_union_mv"
+    // Each branch keeps five weeks through a BETWEEN, which Spark 4 keeps whole. The union above them keeps one, through
+    // a clock cast to its own type, as generated SQL often renders its windows.
+    def union(tables: Seq[String], date: String = "current_date()"): String = {
+      val branches = tables.map { table =>
+        s"SELECT id, team, v, ymd FROM $table WHERE ymd BETWEEN date_format(date_sub($date, 35), 'yyyyMMdd') AND " +
+          s"date_format($date, 'yyyyMMdd') AND team IN ('a', 'b')"
+      }
+      s"SELECT * FROM (${branches.mkString(" UNION ALL ")}) u " +
+        s"WHERE ymd >= date_format(date_sub(CAST($date AS DATE), 7), 'yyyyMMdd')"
+    }
+    // A clock-window view would read its skipping inputs from their snapshots and keep no floor, so this view takes
+    // the exact strategy that copies them.
+    spark.conf.set(FeatureGate.ClockWindowEnabledKey, "false")
+    try
+      sql(
+        s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS " +
+          union(inputs.map(input => s"${input.src} $options"))
+      ).collect()
+    finally spark.conf.unset(FeatureGate.ClockWindowEnabledKey)
+    val cut = json.readTree(MvCatalog.lookup(spark, TableIdentifier(mv)).get.properties(DeltaSourcePolicy.Property))
+    cut.get("sources").size() shouldBe 2
+    cut.get("sources").elements().asScala.foreach(_.has("retained_floor") shouldBe true)
+    inputs.foreach { input =>
+      val stored = RetainedCaptureSpec.retained(spark, mv, input.src)
+      val expected = spark
+        .table(input.ledgerName)
+        .where(s"team IN ('a', 'b') AND ymd >= '${ymd(floorDay.minusDays(7))}'")
+        .select("id", "team", "v", "ymd")
+      stored.exceptAll(expected).count() shouldBe 0L
+      expected.exceptAll(stored).count() shouldBe 0L
+    }
+
+    val day = today.plusDays(2)
+    inputs.foreach(_.append(day))
+    EvaluationClock.withFixedClock(noon(day))(refreshMv(mv))
+    assertMvCorrect(mv, union(inputs.map(_.ledgerName), s"DATE '$day'"))
   }
 
   it("reports no floor for a bound whose row side reads the clock through a projection") {

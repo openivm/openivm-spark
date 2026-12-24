@@ -173,33 +173,38 @@ private[spark] object RetainedProjection extends PredicateHelper {
   )
 
   // Never decreases as the clock advances: the clock through constant shifts, truncations and sortable renderings.
-  private def rising(e: Expression): Boolean = e match {
-    case _: CurrentDate | _: CurrentTimestamp | _: Now => true
-    case DateAdd(start, days)                          => days.foldable && rising(start)
-    case DateSub(start, days)                          => days.foldable && rising(start)
-    case AddMonths(start, months)                      => months.foldable && rising(start)
-    case DateAddInterval(start, interval, _, _)        => interval.foldable && rising(start)
-    // Spark 4 renamed TimeAdd to TimestampAddInterval.
-    case shift if Set("TimeAdd", "TimestampAddInterval")(shift.getClass.getSimpleName) =>
-      shift.children match {
-        case Seq(start, interval) => interval.foldable && rising(start)
-        case _                    => false
-      }
-    case TruncDate(date, format)              => format.foldable && rising(date)
-    case TruncTimestamp(format, timestamp, _) => format.foldable && rising(timestamp)
-    case DateFormatClass(value, format: Literal, _) =>
-      format.dataType == StringType && format.value != null && SortableFormats(format.value.toString) && rising(value)
-    case Cast(child, DateType, _, _)      => Set[DataType](DateType, TimestampType)(child.dataType) && rising(child)
-    case Cast(child, TimestampType, _, _) => child.dataType == DateType && rising(child)
-    case Cast(child, StringType, _, _)    => child.dataType == DateType && rising(child)
-    case replaced: RuntimeReplaceable     => rising(replaced.replacement)
-    case _                                => false
+  // `current` also passes a cast to the type it already has, which views created before it did not.
+  private def rising(e: Expression, current: Boolean): Boolean = {
+    def up(e: Expression): Boolean = rising(e, current)
+    e match {
+      case _: CurrentDate | _: CurrentTimestamp | _: Now => true
+      case DateAdd(start, days)                          => days.foldable && up(start)
+      case DateSub(start, days)                          => days.foldable && up(start)
+      case AddMonths(start, months)                      => months.foldable && up(start)
+      case DateAddInterval(start, interval, _, _)        => interval.foldable && up(start)
+      // Spark 4 renamed TimeAdd to TimestampAddInterval.
+      case shift if Set("TimeAdd", "TimestampAddInterval")(shift.getClass.getSimpleName) =>
+        shift.children match {
+          case Seq(start, interval) => interval.foldable && up(start)
+          case _                    => false
+        }
+      case TruncDate(date, format)              => format.foldable && up(date)
+      case TruncTimestamp(format, timestamp, _) => format.foldable && up(timestamp)
+      case DateFormatClass(value, format: Literal, _) =>
+        format.dataType == StringType && format.value != null && SortableFormats(format.value.toString) && up(value)
+      case Cast(child, target, _, _) if current && child.dataType == target => up(child)
+      case Cast(child, DateType, _, _)      => Set[DataType](DateType, TimestampType)(child.dataType) && up(child)
+      case Cast(child, TimestampType, _, _) => child.dataType == DateType && up(child)
+      case Cast(child, StringType, _, _)    => child.dataType == DateType && up(child)
+      case replaced: RuntimeReplaceable     => up(replaced.replacement)
+      case _                                => false
+    }
   }
 
   // A row value at or above a rising clock bound: once false for a row, false at every later clock.
-  private def floor(condition: Expression): Boolean = {
+  private def floor(condition: Expression, current: Boolean): Boolean = {
     def bounded(row: Expression, clock: Expression) =
-      Set[DataType](DateType, TimestampType, StringType)(row.dataType) && stable(row) && rising(clock)
+      Set[DataType](DateType, TimestampType, StringType)(row.dataType) && stable(row) && rising(clock, current)
     condition match {
       case GreaterThanOrEqual(row, clock) => bounded(row, clock)
       case GreaterThan(row, clock)        => bounded(row, clock)
@@ -209,10 +214,30 @@ private[spark] object RetainedProjection extends PredicateHelper {
     }
   }
 
+  // The conjuncts of `condition`. Spark 4 keeps `v BETWEEN lo AND hi` as one expression, whose lower bound `current`
+  // also splits out as `v >= lo`; CTE inlining rebinds its children but not its parameter list.
+  private def conjuncts(condition: Expression, current: Boolean): Seq[Expression] =
+    splitConjunctivePredicates(condition).flatMap {
+      case b: RuntimeReplaceable with InheritAnalysisRules
+          if current && b.prettyName == "between" && b.parameters.length == 3 =>
+        val value = b.parameters.head match {
+          case _: Attribute if b.references.size == 1 => b.references.head
+          case other                                  => other
+        }
+        Seq(b, GreaterThanOrEqual(value, b.parameters(1)))
+      case other => Seq(other)
+    }
+
   /** The [[RetainedFloor]] condition of each input that every occurrence bounds from below by the clock, with
-    * top-level conjuncts filtering the input itself: never through a join, aggregate, window, union or subquery.
+    * top-level conjuncts filtering the input itself or every branch of a UNION ALL above it: never through a join,
+    * aggregate, window or subquery. `current = false` derives the floor as views created before UNION ALL branches,
+    * casts to their own type and Spark 4's BETWEEN were followed did, so those views keep the floor they recorded.
     */
-  def floors(query: LogicalPlan, identify: LogicalPlan => Option[String]): Map[String, Expression] = {
+  def floors(
+      query: LogicalPlan,
+      identify: LogicalPlan => Option[String],
+      current: Boolean = true
+  ): Map[String, Expression] = {
     val inputs = scala.collection.mutable.Map.empty[String, Vector[Option[Expression]]]
     def visit(plan: LogicalPlan, bounds: Seq[Expression]): Unit = {
       plan.expressions.foreach(_.foreach {
@@ -227,15 +252,18 @@ private[spark] object RetainedProjection extends PredicateHelper {
           // A projected column may read the clock itself, so a rewritten bound must still be a floor.
           def through(child: LogicalPlan, mapping: Seq[Expression]): Unit = {
             val mapped = AttributeMap(plan.output.zip(mapping))
-            visit(child, bounds.map(e => rewrite(e)(a => mapped.getOrElse(a, a))).filter(floor))
+            visit(child, bounds.map(e => rewrite(e)(a => mapped.getOrElse(a, a))).filter(floor(_, current)))
           }
           plan match {
             case p: Project if p.projectList.forall(_.deterministic) =>
               through(p.child, p.projectList.map { case a: Alias => a.child; case other => other })
             case a: SubqueryAlias => through(a.child, a.child.output)
             case v: View          => through(v.child, v.child.output)
-            case f: Filter        => visit(f.child, bounds ++ splitConjunctivePredicates(f.condition).filter(floor))
-            case other            => other.children.foreach(visit(_, Nil))
+            case f: Filter =>
+              visit(f.child, bounds ++ conjuncts(f.condition, current).filter(floor(_, current)))
+            // A UNION ALL filtered above filters every row of each branch.
+            case u: Union if current && !u.byName && !u.allowMissingCol => u.children.foreach(c => through(c, c.output))
+            case other                                                  => other.children.foreach(visit(_, Nil))
           }
       }
     }
