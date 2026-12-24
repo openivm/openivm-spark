@@ -2175,6 +2175,8 @@ publication; a failed upload leaves its staging files intact until a later
 pass publishes them.
 Set `spark.openivm.stateSync.async.enabled=false` to wait for remote publication
 and cleanup before the command returns, with upload failures failing the command.
+Only one application at a time may change the views of a state-sync root; see
+[one writer application per state-sync root](STATE_SYNCHRONIZATION.md#one-writer-application-per-state-sync-root).
 
 DROP resolves the state-sync destination before removing the view and its managed
 dependents, then publishes the catalog. A failed upload does not undo the local

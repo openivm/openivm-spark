@@ -87,6 +87,19 @@ object FeatureGate {
   val StateSyncRetainGenerationsKey: String  = "spark.openivm.stateSync.retainGenerations"
   val StateSyncRetainGenerationsDefault: Int = 10
 
+  /** Whether an application must hold the writer lease of its [[StateSyncUriKey]] root before it changes or
+    * publishes OpenIVM state (default `true`), so two applications never overwrite each other's views. Turn it off
+    * only where nothing can take the lease atomically and one application at most ever writes the root.
+    */
+  val StateSyncWriterLeaseEnabledKey: String = "spark.openivm.stateSync.writerLease.enabled"
+
+  /** How long a writer lease stays valid without renewal (default `120s`, at least `1s`, read at startup). The
+    * holder renews it every quarter of this; another application takes over a lost driver's lease a quarter after
+    * it expires.
+    */
+  val StateSyncWriterLeaseTtlKey: String     = "spark.openivm.stateSync.writerLease.ttl"
+  val StateSyncWriterLeaseTtlDefault: String = "120s"
+
   /** Whether OpenIVM deletes staging, view-delta and trigger locations that no durable state
     * references any more (default `true`).
     */
@@ -651,6 +664,19 @@ object FeatureGate {
 
   def stateSyncRetainGenerations(spark: SparkSession): Int =
     math.max(2, spark.sparkContext.getConf.getInt(StateSyncRetainGenerationsKey, StateSyncRetainGenerationsDefault))
+
+  def stateSyncWriterLeaseEnabled(spark: SparkSession): Boolean =
+    SparkSessionAccess.contextConfBoolean(spark, StateSyncWriterLeaseEnabledKey, default = true)
+
+  def stateSyncWriterLeaseTtlMs(spark: SparkSession): Long =
+    math.max(
+      1000L,
+      JavaUtils.timeStringAsMs(
+        SparkSessionAccess
+          .contextConfOption(spark, StateSyncWriterLeaseTtlKey)
+          .getOrElse(StateSyncWriterLeaseTtlDefault)
+      )
+    )
 
   def gcEnabled(spark: SparkSession): Boolean =
     boolConf(spark.sparkContext.getConf, GcEnabledKey, default = true)

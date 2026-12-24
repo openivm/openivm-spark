@@ -6,7 +6,7 @@ import java.util.concurrent.TimeUnit
 
 import org.apache.spark.sql.{AnalysisException, SparkSession}
 import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog, MvMetadata, RefreshTypeCode}
-import org.openivm.spark.common.rocksdb.OpenIvmStateSync
+import org.openivm.spark.common.rocksdb.{OpenIvmStateSync, StateSyncWriterLeaseSpec}
 import org.openivm.spark.streaming.StreamingTableMetadata
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
@@ -43,6 +43,7 @@ private[commands] object RestoredWrapperCrash {
       .config(FeatureGate.StatePathKey, root.resolve(s"state-$epoch").toString)
       .config(FeatureGate.StateSyncUriKey, root.resolve("sync").toString)
       .config(FeatureGate.StateSyncAsyncEnabledKey, "false")
+      .config(FeatureGate.StateSyncWriterLeaseTtlKey, StateSyncWriterLeaseSpec.CrashTtl)
       .config(FeatureGate.StreamingCheckpointArchiveUriKey, root.resolve("archive").toUri.toString)
       .getOrCreate()
     OpenIvmStateSync.maybeRestore(spark)
@@ -86,6 +87,8 @@ class RestoredWrapperCrashSpec extends AnyFunSpec with Matchers {
       }
     finally if (process.isAlive) process.destroyForcibly()
     Files.exists(root.resolve("state-1")) shouldBe false
+    // The halted driver's writer lease must expire before this fresh driver may write its state-sync root.
+    StateSyncWriterLeaseSpec.awaitExpiry(root.resolve("sync"))
     val spark = start(root, 1)
     try {
       val other  = spark.newSession()
