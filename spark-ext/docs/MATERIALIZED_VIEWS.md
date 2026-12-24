@@ -995,6 +995,12 @@ and VACUUM. The published result remains in Delta. Keep state sync enabled
 when moving between drivers. Changing the input policy requires a new
 definition, not an offset edit.
 
+A latest-snapshot read selects the rows of one input's newest pull (its
+maximum sequence) within its newest partition (its maximum partition), both
+maxima over the same unfiltered input. It refreshes incrementally in every
+surface form: keeping duplicate rows, or as a set through `DISTINCT` or a
+`GROUP BY` of every output column, with or without a row-local filter.
+
 When one input feeds independently filtered groups joined by their
 single shared grouping key with `LEFT JOIN`, `group_recompute_keys` uses both images of
 accepted changes to select owners **before** each aggregate. All competing
