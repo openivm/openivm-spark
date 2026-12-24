@@ -657,15 +657,16 @@ private[commands] object DeltaInputRefresh {
     val sameTable = meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(tableId)
     val columns   = snapshot.metadata.schema.fields.map(f => f.name -> f.dataType).toSeq
     val planned   = program.plan.frozen.output.map(a => a.name -> a.dataType)
+    val holds     = ClockedCdf.sameColumns(columns, planned)
     // Columns changed on the view's own table after its last refresh, by ALTER TABLE ... ADD COLUMNS for example.
-    if (sameTable && columns != planned && snapshot.version > meta.lastVersion)
+    if (sameTable && !holds && snapshot.version > meta.lastVersion)
       throw changedTarget(spark, view, meta, snapshot)
     require(
       sameTable &&
         snapshot.metadata.configuration
           .get(Property)
           .exists(saved => DeltaInputs.definition(Map(Property -> saved)) == DeltaInputs.definition(meta.properties)) &&
-        meta.refreshType == program.plan.refreshType && columns == planned,
+        meta.refreshType == program.plan.refreshType && holds,
       "Delta subscription target or maintenance plan changed"
     )
     // Consumers read the view's own change feed: a write without it would hide its rows from them.
