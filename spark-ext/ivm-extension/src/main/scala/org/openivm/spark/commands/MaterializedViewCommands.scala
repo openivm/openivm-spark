@@ -31,6 +31,7 @@ import org.apache.spark.sql.catalyst.expressions.{
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, Sum}
 import org.apache.spark.sql.catalyst.expressions.WindowExpression
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
+import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.FullOuter
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
@@ -3690,10 +3691,14 @@ private[commands] object MvCommandHelper {
     } catch { case NonFatal(_) => TopKViewSpec(detected = false, suffixSql = None) }
   }
 
+  /** The compiled initial load as Spark SQL. Each column of `averages`, a DECIMAL AVG by name and argument type, takes
+    * Spark's own AVG arithmetic instead of OpenIVM's DOUBLE derivation (#343).
+    */
   def restoreSparkInitialLoad(
       compiled: CompiledRefresh,
       bridge: => SparkExpressionPrepass.Prepared,
-      request: => CompileRequest
+      request: => CompileRequest,
+      averages: Map[String, DecimalType] = Map.empty
   ): String =
     if (compiled.initialLoadSql.isEmpty) ""
     else {
@@ -3706,7 +3711,11 @@ private[commands] object MvCommandHelper {
           excludePublicationHaving = publishesHaving(compiled.refreshType, bridge.hasPublicationHaving)
         )
         // A recomputed standard deviation or variance takes Spark's own aggregate, as the definition does (#341).
-        SparkRefreshRewriter.nativeStatistics(OpenIvmCompiler.reattachBareInitialLoadSources(restored, request))
+        ExactDecimalAverage.rewriteInitialLoad(
+          CatalystSqlParser,
+          SparkRefreshRewriter.nativeStatistics(OpenIvmCompiler.reattachBareInitialLoadSources(restored, request)),
+          averages
+        )
       } finally markers.resetSeen()
     }
 
@@ -5081,7 +5090,12 @@ case class CreateMaterializedViewCommand(
     // persisting the new signed view-delta. See CLAUDE.md: "Do not fix OpenIVM
     // correctness bugs by avoiding incrementalization."
     //
-    lazy val sparkInitialLoadSql = restoreSparkInitialLoad(compiled, expressionBridge, originalCreateCompileRequest)
+    lazy val sparkInitialLoadSql = restoreSparkInitialLoad(
+      compiled,
+      expressionBridge,
+      originalCreateCompileRequest,
+      ExactDecimalAverage.definitionColumns(analyzed)
+    )
 
     // Top-K views mirror OpenIVM's table/view split: the compiler classifies and
     // maintains the unlimited inner query, while Spark exposes a user-facing VIEW
@@ -10443,11 +10457,16 @@ case class RefreshMaterializedViewCommand(
                 excludePublicationHaving =
                   publishesHaving(meta.refreshType, meta.properties.contains("_ivm_having_pred"))
               )
-              val bound = SparkRefreshRewriter.nativeStatistics(
-                OpenIvmCompiler.reattachBareInitialLoadSources(restored, compileRequest)
+              val targetSchema = spark.read.format("delta").load(meta.location).schema
+              // Keep each DECIMAL AVG the view stores exactly in Spark's arithmetic (#343).
+              val bound = ExactDecimalAverage.rewriteInitialLoad(
+                CatalystSqlParser,
+                SparkRefreshRewriter.nativeStatistics(
+                  OpenIvmCompiler.reattachBareInitialLoadSources(restored, compileRequest)
+                ),
+                ExactDecimalAverage.storedColumns(targetSchema)
               )
               val resultSchema = spark.sql(bound).schema
-              val targetSchema = spark.read.format("delta").load(meta.location).schema
               if (
                 resultSchema.fieldNames.toSeq != targetSchema.fieldNames.toSeq ||
                 !org.apache.spark.sql.types.DataType.equalsIgnoreNullability(resultSchema, targetSchema)
@@ -12999,7 +13018,7 @@ case class RefreshMaterializedViewCommand(
           }
           // A native result-diff window scope re-evaluates the whole query in each statement and
           // diffs the whole target; on Spark the whole-target program is strictly cheaper.
-          val rewritten =
+          val rewrittenProgram =
             if (
               meta.refreshType == RefreshTypeCode.WindowPartition && !rewrittenLiteral.hasRunningWindowProgram &&
               spark.sparkContext.getConf.getBoolean(WindowResultDiffWholeTargetKey, false)
@@ -13012,6 +13031,20 @@ case class RefreshMaterializedViewCommand(
                 }
                 .getOrElse(rewrittenLiteral)
             else rewrittenLiteral
+          // A DECIMAL AVG that the view stores exactly keeps Spark's own AVG arithmetic (#343). A view created
+          // before stores it as DOUBLE and keeps OpenIVM's DOUBLE derivation until it is rebuilt.
+          lazy val exactAverages =
+            Try(ExactDecimalAverage.storedColumns(spark.table(sqlIdent(mergeTargetId)).schema))
+              .getOrElse(Map.empty[String, DecimalType])
+          val exactAverageStatements = rewrittenProgram.statements.map(
+            ExactDecimalAverage.rewrite(spark.sessionState.sqlParser, _, exactAverages)
+          )
+          val exactAverageApplied = exactAverageStatements.indices
+            .filter(i => exactAverageStatements(i) != rewrittenProgram.statements(i))
+            .toSet
+          val rewritten =
+            if (exactAverageApplied.isEmpty) rewrittenProgram
+            else rewrittenProgram.copy(statements = exactAverageStatements)
 
           // Resolved before the program writes: a definition that no longer analyzes
           // fails the refresh before it changes the view.
@@ -13153,6 +13186,7 @@ case class RefreshMaterializedViewCommand(
                         (if (literalPruneApplied) Seq("regular-nterm-literal-prune@1") else Seq.empty) ++
                         (if (floatingRepair.lift(index).exists(_.isDefined)) Seq("floating-sum-repair-scope@1")
                          else Seq.empty) ++
+                        (if (exactAverageApplied(index)) Seq(ExactDecimalAverage.RewriteRule) else Seq.empty) ++
                         Seq(dispatchRule) ++ extraRules
                       s";compiler_program_digest=${lineage.compilerProgramDigest};" +
                         s"compiler_program_digest_kind=${lineage.compilerProgramDigestKind};" +
@@ -13909,7 +13943,13 @@ case class RefreshMaterializedViewCommand(
                 "Cannot prove a signed outer join cascade"
               )
               val physical =
-                if (refreshResolvedPins.nonEmpty) restoreSparkInitialLoad(compiled, expressionBridge, compileRequest)
+                if (refreshResolvedPins.nonEmpty)
+                  restoreSparkInitialLoad(
+                    compiled,
+                    expressionBridge,
+                    compileRequest,
+                    ExactDecimalAverage.storedColumns(spark.table(sqlIdent(mergeTargetId)).schema)
+                  )
                 else
                   meta.properties.getOrElse(
                     SparkExpressionPrepass.RestoredInitialLoadProperty,

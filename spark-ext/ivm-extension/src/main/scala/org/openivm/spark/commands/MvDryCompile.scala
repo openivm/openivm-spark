@@ -162,7 +162,12 @@ object MvDryCompile {
         sourceSnapshotPins = pinnedClauseByShort(pinBinding),
         sourceSnapshotPinnedPaths = pinnedPathByShort(pinBinding)
       )
-    lazy val sparkInitialLoadSql = restoreSparkInitialLoad(compiled, expressionBridge, compileRequest)
+    lazy val sparkInitialLoadSql = restoreSparkInitialLoad(
+      compiled,
+      expressionBridge,
+      compileRequest,
+      ExactDecimalAverage.definitionColumns(analyzed)
+    )
     val topKViewSpec = validateTopKViewSpec(
       spark,
       extractTopKViewSpec(spark, queryText),

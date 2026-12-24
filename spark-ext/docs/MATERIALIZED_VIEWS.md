@@ -1116,6 +1116,23 @@ by the textbook formula differs from Spark's result in the last digits for some
 inputs, `INT` among them (#341). A scalar view keeps the recomputed values
 instead of deriving them again from its sums.
 
+`AVG` over a `DECIMAL` value is Spark's own average (#343). The compiler derives
+an average from its stored sum and count in `DOUBLE`, which differs from Spark's
+`DECIMAL` result once the average needs about 17 significant digits: the
+sub-cent digits of a `DECIMAL(18,2)` average from 10^10, and its cents from
+10^14. A view created from this release stores each output column that is `AVG`
+of a `DECIMAL` value in Spark's result type, `DECIMAL(p+4,s+4)`, and the initial
+load and every refresh divide the exact sum by the count as Spark's `AVG` does,
+with its rounding and, under ANSI mode, its overflow error. A view created
+before keeps storing the average as `DOUBLE`, and keeps its `DOUBLE`
+arithmetic, until `DROP` and `CREATE`, a `CREATE OR REPLACE` that changes the
+definition, or `SET REFRESH POLICY FULL` and back rebuilds it. Restating the
+same definition keeps the view, and no refresh changes its schema. An average
+inside a larger expression, such as `ROUND(AVG(x), 2)`, and a second `AVG` of
+the same argument keep `DOUBLE`. A refresh statement that would still derive a
+stored `DECIMAL` average in `DOUBLE` fails before it writes. See
+`DecimalAverageSpec`.
+
 A `SIMPLE_PROJECTION` counts and replaces copies of `-0.0` and `0.0`
 separately, so each stored copy keeps the sign of its source value.
 

@@ -1018,9 +1018,13 @@ object SparkRefreshRewriter {
     }
 
   /** The text `e` was parsed from in `source`, widened to the backquotes the parser strips from an identifier, if it
-    * parses back to `e`.
+    * parses back to `e` with `parser`.
     */
-  private def parsedText(source: String, e: Expression): Option[String] =
+  private[spark] def parsedText(
+      source: String,
+      e: Expression,
+      parser: ParserInterface = CatalystSqlParser
+  ): Option[String] =
     (for {
       start <- e.origin.startIndex
       stop  <- e.origin.stopIndex
@@ -1028,7 +1032,7 @@ object SparkRefreshRewriter {
     } yield source.substring(
       if (start > 0 && source.charAt(start - 1) == '`') start - 1 else start,
       if (stop + 1 < source.length && source.charAt(stop + 1) == '`') stop + 2 else stop + 1
-    )).filter(text => Try(CatalystSqlParser.parseExpression(text)).toOption.contains(e))
+    )).filter(text => Try(parser.parseExpression(text)).toOption.contains(e))
 
   /** OpenIVM derives a standard deviation or a variance from a group's count, sum and sum of squares by the
     * textbook formula. Spark's STDDEV and VARIANCE accumulate the group's rows one at a time, and the two differ in

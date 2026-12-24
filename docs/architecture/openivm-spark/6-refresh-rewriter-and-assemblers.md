@@ -518,6 +518,26 @@ initial load, so a standard deviation or variance is Spark's `stddev_samp`,
 squares OpenIVM's textbook formula reads, added to the same aggregate. That
 formula differs from Spark's result in the last digits for some inputs (#341).
 
+`ExactDecimalAverage` does the same for `AVG` over a `DECIMAL` value (#343).
+OpenIVM derives the average from its hidden `openivm_sum_<column>` and
+`openivm_count_<column>` in `DOUBLE`, as
+`CASE WHEN count > 0 THEN CAST(sum AS DOUBLE) / CAST(count AS DOUBLE) ... END` or
+`CAST(sum AS DOUBLE) / NULLIF(count, 0)`. `CREATE`, and a policy change that
+recompiles the view, replace each such derivation of an output column that is
+exactly `AVG(<decimal>)` in the initial load with
+`openivm_decimal_average(sum, count, 'DECIMAL(p,s)')`. The extension injects
+that function: it evaluates Spark's own `Average` from a sum and a count, so the
+backing table stores the average in Spark's result type. Refresh recognises
+those columns from the backing table's schema (`storedColumns`: a column in
+`AVG`'s result type beside a `DECIMAL` sum and a `BIGINT` count; the result type
+alone decides the evaluation, whatever precision and scale the sum keeps)
+and rewrites every program statement the same way, including the stages that
+restore the average as `DOUBLE` for the view delta. A derivation belongs to the
+column it writes; inside a larger value, to the hidden sum and count it reads.
+A statement that would still derive a stored `DECIMAL` average in `DOUBLE`
+fails before it runs. A view whose table stores the average as `DOUBLE` keeps
+OpenIVM's derivation.
+
 A grouped floating-point sum's program runs the same repair, keyed on the group
 columns, between its upsert `MERGE` and the delete of emptied groups.
 `EmptyGroupDelete.fold` replaces all three with one keyed `MERGE`: the distinct

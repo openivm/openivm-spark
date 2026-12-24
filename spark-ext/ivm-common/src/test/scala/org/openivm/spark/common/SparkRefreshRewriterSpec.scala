@@ -2,9 +2,10 @@ package org.openivm.spark.common
 
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.{caseInsensitiveResolution, caseSensitiveResolution, Resolver}
+import org.apache.spark.sql.catalyst.expressions.Literal
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.execution.SparkSqlParser
-import org.apache.spark.sql.types.{DataType, DecimalType, DoubleType, LongType}
+import org.apache.spark.sql.types.{DataType, DecimalType, DoubleType, LongType, StructField, StructType}
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -1787,6 +1788,94 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
         query.replace("AS ( SELECT t0_g", "AS ( SELECT DISTINCT t0_g"),
         "UPDATE `mv__ivm_data` SET sd = " + formula("n", "sq", "s", sample = true, root = true)
       ).foreach(sql => SparkRefreshRewriter.nativeStatistics(sql) shouldBe sql)
+    }
+  }
+
+  describe("exact DECIMAL average") {
+    val parser  = new SparkSqlParser()
+    val columns = Map("a18" -> DecimalType(18, 2), "a38" -> DecimalType(38, 2))
+
+    it("derives each stored DECIMAL average with Spark's AVG in every refresh statement") {
+      val sum      = "COALESCE(v.openivm_sum_a18 + d.openivm_sum_a18, v.openivm_sum_a18, d.openivm_sum_a18)"
+      val count    = "COALESCE(v.openivm_count_a18 + d.openivm_count_a18, v.openivm_count_a18, d.openivm_count_a18)"
+      val integral = "ai = CAST(v.openivm_sum_ai AS DOUBLE) / NULLIF(v.openivm_count_ai, 0)"
+      val merge = "MERGE INTO `mv__ivm_data` v USING refresh_cte d ON v.g <=> d.g WHEN MATCHED THEN UPDATE SET " +
+        s"a18 = CAST($sum AS DOUBLE) / NULLIF($count, 0), $integral WHEN NOT MATCHED THEN INSERT (g, a18) " +
+        "VALUES (d.g, CAST(d.openivm_sum_a18 AS DOUBLE) / NULLIF(d.openivm_count_a18, 0))"
+      val delta = "CREATE OR REPLACE TABLE delta.`/vd` USING DELTA AS WITH t4 (g, count_d18, sum_d18) AS (SELECT g, " +
+        "count(d18), sum(d18) FROM src GROUP BY g), t5 (g, a18, openivm_sum_a18, openivm_count_a18) AS (SELECT g, " +
+        "CASE WHEN (count_d18) > (0) THEN (CAST(sum_d18 AS DOUBLE) / CAST(count_d18 AS DOUBLE)) ELSE " +
+        "CAST(NULL AS DOUBLE) END, sum_d18, count_d18 FROM t4) SELECT g AS g, a18 AS a18 FROM t5"
+      val scalar = "UPDATE `mv__ivm_data` SET a38 = CASE WHEN (`openivm_count_a38`) > (CAST(0 AS BIGINT)) THEN " +
+        "(CAST(`openivm_sum_a38` AS DOUBLE) / CAST(`openivm_count_a38` AS DOUBLE)) ELSE CAST(NULL AS DOUBLE) END"
+      val stage = "INSERT INTO delta.`/vd` (a38, n, openivm_multiplicity) SELECT a38, n, -1 FROM (SELECT " +
+        "CAST(`a38` AS DOUBLE) AS `a38`, n FROM (SELECT CAST(`a38` AS STRING) AS `a38`, n FROM old) e) d"
+      val rewritten = Seq(merge, delta, scalar, stage).map(ExactDecimalAverage.rewrite(parser, _, columns))
+      rewritten shouldBe Seq(
+        "MERGE INTO `mv__ivm_data` v USING refresh_cte d ON v.g <=> d.g WHEN MATCHED THEN UPDATE SET " +
+          s"a18 = openivm_decimal_average($sum, $count, 'DECIMAL(18,2)'), $integral WHEN NOT MATCHED THEN " +
+          "INSERT (g, a18) VALUES (d.g, openivm_decimal_average(d.openivm_sum_a18, d.openivm_count_a18, " +
+          "'DECIMAL(18,2)'))",
+        delta.replace(
+          "CASE WHEN (count_d18) > (0) THEN (CAST(sum_d18 AS DOUBLE) / CAST(count_d18 AS DOUBLE)) ELSE " +
+            "CAST(NULL AS DOUBLE) END",
+          "openivm_decimal_average(sum_d18, count_d18, 'DECIMAL(18,2)')"
+        ),
+        "UPDATE `mv__ivm_data` SET a38 = openivm_decimal_average(`openivm_sum_a38`, `openivm_count_a38`, " +
+          "'DECIMAL(38,2)')",
+        stage.replace("CAST(`a38` AS DOUBLE)", "CAST(`a38` AS DECIMAL(38,6))")
+      )
+      rewritten.foreach { sql =>
+        parser.parsePlan(sql)
+        ExactDecimalAverage.rewrite(parser, sql, columns) shouldBe sql
+      }
+    }
+
+    it("keeps a second AVG of one argument in DOUBLE and refuses a derivation it cannot rewrite") {
+      def derived(argument: String) =
+        s"CASE WHEN (count($argument)) > (0) THEN (CAST(sum($argument) AS DOUBLE) / CAST(count($argument) AS " +
+          "DOUBLE)) ELSE CAST(NULL AS DOUBLE) END"
+      val load = s"SELECT g, ${derived("d18")} AS a18, ${derived("d18")} AS b18, sum(d18) AS openivm_sum_a18, " +
+        "count(d18) AS openivm_count_a18 FROM src GROUP BY g"
+      ExactDecimalAverage.rewriteInitialLoad(
+        CatalystSqlParser,
+        load,
+        Map("a18" -> DecimalType(18, 2), "b18" -> DecimalType(18, 2))
+      ) shouldBe load.replaceFirst(
+        java.util.regex.Pattern.quote(derived("d18")),
+        "openivm_decimal_average(sum(d18), count(d18), 'DECIMAL(18,2)')"
+      )
+      val unknown = "UPDATE `mv__ivm_data` SET a18 = CAST(openivm_sum_a18 AS DOUBLE) / openivm_count_a18"
+      the[IllegalStateException] thrownBy ExactDecimalAverage.rewrite(parser, unknown, columns) should have message
+        "Cannot maintain the exact DECIMAL average of a18: a refresh statement derives it in DOUBLE"
+    }
+
+    it("evaluates Spark's AVG of a stored DECIMAL sum and count") {
+      val stored = StructType(
+        Seq(
+          StructField("a18", DecimalType(22, 6)),
+          StructField("openivm_sum_a18", DecimalType(28, 2)),
+          StructField("openivm_count_a18", LongType),
+          StructField("a38", DecimalType(38, 6)),
+          StructField("openivm_sum_a38", DecimalType(38, 2)),
+          StructField("openivm_count_a38", LongType),
+          StructField("legacy", DoubleType),
+          StructField("openivm_sum_legacy", DecimalType(28, 2)),
+          StructField("openivm_count_legacy", LongType),
+          StructField("aw", DecimalType(22, 6)),
+          StructField("openivm_sum_aw", DecimalType(38, 6)),
+          StructField("openivm_count_aw", LongType)
+        )
+      )
+      ExactDecimalAverage.storedColumns(stored) shouldBe columns + ("aw" -> DecimalType(18, 2))
+      def average(sum: String, count: Long, argument: DecimalType): Any =
+        ExactDecimalAverage.build(Seq(Literal(BigDecimal(sum)), Literal(count), Literal(argument.sql))).eval()
+      // Three values of 1e14 + 0.01, 0.01 and 0.02: the DOUBLE derivation gives 100000000000000.020000.
+      average("300000000000000.04", 3L, DecimalType(18, 2)).toString shouldBe "100000000000000.013333"
+      average("300000000000000.040000", 3L, DecimalType(18, 2)).toString shouldBe "100000000000000.013333"
+      average("30000000000000000000000000000.04", 3L, DecimalType(38, 2)).toString shouldBe
+        "10000000000000000000000000000.013333"
+      average("0.00", 0L, DecimalType(18, 2)) shouldBe (null: Any)
     }
   }
 
