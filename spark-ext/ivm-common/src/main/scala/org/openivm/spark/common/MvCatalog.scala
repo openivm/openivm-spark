@@ -2,6 +2,7 @@ package org.openivm.spark.common
 
 import org.apache.spark.sql.{AnalysisException, Row, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.catalog.CatalogTableType
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, SubqueryAlias, View}
 import org.apache.spark.sql.delta.DeltaLog
@@ -1340,7 +1341,8 @@ object MvCatalog {
     * managed lakehouse (Fabric) reports every entry under an internal database, an encoding of workspace, lakehouse
     * and schema. A view records its sources under that database and a statement may name a view by it, while the
     * catalog row of a materialized view keeps the schema it was published in, such as `dbo`. All of them resolve to
-    * the same entry. None when `sqlName` resolves to no entry.
+    * the same entry. A persistent view that no longer analyzes, as one pinned to a Delta version log cleanup removed
+    * (#344), is the entry the session catalog reports for it. None when `sqlName` resolves to no entry.
     */
   private[spark] def catalogEntry(spark: SparkSession, sqlName: String): Option[Seq[String]] = {
     def parts(id: TableIdentifier): Seq[String] = {
@@ -1356,16 +1358,31 @@ object MvCatalog {
           yield (catalog.name +: id.namespace.toSeq) :+ id.name
       case _ => None
     }
+    def unresolvedView: Option[Seq[String]] = {
+      val catalog = spark.sessionState.catalog
+      def session = spark.catalog.currentCatalog() == "spark_catalog"
+      Try(spark.sessionState.sqlParser.parseMultipartIdentifier(sqlName)).toOption
+        .collect {
+          case Seq(name, database, table) if name.equalsIgnoreCase("spark_catalog") =>
+            TableIdentifier(table, Some(database))
+          case Seq(database, table) if session && !spark.sessionState.catalogManager.isCatalogRegistered(database) =>
+            TableIdentifier(table, Some(database))
+          case Seq(table) if session && catalog.getTempView(table).isEmpty => TableIdentifier(table)
+        }
+        .flatMap(id => Try(catalog.getTableMetadata(id)).toOption)
+        .filter(_.tableType == CatalogTableType.VIEW)
+        .map(view => parts(view.identifier))
+    }
     val caseSensitive = spark.sessionState.conf.caseSensitiveAnalysis
-    try
-      entry(spark.table(sqlName).queryExecution.analyzed)
-        .map(_.map(part => if (caseSensitive) part else part.toLowerCase(java.util.Locale.ROOT)))
-    catch { case NonFatal(_) => None }
+    (try entry(spark.table(sqlName).queryExecution.analyzed)
+    catch { case NonFatal(_) => unresolvedView })
+      .map(_.map(part => if (caseSensitive) part else part.toLowerCase(java.util.Locale.ROOT)))
   }
 
   /** The name a command addresses `name` by: `name` itself when a row is stored under it, else the name of the one
-    * row published under another name for the [[catalogEntry]] `name` resolves to. A statement may spell a view's
-    * database the way a managed lakehouse reports it, or qualify a bare name with that current database.
+    * row published under another name for the [[catalogEntry]] `name` resolves to, or, when no relation is left at
+    * either name, in the [[catalogDatabase]] `name` names. A statement may spell a view's database the way a managed
+    * lakehouse reports it, or qualify a bare name with that current database.
     */
   private[spark] def publishedName(spark: SparkSession, name: TableIdentifier): TableIdentifier =
     // Before the first commit of a Delta catalog no row is stored under any name, and reading one creates the catalog,
@@ -1379,14 +1396,30 @@ object MvCatalog {
           !meta.name.database.zip(qualified.database).exists { case (a, b) => resolver(a, b) }
         }
         lazy val entry = catalogEntry(spark, tableSql(qualified))
-        if (others.isEmpty || entry.isEmpty) name
-        else
-          others.filter(meta => catalogEntry(spark, tableSql(meta.name)) == entry) match {
-            case Seq(only) => only.name
-            case _         => name
-          }
+        val matching =
+          if (others.isEmpty) Nil
+          else if (entry.nonEmpty) others.filter(meta => catalogEntry(spark, tableSql(meta.name)) == entry)
+          else
+            // A view whose relations were dropped outside OpenIVM, as a wedged one's can be (#344), keeps its row.
+            catalogDatabase(spark, qualified).toSeq.flatMap { database =>
+              others.filter { meta =>
+                catalogDatabase(spark, qualifiedName(spark, meta.name)).exists(resolver(_, database)) &&
+                catalogEntry(spark, tableSql(meta.name)).isEmpty
+              }
+            }
+        matching match {
+          case Seq(only) => only.name
+          case _         => name
+        }
       case _ => name
     }
+
+  /** The session-catalog database `name` names, as the catalog reports it. A managed lakehouse reports a schema's
+    * internal database for the schema's own name too. None for another catalog or a database that does not exist.
+    */
+  private def catalogDatabase(spark: SparkSession, name: TableIdentifier): Option[String] =
+    if (!name.catalog.fold(spark.catalog.currentCatalog() == "spark_catalog")(_.equalsIgnoreCase("spark_catalog"))) None
+    else name.database.flatMap(db => Try(spark.sessionState.catalog.getDatabaseMetadata(db).name).toOption)
 
   private def tableSql(name: TableIdentifier): String =
     (name.catalog.toSeq ++ name.database.toSeq :+ name.table)
@@ -1482,6 +1515,9 @@ object MvCatalog {
       catch {
         // So does one whose DROP stopped partway through deleting the storage and left no Delta table there.
         case _: AnalysisException if registeredWithoutDeltaTable(spark, relation, meta) => return Some(true)
+        // A public view that reads a backing version log cleanup removed resolves nothing; its backing table does.
+        case _: AnalysisException if publicExists && meta.usesBackingDataTable =>
+          DeltaTableVersion.registeredDeltaLogOption(spark, backing)
       }
     Some(
       log.exists { deltaLog =>
