@@ -879,6 +879,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
     private val required  = new java.util.IdentityHashMap[LogicalPlan, AttributeSet]()
     private val firstOnly = new java.util.IdentityHashMap[Window, java.lang.Boolean]()
+    // The aggregates whose values the owner discovery in progress never reads (see lookupOwners).
+    private val discovering = new java.util.IdentityHashMap[Aggregate, java.lang.Boolean]()
 
     private def calendar(node: LogicalPlan): Boolean = node match {
       case a: SubqueryAlias => calendar(a.child)
@@ -1599,12 +1601,46 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       case _ => false
     })
 
+    // The aggregates under `node` whose values nothing reads while discovery projects `observed` from it: each
+    // projection, filter, join condition, window, generator and DISTINCT between them reads only grouping outputs. Any
+    // other operator keeps the check on the aggregates below it.
+    private def unreadAggregates(node: LogicalPlan, observed: AttributeSet): Seq[Aggregate] = {
+      def below(child: LogicalPlan, used: AttributeSet) = unreadAggregates(child, used.intersect(child.outputSet))
+      if (sources.containsKey(node)) Nil
+      else
+        node match {
+          case a: Aggregate =>
+            val values = a.aggregateExpressions.filter(_.exists(_.isInstanceOf[AggregateExpression])).map(_.toAttribute)
+            if (observed.intersect(AttributeSet(values)).nonEmpty) below(a.child, a.references)
+            else a +: below(a.child, AttributeSet(a.groupingExpressions.flatMap(_.references)))
+          case p: Project =>
+            val used = p.projectList.filter(e => observed.contains(e.toAttribute)).flatMap(_.references)
+            below(p.child, AttributeSet(used))
+          case _: SubqueryAlias | _: Sort          => below(node.children.head, observed)
+          case d: Distinct                         => below(d.child, d.child.outputSet)
+          case _: Filter | _: Window | _: Generate => below(node.children.head, observed ++ node.references)
+          case j: Join =>
+            val used = observed ++ j.references
+            below(j.left, used) ++ below(j.right, used)
+          case u: Union if !u.byName && !u.allowMissingCol =>
+            val positions = u.output.indices.filter(i => observed.contains(u.output(i)))
+            u.children.flatMap(c => below(c, AttributeSet(positions.map(c.output))))
+          case _ => Nil
+        }
+    }
+
     private def lookupOwners(node: LogicalPlan, d: Domain, terms: Terms): LogicalPlan = {
+      // Discovery only nominates owners, and the scoped read checks every value it publishes. An aggregate whose values
+      // neither the probe, the owner terms nor anything between them reads can't hide an owner by rounding.
       def exact = {
-        val input =
-          if (sourceRows(node, d.terms ++ terms)) read(node, d, old = false)
-          else replay(node, d, old = false, allowPeers = true)
-        project(input, terms)
+        val unread   = unreadAggregates(node, AttributeSet((d.terms ++ terms).flatMap(_.references)))
+        val previous = unread.map(a => a -> discovering.put(a, java.lang.Boolean.TRUE))
+        try {
+          val input =
+            if (sourceRows(node, d.terms ++ terms)) read(node, d, old = false)
+            else replay(node, d, old = false, allowPeers = true)
+          project(input, terms)
+        } finally previous.foreach { case (a, before) => if (before == null) discovering.remove(a) }
       }
       val window    = node.exists(_.isInstanceOf[Window])
       val probes    = d.terms ++ terms
@@ -2515,7 +2551,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           case a: Aggregate =>
             def aggregate(input: LogicalPlan): LogicalPlan = {
               val checked =
-                if (!d.sharedLookup) input
+                if (!d.sharedLookup || discovering.containsKey(a)) input
                 else stableAggregates(input, a.groupingExpressions, a.aggregateExpressions)
               a.copy(child = checked)
             }
