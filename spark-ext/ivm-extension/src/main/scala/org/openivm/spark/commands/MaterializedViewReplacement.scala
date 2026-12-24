@@ -118,7 +118,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
                 reject(cmd.name, "a Delta subscription requires an explicit lifecycle change")
               Some(cmd.copy(orReplace = false, ifNotExists = true))
             case Some(live)
-                if sameDefinition(spark, cmd, live) && changedOwnTable(spark, live).isEmpty &&
+                if sameDefinition(spark, cmd, live, declaring = true) && changedOwnTable(spark, live).isEmpty &&
                   RefreshPolicyTransition.wedgedPin(spark, live).isEmpty =>
               val held = upstream.get
               if (
@@ -130,6 +130,10 @@ private[spark] object MaterializedViewReplacement extends Logging {
                 // A refresh that stopped after writing leaves the view stale until a refresh recovers it (#348).
                 if (MvCatalog.lookupForRelation(spark, cmd.name).exists(unacknowledged(spark, _)))
                   RefreshMaterializedViewCommand(cmd.name).run(spark)
+                // Declaring a unique key checks the rows the view holds rather than rebuilding it.
+                MvCatalog
+                  .lookupForRelation(spark, cmd.name)
+                  .foreach(MvColumnContract.redeclare(spark, _, cmd.properties))
                 None
               }
             case Some(live) =>
@@ -636,10 +640,14 @@ private[spark] object MaterializedViewReplacement extends Logging {
     }.toMap
   }
 
+  /** Whether `cmd` restates `meta`'s definition. With `declaring`, the unique key it declares may differ: that path
+    * applies it to the view as it is (see [[MvColumnContract.redeclare]]).
+    */
   private[commands] def sameDefinition(
       spark: SparkSession,
       cmd: CreateMaterializedViewCommand,
-      meta: MvMetadata
+      meta: MvMetadata,
+      declaring: Boolean = false
   ): Boolean =
     try {
       val (querySql, names) =
@@ -648,10 +656,13 @@ private[spark] object MaterializedViewReplacement extends Logging {
           PublicOutputNames
             .plan(spark, cmd.originalQueryText)
             .fold((cmd.originalQueryText, PublicOutputNames.Empty))(plan => (plan.physicalSql, plan.names))
+      val declared = if (declaring) Set(MvColumnContract.UniqueKeyProperty) else Set.empty[String]
       val userProps =
-        cmd.properties - MvMetadata.BackingViewSuffixKey - MvMetadata.RefreshPolicyKey
+        cmd.properties - MvMetadata.BackingViewSuffixKey - MvMetadata.RefreshPolicyKey -- declared
       val storedUserProps =
-        RecomputeDiff.withoutInterimCosts(meta.properties, userProps.keySet).filterNot(_._1.startsWith("_ivm"))
+        RecomputeDiff
+          .withoutInterimCosts(meta.properties, userProps.keySet)
+          .filterNot(_._1.startsWith("_ivm")) -- declared
       lazy val analyzed = spark.sql(cmd.originalQueryText).queryExecution.analyzed
       lazy val sources  = collectSourceSchemas(analyzed)
       lazy val upstream = computeUpstreamMvByQual(spark, sources._1).map { case (q, m) => q -> MvCatalog.mvIdentity(m) }

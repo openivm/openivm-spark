@@ -223,13 +223,17 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       case _         => false
     }
 
-  /** The unique prefix of a window's ordering as CREATE and EXPLAIN prove it from the catalog. REFRESH and ALTER read
-    * the columns CREATE recorded ([[OrdinalSuffix.UniquePrefixKey]]) instead: a refresh binds each input to a pinned
-    * snapshot that no longer names an upstream view, and can run a program that spells the ordering differently.
+  /** The unique prefix of a window's ordering as CREATE and EXPLAIN prove it from the catalog, or from the unique key
+    * the view declares. REFRESH and ALTER read the columns CREATE recorded ([[OrdinalSuffix.UniquePrefixKey]]) instead:
+    * a refresh binds each input to a pinned snapshot that no longer names an upstream view, and can run a program that
+    * spells the ordering differently.
     */
   def provenPrefix(spark: SparkSession, memo: UniqueKeys.Memo): OrdinalSuffix.Prefix = {
     val keys = new UniqueKeys(spark, 0, memo)
-    OrdinalSuffix.Proven((window, ordering) => OrdinalSuffix.uniquePrefix(keys.keysOf(window.child), ordering))
+    OrdinalSuffix.Proven(
+      (window, ordering) => OrdinalSuffix.uniquePrefix(keys.keysOf(window.child), ordering),
+      memo.declared
+    )
   }
 
   def recordedPrefix(properties: Map[String, String]): OrdinalSuffix.Prefix =

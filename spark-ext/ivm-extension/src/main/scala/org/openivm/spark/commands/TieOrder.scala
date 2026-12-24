@@ -14,6 +14,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   Descending,
   EqualNullSafe,
   EqualTo,
+  Explode,
   ExprId,
   Expression,
   ExpressionSet,
@@ -23,9 +24,11 @@ import org.apache.spark.sql.catalyst.expressions.{
   LessThanOrEqual,
   Literal,
   NamedExpression,
+  PosExplode,
   RangeFrame,
   RowFrame,
   RowNumber,
+  Sequence,
   SortOrder,
   SpecifiedWindowFrame,
   UnboundedFollowing,
@@ -35,26 +38,52 @@ import org.apache.spark.sql.catalyst.expressions.{
 }
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, First, MaxBy, MinBy}
 import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, PushDownPredicates}
-import org.apache.spark.sql.catalyst.plans.{InnerLike, LeftAnti, LeftOuter, LeftSemi, RightOuter}
+import org.apache.spark.sql.catalyst.plans.{FullOuter, InnerLike, LeftAnti, LeftOuter, LeftSemi, RightOuter}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
+  CTERelationDef,
+  CTERelationRef,
+  Distinct,
   Filter,
+  Generate,
   GlobalLimit,
   Join,
   LocalLimit,
+  LocalRelation,
   LogicalPlan,
   Offset,
   Project,
   Sort,
   SubqueryAlias,
   Tail,
+  Union,
   View,
-  Window
+  Window,
+  WithCTE
 }
+import org.apache.spark.sql.catalyst.util.ArrayData
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
-import org.apache.spark.sql.types.{ArrayType, CalendarIntervalType, DataType, MapType, StructType}
+import org.apache.spark.sql.types.{
+  ArrayType,
+  BooleanType,
+  ByteType,
+  CalendarIntervalType,
+  DataType,
+  DateType,
+  DayTimeIntervalType,
+  IntegerType,
+  LongType,
+  MapType,
+  ShortType,
+  StringType,
+  StructType,
+  TimestampNTZType,
+  TimestampType,
+  YearMonthIntervalType
+}
+import org.apache.spark.unsafe.types.{CalendarInterval, UTF8String}
 import org.openivm.spark.common.MvCatalog
 
 import scala.collection.mutable
@@ -94,6 +123,7 @@ private[commands] object TieOrder {
     val checked                           = mutable.HashSet.empty[LogicalPlan]
     def first(node: LogicalPlan): Boolean = checked.add(Try(node.canonicalized).getOrElse(node))
     val inlined                           = inline(plan)
+    keys.registerCtes(inlined)
     // Beside a partitioned window, a STRICT refresh renumbers rows over all rows only by plain columns.
     val plainOnly = WindowPartitionKeys.partitioned(inlined)
     inlined
@@ -119,7 +149,9 @@ private[commands] object TieOrder {
   ): Seq[Seq[String]] = {
     val inlined = inline(plan)
     val output  = inlined.output
-    new UniqueKeys(spark, depth, memo).keysOf(inlined).toSeq.flatMap { key =>
+    val keys    = new UniqueKeys(spark, depth, memo)
+    keys.registerCtes(inlined)
+    keys.keysOf(inlined).toSeq.flatMap { key =>
       val columns = key.toSeq.flatMap {
         case a: Attribute => output.find(_.exprId == a.exprId).map(_.name)
         case _            => None
@@ -129,11 +161,22 @@ private[commands] object TieOrder {
   }
 
   // Inlining copies a CTE into each reference, so CTEs built from reused CTEs grow exponentially. Past this many
-  // operators, the CTEs stay references: each is checked once, and a reference has no keys the check relies on.
+  // operators, the CTEs stay references: each definition's keys are proven once and marked on its references.
   private val MaxInlinedOperators = 20000
 
+  private val inlineLimit = new ThreadLocal[Integer] {
+    override def initialValue(): Integer = MaxInlinedOperators
+  }
+
+  /** Runs `body` with CTEs kept as references past `limit` operators, so specs can cover that path on small queries. */
+  private[commands] def withInlineLimit[T](limit: Int)(body: => T): T = {
+    inlineLimit.set(limit)
+    try body
+    finally inlineLimit.remove()
+  }
+
   private[commands] def inline(plan: LogicalPlan): LogicalPlan =
-    Try(InlineCTE(alwaysInline = true)(plan)).toOption.filter(within(_, MaxInlinedOperators)).getOrElse(plan)
+    Try(InlineCTE(alwaysInline = true)(plan)).toOption.filter(within(_, inlineLimit.get())).getOrElse(plan)
 
   private def within(plan: LogicalPlan, limit: Int): Boolean = {
     var left = limit
@@ -400,6 +443,31 @@ private[commands] final class UniqueKeys(
 
   private val markedPlans = new java.util.IdentityHashMap[LogicalPlan, LogicalPlan]()
 
+  // Each CTE definition's keys as positions of its output, which mark every reference that stays a reference (#371).
+  private val cteKeys = mutable.HashMap.empty[Long, Seq[Seq[Int]]]
+
+  /** Proves the keys of each CTE definition in `plan` once, nested definitions first, so the references a definition
+    * too large to inline keeps carry them.
+    */
+  def registerCtes(plan: LogicalPlan): Unit =
+    plan.collectWithSubqueries { case cte: WithCTE => cte }.foreach(_.cteDefs.foreach(define))
+
+  private def define(definition: CTERelationDef): Unit =
+    if (!cteKeys.contains(definition.id)) {
+      registerCtes(definition.child)
+      cteKeys(definition.id) = positions(definition.child, keysOf(definition.child))
+    }
+
+  // Each key of `plan` that is all columns, as positions in its output.
+  private def positions(plan: LogicalPlan, keys: Set[ExpressionSet]): Seq[Seq[Int]] =
+    keys.toSeq.flatMap { key =>
+      val indices = key.toSeq.map {
+        case a: Attribute => plan.output.indexWhere(_.exprId == a.exprId)
+        case _            => -1
+      }
+      if (indices.nonEmpty && indices.forall(_ >= 0)) Some(indices.distinct.sorted) else None
+    }.distinct
+
   /** What `ordering` leaves tied in `input`'s rows, or None when it orders them totally. `star` says
     * whether `struct(*)` names `input`'s columns where the ordering is written. `reads` limits the
     * columns whose ties matter to those a result reads, such as an aggregate's value.
@@ -569,22 +637,36 @@ private[commands] final class UniqueKeys(
           .flatMap(id => upstream(TableIdentifier(id.name(), id.namespace().lastOption), relation.output))
           .orElse(stub(relation.table.properties().asScala.toMap, relation.output))
           .fold[LogicalPlan](relation)(withKeys(relation, _))
+      case ref: CTERelationRef  => keyed(ref, cteKeys.getOrElse(ref.cteId, Nil).map(_.map(ref.output)))
+      case local: LocalRelation => keyed(local, localKeys(local))
     }
-    // A `rn = 1` written above a join keeps one row per partition of its own side once pushed to it. A join row
-    // pairs one row of each side, so a key of each side identifies it together, unless a full join null-extends both.
+    // A `rn = 1` written above a join keeps one row per partition of its own side once pushed to it.
     Try(PushDownPredicates(stripped)).getOrElse(stripped).transformUp {
       case filter: Filter => rankOne(filter).fold[LogicalPlan](filter)(key => withKeys(filter, Seq(key)))
-      case join @ Join(left, right, _: InnerLike | LeftOuter | RightOuter, _, _)
-          if Try(join.distinctKeys).toOption.exists(_.isEmpty) =>
-        (attributeKey(left), attributeKey(right)) match {
-          case (Some(l), Some(r)) => withKeys(join, Seq(l ++ r))
-          case _                  => join
+      case join: Join if Try(join.distinctKeys).toOption.exists(_.isEmpty) => keyed(join, joinKeys(join))
+      case union: Union                                                    => keyed(union, unionKeys(union))
+      case generate: Generate                                              => keyed(generate, generatorKeys(generate))
+      // DISTINCT only drops rows, so its input's keys hold, and so do fewer of its columns that fix the others.
+      case distinct: Distinct =>
+        val column: Expression => Option[Attribute] = {
+          case a: Attribute => Some(a)
+          case _            => None
         }
+        keyed(distinct, attributeKeys(distinct.child) ++ reduced(distinct.child, distinct.output, column).toSeq)
+      case aggregate: Aggregate if aggregate.getTagValue(Marker).isEmpty =>
+        def output(grouping: Expression): Option[Attribute] = aggregate.aggregateExpressions.collectFirst {
+          case a: Attribute if a.semanticEquals(grouping)                => a
+          case alias @ Alias(child, _) if child.semanticEquals(grouping) => alias.toAttribute
+        }
+        keyed(aggregate, reduced(aggregate.child, aggregate.groupingExpressions, output).toSeq)
     }
   }
 
-  // The shortest key of `plan` that is all columns.
-  private def attributeKey(plan: LogicalPlan): Option[Seq[Attribute]] =
+  private def keyed(plan: LogicalPlan, keys: Seq[Seq[Attribute]]): LogicalPlan =
+    if (keys.isEmpty) plan else withKeys(plan, keys)
+
+  // Every key of `plan` that is all columns.
+  private def attributeKeys(plan: LogicalPlan): Seq[Seq[Attribute]] =
     Try(plan.distinctKeys)
       .getOrElse(Set.empty[ExpressionSet])
       .toSeq
@@ -592,8 +674,285 @@ private[commands] final class UniqueKeys(
         case key if key.nonEmpty && key.forall(_.isInstanceOf[Attribute]) =>
           key.toSeq.collect { case a: Attribute => a }
       }
-      .sortBy(_.size)
-      .headOption
+
+  // The shortest key of `plan` that is all columns.
+  private def attributeKey(plan: LogicalPlan): Option[Seq[Attribute]] = attributeKeys(plan).sortBy(_.size).headOption
+
+  private def single(plan: LogicalPlan): Boolean = Try(plan.maxRows).toOption.flatten.exists(_ <= 1)
+
+  /** Keys of a join that Spark's own propagation misses. A join row pairs one row of each side, so a key of each side
+    * identifies it together, unless a full join null-extends both. A side that has at most one row, or is unique on
+    * the columns the join's equalities compare, matches each row of the other side at most once, so on an inner join,
+    * or the outer join that keeps that other side, the other side's keys hold. A side an outer join null-extends keeps
+    * its keys only when the side it joins has at most one row, so that at most one row is null-extended.
+    */
+  private def joinKeys(join: Join): Seq[Seq[Attribute]] = join.joinType match {
+    case _: InnerLike | LeftOuter | RightOuter =>
+      val (leftColumns, rightColumns) = joinColumns(join)
+      def unique(side: LogicalPlan, columns: Set[ExprId]): Boolean =
+        single(side) || (columns.nonEmpty && {
+          val fixed = Try(determined(side, columns)).getOrElse(columns)
+          Try(side.distinctKeys)
+            .getOrElse(Set.empty[ExpressionSet])
+            .exists(key => key.nonEmpty && key.forall(_.references.forall(r => fixed(r.exprId))))
+        })
+      val left = join.joinType match {
+        case LeftOuter | _: InnerLike => unique(join.right, rightColumns)
+        case _                        => single(join.right)
+      }
+      val right = join.joinType match {
+        case RightOuter | _: InnerLike => unique(join.left, leftColumns)
+        case _                         => single(join.left)
+      }
+      val both = (attributeKey(join.left), attributeKey(join.right)) match {
+        case (Some(l), Some(r)) => Seq(l ++ r)
+        case _                  => Nil
+      }
+      (if (left) attributeKeys(join.left) else Nil) ++ (if (right) attributeKeys(join.right) else Nil) ++ both
+    case _ => Nil
+  }
+
+  // The columns of each side that the join's equalities compare with the other side.
+  private def joinColumns(join: Join): (Set[ExprId], Set[ExprId]) = {
+    def within(e: Expression, side: LogicalPlan): Boolean =
+      e.references.nonEmpty && e.references.subsetOf(side.outputSet)
+    val sides = join.condition.toSeq
+      .flatMap(conjuncts)
+      .flatMap {
+        case EqualTo(x, y)       => Seq(x -> y)
+        case EqualNullSafe(x, y) => Seq(x -> y)
+        case _                   => Nil
+      }
+      .flatMap { case (x, y) =>
+        if (within(x, join.left) && within(y, join.right)) Seq(x -> y)
+        else if (within(y, join.left) && within(x, join.right)) Seq(y -> x)
+        else Nil
+      }
+    (
+      sides.collect { case (a: Attribute, _) => a.exprId }.toSet,
+      sides.collect { case (_, b: Attribute) => b.exprId }.toSet
+    )
+  }
+
+  /** A smaller key of a GROUP BY's or DISTINCT's rows than all of its `grouping` expressions: expressions the others
+    * fix in `input`, as a join to a side unique on its key fixes that side's columns, are left out. `output` names
+    * each grouping expression's column.
+    */
+  private def reduced(
+      input: LogicalPlan,
+      grouping: Seq[Expression],
+      output: Expression => Option[Attribute]
+  ): Option[Seq[Attribute]] = {
+    val distinct = grouping.foldLeft(Seq.empty[Expression]) { (kept, e) =>
+      if (kept.exists(_.semanticEquals(e))) kept else kept :+ e
+    }
+    if (distinct.size < 2 || distinct.exists(!_.deterministic)) return None
+    // An expression is only known by its value, so its inputs fix nothing else.
+    def fixes(subset: Seq[Expression]): Boolean = {
+      val known = subset.collect { case a: Attribute => a.exprId }.toSet
+      val fixed = Try(determined(input, known)).getOrElse(known)
+      distinct.forall { e =>
+        subset.exists(_.semanticEquals(e)) || (e match {
+          case a: Attribute => fixed(a.exprId)
+          case other        => other.references.forall(r => fixed(r.exprId))
+        })
+      }
+    }
+    // Leave out the expressions the rows don't output first, then the later ones.
+    val order = distinct.indices.sortBy(i => (output(distinct(i)).isDefined, -i))
+    val kept = order.foldLeft(distinct) { (kept, i) =>
+      val rest = kept.filterNot(_ eq distinct(i))
+      if (rest.nonEmpty && rest.size < kept.size && fixes(rest)) rest else kept
+    }
+    if (kept.size == distinct.size) None
+    else {
+      val columns = kept.map(output)
+      if (columns.forall(_.isDefined)) Some(columns.flatten) else None
+    }
+  }
+
+  /** Keys of a UNION ALL whose branches are each unique on the key and pairwise disjoint on it: in some key column,
+    * one branch holds only values the other can't, such as an Unknown member's constant that the other branch's
+    * filter excludes, or two different constants. A branch with at most one row is unique on any columns. A column
+    * where every pair of branches is disjoint can complete a key.
+    */
+  private def unionKeys(union: Union): Seq[Seq[Attribute]] = {
+    val branches = union.children
+    val width    = union.output.size
+    if (union.byName || union.allowMissingCol || branches.size < 2 || branches.exists(_.output.size != width))
+      return Nil
+    val keys = branches.map { branch =>
+      if (single(branch)) Seq(Seq.empty[Int])
+      else positions(branch, Try(branch.distinctKeys).getOrElse(Set.empty[ExpressionSet]))
+    }
+    if (keys.exists(_.isEmpty)) return Nil
+    val constants   = mutable.HashMap.empty[(Int, Int), Option[Seq[Any]]]
+    val constraints = mutable.HashMap.empty[Int, Seq[Expression]]
+    def valuesAt(i: Int, p: Int): Option[Seq[Any]] =
+      constants.getOrElseUpdate((i, p), values(branches(i), branches(i).output(p).exprId, 0))
+    def excludes(i: Int, p: Int, value: Any): Boolean = {
+      val column = branches(i).output(p)
+      constraints
+        .getOrElseUpdate(i, held(branches(i)))
+        .exists(c => c.references.size == 1 && c.references.contains(column) && rejects(c, column, value))
+    }
+    def apart(i: Int, j: Int, p: Int): Boolean =
+      comparable(union.output(p).dataType) && branches(i).output(p).dataType == union.output(p).dataType &&
+        branches(j).output(p).dataType == union.output(p).dataType && ((valuesAt(i, p), valuesAt(j, p)) match {
+          case (Some(xs), Some(ys)) => xs.forall(x => !ys.contains(x))
+          case (Some(xs), None)     => xs.forall(excludes(j, p, _))
+          case (None, Some(ys))     => ys.forall(excludes(i, p, _))
+          case _                    => false
+        })
+    val pairs = for (i <- branches.indices; j <- branches.indices if i < j) yield (i, j)
+    val candidates = keys.foldLeft(Seq(Set.empty[Int])) { (sets, options) =>
+      (for (set <- sets; key <- options) yield set ++ key).distinct.take(MaxUnionKeys)
+    }
+    candidates
+      .flatMap { key =>
+        val open = pairs.filterNot { case (i, j) => key.exists(apart(i, j, _)) }
+        if (open.isEmpty) Some(key)
+        else (0 until width).filterNot(key).find(p => open.forall { case (i, j) => apart(i, j, p) }).map(key + _)
+      }
+      .filter(_.nonEmpty)
+      .distinct
+      .map(_.toSeq.sorted.map(union.output))
+  }
+
+  // The predicates every row of `plan` satisfies, as Spark derives them, without the key markers, which keep only
+  // those on the columns they group by.
+  private def held(plan: LogicalPlan): Seq[Expression] =
+    Try(
+      plan
+        .transformUp {
+          case marker: Aggregate if marker.getTagValue(Marker).isDefined => marker.child
+        }
+        .constraints
+        .toSeq
+    )
+      .getOrElse(Nil)
+      .filter(c => c.deterministic && !c.exists(MvDeterminism.isTimeDependent))
+
+  // Whether no row whose `column` holds `value` satisfies `condition`.
+  private def rejects(condition: Expression, column: Attribute, value: Any): Boolean = {
+    val bound = condition.transform {
+      case a: Attribute if a.exprId == column.exprId => Literal(value, column.dataType)
+    }
+    bound.references.isEmpty && Try(bound.eval()).toOption.exists(result => result == null || result == false)
+  }
+
+  /** The only values column `id` of `plan` can hold, when the plan writes them as constants, such as an Unknown
+    * member's, or reads them from a VALUES list.
+    */
+  private def values(plan: LogicalPlan, id: ExprId, depth: Int): Option[Seq[Any]] =
+    if (depth > MaxValueDepth) None
+    else
+      plan match {
+        case project: Project =>
+          project.projectList.find(_.exprId == id).flatMap {
+            case a: Attribute               => values(project.child, a.exprId, depth + 1)
+            case Alias(a: Attribute, _)     => values(project.child, a.exprId, depth + 1)
+            case Alias(e, _) if constant(e) => Try(copied(e.eval())).toOption.map(Seq(_))
+            case _                          => None
+          }
+        case local: LocalRelation =>
+          local.output.indexWhere(_.exprId == id) match {
+            case -1 => None
+            case i  => Some(local.data.map(row => copied(row.get(i, local.output(i).dataType))).distinct)
+          }
+        case union: Union if !union.byName && !union.allowMissingCol =>
+          union.output.indexWhere(_.exprId == id) match {
+            case -1 => None
+            case i =>
+              val each = union.children.map(c => c.output.lift(i).flatMap(a => values(c, a.exprId, depth + 1)))
+              if (each.forall(_.isDefined)) Some(each.flatten.flatten.distinct) else None
+          }
+        case join: Join =>
+          def nulls(vs: Seq[Any]) = (vs :+ null).distinct
+          if (join.left.outputSet.exists(_.exprId == id))
+            values(join.left, id, depth + 1).map { vs =>
+              if (join.joinType == RightOuter || join.joinType == FullOuter) nulls(vs) else vs
+            }
+          else if (join.right.outputSet.exists(_.exprId == id))
+            values(join.right, id, depth + 1).map { vs =>
+              if (join.joinType == LeftOuter || join.joinType == FullOuter) nulls(vs) else vs
+            }
+          else None
+        case aggregate: Aggregate if aggregate.getTagValue(Marker).isDefined => values(aggregate.child, id, depth + 1)
+        case aggregate: Aggregate =>
+          def grouped(a: Attribute) = aggregate.groupingExpressions.exists(_.semanticEquals(a))
+          aggregate.aggregateExpressions.find(_.exprId == id).flatMap {
+            case a: Attribute if grouped(a)           => values(aggregate.child, a.exprId, depth + 1)
+            case Alias(a: Attribute, _) if grouped(a) => values(aggregate.child, a.exprId, depth + 1)
+            case Alias(e, _) if constant(e)           => Try(copied(e.eval())).toOption.map(Seq(_))
+            case _                                    => None
+          }
+        case _: Filter | _: Sort | _: SubqueryAlias | _: Distinct | _: GlobalLimit | _: LocalLimit | _: Window |
+            _: Generate =>
+          val child = plan.children.head
+          if (child.outputSet.exists(_.exprId == id)) values(child, id, depth + 1) else None
+        case _ => None
+      }
+
+  private def constant(e: Expression): Boolean =
+    e.foldable && e.deterministic && !e.exists(MvDeterminism.isTimeDependent)
+
+  // Columns whose values a VALUES list never repeats.
+  private def localKeys(local: LocalRelation): Seq[Seq[Attribute]] =
+    if (local.data.size < 2) Nil
+    else
+      local.output.zipWithIndex.collect {
+        case (a, i) if comparable(a.dataType) && {
+              val column = local.data.map(row => copied(row.get(i, a.dataType)))
+              column.distinct.size == column.size
+            } =>
+          Seq(a)
+      }
+
+  /** A generator over at most one row is unique on what keeps its rows apart: POSEXPLODE's position, and the element
+    * of a SEQUENCE whose step moves in one unit, or of a constant array without repeats.
+    */
+  private def generatorKeys(generate: Generate): Seq[Seq[Attribute]] =
+    if (!single(generate.child)) Nil
+    else {
+      val output = generate.generatorOutput
+      generate.generator match {
+        case PosExplode(elements) =>
+          output.take(1).map(Seq(_)) ++ (if (distinctElements(elements)) output.slice(1, 2).map(Seq(_)) else Nil)
+        case Explode(elements) if distinctElements(elements) => output.take(1).map(Seq(_))
+        case _                                               => Nil
+      }
+    }
+
+  private def distinctElements(elements: Expression): Boolean = elements match {
+    case sequence: Sequence => sequence.stepOpt.forall(oneUnit)
+    case array if constant(array) =>
+      array.dataType match {
+        case ArrayType(element, _) if comparable(element) =>
+          Try(array.eval()).toOption.exists {
+            case data: ArrayData =>
+              val items = (0 until data.numElements()).map(i => copied(data.get(i, element)))
+              items.distinct.size == items.size
+            case _ => false
+          }
+        case _ => false
+      }
+    case _ => false
+  }
+
+  // A step that adds whole units of one field, so `start + i * step` never repeats: every integer step, the ANSI
+  // intervals, and a constant interval of only months, days or microseconds. A month and days apart can cancel.
+  private def oneUnit(step: Expression): Boolean = step.dataType match {
+    case ByteType | ShortType | IntegerType | LongType     => true
+    case _: YearMonthIntervalType | _: DayTimeIntervalType => true
+    case CalendarIntervalType =>
+      constant(step) && Try(step.eval()).toOption.exists {
+        case interval: CalendarInterval =>
+          Seq(interval.months != 0, interval.days != 0, interval.microseconds != 0L).count(identity) <= 1
+        case _ => false
+      }
+    case _ => false
+  }
 
   // Each upstream view's keys are read once per check, however often its definition and the views above it read it.
   // A view first met deeper has fewer levels left to prove its keys, so it is read again when met shallower.
@@ -604,7 +963,12 @@ private[commands] final class UniqueKeys(
         case Some((seen, keys)) if seen <= depth => keys
         case _ =>
           val keys = Try(MvCatalog.lookupReadOnly(spark, identifier)).toOption.flatten.flatMap { meta =>
-            Try(TieOrder.outputKeys(spark, spark.sql(meta.querySql).queryExecution.analyzed, depth + 1, memo)).toOption
+            val derived = Try(
+              TieOrder.outputKeys(spark, spark.sql(meta.querySql).queryExecution.analyzed, depth + 1, memo)
+            ).toOption
+            // A key the view declared holds on every row it publishes: its CREATE and each refresh check it.
+            val declared = MvColumnContract.verifiedKey(meta.properties).toSeq
+            if (derived.isEmpty && declared.isEmpty) None else Some(derived.getOrElse(Nil) ++ declared)
           }
           memo.upstream.update(identifier, depth -> keys)
           keys
@@ -627,15 +991,35 @@ private[commands] final class UniqueKeys(
 private[commands] object UniqueKeys {
   private val MaxDepth = 4
 
+  // Combinations of branch keys a UNION ALL is checked for, and how deep a column's constants are traced.
+  private val MaxUnionKeys  = 16
+  private val MaxValueDepth = 64
+
   /** Tags the aggregate that only marks a proven key of its input (see `withKeys`). */
   val Marker: TreeNodeTag[Unit] = TreeNodeTag[Unit]("openivm.uniqueKeys.marker")
 
   /** What one check reads once and reuses: each upstream view's keys by name, with the depth they were read at, and
-    * table properties. One CREATE or EXPLAIN shares one memo between its checks.
+    * table properties. One CREATE or EXPLAIN shares one memo between its checks. `declared` is the unique key the
+    * view being checked declares (see [[MvColumnContract.UniqueKeyProperty]]), by output name, which its CREATE and
+    * every refresh verify.
     */
-  final class Memo {
+  final class Memo(val declared: Seq[String] = Nil) {
     val upstream   = mutable.HashMap.empty[TableIdentifier, (Int, Option[Seq[Seq[String]]])]
     val properties = mutable.HashMap.empty[TableIdentifier, Map[String, String]]
+  }
+
+  /** Types whose values are equal only when their bytes are, so a constant's value is the only equal one. */
+  def comparable(dataType: DataType): Boolean = dataType match {
+    case BooleanType | ByteType | ShortType | IntegerType | LongType => true
+    case DateType | TimestampType | TimestampNTZType                 => true
+    case StringType                                                  => true
+    case _                                                           => false
+  }
+
+  // A value that stays valid after the row it was read from is reused.
+  private def copied(value: Any): Any = value match {
+    case text: UTF8String => text.copy()
+    case other            => other
   }
 
   /** Values the window's input computes from other columns, such as an extracted `struct(*)` sort key. Windows of

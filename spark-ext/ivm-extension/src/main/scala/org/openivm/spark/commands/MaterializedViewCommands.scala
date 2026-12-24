@@ -4426,6 +4426,7 @@ case class CreateMaterializedViewCommand(
     // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
     val published = MvCatalog.publishedName(spark, name)
     if (published != name) return copy(name = published).run(spark)
+    if (properties.contains(MvColumnContract.UniqueKeyProperty)) MvColumnContract.declaredKey(properties)
     if (sourceOptions.isEmpty && replacing.isEmpty) {
       val declared = DeltaInputs.implicitDeclarations(spark, this)
       if (declared.nonEmpty) return copy(sourceOptions = declared).run(spark)
@@ -5258,7 +5259,11 @@ case class CreateMaterializedViewCommand(
           analyzed,
           qualNames
         )
-    val tieMemo = new UniqueKeys.Memo
+    // The unique key the view declares, as its output spells it. CREATE checks it on the rows it loads, and every refresh
+    // on the rows it is about to publish, so the checks below may rely on it as on a key they prove.
+    val declaredKey =
+      MvColumnContract.uniqueKey(spark, properties, analyzed.output.map(a => a.name -> a.dataType))
+    val tieMemo = new UniqueKeys.Memo(declaredKey)
     val nondeterminism =
       if (refreshPolicy != RefreshPolicy.IncrementalStrict || !Incrementalization.checksDeterminism) Nil
       else
@@ -5777,7 +5782,8 @@ case class CreateMaterializedViewCommand(
       MvMetadata.RefreshPolicyKey,
       DistinctPresence.Property,
       ClockedCdf.Property,
-      RangeAggregateState.Property
+      RangeAggregateState.Property,
+      MvColumnContract.VerifiedUniqueKey
     ) -- WindowPartitionKeys.SettingsKeys
     // Authoritative direct managed-MV dependency map: resolve which sources are
     // managed MVs by PHYSICAL Delta identity (never lexical name matching) and
@@ -5826,7 +5832,7 @@ case class CreateMaterializedViewCommand(
           .get(DeltaSourcePolicy.Property)
           .map(_ => MvMetadata.DefinitionIdentityKey -> DeltaInputs.definition(watermarkProps)) ++
         publicOutputs.properties ++ distinctPresenceProps ++ MvMetadata.refreshPolicyProperties(refreshPolicy) ++
-        readColumnProps ++ tieProps ++ ordinalProps ++
+        readColumnProps ++ tieProps ++ ordinalProps ++ MvColumnContract.verifiedProperties(declaredKey) ++
         staticSettings.map(_ => FullSourceSnapshot.StaticIgnoresBinaryStyleKey -> staticIgnoresBinaryStyle.toString) +
         (MvMetadata.CreateRefreshIdKey -> profile.refreshId) + RecomputeDiff.InternalNames
     val now = new Timestamp(System.currentTimeMillis())
@@ -6330,6 +6336,14 @@ case class CreateMaterializedViewCommand(
           CommandConcurrencyInjection.maybePauseAfterCreateDataWrite()
           if (replaced.isEmpty && !protectBeforeLoad && recovering.isEmpty) awaitPreparation()
           MvColumnContract.verify(spark, dataLocation, requiredColumns, partitionColumns)
+          MvColumnContract.requireUniqueKey(
+            spark,
+            sqlIdent(name),
+            dataLocation,
+            declaredKey,
+            publicOutputs,
+            "so CREATE created nothing"
+          )(_ => ())
 
           // CREATE POST: strictly after the successful CTAS retry loop and before
           // catalog registration / metadata publication. Re-read each pinned
@@ -9785,6 +9799,26 @@ case class RefreshMaterializedViewCommand(
       var projectionOutput         = Option.empty[MvStateLag.ProjectionTarget]
 
       def finalizeRefresh(): Unit = {
+        // A unique key the view declares holds on every row it publishes. A refresh whose rows repeat it takes its own
+        // commits back out before it fails, so neither readers nor the views that read this one see them.
+        MvColumnContract.verifiedKey(meta.properties).foreach { key =>
+          MvColumnContract.requireUniqueKey(
+            spark,
+            sqlIdent(name),
+            meta.location,
+            key,
+            PublicOutputNames.of(meta.properties),
+            "so the refresh published nothing and left the view's rows as they were. Each refresh fails this way " +
+              "until no rows repeat the key"
+          ) { _ =>
+            val head = publicationBase.deltaLog.update()
+            if (
+              head.version > publicationBase.version && head.metadata.id == publicationBase.metadata.id &&
+              RefreshCommitEvidence.restorable(spark, publicationBase, head)
+            ) RefreshCommitEvidence.restore(spark, publicationBase, head)
+            StagingCatalog.withdrawProducedBy(spark, Set(refreshId))
+          }
+        }
         // A partial refresh can leave rows from both sessions. Only a captured
         // snapshot can establish a new baseline, not a later policy change.
         val capturedSettings = WindowPartitionKeys.SettingsKeys.filter(policyBaselineProperties.contains)
