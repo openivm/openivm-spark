@@ -1243,15 +1243,19 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     }
   }
 
-  it("refuses an unanchored window join without repairing a lagging cursor") {
+  it("refuses an unanchored window join at CREATE, and without repairing a lagging cursor once set STRICT") {
     sql("CREATE TABLE sw_input_rows (k INT, fk INT, t INT) USING DELTA")
     sql("CREATE TABLE sw_text (id INT, v STRING) USING DELTA")
     sql("INSERT INTO sw_input_rows VALUES (1,1,2),(2,2,3)")
     sql("INSERT INTO sw_text VALUES (1,'old'),(2,'same')")
     val q = """WITH a AS (SELECT k,fk,ROW_NUMBER() OVER(PARTITION BY k ORDER BY t,fk) r FROM sw_input_rows)
       |SELECT a.k,b.v FROM a LEFT JOIN sw_text b ON a.fk<b.id WHERE a.r=1""".stripMargin
-    val view = "sw_no_owner"
-    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $q")
+    intercept[AnalysisException](sql(s"CREATE MATERIALIZED VIEW sw_no_owner $strict AS $q")).getMessage should
+      include("equality anchor")
+    // A view made STRICT after CREATE still reaches the refresh, which refuses it before writing.
+    val view = "sw_no_owner_later"
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY AUTO AS $q")
+    sql(s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY INCREMENTAL STRICT")
     val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
     meta.sourceTables.foreach(s => CdfWatermarkCatalog.put(spark, view, s, 0L))
     sql("UPDATE sw_text SET v='new' WHERE id=2")
