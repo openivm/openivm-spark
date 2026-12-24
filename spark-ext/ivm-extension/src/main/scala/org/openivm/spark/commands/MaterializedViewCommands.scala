@@ -4450,11 +4450,15 @@ case class CreateMaterializedViewCommand(
     if (orReplace) {
       requireDistinctFeedsBeforeCatalog(spark)
       MaterializedViewReplacement.run(spark, this)
-    } else
+    } else {
+      // IF NOT EXISTS that restates an existing view with a unique key declares the key on the view as it is.
+      if (ifNotExists && properties.contains(MvColumnContract.UniqueKeyProperty))
+        MaterializedViewReplacement.declare(spark, this)
       DeltaInputPlan.withApproval(spark, statementHash, DeltaInputPlan.mvKey(spark, name)) { approval =>
         if (sourceOptions.nonEmpty) DeltaInputPlan.requireApproval(spark, approval)
         runStatement(spark, approval)
       }
+    }
   }
 
   // On the first Delta-backed CREATE even the existence probe initializes the catalog.

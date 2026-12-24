@@ -607,10 +607,15 @@ struct(*))` renumbers by it. `EXPLAIN` takes the property and counts the key as
 CREATE would.
 
 To declare a key on an existing view, restate it with the property. A CREATE
-OR REPLACE with the same definition checks the view's current rows and
-records the key without rebuilding the view, also when other views read it.
-CREATE OR REPLACE can't change or remove a declared key that views reading
-the view may rely on.
+OR REPLACE, or a CREATE IF NOT EXISTS, with the same definition checks the
+view's current rows and records the key without rebuilding the view, also
+when other views read it. Rows that repeat the key fail the statement, which
+declares nothing. CREATE OR REPLACE can't change or remove a declared key
+that views reading the view may rely on, and CREATE IF NOT EXISTS without the
+property leaves a declared key in place. `SHOW TBLPROPERTIES` lists a key
+declared this way when the view reads a separate backing table; a view that is
+its own Delta table records it only in OpenIVM's catalog, which would otherwise
+need a commit to the view's table.
 
 The older `spark.openivm.unique_key` and `spark.openivm.pk` table properties
 are unverified join hints for the compiler, and `INCREMENTAL STRICT` doesn't

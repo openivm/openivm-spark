@@ -5,6 +5,7 @@ import scala.jdk.CollectionConverters._
 import com.fasterxml.jackson.core.JsonProcessingException
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.{AnalysisException, SparkSession}
+import org.apache.spark.sql.catalyst.catalog.CatalogTableType
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.functions.{col, count, lit}
 import org.apache.spark.sql.types.{DataType, StructType}
@@ -182,6 +183,17 @@ private[commands] object MvColumnContract {
     }
     val kept = meta.properties - UniqueKeyProperty - VerifiedUniqueKey
     MvCatalog.updateProperties(spark, meta.name, kept ++ wanted.map(UniqueKeyProperty -> _) ++ verifiedProperties(key))
+    // SHOW TBLPROPERTIES of a view over a backing table lists the key, as it does after CREATE. A view that is its own
+    // Delta table would need a commit there, which its readers would have to acknowledge, so only OpenIVM's catalog
+    // records the key of such a view.
+    scala.util.Try {
+      val catalog = spark.sessionState.catalog
+      val table   = catalog.getTableMetadata(meta.name)
+      if (table.tableType == CatalogTableType.VIEW)
+        catalog.alterTable(
+          table.copy(properties = table.properties - UniqueKeyProperty ++ wanted.map(UniqueKeyProperty -> _))
+        )
+    }
   }
 
   private def literal(value: Any): String = value match {

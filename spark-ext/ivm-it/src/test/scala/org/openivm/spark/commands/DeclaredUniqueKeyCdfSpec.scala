@@ -1,6 +1,8 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.{AnalysisException, Row}
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.catalog.CatalogTableType
 import org.openivm.spark.common.{FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -235,5 +237,44 @@ class DeclaredUniqueKeyCdfSpec extends IvmParitySpecBase("declared-unique-key") 
       Seq("INSERT INTO duk_f_events VALUES (6, 'cy', 2)", "UPDATE duk_f_seed SET team = 'gold' WHERE alias = 'cy'"),
       upstream = Seq("duk_f_owner")
     )
+  }
+
+  it("declares a key in place from CREATE IF NOT EXISTS that restates the view, and lists it on a backed view") {
+    tables("duk_g")
+    create("duk_g_owner", owners("duk_g"))
+    val id   = tableId("duk_g_owner")
+    val fact = numbered("duk_g", "duk_g_owner")
+    // Another definition, or a statement without the key, leaves the view as it is.
+    create("IF NOT EXISTS duk_g_owner", owners("duk_g") + " WHERE a.alias IS NOT NULL", Some("""["alias"]"""))
+    create("IF NOT EXISTS duk_g_owner", owners("duk_g"))
+    intercept[AnalysisException](create("duk_g_fact", fact)).getMessage should include("OPERATOR_NOT_INCREMENTALIZABLE")
+    sql("INSERT INTO duk_g_seed VALUES ('cy', 'gray'), ('cy', 'pink')")
+    refreshMv("duk_g_owner")
+    intercept[AnalysisException](
+      create("IF NOT EXISTS duk_g_owner", owners("duk_g"), Some("""["alias"]"""))
+    ).getMessage should include("so the key was not declared and the view is unchanged")
+    sql("DELETE FROM duk_g_seed WHERE team = 'pink'")
+    refreshMv("duk_g_owner")
+    create("IF NOT EXISTS duk_g_owner", owners("duk_g"), Some("""["alias"]"""))
+    tableId("duk_g_owner") shouldBe id
+    create("duk_g_fact", fact)
+    assertMvCorrect("duk_g_fact", fact)
+    maintains(
+      Seq("duk_g_fact" -> fact),
+      Seq("INSERT INTO duk_g_events VALUES (6, 'cy', 2)", "UPDATE duk_g_seed SET team = 'gold' WHERE alias = 'cy'"),
+      upstream = Seq("duk_g_owner")
+    )
+    val counts = "SELECT alias, COUNT(*) AS seen FROM duk_g_seen GROUP BY alias HAVING COUNT(*) > 0"
+    create("duk_g_counts", counts, policy = "AUTO")
+    create("IF NOT EXISTS duk_g_counts", counts, Some("""["alias"]"""), policy = "AUTO")
+    spark.sessionState.catalog.getTableMetadata(TableIdentifier("duk_g_counts")).tableType shouldBe
+      CatalogTableType.VIEW
+    sql("SHOW TBLPROPERTIES duk_g_counts")
+      .collect()
+      .map(r => r.getString(0) -> r.getString(1))
+      .toMap
+      .get(
+        "openivm.contract.uniqueKey"
+      ) shouldBe Some("""["alias"]""")
   }
 }
