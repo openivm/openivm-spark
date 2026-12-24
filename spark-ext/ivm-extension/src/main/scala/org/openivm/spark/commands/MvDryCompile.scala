@@ -167,13 +167,62 @@ object MvDryCompile {
       sourceOptions: Seq[DeltaSourcePolicy.Declaration] = Seq.empty,
       properties: Map[String, String] = Map.empty
   ): DryCompileResult = {
-    import MvCommandHelper._
     // Clustering is a physical-layout hint only; it changes neither the refresh
     // classification nor the rewritten SQL, so it is intentionally unused here.
     val _ = clusterColumns
     // Classify exactly what CREATE compiles; the registry keeps the public schema.
-    val queryText =
-      PublicOutputNames.plan(spark, userQueryText).fold(userQueryText)(_.physicalSql)
+    val queryText     = PublicOutputNames.plan(spark, userQueryText).fold(userQueryText)(_.physicalSql)
+    lazy val original = Try(classify(spark, name, userQueryText, queryText, policy, sourceOptions, properties))
+    semiJoinRewrite(spark, name, userQueryText, queryText, policy, sourceOptions, properties)(original)
+      .fold(original.get)(_._2)
+  }
+
+  /** The definition CREATE maintains instead of `queryText` when that compiles only to a full recompute: its semi-
+    * and anti-joins written as joins to their subqueries' distinct keys, when that definition is incremental.
+    */
+  private[commands] def semiJoinDefinition(
+      spark: SparkSession,
+      name: TableIdentifier,
+      queryText: String,
+      policy: RefreshPolicy,
+      sourceOptions: Seq[DeltaSourcePolicy.Declaration],
+      properties: Map[String, String]
+  ): Option[String] =
+    semiJoinRewrite(spark, name, queryText, queryText, policy, sourceOptions, properties)(
+      Try(classify(spark, name, queryText, queryText, policy, sourceOptions, properties))
+    ).map(_._1)
+
+  // A definition the engine already maintains keeps its own plan; only a full recompute is rewritten.
+  private def semiJoinRewrite(
+      spark: SparkSession,
+      name: TableIdentifier,
+      userQueryText: String,
+      queryText: String,
+      policy: RefreshPolicy,
+      sourceOptions: Seq[DeltaSourcePolicy.Declaration],
+      properties: Map[String, String]
+  )(original: => Try[DryCompileResult]): Option[(String, DryCompileResult)] =
+    if (policy == RefreshPolicy.Full || sourceOptions.nonEmpty) None
+    else
+      SemiJoins.rewrite(spark, queryText).filterNot(_ => original.toOption.exists(incremental)).flatMap { rewritten =>
+        Try(classify(spark, name, userQueryText, rewritten, policy, sourceOptions, properties)).toOption
+          .filter(incremental)
+          .map(rewritten -> _)
+      }
+
+  private def incremental(result: DryCompileResult): Boolean =
+    result.classification.refreshType != RefreshTypeCode.FullRefresh
+
+  private def classify(
+      spark: SparkSession,
+      name: TableIdentifier,
+      userQueryText: String,
+      queryText: String,
+      policy: RefreshPolicy,
+      sourceOptions: Seq[DeltaSourcePolicy.Declaration],
+      properties: Map[String, String]
+  ): DryCompileResult = {
+    import MvCommandHelper._
 
     val (qualNames, qualSchemas, compileSchemas, shortToQual) =
       collectSourceSchemas(StatementSnapshots.analyzed(spark, queryText))
@@ -361,7 +410,8 @@ object MvDryCompile {
           rawHavingPred = rawHavingPred,
           aggregateHavingDataColumns = aggregateHavingDataColumns,
           unboundGroupHaving = publicationHaving.swap.toOption,
-          roundedHaving = expressionBridge.roundedHaving
+          roundedHaving = expressionBridge.roundedHaving,
+          unmaintained = MvCommandHelper.unmaintained(analyzed)
         )
 
     val (verdict, rewrittenStatements, _) = validatedProgram(
