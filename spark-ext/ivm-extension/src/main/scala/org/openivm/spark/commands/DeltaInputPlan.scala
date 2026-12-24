@@ -263,7 +263,11 @@ object DeltaInputPlan {
   private def inspect(spark: SparkSession, command: LogicalPlan): Option[Scope] = command match {
     case c: CreateMaterializedViewCommand =>
       LakehouseRoots.bind(spark, c.name, "Materialized view")
-      val options = if (c.sourceOptions.nonEmpty) c.sourceOptions else DeltaInputs.implicitDeclarations(spark, c)
+      val options =
+        if (c.sourceOptions.isEmpty) {
+          if (c.inputDefaults) DeltaInputs.implicitDeclarations(spark, c) else Nil
+        } else if (DeltaInputs.pinsKeepUsualPath(spark, c.originalQueryText, c.refreshPolicy, c.sourceOptions)) Nil
+        else c.sourceOptions
       Option(options).filter(_.nonEmpty).map { declared =>
         val sql   = PublicOutputNames.plan(spark, c.originalQueryText).fold(c.originalQueryText)(_.physicalSql)
         val query = spark.sql(sql).queryExecution.analyzed

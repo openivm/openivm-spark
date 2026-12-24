@@ -4418,7 +4418,8 @@ case class CreateMaterializedViewCommand(
     orReplace: Boolean = false,
     replacing: Option[MaterializedViewReplacement.Intent] = None,
     sourceOptions: Seq[DeltaSourcePolicy.Declaration] = Nil,
-    statementHash: String = ""
+    statementHash: String = "",
+    inputDefaults: Boolean = true
 ) extends LeafRunnableCommand {
 
   override def run(spark: SparkSession): Seq[Row] = {
@@ -4426,10 +4427,15 @@ case class CreateMaterializedViewCommand(
     // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
     val published = MvCatalog.publishedName(spark, name)
     if (published != name) return copy(name = published).run(spark)
-    if (sourceOptions.isEmpty && replacing.isEmpty) {
+    if (sourceOptions.isEmpty && replacing.isEmpty && inputDefaults) {
       val declared = DeltaInputs.implicitDeclarations(spark, this)
       if (declared.nonEmpty) return copy(sourceOptions = declared).run(spark)
     }
+    // Exact pins that relation-local inputs cannot serve keep the usual path, which reads every input exactly.
+    if (
+      replacing.isEmpty &&
+      DeltaInputs.pinsKeepUsualPath(spark, originalQueryText, refreshPolicy, sourceOptions)
+    ) return copy(sourceOptions = Nil, inputDefaults = false).run(spark)
     require(
       !properties.keys.exists { key =>
         val normalized = key.toLowerCase(java.util.Locale.ROOT)

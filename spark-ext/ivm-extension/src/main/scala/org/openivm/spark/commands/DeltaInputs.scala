@@ -382,20 +382,23 @@ private[commands] object DeltaInputs {
     * relation-local and, per input, its change-feed mode, whether it skips change commits and what chose that:
     * `sql` (written in the definition), `table_property`, `listed_database`, `default`, `managed`, or `session` when
     * the view reads its inputs the usual way, and each listed database the catalog reports missing. `declarations` are
-    * the options the definition writes, or those the session's defaults give it.
+    * the options the definition writes, or those the session's defaults give it; without `defaults`, as for a
+    * definition whose exact pins keep the usual path, the session's defaults give it none.
     */
   def explain(
       spark: SparkSession,
       view: TableIdentifier,
       queryText: String,
       policy: RefreshPolicy,
-      declarations: Seq[Declaration] = Nil
+      declarations: Seq[Declaration] = Nil,
+      defaults: Boolean = true
   ): String =
     try {
-      val sql     = PublicOutputNames.plan(spark, queryText).fold(queryText)(_.physicalSql)
-      val query   = spark.sql(sql).queryExecution.analyzed
-      val leaves  = occurrences(query).groupBy(_._1).toSeq.sortBy(_._1)
-      val implied = if (declarations.nonEmpty) Nil else implicitDeclarations(spark, view, queryText, policy, None)
+      val sql    = PublicOutputNames.plan(spark, queryText).fold(queryText)(_.physicalSql)
+      val query  = spark.sql(sql).queryExecution.analyzed
+      val leaves = occurrences(query).groupBy(_._1).toSeq.sortBy(_._1)
+      val implied =
+        if (declarations.nonEmpty || !defaults) Nil else implicitDeclarations(spark, view, queryText, policy, None)
       val written = declarations
         .filterNot(_.defaulted)
         .flatMap { declaration =>
@@ -482,11 +485,7 @@ private[commands] object DeltaInputs {
         val unmanaged = inputs.filterNot(_._3)
         val declared = inputs.size == leaves.size && unmanaged.nonEmpty &&
           (recorded.nonEmpty || unmanaged.exists(input => input._5.skip || (cdfMode && !input._4)))
-        def servable =
-          RefreshEvidence.viewDefinitions(query).nonEmpty &&
-            Try(
-              ClockedCdf.prepare(spark, sql, expanded(query), inputs.map(_._1), sourceLocal = true)
-            ).toOption.flatten.nonEmpty
+        def servable = signedProgramServes(spark, sql, query, inputs.map(_._1))
         if (!declared || (recorded.isEmpty && !servable)) Nil
         else {
           // Written options annotate each occurrence of an input, so the defaults declare one per occurrence too.
@@ -504,6 +503,44 @@ private[commands] object DeltaInputs {
     analyzed.transformDownWithSubqueries {
       case v: View if !MvProjectionSource.isProjection(v) => v.child
     }
+
+  // Whether relation-local inputs serve `query` over its Delta `inputs`: the signed input program maintains it.
+  private def signedProgramServes(spark: SparkSession, sql: String, query: LogicalPlan, inputs: Seq[String]): Boolean =
+    RefreshEvidence.viewDefinitions(query).nonEmpty &&
+      Try(ClockedCdf.prepare(spark, sql, expanded(query), inputs, sourceLocal = true)).toOption.flatten.nonEmpty
+
+  /** Whether a definition whose written options only pin reads exact keeps the usual path, as a definition without
+    * options does. Each option must be `skipChangeCommits='false'` alone, under any policy except `FULL`;
+    * relation-local inputs must be unable to serve the definition; and the usual path must read each pinned input
+    * exactly: an unmanaged input, through its change data feed in CDF mode or through the writes it intercepts. The
+    * usual path skips no change commits, so every input of the definition is then read exactly. Any other written
+    * option keeps the relation-local path, which refuses a definition it cannot serve.
+    */
+  def pinsKeepUsualPath(
+      spark: SparkSession,
+      queryText: String,
+      policy: RefreshPolicy,
+      declarations: Seq[Declaration]
+  ): Boolean =
+    policy != RefreshPolicy.Full && declarations.nonEmpty &&
+      declarations.forall(d => !d.defaulted && d.policy.mode == DeltaSourcePolicy.Auto && !d.policy.skip) &&
+      Try {
+        val sql   = PublicOutputNames.plan(spark, queryText).fold(queryText)(_.physicalSql)
+        val query = spark.sql(sql).queryExecution.analyzed
+        requireLiveInputs(query)
+        val inputs = occurrences(query).map(_._1).distinct
+        val pinned = declarations.flatMap { declaration =>
+          occurrences(spark.table(declaration.identifier.map(quote).mkString(".")).queryExecution.analyzed).map(_._1)
+        }.distinct
+        val cdfMode = ChangeFeedMode.fromSession(spark) == ChangeFeedMode.Cdf
+        pinned.nonEmpty && pinned.forall(inputs.contains) && pinned.forall { name =>
+          DeltaTableVersion.deltaLogOption(spark, name).exists { log =>
+            val snapshot = log.update()
+            !DeltaSourcePolicy.isManaged(spark, log.dataPath.toString, snapshot.metadata.id) &&
+            (!cdfMode || CdfChangePropagation.logHasCdf(log))
+          }
+        } && !signedProgramServes(spark, sql, query, inputs)
+      }.getOrElse(false)
 
   def program(
       spark: SparkSession,
