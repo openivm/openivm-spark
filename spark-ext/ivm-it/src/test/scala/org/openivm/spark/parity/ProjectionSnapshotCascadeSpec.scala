@@ -436,7 +436,7 @@ class ProjectionSnapshotCascadeCdfSpec extends ProjectionSnapshotCascadeScenario
     sql("CREATE TABLE psc_tags (id INT, tag STRING) USING DELTA")
     sql("INSERT INTO psc_orders VALUES (1),(2)")
     val rows = "SELECT i.id AS item_id,t.tag FROM psc_orders i LEFT JOIN psc_tags t ON i.id=t.id"
-    val top  = s"$rows ORDER BY item_id LIMIT 1"
+    val top  = s"$rows ORDER BY item_id, tag LIMIT 1"
     sql(s"CREATE MATERIALIZED VIEW psc_first REFRESH POLICY INCREMENTAL STRICT AS $top")
     sql("INSERT INTO psc_tags VALUES (1,'first'),(2,'hidden')")
     refreshMv("psc_first")

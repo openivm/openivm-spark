@@ -52,12 +52,11 @@ case class ExplainCreateMaterializedViewCommand(
     // As CREATE does, give a definition that writes no options those the session's defaults declare, so every verdict
     // below classifies a defaulted input exactly as a written one. `delta_inputs` reports a default CREATE would refuse.
     if (sourceOptions.isEmpty && inputDefaults) {
-      val policy   = FeatureGate.createDefaultRefreshPolicy(spark)
-      val declared = Try(DeltaInputs.implicitDeclarations(spark, name, queryText, policy, None)).getOrElse(Nil)
+      val declared = Try(DeltaInputs.implicitDeclarations(spark, name, queryText, refreshPolicy, None)).getOrElse(Nil)
       if (declared.nonEmpty) return copy(sourceOptions = declared).run(spark)
     }
     // As CREATE does, keep the usual path for exact pins that relation-local inputs cannot serve.
-    if (DeltaInputs.pinsKeepUsualPath(spark, queryText, FeatureGate.createDefaultRefreshPolicy(spark), sourceOptions))
+    if (DeltaInputs.pinsKeepUsualPath(spark, queryText, refreshPolicy, sourceOptions))
       return copy(sourceOptions = Nil, inputDefaults = false).run(spark)
     val operationId = s"preflight-${UUID.randomUUID()}"
     val viewName    = MvCommandHelper.metaName(name)
@@ -136,7 +135,7 @@ case class ExplainCreateMaterializedViewCommand(
               spark,
               name,
               queryText,
-              FeatureGate.createDefaultRefreshPolicy(spark),
+              refreshPolicy,
               sourceOptions,
               defaults = inputDefaults
             )},""" +

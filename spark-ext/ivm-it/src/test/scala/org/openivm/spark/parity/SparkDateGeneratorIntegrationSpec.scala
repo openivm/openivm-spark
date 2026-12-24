@@ -235,7 +235,7 @@ abstract class SparkDateGeneratorScenarios extends IvmParitySpecBase("date-gener
         else """SELECT k, d, v FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k, d ORDER BY ts DESC, v DESC) AS rn
              |FROM peer_rows) ranked WHERE rn = 1""".stripMargin
       val query = datedEvents(source) + s""", changes AS (
-        |  SELECT p.*, LEAD(ts) OVER (PARTITION BY k ORDER BY ts, v) AS next_ts
+        |  SELECT p.*, LEAD(ts) OVER (PARTITION BY k ORDER BY ts, v, removed) AS next_ts
         |  FROM $peer p CROSS JOIN clock WHERE p.ts <= clock.t),
         |peer_intervals AS (SELECT k, ts, v, TO_DATE(ts) AS lo,
         |  TO_DATE(LEAST(COALESCE(next_ts, hi), hi, ts + INTERVAL 73 HOURS)) AS hi

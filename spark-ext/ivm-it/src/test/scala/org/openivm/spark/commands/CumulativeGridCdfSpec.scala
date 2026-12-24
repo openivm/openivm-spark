@@ -19,7 +19,7 @@ class CumulativeGridCdfSpec extends IvmParitySpecBase("cumulative-grid") with Cd
       UNION ALL SELECT * FROM grid_edges WHERE ord < 0
     ),
     running AS (
-      SELECT *, SUM(weight) OVER (PARTITION BY k,z ORDER BY ord ROWS UNBOUNDED PRECEDING) AS n
+      SELECT *, SUM(weight) OVER (PARTITION BY k,z ORDER BY ord, lo, hi, bin, weight ROWS UNBOUNDED PRECEDING) AS n
       FROM edges
     ),
     histogram AS (

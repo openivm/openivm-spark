@@ -17,11 +17,12 @@ import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParitySpecBase}
 class CreateCompilerRegressionCdfSpec extends IvmParitySpecBase("create-compiler-regression") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map("spark.sql.ansi.enabled" -> "false")
 
-  private def createClockView(name: String, query: String): Unit = {
+  private def createClockView(name: String, query: String, clock: String): Unit = {
     val error = intercept[AnalysisException] {
       sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY INCREMENTAL STRICT AS $query")
     }
-    error.getMessage should include("signed_delta_recompute_verified")
+    error.getMessage should include(s"`$name` cannot use INCREMENTAL STRICT: NONDETERMINISTIC_EXPRESSION")
+    error.getMessage should include(s"$clock in the SELECT list changes the view's rows as time passes")
     sql(s"CREATE MATERIALIZED VIEW $name AS $query")
     val id = spark.sessionState.sqlParser.parseTableIdentifier(name)
     MvCatalog.lookup(spark, id).map(_.refreshType) should contain(RefreshTypeCode.FullRefresh)
@@ -75,7 +76,7 @@ class CreateCompilerRegressionCdfSpec extends IvmParitySpecBase("create-compiler
     val previousZone = spark.conf.get(zoneKey)
     try {
       spark.conf.set(zoneKey, "+14:00")
-      createClockView("live_calendar", query)
+      createClockView("live_calendar", query, "current_date()")
       val fixedDate = sql("SELECT CURRENT_DATE()").head().getDate(0)
       val fixed     = query.replace("CURRENT_DATE()", s"DATE '$fixedDate'")
       sql(s"CREATE MATERIALIZED VIEW fixed_calendar REFRESH POLICY INCREMENTAL STRICT AS $fixed")
@@ -232,7 +233,7 @@ class CreateCompilerRegressionCdfSpec extends IvmParitySpecBase("create-compiler
         |       WHEN CURRENT_TIMESTAMP() >= TIMESTAMP '2000-01-01 00:00:00' THEN 'ready' ELSE 'future' END AS status
         |FROM declared p LEFT JOIN summary s ON p.publisher = s.publisher
         |LEFT JOIN duplicates d ON p.publisher = d.publisher""".stripMargin
-    createClockView("publication_status", query)
+    createClockView("publication_status", query, "current_timestamp()")
     val fixed = query.replace("CURRENT_TIMESTAMP()", "TIMESTAMP '2026-12-10 12:00:00'")
     sql(s"CREATE MATERIALIZED VIEW fixed_publication_status REFRESH POLICY INCREMENTAL STRICT AS $fixed")
     assertMvCorrect("fixed_publication_status", fixed)
