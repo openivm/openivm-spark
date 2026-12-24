@@ -61,6 +61,11 @@ lakehouse never restores. Maintain it from another Spark application, one per
 lakehouse, or set `spark.openivm.stateSync.uri` to keep one state location for
 several lakehouses. Reading inputs from other lakehouses is unaffected.
 
+One application at a time may maintain views in a home lakehouse. Two
+applications that share a home lakehouse, or the same
+`spark.openivm.stateSync.uri`, must run one after another, or each set its own
+`spark.openivm.stateSync.uri`.
+
 `SHOW OPENIVM REFRESH PROFILE` and `SHOW OPENIVM QUERY LOG` name no object.
 Before an application's first view or streaming-table command they read only
 local state, so run them after it.
