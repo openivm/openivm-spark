@@ -53,6 +53,8 @@ class OpenIvmSparkExtensions extends (SparkSessionExtensions => Unit) {
     ext.injectOptimizerRule(session => new optimizer.DistinctJoinReductionRule(session))
     ext.injectOptimizerRule(session => new optimizer.DeltaFirstOuterJoinRule(session))
     ext.injectOptimizerRule(session => new optimizer.ReuseStreamProjection(session))
+    // A view whose stopped refresh policy change pinned files that VACUUM removed refuses typed (#379).
+    ext.injectCheckRule(session => (plan: LogicalPlan) => commands.PinnedViewReads.check(session)(plan))
     ext.injectColumnar(session => new streaming.StreamWinnerOutput(session))
     ext.injectPlannerStrategy { session =>
       if (ChangePropagationFactory.forSession(session).requiresDmlInterception)
