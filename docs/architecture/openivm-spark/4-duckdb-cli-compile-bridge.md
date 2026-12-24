@@ -358,10 +358,16 @@ constant. Spark folds such a constant, or `abs` of one, to a literal of its
 type, and a negation compared with a constant becomes a marker that restores as
 `(-(...))`.
 
-A `COALESCE`, `IFNULL`, `IF` or `CASE` whose Spark type rounds the fraction of a
-`DECIMAL` value uses a marker of that type (#364): Spark 4 widens a `DECIMAL`
-and an integer to keep the integer's digits, while DuckDB keeps the `DECIMAL`'s
-scale. The marker restores the call itself, so Spark types it on each line.
+A `COALESCE`, `IFNULL`, `IF`, `CASE`, `GREATEST` or `LEAST` whose Spark type
+rounds the fraction of a `DECIMAL` value uses a marker of that type (#364):
+Spark 4 widens a `DECIMAL` and an integer to keep the integer's digits, while
+DuckDB keeps the `DECIMAL`'s scale. The marker restores the call itself, so
+Spark types it on each line. Such a call whose `DECIMAL` values need more than
+38 digits at one type takes the marker on both lines, because Spark 3.5 keeps
+their larger scale where DuckDB keeps their integer digits. A `DECIMAL`
+addition or subtraction over rows whose operands need more than 38 digits at one
+type also uses a marker of its type: DuckDB casts both operands to `DECIMAL(38)` at
+the larger scale, which has no room for an `INT` beside `DECIMAL(38,30)`.
 
 Spark converts a string that is compared, computed or combined with another
 type, and a value passed where a string is expected, through casts its analysis

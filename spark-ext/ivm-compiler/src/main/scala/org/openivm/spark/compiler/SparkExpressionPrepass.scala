@@ -42,9 +42,11 @@ import org.apache.spark.sql.catalyst.expressions.{
   PosExplode,
   Stack,
   GetArrayItem,
+  Greatest,
   ILike,
   If,
   LambdaFunction,
+  Least,
   Like,
   Literal,
   Multiply,
@@ -435,23 +437,31 @@ private[spark] object SparkExpressionPrepass {
           }
         case _ => false
       }
-      // Whether Spark's type for a COALESCE, IF or CASE rounds the fraction of one of its DECIMAL values.
-      def roundsValue(conditional: Expression, result: DecimalType): Boolean = {
-        val values = conditional match {
+      // The types of the values of a COALESCE, IF, CASE, GREATEST or LEAST before Spark widens them.
+      def conditionalValues(conditional: Expression): Seq[DataType] =
+        (conditional match {
           case coalesce: Coalesce => coalesce.children
           case branch: If         => Seq(branch.trueValue, branch.falseValue)
           case branch: CaseWhen   => branch.branches.map(_._2) ++ branch.elseValue.toSeq
+          case greatest: Greatest => greatest.children
+          case least: Least       => least.children
           case _                  => Nil
+        }).map {
+          case cast: Cast => cast.child.dataType
+          case other      => other.dataType
         }
-        values.exists { value =>
-          (value match {
-            case cast: Cast => cast.child.dataType
-            case other      => other.dataType
-          }) match {
-            case decimal: DecimalType => decimal.scale > result.scale
-            case _                    => false
-          }
+      // Whether Spark's type for a COALESCE, IF, CASE, GREATEST or LEAST rounds the fraction of one of its DECIMAL
+      // values.
+      def roundsValue(conditional: Expression, result: DecimalType): Boolean =
+        conditionalValues(conditional).exists {
+          case decimal: DecimalType => decimal.scale > result.scale
+          case _                    => false
         }
+      // Whether DECIMAL types need more than 38 digits at one type: the most integer digits beside the largest scale.
+      def past38(types: Seq[DataType]): Boolean = {
+        val decimals = types.collect { case decimal: DecimalType => decimal }
+        decimals.exists(_.scale > 0) &&
+        decimals.map(decimal => decimal.precision - decimal.scale).max + decimals.map(_.scale).max > 38
       }
       def visitExpression(expr: Expression): Unit = {
         expr match {
@@ -491,14 +501,29 @@ private[spark] object SparkExpressionPrepass {
             }
           // Spark 4 widens a DECIMAL and an integer to keep the integer's digits, rounding a DECIMAL fraction that
           // no longer fits 38 digits (SPARK-45905); Spark 3.5 and the native compiler keep the fraction. So a
-          // COALESCE, IF or CASE whose type rounds one of its values reaches the compiler as a marker of Spark's type.
-          case _: Coalesce | _: If | _: CaseWhen if expr.resolved && !opaque(expr) =>
+          // COALESCE, IF, CASE, GREATEST or LEAST whose type rounds one of its values reaches the compiler as a marker
+          // of Spark's type. So does one whose DECIMAL values need more than 38 digits at one type, on either line:
+          // Spark 3.5 widens them to their larger scale, while the native compiler keeps their integer digits.
+          case _: Coalesce | _: If | _: CaseWhen | _: Greatest | _: Least if expr.resolved && !opaque(expr) =>
             (expr.dataType, span(expr)) match {
-              case (decimal: DecimalType, Some(location)) if roundsValue(expr, decimal) =>
+              case (decimal: DecimalType, Some(location))
+                  if roundsValue(expr, decimal) || past38(conditionalValues(expr)) =>
                 arithmetic.update(
                   location,
                   DecimalArithmetic(decimal, expr.exists(_.isInstanceOf[AggregateExpression]), expr.canonicalized)
                 )
+              case _ =>
+            }
+          // Spark adds or subtracts DECIMALs whose operands need more than 38 digits at one type at the scale that
+          // keeps their integer digits. The native compiler casts both operands to DECIMAL(38) at the larger scale
+          // instead, which has no room for an INT's ten digits beside DECIMAL(38,30), so the cast returns NULL with
+          // ANSI off. Such an addition or subtraction over rows reaches it as a marker of Spark's type. One over
+          // aggregates keeps the derivation below.
+          case _: Add | _: Subtract
+              if expr.resolved && !opaque(expr) && !expr.exists(_.isInstanceOf[AggregateExpression]) =>
+            (expr.dataType, span(expr)) match {
+              case (decimal: DecimalType, Some(location)) if past38(expr.children.map(_.dataType)) =>
+                arithmetic.update(location, DecimalArithmetic(decimal, overAggregates = false, expr.canonicalized))
               case _ =>
             }
           case _ =>
@@ -770,12 +795,13 @@ private[spark] object SparkExpressionPrepass {
 
     def conditionalCall(expr: Expression): Boolean = expr match {
       case f: UnresolvedFunction =>
-        f.nameParts.size == 1 && Set("coalesce", "ifnull", "if").contains(f.nameParts.head.toLowerCase(Locale.ROOT)) &&
+        f.nameParts.size == 1 &&
+        Set("coalesce", "ifnull", "if", "greatest", "least").contains(f.nameParts.head.toLowerCase(Locale.ROOT)) &&
         !f.isDistinct && f.filter.isEmpty && !f.ignoreNulls
       case _ => false
     }
 
-    // A COALESCE, IFNULL, IF or CASE whose Spark type rounds one of its DECIMAL values.
+    // A COALESCE, IFNULL, IF, CASE, GREATEST or LEAST whose Spark type rounds one of its DECIMAL values.
     def widenedConditional(expr: Expression): Option[ResultType] = expr match {
       case _: CaseWhen | _: If | _: UnresolvedFunction
           if !expr.isInstanceOf[UnresolvedFunction] || conditionalCall(expr) =>

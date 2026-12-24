@@ -1658,16 +1658,32 @@ under `REFRESH POLICY FULL`. A view created on Spark 4.1 before this change keep
 the rows it stored until `DROP` and `CREATE` rebuild it. See
 `DecimalNegationRefreshSpec`.
 
-On Spark 4.1 a `COALESCE`, `IFNULL`, `IF` or `CASE` of a `DECIMAL` with more
-than 28 fractional digits and an integer holds the value Spark 4.1 computes
-(#364). Spark 4 types `COALESCE(x, 0)` over `DECIMAL(38,30)` as
+On Spark 4.1 a `COALESCE`, `IFNULL`, `IF`, `CASE`, `GREATEST` or `LEAST` of a
+`DECIMAL` with more than 28 fractional digits and an integer holds the value
+Spark 4.1 computes (#364). Spark 4 types `COALESCE(x, 0)` over `DECIMAL(38,30)` as
 `DECIMAL(38,28)`, keeping the integer's digits, so it rounds each row before a
 `SUM`; Spark 3.5 and the compiler keep `x`'s scale. So on Spark 4.1 a view that
 sums `COALESCE(x, 0)` stored another last digit than its query, or failed
 `CREATE` with an overflow where Spark's `DECIMAL(38,28)` holds the sum. Each such
 expression now reaches the compiler as a value of Spark's type, so the initial
-load and every refresh evaluate it as Spark does. See
-`DecimalCoalesceRefreshSpec`.
+load and every refresh evaluate it as Spark does. On both lines, such a call
+whose `DECIMAL` values need more than 38 digits at one type, as
+`LEAST(x, y)` of a
+`DECIMAL(38,30)` `x` and a `DECIMAL(38,18)` `y` does, also holds Spark's value:
+Spark 3.5 keeps the larger scale where the compiler kept the integer digits and
+rounded `x`. See `DecimalCoalesceRefreshSpec`.
+
+A `DECIMAL` sum or difference over rows whose operands need more than 38
+digits at one type holds the value Spark computes (#364). Spark keeps their
+integer digits and rounds the fraction, so `x + i` of a `DECIMAL(38,30)` `x`
+and an `INT` `i` is `DECIMAL(38,27)`. The compiler cast both operands to `DECIMAL(38,30)`
+instead, which has no room for an `INT` of ten digits. With ANSI mode off a view
+stored `NULL` for such a value, or left out a row a filter on it keeps, where
+its query returns the value, and with ANSI mode on `CREATE` failed. Each such
+sum or difference, in a projection, a filter, a grouping key or the argument of
+an aggregate, now reaches the compiler as a value of Spark's type. A sum or
+difference of aggregates keeps its own derivation (#375). See
+`DecimalIntegerOperandSpec`.
 
 A view that compares, computes or combines a `STRING` with a number, date or
 boolean returns the rows its query returns. Spark converts such a mix through
