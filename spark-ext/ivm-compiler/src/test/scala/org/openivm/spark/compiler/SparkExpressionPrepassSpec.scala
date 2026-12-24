@@ -760,4 +760,25 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
       Files.deleteIfExists(wrapper)
     }
   }
+
+  "Spark expression prepass" should "require the markers of each CTE the definition reads, and only those" in {
+    val lowered = "a AS (SELECT k, LOWER(s) AS l FROM t)"
+    def required(sql: String): Boolean = {
+      val prepared = SparkExpressionPrepass.prepare(sql, caseSensitive = false)
+      markerId.findFirstIn(prepared.sql) shouldBe defined
+      scala.util.Try(prepared.markers.requireAllSeen()).isFailure
+    }
+    Seq(
+      s"WITH $lowered SELECT k, l FROM a",
+      s"WITH $lowered, b AS (SELECT k FROM a) SELECT k FROM b",
+      s"WITH $lowered SELECT k FROM t WHERE k IN (SELECT k FROM a)",
+      // An inner CTE of the same name counts as reading the outer one.
+      s"WITH $lowered SELECT k FROM (WITH a AS (SELECT k FROM t) SELECT k FROM a) q"
+    ).foreach(sql => withClue(sql)(required(sql) shouldBe true))
+    Seq(
+      s"WITH $lowered SELECT k FROM t",
+      s"WITH $lowered, b AS (SELECT k FROM a) SELECT k FROM t",
+      s"WITH b AS (SELECT k FROM t), $lowered SELECT k FROM b"
+    ).foreach(sql => withClue(sql)(required(sql) shouldBe false))
+  }
 }

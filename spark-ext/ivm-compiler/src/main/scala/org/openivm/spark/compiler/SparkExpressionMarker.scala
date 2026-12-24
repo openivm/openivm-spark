@@ -22,8 +22,18 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
   private var dateSeries     = false
 
   private var generatorProjection = false
+  private var unreadDepth         = 0
 
   def preserveGeneratorProjection(): Unit = generatorProjection = true
+
+  /** Runs `body`, whose markers belong to a CTE the definition never reads. [[requireAllSeen]] doesn't require them. */
+  def unread[A](body: => A): A = {
+    unreadDepth += 1
+    try body
+    finally unreadDepth -= 1
+  }
+
+  def unreading: Boolean = unreadDepth > 0
 
   def dailyDateSeries(lo: String, hi: String): String = {
     dateSeries = true
@@ -39,7 +49,7 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
     require(!opaque || !args.exists(hasStructConstructor), "Opaque marker struct arguments must be flattened")
     val markerPrefix = if (opaque && rowLocal) rowLocalPrefix else prefix
     val id           = s"$markerPrefix${markers.size}__"
-    markers.put(id, Marker(args.size, result, publicationHaving, render))
+    markers.put(id, Marker(args.size, result, publicationHaving, unreading, render))
     if (opaque) {
       val seed = result match {
         case Text => "CAST(NULL AS STRING)"
@@ -266,9 +276,12 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
     out
   }
 
+  /** Requires every marker of an expression Spark evaluates; one in a CTE the definition never reads may be absent. */
   def requireAllSeen(excludePublicationHaving: Boolean = false): Unit = {
     val missing = markers.iterator.collect {
-      case (id, marker) if !seen.contains(id) && !(excludePublicationHaving && marker.publicationHaving) => id
+      case (id, marker)
+          if !seen.contains(id) && !marker.unread && !(excludePublicationHaving && marker.publicationHaving) =>
+        id
     }.toVector
     if (missing.nonEmpty)
       throw new IllegalStateException(s"Native compiler lost ${missing.size} Spark expression marker(s)")
@@ -341,6 +354,7 @@ private[compiler] object SparkExpressionMarker {
       arity: Int,
       result: ResultType,
       publicationHaving: Boolean,
+      unread: Boolean,
       render: Seq[String] => String
   )
   private final case class Call(end: Int, args: Seq[String])

@@ -269,6 +269,52 @@ private[spark] object SparkExpressionPrepass {
     case other                    => other
   }
 
+  /** The CTEs the definition never reads: its output reads none of them, directly or through other CTEs. Spark never
+    * evaluates them, and the native compiler's initial load omits them. A relation of a CTE's name counts as reading
+    * every CTE of that name, so a shadowed or qualified spelling can keep an unread CTE read, but never the reverse.
+    */
+  private def unreadCtes(root: LogicalPlan): java.util.Set[LogicalPlan] = {
+    def identitySet =
+      java.util.Collections.newSetFromMap(new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]())
+    def subqueries(plan: LogicalPlan): Seq[LogicalPlan] =
+      (plan.expressions ++ (plan match {
+        case named: WithWindowDefinition => named.windowDefinitions.values.toSeq
+        case _                           => Nil
+      })).flatMap(_.collect { case subquery: SubqueryExpression => subquery.plan })
+    def nested(plan: LogicalPlan): Seq[LogicalPlan] =
+      plan.children ++ plan.innerChildren.collect { case child: LogicalPlan => child } ++ subqueries(plan)
+    val definitions = mutable.ArrayBuffer.empty[(String, LogicalPlan)]
+    var opaque      = false
+    val collected   = identitySet
+    def collect(plan: LogicalPlan): Unit = if (collected.add(plan)) {
+      plan match {
+        case withCtes: UnresolvedWith =>
+          definitions ++= withCtes.innerChildren.collect { case cte: SubqueryAlias =>
+            cte.alias.toLowerCase(Locale.ROOT) -> cte
+          }
+        // A relation named by an expression can read any CTE.
+        case other if other.getClass.getSimpleName == "PlanWithUnresolvedIdentifier" => opaque = true
+        case _                                                                       =>
+      }
+      nested(plan).foreach(collect)
+    }
+    collect(root)
+    val read    = identitySet
+    val visited = identitySet
+    def visit(plan: LogicalPlan): Unit = if (visited.add(plan)) plan match {
+      case withCtes: UnresolvedWith => visit(withCtes.child)
+      case relation: UnresolvedRelation =>
+        relation.multipartIdentifier.lastOption.map(_.toLowerCase(Locale.ROOT)).foreach { name =>
+          definitions.foreach { case (defined, cte) => if (defined == name && read.add(cte)) visit(cte) }
+        }
+      case _ => nested(plan).foreach(visit)
+    }
+    visit(root)
+    val unread = identitySet
+    if (!opaque) definitions.foreach { case (_, cte) => if (!read.contains(cte)) unread.add(cte) }
+    unread
+  }
+
   // Partition-local ordering alone cannot change the rows stored by an MV.
   def withoutTopLevelLocalSort(sql: String, parsed: LogicalPlan): String =
     outputPlan(parsed) match {
@@ -953,6 +999,9 @@ private[spark] object SparkExpressionPrepass {
 
     var nextScope    = 0
     val visitedPlans = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
+    // Markers inside a CTE the definition never reads may be absent from what the native compiler emits.
+    val unreadDefinitions = unreadCtes(parsed)
+    val unreadScopes      = mutable.Set.empty[Int]
 
     def hasOrigin(expr: Expression): Boolean = expr.origin.startIndex.isDefined && expr.origin.stopIndex.isDefined
 
@@ -1651,6 +1700,7 @@ private[spark] object SparkExpressionPrepass {
         visitedPlans.put(plan, java.lang.Boolean.TRUE)
         val scope = nextScope
         nextScope += 1
+        if (markers.unreading) unreadScopes += scope
         if (publicationHaving.exists(_ eq plan)) publicationHavingScope = Some(scope)
         // A WINDOW clause keeps its specs in a map, which `expressions` doesn't list.
         expandWindowStructOrders(plan.expressions ++ (plan match {
@@ -1725,7 +1775,9 @@ private[spark] object SparkExpressionPrepass {
           }
         }
         plan.children.foreach(child => plans(child, childStar))
-        plan.innerChildren.collect { case child: LogicalPlan => child }.foreach(child => plans(child))
+        plan.innerChildren.collect { case child: LogicalPlan => child }.foreach { child =>
+          if (unreadDefinitions.contains(child)) markers.unread(plans(child)) else plans(child)
+        }
       }
     }
 
@@ -1791,7 +1843,11 @@ private[spark] object SparkExpressionPrepass {
       }
 
     def encode(span: Span, expr: Expression, result: ResultType, scope: Int): String =
-      seedLiterals.getOrElse(span, encodeMarker(span, expr, result, scope))
+      seedLiterals.getOrElse(
+        span,
+        if (unreadScopes.contains(scope)) markers.unread(encodeMarker(span, expr, result, scope))
+        else encodeMarker(span, expr, result, scope)
+      )
 
     def encodeMarker(span: Span, expr: Expression, result: ResultType, scope: Int): String = {
       def share(spelling: String, inputs: Seq[String], rowLocal: => Boolean)(render: Seq[String] => String): String = {
