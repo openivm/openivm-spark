@@ -5,7 +5,7 @@ import org.openivm.spark.analyzer.SparkStrategyCompat
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.SparkPlan
-import org.openivm.spark.common.ChangePropagationFactory
+import org.openivm.spark.common.{ChangePropagationFactory, ExactDecimalAverage}
 
 /**
  * Entry point wired into Spark via `spark.sql.extensions`.
@@ -39,6 +39,8 @@ class OpenIvmSparkExtensions extends (SparkSessionExtensions => Unit) {
 
   override def apply(ext: SparkSessionExtensions): Unit = {
     ext.injectParser((session, parent) => new parser.IvmParser(session, parent))
+    // Refreshes of a DECIMAL AVG evaluate it with Spark's own AVG arithmetic (#343).
+    ext.injectFunction(ExactDecimalAverage.Function)
     ext.injectResolutionRule(session => new analyzer.ResolveStreamingWatermark(session))
     ext.injectResolutionRule { session =>
       if (ChangePropagationFactory.forSession(session).requiresDmlInterception)

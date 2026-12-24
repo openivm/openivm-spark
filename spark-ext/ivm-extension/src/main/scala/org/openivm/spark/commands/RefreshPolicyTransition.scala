@@ -397,7 +397,8 @@ private[commands] object RefreshPolicyTransition {
             overrideClass = Some(authoritativeFullRefreshClassification("COMPILE_FAILED", "compile_failed"))
             CompiledRefresh(RefreshTypeCode.FullRefresh, RefreshTypeCode.FullRefreshName, "", "")
         }
-      lazy val sparkInitialLoadSql = restoreSparkInitialLoad(compiled, bridge, request)
+      lazy val sparkInitialLoadSql =
+        restoreSparkInitialLoad(compiled, bridge, request, ExactDecimalAverage.definitionColumns(plan))
       val topK =
         validateTopKViewSpec(
           spark,

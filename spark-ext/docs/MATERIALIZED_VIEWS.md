@@ -1076,6 +1076,26 @@ overflowing addition itself, as it fails the query, and the view keeps its rows.
 The refresh profile records `decimal_sum_guard` for a guarded program and
 `decimal_sum_overflow` for a refresh it stopped. See `DecimalOverflowRefreshSpec`.
 
+A `DECIMAL` `SUM`, and the sum behind a `DECIMAL` `AVG`, with more than 6
+fractional digits keeps every digit (#345). With
+`spark.sql.decimalOperations.allowPrecisionLoss=true`, Spark's default, a
+`DECIMAL` result that would need more than 38 digits keeps its integer digits and
+rounds its fraction, to as few as 6 digits. A batch's sum multiplied each change
+by its multiplicity, an `INT`, and `DECIMAL(28,8)` times an `INT` is
+`DECIMAL(38,7)`; the stored sum plus the batch's was `DECIMAL(38,6)`. Each
+refresh rounded the whole stored sum, under every policy, and a later change
+smaller than half its last kept digit vanished. A refresh now subtracts a change
+whose multiplicity is -1 from 0, as Spark 4 rounds a negated `DECIMAL` to 34
+digits, multiplies a larger multiplicity in a type narrow enough to keep the
+scale, and adds two values of `DECIMAL(37, s)` in `DECIMAL(38, s)`, which needs
+no rounding. A larger value adds the way Spark does
+when its rounding keeps every digit, and otherwise the refresh recomputes the
+view, or refuses under `INCREMENTAL STRICT`, as it does for an overflow. Spark
+rounds any sum of two non-zero `DECIMAL(38,38)` values, so a sum of that type
+recomputes or refuses the same way unless one of them is 0. A sum
+with 6 or fewer fractional digits keeps the program's arithmetic, which Spark
+does not round. See `DecimalScaleRefreshSpec`.
+
 A refresh that empties a `GROUP BY` group or a `SELECT DISTINCT` row deletes it
 in the same `MERGE` that applies the change, under every policy and in both
 change-feed modes. The compiled program ends with a delete of the rows whose
@@ -1115,6 +1135,23 @@ the definition does. Deriving them from the stored count, sum and sum of squares
 by the textbook formula differs from Spark's result in the last digits for some
 inputs, `INT` among them (#341). A scalar view keeps the recomputed values
 instead of deriving them again from its sums.
+
+`AVG` over a `DECIMAL` value is Spark's own average (#343). The compiler derives
+an average from its stored sum and count in `DOUBLE`, which differs from Spark's
+`DECIMAL` result once the average needs about 17 significant digits: the
+sub-cent digits of a `DECIMAL(18,2)` average from 10^10, and its cents from
+10^14. A view created from this release stores each output column that is `AVG`
+of a `DECIMAL` value in Spark's result type, `DECIMAL(p+4,s+4)`, and the initial
+load and every refresh divide the exact sum by the count as Spark's `AVG` does,
+with its rounding and, under ANSI mode, its overflow error. A view created
+before keeps storing the average as `DOUBLE`, and keeps its `DOUBLE`
+arithmetic, until `DROP` and `CREATE`, a `CREATE OR REPLACE` that changes the
+definition, or `SET REFRESH POLICY FULL` and back rebuilds it. Restating the
+same definition keeps the view, and no refresh changes its schema. An average
+inside a larger expression, such as `ROUND(AVG(x), 2)`, and a second `AVG` of
+the same argument keep `DOUBLE`. A refresh statement that would still derive a
+stored `DECIMAL` average in `DOUBLE` fails before it writes. See
+`DecimalAverageSpec`.
 
 A `SIMPLE_PROJECTION` counts and replaces copies of `-0.0` and `0.0`
 separately, so each stored copy keeps the sign of its source value.

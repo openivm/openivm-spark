@@ -518,6 +518,28 @@ initial load, so a standard deviation or variance is Spark's `stddev_samp`,
 squares OpenIVM's textbook formula reads, added to the same aggregate. That
 formula differs from Spark's result in the last digits for some inputs (#341).
 
+`ExactDecimalAverage` does the same for `AVG` over a `DECIMAL` value (#343).
+OpenIVM derives the average from its hidden `openivm_sum_<column>` and
+`openivm_count_<column>` in `DOUBLE`, as
+`CASE WHEN count > 0 THEN CAST(sum AS DOUBLE) / CAST(count AS DOUBLE) ... END` or
+`CAST(sum AS DOUBLE) / NULLIF(count, 0)`. `CREATE`, and a policy change that
+recompiles the view, replace each such derivation of an output column that is
+exactly `AVG(<decimal>)` in the initial load with
+`openivm_decimal_average(sum, count, 'DECIMAL(p,s)')`. The extension injects
+that function: it evaluates Spark's own `Average` from a sum and a count, so the
+backing table stores the average in Spark's result type. Refresh recognises
+those columns from the backing table's schema (`storedColumns`: a column in
+`AVG`'s result type beside a `DECIMAL` sum and a `BIGINT` count). Below a result
+scale of 38 the result type alone decides the evaluation, whatever precision and
+scale the sum keeps. Every argument scale from 34 to 38 averages to
+`DECIMAL(38,38)`, so there the argument's scale is the sum's, which `SUM` keeps.
+Refresh rewrites every program statement the same way, including the stages that
+restore the average as `DOUBLE` for the view delta. A derivation belongs to the
+column it writes; inside a larger value, to the hidden sum and count it reads.
+A statement that would still derive a stored `DECIMAL` average in `DOUBLE`
+fails before it runs. A view whose table stores the average as `DOUBLE` keeps
+OpenIVM's derivation.
+
 A grouped floating-point sum's program runs the same repair, keyed on the group
 columns, between its upsert `MERGE` and the delete of emptied groups.
 `EmptyGroupDelete.fold` replaces all three with one keyed `MERGE`: the distinct
@@ -540,6 +562,30 @@ written. The failure carries `DecimalSumOverflow.Marker`, and it arrives before
 the program writes the view: refresh then recomputes the view from its query
 (`decimal_sum_overflow`), or refuses under `INCREMENTAL STRICT` with
 `DecimalSumOverflowException`.
+
+The guard also keeps a sum with more than 6 fractional digits exact (#345).
+Spark rounds a `DECIMAL` result that would need more than 38 digits to as few as
+6 fractional digits, so `openivm_multiplicity * column` and the stored sum plus
+the batch's lost the sum's last digits at every refresh. The batch aggregate
+subtracts a value whose multiplicity is -1 from 0 instead of multiplying it, as
+Spark 4 negates a `DECIMAL` through a Scala `BigDecimal` that rounds it to 34
+digits, and multiplies a multiplicity of at most k digits with the value cast to
+`DECIMAL(37 - k, scale)`. Each addition to such a sum, in any assignment, adds
+its operands cast to `DECIMAL(37, scale)`, cast back to a narrower column's
+type, or, for a column of 38 digits where an operand does not fit, keeps the
+other operand when one is 0 and otherwise adds the way Spark does when the
+operands' last digits sum to a multiple of 10. At scale 38 Spark adds even the
+last digits in `DECIMAL(38,37)`, so two non-zero operands fail there. Each zero
+the sum meets, in an operand `COALESCE(x, 0)` or a comparison, has the sum's
+scale: Spark 4 widens a `DECIMAL` beside an `INT` 0 to keep the `INT`'s 10
+integer digits, which rounds a sum of more than 28 fractional digits.
+Each form returns the same type:
+where a `COALESCE` or `CASE` would need more than 38 digits, Spark 4 rounds the
+fraction of every branch. That covers the fold's `COALESCE`, the scalar update's
+subquery and the `CAST(... AS DOUBLE)` a `DECIMAL` `AVG` divides. Where no form
+is exact, the addition fails with the marker, as for an overflow. A `DECIMAL`
+column beside the `openivm_sum_*` it divides is an `AVG` derived from that sum,
+and the guard leaves it as written.
 
 ### 9.5 InsertAssembler
 
