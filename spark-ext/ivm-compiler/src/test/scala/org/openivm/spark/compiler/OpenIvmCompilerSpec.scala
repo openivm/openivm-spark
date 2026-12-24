@@ -884,6 +884,26 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
     result.restoreMaintenanceViewName(result.sql, name) should include(s"openivm_delta_$name")
   }
 
+  it should "plan a view named with a word DuckDB reserves under an alias" in {
+    Seq("select", "order", "ALL", "pivot").foreach { name =>
+      val req = CompileRequest(
+        viewName = name,
+        viewSql = "SELECT * FROM deployed.sales",
+        sources = Map("sales" -> salesSchema),
+        sourceQualifiedNames = Map("sales" -> "deployed.sales")
+      )
+      req.planningViewAlias shouldBe Some("__openivm_planning_mv_0")
+      val result = sharedCompiler.compile(req)
+      result.refreshTypeName shouldBe "SIMPLE_PROJECTION"
+      result.restoreMaintenanceViewName(result.sql, name) should include(s"openivm_delta_$name")
+    }
+    CompileRequest(
+      "orders",
+      "SELECT * FROM deployed.sales",
+      Map("sales" -> salesSchema)
+    ).planningViewAlias shouldBe None
+  }
+
   it should "compile a view that joins two sources via qualified <db>.<table> names" in {
     val depts = StructType.fromDDL("dept_id INT, dept_name STRING")
     val emps  = StructType.fromDDL("emp_id INT, dept_id INT, name STRING")
