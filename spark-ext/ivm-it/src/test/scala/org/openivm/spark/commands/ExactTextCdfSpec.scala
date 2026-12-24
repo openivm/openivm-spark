@@ -1,5 +1,6 @@
 package org.openivm.spark.commands
 
+import org.apache.spark.sql.AnalysisException
 import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog, PublicOutputNames, RetainedDeltaRows}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -12,6 +13,11 @@ class ExactTextCdfSpec extends IvmParitySpecBase("exact-text-cdf") with CdfMode 
 
   private val strict = "REFRESH POLICY INCREMENTAL STRICT"
   private val local  = "WITH ('changeFeedMode'='cdf','skipChangeCommits'='false')"
+
+  // INCREMENTAL STRICT refuses rows its historical cut cannot prove: a view with a typed error, a Delta subscription
+  // with its unproven target (#363).
+  private def refused(subscription: Boolean)(refresh: => Unit): Throwable =
+    if (subscription) intercept[DeltaInputRefresh.UnprovenTarget](refresh) else intercept[AnalysisException](refresh)
 
   it("leaves a later STRING append for the next collected CDF interval") {
     val src = "etc_bound_src"
@@ -80,7 +86,7 @@ class ExactTextCdfSpec extends IvmParitySpecBase("exact-text-cdf") with CdfMode 
     assertMvCorrect(mv, query)
     val before = meta
     sql(s"DELETE FROM $src WHERE id=1")
-    intercept[IllegalArgumentException](refreshMv(mv)).getMessage should include("historical CDF text cut")
+    refused(subscription = false)(refreshMv(mv)).getMessage should include("historical CDF text cut")
     meta shouldBe before
     mvDataVersion(mv) shouldBe before.lastVersion
   }
@@ -139,7 +145,7 @@ class ExactTextCdfSpec extends IvmParitySpecBase("exact-text-cdf") with CdfMode 
       historical(-1)
       val before = meta
       sql(s"DELETE FROM $src WHERE id=2")
-      intercept[IllegalArgumentException](refreshMv(mv)).getMessage should include("historical CDF text cut")
+      refused(options.nonEmpty)(refreshMv(mv)).getMessage should include("historical CDF text cut")
       meta shouldBe before
       mvDataVersion(mv) shouldBe before.lastVersion
     }
@@ -168,7 +174,7 @@ class ExactTextCdfSpec extends IvmParitySpecBase("exact-text-cdf") with CdfMode 
       )
       val before = progress
       sql(s"DELETE FROM $src WHERE id=7")
-      intercept[IllegalArgumentException](refreshMv(mv)).getMessage should include("historical CDF text cut")
+      refused(options.nonEmpty)(refreshMv(mv)).getMessage should include("historical CDF text cut")
       progress shouldBe before
       assertMvCorrect(mv, "SELECT CAST(X'EFBFBD' AS STRING) k,7 id")
     }

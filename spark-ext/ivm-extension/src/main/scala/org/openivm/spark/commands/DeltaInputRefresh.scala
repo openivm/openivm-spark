@@ -673,6 +673,9 @@ private[commands] object DeltaInputRefresh {
     // Rows of a table this refresh cannot prove are rebuilt, never read as the view's old state.
     val unprovenTarget = if (recovering) staged.isEmpty else !maintained
     lazy val exactText = DeltaInputs.exactCdf(meta) && ExactTextCdf.applies(meta, query)
+    // Rows that are not Spark's result of the definition at the committed cut, such as rows an earlier build wrote,
+    // cannot be proven either (#363).
+    var changedRows = Option.empty[ExactTextCdf.StoredRowsChanged]
     val exact =
       if (
         !unprovenTarget &&
@@ -681,10 +684,17 @@ private[commands] object DeltaInputRefresh {
       ) {
         require(committed.versions == positions, "Delta input cursor differs from the committed cut")
         val cut = new ExactTextCdf.Cut(meta, pinned)
-        cut.verify(spark, query, stored, positions)
-        Some(cut)
+        try {
+          cut.verify(spark, query, stored, positions)
+          Some(cut)
+        } catch {
+          case changed: ExactTextCdf.StoredRowsChanged =>
+            changedRows = Some(changed)
+            None
+        }
       } else None
-    val exactOutput = exact.nonEmpty || windowSources.nonEmpty || unprovenTarget && exactText
+    val unprovenRows = unprovenTarget || changedRows.nonEmpty
+    val exactOutput  = exact.nonEmpty || windowSources.nonEmpty || unprovenRows && exactText
     lazy val checkChild = LatestDistinctSnapshot.textOutput(program.plan) &&
       RefreshPolicyTransition.consumers(spark, meta, inventory).nonEmpty
     lazy val checkWinner: Option[CdfCreateSnapshots.Captured => Unit] =
@@ -757,15 +767,17 @@ private[commands] object DeltaInputRefresh {
         // An unwritten rebuild leaves the history it was to replace.
         if (reset && !maintained) superseded = Some(intent)
         superseded.nonEmpty
-      case _ => unprovenTarget
+      case _ => unprovenRows
     }
     val previousMicros = if (EvaluationClock.dependsOn(query)) Some(DateTimeUtils.instantToMicros(previous)) else None
     // History the view's own table cannot prove leaves no baseline to extend. Only AUTO may rebuild it.
     val rebuild =
       if (!unproven) None
       else {
-        val detail = s"${unprovenCommit(target, meta.lastVersion, snapshot)} is not proven to keep the rows of " +
-          s"version ${meta.lastVersion}"
+        val detail = changedRows.fold(
+          s"${unprovenCommit(target, meta.lastVersion, snapshot)} is not proven to keep the rows of " +
+            s"version ${meta.lastVersion}"
+        )(_.getMessage)
         if (meta.refreshPolicy != RefreshPolicy.Auto) {
           val recovery =
             DeltaInputs.rebuildRefusal(

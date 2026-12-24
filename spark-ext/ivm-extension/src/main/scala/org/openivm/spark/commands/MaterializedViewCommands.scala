@@ -8126,11 +8126,28 @@ case class RefreshMaterializedViewCommand(
         return Seq.empty
       }
       var meta = policyChange.map(RefreshPolicyTransition.prepare(spark, previous, _)).getOrElse(previous)
+      // An earlier build recorded another CREATE projection for this view, such as a DECIMAL AVG it derives in DOUBLE
+      // (#343), and its rows follow it. AUTO and INCREMENTAL rebuild the view once with this build's projection, as a
+      // policy initialization does. INCREMENTAL STRICT never recomputes a view and refuses before any write.
+      val rederivedProjection =
+        if (policyChange.nonEmpty || sourceVersionAdvance.nonEmpty) None
+        else RecordedProjection.rederived(spark, previous)
+      rederivedProjection.foreach { projection =>
+        val strict  = previous.refreshPolicy == RefreshPolicy.IncrementalStrict
+        val inPlace = RecordedProjection.rebuildsInPlace(spark, previous)
+        if (strict || !inPlace) {
+          decisionReason = Some(RecordedProjection.Reason)
+          emitEnd(if (strict) "incremental_strict_rejected" else "projection_rebuild_rejected", meta.refreshTypeName, 0)
+          throw RecordedProjection.refusal(viewLabel, strict, inPlace)
+        }
+        meta =
+          meta.copy(properties = meta.properties + (SparkExpressionPrepass.RestoredInitialLoadProperty -> projection))
+      }
       // `spark` is the per-refresh clone, so this only covers this refresh's writes.
       deletionVectorColumnConflictConf(spark, meta.location).foreach { case (k, v) => spark.conf.set(k, v) }
       val forcedFull = meta.refreshPolicy == RefreshPolicy.Full
       val clocked    = meta.properties.contains(ClockedCdf.Property)
-      val initializingPolicy = policyChange.nonEmpty &&
+      val initializingPolicy = rederivedProjection.nonEmpty || policyChange.nonEmpty &&
         (previous.refreshPolicy == RefreshPolicy.Full || (clocked && !previous.properties.contains(
           ClockedCdf.Property
         )))
@@ -9150,11 +9167,26 @@ case class RefreshMaterializedViewCommand(
       // The stored rows of the recorded version, read where proven maintenance kept them after log cleanup (#315).
       lazy val textTargetVersion = MvStateLag.readVersion(meta, refreshStartHeads.head(meta.location))
 
+      // The rows a view stores must be the rows its definition gives at the cut its last refresh recorded. Rows an
+      // earlier build or a defect left (#363) are rebaselined under AUTO and INCREMENTAL, as lost history is.
+      // INCREMENTAL STRICT never recomputes a view and refuses before any write.
+      var storedRowsChanged = Map.empty[String, String]
+      def proveTextCut(batches: Seq[CdfChangeBatch]): Unit =
+        try directTextCut.verifyBatches(spark, scopeQuery, viewNameStr, batches, textTargetVersion)
+        catch {
+          case changed: ExactTextCdf.StoredRowsChanged =>
+            decisionReason = Some(ExactTextCdf.StoredRowsChanged.Reason)
+            if (meta.refreshPolicy == RefreshPolicy.IncrementalStrict) {
+              emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
+              throw ExactTextCdf.StoredRowsChanged.refusal(viewLabel, changed)
+            }
+            storedRowsChanged = meta.sourceTables.map(_ -> ExactTextCdf.StoredRowsChanged.Reason).toMap
+        }
+
       // A quiet exit can record target maintenance before it repairs a cursor. Guard both writes up front.
       if (quietCdfRepair.nonEmpty) {
         requireStrictFileReads()
-        if (exactText && cdfChangeBatches.isEmpty)
-          directTextCut.verifyBatches(spark, scopeQuery, viewNameStr, Nil, textTargetVersion)
+        if (exactText && cdfChangeBatches.isEmpty) proveTextCut(Nil)
       }
 
       // The receipt uses max(saved, secondary). A higher offset alone isn't proof
@@ -9409,7 +9441,7 @@ case class RefreshMaterializedViewCommand(
       // can diverge if another refresh consumes the same rows before we collect.
       if (
         !initializingPolicy && !forcedFull && meta.refreshType != RefreshTypeCode.FullRefresh && changeBatches.isEmpty &&
-        stateLag.isEmpty && !staticSettingsChanged && !clocked
+        stateLag.isEmpty && !staticSettingsChanged && !clocked && storedRowsChanged.isEmpty
       ) {
         // No source-consuming mutation, but the frozen deltas are still consumed
         // here: gate on pinned identity first so a rebound pinned MV never reports
@@ -9521,8 +9553,12 @@ case class RefreshMaterializedViewCommand(
           }
       lazy val agedLayouts: Set[String] =
         layoutBatches.collect { case (source, layout) if RefreshPolicyTransition.aged(spark, layout) => source }.toSet
+      val provesTextCut =
+        exactText && cdfChangeBatches.nonEmpty && cdfChangeBatches.forall(_.hasBaseline) && layoutBatches.isEmpty &&
+          wrapperResets.isEmpty
+      if (provesTextCut) proveTextCut(cdfChangeBatches)
       val cdfRebaselineReasons: Map[String, String] =
-        checkedCdf.reasons ++ layoutReasons ++
+        storedRowsChanged ++ checkedCdf.reasons ++ layoutReasons ++
           replacedSources.map { case (source, _) => source -> "source_identity_changed" }
       def refuseLostHistory(input: String, error: Throwable): Nothing = {
         decisionReason = Some("cdf_rebaseline")
@@ -9658,14 +9694,8 @@ case class RefreshMaterializedViewCommand(
             .orElse(AppendOnlyProjection.analyzeWithResolvedSources(spark, meta.querySql, lockedInputs))
             .getOrElse(spark.sql(meta.querySql).queryExecution.analyzed)
       )
-      val textCut =
-        if (
-          exactText && cdfChangeBatches.nonEmpty && cdfChangeBatches.forall(_.hasBaseline) &&
-          layoutBatches.isEmpty && wrapperResets.isEmpty
-        ) {
-          directTextCut.verifyBatches(spark, scopeQuery, viewNameStr, cdfChangeBatches, textTargetVersion)
-          if (cdfRebaselineReasons.isEmpty) Some(directTextCut) else None
-        } else None
+      // Proven before the rebaseline decision, above.
+      val textCut          = if (provesTextCut && cdfRebaselineReasons.isEmpty) Some(directTextCut) else None
       lazy val textSchemas = ClockedCdf.projectedSchemas(spark, scopeQuery, meta.sourceTables)
       def preparedChanges(batch: CdfChangeBatch): Option[DataFrame] = textCut
         .map { cut =>
@@ -9888,7 +9918,7 @@ case class RefreshMaterializedViewCommand(
           (invalidateSettings || (recordCommittedCut && dataVersion == cleanupMeta.lastVersion))
         )
           policyBaselineProperties = consumedCut
-        if (policyChange.nonEmpty)
+        if (policyChange.nonEmpty || rederivedProjection.nonEmpty)
           policyBaselineProperties += RefreshPolicyTransition.LayoutVersionKey -> dataVersion.toString
         if (
           policyChange.nonEmpty &&
@@ -10942,7 +10972,7 @@ case class RefreshMaterializedViewCommand(
           // HAVING and Top-K change the public view's filter or limit together with the backing rows.
           val wrapperChange = policyChange.nonEmpty && preparedSourceAdvance.isEmpty && meta.usesBackingDataTable &&
             RefreshPolicyTransition.wrapper(previous) != RefreshPolicyTransition.wrapper(meta)
-          if ((policyChange.nonEmpty || forcedFull) && preparedSourceAdvance.isEmpty) {
+          if ((policyChange.nonEmpty || forcedFull || rederivedProjection.nonEmpty) && preparedSourceAdvance.isEmpty) {
             // The existing restore journal protects both backing schema and rows. Its presence
             // also prevents a downstream fingerprint from accepting an uncommitted cascade.
             val pinVersion = DeltaTableVersion.requireLatest(spark, previous.location)
@@ -11020,11 +11050,12 @@ case class RefreshMaterializedViewCommand(
                             val writer = df.write.format("delta").mode("overwrite")
                             // Only a backing table changes its columns. A view's own table holds the ones written
                             // here, by name as Spark resolves them, which the check before the journal proved.
-                            val schemaChange = policyChange.nonEmpty && meta.usesBackingDataTable &&
-                              !DataType.equalsIgnoreNullability(
-                                df.schema,
-                                spark.read.format("delta").load(meta.location).schema
-                              )
+                            val schemaChange =
+                              (policyChange.nonEmpty || rederivedProjection.nonEmpty) && meta.usesBackingDataTable &&
+                                !DataType.equalsIgnoreNullability(
+                                  df.schema,
+                                  spark.read.format("delta").load(meta.location).schema
+                                )
                             if (schemaChange) {
                               val target = DeltaLog.forTable(spark, new Path(meta.location)).update().metadata
                               require(
@@ -11457,11 +11488,12 @@ case class RefreshMaterializedViewCommand(
           settingsDrift.nonEmpty && WindowPartitionKeys.readsSessionZone(scopeQuery)
       if (
         forcedFull || initializingPolicy || meta.refreshType == RefreshTypeCode.FullRefresh ||
-        stateLag.nonEmpty || staticSettingsChanged || sqlSettingsChanged ||
+        stateLag.nonEmpty || staticSettingsChanged || sqlSettingsChanged || storedRowsChanged.nonEmpty ||
         (checkedUnionAppends.isEmpty && replaceBatch) || missingStages.nonEmpty
       ) {
         val reason =
           if (forcedFull) "policy_full"
+          else if (rederivedProjection.nonEmpty) RecordedProjection.Reason
           else if (initializingPolicy) "policy_initialization"
           else if (stateLag.nonEmpty) stateLag.get.reason
           else if (staticSettingsChanged) "static_settings_changed"

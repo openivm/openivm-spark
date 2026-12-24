@@ -1,6 +1,6 @@
 package org.openivm.spark.commands
 
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{AnalysisException, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Expression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Max, Min}
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter}
@@ -96,6 +96,31 @@ private[commands] object ExactTextCdf {
       subscription: Option[String] = None
   )
   private val verified = ConcurrentHashMap.newKeySet[Key]()
+
+  /** The rows a view stores at `version` are not the rows its definition gives at the input versions its last
+    * refresh recorded, such as rows an earlier build derived differently (#363). Raised before any write.
+    */
+  final class StoredRowsChanged(val version: Long)
+      extends IllegalStateException(
+        s"its historical CDF text cut does not hold: the rows it stores at version $version are not the rows its " +
+          "definition gives at the input versions its last refresh recorded"
+      )
+
+  object StoredRowsChanged {
+
+    /** The rebaseline reason of each input of a view whose stored rows changed. */
+    val Reason = "stored_rows_changed"
+
+    /** INCREMENTAL STRICT's refusal of a refresh of `view`, which only a recompute keeps exact. */
+    def refusal(view: String, changed: StoredRowsChanged): AnalysisException =
+      RecordedProjection.error(
+        s"$view cannot refresh incrementally: ${changed.getMessage}, so no change can be applied to them, and " +
+          "INCREMENTAL STRICT never recomputes a view. Let a refresh recompute it with ALTER MATERIALIZED VIEW " +
+          s"$view SET REFRESH POLICY AUTO, recompute it once in place with ALTER MATERIALIZED VIEW $view SET " +
+          s"REFRESH POLICY FULL, then ALTER MATERIALIZED VIEW $view SET REFRESH POLICY INCREMENTAL STRICT, or DROP " +
+          s"MATERIALIZED VIEW $view and CREATE it again. No source cursor or target rows were advanced."
+      )
+  }
 
   private def record(key: Key): Unit = {
     if (verified.size() >= 4096) verified.clear()
@@ -226,11 +251,7 @@ private[commands] object ExactTextCdf {
             names = PublicOutputNames.of(meta.properties)
           )
       }
-      ClockedCdf.requireComplete(
-        stored,
-        expected,
-        "Incompatible historical CDF text cut; recreate the materialized view"
-      )
+      if (ClockedCdf.differs(stored, expected)) throw new StoredRowsChanged(targetVersion)
       record(proof)
     }
   }

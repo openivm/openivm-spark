@@ -1,5 +1,6 @@
 package org.openivm.spark.commands
 
+import org.apache.spark.sql.AnalysisException
 import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -60,7 +61,7 @@ class ExactTextExpressionCdfSpec extends IvmParitySpecBase("exact-text-expressio
     assertMvCorrect(mv, query)
     val before = meta
     sql(s"DELETE FROM $src WHERE id=1")
-    intercept[IllegalArgumentException](refreshMv(mv)).getMessage should include("historical CDF text cut")
+    intercept[AnalysisException](refreshMv(mv)).getMessage should include("historical CDF text cut")
     meta shouldBe before
     mvDataVersion(mv) shouldBe before.lastVersion
   }
@@ -85,7 +86,7 @@ class ExactTextExpressionCdfSpec extends IvmParitySpecBase("exact-text-expressio
     )
     val before = progress
     sql(s"DELETE FROM $src WHERE id=1")
-    intercept[IllegalArgumentException](refreshMv(mv)).getMessage should include("historical CDF text cut")
+    intercept[AnalysisException](refreshMv(mv)).getMessage should include("historical CDF text cut")
     progress shouldBe before
     assertMvCorrect(mv, "SELECT 'EFBFBD' AS h,1 AS id")
   }
