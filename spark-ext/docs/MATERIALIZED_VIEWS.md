@@ -926,8 +926,9 @@ An input the definition does not annotate reads its change data feed when
 `delta.enableChangeDataFeed` is `true`, and its Delta log otherwise. A
 definition with no annotations keeps the session's usual path unless CREATE,
 under any policy except `FULL`, declares the options itself. It does so for
-every unmanaged input when one of them skips change commits, and in CDF mode
-when one has no change feed, which only its log can serve. An input skips
+every unmanaged input when one of them skips change commits, in CDF mode when
+one has no change feed, which only its log can serve, and in intercept mode
+when one is read by path (see below). An input skips
 change commits when its table property `openivm.skipChangeCommits` is `'true'`,
 or when it has no such property and its database is listed; otherwise it is
 exact.
@@ -938,11 +939,11 @@ feed when it is enabled, and its log otherwise. When every option a definition
 writes is such a pin and relation-local inputs cannot serve the definition,
 CREATE keeps the usual path, as for a definition without options, provided the
 usual path reads each pinned input exactly: in CDF mode through its change data
-feed, or through the writes it intercepts. The usual path skips no change
-commits, so every input of such a view is read exactly, and EXPLAIN CREATE
-reports each one as `session`. Any other written option refuses a definition
-that relation-local inputs cannot serve. Refresh evidence counts the commits
-each skipping input ignored (see [Guarded refresh](GUARDED_REFRESH.md)).
+feed, and otherwise, read by name, through the writes it intercepts. The usual
+path skips no change commits, so every input of such a view is read exactly, and
+EXPLAIN CREATE reports each one as `session`. Any other written option refuses a
+definition that relation-local inputs cannot serve. Refresh evidence counts the
+commits each skipping input ignored (see [Guarded refresh](GUARDED_REFRESH.md)).
 
 CREATE records the options it chose, exactly as written ones. Changing the
 setting or a table property later never changes an existing view: `CREATE ...
@@ -962,6 +963,30 @@ under the policy its CREATE would get:
 `options` that chose them: `sql` (written in the definition),
 `table_property`, `listed_database`, `default`, `managed`, or `session` for an
 input read the usual way.
+
+#### Inputs read by path
+
+A definition can read a Delta table by its folder, as
+``DELTA.`abfss://<workspace>@<host>/<lakehouse>/Tables/accounts` ``, wherever it
+can read a catalog table. Such an input is maintained as a catalog table at
+that location would be: it takes the same change-feed choice and relation-local
+options, the same defaults (a listed database matches its folder), the same
+identity checks by Delta table id and location, and the same EXPLAIN, refresh
+evidence and `VERIFY MATERIALIZED VIEW` reports. Every spelling of one folder,
+such as `file:/data/accounts` and `/data/accounts`, is one input.
+
+OpenIVM names such an input `openivm_path.p_<location>`, the normalized
+location in lower-case base32, and `delta_inputs` in `EXPLAIN CREATE` also
+gives its `location`. Errors name it as ``delta.`<location>` ``. The
+`openivm_path` namespace is reserved.
+
+DML interception captures the statements a session runs on catalog tables,
+never the writes to a folder. In intercept mode, CREATE therefore reads every
+input of a definition that reads a path from its Delta log, declaring
+relation-local options as above. A definition those options cannot serve, and
+`ALTER ... SET REFRESH POLICY` from `FULL` on a view that reads a path, fail
+with an error that names the input; declare `REFRESH POLICY FULL` for such a
+view.
 
 For a skipping input, the MV's synchronized RocksDB shard retains projected
 rows from the initial snapshot and accepted appends. Lookup changes, clock
