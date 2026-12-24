@@ -152,7 +152,7 @@ error and names `SET REFRESH POLICY AUTO` among its remedies, and a same-SQL
 `CREATE OR REPLACE MATERIALIZED VIEW` rebuilds it. Any other recompute
 replays the CREATE projection the view recorded, so rows an earlier build
 derived with other DECIMAL arithmetic at Spark's column types (#353, #375,
-#350, #364) recompute again in each new session until
+#350, #364, #398) recompute again in each new session until
 `SET REFRESH POLICY FULL` followed by an incremental policy, a same-SQL
 `CREATE OR REPLACE`, or `DROP` and `CREATE` compiles the view with this
 build. A Delta subscription rebuilds such rows under `AUTO` and refuses them
@@ -1625,6 +1625,16 @@ count. A projection refresh nets and removes changed rows at the types its table
 stores, so a view created before keeps removing the rows a change replaces, and
 keeps its stored types and digits until `DROP` and `CREATE` rebuild it. See
 `DecimalArithmeticRefreshSpec`.
+
+`DECIMAL` arithmetic over a window aggregate, such as
+`SUM(p) OVER w * 100.0 / NULLIF(SUM(b) OVER w, 0)`, also holds the value Spark
+computes (#398). The compiler typed it by its own rules: it divided by a window
+`SUM` in `DOUBLE` and multiplied a `DECIMAL` window `AVG` in `DOUBLE`, so
+`CREATE` and each partition a refresh recomputed stored other last digits than
+the query. Such arithmetic now reaches the compiler as a value of Spark's type
+whose inputs are the window aggregates themselves: the compiler still computes
+each window, so the view keeps `WINDOW_PARTITION`, and Spark evaluates the
+arithmetic over them. See `WindowDecimalArithmeticSpec`.
 
 A `DECIMAL` sum or difference of aggregates holds the value Spark computes
 (#375). Spark rounds each step: two sums of `DECIMAL(38,18)` add in

@@ -343,6 +343,13 @@ Spark's arithmetic in parentheses, with each `DECIMAL` aggregate it takes cast
 to Spark's type for it and an `AVG` of a `DECIMAL` as `openivm_decimal_average`
 of the sum and count the program keeps.
 
+Such arithmetic over a window aggregate takes the same marker (#398), whose
+native inputs are the window aggregates themselves, spliced in as written. DuckDB
+still computes each window, so the view keeps `WINDOW_PARTITION`, and Spark
+evaluates the arithmetic over the windows' values. A window's span is its own
+origin, which covers its `OVER` clause; its frame bounds carry no source
+position of their own.
+
 A `DECIMAL` sum or difference of aggregates that reads an `AVG` of a `DECIMAL`
 uses the same marker among the view's output rows (#375), so the average is
 Spark's own rather than OpenIVM's `DOUBLE` derivation. Under a `HAVING`,
