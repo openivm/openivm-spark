@@ -126,4 +126,83 @@ class StrictGlobalRankDefaultMemberCdfSpec extends IvmParitySpecBase("strict-glo
       intercept[AnalysisException](sql(s"CREATE MATERIALIZED VIEW sgq_dim $strict AS ${define("sgq", "ASC")}"))
     error.getMessage should include("OPERATOR_NOT_INCREMENTALIZABLE: row_number() over all rows sits in a view")
   }
+
+  // A dimension whose global order ends with STRUCT(*): its fields after the unique
+  // product_category_name are is_default and rn, which the view doesn't output (#374).
+  private def pcDimension(p: String, key: String): String =
+    s"""WITH normalized AS (
+      | SELECT TRUE AS is_default, 'unknown' AS pc_name, 'Unknown' AS pc_sku,
+      |  REGEXP_REPLACE(TRIM('_' FROM LOWER(REGEXP_REPLACE(CONCAT(COALESCE(NULLIF(TRIM(NULL), ''), 'unknown'), '_',
+      |   COALESCE(NULLIF(TRIM(NULL), ''), 'Unknown')), '[^a-zA-Z0-9_]', '_'))), '__+', '_') AS product_category_name
+      | UNION ALL
+      | SELECT FALSE AS is_default, clean_pc.pc_name, clean_pc.pc_sku,
+      |  REGEXP_REPLACE(TRIM('_' FROM LOWER(REGEXP_REPLACE(CONCAT(COALESCE(NULLIF(TRIM(clean_pc.pc_name), ''),
+      |   'unknown'), '_', COALESCE(NULLIF(TRIM(clean_pc.pc_sku), ''), 'Unknown')), '[^a-zA-Z0-9_]', '_'))), '__+',
+      |   '_') AS product_category_name
+      | FROM (
+      |  SELECT COALESCE(NULLIF(TRIM(pc_name), ''), 'unknown') AS pc_name,
+      |   COALESCE(NULLIF(TRIM(pc_sku), ''), 'Unknown') AS pc_sku
+      |  FROM ${p}_stage
+      | ) clean_pc
+      |), deduped AS (
+      | SELECT product_category_name, pc_name AS product_category_type, pc_sku AS product_category_sku, is_default,
+      |  ROW_NUMBER() OVER (PARTITION BY product_category_name ORDER BY is_default DESC, pc_name, pc_sku) AS rn
+      | FROM normalized
+      |), final AS (
+      | SELECT $key AS product_category_key, product_category_name, product_category_type, product_category_sku
+      | FROM deduped WHERE rn = 1
+      |)
+      |SELECT product_category_key, product_category_name, product_category_type, product_category_sku
+      |FROM final SORT BY product_category_key ASC""".stripMargin
+
+  private def maintainsDimension(p: String, query: String, changes: String*): Unit = {
+    sql(s"CREATE TABLE ${p}_hist (pc_name STRING, pc_sku STRING) USING DELTA")
+    sql(s"""INSERT INTO ${p}_hist VALUES ('Larch','Rowan 9'),('Larch','Upland 22.04'),
+           |('Willow','Willow Grove 2019 Edition'),(' ',NULL),('Larch','Rowan 9')""".stripMargin)
+    sql(s"CREATE MATERIALIZED VIEW ${p}_stage AS SELECT pc_name, pc_sku FROM ${p}_hist")
+    sql(s"EXPLAIN CREATE MATERIALIZED VIEW ${p}_probe REFRESH POLICY INCREMENTAL STRICT AS $query")
+      .head()
+      .getAs[String]("plan") should include("The Materialized View can be incrementally refreshed.")
+    sql(s"CREATE MATERIALIZED VIEW ${p}_dim $strict AS $query")
+    assertMvCorrect(s"${p}_dim", query)
+    changes.foreach { change =>
+      withClue(s"after $change: ") {
+        sql(change)
+        refreshMv(s"${p}_stage")
+        val start = mvDataVersion(s"${p}_dim")
+        val row   = sql(s"REFRESH MATERIALIZED VIEW ${p}_dim EXPECT QUERY HASH '$hash' IF EXISTS").head()
+        row.getAs[String]("outcome") shouldBe "incremental_executed"
+        row.getAs[String]("reason") shouldBe "window_partition_keys"
+        assertMvCorrect(s"${p}_dim", query)
+        cdfExact(s"${p}_dim", start)
+      }
+    }
+  }
+
+  it("maintains a CAST key led by is_default DESC and ended by STRUCT(*)") {
+    val key =
+      "CAST(ROW_NUMBER() OVER (ORDER BY is_default DESC, product_category_type, product_category_sku, STRUCT(*)) AS INT)"
+    maintainsDimension(
+      "sgo",
+      pcDimension("sgo", key),
+      // A new first key shifts every rank after the default member.
+      "INSERT INTO sgo_hist VALUES ('Alder','Alder 7.3')",
+      // One key leaves and another enters.
+      "UPDATE sgo_hist SET pc_sku = 'Upland 24.04' WHERE pc_sku = 'Upland 22.04'",
+      // A new key, and a data row with the default member's name, which keeps rank 1.
+      "INSERT INTO sgo_hist VALUES ('Willow','Willow Grove 2025 Edition'),('unknown','Unknown')",
+      // Both copies of a key leave and close its gap.
+      "DELETE FROM sgo_hist WHERE pc_sku = 'Rowan 9'"
+    )
+  }
+
+  it("orders by STRUCT(*)'s unique field when its later fields aren't output") {
+    maintainsDimension(
+      "sgv",
+      pcDimension("sgv", "ROW_NUMBER() OVER (ORDER BY product_category_type, product_category_sku, STRUCT(*))"),
+      "INSERT INTO sgv_hist VALUES ('Alder','Alder 7.3')",
+      "UPDATE sgv_hist SET pc_sku = 'Upland 24.04' WHERE pc_sku = 'Upland 22.04'",
+      "DELETE FROM sgv_hist WHERE pc_sku = 'Rowan 9'"
+    )
+  }
 }

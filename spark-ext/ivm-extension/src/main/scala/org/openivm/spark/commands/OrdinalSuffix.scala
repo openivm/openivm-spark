@@ -302,27 +302,38 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
     // is found by the columns it names.
     val (ordering, unique) = prefix match {
       case Some(how) if !plain(written, composite, widened = false) || names(written).exists(_.isEmpty) =>
+        // Spark compares a struct key field by field, so a unique field inside it, such as the key an appended
+        // struct(*) carries, ends the prefix too, and the struct's later fields, which a view needn't output, are
+        // left out (#374).
+        val spelled = fields(win, written)
         val length = how match {
           // A unique key the view declares holds on every row it publishes, since CREATE and each refresh check it,
           // and each of the window's rows is one of them, so a prefix the view outputs as that key is unique too.
           case Proven(lengthOf, declared) =>
-            lengthOf(win, written).orElse {
-              lazy val shown = names(written)
-              if (declared.isEmpty) None
-              else
-                (1 to written.size).find(n =>
-                  shown.take(n).forall(_.isDefined) && declared.forall(shown.take(n).flatten.contains)
-                )
-            }
+            def search(ordering: Seq[SortOrder]): Option[Int] =
+              lengthOf(win, ordering).orElse {
+                lazy val shown = names(ordering)
+                if (declared.isEmpty) None
+                else
+                  (1 to ordering.size).find(n =>
+                    shown.take(n).forall(_.isDefined) && declared.forall(shown.take(n).flatten.contains)
+                  )
+              }
+            // A prefix that ends inside the struct is searched only over an input without joins: a refresh can't
+            // yet trace every join that such a prefix proves unique, such as a cross join to several rows.
+            search(written)
+              .filter(n => n > 0 && n < written.size)
+              .map(n => fields(win, written.take(n)).size)
+              .orElse(if (win.child.exists(_.isInstanceOf[Join])) None else search(spelled))
           case Recorded(columns) if columns.nonEmpty =>
-            val shown = names(written)
-            (1 to written.size).find(n =>
+            val shown = names(spelled)
+            (1 to spelled.size).find(n =>
               shown.take(n).forall(_.isDefined) && shown.take(n).flatten.distinct == columns
             )
           case _ => None
         }
-        val proven = length.filter(n => n > 0 && n < written.size)
-        fields(win, proven.fold(written)(written.take)) -> proven
+        val proven = length.filter(n => n > 0 && n < spelled.size)
+        proven.fold(spelled)(spelled.take) -> proven
       case _ => written -> None
     }
     val keys = ordering.collect { case SortOrder(a: Attribute, _, _, _) => a }
