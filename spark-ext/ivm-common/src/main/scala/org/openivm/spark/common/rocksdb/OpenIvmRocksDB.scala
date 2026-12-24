@@ -1278,10 +1278,14 @@ final class OpenIvmRocksDB(
       new ColumnFamilyDescriptor(RocksDBCodec.utf8(name), new ColumnFamilyOptions())
     }
     val handles = new java.util.ArrayList[ColumnFamilyHandle]()
+    // RocksDB reserves 1.1 times the 64 MiB write buffer for each WAL and 4 MiB for each MANIFEST it writes, and an
+    // open store keeps both, about 74 MiB for a few KiB of state. Writing without the reservation changes no byte and
+    // no sync.
     val options = new DBOptions()
       .setCreateIfMissing(true)
       .setCreateMissingColumnFamilies(true)
       .setAtomicFlush(true)
+      .setAllowFAllocate(false)
     var openedDb: RocksDB = null
     try {
       openedDb = openNative(options, descriptors, handles)
