@@ -211,17 +211,17 @@ private[commands] object UnpublishedRefreshRecovery extends Logging {
     val owner          = MaterializedViewLifecycle.liveOwnership(spark, name, meta)
     val blocked        = !recoverable || !owner.owned || !owner.dataTableId.contains(stop.tableId)
     lazy val unchanged = DeltaCommitClassifier.unchangedSuffixStart(log, meta.lastVersion, stop.head).isDefined
+    lazy val head      = log.getSnapshotAt(stop.head)
     // Cleanup can leave no way back to the recorded version: log cleanup can remove it, even the cleanup after a
     // checkpoint of the stopped refresh's own commits (#337), and VACUUM can delete files a restore would re-add. The
     // lag handling then recomputes the view instead, as for any history it cannot prove, and STRICT refuses.
+    val recorded = if (blocked) None else Try(log.getSnapshotAt(meta.lastVersion)).toOption
     val unrestorable =
       if (blocked) None
       else
-        Try(log.getSnapshotAt(meta.lastVersion)).toOption match {
+        recorded match {
           case None => Some("log cleanup removed the recorded version")
-          case Some(base)
-              if !unchanged &&
-                !Try(RefreshCommitEvidence.restorable(spark, base, log.getSnapshotAt(stop.head))).getOrElse(false) =>
+          case Some(base) if !unchanged && !Try(RefreshCommitEvidence.restorable(spark, base, head)).getOrElse(false) =>
             Some("files the restore would re-add are missing or unreadable")
           case Some(_) => None
         }
@@ -236,15 +236,20 @@ private[commands] object UnpublishedRefreshRecovery extends Logging {
       return meta
     }
     requireUnconsumed(spark, label, meta, orphans, "restore")
+    val base = recorded.get
 
-    if (!unchanged) MvCommandHelper.restoreMvToVersion(spark, meta.location, meta.lastVersion)
-    val restored = log.update()
+    // The restore commits the recorded version's files directly after the stopped refresh's commits, without the time
+    // travel that Delta 4.2 refuses once that version is older than `delta.deletedFileRetentionDuration`. Its own
+    // checkpoint can let log cleanup remove the history before it (#348), so the result is checked from its commit on.
+    val restoredAt = if (unchanged) None else Some(RefreshCommitEvidence.restore(spark, base, head))
+    val restored   = log.update()
     require(
-      restored.metadata == log.getSnapshotAt(meta.lastVersion).metadata &&
+      restored.metadata == base.metadata && restoredAt.fold(
         DeltaCommitClassifier.unchangedSuffixStart(log, meta.lastVersion, restored.version).isDefined &&
-        DeltaCommitClassifier
-          .unpublishedRefreshCommits(log, stop.tableId, meta.lastVersion, restored.version, stop.binding)
-          .isDefined,
+          DeltaCommitClassifier
+            .unpublishedRefreshCommits(log, stop.tableId, meta.lastVersion, restored.version, stop.binding)
+            .isDefined
+      )(commit => DeltaCommitClassifier.unchangedSuffixStart(log, commit, restored.version).isDefined),
       s"Materialized view $label did not restore version ${meta.lastVersion}"
     )
     // Consumers see the restored rows once the catalog records them, so the stopped refresh's stages go first.

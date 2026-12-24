@@ -126,6 +126,9 @@ private[spark] object MaterializedViewReplacement extends Logging {
               ) Some(cmd)
               else {
                 AlterMaterializedViewSetRefreshPolicyCommand(cmd.name, cmd.refreshPolicy).run(spark)
+                // A refresh that stopped after writing leaves the view stale until a refresh recovers it (#348).
+                if (MvCatalog.lookupForRelation(spark, cmd.name).exists(unacknowledged(spark, _)))
+                  RefreshMaterializedViewCommand(cmd.name).run(spark)
                 None
               }
             case Some(live) =>
@@ -682,6 +685,12 @@ private[spark] object MaterializedViewReplacement extends Logging {
       Try(DeltaCommitClassifier.stateAt(head.deltaLog, meta.lastVersion, head)).toOption.flatten
         .exists(DeltaInputRefresh.columnsChanged(_, head))
     }
+
+  /** Whether the view's own Delta table holds commits that its recorded state does not acknowledge, such as those of a
+    * refresh that stopped after writing them.
+    */
+  private def unacknowledged(spark: SparkSession, meta: MvMetadata): Boolean =
+    Try(MvStateLag.unacknowledged(spark, meta)).toOption.flatten.isDefined
 
   /** Whether the view's rows can still follow each source from the version the view last consumed: the source is still
     * the Delta table the view recorded (same data path and table ID), and every source column the definition reads

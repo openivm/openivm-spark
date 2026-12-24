@@ -913,7 +913,11 @@ view, so an omitted policy clause means `AUTO`. It cannot be combined with
 
 If the view exists with the same definition, only its refresh policy changes, in
 place, through the same path as `ALTER ... SET REFRESH POLICY`. The Delta table
-and its identity are kept. Restating the current policy commits nothing.
+and its identity are kept. Restating the current policy commits nothing while
+the view's recorded state acknowledges every commit to its Delta table.
+Otherwise, as after a refresh that stopped after writing, the restatement
+refreshes the view as the next `REFRESH` would: `AUTO` restores or recomputes
+it, and `INCREMENTAL STRICT` restores it or refuses with that refresh's error.
 Switching between `AUTO`, `INCREMENTAL` and `INCREMENTAL STRICT` normally
 retains the rows; switching to or from `FULL` rebuilds them.
 The definition is the same only when all of these match the

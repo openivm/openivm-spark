@@ -7516,9 +7516,12 @@ case class RefreshMaterializedViewCommand(
         }
       }
     val current = log.update()
+    // The restore commit holds the recorded version's files and metadata, and its own checkpoint can let log cleanup
+    // remove the history before it (#348), so a restore is checked from that commit on.
+    val from = if (restored > head.version) restored else meta.lastVersion
     require(
       current.version >= restored && current.metadata.id == head.metadata.id &&
-        DeltaCommitClassifier.unchangedSuffixStart(log, meta.lastVersion, current.version).isDefined,
+        DeltaCommitClassifier.unchangedSuffixStart(log, from, current.version).isDefined,
       s"Target of $view does not match its recorded version ${meta.lastVersion}"
     )
     UnpublishedRefreshRecovery.withdrawProducers(spark, name, meta, producers)
