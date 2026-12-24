@@ -169,6 +169,7 @@ private[rocksdb] object StateGuardCrashProbe {
       .config(FeatureGate.StatePathKey, root.resolve("state").toString)
       .config(FeatureGate.StateSyncUriKey, root.resolve("remote").toUri.toString)
       .config(FeatureGate.StateSyncAsyncEnabledKey, "false")
+      .config(FeatureGate.StateSyncWriterLeaseTtlKey, StateSyncWriterLeaseSpec.CrashTtl)
       .config(FeatureGate.GcEnabledKey, "false")
       .getOrCreate()
     try {
@@ -359,6 +360,8 @@ class StateGuardCrashRecoverySpec extends AnyFunSpec with Matchers {
       if (!crashed) None
       else {
         if (point.wipeLocalState) deleteTree(root.resolve("state"))
+        // The halted driver's writer lease must expire before a fresh driver may write its state-sync root.
+        StateSyncWriterLeaseSpec.awaitExpiry(root.resolve("remote"))
         recoverExit = launch(root, "recover", point, backend)
         val file = root.resolve("recover-result.json")
         if (recoverExit.contains(0) && Files.isRegularFile(file)) Some(new ObjectMapper().readTree(file.toFile))
