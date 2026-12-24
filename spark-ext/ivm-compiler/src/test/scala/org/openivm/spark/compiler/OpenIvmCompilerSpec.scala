@@ -867,6 +867,23 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
     result.sql should include(s"openivm_delta_${result.maintenanceViewName(req.viewName)}")
   }
 
+  it should "plan a view whose name the native compiler's file name can't hold under an alias of fixed length" in {
+    val name = "sales_by_region_" * 13
+    val req = CompileRequest(
+      viewName = name,
+      viewSql = "SELECT * FROM deployed.sales",
+      sources = Map("sales" -> salesSchema),
+      sourceQualifiedNames = Map("sales" -> "deployed.sales")
+    )
+    req.planningViewAlias.get should fullyMatch regex "__openivm_planning_mv_[0-9a-f]{16}"
+    req.copy(viewName = "v" * 95).planningViewAlias shouldBe None
+    val result = sharedCompiler.compile(req)
+    result.refreshTypeName shouldBe "SIMPLE_PROJECTION"
+    // The initial load comes from the native compiler's file, which a name of this length overflowed.
+    result.initialLoadSql should include("deployed.sales")
+    result.restoreMaintenanceViewName(result.sql, name) should include(s"openivm_delta_$name")
+  }
+
   it should "compile a view that joins two sources via qualified <db>.<table> names" in {
     val depts = StructType.fromDDL("dept_id INT, dept_name STRING")
     val emps  = StructType.fromDDL("emp_id INT, dept_id INT, name STRING")
