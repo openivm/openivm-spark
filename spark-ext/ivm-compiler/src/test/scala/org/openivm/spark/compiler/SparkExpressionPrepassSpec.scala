@@ -417,6 +417,44 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
     prepared("SELECT lower(do.owner) AS o FROM own do") should include("`do`.owner) AS o FROM own `do`")
   }
 
+  it should "hand a datetime call that reads its format from each row to Spark, at the type Spark gives it" in {
+    val spark = SparkSession.builder().master("local[1]").appName("PerRowFormatSpec").getOrCreate()
+    try {
+      spark.conf.set("spark.sql.ansi.enabled", "false")
+      val rows = Seq(
+        Row(1, "2024", "yyyy", 1700000000L),
+        Row(2, "2024-02-03", "yyyy-MM-dd", 1700003600L),
+        Row(3, "20240405", "yyyyMMdd", null),
+        Row(4, null, null, 1L)
+      )
+      spark
+        .createDataFrame(
+          spark.sparkContext.parallelize(rows, 1),
+          StructType.fromDDL("k INT, v STRING, f STRING, n BIGINT")
+        )
+        .createOrReplaceTempView("prf_src")
+      val query =
+        """SELECT k, try_to_timestamp(v, f) AS a, to_timestamp(v, CASE WHEN k = 1 THEN 'yyyy' ELSE f END) AS b,
+          |  to_date(v, f) AS c, to_timestamp_ltz(v, f) AS d, to_unix_timestamp(v, f) AS e, from_unixtime(n, f) AS g,
+          |  from_unixtime(n) AS h, to_timestamp(v, 'yyyy-MM-dd') AS i, to_timestamp_ntz(v, f) AS j
+          |FROM prf_src""".stripMargin
+      val expected = spark.sql(query)
+      val prepared =
+        SparkExpressionPrepass.prepare(
+          query,
+          caseSensitive = false,
+          analyzedPlan = Some(expected.queryExecution.analyzed)
+        )
+      "__openivm_row_local_expr_".r.findAllIn(prepared.sql).size shouldBe 7
+      markerId.findAllIn(prepared.sql).size shouldBe 7
+      prepared.sql should include("to_timestamp(v, 'yyyy-MM-dd') AS i, to_timestamp_ntz(v, f) AS j")
+      val restored = prepared.markers.restore(prepared.sql)
+      prepared.markers.requireAllSeen()
+      spark.sql(restored).schema.map(_.dataType) shouldBe expected.schema.map(_.dataType)
+      spark.sql(restored).collect().toSeq shouldBe expected.collect().toSeq
+    } finally spark.stop()
+  }
+
   "Spark expression prepass" should "produce Spark-parseable SQL with pinned sources" in {
     val query    = "SELECT lower(d.label) FROM dim VERSION AS OF 1 d JOIN fact f ON d.id = f.id"
     val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false)
