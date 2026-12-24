@@ -72,7 +72,7 @@ private[commands] object StatementClockProjection {
       )
       val old                      = previousRows(spark, meta)
       def layout(frame: DataFrame) = frame.schema.fields.toSeq.map(f => f.name -> f.dataType)
-      require(layout(old) == layout(original))
+      require(ClockedCdf.sameColumns(layout(old), layout(original)))
       require(old.columns.count(_.equalsIgnoreCase(column)) == 1)
       val stable = if (batches.isEmpty) old else ForwardedClock(spark, meta, this, batches, old)
       require(day.forall(_.stillToday))
