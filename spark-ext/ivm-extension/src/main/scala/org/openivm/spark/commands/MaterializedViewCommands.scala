@@ -4454,6 +4454,8 @@ case class CreateMaterializedViewCommand(
     val published = MvCatalog.publishedName(spark, name)
     if (published != name) return copy(name = published).run(spark)
     if (properties.contains(MvColumnContract.UniqueKeyProperty)) MvColumnContract.declaredKey(properties)
+    // An invalid lookup limit fails CREATE even when no clock window would read it.
+    if (properties.contains(ClockWindow.LookupLimitProperty)) ClockWindow.lookupLimit(spark, properties)
     if (sourceOptions.isEmpty && replacing.isEmpty && inputDefaults) {
       val declared = DeltaInputs.implicitDeclarations(spark, this)
       if (declared.nonEmpty) return copy(sourceOptions = declared).run(spark)
@@ -4461,7 +4463,7 @@ case class CreateMaterializedViewCommand(
     // Exact pins that relation-local inputs cannot serve keep the usual path, which reads every input exactly.
     if (
       replacing.isEmpty &&
-      DeltaInputs.pinsKeepUsualPath(spark, originalQueryText, refreshPolicy, sourceOptions)
+      DeltaInputs.pinsKeepUsualPath(spark, originalQueryText, refreshPolicy, sourceOptions, properties)
     ) return copy(sourceOptions = Nil, inputDefaults = false).run(spark)
     require(
       !properties.keys.exists { key =>
@@ -4498,7 +4500,7 @@ case class CreateMaterializedViewCommand(
       MvCommandHelper.requireDistinctCdfSourceNames(
         spark,
         sources,
-        usesCompiler = ClockedCdf.admit(spark, refreshPolicy, originalQueryText, plan, sources).isEmpty
+        usesCompiler = ClockedCdf.admit(spark, refreshPolicy, originalQueryText, plan, sources, properties).isEmpty
       )
     }
 
@@ -4877,7 +4879,7 @@ case class CreateMaterializedViewCommand(
       )
     MaterializedViewReplacement.requirePublishedSources(spark, name, analyzed, managedCatalog)
 
-    lazy val clockedCdf = ClockedCdf.admit(spark, refreshPolicy, originalQueryText, analyzed, qualNames)
+    lazy val clockedCdf = ClockedCdf.admit(spark, refreshPolicy, originalQueryText, analyzed, qualNames, properties)
     if (sourceOptions.isEmpty && refreshPolicy != RefreshPolicy.Full)
       requireDistinctCdfSourceNames(spark, qualNames, usesCompiler = clockedCdf.isEmpty)
     CdfWatermarkCatalog.ensureTables(spark)
@@ -5011,7 +5013,7 @@ case class CreateMaterializedViewCommand(
     val clocked =
       if (sourceRules.nonEmpty)
         Some(
-          try DeltaInputs.program(spark, originalQueryText, analyzed, qualNames)
+          try DeltaInputs.program(spark, originalQueryText, analyzed, qualNames, properties = properties)
           catch {
             case _: DeltaInputs.NoInputPlan =>
               val finding = Incrementalization.noInputPlan(analyzed, qualNames)
@@ -5026,7 +5028,7 @@ case class CreateMaterializedViewCommand(
         clocked.isEmpty && sourceRules.isEmpty && propagation.requiresDmlInterception &&
         (refreshPolicy == RefreshPolicy.Incremental || refreshPolicy == RefreshPolicy.IncrementalStrict) &&
         pinBinding.resolvedPins.isEmpty && ClockWindow.clocked(analyzed) && FeatureGate.clockWindowEnabled(spark)
-      ) Some(ClockWindow.admit(spark, analyzed, qualNames))
+      ) Some(ClockWindow.admit(spark, analyzed, qualNames, properties = properties))
       else None
     val clockWindow = clockWindowVerdict.flatMap(_.toOption)
     val compiled: CompiledRefresh = if (clocked.isDefined) {
@@ -5302,7 +5304,11 @@ case class CreateMaterializedViewCommand(
     // Why CLOCK_WINDOW_RECOMPUTE cannot bound a view that reads the clock, reported beside the clock reasons.
     lazy val clockWindowRefusal: Option[ClockWindow.Refusal] =
       if (!ClockWindow.clocked(analyzed) || qualNames.isEmpty || !FeatureGate.clockWindowEnabled(spark)) None
-      else clockWindowVerdict.getOrElse(ClockWindow.admit(spark, analyzed, qualNames)).swap.toOption
+      else
+        clockWindowVerdict
+          .getOrElse(ClockWindow.admit(spark, analyzed, qualNames, properties = properties))
+          .swap
+          .toOption
     val fullRecompute = incrementalRequired && classification.refreshType == RefreshTypeCode.FullRefresh
     // STRICT also refuses a definition whose rows a recompute need not reproduce. The most specific reasons come first.
     val recompute =
@@ -10765,7 +10771,13 @@ case class RefreshMaterializedViewCommand(
           if (meta.refreshType != RefreshTypeCode.ClockWindowRecompute || clocked) None
           else
             ClockWindow
-              .admit(spark, fullRefreshRows.queryExecution.analyzed, meta.sourceTables, refuseOversized = false)
+              .admit(
+                spark,
+                fullRefreshRows.queryExecution.analyzed,
+                meta.sourceTables,
+                refuseOversized = false,
+                properties = meta.properties
+              )
               .toOption
         lazy val fullRefreshPlan =
           if (clocked)
