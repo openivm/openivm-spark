@@ -349,9 +349,11 @@ Read `operationMetrics`:
 grep -nE "\[openivm\]|IvmDmlInterceptor" /tmp/livy-driver.log | head -50
 ```
 
-Today the only INFO key is `[openivm] hasDependentMvs failed for …`
-(`IvmDmlInterceptorRule.scala:245-258`). To prove the rule fired
-positively for a given INSERT, apply Phase 4 patch 5.A.
+Today the only log key is the INFO
+`[openivm] refusing a write to …: its materialized views cannot be determined`,
+written when the rule refuses a write because it cannot read its dependent
+views' state. To prove the rule fired positively for a given INSERT, apply
+Phase 4 patch 5.A.
 
 ### Axis G — MV-over-MV chain depth
 
@@ -739,8 +741,8 @@ grep -nE "\[openivm-mv\] refresh view='[^']*' (outcome|refresh_type=)" /tmp/livy
 # Each emitted Spark statement before execution
 grep -nE "\[openivm-mv\] refresh view='[^']*' stmt\[" /tmp/livy-driver.log
 
-# DML interceptor warnings (rare)
-grep -nE "\[openivm\] hasDependentMvs failed" /tmp/livy-driver.log
+# DML interceptor refusals (rare)
+grep -nE "\[openivm\] refusing a write to" /tmp/livy-driver.log
 
 # Phase 4 (5.A) custom telemetry
 grep -nE "\[ivm-spark\]\[step=" /tmp/livy-driver.log
