@@ -148,16 +148,17 @@ history, `cdf_change_data_unavailable`: `AUTO` and `INCREMENTAL` recompute,
 view (#413). A view an earlier build created with
 a DECIMAL `AVG` derived in DOUBLE (#343), whose backing table stores a
 DECIMAL column at another type than Spark gives it, as an earlier build's
-DECIMAL products, quotients and averages inside sums of aggregates can
-(#353, #375), or that sums an `AVG` of integral values in their own type
-(#390), keeps that projection in every refresh. `AUTO` and
+DECIMAL products, quotients and averages inside sums of aggregates (#353,
+#375) and its sums and differences of different scales (#388) can, or that
+sums an `AVG` of integral values in their own type (#390), keeps that
+projection in every refresh. `AUTO` and
 `INCREMENTAL` rebuild it once with this build's projection and column types,
 with reason `projection_changed`. `INCREMENTAL STRICT` refuses with the same
 error and names `SET REFRESH POLICY AUTO` among its remedies, and a same-SQL
 `CREATE OR REPLACE MATERIALIZED VIEW` rebuilds it. Any other recompute
 replays the CREATE projection the view recorded, so rows an earlier build
 derived with other DECIMAL arithmetic at Spark's column types (#353, #375,
-#350, #364, #398) recompute again in each new session until
+#350, #364, #388, #398) recompute again in each new session until
 `SET REFRESH POLICY FULL` followed by an incremental policy, a same-SQL
 `CREATE OR REPLACE`, or `DROP` and `CREATE` compiles the view with this
 build. A Delta subscription rebuilds such rows under `AUTO` and refuses them
@@ -1659,6 +1660,27 @@ or difference now reaches the compiler as a value of Spark's type, like a
 product, so the average is Spark's own; under a `HAVING`, `ORDER BY` or `LIMIT`
 it keeps the `DOUBLE` derivation, as `ROUND(AVG(x), 2)` does. See
 `DecimalAggregateArithmeticSpec`.
+
+A `DECIMAL` sum or difference whose operands the compiler types apart from
+Spark holds the value Spark computes (#388). The compiler sums a
+`DECIMAL(p, s)` in `DECIMAL(38, s)` and integers in `HUGEINT`, and adds or
+subtracts at a common type of at most 38 digits, to which it casts an operand
+of another scale or of fewer digits. Spark adds a carry digit to such a cast
+operand, so where the common type has 38 digits it dropped a fractional digit:
+over a `DECIMAL(20,10)` `e` and a `DECIMAL(18,8)` `p`, `SUM(e) - SUM(p)` was
+stored as `DECIMAL(38,9)` where the query returns `DECIMAL(31,10)`, from
+`CREATE` on. So were a `SUM` beside a narrower aggregate or constant, such as
+`SUM(p) + 0.0000000001` or `SUM(e) - MAX(r)` over a `DECIMAL(12,10)` `r`, a
+`SUM` of integers beside a `DECIMAL`, a difference of window `SUM`s or of a
+subquery's sums, and a difference of rows whose common type has 38 digits, such
+as `x - y` of a `DECIMAL(37,10)` and a `DECIMAL(27,8)`, in a projection, a
+filter or the argument of an aggregate. Each such sum or difference now
+reaches the compiler as a value of Spark's type, so the initial load and every
+refresh compute it as the query does, and the view keeps its refresh type.
+Sums of one type, and those of at most 6 fractional digits, which Spark does
+not round, keep the compiler's arithmetic, and so does an output that a
+`HAVING` repeats, which the compiler relates to the clause (#411). See
+`DecimalMixedScaleSpec`.
 
 On Spark 4.1 a negated `DECIMAL` wider than 34 digits holds the value Spark
 4.1 computes (#350). Spark 4.1 rounds `-x` and `abs(x)` of such a value to 34

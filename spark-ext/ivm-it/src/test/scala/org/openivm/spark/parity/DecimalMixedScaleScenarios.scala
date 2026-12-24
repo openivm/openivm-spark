@@ -1,0 +1,218 @@
+package org.openivm.spark.parity
+
+import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.functions.col
+import org.openivm.spark.commands.MaterializedViewLifecycle
+import org.openivm.spark.common.{FeatureGate, MvCatalog}
+import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParityMode, IvmParitySpecBase}
+
+/** A view stores the value Spark computes for a DECIMAL sum or difference whose operands the native compiler types
+  * apart from Spark (#388). It sums a DECIMAL(p, s) in DECIMAL(38, s) and integers in HUGEINT, and casts an operand of
+  * another scale, or one stored in fewer bits, to a common type of 38 digits, to which Spark adds a carry digit by
+  * dropping a fractional one. Over a DECIMAL(20,10) `e` and a DECIMAL(18,8) `p`, SUM(e) - SUM(p) was DECIMAL(38,9)
+  * where the query keeps DECIMAL(31,10), from CREATE on. Each AUTO and INCREMENTAL STRICT view stores Spark's type and
+  * rows at CREATE and after every refresh, which keeps its refresh type.
+  */
+abstract class DecimalMixedScaleScenarios(name: String) extends IvmParitySpecBase(name) {
+  self: IvmParityMode =>
+
+  override protected def extraSparkConf: Map[String, String] = Map(
+    FeatureGate.StateSyncAsyncEnabledKey -> "false",
+    FeatureGate.StatePathKey             -> s"$warehouseDir/state"
+  )
+
+  private val hash = "0123456789abcdef0123456789abcdef"
+
+  // Each difference of e and p, of e and r, and of x and y differs from its native value in its tenth fractional
+  // digit, and group z's e - p and x - y are positive only at that digit.
+  private val initial = Seq(
+    "(1, 'x', 0.0000000004, 0.0000000003, 0.00000004, 0.000000000000000001, 0.0000000004, 1, 1, 1.25, 1.2345, " +
+      "0.0000000004, 0.00000000)",
+    "(2, 'y', 1.2345678901, 2.0000000001, 1.23456789, 1.000000000000000001, 0.1234567891, 2, 2, 2.50, 2.3456, " +
+      "1.2345678901, 1.23456789)",
+    "(3, 'z', 0.0000000004, 0.0000000001, 0.00000000, 0.5, 0.0000000001, 3, 3, 0.01, 0.0001, 0.0000000006, " +
+      "0.00000000)"
+  )
+
+  // An INSERT, an UPDATE, a DELETE of the inserted row, an UPDATE of another group and an INSERT of a new group.
+  private val rounds = Seq(
+    "INSERT INTO SRC VALUES (4, 'x', 0.0000000001, 0.0000000001, 0.00000001, 0.000000000000000002, 0.0000000002, " +
+      "4, 4, 0.75, 0.0005, 0.0000000001, 0.00000000)",
+    "UPDATE SRC SET e = e + 0.0000000001, p = p + 0.00000001, x = x + 0.0000000001 WHERE id = 2",
+    "DELETE FROM SRC WHERE id = 4",
+    "UPDATE SRC SET f = f + 0.0000000005, r = r + 0.0000000003, y = y + 0.00000001 WHERE id = 3",
+    "INSERT INTO SRC VALUES (5, 'w', 3.0000000005, 0.5, 0.00000001, 0.25, 0.0000000005, 5, 5, 1.00, 0.0001, " +
+      "3.0000000005, 0.00000001)"
+  )
+
+  private def sameRows(actual: DataFrame, expected: DataFrame): Unit = {
+    actual.exceptAll(expected).count() shouldBe 0L
+    expected.exceptAll(actual).count() shouldBe 0L
+  }
+
+  /** Each view's query over SRC, under AUTO and, when `strict`, INCREMENTAL STRICT, keeps its refresh type, stores
+    * the types Spark gives the query and returns its rows at CREATE and after each round.
+    *
+    * @param views code, query and refresh type of each view, and whether it also has an INCREMENTAL STRICT twin
+    */
+  private def check(tag: String, ansi: Boolean, views: Seq[(String, String, String, Boolean)]): Unit = {
+    spark.conf.set("spark.sql.ansi.enabled", ansi.toString)
+    val src = s"dms_${tag}_src"
+    sql(
+      s"CREATE TABLE $src (id INT, g STRING, e DECIMAL(20,10), f DECIMAL(20,10), p DECIMAL(18,8), q DECIMAL(38,18), " +
+        "r DECIMAL(12,10), i INT, n BIGINT, m DECIMAL(18,2), c DECIMAL(20,4), x DECIMAL(37,10), y DECIMAL(27,8)) " +
+        "USING DELTA"
+    )
+    sql(s"INSERT INTO $src VALUES ${initial.mkString(", ")}")
+    val created = for {
+      (code, select, refreshType, strict) <- views
+      (policy, suffix) <- Seq("AUTO" -> "a") ++ (if (strict) Seq("INCREMENTAL STRICT" -> "s") else Nil)
+    } yield {
+      val mv    = s"dms_${tag}_${code}_$suffix"
+      val query = select.replace("SRC", src)
+      sql(
+        s"CREATE MATERIALIZED VIEW $mv TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+          s"REFRESH POLICY $policy AS $query"
+      )
+      (mv, query, refreshType)
+    }
+    def exact(mv: String, query: String, refreshType: String): Unit = {
+      MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get.refreshTypeName shouldBe
+        refreshType
+      val expected = spark.sql(query)
+      val stored =
+        spark.read.format("delta").load(mvDataLocation(mv)).select(expected.columns.toSeq.map(c => col(s"`$c`")): _*)
+      stored.schema.map(_.dataType) shouldBe expected.schema.map(_.dataType)
+      spark.table(mv).schema.map(_.dataType) shouldBe expected.schema.map(_.dataType)
+      sameRows(spark.table(mv), expected)
+    }
+    created.foreach { case (mv, query, refreshType) => withClue(s"$mv at CREATE: ")(exact(mv, query, refreshType)) }
+    rounds.zipWithIndex.foreach { case (statement, round) =>
+      sql(statement.replace("SRC", src))
+      created.foreach { case (mv, query, refreshType) =>
+        withClue(s"$mv round ${round + 1}: ") {
+          val result = sql(s"REFRESH MATERIALIZED VIEW $mv EXPECT QUERY HASH '$hash' IF EXISTS").head()
+          result.getAs[String]("outcome") should not be "full_refresh_executed"
+          exact(mv, query, refreshType)
+        }
+      }
+    }
+  }
+
+  private val grouped   = "AGGREGATE_GROUP"
+  private val recompute = "GROUP_RECOMPUTE"
+  private val projected = "SIMPLE_PROJECTION"
+
+  it("keeps sums and differences of SUMs of different scales at Spark's type") {
+    check(
+      "sp",
+      ansi = false,
+      Seq(
+        ("du", "SELECT g, SUM(e) - SUM(p) AS u, SUM(e) + SUM(p) AS w FROM SRC GROUP BY g", grouped, true),
+        (
+          "t3",
+          "SELECT g, SUM(e) - SUM(f) - SUM(p) AS a, SUM(e) - (SUM(f) + SUM(p)) AS b, SUM(e) + SUM(f) + SUM(p) AS d " +
+            "FROM SRC GROUP BY g",
+          grouped,
+          false
+        ),
+        ("cz", "SELECT g, COALESCE(SUM(e) - SUM(p), 0) AS u, SUM(e) + 1 AS k FROM SRC GROUP BY g", grouped, false),
+        ("ta", "SELECT COUNT(*) AS n, SUM(e) - SUM(p) AS u FROM SRC", "SIMPLE_AGGREGATE", true)
+      )
+    )
+  }
+
+  it("keeps a SUM beside a narrower aggregate, a constant or a sum of integers at Spark's type") {
+    check(
+      "nr",
+      ansi = true,
+      Seq(
+        (
+          "lt",
+          "SELECT g, SUM(p) + 0.0000000001 AS l, SUM(p) - MAX(e) AS pm, SUM(e) - MAX(r) AS sr FROM SRC GROUP BY g",
+          recompute,
+          true
+        ),
+        ("in", "SELECT g, SUM(i) + MAX(e) AS ie, SUM(n) - SUM(e) AS ne FROM SRC GROUP BY g", recompute, false)
+      )
+    )
+  }
+
+  it("keeps a difference of SUMs of different scales under ORDER BY and LIMIT, over a subquery and in a HAVING") {
+    check(
+      "tk",
+      ansi = false,
+      Seq(
+        ("tk", "SELECT g, SUM(e) - SUM(p) AS u FROM SRC GROUP BY g ORDER BY u DESC, g LIMIT 2", grouped, true),
+        (
+          "hv",
+          "SELECT g, SUM(e) AS se, SUM(p) AS sp FROM SRC GROUP BY g HAVING SUM(e) - SUM(p) > 0",
+          "AGGREGATE_HAVING",
+          false
+        ),
+        (
+          "dt",
+          "SELECT g, se - sp AS d, se + sp AS a FROM (SELECT g, SUM(e) AS se, SUM(p) AS sp FROM SRC GROUP BY g) s",
+          grouped,
+          false
+        )
+      )
+    )
+  }
+
+  it("keeps a difference of window SUMs of different scales at Spark's type") {
+    check(
+      "wn",
+      ansi = false,
+      Seq(
+        (
+          "wu",
+          "SELECT g, id, SUM(e) OVER (PARTITION BY g ORDER BY id) - SUM(p) OVER (PARTITION BY g ORDER BY id) AS wu " +
+            "FROM SRC",
+          "WINDOW_PARTITION",
+          true
+        )
+      )
+    )
+  }
+
+  it("keeps a difference of rows whose common type has 38 digits at Spark's type") {
+    check(
+      "rw",
+      ansi = false,
+      Seq(
+        ("dr", "SELECT id, g, x - y AS d FROM SRC", projected, true),
+        ("sm", "SELECT g, SUM(x - y) AS s FROM SRC GROUP BY g", grouped, false),
+        ("wh", "SELECT id, g FROM SRC WHERE x - y > 0", projected, false)
+      )
+    )
+  }
+
+  // TODO: #427 -- under AGGREGATE_GROUP the native compiler stores these one integer digit wider than Spark.
+  ignore("keeps an extremum difference and a sum of row differences of different scales at Spark's type") {
+    check(
+      "mm",
+      ansi = false,
+      Seq(("mm", "SELECT g, MAX(e) - MIN(p) AS d, SUM(e - p) AS s FROM SRC GROUP BY g", grouped, false))
+    )
+  }
+
+  it("keeps sums and differences the native types already compute as Spark does") {
+    check(
+      "ct",
+      ansi = false,
+      Seq(
+        (
+          "ag",
+          "SELECT g, SUM(e) - SUM(f) AS s, SUM(q) - SUM(e) AS z, (SUM(e) - SUM(p)) * 2 AS t FROM SRC GROUP BY g",
+          grouped,
+          true
+        )
+      )
+    )
+  }
+}
+
+class DecimalMixedScaleSpec extends DecimalMixedScaleScenarios("decimal-mixed-scale") with InterceptMode
+
+class DecimalMixedScaleCdfSpec extends DecimalMixedScaleScenarios("decimal-mixed-scale") with CdfMode

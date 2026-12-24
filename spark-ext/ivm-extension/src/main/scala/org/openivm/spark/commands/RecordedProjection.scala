@@ -35,9 +35,11 @@ import scala.util.Try
   * A view's rows follow the projection its CREATE recorded, and every refresh maintains them with it. An earlier build
   * recorded some projections differently. It derived a DECIMAL `AVG` in DOUBLE (#343), and typed DECIMAL products,
   * quotients and averages inside sums of aggregates as DuckDB does, so that its backing table stores such a column at
-  * another type than Spark gives it, such as DECIMAL(38,6) or DOUBLE for Spark's DECIMAL(38,14) (#353, #375). It
-  * also kept the sum of an `AVG` of integral values in their own type, which wraps past BIGINT's range, where Spark
-  * sums them in DOUBLE (#390). No refresh of such a view can make it exact, and its proof against Spark's own result
+  * another type than Spark gives it, such as DECIMAL(38,6) or DOUBLE for Spark's DECIMAL(38,14) (#353, #375), and
+  * computed sums and differences of different scales a fractional digit short, such as DECIMAL(38,9) for Spark's
+  * DECIMAL(31,10) (#388). It also kept the sum of an `AVG` of integral values in their own type, which wraps past
+  * BIGINT's range, where Spark sums them in DOUBLE (#390). No refresh of such a view can make it exact, and its proof
+  * against Spark's own result
   * fails whenever a new session re-checks its rows (#363). AUTO and INCREMENTAL rebuild such a view once with this
   * build's projection, and a same-SQL CREATE OR REPLACE rebuilds it. INCREMENTAL STRICT never recomputes a view, so
   * it refuses.
@@ -126,7 +128,7 @@ private[commands] object RecordedProjection {
   }
 
   /** This build's projection of a view whose backing table stores a DECIMAL column of its public view at another type
-    * (#353, #375), or the sum of an `AVG` of integral values at their type, which this build's projection sums in
+    * (#353, #375, #388), or the sum of an `AVG` of integral values at their type, which this build's projection sums in
     * DOUBLE (#390), when that projection keeps the view's refresh type and stores the public view's types. It
     * recompiles the definition as a switch from FULL does, at most once a session for a table it would not change.
     */
