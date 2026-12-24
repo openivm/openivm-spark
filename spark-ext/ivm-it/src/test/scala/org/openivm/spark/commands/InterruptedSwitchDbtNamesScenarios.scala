@@ -7,7 +7,13 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
-import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog, MvMetadata}
+import org.openivm.spark.common.{
+  DeltaTableVersion,
+  FeatureGate,
+  MvCatalog,
+  MvMetadata,
+  OpenIvmOrphanedRegistrationException
+}
 import org.openivm.spark.parity.base.{IvmParityMode, IvmParitySpecBase}
 
 import scala.util.Try
@@ -271,8 +277,17 @@ abstract class InterruptedSwitchDbtNamesScenarios extends IvmParitySpecBase("int
       schema.internal.foreach { internal =>
         // A notebook runs in the lakehouse's internal database; its CREATE addresses the row dbt's name published.
         spark.catalog.setCurrentDatabase(internal)
-        try refuses(s"CREATE MATERIALIZED VIEW ${definition("isd_h", having(src))}", "TABLE_OR_VIEW_ALREADY_EXISTS")
-        finally spark.catalog.setCurrentDatabase("default")
+        try {
+          val refused =
+            intercept[Exception](sql(s"CREATE MATERIALIZED VIEW ${definition("isd_h", having(src))}").collect())
+          withClue(s"${refused.getMessage}: ") {
+            Iterator
+              .iterate[Throwable](refused)(_.getCause)
+              .takeWhile(_ != null)
+              .exists(_.isInstanceOf[OpenIvmOrphanedRegistrationException]) shouldBe true
+            refused.getMessage should include("DROP MATERIALIZED VIEW")
+          }
+        } finally spark.catalog.setCurrentDatabase("default")
         rows(schema, "isd_h").map(_.name.database) shouldBe Seq(Some(schema.name))
       }
       sql(s"DROP MATERIALIZED VIEW $view")

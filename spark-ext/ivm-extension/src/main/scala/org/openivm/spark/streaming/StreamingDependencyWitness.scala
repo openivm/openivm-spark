@@ -850,12 +850,19 @@ private[spark] object StreamingDependencyWitness {
 
   def dropLookup(spark: SparkSession, name: TableIdentifier): Option[MvMetadata] =
     MvCatalog.lookupForRelation(spark, name).orElse {
-      if (name.database.isDefined || !configured(spark)) None
-      else
-        MvCatalog.lookupStored(spark, name).filter { meta =>
-          MvCatalog.legacyMatches(spark, MvCatalog.qualifiedName(spark, name), meta).isEmpty &&
-          meta.properties.contains(MvMetadata.TargetDeltaTableIdKey) && retired(spark, materializedTarget(spark, meta))
-        }
+      if (name.database.isDefined) None
+      else {
+        val retiredRow =
+          if (!configured(spark)) None
+          else
+            MvCatalog.lookupStored(spark, name).filter { meta =>
+              MvCatalog.legacyMatches(spark, MvCatalog.qualifiedName(spark, name), meta).isEmpty &&
+              meta.properties.contains(MvMetadata.TargetDeltaTableIdKey) &&
+              retired(spark, materializedTarget(spark, meta))
+            }
+        // A bare row whose relations DDL outside OpenIVM dropped (#377).
+        retiredRow.orElse(org.openivm.spark.commands.MaterializedViewLifecycle.detachedBareRow(spark, name))
+      }
     }
 
   private[streaming] def prepareMaterializedDeletion(spark: SparkSession, target: StreamingTableCascadeTarget): Unit =
