@@ -8137,21 +8137,21 @@ case class RefreshMaterializedViewCommand(
       }
       var meta = policyChange.map(RefreshPolicyTransition.prepare(spark, previous, _)).getOrElse(previous)
       // An earlier build recorded another CREATE projection for this view, such as a DECIMAL AVG it derives in DOUBLE
-      // (#343), and its rows follow it. AUTO and INCREMENTAL rebuild the view once with this build's projection, as a
-      // policy initialization does. INCREMENTAL STRICT never recomputes a view and refuses before any write.
+      // (#343) or a DECIMAL product its backing table stores at another type than Spark gives it (#353, #375), and its
+      // rows follow it. AUTO and INCREMENTAL rebuild the view once with this build's projection, as a policy
+      // initialization does. INCREMENTAL STRICT never recomputes a view and refuses before any write.
       val rederivedProjection =
         if (policyChange.nonEmpty || sourceVersionAdvance.nonEmpty) None
-        else RecordedProjection.rederived(spark, previous)
-      rederivedProjection.foreach { projection =>
+        else RecordedProjection.rederived(spark, name, previous)
+      rederivedProjection.foreach { rederived =>
         val strict  = previous.refreshPolicy == RefreshPolicy.IncrementalStrict
         val inPlace = RecordedProjection.rebuildsInPlace(spark, previous)
         if (strict || !inPlace) {
           decisionReason = Some(RecordedProjection.Reason)
           emitEnd(if (strict) "incremental_strict_rejected" else "projection_rebuild_rejected", meta.refreshTypeName, 0)
-          throw RecordedProjection.refusal(viewLabel, strict, inPlace)
+          throw RecordedProjection.refusal(viewLabel, strict, inPlace, rederived.earlier)
         }
-        meta =
-          meta.copy(properties = meta.properties + (SparkExpressionPrepass.RestoredInitialLoadProperty -> projection))
+        meta = meta.copy(properties = meta.properties ++ rederived.properties)
       }
       // `spark` is the per-refresh clone, so this only covers this refresh's writes.
       deletionVectorColumnConflictConf(spark, meta.location).foreach { case (k, v) => spark.conf.set(k, v) }

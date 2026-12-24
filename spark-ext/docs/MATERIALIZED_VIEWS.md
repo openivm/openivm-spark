@@ -140,21 +140,24 @@ view then recomputes, with outcome `full_refresh_executed` and reason
 a same-SQL `CREATE OR REPLACE MATERIALIZED VIEW`, or `DROP` and `CREATE`
 recovers it (#363). A same-SQL `CREATE OR REPLACE`, which dbt's
 `--full-refresh` issues, makes the same proof without writing and rebuilds a
-view that fails it under every policy. A recompute replays the CREATE
-projection the view recorded. A view an earlier build compiled with other
-DECIMAL products, quotients, averages inside sums of aggregates, negations or
-conditionals (#353, #375, #350, #364) keeps them, so each new session
-recomputes it again,
-until
+view that fails it under every policy. A view an earlier build created with
+a DECIMAL `AVG` derived in DOUBLE (#343), or whose backing table stores a
+DECIMAL column at another type than Spark gives it, as an earlier build's
+DECIMAL products, quotients and averages inside sums of aggregates can
+(#353, #375), keeps that projection in every refresh. `AUTO` and
+`INCREMENTAL` rebuild it once with this build's projection and column types,
+with reason `projection_changed`. `INCREMENTAL STRICT` refuses with the same
+error and names `SET REFRESH POLICY AUTO` among its remedies, and a same-SQL
+`CREATE OR REPLACE MATERIALIZED VIEW` rebuilds it. Any other recompute
+replays the CREATE projection the view recorded, so rows an earlier build
+derived with other DECIMAL arithmetic at Spark's column types (#353, #375,
+#350, #364) recompute again in each new session until
 `SET REFRESH POLICY FULL` followed by an incremental policy, a same-SQL
-`CREATE OR REPLACE`, or `DROP` and `CREATE` compiles it with this build. A
-Delta subscription rebuilds such rows under `AUTO` and refuses them
-otherwise, as rows it cannot prove. A view
-an earlier build created with a DECIMAL `AVG` derived in DOUBLE keeps that
-derivation in every refresh: `AUTO` and `INCREMENTAL` rebuild it once with
-this build's projection, with reason `projection_changed`,
-`INCREMENTAL STRICT` refuses with the same error, and a same-SQL
-`CREATE OR REPLACE MATERIALIZED VIEW` rebuilds it.
+`CREATE OR REPLACE`, or `DROP` and `CREATE` compiles the view with this
+build. A Delta subscription rebuilds such rows under `AUTO` and refuses them
+otherwise, as rows it cannot prove. `SET REFRESH POLICY AUTO` keeps a
+subscription under `AUTO`, which it cannot leave, while `DROP` and `CREATE`
+keeps its policy.
 
 Delta can skip unreadable files when the session enables
 `spark.sql.files.ignoreCorruptFiles` or `spark.sql.files.ignoreMissingFiles`,

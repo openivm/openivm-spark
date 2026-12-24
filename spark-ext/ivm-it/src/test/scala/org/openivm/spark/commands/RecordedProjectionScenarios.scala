@@ -11,11 +11,12 @@ import org.openivm.spark.parity.base.{IvmParityMode, IvmParitySpecBase}
 import scala.util.matching.Regex
 
 /** A view an earlier build created keeps the CREATE projection that build recorded, and its rows follow it: such a
-  * build derived a DECIMAL AVG in DOUBLE (#343). AUTO and INCREMENTAL rebuild the view once with this build's
-  * projection and maintain it exactly from then on, INCREMENTAL STRICT refuses before any write and names an in-place
-  * rebuild that works, and a same-SQL CREATE OR REPLACE rebuilds it (#363). Each such view is put in the state
-  * the earlier build left: its recorded projection, a backing table that stores the average as DOUBLE, and a public
-  * view that casts it back.
+  * build derived a DECIMAL AVG in DOUBLE (#343), and stored DECIMAL products and averages inside sums of aggregates
+  * at the types DuckDB gives them (#353, #375). AUTO and INCREMENTAL rebuild the view once with this build's
+  * projection and maintain it exactly from then on, INCREMENTAL STRICT refuses before any write and names rebuilds
+  * that work, and a same-SQL CREATE OR REPLACE rebuilds it (#363). Each such view is put in the state the earlier
+  * build left: its recorded projection, a backing table that stores that projection's rows at its types, and a public
+  * view that casts them back.
   */
 abstract class RecordedProjectionScenarios extends IvmParitySpecBase("recorded-projection") {
   self: IvmParityMode =>
@@ -89,6 +90,39 @@ abstract class RecordedProjectionScenarios extends IvmParitySpecBase("recorded-p
     spark.read.format("delta").load(meta(view).location).schema("m").dataType shouldBe DecimalType(22, 6)
     meta(view).properties(SparkExpressionPrepass.RestoredInitialLoadProperty) should include("openivm_decimal_average")
   }
+
+  private def seedTyped(src: String): Unit = {
+    sql(
+      s"CREATE TABLE $src (id INT, g STRING, k INT, x DECIMAL(20,16), a DECIMAL(38,18), b DECIMAL(38,18)) USING DELTA"
+    )
+    sql(
+      s"INSERT INTO $src VALUES (1, 'a', 1, 1.1234567890123457, 1.000000000000000001, 0.333333333333333333), " +
+        "(2, 'a', 1, 2.0000000000000001, 2.500000000000000005, 0.5), " +
+        "(3, 'b', 2, -7.1234567890123456, 0.000000000000000003, 0.100000000000000007)"
+    )
+  }
+
+  /** Puts `view` in the state an earlier build left when it recorded `earlier` where this build records `current`:
+    * that projection, a backing table that holds its rows at its types, and a public view that casts them to Spark's.
+    */
+  private def typedByEarlierBuild(view: String, current: String, earlier: String): Unit = {
+    val recorded = meta(view).properties(SparkExpressionPrepass.RestoredInitialLoadProperty)
+    recorded should include(current)
+    val older        = recorded.replace(current, earlier)
+    val publicSchema = spark.table(view).schema
+    spark.sql(older).write.format("delta").mode("overwrite").option("overwriteSchema", "true").save(meta(view).location)
+    val restated = meta(view).copy(
+      lastVersion = backingVersion(view),
+      properties = meta(view).properties + (SparkExpressionPrepass.RestoredInitialLoadProperty -> older)
+    )
+    MvCatalog.upsert(spark, restated)
+    RefreshPolicyTransition.publishView(spark, ident(view), restated, publicSchema)
+  }
+
+  private def storedType(view: String, column: String) =
+    spark.read.format("delta").load(meta(view).location).schema(column).dataType
+
+  private val negatedSum = ("(CAST((sum(x)) AS DECIMAL(30,16)) * -1)", "(sum(x) * CAST(-1 AS DECIMAL(38,0)))")
 
   it("rebuilds once a DECIMAL AVG an earlier build derived in DOUBLE, under AUTO and INCREMENTAL") {
     val src = "rpa_src"
@@ -204,6 +238,131 @@ abstract class RecordedProjectionScenarios extends IvmParitySpecBase("recorded-p
     sql(s"INSERT INTO $src VALUES (7, 'a', 1, 100000000000000.07, 7.5)")
     views.foreach { case (view, _, query) =>
       withClue(s"$view after the replacement: ") {
+        refresh(view)._1 shouldBe "incremental_executed"
+        assertMvCorrect(view, query)
+      }
+    }
+  }
+
+  it("rebuilds once a view whose backing table an earlier build typed apart from Spark, under AUTO and INCREMENTAL") {
+    val src     = "rpt_src"
+    val negated = s"SELECT id, g, x * -1 AS z FROM $src"
+    seedTyped(src)
+    // Each view, the column an earlier build typed as DuckDB does, how this build and that build record it, and the
+    // type that build stored it at.
+    val earlier = Seq(
+      ("rpt_neg", negated, "z", "(x * -1)", "(x * CAST(-1 AS DECIMAL(38,0)))", DecimalType(38, 6)),
+      (
+        "rpt_int",
+        s"SELECT k, COUNT(*) AS n, SUM(x) * -1 AS s FROM $src GROUP BY k",
+        "s",
+        negatedSum._1,
+        negatedSum._2,
+        DecimalType(38, 6)
+      ),
+      (
+        "rpt_avg",
+        s"SELECT g, COUNT(*) AS n, SUM(a) + AVG(b) AS s FROM $src GROUP BY g",
+        "s",
+        "(CAST((sum(a)) AS DECIMAL(38,18)) + openivm_decimal_average((sum(b)), (count(b)), 'DECIMAL(38,18)'))",
+        "(CAST(sum(a) AS DOUBLE) + CASE WHEN (count(b)) > (0) THEN (CAST(sum(b) AS DOUBLE) / " +
+          "CAST(count(b) AS DOUBLE)) ELSE CAST(NULL AS DOUBLE) END)",
+        DoubleType
+      )
+    )
+    // Both builds store this column at Spark's type.
+    val same = Seq("rpt_sum" -> s"SELECT g, COUNT(*) AS n, SUM(x) AS s FROM $src GROUP BY g")
+    // A projection keeps the backing table it starts with under FULL.
+    ddl("rpt_neg", "FULL", negated)
+    sql("ALTER MATERIALIZED VIEW rpt_neg SET REFRESH POLICY AUTO")
+    ddl("rpt_int", "INCREMENTAL", earlier(1)._2)
+    ddl("rpt_avg", "AUTO", earlier(2)._2)
+    same.foreach { case (view, query) => ddl(view, "AUTO", query) }
+    val views = earlier.map(e => e._1 -> e._2) ++ same
+    sql(s"INSERT INTO $src VALUES (4, 'b', 2, 3.3333333333333333, 1.5, 0.25)")
+    views.foreach { case (view, query) =>
+      refresh(view)._1 shouldBe "incremental_executed"
+      assertMvCorrect(view, query)
+    }
+    earlier.foreach { case (view, query, column, current, older, stored) =>
+      typedByEarlierBuild(view, current, older)
+      storedType(view, column) shouldBe stored
+      differsFromSpark(view, query)
+    }
+
+    sql(s"INSERT INTO $src VALUES (5, 'a', 1, 0.0000000000000001, 0.000000000000000001, 0.999999999999999999)")
+    earlier.foreach { case (view, query, column, _, _, _) =>
+      withClue(s"$view: ") {
+        refresh(view) shouldBe ("full_refresh_executed" -> RecordedProjection.Reason)
+        assertMvCorrect(view, query)
+        storedType(view, column) shouldBe spark.table(view).schema(column).dataType
+      }
+    }
+    same.foreach { case (view, query) =>
+      refresh(view)._1 shouldBe "incremental_executed"
+      assertMvCorrect(view, query)
+    }
+
+    sql(s"UPDATE $src SET x = 9.8765432109876543, a = 7.000000000000000007 WHERE id = 2")
+    sql(s"DELETE FROM $src WHERE id = 3")
+    views.foreach { case (view, query) =>
+      withClue(s"$view after the rebuild: ") {
+        refresh(view)._1 shouldBe "incremental_executed"
+        assertMvCorrect(view, query)
+      }
+    }
+  }
+
+  it(
+    "refuses INCREMENTAL STRICT on a view an earlier build typed apart from Spark, then rebuilds it as the error says"
+  ) {
+    val src     = "rpu_src"
+    val negated = s"SELECT id, g, x * -1 AS z FROM $src"
+    val grouped = s"SELECT k, COUNT(*) AS n, SUM(x) * -1 AS s FROM $src GROUP BY k"
+    seedTyped(src)
+    ddl("rpu_neg", "FULL", negated)
+    sql("ALTER MATERIALIZED VIEW rpu_neg SET REFRESH POLICY INCREMENTAL STRICT")
+    ddl("rpu_int", "INCREMENTAL STRICT", grouped)
+    val views = Seq(
+      ("rpu_neg", negated, "z", "(x * -1)", "(x * CAST(-1 AS DECIMAL(38,0)))"),
+      ("rpu_int", grouped, "s", negatedSum._1, negatedSum._2)
+    )
+    sql(s"INSERT INTO $src VALUES (4, 'b', 2, 3.3333333333333333, 1.5, 0.25)")
+    views.foreach { case (view, query, _, _, _) =>
+      refresh(view)._1 shouldBe "incremental_executed"
+      assertMvCorrect(view, query)
+    }
+    views.foreach { case (view, _, _, current, older) => typedByEarlierBuild(view, current, older) }
+
+    sql(s"INSERT INTO $src VALUES (5, 'a', 1, 0.0000000000000001, 0.000000000000000001, 0.999999999999999999)")
+    views.foreach { case (view, _, column, _, _) =>
+      withClue(s"$view: ") {
+        val (version, recorded) = (backingVersion(view), meta(view).lastVersion)
+        val refused             = intercept[AnalysisException](refresh(view))
+        refused.getMessage should include(RecordedProjection.ErrorClass)
+        refused.getMessage should include(s"stores `$column` as DECIMAL(38,6)")
+        refused.getMessage should include("SET REFRESH POLICY AUTO")
+        refused.getMessage should include("SET REFRESH POLICY FULL")
+        backingVersion(view) shouldBe version
+        meta(view).lastVersion shouldBe recorded
+      }
+    }
+
+    // AUTO rebuilds a view on its next refresh, and a same-SQL CREATE OR REPLACE rebuilds one under STRICT.
+    sql("ALTER MATERIALIZED VIEW rpu_neg SET REFRESH POLICY AUTO")
+    refresh("rpu_neg") shouldBe ("full_refresh_executed" -> RecordedProjection.Reason)
+    ddl("rpu_int", "INCREMENTAL STRICT", grouped, orReplace = true)
+    views.foreach { case (view, query, column, _, _) =>
+      withClue(s"$view after its rebuild: ") {
+        assertMvCorrect(view, query)
+        storedType(view, column) shouldBe spark.table(view).schema(column).dataType
+      }
+    }
+
+    sql(s"UPDATE $src SET x = 9.8765432109876543 WHERE id = 2")
+    sql(s"DELETE FROM $src WHERE id = 3")
+    views.foreach { case (view, query, _, _, _) =>
+      withClue(s"$view after its rebuild and a change: ") {
         refresh(view)._1 shouldBe "incremental_executed"
         assertMvCorrect(view, query)
       }
