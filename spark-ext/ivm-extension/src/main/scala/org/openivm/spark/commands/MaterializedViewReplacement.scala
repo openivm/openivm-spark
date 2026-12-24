@@ -15,7 +15,11 @@ import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTableType}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.openivm.spark.common.{
+  CdfChangeAvailability,
+  CdfChangeBatch,
   CdfWatermarkCatalog,
+  ChangeFeedMode,
+  ChangePropagationFactory,
   ChangeWatermark,
   CreateCatalogPublicationAdmission,
   CreatePublicationLedger,
@@ -26,6 +30,8 @@ import org.openivm.spark.common.{
   MvCatalog,
   MvMetadata,
   PublicOutputNames,
+  RefreshPolicy,
+  RefreshTypeCode,
   SourceColumnIdentity
 }
 import org.openivm.spark.common.rocksdb.OpenIvmStateBarrier
@@ -119,7 +125,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
               Some(cmd.copy(orReplace = false, ifNotExists = true))
             case Some(live)
                 if sameDefinition(spark, cmd, live, declaring = true) && changedOwnTable(spark, live).isEmpty &&
-                  RefreshPolicyTransition.wedgedPin(spark, live).isEmpty =>
+                  RefreshPolicyTransition.wedgedPin(spark, live).isEmpty && lostHistory(spark, live).isEmpty =>
               val held = upstream.get
               if (
                 resolveUpstreamMvDependencyLockKeys(spark, cmd.name)._1 != held ||
@@ -750,6 +756,46 @@ private[spark] object MaterializedViewReplacement extends Logging {
     */
   private def unacknowledged(spark: SparkSession, meta: MvMetadata): Boolean =
     Try(MvStateLag.unacknowledged(spark, meta)).toOption.flatten.isDefined
+
+  /** Why, in Delta CDF mode, a source no longer holds change rows the view has not consumed, as a refresh checks it:
+    * VACUUM or log cleanup removed them or the change feed was turned off. Each refresh can then only recompute the view
+    * or, under INCREMENTAL STRICT, refuse, so restating the same definition rebuilds it, as dbt's --full-refresh
+    * expects, whatever its shape (#413).
+    */
+  private def lostHistory(spark: SparkSession, meta: MvMetadata): Map[String, String] =
+    if (
+      ChangePropagationFactory.forSession(spark).mode != ChangeFeedMode.Cdf || meta.lastVersion < 0L ||
+      meta.refreshPolicy == RefreshPolicy.Full || meta.refreshType == RefreshTypeCode.FullRefresh ||
+      meta.timeTravelPins.nonEmpty || meta.properties.contains(DeltaSourcePolicy.Property) ||
+      SparkTimeTravelSql.hasSnapshotPin(meta.querySql)
+    ) Map.empty
+    else
+      Try {
+        val receipts = CdfWatermarkCatalog.getAll(spark, MvCommandHelper.metaName(meta.name), meta.sourceTables)
+        val pending = meta.sourceTables.flatMap { source =>
+          val saved = meta.changeWatermarks.get(source).collect { case ChangeWatermark.DeltaVersion(v) => v }
+          for {
+            consumed <- (receipts.get(source).toSeq ++ saved).reduceOption(_ max _) if consumed >= 0L
+            latest   <- Try(DeltaTableVersion.requireLatest(spark, source)).toOption if latest > consumed
+          } yield CdfChangeBatch(source, consumed, latest)
+        }
+        lazy val query = spark.sql(meta.querySql).queryExecution.analyzed
+        // As a refresh does, a view that reads a source's rows at the start of its range needs that version too.
+        def prior(source: String): Boolean =
+          meta.properties.contains(ClockedCdf.Property) || meta.queryHasJoin ||
+            meta.refreshType == RefreshTypeCode.WindowPartition || meta.refreshType == RefreshTypeCode.GroupRecompute ||
+            Try(MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(source))).toOption.flatten
+              .exists(_.usesBackingDataTable)
+        CdfChangeAvailability
+          .check(
+            spark,
+            pending,
+            proveAppend = false,
+            columns = source => Try(query).toOption.flatMap(SourceColumnIdentity.referenced(_, source)),
+            prior = prior
+          )
+          .reasons
+      }.getOrElse(Map.empty)
 
   /** Whether the view's rows can still follow each source from the version the view last consumed: the source is still
     * the Delta table the view recorded (same data path and table ID), and every source column the definition reads

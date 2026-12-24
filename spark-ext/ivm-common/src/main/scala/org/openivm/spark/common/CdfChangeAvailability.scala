@@ -207,6 +207,14 @@ object CdfChangeAvailability {
       Option(cause.getMessage).exists(message => UnavailableMarkers.exists(message.contains))
     }
 
+  /** The rebaseline reason of a view whose rows at the input versions its last refresh recorded can no longer be read,
+    * because VACUUM removed their files (#413).
+    *
+    * @param failure exception raised while reading those rows
+    */
+  def unreadableCut(failure: Throwable): String =
+    s"$UnavailableCode (the rows at the input versions the last refresh recorded are unreadable: ${describe(failure)})"
+
   private final val RetentionRefusal = "DELTA_UNSUPPORTED_TIME_TRAVEL_BEYOND_DELETED_FILE_RETENTION_DURATION"
 
   /** Whether `reason` is Delta 4.1+'s refusal to start a change-feed read at a commit older than the table's

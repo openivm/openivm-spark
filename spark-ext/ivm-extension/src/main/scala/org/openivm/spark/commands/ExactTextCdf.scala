@@ -128,8 +128,9 @@ private[commands] object ExactTextCdf {
   /** Whether the rows `meta` stores are not the rows its definition gives at the input versions its last refresh
     * recorded (#363). This is the proof the view's next refresh makes first, made without collecting a change or
     * writing anything, so that a same-SQL CREATE OR REPLACE, as dbt's --full-refresh issues, rebuilds such a view.
-    * A passing proof is remembered for that refresh. False wherever the refresh would not make the proof or it cannot
-    * be made here: the next refresh decides those views itself.
+    * A passing proof is remembered for that refresh. True where VACUUM removed the files the proof reads, which only a
+    * rebuild recovers (#413). False wherever the refresh would not make the proof or it cannot be made here: the next
+    * refresh decides those views itself.
     */
   def storedRowsChanged(spark: SparkSession, meta: MvMetadata): Boolean =
     ChangePropagationFactory.forSession(spark).mode == ChangeFeedMode.Cdf && meta.lastVersion >= 0L &&
@@ -152,8 +153,9 @@ private[commands] object ExactTextCdf {
           false
         }
       } catch {
-        case _: StoredRowsChanged => true
-        case NonFatal(_)          => false
+        case _: StoredRowsChanged                                                        => true
+        case NonFatal(missing) if CdfChangeAvailability.isChangeDataUnavailable(missing) => true
+        case NonFatal(_)                                                                 => false
       })
 
   private def record(key: Key): Unit = {
@@ -161,6 +163,9 @@ private[commands] object ExactTextCdf {
     verified.add(key)
     ()
   }
+
+  /** Forgets every proof this JVM made, as a new driver starts with none. */
+  private[spark] def forgetProofsForTesting(): Unit = verified.clear()
 
   // The same physical input versions can represent different retained bags or different clock ticks.
   final class ClockedWindow(

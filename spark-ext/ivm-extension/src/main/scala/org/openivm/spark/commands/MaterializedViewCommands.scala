@@ -9181,6 +9181,10 @@ case class RefreshMaterializedViewCommand(
       // earlier build or a defect left (#363) are rebaselined under AUTO and INCREMENTAL, as lost history is.
       // INCREMENTAL STRICT never recomputes a view and refuses before any write.
       var storedRowsChanged = Map.empty[String, String]
+      // VACUUM can remove the files of the input versions the last refresh recorded. Rows that can no longer be read
+      // there are lost history: AUTO and INCREMENTAL rebuild the view from current snapshots, and INCREMENTAL STRICT
+      // refuses that recompute (#413).
+      var unreadableCut = Map.empty[String, String]
       def proveTextCut(batches: Seq[CdfChangeBatch]): Unit =
         try directTextCut.verifyBatches(spark, scopeQuery, viewNameStr, batches, textTargetVersion)
         catch {
@@ -9191,6 +9195,8 @@ case class RefreshMaterializedViewCommand(
               throw ExactTextCdf.StoredRowsChanged.refusal(viewLabel, changed)
             }
             storedRowsChanged = meta.sourceTables.map(_ -> ExactTextCdf.StoredRowsChanged.Reason).toMap
+          case NonFatal(missing) if CdfChangeAvailability.isChangeDataUnavailable(missing) =>
+            unreadableCut = meta.sourceTables.map(_ -> CdfChangeAvailability.unreadableCut(missing)).toMap
         }
 
       // A quiet exit can record target maintenance before it repairs a cursor. Guard both writes up front.
@@ -9566,10 +9572,12 @@ case class RefreshMaterializedViewCommand(
       val provesTextCut =
         exactText && cdfChangeBatches.nonEmpty && cdfChangeBatches.forall(_.hasBaseline) && layoutBatches.isEmpty &&
           wrapperResets.isEmpty
-      if (provesTextCut) proveTextCut(cdfChangeBatches)
-      val cdfRebaselineReasons: Map[String, String] =
-        storedRowsChanged ++ checkedCdf.reasons ++ layoutReasons ++
+      val lostHistory: Map[String, String] =
+        checkedCdf.reasons ++ layoutReasons ++
           replacedSources.map { case (source, _) => source -> "source_identity_changed" }
+      // A view that rebuilds from current snapshots needs no proof of its rows at a cut whose history is gone (#413).
+      if (provesTextCut && lostHistory.isEmpty) proveTextCut(cdfChangeBatches)
+      val cdfRebaselineReasons: Map[String, String] = storedRowsChanged ++ unreadableCut ++ lostHistory
       def refuseLostHistory(input: String, error: Throwable): Nothing = {
         decisionReason = Some("cdf_rebaseline")
         if (meta.refreshPolicy == RefreshPolicy.IncrementalStrict)
