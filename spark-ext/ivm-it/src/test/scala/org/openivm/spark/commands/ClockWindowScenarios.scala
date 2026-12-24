@@ -129,21 +129,21 @@ abstract class ClockWindowScenarios(slug: String, p: String) extends IvmParitySp
     check(view, query, hours(30), refresh(view, hours(30)))
   }
 
-  it("maintains the ARN snapshot interval shape: dedup, LEAD, range-joined deletes and a per-type horizon") {
-    val events  = s"${p}arn_events"
-    val deletes = s"${p}arn_deletes"
-    val horizon = s"${p}arn_horizon"
-    val view    = s"${p}arn_intervals"
+  it("maintains a snapshot interval shape: dedup, LEAD, range-joined deletes and a per-type horizon") {
+    val events  = s"${p}res_events"
+    val deletes = s"${p}res_deletes"
+    val horizon = s"${p}res_horizon"
+    val view    = s"${p}res_intervals"
     val query =
       s"""WITH parameters AS (
          |  SELECT DATE_TRUNC('HOUR', current_timestamp()) - INTERVAL 23 HOURS AS first_start_utc,
          |         DATE_TRUNC('HOUR', current_timestamp()) AS last_start_utc,
          |         current_timestamp() AS data_horizon_utc, 6 AS alert_hours
          |), deduplicated AS (
-         |  SELECT resource_type, arm_id, event_time, COUNT(*) AS occurrences
-         |  FROM $events GROUP BY resource_type, arm_id, event_time
+         |  SELECT resource_type, resource_key, event_time, COUNT(*) AS occurrences
+         |  FROM $events GROUP BY resource_type, resource_key, event_time
          |), ordered_events AS (
-         |  SELECT *, LEAD(event_time) OVER (PARTITION BY resource_type, arm_id ORDER BY event_time) AS next_event_time
+         |  SELECT *, LEAD(event_time) OVER (PARTITION BY resource_type, resource_key ORDER BY event_time) AS next_event_time
          |  FROM deduplicated
          |), intervals AS (
          |  SELECT e.*, p.first_start_utc,
@@ -153,15 +153,15 @@ abstract class ClockWindowScenarios(slug: String, p: String) extends IvmParitySp
          |  LEFT JOIN $horizon h ON e.resource_type = h.resource_type
          |  WHERE e.event_time >= p.first_start_utc - INTERVAL 6 HOURS AND e.event_time <= p.last_start_utc
          |), with_deletes AS (
-         |  SELECT i.resource_type, i.arm_id, i.event_time, i.next_event_time, i.occurrences, i.first_start_utc,
+         |  SELECT i.resource_type, i.resource_key, i.event_time, i.next_event_time, i.occurrences, i.first_start_utc,
          |         i.data_horizon_utc, i.alert_hours, MIN(d.deleted_at) AS deleted_at
          |  FROM intervals i LEFT JOIN $deletes d
-         |    ON i.resource_type = d.resource_type AND i.arm_id = d.arm_id AND i.event_time <= d.deleted_at
+         |    ON i.resource_type = d.resource_type AND i.resource_key = d.resource_key AND i.event_time <= d.deleted_at
          |   AND (i.next_event_time IS NULL OR i.next_event_time > d.deleted_at)
-         |  GROUP BY i.resource_type, i.arm_id, i.event_time, i.next_event_time, i.occurrences, i.first_start_utc,
+         |  GROUP BY i.resource_type, i.resource_key, i.event_time, i.next_event_time, i.occurrences, i.first_start_utc,
          |           i.data_horizon_utc, i.alert_hours
          |)
-         |SELECT resource_type, arm_id, event_time, next_event_time, occurrences, deleted_at,
+         |SELECT resource_type, resource_key, event_time, next_event_time, occurrences, deleted_at,
          |       CAST(CEIL((UNIX_MICROS(event_time) - UNIX_MICROS(first_start_utc)) / 3600000000.0) AS INT) AS start_index,
          |       CAST(FLOOR((UNIX_MICROS(data_horizon_utc) - UNIX_MICROS(first_start_utc)) / 3600000000.0) AS INT)
          |         - alert_hours + 1 AS pending_start_index,
@@ -169,8 +169,8 @@ abstract class ClockWindowScenarios(slug: String, p: String) extends IvmParitySp
          |            WHEN next_event_time IS NULL AND event_time < data_horizon_utc - INTERVAL 6 HOURS THEN 'stale'
          |            ELSE 'tracked' END AS status
          |FROM with_deletes""".stripMargin
-    sql(s"CREATE TABLE $events (resource_type STRING, arm_id STRING, event_time TIMESTAMP) USING DELTA")
-    sql(s"CREATE TABLE $deletes (resource_type STRING, arm_id STRING, deleted_at TIMESTAMP) USING DELTA")
+    sql(s"CREATE TABLE $events (resource_type STRING, resource_key STRING, event_time TIMESTAMP) USING DELTA")
+    sql(s"CREATE TABLE $deletes (resource_type STRING, resource_key STRING, deleted_at TIMESTAMP) USING DELTA")
     sql(s"CREATE TABLE $horizon (resource_type STRING, data_horizon_utc TIMESTAMP) USING DELTA")
     sql(s"""INSERT INTO $events VALUES
            |  ('vm', 'a', TIMESTAMP '2026-03-08 10:00:00'), ('vm', 'a', TIMESTAMP '2026-03-09 08:00:00'),
@@ -213,9 +213,9 @@ abstract class ClockWindowScenarios(slug: String, p: String) extends IvmParitySp
       s"CREATE TABLE $publications (publisher STRING, registry_started_at TIMESTAMP, observation_started_at TIMESTAMP, rows BIGINT) USING DELTA"
     )
     sql(s"""INSERT INTO $publications VALUES
-           |  ('raw', TIMESTAMP '2026-03-10 05:00:00', TIMESTAMP '2026-03-10 06:00:00', 10),
-           |  ('raw', TIMESTAMP '2026-03-09 05:00:00', TIMESTAMP '2026-03-09 06:00:00', 4),
-           |  ('dataops', TIMESTAMP '2026-03-09 18:00:00', TIMESTAMP '2026-03-09 19:00:00', 7)""".stripMargin)
+           |  ('loader', TIMESTAMP '2026-03-10 05:00:00', TIMESTAMP '2026-03-10 06:00:00', 10),
+           |  ('loader', TIMESTAMP '2026-03-09 05:00:00', TIMESTAMP '2026-03-09 06:00:00', 4),
+           |  ('reporter', TIMESTAMP '2026-03-09 18:00:00', TIMESTAMP '2026-03-09 19:00:00', 7)""".stripMargin)
     sql(
       s"CREATE MATERIALIZED VIEW $state REFRESH POLICY INCREMENTAL STRICT AS " +
         s"SELECT publisher, MAX(registry_started_at) AS registry_started_at, " +
@@ -235,12 +235,12 @@ abstract class ClockWindowScenarios(slug: String, p: String) extends IvmParitySp
     assertMvCorrect(labels, frozen(labelQuery, T0))
     assertMvCorrect(ready, frozen(readyQuery, T0))
 
-    // Twelve hours after its last start, the raw publication stops being in progress without any input change.
+    // Twelve hours after its last start, the loader's publication stops being in progress without any input change.
     check(labels, labelQuery, hours(8), refresh(labels, hours(8)))
     refreshMv(ready)
     assertMvCorrect(ready, readyQuery)
     sql(
-      s"INSERT INTO $publications VALUES ('dataops', TIMESTAMP '2026-03-10 18:00:00', TIMESTAMP '2026-03-10 18:30:00', 3)"
+      s"INSERT INTO $publications VALUES ('reporter', TIMESTAMP '2026-03-10 18:00:00', TIMESTAMP '2026-03-10 18:30:00', 3)"
     )
     refreshMv(state)
     check(labels, labelQuery, hours(9), refresh(labels, hours(9)))
