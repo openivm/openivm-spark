@@ -485,6 +485,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
   private final case class Staged(rows: DataFrame, size: Long, singleWriter: Boolean)
   private final case class Slice(keys: DataFrame, current: DataFrame, writeFields: Seq[String])
+  private final case class GuardedRow(guard: Aggregate, values: AttributeMap[Expression]) {
+    def constants(terms: Terms): Terms = terms.map(_.transform { case a: Attribute => values(a) })
+  }
 
   private final class Planner(
       val spark: SparkSession,
@@ -879,6 +882,33 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       case _ => false
     }
 
+    // A row of constants that a filter on an aggregate over all rows lets through, such as a default member added only
+    // while COUNT(*) of the rows with its key is 0: that aggregate, and the constant each column of the row holds. The
+    // aggregate yields one row, so the member is at most one row, and its owner is always the same constant key.
+    private def guardedRow(p: Project): Option[GuardedRow] = {
+      def trace(n: LogicalPlan, columns: Terms): Option[GuardedRow] = n match {
+        case _ if sources.containsKey(n)  => None
+        case q: Project                   => trace(q.child, columns.map(through(_, q.output, q.projectList)))
+        case _: Filter | _: SubqueryAlias => trace(n.children.head, columns)
+        case a: Aggregate if a.groupingExpressions.isEmpty =>
+          val values = columns.map(through(_, a.output, a.aggregateExpressions))
+          if (values.forall(v => v.foldable && v.deterministic && safeProbe(v)))
+            Some(GuardedRow(a, AttributeMap(p.output.zip(values))))
+          else None
+        case _ => None
+      }
+      trace(p, p.output)
+    }
+
+    private lazy val memberGuards = {
+      val found = new java.util.IdentityHashMap[Aggregate, java.lang.Boolean]()
+      root.foreach {
+        case p: Project => guardedRow(p).foreach(row => found.put(row.guard, java.lang.Boolean.TRUE))
+        case _          => ()
+      }
+      found
+    }
+
     private val required  = new java.util.IdentityHashMap[LogicalPlan, AttributeSet]()
     private val firstOnly = new java.util.IdentityHashMap[Window, java.lang.Boolean]()
     // The aggregates whose values the owner discovery in progress never reads (see lookupOwners).
@@ -932,6 +962,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               case _                                                                    => false
             } =>
           ()
+        case a: Aggregate if memberGuards.containsKey(a) => ()
         case g: Generate if !g.outer && g.generator.isInstanceOf[Explode] =>
           if (calendar(g)) prove(needed.subsetOf(AttributeSet(g.generatorOutput)), "Unexposed calendar boundary")
         case g: Generate
@@ -1089,7 +1120,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       if (sources.containsKey(node) || fixed(node)) true
       else
         node match {
-          case p: Project  => fixed(p.child) || below(p.child, through(key, p.output, p.projectList))
+          case p: Project =>
+            fixed(p.child) || guardedRow(p).nonEmpty || below(p.child, through(key, p.output, p.projectList))
           case g: Generate => below(g.child)
           case a: Aggregate =>
             val term  = through(key, a.output, a.aggregateExpressions)
@@ -1554,6 +1586,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         else below(child, AttributeSet(used.flatMap(_.references))).map(Project(used, _))
       }
       node match {
+        // A guarded constant row can exist without any input row to witness it.
+        case p: Project if guardedRow(p).nonEmpty             => None
         case p: Project                                       => select(p.child, p.projectList)
         case a: Aggregate if lookups && deduplication(a)      => below(a.child, needed)
         case a: Aggregate if !lookups && sourceKey(a, needed) => select(a.child, a.aggregateExpressions)
@@ -2069,6 +2103,15 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       }
       else
         node match {
+          // A guarded constant row holds one owner, its constant key, so any change under it can only move that owner.
+          case p: Project if guardedRow(p).nonEmpty =>
+            if (!changedInput(p)) None
+            else {
+              val keys = guardedRow(p).get.constants(terms).zipWithIndex.map { case (e, i) =>
+                Alias(e, s"openivm_domain_$i")()
+              }
+              Some(Project(keys, OneRowRelation()))
+            }
           case p: Project => affected(p.child, terms.map(through(_, p.output, p.projectList)))
           case f: Filter
               if sourceRows(f, terms) ||
@@ -2445,6 +2488,41 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     private def input(node: LogicalPlan, old: Boolean): LogicalPlan =
       if (old) previous(sources.get(node) -> node.output.head.exprId) else node
 
+    // The guarded constant row at the cut. Its aggregate reads all of its input, except that a conjunct under it that
+    // fixes an owner of that input to a constant, as WHERE key = '0000' does for a default member, bounds the read to
+    // that owner's rows: the only rows the conjunct keeps.
+    private def guardedRows(p: Project, old: Boolean): LogicalPlan = {
+      val guard = guardedRow(p).get.guard
+      def bounded(n: LogicalPlan): Option[LogicalPlan] = n match {
+        case a: SubqueryAlias => bounded(a.child).map(c => a.copy(child = c))
+        case f: Filter =>
+          splitConjunctivePredicates(f.condition)
+            .collectFirst {
+              case EqualTo(t, v) if fixedOwner(f.child, t, v) => t -> v
+              case EqualTo(v, t) if fixedOwner(f.child, t, v) => t -> v
+            }
+            .map { case (t, v) =>
+              val key =
+                Project(Seq(Alias(Literal.create(v.eval(), t.dataType), "openivm_domain_0")()), OneRowRelation())
+              f.copy(child = read(f.child, probe(Seq(t), key, Set(0)), old))
+            }
+        case _ => None
+      }
+      val input = bounded(guard.child)
+      profile.appendStep("window_guarded_row", s"bounded=${input.nonEmpty}", 0L)
+      val counted = input.fold(sharedSnapshot(guard, old)) { rows =>
+        guard.copy(child = stableAggregates(rows, Nil, guard.aggregateExpressions))
+      }
+      def rebuild(n: LogicalPlan): LogicalPlan =
+        if (n eq guard) counted else n.withNewChildren(Seq(rebuild(n.children.head)))
+      rebuild(p)
+    }
+
+    private def fixedOwner(input: LogicalPlan, term: Expression, value: Expression): Boolean =
+      value.foldable && value.deterministic && value.dataType == term.dataType && term.references.nonEmpty &&
+        term.references.subsetOf(input.outputSet) && safeProbe(term) && CdfNetChangeGrouping.lossless(term.dataType) &&
+        scala.util.Try(value.eval()).toOption.exists(_ != null) && owner(input, term, allowPeer = false)
+
     private def read(
         node: LogicalPlan,
         d: Domain,
@@ -2472,8 +2550,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         d.restrict(guards.foldLeft(input(node, old))((rows, guard) => Filter(guard, rows)))
       } else
         node match {
-          case p: Project                          => p.copy(child = throughChild(p.child, p.projectList, allowPeers))
-          case f: Filter if sourceRows(f, d.terms) => read(f.child, d, old, f.condition :: guards)
+          case p: Project if guardedRow(p).nonEmpty => d.restrict(guardedRows(p, old))
+          case p: Project                           => p.copy(child = throughChild(p.child, p.projectList, allowPeers))
+          case f: Filter if sourceRows(f, d.terms)  => read(f.child, d, old, f.condition :: guards)
           case f: Filter if refreshType == RefreshTypeCode.SimpleProjection && rowLocalPrefix(f) =>
             // A projected key may only be defined on rows that survive the join filter.
             // Keep the guard on the probe too, even if Catalyst pushes it below the filter.
