@@ -3,6 +3,7 @@ package org.openivm.spark.common
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.actions.Metadata
 
 import java.util.Locale
 
@@ -45,11 +46,19 @@ object DeltaSourcePolicy {
   }
 
   /** Inspect the physical log, not catalog properties or the spelling of an alias. */
-  def isManaged(spark: SparkSession, path: String, tableId: String): Boolean = {
-    val metadata = DeltaLog.forTable(spark, new Path(path)).update().metadata
+  def isManaged(spark: SparkSession, path: String, tableId: String): Boolean =
+    isManaged(DeltaLog.forTable(spark, new Path(path)).update().metadata, tableId, managedTargets(spark))
+
+  /** Whether the table whose current `metadata` belongs to `tableId` is a view or streaming table OpenIVM maintains.
+    * `targets` are the table IDs [[managedTargets]] lists, which a statement reads once for all of its inputs.
+    */
+  def isManaged(metadata: Metadata, tableId: String, targets: => Set[String]): Boolean = {
     require(metadata.id == tableId, "Delta source changed identity while resolving change-feed options")
     val keys = metadata.configuration.keySet
-    keys.contains("_ivm_create_watermarks_v1") || keys.exists(_.startsWith("openivm.streaming.")) ||
-    MvCatalog.listReadOnly(spark).exists(_.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(tableId))
+    keys.contains("_ivm_create_watermarks_v1") || keys.exists(_.startsWith("openivm.streaming.")) || targets(tableId)
   }
+
+  /** The Delta table IDs of the materialized views the catalog lists. */
+  def managedTargets(spark: SparkSession): Set[String] =
+    MvCatalog.listReadOnly(spark).flatMap(_.properties.get(MvMetadata.TargetDeltaTableIdKey)).toSet
 }
