@@ -587,13 +587,21 @@ private[commands] object ClockedCdf {
       policy: RefreshPolicy,
       sql: String,
       analyzed: LogicalPlan,
-      sources: Seq[String]
+      sources: Seq[String],
+      properties: Map[String, String] = Map.empty
   ): Option[Program] =
     if (
       (policy == RefreshPolicy.Incremental || policy == RefreshPolicy.IncrementalStrict) &&
       ChangePropagationFactory.forSession(spark).mode == ChangeFeedMode.Cdf
     )
-      prepare(spark, sql, analyzed, sources, staticKeys = policy == RefreshPolicy.IncrementalStrict)
+      prepare(
+        spark,
+        sql,
+        analyzed,
+        sources,
+        staticKeys = policy == RefreshPolicy.IncrementalStrict,
+        properties = properties
+      )
     else None
 
   private def checkedInstant(properties: Map[String, String], signature: String): Instant = {
@@ -658,7 +666,8 @@ private[commands] object ClockedCdf {
       instant: Instant = EvaluationClock.instant(),
       staticKeys: Boolean = true,
       sourceLocal: Boolean = false,
-      registered: Option[MvMetadata] = None
+      registered: Option[MvMetadata] = None,
+      properties: Map[String, String] = Map.empty
   ): Option[Program] = {
     if (sources.isEmpty || SparkTimeTravelSql.hasSnapshotPin(sql)) return None
     // A strict keyed plan can reuse the same pinned source and target checks.
@@ -705,8 +714,18 @@ private[commands] object ClockedCdf {
       p.frozen.output.map(a => a.name -> a.dataType) == analyzed.output.map(a => a.name -> a.dataType) &&
         MvDeterminism.varyingExpressions(p.frozen).isEmpty &&
         !p.frozen.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
+    // A registered view reads the lookup limit its own properties set; CREATE passes the statement's.
     def windowed: Option[Plan] =
-      ClockWindow.plan(spark, analyzed, sources, now, refuseOversized = registered.isEmpty).filter(valid)
+      ClockWindow
+        .plan(
+          spark,
+          analyzed,
+          sources,
+          now,
+          refuseOversized = registered.isEmpty,
+          properties = registered.fold(properties)(_.properties)
+        )
+        .filter(valid)
     // A registered view keeps the plan family it was created with; only a new one tries the later fallbacks.
     val chosen: Option[(Plan, Boolean)] = registered match {
       case Some(meta) if meta.refreshType == RefreshTypeCode.ClockWindowRecompute => windowed.map(_ -> false)

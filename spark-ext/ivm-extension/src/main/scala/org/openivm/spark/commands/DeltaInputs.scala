@@ -433,7 +433,14 @@ private[commands] object DeltaInputs extends Logging {
 
   /** [[implicitDeclarations]] for `create`, keeping the options of the view it [[kept]]. */
   def implicitDeclarations(spark: SparkSession, create: CreateMaterializedViewCommand): Seq[Declaration] =
-    implicitDeclarations(spark, create.name, create.originalQueryText, create.refreshPolicy, kept(spark, create))
+    implicitDeclarations(
+      spark,
+      create.name,
+      create.originalQueryText,
+      create.refreshPolicy,
+      kept(spark, create),
+      create.properties
+    )
 
   /** How CREATE reads each Delta input of `queryText` in this session, as EXPLAIN reports it: whether the inputs are
     * relation-local and, per input, its change-feed mode, whether it skips change commits and what chose that:
@@ -448,6 +455,7 @@ private[commands] object DeltaInputs extends Logging {
       queryText: String,
       policy: RefreshPolicy,
       declarations: Seq[Declaration] = Nil,
+      properties: Map[String, String] = Map.empty,
       defaults: Boolean = true
   ): String =
     try {
@@ -455,7 +463,8 @@ private[commands] object DeltaInputs extends Logging {
       val query  = spark.sql(sql).queryExecution.analyzed
       val leaves = occurrences(query).groupBy(_._1).toSeq.sortBy(_._1)
       val implied =
-        if (declarations.nonEmpty || !defaults) Nil else implicitDeclarations(spark, view, queryText, policy, None)
+        if (declarations.nonEmpty || !defaults) Nil
+        else implicitDeclarations(spark, view, queryText, policy, None, properties)
       val written = declarations
         .filterNot(_.defaulted)
         .flatMap { declaration =>
@@ -511,7 +520,8 @@ private[commands] object DeltaInputs extends Logging {
       view: TableIdentifier,
       queryText: String,
       policy: RefreshPolicy,
-      existing: Option[MvMetadata]
+      existing: Option[MvMetadata],
+      properties: Map[String, String] = Map.empty
   ): Seq[Declaration] = {
     val recorded = existing.map(recordedPolicies)
     val listing  = FeatureGate.deltaInputsSkipChangeCommitsDatabases(spark).nonEmpty
@@ -548,7 +558,7 @@ private[commands] object DeltaInputs extends Logging {
           (recorded.nonEmpty || unmanaged.exists { case (name, _, _, cdf, chosen) =>
             chosen.skip || (if (cdfMode) !cdf else PathInputs.isName(name))
           })
-        def servable = signedProgramServes(spark, sql, query, inputs.map(_._1))
+        def servable = signedProgramServes(spark, sql, query, inputs.map(_._1), properties)
         if (!declared || (recorded.isEmpty && !servable)) Nil
         else {
           // Written options annotate each occurrence of an input, so the defaults declare one per occurrence too.
@@ -568,9 +578,17 @@ private[commands] object DeltaInputs extends Logging {
     }
 
   // Whether relation-local inputs serve `query` over its Delta `inputs`: the signed input program maintains it.
-  private def signedProgramServes(spark: SparkSession, sql: String, query: LogicalPlan, inputs: Seq[String]): Boolean =
+  private def signedProgramServes(
+      spark: SparkSession,
+      sql: String,
+      query: LogicalPlan,
+      inputs: Seq[String],
+      properties: Map[String, String]
+  ): Boolean =
     RefreshEvidence.viewDefinitions(query).nonEmpty &&
-      Try(ClockedCdf.prepare(spark, sql, expanded(query), inputs, sourceLocal = true)).toOption.flatten.nonEmpty
+      Try(
+        ClockedCdf.prepare(spark, sql, expanded(query), inputs, sourceLocal = true, properties = properties)
+      ).toOption.flatten.nonEmpty
 
   /** Whether a definition whose written options only pin reads exact keeps the usual path, as a definition without
     * options does. Each option must be `skipChangeCommits='false'` alone, under any policy except `FULL`;
@@ -583,7 +601,8 @@ private[commands] object DeltaInputs extends Logging {
       spark: SparkSession,
       queryText: String,
       policy: RefreshPolicy,
-      declarations: Seq[Declaration]
+      declarations: Seq[Declaration],
+      properties: Map[String, String] = Map.empty
   ): Boolean =
     policy != RefreshPolicy.Full && declarations.nonEmpty &&
       declarations.forall(d => !d.defaulted && d.policy.mode == DeltaSourcePolicy.Auto && !d.policy.skip) &&
@@ -602,7 +621,7 @@ private[commands] object DeltaInputs extends Logging {
             !DeltaSourcePolicy.isManaged(spark, log.dataPath.toString, snapshot.metadata.id) &&
             (if (cdfMode) CdfChangePropagation.logHasCdf(log) else !PathInputs.isName(name))
           }
-        } && !signedProgramServes(spark, sql, query, inputs)
+        } && !signedProgramServes(spark, sql, query, inputs, properties)
       }.getOrElse(false)
 
   /** No signed plan maintains this query over relation-local Delta inputs. */
@@ -614,10 +633,19 @@ private[commands] object DeltaInputs extends Logging {
       sql: String,
       analyzed: LogicalPlan,
       sources: Seq[String],
-      registered: Option[MvMetadata] = None
+      registered: Option[MvMetadata] = None,
+      properties: Map[String, String] = Map.empty
   ): ClockedCdf.Program =
     ClockedCdf
-      .prepare(spark, sql, expanded(analyzed), sources, sourceLocal = true, registered = registered)
+      .prepare(
+        spark,
+        sql,
+        expanded(analyzed),
+        sources,
+        sourceLocal = true,
+        registered = registered,
+        properties = properties
+      )
       .getOrElse(throw new NoInputPlan)
 
   private val WinnerDecoder = "latest_distinct_cdf_decoder"

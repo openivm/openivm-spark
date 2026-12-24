@@ -164,7 +164,8 @@ object MvDryCompile {
       userQueryText: String,
       clusterColumns: Seq[String] = Seq.empty,
       policy: RefreshPolicy = RefreshPolicy.Auto,
-      sourceOptions: Seq[DeltaSourcePolicy.Declaration] = Seq.empty
+      sourceOptions: Seq[DeltaSourcePolicy.Declaration] = Seq.empty,
+      properties: Map[String, String] = Map.empty
   ): DryCompileResult = {
     import MvCommandHelper._
     // Clustering is a physical-layout hint only; it changes neither the refresh
@@ -209,10 +210,10 @@ object MvDryCompile {
       if (sourceOptions.isEmpty) None
       else {
         DeltaInputs.resolve(spark, analyzed, sourceOptions, qualNames)
-        try Some(Some(DeltaInputs.program(spark, queryText, analyzed, qualNames)))
+        try Some(Some(DeltaInputs.program(spark, queryText, analyzed, qualNames, properties = properties)))
         catch { case _: DeltaInputs.NoInputPlan => Some(None) }
       }
-    val program = signed.getOrElse(ClockedCdf.admit(spark, policy, queryText, analyzed, qualNames))
+    val program = signed.getOrElse(ClockedCdf.admit(spark, policy, queryText, analyzed, qualNames, properties))
     if (signed.isEmpty) requireDistinctCdfSourceNames(spark, qualNames, usesCompiler = program.isEmpty)
     signed match {
       case Some(None) =>
@@ -254,7 +255,7 @@ object MvDryCompile {
         signed.isEmpty && ChangePropagationFactory.forSession(spark).requiresDmlInterception &&
         (policy == RefreshPolicy.Incremental || policy == RefreshPolicy.IncrementalStrict) &&
         pinBinding.resolvedPins.isEmpty && ClockWindow.clocked(analyzed) && FeatureGate.clockWindowEnabled(spark)
-      ) ClockWindow.admit(spark, analyzed, qualNames).toOption
+      ) ClockWindow.admit(spark, analyzed, qualNames, properties = properties).toOption
       else None
     intercepted match {
       case Some(admission) =>
@@ -394,11 +395,12 @@ object MvDryCompile {
       else {
         val claimed = ChangePropagationFactory.forSession(spark).mode == ChangeFeedMode.Cdf &&
           scala.util
-            .Try(ClockedCdf.prepare(spark, queryText, analyzed, qualNames))
+            .Try(ClockedCdf.prepare(spark, queryText, analyzed, qualNames, properties = properties))
             .toOption
             .flatten
             .exists(program => !program.plan.isInstanceOf[ClockWindow.Recompute])
-        if (claimed) None else Some(ClockWindow.admit(spark, analyzed, qualNames, refuseOversized = false))
+        if (claimed) None
+        else Some(ClockWindow.admit(spark, analyzed, qualNames, refuseOversized = false, properties = properties))
       }
     DryCompileResult(
       name,

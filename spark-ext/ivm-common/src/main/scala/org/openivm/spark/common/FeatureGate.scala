@@ -532,7 +532,8 @@ object FeatureGate {
   /** Largest input, in bytes of its current Delta snapshot, that a CLOCK_WINDOW_RECOMPUTE view reads whole at each
     * refresh because no lower-bound clock window bounds it (a lookup such as a small dimension). CREATE refuses a
     * larger one. A refresh always runs and records an input that has since outgrown it in its refresh evidence.
-    * Accepts byte strings such as `16m`. Default 16 MiB.
+    * Accepts byte strings such as `16m`. Default 16 MiB. A view's TBLPROPERTIES
+    * ('openivm.clockWindow.maxLookupBytes' = ...) set its own limit instead.
     */
   val ClockWindowMaxLookupBytesKey: String = "spark.openivm.clockWindow.maxLookupBytes"
 
