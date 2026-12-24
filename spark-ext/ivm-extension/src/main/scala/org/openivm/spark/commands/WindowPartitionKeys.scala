@@ -2062,6 +2062,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           case u: Union =>
             val arms = u.children.flatMap(c => affected(c, terms.map(through(_, u.output, c.output))))
             arms.headOption.map(first => if (arms.size == 1) first else Union(arms))
+          // A one-row parameter, such as the latest date of a table, moves as a whole. Its old and new values are the
+          // candidates, and an equality lookup takes each to the owners it selects (#410).
+          case a: Aggregate if a.groupingExpressions.isEmpty && refreshType == RefreshTypeCode.WindowPartition =>
+            if (changedInput(a)) Some(images(a, terms)) else None
           case a: Aggregate =>
             val mapped = grouped(a, terms)
             if (mapped.forall(functionOf(_, a.groupingExpressions))) affected(a.child, mapped.map(ownerTerm(a, _)))
@@ -2499,6 +2503,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
                 if (allowPeers) winners else checkPeers(winners)
               } else w.copy(child = checkPeers(input))
             if (local) checked else d.restrict(checked)
+          // A one-row parameter is computed from its whole input. Read it whole, as its owners were found (#410).
+          case a: Aggregate if a.groupingExpressions.isEmpty && refreshType == RefreshTypeCode.WindowPartition =>
+            d.restrict(sharedSnapshot(a, old))
           case a: Aggregate =>
             def aggregate(input: LogicalPlan): LogicalPlan = {
               val checked =
