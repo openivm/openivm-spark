@@ -144,6 +144,41 @@ private[spark] object MaterializedViewReplacement extends Logging {
     }
   }
 
+  /** Declares the unique key that a CREATE IF NOT EXISTS states on the view it names, when the view exists with the
+    * same definition, under the locks of a same-definition CREATE OR REPLACE: the view's rows must hold the key, and
+    * the view is not rebuilt (see [[MvColumnContract.redeclare]]). A statement that states the view's own key or
+    * another definition leaves the view as it is, as IF NOT EXISTS does.
+    */
+  def declare(spark: SparkSession, cmd: CreateMaterializedViewCommand): Unit = {
+    def stated(meta: MvMetadata): Boolean =
+      cmd.properties.get(MvColumnContract.UniqueKeyProperty) != meta.properties.get(MvColumnContract.UniqueKeyProperty)
+    Try(MvCatalog.lookupReadOnly(spark, cmd.name)).toOption.flatten.filter(stated).foreach { meta =>
+      val upstream = Try(resolveUpstreamMvDependencyLockKeys(spark, cmd.name)._1)
+      val viewKeys = mvLockKeys(spark, cmd.name, Some(meta))
+      val changed = RefreshMutex.withLocks(upstream.getOrElse(Nil), viewKeys) {
+        MvCatalog
+          .lookupForRelation(spark, cmd.name)
+          .filter(live => stated(live) && sameDefinition(spark, cmd, live, declaring = true)) match {
+          case None       => false
+          case Some(live) =>
+            // As in run: a failed resolution fails closed, and lock keys that changed start over.
+            val held = upstream.get
+            if (
+              resolveUpstreamMvDependencyLockKeys(spark, cmd.name)._1 != held ||
+              mvLockKeys(spark, cmd.name, Some(live)) != viewKeys
+            ) true
+            else {
+              // A refresh that stopped after writing leaves the view stale until a refresh recovers it (#348).
+              if (unacknowledged(spark, live)) RefreshMaterializedViewCommand(cmd.name).run(spark)
+              MvCatalog.lookupForRelation(spark, cmd.name).foreach(MvColumnContract.redeclare(spark, _, cmd.properties))
+              false
+            }
+        }
+      }
+      if (changed) declare(spark, cmd)
+    }
+  }
+
   def reject(name: TableIdentifier, reason: String): Nothing =
     throw new AnalysisException(
       "_LEGACY_ERROR_TEMP_2273",
