@@ -6,7 +6,13 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.analysis.{UnresolvedAlias, UnresolvedAttribute, UnresolvedRelation, UnresolvedStar}
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.catalyst.expressions.{Attribute, ExprId, Expression, Literal, SubqueryExpression}
-import org.apache.spark.sql.catalyst.plans.logical.{CTERelationDef, CTERelationRef, EventTimeWatermark, LogicalPlan}
+import org.apache.spark.sql.catalyst.plans.logical.{
+  CTERelationDef,
+  CTERelationRef,
+  EventTimeWatermark,
+  LogicalPlan,
+  UnresolvedWith
+}
 import org.apache.spark.sql.catalyst.streaming.StreamingRelationV2
 import org.apache.spark.sql.catalyst.trees.Origin
 import org.apache.spark.sql.connector.catalog.{Identifier, Table}
@@ -29,7 +35,8 @@ import java.security.MessageDigest
 import java.util.IdentityHashMap
 import java.util.Locale
 import java.util.regex.Pattern
-import org.openivm.spark.common.SourceColumns
+import org.openivm.spark.common.{MvCatalog, SourceColumns}
+import org.openivm.spark.parser.SparkParserCompat
 
 import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
@@ -560,6 +567,60 @@ object StreamingTableDefinition {
 
   private[streaming] def semanticallyEquivalent(left: String, right: String): Boolean =
     normalizeSemanticJson(left) == normalizeSemanticJson(right)
+
+  private val DeclaredRelation =
+    (Pattern.quote(s"plan:${classOf[UnresolvedRelation].getName}(name=[") + "([^\\]]*)\\],").r
+
+  /** The relations a structural declaration plan names, spelled as declared, in plan order. */
+  private def declaredRelations(plan: String): Seq[Seq[String]] =
+    DeclaredRelation.findAllMatchIn(plan).map(_.group(1).split(",", -1).toSeq).toVector
+
+  /** `query` with each relation spelled the way the declaration recorded in `semanticJson` spelled it, where both
+    * spellings resolve to the same catalog entry: a bare name, one qualified by its schema or catalog, or one under the
+    * internal database a managed lakehouse (Fabric) reports for a schema. The CREATE resolved its bare names in one
+    * namespace, which is returned when the recorded declaration has bare names. None when the spellings agree, a name
+    * cannot be read back unambiguously, or a relation would resolve to another entry.
+    */
+  private[streaming] def declaredAsRecorded(
+      spark: SparkSession,
+      query: LogicalPlan,
+      semanticJson: String
+  ): Option[(LogicalPlan, Option[String])] = {
+    val recorded =
+      Try(declaredRelations(Mapper.readTree(semanticJson).path("declarationPlan").asText(""))).getOrElse(Seq.empty)
+    val typed = declaredRelations(structuralPlan(query))
+    val pairs = recorded.zip(typed)
+    val spellings = pairs
+      .filter { case (was, now) => was != now }
+      .groupBy(_._2)
+      .map { case (now, both) => now -> both.map(_._1).distinct }
+    val ambiguous = typed.exists(_.exists(_.exists(",[]".contains(_))))
+    if (ambiguous || recorded.size != typed.size || spellings.isEmpty || spellings.values.exists(_.size > 1)) None
+    else {
+      def entry(name: Seq[String]): Option[Seq[String]] = MvCatalog.catalogEntry(spark, quotedMultipart(name))
+      val entries                                       = typed.map(entry)
+      // Each bare name of a table narrows the namespace its CREATE ran in; a CTE's name resolves to no table.
+      val bare = pairs.zip(entries).collect { case ((Seq(_), now), Some(found)) =>
+        (now.dropRight(1).lastOption.toSeq ++ found.dropRight(1).lastOption).distinct
+      }
+      val namespaces = if (bare.isEmpty) Seq(None) else bare.reduce(_ intersect _).map(Option(_))
+      namespaces
+        .find { namespace =>
+          pairs.zip(entries).forall { case ((was, now), found) =>
+            val resolved = entry(if (was.size > 1) was else namespace.toSeq ++ was)
+            found.fold(resolved.isEmpty && was == now)(resolved.contains)
+          }
+        }
+        .map(namespace => respell(query, spellings.map { case (now, was) => now -> was.head }) -> namespace)
+    }
+  }
+
+  private def respell(plan: LogicalPlan, spellings: Map[Seq[String], Seq[String]]): LogicalPlan =
+    plan.transformUpWithSubqueries {
+      case relation: UnresolvedRelation if spellings.contains(relation.multipartIdentifier.map(normalizeIdentifier)) =>
+        relation.copy(multipartIdentifier = spellings(relation.multipartIdentifier.map(normalizeIdentifier)))
+      case cte: UnresolvedWith => SparkParserCompat.rebindCtes(cte, respell(_, spellings))
+    }
 
   private[streaming] def inputOrder(semanticJson: String): Option[String] = {
     val semantic = Mapper.readTree(normalizeSemanticJson(semanticJson))

@@ -83,6 +83,89 @@ class ClusterByRefreshCdfSpec extends IvmParitySpecBase("cluster-by-refresh-cdf"
     RefreshProfileCatalog.removeAll(spark)
   }
 
+  private def describedClusteringColumns(mv: String): Seq[String] =
+    sql(s"DESCRIBE DETAIL delta.`${mvDataLocation(mv).replace("`", "``")}`")
+      .select("clusteringColumns")
+      .head()
+      .getAs[scala.collection.Seq[String]](0)
+      .toList
+
+  private def assertClusteredAcrossRefreshes(mv: String, columns: Seq[String], oracle: String)(
+      change: Int => Unit
+  ): Unit =
+    (1 to 3).foreach { round =>
+      change(round)
+      refreshMv(mv)
+      withClue(s"refresh $round of $mv: ") {
+        describedClusteringColumns(mv) shouldBe columns
+        deltaClusteringColumns(mv) shouldBe columns
+        assertMvCorrect(mv, oracle)
+      }
+    }
+
+  private def replacedByWriter(mv: String): Boolean =
+    queryLogRows.exists(row =>
+      row.viewName.split("\\.").last == mv && row.category == "rewritten_stmt" &&
+        row.stmtKind == "replace_where_writer" && !row.sqlText.startsWith("INSERT")
+    )
+
+  describe("Delta replacement writes keep the declared clustering") {
+    it("keeps a global window's clustering across single-pass replacements") {
+      sql("CREATE TABLE cbrc_win_src (k BIGINT, v BIGINT) USING DELTA")
+      sql("INSERT INTO cbrc_win_src VALUES (1, 7), (2, 8), (3, 9)")
+      val query = "SELECT k, v, RANK() OVER (ORDER BY v DESC) AS rank FROM cbrc_win_src"
+      sql(s"CREATE MATERIALIZED VIEW cbrc_win_mv CLUSTER BY (k, rank) AS $query")
+      assertClusteredAcrossRefreshes("cbrc_win_mv", Seq("k", "rank"), query) { round =>
+        sql(s"INSERT INTO cbrc_win_src VALUES (${round + 3}, ${round * 10})")
+      }
+      replacedByWriter("cbrc_win_mv") shouldBe true
+    }
+
+    it("keeps clustering across grouped-window state replacements") {
+      spark.conf.set(FeatureGate.GroupedWindowStateEnabledKey, "true")
+      try {
+        sql("CREATE TABLE cbrc_grouped_src (k BIGINT, v BIGINT) USING DELTA")
+        sql("INSERT INTO cbrc_grouped_src VALUES (1, 7), (1, 7), (2, 8)")
+        val query = "WITH grouped AS (SELECT k, COUNT(*) AS n, COUNT(DISTINCT v) AS d, SUM(v) AS s " +
+          "FROM cbrc_grouped_src GROUP BY k) SELECT k, n, d, s, RANK() OVER (ORDER BY n DESC) AS rank FROM grouped"
+        sql(s"CREATE MATERIALIZED VIEW cbrc_grouped_mv CLUSTER BY (k, n) AS $query")
+        assertClusteredAcrossRefreshes("cbrc_grouped_mv", Seq("k", "n"), query) { round =>
+          sql(s"INSERT INTO cbrc_grouped_src VALUES (${round + 1}, ${round + 8}), (${round + 2}, ${round + 9})")
+        }
+        replacedByWriter("cbrc_grouped_mv") shouldBe true
+      } finally spark.conf.unset(FeatureGate.GroupedWindowStateEnabledKey)
+    }
+
+    it("keeps a relation-local clocked view's clustering across full recomputes after source overwrites") {
+      val (src, lkp) = ("cbrc_input_src", "cbrc_input_lkp")
+      sql(s"CREATE TABLE $src (id INT, g STRING, v INT, owner STRING, ts TIMESTAMP) USING DELTA")
+      sql(
+        s"INSERT INTO $src VALUES (1, 'a', 10, 'x', TIMESTAMP '2024-01-01'), (2, 'b', 20, 'y', TIMESTAMP '2024-01-02')"
+      )
+      sql(s"CREATE TABLE $lkp (id STRING, tag STRING) USING DELTA")
+      sql(s"INSERT INTO $lkp VALUES ('x', 'X'), ('y', 'Y')")
+      def body(options: String) =
+        s"""WITH cutoff AS (SELECT current_timestamp() AS ts),
+           |events AS (SELECT e.* FROM $src e CROSS JOIN cutoff WHERE e.ts <= cutoff.ts),
+           |states AS (SELECT *, lead(v) OVER (PARTITION BY g ORDER BY id) AS following FROM events)
+           |SELECT coalesce(s.g, '-') AS k, s.id, s.following, o.tag FROM states s
+           |LEFT JOIN (SELECT id, first(tag) AS tag FROM $lkp$options GROUP BY id) o ON s.owner = o.id""".stripMargin
+      sql(
+        "CREATE MATERIALIZED VIEW cbrc_input_mv CLUSTER BY (k, id) AS " +
+          body(" WITH ('changeFeedMode'='cdf','skipChangeCommits'='false')")
+      )
+      assertClusteredAcrossRefreshes("cbrc_input_mv", Seq("k", "id"), body("")) { round =>
+        sql(
+          s"INSERT OVERWRITE TABLE $src VALUES ($round, 'a', $round, 'x', TIMESTAMP '2024-02-01'), " +
+            s"(${round + 10}, 'b', 7, 'y', TIMESTAMP '2024-02-02')"
+        )
+      }
+      sql(s"DESCRIBE HISTORY delta.`${mvDataLocation("cbrc_input_mv").replace("`", "``")}` LIMIT 1")
+        .head()
+        .getAs[String]("userMetadata") should include(DeltaCommitClassifier.FullRecomputeCdfCommit)
+    }
+  }
+
   describe("CDF-mode full-recompute clustering preservation") {
     layouts.foreach { layout =>
       it(s"preserves ${layout.description} layout during full recompute after a non-intercepted source write") {

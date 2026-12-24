@@ -284,21 +284,29 @@ object StreamingTableManager {
             else StreamingTableMetadata.readManifest(spark, target)
           StreamingTableMetadata.verifyOwned(spark, target, manifest)
           inputs.foreach(_.verifyTarget(spark, target.identity, target.dataPath))
+          // A re-issue that spells a source unlike the recorded CREATE continues with what that CREATE recorded.
+          val recorded = declaredAsRecorded(spark, spec, manifest, definition)
+          val declared = recorded.fold(definition)(_.definition)
+          val declaredInputs = recorded.fold(inputs) { found =>
+            val scoped = if (expectedScope.isDefined) found.inputs.map(_.forApprovedDispatch) else found.inputs
+            scoped.foreach(_.verifyTarget(spark, target.identity, target.dataPath))
+            scoped
+          }
           // Resumable drift in what the stream does not read keeps its read scope (#297).
           if (
-            DeltaInputPlan.required(spark) && manifest.inputScopeDigest != definition.inputScopeDigest &&
+            DeltaInputPlan.required(spark) && manifest.inputScopeDigest != declared.inputScopeDigest &&
             !(manifest.inputReadScopeDigest.nonEmpty &&
-              manifest.inputReadScopeDigest == definition.inputReadScopeDigest &&
-              resumableDrift(spark, manifest, spec, definition, expandsViews))
+              manifest.inputReadScopeDigest == declared.inputReadScopeDigest &&
+              resumableDrift(spark, manifest, spec, declared, expandsViews))
           )
             StreamingTableErrors.invalid(
               "Guarded streaming input scope changed; cannot adopt or rebuild a different definition"
             )
-          if (compatibleDefinition(manifest, definition) && manifest.inputScopeDigest != definition.inputScopeDigest)
+          if (compatibleDefinition(manifest, declared) && manifest.inputScopeDigest != declared.inputScopeDigest)
             StreamingTableErrors.invalid("The streaming input scope no longer matches its checkpoint definition")
           StreamingTableMetadata.validateNoSourceTargetOverlap(
             spark,
-            definition.sourcePaths,
+            declared.sourcePaths,
             Some(target.dataPath)
           )
           StreamingTableMetadata.validateExistingTargetAgainstManifest(spark, target, manifest)
@@ -307,13 +315,13 @@ object StreamingTableManager {
             frame,
             spec,
             runtime,
-            definition,
+            declared,
             target,
             manifest,
             insight,
             rebuildAdmission,
             expandsViews,
-            inputs
+            declaredInputs
           )
         } else {
           inputs.foreach(_.verifyUnderLock(spark, interrupted))
@@ -1109,6 +1117,43 @@ object StreamingTableManager {
       definition.legacyFingerprints.contains(manifest.definitionHash) ||
       StreamingTableDefinition.semanticallyEquivalent(manifest.semanticJson, definition.semanticJson)
 
+  /** The statement as the CREATE that recorded `manifest` declared it, when a re-issue spells a source differently but
+    * each of its relations resolves to the same catalog entry: by a bare name, one qualified by its schema or catalog,
+    * or one under the internal database a managed lakehouse reports. The statement is prepared again with the recorded
+    * spellings, in the namespace the recorded bare names resolved in, and counts only when its fingerprint is exactly
+    * the recorded one and it reads the same physical sources. The re-issue then resumes the target with the recorded
+    * definition and input scope, without rewriting its manifest.
+    */
+  private def declaredAsRecorded(
+      spark: SparkSession,
+      spec: StreamingTableSpec,
+      manifest: StreamingTableManifest,
+      definition: StreamingTableDefinition
+  ): Option[Prepared] = {
+    def physical(sources: Seq[StreamingSourceDefinition]) = sources.map(s => (s.deltaPath, s.deltaTableId))
+    if (manifest.definitionHash == definition.fingerprint) None
+    else
+      scala.util
+        .Try {
+          StreamingTableDefinition.declaredAsRecorded(spark, spec.query, manifest.semanticJson).map {
+            case (query, namespace) =>
+              def again(session: SparkSession) = prepare(session, spec.copy(query = query))
+              namespace.fold(again(spark)) { database =>
+                SparkSessionAccess.withIsolatedSession(spark) { isolated =>
+                  isolated.catalog.setCurrentDatabase(database)
+                  again(isolated)
+                }
+              }
+          }
+        }
+        .toOption
+        .flatten
+        .filter(recorded =>
+          recorded.definition.fingerprint == manifest.definitionHash &&
+            physical(recorded.definition.sources) == physical(definition.sources)
+        )
+  }
+
   private def resumableDrift(
       spark: SparkSession,
       manifest: StreamingTableManifest,
@@ -1142,8 +1187,11 @@ object StreamingTableManager {
       val target   = StreamingTableMetadata.resolveDeltaTarget(spark, spec.name, requireTableIdMarker = true)
       val manifest = StreamingDropRecovery.rebuildManifest(spark, target, target.identity)
       StreamingTableMetadata.verifyOwned(spark, target, manifest)
-      if (compatibleDefinition(manifest, definition) || resumableDrift(spark, manifest, spec, definition, expandsViews))
-        None
+      if (
+        compatibleDefinition(manifest, definition) ||
+        resumableDrift(spark, manifest, spec, definition, expandsViews) ||
+        declaredAsRecorded(spark, spec, manifest, definition).isDefined
+      ) None
       else {
         val descendants = StreamingTableMetadata
           .pendingResetIntent(spark, target)

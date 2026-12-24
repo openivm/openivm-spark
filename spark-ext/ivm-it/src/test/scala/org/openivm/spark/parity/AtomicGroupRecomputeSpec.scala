@@ -4,7 +4,6 @@ import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
 
 class AtomicGroupRecomputeSpec extends IvmParitySpecBase("atomic-group-recompute") with InterceptMode {
   override protected def extraSparkConf: Map[String, String] = Map(
-    "spark.openivm.refresh.atomicGroupRecompute.enabled"  -> "true",
     "spark.openivm.refresh.appendPublicAggregate.enabled" -> "true",
     "spark.openivm.queryLog.enabled"                      -> "true"
   )

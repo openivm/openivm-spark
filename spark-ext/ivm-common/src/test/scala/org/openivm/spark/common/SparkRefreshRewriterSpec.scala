@@ -1,6 +1,7 @@
 package org.openivm.spark.common
 
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.analysis.{caseInsensitiveResolution, caseSensitiveResolution, Resolver}
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.execution.SparkSqlParser
 import org.scalatest.funspec.AnyFunSpec
@@ -428,6 +429,69 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
     }
   }
 
+  describe("union-term pruning leaves quoted text and comments intact") {
+    val union = "(SELECT 1 FROM openivm_delta_dim_product UNION ALL SELECT 2 FROM openivm_delta_fact_sales)"
+
+    def program(projection: String): String =
+      s"""WITH join_delta AS (
+         |  SELECT f.sale_id, $projection, f.openivm_multiplicity
+         |  FROM memory.main.openivm_delta_fact_sales f
+         |  JOIN memory.main.dim_product p ON f.product_id = p.product_id
+         |  UNION ALL
+         |  SELECT f.sale_id, $projection, p.openivm_multiplicity
+         |  FROM memory.main.fact_sales f
+         |  JOIN memory.main.openivm_delta_dim_product p ON f.product_id = p.product_id
+         |)
+         |INSERT INTO openivm_delta_mv_r SELECT * FROM join_delta""".stripMargin
+
+    Seq(
+      "a single-quoted literal"    -> s"'$union' AS note",
+      "a doubled single quote"     -> s"'it''s $union' AS note",
+      "a backtick identifier"      -> s"p.name AS `a``$union`",
+      "a double-quoted identifier" -> ("p.name AS \"a\"\"" + union + "\""),
+      "a block comment"            -> s"/* $union */ p.name",
+      "a line comment"             -> s"-- $union\n  p.name"
+    ).foreach { case (shape, projection) =>
+      it(s"prunes the unchanged arm without rewriting $shape") {
+        System.setProperty("openivm.refresh.emptyDeltaSkip", "true")
+        val out =
+          try
+            SparkRefreshRewriter.pruneUnchangedDeltaUnionTerms(
+              program(projection),
+              Map("default.fact_sales" -> DeltaShape.InsertOnly, "default.dim_product" -> DeltaShape.Unchanged)
+            )
+          finally System.clearProperty("openivm.refresh.emptyDeltaSkip")
+        out should include(projection)
+        out should not include "JOIN memory.main.openivm_delta_dim_product"
+        out.replace(projection, "") should not include "UNION ALL"
+      }
+    }
+
+    it("drops the FK-redundant arm without rewriting a literal holding one") {
+      val note = "'(SELECT 1 FROM openivm_delta_fact_sales f JOIN openivm_delta_dim_product p " +
+        "ON f.product_id = p.product_id UNION ALL SELECT 2)' AS note"
+      val sql =
+        s"""WITH join_delta AS (
+           |  SELECT f.sale_id, $note, f.openivm_multiplicity
+           |  FROM memory.main.openivm_delta_fact_sales f
+           |  JOIN memory.main.dim_product p ON f.product_id = p.product_id
+           |  UNION ALL
+           |  SELECT f.sale_id, $note, -1 * f.openivm_multiplicity * p.openivm_multiplicity
+           |  FROM memory.main.openivm_delta_fact_sales f
+           |  JOIN memory.main.openivm_delta_dim_product p ON f.product_id = p.product_id
+           |)
+           |INSERT INTO openivm_delta_mv_r SELECT * FROM join_delta""".stripMargin
+      val out = SparkRefreshRewriter.pruneFkRedundantDeltaUnionTerms(
+        sql,
+        Map("default.fact_sales" -> DeltaShape.InsertOnly, "default.dim_product" -> DeltaShape.InsertOnly),
+        enabled = true,
+        Seq(ForeignKeyRelation("default.fact_sales", Seq("product_id"), "default.dim_product", Seq("product_id")))
+      )
+      out should include(note)
+      out should not include "-1 * f.openivm_multiplicity"
+    }
+  }
+
   describe("semi-join full_source pre-prune") {
     val joinDeltaInput =
       """UPDATE openivm_views SET refresh_in_progress = true WHERE view_name = 'mv_r';
@@ -499,6 +563,31 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
 
       disabled should not include "__openivm_full_source_pre"
       unchanged should not include "__openivm_full_source_pre"
+    }
+
+    it("derives semi-join keys from the join, not from equality text inside a literal") {
+      val stmt = SparkRefreshRewriter
+        .rewrite(
+          compiledSql = joinDeltaInput.replace(
+            "SELECT fs.sk_security_id, fs.amount, d.openivm_multiplicity",
+            "SELECT fs.sk_security_id, fs.amount, 'fs.amount = d.amount' AS note, d.openivm_multiplicity"
+          ),
+          mvName = mvName,
+          mvLocation = mvLocation,
+          viewLogicalName = viewLogicalName,
+          sourceTempViews = Map.empty,
+          viewDeltaPath = viewDeltaPath,
+          deltaShape = Map("default.dim_security" -> DeltaShape.InsertOnly),
+          semiJoinPruneEnabled = true
+        )
+        .statements
+        .head
+
+      stmt should include(
+        "__openivm_full_source_pre.sk_security_id IN (SELECT sk_security_id FROM `openivm_delta_dim_security`)"
+      )
+      stmt should not include "__openivm_full_source_pre.amount IN"
+      stmt should include("'fs.amount = d.amount' AS note")
     }
   }
 
@@ -1313,12 +1402,32 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
           rewritten.statements(3),
           mvName,
           Seq("name", "age"),
-          Some("v.`age` IN (30, 31)")
+          Some("v.`age` IN (30, 31)"),
+          caseInsensitiveResolution
         )
         .getOrElse(fail("generated bag program was not recognized"))
       fused should include(s"VERSION AS OF 42")
       fused should include("ON (v.`age` IN (30, 31)) AND n2.__openivm_net < 0")
       fused should include("WHEN NOT MATCHED AND NOT d.__openivm_apply_delete")
+    }
+
+    it("matches the bag program's columns to the target with Spark's resolver") {
+      val rewritten = SparkRefreshRewriter.rewrite(
+        compiledSql = currentSimpleProjectionInput,
+        mvName = mvName,
+        mvLocation = mvLocation,
+        viewLogicalName = viewLogicalName,
+        sourceTempViews = Map("users" -> "openivm_delta_users"),
+        viewDeltaPath = viewDeltaPath,
+        mvVersionBeforeRefresh = Some(42L)
+      )
+      def fuse(columns: Seq[String], resolver: Resolver) =
+        SparkRefreshRewriter
+          .fuseSimpleProjectionApply(rewritten.statements(2), rewritten.statements(3), mvName, columns, None, resolver)
+      val fused = fuse(Seq("NAME", "Age"), caseInsensitiveResolution).getOrElse(fail("case decided the match"))
+      fused should include("INSERT (`name`, `age`) VALUES (d.`name`, d.`age`)")
+      fuse(Seq("NAME", "Age"), caseSensitiveResolution) shouldBe None
+      fuse(Seq("age", "name"), caseInsensitiveResolution) shouldBe None
     }
 
     it("rejects an unmarked or changed apply program instead of guessing its semantics") {
@@ -1334,11 +1443,136 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       val delete = rewritten.statements(2)
       val insert = rewritten.statements(3)
       def fuse(d: String, i: String) =
-        SparkRefreshRewriter.fuseSimpleProjectionApply(d, i, mvName, Seq("name", "age"), None)
+        SparkRefreshRewriter.fuseSimpleProjectionApply(
+          d,
+          i,
+          mvName,
+          Seq("name", "age"),
+          None,
+          caseInsensitiveResolution
+        )
       fuse(SparkRefreshRewriter.stripExecutionMarker(delete), insert) shouldBe None
       fuse(delete.replace("WHEN MATCHED THEN DELETE", "WHEN MATCHED THEN UPDATE SET age = 0"), insert) shouldBe None
       fuse(delete, insert.replace("ON n2.__openivm_net < 0 AND ", "ON true AND ")) shouldBe None
       fuse(delete, "INSERT INTO `other` SELECT name, age FROM users") shouldBe None
+    }
+  }
+
+  describe("keyed replacement fusion") {
+    val path    = "file:/w/_ivm/views/mv_lj__ivm_data"
+    val targets = Seq("`mv_lj__ivm_data`", s"delta.`$path`")
+    val columns = Seq("id", "tag", "openivm_left_key")
+    val affected =
+      "WITH openivm_affected AS (\n  SELECT DISTINCT openivm_left_key FROM `global_temp`.`openivm_scratch_1`\n)"
+    val delete =
+      s"MERGE INTO `mv_lj__ivm_data` AS v\nUSING (\n$affected\nSELECT * FROM openivm_affected\n) AS d\n" +
+        "ON d.openivm_left_key  <=>  v.openivm_left_key\nWHEN MATCHED THEN DELETE"
+    val insert =
+      s"MERGE INTO delta.`$path` AS v\nUSING (\n$affected\n" +
+        "SELECT openivm_lj.`id`, openivm_lj.`tag`, openivm_lj.`openivm_left_key` FROM (\n" +
+        "SELECT s.id, l.tag\n  || '!' AS tag, s.owner AS openivm_left_key\n" +
+        "FROM `openivm_source_snapshot_src` s LEFT JOIN `openivm_source_snapshot_lkp` l ON s.owner = l.id) openivm_lj\n" +
+        "WHERE EXISTS (SELECT 1 FROM openivm_affected _d WHERE _d.openivm_left_key <=> openivm_lj.openivm_left_key)\n" +
+        ") AS d\nON false\nWHEN NOT MATCHED THEN INSERT (`id`, `tag`, `openivm_left_key`) " +
+        "VALUES (d.`id`, d.`tag`, d.`openivm_left_key`)"
+    def fuse(d: String, i: String, t: Seq[String] = targets, c: Seq[String] = columns) =
+      SparkRefreshRewriter.fuseKeyedReplacement(d, i, t, c, caseInsensitiveResolution)
+
+    it("publishes an outer-join key replacement as one MERGE whose insert rows never match") {
+      val fused = fuse(delete, insert).getOrElse(fail("the outer-join replacement was not fused"))
+      fused.sql should startWith("MERGE INTO `mv_lj__ivm_data` AS v\nUSING (\nSELECT __openivm_insert_rows.`id`")
+      fused.sql should include("ON d.__openivm_apply_delete AND (d.__openivm_delete_key_0  <=>  v.openivm_left_key)")
+      fused.sql should include("SELECT DISTINCT NULL, NULL, NULL, __openivm_delete_rows.openivm_left_key, true")
+      fused.sql should include("WHEN MATCHED AND d.__openivm_apply_delete THEN DELETE")
+      fused.sql should include("WHEN NOT MATCHED AND NOT d.__openivm_apply_delete THEN")
+      fused.sql should include("VALUES (d.`id`, d.`tag`, d.`openivm_left_key`)")
+      fused.sql should include("l.tag\n  || '!' AS tag")
+      fused.nullMarkers should endWith(") d WHERE d.openivm_left_key  <=>  NULL LIMIT 1")
+      new SparkSqlParser().parsePlan(fused.sql)
+      new SparkSqlParser().parsePlan(fused.source)
+      new SparkSqlParser().parsePlan(fused.nullMarkers)
+    }
+
+    it("fuses full outer keys, positional and listed INSERTs, and relation sources") {
+      val outer = delete.replace(
+        "ON d.openivm_left_key  <=>  v.openivm_left_key",
+        "ON d._k <=> v.openivm_left_key OR d._k <=> v.openivm_right_key"
+      )
+      val fullOuter = fuse(outer, insert).get
+      fullOuter.sql should include(
+        "ON d.__openivm_apply_delete AND " +
+          "(d.__openivm_delete_key_0 <=> v.openivm_left_key OR d.__openivm_delete_key_0 <=> v.openivm_right_key)"
+      )
+      fullOuter.nullMarkers should endWith("WHERE d._k <=> NULL OR d._k <=> NULL LIMIT 1")
+      val groupPath = "file:/w/_ivm/views/mv_g__ivm_data"
+      val group = fuse(
+        "MERGE INTO `mv_g__ivm_data` AS v\nUSING openivm_affected_mv_g AS d\nON d.g  <=>  v.g\nWHEN MATCHED THEN DELETE",
+        s"INSERT INTO delta.`$groupPath`\nSELECT * FROM (SELECT g, count(DISTINCT o) AS n FROM src GROUP BY g) t\n" +
+          "WHERE EXISTS (SELECT 1 FROM openivm_affected_mv_g AS a WHERE a.g <=> t.g)",
+        Seq("`mv_g__ivm_data`", s"delta.`$groupPath`"),
+        Seq("g", "n")
+      ).get
+      group.sql should include(") __openivm_insert_rows(__openivm_insert_0, __openivm_insert_1)")
+      group.sql should include("FROM (SELECT * FROM openivm_affected_mv_g) __openivm_delete_rows")
+      group.sql should include("INSERT (`g`, `n`) VALUES (d.__openivm_insert_0, d.__openivm_insert_1)")
+      val listed = fuse(
+        delete,
+        "INSERT INTO `mv_lj__ivm_data` (`id`, `openivm_left_key`) SELECT `id`, `openivm_left_key` " +
+          "FROM delta.`/vd` WHERE openivm_multiplicity > 0"
+      ).get
+      listed.sql should include("INSERT (`id`, `openivm_left_key`) VALUES (d.__openivm_insert_0, d.__openivm_insert_1)")
+      val relation = fuse(
+        delete,
+        s"MERGE INTO delta.`$path` AS v USING `probe_rows` AS d ON false " +
+          "WHEN NOT MATCHED THEN INSERT (`id`) VALUES (d.`id`)"
+      ).get
+      relation.sql should include("FROM (SELECT * FROM `probe_rows`) __openivm_insert_rows")
+      Seq(group, listed, relation).foreach(f => new SparkSqlParser().parsePlan(f.sql))
+    }
+
+    it("takes the markers from the deleted rows' keys when one row could match two of them") {
+      val outer = delete.replace(
+        "ON d.openivm_left_key  <=>  v.openivm_left_key",
+        "ON d._k <=> v.openivm_left_key OR d._k <=> v.`openivm_right_key`"
+      )
+      val pinned = s"delta.`$path` VERSION AS OF 7"
+      def rows(d: String) =
+        SparkRefreshRewriter.fuseKeyedReplacement(d, insert, targets, columns, caseInsensitiveResolution, Some(pinned))
+      val fused = rows(outer).get
+      fused.sql should include(
+        "SELECT DISTINCT NULL, NULL, NULL, v.openivm_left_key, v.`openivm_right_key`, true\n" +
+          s"FROM (SELECT openivm_left_key, `openivm_right_key` FROM $pinned) v LEFT SEMI JOIN (\n"
+      )
+      fused.sql should include(") d ON d._k <=> v.openivm_left_key OR d._k <=> v.`openivm_right_key`\n) AS d\n")
+      fused.sql should include(
+        "ON d.__openivm_apply_delete AND (v.openivm_left_key <=> d.__openivm_delete_key_0 AND " +
+          "v.`openivm_right_key` <=> d.__openivm_delete_key_1)"
+      )
+      fused.nullMarkers should endWith("WHERE v.openivm_left_key IS NULL AND v.`openivm_right_key` IS NULL LIMIT 1")
+      Seq(fused.sql, fused.source, fused.nullMarkers).foreach(new SparkSqlParser().parsePlan(_))
+      rows(delete).map(_.sql) shouldBe fuse(delete, insert).map(_.sql)
+    }
+
+    it("refuses a pair whose single MERGE could differ from the two statements") {
+      fuse(delete.replace("WHEN MATCHED THEN DELETE", "WHEN MATCHED THEN UPDATE SET *"), insert) shouldBe None
+      fuse(delete, insert.replace(s"delta.`$path`", "`other`")) shouldBe None
+      fuse(delete, insert.replace("ON false", "ON d.id = v.id")) shouldBe None
+      fuse(delete, insert.replace("VALUES (d.`id`", "VALUES (CAST(d.`id` AS INT)")) shouldBe None
+      val lookup = "FROM `openivm_source_snapshot_src` s LEFT JOIN `openivm_source_snapshot_lkp` l"
+      fuse(
+        delete,
+        insert.replace(lookup, "FROM `openivm_source_snapshot_src` s LEFT JOIN `mv_lj__ivm_data` l")
+      ) shouldBe
+        None
+      fuse(
+        delete,
+        insert.replace(lookup, s"FROM `openivm_source_snapshot_src` s LEFT JOIN delta.`$path` VERSION AS OF 3 l")
+      ) should not be None
+      fuse(
+        delete,
+        s"MERGE INTO delta.`$path` AS v USING rows AS d ON false " +
+          "WHEN NOT MATCHED THEN INSERT (`id`) VALUES (d.`__OPENIVM_DELETE_KEY_0`)"
+      ) shouldBe None
     }
   }
 
@@ -3634,6 +3868,12 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
   describe("equalityPredicates") {
     it("extracts dotted equality predicates with bare and backtick identifiers") {
       SparkRefreshRewriter.equalityPredicates("a.b = `c`.`d`") shouldBe Seq(("a", "b", "c", "`d`"))
+    }
+
+    it("matches only SQL code and keeps a quoted identifier whole") {
+      SparkRefreshRewriter.equalityPredicates(
+        "SELECT 'a.b = c.d', `x e.f = g.h`, /* i.j = k.l */ 1 FROM t JOIN u ON t.`m n` = `u`.k -- o.p = q.r"
+      ) shouldBe Seq(("t", "`m n`", "u", "k"))
     }
 
     it("does NOT hang on a long identifier before a dotted equality (ReDoS guard)") {

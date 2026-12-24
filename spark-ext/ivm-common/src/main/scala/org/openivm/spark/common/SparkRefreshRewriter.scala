@@ -5,7 +5,7 @@ import java.nio.charset.{CodingErrorAction, StandardCharsets}
 import java.security.MessageDigest
 
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.analysis.{UnresolvedAttribute, UnresolvedRelation}
+import org.apache.spark.sql.catalyst.analysis.{Resolver, UnresolvedAttribute, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.expressions.{And, Cast, EqualTo, Expression, RowOrdering}
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.Inner
@@ -341,23 +341,28 @@ object SparkRefreshRewriter {
       mvName: TableIdentifier,
       columns: Seq[String],
       targetPredicate: Option[String],
+      resolver: Resolver,
       floatingColumns: Set[String] = Set.empty
   ): Option[String] = {
-    if (!isSimpleProjectionDeleteMerge(deleteSql) || columns.exists(_.equalsIgnoreCase("__openivm_apply_delete")))
+    if (!isSimpleProjectionDeleteMerge(deleteSql) || columns.exists(resolver(_, "__openivm_apply_delete")))
       return None
-    val target = backtickMvName(mvName)
-    val cols   = columns.map(c => s"`${c.replace("`", "``")}`")
-    val sql    = stripExecutionMarker(deleteSql)
-    val header = s"MERGE INTO $target AS v\nUSING ("
-    if (!sql.startsWith(header)) return None
+    val target     = backtickMvName(mvName)
+    val sql        = stripExecutionMarker(deleteSql)
+    val header     = s"MERGE INTO $target AS v\nUSING ("
+    val insertHead = s"INSERT INTO $target\nSELECT "
+    val listEnd    = insertSql.indexOf('\n', insertHead.length)
+    if (!sql.startsWith(header) || !insertSql.startsWith(insertHead) || listEnd < 0) return None
+    // Keep the program's own spelling of each column. Spark's resolver, not the text,
+    // decides whether it names the target column at the same position.
+    val cols = splitTopLevelCsv(insertSql.substring(insertHead.length, listEnd))
+    if (cols.size != columns.size || cols.zip(columns).exists { case (c, t) => !resolver(stripBackticks(c), t) })
+      return None
     val open  = header.length - 1
     val close = findMatchingCloseParen(sql, open)
     if (close < 0) return None
     val expectedOn                  = bagRowEquality("v", "d", cols, signedZeroColumns(cols, floatingColumns))
     def words(text: String): String = text.trim.split("\\s+").mkString(" ")
     if (words(sql.substring(close + 1)) != words(s"AS d ON $expectedOn WHEN MATCHED THEN DELETE")) return None
-    val insertPrefix = s"INSERT INTO $target\nSELECT ${cols.mkString(", ")}\n"
-    if (!insertSql.startsWith(insertPrefix)) return None
     val query     = insertSql.substring(s"INSERT INTO $target\n".length)
     val countJoin = "ON n2.__openivm_net < 0 AND "
     if (!query.contains(countJoin)) return None
@@ -380,6 +385,272 @@ object SparkRefreshRewriter {
           |  INSERT (${cols.mkString(", ")}) VALUES (${cols.map(c => s"d.$c").mkString(", ")})""".stripMargin
     )
   }
+
+  /** One MERGE for a delete-only MERGE and the insert after it, the USING source it reads, and a query that
+    * returns a row when a delete marker satisfies the ON clause against a target row of NULLs.
+    */
+  private[spark] final case class KeyedReplacement(sql: String, source: String, nullMarkers: String)
+
+  private final case class MergeParts(
+      target: String,
+      targetAlias: String,
+      source: String,
+      sourceAlias: String,
+      condition: String,
+      clauses: String
+  )
+
+  /** `MERGE INTO <target> [AS] <alias> USING <source> [AS] <alias> ON <condition> <clauses>`. The source is
+    * returned as a relation usable after FROM.
+    */
+  private def mergeParts(sql: String): Option[MergeParts] = {
+    val head        = "(?is)^MERGE\\s+INTO\\s+".r.findPrefixMatchOf(sql).getOrElse(return None)
+    val targetEnd   = scanSqlTableRef(sql, head.end)
+    val targetAlias = "(?is)^\\s+(?:AS\\s+)?([A-Za-z_][A-Za-z0-9_]*)\\s+USING\\s+".r
+    val using       = targetAlias.findPrefixMatchOf(sql.substring(targetEnd)).getOrElse(return None)
+    val sourceStart = targetEnd + using.end
+    val sourceEnd =
+      if (sql.startsWith("(", sourceStart)) findMatchingCloseParen(sql, sourceStart) + 1
+      else scanSqlTableRef(sql, sourceStart)
+    if (sourceEnd <= sourceStart) return None
+    val sourceAlias = "(?is)^\\s+(?:AS\\s+)?([A-Za-z_][A-Za-z0-9_]*)\\s+ON\\s+".r
+    val on          = sourceAlias.findPrefixMatchOf(sql.substring(sourceEnd)).getOrElse(return None)
+    val conditionAt = sourceEnd + on.end
+    val when        = findTopLevelSqlKeyword(sql, conditionAt, sql.length, "WHEN").getOrElse(return None)
+    val aliases     = Seq(using.group(1), on.group(1))
+    if (aliases.exists(a => Seq("AS", "USING", "ON").exists(_.equalsIgnoreCase(a))) || aliases.distinct.size != 2)
+      return None
+    val source = sql.substring(sourceStart, sourceEnd)
+    Some(
+      MergeParts(
+        sql.substring(head.end, targetEnd),
+        aliases.head,
+        if (source.startsWith("(")) source else s"(SELECT * FROM $source)",
+        aliases(1),
+        sql.substring(conditionAt, when).trim,
+        sql.substring(when).trim.stripSuffix(";").trim
+      )
+    )
+  }
+
+  /** Fuse a delete-only MERGE and the insert that follows it on the same table into one MERGE.
+    *
+    * The insert reads source snapshots, staged changes or a pinned version of the
+    * target, never the target the delete changes. One MERGE over the pre-apply
+    * table therefore deletes and inserts exactly the rows the two statements would,
+    * in one commit, so no reader sees the table between them. Delete markers carry
+    * the columns the delete's ON clause reads, under fresh names; insert rows never
+    * match. Spark resolves every column reference, so spelling and case never
+    * decide a match. Returns None for any other pair, or when the insert reads the
+    * target without a pinned version.
+    *
+    * Each target row must match one delete marker at most. With the change data
+    * feed on, Delta accepts several matches for an unconditional delete and then
+    * drops duplicate deletes by row indexes that an inserted row can share with a
+    * copied one, losing one of them. Markers are distinct, so an ON clause that
+    * equates each marker key with a target column matches a row once. Any other
+    * clause, such as a FULL OUTER JOIN's two keys, takes its markers from the rows
+    * the delete removes: the distinct values of the target columns it reads, at
+    * `pinnedTarget`, the table's version before the MERGE. The delete clause is
+    * conditional, so Delta refuses, before writing, a MERGE that still matches a
+    * row twice, and the caller then runs the delete and the insert as two statements.
+    */
+  private[spark] def fuseKeyedReplacement(
+      deleteSql: String,
+      insertSql: String,
+      targets: Seq[String],
+      targetColumns: Seq[String],
+      resolver: Resolver,
+      pinnedTarget: Option[String] = None
+  ): Option[KeyedReplacement] = {
+    val delete = mergeParts(stripExecutionMarker(deleteSql)).getOrElse(return None)
+    if (!targets.contains(delete.target) || !delete.clauses.matches("(?is)WHEN\\s+MATCHED\\s+THEN\\s+DELETE"))
+      return None
+    val marker       = "__openivm_apply_delete"
+    val insertRows   = "__openivm_insert_rows"
+    val deleteRows   = "__openivm_delete_rows"
+    def key(i: Int)  = s"__openivm_delete_key_$i"
+    def slot(i: Int) = s"__openivm_insert_$i"
+    val reference    = java.util.regex.Pattern.quote(delete.sourceAlias)
+    val references = (
+      s"(?i)(?<![\\w$$.`])$reference\\s*\\.\\s*($SqlColumnIdentifier)|$SqlDelimitedIdentifier|'(?:''|[^'])*+'"
+    ).r
+    val keys = references
+      .findAllMatchIn(delete.condition)
+      .flatMap(m => Option(m.group(1)))
+      .foldLeft(Vector.empty[String]) { (found, column) =>
+        if (found.exists(k => resolver(stripBackticks(k), stripBackticks(column)))) found else found :+ column
+      }
+    if (keys.isEmpty) return None
+    def keyOf(column: String) = key(keys.indexWhere(k => resolver(stripBackticks(k), stripBackticks(column))))
+    val condition = references.replaceAllIn(
+      delete.condition,
+      m =>
+        java.util.regex.Matcher.quoteReplacement(
+          Option(m.group(1)).fold(m.matched)(column => s"${delete.sourceAlias}.${keyOf(column)}")
+        )
+    )
+
+    // Columns read from the insert rows, their FROM relation and its query text,
+    // the INSERT columns and VALUES, and the source names a generated name must not shadow.
+    val insert = stripExecutionMarker(insertSql).stripSuffix(";").trim
+    val (selected, insertFrom, insertQuery, insertColumns, values, sourceNames) = mergeParts(insert) match {
+      case Some(parts) =>
+        val clause = "(?is)^WHEN\\s+NOT\\s+MATCHED\\s+THEN\\s+INSERT\\s*\\(".r
+        if (
+          !targets.contains(parts.target) || !parts.condition.matches("(?is)FALSE|\\(\\s*FALSE\\s*\\)") ||
+          clause.findPrefixMatchOf(parts.clauses).isEmpty
+        ) return None
+        val columnsOpen  = parts.clauses.indexOf('(')
+        val columnsClose = findMatchingCloseParen(parts.clauses, columnsOpen)
+        if (columnsClose < 0) return None
+        val valuesHead =
+          "(?is)^\\s*VALUES\\s*\\(".r
+            .findPrefixMatchOf(parts.clauses.substring(columnsClose + 1))
+            .getOrElse(return None)
+        val valuesOpen  = columnsClose + valuesHead.end
+        val valuesClose = findMatchingCloseParen(parts.clauses, valuesOpen)
+        if (valuesClose != parts.clauses.length - 1) return None
+        val value =
+          s"(?is)^${java.util.regex.Pattern.quote(parts.sourceAlias)}\\s*\\.\\s*($SqlColumnIdentifier)$$".r
+        val read = splitTopLevelCsv(parts.clauses.substring(valuesOpen + 1, valuesClose)).map { v =>
+          value.findFirstMatchIn(v).map(_.group(1)).getOrElse(return None)
+        }
+        val distinct = read.foldLeft(Vector.empty[String]) { (found, column) =>
+          if (found.exists(c => resolver(stripBackticks(c), stripBackticks(column)))) found else found :+ column
+        }
+        (
+          distinct.map(c => s"$insertRows.$c"),
+          s"${parts.source} $insertRows",
+          parts.source,
+          splitTopLevelCsv(parts.clauses.substring(columnsOpen + 1, columnsClose)),
+          read.map(c => s"${delete.sourceAlias}.$c"),
+          distinct.map(stripBackticks)
+        )
+      case None =>
+        val head      = "(?is)^INSERT\\s+INTO\\s+".r.findPrefixMatchOf(insert).getOrElse(return None)
+        val targetEnd = scanSqlTableRef(insert, head.end)
+        if (!targets.contains(insert.substring(head.end, targetEnd))) return None
+        var queryAt = skipWhitespace(insert, targetEnd)
+        val query   = "(?is)^(?:SELECT|WITH|\\()".r
+        val listed =
+          if (insert.startsWith("(", queryAt) && query.findPrefixMatchOf(insert.substring(queryAt + 1).trim).isEmpty) {
+            val close = findMatchingCloseParen(insert, queryAt)
+            if (close < 0) return None
+            val columns = splitTopLevelCsv(insert.substring(queryAt + 1, close))
+            queryAt = skipWhitespace(insert, close + 1)
+            Some(columns)
+          } else None
+        val text = insert.substring(queryAt)
+        if (query.findPrefixMatchOf(text).isEmpty) return None
+        // An INSERT without a column list writes the target's columns by position.
+        val columns = listed.getOrElse(targetColumns.map(quoteColumnName))
+        if (columns.isEmpty) return None
+        val slots = columns.indices.map(slot)
+        (
+          slots.map(s => s"$insertRows.$s"),
+          s"($text) $insertRows(${slots.mkString(", ")})",
+          text,
+          columns,
+          slots.map(s => s"${delete.sourceAlias}.$s"),
+          Seq.empty[String]
+        )
+    }
+    // A read of the target's current state would see the delete in one plan and not in the other.
+    val readsTarget = targets.exists { target =>
+      val pinned = "(?!\\s+(?:VERSION|TIMESTAMP)\\s+AS\\s+OF\\b)"
+      s"(?is)(?<![\\w$$.`])${java.util.regex.Pattern.quote(target)}(?![\\w$$`])$pinned".r
+        .findFirstIn(insertQuery)
+        .nonEmpty
+    }
+    if (readsTarget) return None
+    val d = delete.sourceAlias
+    val v = delete.targetAlias
+    val targetReferences = (
+      s"(?i)((?<![\\w$$.`])${java.util.regex.Pattern.quote(v)}\\s*\\.\\s*($SqlColumnIdentifier))|" +
+        s"$SqlDelimitedIdentifier|'(?:''|[^'])*+'"
+    ).r
+    val nullTarget = targetReferences.replaceAllIn(
+      delete.condition,
+      m => java.util.regex.Matcher.quoteReplacement(if (m.group(1) == null) m.matched else "NULL")
+    )
+    if (nullTarget == delete.condition) return None
+    val stored = targetReferences
+      .findAllMatchIn(delete.condition)
+      .flatMap(m => Option(m.group(2)))
+      .foldLeft(Vector.empty[String]) { (found, column) =>
+        if (found.exists(c => resolver(stripBackticks(c), stripBackticks(column)))) found else found :+ column
+      }
+    val equality = {
+      val (s, t) = (java.util.regex.Pattern.quote(d), java.util.regex.Pattern.quote(v))
+      val column = s"$t\\s*\\.\\s*$SqlColumnIdentifier"
+      (s"(?is)^\\(*\\s*(?:$s\\s*\\.\\s*($SqlColumnIdentifier)\\s*(?:<=>|=)\\s*$column|" +
+        s"$column\\s*(?:<=>|=)\\s*$s\\s*\\.\\s*($SqlColumnIdentifier))\\s*\\)*$$").r
+    }
+    val conjuncts = topLevelConjuncts(delete.condition)
+    val pinned = conjuncts.flatMap(c => equality.findFirstMatchIn(c).map(m => Option(m.group(1)).getOrElse(m.group(2))))
+    val keyed = pinned.size == conjuncts.size &&
+      keys.forall(k => pinned.exists(p => resolver(stripBackticks(p), stripBackticks(k))))
+    val fromRows   = pinnedTarget.filterNot(_ => keyed)
+    val markerKeys = fromRows.fold(keys.size)(_ => stored.size)
+    val generated  = Seq(marker) ++ (0 until markerKeys).map(key)
+    if (sourceNames.exists(c => generated.exists(resolver(c, _)))) return None
+    val (markers, on, nullMarkers) = fromRows match {
+      case Some(table) =>
+        val rows =
+          s"(SELECT ${stored.mkString(", ")} FROM $table) $v LEFT SEMI JOIN ${delete.source} $d ON ${delete.condition}"
+        (
+          s"SELECT DISTINCT ${(selected.map(_ => "NULL") ++ stored.map(c => s"$v.$c")).mkString(", ")}, true\nFROM $rows",
+          stored.indices.map(i => s"$v.${stored(i)} <=> $d.${key(i)}").mkString(" AND "),
+          s"SELECT 1 FROM $rows WHERE ${stored.map(c => s"$v.$c IS NULL").mkString(" AND ")} LIMIT 1"
+        )
+      case None =>
+        (
+          s"SELECT DISTINCT ${(selected.map(_ => "NULL") ++ keys.map(k => s"$deleteRows.$k")).mkString(", ")}, true\n" +
+            s"FROM ${delete.source} $deleteRows",
+          condition,
+          s"SELECT 1 FROM ${delete.source} $d WHERE $nullTarget LIMIT 1"
+        )
+    }
+    // Program text is joined, never margin-stripped: a body line may begin with `||`.
+    val source = Seq(
+      s"SELECT ${(selected ++ (0 until markerKeys).map(i => s"NULL AS ${key(i)}")).mkString(", ")}, false AS $marker",
+      s"FROM $insertFrom",
+      "UNION ALL",
+      markers
+    ).mkString("\n")
+    val sql = Seq(
+      s"MERGE INTO ${delete.target} AS $v",
+      "USING (",
+      source,
+      s") AS $d",
+      s"ON $d.$marker AND ($on)",
+      s"WHEN MATCHED AND $d.$marker THEN DELETE",
+      s"WHEN NOT MATCHED AND NOT $d.$marker THEN",
+      s"  INSERT (${insertColumns.mkString(", ")}) VALUES (${values.mkString(", ")})"
+    ).mkString("\n")
+    Some(KeyedReplacement(sql, source, nullMarkers))
+  }
+
+  private def topLevelConjuncts(condition: String): Seq[String] = {
+    val parts = Vector.newBuilder[String]
+    var from  = 0
+    var at    = findTopLevelSqlKeyword(condition, from, condition.length, "AND")
+    while (at.isDefined) {
+      parts += condition.substring(from, at.get).trim
+      from = at.get + 3
+      at = findTopLevelSqlKeyword(condition, from, condition.length, "AND")
+    }
+    (parts += condition.substring(from).trim).result()
+  }
+
+  /** Delta refused a MERGE because a target row matched more than one source row, which it checks before writing. */
+  private[spark] def refusedMultipleMatch(error: Throwable): Boolean =
+    Iterator
+      .iterate(error)(_.getCause)
+      .takeWhile(_ != null)
+      .take(32)
+      .exists(e => Option(e.getMessage).exists(_.contains("DELTA_MULTIPLE_SOURCE_ROW_MATCHING_TARGET_ROW_IN_MERGE")))
 
   private[spark] val RunningWindowFallbackMarker = "/*OPENIVM_RUNNING_WINDOW_FALLBACK*/"
   private[spark] val RunningWindowSuffixMarker   = "/*OPENIVM_RUNNING_WINDOW_SUFFIX*/"
@@ -662,10 +933,16 @@ object SparkRefreshRewriter {
   private[spark] final case class AtomicGroupApply(
       sql: String,
       recompute: String,
-      keys: Seq[String]
+      keys: Seq[String],
+      // The distinct affected keys the MERGE reads.
+      affected: String
   )
 
-  /** Match the native min/max group's delete and upsert on the same affected key set. */
+  /** Match the native recompute program's keyed delete of the view delta's distinct keys and its upsert from
+    * `openivm_recompute_<v>`, scoped by the same keys. The MERGE that replaces both deletes the groups the recompute
+    * lacks, updates the ones it keeps in place and inserts its new ones. The caller proves the recomputed rows unique
+    * on the keys and that they do not read the target.
+    */
   private[spark] def atomicGroupApply(
       recompute: String,
       delete: String,
@@ -725,7 +1002,7 @@ object SparkRefreshRewriter {
                  |WHEN MATCHED THEN UPDATE SET $updates
                  |WHEN NOT MATCHED AND d.$marker IS NOT NULL THEN INSERT (${columns.mkString(", ")}) VALUES ($values)
                  |""".stripMargin
-    Some(AtomicGroupApply(sql, name, keys))
+    Some(AtomicGroupApply(sql, name, keys, affected))
   }
 
   /** Recognize the native three-statement left-join replacement program. */
@@ -2583,13 +2860,8 @@ object SparkRefreshRewriter {
     val byAlias = relations
       .groupBy(r => stripBackticks(r.alias))
 
-    DottedEqualityRe
-      .findAllMatchIn(sql)
-      .flatMap { m =>
-        val lhsAlias = stripBackticks(m.group(1))
-        val lhsCol   = m.group(2)
-        val rhsAlias = stripBackticks(m.group(3))
-        val rhsCol   = m.group(4)
+    equalityPredicates(sql)
+      .flatMap { case (lhsAlias, lhsCol, rhsAlias, rhsCol) =>
         for {
           lhsRefs <- byAlias.get(lhsAlias).toSeq
           rhsRefs <- byAlias.get(rhsAlias).toSeq
@@ -2717,10 +2989,12 @@ object SparkRefreshRewriter {
     ("(?is)(?<![\\w`])(" + SqlIdentToken + ")\\s*+\\.\\s*+(" + SqlIdentToken + ")\\s*+=\\s*+(" +
       SqlIdentToken + ")\\s*+\\.\\s*+(" + SqlIdentToken + ")").r
 
+  /** Dotted equalities in the SQL code of `sql` (see [[sqlCodeMask]]), each name as written in `sql`. */
   private[common] def equalityPredicates(sql: String): Seq[(String, String, String, String)] = {
+    def written(m: scala.util.matching.Regex.Match, group: Int) = sql.substring(m.start(group), m.end(group))
     DottedEqualityRe
-      .findAllMatchIn(sql)
-      .map(m => (stripBackticks(m.group(1)), m.group(2), stripBackticks(m.group(3)), m.group(4)))
+      .findAllMatchIn(sqlCodeMask(sql))
+      .map(m => (stripBackticks(written(m, 1)), written(m, 2), stripBackticks(written(m, 3)), written(m, 4)))
       .toVector
   }
 
@@ -2827,73 +3101,80 @@ object SparkRefreshRewriter {
     }
   }
 
-  private def referencesAnyUnchangedDelta(sql: String, unchangedShortNames: Set[String]): Boolean =
+  private def referencesAnyUnchangedDelta(sql: String, unchangedShortNames: Set[String]): Boolean = {
+    val code = sqlCodeMask(sql)
     unchangedShortNames.exists { short =>
       val ref = ("(?i)(?:\\b|`)openivm_delta_" + java.util.regex.Pattern.quote(short) + "(?:\\b|`)").r
-      ref.findFirstIn(sql).isDefined
+      ref.findFirstIn(code).isDefined
     }
+  }
 
+  // Literals, quoted identifiers and comments are copied byte for byte; only the SQL around them is rewritten.
   private def rewriteParenthesizedSql(sql: String)(rewrite: String => String): String = {
     val out = new StringBuilder(sql.length)
     var i   = 0
     while (i < sql.length) {
-      sql.charAt(i) match {
-        case '\'' =>
-          val end = copySingleQuoted(sql, i, out)
-          i = end
-        case '"' =>
-          val end = copyDelimited(sql, i, '"', out)
-          i = end
-        case '`' =>
-          val end = copyDelimited(sql, i, '`', out)
-          i = end
-        case '(' =>
-          val close = findMatchingCloseParen(sql, i)
-          if (close > i) {
-            out.append('(')
-            out.append(rewrite(sql.substring(i + 1, close)))
-            out.append(')')
-            i = close + 1
-          } else {
-            out.append(sql.charAt(i))
-            i += 1
-          }
-        case c =>
-          out.append(c)
+      val opaqueEnd = opaqueSqlTokenEnd(sql, i)
+      if (opaqueEnd > i) {
+        out.append(sql.substring(i, opaqueEnd))
+        i = opaqueEnd
+      } else if (sql.charAt(i) == '(') {
+        val close = findMatchingCloseParen(sql, i)
+        if (close > i) {
+          out.append('(')
+          out.append(rewrite(sql.substring(i + 1, close)))
+          out.append(')')
+          i = close + 1
+        } else {
+          out.append('(')
           i += 1
+        }
+      } else {
+        out.append(sql.charAt(i))
+        i += 1
       }
     }
     out.toString
   }
 
-  private def copySingleQuoted(sql: String, start: Int, out: StringBuilder): Int = {
-    var i    = start
-    var done = false
-    while (i < sql.length && !done) {
-      out.append(sql.charAt(i))
-      if (sql.charAt(i) == '\'' && i + 1 < sql.length && sql.charAt(i + 1) == '\'') {
-        out.append(sql.charAt(i + 1))
-        i += 2
-      } else if (sql.charAt(i) == '\'') {
-        i += 1
-        done = true
-      } else i += 1
+  /** End of the string literal, quoted identifier or comment starting at `i`, or -1. Tokenizes like [[scanSql]]. */
+  private def opaqueSqlTokenEnd(sql: String, i: Int): Int =
+    sql.charAt(i) match {
+      case quote @ ('\'' | '"' | '`')                            => skipDelimited(sql, i, quote)
+      case '-' if i + 1 < sql.length && sql.charAt(i + 1) == '-' => consumeSqlLineComment(sql, i)
+      case '/' if i + 1 < sql.length && sql.charAt(i + 1) == '*' => consumeSqlBlockComment(sql, i)
+      case _                                                     => -1
     }
-    i
+
+  /** `sql` at the same length with only its SQL code left to match. String-literal contents and comments become
+    * spaces. A quoted identifier that is not a plain word keeps its quotes around underscores, so a pattern can match
+    * it only whole. Read matched names back from `sql` at the same offsets.
+    */
+  private def sqlCodeMask(sql: String): String = {
+    val code = sql.toCharArray
+    var i    = 0
+    while (i < sql.length) {
+      val end = opaqueSqlTokenEnd(sql, i)
+      if (end < 0) i += 1
+      else {
+        val close = if (end - 1 > i && sql.charAt(end - 1) == sql.charAt(i)) end - 1 else end
+        sql.charAt(i) match {
+          case '\''                                         => java.util.Arrays.fill(code, i + 1, close, ' ')
+          case '"' | '`' if !isPlainWord(sql, i + 1, close) => java.util.Arrays.fill(code, i + 1, close, '_')
+          case '"' | '`'                                    =>
+          case _                                            => java.util.Arrays.fill(code, i, end, ' ')
+        }
+        i = end
+      }
+    }
+    new String(code)
   }
 
-  private def copyDelimited(sql: String, start: Int, delimiter: Char, out: StringBuilder): Int = {
-    var i    = start
-    var done = false
-    while (i < sql.length && !done) {
-      out.append(sql.charAt(i))
-      if (sql.charAt(i) == delimiter) {
-        i += 1
-        done = true
-      } else i += 1
+  private def isPlainWord(sql: String, from: Int, until: Int): Boolean =
+    from < until && (from until until).forall { i =>
+      val c = sql.charAt(i)
+      c < 128 && (Character.isLetterOrDigit(c) || c == '_')
     }
-    i
-  }
 
   private def splitTopLevelUnionAll(sql: String): Seq[String] = {
     val parts = scala.collection.mutable.ArrayBuffer.empty[String]
@@ -2901,22 +3182,22 @@ object SparkRefreshRewriter {
     var i     = 0
     var depth = 0
     while (i < sql.length) {
-      sql.charAt(i) match {
-        case '\'' => i = skipSingleQuoted(sql, i)
-        case '"'  => i = skipDelimited(sql, i, '"')
-        case '`'  => i = skipDelimited(sql, i, '`')
-        case '(' =>
-          depth += 1
-          i += 1
-        case ')' =>
-          depth = math.max(0, depth - 1)
-          i += 1
-        case _ if depth == 0 && startsWithUnionAll(sql, i) =>
-          parts += sql.substring(start, i).trim
-          i = unionAllEnd(sql, i)
-          start = i
-        case _ => i += 1
-      }
+      val opaqueEnd = opaqueSqlTokenEnd(sql, i)
+      if (opaqueEnd > i) i = opaqueEnd
+      else
+        sql.charAt(i) match {
+          case '(' =>
+            depth += 1
+            i += 1
+          case ')' =>
+            depth = math.max(0, depth - 1)
+            i += 1
+          case _ if depth == 0 && startsWithUnionAll(sql, i) =>
+            parts += sql.substring(start, i).trim
+            i = unionAllEnd(sql, i)
+            start = i
+          case _ => i += 1
+        }
     }
     if (parts.nonEmpty) {
       parts += sql.substring(start).trim

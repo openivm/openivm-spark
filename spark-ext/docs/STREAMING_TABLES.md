@@ -945,8 +945,10 @@ data changes and `VACUUM`, does not stop the stream.
 Before restarting an exclusively owned, stateless Delta streaming table, OpenIVM
 checks the last fully committed batch. If only its discarded restart replay start
 has expired from the source Delta log, it appends an identical offset and commit
-pair using Spark's checkpoint logs. Spark then replays an empty range; target
-rows and source positions are unchanged. Normal incremental ingestion resumes.
+pair using Spark's checkpoint logs. A first batch has no start offset: Spark
+replays it from the source version just before its end offset, so that version
+is its replay start. Spark then replays an empty range; target rows and source
+positions are unchanged. Normal incremental ingestion resumes.
 This does not extend source retention or recover unread data. A successful repair
 logs a WARN and emits the `streaming_committed_replay_repaired` insight event
 with the committed/replay batch IDs and per-source version ranges.
@@ -964,14 +966,18 @@ Delta commit or sink receipt; the copy alone never proves that write.
 The repair checks each checkpoint position against the corresponding Delta
 source in analyzed plan order, before CTE inlining. A `UNION ALL` that reads
 the same streaming DataFrame twice keeps both positions, and references to
-one CTE share the positions of its definition. The repair requires both
-adjacent offset records,
+one CTE share the positions of its definition. The repair requires the
+previous batch's offset record unless the batch is the first,
 a matching latest commit, no initial-snapshot offsets, an explicitly
 stateless plan, and no `state/` checkpoint directory. CTEs are inlined for the
 eligibility check so filtered/projection `UNION ALL` branches are recognized;
 aggregates and other unsupported operators inside CTEs remain ineligible.
 Other checkpoints are left to Spark. An expired committed **end** offset fails
-closed with a full-refresh rebuild message. The lifecycle lock serializes repairs
+closed before the query starts, with a full-refresh rebuild message, because the
+next batch would need source versions that cleanup removed. This includes a
+first batch, where Spark itself would fail replaying the expired snapshot. To
+rebuild an unchanged definition, run `DROP STREAMING TABLE` and then `CREATE` it
+again. The lifecycle lock serializes repairs
 with OpenIVM starts/stops; external
 writers must never share the checkpoint. Setting the flag to `false` skips only
 the repair, not the checkpoint and Delta transaction check.

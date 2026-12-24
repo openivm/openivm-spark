@@ -304,6 +304,31 @@ class StreamingCommittedReplayRepairSpec extends AnyFunSpec with StreamingSqlTes
       assertBagEqual(target, expected(1, Seq(1, 2)))
     }
 
+    it("recovers a checkpoint whose only committed batch read the whole initial snapshot") {
+      val (declaration, checkpoint) = singleBatch("strreplay_first_source", "strreplay_first_target")
+      insertRows("strreplay_first_source", "(3)")
+      expireBefore("strreplay_first_source", 3L)
+      createStreamingSqlToCompletion(declaration).inputRows shouldBe 1L
+      checkpointText(checkpoint, "offsets/1") shouldBe checkpointText(checkpoint, "offsets/0")
+      checkpointText(checkpoint, "commits/1") shouldBe checkpointText(checkpoint, "commits/0")
+      assertFramesBagEqual(spark.table("strreplay_first_target"), spark.table("strreplay_first_source"))
+      insertRows("strreplay_first_source", "(4)")
+      createStreamingSqlToCompletion(declaration).inputRows shouldBe 1L
+      assertFramesBagEqual(spark.table("strreplay_first_target"), spark.table("strreplay_first_source"))
+    }
+
+    it("fails closed when the END offset of a single initial-snapshot batch has also expired") {
+      val (declaration, checkpoint) = singleBatch("strreplay_first_lost_source", "strreplay_first_lost_target")
+      insertRows("strreplay_first_lost_source", "(3)")
+      insertRows("strreplay_first_lost_source", "(4)")
+      expireBefore("strreplay_first_lost_source", 4L)
+      val error = intercept[Exception] { createStreamingSql(declaration) }
+      error.getMessage should include("committed END offset")
+      error.getMessage should include("full refresh")
+      checkpointHas(checkpoint, "offsets/1") shouldBe false
+      assertBagEqual("strreplay_first_lost_target", expected(1, Seq(1, 2)))
+    }
+
     it("does not modify a checkpoint for an aggregate even before a state directory exists") {
       assertNotRepaired("aggregate", stateful = true)
     }
@@ -352,6 +377,21 @@ class StreamingCommittedReplayRepairSpec extends AnyFunSpec with StreamingSqlTes
     checkpoint
   }
 
+  /** A source with two data commits whose whole initial snapshot is the stream's only committed batch. */
+  private def singleBatch(source: String, target: String): (String, String) = {
+    createDeltaSource(source, "id INT")
+    insertRows(source, "(1)")
+    insertRows(source, "(2)")
+    val declaration =
+      s"CREATE STREAMING TABLE ${quoteIdentifier(target)} OPTIONS ('trigger' = 'availableNow') " +
+        s"AS SELECT id FROM STREAM ${quoteIdentifier(source)}"
+    val checkpoint = createStreamingSqlToCompletion(declaration).status.checkpointLocation
+    checkpointHas(checkpoint, "commits/0") shouldBe true
+    checkpointHas(checkpoint, "offsets/1") shouldBe false
+    checkpointText(checkpoint, "offsets/0") should include("\"isStartingVersion\":false")
+    (declaration, checkpoint)
+  }
+
   private def expireBefore(source: String, version: Long): Unit = {
     val log      = DeltaTableVersion.deltaLogOption(spark, source).get
     val snapshot = log.update()
@@ -396,6 +436,11 @@ class StreamingCommittedReplayRepairSpec extends AnyFunSpec with StreamingSqlTes
     StreamingCommittedReplayRepair.beforeStart(spark, frame, resolved)
     fs.exists(new Path(checkpoint, s"offsets/${batch.batchId + 1L}")) shouldBe false
     fs.exists(new Path(checkpoint, s"commits/${batch.batchId + 1L}")) shouldBe false
+  }
+
+  private def checkpointHas(checkpoint: String, relative: String): Boolean = {
+    val path = new Path(checkpoint, relative)
+    path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path)
   }
 
   private def checkpointText(checkpoint: String, relative: String): String = {

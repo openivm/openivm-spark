@@ -2,6 +2,7 @@ package org.openivm.spark.streaming
 
 import org.apache.hadoop.fs.{FileUtil, Path}
 import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.streaming.Trigger
 import org.scalatest.funspec.AnyFunSpec
@@ -57,7 +58,7 @@ class StreamingCheckpointParitySpec extends AnyFunSpec with StreamingCheckpointP
       assertFramesBagEqual(spark.table(fixture.directTarget), spark.table(fixture.managedTarget))
     }
 
-    it("matches direct Spark failure without mutating managed state when required history is truncated") {
+    it("fails closed where direct Spark fails, without mutating managed state, when required history is truncated") {
       val fixture = createParityFixture("truncated")
 
       val directInitial  = runDirect(fixture)
@@ -83,6 +84,7 @@ class StreamingCheckpointParitySpec extends AnyFunSpec with StreamingCheckpointP
       )
       val managedTargetVersion = deltaTableVersion(fixture.managedTarget)
       val managedArchives      = archivedCheckpoints(managedTarget)
+      val managedCatalog       = catalogEntry(fixture.managedTarget)
       StreamingTableMetadata.pendingResetIntent(spark, managedTarget) shouldBe None
 
       advanceSource(fixture.directSource)
@@ -99,15 +101,14 @@ class StreamingCheckpointParitySpec extends AnyFunSpec with StreamingCheckpointP
       spark.table(fixture.directSource).count() shouldBe 4L
       spark.table(fixture.managedSource).count() shouldBe 4L
 
-      val directFailure  = runDirect(fixture)
-      val managedFailure = runManaged(fixture)
+      val directFailure = runDirect(fixture)
       directFailure.exception should not be empty
-      managedFailure.exception should not be empty
-      val directDeltaErrors  = deltaErrorClasses(directFailure)
-      val managedDeltaErrors = deltaErrorClasses(managedFailure)
-      directDeltaErrors should not be empty
-      managedDeltaErrors shouldBe directDeltaErrors
-      directDeltaErrors.exists(isTruncatedHistoryError) shouldBe true
+      deltaErrorClasses(directFailure).exists(isTruncatedHistoryError) shouldBe true
+      // The next batch needs source versions that cleanup removed. As for any committed batch whose END offset
+      // expired, OpenIVM refuses before starting the query and names the rebuild.
+      val managedFailure = intercept[AnalysisException](runManaged(fixture))
+      managedFailure.getMessage should include("committed END offset is outside Delta log retention")
+      managedFailure.getMessage should include("full refresh")
 
       checkpointSnapshot(fixture.directCheckpoint) shouldBe directCheckpointBefore
       checkpointSnapshot(managedInitial.status.checkpointLocation) shouldBe managedCheckpointBefore
@@ -124,6 +125,11 @@ class StreamingCheckpointParitySpec extends AnyFunSpec with StreamingCheckpointP
       archivedCheckpoints(managedTargetAfter) shouldBe managedArchives
       StreamingTableMetadata.pendingResetIntent(spark, managedTargetAfter) shouldBe None
       spark.catalog.tableExists(fixture.managedTarget) shouldBe true
+      catalogEntry(fixture.managedTarget) shouldBe managedCatalog
+
+      spark.sql(s"DROP STREAMING TABLE ${quoteIdentifier(fixture.managedTarget)}").collect()
+      assertSucceeded(runManaged(fixture))
+      assertFramesBagEqual(spark.table(fixture.managedTarget), spark.table(fixture.managedSource))
     }
   }
 
@@ -310,6 +316,11 @@ class StreamingCheckpointParitySpec extends AnyFunSpec with StreamingCheckpointP
 
   private def assertSucceeded(run: SqlCompletedRun): Unit =
     run.exception shouldBe None
+
+  private def catalogEntry(table: String) = {
+    val entry = spark.sessionState.catalog.getTableMetadata(TableIdentifier(table))
+    (entry.tableType, entry.provider, entry.storage.locationUri, entry.schema, entry.properties)
+  }
 
   private def requiredHistoricalSnapshot(snapshot: StreamingCheckpointSnapshot): Long = {
     snapshot.semantics.sourceOffsets should have size 1

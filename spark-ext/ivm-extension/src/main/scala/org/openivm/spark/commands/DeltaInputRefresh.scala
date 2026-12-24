@@ -789,6 +789,7 @@ private[commands] object DeltaInputRefresh {
           rows.write
             .format("delta")
             .mode("overwrite")
+            .option("replaceWhere", "true")
             .option("partitionOverwriteMode", "static")
             .option("userMetadata", DeltaCommitClassifier.FullRecomputeCdfCommit)
             .save(meta.location)

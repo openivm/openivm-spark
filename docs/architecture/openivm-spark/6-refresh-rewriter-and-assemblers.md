@@ -466,6 +466,34 @@ assembler preserves semantics by converting those deletes into `MERGE ... WHEN M
 For OR-joined window partition predicates, it emits one merge per top-level
 `IN (SELECT ...)` clause.
 
+A projection refresh never publishes such a delete on its own. Refresh runs a
+delete-only merge and the insert into the same table that follows it as one
+`MERGE` over the pre-apply table, so readers see the view before or after the
+refresh, never between (#331). The bag program uses
+`SparkRefreshRewriter.fuseSimpleProjectionApply`. Every other pair, including
+the outer-join key replacement, uses `SparkRefreshRewriter.fuseKeyedReplacement`.
+Delete markers carry the keys the delete's `ON` clause reads, and insert rows
+never match. A pair whose insert reads the live target keeps both statements;
+one that reads it only at a pinned version still fuses, as the snapshot program
+of a `FULL OUTER JOIN` of a view with a table does.
+Each stored row matches one marker at most: with the change data feed on, Delta
+accepts several matches for an unconditional delete and drops duplicate deletes
+by row indexes that an inserted row can share with a copied one. The markers are
+distinct, so an `ON` clause that equates each key with a column matches a row
+once. Any other clause, such as a `FULL OUTER JOIN`'s two keys, takes its
+markers from the stored rows the delete removes, read at the table's version
+before the refresh. The delete clause is conditional, so Delta refuses, before
+writing, a `MERGE` that still matches a row twice, and that refresh runs its
+delete and its insert as two statements.
+
+An `AGGREGATE_GROUP` or `AGGREGATE_HAVING` refresh that recomputes its affected
+groups publishes one `MERGE` as well (#331). The recompute program's delete and
+upsert become `SparkRefreshRewriter.atomicGroupApply`, which updates kept groups
+in place once Spark proves the recomputed rows unique on the group keys. The
+snapshot program a consumed aggregate compiles to, a delete-only merge and an
+insert from `openivm_new_<view>`, uses `fuseKeyedReplacement`. Refresh chooses
+these refresh types; neither helper reads them.
+
 ### 9.5 InsertAssembler
 
 **Source locations**
