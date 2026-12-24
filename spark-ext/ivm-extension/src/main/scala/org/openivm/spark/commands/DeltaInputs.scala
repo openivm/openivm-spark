@@ -781,6 +781,11 @@ private[commands] object DeltaInputs {
     accepted.get
   }
 
+  // The table ID of each input in a recorded cut. A whole-table replacement since then gives an input another one,
+  // which only the input's history can prove.
+  private def recordedIds(nodes: Seq[JsonNode]): Map[String, String] =
+    nodes.map(n => n.get("name").asText() -> n.path("table_id").asText()).toMap
+
   private def vector(
       spark: SparkSession,
       view: String,
@@ -902,15 +907,23 @@ private[commands] object DeltaInputs {
       rules: Map[String, Rule]
   ): Unit =
     state.get("sources").elements().asScala.foreach { entry =>
-      val start = entry.path("version").asLong(-1L)
-      val name  = entry.path("name").asText()
-      cut.sources.find(s => s.name == name && start >= 0L && start < s.version).foreach { s =>
+      val start    = entry.path("version").asLong(-1L)
+      val name     = entry.path("name").asText()
+      val recorded = entry.path("table_id").asText()
+      cut.sources.find(s => s.name == name && start >= 0L && start <= s.version).foreach { s =>
+        val log = cut.verifiedLog(spark, s)
+        // A table dropped and created again has the version the view last read under another table ID.
+        if (recorded != s.tableId)
+          scala.util.Try(log.getSnapshotAt(start).metadata.id).toOption.filter(_ != recorded).foreach { found =>
+            throw new DeltaSourceChanges.RecreatedTable(s.dataPath, start, recorded, found)
+          }
         val read = rules.get(name).flatMap(_.read)
-        scala.util
-          .Try(DeltaSourceChanges.requireReadContract(cut.verifiedLog(spark, s), start, s.version, read)) match {
-          case scala.util.Failure(change: DeltaSourceChanges.ReadContractChange) => throw change
-          case _                                                                 => ()
-        }
+        if (start < s.version)
+          scala.util.Try(DeltaSourceChanges.requireReadContract(log, start, s.version, read)) match {
+            case scala.util.Failure(change: DeltaSourceChanges.ReadContractChange)        => throw change
+            case scala.util.Failure(replaced: DeltaSourceChanges.IncompatibleReplacement) => throw replaced
+            case _                                                                        => ()
+          }
       }
     }
 
@@ -955,7 +968,7 @@ private[commands] object DeltaInputs {
       require(version >= 0 && version <= source.version, "Captured source version is no longer available")
       CdfChangeBatch(source.name, version, source.version)
     }
-    val cut    = captured.before(intervals)
+    val cut    = captured.before(intervals).withTableIds(recordedIds(entries))
     val points = vector(spark, view, query, cut, entries, winner, provenExact, read)
     require(state.get("definition").asText() == digest, "Recovered Delta input definition changed")
     () =>
@@ -1191,16 +1204,23 @@ private[commands] object DeltaInputs {
     val entries  = state.get("sources").elements().asScala.toVector
     val versions = meta.changeWatermarks.collect { case (s, ChangeWatermark.DeltaVersion(v)) => s -> v }
     require(versions.keySet == captured.versions.keySet, "Missing Delta input baseline")
+    val ids = recordedIds(entries)
     val intervals = captured.sources.flatMap { source =>
-      val start = versions(source.name)
+      val start    = versions(source.name)
+      val recorded = ids.getOrElse(source.name, source.tableId)
       require(
         source.tracked && start <= source.version &&
-          CdfCreateSnapshots.trackedAtCreate(meta.properties, source.name, source.dataPath, source.tableId, start),
+          CdfCreateSnapshots.trackedAtCreate(meta.properties, source.name, source.dataPath, recorded, start),
         s"Delta input ${source.name} changed identity or moved backwards"
       )
-      if (start == source.version) None else Some(CdfChangeBatch(source.name, start, source.version))
+      if (start < source.version) Some(CdfChangeBatch(source.name, start, source.version))
+      // Only a commit after the version the view last read can replace the table it read.
+      else if (recorded == source.tableId) None
+      else
+        throw new DeltaSourceChanges.RecreatedTable(source.dataPath, start, recorded, source.tableId)
+          .named(view, source.name)
     }
-    val prior     = captured.before(intervals)
+    val prior     = captured.before(intervals).withTableIds(ids)
     val points    = vector(spark, view, analyzed, prior, entries, winner, provenExact, recordedReads(meta, analyzed))
     val signature = state.get("definition").asText()
     val old       = points.map(p => p.name -> p).toMap
@@ -1211,7 +1231,21 @@ private[commands] object DeltaInputs {
         DeltaSourcePolicy.isManaged(spark, s.dataPath, s.tableId) == rule.managed,
         "Delta input ownership changed"
       )
-      if (rule.policy.mode == "cdf" && !CdfChangePropagation.logHasCdf(log)) {
+      // A whole-table replacement is read from its snapshot, not the change data feed. One that turned the feed off
+      // still resets an input that has no later change to read.
+      def resetOnly = versions(s.name) < s.version && Try(
+        DeltaSourceChanges.plan(
+          log,
+          old(s.name).source.tableId,
+          versions(s.name),
+          s.version,
+          "log",
+          rule.policy.skip,
+          rule.managed,
+          rule.read
+        )
+      ).toOption.exists(_.resetsOnly)
+      if (rule.policy.mode == "cdf" && !CdfChangePropagation.logHasCdf(log) && !resetOnly) {
         val next =
           rebuildRefusal(spark, meta, target, analyzed, captured, program, winner, checkWinner, provenExact) match {
             case Some(reason) =>

@@ -1024,19 +1024,41 @@ evaluation could fail on a transient change or a row excluded by `STACK`.
 This includes unsafe conversions in `HAVING` or a filter on a grouping alias.
 
 The only full recomputation allowed for these subscriptions is a proved
-whole-source overwrite (including an empty one). The operation, scope and
-removed file set must agree. After validating every commit through the
-captured end version, exact inputs use that pinned snapshot, not the latest
-table. Skipping inputs retain their own history, restarting at their last
-proved overwrite and adding only accepted rows through the cut. For these
-inputs, files superseded by that overwrite may expire, but the full log
-interval, the replacement snapshot and files needed for later accepted
-changes must remain readable. Restore missing required files before retrying.
-Predicate and dynamic overwrites, removing the last partition with DELETE,
-and internal MV writes are not reset proofs. Missing history or required
-files, ambiguous resets, identity or incompatible schema changes and
-unsupported plans fail instead of advancing the cursor. State lag on the
-view's own table is described below.
+whole-source reset (including an empty one). A whole-source overwrite or
+`TRUNCATE` is one when its operation, scope and removed file set agree. So is a
+whole-table replacement: `REPLACE TABLE`, `CREATE OR REPLACE TABLE`, with or
+without `AS SELECT`, another writer's `ReplaceTable`, or any commit whose
+metadata gives the table at the same location another table ID. The operation
+alone proves it, whether or not the commit writes new metadata: OSS Delta gives
+the table a new ID, Fabric keeps it. A replacement can add no rows and can
+change the table ID, partitioning, protocol, properties and every column the
+view does not read; each column the view reads must keep its name, type and
+nullability. The view keeps the identity it subscribed to. A later commit that
+only adds files, such as the `Update` a Data Factory copy commits after its
+`ReplaceTable` (neither carries a commit timestamp), reads as an append. A
+commit that changes no rows, such as Fabric's V-Order rewrite, is maintenance
+under any operation name. Deletion-vector rewrites by `DELETE`, `UPDATE` and
+`MERGE` stay changes. An exact input reads a commit of an operation it cannot
+classify as the rows of the files it adds and removes; a skipping input
+restarts at it, as at a reset. A replacement that turns the change data feed of
+a `cdf` input off still resets it, but its later changes cannot be read until
+the feed is on again. After validating every commit through the captured end
+version, exact inputs use that pinned snapshot, not the latest table. Skipping
+inputs retain their own history, restarting at their last proved reset and
+adding only accepted rows through the cut. For these inputs, files superseded
+by that reset may expire, but the full log interval, the replacement snapshot
+and files needed for later accepted changes must remain readable. Restore
+missing required files before retrying. Predicate and dynamic overwrites,
+removing the last partition with DELETE, and internal MV writes are not reset
+proofs. Missing history or required files, ambiguous resets, incompatible
+schema changes and unsupported plans fail instead of advancing the cursor. A
+replacement that drops or retypes a column the view reads fails with
+`DeltaSourceChanges.IncompatibleReplacement`, which names the input, the
+version, the operation and each such column. A table dropped and created again
+fails with `DeltaSourceChanges.RecreatedTable`, which names the table ID the
+view last read: no commit connects the two tables. Both leave the view and its
+cursors as they were; DROP and CREATE the view to read the new table. State lag
+on the view's own table is described below.
 
 Table properties that cannot change the rows read are maintenance. These are
 the retention settings (`delta.logRetentionDuration`,
@@ -1053,8 +1075,9 @@ file-size and layout settings `delta.targetFileSize`,
 whether they change alone or in a `dataChange=false` `OPTIMIZE`. Any other
 `delta.*` change, such as column mapping, and any change to
 a column the view reads, to partitioning or to the protocol stops the refresh
-before it writes. Column comments, and columns the view does not read, are not
-part of this contract. The error names the view, the input, the version and
+before it writes. A whole-table replacement may change all but the columns the
+view reads (see above). Column comments, and columns the view does not read,
+are not part of this contract. The error names the view, the input, the version and
 each change, and leaves the view and its cursors as they were. To read the new
 contract, run `DROP MATERIALIZED VIEW` and `CREATE` the view again.
 
