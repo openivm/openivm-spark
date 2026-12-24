@@ -207,11 +207,13 @@ class WindowReplacementCdfSpec extends IvmParitySpecBase("window-replacement-cdf
       RefreshSqlLogCatalog.removeAll(spark)
       refreshMv(upstream)
       queryLog(upstream).exists(_.category == "full_refresh_stmt") shouldBe false
+      // The refresh the stale state lost marked its one write final, so the next refresh publishes that write rather
+      // than restoring the recorded version: a reader of it never sees older rows (#389).
       val restores = sql(s"DESCRIBE HISTORY delta.`${mvDataLocation(upstream)}`")
         .collect()
         .filter(_.getAs[String]("operation") == "RESTORE")
-        .map(_.getAs[Map[String, String]]("operationParameters").get("version"))
-      restores.toSeq shouldBe Seq(Some(metaBefore.lastVersion.toString))
+      restores shouldBe empty
+      MvCatalog.lookup(spark, id).get.lastVersion shouldBe mvDataVersion(upstream)
       assertMvCorrect(upstream, query)
       refreshMv(downstream)
       assertMvCorrect(downstream, query)

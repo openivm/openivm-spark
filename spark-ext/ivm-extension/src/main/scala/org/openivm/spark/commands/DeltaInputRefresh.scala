@@ -350,6 +350,7 @@ private[commands] object DeltaInputRefresh {
       if (version != cursor + 1L) return false
       val actions    = entries.toVector
       val operations = actions.collect { case info: CommitInfo => info.operation }
+      val seal       = DeltaCommitClassifier.isRefreshSeal(actions)
       val valid = operations match {
         case Vector("SET TBLPROPERTIES" | "UNSET TBLPROPERTIES") =>
           val metadata = actions.collect { case m: Metadata => m }
@@ -373,6 +374,7 @@ private[commands] object DeltaInputRefresh {
             case _ => false
           }
         case Vector("VACUUM START") | Vector("VACUUM END") => actions.size == 1
+        case _ if seal                                     => true
         case Vector(_) if documentsOnly(previous.getOrElse(log.getSnapshotAt(cursor).metadata), actions) => true
         case _ =>
           val txns = actions.collect { case txn: SetTransaction => TxnMarker(txn.appId, txn.version) }
