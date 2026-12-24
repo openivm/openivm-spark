@@ -547,11 +547,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
                 .fold(j)(q => j.copy(right = q))
             } else j
           partitionMembership(membership, on).getOrElse(membership)
-        // Keep the owner side of a grid on the left, and a one-row parameter, such as the bounds of a calendar, on
-        // the right. Attribute identities and output order still match the original projection.
+        // Keep the owner side of a grid on the left, and a parameter on the right: one row, such as the bounds of a
+        // calendar, or rows without windows, which the trace compares whole even when they change. Attribute
+        // identities and output order still match the original projection.
         case j @ Join(l, r, Inner | Cross, condition, _)
             if condition.forall(_ == Literal.TrueLiteral) && (r.exists(_.isInstanceOf[Window]) &&
-              !l.exists(_.isInstanceOf[Window]) && !changedInput(l) ||
+              !l.exists(_.isInstanceOf[Window]) && (!changedInput(l) || !CalendarDomain.singleton(r)) ||
               CalendarDomain.singleton(l) && !CalendarDomain.singleton(r)) =>
           Project(j.output, j.copy(left = r, right = l, joinType = Cross, condition = None))
       }
@@ -980,8 +981,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             if !g.outer && (g.generator.isInstanceOf[Stack] || g.generator.isInstanceOf[PosExplode]) &&
               !calendar(g) =>
           ()
-        case j @ Join(_, r, Cross, None, _)
-            if CalendarDomain.singleton(r) || (!changedInput(r) && !r.exists(_.isInstanceOf[Window])) =>
+        // The trace compares a cross join's parameter side whole: one row, or rows without windows, changed or not.
+        case j @ Join(_, r, Cross, None, _) if CalendarDomain.singleton(r) || !r.exists(_.isInstanceOf[Window]) =>
           required.put(j, Option(required.get(j)).getOrElse(AttributeSet.empty) ++ needed)
         case w: Window if w.partitionSpec.nonEmpty =>
           val one = w.windowExpressions match {
@@ -2155,6 +2156,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           case j @ Join(left, right, Cross, None, _) if terms.forall(_.references.subsetOf(left.outputSet)) =>
             boundary(right, right.output.filter(required.get(j).contains)) match {
               case Some(keys) if !keys.maxRows.contains(0L) => Some(allOwners(left, terms))
+              // Rows a parameter adds or drops reach every owner even when no column of it is read above the join,
+              // unless it is one row.
+              case None if changedInput(right) && !CalendarDomain.singleton(right) => Some(allOwners(left, terms))
               case _ =>
                 affected(left, terms).orElse {
                   if (changedInput(right)) Some(project(LocalRelation(left.output), terms)) else None
@@ -2164,6 +2168,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           // to how many there are, reaches every owner on the right. Only an image of the columns read above the join
           // that nets to no change reaches none.
           case j @ Join(left, right, Cross, None, _) if terms.forall(_.references.subsetOf(right.outputSet)) =>
+            prove(!left.exists(_.isInstanceOf[Window]), "A grid's parameter side requires no window")
             val reached = changedInput(left) &&
               boundary(left, left.output.filter(required.get(j).contains)).forall(!_.maxRows.contains(0L))
             if (reached) Some(allOwners(right, terms))
@@ -2594,6 +2599,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             val onLeft                  = keys(left).nonEmpty
             val owners                  = if (onLeft) keys(left) else keys(right)
             prove(owners.nonEmpty, "A grid requires a key on the varying side")
+            prove(onLeft || !left.exists(_.isInstanceOf[Window]), "A grid's parameter side requires no window")
             def grid(domain: Domain) =
               if (onLeft) j.copy(left = read(left, domain, old), right = sharedSnapshot(right, old))
               else j.copy(left = sharedSnapshot(left, old), right = read(right, domain, old))
