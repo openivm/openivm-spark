@@ -1912,8 +1912,12 @@ every input is bounded:
   bound that reads only the clock and never decreases as it advances, such as
   `t >= current_timestamp() - INTERVAL 168 HOURS`,
   `t >= CAST(current_date() AS TIMESTAMP) - INTERVAL 12 HOURS`,
-  `day_key >= DATE_FORMAT(DATE_SUB(current_date(), 7), 'yyyyMMdd')` or
-  `BETWEEN ... AND current_timestamp()`. Clock values of a one-row CTE joined to
+  `day_key >= DATE_FORMAT(DATE_SUB(current_date(), 7), 'yyyyMMdd')`,
+  `snapshot_date >= ADD_MONTHS(DATE_SUB(current_date(), 1), -12)` or
+  `BETWEEN ... AND current_timestamp()`. Month arithmetic with a constant count
+  (`ADD_MONTHS`, `- INTERVAL 1 MONTH`) qualifies: a day past the target month's
+  end clamps to its last day, so a later clock never gives an earlier start.
+  Clock values of a one-row CTE joined to
   the input count too. The bound reaches each scan through projections, filters,
   UNION ALL branches, joins, GROUP BY keys, window partition keys, windows whose
   frame starts at the current row of an ascending first key (such as `LEAD`), and

@@ -234,10 +234,14 @@ private[commands] object ClockWindow extends PredicateHelper {
         case u: UnaryMinus            => negate(trend(u.child))
         case t: BinaryExpression if TimestampPlusInterval(t.getClass.getSimpleName) && constant(t.right) =>
           trend(t.left)
-        case d: DateAdd if constant(d.days)                                 => trend(d.startDate)
-        case d: DateSub if constant(d.days)                                 => trend(d.startDate)
-        case d: DateAddInterval if constant(d.interval)                     => trend(d.start)
-        case t: TimestampAddYMInterval if constant(t.interval)              => trend(t.timestamp)
+        case d: DateAdd if constant(d.days)                    => trend(d.startDate)
+        case d: DateSub if constant(d.days)                    => trend(d.startDate)
+        case d: DateAddInterval if constant(d.interval)        => trend(d.start)
+        case t: TimestampAddYMInterval if constant(t.interval) => trend(t.timestamp)
+        // Month arithmetic clamps a day past the target month's end to its last day, so a later date never lands
+        // before an earlier one.
+        case d: DateAddYMInterval if constant(d.interval)                   => trend(d.date)
+        case a: AddMonths if constant(a.numMonths)                          => trend(a.startDate)
         case t: TruncTimestamp if constant(t.format)                        => trend(t.timestamp)
         case t: TruncDate if constant(t.format)                             => trend(t.date)
         case u: UnixSeconds                                                 => trend(u.child)
@@ -273,13 +277,15 @@ private[commands] object ClockWindow extends PredicateHelper {
     case EqualTo(r, f) if row(r) && monotone(f)            => Seq(Demand(r, f, strict = false))
     case EqualTo(f, r) if row(r) && monotone(f)            => Seq(Demand(r, f, strict = false))
     case And(left, right)                                  => demands(left) ++ demands(right)
-    // Spark 4 keeps BETWEEN as one expression. CTE inlining rebinds its children but not its parameter list.
+    // Spark 4 keeps BETWEEN as one expression. CTE inlining and the binding of one-row CTE clock values rewrite its
+    // replacement, `value >= lower AND value <= upper`, but not its parameter list, so the bound comes from there.
     case b: RuntimeReplaceable with InheritAnalysisRules if b.prettyName == "between" && b.parameters.length == 3 =>
       val value = b.parameters.head match {
         case _: Attribute if b.references.size == 1 => b.references.head
         case other                                  => other
       }
-      demands(GreaterThanOrEqual(value, b.parameters(1)))
+      val lower = b.replacement.collectFirst { case GreaterThanOrEqual(_, bound) => bound }.getOrElse(b.parameters(1))
+      demands(GreaterThanOrEqual(value, lower))
     case _ => Nil
   }
 
@@ -289,7 +295,7 @@ private[commands] object ClockWindow extends PredicateHelper {
       case _: Attribute | _: Literal | _: Alias | _: Cast | _: Add | _: Subtract | _: Multiply | _: Divide |
           _: UnaryMinus | _: DateAdd | _: DateSub | _: DateAddInterval | _: TimestampAddYMInterval | _: TruncTimestamp |
           _: TruncDate | _: UnixSeconds | _: UnixMillis | _: UnixMicros | _: UnixDate | _: DateFormatClass | _: Floor |
-          _: Ceil | _: Upper | _: Lower | _: Substring =>
+          _: Ceil | _: Upper | _: Lower | _: Substring | _: DateAddYMInterval | _: AddMonths =>
         false
       case other => !TimestampPlusInterval(other.getClass.getSimpleName)
     }
