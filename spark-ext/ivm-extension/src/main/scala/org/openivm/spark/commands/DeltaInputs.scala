@@ -330,14 +330,21 @@ private[commands] object DeltaInputs {
 
   /** The existing view whose recorded options `create` keeps: the view `IF NOT EXISTS` finds, which it never
     * redefines, or the view `OR REPLACE` finds with the same definition. `OR REPLACE` with another definition takes
-    * the current defaults, as a new view does.
+    * the current defaults, as a new view does. A registration an interrupted CREATE left without metadata keeps
+    * nothing: CREATE reclaims it and builds the view afresh.
     */
   def kept(spark: SparkSession, create: CreateMaterializedViewCommand): Option[MvMetadata] = {
-    def existing = MvCatalog.lookupReadOnly(spark, create.name)
+    // Read-only, so CREATE still validates its feeds before anything initializes the catalog.
+    def existing =
+      try MvCatalog.lookupReadOnly(spark, create.name)
+      catch { case error: IllegalStateException if incompleteRegistration(error) => None }
     if (create.orReplace) existing.filter(MaterializedViewReplacement.sameDefinition(spark, create, _))
     else if (create.ifNotExists) existing
     else None
   }
+
+  private def incompleteRegistration(error: IllegalStateException): Boolean =
+    Option(error.getMessage).exists(_.startsWith("Incomplete MV registration for "))
 
   /** [[implicitDeclarations]] for `create`, keeping the options of the view it [[kept]]. */
   def implicitDeclarations(spark: SparkSession, create: CreateMaterializedViewCommand): Seq[Declaration] =
