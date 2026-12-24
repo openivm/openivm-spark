@@ -185,4 +185,29 @@ class RefreshCommitEvidenceSpec extends IvmParitySpecBase("refresh-commit-eviden
       "unpublished property"   -> false
     )
   }
+
+  it("binds a start state without what a refresh records for its planning before it publishes") {
+    val cursors = Map("default.rce_planning_source" -> 1L)
+    val meta = MvMetadata(
+      TableIdentifier("rce_planning", Some("default")),
+      "SELECT 1",
+      0,
+      "TEST",
+      3L,
+      cursors.keys.toSeq,
+      "",
+      new File(warehouseDir, "rce_planning").getAbsolutePath,
+      new Timestamp(0L),
+      Map("k" -> "v")
+    )
+    def bound(properties: (String, String)*) =
+      RefreshCommitEvidence.binding(meta.copy(properties = meta.properties ++ properties), cursors)
+    bound(
+      s"${MvMetadata.CompileCachePrefix}:fingerprint:tier:sql" -> "SELECT 1",
+      MvMetadata.LastCostModelHintKey                          -> "incremental",
+      RecomputeDiff.ProgramMsProperty                          -> "5@1",
+      RecomputeDiff.RecomputeMsProperty                        -> "7"
+    ) shouldBe bound()
+    bound("k" -> "w") should not be bound()
+  }
 }

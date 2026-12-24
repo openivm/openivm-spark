@@ -283,7 +283,7 @@ object MvMetadata {
   val SourceVersionAdvancePreMvVersionKey: String = "_ivm_source_version_advance_pre_mv_version"
   val SourceVersionAdvanceCascadePathKey: String  = "_ivm_source_version_advance_cascade_path"
 
-  private val CompileCachePrefix: String                = "_ivm_compile_cache"
+  private[spark] val CompileCachePrefix: String         = "_ivm_compile_cache"
   private val CompileCacheGenerationKey: String         = "_ivm_compile_cache_generation"
   private val CompileCacheSqlSuffix: String             = "sql"
   private val CompileCacheInitialLoadSuffix: String     = "initial_load_sql"

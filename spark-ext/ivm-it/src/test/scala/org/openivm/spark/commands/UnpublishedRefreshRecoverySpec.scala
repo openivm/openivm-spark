@@ -34,6 +34,11 @@ private[commands] object UnpublishedRefreshDriver {
 
   /** @param sync    whether the stopped driver's local state is lost and restored from its last publication
     * @param catalog catalog backend; the Delta catalog always syncs state, since its intercept witness requires it
+    * @param seal    whether every refresh leaves its writes unmarked and seals them with a commit of its own
+    * @param window  whether the upstream view is a window over the labels, whose refresh deletes its rows and
+    *                inserts them again in a second write, rather than a join
+    * @param lease   whether the recovering driver writes its state-sync root under a writer lease, as the stopped
+    *                one always does
     */
   final case class Case(
       prefix: String,
@@ -42,15 +47,30 @@ private[commands] object UnpublishedRefreshDriver {
       policy: String,
       sync: Boolean,
       scenario: String,
-      catalog: String = "rocksdb"
+      catalog: String = "rocksdb",
+      seal: Boolean = false,
+      window: Boolean = false,
+      lease: Boolean = true
   ) {
-    def args: Seq[String] = Seq(prefix, mode, cut, policy, sync.toString, scenario, catalog)
+    def args: Seq[String] =
+      Seq(prefix, mode, cut, policy, sync.toString, scenario, catalog, seal.toString, window.toString, lease.toString)
   }
 
   def main(args: Array[String]): Unit = {
-    val root   = Paths.get(args(0))
-    val phase  = args(1)
-    val c      = Case(args(2), args(3), args(4), args(5), args(6).toBoolean, args(7), args(8))
+    val root  = Paths.get(args(0))
+    val phase = args(1)
+    val c = Case(
+      args(2),
+      args(3),
+      args(4),
+      args(5),
+      args(6).toBoolean,
+      args(7),
+      args(8),
+      args(9).toBoolean,
+      args(10).toBoolean,
+      args(11).toBoolean
+    )
     val result = root.resolve(s"$phase.result")
     try {
       run(root, phase, c)
@@ -88,6 +108,11 @@ private[commands] object UnpublishedRefreshDriver {
       .config(FeatureGate.StateSyncAsyncEnabledKey, "false")
       .config(OpenIvmRocksDBConf.MultiProcessKey, "false")
       .config(FeatureGate.StateSyncWriterLeaseTtlKey, StateSyncWriterLeaseSpec.CrashTtl)
+      .config(FeatureGate.StateSyncWriterLeaseEnabledKey, (phase == "crash" || c.lease).toString)
+      .config(RefreshCommitEvidence.SealOnlyKey, c.seal.toString)
+      // A window stopped between two writes needs the native delete and insert, which change feed mode otherwise
+      // replaces with one overwrite.
+      .config(FeatureGate.WindowSinglePassReplaceEnabledKey, (!(c.window && c.cut == "k0")).toString)
     val synced = c.sync || c.catalog == "delta"
     val spark =
       (if (synced) builder.config(FeatureGate.StateSyncUriKey, root.resolve("remote").toUri.toString) else builder)
@@ -110,11 +135,14 @@ private[commands] object UnpublishedRefreshDriver {
   )
 
   private final class Fixture(spark: SparkSession, c: Case) {
-    private val items    = s"${c.prefix}_items"
-    private val labels   = s"${c.prefix}_labels"
-    private val parent   = s"${c.prefix}_parent"
-    private val child    = s"${c.prefix}_child"
-    private val body     = s"SELECT f.id, d.label FROM $items f LEFT JOIN $labels d ON f.id = d.id"
+    private val items  = s"${c.prefix}_items"
+    private val labels = s"${c.prefix}_labels"
+    private val parent = s"${c.prefix}_parent"
+    private val child  = s"${c.prefix}_child"
+    private val body =
+      if (c.window) s"SELECT id, label, ROW_NUMBER() OVER (ORDER BY id, label) AS pos FROM $labels"
+      else s"SELECT f.id, d.label FROM $items f LEFT JOIN $labels d ON f.id = d.id"
+    private val columns  = if (c.window) "id, label, pos" else "id, label"
     private val outcomes = ArrayBuffer.empty[String]
 
     private def sql(text: String): Unit      = { spark.sql(text).collect(); () }
@@ -162,15 +190,15 @@ private[commands] object UnpublishedRefreshDriver {
         val r = spark.sql(right)
         (l.exceptAll(r).count(), r.exceptAll(l).count())
       }
-      val parentRows = s"SELECT id, label FROM $parent"
+      val parentRows = s"SELECT $columns FROM $parent"
       val childRows  = s"SELECT id, label FROM $child"
       def differs(left: String, right: String, what: String): Unit = {
         val (missing, extra) = bag(left, right)
         require(missing == 0L && extra == 0L, s"$at: $what (missing $missing rows, extra $extra rows)")
       }
       differs(body, parentRows, s"$parent differs from its query")
-      differs(body, childRows, s"$child differs from its query")
-      differs(parentRows, childRows, s"$child differs from $parent")
+      differs(s"SELECT id, label FROM ($body)", childRows, s"$child differs from its query")
+      differs(s"SELECT id, label FROM $parent", childRows, s"$child differs from $parent")
     }
 
     private def create(mv: String, query: String): Unit = {
@@ -186,16 +214,18 @@ private[commands] object UnpublishedRefreshDriver {
       sql(s"CREATE TABLE $items (id INT) USING DELTA$cdf")
       sql(s"CREATE TABLE $labels (id INT, label STRING) USING DELTA$cdf")
       sql(s"INSERT INTO $items VALUES (1), (1), (2)")
+      // A window that starts with rows deletes them before it inserts their new positions.
+      if (c.window) sql(s"INSERT INTO $labels VALUES (5, 'z')")
       create(parent, body)
       create(child, s"SELECT id, label FROM $parent")
       sql(s"INSERT INTO $labels VALUES (1, 'a')")
       if (c.sync) OpenIvmStateSync.backupNow(spark)
-      val outcome =
-        if (c.cut == "k1")
-          CommandConcurrencyInjection.withBeforeRefreshFinalize(Runtime.getRuntime.halt(73))(
-            refresh(parent)
-          )
-        else CommandConcurrencyInjection.withBeforeRefreshPublication(Runtime.getRuntime.halt(73))(refresh(parent))
+      def stop(): Unit = Runtime.getRuntime.halt(73)
+      val outcome = c.cut match {
+        case "k0" => CommandConcurrencyInjection.withBeforeLaterTargetWrite(stop())(refresh(parent))
+        case "k1" => CommandConcurrencyInjection.withBeforeRefreshFinalize(stop())(refresh(parent))
+        case _    => CommandConcurrencyInjection.withBeforeRefreshPublication(stop())(refresh(parent))
+      }
       sys.error(s"The ${c.cut} cut was not reached: $outcome")
     }
 
@@ -346,11 +376,35 @@ private[commands] object UnpublishedRefreshDriver {
     }
 
     private def recoverParent(start: State): Unit = {
-      val retry = refresh(parent)
-      require(retry == Right("incremental_executed"), s"Parent retry: $retry; ${history(parent, start.parentLast)}")
+      val retry   = refresh(parent)
       val commits = history(parent, start.parentLast)
       val target  = meta(parent).properties(MvMetadata.TargetDeltaTableIdKey)
-      require(commits.exists(_._2 == "RESTORE"), s"The unpublished commit was not restored: $commits")
+      if ((c.mode == "cdf" || c.catalog == "rocksdb") && c.cut != "k0" && c.lease) {
+        // The stopped refresh marked its final commit, so the retry publishes that commit instead of restoring the
+        // recorded version: a reader never sees the view go back to rows older than the ones it read (#389).
+        require(retry == Right("no_pending_deltas"), s"Parent retry: $retry; $commits")
+        require(!commits.exists(_._2 == "RESTORE"), s"The stopped refresh was restored: $commits")
+        require(head(parent) == start.parentHead, s"The retry wrote the parent: ${state()}")
+        if (c.sync) {
+          // The halted driver stamped its final commit with its writer lease's token. This driver took the root's
+          // lease after that one expired, under a later token, so it may publish the commit (#366).
+          val stamped = commits
+            .flatMap(commit => Option(commit._3).flatMap(DeltaCommitClassifier.refreshEvidence))
+            .filter(_.contains(DeltaCommitClassifier.FinalCommitField))
+            .flatMap(_.get(DeltaCommitClassifier.WriterTokenField))
+          val own = OpenIvmStateSync.writerToken(spark)
+          require(
+            stamped.nonEmpty && own.exists(token => stamped.forall(_.toLong < token)),
+            s"Writer tokens $stamped, held $own: $commits"
+          )
+        }
+      } else {
+        // A refresh stopped between two of its writes, recovered through the Delta catalog's intercept witness, or
+        // stamped with a writer lease's token while this driver holds none, is restored to the recorded version and
+        // replayed.
+        require(retry == Right("incremental_executed"), s"Parent retry: $retry; $commits")
+        require(commits.exists(_._2 == "RESTORE"), s"The unpublished commit was not restored: $commits")
+      }
       require(
         commits.forall { commit =>
           Option(commit._3).flatMap(DeltaCommitClassifier.refreshEvidence).exists(_.get("mv").contains(target))
@@ -358,7 +412,7 @@ private[commands] object UnpublishedRefreshDriver {
         s"An own commit is not attributed: $commits"
       )
       require(meta(parent).lastVersion == head(parent), "The parent retry did not publish its target")
-      // The stopped refresh's stage is withdrawn; the retry stages the same changes once.
+      // The stage the stopped refresh left is replaced by the change of the published rows, staged once.
       val live = StagingCatalog.referencedStagingPaths(spark)
       require(orphans.forall(stage => !live.contains(stage.stagingPath)), s"An orphan stage survived: $orphans")
       require(pending(child) == (if (c.mode == "intercept") 1 else 0), s"Child stages after retry: ${stages(child)}")
@@ -367,7 +421,7 @@ private[commands] object UnpublishedRefreshDriver {
 
     private def requireExactParent(): Unit = {
       val l = spark.sql(body)
-      val r = spark.sql(s"SELECT id, label FROM $parent")
+      val r = spark.sql(s"SELECT $columns FROM $parent")
       require(l.exceptAll(r).count() == 0L && r.exceptAll(l).count() == 0L, s"$parent differs after its retry")
     }
 
@@ -410,9 +464,12 @@ abstract class UnpublishedRefreshCrashBase extends AnyFunSpec with Matchers {
       policy: String,
       sync: Boolean,
       scenario: String,
-      catalog: String = "rocksdb"
+      catalog: String = "rocksdb",
+      seal: Boolean = false,
+      window: Boolean = false,
+      lease: Boolean = true
   ): Unit = {
-    val c    = UnpublishedRefreshDriver.Case(prefix, mode, cut, policy, sync, scenario, catalog)
+    val c    = UnpublishedRefreshDriver.Case(prefix, mode, cut, policy, sync, scenario, catalog, seal, window, lease)
     val root = Paths.get("target").toAbsolutePath.resolve(s"$prefix-${UUID.randomUUID().toString.take(8)}")
     Files.createDirectories(root)
     for ((phase, exit) <- Seq("crash" -> 73, "recover" -> 0)) {
@@ -444,16 +501,37 @@ abstract class UnpublishedRefreshCrashBase extends AnyFunSpec with Matchers {
 class UnpublishedRefreshCdfRecoverySpec extends UnpublishedRefreshCrashBase {
   protected val prefix = "urc"
 
-  it("restores an unpublished STRICT target commit and replays its change feed") {
+  it("publishes a STRICT refresh that stopped after its final commit instead of restoring it") {
     crashAndRecover("cdf", "k1", "strict", sync = false, "retry")
   }
 
-  it("recovers the same commit after a fresh driver restores the last published state") {
+  it("publishes the same commit after a fresh driver restores the last published state") {
     crashAndRecover("cdf", "k1", "strict", sync = true, "retry")
   }
 
-  it("recovers an AUTO view incrementally instead of recomputing it") {
+  it("restores that commit instead when the fresh driver holds no writer lease to compare with its token") {
+    crashAndRecover("cdf", "k1", "strict", sync = true, "retry", lease = false)
+  }
+
+  it("publishes an AUTO view's stopped refresh instead of restoring or recomputing it") {
     crashAndRecover("cdf", "k1", "auto", sync = false, "retry")
+  }
+
+  it("publishes a STRICT refresh whose own empty commit sealed its writes") {
+    crashAndRecover("cdf", "k1", "strict", sync = false, "retry", seal = true)
+  }
+
+  it("publishes an AUTO refresh stopped before publication once its writes were sealed") {
+    crashAndRecover("cdf", "k2", "auto", sync = false, "retry", seal = true)
+  }
+
+  // Its first write was not its final one, so readers may have seen rows the refresh had not finished writing.
+  it("restores a window refresh stopped between deleting its rows and inserting them again") {
+    crashAndRecover("cdf", "k0", "auto", sync = false, "retry", window = true)
+  }
+
+  it("publishes a window refresh that stopped after replacing its rows in one commit") {
+    crashAndRecover("cdf", "k1", "auto", sync = false, "retry", window = true)
   }
 }
 
@@ -476,7 +554,7 @@ class UnpublishedRefreshCdfConsumerSpec extends UnpublishedRefreshCrashBase {
 class UnpublishedRefreshDeltaCatalogSpec extends UnpublishedRefreshCrashBase {
   protected val prefix = "urd"
 
-  it("restores a STRICT target commit whose driver stopped before the Delta catalog recorded it") {
+  it("publishes a STRICT target commit whose driver stopped before the Delta catalog recorded it") {
     crashAndRecover("cdf", "k1", "strict", sync = false, "retry", catalog = "delta")
   }
 
@@ -492,19 +570,27 @@ class UnpublishedRefreshDeltaCatalogSpec extends UnpublishedRefreshCrashBase {
 class UnpublishedRefreshInterceptRecoverySpec extends UnpublishedRefreshCrashBase {
   protected val prefix = "uri"
 
-  it("restores an intercept target committed before its downstream stage") {
+  it("publishes an intercept refresh that stopped before staging its consumer's change") {
     crashAndRecover("intercept", "k1", "auto", sync = false, "retry")
   }
 
-  it("recovers after a fresh driver restore drops the unpublished downstream stage") {
+  it("publishes it after a fresh driver restore drops the unpublished downstream stage") {
     crashAndRecover("intercept", "k2", "auto", sync = true, "retry")
+  }
+
+  it("publishes a STRICT intercept refresh whose own empty commit sealed its writes") {
+    crashAndRecover("intercept", "k1", "strict", sync = false, "retry", seal = true)
+  }
+
+  it("restores a STRICT window refresh stopped between deleting its rows and inserting them again") {
+    crashAndRecover("intercept", "k0", "strict", sync = false, "retry", window = true)
   }
 }
 
 class UnpublishedRefreshOrphanStageSpec extends UnpublishedRefreshCrashBase {
   protected val prefix = "uro"
 
-  it("restores a STRICT producer and withdraws the stage its stopped refresh left for its consumer") {
+  it("publishes a STRICT producer's stopped refresh and replaces the stage it left for its consumer") {
     crashAndRecover("intercept", "k2", "strict", sync = false, "retry")
   }
 
@@ -512,7 +598,7 @@ class UnpublishedRefreshOrphanStageSpec extends UnpublishedRefreshCrashBase {
     crashAndRecover("intercept", "k2", "strict", sync = false, "child-first")
   }
 
-  it("recovers an AUTO producer incrementally instead of recomputing over its stage") {
+  it("publishes an AUTO producer's stopped refresh instead of recomputing over its stage") {
     crashAndRecover("intercept", "k2", "auto", sync = false, "retry")
   }
 
