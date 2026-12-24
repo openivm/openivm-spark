@@ -120,8 +120,11 @@ object LptsSparkDialect {
   private val MaterializedCteRe =
     """(?i)\bAS\s+(?:NOT\s+)?MATERIALIZED(?=\s*\(\s*(?:SELECT|WITH)\b(?!\s*[,)]))""".r.pattern
 
-  private val EqualityAnySubquery =
-    """(?i)(?<![<>=!:])=\s*ANY(?=\s*\(\s*(?:SELECT|WITH)\b)""".r.pattern
+  private val EqualityAnySubquery = """(?i)(?<![<>=!:])=\s*ANY(?=\s*\()""".r.pattern
+
+  private val QueryStart = """(?i)(?:SELECT|WITH)\b""".r.pattern
+
+  private val QueryContinuation = """(?i)(?:UNION|INTERSECT|EXCEPT|ORDER\s+BY|LIMIT|OFFSET)\b""".r.pattern
 
   private val BareWhereParenRe = """(?i)WHERE\s+\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)""".r
 
@@ -249,17 +252,91 @@ object LptsSparkDialect {
     }
   }
 
-  // Equality ANY over a subquery is IN, including its three-valued NULL semantics.
+  // Equality ANY over a subquery is IN, including its three-valued NULL semantics. DuckDB writes each operand of a
+  // set operation in parentheses, as in `= ANY((SELECT a FROM t) UNION (SELECT b FROM u))`, and the row of a
+  // multi-column membership as `row(a, b)`, which Spark writes `(a, b)`. Parentheses that enclose the whole query
+  // are dropped, because Spark reads `IN ((SELECT a FROM t))` as a comparison with a scalar subquery.
   private def rewriteEqualityAnySubqueries(sql: String): String = {
-    val matcher = EqualityAnySubquery.matcher(sql)
-    if (!matcher.find()) return sql
-    matcher.useTransparentBounds(true)
-    SparkFunctionShimSql.rewriteOutsideProtected(sql, protectBackticks = true) { i =>
-      if (sql.charAt(i) == '=' && matcher.region(i, sql.length).lookingAt()) {
-        val space = if (i > 0 && sql.charAt(i - 1).isWhitespace) "" else " "
-        Some(matcher.end() -> s"${space}IN")
-      } else None
+    if (!EqualityAnySubquery.matcher(sql).find()) return sql
+    val dropped = scala.collection.mutable.Set.empty[Int]
+    def row(nameEnd: Int): Option[(Int, String)] =
+      SparkFunctionShimSql.parenthesizedRange(sql, nameEnd).flatMap { case (open, close) =>
+        membershipAt(sql, SparkFunctionShimSql.skipTriviaForward(sql, close + 1, sql.length))
+          .map(_ => (close + 1) -> sql.substring(open, close + 1))
+      }
+    SparkFunctionShimSql.rewriteOutsideProtected(sql) { i =>
+      sql.charAt(i) match {
+        case '(' | ')' if dropped(i) => Some((i + 1) -> "")
+        case '=' =>
+          membershipAt(sql, i).map { case (any, open, close) =>
+            var group = enclosingGroup(sql, open + 1, close)
+            while (group.isDefined) {
+              val (inner, innerClose) = group.get
+              dropped += inner
+              dropped += innerClose
+              group = enclosingGroup(sql, inner + 1, innerClose)
+            }
+            val space = if (i > 0 && sql.charAt(i - 1).isWhitespace) "" else " "
+            any -> s"${space}IN"
+          }
+        case '`' =>
+          val end      = SparkFunctionShimSql.consumeBacktickQuoted(sql, i)
+          val rowValue = if (sql.substring(i, end).equalsIgnoreCase("`row`")) row(end) else None
+          Some(rowValue.getOrElse(end -> sql.substring(i, end)))
+        case 'r' | 'R'
+            if sql.regionMatches(true, i, "row", 0, 3) &&
+              (i == 0 || !(sql.charAt(i - 1).isLetterOrDigit || "_$.".contains(sql.charAt(i - 1)))) &&
+              (i + 3 >= sql.length || !(sql.charAt(i + 3).isLetterOrDigit || "_$".contains(sql.charAt(i + 3)))) =>
+          row(i + 3)
+        case _ => None
+      }
     }
+  }
+
+  /** The end of an `= ANY` at `i` and the parentheses of its argument, when the argument is a query. */
+  private[compiler] def membershipAt(sql: String, i: Int): Option[(Int, Int, Int)] = {
+    if (i >= sql.length || sql.charAt(i) != '=') return None
+    val any = EqualityAnySubquery.matcher(sql)
+    any.useTransparentBounds(true)
+    if (!any.region(i, sql.length).lookingAt()) None
+    else {
+      val end = any.end()
+      SparkFunctionShimSql.parenthesizedRange(sql, end).collect {
+        case (open, close) if isQuery(sql, open + 1, close) => (end, open, close)
+      }
+    }
+  }
+
+  /** Whether `sql[start, end)` is a query: one that starts with SELECT or WITH, or a parenthesized query that a set
+    * operation, ORDER BY, LIMIT or OFFSET may follow.
+    */
+  private def isQuery(sql: String, start: Int, end: Int): Boolean = {
+    val first = SparkFunctionShimSql.skipTriviaForward(sql, start, end)
+    if (first >= end) false
+    else if (sql.charAt(first) != '(') lookingAt(QueryStart, sql, first, end)
+    else
+      SparkFunctionShimSql.parenthesizedRange(sql, first).exists { case (open, close) =>
+        close < end && isQuery(sql, open + 1, close) && {
+          val next = SparkFunctionShimSql.skipTriviaForward(sql, close + 1, end)
+          next >= end || lookingAt(QueryContinuation, sql, next, end)
+        }
+      }
+  }
+
+  /** The parentheses of a group that spans all of `sql[start, end)` apart from whitespace and comments. */
+  private def enclosingGroup(sql: String, start: Int, end: Int): Option[(Int, Int)] = {
+    val first = SparkFunctionShimSql.skipTriviaForward(sql, start, end)
+    if (first >= end || sql.charAt(first) != '(') None
+    else
+      SparkFunctionShimSql
+        .parenthesizedRange(sql, first)
+        .filter { case (_, close) => SparkFunctionShimSql.skipTriviaForward(sql, close + 1, end) >= end }
+  }
+
+  private def lookingAt(pattern: java.util.regex.Pattern, sql: String, start: Int, end: Int): Boolean = {
+    val m = pattern.matcher(sql)
+    m.useTransparentBounds(true)
+    m.region(start, end).lookingAt()
   }
 
   private def localMarkOperand(operand: String, relation: String, qualify: Boolean): Option[String] = {
