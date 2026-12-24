@@ -592,8 +592,10 @@ class StrictDefaultLookupWindowCdfSpec extends IvmParitySpecBase("strict-default
     )
     sql("UPDATE sdl_residual_dim_product_tier_raw SET product_tier_key = 18 WHERE product_tier = 'UNKNOWN'")
     refuses(residual, "Residual lookup predicate")
+  }
 
-    // A lookup keyed by the ranked winner has no unranked source of owners.
+  it("bounds a default keyed by the ranked winner through the rank's input") {
+    // The rank's input holds every key a winner can, so it bounds the owners that have no lookup row.
     val ranked = setup(
       "sdl_ranked",
       hist = true,
@@ -613,6 +615,6 @@ class StrictDefaultLookupWindowCdfSpec extends IvmParitySpecBase("strict-default
       )
     )
     sql("UPDATE sdl_ranked_dim_channel_status_raw SET status_key = 8 WHERE status = 'unknown'")
-    refuses(ranked, "Cannot bound owners without a lookup row")
+    refresh(ranked)
   }
 }
