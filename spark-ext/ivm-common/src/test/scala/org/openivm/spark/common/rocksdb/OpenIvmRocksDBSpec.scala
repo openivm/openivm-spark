@@ -259,6 +259,23 @@ class OpenIvmRocksDBSpec extends AnyFunSpec with Matchers {
       }
     }
 
+    it("keeps an open store with one commit to the disk its files fill") {
+      val dir = newDbDir("near-empty-disk")
+      val db  = new OpenIvmRocksDB(dir.getAbsolutePath, OpenIvmRocksDBConf.default, Seq("meta"))
+
+      try {
+        db.withBatch(batch => db.put(batch, "meta", RocksDBCodec.utf8("k"), RocksDBCodec.utf8("v")))
+        // `du` counts the blocks a reservation holds, which the files' sizes leave out.
+        val du  = new ProcessBuilder("du", "-sk", dir.getAbsolutePath).redirectErrorStream(true).start()
+        val kib = scala.io.Source.fromInputStream(du.getInputStream).mkString
+        du.waitFor(30, TimeUnit.SECONDS) shouldBe true
+        kib.takeWhile(_.isDigit).toLong should be < 4096L
+      } finally {
+        closeQuietly(db)
+        deleteRecursively(dir)
+      }
+    }
+
     it("flushes only the column families touched by the batch") {
       val dir  = newDbDir("flush-targets")
       val conf = OpenIvmRocksDBConf.default.copy(walEnabled = false)
