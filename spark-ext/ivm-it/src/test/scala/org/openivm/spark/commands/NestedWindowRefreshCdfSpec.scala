@@ -229,6 +229,53 @@ class NestedWindowRefreshCdfSpec extends IvmParitySpecBase("nested-window-refres
     )
   }
 
+  it("renumbers a latest row whose struct(*) holds its rank, and a UNION of keys joined to latest rows") {
+    sql("CREATE TABLE nwr_runs_src (id INT, name STRING, branch STRING, finish TIMESTAMP, build BIGINT) USING DELTA")
+    sql("CREATE TABLE nwr_inv_src (asset STRING, region STRING, sid STRING, day INT) USING DELTA")
+    sql("CREATE TABLE nwr_scan_src (asset STRING, scan INT) USING DELTA")
+    sql(
+      "INSERT INTO nwr_runs_src VALUES (1, 'p1', 'main', TIMESTAMP'2026-12-01 00:00:00', 100), " +
+        "(1, 'p1', 'dev', TIMESTAMP'2026-12-02 00:00:00', 101), (2, 'p2', 'main', NULL, 200), " +
+        "(2, 'p2', 'x', TIMESTAMP'2026-12-01 00:00:00', 199)"
+    )
+    sql("INSERT INTO nwr_inv_src VALUES ('a1', 'r1', 's1', 1), ('a1', 'r2', 's1', 2), ('a2', 'r1', 's2', 1)")
+    sql("INSERT INTO nwr_scan_src VALUES ('a1', 1), ('a3', 2)")
+    val upstream = Seq("nwr_runs", "nwr_inv", "nwr_scan")
+    upstream.foreach(v => create(v, s"SELECT * FROM ${v}_src"))
+    val pipeline =
+      """WITH ranked AS (SELECT id, name, branch AS default_branch, ROW_NUMBER() OVER (PARTITION BY id
+        |  ORDER BY finish DESC NULLS LAST, build DESC, STRUCT(*)) AS rn FROM nwr_runs)
+        |SELECT CAST(ROW_NUMBER() OVER (ORDER BY id, STRUCT(*)) AS INT) AS pipeline_key, id, name, default_branch
+        |FROM ranked WHERE rn = 1""".stripMargin
+    val asset =
+      """WITH inv AS (SELECT asset, region, sid FROM (SELECT asset, region, sid, ROW_NUMBER() OVER
+        |  (PARTITION BY asset ORDER BY day DESC, STRUCT(*)) AS rn FROM nwr_inv) WHERE rn = 1),
+        |ids AS (SELECT asset FROM inv UNION SELECT DISTINCT asset FROM nwr_scan WHERE asset IS NOT NULL)
+        |SELECT CAST(ROW_NUMBER() OVER (ORDER BY a.asset, STRUCT(*)) AS INT) AS asset_key, a.asset, i.region
+        |FROM ids AS a LEFT JOIN inv AS i ON a.asset = i.asset""".stripMargin
+    Seq("nwr_pipeline_x" -> pipeline, "nwr_asset_x" -> asset).foreach { case (view, query) =>
+      sql(s"EXPLAIN CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+        .head()
+        .getAs[String]("plan") should include("The Materialized View can be incrementally refreshed.")
+    }
+    maintains(
+      Seq("nwr_pipeline" -> pipeline),
+      Seq(
+        "INSERT INTO nwr_runs_src VALUES (1, 'p1b', 'rel', TIMESTAMP'2026-12-03 00:00:00', 102), " +
+          "(3, 'p3', 'main', TIMESTAMP'2026-12-01 00:00:00', 300), (2, 'p2', 'y', NULL, 201)"
+      ),
+      upstream = Seq("nwr_runs")
+    )
+    maintains(
+      Seq("nwr_asset" -> asset),
+      Seq(
+        "INSERT INTO nwr_inv_src VALUES ('a2', 'r9', 's1', 3), ('a4', 'r1', 's3', 3)",
+        "INSERT INTO nwr_scan_src VALUES ('a5', 3), ('a1', 4)"
+      ),
+      upstream = Seq("nwr_inv", "nwr_scan")
+    )
+  }
+
   it("refuses a window over all rows that a STRICT refresh can't renumber, at CREATE, EXPLAIN and ALTER") {
     sql("CREATE TABLE nwr_no_src (k INT, t TIMESTAMP, v STRING, n INT) USING DELTA")
     sql(
