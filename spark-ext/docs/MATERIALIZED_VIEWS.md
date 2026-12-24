@@ -1076,6 +1076,24 @@ overflowing addition itself, as it fails the query, and the view keeps its rows.
 The refresh profile records `decimal_sum_guard` for a guarded program and
 `decimal_sum_overflow` for a refresh it stopped. See `DecimalOverflowRefreshSpec`.
 
+A `DECIMAL` `SUM`, and the sum behind a `DECIMAL` `AVG`, with more than 6
+fractional digits keeps every digit (#345). With
+`spark.sql.decimalOperations.allowPrecisionLoss=true`, Spark's default, a
+`DECIMAL` result that would need more than 38 digits keeps its integer digits and
+rounds its fraction, to as few as 6 digits. A batch's sum multiplied each change
+by its multiplicity, an `INT`, and `DECIMAL(28,8)` times an `INT` is
+`DECIMAL(38,7)`; the stored sum plus the batch's was `DECIMAL(38,6)`. Each
+refresh rounded the whole stored sum, under every policy, and a later change
+smaller than half its last kept digit vanished. A refresh now subtracts a change
+whose multiplicity is -1 from 0, as Spark 4 rounds a negated `DECIMAL` to 34
+digits, multiplies a larger multiplicity in a type narrow enough to keep the
+scale, and adds two values of `DECIMAL(37, s)` in `DECIMAL(38, s)`, which needs
+no rounding. A larger value adds the way Spark does
+when its rounding keeps every digit, and otherwise the refresh recomputes the
+view, or refuses under `INCREMENTAL STRICT`, as it does for an overflow. A sum
+with 6 or fewer fractional digits keeps the program's arithmetic, which Spark
+does not round. See `DecimalScaleRefreshSpec`.
+
 A refresh that empties a `GROUP BY` group or a `SELECT DISTINCT` row deletes it
 in the same `MERGE` that applies the change, under every policy and in both
 change-feed modes. The compiled program ends with a delete of the rows whose

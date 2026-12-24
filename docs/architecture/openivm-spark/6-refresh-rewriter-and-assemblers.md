@@ -561,6 +561,25 @@ the program writes the view: refresh then recomputes the view from its query
 (`decimal_sum_overflow`), or refuses under `INCREMENTAL STRICT` with
 `DecimalSumOverflowException`.
 
+The guard also keeps a sum with more than 6 fractional digits exact (#345).
+Spark rounds a `DECIMAL` result that would need more than 38 digits to as few as
+6 fractional digits, so `openivm_multiplicity * column` and the stored sum plus
+the batch's lost the sum's last digits at every refresh. The batch aggregate
+subtracts a value whose multiplicity is -1 from 0 instead of multiplying it, as
+Spark 4 negates a `DECIMAL` through a Scala `BigDecimal` that rounds it to 34
+digits, and multiplies a multiplicity of at most k digits with the value cast to
+`DECIMAL(37 - k, scale)`. Each addition to such a sum, in any assignment, adds
+its operands cast to `DECIMAL(37, scale)`, cast back to a narrower column's
+type, or, for a column of 38 digits where an operand does not fit, keeps the
+other operand when one is 0 and otherwise adds the way Spark does when the
+operands' last digits sum to a multiple of 10. Each form returns the same type:
+where a `COALESCE` or `CASE` would need more than 38 digits, Spark 4 rounds the
+fraction of every branch. That covers the fold's `COALESCE`, the scalar update's
+subquery and the `CAST(... AS DOUBLE)` a `DECIMAL` `AVG` divides. Where no form
+is exact, the addition fails with the marker, as for an overflow. A `DECIMAL`
+column beside the `openivm_sum_*` it divides is an `AVG` derived from that sum,
+and the guard leaves it as written.
+
 ### 9.5 InsertAssembler
 
 **Source locations**

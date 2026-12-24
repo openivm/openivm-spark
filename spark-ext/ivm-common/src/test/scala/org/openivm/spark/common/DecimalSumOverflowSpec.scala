@@ -131,5 +131,61 @@ class DecimalSumOverflowSpec extends AnyFunSpec with Matchers {
       fused.sql should include(marker)
       parser.parsePlan(fused.sql)
     }
+
+    it("adds a sum with more than 6 fractional digits exactly in every write that reads it, and the MERGE folds") {
+      val sum   = "COALESCE(v.openivm_sum_a + d.openivm_sum_a, v.openivm_sum_a, d.openivm_sum_a)"
+      val count = "COALESCE(v.openivm_count_a + d.openivm_count_a, v.openivm_count_a, d.openivm_count_a)"
+      val upsert =
+        "WITH refresh_cte AS (select grp, sum(openivm_multiplicity * a) as a, sum(openivm_multiplicity * " +
+          "openivm_sum_a) as openivm_sum_a, sum(openivm_multiplicity * openivm_count_a) as openivm_count_a, " +
+          "sum(openivm_multiplicity * cnt) as cnt from delta.`/vd` group by grp) MERGE INTO `mv__ivm_data` v USING " +
+          s"refresh_cte d ON v.grp <=> d.grp WHEN MATCHED THEN UPDATE SET a = CAST($sum AS DOUBLE) / NULLIF($count, " +
+          s"0), openivm_sum_a = $sum, openivm_count_a = $count, cnt = COALESCE(v.cnt + d.cnt, v.cnt, d.cnt) WHEN NOT " +
+          "MATCHED THEN INSERT (grp, a, openivm_sum_a, openivm_count_a, cnt) VALUES (d.grp, d.a, d.openivm_sum_a, " +
+          "d.openivm_count_a, d.cnt)"
+      def columns(scale: Int, average: DataType = DoubleType) = schema(
+        "grp"             -> StringType,
+        "a"               -> average,
+        "openivm_sum_a"   -> DecimalType(38, scale),
+        "openivm_count_a" -> LongType,
+        "cnt"             -> LongType
+      )
+      val guarded = DecimalSumOverflow.guard(parser, Seq(ctas, upsert, remove), target, "/mv", columns(18)).get
+      val merge   = guarded.statements(1)
+      val wide    = "DECIMAL(38,18)"
+      val digit   = "CAST('0.00000000000000001' AS DECIMAL(17,17))"
+      val scale   = s"$marker openivm_sum_a overflowed its type or could not keep its scale')"
+      val added = "COALESCE(try_cast((v.openivm_sum_a) AS DECIMAL(37,18)) + try_cast((d.openivm_sum_a) AS " +
+        s"DECIMAL(37,18)), CASE WHEN (d.openivm_sum_a) = 0 THEN CAST((v.openivm_sum_a) AS $wide) WHEN " +
+        s"(v.openivm_sum_a) = 0 THEN CAST((d.openivm_sum_a) AS $wide) WHEN ((v.openivm_sum_a) % $digit + " +
+        s"(d.openivm_sum_a) % $digit) % $digit = 0 THEN try_cast(CAST((v.openivm_sum_a) AS $wide) + " +
+        s"CAST((d.openivm_sum_a) AS $wide) AS $wide) END, CASE WHEN (v.openivm_sum_a) IS NOT NULL AND " +
+        s"(d.openivm_sum_a) IS NOT NULL THEN $scale END)"
+      val stored = s"COALESCE($added, v.openivm_sum_a, d.openivm_sum_a)"
+      merge should include(
+        s"SET a = CAST($stored AS DOUBLE) / NULLIF($count, 0), openivm_sum_a = CASE WHEN (`v`.`openivm_sum_a` IS " +
+          s"NULL AND COALESCE(`v`.`openivm_count_a`, 0) <> 0) THEN $scale ELSE CAST(($stored) AS $wide) END, " +
+          s"openivm_count_a = $count"
+      )
+      merge should include(
+        "(CASE WHEN count_if((CASE WHEN openivm_multiplicity = 1 THEN `openivm_sum_a` ELSE COALESCE(CASE WHEN " +
+          "openivm_multiplicity = -1 THEN CAST(0 AS DECIMAL(1,1)) - try_cast(`openivm_sum_a` AS DECIMAL(37,18)) END, " +
+          "CASE WHEN openivm_multiplicity BETWEEN -99 AND 99 THEN try_cast(`openivm_sum_a` AS DECIMAL(35,18)) * " +
+          "try_cast(openivm_multiplicity AS DECIMAL(2,0)) END, "
+      )
+      merge should not include "v.openivm_sum_a + d.openivm_sum_a"
+      merge should not include "sum(openivm_multiplicity * `openivm_sum_a`)"
+      EmptyGroupDelete.fold(parser, guarded.statements, target, None).map(_.index) shouldBe Some(1)
+      // Spark keeps 6 fractional digits, all a sum of DECIMAL(38,6) has.
+      DecimalSumOverflow
+        .guard(parser, Seq(ctas, upsert, remove), target, "/mv", columns(6))
+        .get
+        .statements(1) should include(s"SET a = CAST($sum AS DOUBLE) / NULLIF($count, 0), openivm_sum_a = CASE WHEN")
+      // A DECIMAL AVG beside its sum and count divides the sum; the program never adds to it.
+      val average =
+        DecimalSumOverflow.guard(parser, Seq(ctas, upsert, remove), target, "/mv", columns(18, DecimalType(38, 22))).get
+      average.sums.map(_.column) shouldBe Seq("openivm_sum_a")
+      average.statements(1) should include("sum(openivm_multiplicity * a) as a")
+    }
   }
 }
