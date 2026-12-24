@@ -539,6 +539,17 @@ object FeatureGate {
 
   val ClockWindowMaxLookupBytesDefault: Long = 16L * 1024L * 1024L
 
+  /** Largest probe, in bytes of its current Delta snapshot, that a CLOCK_WINDOW_RECOMPUTE view reads at each refresh.
+    * A probe is an input no clock window bounds whose rows reach the result only by matching keys: equi-joined to a
+    * side whose every read is bounded, or filtered to constant keys. Its scan reads the columns the view uses. CREATE
+    * refuses a larger one; a refresh always runs and records one that has since outgrown it. Accepts byte strings such
+    * as `8g`. Default 8 GiB. A view's TBLPROPERTIES ('openivm.clockWindow.maxProbeBytes' = ...) set its own limit. A
+    * larger lookup limit admits a probe too.
+    */
+  val ClockWindowMaxProbeBytesKey: String = "spark.openivm.clockWindow.maxProbeBytes"
+
+  val ClockWindowMaxProbeBytesDefault: Long = 8L * 1024L * 1024L * 1024L
+
   /** Compile-time cost model observability. Default OFF: when opted in, REFRESH
     * records the deterministic WorkloadFacts-derived cost hint in MV metadata.
     */
@@ -942,6 +953,14 @@ object FeatureGate {
       .flatMap(value => scala.util.Try(org.apache.spark.network.util.JavaUtils.byteStringAsBytes(value.trim)).toOption)
       .filter(_ >= 0L)
       .getOrElse(ClockWindowMaxLookupBytesDefault)
+
+  def clockWindowMaxProbeBytes(spark: SparkSession): Long =
+    spark.conf
+      .getOption(ClockWindowMaxProbeBytesKey)
+      .orElse(spark.sparkContext.getConf.getOption(ClockWindowMaxProbeBytesKey))
+      .flatMap(value => scala.util.Try(org.apache.spark.network.util.JavaUtils.byteStringAsBytes(value.trim)).toOption)
+      .filter(_ >= 0L)
+      .getOrElse(ClockWindowMaxProbeBytesDefault)
 
   def costModelEnabled(conf: SparkConf): Boolean =
     boolConf(conf, CostModelEnabledKey, default = false)

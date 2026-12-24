@@ -1918,6 +1918,21 @@ every input is bounded:
   `TBLPROPERTIES ('openivm.clockWindow.maxLookupBytes' = '1g')`. `CREATE`,
   `EXPLAIN CREATE` and every refresh of that view use it instead of the
   session's, and `CREATE` fails on a value that is not a size in bytes.
+- **As a probe**: a lookup whose rows reach the result only by matching keys.
+  Either it is equi-joined to a side that reads no input whole (an inner join,
+  the optional side of an outer join, or a semi or anti join), or a filter keeps
+  only constant values of a column, such as `account_id = -1`. The keys
+  reach its scan through projections, filters, UNION ALL branches, and GROUP BY,
+  window partition and deduplication keys. A refresh still scans it (Spark reads
+  only the columns the view uses), so it has a limit of its own:
+  `spark.openivm.clockWindow.maxProbeBytes` (default `8g`), or the view's
+  `TBLPROPERTIES ('openivm.clockWindow.maxProbeBytes' = ...)`. The lookup limit
+  admits a probe too when it is larger, so raising it never leaves a view
+  refused for a probe it covers. `CREATE` refuses a probe over both limits with
+  `CLOCK_WINDOW_PROBE_TOO_LARGE`, naming the input, its keys, its size and the
+  setting of the larger limit. `EXPLAIN CREATE` and refresh evidence list
+  probes under `probes` with `keys`, `probe_bytes` and `oversized`. An input
+  that any read takes whole stays a lookup.
 - **As a windowed view**: an input that is itself a materialized view whose
   own clock window bounds every row, directly or through the views it reads,
   holds only that window's rows. It is read whole without the size limit and
