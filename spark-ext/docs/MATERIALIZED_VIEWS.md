@@ -518,21 +518,35 @@ the outer window's `ORDER BY`.
 Beside a partitioned window, a window over all rows (no `PARTITION BY`)
 refreshes under `INCREMENTAL STRICT` only in these forms:
 
-- a `ROW_NUMBER()` that the view outputs as is, ordered `ASC NULLS FIRST` by
-  columns that the view also outputs, of type `STRING`, `INT`, `BIGINT`,
-  `DATE` or `TIMESTAMP`, such as the surrogate key
-  `ROW_NUMBER() OVER (ORDER BY id)` over the latest row per `id`. No
-  `struct(*)` is needed after a key that is already unique.
-- `MIN` or `MAX` of a column over all rows beside one ranking, output as is.
+- a `ROW_NUMBER()` that the view outputs as is, ordered in either direction,
+  with NULLs at either end, by columns that the view also outputs, of type
+  `STRING`, `INT`, `BIGINT`, `DATE` or `TIMESTAMP`, such as the surrogate key
+  `ROW_NUMBER() OVER (ORDER BY id, struct(*))` over the latest row per `id`.
+  Sort keys after a key the engine proves unique (see below) are left out, so
+  the appended `struct(*)` costs nothing there. A `struct(...)` sort key that
+  isn't redundant sorts as its fields, which must then be such columns too.
+- `MIN`, `MAX`, `COUNT` or `SUM` of a column, or `AVG` of a `DECIMAL`
+  column, over all rows beside one ranking, output as is, when the result
+  isn't `FLOAT` or `DOUBLE`.
 - a `ROW_NUMBER()` over `DISTINCT` rows that only matches the view's own rows
-  in a join and isn't output.
+  in a join and isn't output. A window partitioned by that number may also
+  sort by it, for example inside `struct(*)`.
+
+The refresh repairs the changed window partitions first, then renumbers the
+surrogate key from the first changed position and relabels the totals. The
+rows before that position keep their numbers. CREATE records the unique key it
+proves for the refresh, so a view created before this support keeps its
+earlier behavior until it is created again.
 
 CREATE, `ALTER ... SET REFRESH POLICY INCREMENTAL STRICT` and `EXPLAIN`
 refuse any other one with `OPERATOR_NOT_INCREMENTALIZABLE`, because the
-refresh repairs only the window partitions that changed. Rewrite it in one of
-these forms, or split the view: one materialized view computes the partitioned
-window, such as the latest row per key, and a second computes the window over
-all rows from it.
+refresh can't renumber it from the view's own rows. A common case is a
+surrogate key ordered by columns that aren't unique, followed by
+`struct(*)` over columns the view doesn't output: output a key the engine
+proves, such as the `GROUP BY` columns of the numbered rows, and order by it
+before `struct(*)`. Otherwise split the view: one materialized view computes
+the partitioned window, such as the latest row per key, and a second computes
+the window over all rows from it.
 
 The engine proves these keys: the `GROUP BY` columns or `DISTINCT` output of
 a subquery, the `PARTITION BY` columns of `WHERE rn = 1` over `ROW_NUMBER`,

@@ -2,7 +2,16 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, Max, Min}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{
+  AggregateExpression,
+  AggregateFunction,
+  Average,
+  Complete,
+  Count,
+  Max,
+  Min,
+  Sum
+}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 
@@ -44,6 +53,13 @@ private[commands] object WindowExtrema {
       WindowExtrema(scoped, fields.toMap)
     }
 
+  // A lossless result of these over the pinned input doesn't depend on how Spark orders or splits the rows.
+  private def exact(function: AggregateFunction): Boolean = function match {
+    case _: Min | _: Max | _: Sum | _: Average => function.children.forall(_.isInstanceOf[Attribute])
+    case count: Count                          => count.children.forall(c => c.isInstanceOf[Attribute] || c.foldable)
+    case _                                     => false
+  }
+
   private def shape(root: LogicalPlan, input: LogicalPlan => Boolean): Option[Shape] = {
     val global = root.collect { case w: Window => w } match {
       case Seq(local, w)
@@ -55,13 +71,11 @@ private[commands] object WindowExtrema {
     val calls = global.windowExpressions.collect {
       case a @ Alias(
             WindowExpression(
-              agg @ AggregateExpression(_: Min | _: Max, Complete, false, None, _),
+              agg @ AggregateExpression(function, Complete, false, None, _),
               WindowSpecDefinition(Nil, Nil, SpecifiedWindowFrame(RowFrame, UnboundedPreceding, UnboundedFollowing))
             ),
             _
-          )
-          if CdfNetChangeGrouping
-            .lossless(a.dataType) && agg.aggregateFunction.children.forall(_.isInstanceOf[Attribute]) =>
+          ) if CdfNetChangeGrouping.lossless(a.dataType) && exact(function) =>
         Alias(agg, a.name)()
     }
     if (calls.isEmpty || calls.size != global.windowExpressions.size) return None

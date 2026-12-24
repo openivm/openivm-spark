@@ -228,7 +228,34 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     * ROW_NUMBER over all rows the view only outputs (OrdinalSuffix), MIN or MAX over all rows beside one ranking
     * (WindowExtrema) and a ROW_NUMBER that never leaves its owners (PrivateOrdinal), and refuses any other one.
     */
-  def unscopedWindow(analyzed: LogicalPlan): Option[Window] = {
+  /** The unique prefix of a window's ordering as CREATE and EXPLAIN prove it from the catalog. REFRESH and ALTER read
+    * the columns CREATE recorded ([[OrdinalSuffix.UniquePrefixKey]]) instead: a refresh binds each input to a pinned
+    * snapshot that no longer names an upstream view, and can run a program that spells the ordering differently.
+    */
+  def provenPrefix(spark: SparkSession, memo: UniqueKeys.Memo): OrdinalSuffix.Prefix = {
+    val keys = new UniqueKeys(spark, 0, memo)
+    OrdinalSuffix.Proven((window, ordering) => OrdinalSuffix.uniquePrefix(keys.keysOf(window.child), ordering))
+  }
+
+  def recordedPrefix(properties: Map[String, String]): OrdinalSuffix.Prefix =
+    OrdinalSuffix.Recorded(
+      properties.get(OrdinalSuffix.UniquePrefixKey).fold(Seq.empty[String])(OrdinalSuffix.decodePrefix)
+    )
+
+  /** The columns of the unique prefix CREATE records for the refresh's global ordinal, when the ordinal needs one. */
+  def ordinalPrefix(spark: SparkSession, analyzed: LogicalPlan, memo: UniqueKeys.Memo): Option[Seq[String]] =
+    scala.util
+      .Try {
+        val query = WindowActiveKeys.decorrelateLookup(InlineCTE(alwaysInline = true)(analyzed), membership = true)
+        OrdinalSuffix
+          .analyze(query, composite = true, scopedInputs = true, prefix = Some(provenPrefix(spark, memo)))
+          .filter(_.uniquePrefix.isDefined)
+          .map(_.order)
+      }
+      .toOption
+      .flatten
+
+  def unscopedWindow(analyzed: LogicalPlan, prefix: OrdinalSuffix.Prefix): Option[Window] = {
     val whole = analyzed.exists {
       case w: Window => w.partitionSpec.isEmpty
       case _         => false
@@ -237,7 +264,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     scala.util
       .Try {
         val query    = WindowActiveKeys.decorrelateLookup(InlineCTE(alwaysInline = true)(analyzed), membership = true)
-        val ordinal  = OrdinalSuffix.analyze(query, composite = true, scopedInputs = true)
+        val ordinal  = OrdinalSuffix.analyze(query, composite = true, scopedInputs = true, prefix = Some(prefix))
         val numbered = ordinal.fold(query)(_.unnumbered)
         def single(n: LogicalPlan): Boolean = leafSource(n).isDefined || (stableInput(n) && (n match {
           case _: Project | _: Filter | _: SubqueryAlias => single(n.children.head)
@@ -254,7 +281,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             case w: Window if w.partitionSpec.isEmpty => w
           }
       }
-      .getOrElse(None)
+      // A check that fails can't show the refresh takes the window out, so the window counts as unscoped.
+      .getOrElse(analyzed.collectFirst { case w: Window if w.partitionSpec.isEmpty => w })
   }
 
   // The source a leaf of an analyzed definition reads, as the refresh binds it: a table or a materialized view.
@@ -3251,7 +3279,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       .withCollectedHistory(spark, aged.keysIterator.map(_.baseTable).toSet)
     val ordinal =
       if (meta.refreshType == RefreshTypeCode.WindowPartition)
-        OrdinalSuffix.analyze(query, composite = true, scopedInputs = true)
+        OrdinalSuffix.analyze(
+          query,
+          composite = true,
+          scopedInputs = true,
+          prefix = Some(recordedPrefix(meta.properties))
+        )
       else None
     val union          = meta.refreshType == RefreshTypeCode.GroupRecompute && query.exists(_.isInstanceOf[Union])
     lazy val projected = ClockedCdf.projectedSchemas(spark, query, meta.sourceTables)

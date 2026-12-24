@@ -478,13 +478,15 @@ private[commands] object RefreshPolicyTransition {
       val varying = MvDeterminism
         .varyingExpressions(clocked.fold(plan)(_.plan.frozen))
         .filterNot(e => bound && MvDeterminism.isTimeDependent(e))
-      val findings = Incrementalization.determinism(spark, plan, varying) ++
+      val memo = new UniqueKeys.Memo
+      val findings = Incrementalization.determinism(spark, plan, varying, memo) ++
         Incrementalization.windowOverWindow(
           plan,
           policy,
           meta.refreshType,
           ChangePropagationFactory.forSession(spark),
-          ordinaryCut = !bound
+          ordinaryCut = !bound,
+          prefix = WindowPartitionKeys.recordedPrefix(meta.properties)
         )
       if (findings.nonEmpty) reject(meta, policy, findings.head.code + Incrementalization.lines(findings))
     }
