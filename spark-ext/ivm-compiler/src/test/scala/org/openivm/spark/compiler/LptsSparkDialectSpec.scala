@@ -1,6 +1,7 @@
 package org.openivm.spark.compiler
 
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.expressions.InSubquery
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
@@ -52,6 +53,48 @@ class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
     CatalystSqlParser.parsePlan(translated)
     val notMembership = "SELECT id >= ANY(SELECT k FROM matches), id = any(flag) FROM source"
     LptsSparkDialect.translate(notMembership) shouldBe notMembership
+  }
+
+  it("restores native equality ANY over set operations and rows as Spark membership predicates") {
+    def membership(sql: String): String = {
+      val translated = LptsSparkDialect.translate(sql)
+      val plan       = CatalystSqlParser.parsePlan(translated)
+      plan.flatMap(_.expressions).exists(_.find(_.isInstanceOf[InSubquery]).isDefined) shouldBe true
+      translated
+    }
+    membership(
+      "SELECT r FROM s WHERE (s.k = ANY((SELECT a FROM t) UNION (SELECT b FROM u)UNION (SELECT c FROM v)))"
+    ) should include("(s.k IN((SELECT a FROM t) UNION (SELECT b FROM u)UNION (SELECT c FROM v)))")
+    membership("SELECT r FROM s WHERE (NOT (s.k = ANY((SELECT a FROM t) UNION ALL (SELECT b FROM u))))") should
+      include("NOT (s.k IN((SELECT a FROM t) UNION ALL (SELECT b FROM u)))")
+    membership("SELECT r FROM s WHERE (s.k = ANY((SELECT a FROM t) UNION (SELECT b FROM u) ORDER BY 1 LIMIT 3))") should
+      include("s.k IN((SELECT a FROM t) UNION (SELECT b FROM u) ORDER BY 1 LIMIT 3)")
+    membership(
+      "SELECT r FROM s WHERE (s.k = ANY((SELECT a FROM t) EXCEPT ((SELECT b FROM u) UNION ALL (SELECT c FROM v))))"
+    ) should include("s.k IN((SELECT a FROM t) EXCEPT ((SELECT b FROM u) UNION ALL (SELECT c FROM v)))")
+    membership(
+      "SELECT r FROM s WHERE (s.k = ANY((SELECT a FROM t WHERE (t.a = ANY((SELECT b FROM u) UNION (SELECT c FROM v)))) " +
+        "UNION (SELECT d FROM w)))"
+    ) should include("(t.a IN((SELECT b FROM u) UNION (SELECT c FROM v)))")
+    membership(
+      "SELECT r FROM s WHERE (`row`(s.k, s.r) = ANY((SELECT a, 'x' FROM t) UNION (SELECT b, 'y' FROM u)))"
+    ) should include("((s.k, s.r) IN((SELECT a, 'x' FROM t) UNION (SELECT b, 'y' FROM u)))")
+    membership("SELECT r FROM s WHERE (row(s.k, s.r) = ANY(SELECT a, b FROM t))") should
+      include("((s.k, s.r) IN(SELECT a, b FROM t))")
+    LptsSparkDialect.translate("SELECT row(s.k, s.r) = row(1, 2) FROM s") should include("named_struct('col1', s.k")
+    membership("SELECT r FROM s WHERE (s.k = ANY(((SELECT a FROM t))))") should include("(s.k IN(SELECT a FROM t))")
+    membership(
+      "SELECT sum(CASE WHEN ((s.k = ANY((SELECT a FROM t) UNION (SELECT b FROM u)))) THEN (1) ELSE 0 END) FROM s"
+    ) should include("WHEN ((s.k IN((SELECT a FROM t) UNION (SELECT b FROM u))))")
+    val unchanged = Seq(
+      "SELECT id = any((flag)), id = ANY((SELECT a FROM t) + 1), `row`, `row`(1) FROM s",
+      "SELECT r FROM s WHERE EXISTS((SELECT 1 FROM t) UNION ALL (SELECT 1 FROM u)) " +
+        "AND s.k >= ((SELECT min(a) FROM t) INTERSECT (SELECT min(b) FROM u))"
+    )
+    unchanged.foreach { sql =>
+      LptsSparkDialect.translate(sql) shouldBe sql
+      CatalystSqlParser.parsePlan(sql)
+    }
   }
 
   it("keeps qualified calls and processes unqualified calls after long SQL whitespace") {
