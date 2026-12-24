@@ -54,6 +54,8 @@ import org.apache.spark.sql.catalyst.expressions.{
   Literal,
   Multiply,
   NamePlaceholder,
+  ParseToDate,
+  ParseToTimestamp,
   RaiseError,
   RLike,
   RegExpReplace,
@@ -180,7 +182,10 @@ private[spark] object SparkExpressionPrepass {
     "substring_index" -> Text,
     "encode"          -> Binary,
     "raise_error"     -> Text,
-    "date_format"     -> Text
+    "date_format"     -> Text,
+    // DuckDB has neither; Spark evaluates each, with any format.
+    "to_unix_timestamp" -> Long,
+    "from_unixtime"     -> Text
   )
 
   private val timestampLiteralType = """(?i)TIMESTAMP(?:_LTZ)?\b""".r
@@ -477,6 +482,32 @@ private[spark] object SparkExpressionPrepass {
       }
       analyzedPlan.foreach(visitPlan)
       spans.toSet
+    }
+
+    // The type Spark gives each datetime parse of the definition, by span.
+    lazy val parsedDatetimeTypes: Map[(Int, Int), DataType] = {
+      val types   = mutable.Map.empty[(Int, Int), DataType]
+      val visited = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
+      def visitExpression(expr: Expression): Unit = {
+        expr match {
+          case subquery: SubqueryExpression => visitPlan(subquery.plan)
+          case parse @ (_: ParseToTimestamp | _: ParseToDate) =>
+            for (start <- parse.origin.startIndex; stop <- parse.origin.stopIndex)
+              types.update((start, stop), parse.dataType)
+          case _ =>
+        }
+        expr.children.foreach(visitExpression)
+      }
+      def visitPlan(plan: LogicalPlan): Unit = {
+        if (!visited.containsKey(plan)) {
+          visited.put(plan, java.lang.Boolean.TRUE)
+          plan.expressions.foreach(visitExpression)
+          plan.children.foreach(visitPlan)
+          plan.innerChildren.collect { case child: LogicalPlan => child }.foreach(visitPlan)
+        }
+      }
+      analyzedPlan.foreach(visitPlan)
+      types.toMap
     }
 
     // DuckDB types a DECIMAL product or quotient by its own rules: it widens an operand to the other's width, which
@@ -1030,6 +1061,23 @@ private[spark] object SparkExpressionPrepass {
           case _                                                   => false
         }
 
+    // A datetime parse that reads its format from each row. The native compiler parses with one constant format, so
+    // Spark evaluates the call at the type it gives it; a TIMESTAMP_NTZ, which no marker carries, still fails.
+    def perRowFormat(expr: Expression): Boolean = expr match {
+      case f: UnresolvedFunction =>
+        f.nameParts.size == 1 && !f.isDistinct && f.filter.isEmpty && !f.ignoreNulls && f.arguments.size == 2 &&
+        Set("to_timestamp", "try_to_timestamp", "to_timestamp_ltz", "to_date").contains(
+          f.nameParts.head.toLowerCase(Locale.ROOT)
+        ) && !isSparkConstant(f.arguments(1))
+      case _ => false
+    }
+
+    def parsedDatetime(f: UnresolvedFunction): Option[ResultType] =
+      sourceSpan(f).flatMap(parsedDatetimeTypes.get).collect {
+        case TimestampType => Timestamp
+        case DateType      => DateValue
+      }
+
     def targetCandidate(expr: Expression): Option[ResultType] = expr match {
       case arithmetic @ (_: Multiply | _: Divide | _: Add | _: Subtract)
           if (!hasRelationalOperand(arithmetic) || windowArithmetic(arithmetic)) &&
@@ -1059,6 +1107,7 @@ private[spark] object SparkExpressionPrepass {
         else if (name == "trunc" && f.arguments.size == 2) Some(DateValue)
         else if (name == "initcap" && f.arguments.size == 1 && f.arguments.forall(isSparkConstant)) Some(Text)
         else if (Set("date_add", "date_sub").contains(name) && canTemplate(f)) Some(DateValue)
+        else if (perRowFormat(f)) parsedDatetime(f)
         else resultTypes.get(name)
       case _ => None
     }
@@ -1994,7 +2043,8 @@ private[spark] object SparkExpressionPrepass {
             nativeAggregate = exactAggregate,
             templateRoot = conditionalCall(expr)
           )
-        case _ => template(sql, expr, span, arguments, caseSensitive, text, nativeInput)
+        case _ =>
+          template(sql, expr, span, arguments, caseSensitive, text, nativeInput, templateRoot = perRowFormat(expr))
       }
       // An arithmetic body keeps its own precedence inside the native expression that holds it.
       val body: Seq[String] => String =
@@ -2006,7 +2056,7 @@ private[spark] object SparkExpressionPrepass {
       }
       def rowLocal = (result match {
         case _: DecimalNumber => decimalArithmetic(expr).exists(!_.overAggregates) && !hasRelationalOperand(expr)
-        case _                => canTemplate(expr)
+        case _                => canTemplate(expr) || perRowFormat(expr) && expr.children.forall(canTemplate)
       }) && !expr.exists {
         case function: UnresolvedFunction =>
           val name = function.nameParts.head.toLowerCase(Locale.ROOT)
