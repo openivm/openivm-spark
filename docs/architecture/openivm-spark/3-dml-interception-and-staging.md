@@ -56,6 +56,14 @@ The rule is active only when:
 - the plan is not already wrapped;
 - `MvCatalog.viewsForSource(session, tableName).nonEmpty`.
 
+When the rule cannot determine a target's dependent views (for example, a
+state-sync restore fails), it refuses the write before it changes anything,
+with `[OPENIVM_DEPENDENTS_UNAVAILABLE]`
+(`OpenIvmDependentsUnavailableException`). If another application holds that
+state, it raises the retryable `OpenIvmStateLockedException` instead
+(`[OPENIVM_STATE_LOCKED]` or `[OPENIVM_STATE_BUSY]`). It never runs the write
+without staging its changes.
+
 Citations: `IvmDmlInterceptorRule.scala:40-43` and `IvmDmlInterceptorRule.scala:246-268`.
 
 ______________________________________________________________________

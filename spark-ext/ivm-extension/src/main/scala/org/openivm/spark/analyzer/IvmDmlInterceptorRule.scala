@@ -10,13 +10,21 @@ import org.apache.spark.sql.delta.UpdateExpressionsSupport
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.internal.SQLConf
-import org.openivm.spark.common.{DeltaSourcePolicy, FeatureGate, LakehouseRoots, MvCatalog, MvMetadata, RefreshPolicy}
+import org.openivm.spark.common.{
+  DeltaSourcePolicy,
+  FeatureGate,
+  LakehouseRoots,
+  MvCatalog,
+  MvMetadata,
+  OpenIvmDependentsUnavailableException,
+  RefreshPolicy
+}
 import org.openivm.spark.common.rocksdb.OpenIvmStateLockedException
-import org.rocksdb.RocksDBException
 
 import java.time.format.DateTimeFormatter
 import java.time.{Instant, ZoneOffset}
 import java.util.UUID
+import scala.util.control.NonFatal
 
 /**
  * Catalyst resolution rule that intercepts V2 DML operations on base tables
@@ -343,20 +351,17 @@ class IvmDmlInterceptorRule(session: SparkSession) extends Rule[LogicalPlan] wit
         MvCatalog.viewsForSource(session, tableName)
       }
     } catch {
-      // Retryable, and nothing was staged: refuse the DML rather than run it without staging its changes.
-      case e: OpenIvmStateLockedException => throw e
-      case e: RocksDBException =>
-        logError(s"[openivm] RocksDB failure resolving dependent MVs for $tableName: ${e.getMessage}", e)
-        throw new IllegalStateException(
-          s"[openivm] cannot determine dependent MVs for $tableName (RocksDB error: ${e.getMessage}); " +
-            "refusing to silently un-tee INSERT. Likely cause: another Spark driver JVM holds the openivm " +
-            "RocksDB LOCK. If running under ivm-bench, ensure all callers share one Livy session " +
-            "(see services/spark_openivm_sources.py).",
-          e
-        )
-      case e: Exception =>
-        logError(s"[openivm] dependentMvs failed for $tableName: ${e.getClass.getName}: ${e.getMessage}", e)
-        Seq.empty
+      // Nothing was staged or written yet, so refuse the DML rather than run it unstaged: a store another
+      // application holds stays retryable, any other failure means the dependents are unavailable. The caller
+      // gets the cause, so the log keeps only a breadcrumb.
+      case NonFatal(e) =>
+        logInfo(s"[openivm] refusing a write to $tableName: its materialized views cannot be determined: $e")
+        throw Iterator
+          .iterate[Throwable](e)(_.getCause)
+          .takeWhile(_ != null)
+          .take(32)
+          .collectFirst { case held: OpenIvmStateLockedException => held }
+          .getOrElse(new OpenIvmDependentsUnavailableException(tableName, e))
     }
 
   private def extractTableName(relation: LogicalPlan): String = relation match {
