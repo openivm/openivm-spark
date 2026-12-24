@@ -190,16 +190,18 @@ object DeltaInputPlan {
       entry.put("state_path", input.retained.map(_ => state).orNull)
       val columns = entry.putArray("retained_columns")
       input.retained.foreach(_.columns.foreach(columns.add(_)))
-      entry -> input.pin
+      entry -> input
     }
     val digest = sha256Utf8(json.writeValueAsString(node))
     node.put("scope_sha256", digest)
-    entries.foreach { case (entry, pin) =>
-      entry.put("table_id", pin.tableId)
-      entry.put("skip_change_commits", pin.policy.skip)
-      entry.put("version", pin.version)
+    // A floor freezes when its input is captured, so it stays out of the digest that identifies the view.
+    entries.foreach { case (entry, input) =>
+      entry.put("table_id", input.pin.tableId)
+      entry.put("skip_change_commits", input.pin.policy.skip)
+      entry.put("version", input.pin.version)
+      DeltaInputs.floorReport(input.retained).foreach(entry.set[ObjectNode]("retained_floor", _))
     }
-    new Scope(node, entries.map(_._2), targetId, reads, digest, binding, Identity.encode(identities))
+    new Scope(node, entries.map(_._2.pin), targetId, reads, digest, binding, Identity.encode(identities))
   }
 
   private[spark] def streaming(
