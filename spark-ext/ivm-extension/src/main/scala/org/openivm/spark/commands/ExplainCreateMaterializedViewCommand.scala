@@ -11,7 +11,8 @@ import org.openivm.spark.common.{
   FeatureGate,
   LakehouseRoots,
   RefreshPolicy,
-  RefreshTypeCode
+  RefreshTypeCode,
+  StatementSnapshots
 }
 
 import java.util.UUID
@@ -48,7 +49,9 @@ case class ExplainCreateMaterializedViewCommand(
     AttributeReference("plan", StringType, nullable = false)()
   )
 
-  override def run(spark: SparkSession): Seq[Row] = {
+  override def run(spark: SparkSession): Seq[Row] = StatementSnapshots(statement(spark))
+
+  private def statement(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Materialized view")
     if (properties.contains(MvColumnContract.UniqueKeyProperty)) MvColumnContract.declaredKey(properties)
     // An invalid lookup or probe limit fails here as it fails CREATE.

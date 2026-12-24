@@ -9,6 +9,7 @@ import org.openivm.spark.common.{
   FeatureGate,
   MvCatalog,
   MvMetadata,
+  StatementSnapshots,
   StreamingDependencyCatalog,
   StreamingDependencySource,
   StreamingDependencyTarget
@@ -442,7 +443,7 @@ private[spark] object StreamingDependencyWitness {
     val sources = paths.toSeq.sorted
       .flatMap { path =>
         val normalized = StreamingTableMetadata.normalizePath(spark, path)
-        val snapshot   = DeltaLog.forTable(spark, new Path(path)).update()
+        val snapshot   = StatementSnapshots.latest(DeltaLog.forTable(spark, new Path(path)))
         if (snapshot.version < 0L)
           StreamingTableErrors.invalid(s"Cannot resolve Delta generation at '$path' before MV creation")
         val streaming = snapshot.metadata.configuration

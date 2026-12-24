@@ -234,7 +234,7 @@ object CdfChangeAvailability {
       prior: Boolean
   ): () => Either[Gap, Option[ProvenAppend]] = {
     val first    = startVersionExclusive + 1L
-    val snapshot = deltaLog.update()
+    val snapshot = StatementSnapshots.latest(deltaLog)
     if (prior && startVersionExclusive >= 0L)
       try deltaLog.getSnapshotAt(startVersionExclusive)
       catch {

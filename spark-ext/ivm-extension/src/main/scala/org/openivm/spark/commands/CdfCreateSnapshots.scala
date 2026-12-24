@@ -28,7 +28,8 @@ import org.openivm.spark.common.{
   FeatureGate,
   MvMetadata,
   MvProjectionSource,
-  PublicOutputNames
+  PublicOutputNames,
+  StatementSnapshots
 }
 import org.openivm.spark.compiler.SparkTimeTravelSql
 
@@ -161,7 +162,7 @@ private[spark] object CdfCreateSnapshots {
       val log = DeltaTableVersion.deltaLogOption(spark, source.name).getOrElse {
         throw new IllegalStateException(s"CREATE source '${source.name}' no longer resolves to a Delta table")
       }
-      val snapshot = log.update()
+      val snapshot = StatementSnapshots.latest(log)
       if (
         path(log.dataPath.toString) != path(source.dataPath) ||
         snapshot.metadata.id != source.tableId || snapshot.version < source.version
@@ -388,12 +389,22 @@ private[spark] object CdfCreateSnapshots {
   }
 
   private[commands] def readSnapshot(spark: SparkSession, source: Source): DataFrame = {
-    val reader = spark.read
-      .format("delta")
-      .option("ignoreMissingFiles", "false")
-      .option("ignoreCorruptFiles", "false")
-      .option("versionAsOf", source.version)
-      .load(source.dataPath)
+    // At the version the statement already holds, read that snapshot as Delta's version read would, without resolving
+    // the version again: that lists the log twice, once from its first commit.
+    val reader =
+      Try(StatementSnapshots.latest(DeltaLog.forTable(spark, new org.apache.hadoop.fs.Path(source.dataPath)))).toOption
+        .filter(snapshot => snapshot.version == source.version && snapshot.metadata.id == source.tableId)
+        .fold(
+          spark.read
+            .format("delta")
+            .option("ignoreMissingFiles", "false")
+            .option("ignoreCorruptFiles", "false")
+            .option("versionAsOf", source.version)
+            .load(source.dataPath)
+        ) { snapshot =>
+          val relation = snapshot.deltaLog.createRelation(Nil, Some(snapshot), None, true)
+          org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, LogicalRelation(relation))
+        }
     verifyRead(reader, source.name, source.dataPath, source.tableId, source.version)
     reader
   }
@@ -490,7 +501,7 @@ private[spark] object CdfCreateSnapshots {
         val log = DeltaTableVersion.deltaLogOption(spark, name).getOrElse {
           throw new IllegalStateException(s"Recovered CREATE source '$name' no longer resolves to a Delta table")
         }
-        val snapshot = log.update()
+        val snapshot = StatementSnapshots.latest(log)
         require(
           path(log.dataPath.toString) == path(dataPath) &&
             snapshot.metadata.id == tableId && version >= 0L && snapshot.version >= version &&
@@ -552,7 +563,7 @@ private[spark] object CdfCreateSnapshots {
       val log = held.map(_.log).orElse(DeltaTableVersion.deltaLogOption(spark, name)).getOrElse {
         throw new IllegalStateException(s"CREATE source '$name' has no readable Delta log")
       }
-      val head = log.update()
+      val head = StatementSnapshots.latest(log)
       require(head.version >= 0L, s"CREATE source '$name' has no committed Delta snapshot")
       require(held.forall(_.version == head.version), s"Locked source '$name' advanced during capture")
       // A commit after change collection belongs to the next refresh. Bind the read to the
@@ -597,7 +608,7 @@ private[spark] object CdfCreateSnapshots {
       .toSeq
       .map { case (_, entries) =>
         val (logical, index) = entries.head
-        val snapshot         = index.deltaLog.update()
+        val snapshot         = StatementSnapshots.latest(index.deltaLog)
         val versions = entries.map { case (_, scan) =>
           require(scan.metadata.id == snapshot.metadata.id, "CREATE untracked source changed physical Delta identity")
           scan match {
@@ -655,7 +666,7 @@ private[spark] object CdfCreateSnapshots {
               .map(_.log)
               .orElse(logs.get(source))
               .orElse(DeltaTableVersion.deltaLogOption(spark, source))
-              .map(_.update())
+              .map(StatementSnapshots.latest)
           )
           .flatMap { snapshot =>
             val replaced =
@@ -791,7 +802,7 @@ private[spark] object CdfCreateSnapshots {
       val log = logs.get(name).orElse(DeltaTableVersion.deltaLogOption(spark, name)).getOrElse {
         throw new IllegalStateException(s"CDF input '$name' is no longer a Delta table")
       }
-      val head = log.update()
+      val head = StatementSnapshots.latest(log)
       require(
         path(log.dataPath.toString) == path(end.deltaLog.dataPath.toString) &&
           head.metadata.id == end.metadata.id && head.version >= end.version,

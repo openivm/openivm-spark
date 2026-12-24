@@ -144,7 +144,7 @@ object SparkDeltaStatsService {
 
   private def readStats(spark: SparkSession, tableNameOrPath: String): SourceStats = {
     val resolved = resolveDeltaTable(spark, tableNameOrPath)
-    val snapshot = resolved.log.update()
+    val snapshot = StatementSnapshots.latest(resolved.log)
     val files    = snapshot.allFiles.collect().toVector.map(fileStat)
 
     val rowCount           = files.map(file => file.numRecords - file.dvCardinality).sum
