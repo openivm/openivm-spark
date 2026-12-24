@@ -48,6 +48,53 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
     } finally spark.stop()
   }
 
+  it should "spell a window's struct sort key as its fields in Spark's struct order" in {
+    val spark = SparkSession.builder().master("local[1]").appName("WindowStructOrderSpec").getOrCreate()
+    try {
+      val query =
+        "SELECT k, ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC, struct(*)) AS up, " +
+          "ROW_NUMBER() OVER (PARTITION BY k ORDER BY struct(t, v) DESC) AS down, " +
+          "LAG(v) OVER (PARTITION BY k ORDER BY t DESC, STRUCT( * )) AS prev " +
+          "FROM VALUES (1, 1, 'a'), (1, 1, CAST(NULL AS STRING)) AS s(k, t, v)"
+      val plan     = spark.sql(query).queryExecution.analyzed
+      val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false, analyzedPlan = Some(plan))
+      prepared.sql.toLowerCase(java.util.Locale.ROOT) should not include "struct("
+      prepared.sql should include(
+        "ORDER BY t DESC, \"k\" ASC NULLS FIRST, \"t\" ASC NULLS FIRST, \"v\" ASC NULLS FIRST) AS prev"
+      )
+      prepared.sql should include("ORDER BY \"t\" DESC NULLS LAST, \"v\" DESC NULLS LAST)")
+    } finally spark.stop()
+  }
+
+  it should "leave out a struct sort key that follows a unique prefix of the window's ordering" in {
+    val spark = SparkSession.builder().master("local[1]").appName("WindowStructPrefixSpec").getOrCreate()
+    try {
+      val query =
+        "SELECT ROW_NUMBER() OVER (ORDER BY a.k, STRUCT(*)) rn, a.* FROM " +
+          "(SELECT k, MAX(v) m FROM VALUES (1, 10), (1, 20), (2, 30) AS t(k, v) GROUP BY k) a"
+      val plan     = spark.sql(query).queryExecution.analyzed
+      val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false, analyzedPlan = Some(plan))
+      prepared.sql.toLowerCase(java.util.Locale.ROOT) should not include "struct("
+      prepared.sql should include("OVER (ORDER BY a.k) rn")
+    } finally spark.stop()
+  }
+
+  it should "qualify the struct sort-key fields that two joined relations share by name" in {
+    val spark = SparkSession.builder().master("local[1]").appName("WindowStructJoinSpec").getOrCreate()
+    try {
+      val query =
+        "SELECT a.k, ROW_NUMBER() OVER (ORDER BY a.k, struct(*)) AS key " +
+          "FROM VALUES (1, 'a') AS a(k, v) LEFT JOIN VALUES (1, 2) AS b(k, c) ON a.k = b.k"
+      val plan     = spark.sql(query).queryExecution.analyzed
+      val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false, analyzedPlan = Some(plan))
+      prepared.sql should not include "struct("
+      prepared.sql should include(
+        "ORDER BY a.k, \"a\".\"k\" ASC NULLS FIRST, \"v\" ASC NULLS FIRST, \"b\".\"k\" ASC NULLS FIRST, " +
+          "\"c\" ASC NULLS FIRST)"
+      )
+    } finally spark.stop()
+  }
+
   it should "keep a guarded numeric CASE typed and distinguish error arms with different messages" in {
     val spark = SparkSession.builder().master("local[1]").appName("CaseGuardSpec").getOrCreate()
     try {

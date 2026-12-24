@@ -25,7 +25,26 @@ private[commands] final case class WindowExtrema(plan: LogicalPlan, labels: Map[
 }
 
 private[commands] object WindowExtrema {
-  def lift(spark: SparkSession, root: LogicalPlan, input: LogicalPlan => Boolean): Option[WindowExtrema] = {
+  private final case class Shape(global: Window, calls: Seq[Alias], names: Map[ExprId, Int])
+
+  /** The window over all rows that `lift` folds into labels, without evaluating it. */
+  def lifts(root: LogicalPlan, input: LogicalPlan => Boolean): Option[Window] = shape(root, input).map(_.global)
+
+  def lift(spark: SparkSession, root: LogicalPlan, input: LogicalPlan => Boolean): Option[WindowExtrema] =
+    shape(root, input).map { case Shape(global, calls, names) =>
+      val scalar = StreamingDatasetAccess.ofRows(spark, Aggregate(Nil, calls, global.child))
+      val row    = scalar.queryExecution.toRdd.map(_.copy()).first()
+      val values = calls.zipWithIndex.map { case (a, i) => Literal(row.get(i, a.dataType), a.dataType) }
+      val projected = global.windowExpressions.zip(values).map { case (a, v) =>
+        Alias(v, a.name)(exprId = a.exprId, qualifier = a.qualifier)
+      }
+      val scoped =
+        root.transformDown { case n if n eq global => Project(global.child.output ++ projected, global.child) }
+      val fields = root.output.zipWithIndex.flatMap { case (a, i) => names.get(a.exprId).map(k => i -> values(k)) }
+      WindowExtrema(scoped, fields.toMap)
+    }
+
+  private def shape(root: LogicalPlan, input: LogicalPlan => Boolean): Option[Shape] = {
     val global = root.collect { case w: Window => w } match {
       case Seq(local, w)
           if local.partitionSpec.nonEmpty && w.partitionSpec.isEmpty &&
@@ -67,17 +86,6 @@ private[commands] object WindowExtrema {
         }
       }
     }
-    exposed(root).filter(_.nonEmpty).map { names =>
-      val scalar = StreamingDatasetAccess.ofRows(spark, Aggregate(Nil, calls, global.child))
-      val row    = scalar.queryExecution.toRdd.map(_.copy()).first()
-      val values = calls.zipWithIndex.map { case (a, i) => Literal(row.get(i, a.dataType), a.dataType) }
-      val projected = global.windowExpressions.zip(values).map { case (a, v) =>
-        Alias(v, a.name)(exprId = a.exprId, qualifier = a.qualifier)
-      }
-      val scoped =
-        root.transformDown { case n if n eq global => Project(global.child.output ++ projected, global.child) }
-      val fields = root.output.zipWithIndex.flatMap { case (a, i) => names.get(a.exprId).map(k => i -> values(k)) }
-      WindowExtrema(scoped, fields.toMap)
-    }
+    exposed(root).filter(_.nonEmpty).map(Shape(global, calls, _))
   }
 }

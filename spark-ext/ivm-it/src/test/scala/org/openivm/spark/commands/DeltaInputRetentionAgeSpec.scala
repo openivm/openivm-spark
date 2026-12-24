@@ -37,7 +37,7 @@ class DeltaInputRetentionAgeSpec
       .toString
 
   private def lookupQuery(p: String): String =
-    s"SELECT d.id, d.n, l.tag FROM ${p}_driver d LEFT JOIN (SELECT id, first(tag) tag FROM ${p}_lookup GROUP BY id) l " +
+    s"SELECT d.id, d.n, l.tag FROM ${p}_driver d LEFT JOIN (SELECT id, max(tag) tag FROM ${p}_lookup GROUP BY id) l " +
       "ON d.owner = l.id"
 
   /** A view whose lookup input reads `mode`, with an unread lookup change past the retention. Returns its start. */

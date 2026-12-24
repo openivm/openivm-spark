@@ -22,6 +22,7 @@ import org.apache.spark.sql.expressions.{Window => Ordered}
 import org.apache.spark.sql.functions.{col, lit, row_number}
 import org.apache.spark.sql.types.{BinaryType, DateType, IntegerType, LongType, NullType, StringType, TimestampType}
 import org.openivm.spark.common.DeltaCommitClassifier
+import org.openivm.spark.compiler.RedundantSortKeys
 
 /** A projected global ROW_NUMBER can shift following rows, even when the
   * groups that produced those rows are unchanged. Recompute just the changed
@@ -193,11 +194,14 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
       case _      => return None
     }
     require(win.child.exists(_.isInstanceOf[Aggregate]) || composite)
+    // A struct sort key after a unique prefix, such as an appended struct(*), never changes the order: leave it out.
+    val redundant = RedundantSortKeys.positions(win)
+    val effective = win.orderSpec.zipWithIndex.collect { case (order, i) if !redundant(i) => order }
     // The default member of a dimension can lead the order through a key that is a
     // literal in every UNION branch. Number only the data branch after it.
     val defaultMember =
-      if (scopedInputs && extra.isEmpty) win.orderSpec.headOption.flatMap(leadingMember(win, _)) else None
-    val ordering = if (defaultMember.isDefined) win.orderSpec.tail else win.orderSpec
+      if (scopedInputs && extra.isEmpty) effective.headOption.flatMap(leadingMember(win, _)) else None
+    val ordering = if (defaultMember.isDefined) effective.tail else effective
     val keys = ordering.collect { case SortOrder(a: Attribute, Ascending, NullsFirst, _) =>
       a
     }

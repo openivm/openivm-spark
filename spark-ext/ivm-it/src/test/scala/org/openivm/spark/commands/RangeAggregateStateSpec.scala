@@ -16,7 +16,7 @@ class RangeAggregateStateSpec extends IvmParitySpecBase("signed-interval-groups"
     |  SELECT k, COUNT(*) AS n FROM entries GROUP BY k
     |)
     |SELECT t.k, t.pos, p.n, SUM(change) OVER (
-    |  PARTITION BY t.k ORDER BY t.pos ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+    |  PARTITION BY t.k ORDER BY t.pos, p.n ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
     |) AS active
     |FROM totals t LEFT JOIN population p ON t.k <=> p.k
     |""".stripMargin

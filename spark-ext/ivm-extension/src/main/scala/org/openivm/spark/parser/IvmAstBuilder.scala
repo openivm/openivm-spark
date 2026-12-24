@@ -59,12 +59,14 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
       ctx: IvmSqlBaseParser.ExplainCreateMaterializedViewContext
   ): AnyRef = {
     val create = ctx.createMaterializedView()
-    rejectDryRunPolicy(create)
+    if (create.REPLACE() != null) parseError("OR REPLACE is not supported in materialized view dry runs")
+    // Strip relation-local Delta options exactly as CREATE does, so both classify the same query.
     val (queryText, sourceOptions) = StreamingQuerySql.batch(extractQueryBody(create.queryBody()), delegate)
     ExplainCreateMaterializedViewCommand(
       toTableIdentifier(create.multipartIdentifier()),
       queryText,
       clusterColumns(create),
+      createPolicy(create),
       sourceOptions
     )
   }

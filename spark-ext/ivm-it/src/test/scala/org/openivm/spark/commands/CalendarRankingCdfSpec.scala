@@ -104,7 +104,7 @@ class CalendarRankingCdfSpec extends IvmParitySpecBase("calendar-ranking") with 
       |(7,'short',1,date_sub(current_date(),2),current_date())""".stripMargin)
     val sqlText = """WITH ranked AS (
       | SELECT k AS key_name, id, completed,
-      |   row_number() OVER(PARTITION BY k, segment ORDER BY id DESC) AS position
+      |   row_number() OVER(PARTITION BY k, segment ORDER BY id DESC, struct(*)) AS position
       | FROM deliveries WHERE received >= date_sub(current_date(),2)
       |)
       |SELECT key_name, id FROM ranked WHERE position=1 AND completed >= date_sub(current_date(),1)""".stripMargin

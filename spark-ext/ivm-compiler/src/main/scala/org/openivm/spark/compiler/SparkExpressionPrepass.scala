@@ -26,6 +26,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   CreateNamedStruct,
   DateAdd,
   DateSub,
+  Descending,
   ElementAt,
   Expression,
   Explode,
@@ -50,6 +51,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   TimestampAdd,
   UnresolvedWindowExpression,
   WindowExpression,
+  WindowSpecDefinition,
   UnresolvedNamedLambdaVariable,
   UserDefinedExpression
 }
@@ -68,7 +70,9 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Project,
   Sort,
   SubqueryAlias,
-  UnresolvedWith
+  UnresolvedWith,
+  Window,
+  WithWindowDefinition
 }
 import org.apache.spark.sql.catalyst.analysis.{UnresolvedHaving, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
@@ -1009,6 +1013,175 @@ private[spark] object SparkExpressionPrepass {
         }
     }
 
+    lazy val analyzedStructs: Map[(Int, Int), CreateNamedStruct] = {
+      val structs = mutable.Map.empty[(Int, Int), CreateNamedStruct]
+      val visited = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
+      def collectExpression(expr: Expression): Unit = {
+        expr match {
+          case subquery: SubqueryExpression => collectPlan(subquery.plan)
+          case struct: CreateNamedStruct =>
+            for (start <- struct.origin.startIndex; stop <- struct.origin.stopIndex)
+              structs.update((start, stop), struct)
+          case _ =>
+        }
+        expr.children.foreach(collectExpression)
+      }
+      def collectPlan(plan: LogicalPlan): Unit =
+        if (!visited.containsKey(plan)) {
+          visited.put(plan, java.lang.Boolean.TRUE)
+          plan.expressions.foreach(collectExpression)
+          plan.children.foreach(collectPlan)
+          plan.innerChildren.collect { case child: LogicalPlan => child }.foreach(collectPlan)
+        }
+      analyzedPlan.foreach(collectPlan)
+      structs.toMap
+    }
+
+    // The struct sort keys that only repeat what an earlier part of their window's ordering already fixes (see
+    // RedundantSortKeys). Leaving them out keeps the window's order and keeps columns such as an aggregate's result out
+    // of it.
+    lazy val redundantStructOrders: Set[(Int, Int)] = {
+      // A sort key one SELECT repeats is one analyzed copy, so it's left out only if every window using it repeats it.
+      val verdicts = mutable.Map.empty[(Int, Int), Boolean]
+      val visited  = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
+      def collectPlan(plan: LogicalPlan): Unit =
+        if (!visited.containsKey(plan)) {
+          visited.put(plan, java.lang.Boolean.TRUE)
+          plan match {
+            case window: Window =>
+              RedundantSortKeys.structKeys(window).foreach { case (_, struct, repeat) =>
+                for (start <- struct.origin.startIndex; stop <- struct.origin.stopIndex)
+                  verdicts.update((start, stop), verdicts.getOrElse((start, stop), true) && repeat)
+              }
+            case _ =>
+          }
+          plan.expressions.foreach(_.foreach {
+            case subquery: SubqueryExpression => collectPlan(subquery.plan)
+            case _                            =>
+          })
+          plan.children.foreach(collectPlan)
+          plan.innerChildren.collect { case child: LogicalPlan => child }.foreach(collectPlan)
+        }
+      analyzedPlan.foreach(collectPlan)
+      verdicts.collect { case (span, true) => span }.toSet
+    }
+
+    // Spark compares structs field by field, ascending with nulls first. A window sort key such as
+    // `struct(*)` is spelled as those fields, so the native compiler, which has no Spark `struct`,
+    // receives the same order over plain columns. The analyzer keeps one copy of a sort key that one
+    // SELECT repeats, so a repeated key is spelled like the copy it kept.
+    def expandWindowStructOrders(exprs: Seq[Expression]): Unit = {
+      val keys =
+        exprs.flatMap(_.collect { case spec: WindowSpecDefinition => spec.orderSpec }).flatten.flatMap { order =>
+          val constructor = order.child match {
+            case f: UnresolvedFunction
+                if f.nameParts.size == 1 &&
+                  Set("struct", "named_struct").contains(f.nameParts.head.toLowerCase(Locale.ROOT)) =>
+              Some(f)
+            case struct: CreateNamedStruct => Some(struct)
+            case _                         => None
+          }
+          for {
+            parsed <- constructor
+            start  <- parsed.origin.startIndex
+            stop   <- parsed.origin.stopIndex
+            _      <- order.origin.startIndex
+            _      <- order.origin.stopIndex
+          } yield (order, (start, stop), sql.substring(start, stop + 1).replaceAll("\\s+", "").toLowerCase(Locale.ROOT))
+        }
+      val kept = keys.flatMap { case (_, span, text) => analyzedStructs.get(span).map(text -> _) }.toMap
+      keys.foreach { case (order, span, text) =>
+        val item  = originSpan(sql, order)
+        val comma = sql.lastIndexWhere(c => !Character.isWhitespace(c), item.start - 1)
+        if (redundantStructOrders(span) && comma >= 0 && sql.charAt(comma) == ',')
+          structuralEdits.update(Span(comma, item.end), "")
+        else
+          for {
+            analyzed <- analyzedStructs.get(span).orElse(kept.get(text))
+            flat   = distinctFields(flattenStruct(analyzed))
+            fields = flat.collect { case a: Attribute => a }
+            if fields.nonEmpty && fields.size == flat.size
+            columns <- fieldColumns(fields)
+          } {
+            val direction = if (order.direction == Descending) "DESC NULLS LAST" else "ASC NULLS FIRST"
+            structuralEdits.update(item, columns.map(c => s"$c $direction").mkString(", "))
+          }
+      }
+    }
+
+    // A nested struct compares as its fields in place, and a field repeated after an equal earlier one never changes
+    // an order, so `struct(struct(t), *)` orders rows like `struct(t, k, v)` over columns `k, t, v`.
+    def flattenStruct(struct: CreateNamedStruct): Seq[Expression] = struct.valExprs.flatMap {
+      case nested: CreateNamedStruct => flattenStruct(nested)
+      case field                     => Seq(field)
+    }
+
+    def distinctFields(fields: Seq[Expression]): Seq[Expression] =
+      fields.foldLeft(Vector.empty[Expression])((kept, field) =>
+        if (kept.exists(_.semanticEquals(field))) kept else kept :+ field
+      )
+
+    // `max_by(x, struct(t, *))` ranks rows by the struct's fields. The native compiler packs a struct of listed values,
+    // so a star in a ranking is spelled as the aggregate's input columns, and a nested struct as its fields. A
+    // column repeated after an equal earlier field never changes an order, so it's listed once.
+    def expandRankingStructs(plan: LogicalPlan): Unit = plan match {
+      case aggregate: Aggregate =>
+        // The parser builds `STRUCT(...)` as a struct of its values, and `struct` as a function call.
+        def structArgs(e: Expression): Option[Seq[Expression]] = e match {
+          case f: UnresolvedFunction if f.nameParts.size == 1 && f.nameParts.head.equalsIgnoreCase("struct") =>
+            Some(f.arguments)
+          case struct: CreateNamedStruct => Some(struct.valExprs)
+          case _                         => None
+        }
+        def expandable(args: Seq[Expression]): Boolean =
+          args.exists(arg => arg.isInstanceOf[UnresolvedStar] || structArgs(arg).isDefined)
+        lazy val input = analyzedInput(aggregate)
+        def fields(args: Seq[Expression]): Option[Seq[String]] = {
+          val parts = args.map {
+            case star: UnresolvedStar =>
+              input.flatMap { in =>
+                val columns = star.target match {
+                  case None         => in.output
+                  case Some(target) => in.output.filter(_.qualifier.map(normalized).endsWith(target.map(normalized)))
+                }
+                if (columns.isEmpty) None else fieldColumns(columns)
+              }
+            case nested if structArgs(nested).isDefined => fields(structArgs(nested).get)
+            case arg => Some(Seq(sql.substring(originSpan(sql, arg).start, originSpan(sql, arg).end)))
+          }
+          if (parts.forall(_.isDefined))
+            Some(parts.flatten.flatten.foldLeft(Vector.empty[String]) { (kept, field) =>
+              val key = normalized(field.replace("\"", "").replace("`", ""))
+              if (kept.exists(k => normalized(k.replace("\"", "").replace("`", "")) == key)) kept else kept :+ field
+            })
+          else None
+        }
+        aggregate.aggregateExpressions.foreach(_.foreach {
+          case f: UnresolvedFunction
+              if f.nameParts.size == 1 && f.arguments.size == 2 &&
+                Set("max_by", "min_by").contains(f.nameParts.head.toLowerCase(Locale.ROOT)) =>
+            for {
+              args   <- structArgs(f.arguments(1)) if expandable(args)
+              listed <- scala.util.Try(fields(args)).toOption.flatten if listed.nonEmpty
+            } structuralEdits.update(originSpan(sql, f.arguments(1)), listed.mkString("struct(", ", ", ")"))
+          case _ =>
+        })
+      case _ =>
+    }
+
+    // A struct's fields as columns, qualified by their relation where two share a name, as `struct(*)` over a join.
+    def fieldColumns(fields: Seq[Attribute]): Option[Seq[String]] = {
+      val shared = fields.groupBy(a => normalized(a.name)).collect { case (name, same) if same.size > 1 => name }.toSet
+      val columns = fields.map { a =>
+        val column = OpenIvmCompiler.quoteDuckdbIdent(a.name)
+        if (!shared(normalized(a.name))) Some(column)
+        else a.qualifier.lastOption.map(owner => s"${OpenIvmCompiler.quoteDuckdbIdent(owner)}.$column")
+      }
+      if (columns.forall(_.isDefined) && columns.flatten.map(normalized).distinct.size == columns.size)
+        Some(columns.flatten)
+      else None
+    }
+
     def expandStructProjection(project: Project): Unit = {
       project.projectList.foreach {
         case star: UnresolvedStar =>
@@ -1084,6 +1257,12 @@ private[spark] object SparkExpressionPrepass {
         val scope = nextScope
         nextScope += 1
         if (publicationHaving.exists(_ eq plan)) publicationHavingScope = Some(scope)
+        // A WINDOW clause keeps its specs in a map, which `expressions` doesn't list.
+        expandWindowStructOrders(plan.expressions ++ (plan match {
+          case named: WithWindowDefinition => named.windowDefinitions.values.toSeq
+          case _                           => Nil
+        }))
+        expandRankingStructs(plan)
         plan match {
           case project: Project =>
             expandStructProjection(project)

@@ -505,6 +505,10 @@ private[commands] object DeltaInputs {
       case v: View if !MvProjectionSource.isProjection(v) => v.child
     }
 
+  /** No signed plan maintains this query over relation-local Delta inputs. */
+  final class NoInputPlan
+      extends IllegalStateException("MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE: no signed Delta input plan")
+
   def program(
       spark: SparkSession,
       sql: String,
@@ -514,7 +518,7 @@ private[commands] object DeltaInputs {
   ): ClockedCdf.Program =
     ClockedCdf
       .prepare(spark, sql, expanded(analyzed), sources, sourceLocal = true, registered = registered)
-      .getOrElse(throw new IllegalStateException("MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE: no signed Delta input plan"))
+      .getOrElse(throw new NoInputPlan)
 
   private val WinnerDecoder = "latest_distinct_cdf_decoder"
   private val RawWinner     = "bytes_v1"

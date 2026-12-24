@@ -12,7 +12,7 @@ class StrictSettingsSessionSpec extends IvmParitySpecBase("strict-settings-sessi
   private val body =
     """SELECT COALESCE(CAST(SHA2(NULLIF(LOWER(TRIM(CAST(ranked.k AS STRING))), ''), 256) AS STRING), '-1') AS pk,
       |  ranked.v, n.label FROM (
-      |  SELECT k, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC) AS rn FROM sss_raw
+      |  SELECT k, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC, v) AS rn FROM sss_raw
       |) AS ranked LEFT JOIN sss_names AS n ON n.k = ranked.k WHERE ranked.rn = 1""".stripMargin
 
   private def refresh(view: String) =
@@ -54,7 +54,7 @@ class StrictSettingsSessionSpec extends IvmParitySpecBase("strict-settings-sessi
     val hashed =
       """SELECT COALESCE(CAST(SHA2(NULLIF(LOWER(TRIM(CAST(ranked.k AS STRING))), ''), 256) AS STRING), '-1') AS pk,
         |  ranked.v, n.label FROM (
-        |  SELECT k, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC) AS rn FROM ssb_raw
+        |  SELECT k, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC, v) AS rn FROM ssb_raw
         |) AS ranked LEFT JOIN ssb_names AS n ON n.k = ranked.k WHERE ranked.rn = 1""".stripMargin
     sql("CREATE TABLE ssb_raw (k STRING, v STRING, t INT) USING DELTA")
     sql("INSERT INTO ssb_raw SELECT concat('K', id % 4), concat('v', id), CAST(id AS INT) FROM range(12)")

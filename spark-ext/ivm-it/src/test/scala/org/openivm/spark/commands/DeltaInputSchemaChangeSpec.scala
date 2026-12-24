@@ -33,7 +33,7 @@ class DeltaInputSchemaChangeSpec extends IvmParitySpecBase("delta-input-schema-c
 
   private def lookup(table: String, relationLocal: Boolean): String = {
     val options = if (relationLocal) " WITH ('changeFeedMode' = 'cdf', 'skipChangeCommits' = 'false')" else ""
-    s"(SELECT id, first(tag) AS tag FROM $table$options GROUP BY id)"
+    s"(SELECT id, max(tag) AS tag FROM $table$options GROUP BY id)"
   }
 
   /** A lookup view with explicit columns and a clocked one, each under AUTO and STRICT, and an ordinary aggregate. */
@@ -42,7 +42,8 @@ class DeltaInputSchemaChangeSpec extends IvmParitySpecBase("delta-input-schema-c
     def windowed(o: String) =
       "WITH cutoff AS (SELECT current_timestamp() AS ts), " +
         s"events AS (SELECT e.* FROM $events e CROSS JOIN cutoff WHERE e.ts <= cutoff.ts), " +
-        "states AS (SELECT *, lead(v) OVER (PARTITION BY g ORDER BY id) AS following FROM events) " +
+        "states AS (SELECT g, id, owner, lead(v) OVER (PARTITION BY g ORDER BY id, v, owner) AS following " +
+        "FROM events) " +
         s"SELECT coalesce(s.g, '-') AS k, s.id, s.following, o.tag FROM states s LEFT JOIN $o o ON s.owner = o.id"
     val (local, plainLookup) = (lookup(table, relationLocal = true), lookup(table, relationLocal = false))
     val aggregate            = s"SELECT g, COUNT(*) AS n, SUM(v) AS s FROM $events GROUP BY g"

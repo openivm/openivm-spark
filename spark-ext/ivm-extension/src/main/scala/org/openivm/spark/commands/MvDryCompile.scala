@@ -5,15 +5,21 @@ import org.apache.spark.sql.catalyst.{FunctionIdentifier, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis.{UnresolvedGenerator, UnresolvedTableValuedFunction}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.connector.catalog.{FunctionCatalog, Identifier}
+import org.apache.spark.sql.execution.datasources.LogicalRelation
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types.StructType
 import org.openivm.spark.common._
 import org.openivm.spark.compiler.{
   CompiledRefresh,
   CompileRequest,
   LptsSparkDialect,
+  OpenIvmCompileException,
   SparkExpressionPrepass,
   SparkTimeTravelSql
 }
+
+import scala.jdk.CollectionConverters._
+import scala.util.Try
 
 /**
  * Session-scoped "cold DAG" registry for dry-run materialized views.
@@ -33,23 +39,87 @@ import org.openivm.spark.compiler.{
  * in the session's throwaway catalog/warehouse — no data is written).
  */
 object DryRunMvRegistry {
+  private val StubProperty = "openivm.dryRun.stub"
+
+  /** Unique keys EXPLAIN derived for each stub, by the token its table properties carry. */
+  private val derivedKeys = new java.util.concurrent.ConcurrentHashMap[String, Seq[Seq[String]]]()
 
   /** Register `name`'s empty, schema-only output so downstream dry compiles in
     * the same session can resolve it as a source. Best-effort: a failure to
     * register just means a later dry compile over this MV reports the usual
-    * "table or view not found" error.
+    * "table or view not found" error. `keys` are the unique keys of its output.
+    * A table that is not such a stand-in is left as it is, and downstream dry compiles read it instead.
     */
-  def register(spark: SparkSession, name: TableIdentifier, schema: StructType): Unit = {
-    if (schema.isEmpty) return
+  def register(
+      spark: SparkSession,
+      name: TableIdentifier,
+      schema: StructType,
+      keys: => Seq[Seq[String]] = Seq.empty
+  ): Unit = {
+    if (schema.isEmpty || !FeatureGate.explainStandIns(spark)) return
     val ident = MvCommandHelper.sqlIdent(name)
+    val token = java.util.UUID.randomUUID().toString
     try {
+      if (existingProperties(spark, ident).exists(!_.contains(StubProperty))) return
       name.database.foreach(db => spark.sql(s"CREATE DATABASE IF NOT EXISTS `${db.replace("`", "``")}`"))
       spark.sql(s"DROP TABLE IF EXISTS $ident")
-      spark.sql(s"CREATE TABLE $ident (${schema.toDDL}) USING parquet")
+      derivedKeys.put(token, keys)
+      // A Delta table, like the view it stands in for, so any Delta catalog can scan it.
+      spark.sql(
+        s"CREATE TABLE $ident (${schema.toDDL}) USING DELTA " +
+          s"TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true', '$StubProperty' = '$token')"
+      )
     } catch {
       case _: Throwable => ()
     }
   }
+
+  /** The properties of the table or view named `ident`, empty when they can't be read, or None when none exists. */
+  private def existingProperties(spark: SparkSession, ident: String): Option[Map[String, String]] =
+    if (!spark.catalog.tableExists(ident)) None
+    else
+      Some(
+        Try(spark.table(ident).queryExecution.analyzed.collectFirst {
+          case relation: LogicalRelation if relation.catalogTable.nonEmpty =>
+            properties(spark, relation.catalogTable.get, always = true)
+          case relation: DataSourceV2Relation => relation.table.properties().asScala.toMap
+        }).toOption.flatten.getOrElse(Map.empty)
+      )
+
+  /** Drops the stand-in EXPLAIN registered as `name`, if one is there, so CREATE can take the name. */
+  private[commands] def dropStandIn(spark: SparkSession, name: TableIdentifier): Unit = {
+    val ident = MvCommandHelper.sqlIdent(name)
+    if (existingProperties(spark, ident).exists(_.contains(StubProperty))) spark.sql(s"DROP TABLE IF EXISTS $ident")
+  }
+
+  /** A table's properties. Delta keeps TBLPROPERTIES in its log, not in the session catalog's entry, so a stand-in's
+    * are read through the catalog's table, which reads that log. Stand-ins exist only when they're turned on, so
+    * unless `always`, a table is read this way only then.
+    */
+  private[commands] def properties(
+      spark: SparkSession,
+      table: org.apache.spark.sql.catalyst.catalog.CatalogTable,
+      always: Boolean = false
+  ): Map[String, String] =
+    if (table.properties.contains(StubProperty) || !(always || FeatureGate.explainStandIns(spark))) table.properties
+    else
+      table.properties ++ Try {
+        val catalog = spark.sessionState.catalogManager.catalog(table.identifier.catalog.getOrElse("spark_catalog"))
+        catalog
+          .asInstanceOf[org.apache.spark.sql.connector.catalog.TableCatalog]
+          .loadTable(Identifier.of(table.identifier.database.toArray, table.identifier.table))
+          .properties()
+          .asScala
+          .toMap
+      }.getOrElse(Map.empty[String, String])
+
+  /** The unique keys EXPLAIN derived for the stub with these table properties. */
+  private[commands] def keys(properties: Map[String, String]): Option[Seq[Seq[String]]] =
+    properties.get(StubProperty).flatMap(token => Option(derivedKeys.get(token)))
+
+  /** Whether `table` is a schema-only stand-in that EXPLAIN registered. */
+  private[commands] def isStub(table: Option[org.apache.spark.sql.catalyst.catalog.CatalogTable]): Boolean =
+    table.exists(_.properties.contains(StubProperty))
 }
 
 /**
@@ -67,21 +137,32 @@ object DryRunMvRegistry {
  */
 object MvDryCompile {
 
-  /** The dry-compile result surfaced to the two introspection commands. */
+  /** The dry-compile result surfaced to the two introspection commands. `frozen` is `analyzed` with any clock
+    * the classification binds already fixed, as CREATE checks it for random or time-dependent expressions, and
+    * `clocked` says whether the view refreshes through that clock binding.
+    */
   final case class DryCompileResult(
       name: TableIdentifier,
       classification: MvCommandHelper.EffectiveClassification,
       compiled: CompiledRefresh,
       sourceTables: Seq[String],
       rewrittenStatements: Seq[String],
-      outputSchema: StructType
+      outputSchema: StructType,
+      analyzed: LogicalPlan,
+      frozen: LogicalPlan,
+      clocked: Boolean = false
   )
+
+  /** The reason recorded when relation-local Delta inputs admit no signed incremental plan. */
+  val NoSignedInputPlanReason = "no_signed_delta_input_plan"
 
   def dryCompile(
       spark: SparkSession,
       name: TableIdentifier,
       userQueryText: String,
-      clusterColumns: Seq[String] = Seq.empty
+      clusterColumns: Seq[String] = Seq.empty,
+      policy: RefreshPolicy = RefreshPolicy.Auto,
+      sourceOptions: Seq[DeltaSourcePolicy.Declaration] = Seq.empty
   ): DryCompileResult = {
     import MvCommandHelper._
     // Clustering is a physical-layout hint only; it changes neither the refresh
@@ -93,7 +174,6 @@ object MvDryCompile {
 
     val (qualNames, qualSchemas, compileSchemas, shortToQual) =
       collectSourceSchemas(spark, queryText)
-    requireDistinctCdfSourceNames(spark, qualNames)
 
     // Same centralized VALIDATED binding the CREATE/REFRESH paths use, so the dry
     // classification resolves, validates, and compiles against the SQL-visible
@@ -111,7 +191,56 @@ object MvDryCompile {
     val analyzed     = spark.sql(queryText).queryExecution.analyzed
     val outputSchema = spark.sql(userQueryText).schema
     if (qualNames.isEmpty && FullSourceSnapshot.isConstant(analyzed))
-      return DryCompileResult(name, StaticClassification, StaticCompileResult, qualNames, Seq.empty, outputSchema)
+      return DryCompileResult(
+        name,
+        StaticClassification,
+        StaticCompileResult,
+        qualNames,
+        Seq.empty,
+        outputSchema,
+        analyzed,
+        analyzed
+      )
+
+    // CREATE classifies relation-local Delta inputs and admitted clocks with a signed program, not the compiler.
+    val signed: Option[Option[ClockedCdf.Program]] =
+      if (sourceOptions.isEmpty) None
+      else {
+        DeltaInputs.resolve(spark, analyzed, sourceOptions, qualNames)
+        try Some(Some(DeltaInputs.program(spark, queryText, analyzed, qualNames)))
+        catch { case _: DeltaInputs.NoInputPlan => Some(None) }
+      }
+    val program = signed.getOrElse(ClockedCdf.admit(spark, policy, queryText, analyzed, qualNames))
+    if (signed.isEmpty) requireDistinctCdfSourceNames(spark, qualNames, usesCompiler = program.isEmpty)
+    signed match {
+      case Some(None) =>
+        return DryCompileResult(
+          name,
+          authoritativeFullRefreshClassification(RefreshTypeCode.FullRefreshName, NoSignedInputPlanReason),
+          CompiledRefresh(RefreshTypeCode.FullRefresh, RefreshTypeCode.FullRefreshName, "", ""),
+          qualNames,
+          Seq.empty,
+          outputSchema,
+          analyzed,
+          analyzed
+        )
+      case _ =>
+    }
+    program match {
+      case Some(p) =>
+        return DryCompileResult(
+          name,
+          p.classification,
+          p.compiled,
+          qualNames,
+          Seq.empty,
+          outputSchema,
+          analyzed,
+          p.plan.frozen,
+          clocked = true
+        )
+      case None =>
+    }
 
     // Best-effort workload facts. Cold-DAG stub tables are plain parquet (not
     // Delta), so stats/constraint discovery may throw — fall back to defaults.
@@ -143,10 +272,15 @@ object MvDryCompile {
     )
     val sourceFreeGenerator      = qualNames.isEmpty && hasSparkGenerator(analyzed)
     val unsupportedMarkerOperand = !sourceFreeGenerator && !expressionBridge.supportsNativeCompile
+    // A definition the native compiler rejects is classified as CREATE classifies it, not reported as an error.
+    val nativeCompile =
+      if (sourceFreeGenerator || unsupportedMarkerOperand) None
+      else
+        try Some(compiler.compile(compileRequest))
+        catch { case _: OpenIvmCompileException => None }
+    val compileFailed = !sourceFreeGenerator && !unsupportedMarkerOperand && nativeCompile.isEmpty
     val compiled =
-      if (sourceFreeGenerator || unsupportedMarkerOperand)
-        CompiledRefresh(RefreshTypeCode.FullRefresh, RefreshTypeCode.FullRefreshName, "", "")
-      else compiler.compile(compileRequest)
+      nativeCompile.getOrElse(CompiledRefresh(RefreshTypeCode.FullRefresh, RefreshTypeCode.FullRefreshName, "", ""))
 
     val location = mvLocation(spark, name)
 
@@ -183,7 +317,7 @@ object MvDryCompile {
     val classification =
       if (sourceFreeGenerator)
         authoritativeFullRefreshClassification(RefreshTypeCode.FullRefreshName, "no_real_delta")
-      else if (unsupportedMarkerOperand)
+      else if (unsupportedMarkerOperand || compileFailed)
         authoritativeFullRefreshClassification("COMPILE_FAILED", "compile_failed")
       else
         classifyEffectiveRefreshType(
@@ -218,7 +352,7 @@ object MvDryCompile {
           pathBindUserFullQuery(name, queryText, pinBinding, qualNames, pinBinding.resolvedPins)
         )
     )
-    DryCompileResult(name, verdict, compiled, qualNames, rewrittenStatements, outputSchema)
+    DryCompileResult(name, verdict, compiled, qualNames, rewrittenStatements, outputSchema, analyzed, analyzed)
   }
 
   /** A refresh statement that Spark cannot run: it does not parse, or it calls a table function or generator that does

@@ -106,7 +106,7 @@ class AgedCdfVacuumSpec extends IvmParitySpecBase("aged-cdf-vacuum") with CdfMod
           sql(s"CREATE TABLE ${prefix}_driver (id INT, n INT, owner INT) USING DELTA")
           sql(s"INSERT INTO ${prefix}_driver VALUES (1, 1, 1), (2, 2, 2)")
           s"SELECT d.id, d.n, l.tag FROM ${prefix}_driver d LEFT JOIN " +
-            s"(SELECT id, first(tag) tag FROM $table GROUP BY id) l ON d.owner = l.id"
+            s"(SELECT id, max(tag) tag FROM $table GROUP BY id) l ON d.owner = l.id"
       }
       val input =
         if (local) query.replace(table, s"$table WITH ('changeFeedMode'='cdf','skipChangeCommits'='false')") else query

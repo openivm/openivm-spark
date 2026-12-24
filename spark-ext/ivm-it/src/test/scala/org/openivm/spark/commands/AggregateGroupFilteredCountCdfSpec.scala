@@ -14,10 +14,10 @@ class AggregateGroupFilteredCountCdfSpec extends IvmParitySpecBase("aggregate-gr
   private val hash = "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
 
   private val filtered = Seq(
-    "minby"  -> "count(*) FILTER (WHERE a IS NULL) AS nulls, min_by(id, b) AS pick",
-    "maxby"  -> "count(*) FILTER (WHERE a IS NULL) AS nulls, max_by(id, b) AS pick",
-    "one"    -> "count(1) FILTER (WHERE a > 5) AS big, min_by(id, b) AS pick",
-    "before" -> "count(*) FILTER (WHERE a IS NULL) AS nulls, count(*) AS n, min_by(id, b) AS pick"
+    "minby"  -> "count(*) FILTER (WHERE a IS NULL) AS nulls, min_by(id, struct(b, id)) AS pick",
+    "maxby"  -> "count(*) FILTER (WHERE a IS NULL) AS nulls, max_by(id, struct(b, id)) AS pick",
+    "one"    -> "count(1) FILTER (WHERE a > 5) AS big, min_by(id, struct(b, id)) AS pick",
+    "before" -> "count(*) FILTER (WHERE a IS NULL) AS nulls, count(*) AS n, min_by(id, struct(b, id)) AS pick"
   )
 
   private val controls = Seq(

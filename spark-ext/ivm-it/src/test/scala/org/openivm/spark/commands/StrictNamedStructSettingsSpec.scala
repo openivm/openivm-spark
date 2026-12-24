@@ -16,7 +16,8 @@ class StrictNamedStructSettingsSpec extends IvmParitySpecBase("strict-named-stru
     """WITH ev AS (
       |  SELECT k, v, t, ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC, v DESC) AS rn FROM sns_events),
       |lk AS (
-      |  SELECT k, max_by(struct(label AS name, rev AS at), rev) AS best, COUNT(DISTINCT label, rev) AS seen
+      |  SELECT k, max_by(struct(label AS name, rev AS at), struct(rev, label)) AS best,
+      |    COUNT(DISTINCT label, rev) AS seen
       |  FROM sns_names GROUP BY k)
       |SELECT COALESCE(CAST(SHA2(NULLIF(LOWER(TRIM(CAST(ev.k AS STRING))), ''), 256) AS STRING), '-1') AS pk,
       |  ev.v, lk.best.name AS label, lk.seen

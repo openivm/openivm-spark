@@ -43,7 +43,7 @@ class DeltaInputTargetContinuitySpec extends IvmParitySpecBase("delta-input-targ
     val mv  = s"ditc_${label}_mv"
 
     private def body(options: String): String = {
-      val lookup = s"(SELECT id, first(tag) AS tag FROM $lkp$options GROUP BY id)"
+      val lookup = s"(SELECT id, max(tag) AS tag FROM $lkp$options GROUP BY id)"
       if (!clocked) s"SELECT d.id, d.v, o.tag FROM $src d LEFT JOIN $lookup o ON d.owner = o.id"
       else
         s"""WITH cutoff AS (SELECT current_timestamp() AS ts),

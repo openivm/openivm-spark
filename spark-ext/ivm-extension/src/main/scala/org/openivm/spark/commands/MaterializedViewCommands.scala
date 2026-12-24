@@ -4815,6 +4815,8 @@ case class CreateMaterializedViewCommand(
             .foreach(StreamingDependencyWitness.prepareNameReuse(spark, _))
         None
     }
+    // A stand-in that EXPLAIN registered under this name gives way to the view itself.
+    if (replaced.isEmpty) DryRunMvRegistry.dropStandIn(spark, name)
 
     // Analyze once and reuse the resolved relation nodes for source discovery,
     // query-shape extraction, and full source schemas.
@@ -4892,6 +4894,11 @@ case class CreateMaterializedViewCommand(
           DeltaInputs.resolve(spark, analyzed, sourceOptions, qualNames, Some(name))
         }
       }
+    // A non-Delta input has no change feed to validate: INCREMENTAL and INCREMENTAL STRICT refuse it as such.
+    if (refreshPolicy == RefreshPolicy.Incremental || refreshPolicy == RefreshPolicy.IncrementalStrict) {
+      val inputs = Incrementalization.inputs(analyzed)
+      if (inputs.nonEmpty) throw Incrementalization.refusal(sqlIdent(name), refreshPolicy, inputs.head.code, inputs)
+    }
     if (refreshPolicy != RefreshPolicy.Full && sourceRules.isEmpty)
       profile.timeStep("create_validate_sources") {
         propagation.validateSources(spark, qualNames)
@@ -4965,7 +4972,15 @@ case class CreateMaterializedViewCommand(
     lazy val createCompileRequest   = originalCreateCompileRequest.copy(viewSql = expressionBridge.nativeSql)
     var authoritativeClassification = Option.empty[EffectiveClassification]
     val clocked =
-      if (sourceRules.nonEmpty) Some(DeltaInputs.program(spark, originalQueryText, analyzed, qualNames))
+      if (sourceRules.nonEmpty)
+        Some(
+          try DeltaInputs.program(spark, originalQueryText, analyzed, qualNames)
+          catch {
+            case _: DeltaInputs.NoInputPlan =>
+              val finding = Incrementalization.noInputPlan(analyzed, qualNames)
+              throw Incrementalization.refusal(sqlIdent(name), refreshPolicy, finding.code, Seq(finding))
+          }
+        )
       else clockedCdf
     val compiled: CompiledRefresh = if (clocked.isDefined) {
       authoritativeClassification = clocked.map(_.classification)
@@ -5233,18 +5248,47 @@ case class CreateMaterializedViewCommand(
           s"effective_refresh_type='FULL_REFRESH' reason='${MvDryCompile.RefreshSqlInvalidReason}' cause=$cause"
       )
     }
-    if (
-      (refreshPolicy == RefreshPolicy.Incremental || refreshPolicy == RefreshPolicy.IncrementalStrict) &&
-      classification.refreshType == RefreshTypeCode.FullRefresh
-    )
-      throw new AnalysisException(
-        "_LEGACY_ERROR_TEMP_2273",
-        Map(
-          "message" ->
-            (s"MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE: ${sqlIdent(name)} cannot use ${refreshPolicy.sql}: " +
-              classificationReason(classification, publicationHaving.swap.toOption))
+    val fullRecompute = incrementalRequired && classification.refreshType == RefreshTypeCode.FullRefresh
+    // STRICT also refuses a definition whose rows a recompute need not reproduce. The most specific reasons come first.
+    val recompute =
+      if (!fullRecompute) Nil
+      else
+        Incrementalization.fullRecompute(
+          classificationReason(classification, publicationHaving.swap.toOption),
+          analyzed,
+          qualNames
         )
-      )
+    val tieMemo = new UniqueKeys.Memo
+    val nondeterminism =
+      if (refreshPolicy != RefreshPolicy.IncrementalStrict || !Incrementalization.checksDeterminism) Nil
+      else
+        Incrementalization
+          .determinism(
+            spark,
+            analyzed,
+            MvDeterminism.varyingExpressions(clocked.fold(analyzed)(_.plan.frozen)),
+            tieMemo
+          )
+          .filterNot(f => f.clock && recompute.exists(_.clock))
+    val unscopedWindows = Incrementalization.windowOverWindow(
+      analyzed,
+      refreshPolicy,
+      classification.refreshType,
+      propagation,
+      ordinaryCut = clocked.isEmpty && sourceOptions.isEmpty
+    )
+    if (recompute.nonEmpty || nondeterminism.nonEmpty || unscopedWindows.nonEmpty) {
+      val findings = nondeterminism ++ recompute ++ unscopedWindows
+      throw Incrementalization.refusal(sqlIdent(name), refreshPolicy, findings.head.code, findings)
+    }
+    // Checked once here for the evidence of every refresh. A STRICT view that got this far has no ties.
+    val tieProps =
+      if (!Incrementalization.checksDeterminism) Map.empty[String, String]
+      else
+        (if (refreshPolicy == RefreshPolicy.IncrementalStrict) Some(false)
+         else Try(TieOrder.findings(spark, analyzed, tieMemo).nonEmpty).toOption)
+          .map(tied => TieOrder.DependentKey -> tied.toString)
+          .toMap
     val effectiveRefreshType     = classification.refreshType
     val classifyReason           = classification.reason
     val effectiveRefreshTypeName = classification.refreshTypeName
@@ -5757,7 +5801,7 @@ case class CreateMaterializedViewCommand(
           .get(DeltaSourcePolicy.Property)
           .map(_ => MvMetadata.DefinitionIdentityKey -> DeltaInputs.definition(watermarkProps)) ++
         publicOutputs.properties ++ distinctPresenceProps ++ MvMetadata.refreshPolicyProperties(refreshPolicy) ++
-        readColumnProps ++
+        readColumnProps ++ tieProps ++
         staticSettings.map(_ => FullSourceSnapshot.StaticIgnoresBinaryStyleKey -> staticIgnoresBinaryStyle.toString) +
         (MvMetadata.CreateRefreshIdKey -> profile.refreshId) + RecomputeDiff.InternalNames
     val now = new Timestamp(System.currentTimeMillis())
@@ -19806,6 +19850,15 @@ case class DropMaterializedViewCommand(
               reclaimInterruptedCreates(spark, name)
               OpenIvmStateSync.retryDropBackup(spark)
             case None =>
+              // A table or view that isn't a materialized view needs its own DROP.
+              if (Try(spark.catalog.tableExists(sqlIdent(name))).getOrElse(false))
+                throw new AnalysisException(
+                  "_LEGACY_ERROR_TEMP_2273",
+                  Map(
+                    "message" -> (s"DROP MATERIALIZED VIEW: ${sqlIdent(name)} is a table or view, not a " +
+                      "materialized view. Drop it with DROP TABLE or DROP VIEW.")
+                  )
+                )
               throw new AnalysisException(
                 "TABLE_OR_VIEW_NOT_FOUND",
                 Map("relationName" -> sqlIdent(name))

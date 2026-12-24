@@ -135,7 +135,7 @@ class OwnLogCleanupSpec extends OwnLogCleanupScenarios("own-log-cleanup") {
     val src = source("olc_win")
     val views = Seq(
       "olc_win_agg" -> aggregate(src),
-      "olc_win_rn"  -> s"SELECT id, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM $src",
+      "olc_win_rn"  -> s"SELECT id, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id, v) AS rn FROM $src",
       "olc_win_top" -> (s"SELECT id, g, v FROM (SELECT id, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v DESC, id) " +
         s"AS rn FROM $src) t WHERE rn = 1"),
       "olc_win_run" -> (s"SELECT id, g, SUM(v) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND " +
@@ -181,7 +181,7 @@ class OwnLogCleanupSpec extends OwnLogCleanupScenarios("own-log-cleanup") {
     val local = s"FROM $src WITH ('changeFeedMode'='cdf','skipChangeCommits'='false')"
     val views = Seq(
       "olc_local_proj" -> s"SELECT id, g, v FROM $src",
-      "olc_local_rn"   -> s"SELECT id, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM $src"
+      "olc_local_rn"   -> s"SELECT id, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id, v) AS rn FROM $src"
     )
     views.foreach { case (mv, query) => create(mv, query.replace(s"FROM $src", local), strict = mv.endsWith("_rn")) }
     survive(src, views)
@@ -196,9 +196,9 @@ class OwnLogCleanupSpec extends OwnLogCleanupScenarios("own-log-cleanup") {
     val query =
       """WITH cutoff AS (SELECT current_timestamp() ts),
         |events AS (SELECT e.* FROM olc_clock_events e CROSS JOIN cutoff WHERE e.occurred <= cutoff.ts),
-        |states AS (SELECT *, lead(n) OVER (PARTITION BY resource ORDER BY n) AS following FROM events)
+        |states AS (SELECT *, lead(n) OVER (PARTITION BY resource ORDER BY n, struct(*)) AS following FROM events)
         |SELECT coalesce(resource,'-') k, n, following, t.tag FROM states s
-        |LEFT JOIN (SELECT id, first(tag) tag FROM olc_clock_tags GROUP BY id) t ON s.owner=t.id""".stripMargin
+        |LEFT JOIN (SELECT id, max(tag) tag FROM olc_clock_tags GROUP BY id) t ON s.owner=t.id""".stripMargin
     create(mv, query, strict = true)
     def clocked(): Unit = {
       refresh(mv) shouldBe ("incremental_executed" -> "clocked_window_partition")
@@ -241,7 +241,7 @@ class OwnLogCleanupRecoverySpec extends OwnLogCleanupScenarios("own-log-cleanup-
   it("refuses a STRICT view once log cleanup removed maintenance after its last refresh, then recovers in place") {
     val src   = source("olcr_strict")
     val mv    = "olcr_strict_rn"
-    val query = s"SELECT id, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM $src"
+    val query = s"SELECT id, g, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id, v) AS rn FROM $src"
     create(mv, query, strict = true)
     sql(s"INSERT INTO $src VALUES (5,'a',50)")
     refreshed(Seq(mv -> query))
