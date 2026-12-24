@@ -207,11 +207,12 @@ object RetainedCaptureSpec {
     "spark.databricks.delta.properties.defaults.enableChangeDataFeed"  -> "true"
   ) ++ Seq("delete", "update", "merge").map(op => s"spark.databricks.delta.$op.deletionVectors.persistent" -> "true")
 
-  /** The rows retained for a view's single input, read back from its published chain. */
+  /** The rows retained for a view's input `src`, read back from its published chain. */
   def retained(spark: SparkSession, mv: String, src: String): DataFrame = {
-    val meta  = MvCatalog.lookup(spark, TableIdentifier(mv)).get
-    val view  = MvCommandHelper.metaName(meta.name)
-    val input = json.readTree(meta.properties(DeltaSourcePolicy.Property)).get("sources").get(0)
+    val meta    = MvCatalog.lookup(spark, TableIdentifier(mv)).get
+    val view    = MvCommandHelper.metaName(meta.name)
+    val sources = json.readTree(meta.properties(DeltaSourcePolicy.Property)).get("sources").elements().asScala.toVector
+    val input   = if (sources.size == 1) sources.head else sources.find(_.get("name").asText().endsWith(src)).get
     val head = RetainedDeltaRows.Head(
       input.get("history_id").asText(),
       input.get("history_version").asLong(),

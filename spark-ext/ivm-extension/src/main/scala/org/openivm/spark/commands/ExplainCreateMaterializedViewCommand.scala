@@ -180,6 +180,7 @@ case class ExplainCreateMaterializedViewCommand(
               refreshPolicy,
               sourceOptions,
               properties,
+              snapshotInputs = windowed,
               defaults = inputDefaults
             )},""" +
           classification.upstreamSnapshotTrigger.fold("")(detail =>

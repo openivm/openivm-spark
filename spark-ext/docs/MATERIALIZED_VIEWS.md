@@ -993,7 +993,8 @@ rows from the initial snapshot and accepted appends. Lookup changes, clock
 advances and historical evidence can use those rows after a source delete
 and VACUUM. The published result remains in Delta. Keep state sync enabled
 when moving between drivers. Changing the input policy requires a new
-definition, not an offset edit.
+definition, not an offset edit. A `CLOCK_WINDOW_RECOMPUTE` view keeps no such
+copy; see [Clock windows](#clock-windows-clock_window_recompute).
 
 When every use of a skipping input keeps only rows at or above a bound that
 rises with the clock, as a top-level conjunct filtering that input before any
@@ -1933,8 +1934,27 @@ hour) writes nothing. `EXPLAIN CREATE MATERIALIZED VIEW` keeps its default-polic
 verdict and reports under `clock_window` how `INCREMENTAL` and
 `INCREMENTAL STRICT` maintain the view: the strategy, each bound and each lookup,
 with a warning for an oversized lookup. A view that fails the rule keeps its
-refusal, which now names the first unbounded input. A `skipChangeCommits` input
-reads its retained rows in full.
+refusal, which now names the first unbounded input.
+
+A `skipChangeCommits` input keeps no copy of its rows. `CREATE` and each refresh
+read its snapshot at the captured version through the view's windows, so both
+cost what the windows select, not the input's history. Its accepted rows differ
+from that snapshot only by the change commits it skipped since its last reset:
+the rows they removed, which the view still sees, and the rows they added, which
+it never sees. Each refresh nets the rows of those commits that the input's
+windows can still select (at the refresh clock less 48 hours, so a later clock
+that falls back up to a day still finds them; one that falls back further
+fails) and adds the result to the snapshot. A commit whose rows the windows
+have passed, such as a retention delete of old partitions, leaves nothing
+behind. The net is an immutable Delta table under the work root
+(`_ivm/skipped_changes`), named by the view's recorded cut as `compensation`.
+The next refresh removes those the cut no longer names, and `DROP` removes the
+rest; there is none until a skipped commit touches rows the windows can still
+select. A refresh needs the files of each skipped commit it reads, so a `VACUUM`
+that removes them first fails it with the missing-history error. `EXPLAIN
+CREATE` reports such an input as `accepted_source: snapshot` under
+`delta_inputs`. An input whose read columns include a map keeps the retained
+copy.
 
 A clock window above a UNION ALL is pushed into each branch and merged with the
 branch's own filters when no exact clocked strategy accepts the view as written,
