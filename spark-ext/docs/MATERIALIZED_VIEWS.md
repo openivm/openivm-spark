@@ -1479,10 +1479,15 @@ cleanup at the checkpoint of the switch's own commit cannot remove the version
 the switch journals and pins. When log cleanup or `VACUUM` removed the journaled
 version anyway, no `RESTORE` can return to it. A switch that changed the public
 view's filter or limit then keeps the public view on the journaled version, so
-readers fail instead of reading rows of another layout, and every later refresh
-of the view, or of a view that reads it, refuses and names `DROP` and `CREATE`,
+readers fail instead of reading rows of another layout: once `VACUUM` removed
+that version's files, a read refuses with `[OPENIVM_PINNED_VERSION_REMOVED]`
+before it scans a file. Every later refresh of the view, or of a view that reads
+it, refuses with the same condition and names `DROP` and `CREATE`,
 since neither its committed result nor its layout can be restored. That
-`DROP` also drops the views that read it. `DROP` and `CREATE` rebuild such a
+`DROP` also drops the views that read it. `VACUUM` at its default retention keeps
+the pinned files for seven days, so `OPTIMIZE` and `VACUUM` between refreshes
+leave a stopped switch readable, and the next refresh recovers it. `DROP` and
+`CREATE` rebuild such a
 view by any name a statement gives it, including dbt's three-part name and the
 internal database a managed lakehouse reports, even though nothing resolves it:
 its catalog entry still reads the backing table as of the version the switch

@@ -373,6 +373,13 @@ private[spark] object RefreshMutex {
     Option(locks.get(key)).exists(_.hasQueuedThread(thread))
   }
 
+  /** Whether this thread holds `mvKey`'s lock, to write or to read: it runs a command on that object, or one that reads
+    * it under its consumer barrier.
+    */
+  private[commands] def heldByCurrentThread(mvKey: String): Boolean =
+    Option(locks.get(StreamingDependencyCatalog.lifecycleLockKey(mvKey)))
+      .exists(lock => lock.isWriteLockedByCurrentThread || lock.getReadHoldCount > 0)
+
   def withLocks[A](mvKeys: Seq[String])(body: => A): A =
     withLockRequests(mvKeys.map(_ -> Write))(body)
 
@@ -2667,15 +2674,13 @@ private[commands] object MvCommandHelper {
     if (!CommandConcurrencyInjection.legacyUpstreamReads)
       MvStateLag.unacknowledged(spark, upstream).foreach { live =>
         RefreshPolicyTransition.wedgedPin(spark, upstream).foreach { version =>
-          throw new AnalysisException(
-            "_LEGACY_ERROR_TEMP_2273",
-            Map(
-              "message" ->
-                (s"Materialized view '$viewMeta' cannot read upstream materialized view " +
-                  s"'${metaName(upstream.name)}': log cleanup or VACUUM removed version $version of its Delta table, " +
-                  "which its interrupted refresh policy change journaled, so that change cannot finish. DROP " +
-                  s"MATERIALIZED VIEW ${sqlIdent(upstream.name)}, which also drops '$viewMeta', and CREATE both again")
-            )
+          throw new OpenIvmPinnedVersionRemovedException(
+            sqlIdent(upstream.name),
+            version,
+            s"Materialized view '$viewMeta' cannot read upstream materialized view '${metaName(upstream.name)}': " +
+              s"log cleanup or VACUUM removed version $version of its Delta table, which its interrupted refresh " +
+              s"policy change journaled, so that change cannot finish. DROP MATERIALIZED VIEW " +
+              s"${sqlIdent(upstream.name)}, which also drops '$viewMeta', and CREATE both again"
           )
         }
         throw new IllegalStateException(
@@ -7851,17 +7856,16 @@ case class RefreshMaterializedViewCommand(
     meta.copy(lastVersion = current.version)
   }
 
-  private def unrestorableSwitch(spark: SparkSession, meta: MvMetadata, version: Long): AnalysisException =
-    new AnalysisException(
-      "_LEGACY_ERROR_TEMP_2273",
-      Map(
-        "message" ->
-          (s"Materialized view ${MvCommandHelper.sqlIdent(name)} cannot finish its interrupted refresh policy " +
-            s"change: log cleanup or VACUUM removed version $version of its Delta table, which the change " +
-            "journaled, so neither its committed result nor its layout can be restored. " +
-            RefreshPolicyTransition.wedgedRecovery(spark, MvCommandHelper.sqlIdent(name), meta))
-      )
+  private def unrestorableSwitch(spark: SparkSession, meta: MvMetadata, version: Long): AnalysisException = {
+    val view = MvCommandHelper.sqlIdent(name)
+    new OpenIvmPinnedVersionRemovedException(
+      view,
+      version,
+      s"Materialized view $view cannot finish its interrupted refresh policy change: log cleanup or VACUUM removed " +
+        s"version $version of its Delta table, which the change journaled, so neither its committed result nor its " +
+        s"layout can be restored. ${RefreshPolicyTransition.wedgedRecovery(spark, view, meta)}"
     )
+  }
 
   private def recoverInterruptedSourceVersionAdvance(spark: SparkSession, meta: MvMetadata): MvMetadata = {
     val preVersionRaw = meta.properties.get(MvMetadata.SourceVersionAdvancePreMvVersionKey)
