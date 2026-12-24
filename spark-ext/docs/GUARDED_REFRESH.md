@@ -230,6 +230,8 @@ For a scoped joined `GROUP_RECOMPUTE` refresh, the same seven columns report
 `incremental_executed` with reason `group_recompute_keys`. The
 `group_execution_scope` step reports `scope=affected_groups;changed_keys=N;selected_rows=M`.
 A lookup remap can remove one group key and add another for the same fact.
+A query that keeps a subquery predicate, which that scope can't replay row by
+row, refreshes through its compiled program instead.
 
 For a [relation-local Delta input](MATERIALIZED_VIEWS.md#relation-local-delta-inputs),
 the seven columns stay unchanged. A whole-source reset has exactly
