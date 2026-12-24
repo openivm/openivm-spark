@@ -581,8 +581,9 @@ class OpenIvmCompiler private (
     * reduce the relation to the short table registered in DuckDB.
     *
     * A simple bare identifier (`[A-Za-z_][A-Za-z0-9_]*`) is emitted unquoted so
-    * `db.table` needs no quotes, unless DuckDB never takes it as a bare name, as
-    * `order` or `group` ([[OpenIvmCompiler.DuckdbUnquotableKeywords]]); anything else
+    * `db.table` needs no quotes, unless DuckDB reads it as a keyword where a definition
+    * can name something, as `order`, `group` or a column alias `year`
+    * ([[OpenIvmCompiler.keepsQuotes]]); anything else
     * is emitted double-quoted (with internal double-quotes escaped). Backticks inside single-quoted string literals are
     * left untouched. `` `` `` (a doubled backtick) is the Spark escape for a
     * literal backtick within an identifier.
@@ -647,10 +648,7 @@ class OpenIvmCompiler private (
             }
           }
           val id = ident.toString
-          if (
-            id.matches("[A-Za-z_][A-Za-z0-9_]*") &&
-            !OpenIvmCompiler.DuckdbUnquotableKeywords(id.toLowerCase(Locale.ROOT))
-          ) out ++= id
+          if (id.matches("[A-Za-z_][A-Za-z0-9_]*") && !OpenIvmCompiler.keepsQuotes(id)) out ++= id
           else { out += '"'; out ++= id.replace("\"", "\"\""); out += '"' }
         case other =>
           out += other
@@ -1147,6 +1145,26 @@ object OpenIvmCompiler {
     "returning right select semi show similar some struct summarize symmetric table tablesample then to trailing true",
     "try_cast tuple union unique unpack unpivot using variadic verbose when where window with"
   ).flatMap(_.split(' ')).toSet
+
+  /** `recursive`, which DuckDB reads as `WITH RECURSIVE` where it names a CTE. */
+  private[compiler] val DuckdbCteKeywords: Set[String] = Set("recursive")
+
+  /** Keywords the pinned DuckDB reads as part of the expression before them where they name a column without AS, as
+    * an interval unit (`SELECT n year`) or a clause (`filter`, `over`, `within`). Anywhere else they are names.
+    */
+  private[compiler] val DuckdbLabelKeywords: Set[String] = Seq(
+    "centuries century day days decade decades escape exclude export_state filter hour hours ignore microsecond",
+    "microseconds millennia millennium millisecond milliseconds minute minutes month months over precision quarter",
+    "quarters rename replace respect second seconds varying week weeks within without year years"
+  ).flatMap(_.split(' ')).toSet
+
+  /** Whether a Spark identifier stays quoted in the compile text: DuckDB reads it as a keyword in one of the places a
+    * definition can name something.
+    */
+  private[compiler] def keepsQuotes(name: String): Boolean = {
+    val word = name.toLowerCase(Locale.ROOT)
+    DuckdbUnquotableKeywords(word) || DuckdbCteKeywords(word) || DuckdbLabelKeywords(word)
+  }
 
   /** Maps a Spark [[DataType]] to its DuckDB SQL type string.
     *
