@@ -6,9 +6,10 @@ import org.apache.spark.scheduler.{SparkListener, SparkListenerApplicationEnd}
 import org.apache.spark.sql.SparkSession
 import org.openivm.spark.common.FeatureGate
 import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
+import org.rocksdb.RocksDBException
 import org.slf4j.LoggerFactory
 
-import java.io.File
+import java.io.{File, IOException}
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
@@ -35,8 +36,9 @@ object OpenIvmRocksDBRegistry {
   )
 
   private final class Slot(canonicalPath: String) {
-    private val lock         = new ReentrantLock()
-    private var entry: Entry = null
+    private val lock = new ReentrantLock()
+    // Written under `lock`; read without it to find a live handle, which a reader re-checks before use.
+    @volatile private var entry: Entry = null
     // Set (under `lock`) at the instant this slot is pruned from `entries`.
     // A thread that fetched this slot from the map BEFORE the prune can still
     // call `getOrOpen`; without this flag it would re-populate a slot that is
@@ -191,6 +193,74 @@ object OpenIvmRocksDBRegistry {
       finally lock.unlock()
     }
 
+    /** The open handle, if any, without waiting for the slot. */
+    def live: Option[OpenIvmRocksDB] = Option(entry).map(_.db)
+
+    /** Runs `body` with this JVM's open handle, or with one opened for `body` alone and closed after it. The slot
+      * stays locked throughout, so no other thread of this JVM opens the store natively meanwhile.
+      */
+    def transient[A](conf: OpenIvmRocksDBConf, requestedColumnFamilies: Set[String])(body: OpenIvmRocksDB => A): A = {
+      lock.lock()
+      try {
+        if (retired) throw SlotRetiredSignal
+        val current = entry
+        if (current != null) {
+          assertSubset(canonicalPath, current, requestedColumnFamilies)
+          body(current.db)
+        } else {
+          val db = new OpenIvmRocksDB(
+            canonicalPath,
+            conf,
+            requestedColumnFamilies.toSeq.sorted.filterNot(_ == OpenIvmRocksDB.DefaultColumnFamilyName)
+          )
+          var failure: Throwable = null
+          try {
+            db.load()
+            body(db)
+          } catch {
+            case error: Throwable =>
+              failure = error
+              throw error
+          } finally {
+            try db.close()
+            catch {
+              case closeError: Throwable =>
+                if (failure != null) failure.addSuppressed(closeError) else throw closeError
+            }
+          }
+        }
+      } finally lock.unlock()
+    }
+
+    /** Recovers a transaction whose owner stopped before publishing it, as any open of the store would, when no
+      * other process holds the store. In single-process mode this JVM must not hold it either: its own commits
+      * finish under its handle. False while a holder may still publish it.
+      */
+    def recoverIfUnheld(conf: OpenIvmRocksDBConf, waitNanos: Long): Boolean = {
+      if (!lock.tryLock(math.max(0L, waitNanos), TimeUnit.NANOSECONDS)) return false
+      try {
+        val current = entry
+        if (retired) false
+        else if (current != null) {
+          // A multi-process entry keeps no native handle between operations, so opening it recovers the store.
+          current.db.conf.multiProcess && {
+            try {
+              current.db.load()
+              true
+            } catch { case _: OpenIvmStateLockedException => false }
+          }
+        } else {
+          val db = new OpenIvmRocksDB(canonicalPath, conf, Seq.empty, lockWait = 0L)
+          try {
+            db.load()
+            true
+          } catch {
+            case _: OpenIvmStateLockedException => false
+          } finally db.close()
+        }
+      } finally lock.unlock()
+    }
+
     def captureMetadataIfOpen(
         appId: String,
         budget: OpenIvmMetadataSnapshot.Budget
@@ -324,6 +394,148 @@ object OpenIvmRocksDBRegistry {
   def close(dbPath: String): Unit = {
     OpenIvmStateBarrier.withDbOperation(dbPath) {
       closeUnderBarrier(dbPath)
+    }
+  }
+
+  private final case class CachedRead(token: String, value: Any)
+
+  /** How long housekeeping that may skip a store, such as pruning, waits for another commit to it to publish. */
+  private[common] val HousekeepingPatienceMs = 2000L
+
+  // Values derived from committed snapshots, keyed by store and by what was derived, reused while the store's
+  // commit token is unchanged.
+  private val committedReads = new ConcurrentHashMap[(String, String), CachedRead]()
+
+  private def liveHandle(canonicalPath: String): Option[OpenIvmRocksDB] =
+    Option(entries.get(canonicalPath)).flatMap(_.live).filter(db => !db.conf.multiProcess && !db.isClosed)
+
+  /** Whether this JVM keeps the store at `dbPath` open. Every store counts in multi-process mode, where each
+    * operation takes the store's cross-process lock instead.
+    */
+  private[common] def holds(spark: SparkSession, dbPath: String): Boolean =
+    OpenIvmRocksDBConf.fromSpark(spark).multiProcess || liveHandle(canonicalLocalPath(dbPath)).isDefined
+
+  /** The committed state of the store at `dbPath`, read without taking its lock or keeping it open.
+    *
+    * A store this JVM keeps open is read through that handle, consistent with this JVM's own commits. Any other
+    * store is read from a RocksDB read-only snapshot closed before this returns, so reading another view's or
+    * another application's state never blocks its owner, never pins a handle and writes nothing. A snapshot
+    * that shows an unpublished commit to `families` is read again; a commit whose owner stopped is first
+    * recovered, as any open of the store would. `cacheKey` names what `body` derives: the value is reused while
+    * the store commits nothing. After `patienceMs` (default: the lock timeout) a commit still in flight fails
+    * with [[OpenIvmStateLockedException]]. `None` when no store exists.
+    */
+  private[common] def read[A](
+      spark: SparkSession,
+      dbPath: String,
+      families: Set[String],
+      cacheKey: Option[String],
+      patienceMs: Option[Long] = None
+  )(body: OpenIvmRocksDB.StateReader => A): Option[A] = {
+    OpenIvmStateSync.maybeRestore(spark)
+    val canonicalPath = canonicalLocalPath(dbPath)
+    afterSlotSelectionHookForTesting(canonicalPath)
+    val conf     = OpenIvmRocksDBConf.fromSpark(spark)
+    val waitMs   = patienceMs.getOrElse(conf.lockTimeoutMs)
+    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs)
+    var result   = Option.empty[Option[A]]
+    var failure  = Option.empty[Throwable]
+    var pause    = 5L
+    while (result.isEmpty) {
+      if (!new File(canonicalPath, "CURRENT").isFile) result = Some(None)
+      else
+        liveHandle(canonicalPath) match {
+          case Some(db) =>
+            try result = Some(Some(db.withSession(body(db.reader))))
+            catch {
+              // A DROP closed the handle meanwhile: read whatever replaced it.
+              case closed: IllegalStateException if db.isClosed => failure = Some(closed)
+            }
+          case None =>
+            val token = OpenIvmRocksDB.commitToken(canonicalPath)
+            val key   = cacheKey.map(canonicalPath -> _)
+            val cached = for {
+              k <- key
+              t <- token
+              c <- Option(committedReads.get(k)) if c.token == t
+            } yield c.value.asInstanceOf[A]
+            if (cached.isDefined) result = Some(cached)
+            else
+              try {
+                OpenIvmStateBarrier.withDbOperation(canonicalPath) {
+                  OpenIvmRocksDB.readCommitted(canonicalPath, families)(body)
+                } match {
+                  case OpenIvmRocksDB.CommittedRead.Read(value) =>
+                    for (k <- key; t <- token) committedReads.put(k, CachedRead(t, value))
+                    result = Some(Some(value))
+                  case OpenIvmRocksDB.CommittedRead.Absent =>
+                    key.foreach(committedReads.remove)
+                    result = Some(None)
+                  case OpenIvmRocksDB.CommittedRead.InFlight(transactions) =>
+                    failure = Some(new IOException(s"unpublished transactions ${transactions.mkString(", ")}"))
+                    if (recoverAbandoned(canonicalPath, conf, deadline)) pause = 0L
+                }
+              } catch {
+                // The owner may delete a file the snapshot is opening: compaction, log rollover or a DROP.
+                case error: RocksDBException => failure = Some(error)
+                case error: IOException      => failure = Some(error)
+              }
+        }
+      if (result.isEmpty) {
+        if (System.nanoTime() - deadline > 0L)
+          throw OpenIvmStateLockedException.busy(canonicalPath, waitMs, failure.orNull)
+        if (pause > 0L) Thread.sleep(pause)
+        pause = math.min(math.max(pause * 2L, 5L), 250L)
+      }
+    }
+    result.get
+  }
+
+  private def recoverAbandoned(canonicalPath: String, conf: OpenIvmRocksDBConf, deadline: Long): Boolean = {
+    val slot = slotFor(canonicalPath)
+    try slot.recoverIfUnheld(conf, deadline - System.nanoTime())
+    finally pruneSlotIfEmpty(canonicalPath)
+  }
+
+  /** Runs `body` with a writable handle to the store at `dbPath` without keeping the store open: this JVM's handle
+    * when it keeps one, else one opened for `body` alone and closed after it, so another application can take the
+    * store once `body` ends. In multi-process mode every operation already does so. A store another application
+    * holds fails with [[OpenIvmStateLockedException]]. `body` must use only the handle it is given for this store.
+    */
+  private[common] def withTransient[A](spark: SparkSession, dbPath: String, columnFamilies: Seq[String])(
+      body: OpenIvmRocksDB => A
+  ): A = {
+    val conf = OpenIvmRocksDBConf.fromSpark(spark)
+    if (conf.multiProcess) body(getOrOpen(spark, dbPath, columnFamilies))
+    else {
+      installShutdownHookIfNeeded(spark)
+      OpenIvmStateSync.maybeRestore(spark)
+      val canonicalPath = canonicalLocalPath(dbPath)
+      val requested =
+        Set(OpenIvmRocksDB.DefaultColumnFamilyName) ++ columnFamilies.filterNot(
+          _ == OpenIvmRocksDB.DefaultColumnFamilyName
+        )
+      def underBarrier(): A = {
+        var result   = Option.empty[A]
+        var attempts = 0
+        while (result.isEmpty) {
+          val slot = slotFor(canonicalPath)
+          try result = Some(slot.transient(conf, requested)(body))
+          catch {
+            case SlotRetiredSignal =>
+              evictIfRetired(canonicalPath, slot)
+              attempts += 1
+              if (attempts >= MaxSlotRetries)
+                throw new IllegalStateException(
+                  s"openivm-rocksdb registry could not obtain a live slot for $canonicalPath " +
+                    s"after $MaxSlotRetries retries (persistent prune/get race)"
+                )
+          } finally pruneSlotIfEmpty(canonicalPath)
+        }
+        result.get
+      }
+      if (new File(canonicalPath, "CURRENT").isFile) OpenIvmStateBarrier.withDbOperation(canonicalPath)(underBarrier())
+      else OpenIvmStateBarrier.withDbMutation(canonicalPath)(underBarrier())
     }
   }
 

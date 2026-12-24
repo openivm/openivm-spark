@@ -966,13 +966,14 @@ private[commands] final class UniqueKeys(
 
   // Each upstream view's keys are read once per check, however often its definition and the views above it read it.
   // A view first met deeper has fewer levels left to prove its keys, so it is read again when met shallower.
+  // Another application may maintain an upstream view, so this reads what it published without claiming its state.
   private def upstream(identifier: TableIdentifier, output: Seq[Attribute]): Option[Seq[Seq[Attribute]]] =
     if (depth >= MaxDepth) None
     else {
       val keys = memo.upstream.get(identifier) match {
         case Some((seen, keys)) if seen <= depth => keys
         case _ =>
-          val keys = Try(MvCatalog.lookupReadOnly(spark, identifier)).toOption.flatten.flatMap { meta =>
+          val keys = Try(MvCatalog.lookupPublished(spark, identifier)).toOption.flatten.flatMap { meta =>
             val derived = Try(
               TieOrder.outputKeys(spark, spark.sql(meta.querySql).queryExecution.analyzed, depth + 1, memo)
             ).toOption

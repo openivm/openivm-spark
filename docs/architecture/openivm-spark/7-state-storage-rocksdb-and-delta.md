@@ -559,6 +559,11 @@ The relevant code is `OpenIvmRocksDB.scala:358-395`.
 Prefix scans are special: in multi-process mode they materialize the result into
 a `Vector` before the handle closes (`OpenIvmRocksDB.scala:411-430`).
 
+Scans of other views and sources (listing views, a source's dependents,
+readers' consumed markers, staging references) never open those stores
+read-write in either mode. They use a read-only snapshot that takes no lock; see
+section 10.8.1 of the concurrency chapter.
+
 ### Measure lock contention
 
 Enable refresh profiling before you create or refresh materialized views:

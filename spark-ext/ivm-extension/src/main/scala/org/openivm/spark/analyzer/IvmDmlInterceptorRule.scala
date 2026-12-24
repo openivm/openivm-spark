@@ -11,6 +11,7 @@ import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.internal.SQLConf
 import org.openivm.spark.common.{DeltaSourcePolicy, FeatureGate, LakehouseRoots, MvCatalog, MvMetadata, RefreshPolicy}
+import org.openivm.spark.common.rocksdb.OpenIvmStateLockedException
 import org.rocksdb.RocksDBException
 
 import java.time.format.DateTimeFormatter
@@ -342,6 +343,8 @@ class IvmDmlInterceptorRule(session: SparkSession) extends Rule[LogicalPlan] wit
         MvCatalog.viewsForSource(session, tableName)
       }
     } catch {
+      // Retryable, and nothing was staged: refuse the DML rather than run it without staging its changes.
+      case e: OpenIvmStateLockedException => throw e
       case e: RocksDBException =>
         logError(s"[openivm] RocksDB failure resolving dependent MVs for $tableName: ${e.getMessage}", e)
         throw new IllegalStateException(
