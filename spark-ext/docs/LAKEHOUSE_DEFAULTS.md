@@ -85,10 +85,14 @@ with.
 
 ## Defaults for view definitions
 
-A session setting lets a project, such as a dbt project, set a view option once
-instead of on every model. It is read when CREATE runs, and CREATE records what
-it used, so changing it never changes an existing view.
+Two session settings let a project, such as a dbt project, set view options
+once instead of on every model. Each is read when CREATE runs, and CREATE
+records what it used, so changing them never changes an existing view.
 
 | Setting | Effect when a CREATE does not say | Default |
 | --- | --- | --- |
 | `spark.openivm.create.defaultRefreshPolicy` | The [refresh policy](MATERIALIZED_VIEWS.md#per-view-refresh-policy) | `AUTO` |
+| `spark.openivm.deltaInputs.skipChangeCommits.databases` | Which databases' [unannotated inputs](MATERIALIZED_VIEWS.md#inputs-without-annotations) skip change commits | empty: every input is exact |
+
+In CDF mode an unmanaged input without a change feed no longer fails CREATE: the
+view reads it through its Delta log.

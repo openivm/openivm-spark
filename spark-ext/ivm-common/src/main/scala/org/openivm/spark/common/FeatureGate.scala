@@ -271,6 +271,15 @@ object FeatureGate {
     */
   val CreateDefaultRefreshPolicyKey: String = "spark.openivm.create.defaultRefreshPolicy"
 
+  /** Session default for the raw Delta inputs a `CREATE MATERIALIZED VIEW` does not annotate: a comma-separated list
+    * of databases, such as `lakehouse.schema` or `schema`, whose inputs skip change commits. Each entry resolves
+    * through the session catalog and matches an input by location, after views are expanded. An entry that names the
+    * view's own database fails CREATE. An input's `openivm.skipChangeCommits` table property overrides the list, and
+    * every other input stays exact. CREATE records each input's choice, so changing the setting never changes an
+    * existing view. Read per statement, so `SET` can change it. Unset by default.
+    */
+  val DeltaInputsSkipChangeCommitsDatabasesKey: String = "spark.openivm.deltaInputs.skipChangeCommits.databases"
+
   /** Capture a Spark `EXPLAIN FORMATTED` physical plan per executed refresh
     * statement, recorded alongside the SQL in the query log. Default OFF so it
     * never adds planning/formatting overhead to a benchmark run — enable it
@@ -730,6 +739,16 @@ object FeatureGate {
             )
         }
     }
+
+  /** The entries of [[DeltaInputsSkipChangeCommitsDatabasesKey]], in order and without blanks or repeats. */
+  def deltaInputsSkipChangeCommitsDatabases(spark: SparkSession): Seq[String] =
+    spark.conf
+      .getOption(DeltaInputsSkipChangeCommitsDatabasesKey)
+      .toSeq
+      .flatMap(_.split(','))
+      .map(_.trim)
+      .filter(_.nonEmpty)
+      .distinct
 
   def explainCaptureEnabled(spark: SparkSession): Boolean =
     boolConf(spark.sparkContext.getConf, ExplainCaptureKey, default = false)

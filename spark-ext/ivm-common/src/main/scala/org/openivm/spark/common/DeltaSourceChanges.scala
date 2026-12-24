@@ -101,7 +101,9 @@ object DeltaSourceChanges {
       val overwrites: Vector[Overwrite],
       readColumns: Option[Set[String]],
       baseMetadata: Metadata,
-      metadataChanges: Vector[(Long, Metadata)]
+      metadataChanges: Vector[(Long, Metadata)],
+      val skippedCommits: Long = 0L,
+      val firstSkipped: Option[(Long, String)] = None
   ) {
     val insertOnly: Boolean = overwrites.isEmpty && changes.nonEmpty && changes.forall(_.insertOnly)
     private[spark] def retiresOriginalFiles: Boolean = firstRetirement.nonEmpty
@@ -328,15 +330,16 @@ object DeltaSourceChanges {
               } =>
             version
         }
-    var fileCount   = if (needCoverage && start >= 0) base.numOfFiles else 0L
-    val accepted    = Vector.newBuilder[Long]
-    val skipped     = Vector.newBuilder[Long]
-    val maintenance = Vector.newBuilder[Long]
-    val overwrites  = Vector.newBuilder[Overwrite]
-    val changes     = Vector.newBuilder[Change]
-    val checks      = new FileChecks(log, cdf)
-    val deferChecks = skip && needCoverage
-    var resetFiles  = Vector.empty[AddFile]
+    var fileCount    = if (needCoverage && start >= 0) base.numOfFiles else 0L
+    val accepted     = Vector.newBuilder[Long]
+    val skipped      = Vector.newBuilder[Long]
+    var firstSkipped = Option.empty[(Long, String)]
+    val maintenance  = Vector.newBuilder[Long]
+    val overwrites   = Vector.newBuilder[Overwrite]
+    val changes      = Vector.newBuilder[Change]
+    val checks       = new FileChecks(log, cdf)
+    val deferChecks  = skip && needCoverage
+    var resetFiles   = Vector.empty[AddFile]
 
     commits.foreach { case (version, entries) =>
       val before     = fileCount
@@ -371,8 +374,10 @@ object DeltaSourceChanges {
         } else if (noRows) maintenance += version
         else {
           val append = version == 0L || insertOnly(commit, operation, added, removed, cdc)
-          if (skip && !managed && !append) skipped += version
-          else {
+          if (skip && !managed && !append) {
+            skipped += version
+            if (firstSkipped.isEmpty) firstSkipped = Some(version -> operation)
+          } else {
             val timestamp = commit.inCommitTimestamp
               .map(t => new Timestamp(t))
               .orElse(Option(commit.timestamp))
@@ -392,6 +397,7 @@ object DeltaSourceChanges {
       resetFiles.foreach(checks.data)
       replay.foreach(checks.verify)
     }
+    val skippedVersions = skipped.result()
     new Plan(
       log,
       readSnapshot,
@@ -401,12 +407,14 @@ object DeltaSourceChanges {
       equivalent,
       retired,
       ranges(accepted.result()),
-      ranges(skipped.result()),
+      ranges(skippedVersions),
       ranges(maintenance.result()),
       overwrites.result(),
       readColumns,
       base.metadata,
-      commits.flatMap { case (version, entries) => entries.collectFirst { case m: Metadata => version -> m } }
+      commits.flatMap { case (version, entries) => entries.collectFirst { case m: Metadata => version -> m } },
+      skippedVersions.size.toLong,
+      firstSkipped
     )
   }
 

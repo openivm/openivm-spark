@@ -4426,6 +4426,10 @@ case class CreateMaterializedViewCommand(
     // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
     val published = MvCatalog.publishedName(spark, name)
     if (published != name) return copy(name = published).run(spark)
+    if (sourceOptions.isEmpty && replacing.isEmpty) {
+      val declared = DeltaInputs.implicitDeclarations(spark, this)
+      if (declared.nonEmpty) return copy(sourceOptions = declared).run(spark)
+    }
     require(
       !properties.keys.exists { key =>
         val normalized = key.toLowerCase(java.util.Locale.ROOT)
@@ -4745,8 +4749,9 @@ case class CreateMaterializedViewCommand(
           )
           val live                     = spark.sql(originalQueryText).queryExecution.analyzed
           val (sources, schemas, _, _) = collectSourceSchemas(live)
-          val rules                    = DeltaInputs.resolve(spark, live, sourceOptions, sources)
-          val cut                      = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, live)
+          val rules =
+            DeltaInputs.resolve(spark, live, sourceOptions, sources, Some(name), DeltaInputs.recordedPolicies(meta))
+          val cut   = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, live)
           val scope = DeltaInputPlan.batch(spark, meta.name, originalQueryText, live, cut, rules, Some(meta.properties))
           DeltaInputPlan.validate(spark, approval, Some(scope))
           require(
@@ -4884,7 +4889,7 @@ case class CreateMaterializedViewCommand(
           "Delta source options require an incremental, unpinned definition"
         )
         profile.timeStep("create_validate_sources") {
-          DeltaInputs.resolve(spark, analyzed, sourceOptions, qualNames)
+          DeltaInputs.resolve(spark, analyzed, sourceOptions, qualNames, Some(name))
         }
       }
     if (refreshPolicy != RefreshPolicy.Full && sourceRules.isEmpty)
