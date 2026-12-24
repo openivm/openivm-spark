@@ -16578,12 +16578,46 @@ case class RefreshMaterializedViewCommand(
                         "fast_path",
                         s"outcome='window_cdf_append_fallback' reason='$reason'"
                       )
-                      deferredCdfAppendDeletes.sortBy(_._1).foreach { case (deleteIdx, deleteSql) =>
-                        withPlanTimeBroadcastDisabled {
-                          executeSqlAt(deleteSql, deleteIdx, sourceIndex = Some(deleteIdx))
-                        }
+                      // One MERGE deletes the affected partitions' stored rows and inserts their recomputed rows, so
+                      // no reader sees those keys missing between two commits. It reads its source before its delete,
+                      // so the insert must not read the view's live table; Delta refuses it, before writing, when a
+                      // stored row matches two delete markers. The statements then run apart, as before.
+                      val dataPath = deltaDataPath(spark.sessionState.newHadoopConf(), meta.location)
+                      val fused = deferredCdfAppendDeletes.toSeq match {
+                        case Seq((_, delete)) if Try(spark.sessionState.sqlParser.parsePlan(sql)).toOption.exists {
+                              case write: InsertIntoStatement =>
+                                !readsLiveDeltaPath(spark.sessionState.executePlan(write.query).analyzed, dataPath)
+                              case _ => false
+                            } =>
+                          keyedReplacement(delete, sql).exists { case (merge, conf) =>
+                            appliedKeyedReplacement(idx) {
+                              withPlanTimeBroadcastDisabled {
+                                withSessionConf(spark, conf) {
+                                  executeSqlAt(
+                                    merge,
+                                    idx,
+                                    sourceIndex = Some(idx),
+                                    sourceDispatchRule = "keyed-replacement@1"
+                                  )
+                                }
+                              }
+                            }
+                          }
+                        case _ => false
                       }
-                      executeSqlAt(sql, idx, sourceIndex = Some(idx))
+                      profile.appendStep(
+                        "window_cdf_append_fallback",
+                        s"reason=$reason;commits=${if (fused) 1 else 2}",
+                        0L
+                      )
+                      if (!fused) {
+                        deferredCdfAppendDeletes.sortBy(_._1).foreach { case (deleteIdx, deleteSql) =>
+                          withPlanTimeBroadcastDisabled {
+                            executeSqlAt(deleteSql, deleteIdx, sourceIndex = Some(deleteIdx))
+                          }
+                        }
+                        executeSqlAt(sql, idx, sourceIndex = Some(idx))
+                      }
                     }
                     val retracted = executeSqlRowsAt(
                       s"SELECT 1 FROM ${quoteCol(plan.sourceDeltaView)} " +
