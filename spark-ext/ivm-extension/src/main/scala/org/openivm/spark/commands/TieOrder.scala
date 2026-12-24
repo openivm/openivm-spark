@@ -35,7 +35,7 @@ import org.apache.spark.sql.catalyst.expressions.{
 }
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, First, MaxBy, MinBy}
 import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, PushDownPredicates}
-import org.apache.spark.sql.catalyst.plans.{InnerLike, LeftOuter, RightOuter}
+import org.apache.spark.sql.catalyst.plans.{InnerLike, LeftAnti, LeftOuter, LeftSemi, RightOuter}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
@@ -497,31 +497,47 @@ private[commands] final class UniqueKeys(
   private def joined(join: Join, known: Set[ExprId]): Set[ExprId] = {
     val leftIds  = join.left.outputSet
     val rightIds = join.right.outputSet
-    val pairs = join.condition.toSeq
+    // Each attribute equality the join requires, left column first, and whether it rejects NULLs.
+    val equalities = join.condition.toSeq
       .flatMap(conjuncts)
       .flatMap {
-        case EqualTo(a: Attribute, b: Attribute)       => Seq(a -> b)
-        case EqualNullSafe(a: Attribute, b: Attribute) => Seq(a -> b)
+        case EqualTo(a: Attribute, b: Attribute)       => Seq((a, b, true))
+        case EqualNullSafe(a: Attribute, b: Attribute) => Seq((a, b, false))
         case _                                         => Nil
       }
-      .flatMap { case (a, b) =>
-        if (leftIds.contains(a) && rightIds.contains(b)) Seq(a.exprId -> b.exprId)
-        else if (leftIds.contains(b) && rightIds.contains(a)) Seq(b.exprId -> a.exprId)
+      .flatMap { case (a, b, rejectsNull) =>
+        if (leftIds.contains(a) && rightIds.contains(b)) Seq((a.exprId, b.exprId, rejectsNull))
+        else if (leftIds.contains(b) && rightIds.contains(a)) Seq((b.exprId, a.exprId, rejectsNull))
         else Nil
       }
-    var left  = determined(join.left, known)
-    var right = determined(join.right, known)
-    if (join.joinType.isInstanceOf[InnerLike]) {
-      var changed = true
-      while (changed) {
-        val nextRight = determined(join.right, right ++ pairs.collect { case (l, r) if left(l) => r })
-        val nextLeft  = determined(join.left, left ++ pairs.collect { case (l, r) if nextRight(r) => l })
-        changed = nextRight != right || nextLeft != left
-        right = nextRight
-        left = nextLeft
-      }
+    val pairs = equalities.map { case (l, r, _) => l -> r }
+    // An outer join's row that null-extends a side holds NULL in all of that side's columns, so it can agree with a
+    // joined row whose known columns there are NULL while their other columns differ. That side's columns fix each
+    // other only through a known column no joined row holds NULL in: a column of an equality that rejects NULLs. A full
+    // join also keeps the rows of each side that match nothing, whose join columns can be NULL.
+    def extended(side: LogicalPlan, nonNull: Set[ExprId]): Set[ExprId] =
+      if (known.exists(nonNull)) determined(side, known)
+      else known.intersect(side.outputSet.map(_.exprId).toSet)
+    join.joinType match {
+      case _: InnerLike =>
+        var left    = determined(join.left, known)
+        var right   = determined(join.right, known)
+        var changed = true
+        while (changed) {
+          val nextRight = determined(join.right, right ++ pairs.collect { case (l, r) if left(l) => r })
+          val nextLeft  = determined(join.left, left ++ pairs.collect { case (l, r) if nextRight(r) => l })
+          changed = nextRight != right || nextLeft != left
+          right = nextRight
+          left = nextLeft
+        }
+        left ++ right
+      case LeftOuter =>
+        determined(join.left, known) ++ extended(join.right, equalities.collect { case (_, r, true) => r }.toSet)
+      case RightOuter =>
+        extended(join.left, equalities.collect { case (l, _, true) => l }.toSet) ++ determined(join.right, known)
+      case LeftSemi | LeftAnti => determined(join.left, known)
+      case _                   => known.intersect((leftIds ++ rightIds).map(_.exprId).toSet)
     }
-    left ++ right
   }
 
   private def marked(plan: LogicalPlan): LogicalPlan =

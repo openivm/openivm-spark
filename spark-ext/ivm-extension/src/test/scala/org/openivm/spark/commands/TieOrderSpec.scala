@@ -142,4 +142,25 @@ class TieOrderSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
     maps.map(_.code) shouldBe Seq(TieOrder.WindowCode)
     maps.head.message should include("ORDER BY can't sort (m MAP<STRING, INT>)")
   }
+
+  it("doesn't let a NULL-extended row fix the columns of a side an outer join extends") {
+    // b is unique on z, so z fixes b's columns on its own rows, but not on the NULLs a join adds for it.
+    val right = "(SELECT t AS z, MAX(k) AS x, MAX(w) AS w FROM tie_src GROUP BY t)"
+    val extended = (join: String, order: String) =>
+      s"SELECT g, z, w, ROW_NUMBER() OVER (PARTITION BY g ORDER BY $order) AS rn FROM (" +
+        s"SELECT a.t AS g, b.x, b.z, b.w FROM tie_src a $join $right b ON a.k = b.x)"
+    // A joined row whose z is NULL ties with a NULL-extended row of the same g, and their w can differ.
+    codes(extended("LEFT JOIN", "z")) shouldBe Seq(TieOrder.WindowCode)
+    codes(extended("FULL JOIN", "z")) shouldBe Seq(TieOrder.WindowCode)
+    // Every row of an inner join is b's own, and a joined row never holds NULL in x, which the join compares.
+    codes(extended("JOIN", "z")) shouldBe Nil
+    codes(extended("LEFT JOIN", "x, z")) shouldBe Nil
+    // A full join also adds NULLs for its left side, which tie with a left row whose own k is NULL.
+    val left = "(SELECT k, MAX(v) AS m FROM tie_src GROUP BY k)"
+    val numbered = (join: String) =>
+      s"SELECT k, m, ROW_NUMBER() OVER (ORDER BY k) AS rn FROM (SELECT a.k, a.m FROM $left a $join tie_wide b " +
+        "ON a.k = b.k)"
+    codes(numbered("FULL JOIN")) shouldBe Seq(TieOrder.WindowCode)
+    codes(numbered("LEFT JOIN")) shouldBe Nil
+  }
 }
