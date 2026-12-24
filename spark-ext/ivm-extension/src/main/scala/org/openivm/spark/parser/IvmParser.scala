@@ -30,7 +30,7 @@ import org.openivm.spark.parser.gen.IvmSqlBaseParser
  *    `SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW`,
  *    `CREATE [OR REPLACE] MATERIALIZED VIEW`, `REFRESH MATERIALIZED VIEW`,
  *    `ALTER MATERIALIZED VIEW ... ADVANCE SOURCE VERSIONS` or `SET REFRESH POLICY`,
- *    `DROP MATERIALIZED VIEW`, `SHOW OPENIVM REFRESH PROFILE`, or
+ *    `DROP MATERIALIZED VIEW`, `VERIFY MATERIALIZED VIEW`, `SHOW OPENIVM REFRESH PROFILE`, or
  *    `SHOW OPENIVM QUERY LOG`, the request-scoped OpenIVM INSIGHTS statements,
  *    plus the streaming-table lifecycle statements
  *    while the OpenIVM feature gate is enabled
@@ -172,7 +172,7 @@ private object IvmParser {
       "explain\\s+create\\s+(?:or\\s+replace\\s+)?materialized\\s+view|" +
       "show\\s+refresh\\s+sql\\s+for\\s+create\\s+(?:or\\s+replace\\s+)?materialized\\s+view|" +
       "create\\s+or\\s+replace\\s+materialized\\s+view|" +
-      "(?:create|refresh|alter|drop)\\s+materialized\\s+view|" +
+      "(?:create|refresh|alter|drop|verify)\\s+materialized\\s+view|" +
       "show\\s+openivm\\s+refresh\\s+profile|" +
       "show\\s+openivm\\s+refresh\\s+eligibility|" +
       "show\\s+openivm\\s+query\\s+log|" +

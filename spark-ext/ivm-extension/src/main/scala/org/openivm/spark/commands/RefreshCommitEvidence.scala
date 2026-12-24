@@ -7,6 +7,7 @@ import org.apache.spark.sql.delta.{DeltaOperations, Snapshot}
 import org.apache.spark.sql.delta.actions.{Action, AddFile, CommitInfo, DeletionVectorDescriptor}
 import org.apache.spark.sql.openivm.SparkSessionAccess
 import org.openivm.spark.common.{
+  CdfChangeAvailability,
   CdfChangePropagation,
   CdfWatermarkCatalog,
   ChangeBatch,
@@ -248,6 +249,15 @@ private[commands] object RefreshCommitEvidence {
       required(head.deltaLog.dataPath, file).forall(path => path.getFileSystem(conf).exists(path))
     }
   }
+
+  /** The files, and deletion vectors, that `base` reads and `head` no longer holds, which no longer exist: what
+    * VACUUM deleted after `head` retired them.
+    */
+  private[commands] def vacuumed(spark: SparkSession, base: Snapshot, head: Snapshot): Seq[Path] =
+    CdfChangeAvailability.missingFiles(
+      difference(base, head)._1.flatMap(required(head.deltaLog.dataPath, _)).distinct,
+      spark.sessionState.newHadoopConf()
+    )
 
   private def key(file: AddFile): (String, Option[String]) = file.path -> Option(file.deletionVector).map(_.uniqueId)
 

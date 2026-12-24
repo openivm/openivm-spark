@@ -61,6 +61,63 @@ object RefreshEvidence extends Logging {
 
   private val json = new ObjectMapper()
 
+  /** A refresh whose evidence cannot reproduce its rows. `code` names the cause for a caller that reports it, such as
+    * `VERIFY MATERIALIZED VIEW`. The message is the one a failed `require` raises.
+    */
+  final class Unreplayable private[commands] (val code: String, val reason: String)
+      extends IllegalArgumentException(s"requirement failed: $reason")
+
+  object Unreplayable {
+    val EvidenceUnsupported   = "REFRESH_EVIDENCE_UNSUPPORTED"
+    val EvidenceIncomplete    = "REFRESH_EVIDENCE_INCOMPLETE"
+    val QueryChanged          = "QUERY_CHANGED"
+    val SourcePolicyChanged   = "SOURCE_POLICY_CHANGED"
+    val SettingsChanged       = "SETTINGS_CHANGED"
+    val TimeZoneMismatch      = "SESSION_TIME_ZONE_MISMATCH"
+    val InputNotPinned        = "INPUT_NOT_PINNED"
+    val Nondeterministic      = "NONDETERMINISTIC_QUERY"
+    val ClockNotRecorded      = "CLOCK_NOT_RECORDED"
+    val ClockNotReplayable    = "CLOCK_NOT_REPLAYABLE"
+    val ViewDefinitionChanged = "VIEW_DEFINITION_CHANGED"
+    val SessionDependent      = "SESSION_DEPENDENT_QUERY"
+    val TargetReplaced        = "TARGET_REPLACED"
+    val PublicWrapperChanged  = "PUBLIC_WRAPPER_CHANGED"
+  }
+
+  private def refuse(condition: Boolean, code: String, reason: => String): Unit =
+    if (!condition) throw new Unreplayable(code, reason)
+
+  /** A refresh's defining query bound to the source snapshots and statement clock its evidence recorded. */
+  private[commands] final class Replay private[RefreshEvidence] (
+      spark: SparkSession,
+      val query: LogicalPlan,
+      inputs: CdfCreateSnapshots.Captured,
+      clockMicros: Option[Long],
+      names: PublicOutputNames,
+      view: String
+  ) {
+
+    /** The public name of a column of [[query]]. */
+    def publicName(column: String): String = if (names.isEmpty) column else names.publicName(column)
+
+    /** `plan`, the defining query or a rewrite of it with the same output, evaluated over the recorded snapshots at
+      * the recorded clock, with the view's public column names.
+      */
+    def rows(plan: LogicalPlan = query): DataFrame = {
+      val rows = inputs.initialRows(spark, plan)
+      val replayed = clockMicros.fold(rows) { micros =>
+        val (bound, binding) = EvaluationClock.bindFrame(spark, rows, micros)
+        refuse(
+          binding.binding == EvaluationClock.Bound,
+          Unreplayable.ClockNotReplayable,
+          s"Cannot bind the recorded clock into $view"
+        )
+        bound
+      }
+      if (names.isEmpty) replayed else replayed.toDF(replayed.columns.toSeq.map(names.publicName): _*)
+    }
+  }
+
   private final case class Source(
       name: String,
       path: Option[String],
@@ -156,32 +213,60 @@ object RefreshEvidence extends Logging {
     * Fails when that refresh did not record an exact snapshot of every source, the clock it read,
     * or the query it evaluated, rather than substituting current values.
     */
-  def expected(spark: SparkSession, view: String, refreshId: String): DataFrame = {
-    val meta = lookup(spark, view)
-    val row  = json.readTree(evidence(spark, view, refreshId))
+  def expected(spark: SparkSession, view: String, refreshId: String): DataFrame =
+    replay(spark, lookup(spark, view), json.readTree(evidence(spark, view, refreshId)), view, refreshId).rows()
+
+  /** The defining query of `meta` bound to the source snapshots and clock that evidence `row` of `refreshId`
+    * recorded; `view` names the view in messages.
+    *
+    * Refuses when that refresh did not record an exact snapshot of every source, the clock it read, or the query it
+    * evaluated, rather than substituting current values.
+    */
+  private[commands] def replay(
+      spark: SparkSession,
+      meta: MvMetadata,
+      row: JsonNode,
+      view: String,
+      refreshId: String
+  ): Replay = {
     requireReplayable(spark, meta, row)
     val sources        = row.get("sources").elements().asScala.toSeq
     val local          = meta.properties.contains(DeltaSourcePolicy.Property)
     val bindings       = if (local) Set("exact", "logical") else Set("exact", "consumed")
     val unboundSources = sources.filterNot(source => text(source, "binding").exists(bindings))
-    require(
+    refuse(
       unboundSources.isEmpty,
+      Unreplayable.InputNotPinned,
       s"Refresh $refreshId did not record a snapshot of ${unboundSources.flatMap(text(_, "name")).mkString(", ")}"
     )
-    require(!flag(row, "nondeterministic", refreshId), s"$view has a nondeterministic query")
+    refuse(
+      !flag(row, "nondeterministic", refreshId),
+      Unreplayable.Nondeterministic,
+      s"$view has a nondeterministic query"
+    )
     val clock = row.get("evaluation_clock")
-    require(
+    refuse(
       !flag(row, "clock_dependent", refreshId) || (clock != null && !clock.isNull),
+      Unreplayable.ClockNotRecorded,
       s"Refresh $refreshId did not record the clock its query read"
     )
     val plan  = spark.sql(meta.querySql).queryExecution.analyzed
     val views = text(row, "views_sha256")
-    require(views.nonEmpty, s"Refresh $refreshId did not record the definitions of the views its query reads")
-    require(viewDefinitions(plan) == views, s"A view that $view reads changed after refresh $refreshId")
-    require(
+    refuse(
+      views.nonEmpty,
+      Unreplayable.EvidenceIncomplete,
+      s"Refresh $refreshId did not record the definitions of the views its query reads"
+    )
+    refuse(
+      viewDefinitions(plan) == views,
+      Unreplayable.ViewDefinitionChanged,
+      s"A view that $view reads changed after refresh $refreshId"
+    )
+    refuse(
       plan.collectWithSubqueries {
         case node if node.expressions.exists(_.find(FullSourceSnapshot.changesWithoutCommit).nonEmpty) => node
       }.isEmpty,
+      Unreplayable.SessionDependent,
       s"$view reads a session value or function that refresh evidence does not record"
     )
     val schemas = meta.sourceTables.distinct.map(source => source -> spark.table(source).schema).toMap
@@ -196,16 +281,8 @@ object RefreshEvidence extends Logging {
     }
     val cut    = CdfCreateSnapshots.recorded(spark, recorded, meta.sourceTables, schemas, plan)
     val inputs = if (!local) cut else DeltaInputs.replay(spark, meta, plan, cut, sources)
-    val rows   = inputs.initialRows(spark, plan)
-    val replayed =
-      if (clock == null || clock.isNull) rows
-      else {
-        val (bound, binding) = EvaluationClock.bindFrame(spark, rows, clock.get("micros").asLong())
-        require(binding.binding == EvaluationClock.Bound, s"Cannot bind the recorded clock into $view")
-        bound
-      }
-    val names = PublicOutputNames.of(meta.properties)
-    if (names.isEmpty) replayed else replayed.toDF(replayed.columns.toSeq.map(names.publicName): _*)
+    val micros = if (clock == null || clock.isNull) None else Some(clock.get("micros").asLong())
+    new Replay(spark, plan, inputs, micros, PublicOutputNames.of(meta.properties), view)
   }
 
   /** A caller inspecting a reference scan must check the actual RDD, not a user-settable name. */
@@ -230,18 +307,30 @@ object RefreshEvidence extends Logging {
   }
 
   /** The public rows of `view` that `refreshId` committed. */
-  def actual(spark: SparkSession, view: String, refreshId: String): DataFrame = {
-    val meta = lookup(spark, view)
-    val row  = json.readTree(evidence(spark, view, refreshId))
+  def actual(spark: SparkSession, view: String, refreshId: String): DataFrame =
+    committed(spark, lookup(spark, view), json.readTree(evidence(spark, view, refreshId)), view, refreshId)
+
+  /** The public rows of `meta` that the refresh `refreshId`, recorded by evidence `row`, committed; `view` names the
+    * view's public relation.
+    */
+  private[commands] def committed(
+      spark: SparkSession,
+      meta: MvMetadata,
+      row: JsonNode,
+      view: String,
+      refreshId: String
+  ): DataFrame = {
     requireReplayable(spark, meta, row)
     val tableId = DeltaTableVersion.deltaLogOption(spark, meta.location).map(_.update().metadata.id)
-    require(
+    refuse(
       text(row, "mv_path").contains(meta.location) && tableId.exists(id => text(row, "mv_table_id").contains(id)),
+      Unreplayable.TargetReplaced,
       s"$view was replaced after refresh $refreshId"
     )
-    require(
+    refuse(
       row.has("public_filter") && row.has("public_suffix") &&
         (text(row, "public_filter"), text(row, "public_suffix")) == RefreshPolicyTransition.wrapper(meta),
+      Unreplayable.PublicWrapperChanged,
       s"The public filter or limit of $view changed after refresh $refreshId"
     )
     RefreshPolicyTransition.publicSnapshot(
@@ -254,28 +343,47 @@ object RefreshEvidence extends Logging {
   }
 
   private def requireReplayable(spark: SparkSession, meta: MvMetadata, row: JsonNode): Unit = {
-    require(row.get("v").asInt() == Format, s"Unsupported refresh evidence format ${row.get("v")}")
-    require(text(row, "query_sha256").contains(sha256(meta.querySql)), "The defining query changed since that refresh")
+    refuse(
+      row.get("v").asInt() == Format,
+      Unreplayable.EvidenceUnsupported,
+      s"Unsupported refresh evidence format ${row.get("v")}"
+    )
+    refuse(
+      text(row, "query_sha256").contains(sha256(meta.querySql)),
+      Unreplayable.QueryChanged,
+      "The defining query changed since that refresh"
+    )
     if (meta.properties.contains(DeltaSourcePolicy.Property) || row.has("source_policy_sha256"))
-      require(
+      refuse(
         text(row, "source_policy_sha256").exists(meta.properties.get(MvMetadata.DefinitionIdentityKey).contains),
+        Unreplayable.SourcePolicyChanged,
         "The Delta source policy changed since that refresh"
       )
-    require(
+    refuse(
       text(row, "settings_digest").exists(FullSourceSnapshot.settingsCandidates(spark).map(sha256).contains),
+      Unreplayable.SettingsChanged,
       "The Spark version or SQL settings differ from that refresh"
     )
     val zone = spark.conf.get("spark.sql.session.timeZone")
-    require(
+    refuse(
       text(row, "session_time_zone").contains(zone),
+      Unreplayable.TimeZoneMismatch,
       s"Set spark.sql.session.timeZone to ${text(row, "session_time_zone").getOrElse("")} (current $zone)"
     )
-    require(!text(row, "basis").contains(LiveRead), "That refresh read live sources without recording their snapshots")
+    refuse(
+      !text(row, "basis").contains(LiveRead),
+      Unreplayable.InputNotPinned,
+      "That refresh read live sources without recording their snapshots"
+    )
   }
 
   private def flag(row: JsonNode, field: String, refreshId: String): Boolean = {
     val value = row.get(field)
-    require(value != null && value.isBoolean, s"Refresh $refreshId did not record whether its query is $field")
+    refuse(
+      value != null && value.isBoolean,
+      Unreplayable.EvidenceIncomplete,
+      s"Refresh $refreshId did not record whether its query is $field"
+    )
     value.asBoolean()
   }
 

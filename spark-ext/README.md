@@ -12,6 +12,7 @@ requiring Delta CDF, with opt-in CDF paths where supported.
 - [Development](docs/DEVELOPMENT.md) covers the pinned devcontainer, Nx validation and publication workflow.
 - [Materialized views](docs/MATERIALIZED_VIEWS.md) documents DDL, refresh strategies, namespaces and experimental CDF paths.
 - [Guarded refresh](docs/GUARDED_REFRESH.md) explains query-hash and physical-table identity checks.
+- [Verify a materialized view](docs/VERIFY_MATERIALIZED_VIEW.md) checks a refresh's committed rows against the defining query at the source versions it recorded.
 - [State synchronization](docs/STATE_SYNCHRONIZATION.md) describes snapshot durability, restore and optional checkpoint optimizations.
 - [Generated SQL](docs/GENERATED_SQL.md) describes the native-to-Spark dialect and expression bridge.
 - [Standalone streaming tables](docs/STREAMING_TABLES.md) covers streaming sources, managed targets and status polling.

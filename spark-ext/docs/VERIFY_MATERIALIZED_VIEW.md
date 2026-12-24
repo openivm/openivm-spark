@@ -1,0 +1,156 @@
+# Verify a materialized view
+
+`VERIFY MATERIALIZED VIEW` checks that the rows one refresh of a materialized
+view committed are the rows its defining query returns at the source versions and
+statement clock that refresh recorded. It writes nothing.
+
+```sql
+-- The refresh that committed the view's current version
+VERIFY MATERIALIZED VIEW sales_summary;
+
+-- A named refresh
+VERIFY MATERIALIZED VIEW lakehouse.dbo.sales_summary AT REFRESH '<refresh_id>';
+```
+
+VERIFY returns one row. `status` is `PASS`, `FAIL` or `UNAVAILABLE`. It never
+returns `PASS` unless it compared the committed rows with the query at pinned
+versions.
+
+## Before you verify
+
+- Refresh with `spark.openivm.profile.refresh=true`, set when the session
+  starts. Each successful CREATE and REFRESH then records a `refresh_evidence`
+  row (see [Guarded refresh](GUARDED_REFRESH.md)). A refresh recorded without
+  evidence cannot be verified.
+- Run VERIFY in a session with that refresh's Spark version, SQL settings and
+  `spark.sql.session.timeZone`.
+- Name the view as `REFRESH` would. That includes the internal database a
+  managed lakehouse reports for a schema, and a bare name in that database.
+
+Find a refresh id in the `refresh_id` column of a guarded
+`REFRESH ... EXPECT QUERY HASH ... IF EXISTS`, of an earlier VERIFY, or of the
+`refresh_evidence` rows in `SHOW OPENIVM REFRESH PROFILE`.
+
+Without `AT REFRESH`, VERIFY checks the refresh that committed the view's
+current version. If that refresh recorded no evidence, VERIFY returns
+`UNAVAILABLE` rather than check an older one.
+
+## Output
+
+| column | type | meaning |
+|---|---|---|
+| `status` | STRING | `PASS`, `FAIL` or `UNAVAILABLE` |
+| `target` | STRING | the view, as named in the statement |
+| `target_table_id` | STRING | Delta table ID of the view that refresh wrote |
+| `refresh_id` | STRING | the refresh checked |
+| `target_version` | BIGINT | the view's Delta version that refresh committed |
+| `source_versions` | MAP<STRING, BIGINT> | the version recorded for each input; NULL when none was |
+| `schema_equal` | BOOLEAN | same column names, in order, with the same types (nullability ignored) |
+| `missing_rows` | BIGINT | rows of the query's result that the view lacks (`expected EXCEPT ALL view`) |
+| `extra_rows` | BIGINT | rows of the view that are not in the query's result (`view EXCEPT ALL expected`) |
+| `tie_handling` | STRING | `exact` or `tie_aware` |
+| `reason` | STRING | why the view failed or could not be verified; NULL on `PASS` |
+| `message` | STRING | an explanation, and the tie count of a `tie_aware` `PASS` |
+
+`schema_equal`, `missing_rows`, `extra_rows` and `tie_handling` are NULL when
+VERIFY did not compare rows.
+
+## How VERIFY compares
+
+1. It evaluates the defining query with each input read at the version the
+   refresh recorded. That is the snapshot an initial load or full refresh read
+   (`exact`), or the change-feed version an incremental refresh consumed
+   (`consumed`). It binds `CURRENT_TIMESTAMP()` and related functions to the
+   recorded statement clock.
+2. It reads the view at the Delta version that refresh committed, through the
+   public filter or limit recorded with it.
+3. It counts both `EXCEPT ALL` directions in one aggregation that reads each
+   side once. NULLs compare equal.
+
+`PASS` needs `schema_equal` and both counts at 0.
+
+### Tied rows
+
+Some views keep one of several rows that tie on their ordering. The common case
+is the latest row per key:
+
+```sql
+CREATE MATERIALIZED VIEW latest AS
+WITH ranked AS (
+  SELECT k, updated_at, v,
+         ROW_NUMBER() OVER (PARTITION BY k ORDER BY updated_at DESC) AS rn
+  FROM src)
+SELECT k, updated_at, v FROM ranked WHERE rn = 1;
+```
+
+When two rows of a key share its latest `updated_at`, either one is a correct
+answer. If the view returns its `PARTITION BY` and `ORDER BY` columns, VERIFY
+also evaluates every row that ties for first place.
+
+- **No such ties at the recorded versions:** `tie_handling` is `exact`.
+- **Ties:** `tie_handling` is `tie_aware`. For each value of the partition and
+  order columns, the view must hold as many rows as the query returns, and each
+  one must be a row that ties for first place. `missing_rows` and `extra_rows`
+  count the fewest rows to add and to remove.
+
+The refresh evidence key `tie_dependent` (#352) marks a query whose rows can
+depend on how other orderings break ties.
+
+- If it is `true` and the exact comparison differs, VERIFY returns `UNAVAILABLE`
+  with `TIE_DEPENDENT_SHAPE_UNSUPPORTED`, and still reports the counts.
+- An exact match passes.
+- Evidence recorded without the key is compared exactly.
+
+## Reasons
+
+| reason | status | meaning |
+|---|---|---|
+| `ROWS_DIFFER` | `FAIL` | the counts are not both 0 |
+| `SCHEMA_MISMATCH` | `FAIL` | `schema_equal` is false |
+| `REFRESH_EVIDENCE_NOT_FOUND` | `UNAVAILABLE` | no evidence for that refresh, or the latest refresh recorded none |
+| `REFRESH_EVIDENCE_UNSUPPORTED` | `UNAVAILABLE` | evidence of an unknown format, or more than one row for the refresh |
+| `REFRESH_EVIDENCE_INCOMPLETE` | `UNAVAILABLE` | the evidence lacks a field the replay needs |
+| `TARGET_REPLACED` | `UNAVAILABLE` | the view was dropped and created again, or its table replaced, after that refresh |
+| `QUERY_CHANGED` | `UNAVAILABLE` | the defining query changed after that refresh |
+| `SOURCE_POLICY_CHANGED` | `UNAVAILABLE` | the view's relation-local Delta input options changed |
+| `PUBLIC_WRAPPER_CHANGED` | `UNAVAILABLE` | the view's public filter or limit changed |
+| `VIEW_DEFINITION_CHANGED` | `UNAVAILABLE` | a catalog view the query reads changed |
+| `INPUT_NOT_PINNED` | `UNAVAILABLE` | the refresh read an input without recording its version |
+| `INPUT_NOT_DELTA` | `UNAVAILABLE` | an input is not a Delta table |
+| `INPUT_BINDING_LOGICAL` | `UNAVAILABLE` | a `skipChangeCommits` input, whose rows come from the view's retained history rather than a Delta version |
+| `INPUT_REPLACED` | `UNAVAILABLE` | the input's name or path now holds a different Delta table |
+| `INPUT_VERSION_UNAVAILABLE` | `UNAVAILABLE` | log cleanup removed the commits the input's version is read from |
+| `INPUT_FILES_UNAVAILABLE` | `UNAVAILABLE` | VACUUM deleted files that the input's version reads |
+| `TARGET_VERSION_UNAVAILABLE` | `UNAVAILABLE` | log cleanup removed the commits of the view's version |
+| `TARGET_FILES_UNAVAILABLE` | `UNAVAILABLE` | VACUUM deleted files of the view's version |
+| `NONDETERMINISTIC_QUERY` | `UNAVAILABLE` | the query uses a random function or `TABLESAMPLE` |
+| `CLOCK_NOT_RECORDED` / `CLOCK_NOT_REPLAYABLE` | `UNAVAILABLE` | the query reads the clock, and the refresh recorded no clock or VERIFY cannot bind it |
+| `SESSION_DEPENDENT_QUERY` | `UNAVAILABLE` | the query reads a session value, such as `CURRENT_DATABASE()`, that evidence does not record |
+| `SETTINGS_CHANGED` | `UNAVAILABLE` | the session's Spark version or SQL settings differ from the refresh's |
+| `SESSION_TIME_ZONE_MISMATCH` | `UNAVAILABLE` | set `spark.sql.session.timeZone` to the value in `message` |
+| `UNCOMPARABLE_COLUMN_TYPE` | `UNAVAILABLE` | a column, such as a `MAP`, that cannot be grouped |
+| `TIE_DEPENDENT_SHAPE_UNSUPPORTED` | `UNAVAILABLE` | see [Tied rows](#tied-rows) |
+| `REPLAY_REFUSED` | `UNAVAILABLE` | the replay refused for another reason; see `message` |
+
+VERIFY checks that log cleanup and VACUUM left every version it reads intact
+before it reads them. A file deleted while it reads is reported the same way.
+Verify a refresh before its versions age out of the table's
+`delta.logRetentionDuration` and `delta.deletedFileRetentionDuration`.
+
+## Change feed modes
+
+In CDF mode every refresh records its input versions.
+
+In intercept mode, CREATE and ordinary REFRESH record no input versions (#358),
+so VERIFY returns `UNAVAILABLE` with `INPUT_NOT_PINNED` for them. A refresh that
+initializes a maintained policy is the exception: for example,
+`ALTER MATERIALIZED VIEW ... SET REFRESH POLICY INCREMENTAL STRICT` from
+`FULL` records a pinned cut, and VERIFY can pass it.
+
+## Read-only
+
+VERIFY makes no Delta commit and changes no catalog or state row, temporary view
+or session setting. It reads the view's catalog row, the refresh profile (only
+when it exists), Delta logs and versions of the view and its inputs. Like any
+openivm read, it can restore local state from
+[state synchronization](STATE_SYNCHRONIZATION.md).
