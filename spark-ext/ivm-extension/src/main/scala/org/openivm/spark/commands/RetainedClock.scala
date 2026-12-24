@@ -18,7 +18,9 @@ private[commands] final case class RetainedClock(
 ) {
   def update(rows: DataFrame): DataFrame = {
     val plan = rows.queryExecution.analyzed
-    require(frozen.output.map(a => a.name -> a.dataType) == plan.output.map(a => a.name -> a.dataType))
+    require(
+      ClockedCdf.sameColumns(plan.output.map(a => a.name -> a.dataType), frozen.output.map(a => a.name -> a.dataType))
+    )
     val current = AttributeMap(frozen.output.zip(plan.output))
     StreamingDatasetAccess.ofRows(
       rows.sparkSession,
