@@ -310,6 +310,23 @@ class DeltaInputDefaultsCdfSpec extends IvmParitySpecBase("delta-input-defaults"
       "did_far_events" -> (("snapshot", false, "session")),
       "did_near_seed"  -> (("snapshot", false, "session"))
     )
+    // Whatever the session's default policy, each clause gets the inputs its CREATE then records.
+    withConf(Listed -> "did_src", FeatureGate.CreateDefaultRefreshPolicyKey -> "INCREMENTAL STRICT") {
+      entries(explained("REFRESH POLICY FULL")) shouldBe entries(full)
+      sql(s"CREATE MATERIALIZED VIEW did_explained_full_mv REFRESH POLICY FULL AS $query")
+    }
+    usual("did_explained_full_mv")
+    val maintained = withConf(Listed -> "did_src", FeatureGate.CreateDefaultRefreshPolicyKey -> "FULL") {
+      val node = explained("REFRESH POLICY INCREMENTAL")
+      sql(s"CREATE MATERIALIZED VIEW did_explained_incremental_mv REFRESH POLICY INCREMENTAL AS $query")
+      node
+    }
+    maintained.get("relation_local").asBoolean() shouldBe true
+    entries(maintained) shouldBe entries(listed)
+    inputs("did_explained_incremental_mv") shouldBe Map(
+      "did_far_events" -> ("cdf" -> true),
+      "did_near_seed"  -> ("log" -> false)
+    )
     spark.sql("ALTER TABLE did_near_seed SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
     val session = explained()
     session.get("relation_local").asBoolean() shouldBe false
