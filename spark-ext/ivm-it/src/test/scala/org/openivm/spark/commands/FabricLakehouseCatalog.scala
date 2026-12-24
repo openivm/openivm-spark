@@ -12,7 +12,8 @@ import org.apache.spark.sql.catalyst.catalog.{
   CatalogTable,
   CatalogTableType,
   ExternalCatalog,
-  ExternalCatalogWithListener
+  ExternalCatalogWithListener,
+  SessionCatalog
 }
 
 /** Test only. Keeps the entries of a schema the way a Fabric lakehouse does (#321): under an internal database, an
@@ -27,6 +28,17 @@ object FabricLakehouseCatalog {
   private final class Aliasing(delegate: ExternalCatalog) extends InvocationHandler {
     val internal = new ConcurrentHashMap[String, String]()
     val managed  = ConcurrentHashMap.newKeySet[String]()
+    val refused  = ConcurrentHashMap.newKeySet[String]()
+
+    // A lakehouse expands a schema's name in SQL before its catalog sees it, so only code that looks the database up
+    // in the session catalog by that name itself meets the refusal.
+    private def directLookup: Boolean = {
+      val frames = Thread.currentThread.getStackTrace
+      val lookup = frames.indexWhere(frame =>
+        frame.getClassName == classOf[SessionCatalog].getName && frame.getMethodName == "getDatabaseMetadata"
+      )
+      lookup >= 0 && frames.lift(lookup + 1).exists(_.getClassName.startsWith("org.openivm.spark."))
+    }
 
     private def resolve(arg: AnyRef): AnyRef = arg match {
       case name: String => Option(internal.get(name)).getOrElse(name)
@@ -55,6 +67,14 @@ object FabricLakehouseCatalog {
     }
 
     override def invoke(proxy: AnyRef, method: Method, args: Array[AnyRef]): AnyRef = {
+      Option(args).flatMap(_.headOption).foreach {
+        case name: String if method.getName == "getDatabase" && refused.contains(name) && directLookup =>
+          throw new RuntimeException(
+            s"Failed to decode multipart name: '$name'. Cause: com.google.common.io.BaseEncoding$$DecodingException: " +
+              s"Invalid input length ${name.length}"
+          )
+        case _ => ()
+      }
       val resolved = Option(args).fold(Array.empty[AnyRef])(_.map(resolve))
       try method.invoke(delegate, (if (method.getName == "createTable") resolved.map(place) else resolved): _*)
       catch { case e: InvocationTargetException => throw e.getCause }
@@ -64,6 +84,12 @@ object FabricLakehouseCatalog {
   /** Keeps `schema`'s entries under `internal` from now on. */
   def alias(spark: SparkSession, schema: String, internal: String): Unit =
     aliasing(spark).internal.put(schema, internal)
+
+  /** Refuses from now on, as a lakehouse catalog does (Fabric run 17), a direct session-catalog lookup of `schema` by
+    * its own name, which SQL still resolves.
+    */
+  def refuseDirectLookup(spark: SparkSession, schema: String): Unit =
+    aliasing(spark).refused.add(schema)
 
   private def aliasing(spark: SparkSession): Aliasing = synchronized {
     val listener = spark.sharedState.externalCatalog

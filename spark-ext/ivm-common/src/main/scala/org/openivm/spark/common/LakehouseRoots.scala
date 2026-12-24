@@ -8,9 +8,17 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.SparkContext
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.analysis.{NoSuchDatabaseException, NoSuchNamespaceException}
+import org.apache.spark.sql.connector.catalog.CatalogNotFoundException
 import org.apache.spark.sql.openivm.SparkSessionAccess
 
-import scala.util.Try
+import scala.util.{Failure, Try}
+
+/** A view or streaming table on OneLake whose database is no lakehouse schema the session's catalog can locate, in an
+  * application that names no state-sync location: OpenIVM could keep its state nowhere that outlives the session.
+  */
+final class LakehouseHomeUnresolvedException(message: String, cause: Throwable)
+    extends IllegalStateException(message, cause)
 
 /** Where OpenIVM keeps its files when no setting names them, so one Spark environment serves any number of
   * lakehouses.
@@ -43,7 +51,42 @@ object LakehouseRoots {
     }.toOption.flatten
 
   def ofDatabase(spark: SparkSession, database: String): Option[String] =
-    Try(spark.sessionState.catalog.getDatabaseMetadata(database).locationUri.toString).toOption.flatMap(rootOf)
+    databaseLocation(spark, database).toOption.flatMap(rootOf)
+
+  /** The location the session catalog reports for `database`. A Fabric lakehouse catalog refuses a schema's own name
+    * in this lookup ("Failed to decode multipart name") although SQL resolves it, so after any refusal but a missing
+    * database the location is the one `DESCRIBE SCHEMA` reports, while the session catalog is the current catalog that
+    * SQL resolves the name in.
+    */
+  def databaseLocation(spark: SparkSession, database: String): Try[String] =
+    Try(spark.sessionState.catalog.getDatabaseMetadata(database).locationUri.toString).recoverWith {
+      case refused
+          if !missingDatabase(refused) && Try(spark.catalog.currentCatalog()).toOption.contains("spark_catalog") =>
+        Try(describedLocation(spark, Seq(database))).recoverWith { case error =>
+          error.addSuppressed(refused)
+          Failure(error)
+        }
+    }
+
+  /** The location `DESCRIBE SCHEMA` reports for the namespace `parts` names, resolved as SQL resolves it: `dbo` in the
+    * current lakehouse, `other.dbo` in lakehouse `other`.
+    */
+  def describedLocation(spark: SparkSession, parts: Seq[String]): String =
+    spark
+      .sql(s"DESCRIBE SCHEMA EXTENDED ${parts.map(part => s"`${part.replace("`", "``")}`").mkString(".")}")
+      .collect()
+      .collectFirst { case row if row.getString(0).equalsIgnoreCase("Location") => row.getString(1) }
+      .getOrElse(throw new IllegalStateException(s"DESCRIBE SCHEMA gives ${parts.mkString(".")} no location"))
+
+  /** Whether `error` is the catalog's report that a database, or the catalog that would hold it, does not exist, as
+    * when one environment lacks a database another has.
+    */
+  def missingDatabase(error: Throwable): Boolean =
+    Iterator.iterate(error)(_.getCause).takeWhile(_ != null).take(8).exists { cause =>
+      cause.isInstanceOf[NoSuchDatabaseException] || cause.isInstanceOf[NoSuchNamespaceException] ||
+      cause.isInstanceOf[CatalogNotFoundException] ||
+      Option(cause.getMessage).exists(m => m.contains("[SCHEMA_NOT_FOUND]") || m.contains("[CATALOG_NOT_FOUND]"))
+    }
 
   /** The lakehouse of the database `id` names, or of the current database when it names none. */
   def ofObject(spark: SparkSession, id: TableIdentifier): Option[String] =
@@ -90,18 +133,38 @@ object LakehouseRoots {
 
   /** Binds the application's home lakehouse to the lakehouse of `id` the first time the application maintains an
     * object in one, before that command opens any state. Afterwards it fails, before any change, for an object kept
-    * in another lakehouse: its state would land in a state tree that the object's own lakehouse never restores.
+    * in another lakehouse: its state would land in a state tree that the object's own lakehouse never restores. On
+    * OneLake it also fails for an object in a database that is no lakehouse schema, whose state would not outlive the
+    * session.
     */
   def bind(spark: SparkSession, id: TableIdentifier, kind: String): Unit =
-    if (!stateSyncNamed(spark)) ofObject(spark, id).foreach { own =>
-      val root = memo(homes, spark.sparkContext)(own)
-      if (!same(spark, own, root))
-        throw new IllegalStateException(
-          s"$kind ${id.unquotedString} is in the lakehouse at $own, but this Spark application keeps its OpenIVM " +
-            s"state in the lakehouse at $root, the lakehouse of the first view or streaming table it maintained. " +
-            s"Maintain it from another Spark application, or set ${FeatureGate.StateSyncUriKey} to keep one state " +
-            "location for several lakehouses. Nothing was changed."
-        )
+    if (!stateSyncNamed(spark)) {
+      val database = Try(id.database.getOrElse(spark.catalog.currentDatabase))
+      val location = database.flatMap(databaseLocation(spark, _))
+      location.toOption.flatMap(rootOf) match {
+        case Some(own) =>
+          val root = memo(homes, spark.sparkContext)(own)
+          if (!same(spark, own, root))
+            throw new IllegalStateException(
+              s"$kind ${id.unquotedString} is in the lakehouse at $own, but this Spark application keeps its OpenIVM " +
+                s"state in the lakehouse at $root, the lakehouse of the first view or streaming table it maintained. " +
+                s"Maintain it from another Spark application, or set ${FeatureGate.StateSyncUriKey} to keep one " +
+                "state location for several lakehouses. Nothing was changed."
+            )
+        case None if onOneLake(spark.sparkContext) =>
+          val where = location.fold(
+            _ => "which this session's catalog cannot locate",
+            at => s"which this session's catalog places at $at, outside any lakehouse Tables folder"
+          )
+          throw new LakehouseHomeUnresolvedException(
+            s"$kind ${id.unquotedString} is in database ${database.getOrElse("<current>")}, $where. On OneLake, an " +
+              s"application that does not set ${FeatureGate.StateSyncUriKey} keeps its OpenIVM state in the " +
+              "lakehouse of its views, so this one's state would not outlive the session. Create it in a lakehouse " +
+              s"schema, or set ${FeatureGate.StateSyncUriKey} and $ManagedTablesRootKey. Nothing was changed.",
+            location.failed.toOption.orNull
+          )
+        case None => ()
+      }
     }
 
   def bind(spark: SparkSession, name: Seq[String], kind: String): Unit =

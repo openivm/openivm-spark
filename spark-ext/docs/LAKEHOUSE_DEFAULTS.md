@@ -16,8 +16,9 @@ A database is a lakehouse database when the catalog reports its location as
 `<root>/Tables` or `<root>/Tables/<schema>`. `<root>` is its lakehouse, for
 example `abfss://<workspace>@onelake.dfs.fabric.microsoft.com/<lakehouse>`.
 OpenIVM reads that location from the database a view or streaming table names,
-or from the current database when the name has none. Name views with their
-schema: a Fabric session's own current database is not a lakehouse schema.
+or from the current database when the name has none. A Fabric session catalog
+refuses to look a schema up by the schema's own name, although SQL resolves it,
+so OpenIVM then reads the location `DESCRIBE SCHEMA` reports.
 
 ## What OpenIVM derives
 
@@ -65,6 +66,13 @@ One application at a time may maintain views in a home lakehouse. Two
 applications that share a home lakehouse, or the same
 `spark.openivm.stateSync.uri`, must run one after another, or each set its own
 `spark.openivm.stateSync.uri`.
+
+On OneLake, an application that does not set `spark.openivm.stateSync.uri` can
+keep its state only in a lakehouse. A command for a view or streaming table in
+a database that is not a lakehouse schema, or that the catalog cannot locate,
+fails with `LakehouseHomeUnresolvedException` before it changes anything. Set
+`spark.openivm.stateSync.uri` and `spark.openivm.managedTablesRoot` to maintain
+one there.
 
 `SHOW OPENIVM REFRESH PROFILE` and `SHOW OPENIVM QUERY LOG` name no object.
 Before an application's first view or streaming-table command they read only

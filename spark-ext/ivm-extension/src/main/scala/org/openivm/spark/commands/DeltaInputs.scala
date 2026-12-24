@@ -5,10 +5,8 @@ import com.fasterxml.jackson.databind.node.ObjectNode
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.analysis.{NoSuchDatabaseException, NoSuchNamespaceException}
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
 import org.apache.spark.sql.catalyst.plans.logical._
-import org.apache.spark.sql.connector.catalog.CatalogNotFoundException
 import org.apache.spark.sql.delta.{DeltaLog, DeltaTable, Snapshot}
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.files.TahoeLogFileIndex
@@ -267,25 +265,10 @@ private[commands] object DeltaInputs {
   // The location this session's catalog gives a namespace, as `DESCRIBE SCHEMA` resolves it: `dbo` in the current
   // lakehouse, `other.dbo` in lakehouse `other`.
   private def describedLocation(spark: SparkSession, parts: Seq[String]): String =
-    spark
-      .sql(s"DESCRIBE SCHEMA EXTENDED ${parts.map(quote).mkString(".")}")
-      .collect()
-      .collectFirst {
-        case row if row.getString(0).equalsIgnoreCase("Location") => normalizedLocation(new Path(row.getString(1)))
-      }
-      .getOrElse(throw new IllegalStateException(s"DESCRIBE SCHEMA gives ${parts.mkString(".")} no location"))
+    normalizedLocation(new Path(LakehouseRoots.describedLocation(spark, parts)))
 
   private def namespaceLocation(spark: SparkSession, parts: Seq[String]): Option[String] =
     Try(describedLocation(spark, parts)).toOption
-
-  // The catalog's report that a database, or the catalog that would hold it, does not exist, as when one environment
-  // lacks a database another has.
-  private def missingDatabase(error: Throwable): Boolean =
-    Iterator.iterate(error)(_.getCause).takeWhile(_ != null).take(8).exists { cause =>
-      cause.isInstanceOf[NoSuchDatabaseException] || cause.isInstanceOf[NoSuchNamespaceException] ||
-      cause.isInstanceOf[CatalogNotFoundException] ||
-      Option(cause.getMessage).exists(m => m.contains("[SCHEMA_NOT_FOUND]") || m.contains("[CATALOG_NOT_FOUND]"))
-    }
 
   /** Each entry of [[FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey]] with the location the session's catalog
     * gives it, or None when the catalog reports it missing. An entry that is not a database name, or that the catalog
@@ -300,7 +283,7 @@ private[commands] object DeltaInputs {
       val location =
         try Some(describedLocation(spark, parts))
         catch {
-          case NonFatal(error) if missingDatabase(error) => None
+          case NonFatal(error) if LakehouseRoots.missingDatabase(error) => None
           case NonFatal(error) =>
             throw new IllegalArgumentException(
               s"$key lists '$entry', which this session's catalog cannot resolve",
@@ -352,7 +335,7 @@ private[commands] object DeltaInputs {
     def contains(leaf: LogicalPlan, log: DeltaLog): Boolean =
       locations.nonEmpty && {
         val database = WindowRefreshSources.identifier(leaf).flatMap(_.database).flatMap { db =>
-          Try(normalizedLocation(new Path(spark.sessionState.catalog.getDatabaseMetadata(db).locationUri))).toOption
+          LakehouseRoots.databaseLocation(spark, db).map(location => normalizedLocation(new Path(location))).toOption
         }
         val folder = Option(log.dataPath.getParent).map(normalizedLocation)
         (database.toSeq ++ folder).exists(locations)
