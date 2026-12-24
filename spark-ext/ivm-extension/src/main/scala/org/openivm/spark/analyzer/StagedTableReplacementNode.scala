@@ -8,6 +8,7 @@ import org.apache.spark.sql.execution.command.LeafRunnableCommand
 import org.openivm.spark.analyzer.SourceChangeLedger.{SourceMoved, TablePosition}
 import org.openivm.spark.commands.RefreshMutex
 import org.openivm.spark.common.{SourceLedgerEntry, StagingDelta}
+import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 import org.openivm.spark.insights.OpenIvmInsightsBroker
 
 import scala.util.control.NonFatal
@@ -50,6 +51,8 @@ case class StagedTableReplacementNode(
 
   private def runUnderLock(spark: SparkSession): Seq[Row] =
     StagedDmlNode.withBaseTableMutationLock(baseTable) {
+      // The replacement commits before its change is staged, so the writer lease is checked first.
+      OpenIvmStateSync.requireWriter(spark)
       val previousBypass = IvmDmlInterceptorRule.bypass.get()
       IvmDmlInterceptorRule.bypass.set(true)
       try {
