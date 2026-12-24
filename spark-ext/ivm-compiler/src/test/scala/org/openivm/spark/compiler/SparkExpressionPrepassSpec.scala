@@ -397,6 +397,26 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
     } finally spark.stop()
   }
 
+  it should "back-quote each name the native compiler reads as a keyword, and leave every other name as written" in {
+    def prepared(sql: String): String = SparkExpressionPrepass.prepare(sql, caseSensitive = false).sql
+    Seq(
+      "SELECT x.k, do.owner FROM r.base x LEFT JOIN r.own do ON x.k = do.k" ->
+        "SELECT x.k, `do`.owner FROM r.base x LEFT JOIN r.own `do` ON x.k = `do`.k",
+      "SELECT do.*, do, k qualify, k + 1 year, v AS pivot, s.do FROM t do" ->
+        "SELECT `do`.*, `do`, k `qualify`, k + 1 `year`, v AS pivot, s.do FROM t `do`",
+      "WITH do(k, n) AS (SELECT k, v FROM t), x AS (SELECT k FROM do) " +
+        "SELECT y.do FROM x JOIN (SELECT k FROM t) AS y(do) ON x.k = y.do" ->
+        ("WITH `do`(k, n) AS (SELECT k, v FROM t), x AS (SELECT k FROM `do`) " +
+          "SELECT y.do FROM x JOIN (SELECT k FROM t) AS y(`do`) ON x.k = y.do")
+    ).foreach { case (sql, quoted) => withClue(sql)(prepared(sql) shouldBe quoted) }
+    Seq(
+      "SELECT v, COUNT(*) AS c FROM t GROUP BY ALL",
+      "SELECT `do`.k, 'do' AS s /* do */ FROM t `do` -- do",
+      "SELECT k AS do, year(ts) AS year, s.pivot FROM t"
+    ).foreach(sql => withClue(sql)(prepared(sql) shouldBe sql))
+    prepared("SELECT lower(do.owner) AS o FROM own do") should include("`do`.owner) AS o FROM own `do`")
+  }
+
   "Spark expression prepass" should "produce Spark-parseable SQL with pinned sources" in {
     val query    = "SELECT lower(d.label) FROM dim VERSION AS OF 1 d JOIN fact f ON d.id = f.id"
     val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false)

@@ -416,6 +416,17 @@ average. An average in `HAVING` or `ORDER BY` that the analyzer resolved to one
 the aggregate already computes has no span of its own; it follows the other
 averages of the same written argument when all of them sum integers.
 
+DuckDB reads some words as keywords where Spark reads names (#368): a relation,
+column or CTE named `do`, a CTE named `recursive`, or a column alias such as
+`year` or `filter` written without `AS`. The prepass finds each such name the
+definition spells bare in Spark's parse of it, and back-quotes it wherever it
+emits the definition's text, including a marker's inputs.
+`stripSparkBacktickIdentifiers` keeps a back-quoted keyword double-quoted for
+DuckDB (`OpenIvmCompiler.keepsQuotes`). DuckDB takes any keyword after a dot or
+`AS`, so those names keep their spelling, as do function names and
+`GROUP BY ALL`. A source table named as such a keyword still fails the compile,
+because the compiler registers each source by its bare name.
+
 ### 6.1 Rename rules
 
 The scanner stores rename rules by top-level comma count.

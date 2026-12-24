@@ -17,7 +17,9 @@ import org.apache.spark.sql.catalyst.analysis.{
   UnresolvedExtractValue,
   UnresolvedFunction,
   UnresolvedGenerator,
-  UnresolvedStar
+  UnresolvedInlineTable,
+  UnresolvedStar,
+  UnresolvedSubqueryColumnAliases
 }
 import org.apache.spark.sql.catalyst.expressions.{
   Abs,
@@ -339,9 +341,22 @@ private[spark] object SparkExpressionPrepass {
       stableToken: Option[String] = None,
       analyzedPlan: => Option[LogicalPlan] = None
   ): Prepared = {
-    val originalPlan             = CatalystSqlParser.parsePlan(originalSql)
-    val sql                      = withoutTopLevelLocalSort(originalSql, originalPlan)
-    val parsed                   = if (sql == originalSql) originalPlan else CatalystSqlParser.parsePlan(sql)
+    val originalPlan = CatalystSqlParser.parsePlan(originalSql)
+    val sql          = withoutTopLevelLocalSort(originalSql, originalPlan)
+    val parsed       = if (sql == originalSql) originalPlan else CatalystSqlParser.parsePlan(sql)
+    val keywordNames = duckdbKeywordNames(sql, parsed, caseSensitive).toVector.sortBy(_.start)
+    // The definition's text from `start` to `end`, each name DuckDB would read as a keyword back-quoted.
+    def text(start: Int, end: Int): String = {
+      val output = new StringBuilder
+      var cursor = start
+      keywordNames.filter(name => name.start >= start && name.end <= end).foreach { name =>
+        output ++= sql.substring(cursor, name.start)
+        output ++= "`" + sql.substring(name.start, name.end) + "`"
+        cursor = name.end
+      }
+      output ++= sql.substring(cursor, end)
+      output.toString
+    }
     val markers                  = new SparkExpressionMarker(opaque = true, stableToken = stableToken)
     val targets                  = mutable.ArrayBuffer.empty[(Expression, ResultType, Int)]
     val structuralEdits          = mutable.LinkedHashMap.empty[Span, String]
@@ -1067,7 +1082,7 @@ private[spark] object SparkExpressionPrepass {
     def nativeDateBound(expr: Expression): Option[String] = expr match {
       case a: UnresolvedAttribute if hasOrigin(a) =>
         val span = expressionSpan(sql, a)
-        Some(sql.substring(span.start, span.end))
+        Some(text(span.start, span.end))
       case c: Cast if c.dataType == DateType =>
         val cast = if (c.isTryCast) "TRY_CAST" else "CAST"
         nativeDateBound(c.child).map(arg => s"$cast($arg AS DATE)")
@@ -1122,7 +1137,7 @@ private[spark] object SparkExpressionPrepass {
             val span = expressionSpan(sql, arg)
             val args = mutable.ArrayBuffer.empty[String]
             // Both arguments are attribute leaves; template still validates source spans and case-sensitive names.
-            val body = template(sql, arg, span, args, caseSensitive, e => e.sql)
+            val body = template(sql, arg, span, args, caseSensitive, text, e => e.sql)
             markers.encode(args.toSeq, DateBound)(body)
           }
           s"CAST(UNNEST(GENERATE_SERIES(${bounds.mkString(", ")}, to_days(1))) AS DATE)"
@@ -1200,7 +1215,7 @@ private[spark] object SparkExpressionPrepass {
           val args = mutable.ArrayBuffer.empty[String]
           val bodies = inputs.map {
             case lit: Literal if !hasOrigin(lit) => (_: Seq[String]) => lit.sql
-            case input => template(sql, input, expressionSpan(sql, input), args, caseSensitive, e => e.sql)
+            case input => template(sql, input, expressionSpan(sql, input), args, caseSensitive, text, e => e.sql)
           }
           markers.encode(if (args.isEmpty) Seq("0") else args.toSeq, GeneratorArray(seed)) { emitted =>
             val sparkArray = render(bodies.map(_(emitted)))
@@ -1221,7 +1236,7 @@ private[spark] object SparkExpressionPrepass {
               val nativeArray = input match {
                 case attr: UnresolvedAttribute if !outer =>
                   val span = expressionSpan(sql, attr)
-                  Some(sql.substring(span.start, span.end))
+                  Some(text(span.start, span.end))
                 case _ => marker(Seq(input), array)(_.head)
               }
               nativeArray.map(_ -> Seq.empty[String])
@@ -1645,7 +1660,7 @@ private[spark] object SparkExpressionPrepass {
                 if (columns.isEmpty) None else fieldColumns(columns)
               }
             case nested if structArgs(nested).isDefined => fields(structArgs(nested).get)
-            case arg => Some(Seq(sql.substring(originSpan(sql, arg).start, originSpan(sql, arg).end)))
+            case arg => Some(Seq(text(originSpan(sql, arg).start, originSpan(sql, arg).end)))
           }
           if (parts.forall(_.isDefined))
             Some(parts.flatten.flatten.foldLeft(Vector.empty[String]) { (kept, field) =>
@@ -1794,7 +1809,7 @@ private[spark] object SparkExpressionPrepass {
                   stop   <- gen.origin.stopIndex
                   series <- dailySeries(g)
                 } {
-                  val source = sql.substring(from, end + 1)
+                  val source = text(from, end + 1)
                   generators.update(
                     Span(from, stop + 1),
                     s"(SELECT $series AS ${quoted(name)} FROM $source) AS ${quoted(alias)}"
@@ -1946,11 +1961,12 @@ private[spark] object SparkExpressionPrepass {
             span,
             arguments,
             caseSensitive,
+            text,
             nativeInput,
             nativeAggregate = exactAggregate,
             templateRoot = conditionalCall(expr)
           )
-        case _ => template(sql, expr, span, arguments, caseSensitive, nativeInput)
+        case _ => template(sql, expr, span, arguments, caseSensitive, text, nativeInput)
       }
       // An arithmetic body keeps its own precedence inside the native expression that holds it.
       val body: Seq[String] => String =
@@ -1987,12 +2003,12 @@ private[spark] object SparkExpressionPrepass {
       var cursor = span.start
       orderedTargets.foreach { case (location, (expr, result, scope)) =>
         if (location.start >= cursor && location.end <= span.end && (includeRoot || location != span)) {
-          output ++= sql.substring(cursor, location.start)
+          output ++= text(cursor, location.start)
           output ++= encode(location, expr, result, scope)
           cursor = location.end
         }
       }
-      output ++= sql.substring(cursor, span.end)
+      output ++= text(cursor, span.end)
       output.toString
     }
 
@@ -2059,7 +2075,7 @@ private[spark] object SparkExpressionPrepass {
         .foreach { span =>
           if (!owner.exists(held => span.start >= held.start && span.end <= held.end)) {
             if (span.start < cursor) throw new IllegalArgumentException("Overlapping Spark expression spans")
-            output ++= sql.substring(cursor, span.start)
+            output ++= text(cursor, span.start)
             castEdits.get(span).orElse(averageCasts.get(span)).filterNot(_ => operand && span == fragment) match {
               case Some(cast) =>
                 output ++= cast(renderFragment(span, operand = true))
@@ -2077,7 +2093,7 @@ private[spark] object SparkExpressionPrepass {
             cursor = span.end
           }
         }
-      output ++= sql.substring(cursor, fragment.end)
+      output ++= text(cursor, fragment.end)
       output.toString
     }
     Prepared(
@@ -2121,6 +2137,7 @@ private[spark] object SparkExpressionPrepass {
       span: Span,
       arguments: mutable.ArrayBuffer[String],
       caseSensitive: Boolean,
+      text: (Int, Int) => String,
       nativeInput: Expression => String,
       initialBindings: Set[String] = Set.empty,
       nativeAggregate: UnresolvedFunction => Option[(Seq[String], Seq[String] => String)] = _ => None,
@@ -2129,7 +2146,7 @@ private[spark] object SparkExpressionPrepass {
     val edits = mutable.ArrayBuffer.empty[Edit]
     def attribute(node: Expression, parts: Seq[String], bound: Set[String]): Unit = {
       val location = originSpan(sql, node)
-      val value    = sql.substring(location.start, location.end)
+      val value    = text(location.start, location.end)
       CatalystSqlParser.parseExpression(value) match {
         case parsed: UnresolvedAttribute if parsed.nameParts == parts =>
         case _ => throw new IllegalArgumentException("Invalid Spark attribute source span")
@@ -2198,7 +2215,7 @@ private[spark] object SparkExpressionPrepass {
             case other        => other
           }
           val valueSpan = expressionSpan(sql, inner)
-          template(sql, inner, valueSpan, arguments, caseSensitive, nativeInput, bound, nativeAggregate)
+          template(sql, inner, valueSpan, arguments, caseSensitive, text, nativeInput, bound, nativeAggregate)
         }
         edits += Edit(
           location,
@@ -2258,6 +2275,7 @@ private[spark] object SparkExpressionPrepass {
           expressionSpan(sql, negation.child),
           arguments,
           caseSensitive,
+          text,
           nativeInput,
           bound,
           nativeAggregate
@@ -2642,5 +2660,173 @@ private[spark] object SparkExpressionPrepass {
       }
     visitPlan(analyzed)
     casts.toMap
+  }
+
+  /** The names the definition spells bare that DuckDB's parser reads as keywords where Spark reads names: the first
+    * part of a column or star, a relation's alias and column list, a CTE's name, column list and references, and a
+    * column alias without AS, such as `do`, `recursive` or `year`. Each reaches the native compiler back-quoted and
+    * stays quoted there. DuckDB takes any keyword after a dot or AS, which keep their spelling, as do function names
+    * and the definition's own tables.
+    */
+  private def duckdbKeywordNames(sql: String, parsed: LogicalPlan, caseSensitive: Boolean): Set[Span] = {
+    val names                            = mutable.Set.empty[Span]
+    val ctes                             = mutable.Set.empty[String]
+    val visited                          = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
+    val defined                          = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
+    def normalized(name: String): String = if (caseSensitive) name else name.toLowerCase(Locale.ROOT)
+    def nameChar(at: Int): Boolean       = Character.isLetterOrDigit(sql.charAt(at)) || sql.charAt(at) == '_'
+    def wordEnd(start: Int): Int = {
+      var end = start
+      while (end < sql.length && nameChar(end)) end += 1
+      end
+    }
+    def wordStart(end: Int): Int = {
+      var start = end
+      while (start > 0 && nameChar(start - 1)) start -= 1
+      start
+    }
+    def relation(word: String): Boolean = OpenIvmCompiler.DuckdbUnquotableKeywords(word)
+    def cte(word: String): Boolean      = relation(word) || OpenIvmCompiler.DuckdbCteKeywords(word)
+    def label(word: String): Boolean    = relation(word) || OpenIvmCompiler.DuckdbLabelKeywords(word)
+    def record(start: Int, end: Int, keyword: String => Boolean): Unit =
+      if (start < end && keyword(sql.substring(start, end).toLowerCase(Locale.ROOT))) names += Span(start, end)
+
+    // A name whose first part `first` starts at `start`, as `do` in `do.owner` or `do.*`.
+    def leading(start: Option[Int], first: String): Unit =
+      start.filter(_ < sql.length).foreach { at =>
+        val end = wordEnd(at)
+        if (sql.substring(at, end) == first) record(at, end, relation)
+      }
+
+    // The column list that opens at `open`, as `(k, do)`, when it lists `expected`.
+    def columnList(open: Int, expected: Seq[String]): Unit = {
+      val listed = mutable.ArrayBuffer.empty[(Int, Int, String)]
+      var at     = open + 1
+      var closed = false
+      while (at < sql.length && !closed) {
+        val c = sql.charAt(at)
+        if (c == ')') closed = true
+        else if (c == '`') {
+          val start = at
+          at += 1
+          while (at < sql.length && !(sql.charAt(at) == '`' && (at + 1 >= sql.length || sql.charAt(at + 1) != '`')))
+            at += (if (sql.charAt(at) == '`') 2 else 1)
+          at += 1
+          listed += ((start, start, sql.substring(start + 1, at - 1).replace("``", "`")))
+        } else if (nameChar(at)) {
+          val end = wordEnd(at)
+          listed += ((at, end, sql.substring(at, end)))
+          at = end
+        } else if (c == ',' || Character.isWhitespace(c)) at += 1
+        else at = sql.length
+      }
+      if (closed && listed.map(_._3) == expected) listed.foreach { case (start, end, _) =>
+        record(start, end, relation)
+      }
+    }
+
+    def listedColumns(plan: LogicalPlan): Option[Seq[String]] = plan match {
+      case aliases: UnresolvedSubqueryColumnAliases => Some(aliases.outputColumnNames)
+      case table: UnresolvedInlineTable             => Some(table.names)
+      case _                                        => None
+    }
+
+    // A relation's alias ends its text, before any column list: `t AS do`, `(SELECT ...) do(k, v)`.
+    def relationAlias(alias: SubqueryAlias): Unit =
+      alias.origin.stopIndex.filter(_ < sql.length).foreach { stop =>
+        val list =
+          if (sql.charAt(stop) != ')') None
+          else
+            listedColumns(alias.child).flatMap { expected =>
+              (stop - 1 to 0 by -1)
+                .find(at => "()`'\"".indexOf(sql.charAt(at)) >= 0)
+                .filter(sql.charAt(_) == '(')
+                .map(_ -> expected)
+            }
+        if (sql.charAt(stop) != ')' || list.isDefined) {
+          var end = list.fold(stop + 1)(_._1)
+          while (end > 0 && Character.isWhitespace(sql.charAt(end - 1))) end -= 1
+          val start = wordStart(end)
+          if (sql.substring(start, end) == alias.alias) {
+            record(start, end, relation)
+            list.foreach { case (open, expected) => columnList(open, expected) }
+          }
+        }
+      }
+
+    // A CTE's definition starts with its name and any column list: `do(k, v) AS (...)`.
+    def cteDefinition(name: String, definition: SubqueryAlias): Unit =
+      definition.origin.startIndex.filter(_ < sql.length).foreach { start =>
+        val end = wordEnd(start)
+        if (sql.substring(start, end) == name) {
+          record(start, end, cte)
+          listedColumns(definition.child).foreach { expected =>
+            var open = end
+            while (open < sql.length && Character.isWhitespace(sql.charAt(open))) open += 1
+            if (open < sql.length && sql.charAt(open) == '(') columnList(open, expected)
+          }
+        }
+      }
+
+    // A column alias ends its expression's text.
+    def columnAlias(named: Alias): Unit =
+      for (stop <- named.origin.stopIndex if stop < sql.length; child <- named.child.origin.stopIndex) {
+        val end    = stop + 1
+        val start  = wordStart(end)
+        var before = start
+        while (before > 0 && Character.isWhitespace(sql.charAt(before - 1))) before -= 1
+        val afterAs = before >= 2 && sql.substring(before - 2, before).equalsIgnoreCase("as") &&
+          (before == 2 || !nameChar(before - 3))
+        if (start > child && !afterAs && sql.substring(start, end) == named.name) record(start, end, label)
+      }
+
+    def visitExpression(expr: Expression, bound: Set[String]): Unit = expr match {
+      case lambda: LambdaFunction =>
+        val parameters = lambda.arguments.collect { case v: UnresolvedNamedLambdaVariable =>
+          normalized(v.nameParts.head)
+        }
+        visitExpression(lambda.function, bound ++ parameters)
+      case subquery: SubqueryExpression =>
+        visitPlan(subquery.plan)
+        subquery.children.foreach(visitExpression(_, bound))
+      case other =>
+        other match {
+          // `GROUP BY ALL` parses as a column `ALL`.
+          case attr: UnresolvedAttribute
+              if !(attr.nameParts.size == 1 && attr.nameParts.head.equalsIgnoreCase("all")) =>
+            leading(attr.origin.startIndex, attr.nameParts.head)
+          case star: UnresolvedStar => star.target.flatMap(_.headOption).foreach(leading(star.origin.startIndex, _))
+          case variable: UnresolvedNamedLambdaVariable if !bound(normalized(variable.nameParts.head)) =>
+            leading(variable.origin.startIndex, variable.nameParts.head)
+          case named: Alias => columnAlias(named)
+          case _            =>
+        }
+        other.children.foreach(visitExpression(_, bound))
+    }
+
+    def visitPlan(plan: LogicalPlan): Unit =
+      if (!visited.containsKey(plan)) {
+        visited.put(plan, java.lang.Boolean.TRUE)
+        plan match {
+          case scope: UnresolvedWith =>
+            // Spark 4.1 adds a recursion limit to each CTE.
+            scope.cteRelations.foreach { relation =>
+              ctes += normalized(relation._1)
+              defined.put(relation._2, java.lang.Boolean.TRUE)
+              cteDefinition(relation._1, relation._2)
+            }
+          case alias: SubqueryAlias if !defined.containsKey(alias) => relationAlias(alias)
+          case table: UnresolvedRelation
+              if table.multipartIdentifier.size == 1 && ctes(normalized(table.multipartIdentifier.head)) =>
+            leading(table.origin.startIndex, table.multipartIdentifier.head)
+          case named: WithWindowDefinition => named.windowDefinitions.values.foreach(visitExpression(_, Set.empty))
+          case _                           =>
+        }
+        plan.expressions.foreach(visitExpression(_, Set.empty))
+        plan.children.foreach(visitPlan)
+        plan.innerChildren.collect { case child: LogicalPlan => child }.foreach(visitPlan)
+      }
+    visitPlan(parsed)
+    names.toSet
   }
 }
