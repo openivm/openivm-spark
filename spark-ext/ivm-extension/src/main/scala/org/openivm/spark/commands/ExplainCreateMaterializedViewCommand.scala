@@ -51,14 +51,17 @@ case class ExplainCreateMaterializedViewCommand(
   override def run(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Materialized view")
     if (properties.contains(MvColumnContract.UniqueKeyProperty)) MvColumnContract.declaredKey(properties)
+    // An invalid lookup limit fails here as it fails CREATE.
+    if (properties.contains(ClockWindow.LookupLimitProperty)) ClockWindow.lookupLimit(spark, properties)
     // As CREATE does, give a definition that writes no options those the session's defaults declare, so every verdict
     // below classifies a defaulted input exactly as a written one. `delta_inputs` reports a default CREATE would refuse.
     if (sourceOptions.isEmpty && inputDefaults) {
-      val declared = Try(DeltaInputs.implicitDeclarations(spark, name, queryText, refreshPolicy, None)).getOrElse(Nil)
+      val declared =
+        Try(DeltaInputs.implicitDeclarations(spark, name, queryText, refreshPolicy, None, properties)).getOrElse(Nil)
       if (declared.nonEmpty) return copy(sourceOptions = declared).run(spark)
     }
     // As CREATE does, keep the usual path for exact pins that relation-local inputs cannot serve.
-    if (DeltaInputs.pinsKeepUsualPath(spark, queryText, refreshPolicy, sourceOptions))
+    if (DeltaInputs.pinsKeepUsualPath(spark, queryText, refreshPolicy, sourceOptions, properties))
       return copy(sourceOptions = Nil, inputDefaults = false).run(spark)
     val operationId = s"preflight-${UUID.randomUUID()}"
     val viewName    = MvCommandHelper.metaName(name)
@@ -70,7 +73,8 @@ case class ExplainCreateMaterializedViewCommand(
       org.openivm.spark.insights.OpenIvmInsightsContract.Operation.Preflight
     )
     try {
-      val result         = MvDryCompile.dryCompile(spark, name, queryText, clusterColumns, refreshPolicy, sourceOptions)
+      val result =
+        MvDryCompile.dryCompile(spark, name, queryText, clusterColumns, refreshPolicy, sourceOptions, properties)
       val classification = result.classification
       val incremental    = classification.refreshType != RefreshTypeCode.FullRefresh
       val recompute =
@@ -143,8 +147,7 @@ case class ExplainCreateMaterializedViewCommand(
             admission.oversized.foreach { lookup =>
               warnings.add(
                 s"Lookup ${lookup.input} has ${lookup.bytes} bytes, more than " +
-                  s"${org.openivm.spark.common.FeatureGate.ClockWindowMaxLookupBytesKey} (${admission.limit}); " +
-                  "CREATE refuses this definition."
+                  s"${admission.limitSetting} (${admission.limit}); CREATE refuses this definition."
               )
             }
             report
@@ -176,6 +179,7 @@ case class ExplainCreateMaterializedViewCommand(
               queryText,
               refreshPolicy,
               sourceOptions,
+              properties,
               defaults = inputDefaults
             )},""" +
           classification.upstreamSnapshotTrigger.fold("")(detail =>

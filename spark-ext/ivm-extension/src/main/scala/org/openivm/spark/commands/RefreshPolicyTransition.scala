@@ -542,7 +542,7 @@ private[commands] object RefreshPolicyTransition {
       else None
     val clocked =
       if (meta.refreshType == RefreshTypeCode.FullRefresh && needsIncremental)
-        ClockedCdf.admit(spark, policy, meta.querySql, plan, meta.sourceTables)
+        ClockedCdf.admit(spark, policy, meta.querySql, plan, meta.sourceTables, meta.properties)
       else None
     if (policy == RefreshPolicy.IncrementalStrict) {
       // A registered view keeps the clock binding CREATE gave it, so only an unbound clock counts.
