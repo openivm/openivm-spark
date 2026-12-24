@@ -153,12 +153,13 @@ class DecimalSumOverflowSpec extends AnyFunSpec with Matchers {
       val guarded = DecimalSumOverflow.guard(parser, Seq(ctas, upsert, remove), target, "/mv", columns(18)).get
       val merge   = guarded.statements(1)
       val wide    = "DECIMAL(38,18)"
+      val zero    = s"CAST(0 AS $wide)"
       val digit   = "CAST('0.00000000000000001' AS DECIMAL(17,17))"
       val scale   = s"$marker openivm_sum_a overflowed its type or could not keep its scale')"
       val added = "COALESCE(try_cast((v.openivm_sum_a) AS DECIMAL(37,18)) + try_cast((d.openivm_sum_a) AS " +
-        s"DECIMAL(37,18)), CASE WHEN (d.openivm_sum_a) = 0 THEN CAST((v.openivm_sum_a) AS $wide) WHEN " +
-        s"(v.openivm_sum_a) = 0 THEN CAST((d.openivm_sum_a) AS $wide) WHEN ((v.openivm_sum_a) % $digit + " +
-        s"(d.openivm_sum_a) % $digit) % $digit = 0 THEN try_cast(CAST((v.openivm_sum_a) AS $wide) + " +
+        s"DECIMAL(37,18)), CASE WHEN (d.openivm_sum_a) = $zero THEN CAST((v.openivm_sum_a) AS $wide) WHEN " +
+        s"(v.openivm_sum_a) = $zero THEN CAST((d.openivm_sum_a) AS $wide) WHEN ((v.openivm_sum_a) % $digit + " +
+        s"(d.openivm_sum_a) % $digit) % $digit = $zero THEN try_cast(CAST((v.openivm_sum_a) AS $wide) + " +
         s"CAST((d.openivm_sum_a) AS $wide) AS $wide) END, CASE WHEN (v.openivm_sum_a) IS NOT NULL AND " +
         s"(d.openivm_sum_a) IS NOT NULL THEN $scale END)"
       val stored = s"COALESCE($added, v.openivm_sum_a, d.openivm_sum_a)"
@@ -186,6 +187,23 @@ class DecimalSumOverflowSpec extends AnyFunSpec with Matchers {
         DecimalSumOverflow.guard(parser, Seq(ctas, upsert, remove), target, "/mv", columns(18, DecimalType(38, 22))).get
       average.sums.map(_.column) shouldBe Seq("openivm_sum_a")
       average.statements(1) should include("sum(openivm_multiplicity * a) as a")
+    }
+
+    it("adds a scalar sum through a zero of its own type, and fails a DECIMAL(38,38) addition it cannot check") {
+      val update = "UPDATE `mv_s__ivm_data` SET s = COALESCE(s, 0) + " +
+        "COALESCE((SELECT SUM(openivm_multiplicity * s) FROM delta.`/vd`), 0)"
+      def guarded(scale: Int) = DecimalSumOverflow
+        .guard(parser, Seq(update), TableIdentifier("mv_s__ivm_data"), "/mv_s", schema("s" -> DecimalType(38, scale)))
+        .get
+        .statements
+        .head
+      // Spark 4 widens a DECIMAL beside an INT 0 to DECIMAL(38,28): each zero the sum meets takes its scale.
+      guarded(34) should include("try_cast((COALESCE(s, CAST(0 AS DECIMAL(38,34)))) AS DECIMAL(37,34))")
+      guarded(34) should include("FROM delta.`/vd`), CAST(0 AS DECIMAL(38,34)))) AS DECIMAL(37,34))")
+      Seq(34, 38).foreach(scale => guarded(scale) should not include ") = 0 THEN")
+      // Spark adds two values of scale 38, and their last digits, in DECIMAL(38,37): only adding 0 is exact.
+      guarded(38) should include("WHEN (COALESCE(s, CAST(0 AS DECIMAL(38,38)))) = CAST(0 AS DECIMAL(38,38)) THEN")
+      guarded(38) should not include "DECIMAL(37,37)"
     }
   }
 }

@@ -4,8 +4,8 @@ import java.util.Locale
 import java.util.regex.{Matcher, Pattern}
 
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.analysis.{UnresolvedAttribute, UnresolvedRelation}
-import org.apache.spark.sql.catalyst.expressions.{Add, Expression}
+import org.apache.spark.sql.catalyst.analysis.{UnresolvedAttribute, UnresolvedFunction, UnresolvedRelation}
+import org.apache.spark.sql.catalyst.expressions.{Add, Expression, Literal}
 import org.apache.spark.sql.catalyst.parser.ParserInterface
 import org.apache.spark.sql.catalyst.plans.logical.{
   Assignment,
@@ -17,7 +17,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   UpdateAction,
   UpdateTable
 }
-import org.apache.spark.sql.types.{DecimalType, StructType}
+import org.apache.spark.sql.types.{DecimalType, IntegerType, LongType, StructType}
 
 import scala.util.Try
 import scala.util.control.NoStackTrace
@@ -230,7 +230,8 @@ private[spark] object DecimalSumOverflow {
     def render(e: Expression): Option[String] = span(sql, e).flatMap { case (from, until) =>
       e match {
         case a: Add if added(a).exists(lossy) =>
-          for (l <- render(a.left); r <- render(a.right)) yield exactAdd(l, r, added(a).get)
+          val into = added(a).get
+          for (l <- operand(a.left, into); r <- operand(a.right, into)) yield exactAdd(l, r, into)
         case _ =>
           val parts = e.children.filter(exact).map(child => span(sql, child).map(child -> _))
           if (parts.contains(None)) None
@@ -239,6 +240,15 @@ private[spark] object DecimalSumOverflow {
               case (text, (child, (start, end))) =>
                 for (t <- text; c <- render(child)) yield t.substring(0, start - from) + c + t.substring(end - from)
             }
+      }
+    }
+    // Spark 4 widens COALESCE(x, 0) to keep the INT's 10 integer digits, which rounds a sum of more than 28
+    // fractional digits before the exact addition reads it, so that zero takes the sum's type.
+    def operand(e: Expression, into: Sum): Option[String] = render(e).map { text =>
+      e match {
+        case f: UnresolvedFunction if isCoalesce(f) && f.arguments.lastOption.exists(isZero) =>
+          ZeroFallback.replaceFirstIn(text, Matcher.quoteReplacement(s", CAST(0 AS ${into.dataType.sql}))"))
+        case _ => text
       }
     }
     val (from, until) = span(sql, value).getOrElse(return None)
@@ -284,6 +294,22 @@ private[spark] object DecimalSumOverflow {
     }
   }
 
+  /** The `, 0)` that closes a `COALESCE(x, 0)`. */
+  private val ZeroFallback = "(?s),\\s*0\\s*\\)\\s*$".r
+
+  private def isCoalesce(f: UnresolvedFunction): Boolean =
+    f.nameParts.map(_.toLowerCase(Locale.ROOT)) == Seq("coalesce")
+
+  private def isZero(e: Expression): Boolean = e match {
+    case Literal(value: Number, IntegerType | LongType) => value.longValue == 0L
+    case _                                              => false
+  }
+
+  /** A zero a DECIMAL of scale `scale` compares with exactly. Spark 4 widens a DECIMAL beside an INT 0 to keep the
+    * INT's 10 integer digits, which rounds a value of more than 28 fractional digits, 1e-38 to 0 among them.
+    */
+  private def zero(scale: Int): String = s"CAST(0 AS DECIMAL(38,$scale))"
+
   /** Spark's precision loss keeps at least this many fractional digits, so it rounds only a sum with more. */
   private val KeptScale = 6
 
@@ -297,7 +323,9 @@ private[spark] object DecimalSumOverflow {
     * rounding, and hold every value of a column of fewer than 38 digits: its sum is cast back to the column's type.
     * For a column of 38 digits, a larger value plus 0 is itself, and larger values add in DECIMAL(38, s - 1), the type
     * Spark rounds the program's own addition to, which keeps every digit when the sum of their last digits is a
-    * multiple of 10. Otherwise the addition fails with [[Marker]] where both operands hold a value, as for an overflow.
+    * multiple of 10. At scale 38 Spark adds those last digits in DECIMAL(38,37) too, so no such check is exact and
+    * two non-zero values fail. Otherwise the addition fails with [[Marker]] where both operands hold a value, as for
+    * an overflow.
     *
     * Each form returns one type: where the types a COALESCE or CASE returns need more than 38 digits, Spark 4 keeps the
     * integer digits and rounds the fraction of every one.
@@ -310,11 +338,17 @@ private[spark] object DecimalSumOverflow {
     if (column.precision < 38) s"COALESCE(try_cast($narrow AS ${column.sql}), $failed)"
     else {
       val wide = s"DECIMAL(38,$scale)"
-      val last = unit(scale - 1)
+      val z    = zero(scale)
+      val digits =
+        if (scale > 37) ""
+        else {
+          val last = unit(scale - 1)
+          s"WHEN (($left) % $last + ($right) % $last) % $last = $z " +
+            s"THEN try_cast(CAST(($left) AS $wide) + CAST(($right) AS $wide) AS $wide) "
+        }
       val rounded =
-        s"CASE WHEN ($right) = 0 THEN CAST(($left) AS $wide) WHEN ($left) = 0 THEN CAST(($right) AS $wide) " +
-          s"WHEN (($left) % $last + ($right) % $last) % $last = 0 " +
-          s"THEN try_cast(CAST(($left) AS $wide) + CAST(($right) AS $wide) AS $wide) END"
+        s"CASE WHEN ($right) = $z THEN CAST(($left) AS $wide) WHEN ($left) = $z THEN CAST(($right) AS $wide) " +
+          s"${digits}END"
       s"COALESCE(${((if (scale > 37) Nil else Seq(narrow)) :+ rounded :+ failed).mkString(", ")})"
     }
   }
@@ -334,7 +368,7 @@ private[spark] object DecimalSumOverflow {
       val product = s"try_cast($x AS DECIMAL(${37 - digits},$scale)) * try_cast($m AS DECIMAL($digits,0))"
       if (digits == 10) product else s"CASE WHEN $m BETWEEN -${"9" * digits} AND ${"9" * digits} THEN $product END"
     }
-    val kept = s"CASE WHEN $x % ${unit(KeptScale)} = 0 THEN try_cast($m * $x AS DECIMAL(38,$scale)) END"
+    val kept = s"CASE WHEN $x % ${unit(KeptScale)} = ${zero(scale)} THEN try_cast($m * $x AS DECIMAL(38,$scale)) END"
     s"(CASE WHEN $m = 1 THEN $x ELSE COALESCE(${(negated ++ products :+ kept).mkString(", ")}) END)"
   }
 

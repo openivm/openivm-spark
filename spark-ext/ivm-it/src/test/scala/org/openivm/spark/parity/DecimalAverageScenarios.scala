@@ -199,9 +199,9 @@ abstract class DecimalAverageScenarios extends IvmParitySpecBase("decimal-averag
       }
       .mkString(s"($id, '$g', ", ", ", ")")
 
-  /** Views of `policy` over values at the 34/35 boundary, 1e-34 and 1e-35, inserted and deleted. Each hidden sum keeps
-    * its column's scale. Only an AUTO view averages the DECIMAL(38,38) column: its sum has no exact form for a deleted
-    * value, so that view may recompute instead.
+  /** Views of `policy` that sum and average values at the 34/35 boundary, 1e-34 and 1e-35, inserted and deleted. Each
+    * hidden sum keeps its column's scale. Only an AUTO view reads the DECIMAL(38,38) column: its sums have no exact
+    * form for a deleted value or for two non-zero values, so that view may recompute instead.
     */
   private def maintainSaturated(prefix: String, policy: String): Unit = {
     val src     = s"${prefix}_src"
@@ -214,7 +214,8 @@ abstract class DecimalAverageScenarios extends IvmParitySpecBase("decimal-averag
     val views = Seq(("g", narrower, true), ("c", narrower, false)) ++
       (if (policy == "AUTO") Seq(("x", Seq("s38"), true)) else Nil)
     def select(averaged: Seq[String], grouped: Boolean): String =
-      s"SELECT ${if (grouped) "g, " else ""}${averaged.map(c => s"AVG($c) AS a_$c").mkString(", ")}, COUNT(*) AS n " +
+      s"SELECT ${if (grouped) "g, " else ""}${averaged.map(c => s"AVG($c) AS a_$c, SUM($c) AS u_$c").mkString(", ")}, " +
+        s"COUNT(*) AS n " +
         s"FROM $src${if (grouped) " GROUP BY g" else ""}"
     def storesSums(view: String, averaged: Seq[String]): Unit = {
       val stored = spark.read.format("delta").load(mvDataLocation(view)).schema
@@ -260,7 +261,7 @@ abstract class DecimalAverageScenarios extends IvmParitySpecBase("decimal-averag
   }
 
   Seq("AUTO" -> "dav_t", "INCREMENTAL STRICT" -> "dav_u").foreach { case (policy, prefix) =>
-    it(s"keeps DECIMAL averages that Spark's AVG saturates at DECIMAL(38,38) exact ($policy)") {
+    it(s"keeps DECIMAL sums and averages that Spark's AVG saturates at DECIMAL(38,38) exact ($policy)") {
       maintainSaturated(prefix, policy)
     }
   }

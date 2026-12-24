@@ -1090,7 +1090,9 @@ digits, multiplies a larger multiplicity in a type narrow enough to keep the
 scale, and adds two values of `DECIMAL(37, s)` in `DECIMAL(38, s)`, which needs
 no rounding. A larger value adds the way Spark does
 when its rounding keeps every digit, and otherwise the refresh recomputes the
-view, or refuses under `INCREMENTAL STRICT`, as it does for an overflow. A sum
+view, or refuses under `INCREMENTAL STRICT`, as it does for an overflow. Spark
+rounds any sum of two non-zero `DECIMAL(38,38)` values, so a sum of that type
+recomputes or refuses the same way unless one of them is 0. A sum
 with 6 or fewer fractional digits keeps the program's arithmetic, which Spark
 does not round. See `DecimalScaleRefreshSpec`.
 

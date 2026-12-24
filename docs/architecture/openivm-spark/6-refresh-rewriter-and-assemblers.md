@@ -574,7 +574,12 @@ digits, and multiplies a multiplicity of at most k digits with the value cast to
 its operands cast to `DECIMAL(37, scale)`, cast back to a narrower column's
 type, or, for a column of 38 digits where an operand does not fit, keeps the
 other operand when one is 0 and otherwise adds the way Spark does when the
-operands' last digits sum to a multiple of 10. Each form returns the same type:
+operands' last digits sum to a multiple of 10. At scale 38 Spark adds even the
+last digits in `DECIMAL(38,37)`, so two non-zero operands fail there. Each zero
+the sum meets, in an operand `COALESCE(x, 0)` or a comparison, has the sum's
+scale: Spark 4 widens a `DECIMAL` beside an `INT` 0 to keep the `INT`'s 10
+integer digits, which rounds a sum of more than 28 fractional digits.
+Each form returns the same type:
 where a `COALESCE` or `CASE` would need more than 38 digits, Spark 4 rounds the
 fraction of every branch. That covers the fold's `COALESCE`, the scalar update's
 subquery and the `CAST(... AS DOUBLE)` a `DECIMAL` `AVG` divides. Where no form
