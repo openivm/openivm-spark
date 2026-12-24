@@ -236,31 +236,28 @@ private[commands] object OpenIvmCompilers {
         .map(dir => new java.io.File(dir, "duckdb").getAbsolutePath)
         .getOrElse("/opt/openivm/duckdb")
     )
-    // Managed Spark images can ship a libstdc++ older than the one the DuckDB
-    // CLI was linked against; the loader then kills the CLI before it reads the
-    // compile script and every view falls back to FULL_REFRESH. This conf
-    // prepends directories carrying a sufficient C++ runtime to the CLI
-    // subprocess only.
-    if (new java.io.File(extEnv).exists() && new java.io.File(cliEnv).exists())
-      OpenIvmCompiler.build(
-        extensionPath = extEnv,
-        cliPath = cliEnv,
-        nativeLibraryPath = cliLibraryPath.orElse(Option(new java.io.File(cliEnv).getParent))
-      )
-    else {
-      val (extPath, cliPath, bundledLibraryPath) = extractBundledAssets(spark)
-      OpenIvmCompiler.build(
-        extensionPath = extPath,
-        cliPath = cliPath,
-        nativeLibraryPath =
-          cliLibraryPath.orElse(bundledLibraryPath).orElse(Option(new java.io.File(cliPath).getParent))
-      )
-    }
+    val (extPath, cliPath) =
+      if (new java.io.File(extEnv).exists() && new java.io.File(cliEnv).exists()) (extEnv, cliEnv)
+      else extractBundledAssets(spark)
+    OpenIvmCompiler.build(
+      extensionPath = extPath,
+      cliPath = cliPath,
+      nativeLibraryPath = nativeLibraryPath(cliLibraryPath, cliPath)
+    )
   }
 
-  /** Extract the DuckDB CLI + OpenIVM extension baked into the assembly JAR
-    * (`/openivm-native/…`) to a per-app local temp dir; chmod +x the CLI. */
-  private def extractBundledAssets(spark: SparkSession): (String, String, Option[String]) =
+  /** The CLI's directory carries the C++ runtime the assembly ships, so hosts whose own
+    * runtime is older or missing need no setting. An explicit library path is searched
+    * first, never instead of it. Applies to the CLI subprocess only, never the JVM.
+    */
+  private[commands] def nativeLibraryPath(cliLibraryPath: Option[String], cliPath: String): Option[String] = {
+    val directories = cliLibraryPath.toSeq ++ Option(new java.io.File(cliPath).getAbsoluteFile.getParent)
+    if (directories.isEmpty) None else Some(directories.mkString(java.io.File.pathSeparator))
+  }
+
+  /** Extract the DuckDB CLI, OpenIVM extension and C++ runtime baked into the assembly
+    * JAR (`/openivm-native/…`) to a per-app local temp dir; chmod +x the CLI. */
+  private def extractBundledAssets(spark: SparkSession): (String, String) =
     extractBundledAssets(
       new java.io.File(s"/tmp/openivm-assets-${spark.sparkContext.applicationId}"),
       getClass.getResourceAsStream
@@ -269,48 +266,34 @@ private[commands] object OpenIvmCompilers {
   private[commands] def extractBundledAssets(
       localDir: java.io.File,
       resource: String => java.io.InputStream
-  ): (String, String, Option[String]) = {
+  ): (String, String) = {
     localDir.mkdirs()
-    val ext = new java.io.File(localDir, "openivm.duckdb_extension")
-    val cli = new java.io.File(localDir, "duckdb")
 
-    def extract(resourceName: String, dst: java.io.File): Unit =
-      if (!dst.exists() || dst.length() == 0L) {
-        val in = Option(resource(resourceName)).getOrElse(
-          throw new IllegalStateException(
-            s"bundled compile asset $resourceName not found on the classpath — the " +
-              "openivm-spark assembly JAR must embed it under /openivm-native/ " +
-              "(set OPENIVM_NATIVE_DIR at build time), or provide it on disk via " +
-              "OPENIVM_CLI_PATH / OPENIVM_EXTENSION_PATH"
-          )
-        )
-        try
-          java.nio.file.Files.copy(
-            in,
-            dst.toPath,
-            java.nio.file.StandardCopyOption.REPLACE_EXISTING
-          )
-        finally in.close()
-      }
-
-    extract("/openivm-native/openivm.duckdb_extension", ext)
-    extract("/openivm-native/duckdb", cli)
-    Seq("libstdc++.so.6", "libgcc_s.so.1").foreach { name =>
-      val resource = s"/openivm-native/$name"
-      if (getClass.getResource(resource) != null)
-        extract(resource, new java.io.File(localDir, name))
+    def extract(name: String, required: Boolean): java.io.File = {
+      val dst = new java.io.File(localDir, name)
+      if (!dst.exists() || dst.length() == 0L)
+        Option(resource(s"/openivm-native/$name")) match {
+          case Some(in) =>
+            try java.nio.file.Files.copy(in, dst.toPath, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            finally in.close()
+          case None if required =>
+            throw new IllegalStateException(
+              s"bundled compile asset /openivm-native/$name not found on the classpath — the " +
+                "openivm-spark assembly JAR must embed it under /openivm-native/ " +
+                "(set OPENIVM_NATIVE_DIR at build time), or provide it on disk via " +
+                "OPENIVM_CLI_PATH / OPENIVM_EXTENSION_PATH"
+            )
+          case None =>
+        }
+      dst
     }
+
+    val ext = extract("openivm.duckdb_extension", required = true)
+    val cli = extract("duckdb", required = true)
+    // Assemblies built before the runtime shipped keep using the host's C++ runtime.
+    Seq("libstdc++.so.6", "libgcc_s.so.1").foreach(extract(_, required = false))
     cli.setExecutable(true, /* ownerOnly = */ false)
-    // Keep the CLI and extension on the same C++ runtime. Do not alter the JVM's loader.
-    val libraryProbe = resource("/openivm-native/libstdc++.so.6")
-    val libraryPath = Option(libraryProbe).map { in =>
-      in.close()
-      Seq("libstdc++.so.6", "libgcc_s.so.1").foreach { name =>
-        extract(s"/openivm-native/$name", new java.io.File(localDir, name))
-      }
-      localDir.getAbsolutePath
-    }
-    (ext.getAbsolutePath, cli.getAbsolutePath, libraryPath)
+    (ext.getAbsolutePath, cli.getAbsolutePath)
   }
 }
 

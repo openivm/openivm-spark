@@ -119,16 +119,37 @@ RUN mkdir -p /artifacts /opt/downloads && \
     sha256sum openivm.duckdb_extension duckdb > SHA256SUMS && \
     rm -rf /opt/downloads
 
+# Ubuntu 20.04's libgcc_s.so.1 (GCC 10) needs glibc 2.14; later builds need 2.35.
+FROM ubuntu:20.04@sha256:8feb4d8ca5354def3d8fce243717141ce31e2c428701f6682bd2fafe15388214 AS native-gcc-runtime
+
 FROM ubuntu:22.04@sha256:f64b2ffc2f10ab8f8505aa56b2664bd846cbb9df87c7e2532e30f7667021c0e6 AS native-runtime-check
 ARG DUCKDB_CLI_VERSION
 COPY --from=openivm-builder /artifacts/ /artifacts/
+COPY --from=native-gcc-runtime /usr/lib/x86_64-linux-gnu/libgcc_s.so.1 /artifacts/libgcc_s.so.1
+# Ship the C++ runtime this probe runs on beside the CLI; see .devcontainer/Dockerfile.
 RUN glibc_version="$(getconf GNU_LIBC_VERSION | cut -d" " -f2)" && \
     test "${glibc_version}" = 2.35 && \
     grep -aq 'GLIBCXX_3.4.30' /usr/lib/x86_64-linux-gnu/libstdc++.so.6 && \
-    test "$(/artifacts/duckdb --version | awk '{print $1; exit}')" = "${DUCKDB_CLI_VERSION}" && \
+    cp -L /usr/lib/x86_64-linux-gnu/libstdc++.so.6 /artifacts/ && \
+    (cd /artifacts && sha256sum openivm.duckdb_extension duckdb libstdc++.so.6 libgcc_s.so.1 > SHA256SUMS) && \
+    test "$(LD_LIBRARY_PATH=/artifacts /artifacts/duckdb --version | awk '{print $1; exit}')" = "${DUCKDB_CLI_VERSION}" && \
     mkdir -p /artifacts/runtime && \
-    /artifacts/duckdb -unsigned -noheader -csv -c "LOAD '/artifacts/openivm.duckdb_extension'; \
+    LD_LIBRARY_PATH=/artifacts /artifacts/duckdb -unsigned -noheader -csv -c "LOAD '/artifacts/openivm.duckdb_extension'; \
         SET openivm_files_path='/artifacts/runtime'; CREATE TABLE openivm_runtime_source(id INTEGER); \
+        CREATE OR REPLACE MATERIALIZED VIEW openivm_runtime_probe AS SELECT id FROM openivm_runtime_source; \
+        SELECT DISTINCT refresh_type_name FROM openivm_compile_with_facts('openivm_runtime_probe', \
+        '{\"target_dialect\":\"spark\",\"compile_only\":true}');" | grep -Fx SIMPLE_PROJECTION
+
+# RHEL 9: the documented glibc floor (2.34) with a libstdc++ too old for the extension.
+FROM registry.access.redhat.com/ubi9/ubi-minimal:9.9-1798010985@sha256:66d1fdeeb28ccb47a769750494fddba2b23ddbca7dc3958f67ede3ff1d501b3d AS native-portability-check
+COPY --from=native-runtime-check /artifacts/ /artifacts/
+RUN test "$(getconf GNU_LIBC_VERSION | cut -d" " -f2)" = 2.34 && \
+    ! grep -aq 'GLIBCXX_3.4.30' /usr/lib64/libstdc++.so.6 && \
+    rm -f /usr/lib64/libstdc++.so.6* /usr/lib64/libgcc_s* && \
+    ! /artifacts/duckdb --version && \
+    mkdir -p /tmp/openivm-portability && \
+    LD_LIBRARY_PATH=/artifacts /artifacts/duckdb -unsigned -noheader -csv -c "LOAD '/artifacts/openivm.duckdb_extension'; \
+        SET openivm_files_path='/tmp/openivm-portability'; CREATE TABLE openivm_runtime_source(id INTEGER); \
         CREATE OR REPLACE MATERIALIZED VIEW openivm_runtime_probe AS SELECT id FROM openivm_runtime_source; \
         SELECT DISTINCT refresh_type_name FROM openivm_compile_with_facts('openivm_runtime_probe', \
         '{\"target_dialect\":\"spark\",\"compile_only\":true}');" | grep -Fx SIMPLE_PROJECTION
@@ -199,9 +220,11 @@ RUN mkdir -p /opt/sbt && \
     sbt --version || true   # warm cache on first run; ignore exit code
 
 # Copy openivm artifacts from the builder stage.
-COPY --from=native-runtime-check /artifacts/openivm.duckdb_extension /opt/openivm/openivm.duckdb_extension
-COPY --from=native-runtime-check /artifacts/duckdb                   /opt/openivm/duckdb
-COPY --from=native-runtime-check /artifacts/SHA256SUMS               /opt/openivm/SHA256SUMS
+COPY --from=native-portability-check /artifacts/openivm.duckdb_extension /opt/openivm/openivm.duckdb_extension
+COPY --from=native-portability-check /artifacts/duckdb                   /opt/openivm/duckdb
+COPY --from=native-portability-check /artifacts/libstdc++.so.6           /opt/openivm/libstdc++.so.6
+COPY --from=native-portability-check /artifacts/libgcc_s.so.1            /opt/openivm/libgcc_s.so.1
+COPY --from=native-portability-check /artifacts/SHA256SUMS               /opt/openivm/SHA256SUMS
 
 # Sanity check the artifact landed.
 RUN ls -l /opt/openivm && /opt/openivm/duckdb --version
