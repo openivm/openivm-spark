@@ -130,18 +130,24 @@ do not depend on the original files.
 A view a `STRING` input feeds also proves, on its first refresh in each
 session, that the rows it stores are the rows its definition gives at the
 input versions its last refresh recorded. Rows an earlier build wrote
-differently, such as a DECIMAL `AVG` derived in DOUBLE (#343) or a DECIMAL
-`SUM` rounded to 6 places (#345), and rows the compiler types differently
-from Spark (#353), fail that proof. An `AUTO` or `INCREMENTAL` view then
-recomputes, with outcome `full_refresh_executed` and reason
+differently, such as a DECIMAL `AVG` derived in DOUBLE (#343), a DECIMAL
+`SUM` rounded to 6 places (#345) or DECIMAL products and quotients typed
+differently from Spark (#353), fail that proof. An `AUTO` or `INCREMENTAL`
+view then recomputes, with outcome `full_refresh_executed` and reason
 `cdf_rebaseline`. `INCREMENTAL STRICT` refuses before writing with
 `MATERIALIZED_VIEW_REQUIRES_RECOMPUTE`, and `SET REFRESH POLICY AUTO`,
 `SET REFRESH POLICY FULL` followed by `SET REFRESH POLICY INCREMENTAL STRICT`,
 a same-SQL `CREATE OR REPLACE MATERIALIZED VIEW`, or `DROP` and `CREATE`
 recovers it (#363). A same-SQL `CREATE OR REPLACE`, which dbt's
 `--full-refresh` issues, makes the same proof without writing and rebuilds a
-view that fails it under every policy. A Delta subscription rebuilds such
-rows under `AUTO` and refuses them otherwise, as rows it cannot prove. A view
+view that fails it under every policy. A recompute replays the CREATE
+projection the view recorded. A view an earlier build compiled with other
+DECIMAL products, quotients, negations or conditionals (#353, #350, #364)
+keeps them, so each new session recomputes it again, until
+`SET REFRESH POLICY FULL` followed by an incremental policy, a same-SQL
+`CREATE OR REPLACE`, or `DROP` and `CREATE` compiles it with this build. A
+Delta subscription rebuilds such rows under `AUTO` and refuses them
+otherwise, as rows it cannot prove. A view
 an earlier build created with a DECIMAL `AVG` derived in DOUBLE keeps that
 derivation in every refresh: `AUTO` and `INCREMENTAL` rebuild it once with
 this build's projection, with reason `projection_changed`,
