@@ -24,7 +24,7 @@ import org.openivm.spark.commands.AnnotateOpenIvmMvQueryHashCommand
 import org.openivm.spark.commands.EndOpenIvmInsightsRequestCommand
 import org.openivm.spark.commands.ReleaseOpenIvmInsightsRequestCommand
 import org.openivm.spark.commands.ShowOpenIvmInsightsCommand
-import org.openivm.spark.common.{RefreshPolicy, RewriteLineage}
+import org.openivm.spark.common.{FeatureGate, RefreshPolicy, RewriteLineage}
 import org.openivm.spark.parser.gen.IvmSqlBaseBaseVisitor
 import org.openivm.spark.parser.gen.IvmSqlBaseParser
 import org.openivm.spark.streaming.{StreamingRuntimeOptions, StreamingTableSpec}
@@ -88,6 +88,10 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
     else if (ctx.FULL() != null) RefreshPolicy.Full
     else if (ctx.STRICT() != null) RefreshPolicy.IncrementalStrict
     else RefreshPolicy.Incremental
+
+  /** The policy a CREATE gets: its clause, else the session's default for CREATE. */
+  private def createPolicy(ctx: IvmSqlBaseParser.CreateMaterializedViewContext): RefreshPolicy =
+    Option(ctx.refreshPolicyClause()).map(refreshPolicy).getOrElse(FeatureGate.createDefaultRefreshPolicy(session))
 
   override def visitSetMaterializedViewRefreshPolicy(
       ctx: IvmSqlBaseParser.SetMaterializedViewRefreshPolicyContext
@@ -346,7 +350,7 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
       clusterColumns(ctx),
       partitionColumns =
         Option(ctx.partitionedClause()).toSeq.flatMap(_.multipartIdentifier().asScala.map(multipartColumnName)),
-      refreshPolicy = Option(ctx.refreshPolicyClause()).map(refreshPolicy).getOrElse(RefreshPolicy.Auto),
+      refreshPolicy = createPolicy(ctx),
       orReplace = ctx.REPLACE() != null,
       sourceOptions = sourceOptions,
       statementHash = RewriteLineage.sha256Utf8(sqlText)

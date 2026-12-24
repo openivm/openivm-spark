@@ -265,6 +265,12 @@ object FeatureGate {
   val CreateCatalogPublicationDefaultMaxConcurrent: Int = 32
   val CreateCatalogPublicationMaximum: Int              = 32
 
+  /** Session refresh policy of a `CREATE [OR REPLACE] MATERIALIZED VIEW` without a `REFRESH POLICY` clause:
+    * `AUTO` (when unset), `FULL`, `INCREMENTAL` or `INCREMENTAL STRICT`. An explicit clause wins, and CREATE records the
+    * resolved policy on the view, so changing the setting never changes an existing view.
+    */
+  val CreateDefaultRefreshPolicyKey: String = "spark.openivm.create.defaultRefreshPolicy"
+
   /** Capture a Spark `EXPLAIN FORMATTED` physical plan per executed refresh
     * statement, recorded alongside the SQL in the query log. Default OFF so it
     * never adds planning/formatting overhead to a benchmark run — enable it
@@ -710,6 +716,20 @@ object FeatureGate {
 
   def createCatalogPublicationMaxConcurrent(spark: SparkSession): Int =
     createCatalogPublicationMaxConcurrent(spark.sparkContext.getConf)
+
+  /** The refresh policy that [[CreateDefaultRefreshPolicyKey]] gives a CREATE without a `REFRESH POLICY` clause. */
+  def createDefaultRefreshPolicy(spark: SparkSession): RefreshPolicy =
+    spark.conf.getOption(CreateDefaultRefreshPolicyKey).map(_.trim).filter(_.nonEmpty) match {
+      case None => RefreshPolicy.Auto
+      case Some(value) =>
+        try RefreshPolicy.fromSql(value.split("\\s+").mkString(" "))
+        catch {
+          case _: IllegalArgumentException =>
+            throw new IllegalArgumentException(
+              s"$CreateDefaultRefreshPolicyKey must be AUTO, FULL, INCREMENTAL or INCREMENTAL STRICT, found '$value'"
+            )
+        }
+    }
 
   def explainCaptureEnabled(spark: SparkSession): Boolean =
     boolConf(spark.sparkContext.getConf, ExplainCaptureKey, default = false)
