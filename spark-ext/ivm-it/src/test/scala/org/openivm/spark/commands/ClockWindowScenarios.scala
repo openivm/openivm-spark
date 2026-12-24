@@ -34,10 +34,11 @@ abstract class ClockWindowScenarios(slug: String, p: String) extends IvmParitySp
       .replaceAll("(?i)current_timestamp\\(\\)|now\\(\\)", s"TIMESTAMP '${timestamp.format(at)}'")
       .replaceAll("(?i)current_date\\(\\)", s"DATE '${at.atOffset(ZoneOffset.UTC).toLocalDate}'")
 
-  private def create(view: String, query: String, at: Instant): Unit =
+  private def create(view: String, query: String, at: Instant, properties: Map[String, String] = Map.empty): Unit =
     EvaluationClock.withFixedClock(at) {
+      val extra = properties.map { case (key, value) => s", '$key'='$value'" }.mkString
       sql(
-        s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+        s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash'$extra) " +
           s"REFRESH POLICY INCREMENTAL STRICT AS $query"
       ).collect()
     }
@@ -424,6 +425,46 @@ abstract class ClockWindowScenarios(slug: String, p: String) extends IvmParitySp
       windowed.get("clock_window").get("lookups").size() shouldBe 0
       windowed.get("clock_window").get("windowed_views").get(0).asText().split('.').last shouldBe recent
     } finally spark.conf.unset(FeatureGate.ClockWindowMaxLookupBytesKey)
+  }
+
+  it("takes the lookup limit from the view's TBLPROPERTIES before the session's") {
+    val src  = s"${p}ledger"
+    val view = s"${p}ledger_ages"
+    val query =
+      s"SELECT name, CAST((UNIX_SECONDS(current_timestamp()) - UNIX_SECONDS(updated_at)) / 3600 AS BIGINT) AS age_hours " +
+        s"FROM $src WHERE updated_at <= current_timestamp()"
+    sql(s"CREATE TABLE $src (name STRING, updated_at TIMESTAMP) USING DELTA")
+    sql(s"INSERT INTO $src VALUES ('a', TIMESTAMP '2026-03-01 00:00:00'), ('b', TIMESTAMP '2026-03-10 09:00:00')")
+    def limited(limit: String)             = Map(ClockWindow.LookupLimitProperty -> limit)
+    val sixteen                            = 16L * 1024L * 1024L
+    def lookup(window: JsonNode): JsonNode = window.get("clock_window").get("lookups").get(0)
+    // The session allows no lookup; the view's own limit admits it at EXPLAIN, CREATE and each refresh.
+    spark.conf.set(FeatureGate.ClockWindowMaxLookupBytesKey, "1")
+    try {
+      val explained = EvaluationClock.withFixedClock(T0) {
+        json.readTree(
+          sql(
+            s"EXPLAIN CREATE MATERIALIZED VIEW ${p}ledger_explain TBLPROPERTIES " +
+              s"('${ClockWindow.LookupLimitProperty}'='16m') REFRESH POLICY INCREMENTAL STRICT AS $query"
+          ).head().getString(0)
+        )
+      }
+      explained.get("blockers").size() shouldBe 0
+      lookup(explained).get("max_lookup_bytes").asLong() shouldBe sixteen
+      create(view, query, T0, limited("16m"))
+      strategy(view) shouldBe RefreshTypeCode.ClockWindowRecomputeName
+      sql(s"INSERT INTO $src VALUES ('c', TIMESTAMP '2026-03-10 10:00:00')")
+      val evidence = refresh(view, hours(1))
+      check(view, query, hours(1), evidence)
+      lookup(evidence).get("max_lookup_bytes").asLong() shouldBe sixteen
+      lookup(evidence).get("oversized").asBoolean() shouldBe false
+    } finally spark.conf.unset(FeatureGate.ClockWindowMaxLookupBytesKey)
+    // Under the 16 MiB default, a smaller limit of the view's own refuses its lookup and names the property.
+    val refused = intercept[AnalysisException](create(s"${p}ledger_small", query, T0, limited("1")))
+    refused.getMessage should include(ClockWindow.UnboundedInput)
+    refused.getMessage should include(s"exceed ${ClockWindow.LookupLimitProperty} (")
+    val invalid = intercept[IllegalArgumentException](create(s"${p}ledger_typo", query, T0, limited("lots")))
+    invalid.getMessage should include(s"${ClockWindow.LookupLimitProperty} must be a size in bytes")
   }
 
   it("explains the strategy and the proven bound of each UNION ALL branch") {

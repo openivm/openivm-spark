@@ -43,14 +43,20 @@ import scala.util.Try
   * that only read later rows of their ordering, and inequality join conditions (`i.t >= L AND i.t <= d.t` bounds `d`).
   * A refresh reads each bounded scan through its window, so Delta skips the files outside it.
   *
-  * An input that no window bounds is a lookup, read whole at each refresh. CREATE refuses one larger than
-  * [[FeatureGate.ClockWindowMaxLookupBytesKey]]; a refresh always runs and records a lookup that outgrew it.
+  * An input that no window bounds is a lookup, read whole at each refresh. CREATE refuses one larger than the view's
+  * [[LookupLimitProperty]] or else [[FeatureGate.ClockWindowMaxLookupBytesKey]]; a refresh always runs and records a
+  * lookup that outgrew it.
   */
 private[commands] object ClockWindow extends PredicateHelper {
   val Reason         = "clock_window_recompute"
   val Property       = "_ivm_clock_window_v1"
   val UnboundedInput = "CLOCK_WINDOW_LOOKUP_TOO_LARGE"
   val Unsupported    = "CLOCK_WINDOW_UNSUPPORTED"
+
+  /** A view's own lookup limit in its TBLPROPERTIES, which CREATE, EXPLAIN and each refresh read before the session's
+    * [[FeatureGate.ClockWindowMaxLookupBytesKey]].
+    */
+  val LookupLimitProperty = "openivm.clockWindow.maxLookupBytes"
 
   private val json = new ObjectMapper()
 
@@ -82,7 +88,7 @@ private[commands] object ClockWindow extends PredicateHelper {
         UnboundedInput,
         s"input ${large.input} is not bounded by a lower-bound clock window such as " +
           "`event_time >= current_timestamp() - INTERVAL 168 HOURS`, so each refresh would read it whole, and its " +
-          s"${human(large.bytes)} exceed ${FeatureGate.ClockWindowMaxLookupBytesKey} (${human(admission.limit)}). " +
+          s"${human(large.bytes)} exceed ${admission.limitSetting} (${human(admission.limit)}). " +
           "Bound its rows by such a window, read it through a smaller view, or raise the limit."
       )
     }
@@ -102,13 +108,15 @@ private[commands] object ClockWindow extends PredicateHelper {
 
   /** `plan` is the query with each proven window applied directly above the scan it bounds. `views` are inputs read
     * whole without a size limit because they are materialized views whose own clock window bounds every row.
+    * `limitSetting` names the setting that set `limit`.
     */
   final case class Admission(
       plan: LogicalPlan,
       bounds: Seq[Bound],
       lookups: Seq[Lookup],
       limit: Long,
-      views: Seq[String] = Nil
+      views: Seq[String] = Nil,
+      limitSetting: String = FeatureGate.ClockWindowMaxLookupBytesKey
   ) {
     def oversized: Seq[Lookup] = lookups.filter(_.bytes > limit)
 
@@ -544,14 +552,25 @@ private[commands] object ClockWindow extends PredicateHelper {
   def bytes(spark: SparkSession, input: String): Option[Long] =
     Try(DeltaTableVersion.deltaLogOption(spark, input).map(_.update().sizeInBytes)).toOption.flatten
 
+  /** The lookup limit of a view with `properties`: its [[LookupLimitProperty]] when set, else the session's. */
+  def lookupLimit(spark: SparkSession, properties: Map[String, String]): Long =
+    properties.get(LookupLimitProperty).fold(FeatureGate.clockWindowMaxLookupBytes(spark)) { raw =>
+      val parsed =
+        Try(org.apache.spark.network.util.JavaUtils.byteStringAsBytes(raw.trim)).toOption.filter(_ >= 0L)
+      require(parsed.isDefined, s"$LookupLimitProperty must be a size in bytes, such as 64m or 1g, not '$raw'")
+      parsed.get
+    }
+
   /** The proven windows of `analyzed`, which reads `sources`, or why it has none. Lookups are measured now: CREATE
-    * (`refuseOversized`) refuses one over the limit; a refresh admits it and records it as oversized.
+    * (`refuseOversized`) refuses one over the limit of a view with `properties`; a refresh admits it and records it
+    * as oversized.
     */
   def admit(
       spark: SparkSession,
       analyzed: LogicalPlan,
       sources: Seq[String],
-      refuseOversized: Boolean = true
+      refuseOversized: Boolean = true,
+      properties: Map[String, String] = Map.empty
   ): Either[Refusal, Admission] = {
     if (!clocked(analyzed)) return scala.util.Left(Refusal(Unsupported, "the query reads no clock"))
     if (sources.isEmpty) return scala.util.Left(Refusal(Unsupported, "the query reads no table to maintain"))
@@ -574,14 +593,17 @@ private[commands] object ClockWindow extends PredicateHelper {
       return scala.util.Left(
         Refusal(Unsupported, s"the query reads ${proof.unhandled.distinct.mkString(", ")}, not a Delta table")
       )
-    val limit = FeatureGate.clockWindowMaxLookupBytes(spark)
+    val limit = lookupLimit(spark, properties)
     val lookups = proof.lookups.distinct.map { input =>
       Lookup(
         input,
         bytes(spark, input).getOrElse(return scala.util.Left(Refusal(Unsupported, s"$input is not a Delta table")))
       )
     }
-    val admission = Admission(plan, proof.bounds.distinct.toSeq, lookups.toSeq, limit, proof.views.distinct.toSeq)
+    val setting =
+      if (properties.contains(LookupLimitProperty)) LookupLimitProperty else FeatureGate.ClockWindowMaxLookupBytesKey
+    val admission =
+      Admission(plan, proof.bounds.distinct.toSeq, lookups.toSeq, limit, proof.views.distinct.toSeq, setting)
     oversizedRefusal(admission).filter(_ => refuseOversized) match {
       case Some(refused) => scala.util.Left(refused)
       case None          => scala.util.Right(admission)
@@ -646,9 +668,10 @@ private[commands] object ClockWindow extends PredicateHelper {
       analyzed: LogicalPlan,
       sources: Seq[String],
       now: Instant,
-      refuseOversized: Boolean
+      refuseOversized: Boolean,
+      properties: Map[String, String] = Map.empty
   ): Option[ClockedCdf.Plan] =
-    admit(spark, analyzed, sources, refuseOversized).toOption.flatMap { admission =>
+    admit(spark, analyzed, sources, refuseOversized, properties).toOption.flatMap { admission =>
       freeze(spark, admission.plan, DateTimeUtils.instantToMicros(now)).map(Recompute(spark, admission, _))
     }
 

@@ -1922,7 +1922,11 @@ every input is bounded:
   snapshot is larger than `spark.openivm.clockWindow.maxLookupBytes` (default
   `16m`) with `CLOCK_WINDOW_LOOKUP_TOO_LARGE`, naming the input and its size. A
   refresh always runs; refresh evidence records each lookup's `lookup_bytes`
-  and marks one that has since outgrown the limit `oversized`.
+  and marks one that has since outgrown the limit `oversized`. A view that
+  reads a larger input whole on purpose sets its own limit, such as
+  `TBLPROPERTIES ('openivm.clockWindow.maxLookupBytes' = '1g')`. `CREATE`,
+  `EXPLAIN CREATE` and every refresh of that view use it instead of the
+  session's, and `CREATE` fails on a value that is not a size in bytes.
 - **As a windowed view**: an input that is itself a materialized view whose
   own clock window bounds every row, directly or through the views it reads,
   holds only that window's rows. It is read whole without the size limit and
