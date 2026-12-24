@@ -891,7 +891,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           ()
         case g: Generate if !g.outer && g.generator.isInstanceOf[Explode] =>
           if (calendar(g)) prove(needed.subsetOf(AttributeSet(g.generatorOutput)), "Unexposed calendar boundary")
-        case g: Generate if groupedInput && !g.outer && g.generator.isInstanceOf[Stack] && !calendar(g) => ()
+        case g: Generate
+            if !g.outer && (g.generator.isInstanceOf[Stack] || g.generator.isInstanceOf[PosExplode]) &&
+              !calendar(g) =>
+          ()
         case j @ Join(_, r, Cross, None, _)
             if CalendarDomain.singleton(r) || (!changedInput(r) && !r.exists(_.isInstanceOf[Window])) =>
           required.put(j, Option(required.get(j)).getOrElse(AttributeSet.empty) ++ needed)
@@ -2005,6 +2008,16 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               project(keys, terms.map(through(_, g.generatorOutput, keys.output)))
             )
           case g: Generate if terms.forall(_.references.subsetOf(g.child.outputSet)) => affected(g.child, terms)
+          // Each generated row comes from one input row. Find the changed input rows by the input columns the key
+          // inherits, or else those the generator reads, replay them in both images and generate them again.
+          case g: Generate =>
+            val child     = g.child.outputSet
+            val inherited = terms.flatMap(_.references).collect { case a: Attribute if child.contains(a) => a }.distinct
+            val parts =
+              if (inherited.nonEmpty) inherited
+              else g.generator.references.toSeq.collect { case a: Attribute if child.contains(a) => a }.distinct
+            prove(parts.nonEmpty, "A generated window key requires input columns")
+            both(g.child, parts, rows => g.copy(child = rows))
           case j @ Join(left, right, Cross, None, _) if terms.forall(_.references.subsetOf(left.outputSet)) =>
             boundary(right, right.output.filter(required.get(j).contains)) match {
               case Some(keys) if !keys.maxRows.contains(0L) => Some(allOwners(left, terms))
@@ -2383,7 +2396,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           case g: Generate =>
             val inherited = d.terms.indices.filter(i => d.terms(i).references.subsetOf(g.child.outputSet))
             if (inherited.size == d.terms.size) g.copy(child = read(g.child, d, old))
-            else if (g.generator.isInstanceOf[Stack]) throw new Unproven("STACK must inherit the group owner")
+            else if (groupedInput && g.generator.isInstanceOf[Stack])
+              throw new Unproven("STACK must inherit the group owner")
+            // Each generated row comes from one input row: read the rows of the inherited key, then generate.
             else if (inherited.nonEmpty) d.restrict(g.copy(child = read(g.child, d.subset(inherited), old)))
             else {
               prove(!g.child.exists(_.isInstanceOf[Window]), "Generated day requires a window owner")
