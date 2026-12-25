@@ -7334,21 +7334,15 @@ case class ShowRefreshEligibilityCommand(name: TableIdentifier, expectedQueryHas
   }
 }
 
-/** REFRESH MATERIALIZED VIEW ... FULL recomputes the view from this build's projection, as a switch to FULL and back to
-  * its registered policy does, and keeps that policy (#451).
+/** REFRESH MATERIALIZED VIEW ... FULL recomputes the view once from this build's projection under the policy it
+  * registers, which it keeps. It is one refresh, which holds the view's lock throughout and publishes once: it never
+  * registers FULL or drops the incremental columns of the view's table, and one that fails leaves the view as it was
+  * (#451).
   */
 case class RefreshMaterializedViewFullCommand(name: TableIdentifier, statementHash: String = "")
     extends LeafRunnableCommand {
-  override def run(spark: SparkSession): Seq[Row] = {
-    def refresh(policy: Option[RefreshPolicy]): Seq[Row] =
-      RefreshMaterializedViewCommand(name, policyChange = policy, statementHash = statementHash).run(spark)
-    MvCatalog.lookupReadOnly(spark, name).map(_.refreshPolicy).filterNot(_ == RefreshPolicy.Full) match {
-      case Some(registered) =>
-        refresh(Some(RefreshPolicy.Full))
-        refresh(Some(registered))
-      case None => refresh(None)
-    }
-  }
+  override def run(spark: SparkSession): Seq[Row] =
+    RefreshMaterializedViewCommand(name, statementHash = statementHash, full = true).run(spark)
 }
 
 case class AlterMaterializedViewSetRefreshPolicyCommand(
@@ -7366,7 +7360,9 @@ case class RefreshMaterializedViewCommand(
     expectedQueryHash: Option[String] = None,
     expectedTableId: Option[String] = None,
     policyChange: Option[RefreshPolicy] = None,
-    statementHash: String = ""
+    statementHash: String = "",
+    // REFRESH ... FULL: recompute the view once from this build's projection under its registered policy.
+    full: Boolean = false
 ) extends LeafRunnableCommand {
 
   require(expectedTableId.isEmpty || expectedQueryHash.isDefined, "A table ID pin requires an expected query hash")
@@ -8694,7 +8690,7 @@ case class RefreshMaterializedViewCommand(
             spark,
             viewLabel,
             previous,
-            policyChange,
+            if (full) Some(RefreshPolicy.Full) else policyChange,
             sourceVersionAdvance.nonEmpty,
             staleWitness.nonEmpty
           )
@@ -8719,12 +8715,13 @@ case class RefreshMaterializedViewCommand(
       // An earlier build recorded another CREATE projection for this view, such as a DECIMAL AVG it derives in DOUBLE
       // (#343) or a DECIMAL product its backing table stores at another type than Spark gives it (#353, #375), and its
       // rows follow it. AUTO and INCREMENTAL rebuild the view once with this build's projection, as a policy
-      // initialization does. INCREMENTAL STRICT never recomputes a view and refuses before any write.
+      // initialization does, and so does REFRESH ... FULL under every policy. INCREMENTAL STRICT otherwise refuses
+      // before any write.
       val rederivedProjection =
         if (policyChange.nonEmpty || sourceVersionAdvance.nonEmpty) None
         else RecordedProjection.rederived(spark, name, previous)
       rederivedProjection.foreach { rederived =>
-        val strict  = previous.refreshPolicy == RefreshPolicy.IncrementalStrict
+        val strict  = previous.refreshPolicy == RefreshPolicy.IncrementalStrict && !full
         val inPlace = RecordedProjection.rebuildsInPlace(spark, previous, rederived)
         if (strict || !inPlace) {
           decisionReason = Some(RecordedProjection.Reason)
@@ -8739,7 +8736,7 @@ case class RefreshMaterializedViewCommand(
       deletionVectorColumnConflictConf(spark, meta.location).foreach { case (k, v) => spark.conf.set(k, v) }
       val forcedFull = meta.refreshPolicy == RefreshPolicy.Full
       val clocked    = meta.properties.contains(ClockedCdf.Property)
-      val initializingPolicy = rederivedProjection.nonEmpty || policyChange.nonEmpty &&
+      val initializingPolicy = full || rederivedProjection.nonEmpty || policyChange.nonEmpty &&
         (previous.refreshPolicy == RefreshPolicy.Full || (clocked && !previous.properties.contains(
           ClockedCdf.Property
         )))
@@ -9479,14 +9476,17 @@ case class RefreshMaterializedViewCommand(
         new JoinedCdfCut(spark, if (captureStaged) feedEnds else if (bindCurrent) inputCut else Map.empty)
       // Check the full cut: quiet aliases have no batch and locked inputs are filtered out before capture.
       if (clockedCut.size > 1) ClockedCdf.verifyCollectedAliases(clockedCut)
+      // The restore reads the registered state, so it takes back the projection a rebuild recomputes with.
+      def rebuilding(state: MvMetadata): MvMetadata =
+        rederivedProjection.fold(state)(rederived => state.copy(properties = state.properties ++ rederived.properties))
       val stateLag =
         if (restoreAfterCut) {
           witnessed match {
             case Some(state) =>
               val restored = recoverTarget(collectedChangeBatches, state)
               witnessRestored = restored ne state
-              if (witnessRestored) meta = restored
-            case None => meta = recoverTarget(collectedChangeBatches)
+              if (witnessRestored) meta = rebuilding(restored)
+            case None => meta = rebuilding(recoverTarget(collectedChangeBatches))
           }
           checkStateLag()
         } else lagBeforeCollection
@@ -12331,6 +12331,7 @@ case class RefreshMaterializedViewCommand(
         val reason =
           if (forcedFull) "policy_full"
           else if (rederivedProjection.nonEmpty) RecordedProjection.Reason
+          else if (full) "full_refresh_requested"
           else if (initializingPolicy) "policy_initialization"
           else if (stateLag.nonEmpty) stateLag.get.reason
           else if (staticSettingsChanged) "static_settings_changed"
