@@ -14,7 +14,15 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{
   Min,
   Sum
 }
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, LogicalPlan, Project, SubqueryAlias, View}
+import org.apache.spark.sql.catalyst.plans.logical.{
+  Aggregate,
+  Filter,
+  LogicalPlan,
+  Project,
+  SubqueryAlias,
+  View,
+  Window
+}
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.{AddFile, CommitInfo, RemoveFile}
 import org.apache.spark.sql.functions.{coalesce, col, greatest, least, lit, max, when}
@@ -46,7 +54,8 @@ import scala.util.control.NonFatal
   * the view's target table. A refresh takes the state at the version it pins: the generation written for that version,
   * or the newest earlier one with the input's accepted changes since then applied, or a rebuild from the pinned read when
   * there is no such generation, a commit replaces the table, or a delete removes an extremum no inserted row restores.
-  * The recompute then reads the state instead of the input.
+  * The recompute then reads the state instead of the input. [[SlicedReads]] keeps an aggregate's groups one slice at a
+  * time, and [[RankedReads]] keeps the first rows of a read the view only ranks to keep each partition's first row.
   */
 private[commands] object MaintainedReads extends Logging {
 
@@ -57,22 +66,26 @@ private[commands] object MaintainedReads extends Logging {
     lazy val managed: Boolean = isManaged()
   }
 
-  /** A summarized read of `input`: `node` is the aggregate whose output the state replaces, and `leaf` the read of the
-    * input below it. A sliced summary also reads the other inputs of its `slice`.
+  /** A summarized read of `input`: `node` is the aggregate whose output the state replaces, or the window of a `ranked`
+    * read, and `leaf` the read of the input below it. A sliced summary also reads the other inputs of its `slice`.
     */
   final case class Summary(
       input: String,
-      node: Aggregate,
+      node: LogicalPlan,
       leaf: LogicalPlan,
       keys: Seq[String],
-      slice: Option[SlicedReads.Slice] = None
+      slice: Option[SlicedReads.Slice] = None,
+      ranked: Option[RankedReads.Ranked] = None
   ) {
     private val output = node.output.map(_.exprId)
 
-    def matches(plan: LogicalPlan): Boolean = plan match {
-      case a: Aggregate => a.output.map(_.exprId) == output
-      case _            => false
+    def matches(plan: LogicalPlan): Boolean = (plan, node) match {
+      case (a: Aggregate, _: Aggregate) => a.output.map(_.exprId) == output
+      case (w: Window, _: Window)       => w.output.map(_.exprId) == output
+      case _                            => false
     }
+
+    def shape: String = if (ranked.isDefined) "ranked" else if (slice.isDefined) "sliced" else "aggregate"
 
     def inputs: Seq[String] = slice.fold(Seq(input))(_.reads.map(_.input).distinct)
 
@@ -221,16 +234,25 @@ private[commands] object MaintainedReads extends Logging {
                 val first = slice.reads.find(r => candidates.contains(r.leaf)).get
                 Summary(first.input, a, first.leaf, a.groupingExpressions.map(render), Some(slice))
               })
+          case f: Filter =>
+            RankedReads
+              .detect(f, sourceOf, candidates)
+              .map(r => Summary(r.input, r.window, r.leaf, r.keys.map(render), ranked = Some(r)))
           case _ => None
         }
+        def below(): Unit = {
+          p.children.foreach(visit)
+          p.expressions.foreach(_.foreach {
+            case s: SubqueryExpression => visit(s.plan)
+            case _                     => ()
+          })
+        }
         summary match {
-          case Some(s) => found += s
-          case None =>
-            p.children.foreach(visit)
-            p.expressions.foreach(_.foreach {
-              case s: SubqueryExpression => visit(s.plan)
-              case _                     => ()
-            })
+          case Some(s) =>
+            found += s
+            // The other sides of a ranked read's joins may hold summaries of their own.
+            if (s.ranked.isDefined) below()
+          case None => below()
         }
       }
       visit(plan)
@@ -253,9 +275,10 @@ private[commands] object MaintainedReads extends Logging {
 
   def report(summaries: Seq[Summary], array: ArrayNode): Unit =
     summaries.foreach { s =>
-      val node = array.addObject().put("input", s.input).put("shape", if (s.slice.isDefined) "sliced" else "aggregate")
+      val node = array.addObject().put("input", s.input).put("shape", s.shape)
       val keys = node.putArray("keys")
       s.keys.foreach(key => keys.add(key))
+      s.ranked.flatMap(_.slice).foreach(slice => node.put("slice", slice.name))
       s.slice.foreach { slice =>
         node.put("slice", slice.column.name)
         val inputs = node.putArray("inputs")
@@ -302,7 +325,11 @@ private[commands] object MaintainedReads extends Logging {
     }
     sha(
       Seq(
-        if (summary.slice.isEmpty) "openivm-maintained-read-v1" else "openivm-maintained-read-sliced-v1",
+        summary.shape match {
+          case "ranked" => "openivm-maintained-read-ranked-v1"
+          case "sliced" => "openivm-maintained-read-sliced-v1"
+          case _        => "openivm-maintained-read-v1"
+        },
         meta.properties.getOrElse(MvMetadata.TargetDeltaTableIdKey, ""),
         meta.querySql,
         index.toString,
@@ -562,10 +589,22 @@ private[commands] object MaintainedReads extends Logging {
     val ready = signed.flatMap { case (summary, inputs, folder) =>
       val dir     = new Path(root, folder)
       val version = inputs.find(_._1.name == summary.input).fold(-1L)(_._1.version)
+      // Each state replaces its node, an aggregate or a ranked read's window.
+      def aggregate(f: Aggregate => LogicalPlan): LogicalPlan => LogicalPlan = {
+        case a: Aggregate => f(a)
+        case other        => other
+      }
       try {
-        val state = summary.slice match {
-          case Some(slice) => SlicedReads.prepare(input, bound, summary, slice, inputs, micros, dir, fs, recorded)
-          case None        => prepare(input, bound, frozen, summary, inputs.head._1, inputs.head._2, dir, fs, recorded)
+        val state = (summary.slice, summary.ranked) match {
+          case (Some(slice), _) =>
+            SlicedReads
+              .prepare(input, bound, summary, slice, inputs, micros, dir, fs, recorded)
+              .map { case (s, f) => s -> aggregate(f) }
+          case (_, Some(ranked)) =>
+            RankedReads.prepare(input, bound, summary, ranked, inputs.head._1, inputs.head._2, dir, fs, recorded)
+          case _ =>
+            prepare(input, bound, frozen, summary, inputs.head._1, inputs.head._2, dir, fs, recorded)
+              .map { case (s, f) => s -> aggregate(f) }
         }
         state.orElse(unavailable(summary, "plan_changed", version))
       } catch {
@@ -579,7 +618,7 @@ private[commands] object MaintainedReads extends Logging {
     }
     recorded.foreach(outcome => input.profile.appendStep(Step, outcome.json, 0L))
     val spliced = bound.transformDownWithSubqueries {
-      case a: Aggregate if ready.exists(_._1.matches(a)) => ready.find(_._1.matches(a)).get._2(a)
+      case node if ready.exists(_._1.matches(node)) => ready.find(_._1.matches(node)).get._2(node)
     }
     rowsOf(spark, spliced)
   }
