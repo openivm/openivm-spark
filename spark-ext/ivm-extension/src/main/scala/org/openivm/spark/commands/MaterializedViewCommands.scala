@@ -12991,6 +12991,23 @@ case class RefreshMaterializedViewCommand(
               }
               .orElse(shared)
               .getOrElse(grid.map(_.rows).getOrElse(candidate))
+            // When the batch's feed deletes every row the view's one input held, as after an upstream overwrite, and
+            // so inserts every row it holds, the changed keys reach every stored and every recomputed row. Replacing
+            // them rewrites the whole view, which one overwrite of the recomputed rows does without matching keys.
+            if (
+              strategy == "union_projection_keys" && meta.sourceTables.size == 1 && cdfChangeBatches.size == 1 &&
+              profile.timeStep(strategy + "_replaced_input") {
+                val batch = cdfChangeBatches.head
+                resolvedCdf
+                  .get(batch.baseTable)
+                  .map(_.log)
+                  .orElse(DeltaTableVersion.deltaLogOption(spark, batch.baseTable))
+                  .exists(ReplacedInput.whole(_, batch.startVersionExclusive, batch.endVersionInclusive))
+              }
+            )
+              return applyBoundedCdf(cdfChangeBatches, strategy + "_overwrite") {
+                overwriteKeySlice(current, "true")
+              }
             if (!keyedFeed) profile.appendStep("group_projection_key_count", s"columns=${keys.columns.length}", 0L)
             val predicate = profile.timeStep(strategy + "_predicate") {
               val fields = keys.schema.fields

@@ -2430,6 +2430,16 @@ verdict and reports under `clock_window` how `INCREMENTAL` and
 each maintained input, with a warning for an oversized lookup. A view that fails
 the rule keeps its refusal, which now names the first unbounded input.
 
+A projection over `UNION ALL` branches of one upstream view replaces the rows of
+the keys its input's changes reach. When the changes remove every file the input
+held, each in a commit whose change feed lists all of their rows, as after such an
+overwrite, those keys reach every row: the refresh then writes the recomputed view
+in one overwrite, which downstream views again read as change rows, and records
+`union_projection_keys_overwrite`. A commit that rewrote files to change only some
+of their rows, such as a `MERGE`, keeps the key replacement. When the keys outgrow
+a predicate, that replacement is one `MERGE` that spreads the rows it inserts over
+the shuffle by their keys.
+
 A `skipChangeCommits` input keeps no copy of its rows. `CREATE` and each refresh
 read its snapshot at the captured version through the view's windows, so both
 cost what the windows select, not the input's history. Its accepted rows differ
