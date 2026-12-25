@@ -8736,7 +8736,8 @@ case class RefreshMaterializedViewCommand(
       deletionVectorColumnConflictConf(spark, meta.location).foreach { case (k, v) => spark.conf.set(k, v) }
       val forcedFull = meta.refreshPolicy == RefreshPolicy.Full
       val clocked    = meta.properties.contains(ClockedCdf.Property)
-      val initializingPolicy = full || rederivedProjection.nonEmpty || policyChange.nonEmpty &&
+      // REFRESH ... FULL initializes a view under any other policy. A FULL view recomputes as its policy always does.
+      val initializingPolicy = (full && !forcedFull) || rederivedProjection.nonEmpty || policyChange.nonEmpty &&
         (previous.refreshPolicy == RefreshPolicy.Full || (clocked && !previous.properties.contains(
           ClockedCdf.Property
         )))
@@ -10181,10 +10182,11 @@ case class RefreshMaterializedViewCommand(
         return Seq.empty
       }
 
-      // A FULL recompute of unchanged Delta sources would reproduce the view's rows exactly.
+      // A FULL recompute of unchanged Delta sources would reproduce the view's rows exactly. REFRESH ... FULL, and a
+      // rebuild with this build's projection, recompute them anyway.
       if (
-        forcedFull && policyChange.isEmpty && sourceVersionAdvance.isEmpty && preparedSourceAdvance.isEmpty &&
-        staleWitness.isEmpty && changeBatches.isEmpty && stateLag.isEmpty &&
+        forcedFull && !full && !initializingPolicy && policyChange.isEmpty && sourceVersionAdvance.isEmpty &&
+        preparedSourceAdvance.isEmpty && staleWitness.isEmpty && changeBatches.isEmpty && stateLag.isEmpty &&
         FullSourceSnapshot.unchanged(
           spark,
           meta,
