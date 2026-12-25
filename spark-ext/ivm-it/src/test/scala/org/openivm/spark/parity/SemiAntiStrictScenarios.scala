@@ -179,6 +179,33 @@ abstract class SemiJoinStrictScenarios extends SemiAntiStrictScenarios("semi-joi
       )
     )
   }
+
+  it("maintains EXISTS, IN and LEFT SEMI JOIN that compare an expression of the outer row") {
+    val (a, b) = inputs(
+      "sas_sexpr",
+      "('a', 1, 'p'), ('b', 2, 'q'), ('c', 3, 'r'), ('A', 1, 's'), (NULL, 4, 'n'), ('1', 1, 't')",
+      "('A', 1, 5), ('b', 2, 6), ('2', 3, 7), ('c', 4, 1), ('B', 2, 1), ('2', 2, 9)"
+    )
+    maintained(
+      (a, b),
+      Seq(
+        "sas_sexpr_fn"    -> s"SELECT x.* FROM $a x WHERE EXISTS (SELECT 1 FROM $b y WHERE y.k = upper(x.k))",
+        "sas_sexpr_cast"  -> s"SELECT x.* FROM $a x WHERE CAST(x.k2 AS STRING) IN (SELECT y.k FROM $b y)",
+        "sas_sexpr_arith" -> s"SELECT x.* FROM $a x LEFT SEMI JOIN $b y ON y.k2 = x.k2 + 1",
+        "sas_sexpr_case" ->
+          (s"SELECT x.* FROM $a x WHERE EXISTS (SELECT 1 FROM $b y " +
+            "WHERE y.k2 = CASE WHEN x.k2 > 2 THEN x.k2 ELSE 0 END AND y.k = x.k)")
+      ),
+      Seq(
+        "INSERT INTO sas_sexpr_b VALUES ('C', 3, 8), ('3', 1, 1), ('d', 2, 2), ('1', 1, 4)",
+        "DELETE FROM sas_sexpr_b WHERE k IN ('A', '2')",
+        "UPDATE sas_sexpr_b SET k2 = k2 + 1 WHERE k IN ('b', 'B', 'c')",
+        "INSERT INTO sas_sexpr_a VALUES ('e', 5, 'u'), ('C', 3, 'w'), ('2', 2, 'z'), ('b', 1, 'v')",
+        "UPDATE sas_sexpr_a SET k = upper(k) WHERE k IN ('a', 'b')",
+        "DELETE FROM sas_sexpr_a WHERE k2 = 3"
+      )
+    )
+  }
 }
 
 abstract class AntiJoinStrictScenarios extends SemiAntiStrictScenarios("anti-join-strict") {
@@ -289,6 +316,77 @@ abstract class AntiJoinStrictScenarios extends SemiAntiStrictScenarios("anti-joi
         "DELETE FROM sas_pair_b"
       )
     )
+  }
+
+  it("maintains NOT EXISTS, LEFT ANTI JOIN and NOT IN that compare an expression where a refresh traces its keys") {
+    val (a, b) = inputs(
+      "sas_aexpr",
+      "('a', 1, 'p'), ('b', 2, 'q'), ('c', 3, 'r'), ('A', 1, 's'), (NULL, 4, 'n'), ('1', 1, 't')",
+      "('A', 1, 5), ('b', 2, 6), ('2', 3, 7), ('c', 4, 1), ('B', 2, 1), ('2', 2, 9)"
+    )
+    maintained(
+      (a, b),
+      Seq(
+        "sas_aexpr_fn"   -> s"SELECT x.* FROM $a x WHERE NOT EXISTS (SELECT 1 FROM $b y WHERE y.k = upper(x.k))",
+        "sas_aexpr_cast" -> s"SELECT x.* FROM $a x LEFT ANTI JOIN $b y ON y.k = CAST(x.k2 AS STRING)",
+        "sas_aexpr_arith" ->
+          (s"SELECT x.* FROM $a x WHERE x.k IS NOT NULL AND x.k2 IS NOT NULL AND x.k2 + 1 NOT IN " +
+            s"(SELECT y.k2 FROM $b y WHERE y.k IS NOT NULL AND y.k2 IS NOT NULL)"),
+        "sas_aexpr_case" ->
+          (s"SELECT DISTINCT x.k FROM $a x WHERE NOT EXISTS (SELECT 1 FROM $b y " +
+            "WHERE y.k2 = CASE WHEN x.k2 > 2 THEN x.k2 ELSE 0 END AND y.k = x.k)"),
+        "sas_aexpr_inner" ->
+          s"SELECT x.* FROM $a x WHERE NOT EXISTS (SELECT 1 FROM $b y WHERE lower(y.k) = x.k AND y.k2 = x.k2)"
+      ),
+      Seq(
+        "INSERT INTO sas_aexpr_b VALUES ('C', 3, 8), ('3', 1, 1), ('d', 2, 2), ('1', 1, 4)",
+        "DELETE FROM sas_aexpr_b WHERE k IN ('A', '2')",
+        "UPDATE sas_aexpr_b SET k2 = k2 + 1 WHERE k IN ('b', 'B', 'c')",
+        "INSERT INTO sas_aexpr_a VALUES ('e', 5, 'u'), ('C', 3, 'w'), ('2', 2, 'z'), ('b', 1, 'v')",
+        "UPDATE sas_aexpr_a SET k = upper(k) WHERE k IN ('a', 'b')",
+        "DELETE FROM sas_aexpr_a WHERE k2 = 3"
+      )
+    )
+  }
+
+  it("refuses an anti-join that compares an expression on several columns at EXPLAIN and CREATE, not at REFRESH") {
+    val (a, b) = inputs("sas_untraced", "('a', 1, 'p'), ('b', 2, 'q'), ('c', 3, 'r')", "('A', 1, 5), ('b', 2, 6)")
+    val queries = Seq(
+      "upper(x.k)" ->
+        s"SELECT x.* FROM $a x WHERE NOT EXISTS (SELECT 1 FROM $b y WHERE y.k = upper(x.k) AND y.k2 = x.k2)",
+      "CAST(x.k2 AS STRING)" ->
+        s"SELECT x.* FROM $a x LEFT ANTI JOIN $b y ON y.k = CAST(x.k2 AS STRING) AND y.k2 = x.k2",
+      "(x.k2 + 1)" -> s"SELECT x.* FROM $a x WHERE NOT EXISTS (SELECT 1 FROM $b y WHERE y.k2 = x.k2 + 1 AND y.k = x.k)",
+      "CASE WHEN" ->
+        s"SELECT x.* FROM $a x LEFT ANTI JOIN $b y ON y.k2 = CASE WHEN x.k2 > 2 THEN x.k2 ELSE 0 END AND y.k = x.k"
+    )
+    queries.foreach { case (key, query) =>
+      withClue(query) {
+        val error = intercept[AnalysisException](create("sas_untraced_view", query))
+        error.getMessage should include(key)
+        error.getMessage should include("which isn't a column")
+        error.getMessage should include("grouped_lookup_null_test")
+        error.getMessage should include("or use REFRESH POLICY AUTO or FULL")
+        MvCatalog.lookupReadOnly(spark, TableIdentifier("sas_untraced_view")) shouldBe None
+        sql(s"EXPLAIN CREATE MATERIALIZED VIEW sas_untraced_view REFRESH POLICY INCREMENTAL STRICT AS $query")
+          .head()
+          .getString(1) should include("which isn't a column")
+      }
+    }
+    // AUTO keeps the definition and recomputes it when a refresh can't trace a change to the subquery's rows.
+    val auto = queries.head._2
+    create("sas_untraced_auto", auto, "AUTO")
+    Seq(
+      "INSERT INTO sas_untraced_b VALUES ('C', 3, 1)",
+      "DELETE FROM sas_untraced_b WHERE k = 'A'",
+      "INSERT INTO sas_untraced_a VALUES ('d', 4, 's'), ('c', 3, 'u')"
+    ).foreach { change =>
+      sql(change)
+      refresh(a)
+      refresh(b)
+      refresh("sas_untraced_auto")
+      withClue(change)(assertMvCorrect("sas_untraced_auto", auto))
+    }
   }
 
   it("refuses LEFT JOIN NULL tests the row-level program misses, and recomputes them under AUTO") {

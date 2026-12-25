@@ -577,6 +577,11 @@ private[commands] object RefreshPolicyTransition {
             ChangePropagationFactory.forSession(spark),
             ordinaryCut = !bound,
             prefix = WindowPartitionKeys.recordedPrefix(meta.properties)
+          ) ++ Incrementalization.untracedLookup(
+            refreshed,
+            policy,
+            meta.refreshType,
+            ChangePropagationFactory.forSession(spark)
           )
         }.distinct
       if (findings.nonEmpty) reject(meta, policy, findings.head.code + Incrementalization.lines(findings))
