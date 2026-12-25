@@ -66,17 +66,17 @@ private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Loggi
   def groupedLookupTest(analyzed: LogicalPlan): Boolean = groupedLookups(analyzed).nonEmpty
 
   /** An outer join whose grouped lookup a filter tests ([[groupedLookupTest]]): the keys of the preserved side the
-    * lookup is compared with, and whether the lookup is the left side of a RIGHT JOIN.
+    * lookup is compared with, whether the lookup is the left side of a RIGHT JOIN, and the join.
     */
-  final case class GroupedLookup(keys: Seq[Expression], mirrored: Boolean)
+  final case class GroupedLookup(keys: Seq[Expression], mirrored: Boolean, join: Join)
 
   def groupedLookups(analyzed: LogicalPlan): Seq[GroupedLookup] =
     InlineCTE(alwaysInline = true)(analyzed).collect { case Filter(condition, child) =>
       child.collect {
         case join @ Join(preserved, lookup, LeftOuter, _, _) =>
-          grouped(join, preserved, lookup, condition).map(GroupedLookup(_, mirrored = false))
+          grouped(join, preserved, lookup, condition).map(GroupedLookup(_, mirrored = false, join))
         case join @ Join(lookup, preserved, RightOuter, _, _) =>
-          grouped(join, preserved, lookup, condition).map(GroupedLookup(_, mirrored = true))
+          grouped(join, preserved, lookup, condition).map(GroupedLookup(_, mirrored = true, join))
       }.flatten
     }.flatten
 

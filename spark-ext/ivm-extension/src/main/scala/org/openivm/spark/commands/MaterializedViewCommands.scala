@@ -3845,6 +3845,13 @@ private[commands] object MvCommandHelper {
     */
   val GroupedLookupReason = "grouped_lookup_null_test"
 
+  /** The reasons a refresh recomputes a view after a change to a deduplicated lookup whose changes the view's program
+    * applies wrongly ([[DeduplicatedLookups]]): a count over a join to it, or, in intercept mode, an anti-join that
+    * compares a column it computes.
+    */
+  val DeduplicatedLookupReason = "deduplicated_lookup_count"
+  val ComputedLookupReason     = "computed_lookup_null_test"
+
   /** Why the program compiled as `refreshType` would miss changes to a view of `plan`. */
   def unmaintained(plan: LogicalPlan)(refreshType: Int): Option[String] = refreshType match {
     case RefreshTypeCode.SimpleAggregate if wholeAggregateOperator(plan) => Some(WholeAggregateOperatorReason)
@@ -5463,7 +5470,8 @@ case class CreateMaterializedViewCommand(
       propagation,
       ordinaryCut = clocked.isEmpty && sourceOptions.isEmpty,
       prefix = WindowPartitionKeys.provenPrefix(spark, tieMemo)
-    ) ++ Incrementalization.untracedLookup(analyzed, refreshPolicy, classification.refreshType, propagation)
+    ) ++ Incrementalization.untracedLookup(analyzed, refreshPolicy, classification.refreshType, propagation) ++
+      Incrementalization.deduplicatedLookup(spark, analyzed, refreshPolicy, classification.refreshType, propagation)
     if (recompute.nonEmpty || nondeterminism.nonEmpty || unscopedWindows.nonEmpty) {
       val findings = ClockWindow.withFinding(nondeterminism ++ recompute ++ unscopedWindows, clockWindowRefusal)
       throw Incrementalization.refusal(sqlIdent(name), refreshPolicy, findings.head.code, findings)
@@ -10863,6 +10871,16 @@ case class RefreshMaterializedViewCommand(
                 "one whose value the lookup's rows don't keep unique, and this refresh can't trace that lookup's " +
                 s"changes to the rows they move (${Incrementalization.MultiColumnAntiJoinIssue})). Compare that " +
                 "lookup on one column it keeps unique, or use REFRESH POLICY AUTO, which recomputes the view"
+            else if (reason == MvCommandHelper.DeduplicatedLookupReason)
+              " (it deduplicates its rows over a join to the distinct rows of a lookup, and this refresh takes a " +
+                "change in how many rows of the lookup share a key for a change in whether the key is there " +
+                s"(${Incrementalization.DeduplicatedLookupIssue})). Deduplicate the lookup in a materialized view of " +
+                "its own and join that view, or use REFRESH POLICY AUTO, which recomputes the view"
+            else if (reason == MvCommandHelper.ComputedLookupReason)
+              " (it keeps the rows a lookup doesn't match on a column the lookup computes, and in intercept mode this " +
+                s"refresh misses the rows a change to such a lookup moves (${Incrementalization.ComputedLookupIssue}))" +
+                ". Compute that column in a materialized view that this one reads, or use REFRESH POLICY AUTO, which " +
+                "recomputes the view"
             else if (sources.isEmpty && reason != "replacement_or_unavailable_classifier") ""
             else {
               // A source of another table or column identity is rebuilt through a redefinition, which refuses a view
@@ -12800,6 +12818,20 @@ case class RefreshMaterializedViewCommand(
           writeRecomputeDiff(current, target)
           recomputeDiffMs = Some((System.nanoTime() - t0) / 1000000L)
         }
+      }
+
+      // The program applies a change to a deduplicated lookup wrongly; the paths above that maintain such a view have
+      // returned, so recompute it when a lookup changed.
+      val unmaintainedLookups =
+        if (!meta.queryHasJoin) Nil
+        else Try(DeduplicatedLookups.unmaintained(scopeQuery, meta.refreshType, propagation)).getOrElse(Nil)
+      if (unmaintainedLookups.nonEmpty) {
+        val read = DeduplicatedLookups.sources(spark, unmaintainedLookups, meta.sourceTables)
+        if (changeBatches.exists(batch => read(batch.baseTable) || !meta.sourceTables.contains(batch.baseTable)))
+          return executeFull(
+            if (unmaintainedLookups.exists(_.computed.isEmpty)) MvCommandHelper.DeduplicatedLookupReason
+            else MvCommandHelper.ComputedLookupReason
+          )
       }
 
       // -----------------------------------------------------------------------
