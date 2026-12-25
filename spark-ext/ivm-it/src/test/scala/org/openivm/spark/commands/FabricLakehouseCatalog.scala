@@ -3,6 +3,7 @@ package org.openivm.spark.commands
 import java.lang.reflect.{InvocationHandler, InvocationTargetException, Method, Proxy}
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 import scala.util.Try
 
@@ -70,6 +71,7 @@ object FabricLakehouseCatalog {
   private final class Aliasing(delegate: ExternalCatalog) extends InvocationHandler {
     val internal = new ConcurrentHashMap[String, String]()
     val managed  = ConcurrentHashMap.newKeySet[String]()
+    val refused  = new AtomicLong()
 
     // SQL hands the catalog a name it resolved, so only a lookup the first caller past the catalog, its relays and
     // Spark's catalog API makes itself is direct: OpenIVM's, or a spec's in the session catalog. A spec may use Spark's
@@ -126,7 +128,10 @@ object FabricLakehouseCatalog {
               s"Failed to decode multipart name: '$name'. Cause: com.google.common.io.BaseEncoding$$DecodingException: " +
                 s"Invalid input length ${name.length}"
             )
-          else new InvalidSchemaException(s"Missing namespace parts in non-system context: $name")
+          else {
+            refused.incrementAndGet()
+            new InvalidSchemaException(s"Missing namespace parts in non-system context: $name")
+          }
         )
       }
       val resolved = Option(args).fold(Array.empty[AnyRef])(_.map(resolve))
@@ -138,6 +143,9 @@ object FabricLakehouseCatalog {
   /** Keeps `schema`'s entries under `internal` from now on, and refuses a direct lookup by `schema`. */
   def alias(spark: SparkSession, schema: String, internal: String): Unit =
     aliasing(spark).internal.put(schema, internal)
+
+  /** How many direct lookups of a relation by a schema's own name the lakehouse refused so far, in every session. */
+  def refusedRelationLookups(spark: SparkSession): Long = aliasing(spark).refused.get
 
   private def aliasing(spark: SparkSession): Aliasing = synchronized {
     val listener = spark.sharedState.externalCatalog
