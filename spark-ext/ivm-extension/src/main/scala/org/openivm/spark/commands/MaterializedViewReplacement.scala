@@ -781,7 +781,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
     * redefinition, before anything changes, rather than switched to AUTO for a refresh that would refuse it.
     */
   private def recomputesInPlace(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Boolean =
-    RecordedProjection.rederived(spark, name, meta).isEmpty || RecordedProjection.rebuildsInPlace(spark, meta)
+    RecordedProjection.rederived(spark, name, meta).forall(RecordedProjection.rebuildsInPlace(spark, meta, _))
 
   /** Whether `cmd` restates `meta`'s definition. With `declaring`, the unique key it declares may differ: that path
     * applies it to the view as it is (see [[MvColumnContract.redeclare]]). With `recomputable`, stored rows or a
