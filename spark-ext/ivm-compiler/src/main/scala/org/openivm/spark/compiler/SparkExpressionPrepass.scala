@@ -2497,7 +2497,6 @@ private[spark] object SparkExpressionPrepass {
     * string. A timestamp stays a cast: Spark reads it in the session's time zone.
     */
   private def castValueSql(value: Any, dataType: DataType): Option[String] = (value, dataType) match {
-    case (null, _)                      => castTypeSql(dataType).map(name => s"CAST(NULL AS $name)")
     case (text: UTF8String, StringType) => Some("'" + text.toString.replace("\\", "\\\\").replace("'", "''") + "'")
     case (flag: Boolean, BooleanType)   => Some(if (flag) "TRUE" else "FALSE")
     case (number: Byte, ByteType)       => Some(s"CAST($number AS TINYINT)")
@@ -2710,9 +2709,11 @@ private[spark] object SparkExpressionPrepass {
       found.map(expressionSpan(sql, _)).distinct match {
         case Seq(span) if !conflicts(span) =>
           val outer = chain.head
+          // A constant Spark's type nulls keeps its cast, which Spark evaluates to that NULL: DuckDB folds a typed NULL
+          // comparison into an empty plan, which the native compiler can't maintain.
           val value =
             if (outer.foldable && outer.deterministic && !readsQueryTime(outer))
-              scala.util.Try(outer.eval()).toOption.flatMap(castValueSql(_, outer.dataType))
+              scala.util.Try(outer.eval()).toOption.filter(_ != null).flatMap(castValueSql(_, outer.dataType))
             else None
           val types = chain.reverse.map(cast => castTypeSql(cast.dataType))
           val cast  = ImplicitCast(if (types.forall(_.isDefined)) types.flatten else Nil, value)
