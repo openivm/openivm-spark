@@ -1,5 +1,6 @@
 package org.openivm.spark.commands
 
+import org.apache.spark.{Partitioner, ShuffleDependency}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{Column, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
@@ -31,7 +32,7 @@ import org.apache.spark.sql.catalyst.plans.{
   RightOuter
 }
 import org.apache.spark.sql.catalyst.plans.logical._
-import org.apache.spark.sql.execution.{LogicalRDD, SQLExecution}
+import org.apache.spark.sql.execution.{LogicalRDD, QueryExecution, SQLExecution}
 import org.apache.spark.sql.functions.{max, min}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{
@@ -2982,15 +2983,39 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   // Key discovery needs one copy of each surviving image. Group by the source bytes
   // (including floating-point bits), before Catalyst can push a partial filter or
   // projection onto values that existed only between the two cuts.
-  private def netUnionImages(changes: DataFrame, schema: StructType): DataFrame = {
-    val columns = schema.fieldNames.toIndexedSeq.map(n => changes.col(DistinctPresence.quote(n)))
-    val signed  = changes.select(columns :+ NetProjection.changeWeight.cast("long"): _*)
-    val images = signed.queryExecution.toRdd.mapPartitions { rows =>
-      val image = UnsafeProjection.create(schema)
-      rows.map(row => image(row).copy() -> row.getLong(schema.size))
-    }
-    val net   = images.reduceByKey((a, b) => Math.addExact(a, b)).filter(_._2 != 0L)
-    val frame = StreamingDatasetAccess.fromInternalRows(changes.sparkSession, net.map[InternalRow](_._1), schema)
+  private[commands] def netUnionImages(changes: DataFrame, schema: StructType): DataFrame = {
+    import org.apache.spark.sql.functions.col
+    import DistinctPresence.{quote, SignColumn}
+    val columns = schema.fieldNames.toIndexedSeq.map(n => changes.col(quote(n)))
+    val signed  = changes.select(columns :+ NetProjection.changeWeight.cast("long").as(SignColumn): _*)
+    val names   = schema.fieldNames.map(_.toLowerCase(java.util.Locale.ROOT))
+    // A rewritten lookup republishes every row. Spark's aggregation nets those images several
+    // times faster than pairs of copied rows, and it groups the same bytes for these types.
+    val grouped = names.distinct.length == names.length && !names.exists(_.startsWith("openivm_")) &&
+      schema.forall(f => CdfNetChangeGrouping.supports(f.dataType))
+    val net: RDD[InternalRow] =
+      if (grouped) {
+        val images =
+          NetProjection.consolidated(signed).select(schema.fieldNames.toIndexedSeq.map(n => col(quote(n))): _*)
+        // Adaptive stages would run here. Plan without them so the query that reads the images
+        // runs the netting, and keep the pair route's reduce width instead of one task per
+        // SQL shuffle partition.
+        val plan = images.queryExecution
+        val rows = QueryExecution.prepareExecutedPlan(plan.sparkSession, plan.sparkPlan.clone()).execute()
+        def mapped(rdd: RDD[_]): Seq[RDD[_]] = rdd.dependencies.flatMap {
+          case shuffle: ShuffleDependency[_, _, _] => Seq(shuffle.rdd)
+          case narrow                              => mapped(narrow.rdd)
+        }
+        val width = mapped(rows).map(Partitioner.defaultPartitioner(_).numPartitions).reduceOption(_ max _)
+        width.filter(_ < rows.getNumPartitions).fold(rows)(rows.coalesce(_))
+      } else {
+        val images = signed.queryExecution.toRdd.mapPartitions { rows =>
+          val image = UnsafeProjection.create(schema)
+          rows.map(row => image(row).copy() -> row.getLong(schema.size))
+        }
+        images.reduceByKey((a, b) => Math.addExact(a, b)).filter(_._2 != 0L).map[InternalRow](_._1)
+      }
+    val frame = StreamingDatasetAccess.fromInternalRows(changes.sparkSession, net, schema)
     // Netting only drops rows, so the images are no larger than the changes read.
     BroadcastBoundedSides
       .bound(signed.queryExecution.optimizedPlan)
