@@ -84,7 +84,7 @@ import org.apache.spark.sql.types.{
   YearMonthIntervalType
 }
 import org.apache.spark.unsafe.types.{CalendarInterval, UTF8String}
-import org.openivm.spark.common.MvCatalog
+import org.openivm.spark.common.{MvCatalog, MvMetadata}
 
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
@@ -550,8 +550,9 @@ private[commands] final class UniqueKeys(
     Some(OrderGap(chosen.map(_._1), unorderable, chosen.fold(Seq.empty[Attribute])(_._2)))
   }
 
-  /** The materialized views `columns` are joined from in `input`, each with the columns it's joined on, when none of
-    * `columns` reaches `input` as written and those views being unique on those columns would make `ordering` total.
+  /** The materialized views `columns` are joined from in `input`, each by its published name with the columns it's
+    * joined on, when none of `columns` reaches `input` as written and those views being unique on those columns would
+    * make `ordering` total.
     */
   def declarable(
       input: LogicalPlan,
@@ -561,18 +562,20 @@ private[commands] final class UniqueKeys(
   ): Option[Seq[(TableIdentifier, Seq[String])]] =
     if (columns.isEmpty || columns.exists(input.outputSet.contains)) None
     else {
-      val views = joinedViews(input).filter { case (_, _, output) => columns.exists(output.contains) }
-      val keyed = views.map { case (id, key, _) => id -> key }.distinct
-      if (keyed.isEmpty || !columns.forall(column => views.exists(_._3.contains(column)))) None
+      val views = joinedViews(input).filter { case (_, _, _, output) => columns.exists(output.contains) }
+      if (views.isEmpty || !columns.forall(column => views.exists(_._4.contains(column)))) None
       else {
-        val keys = keyed.groupBy(_._1).map { case (id, pairs) => id -> pairs.map(_._2) }
-        Try(assuming(keys).gap(input, ordering, star)).toOption.collect { case None => keyed }
+        val keys = views.groupBy(_._1).map { case (read, found) => read -> found.map(_._3).distinct }
+        Try(assuming(keys).gap(input, ordering, star)).toOption.collect { case None =>
+          views.map { case (_, name, key, _) => name -> key }.distinct
+        }
       }
     }
 
-  // Each materialized view a join of `input` reads as one side, with the columns of it the join's equalities compare
-  // and that side's output. A side an outer join keeps whole isn't listed.
-  private def joinedViews(input: LogicalPlan): Seq[(TableIdentifier, Seq[String], AttributeSet)] =
+  // Each materialized view a join of `input` reads as one side: the name the plan reads it by and the name it was
+  // published under, the columns of it the join's equalities compare, and that side's output. A side an outer join
+  // keeps whole isn't listed.
+  private def joinedViews(input: LogicalPlan): Seq[(TableIdentifier, TableIdentifier, Seq[String], AttributeSet)] =
     input.collect { case join: Join => join }.flatMap { join =>
       val (leftColumns, rightColumns) = joinColumns(join)
       val sides = join.joinType match {
@@ -583,19 +586,33 @@ private[commands] final class UniqueKeys(
       }
       sides.flatMap { case (side, compared) =>
         val key = side.output.filter(a => compared(a.exprId)).map(_.name)
-        published(side).filter(_ => key.nonEmpty).map(id => (id, key, side.outputSet))
+        relationName(side)
+          .filter(_ => key.nonEmpty)
+          .flatMap(read =>
+            publishedView(read).map { meta =>
+              // A view published by a bare name is in the database its reader names.
+              val name = if (meta.name.database.isEmpty) meta.name.copy(database = read.database) else meta.name
+              (read, name, key, side.outputSet)
+            }
+          )
       }
     }
 
-  private def published(side: LogicalPlan): Option[TableIdentifier] = {
-    def view(id: TableIdentifier) =
-      Some(id).filter(i => Try(MvCatalog.lookupPublished(spark, i)).toOption.flatten.nonEmpty)
-    side match {
-      case alias: SubqueryAlias           => published(alias.child)
-      case read: View if !read.isTempView => view(read.desc.identifier)
-      case relation: LogicalRelation      => relation.catalogTable.flatMap(table => view(table.identifier))
-      case _                              => None
+  private def relationName(side: LogicalPlan): Option[TableIdentifier] = side match {
+    case alias: SubqueryAlias           => relationName(alias.child)
+    case read: View if !read.isTempView => Some(read.desc.identifier)
+    case relation: LogicalRelation      => relation.catalogTable.map(_.identifier)
+    case _                              => None
+  }
+
+  // The view a reader names `identifier`, read without taking its state. Published views are listed once per check.
+  private def publishedView(identifier: TableIdentifier): Option[MvMetadata] = {
+    def views = memo.published.getOrElse {
+      val listed = Try(MvCatalog.listReadOnly(spark)).getOrElse(Nil)
+      memo.published = Some(listed)
+      listed
     }
+    Try(MvCatalog.lookupPublishedRelation(spark, identifier, views)).toOption.flatten
   }
 
   def keysOf(plan: LogicalPlan): Set[ExpressionSet] = Try(marked(plan).distinctKeys).getOrElse(Set.empty)
@@ -1045,7 +1062,7 @@ private[commands] final class UniqueKeys(
       val keys = memo.upstream.get(identifier) match {
         case Some((seen, keys)) if seen <= depth => keys
         case _ =>
-          val keys = Try(MvCatalog.lookupPublished(spark, identifier)).toOption.flatten.flatMap { meta =>
+          val keys = publishedView(identifier).flatMap { meta =>
             val derived = Try(
               TieOrder.outputKeys(spark, spark.sql(meta.querySql).queryExecution.analyzed, depth + 1, memo)
             ).toOption
@@ -1088,12 +1105,14 @@ private[commands] object UniqueKeys {
   /** Tags the aggregate that only marks a proven key of its input (see `withKeys`). */
   val Marker: TreeNodeTag[Unit] = TreeNodeTag[Unit]("openivm.uniqueKeys.marker")
 
-  /** What one check reads once and reuses: each upstream view's keys by name, with the depth they were read at. One
-    * CREATE or EXPLAIN shares one memo between its checks. `declared` is the unique key the view being checked
-    * declares (see [[MvColumnContract.UniqueKeyProperty]]), by output name, which its CREATE and every refresh verify.
+  /** What one check reads once and reuses: each upstream view's keys by name, with the depth they were read at, and the
+    * published views. One CREATE or EXPLAIN shares one memo between its checks. `declared` is the unique key the view
+    * being checked declares (see [[MvColumnContract.UniqueKeyProperty]]), by output name, which its CREATE and every
+    * refresh verify.
     */
   final class Memo(val declared: Seq[String] = Nil) {
-    val upstream = mutable.HashMap.empty[TableIdentifier, (Int, Option[Seq[Seq[String]]])]
+    val upstream                          = mutable.HashMap.empty[TableIdentifier, (Int, Option[Seq[Seq[String]]])]
+    var published: Option[Seq[MvMetadata]] = None
   }
 
   /** Types whose values are equal only when their bytes are, so a constant's value is the only equal one. */
