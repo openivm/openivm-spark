@@ -8240,9 +8240,10 @@ case class RefreshMaterializedViewCommand(
 
     val staging = new AgedCdf
     try {
-      // The view's locks have been held since `lockedMeta` was read, so a found row is still current.
+      // The view's locks have been held since `lockedMeta` was read, so a found row is still current. Only this lookup
+      // finds a bare-name row whose relations DDL outside OpenIVM dropped, which refuses as any such row does (#377).
       val loadedMeta = lockedMeta
-        .orElse(MvCatalog.lookup(spark, name))
+        .orElse(MvCatalog.lookup(spark, name).map(MaterializedViewLifecycle.requireAttached(spark, name, _)))
         .getOrElse {
           emitEnd("metadata_not_found", "UNKNOWN", 0)
           RestoredGeneration.requireRegistered(spark, name)
@@ -20133,6 +20134,14 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
       case (location, deltaId, tableId) => interruptedDeletion(spark, location, deltaId, tableId)
     }
 
+  /** Whether a DROP recorded that it deletes this generation's storage, and has not finished: the receipt names it. */
+  private[spark] def deletionRecorded(
+      spark: SparkSession,
+      location: String,
+      deltaTableId: String,
+      tableId: String
+  ): Boolean = recordedDeletion(spark, location, deltaTableId, tableId)
+
   /** Whether a delete of this generation's owned storage started and stopped partway, whether or not its Delta log
     * survived: the receipt names it, and its normalized `location` holds no Delta table or still this generation's.
     * Such a delete starts only after the view's dependents are gone, and it can remove witnesses kept in that storage.
@@ -20530,6 +20539,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
           "registration retained for retry"
       )
     val resumed = finishInterruptedDeletion(spark, meta)
+    StreamingDependencyWitness.retireOrphaned(spark, meta)
     releaseRegistrationOverDeletedStorage(spark, name, meta)
     StreamingDependencyWitness.beforeMaterializedDeletion(spark, meta)
     if (!ownership.owned && !resumed) {

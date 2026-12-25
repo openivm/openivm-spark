@@ -11,7 +11,7 @@ import org.openivm.spark.parity.base.{IvmParityMode, IvmParitySpecBase}
   * that name, so every lookup of the upstream view, its backing table or its registration must name what SQL resolves
   * the name to. A view over another view must be created, refreshed, replaced and dropped by schema, bare and
   * three-part names, and must still refuse, typed and before any change, to read a view whose relations DDL outside
-  * OpenIVM dropped.
+  * OpenIVM dropped, until DROP MATERIALIZED VIEW retires both, although the lakehouse deleted that storage (#433).
   */
 abstract class FabricUpstreamViewScenarios extends IvmParitySpecBase("fabric-upstream-view") {
   self: IvmParityMode =>
@@ -108,13 +108,14 @@ abstract class FabricUpstreamViewScenarios extends IvmParitySpecBase("fabric-ups
     rows("fuv_c", "sum", "big") shouldBe empty
   }
 
-  it("refuses, before any change, to refresh a view over a view whose relations DDL outside OpenIVM dropped") {
+  it("refuses to refresh a view over a view whose relations DDL outside OpenIVM dropped, until DROP retires both") {
     internal
     chain("fuv_d")
     change("fuv_d")
     refreshMv("dbo.fuv_d_sum")
     refreshMv("dbo.fuv_d_big")
     val before = mvDataVersion("dbo.fuv_d_big")
+    // The lakehouse deletes the backing table's storage with it (#433).
     sql("DROP VIEW dbo.fuv_d_sum")
     sql("DROP TABLE dbo.fuv_d_sum__ivm_data")
     val failure = intercept[Exception](refreshMv("dbo.fuv_d_big"))
@@ -127,5 +128,16 @@ abstract class FabricUpstreamViewScenarios extends IvmParitySpecBase("fabric-ups
       failure.getMessage should include("DROP MATERIALIZED VIEW")
     }
     mvDataVersion("dbo.fuv_d_big") shouldBe before
+    sql("DROP MATERIALIZED VIEW dbo.fuv_d_sum").collect()
+    Seq("fuv_d_big", "fuv_d_big__ivm_data", "fuv_d_sum", "fuv_d_sum__ivm_data").foreach { relation =>
+      withClue(relation)(spark.catalog.tableExists(s"dbo.$relation") shouldBe false)
+    }
+    rows("fuv_d", "sum", "big") shouldBe empty
+    sql(s"CREATE MATERIALIZED VIEW dbo.fuv_d_sum $props AS ${sums("dbo.fuv_d_src")}")
+    sql(s"CREATE MATERIALIZED VIEW dbo.fuv_d_big $props AS ${large("dbo.fuv_d_sum")}")
+    sql("INSERT INTO dbo.fuv_d_src VALUES (7, 'e', 50)")
+    refreshMv("dbo.fuv_d_sum")
+    refreshMv("dbo.fuv_d_big")
+    exact("fuv_d")
   }
 }

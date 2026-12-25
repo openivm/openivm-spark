@@ -1746,15 +1746,16 @@ object StreamingTableManager {
             if (ownership.dataOwned && !ownership.dataTableId.contains(target.deltaTableId))
               StreamingTableErrors
                 .invalid(s"Materialized cascade root '${name.unquotedString}' changed physical generation")
-            if (
-              !ownership.dataOwned &&
-              (!targetAbsent(spark, target) || StreamingDropRecovery.materializedRootArchive(spark, target).isEmpty)
-            )
+            val proven = ownership.dataOwned ||
+              (targetAbsent(spark, target) && StreamingDropRecovery.materializedRootArchive(spark, target).nonEmpty)
+            // Storage removed outside OpenIVM leaves no generation to archive; the view's own row proves it (#433).
+            if (!proven && !StreamingDependencyWitness.orphaned(spark, target))
               StreamingTableErrors.invalid(s"Cannot prove materialized cascade root '${name.unquotedString}'")
-            rootArchive = Some(
-              StreamingTableMetadata
-                .archiveMaterializedTarget(spark, target, context, rootDrop = true, descendants = descendants)
-            )
+            if (proven)
+              rootArchive = Some(
+                StreamingTableMetadata
+                  .archiveMaterializedTarget(spark, target, context, rootDrop = true, descendants = descendants)
+              )
           }
         }
       }
