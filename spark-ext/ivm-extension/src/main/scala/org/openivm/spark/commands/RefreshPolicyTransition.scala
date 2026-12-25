@@ -448,6 +448,79 @@ private[commands] object RefreshPolicyTransition {
       spark.sql(s"ALTER VIEW ${sqlIdent(name)} SET TBLPROPERTIES ('${MvProjectionSource.CatalogProperty}' = 'true')")
   }
 
+  /** The error class of a refresh or ALTER that a Delta subscription refuses. */
+  val SubscriptionErrorClass = "MATERIALIZED_VIEW_SUBSCRIPTION_CHANGE_REFUSED"
+
+  /** The reason and error with which the Delta subscription `meta`, a view that reads relation-local Delta inputs,
+    * refuses this refresh or ALTER, if it does. It isn't repaired from the witness of a refresh its recorded state
+    * doesn't describe, pins no source versions to advance, and has no FULL form. A switch among AUTO, INCREMENTAL and
+    * INCREMENTAL STRICT writes nothing: every refresh proves its inputs and its own table under each of them, and only
+    * AUTO rebuilds the view when that proof fails. So a switch to INCREMENTAL or INCREMENTAL STRICT needs its own
+    * table to hold the rows its last refresh recorded, and a switch to AUTO, the remedy the others name, needs nothing.
+    *
+    * @param view        the view, as its errors name it
+    * @param policy      the policy an ALTER sets
+    * @param advance     whether the ALTER advances source versions
+    * @param unpublished whether the view's recorded state differs from the witness of its last completed refresh
+    */
+  def subscriptionRefusal(
+      spark: SparkSession,
+      view: String,
+      meta: MvMetadata,
+      policy: Option[RefreshPolicy],
+      advance: Boolean,
+      unpublished: Boolean
+  ): Option[(String, AnalysisException)] = {
+    def refusal(reason: String, message: String) =
+      Some(
+        reason -> new AnalysisException(
+          "_LEGACY_ERROR_TEMP_2273",
+          Map("message" -> s"$SubscriptionErrorClass: $message The view keeps its policy, rows and cursors.")
+        )
+      )
+    val rebuild = s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO lets its next refresh rebuild it from its " +
+      "inputs' current snapshots when its own table or an input's history can't be proven"
+    if (unpublished)
+      refusal(
+        "unpublished_refresh",
+        s"$view reads relation-local Delta inputs, and its recorded state differs from the witness of its last " +
+          "completed refresh, as an interrupted refresh leaves them. Such a view isn't repaired from that witness. " +
+          s"DROP MATERIALIZED VIEW $view and CREATE it again."
+      )
+    else if (advance)
+      refusal(
+        "source_version_advance",
+        s"Cannot advance the source versions of $view: it reads relation-local Delta inputs, which pin no VERSION AS " +
+          s"OF snapshot, and its cursors on them advance only through REFRESH MATERIALIZED VIEW $view."
+      )
+    else
+      policy.filter(_ != meta.refreshPolicy).flatMap {
+        case RefreshPolicy.Full =>
+          refusal(
+            "policy_full",
+            s"Cannot set REFRESH POLICY FULL on $view: it reads relation-local Delta inputs, and FULL recomputes a view " +
+              s"from its inputs' snapshots without reading their changes. Keep its policy; $rebuild. Or DROP " +
+              s"MATERIALIZED VIEW $view and CREATE it again with REFRESH POLICY FULL and no WITH options."
+          )
+        case RefreshPolicy.Auto => None
+        case maintained =>
+          val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
+          MvStateLag.detect(spark, meta, head).flatMap { lag =>
+            val auto =
+              if (meta.refreshPolicy == RefreshPolicy.Auto) ""
+              else s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO, then "
+            refusal(
+              lag.reason,
+              s"Cannot set REFRESH POLICY ${maintained.sql} on $view: its own Delta table is at version " +
+                s"${lag.liveVersion}, whose rows aren't proven to be those of version ${meta.lastVersion}, which its " +
+                s"last refresh recorded (${lag.reason}), and ${maintained.sql} never rebuilds a view that reads " +
+                s"relation-local Delta inputs. Run ${auto}REFRESH MATERIALIZED VIEW $view, which rebuilds it under " +
+                s"AUTO, and set ${maintained.sql} again. Or DROP MATERIALIZED VIEW $view and CREATE it again."
+            )
+          }
+      }
+  }
+
   private def reject(meta: MvMetadata, policy: RefreshPolicy, detail: String): Nothing =
     throw new AnalysisException(
       "_LEGACY_ERROR_TEMP_2273",

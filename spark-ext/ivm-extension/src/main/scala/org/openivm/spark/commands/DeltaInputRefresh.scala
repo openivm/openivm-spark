@@ -806,8 +806,9 @@ private[commands] object DeltaInputRefresh {
                 s"AUTO cannot rebuild it because $reason; DROP MATERIALIZED VIEW $view and CREATE it again"
               case None =>
                 s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO lets the next refresh rebuild it once from its " +
-                  "inputs' current snapshots and keeps it under AUTO, which a Delta subscription cannot leave; DROP " +
-                  s"MATERIALIZED VIEW $view and CREATE it again keeps ${meta.refreshPolicy.sql}"
+                  s"inputs' current snapshots, and ALTER MATERIALIZED VIEW $view SET REFRESH POLICY " +
+                  s"${meta.refreshPolicy.sql} after that refresh restores its policy; DROP MATERIALIZED VIEW $view and " +
+                  s"CREATE it again also keeps ${meta.refreshPolicy.sql}"
             }
           throw new UnprovenTarget(
             StateLag,

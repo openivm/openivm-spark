@@ -8120,20 +8120,21 @@ case class RefreshMaterializedViewCommand(
           commitToken
         )
       }
-      if (previous.properties.contains(DeltaSourcePolicy.Property)) {
-        // Under AUTO a subscription rebuilds itself when its own table or an input's history cannot be proven.
-        val autoRecoveryPolicyChange = previous.refreshPolicy != RefreshPolicy.Auto &&
-          policyChange.contains(RefreshPolicy.Auto)
-        require(
-          sourceVersionAdvance.isEmpty &&
-            (policyChange.forall(_ == previous.refreshPolicy) || autoRecoveryPolicyChange) &&
-            staleWitness.isEmpty,
-          "A Delta subscription cannot be repinned, repaired, or switched to a different policy. Only ALTER " +
-            s"MATERIALIZED VIEW $viewLabel SET REFRESH POLICY AUTO is allowed: a refresh under AUTO rebuilds it from " +
-            "its inputs' current snapshots when its own table or an input's history cannot be proven. Otherwise " +
-            "DROP and CREATE it"
-        )
-      }
+      if (previous.properties.contains(DeltaSourcePolicy.Property))
+        RefreshPolicyTransition
+          .subscriptionRefusal(
+            spark,
+            viewLabel,
+            previous,
+            policyChange,
+            sourceVersionAdvance.nonEmpty,
+            staleWitness.nonEmpty
+          )
+          .foreach { case (reason, refusal) =>
+            decisionReason = Some(reason)
+            emitEnd("subscription_change_rejected", previous.refreshTypeName, 0)
+            throw refusal
+          }
       if (policyChange.nonEmpty) {
         val ownership = MaterializedViewLifecycle.liveOwnership(spark, name, previous)
         require(ownership.owned, s"Cannot change policy of $viewLabel: ${ownership.reason}")
