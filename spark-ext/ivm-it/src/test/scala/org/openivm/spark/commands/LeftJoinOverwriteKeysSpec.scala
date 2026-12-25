@@ -6,22 +6,34 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 class LeftJoinOverwriteKeysSpec extends IvmParitySpecBase("left-join-overwrite-keys") with CdfMode {
   private def analyze(query: String) = InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed)
 
-  it("keeps only changed preserved keys after an overwrite, including a signed-zero change") {
-    sql("CREATE TABLE events (id INT, severity INT, score DOUBLE) USING DELTA")
-    sql("CREATE TABLE severity (id INT, priority STRING) USING DELTA")
-    sql("CREATE MATERIALIZED VIEW event_stage REFRESH POLICY FULL AS SELECT * FROM events")
-    sql("""CREATE TEMP VIEW openivm_delta_event_stage AS
+  /** Tables and views named by `p` in `schema`, whose relations report database `db`: a lakehouse reports schema
+    * `dbo` under an internal one, while the view's catalog row keeps `dbo`.
+    */
+  private def changedKeys(schema: String, db: String, p: String): Unit = {
+    sql(s"CREATE TABLE $schema.${p}events (id INT, severity INT, score DOUBLE) USING DELTA")
+    sql(s"CREATE TABLE $schema.${p}severity (id INT, priority STRING) USING DELTA")
+    sql(s"CREATE MATERIALIZED VIEW $schema.${p}event_stage REFRESH POLICY FULL AS SELECT * FROM $schema.${p}events")
+    sql(s"""CREATE TEMP VIEW openivm_delta_${p}event_stage AS
           |SELECT * FROM VALUES
           |  (1, 1, CAST('0.0' AS DOUBLE), -1), (1, 1, CAST('-0.0' AS DOUBLE), 1),
           |  (2, 1, 0D, -1), (2, 1, 0D, 1), (3, 1, NULL, -1), (3, 1, NULL, 1)
           |AS changes(id, severity, score, openivm_multiplicity)""".stripMargin)
-    val query = """SELECT e.id, e.score, s.priority
-          |FROM event_stage e LEFT JOIN severity s ON COALESCE(e.severity, 0) = s.id""".stripMargin
-    val sources = Seq("default.event_stage", "default.severity")
+    val query = s"""SELECT e.id, e.score, s.priority
+          |FROM $schema.${p}event_stage e LEFT JOIN $schema.${p}severity s ON COALESCE(e.severity, 0) = s.id""".stripMargin
+    val sources = Seq(s"$db.${p}event_stage", s"$db.${p}severity")
     val repair =
       NestedLeftJoinAffectedKeys.derive(spark, analyze(query), sources, Set(sources.head), None, isCdf = true).get
     repair.targetKey shouldBe "id"
     repair.keys.collect().toSeq.map(_.getInt(0)) shouldBe Seq(1)
+  }
+
+  it("keeps only changed preserved keys after an overwrite, including a signed-zero change") {
+    changedKeys("default", "default", "")
+  }
+
+  it("keeps only changed preserved keys of a view in a lakehouse schema, which reports its internal database") {
+    val internal = FabricLakehouseCatalog.schema(spark, "dbo")
+    changedKeys("dbo", internal, "ljl_")
   }
 
   it("cancels changes to unused repeated lookup columns without losing signed-zero changes or duplicate retractions") {
