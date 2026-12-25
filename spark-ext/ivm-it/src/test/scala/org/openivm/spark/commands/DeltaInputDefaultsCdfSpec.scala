@@ -279,9 +279,9 @@ class DeltaInputDefaultsCdfSpec extends IvmParitySpecBase("delta-input-defaults"
     val query =
       "SELECT e.k, s.label, COUNT(*) AS n FROM did_src.did_far_events e LEFT JOIN did_near_seed s ON e.k = s.k " +
         "GROUP BY e.k, s.label"
-    def explained(): JsonNode =
+    def explained(clause: String = ""): JsonNode =
       new ObjectMapper()
-        .readTree(sql(s"EXPLAIN CREATE MATERIALIZED VIEW did_explained_mv AS $query").head().getString(0))
+        .readTree(sql(s"EXPLAIN CREATE MATERIALIZED VIEW did_explained_mv $clause AS $query").head().getString(0))
         .get("delta_inputs")
     def entries(node: JsonNode): Map[String, (String, Boolean, String)] =
       node
@@ -302,6 +302,30 @@ class DeltaInputDefaultsCdfSpec extends IvmParitySpecBase("delta-input-defaults"
     entries(listed) shouldBe Map(
       "did_far_events" -> (("cdf", true, "listed_database")),
       "did_near_seed"  -> (("log", false, "default"))
+    )
+    // The clause's policy decides, as at CREATE: a FULL view reads its inputs the usual way.
+    val full = withConf(Listed -> "did_src")(explained("REFRESH POLICY FULL"))
+    full.get("relation_local").asBoolean() shouldBe false
+    entries(full) shouldBe Map(
+      "did_far_events" -> (("snapshot", false, "session")),
+      "did_near_seed"  -> (("snapshot", false, "session"))
+    )
+    // Whatever the session's default policy, each clause gets the inputs its CREATE then records.
+    withConf(Listed -> "did_src", FeatureGate.CreateDefaultRefreshPolicyKey -> "INCREMENTAL STRICT") {
+      entries(explained("REFRESH POLICY FULL")) shouldBe entries(full)
+      sql(s"CREATE MATERIALIZED VIEW did_explained_full_mv REFRESH POLICY FULL AS $query")
+    }
+    usual("did_explained_full_mv")
+    val maintained = withConf(Listed -> "did_src", FeatureGate.CreateDefaultRefreshPolicyKey -> "FULL") {
+      val node = explained("REFRESH POLICY INCREMENTAL")
+      sql(s"CREATE MATERIALIZED VIEW did_explained_incremental_mv REFRESH POLICY INCREMENTAL AS $query")
+      node
+    }
+    maintained.get("relation_local").asBoolean() shouldBe true
+    entries(maintained) shouldBe entries(listed)
+    inputs("did_explained_incremental_mv") shouldBe Map(
+      "did_far_events" -> ("cdf" -> true),
+      "did_near_seed"  -> ("log" -> false)
     )
     spark.sql("ALTER TABLE did_near_seed SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
     val session = explained()

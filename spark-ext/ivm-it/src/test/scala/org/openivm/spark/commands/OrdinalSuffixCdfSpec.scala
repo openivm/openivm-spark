@@ -49,7 +49,7 @@ class OrdinalSuffixCdfSpec extends IvmParitySpecBase("ordinal-suffix") with CdfM
     sql("INSERT INTO releases VALUES (NULL,1),('a',1),('b',2),('c',2)")
     sql("INSERT INTO actions VALUES (1,9)")
     val q = """WITH a AS (SELECT fk, COUNT(*) AS n FROM actions GROUP BY fk)
-      SELECT CAST(ROW_NUMBER() OVER (ORDER BY r.k) AS INT) AS rank_id, r.k, a.n
+      SELECT CAST(ROW_NUMBER() OVER (ORDER BY r.k, a.n) AS INT) AS rank_id, r.k, a.n
       FROM releases r LEFT JOIN a ON r.fk=a.fk"""
     sql(s"CREATE MATERIALIZED VIEW ranked REFRESH POLICY INCREMENTAL STRICT AS $q")
     sql(

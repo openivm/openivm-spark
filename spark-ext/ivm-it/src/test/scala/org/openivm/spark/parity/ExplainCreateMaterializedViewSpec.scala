@@ -3,7 +3,7 @@ package org.openivm.spark.parity
 import java.io.File
 
 import org.apache.spark.sql.{Encoders, Row}
-import org.openivm.spark.common.{MvCatalog, RefreshTypeCode}
+import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshTypeCode}
 import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
 
 /** Integration coverage for `EXPLAIN CREATE MATERIALIZED VIEW ... AS <query>` (#4).
@@ -42,6 +42,13 @@ class ExplainCreateMaterializedViewSpec extends IvmParitySpecBase("explain-creat
   private def mvLocationDir(name: String): File =
     new File(new File(warehouseDir, "_ivm/views"), name)
 
+  /** Runs `body` with dry runs registering stand-ins for the views they explain. */
+  private def standIns[T](body: => T): T = {
+    spark.conf.set(FeatureGate.ExplainStandInsKey, "true")
+    try body
+    finally spark.conf.unset(FeatureGate.ExplainStandInsKey)
+  }
+
   describe("EXPLAIN CREATE MATERIALIZED VIEW") {
     it("emits an eligible AGGREGATE_GROUP verdict as JSON without materialising the MV") {
       sql("CREATE TABLE expl_sales (region STRING, amount INT) USING DELTA")
@@ -57,9 +64,10 @@ class ExplainCreateMaterializedViewSpec extends IvmParitySpecBase("explain-creat
       row.getAs[String]("reason") shouldBe "kept"
       row.getAs[Seq[String]]("source_tables").exists(_.endsWith("expl_sales")) shouldBe true
 
-      // No MV metadata, no Delta table on disk — the verdict is purely a dry run.
+      // No MV metadata, no Delta table on disk and no stand-in in the catalog — the verdict is purely a dry run.
       mvExists("expl_mv_agg") shouldBe false
       mvLocationDir("expl_mv_agg").exists() shouldBe false
+      spark.catalog.tableExists("expl_mv_agg") shouldBe false
     }
 
     it("keeps the inner refresh incremental for a Top-K backing-table view") {
@@ -105,22 +113,38 @@ class ExplainCreateMaterializedViewSpec extends IvmParitySpecBase("explain-creat
 
       // Upstream is only explained — never materialised — yet its schema is
       // registered so the downstream EXPLAIN can resolve it as a source.
-      explain(
-        "EXPLAIN CREATE MATERIALIZED VIEW expl_cold_up AS " +
-          "SELECT k, SUM(v) AS s FROM expl_cold_base GROUP BY k"
-      )
-      mvExists("expl_cold_up") shouldBe false
+      standIns {
+        explain(
+          "EXPLAIN CREATE MATERIALIZED VIEW expl_cold_up AS " +
+            "SELECT k, SUM(v) AS s FROM expl_cold_base GROUP BY k"
+        )
+        mvExists("expl_cold_up") shouldBe false
 
-      val down = explain("EXPLAIN CREATE MATERIALIZED VIEW expl_cold_down AS SELECT k FROM expl_cold_up")
-      down.getAs[String]("view") shouldBe "expl_cold_down"
-      down.getAs[Seq[String]]("source_tables").exists(_.endsWith("expl_cold_up")) shouldBe true
-      mvExists("expl_cold_down") shouldBe false
+        val down = explain("EXPLAIN CREATE MATERIALIZED VIEW expl_cold_down AS SELECT k FROM expl_cold_up")
+        down.getAs[String]("view") shouldBe "expl_cold_down"
+        down.getAs[Seq[String]]("source_tables").exists(_.endsWith("expl_cold_up")) shouldBe true
+        mvExists("expl_cold_down") shouldBe false
+      }
     }
 
-    it("exposes a single explain STRING output column") {
+    it("leaves a table that already has the view's name as it is") {
+      sql("CREATE TABLE expl_live_src (k INT, v INT) USING DELTA")
+      sql("INSERT INTO expl_live_src VALUES (1, 10)")
+      sql("CREATE TABLE expl_live (k INT, s BIGINT) USING DELTA")
+      sql("INSERT INTO expl_live VALUES (7, 70)")
+      standIns(
+        explain("EXPLAIN CREATE MATERIALIZED VIEW expl_live AS SELECT k, SUM(v) AS s FROM expl_live_src GROUP BY k")
+      )
+      spark.table("expl_live").collect().map(r => (r.getInt(0), r.getLong(1))) shouldBe Array((7, 70L))
+    }
+
+    it("exposes the explain JSON and the Databricks-format plan text") {
       sql("CREATE TABLE expl_schema_src (id INT) USING DELTA")
       val df = spark.sql("EXPLAIN CREATE MATERIALIZED VIEW expl_mv_schema AS SELECT id FROM expl_schema_src")
-      df.schema.fieldNames shouldBe Array("explain")
+      df.schema.fieldNames shouldBe Array("explain", "plan")
+      df.head().getAs[String]("plan") shouldBe
+        "== Incremental Update Eligibility ==\nThe Materialized View can be incrementally refreshed.\n\n" +
+        "== Detailed Incrementalization Info ==\nNo issues detected."
     }
   }
 }

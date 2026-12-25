@@ -262,8 +262,8 @@ abstract class StrictSessionSettingsScenarios extends IvmParitySpecBase("strict-
       "sss_rank",
       Seq(
         "sss_rank_latest" ->
-          """WITH latest AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY CAST(ts AS DATE) ORDER BY id DESC) AS rn
-            |FROM sss_rank),
+          """WITH latest AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY CAST(ts AS DATE) ORDER BY id DESC, struct(*))
+            |AS rn FROM sss_rank),
             |lk AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY w DESC, region) AS rn FROM sss_rank_lookup)
             |SELECT CAST(a.ts AS DATE) AS d, a.id, a.amt, b.region
             |FROM latest a LEFT JOIN lk b ON a.grp = b.grp AND b.rn = 1 WHERE a.rn = 1""".stripMargin

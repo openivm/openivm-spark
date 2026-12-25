@@ -12,8 +12,8 @@ abstract class NtileWindowScenarios extends IvmParitySpecBase("ntile-window") {
   private val windows = Seq(
     "NTILE(2) OVER (PARTITION BY g ORDER BY v DESC, id)",
     "NTILE(2) OVER (PARTITION BY g ORDER BY v, id)",
-    "NTILE(2) OVER (ORDER BY v, id)",
-    "NTILE(3) OVER (PARTITION BY g ORDER BY v)"
+    "NTILE(2) OVER (ORDER BY v, id, g)",
+    "NTILE(3) OVER (PARTITION BY g ORDER BY v, id)"
   )
 
   for {

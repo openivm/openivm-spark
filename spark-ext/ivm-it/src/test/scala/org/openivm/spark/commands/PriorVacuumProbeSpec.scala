@@ -17,14 +17,14 @@ class PriorVacuumProbeSpec extends IvmParitySpecBase("prior-vacuum-probe") with 
 
   private def body(driver: String, side: String, shape: String): String =
     if (shape == "ranked")
-      s"""WITH ranked AS (SELECT *,row_number() OVER (PARTITION BY resource ORDER BY n) AS pos FROM $driver),
-         |names AS (SELECT *,row_number() OVER (PARTITION BY length(tag) ORDER BY id) AS rn FROM $side)
+      s"""WITH ranked AS (SELECT *,row_number() OVER (PARTITION BY resource ORDER BY n,struct(*)) AS pos FROM $driver),
+         |names AS (SELECT *,row_number() OVER (PARTITION BY length(tag) ORDER BY id,tag) AS rn FROM $side)
          |SELECT d.resource,d.pos,o.tag,current_timestamp() AS checked FROM ranked d
          |LEFT JOIN (SELECT id,tag FROM names WHERE rn=1) o ON d.owner=o.id""".stripMargin
     else
       s"""WITH cutoff AS (SELECT current_timestamp() ts),
          |events AS (SELECT e.* FROM $driver e CROSS JOIN cutoff WHERE e.occurred <= cutoff.ts),
-         |states AS (SELECT *,lead(n) OVER (PARTITION BY resource ORDER BY n) AS following FROM events)
+         |states AS (SELECT *,lead(n) OVER (PARTITION BY resource ORDER BY n,struct(*)) AS following FROM events)
          |SELECT coalesce(resource,'-') k,n,following,o.tag FROM states s
          |LEFT JOIN (SELECT id,$shape tag FROM $side GROUP BY id) o ON s.owner=o.id""".stripMargin
 
@@ -48,7 +48,7 @@ class PriorVacuumProbeSpec extends IvmParitySpecBase("prior-vacuum-probe") with 
       name: String,
       shape: String,
       mode: String,
-      strict: Boolean,
+      policy: String,
       append: Boolean,
       update: Boolean
   ): Unit = {
@@ -62,10 +62,10 @@ class PriorVacuumProbeSpec extends IvmParitySpecBase("prior-vacuum-probe") with 
     sql(s"INSERT INTO $side VALUES ('y','B')")
     val query  = body(driver, side, shape)
     val text   = body(driver, s"$side WITH ('changeFeedMode'='$mode','skipChangeCommits'='false')", shape)
-    val policy = if (strict) " REFRESH POLICY INCREMENTAL STRICT" else ""
+    val clause = if (policy.isEmpty) "" else s" REFRESH POLICY $policy"
     val hash   = "0123456789abcdef0123456789abcdef"
     sql(
-      s"CREATE MATERIALIZED VIEW $mv TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash')$policy AS $text"
+      s"CREATE MATERIALIZED VIEW $mv TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash')$clause AS $text"
     )
     val id = spark.sessionState.sqlParser.parseTableIdentifier(mv)
     def check(): Unit = {
@@ -95,19 +95,19 @@ class PriorVacuumProbeSpec extends IvmParitySpecBase("prior-vacuum-probe") with 
   }
 
   it("refreshes a strict FIRST log lookup after maintenance alone") {
-    scenario("first", "first(tag)", "log", strict = true, append = false, update = false)
+    scenario("first", "first(tag)", "log", policy = "INCREMENTAL", append = false, update = false)
   }
   it("refreshes an AUTO ranked CDF lookup with a concurrent driver append") {
-    scenario("rank", "ranked", "cdf", strict = false, append = true, update = false)
+    scenario("rank", "ranked", "cdf", policy = "", append = true, update = false)
   }
   it("compares an integral SUM against the compacted snapshot before an update") {
-    scenario("sum", "sum(length(tag))", "cdf", strict = true, append = false, update = true)
+    scenario("sum", "sum(length(tag))", "cdf", policy = "INCREMENTAL STRICT", append = false, update = true)
   }
   it("repairs an AUTO FIRST CDF lookup when a real correction follows compaction") {
-    scenario("changed", "first(tag)", "cdf", strict = false, append = false, update = true)
+    scenario("changed", "first(tag)", "cdf", policy = "", append = false, update = true)
   }
   it("repairs a strict ranked log lookup when a real correction follows compaction") {
-    scenario("rerank", "ranked", "log", strict = true, append = false, update = true)
+    scenario("rerank", "ranked", "log", policy = "INCREMENTAL STRICT", append = false, update = true)
   }
 
   it("removes old-only duplicate rows without rewriting a quiet key") {
@@ -120,7 +120,7 @@ class PriorVacuumProbeSpec extends IvmParitySpecBase("prior-vacuum-probe") with 
     def query(side: String) =
       s"SELECT k,tag FROM (${body("pv_events", side, "first(tag)")}) q WHERE tag <> 'gone'"
     val input = "pv_names WITH ('changeFeedMode'='log','skipChangeCommits'='false')"
-    sql(s"CREATE MATERIALIZED VIEW pv_dups REFRESH POLICY INCREMENTAL STRICT AS ${query(input)}")
+    sql(s"CREATE MATERIALIZED VIEW pv_dups REFRESH POLICY INCREMENTAL AS ${query(input)}")
     val before = mvDataVersion("pv_dups")
     afterVacuum("pv_names") {
       sql("UPDATE pv_names SET tag='gone' WHERE id='x'")

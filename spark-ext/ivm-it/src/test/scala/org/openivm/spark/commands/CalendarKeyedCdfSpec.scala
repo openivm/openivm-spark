@@ -54,9 +54,9 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     sql("INSERT INTO people VALUES (1,9,1),(1,8,2),(2,NULL,1)")
     sql("INSERT INTO titles VALUES (8,'A'),(8,'A'),(9,'B'),(7,'C')")
     val query = """WITH ranked AS (
-        | SELECT *, row_number() OVER (PARTITION BY area ORDER BY item) as pos FROM items
+        | SELECT *, row_number() OVER (PARTITION BY area ORDER BY item, member) as pos FROM items
         |), names AS (
-        | SELECT *, row_number() OVER (PARTITION BY member ORDER BY rev DESC) as newest FROM people
+        | SELECT *, row_number() OVER (PARTITION BY member ORDER BY rev DESC, manager) as newest FROM people
         |)
         |SELECT i.area AS location, i.pos, i.item, t.label, current_timestamp() AS checked
         |FROM ranked i LEFT JOIN names p ON i.member = p.member AND p.newest=1
@@ -111,7 +111,7 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
         | SELECT xxhash64(uri) AS k, uri FROM paths p
         | WHERE NOT EXISTS (SELECT 1 FROM listed l WHERE l.k=xxhash64(p.uri))
         |), ranked AS (
-        | SELECT i.k,i.uri,p.priority,row_number() OVER (PARTITION BY i.k ORDER BY p.priority) AS rn
+        | SELECT i.k,i.uri,p.priority,row_number() OVER (PARTITION BY i.k ORDER BY p.priority,i.uri) AS rn
         | FROM items i JOIN patterns p ON i.uri RLIKE p.pattern
         |)
         | SELECT k, uri, priority FROM ranked WHERE rn=1""".stripMargin
@@ -175,7 +175,7 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
           | SELECT region, item, observed, score, datediff(current_date(),observed)>7 AS expired
           | FROM offers
           |), aliased AS (SELECT region AS area, observed AS stamp, item, score, expired FROM scored)
-          |SELECT *, row_number() OVER(PARTITION BY area ORDER BY expired ASC NULLS LAST,score DESC,item) AS pos,
+          |SELECT *, row_number() OVER(PARTITION BY area ORDER BY expired ASC NULLS LAST,score DESC,item,stamp) AS pos,
           | current_timestamp() AS refreshed
           |FROM aliased SORT BY area, pos""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW offer_rank REFRESH POLICY INCREMENTAL STRICT AS $ranked")
@@ -402,7 +402,7 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
       | SELECT k,d,sum(v) AS amount FROM entries GROUP BY GROUPING SETS ((k,d),(k))
       |)
       | SELECT t.k,c.d,sum(coalesce(a.amount,0)) OVER (
-      | PARTITION BY t.k ORDER BY c.d ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS n,
+      | PARTITION BY t.k ORDER BY c.d,a.amount ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS n,
       | current_timestamp() AS refreshed FROM tags t CROSS JOIN days c
       | LEFT JOIN totals a ON t.k=a.k AND c.d=a.d""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW running_grid REFRESH POLICY INCREMENTAL STRICT AS $q")
@@ -764,11 +764,11 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     sql("INSERT INTO release_history VALUES ('a',1,1),('a',1,2),('b',2,1),('c',NULL,2)")
     sql("INSERT INTO release_labels VALUES (1,'west'), (NULL,'unassigned')")
     val q = """WITH history AS (
-      | SELECT team,region,revision,lag(revision) OVER (PARTITION BY team ORDER BY revision) AS prior_revision
+      | SELECT team,region,revision,lag(revision) OVER (PARTITION BY team ORDER BY revision,region) AS prior_revision
       | FROM release_history), grouped AS (
       | SELECT team,region,max(revision) AS latest, min(prior_revision) AS first_seen
       | FROM history GROUP BY team,region)
-      | SELECT row_number() OVER (ORDER BY team, g.region) AS pos, g.team, g.region AS zone,
+      | SELECT row_number() OVER (ORDER BY team, g.region, l.label) AS pos, g.team, g.region AS zone,
       |        g.latest,g.first_seen,l.label,current_timestamp() AS checked
       | FROM grouped g LEFT JOIN release_labels l ON g.region <=> l.region""".stripMargin
     val view = "ranked_release_labels"
@@ -813,7 +813,7 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
                     |SELECT row_number() OVER (ORDER BY j.day, j.state) AS pos,
                     | j.day,j.state,j.n,j.avg_duration,l.label
                     | FROM joined j LEFT JOIN labels l ON j.state=l.state""".stripMargin
-    sql(s"CREATE MATERIALIZED VIEW daily_cells REFRESH POLICY INCREMENTAL STRICT AS $query")
+    sql(s"CREATE MATERIALIZED VIEW daily_cells REFRESH POLICY INCREMENTAL AS $query")
     val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier("daily_cells")).get
     def recognized(q: String) = RankedAggregateSpine
       .plan(spark, sql(q).queryExecution.analyzed, meta.sourceTables, java.time.Instant.now())

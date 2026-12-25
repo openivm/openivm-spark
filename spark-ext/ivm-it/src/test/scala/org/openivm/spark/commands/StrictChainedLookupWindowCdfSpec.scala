@@ -21,7 +21,8 @@ class StrictChainedLookupWindowCdfSpec extends IvmParitySpecBase("strict-chained
            |  SELECT src.rid, src.sub, src.attr, COALESCE(src.is_del, FALSE) AS del,
            |    ROW_NUMBER() OVER (PARTITION BY ${canonical("src.rid")}
            |      ORDER BY src.ev_time DESC, COALESCE(src.is_del, FALSE) DESC,
-           |        COALESCE(CAST(src.ver AS STRING), '') DESC, COALESCE(CAST(src.id AS STRING), '') DESC) AS rnk
+           |        COALESCE(CAST(src.ver AS STRING), '') DESC, COALESCE(CAST(src.id AS STRING), '') DESC,
+           |        STRUCT(*)) AS rnk
            |  FROM ${p}_events AS src WHERE src.rid IS NOT NULL AND src.ev_time IS NOT NULL
            |) AS ranked WHERE rnk = 1 AND NOT del""".stripMargin
       else s"SELECT rid, sub, attr FROM ${p}_events WHERE rid IS NOT NULL AND NOT COALESCE(is_del, FALSE)"
@@ -29,7 +30,7 @@ class StrictChainedLookupWindowCdfSpec extends IvmParitySpecBase("strict-chained
       if (rankedLookups)
         s"""SELECT $key, $value FROM (
            |  SELECT src.$key, src.$value, ROW_NUMBER() OVER (
-           |    PARTITION BY src.$key ORDER BY src.sel_time DESC, src.pk DESC) AS rnk
+           |    PARTITION BY src.$key ORDER BY src.sel_time DESC, src.pk DESC, src.$value) AS rnk
            |  FROM ${p}_$table AS src WHERE src.$key IS NOT NULL AND COALESCE(src.is_current, TRUE)
            |) AS ranked WHERE rnk = 1""".stripMargin
       else s"SELECT $key, $value FROM ${p}_$table WHERE $key IS NOT NULL AND COALESCE(is_current, TRUE)"

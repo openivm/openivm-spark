@@ -45,7 +45,7 @@ class LenientFileReadsCdfSpec extends IvmParitySpecBase("lenient-file-reads") wi
     |  SELECT explode(sequence(lo,to_date(hi),interval 1 day)) AS day FROM bounds
     |),
     |states AS (
-    |  SELECT *, lead(occurred) OVER (PARTITION BY resource ORDER BY occurred, n) AS following FROM events
+    |  SELECT *, lead(occurred) OVER (PARTITION BY resource ORDER BY occurred, n, struct(*)) AS following FROM events
     |),
     |periods AS (
     |  SELECT s.*, to_date(occurred) AS first_day,

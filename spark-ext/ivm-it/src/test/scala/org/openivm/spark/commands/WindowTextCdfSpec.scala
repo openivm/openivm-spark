@@ -93,7 +93,7 @@ class WindowTextCdfSpec extends IvmParitySpecBase("window-text-cdf") with CdfMod
     sql(s"INSERT INTO $side VALUES ($owner,'A'),(CAST(X'EFBFBD' AS STRING),'B'),('x',$bad)")
   }
 
-  for ((label, agg) <- Seq("ordinary" -> "first", "log" -> "first", "cdf" -> "max")) {
+  for ((label, agg) <- Seq("ordinary" -> "min", "log" -> "min", "cdf" -> "max")) {
     it(s"repairs the clocked driver from raw CDF keys with lookup $agg ($label)") {
       val driver = s"wtx_${label}_events"
       val side   = s"wtx_${label}_tags"
@@ -102,7 +102,7 @@ class WindowTextCdfSpec extends IvmParitySpecBase("window-text-cdf") with CdfMod
       inputs(driver, side)
       val body = s"""WITH cutoff AS (SELECT current_timestamp() ts),
          |events AS (SELECT e.* FROM $driver e CROSS JOIN cutoff WHERE e.occurred <= cutoff.ts),
-         |states AS (SELECT *,lead(n) OVER (PARTITION BY resource ORDER BY n) AS following FROM events)
+         |states AS (SELECT *,lead(n) OVER (PARTITION BY resource ORDER BY n, struct(*)) AS following FROM events)
          |SELECT coalesce(resource,'-') k,n,following,o.tag FROM states s
          |LEFT JOIN (SELECT id,$agg(tag) tag FROM $side GROUP BY id) o ON s.owner=o.id""".stripMargin
       create(mv, body.replace(side, lookup))
@@ -120,7 +120,7 @@ class WindowTextCdfSpec extends IvmParitySpecBase("window-text-cdf") with CdfMod
   }
 
   private def ranked(driver: String, side: String): String =
-    s"""WITH events AS (SELECT *,row_number() OVER (PARTITION BY resource ORDER BY n) AS pos FROM $driver),
+    s"""WITH events AS (SELECT *,row_number() OVER (PARTITION BY resource ORDER BY n, struct(*)) AS pos FROM $driver),
        |names AS (SELECT *,row_number() OVER (PARTITION BY id ORDER BY tag) AS rn FROM $side)
        |SELECT d.resource,d.pos,o.tag,current_timestamp() AS checked FROM events d
        |LEFT JOIN (SELECT id,tag FROM names WHERE rn=1) o ON d.owner=o.id""".stripMargin
@@ -130,7 +130,7 @@ class WindowTextCdfSpec extends IvmParitySpecBase("window-text-cdf") with CdfMod
     val side   = "wtx_expr_tags"
     val mv     = "wtx_expr_mv"
     inputs(driver, side)
-    val body = ranked(driver, side).replace("PARTITION BY id ORDER BY tag", "PARTITION BY length(tag) ORDER BY id")
+    val body = ranked(driver, side).replace("PARTITION BY id ORDER BY tag", "PARTITION BY length(tag) ORDER BY id, tag")
     create(mv, body.replace(side, s"$side WITH ('changeFeedMode'='cdf')"))
     sql(s"DELETE FROM $driver WHERE n=1")
     refresh(mv)

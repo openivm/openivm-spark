@@ -2,11 +2,20 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, Max, Min}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{
+  AggregateExpression,
+  AggregateFunction,
+  Average,
+  Complete,
+  Count,
+  Max,
+  Min,
+  Sum
+}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 
-/** Global MIN/MAX fields carried alongside partitioned rankings. They must be
+/** Global totals (MIN, MAX, COUNT, SUM or DECIMAL AVG) carried alongside partitioned rankings. They must be
   * output labels only. Re-evaluate the scalars over the pinned input, rank just
   * the affected partitions and patch the retained rows if a label changed.
   */
@@ -25,7 +34,33 @@ private[commands] final case class WindowExtrema(plan: LogicalPlan, labels: Map[
 }
 
 private[commands] object WindowExtrema {
-  def lift(spark: SparkSession, root: LogicalPlan, input: LogicalPlan => Boolean): Option[WindowExtrema] = {
+  private final case class Shape(global: Window, calls: Seq[Alias], names: Map[ExprId, Int])
+
+  /** The window over all rows that `lift` folds into labels, without evaluating it. */
+  def lifts(root: LogicalPlan, input: LogicalPlan => Boolean): Option[Window] = shape(root, input).map(_.global)
+
+  def lift(spark: SparkSession, root: LogicalPlan, input: LogicalPlan => Boolean): Option[WindowExtrema] =
+    shape(root, input).map { case Shape(global, calls, names) =>
+      val scalar = StreamingDatasetAccess.ofRows(spark, Aggregate(Nil, calls, global.child))
+      val row    = scalar.queryExecution.toRdd.map(_.copy()).first()
+      val values = calls.zipWithIndex.map { case (a, i) => Literal(row.get(i, a.dataType), a.dataType) }
+      val projected = global.windowExpressions.zip(values).map { case (a, v) =>
+        Alias(v, a.name)(exprId = a.exprId, qualifier = a.qualifier)
+      }
+      val scoped =
+        root.transformDown { case n if n eq global => Project(global.child.output ++ projected, global.child) }
+      val fields = root.output.zipWithIndex.flatMap { case (a, i) => names.get(a.exprId).map(k => i -> values(k)) }
+      WindowExtrema(scoped, fields.toMap)
+    }
+
+  // A lossless result of these over the pinned input doesn't depend on how Spark orders or splits the rows.
+  private def exact(function: AggregateFunction): Boolean = function match {
+    case _: Min | _: Max | _: Sum | _: Average => function.children.forall(_.isInstanceOf[Attribute])
+    case count: Count                          => count.children.forall(c => c.isInstanceOf[Attribute] || c.foldable)
+    case _                                     => false
+  }
+
+  private def shape(root: LogicalPlan, input: LogicalPlan => Boolean): Option[Shape] = {
     val global = root.collect { case w: Window => w } match {
       case Seq(local, w)
           if local.partitionSpec.nonEmpty && w.partitionSpec.isEmpty &&
@@ -36,13 +71,11 @@ private[commands] object WindowExtrema {
     val calls = global.windowExpressions.collect {
       case a @ Alias(
             WindowExpression(
-              agg @ AggregateExpression(_: Min | _: Max, Complete, false, None, _),
+              agg @ AggregateExpression(function, Complete, false, None, _),
               WindowSpecDefinition(Nil, Nil, SpecifiedWindowFrame(RowFrame, UnboundedPreceding, UnboundedFollowing))
             ),
             _
-          )
-          if CdfNetChangeGrouping
-            .lossless(a.dataType) && agg.aggregateFunction.children.forall(_.isInstanceOf[Attribute]) =>
+          ) if CdfNetChangeGrouping.lossless(a.dataType) && exact(function) =>
         Alias(agg, a.name)()
     }
     if (calls.isEmpty || calls.size != global.windowExpressions.size) return None
@@ -67,17 +100,6 @@ private[commands] object WindowExtrema {
         }
       }
     }
-    exposed(root).filter(_.nonEmpty).map { names =>
-      val scalar = StreamingDatasetAccess.ofRows(spark, Aggregate(Nil, calls, global.child))
-      val row    = scalar.queryExecution.toRdd.map(_.copy()).first()
-      val values = calls.zipWithIndex.map { case (a, i) => Literal(row.get(i, a.dataType), a.dataType) }
-      val projected = global.windowExpressions.zip(values).map { case (a, v) =>
-        Alias(v, a.name)(exprId = a.exprId, qualifier = a.qualifier)
-      }
-      val scoped =
-        root.transformDown { case n if n eq global => Project(global.child.output ++ projected, global.child) }
-      val fields = root.output.zipWithIndex.flatMap { case (a, i) => names.get(a.exprId).map(k => i -> values(k)) }
-      WindowExtrema(scoped, fields.toMap)
-    }
+    exposed(root).filter(_.nonEmpty).map(Shape(global, calls, _))
   }
 }

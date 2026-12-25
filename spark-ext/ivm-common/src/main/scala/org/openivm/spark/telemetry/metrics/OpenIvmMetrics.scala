@@ -392,10 +392,26 @@ object OpenIvmMetrics extends Logging {
       .foreach(counter)
   }
 
-  private def sanitizePath(name: String): String = name.split("\\.").map(sanitize).mkString(".")
+  // Metric names repeat on every catalog read, so each is sanitized once. Lazy: registration above runs first.
+  private lazy val sanitizedPaths       = new java.util.concurrent.ConcurrentHashMap[String, String]()
+  private lazy val UnsafeNameCharacters = java.util.regex.Pattern.compile("[^A-Za-z0-9_\\-]")
+
+  private def sanitizePath(name: String): String = {
+    val cached = sanitizedPaths.get(name)
+    if (cached != null) cached
+    else {
+      val sanitized = name.split("\\.").map(sanitize).mkString(".")
+      if (sanitizedPaths.size < 10000) sanitizedPaths.putIfAbsent(name, sanitized)
+      sanitized
+    }
+  }
 
   private def sanitize(value: String): String =
-    Option(value).getOrElse("null").replaceAll("[^A-Za-z0-9_\\-]", "_").stripPrefix("_").stripSuffix("_") match {
+    UnsafeNameCharacters
+      .matcher(Option(value).getOrElse("null"))
+      .replaceAll("_")
+      .stripPrefix("_")
+      .stripSuffix("_") match {
       case "" => "unknown"
       case v  => v.toLowerCase(java.util.Locale.ROOT)
     }

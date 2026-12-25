@@ -70,9 +70,9 @@ class MissingDeltaInputHistorySpec extends IvmParitySpecBase("missing-delta-inpu
     val query =
       s"""WITH cutoff AS (SELECT current_timestamp() ts),
          |events AS (SELECT e.* FROM $driver e CROSS JOIN cutoff WHERE e.occurred <= cutoff.ts),
-         |states AS (SELECT *,lead(n) OVER (PARTITION BY resource ORDER BY n) AS following FROM events)
+         |states AS (SELECT *,lead(n) OVER (PARTITION BY resource ORDER BY n,struct(*)) AS following FROM events)
          |SELECT coalesce(resource,'-') k,n,following,o.tag FROM states s
-         |LEFT JOIN (SELECT id,first(tag) tag FROM $lookup GROUP BY id) o ON s.owner=o.id""".stripMargin
+         |LEFT JOIN (SELECT id,max(tag) tag FROM $lookup GROUP BY id) o ON s.owner=o.id""".stripMargin
     val subscribed = query.replace(
       s"$lookup GROUP BY",
       s"$lookup WITH ('changeFeedMode'='$mode','skipChangeCommits'='false') GROUP BY"

@@ -121,11 +121,11 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
               |), runs AS (
               |  SELECT c.*, b.seq, b.branch FROM outcomes c LEFT JOIN builds b ON c.build=b.build
               |), failed AS (
-              |  SELECT *, seq-row_number() OVER (PARTITION BY branch,team ORDER BY seq) AS streak
+              |  SELECT *, seq-row_number() OVER (PARTITION BY branch,team ORDER BY seq, struct(*)) AS streak
               |  FROM runs WHERE failures>0
               |), counts AS (
               |  SELECT team, branch, build, COUNT(*) OVER (PARTITION BY branch,team,streak
-              |      ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS n
+              |      ORDER BY seq, build ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS n
               |  FROM failed
               |)
               |SELECT r.build, r.branch, r.team, r.failures, COALESCE(c.n,0) AS n FROM runs r
@@ -464,7 +464,7 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
     sql("INSERT INTO rank_names VALUES (20,'A'),(30,'B')")
     sql("INSERT INTO rank_events VALUES (NULL,1,NULL),(1,2,1),(3,3,2),(3,4,3),(5,5,4)")
     sql("INSERT INTO rank_codes VALUES (1,'early'),(2,'seen'),(4,'last')")
-    val q = """SELECT CAST(ROW_NUMBER() OVER (ORDER BY r.day,r.event) AS BIGINT) AS pos,
+    val q = """SELECT CAST(ROW_NUMBER() OVER (ORDER BY r.day,r.event,c.label,n.name) AS BIGINT) AS pos,
               |       r.day,r.event AS event_id,c.label,n.name
               |FROM rank_events r LEFT JOIN rank_days d ON r.day=d.d
               |LEFT JOIN rank_codes c ON r.code=c.k
@@ -504,8 +504,8 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
     sql("INSERT INTO snapshots VALUES (1,1,'A'),(1,10,'C'),(2,1,'Z'),(3,3,'other')")
     sql("INSERT INTO events_to_price VALUES (1,0),(1,5),(1,10),(2,2),(3,2),(NULL,4)")
     val q = """WITH ranges AS (
-              | SELECT k,v, CASE WHEN ROW_NUMBER() OVER (PARTITION BY k ORDER BY d) = 1 THEN 0 ELSE d END AS lo,
-              |        COALESCE(LEAD(d) OVER (PARTITION BY k ORDER BY d),100) AS hi
+              | SELECT k,v, CASE WHEN ROW_NUMBER() OVER (PARTITION BY k ORDER BY d, v) = 1 THEN 0 ELSE d END AS lo,
+              |        COALESCE(LEAD(d) OVER (PARTITION BY k ORDER BY d, v),100) AS hi
               | FROM snapshots
               |)
               |SELECT e.k,e.d,r.v FROM events_to_price e LEFT JOIN ranges r
@@ -539,10 +539,10 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
     sql("INSERT INTO rank_runs VALUES(NULL,0,'zero'),(1,1,'first'),(1,3,'second'),(2,2,'other')")
     val rank = "ROW_NUMBER() OVER (ORDER BY k) AS id"
     val queries = Seq(
-      "rank_builds"     -> "SELECT ROW_NUMBER() OVER(ORDER BY seq) AS id,seq,k,v FROM rank_runs",
+      "rank_builds"     -> "SELECT ROW_NUMBER() OVER(ORDER BY seq, k, v) AS id,seq,k,v FROM rank_runs",
       "rank_categories" -> s"SELECT $rank,k AS code FROM (SELECT DISTINCT k FROM rank_runs) t",
       "rank_latest" -> s"""SELECT $rank,k,v FROM (
-                          |  SELECT *,ROW_NUMBER() OVER (PARTITION BY k ORDER BY seq DESC) AS rn FROM rank_runs
+                          |  SELECT *,ROW_NUMBER() OVER (PARTITION BY k ORDER BY seq DESC, v) AS rn FROM rank_runs
                           |) t WHERE rn=1""".stripMargin
     )
     queries.foreach { case (name, q) => sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY INCREMENTAL STRICT AS $q") }
@@ -570,7 +570,8 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
               |       CAST(SUM(p) OVER (PARTITION BY suite ORDER BY day ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)
               |            * 100.0 / NULLIF(SUM(n) OVER (PARTITION BY suite ORDER BY day
               |                       ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), 0) AS DOUBLE) AS rate
-              |FROM daily LEFT JOIN roll_dates ON day = d""".stripMargin
+              |FROM daily LEFT JOIN (SELECT d, MAX(label) AS label FROM roll_dates GROUP BY d) dates
+              |ON day = d""".stripMargin
     val mv = "roll_by_suite"
     sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $q")
     def check(): Unit = {
@@ -609,12 +610,12 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
               |  FROM streak_events e INNER JOIN streak_runs r ON e.build=r.run
               |  GROUP BY e.build,e.suite,r.seq),
               |groups_of_failures AS (
-              |  SELECT build,suite,seq,seq-ROW_NUMBER() OVER (PARTITION BY suite ORDER BY seq) AS g
+              |  SELECT build,suite,seq,seq-ROW_NUMBER() OVER (PARTITION BY suite ORDER BY seq, build) AS g
               |  FROM runs WHERE failed=1),
               |streaks AS (
               |  SELECT build,suite,COUNT(*) OVER (PARTITION BY suite,g ORDER BY seq) AS len
               |  FROM groups_of_failures)
-              |SELECT ROW_NUMBER() OVER (ORDER BY r.build,r.suite) AS pos, r.build,r.suite,s.len,d.label
+              |SELECT ROW_NUMBER() OVER (ORDER BY r.build,r.suite,s.len,d.label) AS pos, r.build,r.suite,s.len,d.label
               |FROM runs r LEFT JOIN streaks s ON r.build=s.build AND r.suite=s.suite
               |LEFT JOIN streak_builds b ON r.build=b.build
               |LEFT JOIN streak_groups d ON b.group_id=d.id""".stripMargin
@@ -645,7 +646,7 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
     val q = """WITH g AS (
               | SELECT day,team,step,COUNT(*) AS n,COUNT(DISTINCT attempt) AS attempts
               | FROM task_rollups GROUP BY day,team,step)
-              |SELECT ROW_NUMBER() OVER (ORDER BY g.day,g.team,g.step) AS pos,
+              |SELECT ROW_NUMBER() OVER (ORDER BY g.day,g.team,g.step,o.label) AS pos,
               |       g.day,g.team,g.step,g.n,g.attempts,o.label
               |FROM g LEFT JOIN task_owners o ON g.team=o.team""".stripMargin
     val mv = "ranked_task_rollups"
@@ -712,7 +713,7 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
     sql("CREATE TABLE microsecond_events(id INT, event_time TIMESTAMP, group_id INT) USING DELTA")
     sql("""INSERT INTO microsecond_events VALUES (1,timestamp_micros(1234567),1),
           |(2,timestamp_micros(1234569),1),(3,NULL,2)""".stripMargin)
-    val q = """SELECT ROW_NUMBER() OVER (ORDER BY event_time, e.id) AS seq, event_time,
+    val q = """SELECT ROW_NUMBER() OVER (ORDER BY event_time, e.id, group_id) AS seq, event_time,
               |       CAST(e.id AS INT) AS id, group_id FROM microsecond_events e""".stripMargin
     val mv = "microsecond_order"
     sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $q")

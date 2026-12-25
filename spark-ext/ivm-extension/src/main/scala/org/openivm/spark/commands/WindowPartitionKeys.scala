@@ -223,6 +223,144 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       case _         => false
     }
 
+  /** The unique prefix of a window's ordering as CREATE and EXPLAIN prove it from the catalog, or from the unique key
+    * the view declares. REFRESH and ALTER read the columns CREATE recorded ([[OrdinalSuffix.UniquePrefixKey]]) instead:
+    * a refresh binds each input to a pinned snapshot that no longer names an upstream view, and can run a program that
+    * spells the ordering differently.
+    */
+  def provenPrefix(spark: SparkSession, memo: UniqueKeys.Memo): OrdinalSuffix.Prefix = {
+    val keys = new UniqueKeys(spark, 0, memo)
+    OrdinalSuffix.Proven(
+      (window, ordering) => OrdinalSuffix.uniquePrefix(keys.keysOf(window.child), ordering),
+      memo.declared
+    )
+  }
+
+  def recordedPrefix(properties: Map[String, String]): OrdinalSuffix.Prefix =
+    OrdinalSuffix.Recorded(
+      properties.get(OrdinalSuffix.UniquePrefixKey).fold(Seq.empty[String])(OrdinalSuffix.decodePrefix)
+    )
+
+  /** The columns of the unique prefix CREATE records for the refresh's global ordinal, when the ordinal needs one. */
+  def ordinalPrefix(spark: SparkSession, analyzed: LogicalPlan, memo: UniqueKeys.Memo): Option[Seq[String]] =
+    recordedColumns(analyzed, provenPrefix(spark, memo))
+
+  private def recordedColumns(analyzed: LogicalPlan, proven: OrdinalSuffix.Prefix): Option[Seq[String]] =
+    scala.util
+      .Try {
+        val query = WindowActiveKeys.decorrelateLookup(InlineCTE(alwaysInline = true)(analyzed), membership = true)
+        OrdinalSuffix
+          .analyze(query, composite = true, scopedInputs = true, prefix = Some(proven))
+          .filter(_.uniquePrefix.isDefined)
+          .map(_.order)
+      }
+      .toOption
+      .flatten
+
+  /** A window over all rows that the prefix CREATE and EXPLAIN prove takes out of `analyzed`, but that the columns
+    * CREATE records for that prefix don't take out of `refreshed`, the plan REFRESH runs (by default the definition
+    * itself). REFRESH doesn't prove the prefix again, so CREATE must refuse such a view, with the recorded columns.
+    */
+  def unrecordedWindow(
+      analyzed: LogicalPlan,
+      proven: OrdinalSuffix.Prefix,
+      refreshed: Option[LogicalPlan] = None
+  ): Option[(Window, Seq[String])] =
+    proven match {
+      case _: OrdinalSuffix.Proven =>
+        val columns = recordedColumns(analyzed, proven).getOrElse(Nil)
+        unscopedWindow(refreshed.getOrElse(analyzed), OrdinalSuffix.Recorded(columns)).map(_ -> columns)
+      case _ => None
+    }
+
+  /** Whether the output column `name` holds a literal in every row, possibly a different one in each UNION branch,
+    * such as a scope label. It can't split or move a window owner, so the refresh traces owners through the
+    * ordinal's next key instead (#405). A join keeps a label from a side it doesn't NULL-extend.
+    */
+  private[commands] def labelColumn(plan: LogicalPlan, name: String): Boolean = {
+    def literal(node: LogicalPlan, e: Expression): Boolean = e match {
+      case _: Literal                  => true
+      case a: Alias                    => literal(node, a.child)
+      case c: Cast                     => literal(node, c.child)
+      case _ if e.references.isEmpty   => e.foldable && e.deterministic && scala.util.Try(e.eval()).isSuccess
+      case _ if e.references.size != 1 => false
+      case _ if !e.references.subsetOf(node.outputSet) => false
+      case _ =>
+        node match {
+          case p: Project => literal(p.child, through(e, p.output, p.projectList))
+          case a: Aggregate =>
+            val term = through(e, a.output, a.aggregateExpressions)
+            (term.references.isEmpty || functionOf(term, a.groupingExpressions)) && literal(a.child, term)
+          case u: Union  => u.children.forall(c => literal(c, through(e, u.output, c.output)))
+          case w: Window => e.references.subsetOf(w.child.outputSet) && literal(w.child, e)
+          case j: Join =>
+            val kept = j.joinType match {
+              case Inner | Cross => Seq(j.left, j.right)
+              case RightOuter    => Seq(j.right)
+              case FullOuter     => Nil
+              case _             => Seq(j.left)
+            }
+            kept.exists(side => e.references.subsetOf(side.outputSet) && literal(side, e))
+          case _: Filter | _: SubqueryAlias | _: Sort | _: Distinct => literal(node.children.head, e)
+          case _                                                    => false
+        }
+    }
+    plan.output.find(_.name == name).exists(literal(plan, _))
+  }
+
+  /** The column the refresh traces window owners through: the grouped owner, or else the first key of the global
+    * ordinal's order that isn't a [[labelColumn]]. A dry run of the refresh must trace the same one.
+    */
+  private[commands] def leadingOwner(ordinal: Option[OrdinalSuffix], groupedOwner: Option[String]): Option[String] =
+    groupedOwner.orElse(ordinal.map(o => o.order.find(c => !labelColumn(o.unnumbered, c)).getOrElse(o.order.head)))
+
+  /** The window over all rows that the STRICT change-feed refresh of a WINDOW_PARTITION view can't scope. With a
+    * partitioned window, that refresh repairs the changed window partitions. Before it does, it takes out a
+    * ROW_NUMBER over all rows the view only outputs (OrdinalSuffix), an exact MIN, MAX, COUNT, SUM or DECIMAL AVG over
+    * all rows beside one ranking (WindowExtrema) and a ROW_NUMBER that never leaves its owners (PrivateOrdinal), and
+    * refuses any other one. A check that fails counts the window as unscoped.
+    */
+  def unscopedWindow(analyzed: LogicalPlan, prefix: OrdinalSuffix.Prefix): Option[Window] = {
+    val whole = analyzed.exists {
+      case w: Window => w.partitionSpec.isEmpty
+      case _         => false
+    }
+    if (!whole || !partitioned(analyzed)) return None
+    scala.util
+      .Try {
+        val query    = WindowActiveKeys.decorrelateLookup(InlineCTE(alwaysInline = true)(analyzed), membership = true)
+        val ordinal  = OrdinalSuffix.analyze(query, composite = true, scopedInputs = true, prefix = Some(prefix))
+        val numbered = ordinal.fold(query)(_.unnumbered)
+        def single(n: LogicalPlan): Boolean = leafSource(n).isDefined || (stableInput(n) && (n match {
+          case _: Project | _: Filter | _: SubqueryAlias => single(n.children.head)
+          case _                                         => false
+        }))
+        val root = WindowExtrema.lifts(numbered, single).fold(numbered) { global =>
+          val labels = global.windowExpressions
+            .map(a => Alias(Literal.create(null, a.dataType), a.name)(exprId = a.exprId, qualifier = a.qualifier))
+          numbered.transformDown { case n if n eq global => Project(global.child.output ++ labels, global.child) }
+        }
+        if (ordinal.isEmpty && PrivateOrdinal.analyze(root, leafSource, stableInput).isDefined) None
+        else
+          root.collectFirst {
+            case w: Window if w.partitionSpec.isEmpty => w
+          }
+      }
+      // A check that fails can't show the refresh takes the window out, so the window counts as unscoped.
+      .getOrElse(analyzed.collectFirst { case w: Window if w.partitionSpec.isEmpty => w })
+  }
+
+  // The source a leaf of an analyzed definition reads, as the refresh binds it: a table or a materialized view.
+  private def leafSource(n: LogicalPlan): Option[String] = n match {
+    case r: org.apache.spark.sql.execution.datasources.LogicalRelation =>
+      Some(r.catalogTable.fold(r.relation.toString)(_.identifier.unquotedString))
+    case r: org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation =>
+      Some(r.identifier.fold(r.table.name())(_.toString))
+    case r: org.apache.spark.sql.catalyst.catalog.HiveTableRelation => Some(r.tableMeta.identifier.unquotedString)
+    case v: View if !v.isTempView                                   => Some(v.desc.identifier.unquotedString)
+    case _                                                          => None
+  }
+
   def joinedGroup(query: LogicalPlan): Boolean = {
     val plan = InlineCTE(alwaysInline = true)(query)
     !plan.exists(n => n.isInstanceOf[Window] || n.isInstanceOf[Union]) && plan.exists {
@@ -355,10 +493,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
   private final case class Staged(rows: DataFrame, size: Long, singleWriter: Boolean)
   private final case class Slice(keys: DataFrame, current: DataFrame, writeFields: Seq[String])
+  private final case class GuardedRow(guard: Aggregate, values: AttributeMap[Expression]) {
+    def constants(terms: Terms): Terms = terms.map(_.transform { case a: Attribute => values(a) })
+  }
 
   private final class Planner(
       val spark: SparkSession,
-      query: LogicalPlan,
+      definition: LogicalPlan,
       val cut: CdfCreateSnapshots.Captured,
       before: CdfCreateSnapshots.Captured,
       feeds: Map[String, DataFrame],
@@ -372,6 +513,14 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     private val groupedInput  = refreshType == RefreshTypeCode.GroupRecompute && cut.hasLogicalInputs
     private val sources       = new java.util.IdentityHashMap[LogicalPlan, String]()
     private val reducedGroups = new java.util.IdentityHashMap[LogicalPlan, Aggregate]()
+    // A REPARTITION, COALESCE or REBALANCE hint only redistributes the rows below it, so the refresh traces and reads
+    // the plan without it. An inner join on no condition, as a restored program can spell a cross join, is one.
+    private val query = definition.transformUp {
+      case r: RepartitionOperation => r.child
+      case r: RebalancePartitions  => r.child
+      case j @ Join(_, _, Inner, condition, _) if condition.forall(_ == Literal.TrueLiteral) =>
+        j.copy(joinType = Cross, condition = None)
+    }
     private val bound =
       cut.bind(spark, query, (leaf, s) => sources.put(leaf, s.name), pinSmallInputs = true).transformUp {
         case a: Aggregate
@@ -395,11 +544,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
                 .fold(j)(q => j.copy(right = q))
             } else j
           partitionMembership(membership, on).getOrElse(membership)
-        // Keep the owner side of a grid on the left. Attribute identities and
-        // output order still match the original projection.
+        // Keep the owner side of a grid on the left, and a one-row parameter, such as the bounds of a calendar, on
+        // the right. Attribute identities and output order still match the original projection.
         case j @ Join(l, r, Inner | Cross, condition, _)
-            if condition.forall(_ == Literal.TrueLiteral) && r.exists(_.isInstanceOf[Window]) &&
-              !l.exists(_.isInstanceOf[Window]) && !changedInput(l) =>
+            if condition.forall(_ == Literal.TrueLiteral) && (r.exists(_.isInstanceOf[Window]) &&
+              !l.exists(_.isInstanceOf[Window]) && !changedInput(l) ||
+              CalendarDomain.singleton(l) && !CalendarDomain.singleton(r)) =>
           Project(j.output, j.copy(left = r, right = l, joinType = Cross, condition = None))
       }
 
@@ -740,8 +890,37 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       case _ => false
     }
 
+    // A row of constants that a filter on an aggregate over all rows lets through, such as a default member added only
+    // while COUNT(*) of the rows with its key is 0: that aggregate, and the constant each column of the row holds. The
+    // aggregate yields one row, so the member is at most one row, and its owner is always the same constant key.
+    private def guardedRow(p: Project): Option[GuardedRow] = {
+      def trace(n: LogicalPlan, columns: Terms): Option[GuardedRow] = n match {
+        case _ if sources.containsKey(n)  => None
+        case q: Project                   => trace(q.child, columns.map(through(_, q.output, q.projectList)))
+        case _: Filter | _: SubqueryAlias => trace(n.children.head, columns)
+        case a: Aggregate if a.groupingExpressions.isEmpty =>
+          val values = columns.map(through(_, a.output, a.aggregateExpressions))
+          if (values.forall(v => v.foldable && v.deterministic && safeProbe(v)))
+            Some(GuardedRow(a, AttributeMap(p.output.zip(values))))
+          else None
+        case _ => None
+      }
+      trace(p, p.output)
+    }
+
+    private lazy val memberGuards = {
+      val found = new java.util.IdentityHashMap[Aggregate, java.lang.Boolean]()
+      root.foreach {
+        case p: Project => guardedRow(p).foreach(row => found.put(row.guard, java.lang.Boolean.TRUE))
+        case _          => ()
+      }
+      found
+    }
+
     private val required  = new java.util.IdentityHashMap[LogicalPlan, AttributeSet]()
     private val firstOnly = new java.util.IdentityHashMap[Window, java.lang.Boolean]()
+    // The aggregates whose values the owner discovery in progress never reads (see lookupOwners).
+    private val discovering = new java.util.IdentityHashMap[Aggregate, java.lang.Boolean]()
 
     private def calendar(node: LogicalPlan): Boolean = node match {
       case a: SubqueryAlias => calendar(a.child)
@@ -791,9 +970,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               case _                                                                    => false
             } =>
           ()
+        case a: Aggregate if memberGuards.containsKey(a) => ()
         case g: Generate if !g.outer && g.generator.isInstanceOf[Explode] =>
           if (calendar(g)) prove(needed.subsetOf(AttributeSet(g.generatorOutput)), "Unexposed calendar boundary")
-        case g: Generate if groupedInput && !g.outer && g.generator.isInstanceOf[Stack] && !calendar(g) => ()
+        case g: Generate
+            if !g.outer && (g.generator.isInstanceOf[Stack] || g.generator.isInstanceOf[PosExplode]) &&
+              !calendar(g) =>
+          ()
         case j @ Join(_, r, Cross, None, _)
             if CalendarDomain.singleton(r) || (!changedInput(r) && !r.exists(_.isInstanceOf[Window])) =>
           required.put(j, Option(required.get(j)).getOrElse(AttributeSet.empty) ++ needed)
@@ -813,7 +996,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       }
       node.children.foreach { child =>
         val used = node match {
-          case _: Project | _: Aggregate              => node.references
+          // A projection reads only what its needed columns are computed from.
+          case p: Project =>
+            AttributeSet(p.projectList.filter(e => needed.contains(e.toAttribute)).flatMap(_.references))
+          case _: Aggregate                           => node.references
           case _: Filter | _: SubqueryAlias | _: Sort => needed ++ node.references
           case _                                      => child.outputSet
         }
@@ -942,7 +1128,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       if (sources.containsKey(node) || fixed(node)) true
       else
         node match {
-          case p: Project  => fixed(p.child) || below(p.child, through(key, p.output, p.projectList))
+          case p: Project =>
+            fixed(p.child) || guardedRow(p).nonEmpty || below(p.child, through(key, p.output, p.projectList))
           case g: Generate => below(g.child)
           case a: Aggregate =>
             val term  = through(key, a.output, a.aggregateExpressions)
@@ -1078,16 +1265,45 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     }
 
     // If a shared parameter itself moves, every owner on either side can
-    // depend on it. Enumerate their raw keys without running any windows.
-    private def allOwners(node: LogicalPlan, terms: Terms): LogicalPlan =
+    // depend on it. Enumerate their raw keys without running any windows
+    // wherever the keys come from one input. Any other owner keys are read
+    // from both images of the node, which INCREMENTAL STRICT proved deterministic.
+    private def allOwners(node: LogicalPlan, terms: Terms): LogicalPlan = {
+      def within(side: LogicalPlan) = terms.forall(_.references.subsetOf(side.outputSet))
       if (sourceRows(node, terms)) Union(Seq(true, false).map(old => project(snapshot(node, old), terms)))
       else
         node match {
-          case p: Project => allOwners(p.child, terms.map(through(_, p.output, p.projectList)))
-          case _: SubqueryAlias | _: Filter | _: Sort | _: Window => allOwners(node.children.head, terms)
-          case Join(left, _, Cross, None, _)                      => allOwners(left, terms)
-          case _ => throw new Unproven("Cannot trace a changing calendar parameter")
+          case p: Project                    => allOwners(p.child, terms.map(through(_, p.output, p.projectList)))
+          case w: Window if !within(w.child) => images(node, terms)
+          case _: SubqueryAlias | _: Filter | _: Sort | _: Distinct | _: Window => allOwners(node.children.head, terms)
+          case u: Union if !u.byName && !u.allowMissingCol =>
+            Union(u.children.map(c => allOwners(c, terms.map(through(_, u.output, c.output)))))
+          case a: Aggregate
+              if a.groupingExpressions.nonEmpty && grouped(a, terms).forall(functionOf(_, a.groupingExpressions)) =>
+            allOwners(a.child, grouped(a, terms).map(ownerTerm(a, _)))
+          case g: Generate if within(g.child) => allOwners(g.child, terms)
+          // A joined row holds a row of each side it keeps, and NULL in every column of a side it null-extends.
+          case j: Join if within(j.left) =>
+            nullExtended(allOwners(j.left, terms), j.left, terms, j.joinType == RightOuter || j.joinType == FullOuter)
+          case j: Join if within(j.right) =>
+            nullExtended(allOwners(j.right, terms), j.right, terms, j.joinType == LeftOuter || j.joinType == FullOuter)
+          case _ => images(node, terms)
         }
+    }
+
+    // The owner keys of rows that null-extend `side`, beside those of its own rows.
+    private def nullExtended(owners: LogicalPlan, side: LogicalPlan, terms: Terms, extended: Boolean): LogicalPlan =
+      if (!extended) owners
+      else {
+        val nulls = side.output.map(a => Alias(Literal.create(null, a.dataType), a.name)())
+        val bound = side.output.map(_.exprId).zip(nulls.map(_.toAttribute)).toMap
+        val keys  = terms.map(_.transform { case a: Attribute if bound.contains(a.exprId) => bound(a.exprId) })
+        Union(Seq(owners, project(Project(nulls, OneRowRelation()), keys)))
+      }
+
+    // The owner keys of both images of `node`, read whole.
+    private def images(node: LogicalPlan, terms: Terms): LogicalPlan =
+      Union(Seq(true, false).map(old => project(sharedSnapshot(node, old), terms)))
 
     // A replay supplies keys, not rows for publication. A different winner
     // can hide a tuple even if both winners lie inside the same restriction.
@@ -1378,6 +1594,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         else below(child, AttributeSet(used.flatMap(_.references))).map(Project(used, _))
       }
       node match {
+        // A guarded constant row can exist without any input row to witness it.
+        case p: Project if guardedRow(p).nonEmpty             => None
         case p: Project                                       => select(p.child, p.projectList)
         case a: Aggregate if lookups && deduplication(a)      => below(a.child, needed)
         case a: Aggregate if !lookups && sourceKey(a, needed) => select(a.child, a.aggregateExpressions)
@@ -1430,12 +1648,46 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       case _ => false
     })
 
+    // The aggregates under `node` whose values nothing reads while discovery projects `observed` from it: each
+    // projection, filter, join condition, window, generator and DISTINCT between them reads only grouping outputs. Any
+    // other operator keeps the check on the aggregates below it.
+    private def unreadAggregates(node: LogicalPlan, observed: AttributeSet): Seq[Aggregate] = {
+      def below(child: LogicalPlan, used: AttributeSet) = unreadAggregates(child, used.intersect(child.outputSet))
+      if (sources.containsKey(node)) Nil
+      else
+        node match {
+          case a: Aggregate =>
+            val values = a.aggregateExpressions.filter(_.exists(_.isInstanceOf[AggregateExpression])).map(_.toAttribute)
+            if (observed.intersect(AttributeSet(values)).nonEmpty) below(a.child, a.references)
+            else a +: below(a.child, AttributeSet(a.groupingExpressions.flatMap(_.references)))
+          case p: Project =>
+            val used = p.projectList.filter(e => observed.contains(e.toAttribute)).flatMap(_.references)
+            below(p.child, AttributeSet(used))
+          case _: SubqueryAlias | _: Sort          => below(node.children.head, observed)
+          case d: Distinct                         => below(d.child, d.child.outputSet)
+          case _: Filter | _: Window | _: Generate => below(node.children.head, observed ++ node.references)
+          case j: Join =>
+            val used = observed ++ j.references
+            below(j.left, used) ++ below(j.right, used)
+          case u: Union if !u.byName && !u.allowMissingCol =>
+            val positions = u.output.indices.filter(i => observed.contains(u.output(i)))
+            u.children.flatMap(c => below(c, AttributeSet(positions.map(c.output))))
+          case _ => Nil
+        }
+    }
+
     private def lookupOwners(node: LogicalPlan, d: Domain, terms: Terms): LogicalPlan = {
+      // Discovery only nominates owners, and the scoped read checks every value it publishes. An aggregate whose values
+      // neither the probe, the owner terms nor anything between them reads can't hide an owner by rounding.
       def exact = {
-        val input =
-          if (sourceRows(node, d.terms ++ terms)) read(node, d, old = false)
-          else replay(node, d, old = false, allowPeers = true)
-        project(input, terms)
+        val unread   = unreadAggregates(node, AttributeSet((d.terms ++ terms).flatMap(_.references)))
+        val previous = unread.map(a => a -> discovering.put(a, java.lang.Boolean.TRUE))
+        try {
+          val input =
+            if (sourceRows(node, d.terms ++ terms)) read(node, d, old = false)
+            else replay(node, d, old = false, allowPeers = true)
+          project(input, terms)
+        } finally previous.foreach { case (a, before) => if (before == null) discovering.remove(a) }
       }
       val window    = node.exists(_.isInstanceOf[Window])
       val probes    = d.terms ++ terms
@@ -1859,6 +2111,15 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       }
       else
         node match {
+          // A guarded constant row holds one owner, its constant key, so any change under it can only move that owner.
+          case p: Project if guardedRow(p).nonEmpty =>
+            if (!changedInput(p)) None
+            else {
+              val keys = guardedRow(p).get.constants(terms).zipWithIndex.map { case (e, i) =>
+                Alias(e, s"openivm_domain_$i")()
+              }
+              Some(Project(keys, OneRowRelation()))
+            }
           case p: Project => affected(p.child, terms.map(through(_, p.output, p.projectList)))
           case f: Filter
               if sourceRows(f, terms) ||
@@ -1878,6 +2139,16 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               project(keys, terms.map(through(_, g.generatorOutput, keys.output)))
             )
           case g: Generate if terms.forall(_.references.subsetOf(g.child.outputSet)) => affected(g.child, terms)
+          // Each generated row comes from one input row. Find the changed input rows by the input columns the key
+          // inherits, or else those the generator reads, replay them in both images and generate them again.
+          case g: Generate =>
+            val child     = g.child.outputSet
+            val inherited = terms.flatMap(_.references).collect { case a: Attribute if child.contains(a) => a }.distinct
+            val parts =
+              if (inherited.nonEmpty) inherited
+              else g.generator.references.toSeq.collect { case a: Attribute if child.contains(a) => a }.distinct
+            prove(parts.nonEmpty, "A generated window key requires input columns")
+            both(g.child, parts, rows => g.copy(child = rows))
           case j @ Join(left, right, Cross, None, _) if terms.forall(_.references.subsetOf(left.outputSet)) =>
             boundary(right, right.output.filter(required.get(j).contains)) match {
               case Some(keys) if !keys.maxRows.contains(0L) => Some(allOwners(left, terms))
@@ -1886,9 +2157,24 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
                   if (changedInput(right)) Some(project(LocalRelation(left.output), terms)) else None
                 }
             }
+          // A cross join pairs each row on its right with every row on its left, so any change to the left's rows, even
+          // to how many there are, reaches every owner on the right. Only an image of the columns read above the join
+          // that nets to no change reaches none.
+          case j @ Join(left, right, Cross, None, _) if terms.forall(_.references.subsetOf(right.outputSet)) =>
+            val reached = changedInput(left) &&
+              boundary(left, left.output.filter(required.get(j).contains)).forall(!_.maxRows.contains(0L))
+            if (reached) Some(allOwners(right, terms))
+            else
+              affected(right, terms).orElse {
+                if (changedInput(left)) Some(project(LocalRelation(right.output), terms)) else None
+              }
           case u: Union =>
             val arms = u.children.flatMap(c => affected(c, terms.map(through(_, u.output, c.output))))
             arms.headOption.map(first => if (arms.size == 1) first else Union(arms))
+          // A one-row parameter, such as the latest date of a table, moves as a whole. Its old and new values are the
+          // candidates, and an equality lookup takes each to the owners it selects (#410).
+          case a: Aggregate if a.groupingExpressions.isEmpty && refreshType == RefreshTypeCode.WindowPartition =>
+            if (changedInput(a)) Some(images(a, terms)) else None
           case a: Aggregate =>
             val mapped = grouped(a, terms)
             if (mapped.forall(functionOf(_, a.groupingExpressions))) affected(a.child, mapped.map(ownerTerm(a, _)))
@@ -2193,8 +2479,57 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       case _ => throw new Unproven("Cannot bound the aggregate lookup key")
     }
 
+    /** The input column that one row of each group of `a` holds wherever the group's key `term` does, so that row
+      * selects the group, or None. A NULL key needs a row that holds NULL there too: a grouped MIN or MAX is NULL only
+      * when all of its group's values are, and a MAX_BY or MIN_BY field is its winner's own. A CASE that is NULL
+      * outside one branch, or an aggregate over all rows, can be NULL with no such row.
+      */
+    private def witness(a: Aggregate, term: Expression, nonNull: Boolean): Option[Expression] =
+      scala.util.Try(candidate(term)).toOption.filter { _ =>
+        nonNull || a.groupingExpressions.nonEmpty && (term match {
+          case AggregateExpression(_: Min | _: Max, Complete, false, None, _)                   => true
+          case GetStructField(AggregateExpression(_: MaxMinBy, Complete, false, None, _), _, _) => true
+          case _                                                                                => false
+        })
+      }
+
     private def input(node: LogicalPlan, old: Boolean): LogicalPlan =
       if (old) previous(sources.get(node) -> node.output.head.exprId) else node
+
+    // The guarded constant row at the cut. Its aggregate reads all of its input, except that a conjunct under it that
+    // fixes an owner of that input to a constant, as WHERE key = '0000' does for a default member, bounds the read to
+    // that owner's rows: the only rows the conjunct keeps.
+    private def guardedRows(p: Project, old: Boolean): LogicalPlan = {
+      val guard = guardedRow(p).get.guard
+      def bounded(n: LogicalPlan): Option[LogicalPlan] = n match {
+        case a: SubqueryAlias => bounded(a.child).map(c => a.copy(child = c))
+        case f: Filter =>
+          splitConjunctivePredicates(f.condition)
+            .collectFirst {
+              case EqualTo(t, v) if fixedOwner(f.child, t, v) => t -> v
+              case EqualTo(v, t) if fixedOwner(f.child, t, v) => t -> v
+            }
+            .map { case (t, v) =>
+              val key =
+                Project(Seq(Alias(Literal.create(v.eval(), t.dataType), "openivm_domain_0")()), OneRowRelation())
+              f.copy(child = read(f.child, probe(Seq(t), key, Set(0)), old))
+            }
+        case _ => None
+      }
+      val input = bounded(guard.child)
+      profile.appendStep("window_guarded_row", s"bounded=${input.nonEmpty}", 0L)
+      val counted = input.fold(sharedSnapshot(guard, old)) { rows =>
+        guard.copy(child = stableAggregates(rows, Nil, guard.aggregateExpressions))
+      }
+      def rebuild(n: LogicalPlan): LogicalPlan =
+        if (n eq guard) counted else n.withNewChildren(Seq(rebuild(n.children.head)))
+      rebuild(p)
+    }
+
+    private def fixedOwner(input: LogicalPlan, term: Expression, value: Expression): Boolean =
+      value.foldable && value.deterministic && value.dataType == term.dataType && term.references.nonEmpty &&
+        term.references.subsetOf(input.outputSet) && safeProbe(term) && CdfNetChangeGrouping.lossless(term.dataType) &&
+        scala.util.Try(value.eval()).toOption.exists(_ != null) && owner(input, term, allowPeer = false)
 
     private def read(
         node: LogicalPlan,
@@ -2223,8 +2558,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         d.restrict(guards.foldLeft(input(node, old))((rows, guard) => Filter(guard, rows)))
       } else
         node match {
-          case p: Project                          => p.copy(child = throughChild(p.child, p.projectList, allowPeers))
-          case f: Filter if sourceRows(f, d.terms) => read(f.child, d, old, f.condition :: guards)
+          case p: Project if guardedRow(p).nonEmpty => d.restrict(guardedRows(p, old))
+          case p: Project                           => p.copy(child = throughChild(p.child, p.projectList, allowPeers))
+          case f: Filter if sourceRows(f, d.terms)  => read(f.child, d, old, f.condition :: guards)
           case f: Filter if refreshType == RefreshTypeCode.SimpleProjection && rowLocalPrefix(f) =>
             // A projected key may only be defined on rows that survive the join filter.
             // Keep the guard on the probe too, even if Catalyst pushes it below the filter.
@@ -2242,16 +2578,22 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           case g: Generate =>
             val inherited = d.terms.indices.filter(i => d.terms(i).references.subsetOf(g.child.outputSet))
             if (inherited.size == d.terms.size) g.copy(child = read(g.child, d, old))
-            else if (g.generator.isInstanceOf[Stack]) throw new Unproven("STACK must inherit the group owner")
+            else if (groupedInput && g.generator.isInstanceOf[Stack])
+              throw new Unproven("STACK must inherit the group owner")
+            // Each generated row comes from one input row: read the rows of the inherited key, then generate.
             else if (inherited.nonEmpty) d.restrict(g.copy(child = read(g.child, d.subset(inherited), old)))
             else {
               prove(!g.child.exists(_.isInstanceOf[Window]), "Generated day requires a window owner")
               d.restrict(sharedSnapshot(g, old))
             }
           case j @ Join(left, right, Cross, None, _) =>
-            val owners = d.terms.indices.filter(i => d.terms(i).references.subsetOf(left.outputSet))
+            def keys(side: LogicalPlan) = d.terms.indices.filter(i => d.terms(i).references.subsetOf(side.outputSet))
+            val onLeft                  = keys(left).nonEmpty
+            val owners                  = if (onLeft) keys(left) else keys(right)
             prove(owners.nonEmpty, "A grid requires a key on the varying side")
-            def grid(domain: Domain) = j.copy(left = read(left, domain, old), right = sharedSnapshot(right, old))
+            def grid(domain: Domain) =
+              if (onLeft) j.copy(left = read(left, domain, old), right = sharedSnapshot(right, old))
+              else j.copy(left = sharedSnapshot(left, old), right = read(right, domain, old))
             if (owners.size == d.terms.size) grid(d) else d.restrict(grid(d.subset(owners)))
           case u: Union => u.withNewChildren(u.children.map(c => throughChild(c, c.output, allowPeers)))
           case w: Window =>
@@ -2267,19 +2609,25 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             // A key over the window's own result cannot be probed below it. When the
             // domain carries every partition term, those terms alone select complete
             // partitions; otherwise probe with the key terms that exist below the window
-            // (a superset) and complete their groups. The restriction above still applies
-            // the whole key.
+            // (a superset) and complete their groups. With neither, any partition can hold
+            // a selected row, so replay them all, but only from a window-free input, since
+            // nothing here checks the ties of an inner window. The restriction above still
+            // applies the whole key.
             val byPartition = w.partitionSpec.map(p => d.terms.indexWhere(_.semanticEquals(p)))
             val below       = d.terms.indices.filter(i => d.terms(i).references.subsetOf(w.child.outputSet))
             val direct      = w.partitionSpec.nonEmpty && byPartition.forall(_ >= 0)
+            val whole       = !direct && below.isEmpty
             val scope =
-              if (local || below.size == d.terms.size || (!direct && below.isEmpty)) d
+              if (local || below.size == d.terms.size || whole) d
               else if (direct) d.subset(byPartition)
               else d.subset(below)
             val input =
               if (local) read(w.child, d, old)
               else if ((scope ne d) && direct) read(w.child, scope, old)
-              else
+              else if (whole) {
+                prove(!w.child.exists(_.isInstanceOf[Window]), "Window key crosses a computed boundary")
+                sharedSnapshot(w.child, old)
+              } else
                 zeroWindow(w, scope.terms) match {
                   case Some(zero) =>
                     val field = scope.terms.head
@@ -2288,8 +2636,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
                     completeGroups(w.child, w.partitionSpec :+ only, scope.copy(beforeRank = true), old)
                   case None => completeGroups(w.child, w.partitionSpec, scope.copy(beforeRank = true), old)
                 }
+            // With every partition replayed, the repair boundary lies above the window, where
+            // unsplit can't compare its sides: tied ROW_NUMBER peers must agree on their payload.
             def checkPeers(rows: LogicalPlan): LogicalPlan =
-              if ((d.sharedLookup && numbered) || calls.exists(positionSensitive)) {
+              if (((d.sharedLookup || whole) && numbered) || calls.exists(positionSensitive)) {
                 val payload = if (firstOnly.get(w) == java.lang.Boolean.TRUE) {
                   val fields = required.get(w) ++ AttributeSet(d.terms.flatMap(_.references))
                   w.child.output.filter(fields.contains)
@@ -2310,10 +2660,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
                 if (allowPeers) winners else checkPeers(winners)
               } else w.copy(child = checkPeers(input))
             if (local) checked else d.restrict(checked)
+          // A one-row parameter is computed from its whole input. Read it whole, as its owners were found (#410).
+          case a: Aggregate if a.groupingExpressions.isEmpty && refreshType == RefreshTypeCode.WindowPartition =>
+            d.restrict(sharedSnapshot(a, old))
           case a: Aggregate =>
             def aggregate(input: LogicalPlan): LogicalPlan = {
               val checked =
-                if (!d.sharedLookup) input
+                if (!d.sharedLookup || discovering.containsKey(a)) input
                 else stableAggregates(input, a.groupingExpressions, a.aggregateExpressions)
               a.copy(child = checked)
             }
@@ -2326,13 +2679,16 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             else {
               // Independent extrema need not occur on one row. Use one witness
               // plus group-invariant terms, then check the complete tuple above.
-              val witnesses = mapped.indices.filterNot(common.contains).map { i =>
-                prove(d.nonNull(i), "Nullable aggregate lookup")
-                i -> candidate(mapped(i))
-              }
-              val seed  = witnesses.find(_._2.references.nonEmpty).toSeq
-              val probe = d.subset(common ++ seed.map(_._1)).copy(terms = common.map(mapped) ++ seed.map(_._2))
-              val all   = completeGroups(a.child, a.groupingExpressions, probe, old)
+              // A key that no row holds (see witness) can't select its groups, so read them all.
+              val witnesses =
+                mapped.indices.filterNot(common.contains).map(i => i -> witness(a, mapped(i), d.nonNull(i)))
+              val seed = witnesses.collectFirst { case (i, Some(c)) if c.references.nonEmpty => i -> c }.toSeq
+              val all =
+                if (witnesses.exists(_._2.isEmpty) || common.isEmpty && seed.isEmpty) sharedSnapshot(a.child, old)
+                else {
+                  val probe = d.subset(common ++ seed.map(_._1)).copy(terms = common.map(mapped) ++ seed.map(_._2))
+                  completeGroups(a.child, a.groupingExpressions, probe, old)
+                }
               val checked = winnerOwners(mapped).fold(all) { case (by, owners) =>
                 val name = by.prettyName.toUpperCase(java.util.Locale.ROOT)
                 unsplit(all, d.copy(terms = owners), a.groupingExpressions, by.orderingExpr, name, extremum(by))
@@ -2537,14 +2893,21 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
     private def withoutLookup(j: Join, pair: Link, d: Domain, old: Boolean): LogicalPlan = {
       prove(exactLookup(j, pair), "Residual lookup predicate on a missing lookup row")
-      prove(!j.right.exists(_.isInstanceOf[Window]), "Cannot bound owners without a lookup row")
       def carried(node: LogicalPlan, terms: Terms): Option[LogicalPlan] =
         if (!node.exists(_.isInstanceOf[Window]))
           if (terms.forall(safeProbe)) Some(project(sharedSnapshot(node, old), terms)) else None
         else
           node match {
             case p: Project => carried(p.child, terms.map(through(_, p.output, p.projectList)))
+            // A window keeps its input's rows, and a filter or group above it only drops or merges them, so the keys
+            // below carry every key above. A key no row above holds selects no preserved row when read.
+            case w: Window if terms.forall(_.references.subsetOf(w.child.outputSet)) => carried(w.child, terms)
             case _: SubqueryAlias | _: Filter | _: Distinct | _: Sort => carried(node.children.head, terms)
+            case a: Aggregate if grouped(a, terms).forall(functionOf(_, a.groupingExpressions)) =>
+              carried(a.child, grouped(a, terms))
+            case u: Union if !u.byName && !u.allowMissingCol =>
+              val arms = u.children.map(c => carried(c, terms.map(through(_, u.output, c.output))))
+              if (arms.forall(_.isDefined)) Some(Union(arms.flatten)) else None
             case Join(l, r, jt, _, _) =>
               def from(side: LogicalPlan) =
                 if (terms.forall(_.references.subsetOf(side.outputSet))) carried(side, terms) else None
@@ -2555,8 +2918,21 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               }
             case _ => None
           }
-      val keys   = carried(j.left, pair.left).getOrElse(throw new Unproven("Cannot bound owners without a lookup row"))
-      val lookup = project(sharedSnapshot(j.right, old), pair.right)
+      // The lookup's keys, exactly. A window keeps its input's rows one for one, and a projection, DISTINCT or sort
+      // above it neither drops nor adds a key, so its input holds the same keys. Any other operator above a window,
+      // such as a filter on its result, can drop a key that its input holds.
+      def present(node: LogicalPlan, terms: Terms): Option[LogicalPlan] =
+        if (!node.exists(_.isInstanceOf[Window])) Some(project(sharedSnapshot(node, old), terms))
+        else
+          node match {
+            case p: Project => present(p.child, terms.map(through(_, p.output, p.projectList)))
+            case w: Window if terms.forall(_.references.subsetOf(w.child.outputSet)) => present(w.child, terms)
+            case _: SubqueryAlias | _: Distinct | _: Sort => present(node.children.head, terms)
+            case _                                        => None
+          }
+      val keys = carried(j.left, pair.left).getOrElse(throw new Unproven("Cannot bound owners without a lookup row"))
+      val lookup =
+        present(j.right, pair.right).getOrElse(throw new Unproven("Cannot bound owners without a lookup row"))
       val matched = pair.left.indices
         .map { i =>
           if (pair.ordinary(i)) EqualTo(keys.output(i), lookup.output(i)): Expression
@@ -3206,7 +3582,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       .withCollectedHistory(spark, aged.keysIterator.map(_.baseTable).toSet)
     val ordinal =
       if (meta.refreshType == RefreshTypeCode.WindowPartition)
-        OrdinalSuffix.analyze(query, composite = true, scopedInputs = true)
+        OrdinalSuffix.analyze(
+          query,
+          composite = true,
+          scopedInputs = true,
+          prefix = Some(recordedPrefix(meta.properties))
+        )
       else None
     val union          = meta.refreshType == RefreshTypeCode.GroupRecompute && query.exists(_.isInstanceOf[Union])
     lazy val projected = ClockedCdf.projectedSchemas(spark, query, meta.sourceTables)
@@ -3326,7 +3707,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         return
       }
       val Slice(keys, scoped, writeFields) =
-        planner.scoped(table.schema, groupedOwner.orElse(ordinal.map(_.order.head)), emptyOrdinal)
+        planner.scoped(table.schema, leadingOwner(ordinal, groupedOwner), emptyOrdinal)
       planner.lookupNet.foreach(detail => profile.appendStep(s"${kind}_lookup_net", detail, 0L))
       prove(comparableResult(stored.schema, writeFields), "Unsupported window result schema")
       val optimized =
