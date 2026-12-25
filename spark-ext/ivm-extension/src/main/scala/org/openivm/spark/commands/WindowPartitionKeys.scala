@@ -908,6 +908,15 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       case _ => false
     }
 
+    // Row-local projections, aliases and filters over a fixed relation, as a restored program spells a UNION ALL's
+    // constant member: their rows never change, so any of their columns can stand for an owner.
+    private def constantRows(node: LogicalPlan): Boolean = node match {
+      case _: Project | _: SubqueryAlias | _: Filter =>
+        node.collectLeaves().forall(fixed) && !node.isStreaming && FullSourceSnapshot.isConstant(node) &&
+        !node.exists(n => n.isInstanceOf[Window] || !n.expressions.forall(AppendOnlyProjection.rowLocal))
+      case _ => false
+    }
+
     // A row of constants that a filter on an aggregate over all rows lets through, such as a default member added only
     // while COUNT(*) of the rows with its key is 0: that aggregate, and the constant each column of the row holds. The
     // aggregate yields one row, so the member is at most one row, and its owner is always the same constant key.
@@ -1158,7 +1167,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       if (labels && key.isInstanceOf[Literal]) return true
       if (key.references.isEmpty || !key.references.subsetOf(node.outputSet)) return false
       def below(child: LogicalPlan, term: Expression = key) = owner(child, term, allowPeer, inherited, labels)
-      if (sources.containsKey(node) || fixed(node)) true
+      if (sources.containsKey(node) || fixed(node) || constantRows(node)) true
       else
         node match {
           case p: Project =>
@@ -2186,6 +2195,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           })
         }
       if (fixed(node)) None
+      // Every row under this node holds the same constant key, such as a lookup that projects a literal join key, so
+      // any change under it can only reach that one key.
+      else if (terms.nonEmpty && terms.forall(t => t.references.isEmpty && t.deterministic))
+        if (!changedInput(node)) None
+        else Some(Project(terms.zipWithIndex.map { case (e, i) => Alias(e, s"openivm_domain_$i")() }, OneRowRelation()))
       else if (sources.containsKey(node)) keyFeed(sources.get(node)).map { feed =>
         val delta = feed.queryExecution.analyzed
         val matched = node.output.map { a =>
@@ -2636,7 +2650,20 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     ): LogicalPlan = {
       def throughChild(child: LogicalPlan, expressions: Terms, widen: Boolean = false): LogicalPlan = {
         def bind(e: Expression) = through(e, node.output, expressions)
-        read(child, d.copy(terms = d.terms.map(bind)), old, guards.map(bind), widen)
+        val terms               = d.terms.map(bind)
+        // A key that is constant below this node, such as a UNION ALL arm's literal label, selects all of the child's
+        // rows or none. Read those rows whole, unless a window inside them would need its ties checked.
+        if (
+          terms.forall(t => t.references.isEmpty && t.deterministic && d.supported(t.dataType)) &&
+          !child.exists(_.isInstanceOf[Window])
+        ) {
+          val matches = terms.indices.map { i =>
+            if (d.nonNull(i)) EqualTo(terms(i), d.keys.output(i)): Expression
+            else EqualNullSafe(terms(i), d.keys.output(i)): Expression
+          }
+          val rows = guards.map(bind).foldLeft(sharedSnapshot(child, old))((rows, guard) => Filter(guard, rows))
+          Join(rows, d.keys, LeftSemi, Some(matches.reduce(And(_, _))), JoinHint.NONE)
+        } else read(child, d.copy(terms = terms), old, guards.map(bind), widen)
       }
       prove(d.terms.forall(_.references.subsetOf(node.outputSet)), "Window key crosses a computed boundary")
       if (d.keys.maxRows.contains(0L)) LocalRelation(node.output)
