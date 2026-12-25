@@ -3687,10 +3687,17 @@ private[commands] object MvCommandHelper {
     val qualNames = sources.map(_._1).distinct
     val qualSchemas: Map[String, StructType] =
       sources.map { case (qualified, _, schema) => qualified -> schema }.toMap
+    // The native compiler names each input by its table name. Inputs that share one across databases stay out of its
+    // namespace, so their definition fails to compile rather than read one of them for both (#435).
+    val shared = sources
+      .groupBy(_._2.toLowerCase(java.util.Locale.ROOT))
+      .collect { case (short, named) if named.map(_._1).distinct.size > 1 => short }
+      .toSet
+    val registered = sources.filterNot { case (_, short, _) => shared(short.toLowerCase(java.util.Locale.ROOT)) }
     val compileSchemas: Map[String, StructType] =
-      sources.map { case (qualified, short, _) => short -> qualSchemas(qualified) }.toMap
+      registered.map { case (qualified, short, _) => short -> qualSchemas(qualified) }.toMap
     val shortToQual: Map[String, String] =
-      sources.map { case (qualified, short, _) => short -> qualified }.toMap
+      registered.map { case (qualified, short, _) => short -> qualified }.toMap
     (qualNames, qualSchemas, compileSchemas, shortToQual)
   }
 
