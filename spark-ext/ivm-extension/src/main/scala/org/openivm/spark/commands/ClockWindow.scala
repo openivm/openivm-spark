@@ -2,7 +2,7 @@ package org.openivm.spark.commands
 
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import com.fasterxml.jackson.databind.node.ObjectNode
-import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.{functions, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
@@ -778,9 +778,36 @@ private[commands] object ClockWindow extends PredicateHelper {
   private def render(e: Expression): String =
     Try(e.transform { case a: AttributeReference => a.withQualifier(Nil) }.sql).getOrElse(e.toString)
 
-  /** The bytes of `input`'s current Delta snapshot. */
-  def bytes(spark: SparkSession, input: String): Option[Long] =
-    Try(DeltaTableVersion.deltaLogOption(spark, input).map(StatementSnapshots.latest(_).sizeInBytes)).toOption.flatten
+  /** The bytes of each of `inputs`' current Delta snapshot, None for one that is not a Delta table. A size Delta knows
+    * from a checksum costs nothing. The others are summed from their file lists by one Spark job for all of them, not
+    * one job per input, which on object storage reads each input's log again (#437).
+    */
+  def bytes(spark: SparkSession, inputs: Seq[String]): Map[String, Option[Long]] = {
+    val snapshots = inputs.distinct.map { input =>
+      input -> Try(DeltaTableVersion.deltaLogOption(spark, input).map(StatementSnapshots.latest)).toOption.flatten
+    }
+    val unknown = snapshots.collect { case (input, Some(s)) if s.checksumOpt.isEmpty => input -> s }
+    val summed = Try {
+      if (unknown.isEmpty) Map.empty[String, Long]
+      else
+        unknown
+          .map { case (input, s) => s.allFiles.select(functions.lit(input).as("input"), functions.col("size")) }
+          .reduce(_ union _)
+          .groupBy("input")
+          .agg(functions.sum("size"))
+          .collect()
+          .map(row => row.getString(0) -> row.getLong(1))
+          .toMap
+    }.toOption
+    snapshots.map { case (input, snapshot) =>
+      input -> snapshot.flatMap { s =>
+        s.checksumOpt
+          .map(_.tableSizeBytes)
+          .orElse(summed.map(_.getOrElse(input, 0L)))
+          .orElse(Try(s.sizeInBytes).toOption)
+      }
+    }.toMap
+  }
 
   /** The lookup limit of a view with `properties`: its [[LookupLimitProperty]] when set, else the session's. */
   def lookupLimit(spark: SparkSession, properties: Map[String, String]): Long =
@@ -851,7 +878,7 @@ private[commands] object ClockWindow extends PredicateHelper {
       case (probe, leaf) if !whole.contains(probe._1) && !detection.covered.contains(leaf) => probe
     }
     val read  = (whole ++ keyed.map(_._1)).distinct
-    val sizes = read.map(input => input -> bytes(spark, input)).toMap
+    val sizes = bytes(spark, read.toSeq)
     read.find(sizes(_).isEmpty) match {
       case Some(input) => return scala.util.Left(Refusal(Unsupported, s"$input is not a Delta table"))
       case None        => ()
@@ -932,6 +959,9 @@ private[commands] object ClockWindow extends PredicateHelper {
     val reason          = Reason
     val refreshType     = RefreshTypeCode.ClockWindowRecompute
     val refreshTypeName = RefreshTypeCode.ClockWindowRecomputeName
+    // It reads each input at the captured version, and a maintained read takes its changes itself, reading its input
+    // whole when it cannot (MaintainedReads): none needs the version a refresh starts from.
+    override val readsPriorInputs = false
 
     // Without input changes the result moves only when a clock expression folds to another value.
     override def unchanged(previous: Instant): Boolean =

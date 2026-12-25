@@ -17,7 +17,8 @@ import scala.collection.mutable
   */
 object StatementSnapshots {
   private final class Scope(var since: Long) {
-    val plans = mutable.ArrayBuffer.empty[(SparkSession, String, LogicalPlan)]
+    val plans    = mutable.ArrayBuffer.empty[(SparkSession, String, LogicalPlan)]
+    val versions = mutable.Map.empty[(String, Long), Snapshot]
   }
 
   private val scope = new ThreadLocal[Scope]
@@ -46,6 +47,17 @@ object StatementSnapshots {
     afterReadForTesting(log)
     snapshot
   }
+
+  /** `log`'s snapshot at `version`, loaded once per statement. A committed version never changes, so every step of a
+    * statement that reads it, before or after a lock, shares one snapshot and one replay of its log. Without Delta
+    * checksums each replay is a Spark job. Outside a statement every read loads the version again.
+    */
+  def at(log: DeltaLog, version: Long): Snapshot =
+    Option(scope.get).fold(log.getSnapshotAt(version)) { current =>
+      val loaded = log.unsafeVolatileSnapshot
+      if (loaded.version == version) loaded
+      else current.versions.getOrElseUpdate((log.dataPath.toString, version), log.getSnapshotAt(version))
+    }
 
   /** Called with each log [[latest]] read, after the read. Tests stage a concurrent writer there, at the point where a
     * statement has looked at a table whether or not that look listed its log.

@@ -65,6 +65,9 @@ private[commands] object ClockedCdf {
     def drivingTable: Option[String] = None
     // Only plans declaring their prior reads can relocate them past maintenance.
     def beforeImagePlans: Seq[LogicalPlan] = Nil
+    // A plan that reads each input only at the version a refresh captures needs no proof that the log rebuilds an
+    // earlier one.
+    def readsPriorInputs: Boolean = true
     def changes(input: Inputs): Option[Result]
   }
 
@@ -417,7 +420,8 @@ private[commands] object ClockedCdf {
             batch.startVersionExclusive,
             s.version,
             allowMaintenance = true,
-            read = read.get(name)
+            read = read.get(name),
+            startUnread = !plan.readsPriorInputs
           )
           batch.copy(startVersionExclusive = start)
         }
@@ -788,7 +792,9 @@ private[commands] object ClockedCdf {
     chosen.map { case (p, pushed) =>
       val signed = settings(spark, sql, analyzed, analyzed, registered.map(_.properties))
       val conf   = spark.sessionState.conf
-      val prove  = signed.lenient && registered.nonEmpty && !conf.ignoreCorruptFiles && !conf.ignoreMissingFiles
+      // A plan that reads its inputs only at the captured cut rewrites whatever rows the view holds: it proves none.
+      val prove = p.readsPriorInputs && signed.lenient && registered.nonEmpty && !conf.ignoreCorruptFiles &&
+        !conf.ignoreMissingFiles
       Program(p, now, signed.signature, if (prove) Some(analyzed) else None, pushed)
     }
   }
