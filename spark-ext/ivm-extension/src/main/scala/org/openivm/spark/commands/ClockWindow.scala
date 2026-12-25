@@ -795,7 +795,9 @@ private[commands] object ClockWindow extends PredicateHelper {
 
   /** The bytes of each of `inputs`' current Delta snapshot, None for one that is not a Delta table. A size Delta knows
     * from a checksum costs nothing. The others are summed from their file lists by one Spark job for all of them, not
-    * one job per input, which on object storage reads each input's log again (#437).
+    * one job per input, which on object storage reads each input's log again (#437). The job sums the sizes in each
+    * snapshot's state rows as Delta does, without decoding them into file actions. Each input's sum reduces in a stage
+    * of its own: a stage over every input's state would ship all of their plans to each of its tasks.
     */
   def bytes(spark: SparkSession, inputs: Seq[String]): Map[String, Option[Long]] = {
     val snapshots = inputs.distinct.map { input =>
@@ -803,16 +805,18 @@ private[commands] object ClockWindow extends PredicateHelper {
     }
     val unknown = snapshots.collect { case (input, Some(s)) if s.checksumOpt.isEmpty => input -> s }
     val summed = Try {
-      if (unknown.isEmpty) Map.empty[String, Long]
-      else
-        unknown
-          .map { case (input, s) => s.allFiles.select(functions.lit(input).as("input"), functions.col("size")) }
-          .reduce(_ union _)
-          .groupBy("input")
-          .agg(functions.sum("size"))
-          .collect()
-          .map(row => row.getString(0) -> row.getLong(1))
-          .toMap
+      val sizes = unknown.zipWithIndex.map { case ((_, s), i) =>
+        s.stateDF
+          .where(functions.col("add").isNotNull)
+          .select(functions.col("add.size"))
+          .queryExecution
+          .toRdd
+          .mapPartitions(rows => Iterator.single(i -> rows.foldLeft(0L)((sum, row) => sum + row.getLong(0))))
+          .reduceByKey(_ + _, 1)
+      }
+      val totals = new Array[Long](unknown.size)
+      if (sizes.nonEmpty) spark.sparkContext.union(sizes).collect().foreach { case (i, sum) => totals(i) += sum }
+      unknown.map(_._1).zip(totals).toMap
     }.toOption
     snapshots.map { case (input, snapshot) =>
       input -> snapshot.flatMap { s =>

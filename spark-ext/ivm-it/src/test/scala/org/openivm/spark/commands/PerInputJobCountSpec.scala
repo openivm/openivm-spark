@@ -1,6 +1,13 @@
 package org.openivm.spark.commands
 
-import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent, SparkListenerJobStart}
+import org.apache.spark.scheduler.{
+  SparkListener,
+  SparkListenerEvent,
+  SparkListenerJobStart,
+  SparkListenerStageSubmitted
+}
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionStart
 import org.openivm.spark.common.FeatureGate
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
@@ -12,7 +19,8 @@ import scala.collection.mutable
   * storage every job reads Delta logs again, so per-input overhead turns refreshes of wide views into timeouts. Each
   * case builds a clock-window view over K one-row inputs and counts the jobs of its EXPLAIN, its CREATE, a REFRESH
   * after a row lands in one input and one after two commits land in each. It writes them, with each job's engine call
-  * site, to `target/per-input-jobs.tsv`.
+  * site, to `target/per-input-jobs.tsv`. Sizing the inputs a view reads whole runs one job that reads each input's
+  * state in a stage of its own.
   */
 class PerInputJobCountSpec extends IvmParitySpecBase("per-input-jobs") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
@@ -205,6 +213,43 @@ class PerInputJobCountSpec extends IvmParitySpecBase("per-input-jobs") with CdfM
 
   it("runs a flat number of jobs per input for a union of inputs whose rows it retains") {
     flat(costs("retained", retained("WITH ('changeFeedMode'='log','skipChangeCommits'='true')"), Some(retained(""))))
+  }
+
+  it("sizes the inputs a view reads whole as Delta does, reading each input's state in a stage of its own") {
+    // Several partitions of each input's state, over files with deletion vectors.
+    MvCommandHelper.withSessionConf(
+      spark,
+      Map(
+        "spark.databricks.delta.snapshotPartitions"                        -> "4",
+        "spark.databricks.delta.properties.defaults.enableDeletionVectors" -> "true"
+      )
+    ) {
+      val tables = (0 until 4).map { i =>
+        val table = s"pij_size_t$i"
+        sql(s"CREATE TABLE $table (id BIGINT, event_time TIMESTAMP, v INT) USING DELTA")
+        (0 until 3).foreach { n =>
+          spark.sql(s"INSERT INTO $table VALUES ($n, CURRENT_TIMESTAMP(), $i), (${n + 10}, NULL, $i)")
+        }
+        spark.sql(s"DELETE FROM $table WHERE id = 10")
+        table
+      }
+      // Each input's state is one persisted RDD. A stage reading several carries all their plans to each of its tasks.
+      val stateReads = mutable.ArrayBuffer.empty[Int]
+      val stages = new SparkListener {
+        override def onStageSubmitted(e: SparkListenerStageSubmitted): Unit =
+          stateReads.synchronized(stateReads += e.stageInfo.rddInfos.count(_.storageLevel.isValid))
+      }
+      DeltaLog.clearCache()
+      spark.sparkContext.addSparkListener(stages)
+      val sized =
+        try ClockWindow.bytes(spark, tables)
+        finally {
+          org.apache.spark.OpenIvmCostCountBus.drain(spark.sparkContext)
+          spark.sparkContext.removeSparkListener(stages)
+        }
+      sized shouldBe tables.map(t => t -> Some(DeltaLog.forTable(spark, TableIdentifier(t)).update().sizeInBytes)).toMap
+      stateReads.max shouldBe 1
+    }
   }
 }
 object PerInputJobCountSpec {
