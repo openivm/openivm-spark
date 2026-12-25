@@ -5601,8 +5601,10 @@ case class CreateMaterializedViewCommand(
     // The unique key the view declares, as its output spells it. CREATE checks it on the rows it loads, and every refresh
     // on the rows it is about to publish, so the checks below may rely on it as on a key they prove.
     val declaredKey =
-      MvColumnContract.uniqueKey(spark, properties, analyzed.output.map(a => a.name -> a.dataType))
-    val tieMemo = new UniqueKeys.Memo(declaredKey)
+      MvColumnContract.uniqueKey(spark, properties, analyzed.output.map(a => a.name -> a.dataType), publicOutputs)
+    // The key as the view's readers name its columns, which CREATE records for every refresh.
+    val publicKey = declaredKey.map(publicOutputs.publicName)
+    val tieMemo   = new UniqueKeys.Memo(declaredKey)
     val nondeterminism =
       if (refreshPolicy != RefreshPolicy.IncrementalStrict || !Incrementalization.checksDeterminism) Nil
       else
@@ -6264,7 +6266,7 @@ case class CreateMaterializedViewCommand(
           .get(DeltaSourcePolicy.Property)
           .map(_ => MvMetadata.DefinitionIdentityKey -> DeltaInputs.definition(watermarkProps)) ++
         publicOutputs.properties ++ distinctPresenceProps ++ MvMetadata.refreshPolicyProperties(refreshPolicy) ++
-        readColumnProps ++ tieProps ++ ordinalProps ++ MvColumnContract.verifiedProperties(declaredKey) ++
+        readColumnProps ++ tieProps ++ ordinalProps ++ MvColumnContract.verifiedProperties(publicKey) ++
         clockWindow.toSeq.flatMap(ClockWindow.state(spark, _)) ++
         staticSettings.map(_ => FullSourceSnapshot.StaticIgnoresBinaryStyleKey -> staticIgnoresBinaryStyle.toString) +
         (MvMetadata.CreateRefreshIdKey -> profile.refreshId) + RecomputeDiff.InternalNames ++ logInputProps
@@ -6791,7 +6793,7 @@ case class CreateMaterializedViewCommand(
             spark,
             sqlIdent(name),
             dataLocation,
-            declaredKey,
+            publicKey,
             publicOutputs,
             "so CREATE created nothing"
           )(_ => ())

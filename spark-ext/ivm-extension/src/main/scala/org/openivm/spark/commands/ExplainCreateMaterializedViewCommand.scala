@@ -91,8 +91,12 @@ case class ExplainCreateMaterializedViewCommand(
         if (incremental) Nil
         else Incrementalization.fullRecompute(classification.reason, result.analyzed, result.sourceTables)
       // A unique key the view declares counts as CREATE counts it: CREATE and every refresh check it on the rows.
-      val declaredKey =
-        MvColumnContract.uniqueKey(spark, properties, result.analyzed.output.map(a => a.name -> a.dataType))
+      val declaredKey = MvColumnContract.uniqueKey(
+        spark,
+        properties,
+        result.analyzed.output.map(a => a.name -> a.dataType),
+        result.publicOutputs
+      )
       val tieMemo  = new UniqueKeys.Memo(declaredKey)
       val windowed = classification.refreshType == RefreshTypeCode.ClockWindowRecompute
       val determinism = Incrementalization
@@ -206,13 +210,14 @@ case class ExplainCreateMaterializedViewCommand(
         upstreamSnapshotTrigger = classification.upstreamSnapshotTrigger
       )
 
-      // Register the empty schema-only stand-in so downstream dry compiles resolve.
+      // Register the empty schema-only stand-in so downstream dry compiles resolve. It has the public schema, so the
+      // declared key goes by the names readers see.
       DryRunMvRegistry.register(
         spark,
         name,
         result.outputSchema,
         Try(TieOrder.outputKeys(spark, result.analyzed, memo = tieMemo)).getOrElse(Seq.empty) ++
-          Seq(declaredKey).filter(_.nonEmpty)
+          Seq(declaredKey.map(result.publicOutputs.publicName)).filter(_.nonEmpty)
       )
 
       // How INCREMENTAL and INCREMENTAL STRICT maintain a view that reads the clock; the verdict above is the default
