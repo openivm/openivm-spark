@@ -536,9 +536,10 @@ object FeatureGate {
   val AllowNonDeterministicKey: String = "spark.openivm.create.allowNonDeterministic"
 
   /** Let `EXPLAIN CREATE MATERIALIZED VIEW` and `SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW` register an empty
-    * table under the view's name, so a later dry run in the session can read a view that was only explained.
-    * Default OFF: a dry run then leaves no catalog object or file behind. Turn it on only in a throwaway session,
-    * such as an offline check of a whole DAG. Read from the session conf.
+    * stand-in for the view they compile, so a later dry run can read a view that was only explained, as a dbt DAG
+    * checked in dependency order does. A stand-in is an empty Delta table at a scratch path of the driver, outside
+    * every database, and only a dry run resolves the view's name to it, while the catalog has nothing by that name.
+    * A dry run never creates or drops anything in the catalog either way. Default OFF. Read from the session conf.
     */
   val ExplainStandInsKey: String = "spark.openivm.explain.standIns"
 

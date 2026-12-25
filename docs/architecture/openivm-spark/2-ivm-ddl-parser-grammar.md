@@ -712,9 +712,11 @@ AS SELECT region, sum(amount) AS sum_amount FROM sales GROUP BY region
 
 Result: `ShowMaterializedViewRefreshSqlCommand`. **No MV is created.** It emits a
 single `refresh_sql STRING` column containing the incrementally-rewritten,
-Spark-executable refresh program (multi-statement, `;`-separated). Both dry-run
-verbs register the MV's empty schema-only output in the session so downstream
-statements in the same dbt DAG resolve it (cold-DAG resolution).
+Spark-executable refresh program (multi-statement, `;`-separated). With
+`spark.openivm.explain.standIns=true`, both dry-run verbs register the MV's
+empty schema-only output as a stand-in outside every database, which later
+dry runs in the same dbt DAG resolve the view's name to (cold-DAG resolution).
+Neither verb creates or drops anything in the catalog.
 
 ______________________________________________________________________
 

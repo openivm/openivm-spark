@@ -5031,7 +5031,7 @@ case class CreateMaterializedViewCommand(
         None
     }
     // A stand-in that EXPLAIN registered under this name gives way to the view itself.
-    if (replaced.isEmpty) DryRunMvRegistry.dropStandIn(spark, name)
+    if (replaced.isEmpty) DryRunMvRegistry.forget(spark, name)
 
     // Analyze once and reuse the resolved relation nodes for source discovery,
     // query-shape extraction, and full source schemas.

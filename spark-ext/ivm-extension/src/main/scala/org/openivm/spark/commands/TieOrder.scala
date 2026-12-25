@@ -624,12 +624,7 @@ private[commands] final class UniqueKeys(
         relation.catalogTable
           .flatMap(table =>
             upstream(table.identifier, relation.output)
-              .orElse(
-                stub(
-                  memo.properties.getOrElseUpdate(table.identifier, DryRunMvRegistry.properties(spark, table)),
-                  relation.output
-                )
-              )
+              .orElse(stub(table.properties, relation.output))
           )
           .fold[LogicalPlan](relation)(withKeys(relation, _))
       case relation: DataSourceV2Relation =>
@@ -1013,14 +1008,12 @@ private[commands] object UniqueKeys {
   /** Tags the aggregate that only marks a proven key of its input (see `withKeys`). */
   val Marker: TreeNodeTag[Unit] = TreeNodeTag[Unit]("openivm.uniqueKeys.marker")
 
-  /** What one check reads once and reuses: each upstream view's keys by name, with the depth they were read at, and
-    * table properties. One CREATE or EXPLAIN shares one memo between its checks. `declared` is the unique key the
-    * view being checked declares (see [[MvColumnContract.UniqueKeyProperty]]), by output name, which its CREATE and
-    * every refresh verify.
+  /** What one check reads once and reuses: each upstream view's keys by name, with the depth they were read at. One
+    * CREATE or EXPLAIN shares one memo between its checks. `declared` is the unique key the view being checked
+    * declares (see [[MvColumnContract.UniqueKeyProperty]]), by output name, which its CREATE and every refresh verify.
     */
   final class Memo(val declared: Seq[String] = Nil) {
-    val upstream   = mutable.HashMap.empty[TableIdentifier, (Int, Option[Seq[Seq[String]]])]
-    val properties = mutable.HashMap.empty[TableIdentifier, Map[String, String]]
+    val upstream = mutable.HashMap.empty[TableIdentifier, (Int, Option[Seq[Seq[String]]])]
   }
 
   /** Types whose values are equal only when their bytes are, so a constant's value is the only equal one. */

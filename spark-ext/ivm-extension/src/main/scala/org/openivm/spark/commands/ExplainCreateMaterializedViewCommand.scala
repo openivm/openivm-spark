@@ -49,7 +49,8 @@ case class ExplainCreateMaterializedViewCommand(
     AttributeReference("plan", StringType, nullable = false)()
   )
 
-  override def run(spark: SparkSession): Seq[Row] = StatementSnapshots(statement(spark))
+  // Only a dry run reads the stand-ins of views that were only explained.
+  override def run(spark: SparkSession): Seq[Row] = StatementSnapshots(DryRunMvRegistry.dryRun(statement(spark)))
 
   private def statement(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Materialized view")
