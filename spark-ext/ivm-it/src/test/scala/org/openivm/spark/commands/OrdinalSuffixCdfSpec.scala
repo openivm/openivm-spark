@@ -163,4 +163,49 @@ class OrdinalSuffixCdfSpec extends IvmParitySpecBase("ordinal-suffix") with CdfM
       check(change)
     }
   }
+
+  it("stores the BIGINT of a ranking key ordered by several keys and a STRUCT(*) tiebreaker") {
+    sql(
+      "CREATE TABLE rankcast_alerts (snapshot_date_key INT, vmss_name STRING, severity_key INT, hits INT) USING DELTA"
+    )
+    sql(
+      """INSERT INTO rankcast_alerts VALUES (20260101,'vm-a',2,5),(20260101,'vm-a',2,3),(20260101,'vm-b',1,4),
+        |(20260102,'vm-a',3,1),(20260103,'vm-c',1,7)""".stripMargin
+    )
+    val key =
+      "CAST(ROW_NUMBER() OVER (ORDER BY a.snapshot_date_key, a.vmss_name, a.severity_key, STRUCT(*)) AS BIGINT)"
+    val columns = "a.snapshot_date_key, a.vmss_name, a.severity_key, a.hits"
+    val rows    = s"SELECT $key AS alert_key, $columns FROM rankcast_alerts a"
+    val grouped =
+      s"""WITH a AS (SELECT snapshot_date_key, vmss_name, severity_key, SUM(hits) AS hits FROM rankcast_alerts
+         |GROUP BY snapshot_date_key, vmss_name, severity_key) SELECT $key AS alert_key, $columns FROM a""".stripMargin
+    val views = Seq(
+      ("rankcast_alerts_s", "INCREMENTAL STRICT", rows),
+      ("rankcast_grouped_s", "INCREMENTAL STRICT", grouped),
+      ("rankcast_alerts_a", "AUTO", rows)
+    )
+    views.foreach { case (view, policy, query) =>
+      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY $policy AS $query")
+    }
+    def check(step: String): Unit = {
+      withClue(s"after $step: ") {
+        views.map { case (view, _, query) =>
+          val stored = spark.read.format("delta").load(mvDataLocation(view)).schema("alert_key").dataType
+          (view, spark.sql(query).schema("alert_key").dataType, spark.table(view).schema("alert_key").dataType, stored)
+        } shouldBe views.map { case (view, _, _) => (view, LongType, LongType, LongType) }
+      }
+      views.foreach { case (view, _, query) => assertMvCorrect(view, query) }
+    }
+    check("CREATE")
+    // Rows that tie on the three keys take their order from STRUCT(*).
+    Seq(
+      "INSERT INTO rankcast_alerts VALUES (20251231,'vm-z',1,2),(20260102,'vm-a',3,9)",
+      "UPDATE rankcast_alerts SET snapshot_date_key=20251230 WHERE vmss_name='vm-c'",
+      "DELETE FROM rankcast_alerts WHERE vmss_name='vm-b'"
+    ).foreach { change =>
+      sql(change)
+      views.foreach { case (view, _, _) => refreshMv(view) }
+      check(change)
+    }
+  }
 }
