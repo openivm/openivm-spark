@@ -108,9 +108,7 @@ abstract class GroupRecomputeSetMembershipScenarios(name: String) extends IvmPar
     s"SELECT g.region, g.n, t.classification FROM (SELECT s.region, COUNT(*) AS n FROM ${prefix}_sub s " +
       s"WHERE $predicate GROUP BY s.region) g LEFT JOIN ${prefix}_tpid t ON g.n = t.tp_id"
 
-  protected def reportedShapeIgnored: Boolean = false
-
-  private def reportedShape(): Unit = {
+  it("maintains the reported shape: an IN over a three-way UNION in a CTE below grouped joins") {
     val p = "grsm_issue"
     check(
       p,
@@ -132,9 +130,6 @@ abstract class GroupRecomputeSetMembershipScenarios(name: String) extends IvmPar
          |FROM subs s LEFT JOIN ${p}_tpid p ON s.tp_id = CAST(p.tp_id AS STRING)""".stripMargin
     )
   }
-
-  private val reported = "maintains the reported shape: an IN over a three-way UNION in a CTE below grouped joins"
-  if (reportedShapeIgnored) ignore(reported)(reportedShape()) else it(reported)(reportedShape())
 
   it("maintains a NOT IN over a UNION ALL, through a NULL key") {
     val p = "grsm_notin"
@@ -204,7 +199,4 @@ abstract class GroupRecomputeSetMembershipScenarios(name: String) extends IvmPar
 
 class GroupRecomputeSetMembershipSpec extends GroupRecomputeSetMembershipScenarios("grsm") with InterceptMode
 
-class GroupRecomputeSetMembershipCdfSpec extends GroupRecomputeSetMembershipScenarios("grsm") with CdfMode {
-  // TODO(#408): the CDF refresh's scoped-key proof refuses the IN subquery below the outer joins under STRICT.
-  override protected def reportedShapeIgnored: Boolean = true
-}
+class GroupRecomputeSetMembershipCdfSpec extends GroupRecomputeSetMembershipScenarios("grsm") with CdfMode
