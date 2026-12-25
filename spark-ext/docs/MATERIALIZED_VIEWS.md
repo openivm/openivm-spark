@@ -1941,11 +1941,23 @@ every input is bounded:
   `BETWEEN ... AND current_timestamp()`. Month arithmetic with a constant count
   (`ADD_MONTHS`, `- INTERVAL 1 MONTH`) qualifies: a day past the target month's
   end clamps to its last day, so a later clock never gives an earlier start.
+  The same bound beside `row IS NULL`, such as
+  `valid_to IS NULL OR valid_to >= CAST(DATE_SUB(current_date(), 7) AS TIMESTAMP)`,
+  also qualifies and keeps the rows without a value, such as intervals that have
+  not ended; it moves below neither the null-extended side of an outer join nor
+  a window ordered by that column. So does an OR of such bounds on different
+  columns, such as `event_date >= DATE_SUB(current_date(), 27) OR seen_at >=
+  CAST(DATE_SUB(current_date(), 27) AS TIMESTAMP)`, which admits a row when
+  either column is recent; the bound of each branch may sit beside other
+  conditions, such as an upper end.
   Clock values of a one-row CTE joined to
   the input count too. The bound reaches each scan through projections, filters,
   UNION ALL branches, joins, GROUP BY keys, window partition keys, windows whose
   frame starts at the current row of an ascending first key (such as `LEAD`), and
-  inequality join conditions (`i.t >= L AND i.t <= d.deleted_at` bounds `d`).
+  inequality join conditions (`i.t >= L AND i.t <= d.deleted_at` bounds `d`),
+  also through a function of the bounded side that never decreases, such as a
+  lookback: `e.t >= CAST(d.day AS TIMESTAMP) - INTERVAL 28 DAYS` bounds `e` by
+  the window of `d.day`, 28 days earlier.
 - **As a lookup**: an input that no window bounds, such as a dimension or a
   small state view, is read whole. `CREATE` refuses one whose current Delta
   snapshot is larger than `spark.openivm.clockWindow.maxLookupBytes` (default
