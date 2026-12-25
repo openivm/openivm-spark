@@ -162,9 +162,10 @@ derived with other DECIMAL arithmetic at Spark's column types (#353, #375,
 `SET REFRESH POLICY FULL` followed by an incremental policy, a same-SQL
 `CREATE OR REPLACE`, or `DROP` and `CREATE` compiles the view with this
 build. A Delta subscription rebuilds such rows under `AUTO` and refuses them
-otherwise, as rows it cannot prove. `SET REFRESH POLICY AUTO` keeps a
-subscription under `AUTO`, which it cannot leave, while `DROP` and `CREATE`
-keeps its policy.
+otherwise, as rows it cannot prove. After `SET REFRESH POLICY AUTO` and that
+rebuild, `SET REFRESH POLICY` restores its earlier policy (see
+[Policy switches of a subscription](#policy-switches-of-a-subscription)), and
+`DROP` and `CREATE` keeps its policy.
 
 Delta can skip unreadable files when the session enables
 `spark.sql.files.ignoreCorruptFiles` or `spark.sql.files.ignoreMissingFiles`,
@@ -860,8 +861,9 @@ cases, or unreadable captured snapshots fail with an actionable view, input
 and version-range error without advancing target rows or source cursors.
 Under a policy other than `AUTO`, the error also names
 `ALTER MATERIALIZED VIEW ... SET REFRESH POLICY AUTO`, so the next refresh
-can attempt that recovery once. A subscription accepts that switch from
-`INCREMENTAL` and `INCREMENTAL STRICT`, and no other policy change.
+can attempt that recovery once. A subscription returns to its earlier policy
+after that refresh (see
+[Policy switches of a subscription](#policy-switches-of-a-subscription)).
 
 For a `cdf` input, an accepted interval older than the input's
 `delta.deletedFileRetentionDuration` stays incremental if its required
@@ -1095,9 +1097,10 @@ refresh publishes the rebuild without writing again; if it stops before, the
 next refresh rebuilds again. `INCREMENTAL STRICT` and `INCREMENTAL` refuse with
 `state_lag` before advancing any cursor or target row. The error names the first
 unproven version and the recovery: `ALTER MATERIALIZED VIEW ... SET REFRESH
-POLICY AUTO`, the only policy change a subscription accepts, or `DROP
-MATERIALIZED VIEW` and `CREATE` when a rebuild cannot reproduce the
-subscription, for example with `skipChangeCommits=true`. While the change feed
+POLICY AUTO`, whose next refresh rebuilds the view and after which `SET REFRESH
+POLICY` restores the earlier policy, or `DROP MATERIALIZED VIEW` and `CREATE`
+when a rebuild cannot reproduce the subscription, for example with
+`skipChangeCommits=true`. While the change feed
 of the view's own table is disabled, refresh refuses under every policy because
 consumers read that feed. Enable it again; the next refresh treats the disabled
 range as `state_lag`. A change of the table's columns, such as `ALTER TABLE ...
@@ -1105,6 +1108,36 @@ ADD COLUMNS`, is refused under every policy with `target_contract_changed`,
 because a rebuild writes only the subscription's columns. The error names a
 `RESTORE TABLE` back to the recorded version, which keeps the subscription,
 where that recovers it, and `DROP MATERIALIZED VIEW` and `CREATE`.
+
+### Policy switches of a subscription
+
+A Delta subscription accepts `ALTER MATERIALIZED VIEW ... SET REFRESH POLICY`
+with `AUTO`, `INCREMENTAL` and `INCREMENTAL STRICT`. The switch writes nothing:
+under each of them a refresh reads the same changes of the same inputs and
+proves its inputs and its own table, and only `AUTO` rebuilds the view when that
+proof fails. So a switch to `AUTO` is always accepted, and a switch to
+`INCREMENTAL` or `INCREMENTAL STRICT` needs the view's own Delta table to hold
+the rows its last refresh recorded. After a `state_lag` refusal, set `AUTO`,
+refresh once so it rebuilds the view, then set the earlier policy again.
+`INCREMENTAL STRICT` also refuses a definition it refuses at CREATE, such as one
+whose rows depend on how ties are broken.
+
+A subscription refuses the following with `MATERIALIZED_VIEW_SUBSCRIPTION_CHANGE_REFUSED`,
+which names the remedy, and keeps its policy, rows and cursors. The refusal
+reports `outcome=subscription_change_rejected` with the reason in parentheses.
+
+- `SET REFRESH POLICY FULL` (`policy_full`), which recomputes a view from its
+  inputs' snapshots without reading their changes. Keep its policy, use `AUTO`,
+  or `DROP` the view and `CREATE` it with `REFRESH POLICY FULL` and no `WITH`
+  options.
+- `SET REFRESH POLICY INCREMENTAL` or `INCREMENTAL STRICT` while its own table
+  holds history its last refresh did not record (`state_lag` or
+  `target_history_unavailable`).
+- `ADVANCE SOURCE VERSIONS` (`source_version_advance`): a subscription pins no
+  `VERSION AS OF` snapshot, and its cursors advance only through `REFRESH`.
+- Any refresh or `ALTER` while its recorded state differs from the witness of
+  its last completed refresh (`unpublished_refresh`), which `DROP` and `CREATE`
+  recover.
 
 ### Opt-in STRICT correctness repair
 

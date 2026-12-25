@@ -2,7 +2,7 @@ package org.openivm.spark.commands
 
 import java.io.File
 
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{AnalysisException, SparkSession}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.openivm.spark.common.{
@@ -129,24 +129,42 @@ class DeltaInputTargetContinuitySpec extends IvmParitySpecBase("delta-input-targ
     }
   }
 
-  private def refusedUntilAuto(view: Lookup, cause: String): Unit = {
+  private def policyOf(view: Lookup): RefreshPolicy =
+    MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view.mv)).get.refreshPolicy
+
+  /** `view`, under `policy`, refuses until SET REFRESH POLICY AUTO lets a refresh rebuild it, then returns to `policy`
+    * and stays incremental.
+    */
+  private def refusedUntilAuto(view: Lookup, cause: String, policy: String): Unit = {
     view.change(1)
     val before = view.progress()
     val error  = intercept[IllegalStateException](view.refresh())
     error.getMessage should include("state_lag")
     error.getMessage should include(cause)
     error.getMessage should include(s"ALTER MATERIALIZED VIEW ${view.mv} SET REFRESH POLICY AUTO")
+    error.getMessage should include(s"SET REFRESH POLICY $policy after that refresh restores its policy")
     view.progress() shouldBe before
-    val full = intercept[IllegalArgumentException](sql(s"ALTER MATERIALIZED VIEW ${view.mv} SET REFRESH POLICY FULL"))
+    val full = intercept[AnalysisException](sql(s"ALTER MATERIALIZED VIEW ${view.mv} SET REFRESH POLICY FULL"))
+    full.getMessage should include(RefreshPolicyTransition.SubscriptionErrorClass)
     full.getMessage should include("SET REFRESH POLICY AUTO")
     view.progress() shouldBe before
     sql(s"ALTER MATERIALIZED VIEW ${view.mv} SET REFRESH POLICY AUTO")
-    MvCatalog
-      .lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view.mv))
-      .get
-      .refreshPolicy shouldBe RefreshPolicy.Auto
+    policyOf(view) shouldBe RefreshPolicy.Auto
+    view.progress() shouldBe before
+    // Its rows aren't proven until a refresh under AUTO rebuilds them, so it can't return to its policy yet.
+    val back = intercept[AnalysisException](sql(s"ALTER MATERIALIZED VIEW ${view.mv} SET REFRESH POLICY $policy"))
+    Seq(RefreshPolicyTransition.SubscriptionErrorClass, "state_lag", "REFRESH MATERIALIZED VIEW").foreach { text =>
+      back.getMessage should include(text)
+    }
+    policyOf(view) shouldBe RefreshPolicy.Auto
     view.progress() shouldBe before
     view.rebuildsThenStaysIncremental(2)
+    sql(s"ALTER MATERIALIZED VIEW ${view.mv} SET REFRESH POLICY $policy")
+    policyOf(view) shouldBe RefreshPolicy.fromSql(policy)
+    view.change(4)
+    view.refresh()._1 shouldBe "incremental_executed"
+    view.correct()
+    view.consistent()
   }
 
   // Interrupt planning the Delta write, leaving the prepared rebuild without a target commit.
@@ -170,10 +188,10 @@ class DeltaInputTargetContinuitySpec extends IvmParitySpecBase("delta-input-targ
     }
   }
 
-  it("refuses a STRICT view after a RESTORE of its own table until SET REFRESH POLICY AUTO rebuilds it") {
+  it("refuses a STRICT view after a RESTORE of its own table until SET REFRESH POLICY AUTO rebuilds it, then returns") {
     val view = new Lookup("restore_strict", "REFRESH POLICY INCREMENTAL STRICT")
     view.restorePrevious()
-    refusedUntilAuto(view, "RESTORE")
+    refusedUntilAuto(view, "RESTORE", "INCREMENTAL STRICT")
   }
 
   it("rebuilds AUTO views once after the change feed of their own table was turned off and on") {
@@ -184,11 +202,10 @@ class DeltaInputTargetContinuitySpec extends IvmParitySpecBase("delta-input-targ
   }
 
   it("refuses STRICT and INCREMENTAL views after a change feed toggle until SET REFRESH POLICY AUTO rebuilds them") {
-    Seq("strict" -> "REFRESH POLICY INCREMENTAL STRICT", "incremental" -> "REFRESH POLICY INCREMENTAL").foreach {
-      case (label, policy) =>
-        val view = new Lookup(s"toggle_$label", policy)
-        view.toggleChangeFeed()
-        refusedUntilAuto(view, "delta.enableChangeDataFeed")
+    Seq("strict" -> "INCREMENTAL STRICT", "incremental" -> "INCREMENTAL").foreach { case (label, policy) =>
+      val view = new Lookup(s"toggle_$label", s"REFRESH POLICY $policy")
+      view.toggleChangeFeed()
+      refusedUntilAuto(view, "delta.enableChangeDataFeed", policy)
     }
   }
 
