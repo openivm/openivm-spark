@@ -1726,7 +1726,8 @@ compares a column the lookup computes, such as `lower(k)`
 ([#443](https://github.com/openivm/openivm-spark/issues/443)). A refresh
 recomputes such a view when its lookup changed, with reason
 `deduplicated_lookup_count` or `computed_lookup_null_test`, and refreshes it
-incrementally when only its other inputs changed. CREATE, `ALTER ... SET REFRESH
+incrementally when only its other inputs changed. `ADVANCE SOURCE VERSIONS`
+refuses such a change to a pinned lookup instead of recomputing. CREATE, `ALTER ... SET REFRESH
 POLICY` and `EXPLAIN` refuse it under `INCREMENTAL STRICT`, which would refuse
 each such recompute. In CDF mode, a count over joins of materialized views that
 compare their columns as they are stays incremental, since the refresh
@@ -2411,7 +2412,10 @@ sources. It never resolves "latest": each supplied Delta version is validated,
 the old/new snapshot delta is applied through the existing incremental program,
 and the query pins, pin telemetry, source watermarks, and MV version are
 published together only after the data apply succeeds. Repeating the same map is
-a no-op. Before advancing a pin, refresh any changed unpinned CDF inputs.
+a no-op. A change to a pinned lookup that a refresh would recompute
+(`deduplicated_lookup_count`, `computed_lookup_null_test` or
+`grouped_lookup_null_test`) refuses the advance and leaves the view as it was;
+drop the view and create it at the new versions. Before advancing a pin, refresh any changed unpinned CDF inputs.
 Their paths, table IDs and versions must still match the consumed cut, even
 when a replacement table has the same version as its predecessor.
 For views with both pinned and live CDF inputs, a refresh that proves no

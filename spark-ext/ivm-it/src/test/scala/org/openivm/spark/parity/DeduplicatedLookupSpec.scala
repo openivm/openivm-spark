@@ -6,8 +6,9 @@ import org.openivm.spark.common.{MvCatalog, RefreshTypeCode}
 import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParityMode}
 
 /** Views over joins to deduplicated lookups whose changes the compiled program applies wrongly (#444, #443):
-  * INCREMENTAL STRICT refuses them at EXPLAIN, CREATE and ALTER, AUTO recomputes them after their lookup changes, and
-  * the shapes a refresh maintains exactly stay incremental.
+  * INCREMENTAL STRICT refuses them at EXPLAIN, CREATE and ALTER, AUTO recomputes them after their lookup changes,
+  * ADVANCE SOURCE VERSIONS refuses a change to their pinned lookup, and the shapes a refresh maintains exactly stay
+  * incremental.
   */
 abstract class DeduplicatedLookupScenarios extends SemiAntiStrictScenarios("deduplicated-lookup") {
   self: IvmParityMode =>
@@ -185,6 +186,50 @@ abstract class DeduplicatedLookupScenarios extends SemiAntiStrictScenarios("dedu
         recomputes = (view, change) => auto(view) && change.contains(b)
       )
     }
+  }
+
+  it("refuses ADVANCE SOURCE VERSIONS that changes a pinned lookup a refresh would recompute") {
+    val (a, b)                       = tables("dlk_pinned")
+    def version(table: String): Long = sql(s"DESCRIBE HISTORY $table").selectExpr("max(version)").head().getLong(0)
+    val (a0, b0)                     = (version(a), version(b))
+    val grouped = (v: Long) =>
+      s"SELECT x.* FROM $a x LEFT JOIN (SELECT DISTINCT k AS s0, k2 AS s1 FROM $b VERSION AS OF $v) s " +
+        "ON x.k = s.s0 AND x.k2 = s.s1 WHERE s.s0 IS NULL"
+    val computed = (v: Long) =>
+      s"SELECT x.* FROM $a x LEFT JOIN (SELECT DISTINCT CAST(k2 AS STRING) AS s0 FROM $b VERSION AS OF $v) s " +
+        "ON x.v = s.s0 WHERE s.s0 IS NULL"
+    val counted = (v: Long) =>
+      s"SELECT DISTINCT x.k FROM $a x JOIN (SELECT DISTINCT k2 AS s0 FROM $b VERSION AS OF $v) s ON x.k2 = s.s0"
+    val views = Seq(
+      ("dlk_pinned_count", "AUTO", "deduplicated_lookup_count", counted),
+      ("dlk_pinned_grouped", "AUTO", "grouped_lookup_null_test", grouped),
+      ("dlk_pinned_grouped_strict", "INCREMENTAL STRICT", "grouped_lookup_null_test", grouped)
+    ) ++ (if (modeLabel == "cdf") Nil else Seq(("dlk_pinned_computed", "AUTO", "computed_lookup_null_test", computed)))
+    val factsAt = (v: Long) =>
+      s"SELECT DISTINCT x.k FROM $a VERSION AS OF $v x JOIN (SELECT DISTINCT k2 AS s0 FROM $b VERSION AS OF $b0) s " +
+        "ON x.k2 = s.s0"
+    views.foreach { case (view, policy, _, query) => create(view, query(b0), policy) }
+    create("dlk_pinned_facts", factsAt(a0), "AUTO")
+    Seq(s"DELETE FROM $b WHERE k = 'x'", s"DELETE FROM $b WHERE k2 = 9", s"INSERT INTO $b VALUES ('a', 1, 6)")
+      .foreach(sql)
+    val b1 = version(b)
+    views.foreach { case (view, policy, reason, query) =>
+      withClue(s"$view: ") {
+        val error = intercept[IllegalStateException](
+          sql(s"ALTER MATERIALIZED VIEW $view ADVANCE SOURCE VERSIONS ($b = $b1)")
+        )
+        error.getMessage should include("Cannot advance source versions")
+        error.getMessage should include(reason)
+        assertMvCorrect(view, query(b0))
+        sql(s"DROP MATERIALIZED VIEW $view")
+        create(view, query(b1), policy)
+        assertMvCorrect(view, query(b1))
+      }
+    }
+    Seq(s"DELETE FROM $a WHERE k = 'b'", s"INSERT INTO $a VALUES ('f', 8, 't')").foreach(sql)
+    val a1 = version(a)
+    sql(s"ALTER MATERIALIZED VIEW dlk_pinned_facts ADVANCE SOURCE VERSIONS ($a = $a1, $b = $b0)")
+    assertMvCorrect("dlk_pinned_facts", factsAt(a1))
   }
 }
 
