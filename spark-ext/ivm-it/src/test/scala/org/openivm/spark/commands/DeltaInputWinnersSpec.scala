@@ -91,7 +91,10 @@ class DeltaInputWinnersSpec extends IvmParitySpecBase("delta-input-winners") wit
           if (text.contains("partial_max_by(")) inputs ++= p.children.flatMap(producer)
           else outputs ++= output(p)
         }
-        if (p.nodeName.endsWith("Join") && text.contains("leftouter")) joins ++= output(p)
+        // A keyed replace that keeps deletion vectors joins too: its MERGE, and Delta's lookup of the
+        // touched files. Count the view's own joins.
+        val merge = text.contains("openivm_replace_") || text.contains("[filepath#")
+        if (p.nodeName.endsWith("Join") && text.contains("leftouter") && !merge) joins ++= output(p)
         if (p.nodeName == "Generate" && text.contains("stack(")) stacks ++= p.children.flatMap(producer)
         p.children.foreach(visit)
       }
