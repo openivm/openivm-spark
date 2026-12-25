@@ -946,8 +946,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
     private val required  = new java.util.IdentityHashMap[LogicalPlan, AttributeSet]()
     private val firstOnly = new java.util.IdentityHashMap[Window, java.lang.Boolean]()
-    // The aggregates whose values the owner discovery in progress never reads (see lookupOwners).
-    private val discovering = new java.util.IdentityHashMap[Aggregate, java.lang.Boolean]()
+    // The aggregate values each owner discovery in progress reads (see lookupOwners). An aggregate that isn't listed
+    // is checked whole.
+    private val discovering = new java.util.IdentityHashMap[Aggregate, AttributeSet]()
 
     private def calendar(node: LogicalPlan): Boolean = node match {
       case a: SubqueryAlias => calendar(a.child)
@@ -1743,18 +1744,21 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       case _ => false
     })
 
-    // The aggregates under `node` whose values nothing reads while discovery projects `observed` from it: each
-    // projection, filter, join condition, window, generator and DISTINCT between them reads only grouping outputs. Any
-    // other operator keeps the check on the aggregates below it.
-    private def unreadAggregates(node: LogicalPlan, observed: AttributeSet): Seq[Aggregate] = {
-      def below(child: LogicalPlan, used: AttributeSet) = unreadAggregates(child, used.intersect(child.outputSet))
+    // The aggregates under `node` that discovery projecting `observed` from it reaches, each with the outputs whose values
+    // it reads: each projection, filter, join condition, window, generator and DISTINCT between them passes on only what
+    // it reads, and an aggregate reads its grouping inputs and the inputs of its read values. Any other operator keeps
+    // every check on the aggregates below it.
+    private def readAggregates(node: LogicalPlan, observed: AttributeSet): Seq[(Aggregate, AttributeSet)] = {
+      def below(child: LogicalPlan, used: AttributeSet) = readAggregates(child, used.intersect(child.outputSet))
       if (sources.containsKey(node)) Nil
       else
         node match {
           case a: Aggregate =>
-            val values = a.aggregateExpressions.filter(_.exists(_.isInstanceOf[AggregateExpression])).map(_.toAttribute)
-            if (observed.intersect(AttributeSet(values)).nonEmpty) below(a.child, a.references)
-            else a +: below(a.child, AttributeSet(a.groupingExpressions.flatMap(_.references)))
+            val values =
+              a.aggregateExpressions.filter(_.exists(_.isInstanceOf[AggregateExpression])).map(_.toAttribute)
+            val read   = observed.intersect(AttributeSet(values))
+            val inputs = a.groupingExpressions ++ a.aggregateExpressions.filter(e => read.contains(e.toAttribute))
+            (a -> read) +: below(a.child, AttributeSet(inputs.flatMap(_.references)))
           case p: Project =>
             val used = p.projectList.filter(e => observed.contains(e.toAttribute)).flatMap(_.references)
             below(p.child, AttributeSet(used))
@@ -1772,17 +1776,28 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     }
 
     private def lookupOwners(node: LogicalPlan, d: Domain, terms: Terms): LogicalPlan = {
-      // Discovery only nominates owners, and the scoped read checks every value it publishes. An aggregate whose values
-      // neither the probe, the owner terms nor anything between them reads can't hide an owner by rounding.
+      // Discovery only nominates owners, and the scoped read checks every value it publishes. An aggregate value that
+      // neither the probe, the owner terms nor anything between them reads can't hide an owner by rounding, so only the
+      // values discovery reads are checked, together with those an enclosing discovery reads.
       def exact = {
-        val unread   = unreadAggregates(node, AttributeSet((d.terms ++ terms).flatMap(_.references)))
-        val previous = unread.map(a => a -> discovering.put(a, java.lang.Boolean.TRUE))
+        val reached = new java.util.IdentityHashMap[Aggregate, AttributeSet]()
+        val order   = mutable.ArrayBuffer.empty[Aggregate]
+        readAggregates(node, AttributeSet((d.terms ++ terms).flatMap(_.references))).foreach { case (a, values) =>
+          if (!reached.containsKey(a)) order += a
+          reached.put(a, Option(reached.get(a)).fold(values)(_ ++ values))
+        }
+        val previous = order.toList.map { a =>
+          a -> discovering.put(a, Option(discovering.get(a)).fold(reached.get(a))(_ ++ reached.get(a)))
+        }
         try {
           val input =
             if (sourceRows(node, d.terms ++ terms)) read(node, d, old = false)
             else replay(node, d, old = false, allowPeers = true)
           project(input, terms)
-        } finally previous.foreach { case (a, before) => if (before == null) discovering.remove(a) }
+        } finally
+          previous.foreach { case (a, before) =>
+            if (before == null) discovering.remove(a) else discovering.put(a, before)
+          }
       }
       val window    = node.exists(_.isInstanceOf[Window])
       val probes    = d.terms ++ terms
@@ -2801,8 +2816,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           case a: Aggregate =>
             def aggregate(input: LogicalPlan): LogicalPlan = {
               val checked =
-                if (!d.sharedLookup || discovering.containsKey(a)) input
-                else stableAggregates(input, a.groupingExpressions, a.aggregateExpressions)
+                if (!d.sharedLookup) input
+                else {
+                  val read   = Option(discovering.get(a))
+                  val values = a.aggregateExpressions.filter(e => read.forall(_.contains(e.toAttribute)))
+                  stableAggregates(input, a.groupingExpressions, values)
+                }
               a.copy(child = checked)
             }
             val mapped = grouped(a, d.terms)
