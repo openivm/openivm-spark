@@ -41,7 +41,7 @@ class SparkSessionAccessSpec extends AnyFunSpec with Matchers with BeforeAndAfte
     it("preserves inherited opaque V1 database without revalidating its public name") {
       val session = spark.newSession()
       val encoded =
-        "chimcobldhq2akqh9gg58pbcclmmat3if4g2c829dpq6ar3cd5jmarj3ckg2q825ah620b908hinc81d41mm8sjic5k6qobe4lkmssr9ctk78sqve9gne9b4c9ng"
+        "chimcobldhq2agrfdpq6usrf419m2r35ecg2c82dc5p6mpbkd5n6e81d4126ath05kg62rj1dhsn6t15cdnmst3fednlur31ddimgrrlediiap32ds"
       val field = classOf[SessionCatalog].getDeclaredField("currentDb")
       field.setAccessible(true)
       field.set(session.sessionState.catalog, encoded)
