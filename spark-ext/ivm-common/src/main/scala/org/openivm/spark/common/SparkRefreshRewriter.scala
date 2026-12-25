@@ -3991,22 +3991,54 @@ object SparkRefreshRewriter {
         case None =>
           currentMap
             .get(short.toLowerCase(java.util.Locale.ROOT))
-            .map { relation =>
-              // The running-window fallback correlates its EXISTS with the unaliased source name.
-              val where = skipWhitespace(sql, end)
-              if (isKeywordAt(sql, where, "WHERE") && isKeywordAt(sql, skipWhitespace(sql, where + 5), "EXISTS"))
-                s"$relation AS `$short`"
-              else relation
-            }
+            .map(keepSourceName(sql, end, short, _))
             .getOrElse {
               qualifiedMap.get(short) match {
-                case Some(qual) => qual.split("\\.").map(p => s"`$p`").mkString(".")
-                case _          => s"`$short`"
+                case Some(qual) =>
+                  val parts    = qual.split("\\.")
+                  val relation = parts.map(p => s"`$p`").mkString(".")
+                  if (parts.last.equalsIgnoreCase(short)) relation else keepSourceName(sql, end, short, relation)
+                case _ => s"`$short`"
               }
             }
       }
     }
   }
+
+  /** A source read through a relation of another name keeps the name the program qualifies its columns by, so
+    * `FROM s WHERE s.k = 1` reads a collected snapshot as `FROM openivm_source_snapshot_s AS s` (#409). A reference
+    * that already has an alias keeps it.
+    */
+  private def keepSourceName(sql: String, end: Int, short: String, relation: String): String = {
+    val next = skipWhitespace(sql, end)
+    val unaliased = next >= sql.length || ",);".indexOf(sql.charAt(next)) >= 0 ||
+      RelationEnds(sql.substring(next, scanBareToken(sql, next)).toUpperCase(java.util.Locale.ROOT))
+    if (unaliased) s"$relation AS `$short`" else relation
+  }
+
+  // Words that can directly follow a relation without an alias. A reference followed by anything else is left as is.
+  private val RelationEnds = Set(
+    "WHERE",
+    "GROUP",
+    "ORDER",
+    "HAVING",
+    "LIMIT",
+    "OFFSET",
+    "WINDOW",
+    "UNION",
+    "EXCEPT",
+    "INTERSECT",
+    "MINUS",
+    "JOIN",
+    "INNER",
+    "LEFT",
+    "RIGHT",
+    "FULL",
+    "CROSS",
+    "NATURAL",
+    "ON",
+    "USING"
+  )
 
   /** Case-insensitive lookup of the snapshot pin registered for a short source
     * name, or `None` when the source is not pinned.
@@ -6633,9 +6665,9 @@ object SparkRefreshRewriter {
           val short    = normalizeSqlIdentifier(relation).split("\\.").lastOption.getOrElse(relation)
           var aliasAt  = skipWhitespace(block, refEnd)
           if (isKeywordAt(block, aliasAt, "AS")) aliasAt = skipWhitespace(block, aliasAt + "AS".length)
-          val aliasEnd = scanBareToken(block, aliasAt)
+          val aliasEnd = aliasTokenEnd(block, aliasAt)
           val alias =
-            if (aliasEnd > aliasAt) block.substring(aliasAt, aliasEnd)
+            if (aliasEnd > aliasAt) block.substring(aliasAt, aliasEnd).stripPrefix("`").stripSuffix("`")
             else short
           if (!sqlClauseKeywords.contains(alias.toUpperCase)) refs += SqlRelationRef(relation, alias)
         }
@@ -6699,7 +6731,7 @@ object SparkRefreshRewriter {
           val short    = relation.split("\\.").lastOption.getOrElse(relation)
           var aliasAt  = skipWhitespace(block, refEnd)
           if (isKeywordAt(block, aliasAt, "AS")) aliasAt = skipWhitespace(block, aliasAt + "AS".length)
-          val aliasEnd = scanBareToken(block, aliasAt)
+          val aliasEnd = aliasTokenEnd(block, aliasAt)
           val alias =
             if (aliasEnd > aliasAt) block.substring(aliasAt, aliasEnd)
             else short
@@ -6712,6 +6744,10 @@ object SparkRefreshRewriter {
     }
     aliases.toVector.distinct.sortBy(_.toLowerCase)
   }
+
+  // A quoted alias, such as the one a collected snapshot keeps its source name by, is one token like a bare one.
+  private def aliasTokenEnd(block: String, at: Int): Int =
+    if (at < block.length && block.charAt(at) == '`') skipDelimited(block, at, '`') else scanBareToken(block, at)
 
   private def scanBareToken(text: String, start: Int): Int = {
     var i = start

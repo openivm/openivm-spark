@@ -241,8 +241,8 @@ class ProjectionSnapshotCascadeSpec extends ProjectionSnapshotCascadeScenarios w
   private def signedStage(child: String) = {
     val meta   = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(child)).get
     val stages = StagingCatalog.collectFor(spark, child, meta.sourceTables, meta.sourceWatermarks)
-    stages.map(_.opType) shouldBe Seq(StagingDelta.OpTypes.MvViewDelta)
-    spark.read.format("delta").load(stages.head.stagingPath)
+    stages.map(_.opType).distinct shouldBe Seq(StagingDelta.OpTypes.MvViewDelta)
+    stages.map(s => spark.read.format("delta").load(s.stagingPath)).reduce(_ unionByName _)
   }
 
   Seq(false, true).foreach { pinned =>
@@ -306,13 +306,10 @@ class ProjectionSnapshotCascadeSpec extends ProjectionSnapshotCascadeScenarios w
       sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
 
       def splitInsert(first: String, late: String): Unit = {
-        val before = mvDataVersion(view)
         sql(first)
-        val failure = intercept[RuntimeException] {
-          CommandConcurrencyInjection.withAfterRefreshCollect(sql(late).collect())(refreshMv(view))
-        }
-        failure.getMessage should include("Staged lookup cut changed after collection")
-        mvDataVersion(view) shouldBe before
+        val cut = DeltaTableVersion.requireLatest(spark, tags)
+        CommandConcurrencyInjection.withAfterRefreshCollect(sql(late).collect())(refreshMv(view))
+        assertMvCorrect(view, body.replace(s"JOIN $tags t", s"JOIN $tags VERSION AS OF $cut t"))
       }
 
       def insertTag(tag: String): String = s"INSERT INTO $tags VALUES (10,'$tag',map('unused',1))"

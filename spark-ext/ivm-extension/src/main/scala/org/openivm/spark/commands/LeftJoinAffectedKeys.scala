@@ -59,6 +59,28 @@ private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Loggi
       case _                               => false
     }
 
+  /** Whether a filter tests a deduplicated or grouped lookup that an outer join compares on more than one column. The
+    * compiled program applies that filter before it finds the keys a change to the lookup affects, so it misses the
+    * rows the change moves (#392).
+    */
+  def groupedLookupTest(analyzed: LogicalPlan): Boolean =
+    InlineCTE(alwaysInline = true)(analyzed).exists {
+      case Filter(condition, child) =>
+        child.exists {
+          case join @ Join(preserved, lookup, LeftOuter, _, _)  => grouped(join, preserved, lookup, condition)
+          case join @ Join(lookup, preserved, RightOuter, _, _) => grouped(join, preserved, lookup, condition)
+          case _                                                => false
+        }
+      case _ => false
+    }
+
+  private def grouped(join: Join, preserved: LogicalPlan, lookup: LogicalPlan, test: Expression): Boolean =
+    lookup.exists(node => node.isInstanceOf[Aggregate] || node.isInstanceOf[Distinct]) &&
+      test.references.exists(lookup.outputSet.contains) &&
+      UnionRepairKeys.equalities(join, lookup, _ => true).count { case (key, _, _) =>
+        key.references.nonEmpty && key.references.subsetOf(preserved.outputSet)
+      } > 1
+
   /** A left-deep chain of lookups independent of one another can change only
     * when the preserved row changes or a signed lookup row joins it.
     */
