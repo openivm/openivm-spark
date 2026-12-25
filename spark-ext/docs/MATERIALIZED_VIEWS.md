@@ -1292,6 +1292,20 @@ column by its column-mapping ID and reads a column added later as `NULL`, as
 Delta reads it in rows written before it existed. A range it cannot read that
 way stops the refresh with the error above, naming the view and the input.
 
+Type widening (`delta.enableTypeWidening`) changes a column's type in place, by
+`ALTER TABLE ... ALTER COLUMN ... TYPE` or by a `MERGE` or an append that
+evolves the schema, whether or not the input maps its columns. Delta's change
+feed reader refuses a range across it, so refresh reads that range the same
+way, each part with its own schema, also across the commit that enables type
+widening: a view that does not read the widened column stays incremental. A
+view that reads it fails with `INCOMPATIBLE_VIEW_SCHEMA_CHANGE` under every
+policy before it writes, keeps its rows, and names
+`REFRESH MATERIALIZED VIEW <name> FULL`. That rebuilds it in place from its
+sources' current columns with the types its definition gives now, keeps its
+policy and the views that read it, and records the new types; later refreshes
+are incremental again. `ALTER ... SET REFRESH POLICY FULL` rebuilds it the same
+way, and a view under `REFRESH POLICY FULL` on its next refresh (#476).
+
 Turning an input's change feed off leaves no new contract to adopt, only
 commits without change data. While the change feed of a `cdf` input is off,
 refresh refuses under every policy and names the input and the `ALTER TABLE
@@ -1405,7 +1419,9 @@ version in the pending range, such as a column-mapped column dropped and added
 again with the same name and type, two columns that swap names, or a column
 renamed away and back; the change feed cannot be applied across such versions.
 Columns the view does not read never take part in this check, and a changed type
-still fails with `INCOMPATIBLE_VIEW_SCHEMA_CHANGE`. Delta's change feed reader can
+still fails with `INCOMPATIBLE_VIEW_SCHEMA_CHANGE`, which
+`REFRESH MATERIALIZED VIEW <name> FULL` repairs in place (see type widening
+above). Delta's change feed reader can
 still refuse a range in which a column the view does not read was renamed or
 dropped after other pending changes; that refresh fails with Delta's
 `DELTA_CHANGE_DATA_FEED_INCOMPATIBLE_*` error.

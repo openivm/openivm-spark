@@ -89,6 +89,12 @@ private[spark] object CdfCreateSnapshots {
       tracked: Boolean
   )
 
+  /** A snapshot of `source` that lacks a column the plan reads, or types it otherwise than the cut captured, as after
+    * that column was retyped, renamed or dropped since the snapshot.
+    */
+  final class SchemaChanged(val source: String)
+      extends IllegalArgumentException(s"CREATE source '$source' schema changed while capturing its snapshot")
+
   final class Captured private[CdfCreateSnapshots] (
       val sources: Seq[Source],
       locked: Map[String, CdfChangePropagation.ResolvedSource],
@@ -231,10 +237,7 @@ private[spark] object CdfCreateSnapshots {
           case Some(relation) => MvProjectionSource.projection(relation.queryExecution.analyzed)
           case None           => MvProjectionSource.projectionView(spark, source.name)
         }
-        require(
-          !schemaChanged || projection.isDefined,
-          s"CREATE source '${source.name}' schema changed while capturing its snapshot"
-        )
+        if (schemaChanged && projection.isEmpty) throw new SchemaChanged(source.name)
         source.name -> MvProjectionSource.project(
           raw,
           source.schema,
