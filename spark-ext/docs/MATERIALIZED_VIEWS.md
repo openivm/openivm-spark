@@ -734,15 +734,18 @@ CREATE MATERIALIZED VIEW dim_owner
 ```
 
 The value is a JSON array of the view's output columns, in the format of
-`openivm.contract.notNullColumns`. CREATE checks the key on the rows it
-loads, and every refresh, under every policy, on the rows it is about to
-publish. NULLs compare equal. A refresh that starts from rows a check last
-proved unique counts only the keys of the rows it wrote: an earlier row can
-repeat a key only with one of those. Those are the rows of the version of the
-view's table that the check recorded, or of a later version that only
-maintenance such as `OPTIMIZE`, or a `RESTORE` back to those rows, follows. It
-reads the rows that hold those keys, which Delta's file statistics usually
-narrow to a few files, so its cost follows the change rather than the view.
+`openivm.contract.notNullColumns`, by the names the definition gives them: a
+key such as `'["k-id"]'` on ``k AS `k-id` `` names the column the backing
+table stores under a generated name (see **Output names** below). CREATE
+checks the key on the rows it loads, and every refresh, under every policy, on
+the rows it is about to publish. NULLs compare equal. A refresh that starts
+from rows a check last proved unique counts only the keys of the rows it
+wrote: an earlier row can repeat a key only with one of those. Those are the
+rows of the version of the view's table that the check recorded, or of a later
+version that only maintenance such as `OPTIMIZE`, or a `RESTORE` back to those
+rows, follows. It reads the rows that hold those keys, which Delta's file
+statistics usually narrow to a few files, so its cost follows the change
+rather than the view.
 Any other refresh, such as the first one after CREATE, checks every row with
 one aggregate, as does one that rewrote more than a quarter of the table. The
 refresh profile records which it ran as the step `unique_key_check`, with
