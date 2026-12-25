@@ -52,8 +52,11 @@ current version. If that refresh recorded no evidence, VERIFY returns
 | `reason` | STRING | why the view failed or could not be verified; NULL on `PASS` |
 | `message` | STRING | an explanation, and the tie count of a `tie_aware` `PASS` |
 
-`schema_equal`, `missing_rows`, `extra_rows` and `tie_handling` are NULL when
-VERIFY did not compare rows.
+`schema_equal` is set once VERIFY compared the query's and the view's schemas,
+and NULL when it stopped before. `missing_rows`, `extra_rows` and
+`tie_handling` are set only when it compared rows, so they are NULL on
+`SCHEMA_MISMATCH` and on every `UNAVAILABLE` reason except
+`TIE_DEPENDENT_SHAPE_UNSUPPORTED`.
 
 ## How VERIFY compares
 
@@ -64,7 +67,10 @@ VERIFY did not compare rows.
    recorded statement clock.
 2. It reads the view at the Delta version that refresh committed, through the
    public filter or limit recorded with it.
-3. It counts both `EXCEPT ALL` directions in one aggregation that reads each
+3. It compares the two schemas. Different schemas fail with `SCHEMA_MISMATCH`
+   without comparing rows, and a column that cannot be grouped, such as a
+   `MAP`, makes the view `UNAVAILABLE`.
+4. It counts both `EXCEPT ALL` directions in one aggregation that reads each
    side once. NULLs compare equal.
 
 `PASS` needs `schema_equal` and both counts at 0.
@@ -128,7 +134,7 @@ depend on how other orderings break ties.
 | `SESSION_DEPENDENT_QUERY` | `UNAVAILABLE` | the query reads a session value, such as `CURRENT_DATABASE()`, that evidence does not record |
 | `SETTINGS_CHANGED` | `UNAVAILABLE` | the session's Spark version or SQL settings differ from the refresh's |
 | `SESSION_TIME_ZONE_MISMATCH` | `UNAVAILABLE` | set `spark.sql.session.timeZone` to the value in `message` |
-| `UNCOMPARABLE_COLUMN_TYPE` | `UNAVAILABLE` | a column, such as a `MAP`, that cannot be grouped |
+| `UNCOMPARABLE_COLUMN_TYPE` | `UNAVAILABLE` | the schemas match, but a column, such as a `MAP`, cannot be grouped |
 | `TIE_DEPENDENT_SHAPE_UNSUPPORTED` | `UNAVAILABLE` | see [Tied rows](#tied-rows) |
 | `REPLAY_REFUSED` | `UNAVAILABLE` | the replay refused for another reason; see `message` |
 

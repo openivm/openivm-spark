@@ -39,6 +39,17 @@ class VerifyMaterializedViewCdfSpec extends VerifyMaterializedViewSpecBase("veri
     copied
   }
 
+  /** Retypes `column` of the view's public schema to BIGINT, as a later change to its public view would. */
+  private def retypePublic(mv: String, column: String): Unit = {
+    val desc = spark.sessionState.catalog.getTableMetadata(spark.sessionState.sqlParser.parseTableIdentifier(mv))
+    val text = desc.viewText.getOrElse(fail(s"$mv has no public view"))
+    val columns = desc.schema.fieldNames.map { name =>
+      if (name.equalsIgnoreCase(column)) s"CAST(`$name` AS BIGINT) AS `$name`" else s"`$name`"
+    }
+    sql(s"ALTER VIEW $mv AS SELECT ${columns.mkString(", ")} FROM ($text) AS public_rows")
+    ()
+  }
+
   it("passes CREATE and an incremental refresh at the source versions each recorded") {
     sql("CREATE TABLE vmv_src (k INT, v BIGINT) USING DELTA")
     sql("INSERT INTO vmv_src VALUES (1, 10), (2, 20)")
@@ -104,6 +115,27 @@ class VerifyMaterializedViewCdfSpec extends VerifyMaterializedViewSpecBase("veri
         outcome(refused) shouldBe (("UNAVAILABLE", "CLOCK_NOT_REPLAYABLE"))
         counts(refused) shouldBe ((null, null, null, null))
         refused.getAs[String]("message") should include("Cannot bind the recorded clock")
+      }
+    }
+  }
+
+  it("reports schema_equal once it compared the schemas, and counts only once it compared rows") {
+    sql("CREATE TABLE vmv_shape_src (k INT, v INT) USING DELTA")
+    sql("INSERT INTO vmv_shape_src VALUES (1, 10), (2, 20)")
+    sql("CREATE MATERIALIZED VIEW vmv_shape REFRESH POLICY FULL AS SELECT k, v FROM vmv_shape_src WHERE v > 0")
+    sql("CREATE MATERIALIZED VIEW vmv_map REFRESH POLICY FULL AS SELECT k, map('v', v) AS m FROM vmv_shape_src")
+    counts(verify("vmv_shape")) shouldBe ((true, 0L, 0L, "exact"))
+    val uncomparable = verify("vmv_map")
+    outcome(uncomparable) shouldBe (("UNAVAILABLE", "UNCOMPARABLE_COLUMN_TYPE"))
+    counts(uncomparable) shouldBe ((true, null, null, null))
+
+    // A public schema that no longer matches the query fails before any column is checked for grouping.
+    Seq("vmv_shape" -> "v", "vmv_map" -> "k").foreach { case (mv, column) =>
+      withClue(s"$mv: ") {
+        retypePublic(mv, column)
+        val mismatch = verify(mv)
+        outcome(mismatch) shouldBe (("FAIL", "SCHEMA_MISMATCH"))
+        counts(mismatch) shouldBe ((false, null, null, null))
       }
     }
   }

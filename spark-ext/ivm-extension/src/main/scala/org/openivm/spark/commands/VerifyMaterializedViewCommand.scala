@@ -319,15 +319,15 @@ private[commands] object VerifyMaterializedView {
         (expected.schema.fields ++ committed.schema.fields).find(field =>
           !RowOrdering.isOrderable(field.dataType)
         ) match {
+          case _ if !schemaEqual =>
+            compared.failed(
+              SchemaMismatch,
+              s"The query returns ${expected.schema.catalogString} but the view holds ${committed.schema.catalogString}"
+            )
           case Some(field) =>
             compared.refused(
               UncomparableColumnType,
               s"Column ${field.name} has type ${field.dataType.sql}, which a multiset comparison cannot group"
-            )
-          case None if !schemaEqual =>
-            compared.failed(
-              SchemaMismatch,
-              s"The query returns ${expected.schema.catalogString} but the view holds ${committed.schema.catalogString}"
             )
           case None =>
             try {
