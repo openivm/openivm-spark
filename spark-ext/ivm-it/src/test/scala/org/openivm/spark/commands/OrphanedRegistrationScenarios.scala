@@ -15,7 +15,8 @@ import org.openivm.spark.parity.base.{IvmParityMode, IvmParitySpecBase}
   * registration (#377). Every statement that would act on that view, or refresh a view that reads it, refuses typed
   * before it changes anything and names DROP MATERIALIZED VIEW, which releases the registration, also once the
   * storage went with them (#433). A bare-name CREATE does not register such a view a second time, but still registers
-  * past a bare row that another database holds.
+  * past a bare row that another database holds. A view that reads a bare-name view of another database refreshes
+  * until DDL outside OpenIVM drops that view.
   */
 abstract class OrphanedRegistrationScenarios extends IvmParitySpecBase("orphaned-registration") {
   self: IvmParityMode =>
@@ -188,6 +189,29 @@ abstract class OrphanedRegistrationScenarios extends IvmParitySpecBase("orphaned
     MvCatalog.lookupStored(spark, TableIdentifier("orl", Some("default"))) should not be empty
     assertMvCorrect("orl_db.orl", body("orl_db.orl_src"))
     assertMvCorrect("default.orl", body("orl_db.orl_src"))
+  }
+
+  it("refreshes a view that reads a bare-name view of another database, until that view is dropped outside OpenIVM") {
+    sql("CREATE DATABASE orh_db")
+    try {
+      sql("USE orh_db")
+      source("orh_src")
+      sql(s"CREATE MATERIALIZED VIEW ${definition("orh", "orh_src")}")
+    } finally sql("USE default")
+    sql(s"CREATE MATERIALIZED VIEW orh_dn AS ${reads("orh_db.orh")}")
+    sql("INSERT INTO orh_db.orh_src VALUES (5, 'd', 40)")
+    refreshMv("orh_db.orh")
+    // The reader's dependency names the view without a database, and the current one holds neither of its relations.
+    refreshMv("orh_dn")
+    exact("orh_db.orh", "orh_db.orh_src", "orh_dn")
+    sql("DROP VIEW orh_db.orh")
+    sql("DROP TABLE orh_db.orh__ivm_data")
+    refuses("REFRESH MATERIALIZED VIEW orh_dn", "orh")
+    refuses("REFRESH MATERIALIZED VIEW orh", "orh")
+    sql("DROP MATERIALIZED VIEW orh")
+    spark.catalog.tableExists("orh_dn") shouldBe false
+    rows("orh") shouldBe empty
+    rows("orh_dn") shouldBe empty
   }
 
   // CDF mode proves the reader's edge from its recorded CREATE snapshot; intercept mode needs its dependency map.
