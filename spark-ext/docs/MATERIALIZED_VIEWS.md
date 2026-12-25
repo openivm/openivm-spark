@@ -2363,8 +2363,8 @@ it, and views already created with it keep refreshing.
 ## Reloads that change nothing
 
 A refresh whose inputs only deleted rows and appended them again, as an
-in-place seed reload does, checks whether those change rows cancel on the
-columns each view reads. When they do, the view's rows can't change: the
+in-place seed reload does, checks whether those change rows cancel exactly,
+row for row. When they do, the view's rows can't change: the
 refresh commits nothing, reports `cdf_net_zero_skip`, and advances its input
 cursors, so the next refresh reports `no_pending_deltas`. That holds for
 inputs read through their change data feed and for those read from their
