@@ -205,4 +205,45 @@ class StrictGlobalRankDefaultMemberCdfSpec extends IvmParitySpecBase("strict-glo
       "DELETE FROM sgv_hist WHERE pc_sku = 'Rowan 9'"
     )
   }
+
+  it("ranks a constant member first through a key that the data branch's filter folds to one value") {
+    sql("CREATE TABLE sgk_hist (vendor_id BIGINT, vendor_name STRING, snap DATE) USING DELTA")
+    sql("""INSERT INTO sgk_hist VALUES (7,'Gamma',DATE'2026-12-01'),(7,'Gamma2',DATE'2026-12-02'),
+          |(3,'Alpha',DATE'2026-12-01'),(-5,'Neg',DATE'2026-12-01')""".stripMargin)
+    def dim(filter: String): String =
+      s"""WITH latest AS (
+         | SELECT vendor_id, vendor_name,
+         |  ROW_NUMBER() OVER (PARTITION BY vendor_id ORDER BY snap DESC, vendor_name, STRUCT(*)) AS rn
+         | FROM sgk_hist $filter
+         |), vendors AS (
+         | SELECT vendor_id, vendor_name FROM latest WHERE rn = 1
+         | UNION ALL
+         | SELECT CAST(-1 AS BIGINT) AS vendor_id, 'Unknown' AS vendor_name
+         |)
+         |SELECT CAST(ROW_NUMBER() OVER (ORDER BY CASE WHEN vendor_id = -1 THEN 0 ELSE 1 END, vendor_id, STRUCT(*))
+         | AS INT) AS vendor_key, vendor_id, vendor_name
+         |FROM vendors SORT BY vendor_key""".stripMargin
+    // WHERE vendor_id > 0 rejects vendor_id = -1, so the CASE is 1 on every data row and 0 only on the member.
+    val folded = dim("WHERE vendor_id > 0")
+    sql(s"CREATE MATERIALIZED VIEW sgk_dim $strict AS $folded")
+    Seq(
+      "INSERT INTO sgk_hist VALUES (1,'First',DATE'2026-12-03')",
+      "INSERT INTO sgk_hist VALUES (3,'Alpha2',DATE'2026-12-04')",
+      "DELETE FROM sgk_hist WHERE vendor_id = 7",
+      "INSERT INTO sgk_hist VALUES (-1,'Shadow',DATE'2026-12-05')"
+    ).foreach { change =>
+      withClue(s"$change: ") {
+        sql(change)
+        val start = mvDataVersion("sgk_dim")
+        val row   = sql(s"REFRESH MATERIALIZED VIEW sgk_dim EXPECT QUERY HASH '$hash' IF EXISTS").head()
+        row.getAs[String]("outcome") shouldBe "incremental_executed"
+        row.getAs[String]("reason") shouldBe "window_partition_keys"
+        assertMvCorrect("sgk_dim", folded)
+        cdfExact("sgk_dim", start)
+      }
+    }
+    // Without the filter, a data row can hold the member's id and tie its key, so CREATE still refuses.
+    val error = intercept[AnalysisException](sql(s"CREATE MATERIALIZED VIEW sgk_open $strict AS ${dim("")}"))
+    error.getMessage should include("OPERATOR_NOT_INCREMENTALIZABLE: row_number() over all rows sits in a view")
+  }
 }

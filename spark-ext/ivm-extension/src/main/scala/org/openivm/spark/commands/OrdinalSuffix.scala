@@ -237,7 +237,8 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
     val redundant = RedundantSortKeys.positions(win)
     val effective = win.orderSpec.zipWithIndex.collect { case (order, i) if !redundant(i) => order }
     // The default member of a dimension can lead the order through a key that is a
-    // literal in every UNION branch. Number only the data branch after it.
+    // literal in every UNION branch, or that each branch's filters fold to one value.
+    // Number only the data branch after it.
     val defaultMember =
       if (scopedInputs && extra.isEmpty) effective.headOption.flatMap(leadingMember(win, _)) else None
     val written = if (defaultMember.isDefined) effective.tail else effective
@@ -475,33 +476,7 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
   private def leadingMember(win: Window, order: SortOrder): Option[Expression] = {
     val attr = order.child match {
       case a: Attribute => a
-      case _            => return None
-    }
-    def value(e: Expression): Option[Any] = e match {
-      case a: Alias => value(a.child)
-      case _ if e.foldable && e.deterministic && e.references.isEmpty =>
-        Option(e.eval()).filter(_ => e.dataType == attr.dataType)
-      case _ => None
-    }
-    def literalAt(p: LogicalPlan, id: ExprId): Option[Any] = p match {
-      case s: SubqueryAlias => literalAt(s.child, id)
-      case Project(list, child) =>
-        list.find(_.exprId == id).flatMap {
-          case a: Alias =>
-            value(a.child).orElse(a.child match {
-              case b: Attribute => literalAt(child, b.exprId)
-              case _            => None
-            })
-          case b: Attribute => literalAt(child, b.exprId)
-          case _            => None
-        }
-      case _ => None
-    }
-    def constantRow(p: LogicalPlan): Boolean = p match {
-      case s: SubqueryAlias  => constantRow(s.child)
-      case p: Project        => constantRow(p.child)
-      case _: OneRowRelation => true
-      case _                 => false
+      case _            => return derivedMember(win, order)
     }
     val ranks = scala.collection.mutable.ArrayBuffer.empty[ExprId]
     val kept  = scala.collection.mutable.ArrayBuffer.empty[ExprId]
@@ -539,17 +514,187 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
         if (index < 0) None else Some(u -> index)
       case _ => None
     }
-    union(win.child, attr.exprId).filter(_ => kept.forall(ranks.contains)).flatMap { case (u, index) =>
-      val (members, data)    = u.children.partition(constantRow)
-      val ordering           = TypeUtils.getInterpretedOrdering(attr.dataType)
-      def at(c: LogicalPlan) = literalAt(c, c.output(index).exprId)
-      (members, members.flatMap(at), data.map(at).distinct) match {
-        case (Seq(_), Seq(first), Seq(Some(rest))) if data.nonEmpty =>
-          val sign = if (order.direction == Ascending) 1 else -1
-          if (sign * ordering.compare(first, rest) < 0) Some(EqualNullSafe(attr, Literal(rest, attr.dataType)))
-          else None
-        case _ => None
+    union(win.child, attr.exprId)
+      .filter(_ => kept.forall(ranks.contains))
+      .flatMap { case (u, index) =>
+        val (members, data)    = u.children.partition(constantRow)
+        val ordering           = TypeUtils.getInterpretedOrdering(attr.dataType)
+        def at(c: LogicalPlan) = literalAt(c, c.output(index).exprId, attr.dataType)
+        (members, members.flatMap(at), data.map(at).distinct) match {
+          case (Seq(_), Seq(first), Seq(Some(rest))) if data.nonEmpty =>
+            val sign = if (order.direction == Ascending) 1 else -1
+            if (sign * ordering.compare(first, rest) < 0) Some(EqualNullSafe(attr, Literal(rest, attr.dataType)))
+            else None
+          case _ => None
+        }
       }
+      .orElse(derivedMember(win, order))
+  }
+
+  // A leading key computed from UNION columns, such as CASE WHEN id = -1 THEN 0 ELSE 1 END, ranks the constant member
+  // first when it takes one value on the member's row and a later one on every data row, as each data branch's
+  // filters prove. Only projections may sit between the UNION and the window, so the member row always reaches it.
+  private def derivedMember(win: Window, order: SortOrder): Option[Expression] = {
+    // Spark computes such a key in a projection below the window; an analyzer may also keep it in the window.
+    val (key, below) = order.child match {
+      case a: Attribute =>
+        win.child match {
+          case Project(list, child) =>
+            list.collectFirst { case alias: Alias if alias.exprId == a.exprId => alias.child } match {
+              case Some(e) if !e.isInstanceOf[Attribute] => e -> child
+              case _                                     => return None
+            }
+          case _ => return None
+        }
+      case e => e -> win.child
     }
+    if (!key.deterministic || key.references.isEmpty || SubqueryExpression.hasSubquery(key)) return None
+    @scala.annotation.tailrec
+    def column(p: LogicalPlan, id: ExprId): Option[(Union, Int)] = p match {
+      case s: SubqueryAlias => column(s.child, id)
+      case Project(list, child) =>
+        list.find(_.exprId == id) match {
+          case Some(Alias(b: Attribute, _)) => column(child, b.exprId)
+          case Some(b: Attribute)           => column(child, b.exprId)
+          case _                            => None
+        }
+      case u: Union if !u.byName && !u.allowMissingCol =>
+        val index = u.output.indexWhere(_.exprId == id)
+        if (index < 0) None else Some(u -> index)
+      case _ => None
+    }
+    val traced = key.references.toSeq.map(r => r.exprId -> column(below, r.exprId))
+    val union  = traced.head._2.map(_._1).getOrElse(return None)
+    if (!traced.forall(_._2.exists(_._1 eq union))) return None
+    val index           = traced.map { case (id, found) => id -> found.get._2 }.toMap
+    val (members, data) = union.children.partition(constantRow)
+    val member = members match {
+      case Seq(m) if data.nonEmpty => m
+      case _                       => return None
+    }
+    val literals = index.map { case (id, i) =>
+      id -> literalAt(member, member.output(i).exprId, union.output(i).dataType)
+    }
+    if (literals.values.exists(_.isEmpty)) return None
+    val first = scala.util
+      .Try(
+        key
+          .transform {
+            case r: Attribute if literals.contains(r.exprId) => Literal(literals(r.exprId).get, r.dataType)
+          }
+          .eval()
+      )
+      .toOption
+      .flatMap(Option(_))
+    def on(branch: LogicalPlan): Expression =
+      key.transform { case r: Attribute if index.contains(r.exprId) => branch.output(index(r.exprId)) }
+    (first, data.map(branch => foldedOn(on(branch), branch)).distinct) match {
+      case (Some(head), Seq(Some(rest))) if rest != null =>
+        val sign     = if (order.direction == Ascending) 1 else -1
+        val ordering = TypeUtils.getInterpretedOrdering(key.dataType)
+        if (sign * ordering.compare(head, rest) < 0) Some(EqualNullSafe(order.child, Literal(rest, key.dataType)))
+        else None
+      case _ => None
+    }
+  }
+
+  // The one value `e` takes on every row of `branch`, when each CASE or IF condition it reads holds on every row or on
+  // none. A condition comparing a column with constants holds on none when the branch's filters reject each constant,
+  // as WHERE id > 0 rejects id = -1.
+  private def foldedOn(e: Expression, branch: LogicalPlan): Option[Any] = {
+    // What Spark proves about every row of the branch, leaving out anything that depends on when the query runs.
+    lazy val held = scala.util
+      .Try(branch.constraints.toSeq)
+      .getOrElse(Nil)
+      .filter(c => c.deterministic && !c.exists(MvDeterminism.isTimeDependent))
+    // Whether no row of the branch holds `value` in `column`: a fact about that column alone fails at the value.
+    def rejected(column: Attribute, value: Any): Boolean =
+      UniqueKeys.comparable(column.dataType) && held.exists { c =>
+        c.references.size == 1 && c.references.contains(column) && {
+          val bound = c.transform { case a: Attribute if a.exprId == column.exprId => Literal(value, column.dataType) }
+          bound.references.isEmpty && scala.util.Try(bound.eval()).toOption.exists(r => r == null || r == false)
+        }
+      }
+    def nonNull(column: Attribute): Boolean = !column.nullable || rejected(column, null)
+    def matches(column: Attribute, constant: Expression, nullSafe: Boolean): Option[Boolean] =
+      if (!constant.foldable) None
+      else
+        constant.eval() match {
+          case null if nullSafe => if (nonNull(column)) Some(false) else None
+          case null             => Some(false)
+          case v                => if (rejected(column, v)) Some(false) else None
+        }
+    // Some(true) when `c` holds on every row of the branch, Some(false) when it holds on none.
+    def holds(c: Expression): Option[Boolean] = c match {
+      case _ if c.foldable                => Some(c.eval() == true)
+      case EqualTo(a: Attribute, v)       => matches(a, v, nullSafe = false)
+      case EqualTo(v, a: Attribute)       => matches(a, v, nullSafe = false)
+      case EqualNullSafe(a: Attribute, v) => matches(a, v, nullSafe = true)
+      case EqualNullSafe(v, a: Attribute) => matches(a, v, nullSafe = true)
+      case In(a: Attribute, list) =>
+        if (list.forall(matches(a, _, nullSafe = false).contains(false))) Some(false) else None
+      case IsNull(a: Attribute)    => if (nonNull(a)) Some(false) else None
+      case IsNotNull(a: Attribute) => if (nonNull(a)) Some(true) else None
+      case Not(EqualTo(a: Attribute, v)) if v.foldable =>
+        val excluded = v.eval()
+        if (excluded != null && nonNull(a) && rejected(a, excluded)) Some(true) else None
+      case And(l, r) =>
+        (holds(l), holds(r)) match {
+          case (Some(false), _) | (_, Some(false)) => Some(false)
+          case (Some(true), Some(true))            => Some(true)
+          case _                                   => None
+        }
+      case Or(l, r) =>
+        (holds(l), holds(r)) match {
+          case (Some(true), _) | (_, Some(true)) => Some(true)
+          case (Some(false), Some(false))        => Some(false)
+          case _                                 => None
+        }
+      case _ => None
+    }
+    def value(e: Expression): Option[Any] = e match {
+      case _ if e.foldable => Some(e.eval())
+      case CaseWhen(branches, otherwise) =>
+        branches.map { case (c, v) => holds(c) -> v }.dropWhile(_._1.contains(false)).headOption match {
+          case None                  => otherwise.fold[Option[Any]](Some(null))(value)
+          case Some((Some(true), v)) => value(v)
+          case _                     => None
+        }
+      case If(c, t, f) => holds(c).flatMap(h => value(if (h) t else f))
+      case _           => None
+    }
+    scala.util.Try(value(e)).toOption.flatten
+  }
+
+  // A constant's value as the projections above `p` write it, when it is a literal of `dataType`.
+  private def literalAt(p: LogicalPlan, id: ExprId, dataType: DataType): Option[Any] = {
+    def value(e: Expression): Option[Any] = e match {
+      case a: Alias => value(a.child)
+      case _ if e.foldable && e.deterministic && e.references.isEmpty =>
+        Option(e.eval()).filter(_ => e.dataType == dataType)
+      case _ => None
+    }
+    p match {
+      case s: SubqueryAlias => literalAt(s.child, id, dataType)
+      case Project(list, child) =>
+        list.find(_.exprId == id).flatMap {
+          case a: Alias =>
+            value(a.child).orElse(a.child match {
+              case b: Attribute => literalAt(child, b.exprId, dataType)
+              case _            => None
+            })
+          case b: Attribute => literalAt(child, b.exprId, dataType)
+          case _            => None
+        }
+      case _ => None
+    }
+  }
+
+  @scala.annotation.tailrec
+  private def constantRow(p: LogicalPlan): Boolean = p match {
+    case s: SubqueryAlias  => constantRow(s.child)
+    case p: Project        => constantRow(p.child)
+    case _: OneRowRelation => true
+    case _                 => false
   }
 }

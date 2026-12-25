@@ -525,6 +525,10 @@ refreshes under `INCREMENTAL STRICT` only in these forms:
   Sort keys after a key the engine proves unique (see below) are left out, so
   the appended `struct(*)` costs nothing there. A `struct(...)` sort key that
   isn't redundant sorts as its fields, which must then be such columns too.
+  A constant member that a `UNION ALL` adds, such as an `Unknown` row, can
+  lead the order and keep rank 1 through a key that is a literal in each
+  branch, or that the data branch's filters fold to one later value, as
+  `CASE WHEN id = -1 THEN 0 ELSE 1 END` does under `WHERE id > 0`.
 - `MIN`, `MAX`, `COUNT` or `SUM` of a column, or `AVG` of a `DECIMAL`
   column, over all rows beside one ranking, output as is, when the result
   isn't `FLOAT` or `DOUBLE`.
