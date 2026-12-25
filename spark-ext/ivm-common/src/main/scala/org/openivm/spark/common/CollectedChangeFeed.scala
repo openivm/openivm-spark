@@ -93,7 +93,10 @@ private[spark] object CollectedChangeFeed {
       columns: Seq[String]
   ): DataFrame = {
     val selected = columns.map(name => col(s"`${name.replace("`", "``")}`"))
-    val log      = snapshot.deltaLog
+    // A source without a change data feed is read from its Delta log (LogInputs).
+    if (LogInputs.isLogInput(snapshot.deltaLog))
+      return LogInputs.changes(spark, snapshot.deltaLog, first - 1L, last).select(selected: _*)
+    val log = snapshot.deltaLog
     // Every fed range reads with the end version's schema, as the single read it replaces did.
     InlineDeletionVectors
       .read(spark, log, first - 1L, last)((from, to) => fed(spark, snapshot, from, to, columns))
@@ -250,6 +253,10 @@ private[spark] object CollectedChangeFeed {
       s"Source '$source' did not bind the collected CDF range [$start, ${end.version}] of " +
         s"${end.deltaLog.dataPath}: ${mismatches.mkString("; ")}"
     )
-    StreamingDatasetAccess.ofRows(spark, LogicalRelation(CollectedChangeFeed(end, start, spark.sqlContext, staged)))
+    // A source without a change data feed is read from its Delta log (LogInputs).
+    if (staged.isEmpty && LogInputs.isLogInput(end.deltaLog))
+      LogInputs.changes(spark, end.deltaLog, start - 1L, end.version)
+    else
+      StreamingDatasetAccess.ofRows(spark, LogicalRelation(CollectedChangeFeed(end, start, spark.sqlContext, staged)))
   }
 }

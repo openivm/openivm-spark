@@ -1040,8 +1040,17 @@ takes the current defaults, as a new view does; when they declare options it
 refuses like written options do, so DROP and CREATE the view. A time-travel
 scan, an input that is not a Delta table, a temporary view built from a
 DataFrame, or a definition that relation-local inputs cannot serve keeps the
-usual path, so in CDF mode its inputs still need a change feed. So does `ALTER
-... SET REFRESH POLICY` from `FULL`.
+usual path.
+
+In CDF mode the usual path reads an unmanaged Delta input without a change
+feed from its Delta log as well, exactly and including deletion vectors, under
+any policy. CREATE, and `ALTER ... SET REFRESH POLICY` from `FULL`, record it
+on the view, and EXPLAIN CREATE and refresh evidence list it in `log_inputs`
+with mode `log` and reason `cdf_unavailable`. Every later read of that table
+reads its log, even after its change feed is turned on. An interval that
+overwrites or replaces the whole table reads as the exact difference of the two
+snapshots. Such an input still needs a change feed when its columns include a
+`MAP`, whose rows Spark cannot compare as bags, and CREATE refuses it.
 
 `EXPLAIN CREATE MATERIALIZED VIEW` reports these choices in `delta_inputs`,
 under the policy its CREATE would get:
@@ -2427,14 +2436,15 @@ could exceed `spark.openivm.cdf.inlineDeletionVectorBytes` encoded bytes
 (default 62,000), counting at most one 65,536-row container for each the file
 holds when its statistics record its rows. A replay reads the rows of each file
 the commit removed, under its old vector, against those of each file it added,
-under its new one, and stamps them with the commit timestamp Delta's reader
-gives that commit. The other commits of the range are still read by Delta's
-reader, and the refresh stays incremental. A replay scans the files the commit
-rewrote and compares their rows, so a table with a `MAP` column, whose rows
-Spark cannot compare as bags, still fails. An interval of appends cannot hold
-such a commit, so the insert-only path reads Delta's change feed directly. A
-streaming table that reads a change feed natively replays such commits as well
-(see [Native change data feed inputs](STREAMING_TABLES.md#native-change-data-feed-inputs)).
+under its new one, as a [log input](#inputs-without-annotations) is read, and stamps
+them with the commit timestamp Delta's reader gives that commit. The other
+commits of the range are still read by Delta's reader, and the refresh stays
+incremental. A replay scans the files the commit rewrote and compares their rows,
+so a table with a `MAP` column, whose rows Spark cannot compare as bags, still
+fails. An interval of appends cannot hold such a commit, so the insert-only path
+reads Delta's change feed directly. A streaming table that reads a change feed
+natively replays such commits as well (see
+[Native change data feed inputs](STREAMING_TABLES.md#native-change-data-feed-inputs)).
 
 A table with a `MAP` or `VARIANT` column, which a replay cannot read, is
 checked exactly instead. For each file the estimate flags, the check reads the

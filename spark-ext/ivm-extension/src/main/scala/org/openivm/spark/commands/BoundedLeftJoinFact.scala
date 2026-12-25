@@ -11,6 +11,7 @@ import org.openivm.spark.common.{
   ChangeWatermark,
   DeltaTableVersion,
   InlineDeletionVectors,
+  LogInputs,
   MvMetadata
 }
 
@@ -85,16 +86,18 @@ private[commands] object BoundedLeftJoinFact {
     val rows   = reader.option("versionAsOf", end).load(path)
     CdfCreateSnapshots.verifyRead(rows, source, path, id, end)
     // All images identify affected keys. Only a proven insert-only feed
-    // can supply the unmodified append arm of the hybrid repair.
+    // can supply the unmodified append arm of the hybrid repair. A log input is read from its Delta log (LogInputs).
     val changes = batch.map { _ =>
       exactRows.getOrElse(
-        InlineDeletionVectors.read(spark, log, start, end)((first, last) =>
-          reader
-            .option("readChangeFeed", "true")
-            .option("startingVersion", first)
-            .option("endingVersion", last)
-            .load(path)
-        )
+        if (LogInputs.isLogInput(log)) LogInputs.changes(spark, log, start, end)
+        else
+          InlineDeletionVectors.read(spark, log, start, end)((first, last) =>
+            reader
+              .option("readChangeFeed", "true")
+              .option("startingVersion", first)
+              .option("endingVersion", last)
+              .load(path)
+          )
       )
     }
     // Both the reverse lookup and the replacement scan the same end version.

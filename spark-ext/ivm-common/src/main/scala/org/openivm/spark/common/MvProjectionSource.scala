@@ -76,6 +76,8 @@ object MvProjectionSource {
       cdfEnd: Option[Snapshot] = None
   ): DataFrame = {
     val feed = options.get("readChangeFeed").exists(_.equalsIgnoreCase("true"))
+    // A source without a change data feed is read from its Delta log (LogInputs).
+    val logInput = if (feed) LogInputs.logOf(spark, source) else None
     // The table the statement already resolved names the log, so the check neither analyzes nor lists it again.
     def table: DataFrame =
       (if (feed) DeltaTableVersion.deltaLogFromPlan(resolved.queryExecution.analyzed) else None)
@@ -84,10 +86,12 @@ object MvProjectionSource {
             spark.read.format("delta").options(read).table(source)
           )
         }
-    val frame = cdfEnd.fold(readProjection(spark, resolved, options).getOrElse(table))(
-      readCollected(spark, source, options, resolved, _)
-    )
-    if (feed) ChangeFeedStatistics.sized(spark, frame)
+    val frame = logInput.fold(
+      cdfEnd.fold(readProjection(spark, resolved, options).getOrElse(table))(
+        readCollected(spark, source, options, resolved, _)
+      )
+    )(log => LogInputs.changes(spark, log, options, cdfEnd.map(_.version)))
+    if (feed && logInput.isEmpty) ChangeFeedStatistics.sized(spark, frame)
     else frame
   }
 

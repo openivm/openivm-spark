@@ -718,7 +718,9 @@ private[commands] object RefreshPolicyTransition {
       )
     } else if (clocked.nonEmpty) {
       val program = clocked.get
-      ChangePropagationFactory.forSession(spark).validateSources(spark, meta.sourceTables)
+      ChangePropagationFactory
+        .forSession(spark)
+        .validateSources(spark, meta.sourceTables.filterNot(LogInputs.recorded(meta.properties).contains))
       val c = program.classification
       // A full refresh never ran the load its compile stored, which can still name the compile bridge's stand-ins for
       // Spark-only expressions (#447). A clocked program, as CREATE gives one, has no compiled load; a restored load
@@ -766,7 +768,12 @@ private[commands] object RefreshPolicyTransition {
       val (sources, schemas, compileSchemas, shortToQual) = collectSourceSchemas(plan)
       require(sources.toSet == meta.sourceTables.toSet, "Source bindings changed since CREATE")
       requireDistinctCdfSourceNames(spark, sources)
-      ChangePropagationFactory.forSession(spark).validateSources(spark, sources)
+      // A view switched to an incremental policy reads its sources without a change data feed from their logs.
+      val propagation = ChangePropagationFactory.forSession(spark)
+      val logInputs =
+        (LogInputs.recorded(meta.properties) ++
+          (if (propagation.mode == ChangeFeedMode.Cdf) LogInputs.eligible(spark, sources) else Nil)).distinct
+      propagation.validateSources(spark, sources.filterNot(logInputs.contains))
       val binding = requirePinBinding(
         spark,
         SparkTimeTravelSql.PinIdentityOperation.Refresh,
@@ -890,7 +897,7 @@ private[commands] object RefreshPolicyTransition {
         MvMetadata.refreshClassificationProperties(verdict.compileRefreshTypeName, verdict.reason) ++
         Map("_ivm_group_keys" -> extractGroupKeys(plan).mkString(",")) ++
         extractCountStarAlias(plan).map("_ivm_count_col" -> _) ++ havingPred.map("_ivm_having_pred" -> _) ++
-        suffix.map(MvMetadata.BackingViewSuffixKey -> _)
+        suffix.map(MvMetadata.BackingViewSuffixKey -> _) ++ LogInputs.record(spark, logInputs)
       meta.copy(
         refreshType = verdict.refreshType,
         refreshTypeName = verdict.refreshTypeName,
