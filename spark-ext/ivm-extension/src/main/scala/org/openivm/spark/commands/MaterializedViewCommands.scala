@@ -4155,7 +4155,7 @@ private[commands] object MvCommandHelper {
           if (legacy.isEmpty) None
           else {
             val id = MvCatalog.qualifiedName(spark, spark.sessionState.sqlParser.parseTableIdentifier(source))
-            legacy.get(nameKey(id.table)).filter(meta => MvCatalog.legacyMatches(spark, id, meta).contains(true))
+            legacy.get(nameKey(id.table)).filter(meta => MvCatalog.legacyMatchesHeld(spark, id, meta).contains(true))
           }
         }
         .map(source -> _)
@@ -6921,12 +6921,15 @@ case class RefreshMaterializedViewCommand(
         }
         .getOrElse(Seq.empty)
       val writeKeys = viewLockKeys ++ downstreamWriteKeys
-      val rows = RefreshMutex.withLocks(
-        upstreamMvSourceKeys,
-        writeKeys,
-        viewLockKeys,
-        metaName(MvCatalog.qualifiedName(spark, name))
-      ) {
+      // The locks cover this view and its direct upstreams, the views the refresh looks up by name.
+      def underLocks[A](body: => A): A =
+        RefreshMutex.withLocks(
+          upstreamMvSourceKeys,
+          writeKeys,
+          viewLockKeys,
+          metaName(MvCatalog.qualifiedName(spark, name))
+        )(MvCatalog.verifyingLegacyRegistrationsOnce(body))
+      val rows = underLocks {
         groupCommitArrival.ready()
         val currentMeta = MvCatalog.lookupForRelation(spark, name)
         if (currentMeta.exists(meta => !viewLockKeys.contains(metaName(meta.name))))
