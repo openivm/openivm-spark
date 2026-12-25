@@ -2410,7 +2410,18 @@ at that instant and the recorded source versions. STRICT refuses a refresh in
 another session time zone. The refresh recomputes the view over one captured cut
 of its inputs, with each proven bound applied directly above its scan so Delta
 skips files outside the window, and writes only the rows that changed, so
-downstream views keep consuming its change feed incrementally. In CDF and
+downstream views keep consuming its change feed incrementally. A column whose
+value every row takes from the clock alone, such as the first hour of a window
+that a one-row CTE defines and the view keeps through projections, filters,
+inner joins, `GROUP BY` keys and windows, changes every row when that value
+moves: a CDF or log-mode refresh then writes the recomputed rows in one
+overwrite instead of comparing them with the stored rows, and downstream views
+read it as change rows. A clock value that some rows lack, from the side an
+outer join extends with nulls, or that a `UNION ALL` takes from different
+branches keeps the comparison. With `spark.openivm.profile.refresh=true` the
+refresh records `clock_window_diff` with the rows the comparison found changed
+and `clock_window_merged` with those it removed and appended, or
+`clock_window_overwrite` with the column that moved. In CDF and
 log-mode (`WITH (...)`) views, a refresh without input changes whose clock
 expressions all keep their values (such as `DATE_TRUNC('HOUR', now())` within one
 hour) writes nothing. `EXPLAIN CREATE MATERIALIZED VIEW` keeps its default-policy
