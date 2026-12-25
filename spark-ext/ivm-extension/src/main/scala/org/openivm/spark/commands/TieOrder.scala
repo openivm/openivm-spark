@@ -242,8 +242,19 @@ private[commands] object TieOrder {
             s"subquery, then order this window by ${(window.orderSpec.map(text.order) ++ terms).mkString(", ")} " +
             "in the outer query."
         case Some(terms) =>
-          s"Append ${terms.mkString(", ")} to its ORDER BY: " +
-            s"ORDER BY ${(window.orderSpec.map(text.order) ++ terms).mkString(", ")}."
+          keys.declarable(window.child, ordering, star, gap.columns) match {
+            case Some(views) =>
+              val declarations = views.map { case (id, key) =>
+                s"${MvColumnContract.declaration(key)} on ${TableIdentifier(id.table, id.database).quotedString}"
+              }
+              s"Rows tie only where a view this query joins matches a row more than once, and " +
+                s"${terms.mkString(", ")} reach the output only through an expression. Declare the key each of " +
+                "those views is joined on in its TBLPROPERTIES, which its CREATE and every refresh check: " +
+                s"${declarations.mkString("; ")}."
+            case None =>
+              s"Append ${terms.mkString(", ")} to its ORDER BY: " +
+                s"ORDER BY ${(window.orderSpec.map(text.order) ++ terms).mkString(", ")}."
+          }
         case None => gap.unorderableAdvice("this window", "struct(*)")
       }
       Finding(WindowCode, s"$problem $fix")
@@ -424,8 +435,14 @@ private[commands] object TieOrder {
   }
 }
 
-/** What an ordering leaves tied: the shortest terms that make it total, or the columns no ORDER BY can sort. */
-private[commands] final case class OrderGap(terms: Option[Seq[String]], unorderable: Seq[Attribute]) {
+/** What an ordering leaves tied: the shortest terms that make it total, with the columns they name, or the columns no
+  * ORDER BY can sort.
+  */
+private[commands] final case class OrderGap(
+    terms: Option[Seq[String]],
+    unorderable: Seq[Attribute],
+    columns: Seq[Attribute] = Nil
+) {
   def unorderableAdvice(scope: String, tiebreak: String): String = {
     val columns = unorderable.map(a => s"${UniqueKeys.ident(a.name)} ${a.dataType.sql}").mkString(", ")
     s"Its input has columns ORDER BY can't sort ($columns), so no ORDER BY over all of them is total. " +
@@ -437,20 +454,31 @@ private[commands] final case class OrderGap(terms: Option[Seq[String]], unordera
 private[commands] final class UniqueKeys(
     spark: SparkSession,
     depth: Int = 0,
-    memo: UniqueKeys.Memo = new UniqueKeys.Memo
+    memo: UniqueKeys.Memo = new UniqueKeys.Memo,
+    assumed: Map[TableIdentifier, Seq[Seq[String]]] = Map.empty
 ) {
   import UniqueKeys._
 
   private val markedPlans = new java.util.IdentityHashMap[LogicalPlan, LogicalPlan]()
 
   // Each CTE definition's keys as positions of its output, which mark every reference that stays a reference (#371).
-  private val cteKeys = mutable.HashMap.empty[Long, Seq[Seq[Int]]]
+  private val cteKeys    = mutable.HashMap.empty[Long, Seq[Seq[Int]]]
+  private val registered = mutable.ArrayBuffer.empty[LogicalPlan]
 
   /** Proves the keys of each CTE definition in `plan` once, nested definitions first, so the references a definition
     * too large to inline keeps carry them.
     */
-  def registerCtes(plan: LogicalPlan): Unit =
+  def registerCtes(plan: LogicalPlan): Unit = {
+    registered += plan
     plan.collectWithSubqueries { case cte: WithCTE => cte }.foreach(_.cteDefs.foreach(define))
+  }
+
+  /** These keys, with each view in `keys` also unique on the columns listed for it. */
+  def assuming(keys: Map[TableIdentifier, Seq[Seq[String]]]): UniqueKeys = {
+    val more = new UniqueKeys(spark, depth, memo, assumed ++ keys)
+    registered.toList.foreach(more.registerCtes)
+    more
+  }
 
   private def define(definition: CTERelationDef): Unit =
     if (!cteKeys.contains(definition.id)) {
@@ -515,10 +543,59 @@ private[commands] final class UniqueKeys(
       missing.forall(m => from.exists(_.exprId == m.exprId))
     val names = new Names(input.output ++ missing)
     val candidates =
-      keyTerms.map(_.map(names(_))) ++
-        (if (unorderable.isEmpty && starValid) Seq(Seq("struct(*)")) else Nil) ++
-        (if (unorderable.isEmpty) Seq(missing.map(names(_))) else Nil)
-    Some(OrderGap(candidates.filter(_.nonEmpty).sortBy(_.mkString(", ").length).headOption, unorderable))
+      keyTerms.map(key => key.map(names(_)) -> key) ++
+        (if (unorderable.isEmpty && starValid) Seq(Seq("struct(*)") -> Nil) else Nil) ++
+        (if (unorderable.isEmpty) Seq(missing.map(names(_)) -> missing) else Nil)
+    val chosen = candidates.filter(_._1.nonEmpty).sortBy(_._1.mkString(", ").length).headOption
+    Some(OrderGap(chosen.map(_._1), unorderable, chosen.fold(Seq.empty[Attribute])(_._2)))
+  }
+
+  /** The materialized views `columns` are joined from in `input`, each with the columns it's joined on, when none of
+    * `columns` reaches `input` as written and those views being unique on those columns would make `ordering` total.
+    */
+  def declarable(
+      input: LogicalPlan,
+      ordering: Seq[Expression],
+      star: Boolean,
+      columns: Seq[Attribute]
+  ): Option[Seq[(TableIdentifier, Seq[String])]] =
+    if (columns.isEmpty || columns.exists(input.outputSet.contains)) None
+    else {
+      val views = joinedViews(input).filter { case (_, _, output) => columns.exists(output.contains) }
+      val keyed = views.map { case (id, key, _) => id -> key }.distinct
+      if (keyed.isEmpty || !columns.forall(column => views.exists(_._3.contains(column)))) None
+      else {
+        val keys = keyed.groupBy(_._1).map { case (id, pairs) => id -> pairs.map(_._2) }
+        Try(assuming(keys).gap(input, ordering, star)).toOption.collect { case None => keyed }
+      }
+    }
+
+  // Each materialized view a join of `input` reads as one side, with the columns of it the join's equalities compare
+  // and that side's output. A side an outer join keeps whole isn't listed.
+  private def joinedViews(input: LogicalPlan): Seq[(TableIdentifier, Seq[String], AttributeSet)] =
+    input.collect { case join: Join => join }.flatMap { join =>
+      val (leftColumns, rightColumns) = joinColumns(join)
+      val sides = join.joinType match {
+        case _: InnerLike => Seq(join.left -> leftColumns, join.right -> rightColumns)
+        case LeftOuter    => Seq(join.right -> rightColumns)
+        case RightOuter   => Seq(join.left -> leftColumns)
+        case _            => Nil
+      }
+      sides.flatMap { case (side, compared) =>
+        val key = side.output.filter(a => compared(a.exprId)).map(_.name)
+        published(side).filter(_ => key.nonEmpty).map(id => (id, key, side.outputSet))
+      }
+    }
+
+  private def published(side: LogicalPlan): Option[TableIdentifier] = {
+    def view(id: TableIdentifier) =
+      Some(id).filter(i => Try(MvCatalog.lookupPublished(spark, i)).toOption.flatten.nonEmpty)
+    side match {
+      case alias: SubqueryAlias           => published(alias.child)
+      case read: View if !read.isTempView => view(read.desc.identifier)
+      case relation: LogicalRelation      => relation.catalogTable.flatMap(table => view(table.identifier))
+      case _                              => None
+    }
   }
 
   def keysOf(plan: LogicalPlan): Set[ExpressionSet] = Try(marked(plan).distinctKeys).getOrElse(Set.empty)
@@ -979,7 +1056,10 @@ private[commands] final class UniqueKeys(
           memo.upstream.update(identifier, depth -> keys)
           keys
       }
-      keys.map(resolve(_, output)).filter(_.nonEmpty)
+      (keys.toSeq.flatten ++ assumed.getOrElse(identifier, Nil)) match {
+        case Nil => keys.map(resolve(_, output)).filter(_.nonEmpty)
+        case all => Some(resolve(all, output)).filter(_.nonEmpty)
+      }
     }
 
   private def stub(properties: Map[String, String], output: Seq[Attribute]): Option[Seq[Seq[Attribute]]] =
