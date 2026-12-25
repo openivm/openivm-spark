@@ -616,8 +616,11 @@ To declare a key on an existing view, restate it with the property. A CREATE
 OR REPLACE, or a CREATE IF NOT EXISTS, with the same definition checks the
 view's current rows and records the key without rebuilding the view, also
 when other views read it. Rows that repeat the key fail the statement, which
-declares nothing. CREATE OR REPLACE can't change or remove a declared key
-that views reading the view may rely on, and CREATE IF NOT EXISTS without the
+declares nothing. Neither statement can change or remove a declared key that
+something relies on: views that read the view, or the view's own surrogate
+key, whose unique start CREATE proved by the key. It fails with
+`MATERIALIZED_VIEW_UNIQUE_KEY_RELIED_ON` before it changes anything; keep the
+key, or drop the view and create it again. CREATE IF NOT EXISTS without the
 property leaves a declared key in place. `SHOW TBLPROPERTIES` lists a key
 declared this way when the view reads a separate backing table; a view that is
 its own Delta table records it only in OpenIVM's catalog, which would otherwise

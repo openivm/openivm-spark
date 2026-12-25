@@ -16,6 +16,7 @@ class DeclaredUniqueKeyCdfSpec extends IvmParitySpecBase("declared-unique-key") 
 
   private val hash      = "0123456789abcdef0123456789abcdef"
   private val Violation = "MATERIALIZED_VIEW_UNIQUE_KEY_VIOLATED"
+  private val ReliedOn  = "MATERIALIZED_VIEW_UNIQUE_KEY_RELIED_ON"
 
   private def create(
       view: String,
@@ -153,36 +154,50 @@ class DeclaredUniqueKeyCdfSpec extends IvmParitySpecBase("declared-unique-key") 
     }
   }
 
-  it("numbers a view's own latest rows by the key it declares, over a DISTINCT it can't prove unique") {
-    sql("CREATE TABLE duk_e_img (image STRING, snap DATE, repo STRING) USING DELTA")
-    sql("CREATE TABLE duk_e_own (image STRING, owner STRING) USING DELTA")
+  // An image dimension numbered by image over a DISTINCT the engine can't prove unique on image, with an Unknown member.
+  private def images(prefix: String): String = {
+    sql(s"CREATE TABLE ${prefix}_img (image STRING, snap DATE, repo STRING) USING DELTA")
+    sql(s"CREATE TABLE ${prefix}_own (image STRING, owner STRING) USING DELTA")
     sql(
-      "INSERT INTO duk_e_img VALUES ('b', DATE'2026-12-01', 'r1'), ('b', DATE'2026-12-02', 'r2'), " +
+      s"INSERT INTO ${prefix}_img VALUES ('b', DATE'2026-12-01', 'r1'), ('b', DATE'2026-12-02', 'r2'), " +
         "('d', DATE'2026-12-01', 'r3')"
     )
-    sql("INSERT INTO duk_e_own VALUES ('b', 'zed'), ('b', 'amy'), ('d', 'bob')")
+    sql(s"INSERT INTO ${prefix}_own VALUES ('b', 'zed'), ('b', 'amy'), ('d', 'bob')")
     // One row per (image, owner), with columns each image fixes: unique on image only after the DISTINCT below.
     create(
-      "duk_e_owners",
-      "SELECT o.image, o.owner, p.primary_owner, p.owners FROM (SELECT DISTINCT image, owner FROM duk_e_own) o " +
-        "JOIN (SELECT image, MIN(owner) AS primary_owner, COUNT(*) AS owners FROM duk_e_own GROUP BY image) p " +
+      s"${prefix}_owners",
+      s"SELECT o.image, o.owner, p.primary_owner, p.owners FROM (SELECT DISTINCT image, owner FROM ${prefix}_own) o " +
+        s"JOIN (SELECT image, MIN(owner) AS primary_owner, COUNT(*) AS owners FROM ${prefix}_own GROUP BY image) p " +
         "ON o.image = p.image",
       policy = "AUTO"
     )
-    val dim =
-      """WITH findings AS (
-        | SELECT image, repo, snap, ROW_NUMBER() OVER (PARTITION BY image ORDER BY snap DESC, STRUCT(*)) AS rn
-        | FROM duk_e_img WHERE image IS NOT NULL
-        |), latest AS (SELECT image, repo FROM findings WHERE rn = 1),
-        |image_owners AS (SELECT DISTINCT image, primary_owner, owners FROM duk_e_owners),
-        |known AS (
-        | SELECT CAST(ROW_NUMBER() OVER (ORDER BY l.image, STRUCT(*)) AS INT) AS image_key, l.image, l.repo,
-        |  io.primary_owner, COALESCE(io.owners, 0) AS owners, FALSE AS is_unknown
-        | FROM latest AS l LEFT JOIN image_owners AS io ON l.image = io.image
-        |)
-        |SELECT * FROM known
-        |UNION ALL
-        |SELECT CAST(-1 AS INT), 'Unknown', CAST(NULL AS STRING), CAST(NULL AS STRING), CAST(0 AS BIGINT), TRUE""".stripMargin
+    s"""WITH findings AS (
+       | SELECT image, repo, snap, ROW_NUMBER() OVER (PARTITION BY image ORDER BY snap DESC, STRUCT(*)) AS rn
+       | FROM ${prefix}_img WHERE image IS NOT NULL
+       |), latest AS (SELECT image, repo FROM findings WHERE rn = 1),
+       |image_owners AS (SELECT DISTINCT image, primary_owner, owners FROM ${prefix}_owners),
+       |known AS (
+       | SELECT CAST(ROW_NUMBER() OVER (ORDER BY l.image, STRUCT(*)) AS INT) AS image_key, l.image, l.repo,
+       |  io.primary_owner, COALESCE(io.owners, 0) AS owners, FALSE AS is_unknown
+       | FROM latest AS l LEFT JOIN image_owners AS io ON l.image = io.image
+       |)
+       |SELECT * FROM known
+       |UNION ALL
+       |SELECT CAST(-1 AS INT), 'Unknown', CAST(NULL AS STRING), CAST(NULL AS STRING), CAST(0 AS BIGINT), TRUE""".stripMargin
+  }
+
+  // The key a view declares, the one its CREATE checked, the unique prefix CREATE proved by it, and its policy.
+  private def contract(view: String): Seq[Option[String]] = {
+    val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+    Seq(
+      MvColumnContract.UniqueKeyProperty,
+      MvColumnContract.VerifiedUniqueKey,
+      OrdinalSuffix.UniquePrefixKey
+    ).map(meta.properties.get) :+ Some(meta.refreshPolicy.toString)
+  }
+
+  it("numbers a view's own latest rows by the key it declares, over a DISTINCT it can't prove unique") {
+    val dim = images("duk_e")
     def explained(key: Option[String]): Boolean = {
       val declared = key.fold("")(k => s"TBLPROPERTIES ('openivm.contract.uniqueKey'='$k') ")
       sql(s"EXPLAIN CREATE MATERIALIZED VIEW duk_e_dim ${declared}REFRESH POLICY INCREMENTAL STRICT AS $dim")
@@ -276,6 +291,47 @@ class DeclaredUniqueKeyCdfSpec extends IvmParitySpecBase("declared-unique-key") 
       .get(
         "openivm.contract.uniqueKey"
       ) shouldBe Some("""["alias"]""")
+  }
+
+  it("refuses to drop a key its own ROW_NUMBER() renumbers by, before changing anything, and accepts it restated") {
+    val dim = images("duk_i")
+    create("duk_i_dim", dim, Some("""["image"]"""))
+    val before = contract("duk_i_dim")
+    before(2).map(OrdinalSuffix.decodePrefix) shouldBe Some(Seq("image"))
+    // Without the key, every refresh would still renumber from that prefix, which nothing would check any more.
+    Seq("INCREMENTAL STRICT", "AUTO").foreach { policy =>
+      val refused = intercept[AnalysisException](create("duk_i_dim", dim, policy = policy, verb = "CREATE OR REPLACE"))
+      refused.getMessage should include(ReliedOn)
+      refused.getMessage should include("DROP MATERIALIZED VIEW and CREATE it again")
+      contract("duk_i_dim") shouldBe before
+    }
+    create("duk_i_dim", dim, Some("""["image"]"""), verb = "CREATE OR REPLACE")
+    create("IF NOT EXISTS duk_i_dim", dim, Some("""["image"]"""))
+    contract("duk_i_dim") shouldBe before
+    maintains(
+      Seq("duk_i_dim" -> dim),
+      Seq("INSERT INTO duk_i_img VALUES ('a', DATE'2026-12-03', 'r4')", "DELETE FROM duk_i_img WHERE image = 'b'"),
+      upstream = Seq("duk_i_owners")
+    )
+  }
+
+  it("refuses to change a key its own ROW_NUMBER() renumbers by, from CREATE OR REPLACE or CREATE IF NOT EXISTS") {
+    val dim = images("duk_j")
+    create("duk_j_dim", dim, Some("""["image"]"""))
+    val before = contract("duk_j_dim")
+    // A wider key can hold while the prefix repeats, and another key says nothing about the prefix.
+    Seq(
+      () => create("duk_j_dim", dim, Some("""["image", "repo"]"""), verb = "CREATE OR REPLACE"),
+      () => create("IF NOT EXISTS duk_j_dim", dim, Some("""["repo"]"""))
+    ).foreach { statement =>
+      intercept[AnalysisException](statement()).getMessage should include(ReliedOn)
+      contract("duk_j_dim") shouldBe before
+    }
+    maintains(
+      Seq("duk_j_dim" -> dim),
+      Seq("INSERT INTO duk_j_img VALUES ('c', DATE'2026-12-03', 'r5')"),
+      upstream = Seq("duk_j_owners")
+    )
   }
 
   it("checks a key an older engine stored without checking it, before anything relies on it") {

@@ -126,6 +126,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
                 mvLockKeys(spark, cmd.name, Some(live)) != viewKeys
               ) Some(cmd)
               else {
+                // A key the view relies on can't change or go, so that is refused before the policy or rows change.
+                MvColumnContract.requireKeyKept(spark, live, cmd.properties)
                 AlterMaterializedViewSetRefreshPolicyCommand(cmd.name, cmd.refreshPolicy).run(spark)
                 // A refresh that stopped after writing leaves the view stale until a refresh recovers it (#348).
                 if (MvCatalog.lookupForRelation(spark, cmd.name).exists(unacknowledged(spark, _)))
@@ -172,6 +174,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
               mvLockKeys(spark, cmd.name, Some(live)) != viewKeys
             ) true
             else {
+              MvColumnContract.requireKeyKept(spark, live, cmd.properties)
               // A refresh that stopped after writing leaves the view stale until a refresh recovers it (#348).
               if (unacknowledged(spark, live)) RefreshMaterializedViewCommand(cmd.name).run(spark)
               MvCatalog.lookupForRelation(spark, cmd.name).foreach(MvColumnContract.redeclare(spark, _, cmd.properties))
