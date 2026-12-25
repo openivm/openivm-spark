@@ -904,6 +904,21 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
     ).planningViewAlias shouldBe None
   }
 
+  it should "register a source named with a word DuckDB reserves and read it back by its Spark name" in {
+    Seq("do", "qualify", "pivot").foreach { name =>
+      val req = CompileRequest(
+        viewName = s"mv_reserved_source_$name",
+        viewSql = s"SELECT deployed.$name.region, amount FROM deployed.$name WHERE amount > 0",
+        sources = Map(name -> salesSchema),
+        sourceQualifiedNames = Map(name -> s"deployed.$name")
+      )
+      val result = sharedCompiler.compile(req)
+      result.refreshTypeName shouldBe "SIMPLE_PROJECTION"
+      result.sql should include(s"openivm_delta_$name")
+      result.initialLoadSql should include(s"deployed.$name")
+    }
+  }
+
   it should "compile a view that joins two sources via qualified <db>.<table> names" in {
     val depts = StructType.fromDDL("dept_id INT, dept_name STRING")
     val emps  = StructType.fromDDL("emp_id INT, dept_id INT, name STRING")

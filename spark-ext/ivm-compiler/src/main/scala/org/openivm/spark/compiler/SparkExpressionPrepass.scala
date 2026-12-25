@@ -2869,14 +2869,13 @@ private[spark] object SparkExpressionPrepass {
   }
 
   /** The names the definition spells bare that DuckDB's parser reads as keywords where Spark reads names: the first
-    * part of a column or star, a relation's alias and column list, a CTE's name, column list and references, and a
-    * column alias without AS, such as `do`, `recursive` or `year`. Each reaches the native compiler back-quoted and
-    * stays quoted there. DuckDB takes any keyword after a dot or AS, which keep their spelling, as do function names
-    * and the definition's own tables.
+    * part of a column or star, a relation's name, alias and column list, a CTE's name and column list, and a column
+    * alias without AS, such as `do`, `recursive` or `year`. Each reaches the native compiler back-quoted and stays
+    * quoted there, where the bridge registers a source named with such a word quoted too. DuckDB takes any keyword after
+    * a dot or AS, which keep their spelling, as do function names.
     */
   private def duckdbKeywordNames(sql: String, parsed: LogicalPlan, caseSensitive: Boolean): Set[Span] = {
     val names                            = mutable.Set.empty[Span]
-    val ctes                             = mutable.Set.empty[String]
     val visited                          = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
     val defined                          = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
     def normalized(name: String): String = if (caseSensitive) name else name.toLowerCase(Locale.ROOT)
@@ -3017,13 +3016,12 @@ private[spark] object SparkExpressionPrepass {
           case scope: UnresolvedWith =>
             // Spark 4.1 adds a recursion limit to each CTE.
             scope.cteRelations.foreach { relation =>
-              ctes += normalized(relation._1)
               defined.put(relation._2, java.lang.Boolean.TRUE)
               cteDefinition(relation._1, relation._2)
             }
           case alias: SubqueryAlias if !defined.containsKey(alias) => relationAlias(alias)
-          case table: UnresolvedRelation
-              if table.multipartIdentifier.size == 1 && ctes(normalized(table.multipartIdentifier.head)) =>
+          // A table or a CTE the definition reads by one bare name, as `do` in `FROM do`.
+          case table: UnresolvedRelation if table.multipartIdentifier.size == 1 =>
             leading(table.origin.startIndex, table.multipartIdentifier.head)
           case named: WithWindowDefinition => named.windowDefinitions.values.foreach(visitExpression(_, Set.empty))
           case _                           =>
