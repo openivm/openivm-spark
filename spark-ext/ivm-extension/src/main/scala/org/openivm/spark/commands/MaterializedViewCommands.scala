@@ -10554,12 +10554,16 @@ case class RefreshMaterializedViewCommand(
       def finalizeRefresh(): Unit = {
         // A unique key the view declares holds on every row it publishes. A refresh whose rows repeat it takes its own
         // commits back out with a RESTORE before it fails. That leaves the rows readers see as they were, so the views
-        // that read this one keep refreshing against them (#462).
-        MvColumnContract.verifiedKey(meta.properties).foreach { key =>
-          MvColumnContract.requireUniqueKey(
+        // that read this one keep refreshing against them (#462). Rows a check last proved unique cannot repeat a key
+        // between them, so the check counts only the keys this refresh wrote, when it started from such rows (#455).
+        val keyChecked = MvColumnContract.verifiedKey(meta.properties).map { key =>
+          val started = System.nanoTime()
+          val (record, scope) = MvColumnContract.requireUniqueWrites(
             spark,
             sqlIdent(name),
-            meta.location,
+            publicationBase,
+            publicationBase.deltaLog.update(),
+            meta.properties.get(MvColumnContract.UniqueKeyCheckedProperty),
             key,
             PublicOutputNames.of(meta.properties),
             "so the refresh published nothing and left the view's rows as they were. Each refresh fails this way " +
@@ -10578,6 +10582,8 @@ case class RefreshMaterializedViewCommand(
             if (wrote && RefreshCommitEvidence.restorable(spark, publicationBase, head))
               RefreshCommitEvidence.restore(spark, publicationBase, head)
           }
+          profile.appendStep("unique_key_check", s"scope=$scope", (System.nanoTime() - started) / 1000000L)
+          record
         }
         // A partial refresh can leave rows from both sessions. Only a captured
         // snapshot can establish a new baseline, not a later policy change.
@@ -10690,13 +10696,15 @@ case class RefreshMaterializedViewCommand(
         clockedTextWindow.foreach(_.remember(dataVersion))
         repairQuietCursors()
         preparedSourceAdvance.foreach(_.markCommitted())
-        // A refusal recorded before this refresh no longer describes the view's table.
-        if (MvColumnContract.verifiedKey(meta.properties).nonEmpty)
-          try MvColumnContract.forgetRefused(spark, name)
+        // Recorded once the refresh has published, for the next refresh to check from. A lost record costs that refresh
+        // a check of every row, never a missed key.
+        keyChecked.foreach { record =>
+          try MvColumnContract.rememberChecked(spark, name, record)
           catch {
             case NonFatal(e) =>
-              logWarning(s"[openivm-mv] refresh view='${sqlIdent(name)}' unique_key_refusal_record_failed: $e")
+              logWarning(s"[openivm-mv] refresh view='${sqlIdent(name)}' unique_key_record_failed: $e")
           }
+        }
       }
 
       // Once we know we'll be doing real work, record the user-supplied CREATE-MV
