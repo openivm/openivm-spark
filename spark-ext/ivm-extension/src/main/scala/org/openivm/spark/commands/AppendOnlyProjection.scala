@@ -98,12 +98,15 @@ private[commands] object AppendOnlyProjection {
 
   /** Rebind the input of an exposed DISTINCT to signed rows. A single final
     * aggregation can count the projected tuples across all UNION ALL arms.
+    * `cut` binds the input to the snapshots `countedSnapshot` reads, so a refresh
+    * that reads its inputs at its collected cut compares the same scans.
     */
   def signedDistinctProjection(
       spark: SparkSession,
       query: String,
       sources: Seq[String],
-      countedSnapshot: Option[String]
+      countedSnapshot: Option[String],
+      cut: LogicalPlan => LogicalPlan = identity
   ): Option[DataFrame] = try {
     val input = InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed) match {
       case Distinct(child) => child
@@ -115,7 +118,7 @@ private[commands] object AppendOnlyProjection {
         // counts the same projected input bag. Do not infer this from column names.
         val keys = input.output.map(a => col(quoteIdent(a.name)))
         val counted = StreamingDatasetAccess
-          .ofRows(spark, input)
+          .ofRows(spark, cut(input))
           .groupBy(keys: _*)
           .agg(count(lit(1)).as(DistinctPresence.CountColumn))
         def stripAliases(plan: LogicalPlan): LogicalPlan = {
