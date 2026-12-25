@@ -275,7 +275,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   def hiddenOrdinalKeys(analyzed: LogicalPlan, proven: OrdinalSuffix.Prefix): Seq[Attribute] =
     scala.util
       .Try {
-        val query = WindowActiveKeys.decorrelateLookup(InlineCTE(alwaysInline = true)(analyzed), membership = true)
+        val query = windowQuery(analyzed)
         OrdinalSuffix.hiddenKeys(query, composite = true, scopedInputs = true, prefix = Some(proven))
       }
       .getOrElse(Nil)
@@ -3730,7 +3730,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       prefix: Seq[String],
       fixedOwners: Boolean
   ): Option[(Seq[String], String)] = {
-    val query = WindowActiveKeys.decorrelateLookup(InlineCTE(alwaysInline = true)(definition), membership = true)
+    val query = windowQuery(definition)
     val cut   = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, query)
     val ordinal =
       if (refreshType != RefreshTypeCode.WindowPartition) None
