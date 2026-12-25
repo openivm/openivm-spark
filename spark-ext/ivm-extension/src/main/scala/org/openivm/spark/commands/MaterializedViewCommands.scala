@@ -5090,9 +5090,9 @@ case class CreateMaterializedViewCommand(
     if (replaced.isEmpty) DryRunMvRegistry.forget(spark, name)
 
     // Analyze once and reuse the resolved relation nodes for source discovery,
-    // query-shape extraction, and full source schemas.
+    // query-shape extraction, and full source schemas. The semi-join rewrite analyzed this text after the same lock.
     val analyzed = profile.timeStep("create_analyze_query") {
-      spark.sql(originalQueryText).queryExecution.analyzed
+      StatementSnapshots.analyzed(spark, originalQueryText)
     }
 
     // Resolve source schemas without issuing duplicate catalog lookups.
