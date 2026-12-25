@@ -2546,6 +2546,19 @@ If it includes a streaming table, configure
 [`spark.openivm.streaming.checkpointArchive.uri`](STREAMING_TABLES.md) first.
 A refusal identifies the known dependents and the reason for stopping.
 
+DROP finds the dependents from what OpenIVM recorded about each view when it
+was created: its dependency map, the managed views and streaming tables it read,
+and its recorded source snapshots and source names. It reads the Delta logs of
+the views it drops and of the tables their readers name, not those of every
+table in the lakehouse. While it holds the dependents' lifecycle guards, it
+reads again only the logs of the views it drops, and reuses what it read of
+other tables while planning.
+`spark.openivm.streaming.lifecycleAdmissionTimeout` bounds the wait for those
+guards from when the wait starts, so planning the cascade does not use it up.
+DROPs that run at the same time on views that one view reads all complete. The
+first DROP to reach that view drops it, and each of the others drops its own
+view.
+
 Run `REFRESH MATERIALIZED VIEW`, `ALTER ... SET REFRESH POLICY` and
 `ALTER ... ADVANCE SOURCE VERSIONS` with both `spark.databricks.delta.write.txnAppId`
 and `spark.databricks.delta.write.txnVersion` unset. Delta skips a view or
