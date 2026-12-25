@@ -460,8 +460,13 @@ emits the definition's text, including a marker's inputs.
 `stripSparkBacktickIdentifiers` keeps a back-quoted keyword double-quoted for
 DuckDB (`OpenIvmCompiler.keepsQuotes`). DuckDB takes any keyword after a dot or
 `AS`, so those names keep their spelling, as do function names and
-`GROUP BY ALL`. A source table named as such a keyword still fails the compile,
-because the compiler registers each source by its bare name.
+`GROUP BY ALL`. A source table named with such a word, as `do`, `qualify` or
+`pivot`, is registered quoted (#397): the bridge writes the name in the source's
+`CREATE TABLE` as `OpenIvmCompiler.duckdbName` spells it, the prepass back-quotes
+a relation that names the table bare, and `stripDbQualifiers` writes the name it
+reduces `db.do` or `db.do.k` to the same way. The native compiler reads the
+source as `memory.main."do"`, which `MemoryMainRefs` binds back to the Spark
+table in the initial load and the refresh program.
 
 ### 6.1 Rename rules
 

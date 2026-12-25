@@ -250,9 +250,10 @@ class OpenIvmCompiler private (
     // Compute CREATE TABLE DDLs *before* any try-catch so that a
     // NotImplementedError from an unsupported type propagates directly to the
     // caller without being caught or wrapped by the CLI error handler below.
+    // A source named with a word DuckDB reads as a keyword, such as `do`, registers quoted.
     val tableDdls: Seq[(String, String)] = req.sources.toSeq.map { case (name, schema) =>
       val cols = schema.fields.map(f => s"${quoteDuckdbIdent(f.name)} ${sparkToDuckdbType(f.dataType)}").mkString(", ")
-      name -> s"CREATE TABLE $name ($cols)"
+      name -> s"CREATE TABLE ${OpenIvmCompiler.duckdbName(name)} ($cols)"
     }
     val planningViewAlias = req.planningViewAlias
     val planningViewName  = planningViewAlias.getOrElse(req.viewName)
@@ -415,7 +416,7 @@ class OpenIvmCompiler private (
     }
     sb ++= s"SET openivm_files_path='${escapeSql(tmpDir.toAbsolutePath.toString)}';\n"
     sb ++= s"DROP VIEW IF EXISTS $planningViewName;\n"
-    for ((tableName, _) <- tableDdls) sb ++= s"DROP TABLE IF EXISTS $tableName;\n"
+    for ((tableName, _) <- tableDdls) sb ++= s"DROP TABLE IF EXISTS ${OpenIvmCompiler.duckdbName(tableName)};\n"
     for ((_, ddl)       <- tableDdls) sb ++= s"$ddl;\n"
     // ── Spark-only function shims ──
     //
@@ -477,6 +478,8 @@ class OpenIvmCompiler private (
     * The `memory.main.<short>` references that openivm emits in the compiled
     * output are unaffected — they go through the inverse rewrite in
     * `parseInitialLoadSql` and `SparkRefreshRewriter`.
+    * A registered name that DuckDB reads as a keyword is written quoted, as the
+    * bridge registers it, so `d.do` and `d.do.k` become `"do"` and `"do".k`.
     *
     * @param sql              caller-supplied view SELECT body
     * @param shortToQualified `req.sourceQualifiedNames` (short → qualified)
@@ -603,7 +606,8 @@ class OpenIvmCompiler private (
               val short =
                 if (parts.size > 1) exact.get(parts).orElse(byShort.get(parts.last)).orElse(byPath(text))
                 else byShort.get(parts.head)
-              if (parts.size > 1) short.foreach(name => edits += ((token.start, token.end, name)))
+              if (parts.size > 1)
+                short.foreach(name => edits += ((token.start, token.end, OpenIvmCompiler.duckdbName(name))))
               val alias = peek()
               inputs += Input(
                 parts,
@@ -651,7 +655,7 @@ class OpenIvmCompiler private (
           if (
             lowered.size == 1 && bound.exists(!_.aliased) &&
             !inputs.exists(input => input.short.exists(_.equalsIgnoreCase(lowered.head)) && !bound.contains(input))
-          ) edits += ((start, start + parts(length - 1).end, registered.head))
+          ) edits += ((start, start + parts(length - 1).end, OpenIvmCompiler.duckdbName(registered.head)))
         }
     }
     val out    = new StringBuilder(sql.length)
@@ -743,9 +747,7 @@ class OpenIvmCompiler private (
               i += 1
             }
           }
-          val id = ident.toString
-          if (id.matches("[A-Za-z_][A-Za-z0-9_]*") && !OpenIvmCompiler.keepsQuotes(id)) out ++= id
-          else { out += '"'; out ++= id.replace("\"", "\"\""); out += '"' }
+          out ++= OpenIvmCompiler.duckdbName(ident.toString)
         case other =>
           out += other
           i += 1
@@ -1275,6 +1277,12 @@ object OpenIvmCompiler {
     val word = name.toLowerCase(Locale.ROOT)
     DuckdbUnquotableKeywords(word) || DuckdbCteKeywords(word) || DuckdbLabelKeywords(word)
   }
+
+  /** `name` as the compile text spells it: bare when it is a simple identifier DuckDB reads as a name, else
+    * double-quoted.
+    */
+  private[compiler] def duckdbName(name: String): String =
+    if (name.matches("[A-Za-z_][A-Za-z0-9_]*") && !keepsQuotes(name)) name else quoteDuckdbIdent(name)
 
   /** Maps a Spark [[DataType]] to its DuckDB SQL type string.
     *
