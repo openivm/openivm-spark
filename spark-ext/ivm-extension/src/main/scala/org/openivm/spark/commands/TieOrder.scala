@@ -49,6 +49,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Generate,
   GlobalLimit,
   Join,
+  LeafNode,
   LocalLimit,
   LocalRelation,
   LogicalPlan,
@@ -768,7 +769,23 @@ private[commands] final class UniqueKeys(
   private def attributeKeys(plan: LogicalPlan, limit: Int): Seq[Seq[Attribute]] =
     attributeKeys(plan).sortBy(_.size).take(limit)
 
-  private def single(plan: LogicalPlan): Boolean = Try(plan.maxRows).toOption.flatten.exists(_ <= 1)
+  private def single(plan: LogicalPlan): Boolean = bound(plan).exists(_ <= 1)
+
+  // Spark 3.5's UNION ALL and join read a child's bound twice, to test it and to use it, so over a chain of them with
+  // bounded inputs maxRows takes time exponential in the chain's length. Each node's own rule reads its children's
+  // bounds here once, from stand-ins that carry them.
+  private def bound(plan: LogicalPlan): Option[Long] =
+    if (memo.bounds.containsKey(plan)) memo.bounds.get(plan)
+    else {
+      val rows =
+        if (plan.children.isEmpty) Try(plan.maxRows).toOption.flatten
+        else
+          Try(
+            plan.withNewChildren(plan.children.map(child => Bounded(child.output, bound(child)))).maxRows
+          ).toOption.flatten
+      memo.bounds.put(plan, rows)
+      rows
+    }
 
   /** Keys of a join that Spark's own propagation misses. A join row pairs one row of each side, so a key of each side
     * identifies it together, unless a full join null-extends both. A side that has at most one row, or is unique on
@@ -1054,8 +1071,9 @@ private[commands] final class UniqueKeys(
   }
 
   // Each upstream view's keys are read once per check, however often its definition and the views above it read it.
-  // A view first met deeper has fewer levels left to prove its keys, so it is read again when met shallower.
-  // Another application may maintain an upstream view, so this reads what it published without claiming its state.
+  // A view first met deeper has fewer levels left to prove its keys, so it is read again when met shallower, from the
+  // definition analyzed the first time. Another application may maintain an upstream view, so this reads what it
+  // published without claiming its state.
   private def upstream(identifier: TableIdentifier, output: Seq[Attribute]): Option[Seq[Seq[Attribute]]] =
     if (depth >= MaxDepth) None
     else {
@@ -1063,9 +1081,12 @@ private[commands] final class UniqueKeys(
         case Some((seen, keys)) if seen <= depth => keys
         case _ =>
           val keys = publishedView(identifier).flatMap { meta =>
-            val derived = Try(
-              TieOrder.outputKeys(spark, spark.sql(meta.querySql).queryExecution.analyzed, depth + 1, memo)
-            ).toOption
+            val definition = memo.analyzed.getOrElseUpdate(
+              meta.querySql,
+              Try(spark.sql(meta.querySql).queryExecution.analyzed).toOption
+            )
+            val derived =
+              definition.flatMap(plan => Try(TieOrder.outputKeys(spark, plan, depth + 1, memo)).toOption)
             // A key the view declared holds on every row it publishes: its CREATE and each refresh check it.
             val declared = MvColumnContract.verifiedKey(meta.properties).toSeq
             if (derived.isEmpty && declared.isEmpty) None else Some(derived.getOrElse(Nil) ++ declared)
@@ -1105,15 +1126,20 @@ private[commands] object UniqueKeys {
   /** Tags the aggregate that only marks a proven key of its input (see `withKeys`). */
   val Marker: TreeNodeTag[Unit] = TreeNodeTag[Unit]("openivm.uniqueKeys.marker")
 
-  /** What one check reads once and reuses: each upstream view's keys by name, with the depth they were read at, and the
-    * published views. One CREATE or EXPLAIN shares one memo between its checks. `declared` is the unique key the view
-    * being checked declares (see [[MvColumnContract.UniqueKeyProperty]]), by output name, which its CREATE and every
-    * refresh verify.
+  /** What one check reads once and reuses: each upstream view's keys by name, with the depth they were read at, and
+    * its analyzed definition, the published views, and how many rows each plan node can have. One CREATE or EXPLAIN
+    * shares one memo between its checks. `declared` is the unique key the view being checked declares (see
+    * [[MvColumnContract.UniqueKeyProperty]]), by output name, which its CREATE and every refresh verify.
     */
   final class Memo(val declared: Seq[String] = Nil) {
-    val upstream                          = mutable.HashMap.empty[TableIdentifier, (Int, Option[Seq[Seq[String]]])]
+    val upstream                           = mutable.HashMap.empty[TableIdentifier, (Int, Option[Seq[Seq[String]]])]
+    val analyzed                           = mutable.HashMap.empty[String, Option[LogicalPlan]]
     var published: Option[Seq[MvMetadata]] = None
+    val bounds                             = new java.util.IdentityHashMap[LogicalPlan, Option[Long]]()
   }
+
+  // Stands in for a subtree as only its row bound, so a node's own maxRows rule reads it without the subtree's.
+  private final case class Bounded(output: Seq[Attribute], override val maxRows: Option[Long]) extends LeafNode
 
   /** Types whose values are equal only when their bytes are, so a constant's value is the only equal one. */
   def comparable(dataType: DataType): Boolean = dataType match {
