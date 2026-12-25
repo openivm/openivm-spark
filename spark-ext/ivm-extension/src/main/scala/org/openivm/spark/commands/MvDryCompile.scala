@@ -99,7 +99,7 @@ object DryRunMvRegistry {
   ): Unit = {
     if (schema.isEmpty || !FeatureGate.explainStandIns(spark)) return
     try
-      if (!spark.catalog.tableExists(MvCommandHelper.sqlIdent(name)))
+      if (!MvCatalog.relationExists(spark, MvCommandHelper.sqlIdent(name)))
         key(spark, name.catalog.toSeq ++ name.database.toSeq :+ name.table).foreach { case (standIn, identifier) =>
           val token = java.util.UUID.randomUUID().toString
           val path  = new java.io.File(scratch, token).toURI.toString
