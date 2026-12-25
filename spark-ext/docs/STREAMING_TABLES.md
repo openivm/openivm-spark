@@ -92,13 +92,17 @@ streaming table to read the new contract. A stream that reads a managed
 streaming table uses Delta's own source, which skips such an `OPTIMIZE` too.
 
 Set `spark.openivm.retention.requireScope=true` to require a single-use
-`DeltaInputPlan` approval before writing a raw declaration. `explain` describes
+`DeltaInputPlan` approval before writing a declaration that reads a Delta
+source, raw or not. `explain` describes
 the sources, retained columns, filters, state location and checkpoint without
 writing the target. Approve the exact SQL and release its ticket after dispatch.
 Admission rechecks the target generation (including absence) under the
 lifecycle locks. Intervening source commits must be appends or maintenance;
 an overwrite or correction during the wait requires fresh inspection.
-An approved scope binds the definition and the whole source schemas. A stream
+A declaration without raw Delta settings reports each Delta source in the mode
+the stream reads it natively. Its approval binds only the dispatch: the stream
+reads and records its definition as it does without the setting.
+An approved raw scope binds the definition and the whole source schemas. A stream
 also records a read scope over only the source columns it reads, without
 comments. When a fresh approval differs from the recorded scope only in what
 the stream does not read, and OpenIVM resumes the definition change (see the

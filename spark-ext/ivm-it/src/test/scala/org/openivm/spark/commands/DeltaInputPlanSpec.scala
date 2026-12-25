@@ -312,25 +312,29 @@ class DeltaInputPlanSpec extends IvmParitySpecBase("delta-scope") with CdfMode {
     val proposal = inspect(refresh)
     sql(s"DROP MATERIALIZED VIEW $view")
 
-    val body = s"SELECT id, SUM(v) AS total FROM $src GROUP BY id"
-    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $body")
+    val body        = s"SELECT id, SUM(v) AS total FROM $src GROUP BY id"
+    val replacement = s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $body"
+    authorized(replacement)(spark.sql(replacement).collect())
     val name   = spark.sessionState.sqlParser.parseTableIdentifier(view)
     def meta   = MvCatalog.lookupReadOnly(spark, name).get
     val before = meta
     sql(s"INSERT INTO $src VALUES (1, 5)")
-    refreshMv(view)
+    authorized(refresh)(spark.sql(refresh).collect())
     val written = mvDataVersion(view)
     written should be > before.lastVersion
     // Restore the catalog cut preceding the replacement's target commit, not the Delta rows.
     MvCatalog.upsert(spark, before)
     CdfWatermarkCatalog.removeForView(spark, MvCommandHelper.metaName(before.name))
     val ticket = bind(refresh, proposal)
-    try intercept[IllegalStateException](spark.sql(refresh).collect()).getMessage should include("disappeared")
+    try
+      intercept[IllegalArgumentException](spark.sql(refresh).collect()).getMessage should include(
+        "target changed since approval"
+      )
     finally DeltaInputPlan.release(spark, ticket)
     mvDataVersion(view) shouldBe written
     meta shouldBe before
     assertMvCorrect(view, body)
-    refreshMv(view)
+    authorized(refresh)(spark.sql(refresh).collect())
     mvDataVersion(view) should be > written
     assertMvCorrect(view, body)
   }

@@ -105,7 +105,8 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
   ): AnyRef =
     AlterMaterializedViewSetRefreshPolicyCommand(
       toTableIdentifier(ctx.multipartIdentifier()),
-      refreshPolicy(ctx.refreshPolicyClause())
+      refreshPolicy(ctx.refreshPolicyClause()),
+      statementHash = RewriteLineage.sha256Utf8(sqlText)
     )
 
   override def visitRefreshMaterializedView(
@@ -161,7 +162,8 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
     }
     AdvanceMaterializedViewSourceVersionsCommand(
       toTableIdentifier(ctx.multipartIdentifier()),
-      entries.toMap
+      entries.toMap,
+      statementHash = RewriteLineage.sha256Utf8(sqlText)
     )
   }
 

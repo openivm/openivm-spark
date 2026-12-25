@@ -383,10 +383,17 @@ See [materialized views](MATERIALIZED_VIEWS.md) for ordinary DDL and
 
 ## Pre-write approval of Delta input state
 
-Set `spark.openivm.retention.requireScope=true` to require approval of a
-relation-local MV CREATE (including `IF NOT EXISTS`), REFRESH, or streaming
-table declaration. Use the **same SparkSession and exact SQL**, including
-comments, that the SQL client will dispatch. For example, in a Python client:
+Set `spark.openivm.retention.requireScope=true` to require approval of every
+MV CREATE (including `IF NOT EXISTS` and `OR REPLACE`), REFRESH (including the
+one `ALTER MATERIALIZED VIEW ... SET REFRESH POLICY` or `... ADVANCE SOURCE
+VERSIONS` runs), or streaming table declaration that reads a Delta input: with
+or without relation-local options, by a two- or three-part name, through a
+shortcut schema or a view, or by path. An unchanged `CREATE OR REPLACE`
+approves the policy switch it runs, and an `IF NOT EXISTS` that declares a
+unique key approves the recovery refresh it may run. A blank value leaves the
+setting unset; any value other than `true` or `false` fails the statements it
+governs. Use the **same SparkSession and exact SQL**, including comments, that
+the SQL client will dispatch. For example, in a Python client:
 
 ```python
 import json
@@ -416,8 +423,19 @@ An MV approval also binds `spark.sql.files.ignoreMissingFiles` and
 `spark.sql.files.ignoreCorruptFiles` separately: changing either before
 dispatch invalidates it, even when the stored registration accepts the new
 value. A fresh approval under strict reads can still recover the view.
-A proposal or inactive ticket expires after 15 minutes. An unannotated
-statement reports only `v` and `requires_scope=false`.
+A proposal or inactive ticket expires after 15 minutes. A statement that reads
+no Delta input, or any statement while the setting is unset, reports only `v`
+and `requires_scope=false`.
+
+An input without relation-local options is reported as the view reads it: in
+`cdf` mode, with no change commits skipped and no retained rows. Some reads have
+no scope to approve. With the setting, `explain` and the statement itself
+refuse them with a `DeltaInputScopeRequiredException` that names each input,
+the reason and the remedy: a view kept by write interception or by
+`REFRESH POLICY FULL`, and one that reads an input at a pinned version, through
+a view without replayable SQL text, or by a path no table name resolves to. A
+statement that needs an approval and runs without one fails with the same
+exception.
 
 Check the target, physical table IDs, paths, schema, modes, `retained_columns`,
 `static_filter_sql`, checkpoint and state roots before approving. Column
