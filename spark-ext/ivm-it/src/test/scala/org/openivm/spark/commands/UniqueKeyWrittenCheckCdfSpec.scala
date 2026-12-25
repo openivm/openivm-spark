@@ -81,10 +81,12 @@ class UniqueKeyWrittenCheckCdfSpec extends IvmParitySpecBase("unique-key-written
     val read  = rowsRead { scope = refresh(view) }
     scope shouldBe "written;files=1;rows=1"
     withClue(s"rows read by a one-row refresh of a 4002-row view: ")(read should be < 1000L)
-    // OPTIMIZE keeps the rows the last check proved.
+    // OPTIMIZE keeps the rows the last check proved, and the rows the last refresh proved its definition gives.
     spark.sql(s"OPTIMIZE delta.`${mvDataLocation(view)}`").collect()
     sql("INSERT INTO ukw_a_src VALUES (4003, 'n4003', 3)")
-    refresh(view) shouldBe "written;files=1;rows=1"
+    val optimized = rowsRead { scope = refresh(view) }
+    scope shouldBe "written;files=1;rows=1"
+    withClue(s"rows read by a one-row refresh after OPTIMIZE: ")(optimized should be < 1000L)
     assertMvCorrect(view, query("ukw_a"))
   }
 
@@ -98,10 +100,18 @@ class UniqueKeyWrittenCheckCdfSpec extends IvmParitySpecBase("unique-key-written
     error.getMessage should include(s"$Violation: `ukw_b_v` declares the unique key (dim_key)")
     error.getMessage should include("2 of its rows share the value (5)")
     stored(view) shouldBe before
-    sql("DELETE FROM ukw_b_src WHERE name = 'again'")
+    // A refresh while the input still repeats the key is refused the same way.
     sql("INSERT INTO ukw_b_src VALUES (4002, 'n4002', 2)")
-    // The refused refresh's RESTORE returned to the rows the last check proved.
-    refresh(view) should startWith("written;")
+    intercept[AnalysisException](refresh(view)).getMessage should include(Violation)
+    stored(view) shouldBe before
+    sql("DELETE FROM ukw_b_src WHERE name = 'again'")
+    sql("INSERT INTO ukw_b_src VALUES (4003, 'n4003', 3)")
+    // The refused refreshes' RESTOREs returned to the rows the last check proved, which the last refresh also proved
+    // its definition gives, so the next refresh reads only what it writes.
+    var scope = ""
+    val read  = rowsRead { scope = refresh(view) }
+    scope should startWith("written;")
+    withClue("rows read by the refresh after two refused ones: ")(read should be < 1000L)
     assertMvCorrect(view, query("ukw_b"))
   }
 
