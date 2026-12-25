@@ -150,7 +150,7 @@ recomputes the view in place (#413, #419). A view an earlier build created with
 a DECIMAL `AVG` derived in DOUBLE (#343), whose backing table stores a
 DECIMAL column at another type than Spark gives it, as an earlier build's
 DECIMAL products, quotients and averages inside sums of aggregates (#353,
-#375) and its sums and differences of different scales (#388) can, or that
+#375) and its sums and differences of different scales (#388, #427) can, or that
 sums an `AVG` of integral values in their own type (#390), keeps that
 projection in every refresh. `AUTO` and
 `INCREMENTAL` rebuild it once with this build's projection and column types,
@@ -159,7 +159,7 @@ error and names `SET REFRESH POLICY AUTO` among its remedies, and a same-SQL
 `CREATE OR REPLACE MATERIALIZED VIEW` rebuilds it. Any other recompute
 replays the CREATE projection the view recorded, so rows an earlier build
 derived with other DECIMAL arithmetic at Spark's column types (#353, #375,
-#350, #364, #388, #398) recompute again in each new session until
+#350, #364, #388, #398, #427) recompute again in each new session until
 `SET REFRESH POLICY FULL` followed by an incremental policy, a same-SQL
 `CREATE OR REPLACE`, or `DROP` and `CREATE` compiles the view with this
 build. A Delta subscription rebuilds such rows under `AUTO` and refuses them
@@ -1721,12 +1721,23 @@ as `x - y` of a `DECIMAL(37,10)` and a `DECIMAL(27,8)`, in a projection, a
 filter or the argument of an aggregate. Each such sum or difference now
 reaches the compiler as a value of Spark's type, so the initial load and every
 refresh compute it as the query does, and the view keeps its refresh type.
-Sums of one type, and those of at most 6 fractional digits, which Spark does
-not round, keep the compiler's arithmetic. Under a `HAVING` such an output
-keeps the compiler's arithmetic too, which the compiler relates to the clause,
-so a view with one recomputes in full under `AUTO`, and `INCREMENTAL` and
-`INCREMENTAL STRICT` refuse it with `decimal_having_rounded` (#411). See
-`DecimalMixedScaleSpec`.
+Sums of one type keep the compiler's arithmetic. Under a `HAVING` such an
+output keeps the compiler's arithmetic too, which the compiler relates to the
+clause, so a view with one recomputes in full under `AUTO`, and `INCREMENTAL`
+and `INCREMENTAL STRICT` refuse it with `decimal_having_rounded` (#411).
+
+Below 38 digits Spark keeps the value of such a sum or difference but gives it
+an integer digit more than the query's type, so the view stored the column
+wider (#427): `MAX(e) - MIN(p)` as `DECIMAL(22,10)` where the query returns
+`DECIMAL(21,10)`, `SUM(e - p)` as `DECIMAL(32,10)`, and `SUM(m) + SUM(c)` of a
+`DECIMAL(18,2)` and a `DECIMAL(20,4)` as `DECIMAL(38,4)` where the query
+returns `DECIMAL(31,4)`, as were `e - p` in a projection and a difference of
+window aggregates. Such a sum or difference now takes the same marker where the
+view stores it, and the view keeps its refresh type; in a filter, a join
+condition or an ordering, which store no value, it keeps the compiler's
+arithmetic. A view with a `HAVING` keeps the compiler's arithmetic for such an
+output, and with it the wider type, until the compiler can relate a marker to
+the clause (#411). See `DecimalMixedScaleSpec`.
 
 On Spark 4.1 a negated `DECIMAL` wider than 34 digits holds the value Spark
 4.1 computes (#350). Spark 4.1 rounds `-x` and `abs(x)` of such a value to 34
