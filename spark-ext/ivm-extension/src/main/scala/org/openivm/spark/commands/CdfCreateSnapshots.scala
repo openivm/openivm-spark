@@ -121,7 +121,7 @@ private[spark] object CdfCreateSnapshots {
         case source if source.tracked && aged(source.name) && !retained.contains(source.name) =>
           source.name -> (() => {
             val log      = verifiedLog(spark, source)
-            val snapshot = log.getSnapshotAt(source.version)
+            val snapshot = StatementSnapshots.at(log, source.version)
             require(
               snapshot.version == source.version && snapshot.metadata.id == source.tableId,
               s"Invalid CDF before image for ${source.name} at ${source.version}"
@@ -330,6 +330,10 @@ private[spark] object CdfCreateSnapshots {
   // A reader that applies the change rows of every commit in the range can
   // also accept, with `keepContract`, a commit such as a RESTORE whose
   // metadata and protocol keep how those rows are read (#317).
+  // A reader of the input only at `end`, with `startUnread`, takes the
+  // metadata and protocol of `start` from the last version before the first
+  // commit that changes them, or from `end` when none does, so the log need
+  // not rebuild `start` (#437).
   def verifyChanges(
       log: org.apache.spark.sql.delta.DeltaLog,
       id: String,
@@ -338,13 +342,27 @@ private[spark] object CdfCreateSnapshots {
       allowMaintenance: Boolean = false,
       layout: Option[ProjectedLayout] = None,
       read: Option[Set[String]] = None,
-      keepContract: Boolean = false
+      keepContract: Boolean = false,
+      startUnread: Boolean = false
   ): Long = {
     import org.apache.spark.sql.delta.actions.{Action, Metadata, Protocol}
     def verify(condition: Boolean, reason: => String): Unit =
       if (!condition) throw new UnverifiedHistory(reason)
-    val base = log.getSnapshotAt(start)
-    verify(base.version == start && base.metadata.id == id && start <= end, s"Invalid Delta baseline at version $start")
+    def commitRange = log.getChanges(start + 1L, failOnDataLoss = true).takeWhile(_._1 <= end)
+    val listed      = if (startUnread && end > start) Some(commitRange.toVector) else None
+    val baseline = listed.fold(start) { commits =>
+      commits
+        .collectFirst {
+          case (version, actions) if actions.exists(a => a.isInstanceOf[Metadata] || a.isInstanceOf[Protocol]) =>
+            version - 1L
+        }
+        .getOrElse(end)
+    }
+    val base = StatementSnapshots.at(log, baseline)
+    verify(
+      base.version == baseline && base.metadata.id == id && start <= end,
+      s"Invalid Delta baseline at version $start"
+    )
     // Only the latest switch is recorded. Earlier layout overwrites in the
     // registered public diff must preserve every binding and all non-schema metadata.
     def projectedChange(v: Long, next: Metadata, actions: Seq[Action]): Boolean = layout.exists { change =>
@@ -362,7 +380,7 @@ private[spark] object CdfCreateSnapshots {
     var previous   = base.metadata
     var protocol   = base.protocol
     if (end > start) {
-      val commits = log.getChanges(start + 1L, failOnDataLoss = true).takeWhile(_._1 <= end)
+      val commits = listed.fold(commitRange)(_.iterator)
       for (v <- start + 1L to end) {
         verify(commits.hasNext, s"Missing Delta version $v")
         val (observed, actions) = commits.next()

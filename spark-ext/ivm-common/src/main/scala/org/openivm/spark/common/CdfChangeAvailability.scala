@@ -236,7 +236,7 @@ object CdfChangeAvailability {
     val first    = startVersionExclusive + 1L
     val snapshot = StatementSnapshots.latest(deltaLog)
     if (prior && startVersionExclusive >= 0L)
-      try deltaLog.getSnapshotAt(startVersionExclusive)
+      try StatementSnapshots.at(deltaLog, startVersionExclusive)
       catch {
         case NonFatal(failure) if isChangeDataUnavailable(failure) =>
           return () =>
@@ -269,7 +269,7 @@ object CdfChangeAvailability {
       actions.collect { case metadata: Metadata => version -> metadata }
     }
     val startMetadata =
-      if (metadataChanges.isEmpty) snapshot.metadata else deltaLog.getSnapshotAt(first).metadata
+      if (metadataChanges.isEmpty) snapshot.metadata else StatementSnapshots.at(deltaLog, first).metadata
     val disabledAt =
       if (!changeDataFeedEnabled(startMetadata)) Some(first)
       else
@@ -282,7 +282,8 @@ object CdfChangeAvailability {
       case Seq() => Nil
       case changes if startVersionExclusive >= 0L =>
         val before =
-          if (changes.head._1 > first) startMetadata else deltaLog.getSnapshotAt(startVersionExclusive).metadata
+          if (changes.head._1 > first) startMetadata
+          else StatementSnapshots.at(deltaLog, startVersionExclusive).metadata
         SourceColumnIdentity
           .unstable(before.schema +: changes.map(_._2.schema), changes.last._2.schema, columns())
           .toSeq
