@@ -1078,7 +1078,7 @@ private[commands] object DeltaInputRefresh {
     val current = meta.copy(lastVersion = base)
     val clock   = program.state(ClockedCdf.Property)
     // An input that only deleted rows and appended them again, as an in-place seed reload does, leaves the view's rows
-    // as they were when its change rows cancel exactly on the columns the view reads, so nothing is written (#459).
+    // as they were when the change rows the view reads cancel exactly, so nothing is written (#459).
     val netZero =
       !cut.overwrite && !cut.insertOnly && cut.recoveryReason.isEmpty && cut.replaced.isEmpty && cut.active.nonEmpty &&
         !EvaluationClock.dependsOn(query) && FeatureGate.netZeroReloadSkipEnabled(spark) &&

@@ -604,8 +604,8 @@ object FeatureGate {
   val RuntimeEmptyDeltaSkipEnabledKey: String = "spark.openivm.refresh.runtimeEmptyDeltaSkip.enabled"
 
   /** Consume, without writing the view, a refresh whose inputs only deleted rows and appended them again, as an
-    * in-place reload of a seed does, when their change rows cancel exactly on the columns the view reads (#459). The
-    * view's rows can't change, so it commits nothing and its cursors still advance. Default ON; an input that UPDATE
+    * in-place reload of a seed does, when their change rows cancel exactly, row for row (#459). The view's rows can't
+    * change, so it commits nothing and its cursors still advance. Default ON; an input that UPDATE
     * or MERGE changed is probed only under [[RuntimeEmptyDeltaSkipEnabledKey]].
     */
   val NetZeroReloadSkipEnabledKey: String = "spark.openivm.refresh.netZeroReloadSkip.enabled"
