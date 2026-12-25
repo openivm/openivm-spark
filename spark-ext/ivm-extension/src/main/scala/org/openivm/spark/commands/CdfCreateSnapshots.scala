@@ -79,7 +79,9 @@ private[spark] object CdfCreateSnapshots {
       locked: Map[String, CdfChangePropagation.ResolvedSource],
       val emptySources: Set[String] = Set.empty,
       retained: Map[String, () => DataFrame] = Map.empty,
-      previous: Option[Captured] = None
+      previous: Option[Captured] = None,
+      // Sources read at a recorded data path, such as a VERSION AS OF pin's verified one, rather than by name.
+      paths: Map[String, String] = Map.empty
   ) {
     def versions: Map[String, Long] = sources.filter(_.tracked).map(s => s.name -> s.version).toMap
 
@@ -88,7 +90,7 @@ private[spark] object CdfCreateSnapshots {
         prior: Option[Captured] = None
     ): Captured =
       // A skipped delete can empty the Delta table while its retained rows still drive a future clock tick.
-      new Captured(sources, locked, emptySources -- rows.keySet, rows, prior)
+      new Captured(sources, locked, emptySources -- rows.keySet, rows, prior, paths)
 
     private[commands] def hasLogicalInputs: Boolean = previous.nonEmpty
 
@@ -99,7 +101,7 @@ private[spark] object CdfCreateSnapshots {
       previous.getOrElse(atVersions(batches.map(b => b.baseTable -> b.startVersionExclusive).toMap))
 
     def atVersions(versions: Map[String, Long]): Captured =
-      new Captured(sources.map(s => s.copy(version = versions.getOrElse(s.name, s.version))), locked)
+      new Captured(sources.map(s => s.copy(version = versions.getOrElse(s.name, s.version))), locked, paths = paths)
 
     /** This cut with the table IDs a view last recorded for its sources, by name. A whole-table replacement since then
       * gave a source another; the source's history proves the replacement.
@@ -110,7 +112,8 @@ private[spark] object CdfCreateSnapshots {
         locked,
         emptySources,
         retained,
-        previous
+        previous,
+        paths
       )
 
     // A clocked lookup may need the old side as well as its signed feed. Bind only
@@ -132,7 +135,7 @@ private[spark] object CdfCreateSnapshots {
             rows
           })
       }.toMap
-      new Captured(sources, locked, emptySources, retained ++ bound, previous)
+      new Captured(sources, locked, emptySources, retained ++ bound, previous, paths)
     }
 
     def properties: Map[String, String] = {
@@ -155,11 +158,12 @@ private[spark] object CdfCreateSnapshots {
 
     def verify(spark: SparkSession): Unit = sources.foreach(verifiedLog(spark, _))
 
-    /** The log `source`'s name resolves to, provided it is still the captured data path and table ID. A byte
-      * copy of the table elsewhere shares the table ID, so the ID alone does not identify it.
+    /** The log `source`'s name resolves to, or the log at the path the cut reads it at, provided it is still the
+      * captured data path and table ID. A byte copy of the table elsewhere shares the table ID, so the ID alone does
+      * not identify it.
       */
     private[commands] def verifiedLog(spark: SparkSession, source: Source): DeltaLog = {
-      val log = DeltaTableVersion.deltaLogOption(spark, source.name).getOrElse {
+      val log = DeltaTableVersion.deltaLogOption(spark, paths.getOrElse(source.name, source.name)).getOrElse {
         throw new IllegalStateException(s"CREATE source '${source.name}' no longer resolves to a Delta table")
       }
       val snapshot = StatementSnapshots.latest(log)
@@ -527,7 +531,8 @@ private[spark] object CdfCreateSnapshots {
       pins: Seq[SparkTimeTravelSql.ResolvedSnapshotPin],
       analyzedInitial: LogicalPlan,
       locked: Map[String, CdfChangePropagation.ResolvedSource] = Map.empty,
-      collected: Map[String, Snapshot] = Map.empty
+      collected: Map[String, Snapshot] = Map.empty,
+      paths: Map[String, String] = Map.empty
   ): Captured = {
     def scans(plan: LogicalPlan): Seq[(LogicalRelation, TahoeFileIndex)] = {
       val local = plan match {
@@ -560,7 +565,8 @@ private[spark] object CdfCreateSnapshots {
       // A refresh may already hold the upstream MV lock and the exact
       // physical log. Check its current version before binding the read.
       val held = locked.get(name)
-      val log = held.map(_.log).orElse(DeltaTableVersion.deltaLogOption(spark, name)).getOrElse {
+      // A source read at a recorded path keeps that table even if its name now resolves to another one.
+      val log = held.map(_.log).orElse(DeltaTableVersion.deltaLogOption(spark, paths.getOrElse(name, name))).getOrElse {
         throw new IllegalStateException(s"CREATE source '$name' has no readable Delta log")
       }
       val head = StatementSnapshots.latest(log)
@@ -620,7 +626,7 @@ private[spark] object CdfCreateSnapshots {
         val dataPath = index.deltaLog.dataPath.toString
         Source(dataPath, dataPath, snapshot.metadata.id, versions.head, logical.schema, tracked = false)
       }
-    new Captured(trackedSources ++ untracked, locked, empty.result())
+    new Captured(trackedSources ++ untracked, locked, empty.result(), paths = paths)
   }
 
   /** The recorded data path and table ID of each tracked source, by lower-case name. */
