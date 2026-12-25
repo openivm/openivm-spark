@@ -134,7 +134,7 @@ showRefreshSql
     ;
 
 refreshMaterializedView
-    : REFRESH MATERIALIZED VIEW multipartIdentifier
+    : REFRESH MATERIALIZED VIEW multipartIdentifier fullRecompute=FULL?
       (EXPECT QUERY HASH expectedQueryHash=STRING (EXPECT TABLE ID expectedTableId=STRING)? IF EXISTS)?
     ;
 

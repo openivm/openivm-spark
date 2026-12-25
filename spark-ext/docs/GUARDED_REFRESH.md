@@ -351,7 +351,11 @@ The single row contains `status`, `query_hash`, `target`, `target_table_id`,
 not the strategy that a future refresh is guaranteed to execute. `eligible` has a verified physical ID and null reason;
 `lifecycle_required` has a null ID and one of `registration_missing`,
 `legacy_identity_missing`, `query_hash_policy`, `public_relation_missing`,
-or `async_unsupported`. The command does not refresh or publish state. Unsafe
+`async_unsupported`, or `projection_changed`, for a view whose rows follow a
+projection an earlier build recorded and that every refresh refuses (#451).
+A client handles every `lifecycle_required` reason the same way; the reason
+only explains it.
+The command does not refresh or publish state. Unsafe
 ownership, mismatched physical identity, and validation failures are errors.
 Eligibility is not a refresh result: a later strict guard revalidates and any
 subsequent failure must not trigger fallback.
