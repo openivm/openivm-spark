@@ -109,12 +109,18 @@ private[commands] object MvColumnContract {
     }
 
   /** The declared unique key as `output`, the view's output names and types, spells it. Each name must identify one
-    * output column of a type a key can compare.
+    * output column of a type a key can compare. `names` maps an output the engine stores under another name, such as
+    * `k-id`, to the name `output` spells it with, as [[resolve]] maps a column contract.
     */
-  def uniqueKey(spark: SparkSession, properties: Map[String, String], output: Seq[(String, DataType)]): Seq[String] = {
+  def uniqueKey(
+      spark: SparkSession,
+      properties: Map[String, String],
+      output: Seq[(String, DataType)],
+      names: PublicOutputNames = PublicOutputNames.Empty
+  ): Seq[String] = {
     val resolver = spark.sessionState.conf.resolver
     val columns = declaredKey(properties).map { column =>
-      val matches = output.filter { case (name, _) => resolver(name, column) }
+      val matches = output.filter { case (name, _) => resolver(name, names.physical(column)) }
       require(
         matches.size == 1,
         s"$UniqueKeyProperty column '$column' must identify a unique materialized-view output"
@@ -416,6 +422,7 @@ private[commands] object MvColumnContract {
         s"$UniqueKeyReliedOn: views that read it may rely on the unique key it declares in $UniqueKeyProperty"
       )
     val resolver = spark.sessionState.conf.resolver
+    val names    = PublicOutputNames.of(meta.properties)
     val stored =
       verifiedKey(meta.properties).getOrElse(scala.util.Try(declaredKey(meta.properties)).getOrElse(Seq.empty[String]))
     val restated = wanted.isDefined && scala.util
@@ -424,15 +431,17 @@ private[commands] object MvColumnContract {
       .exists(key => key.size == stored.size && stored.forall(column => key.exists(resolver(_, column))))
     val prefix =
       meta.properties.get(OrdinalSuffix.UniquePrefixKey).fold(Seq.empty[String])(OrdinalSuffix.decodePrefix)
-    // A key that is a proper subset of the prefix proved it too, so any of its columns there counts.
-    if (!restated && stored.exists(column => prefix.exists(resolver(_, column))))
+    // A key that is a proper subset of the prefix proved it too, so any of its columns there counts. The prefix names
+    // the columns as the view's program stores them.
+    if (!restated && stored.exists(column => prefix.exists(resolver(_, names.physical(column))))) {
+      val ordering = prefix.map(column => UniqueKeys.ident(names.publicName(column))).mkString(", ")
       MaterializedViewReplacement.reject(
         meta.name,
-        s"$UniqueKeyReliedOn: its refreshes renumber its ROW_NUMBER() from the start of its ordering, " +
-          s"(${prefix.map(UniqueKeys.ident).mkString(", ")}), which CREATE proved unique by the key " +
-          s"(${stored.map(UniqueKeys.ident).mkString(", ")}) it declares in $UniqueKeyProperty. Keep the key, or " +
-          "DROP MATERIALIZED VIEW and CREATE it again"
+        s"$UniqueKeyReliedOn: its refreshes renumber its ROW_NUMBER() from the start of its ordering, ($ordering), " +
+          s"which CREATE proved unique by the key (${stored.map(UniqueKeys.ident).mkString(", ")}) it declares in " +
+          s"$UniqueKeyProperty. Keep the key, or DROP MATERIALIZED VIEW and CREATE it again"
       )
+    }
   }
 
   /** Refuses, before anything changes, a unique key that a same-definition statement newly declares on `meta`'s view
