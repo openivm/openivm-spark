@@ -197,7 +197,9 @@ object MvDryCompile {
       frozen: LogicalPlan,
       clocked: Boolean = false,
       clockWindow: Option[Either[ClockWindow.Refusal, ClockWindow.Admission]] = None,
-      sourceSchemas: Map[String, StructType] = Map.empty
+      sourceSchemas: Map[String, StructType] = Map.empty,
+      physicalLoad: () => String = () => "",
+      definitionLoad: () => String = () => ""
   )
 
   /** The reason recorded when relation-local Delta inputs admit no signed incremental plan. */
@@ -512,6 +514,11 @@ object MvDryCompile {
           )
         }
       }
+    // The physical load CREATE would store: the compiled initial load, or the definition when there is none.
+    val definitionLoad = () => pathBindUserFullQuery(name, queryText, pinBinding, qualNames, pinBinding.resolvedPins)
+    val physicalLoad = () =>
+      if (verdict.refreshType == RefreshTypeCode.FullRefresh || compiled.initialLoadSql.isEmpty) definitionLoad()
+      else sparkInitialLoadSql
     DryCompileResult(
       name,
       verdict,
@@ -522,7 +529,9 @@ object MvDryCompile {
       analyzed,
       analyzed,
       clockWindow = clockWindow,
-      sourceSchemas = qualSchemas
+      sourceSchemas = qualSchemas,
+      physicalLoad = physicalLoad,
+      definitionLoad = definitionLoad
     )
   }
 
