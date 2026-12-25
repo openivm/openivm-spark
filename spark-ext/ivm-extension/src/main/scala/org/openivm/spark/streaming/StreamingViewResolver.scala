@@ -13,7 +13,7 @@ import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.files.{TahoeFileIndex, TahoeLogFileIndex}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
-import org.openivm.spark.common.DeltaSourcePolicy
+import org.openivm.spark.common.{DeltaSourcePolicy, SessionCatalogLookup}
 
 import scala.jdk.CollectionConverters._
 import scala.util.Try
@@ -102,12 +102,8 @@ private[streaming] object StreamingViewResolver {
             if policy.isEmpty && Option(error.getMessage).exists(_.contains("[TABLE_OR_VIEW_NOT_FOUND]")) =>
           return relation
       }
-    if (
-      policy.isEmpty && !batch.exists(_.isInstanceOf[View]) && !spark.catalog
-        .getTable(StreamingTableMetadata.quoteMultipart(relation.multipartIdentifier))
-        .tableType
-        .equalsIgnoreCase("VIEW")
-    ) return relation
+    if (policy.isEmpty && !batch.exists(_.isInstanceOf[View]) && !catalogView(spark, relation.multipartIdentifier))
+      return relation
 
     val name = relation.multipartIdentifier.mkString(".")
     if (batch.exists(_.expressions.exists(SubqueryExpression.hasSubquery)))
@@ -191,11 +187,24 @@ private[streaming] object StreamingViewResolver {
     }
     identifier.exists { tableIdentifier =>
       !catalog.isTempView(nameParts) &&
-      Try(catalog.getTableRawMetadata(tableIdentifier)).toOption.exists { table =>
+      Try(SessionCatalogLookup.getTableMetadata(spark, tableIdentifier)).toOption.exists { table =>
         table.tableType == CatalogTableType.MANAGED || table.tableType == CatalogTableType.EXTERNAL
       }
     }
   }
+
+  /** Whether the catalog entry `nameParts` names is a view. A name in the session catalog is read through
+    * [[SessionCatalogLookup]]: Spark 3.5's catalog API looks it up there directly, which a managed lakehouse refuses
+    * for a schema's own name (#430).
+    */
+  private def catalogView(spark: SparkSession, nameParts: Seq[String]): Boolean =
+    SessionCatalogLookup
+      .sessionIdentifier(spark, nameParts)
+      .filterNot(id => spark.sessionState.catalog.isTempView(id)) match {
+      case Some(id) => SessionCatalogLookup.getTableMetadata(spark, id).tableType == CatalogTableType.VIEW
+      case None =>
+        spark.catalog.getTable(StreamingTableMetadata.quoteMultipart(nameParts)).tableType.equalsIgnoreCase("VIEW")
+    }
 
   private def bindLeaf(
       spark: SparkSession,

@@ -342,7 +342,17 @@ object StreamingTableMetadata {
           Some(qualified(1)),
           Some(qualified.head)
         )
-        Some(normalizePath(spark, new Path(spark.sessionState.catalog.defaultTablePath(identifier))))
+        val path =
+          try new Path(spark.sessionState.catalog.defaultTablePath(identifier))
+          catch {
+            // A managed lakehouse refuses a schema's own name in that lookup, while SQL reports its location (#430).
+            case refused: Throwable if NonFatal(refused) && !LakehouseRoots.missingDatabase(refused) =>
+              val table =
+                if (spark.sessionState.conf.caseSensitiveAnalysis) qualified.last
+                else qualified.last.toLowerCase(Locale.ROOT)
+              new Path(new Path(LakehouseRoots.databaseLocation(spark, qualified(1)).get), table)
+          }
+        Some(normalizePath(spark, path))
       } else
         LakehouseRoots
           .managedTablesRoot(spark, qualified.dropRight(1).lastOption)
@@ -483,7 +493,7 @@ object StreamingTableMetadata {
     reference.map(part => s"`${part.replace("`", "``")}`").mkString(".")
 
   def catalogTableExists(spark: SparkSession, name: Seq[String]): Boolean =
-    spark.catalog.tableExists(quoteMultipart(name))
+    MvCatalog.relationExists(spark, quoteMultipart(name))
 
   def resolveDeltaTarget(
       spark: SparkSession,
