@@ -171,6 +171,9 @@ private[spark] object Incrementalization {
   /** Tracks the changes a DML-log refresh misses in an anti-join that compares more than one column. */
   private[spark] val MultiColumnAntiJoinIssue = "https://github.com/openivm/openivm-spark/issues/392"
 
+  /** Tracks maintaining a NOT IN that compares several columns that can be NULL. */
+  private[spark] val NullableNotInIssue = "https://github.com/openivm/openivm-spark/issues/423"
+
   private[commands] def outerJoinNullTest(tested: (String, String)): Finding = {
     val (column, side) = tested
     Finding(
