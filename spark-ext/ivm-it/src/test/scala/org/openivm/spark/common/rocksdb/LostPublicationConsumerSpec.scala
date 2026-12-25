@@ -16,7 +16,8 @@ import scala.util.Try
   * them again from the recovery's replay.
   *
   * @param recovery outcome of a lagging view's recovering refresh; the Delta catalog keeps the recorded versions and
-  *                 recovers through the intercept witness instead of a restore
+  *                 recovers through the intercept witness instead of a restore, and a change-feed view whose stopped
+  *                 refresh marked its final commit publishes that refresh instead of replaying it (#389)
   */
 abstract class LostPublicationConsumerBase(mode: String, prefix: String, catalog: String, recovery: String)
     extends AnyFunSpec
@@ -212,7 +213,6 @@ abstract class LostPublicationConsumerBase(mode: String, prefix: String, catalog
 
 class LostPublicationInterceptConsumerSpec
     extends LostPublicationConsumerBase("intercept", "lpi", "rocksdb", "incremental_executed")
-class LostPublicationCdfConsumerSpec
-    extends LostPublicationConsumerBase("cdf", "lpc", "rocksdb", "incremental_executed")
+class LostPublicationCdfConsumerSpec extends LostPublicationConsumerBase("cdf", "lpc", "rocksdb", "no_pending_deltas")
 class LostPublicationWitnessConsumerSpec
     extends LostPublicationConsumerBase("intercept", "lpw", "delta", "full_refresh_executed")
