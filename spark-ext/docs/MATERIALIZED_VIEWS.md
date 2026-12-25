@@ -78,9 +78,12 @@ REFRESH MATERIALIZED VIEW sales_summary FULL;
 The initial load still materializes the view. `ALTER ... SET REFRESH POLICY`
 changes the policy on the existing registration; it is not a one-time override
 for the next refresh. `REFRESH MATERIALIZED VIEW <name> FULL` is one: it
-recomputes the view from this build's projection, in place and under every
-policy, as a switch to `FULL` and back to its registered policy does, and keeps
-that policy (#451). It takes no `EXPECT` clause. To inspect the registered policy with a guarded refresh,
+recomputes the view once from this build's projection, in place and under every
+policy, and keeps its registered policy. It is one refresh, which holds the
+view's lock and publishes once: it never registers `FULL` or drops the
+incremental columns of the view's table, one that fails leaves the view as it
+was, and an `ALTER` of the view waits until it ends (#451). It takes no `EXPECT`
+clause. To inspect the registered policy with a guarded refresh,
 see [Guarded refresh](GUARDED_REFRESH.md). [`EXPLAIN CREATE MATERIALIZED VIEW`](#explain-create-materialized-view)
 reports eligibility under the policy clause it is given, or without one under
 the same session default that CREATE uses.
