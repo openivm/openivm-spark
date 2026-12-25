@@ -14513,13 +14513,16 @@ case class RefreshMaterializedViewCommand(
                   else None
                 // For CDF, the aggregate DISTINCT layout stores exact counts and the
                 // target commit itself supplies public changes to downstream views.
+                // The recompute snapshot reads each input at the collected cut, so
+                // the counted input must too.
                 if (countedDistinctWrites.isDefined || recomputeSnapshot.isDefined || cdfCountedAggregate)
                   DistinctPresence.countChanges(
                     spark,
                     meta.querySql,
                     meta.sourceTables,
                     spark.table(sqlIdent(mergeTargetId)),
-                    recomputeSnapshot
+                    recomputeSnapshot,
+                    joinedCut.bind
                   )
                 else None
               } else None
