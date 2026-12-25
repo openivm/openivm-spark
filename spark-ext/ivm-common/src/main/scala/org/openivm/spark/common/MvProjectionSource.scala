@@ -75,10 +75,15 @@ object MvProjectionSource {
       resolved: DataFrame,
       cdfEnd: Option[Snapshot] = None
   ): DataFrame = {
-    val frame = cdfEnd.fold(
-      readProjection(spark, resolved, options).getOrElse(spark.read.format("delta").options(options).table(source))
-    )(readCollected(spark, source, options, resolved, _))
-    if (options.get("readChangeFeed").exists(_.equalsIgnoreCase("true"))) ChangeFeedStatistics.sized(spark, frame)
+    val feed = options.get("readChangeFeed").exists(_.equalsIgnoreCase("true"))
+    // A source without a change data feed is read from its Delta log (LogInputs).
+    val logInput = if (feed) LogInputs.logOf(spark, source) else None
+    val frame = logInput.fold(
+      cdfEnd.fold(
+        readProjection(spark, resolved, options).getOrElse(spark.read.format("delta").options(options).table(source))
+      )(readCollected(spark, source, options, resolved, _))
+    )(log => LogInputs.changes(spark, log, options, cdfEnd.map(_.version)))
+    if (feed && logInput.isEmpty) ChangeFeedStatistics.sized(spark, frame)
     else frame
   }
 
