@@ -2114,6 +2114,40 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
     ) shouldBe "SELECT * FROM sales s JOIN audit a ON s.id = a.id"
   }
 
+  it should "reduce a column qualifier that names one input to the input's registered name" in {
+    val sql =
+      "SELECT d.facts.sid, COUNT(*) AS n, SUM(d.facts.v * 2) AS s, d.facts.m['k'] FROM d.facts JOIN e.dims " +
+        "ON d.facts.sid = e.dims.sid WHERE spark_catalog.d.facts.v > 1 GROUP BY d.facts.sid ORDER BY e.dims.label"
+    sharedCompiler.stripDbQualifiers(sql, Map("facts" -> "d.facts", "dims" -> "e.dims"), Set("facts", "dims")) shouldBe
+      "SELECT facts.sid, COUNT(*) AS n, SUM(facts.v * 2) AS s, facts.m['k'] FROM facts JOIN dims " +
+      "ON facts.sid = dims.sid WHERE facts.v > 1 GROUP BY facts.sid ORDER BY dims.label"
+  }
+
+  it should "reduce every column qualifier Spark binds to one input, as written in FROM or by its tracked name" in {
+    sharedCompiler.stripDbQualifiers(
+      "SELECT d.facts.*, \"Lh\".dbo.src.k FROM spark_catalog.d.facts JOIN lh.dbo.src ON d.facts.k = lh.dbo.src.k",
+      Map("facts" -> "d.facts", "src" -> "encoded.src"),
+      Set("facts", "src")
+    ) shouldBe "SELECT facts.*, src.k FROM facts JOIN src ON facts.k = src.k"
+    sharedCompiler.stripDbQualifiers("SELECT d.facts.k FROM facts", Map("facts" -> "d.facts"), Set("facts")) shouldBe
+      "SELECT facts.k FROM facts"
+  }
+
+  it should "keep a column qualifier that doesn't name exactly one unaliased input" in {
+    // Two inputs share the table name `facts` across databases, so neither column can be told apart under `facts`.
+    sharedCompiler.stripDbQualifiers(
+      "SELECT a.facts.id, b.facts.v FROM a.facts JOIN b.facts ON a.facts.id = b.facts.id",
+      Map("facts" -> "b.facts"),
+      Set("facts")
+    ) shouldBe "SELECT a.facts.id, b.facts.v FROM facts JOIN facts ON a.facts.id = b.facts.id"
+    // A struct field under an alias, an input known only by its alias, a string, a comment and a call keep their text.
+    sharedCompiler.stripDbQualifiers(
+      "SELECT x.s.f, d.facts.v, 'd.facts.v', d.fn(1) /* d.facts.v */ FROM d.facts f JOIN other x ON f.id = x.id",
+      Map("facts" -> "d.facts"),
+      Set("facts", "other")
+    ) shouldBe "SELECT x.s.f, d.facts.v, 'd.facts.v', d.fn(1) /* d.facts.v */ FROM facts f JOIN other x ON f.id = x.id"
+  }
+
   // ── Test 12: stripSparkBacktickIdentifiers (dbt backtick-quoted sources) ──
 
   "stripSparkBacktickIdentifiers" should "unquote a simple backtick-quoted db qualifier" in {

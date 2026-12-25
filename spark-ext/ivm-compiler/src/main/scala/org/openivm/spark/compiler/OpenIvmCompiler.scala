@@ -468,6 +468,12 @@ class OpenIvmCompiler private (
     *
     * Match complete, case-insensitive identifier chains in relation positions,
     * preferring the exact qualified name over a registered short-name match.
+    * A column whose leading parts qualify it with an input, as `d.facts.sid` or
+    * `spark_catalog.d.facts.sid`, keeps only the input's registered name,
+    * `facts.sid`, when those parts name exactly one input, which FROM spells
+    * without an alias somewhere. A qualifier two inputs sharing a table name
+    * could claim stays as written, so the compile fails rather than bind it to
+    * the wrong input.
     * The `memory.main.<short>` references that openivm emits in the compiled
     * output are unaffected — they go through the inverse rewrite in
     * `parseInitialLoadSql` and `SparkRefreshRewriter`.
@@ -523,16 +529,47 @@ class OpenIvmCompiler private (
       "EXCEPT",
       "MINUS"
     )
+    // Words that can follow an input in FROM, other than its alias.
+    val followers = endFrom ++ Set(
+      "JOIN",
+      "INNER",
+      "LEFT",
+      "RIGHT",
+      "FULL",
+      "CROSS",
+      "NATURAL",
+      "SEMI",
+      "ANTI",
+      "OUTER",
+      "ON",
+      "USING",
+      "LATERAL",
+      "TABLESAMPLE",
+      "PIVOT",
+      "UNPIVOT",
+      "WITH",
+      "FOR",
+      "VERSION",
+      "TIMESTAMP"
+    )
     final class Scope(var expectRelation: Boolean) {
       var inFrom: Boolean = expectRelation
       var seenSelect      = false
       var previous        = ""
     }
     def isComment(text: String): Boolean = text.startsWith("--") || text.startsWith("/*")
+    def peek(): String = {
+      while (tokens.hasNext && isComment(tokens.head.matched)) tokens.next()
+      if (tokens.hasNext) tokens.head.matched else ""
+    }
 
-    val out    = new StringBuilder(sql.length)
-    var scopes = List(new Scope(false))
-    var copied = 0
+    // Each input as a relation position spells it, with the name the native compiler registers it under and whether an
+    // alias follows it, and each column chain, with whether it qualifies a star.
+    final case class Input(spelling: Seq[String], short: Option[String], aliased: Boolean)
+    val inputs  = scala.collection.mutable.ArrayBuffer.empty[Input]
+    val columns = scala.collection.mutable.ArrayBuffer.empty[(Int, Int, Boolean)]
+    val edits   = scala.collection.mutable.ArrayBuffer.empty[(Int, Int, String)]
+    var scopes  = List(new Scope(false))
     while (tokens.hasNext) {
       val token = tokens.next()
       val text  = token.matched
@@ -561,21 +598,68 @@ class OpenIvmCompiler private (
           case "LATERAL" if scope.expectRelation =>
           case _ if scope.expectRelation =>
             scope.expectRelation = false
-            if (!text.startsWith("'") && text.contains('.')) {
+            if ((text.matches(chain) || text.matches(segment)) && peek() != "(") {
               val parts = SparkTimeTravelSql.identifierSegments(text)
-              while (tokens.hasNext && isComment(tokens.head.matched)) tokens.next()
-              if (parts.size > 1 && (!tokens.hasNext || tokens.head.matched != "(")) {
-                exact.get(parts).orElse(byShort.get(parts.last)).orElse(byPath(text)).foreach { short =>
-                  out ++= sql.substring(copied, token.start)
-                  out ++= short
-                  copied = token.end
-                }
-              }
+              val short =
+                if (parts.size > 1) exact.get(parts).orElse(byShort.get(parts.last)).orElse(byPath(text))
+                else byShort.get(parts.head)
+              if (parts.size > 1) short.foreach(name => edits += ((token.start, token.end, name)))
+              val alias = peek()
+              inputs += Input(
+                parts,
+                short,
+                alias.equalsIgnoreCase("AS") || alias.matches(segment) && !followers(alias.toUpperCase(Locale.ROOT))
+              )
             }
+          case _ if text.matches(chain) && peek() != "(" =>
+            val dot = sql.indexWhere(!_.isWhitespace, token.end)
+            val star = dot >= 0 && sql.charAt(dot) == '.' && {
+              val at = sql.indexWhere(!_.isWhitespace, dot + 1)
+              at >= 0 && sql.charAt(at) == '*'
+            }
+            columns += ((token.start, token.end, star))
           case _ =>
         }
         scope.previous = upper
       }
+    }
+
+    // Spark binds a column qualifier to an input it spells in FROM, to the last two parts of a three-part spelling,
+    // and, with the session catalog before it, to a two-part one. An input spelled with one part is its tracked name.
+    def binds(qualifier: Seq[String], spelling: Seq[String]): Boolean =
+      qualifier == spelling || qualifier.size == 2 && spelling.size == 3 && qualifier == spelling.takeRight(2) ||
+        qualifier.size == 3 && spelling.size == 2 && qualifier.head == "spark_catalog" && qualifier.tail == spelling
+    def tracked(short: String): Option[Seq[String]] =
+      shortToQualified.collectFirst {
+        case (name, full) if name.equalsIgnoreCase(short) => SparkTimeTravelSql.identifierSegments(full)
+      }
+    def nameOf(input: Input): Seq[String] =
+      if (input.spelling.size > 1) input.spelling else input.short.flatMap(tracked).getOrElse(input.spelling)
+    // The longest qualifier that names an input decides, as Spark resolves it. It keeps its text unless every input it
+    // names is registered under one name no other input shares, and FROM spells one of them without an alias.
+    columns.foreach { case (start, end, star) =>
+      val parts   = segment.r.findAllMatchIn(sql.substring(start, end)).toVector
+      val names   = parts.map(part => SparkTimeTravelSql.identifierSegments(part.matched).head)
+      val lengths = if (star) Seq(names.size) else names.size - 1 to 2 by -1
+      lengths.iterator
+        .filter(_ >= 2)
+        .map(length => length -> inputs.filter(input => binds(names.take(length), nameOf(input))))
+        .find(_._2.nonEmpty)
+        .foreach { case (length, bound) =>
+          val registered = bound.flatMap(_.short)
+          val lowered    = registered.map(_.toLowerCase(Locale.ROOT)).distinct
+          if (
+            lowered.size == 1 && bound.exists(!_.aliased) &&
+            !inputs.exists(input => input.short.exists(_.equalsIgnoreCase(lowered.head)) && !bound.contains(input))
+          ) edits += ((start, start + parts(length - 1).end, registered.head))
+        }
+    }
+    val out    = new StringBuilder(sql.length)
+    var copied = 0
+    edits.sortBy(_._1).foreach { case (start, end, name) =>
+      out ++= sql.substring(copied, start)
+      out ++= name
+      copied = end
     }
     out ++= sql.substring(copied)
     out.toString
