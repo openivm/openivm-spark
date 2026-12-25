@@ -3778,6 +3778,11 @@ private[commands] object MvCommandHelper {
 
   val GroupHavingUnboundReason = "group_having_unbound"
 
+  /** The reason a view with a HAVING recomputes in full: an output the incremental compiler would compute a fractional
+    * digit short, such as a sum or difference of SUMs of different scales (#411).
+    */
+  val DecimalHavingReason = "decimal_having_rounded"
+
   /** A FULL_REFRESH verdict's reason, naming the HAVING the backing table cannot evaluate when that is the cause. */
   def classificationReason(classification: EffectiveClassification, unboundGroupHaving: Option[String]): String =
     unboundGroupHaving
@@ -4281,10 +4286,11 @@ private[commands] object MvCommandHelper {
       rawHavingPred: Option[String],
       aggregateHavingDataColumns: Option[Set[String]],
       authoritativeClassification: Option[EffectiveClassification] = None,
-      unboundGroupHaving: Option[String] = None
+      unboundGroupHaving: Option[String] = None,
+      roundedHaving: Boolean = false
   ): EffectiveClassification =
     authoritativeClassification.getOrElse {
-      val (effectiveRefreshType, baseReason) = {
+      val (classifiedType, classifiedReason) = {
         if (topKViewSpec.detected && topKViewSpec.suffixSql.isEmpty)
           (RefreshTypeCode.FullRefresh, "top_k_unsupported")
         else if (!simpleProjectionHasDataApply)
@@ -4307,6 +4313,10 @@ private[commands] object MvCommandHelper {
         else if (topKViewSpec.detected) (compiled.refreshType, "top_k_kept")
         else (compiled.refreshType, "kept")
       }
+      val (effectiveRefreshType, baseReason) =
+        if (roundedHaving && classifiedType != RefreshTypeCode.FullRefresh)
+          (RefreshTypeCode.FullRefresh, DecimalHavingReason)
+        else (classifiedType, classifiedReason)
       // Cascade capability is a property of the compiled program, never of the
       // classification. FULL_REFRESH is cascade-capable ONLY when openivm's
       // split-safe signed companion is actually present in the emitted program
@@ -5221,7 +5231,8 @@ case class CreateMaterializedViewCommand(
         upstreamSnapshotTriggerDetail = upstreamSnapshotTriggerDetail,
         rawHavingPred = rawHavingPred,
         aggregateHavingDataColumns = aggregateHavingDataColumns,
-        unboundGroupHaving = publicationHaving.swap.toOption
+        unboundGroupHaving = publicationHaving.swap.toOption,
+        roundedHaving = expressionBridge.roundedHaving
       )
     )
     lazy val fullQuery = MvCommandHelper.pathBindUserFullQuery(

@@ -75,6 +75,7 @@ import org.apache.spark.sql.catalyst.plans.{NaturalJoin, UsingJoin}
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
   Distinct,
+  Filter,
   Generate,
   GlobalLimit,
   Join,
@@ -122,7 +123,8 @@ private[spark] object SparkExpressionPrepass {
       sql: String,
       markers: SparkExpressionMarker,
       supportsNativeCompile: Boolean = true,
-      hasPublicationHaving: Boolean = false
+      hasPublicationHaving: Boolean = false,
+      roundedHaving: Boolean = false
   ) {
     def nativeSql: String =
       if (supportsNativeCompile) sql
@@ -148,7 +150,8 @@ private[spark] object SparkExpressionPrepass {
   private final case class DecimalAnalysis(
       arithmetic: Map[(Int, Int), DecimalArithmetic],
       averages: Map[(Int, Int), DecimalType],
-      aggregates: Map[(Int, Int), DecimalType]
+      aggregates: Map[(Int, Int), DecimalType],
+      roundedHaving: Boolean
   )
 
   /** A cast Spark's analysis adds to or from a string, for the operand it converts: written out around the operand,
@@ -735,7 +738,28 @@ private[spark] object SparkExpressionPrepass {
             case _ =>
           })
         }
-      DecimalAnalysis(arithmetic.toMap, averages.toMap, aggregates.toMap)
+      // A HAVING above output rows takes no marker for them: the native compiler relates the clause to the
+      // arithmetic it repeats. So a view with a HAVING and an output the native types round keeps it exact only by
+      // recomputing it (#411).
+      def havingOutput(plan: LogicalPlan, having: Boolean): Option[(Aggregate, Boolean)] = plan match {
+        case aggregate: Aggregate => Some(aggregate -> having)
+        case project: Project     => havingOutput(project.child, having)
+        case alias: SubqueryAlias => havingOutput(alias.child, having)
+        case filter: Filter       => havingOutput(filter.child, having = true)
+        case sort: Sort           => havingOutput(sort.child, having)
+        case limit: GlobalLimit   => havingOutput(limit.child, having)
+        case limit: LocalLimit    => havingOutput(limit.child, having)
+        case _                    => None
+      }
+      val roundedHaving = analyzed.flatMap(havingOutput(_, having = false)).exists { case (output, having) =>
+        having && output.aggregateExpressions.exists(_.exists {
+          case expr @ (_: Add | _: Subtract) =>
+            expr.resolved && !opaque(expr) && expr.exists(_.isInstanceOf[AggregateExpression]) &&
+            nativelyRounded(expr)
+          case _ => false
+        })
+      }
+      DecimalAnalysis(arithmetic.toMap, averages.toMap, aggregates.toMap, roundedHaving)
     }
 
     def sourceSpan(expr: Expression): Option[(Int, Int)] =
@@ -2026,7 +2050,12 @@ private[spark] object SparkExpressionPrepass {
       output ++= sql.substring(cursor, fragment.end)
       output.toString
     }
-    Prepared(renderFragment(Span(0, sql.length)), markers, hasPublicationHaving = publicationHaving.nonEmpty)
+    Prepared(
+      renderFragment(Span(0, sql.length)),
+      markers,
+      hasPublicationHaving = publicationHaving.nonEmpty,
+      roundedHaving = decimalAnalysis.roundedHaving
+    )
   }
 
   private def expressionSpan(sql: String, expr: Expression): Span = {

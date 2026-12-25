@@ -328,7 +328,8 @@ object MvDryCompile {
           upstreamSnapshotTriggerDetail = upstreamSnapshotTriggerDetail,
           rawHavingPred = rawHavingPred,
           aggregateHavingDataColumns = aggregateHavingDataColumns,
-          unboundGroupHaving = publicationHaving.swap.toOption
+          unboundGroupHaving = publicationHaving.swap.toOption,
+          roundedHaving = expressionBridge.roundedHaving
         )
 
     val (verdict, rewrittenStatements, _) = validatedProgram(
