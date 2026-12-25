@@ -90,14 +90,14 @@ class DeltaPriorReadSpec extends IvmParitySpecBase("delta-prior-read") with CdfM
 
   private def first(driver: String, lookup: String): String = s"""WITH cutoff AS (SELECT current_timestamp() ts),
     |events AS (SELECT e.* FROM $driver e CROSS JOIN cutoff WHERE e.occurred <= cutoff.ts),
-    |states AS (SELECT *,lead(n) OVER (PARTITION BY resource ORDER BY n) AS following FROM events)
+    |states AS (SELECT *,lead(n) OVER (PARTITION BY resource ORDER BY n, struct(*)) AS following FROM events)
     |SELECT coalesce(resource,'-') k, n, following, o.tag FROM states s
-    |LEFT JOIN (SELECT id,first(tag) tag FROM $lookup GROUP BY id) o ON s.owner=o.id""".stripMargin
+    |LEFT JOIN (SELECT id,max(tag) tag FROM $lookup GROUP BY id) o ON s.owner=o.id""".stripMargin
 
   private def ranked(driver: String, lookup: String, extra: String = ""): String = {
     val code = if (extra.isEmpty) "" else ",c.code"
-    s"""WITH ranked AS (SELECT *,row_number() OVER (PARTITION BY resource ORDER BY n) AS pos FROM $driver),
-       |names AS (SELECT *,row_number() OVER (PARTITION BY length(tag) ORDER BY id) AS rn FROM $lookup)
+    s"""WITH ranked AS (SELECT *,row_number() OVER (PARTITION BY resource ORDER BY n, struct(*)) AS pos FROM $driver),
+       |names AS (SELECT *,row_number() OVER (PARTITION BY length(tag) ORDER BY id, struct(*)) AS rn FROM $lookup)
        |SELECT d.resource,d.pos,o.tag$code,current_timestamp() AS checked FROM ranked d
        |LEFT JOIN (SELECT id,tag FROM names WHERE rn=1) o ON d.owner=o.id $extra""".stripMargin
   }
@@ -189,7 +189,7 @@ class DeltaPriorReadSpec extends IvmParitySpecBase("delta-prior-read") with CdfM
     |bounds AS ($bounds), days AS (SELECT explode(sequence(first_day,7)) AS d FROM bounds),
     |totals AS (SELECT k,d,sum(v) amount FROM entries GROUP BY k,d)
     |SELECT t.k,c.d,sum(coalesce(a.amount,0)) OVER (
-    |PARTITION BY t.k ORDER BY c.d ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS n,
+    |PARTITION BY t.k ORDER BY c.d, a.amount ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS n,
     |current_timestamp() AS refreshed FROM tags t CROSS JOIN days c
     |LEFT JOIN totals a ON t.k=a.k AND c.d=a.d""".stripMargin
 

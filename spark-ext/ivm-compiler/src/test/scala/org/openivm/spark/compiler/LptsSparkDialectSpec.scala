@@ -464,6 +464,9 @@ class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
       val restored = LptsSparkDialect.translate(native)
       restored should include("max_by(named_struct(CAST(X'6964' AS STRING), t.id,")
       restored should include("named_struct(CAST(X'7473' AS STRING), t.ts)")
+      val least = SparkFunctionShimSql.rewriteStructMaxBy(sql.replace("max_by", "min_by"))
+      least shouldBe native.replace("arg_max", "arg_min")
+      LptsSparkDialect.translate(least) should include("min_by(named_struct(CAST(X'6964' AS STRING), t.id,")
     }
 
     it("round-trips nested named structs with scalar and structured ordering keys") {

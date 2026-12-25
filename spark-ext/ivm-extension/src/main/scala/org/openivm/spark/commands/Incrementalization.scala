@@ -1,0 +1,394 @@
+package org.openivm.spark.commands
+
+import org.apache.spark.sql.{AnalysisException, SparkSession}
+import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
+import org.apache.spark.sql.catalyst.expressions.{
+  Attribute,
+  CaseWhen,
+  Cast,
+  Expression,
+  If,
+  RowNumber,
+  WindowExpression
+}
+import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LogicalPlan, Sample, Sort, Window}
+import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
+import org.openivm.spark.common.{ChangePropagation, RefreshPolicy, RefreshTypeCode}
+
+/** Reasons a definition cannot be refreshed incrementally under a policy, in the form both
+  * `EXPLAIN CREATE MATERIALIZED VIEW` and a refused CREATE report them: one `CODE: message` per reason.
+  */
+private[spark] object Incrementalization {
+  val ExpressionCode = "NONDETERMINISTIC_EXPRESSION"
+  val SampleCode     = "NONDETERMINISTIC_SAMPLE"
+  val OperatorCode   = "OPERATOR_NOT_INCREMENTALIZABLE"
+  val InputCode      = "INPUT_NOT_IN_DELTA"
+
+  private val olderEngine = new ThreadLocal[java.lang.Boolean] {
+    override def initialValue(): java.lang.Boolean = java.lang.Boolean.FALSE
+  }
+
+  /** Runs `body` with CREATE accepting what an engine without the INCREMENTAL STRICT determinism checks accepted, so
+    * tests can cover the views such an engine created, which keep refreshing under their registered policy.
+    */
+  private[spark] def asOlderEngine[T](body: => T): T = {
+    olderEngine.set(java.lang.Boolean.TRUE)
+    try body
+    finally olderEngine.set(java.lang.Boolean.FALSE)
+  }
+
+  private[commands] def checksDeterminism: Boolean = !olderEngine.get()
+
+  /** Sources that are not Delta tables. Incremental refresh reads changes from a Delta log. */
+  def inputs(analyzed: LogicalPlan): Seq[Finding] = {
+    def delta(relation: LogicalRelation): Boolean =
+      relation.catalogTable.flatMap(_.provider).exists(_.equalsIgnoreCase("delta")) ||
+        DryRunMvRegistry.isStub(relation.catalogTable) || (relation.relation match {
+          case files: HadoopFsRelation => files.location.getClass.getName.contains("Tahoe")
+          case _                       => false
+        })
+    val tables = analyzed
+      .collectWithSubqueries {
+        case hive: HiveTableRelation => Some(hive.tableMeta.identifier.unquotedString)
+        case relation: LogicalRelation if !delta(relation) =>
+          Some(relation.catalogTable.fold(relation.relation.toString)(_.identifier.unquotedString))
+        case relation: DataSourceV2Relation
+            if !relation.table.getClass.getName.toLowerCase(java.util.Locale.ROOT).contains("delta") =>
+          Some(relation.table.name())
+      }
+      .flatten
+      .distinct
+    if (tables.isEmpty) Nil
+    else
+      Seq(
+        Finding(
+          InputCode,
+          s"Tables ${tables.mkString(", ")} are not in Delta format, so their changes cannot be read. Create them " +
+            "as Delta tables (USING DELTA; for a dbt seed, set file_format: delta)."
+        )
+      )
+  }
+
+  /** Why `analyzed` is not deterministic: the random or unbound clock expressions in `varying`, samples and
+    * results that depend on how ties break. A clock outside WHERE is named with where it sits.
+    */
+  def determinism(
+      spark: SparkSession,
+      analyzed: LogicalPlan,
+      varying: Seq[Expression],
+      memo: UniqueKeys.Memo = new UniqueKeys.Memo
+  ): Seq[Finding] = {
+    val placed = clockPlaces(analyzed)
+    varying.flatMap { e =>
+      if (MvDeterminism.isTimeDependent(e))
+        placed.collect { case (name, place) if name == e.prettyName => placedClock(name, place) } match {
+          case Nil      => Seq(expression(e))
+          case findings => findings
+        }
+      else Seq(expression(e))
+    }.distinct ++ sample(analyzed) ++ TieOrder.findings(spark, analyzed, memo)
+  }
+
+  private def expression(e: Expression): Finding = {
+    val described = MvDeterminism.describe(e)
+    if (MvDeterminism.isTimeDependent(e))
+      Finding(
+        ExpressionCode,
+        s"$described reads the clock, and the engine cannot bind it to one instant for this view, so maintained " +
+          "rows drift from a recompute. Compare against a timestamp stored in a source column instead.",
+        clock = true
+      )
+    else
+      Finding(
+        ExpressionCode,
+        s"$described returns a different value each time the query runs, and incremental maintenance evaluates " +
+          "it only for the rows a refresh touches. Remove it, or store its value in a source column."
+      )
+  }
+
+  private def sample(plan: LogicalPlan): Seq[Finding] =
+    if (plan.collectWithSubqueries { case s: Sample => s }.isEmpty) Nil
+    else
+      Seq(
+        Finding(
+          SampleCode,
+          "TABLESAMPLE reads a different sample each time the query runs. Remove it, or filter on a stored " +
+            "column, such as a hash of a key, to keep a stable subset."
+        )
+      )
+
+  /** The reason a definition compiles only to a full recompute. A clock outside WHERE, and an input read with
+    * change-feed options that no keyed shape maintains, are named with their fix; other reasons are reported as is.
+    */
+  def fullRecompute(reason: String, analyzed: LogicalPlan, sources: Seq[String]): Seq[Finding] = {
+    val clocks     = clockPlaces(analyzed).map { case (name, place) => placedClock(name, place) }
+    val aggregates = unmaintained(analyzed)
+    val formats    = if (reason == "compile_failed") perRowFormats(analyzed) else Nil
+    if (reason == MvDryCompile.NoSignedInputPlanReason) Seq(noInputPlan(analyzed, sources))
+    else if (formats.nonEmpty) formats
+    else if (clocks.nonEmpty && RecomputeReasons(reason)) clocks
+    else if (aggregates.nonEmpty && RecomputeReasons(reason))
+      Seq(
+        Finding(
+          OperatorCode,
+          s"${aggregates.mkString(", ")} in this query has no incremental plan, so every refresh would recompute the " +
+            "whole view. Compute it in the query that reads the view, or use REFRESH POLICY AUTO or FULL."
+        )
+      )
+    else
+      clocks :+ Finding(
+        OperatorCode,
+        s"The query compiles only to a full recompute (reason: $reason). Rewrite it into an incrementally " +
+          "maintainable shape, or use REFRESH POLICY AUTO or FULL."
+      )
+  }
+
+  private val RecomputeReasons = Set("signed_delta_recompute_verified", "no_real_delta")
+
+  // Aggregates without an incremental combine, which the compiler maintains only by recomputing the view (#359).
+  private val UnmaintainedAggregates =
+    Set("Percentile", "ApproximatePercentile", "PercentileCont", "PercentileDisc", "Median", "Mode")
+
+  private def unmaintained(analyzed: LogicalPlan): Seq[String] =
+    analyzed
+      .collectWithSubqueries { case aggregate: Aggregate =>
+        aggregate.aggregateExpressions.flatMap(_.collect {
+          case call: AggregateExpression if UnmaintainedAggregates(call.aggregateFunction.getClass.getSimpleName) =>
+            s"${call.aggregateFunction.prettyName}(...)"
+        })
+      }
+      .flatten
+      .distinct
+
+  // Datetime functions whose format the incremental compiler needs as a constant: it parses and formats with DuckDB's
+  // strptime and strftime, which take one format for every row.
+  private val FormattedFunctions = Set(
+    "ParseToTimestamp",
+    "ParseToDate",
+    "GetTimestamp",
+    "DateFormatClass",
+    "UnixTimestamp",
+    "ToUnixTimestamp",
+    "FromUnixTime"
+  )
+
+  /** Datetime calls that read their format from each row, with the rewrite that gives each call a constant format. */
+  private def perRowFormats(analyzed: LogicalPlan): Seq[Finding] =
+    analyzed
+      .collectWithSubqueries { case node =>
+        node.expressions.flatMap(_.collect {
+          case call if FormattedFunctions(call.getClass.getSimpleName) && call.children.lift(1).exists(!_.foldable) =>
+            call
+        })
+      }
+      .flatten
+      .distinct
+      .map { call =>
+        // Spell the call as the query wrote it, such as try_to_timestamp, which Spark analyzes as to_timestamp. A
+        // resolved column keeps the origin of its table, so a column is spelled by name.
+        def written(e: Expression): String = e match {
+          case a: Attribute =>
+            (if (a.qualifier.size == 1) a.qualifier.head + "." else "") + a.name
+          case _ =>
+            (for {
+              text  <- e.origin.sqlText
+              start <- e.origin.startIndex
+              stop  <- e.origin.stopIndex
+            } yield text.substring(start, stop + 1)).getOrElse(e.sql)
+        }
+        def bare(e: Expression): Expression = e match {
+          case cast: Cast => bare(cast.child)
+          case other      => other
+        }
+        val name   = Some(written(call).takeWhile(_ != '(').trim).filter(_.nonEmpty).getOrElse(call.prettyName)
+        val input  = written(call.children.head)
+        val format = bare(call.children(1))
+        def at(f: Expression): String = s"$name($input, ${written(bare(f))})"
+        val fix = format match {
+          case CaseWhen(branches, otherwise) if (branches.map(_._2) ++ otherwise).forall(_.foldable) =>
+            "Choose among constant formats instead: CASE " +
+              branches.map { case (when, f) => s"WHEN ${written(when)} THEN ${at(f)}" }.mkString(" ") +
+              otherwise.fold("")(f => s" ELSE ${at(f)}") + " END."
+          case If(when, yes, no) if yes.foldable && no.foldable =>
+            s"Choose among constant formats instead: CASE WHEN ${written(when)} THEN ${at(yes)} ELSE ${at(no)} END."
+          case _ =>
+            s"Give each call a constant format. To choose among known formats, branch on them with CASE, for " +
+              s"example CASE ${written(format)} WHEN 'yyyy-MM-dd' THEN $name($input, 'yyyy-MM-dd') ... END."
+        }
+        Finding(
+          OperatorCode,
+          s"$name(...) reads its format from each row (${written(format)}), and incremental refresh compiles only a " +
+            s"constant format. $fix"
+        )
+      }
+
+  /** A window over all rows in a view that also has a partitioned window. The STRICT refresh of an ordinary change
+    * feed cut, without a clock binding or a Delta source subscription, repairs such a view by its changed window
+    * partitions, and refuses a window over all rows it can't take out first.
+    */
+  def windowOverWindow(
+      analyzed: LogicalPlan,
+      policy: RefreshPolicy,
+      refreshType: Int,
+      propagation: ChangePropagation,
+      ordinaryCut: Boolean,
+      prefix: OrdinalSuffix.Prefix
+  ): Seq[Finding] = {
+    val scoped = scopedWindowRefresh(policy, refreshType, propagation, ordinaryCut)
+    val window = if (scoped) WindowPartitionKeys.unscopedWindow(analyzed, prefix) else None
+    window.fold(unrecordedWindow(analyzed, policy, refreshType, propagation, ordinaryCut, prefix)) { w =>
+      val calls = w.windowExpressions.flatMap(_.collect { case e: WindowExpression => e.windowFunction })
+      val call  = windowCall(w)
+      val supported =
+        if (calls.nonEmpty && calls.forall(_.isInstanceOf[RowNumber]))
+          "It renumbers rows over all rows only for a ROW_NUMBER() the view outputs as is, ordered by columns the " +
+            "view also outputs, of type STRING, INT, BIGINT, DATE or TIMESTAMP, or by a struct(...) of such " +
+            "columns. Sort keys after a key the engine proves unique, such as an appended struct(*), are left out. " +
+            "Order it that way, or split the view in two: "
+        else if (calls.nonEmpty && calls.forall(_.isInstanceOf[AggregateExpression]))
+          "Beside one ranking, it keeps only MIN, MAX, COUNT or SUM of a column, or AVG of a DECIMAL column, over " +
+            "all rows and output as is, when the result isn't FLOAT or DOUBLE. Split the view in two: "
+        else
+          "Over all rows, it keeps only a ROW_NUMBER() the view outputs as is, ordered by columns of type STRING, " +
+            "INT, BIGINT, DATE or TIMESTAMP that it also outputs, and, beside one ranking, MIN, MAX, COUNT, SUM or " +
+            "AVG output as is. Split the view in two: "
+      Seq(
+        Finding(
+          OperatorCode,
+          s"$call over all rows sits in a view with a partitioned window, and INCREMENTAL STRICT refreshes such a " +
+            s"view by its changed window partitions. $supported" + splitView(call)
+        )
+      )
+    }
+  }
+
+  /** A window over all rows that CREATE takes out with the unique prefix of its ordering it proves, but that REFRESH
+    * can't take out of the plan it runs, `refreshed` (by default the definition), with the columns CREATE records for
+    * that prefix. REFRESH never proves the prefix again, so accepting such a view would leave it unable to refresh.
+    */
+  def unrecordedWindow(
+      analyzed: LogicalPlan,
+      policy: RefreshPolicy,
+      refreshType: Int,
+      propagation: ChangePropagation,
+      ordinaryCut: Boolean,
+      prefix: OrdinalSuffix.Prefix,
+      refreshed: Option[LogicalPlan] = None
+  ): Seq[Finding] =
+    (if (scopedWindowRefresh(policy, refreshType, propagation, ordinaryCut))
+       WindowPartitionKeys.unrecordedWindow(analyzed, prefix, refreshed)
+     else None).toSeq.map { case (w, columns) =>
+      val call  = windowCall(w)
+      val named = if (columns.isEmpty) "none" else columns.mkString(", ")
+      Finding(
+        OperatorCode,
+        s"$call over all rows sits in a view with a partitioned window, and INCREMENTAL STRICT refreshes such a " +
+          "view by its changed window partitions. The engine proves the start of its ORDER BY unique and leaves the " +
+          "sort keys after it out, but a refresh finds that start only by the output columns it names " +
+          s"($named), and can't in the query it runs. Order it by columns the view outputs, up to a key the engine " +
+          "proves unique, or split the view in two: " + splitView(call)
+      )
+    }
+
+  private def scopedWindowRefresh(
+      policy: RefreshPolicy,
+      refreshType: Int,
+      propagation: ChangePropagation,
+      ordinaryCut: Boolean
+  ): Boolean =
+    ordinaryCut && policy == RefreshPolicy.IncrementalStrict && refreshType == RefreshTypeCode.WindowPartition &&
+      propagation.requiresMvCdf && !propagation.requiresDmlInterception
+
+  private def windowCall(w: Window): String = {
+    def named(f: Expression): String = f match {
+      case aggregate: AggregateExpression => aggregate.aggregateFunction.prettyName
+      case other                          => other.prettyName
+    }
+    w.windowExpressions
+      .flatMap(_.collect { case e: WindowExpression => e.windowFunction })
+      .headOption
+      .fold("A window")(f => s"${named(f)}()")
+  }
+
+  private def splitView(call: String): String =
+    "a materialized view with the partitioned window, such as the latest row per key, and one that computes " +
+      s"$call over all rows from it."
+
+  /** Clock calls outside WHERE, by function name, with where each sits. */
+  private def clockPlaces(analyzed: LogicalPlan): Seq[(String, String)] =
+    analyzed
+      .collectWithSubqueries {
+        case _: Filter => Nil
+        case node =>
+          val grouping = node match {
+            case aggregate: Aggregate => aggregate.groupingExpressions
+            case _                    => Nil
+          }
+          node.expressions.flatMap { top =>
+            val place = node match {
+              case _ if grouping.exists(_.fastEquals(top)) => "GROUP BY"
+              case _: Join                                 => "a join condition"
+              case _: Window                               => "a window"
+              case _: Sort                                 => "ORDER BY"
+              case _                                       => "the SELECT list"
+            }
+            top.collect { case e if MvDeterminism.isTimeDependent(e) => e.prettyName -> place }
+          }
+      }
+      .flatten
+      .distinct
+
+  /** A clock outside WHERE changes the view's rows as time passes, so every refresh recomputes it. */
+  private def placedClock(name: String, place: String): Finding =
+    Finding(
+      ExpressionCode,
+      s"$name() in $place changes the view's rows as time passes, so every refresh recomputes the whole view. " +
+        "Compute it in the query that reads the view instead. A clock in WHERE, such as a lookback like " +
+        "t >= date_sub(current_date(), 7), is allowed.",
+      clock = true
+    )
+
+  /** Why no plan maintains a query over inputs read with change-feed options (`WITH ('changeFeedMode' = ...)`). */
+  def noInputPlan(analyzed: LogicalPlan, sources: Seq[String]): Finding = {
+    val global = analyzed.collectWithSubqueries { case w: Window if w.partitionSpec.isEmpty => w }.nonEmpty
+    val unsupported =
+      if (global)
+        "Operators that need every current row of the input, such as this query's window over all rows, " +
+          "are not supported."
+      else "This query isn't one of those shapes."
+    val input = sources.headOption.getOrElse("the input")
+    Finding(
+      OperatorCode,
+      "OpenIVM maintains inputs read with change-feed options (WITH ('changeFeedMode' = ...)) only in keyed shapes: " +
+        s"projections, filters, GROUP BY aggregates and latest rows per key. $unsupported Create a materialized " +
+        s"view over the read first, for example AS SELECT * FROM $input WITH (...), and query that view instead."
+    )
+  }
+
+  def lines(findings: Seq[Finding]): String = findings.map(f => s"\n- ${f.code}: ${f.message}").mkString
+
+  /** The error for a CREATE whose policy its definition cannot meet. The first line names the first reason. */
+  def refusal(view: String, policy: RefreshPolicy, headline: String, findings: Seq[Finding]): AnalysisException =
+    new AnalysisException(
+      "_LEGACY_ERROR_TEMP_2273",
+      Map(
+        "message" ->
+          (s"MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE: $view cannot use ${policy.sql}: $headline" + lines(findings))
+      )
+    )
+
+  /** `EXPLAIN` output in Databricks' format. `warnings` don't block this policy, but INCREMENTAL STRICT refuses them. */
+  def explainText(blockers: Seq[Finding], warnings: Seq[Finding]): String = {
+    val verdict =
+      if (blockers.isEmpty) "The Materialized View can be incrementally refreshed."
+      else "The Materialized View cannot be incrementally refreshed."
+    val details =
+      if (blockers.isEmpty && warnings.isEmpty) "No issues detected."
+      else
+        (blockers.map(f => s"- ${f.code}: ${f.message}") ++
+          warnings.map(f => s"- ${f.code}: ${f.message} INCREMENTAL STRICT refuses this definition.")).mkString("\n")
+    s"== Incremental Update Eligibility ==\n$verdict\n\n== Detailed Incrementalization Info ==\n$details"
+  }
+}

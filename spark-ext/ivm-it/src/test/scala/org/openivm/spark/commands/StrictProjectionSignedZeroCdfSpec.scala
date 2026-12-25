@@ -20,7 +20,8 @@ class StrictProjectionSignedZeroCdfSpec extends IvmParitySpecBase("strict-projec
     sql("INSERT INTO spz_labels VALUES (1, 'a', 1), (2, 'b', 1)")
     val parent =
       """WITH facts AS (SELECT grp, x, COUNT(*) OVER (PARTITION BY grp) AS n FROM spz_facts),
-        |labels AS (SELECT grp, label, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY rev DESC) AS rn FROM spz_labels)
+        |labels AS (SELECT grp, label, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY rev DESC, label) AS rn
+        |  FROM spz_labels)
         |SELECT f.grp, f.x, l.label, f.n FROM facts f LEFT JOIN labels l ON f.grp = l.grp AND l.rn = 1""".stripMargin
     sql(s"""CREATE MATERIALIZED VIEW spz_window
            |TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash')

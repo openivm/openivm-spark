@@ -116,7 +116,7 @@ class StrictActiveBatchCdfSpec extends IvmParitySpecBase("strict-active-batch") 
     "int_engagement_version_latest" ->
       s"""SELECT engagement_path_norm, product_version, product_tier FROM (
          |  SELECT ivd.engagement_path AS engagement_path_norm, ivd.product_version, ivd.product_tier,
-         |    ROW_NUMBER() OVER (PARTITION BY ivd.engagement_path ORDER BY ivd.effective_start DESC) AS rn
+         |    ROW_NUMBER() OVER (PARTITION BY ivd.engagement_path ORDER BY ivd.effective_start DESC, struct(*)) AS rn
          |  FROM ${p}_stg_engagement_product_history AS ivd
          |) AS ranked
          |WHERE rn = 1""".stripMargin,
@@ -177,7 +177,7 @@ class StrictActiveBatchCdfSpec extends IvmParitySpecBase("strict-active-batch") 
          |  FROM normalized
          |), final AS (
          |  SELECT TRY_CAST(ROW_NUMBER() OVER (
-         |      ORDER BY is_default DESC, preference_type, preference_sku
+         |      ORDER BY is_default DESC, preference_type, preference_sku, preference_name
          |    ) AS INT) AS preference_key, preference_name, preference_type, preference_sku
          |  FROM deduped WHERE rn = 1
          |)

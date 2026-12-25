@@ -170,7 +170,7 @@ abstract class QualifiedSourceScenarios extends IvmParitySpecBase("qualified-sou
     program should include("openivm_delta_events_qs5")
     program should include("`default`.`events_qs5`")
     program should not include "__openivm_planning_mv"
-    sql(s"DROP TABLE $target")
+    spark.catalog.tableExists(target) shouldBe false
     sql(create)
     val id = spark.sessionState.sqlParser.parseTableIdentifier(target)
     MvCatalog.lookup(spark, id).get.sourceTables shouldBe Seq(source)

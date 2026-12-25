@@ -11,6 +11,7 @@ import org.apache.spark.sql.delta.actions.{Metadata, Protocol}
 import org.openivm.spark.common.{
   DeltaTableVersion,
   FeatureGate,
+  LakehouseRoots,
   MvCatalog,
   MvProjectionSource,
   RewriteLineage,
@@ -54,7 +55,11 @@ private[commands] final class CreateRecoveryProof(
         command.provider.getOrElse("delta"),
         fingerprint,
         views,
-        FullSourceSnapshot.settings(spark, ignoreBinaryOutputStyle = !FullSourceSnapshot.usesBinary(plan))
+        FullSourceSnapshot.settings(
+          spark,
+          ignoreBinaryOutputStyle = !FullSourceSnapshot.usesBinary(plan),
+          plans = Seq(plan)
+        )
       ),
       sorted(command.publicOutputs.properties),
       command.clusterColumns.toArray,
@@ -131,7 +136,7 @@ private[commands] object CreateRecoveryProof {
   def supportsWrapper(spark: SparkSession, name: TableIdentifier): Boolean =
     sessionCatalog(spark, name) && !FeatureGate
       .deltaCatalogEnabled(spark) && FeatureGate.stateSyncUri(spark).nonEmpty &&
-      spark.conf.getOption("spark.openivm.managedTablesRoot").forall(_.trim.isEmpty)
+      LakehouseRoots.managedTablesRoot(spark, name.database).isEmpty
 
   def wrapperLocks(spark: SparkSession, name: TableIdentifier): Seq[String] =
     if (!supportsWrapper(spark, name)) Nil

@@ -16,6 +16,7 @@ import org.apache.spark.sql.types.{DataType, StructField, StructType}
 import org.openivm.spark.common.{
   DeltaTableVersion,
   FeatureGate,
+  LakehouseRoots,
   MvCatalog,
   StreamingDependencyCatalog,
   StreamingDependencySource
@@ -343,10 +344,8 @@ object StreamingTableMetadata {
         )
         Some(normalizePath(spark, new Path(spark.sessionState.catalog.defaultTablePath(identifier))))
       } else
-        spark.conf
-          .getOption("spark.openivm.managedTablesRoot")
-          .map(_.trim)
-          .filter(_.nonEmpty)
+        LakehouseRoots
+          .managedTablesRoot(spark, qualified.dropRight(1).lastOption)
           .map(root => normalizePath(spark, new Path(new Path(root), qualified.takeRight(2).mkString("/"))))
     }
 
@@ -1268,7 +1267,7 @@ object StreamingTableMetadata {
   }
 
   private[streaming] def resetIndexDirectory(spark: SparkSession): Path = {
-    val warehouse = new Path(normalizePath(spark, spark.conf.get("spark.sql.warehouse.dir")))
+    val warehouse = new Path(normalizePath(spark, LakehouseRoots.workRoot(spark)))
     val fs        = warehouse.getFileSystem(spark.sessionState.newHadoopConf())
     val root      = fs.makeQualified(warehouse)
     if (root.getParent == null || root.getParent == root || root.toUri.getPath == "/")
@@ -1632,7 +1631,7 @@ object StreamingTableMetadata {
   // Unlike checkpoints, MV generation proofs need no move. Keep them outside both the data
   // being dropped and the state tree that a restore replaces.
   private def materializedDropDirectory(spark: SparkSession): String =
-    new Path(spark.conf.get("spark.sql.warehouse.dir"), "_openivm-materialized-drops-v1").toString
+    new Path(LakehouseRoots.workRoot(spark), "_openivm-materialized-drops-v1").toString
 
   private[streaming] def materializedArchiveRoot(spark: SparkSession): String =
     normalizePath(spark, FeatureGate.streamingCheckpointArchiveUri(spark).getOrElse(materializedDropDirectory(spark)))
@@ -1676,7 +1675,7 @@ object StreamingTableMetadata {
       }
       if (pathsOverlap(spark, data, materializedDropDirectory(spark)))
         StreamingTableErrors.invalid(s"Managed target '$data' overlaps the materialized DROP proof directory")
-      if (pathsOverlap(spark, data, new Path(spark.conf.get("spark.sql.warehouse.dir"), ResetIndexDirectory).toString))
+      if (pathsOverlap(spark, data, new Path(LakehouseRoots.workRoot(spark), ResetIndexDirectory).toString))
         StreamingTableErrors.invalid(s"Managed target '$data' overlaps the streaming reset index")
       if (pathsOverlap(spark, data, StreamingDropRecovery.directory(spark).toString))
         StreamingTableErrors.invalid(s"Managed target '$data' overlaps the streaming DROP receipt directory")
@@ -1691,7 +1690,7 @@ object StreamingTableMetadata {
     val protectedPaths = deletionPaths ++ Seq(
       new Path(FeatureGate.stateWarehouse(spark), OpenIvmDirectory).toString,
       StreamingDropRecovery.directory(spark).toString,
-      new Path(spark.conf.get("spark.sql.warehouse.dir"), ResetIndexDirectory).toString
+      new Path(LakehouseRoots.workRoot(spark), ResetIndexDirectory).toString
     )
     val label = FeatureGate
       .streamingCheckpointArchiveUri(spark)

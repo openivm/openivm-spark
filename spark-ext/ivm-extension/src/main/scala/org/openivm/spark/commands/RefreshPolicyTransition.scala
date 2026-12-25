@@ -471,6 +471,33 @@ private[commands] object RefreshPolicyTransition {
       if (meta.refreshType == RefreshTypeCode.FullRefresh && needsIncremental)
         ClockedCdf.admit(spark, policy, meta.querySql, plan, meta.sourceTables)
       else None
+    if (policy == RefreshPolicy.IncrementalStrict) {
+      // A registered view keeps the clock binding CREATE gave it, so only an unbound clock counts.
+      val bound = clocked.nonEmpty || meta.properties.contains(ClockedCdf.Property) ||
+        meta.properties.contains(DeltaSourcePolicy.Property)
+      val varying = MvDeterminism
+        .varyingExpressions(clocked.fold(plan)(_.plan.frozen))
+        .filterNot(e => bound && MvDeterminism.isTimeDependent(e))
+      val memo = new UniqueKeys.Memo
+      // REFRESH of a backed view runs its restored initial load, not the definition, so its window must be taken out
+      // of both.
+      val restored = meta.properties
+        .get(SparkExpressionPrepass.RestoredInitialLoadProperty)
+        .filter(_ => meta.usesBackingDataTable)
+        .flatMap(sql => scala.util.Try(spark.sql(sql).queryExecution.analyzed).toOption)
+      val findings = Incrementalization.determinism(spark, plan, varying, memo) ++
+        (plan +: restored.toSeq).flatMap { refreshed =>
+          Incrementalization.windowOverWindow(
+            refreshed,
+            policy,
+            meta.refreshType,
+            ChangePropagationFactory.forSession(spark),
+            ordinaryCut = !bound,
+            prefix = WindowPartitionKeys.recordedPrefix(meta.properties)
+          )
+        }.distinct
+      if (findings.nonEmpty) reject(meta, policy, findings.head.code + Incrementalization.lines(findings))
+    }
     if (policy == RefreshPolicy.Full) {
       val obsolete = Set(
         MvMetadata.CompiledInitialLoadSqlKey,

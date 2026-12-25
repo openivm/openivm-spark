@@ -39,6 +39,7 @@ import org.apache.spark.sql.types.{
 import org.openivm.spark.common.{
   CdfChangeBatch,
   DeltaTableVersion,
+  LakehouseRoots,
   MvCatalog,
   MvMetadata,
   MvProjectionSource,
@@ -246,7 +247,7 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
 
   private def root(spark: SparkSession, location: String, id: String): org.apache.hadoop.fs.Path = {
     require(java.util.UUID.fromString(id).toString == id)
-    val warehouse = spark.conf.get("spark.sql.warehouse.dir").stripSuffix("/")
+    val warehouse = LakehouseRoots.workRoot(spark).stripSuffix("/")
     new org.apache.hadoop.fs.Path(s"$warehouse/_ivm/range_aggregates/${hash(location)}/$id")
   }
 

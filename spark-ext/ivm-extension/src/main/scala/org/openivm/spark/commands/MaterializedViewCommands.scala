@@ -1928,7 +1928,7 @@ private[commands] object MvCommandHelper {
       spark: SparkSession,
       viewName: TableIdentifier
   ): org.apache.hadoop.fs.Path = {
-    val warehouse = spark.conf.get("spark.sql.warehouse.dir").stripSuffix("/")
+    val warehouse = LakehouseRoots.workRoot(spark).stripSuffix("/")
     new org.apache.hadoop.fs.Path(s"$warehouse/_ivm/pin_guard/${sha256Hex(serializeGuardIdentity(viewName))}.guard")
   }
 
@@ -3107,13 +3107,14 @@ private[commands] object MvCommandHelper {
     * `CREATE OR REPLACE VIEW` cannot even express the catalog's own multi-part
     * identifier — Spark folds it into `spark_catalog`.`default`.`<whole name>`
     * and then fails TABLE_OR_VIEW_ALREADY_EXISTS — so the wrapper is both
-    * unnecessary and unbuildable. Off by default: only a deployment that knows
-    * its catalog is case-exact opts in via
-    * `spark.openivm.catalogPreservesColumnCase=true`. */
-  def catalogPreservesColumnCase(spark: SparkSession): Boolean =
-    spark.conf
-      .getOption("spark.openivm.catalogPreservesColumnCase")
-      .exists(_.trim.equalsIgnoreCase("true"))
+    * unnecessary and unbuildable. `spark.openivm.catalogPreservesColumnCase`
+    * decides when set; otherwise a view in a lakehouse database (see
+    * [[LakehouseRoots]]) needs no wrapper and any other view keeps it. */
+  def catalogPreservesColumnCase(spark: SparkSession, name: TableIdentifier): Boolean =
+    spark.conf.getOption("spark.openivm.catalogPreservesColumnCase").map(_.trim).filter(_.nonEmpty) match {
+      case Some(value) => value.equalsIgnoreCase("true")
+      case None        => LakehouseRoots.ofObject(spark, name).nonEmpty
+    }
 
   /** True when `ident` resolves to a relation whose physical path is exactly
     * `location` — used to prove ownership before reaping a registration. */
@@ -3250,17 +3251,15 @@ private[commands] object MvCommandHelper {
     * `_ivm/views/...` ends up with its catalog entry at `Tables/...` and its
     * data written to `_ivm/views/...`, which never reconcile. When
     * `spark.openivm.managedTablesRoot` is set (to the lakehouse `Tables` ABFSS
-    * root) the MV's Delta path IS its managed catalog location, so the path
+    * root), or the view's database is a lakehouse database (see [[LakehouseRoots]]),
+    * the MV's Delta path IS its managed catalog location, so the path
     * write, the named registration and the catalog probe all agree. That
     * location is in the folder the catalog keeps the database's tables in: a
     * lakehouse keeps schema `dbo` under an internal database, the current
     * database of its notebooks, so a view named without a schema still lives
     * in `Tables/dbo`. */
   def mvLocation(spark: SparkSession, id: TableIdentifier): String =
-    spark.conf
-      .getOption("spark.openivm.managedTablesRoot")
-      .map(_.trim)
-      .filter(_.nonEmpty) match {
+    LakehouseRoots.managedTablesRoot(spark, id.database) match {
       case Some(root) =>
         // The catalog keeps a table named without a database in the current database.
         val folder = id.database match {
@@ -3502,7 +3501,7 @@ private[commands] object MvCommandHelper {
       catch { case _: Throwable => () }
     }
 
-    val warehouse       = spark.conf.get("spark.sql.warehouse.dir").stripSuffix("/")
+    val warehouse       = LakehouseRoots.workRoot(spark).stripSuffix("/")
     val safeMvName      = viewDeltaNamespace(name)
     val viewDeltaNsPath = new Path(s"$warehouse/_ivm/view_deltas/$safeMvName")
     try {
@@ -4420,13 +4419,25 @@ case class CreateMaterializedViewCommand(
     orReplace: Boolean = false,
     replacing: Option[MaterializedViewReplacement.Intent] = None,
     sourceOptions: Seq[DeltaSourcePolicy.Declaration] = Nil,
-    statementHash: String = ""
+    statementHash: String = "",
+    inputDefaults: Boolean = true
 ) extends LeafRunnableCommand {
 
   override def run(spark: SparkSession): Seq[Row] = {
+    LakehouseRoots.bind(spark, name, "Materialized view")
     // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
     val published = MvCatalog.publishedName(spark, name)
     if (published != name) return copy(name = published).run(spark)
+    if (properties.contains(MvColumnContract.UniqueKeyProperty)) MvColumnContract.declaredKey(properties)
+    if (sourceOptions.isEmpty && replacing.isEmpty && inputDefaults) {
+      val declared = DeltaInputs.implicitDeclarations(spark, this)
+      if (declared.nonEmpty) return copy(sourceOptions = declared).run(spark)
+    }
+    // Exact pins that relation-local inputs cannot serve keep the usual path, which reads every input exactly.
+    if (
+      replacing.isEmpty &&
+      DeltaInputs.pinsKeepUsualPath(spark, originalQueryText, refreshPolicy, sourceOptions)
+    ) return copy(sourceOptions = Nil, inputDefaults = false).run(spark)
     require(
       !properties.keys.exists { key =>
         val normalized = key.toLowerCase(java.util.Locale.ROOT)
@@ -4440,11 +4451,15 @@ case class CreateMaterializedViewCommand(
     if (orReplace) {
       requireDistinctFeedsBeforeCatalog(spark)
       MaterializedViewReplacement.run(spark, this)
-    } else
+    } else {
+      // IF NOT EXISTS that restates an existing view with a unique key declares the key on the view as it is.
+      if (ifNotExists && properties.contains(MvColumnContract.UniqueKeyProperty))
+        MaterializedViewReplacement.declare(spark, this)
       DeltaInputPlan.withApproval(spark, statementHash, DeltaInputPlan.mvKey(spark, name)) { approval =>
         if (sourceOptions.nonEmpty) DeltaInputPlan.requireApproval(spark, approval)
         runStatement(spark, approval)
       }
+    }
   }
 
   // On the first Delta-backed CREATE even the existence probe initializes the catalog.
@@ -4746,8 +4761,9 @@ case class CreateMaterializedViewCommand(
           )
           val live                     = spark.sql(originalQueryText).queryExecution.analyzed
           val (sources, schemas, _, _) = collectSourceSchemas(live)
-          val rules                    = DeltaInputs.resolve(spark, live, sourceOptions, sources)
-          val cut                      = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, live)
+          val rules =
+            DeltaInputs.resolve(spark, live, sourceOptions, sources, Some(name), DeltaInputs.recordedPolicies(meta))
+          val cut   = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, live)
           val scope = DeltaInputPlan.batch(spark, meta.name, originalQueryText, live, cut, rules, Some(meta.properties))
           DeltaInputPlan.validate(spark, approval, Some(scope))
           require(
@@ -4811,6 +4827,8 @@ case class CreateMaterializedViewCommand(
             .foreach(StreamingDependencyWitness.prepareNameReuse(spark, _))
         None
     }
+    // A stand-in that EXPLAIN registered under this name gives way to the view itself.
+    if (replaced.isEmpty) DryRunMvRegistry.dropStandIn(spark, name)
 
     // Analyze once and reuse the resolved relation nodes for source discovery,
     // query-shape extraction, and full source schemas.
@@ -4885,9 +4903,14 @@ case class CreateMaterializedViewCommand(
           "Delta source options require an incremental, unpinned definition"
         )
         profile.timeStep("create_validate_sources") {
-          DeltaInputs.resolve(spark, analyzed, sourceOptions, qualNames)
+          DeltaInputs.resolve(spark, analyzed, sourceOptions, qualNames, Some(name))
         }
       }
+    // A non-Delta input has no change feed to validate: INCREMENTAL and INCREMENTAL STRICT refuse it as such.
+    if (refreshPolicy == RefreshPolicy.Incremental || refreshPolicy == RefreshPolicy.IncrementalStrict) {
+      val inputs = Incrementalization.inputs(analyzed)
+      if (inputs.nonEmpty) throw Incrementalization.refusal(sqlIdent(name), refreshPolicy, inputs.head.code, inputs)
+    }
     if (refreshPolicy != RefreshPolicy.Full && sourceRules.isEmpty)
       profile.timeStep("create_validate_sources") {
         propagation.validateSources(spark, qualNames)
@@ -4961,7 +4984,15 @@ case class CreateMaterializedViewCommand(
     lazy val createCompileRequest   = originalCreateCompileRequest.copy(viewSql = expressionBridge.nativeSql)
     var authoritativeClassification = Option.empty[EffectiveClassification]
     val clocked =
-      if (sourceRules.nonEmpty) Some(DeltaInputs.program(spark, originalQueryText, analyzed, qualNames))
+      if (sourceRules.nonEmpty)
+        Some(
+          try DeltaInputs.program(spark, originalQueryText, analyzed, qualNames)
+          catch {
+            case _: DeltaInputs.NoInputPlan =>
+              val finding = Incrementalization.noInputPlan(analyzed, qualNames)
+              throw Incrementalization.refusal(sqlIdent(name), refreshPolicy, finding.code, Seq(finding))
+          }
+        )
       else clockedCdf
     val compiled: CompiledRefresh = if (clocked.isDefined) {
       authoritativeClassification = clocked.map(_.classification)
@@ -5229,18 +5260,61 @@ case class CreateMaterializedViewCommand(
           s"effective_refresh_type='FULL_REFRESH' reason='${MvDryCompile.RefreshSqlInvalidReason}' cause=$cause"
       )
     }
-    if (
-      (refreshPolicy == RefreshPolicy.Incremental || refreshPolicy == RefreshPolicy.IncrementalStrict) &&
-      classification.refreshType == RefreshTypeCode.FullRefresh
-    )
-      throw new AnalysisException(
-        "_LEGACY_ERROR_TEMP_2273",
-        Map(
-          "message" ->
-            (s"MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE: ${sqlIdent(name)} cannot use ${refreshPolicy.sql}: " +
-              classificationReason(classification, publicationHaving.swap.toOption))
+    val fullRecompute = incrementalRequired && classification.refreshType == RefreshTypeCode.FullRefresh
+    // STRICT also refuses a definition whose rows a recompute need not reproduce. The most specific reasons come first.
+    val recompute =
+      if (!fullRecompute) Nil
+      else
+        Incrementalization.fullRecompute(
+          classificationReason(classification, publicationHaving.swap.toOption),
+          analyzed,
+          qualNames
         )
-      )
+    // The unique key the view declares, as its output spells it. CREATE checks it on the rows it loads, and every refresh
+    // on the rows it is about to publish, so the checks below may rely on it as on a key they prove.
+    val declaredKey =
+      MvColumnContract.uniqueKey(spark, properties, analyzed.output.map(a => a.name -> a.dataType))
+    val tieMemo = new UniqueKeys.Memo(declaredKey)
+    val nondeterminism =
+      if (refreshPolicy != RefreshPolicy.IncrementalStrict || !Incrementalization.checksDeterminism) Nil
+      else
+        Incrementalization
+          .determinism(
+            spark,
+            analyzed,
+            MvDeterminism.varyingExpressions(clocked.fold(analyzed)(_.plan.frozen)),
+            tieMemo
+          )
+          .filterNot(f => f.clock && recompute.exists(_.clock))
+    val unscopedWindows = Incrementalization.windowOverWindow(
+      analyzed,
+      refreshPolicy,
+      classification.refreshType,
+      propagation,
+      ordinaryCut = clocked.isEmpty && sourceOptions.isEmpty,
+      prefix = WindowPartitionKeys.provenPrefix(spark, tieMemo)
+    )
+    if (recompute.nonEmpty || nondeterminism.nonEmpty || unscopedWindows.nonEmpty) {
+      val findings = nondeterminism ++ recompute ++ unscopedWindows
+      throw Incrementalization.refusal(sqlIdent(name), refreshPolicy, findings.head.code, findings)
+    }
+    // Checked once here for the evidence of every refresh. A STRICT view that got this far has no ties.
+    val tieProps =
+      if (!Incrementalization.checksDeterminism) Map.empty[String, String]
+      else
+        (if (refreshPolicy == RefreshPolicy.IncrementalStrict) Some(false)
+         else Try(TieOrder.findings(spark, analyzed, tieMemo).nonEmpty).toOption)
+          .map(tied => TieOrder.DependentKey -> tied.toString)
+          .toMap
+    // Proved here from the catalog for every refresh, whose plan binds pinned snapshots that no longer name an
+    // upstream view (see WindowPartitionKeys.provenPrefix).
+    val ordinalProps =
+      if (classification.refreshType != RefreshTypeCode.WindowPartition) Map.empty[String, String]
+      else
+        WindowPartitionKeys
+          .ordinalPrefix(spark, analyzed, tieMemo)
+          .map(columns => OrdinalSuffix.UniquePrefixKey -> OrdinalSuffix.encodePrefix(columns))
+          .toMap
     val effectiveRefreshType     = classification.refreshType
     val classifyReason           = classification.reason
     val effectiveRefreshTypeName = classification.refreshTypeName
@@ -5346,12 +5420,27 @@ case class CreateMaterializedViewCommand(
       analyzed.output.exists { column =>
         val public = publicOutputs.publicName(column.name)
         public != public.toLowerCase(java.util.Locale.ROOT)
-      } && !catalogPreservesColumnCase(spark)
+      } && !catalogPreservesColumnCase(spark, name)
     // A policy switch may add hidden maintenance columns. Keep the public schema
     // stable across switches without a second materialization or a new Delta ID.
     val usesBackingDataTable =
       forceFull || isHavingViewIncremental || topKViewSuffix.nonEmpty || requiresPublicProjection ||
         requiresCasePreservingView || publicOutputs.nonEmpty
+    // REFRESH of a backed view runs this initial load (RestoredInitialLoadProperty), not the definition, and finds the
+    // ordinal's unique prefix there only by the columns recorded above.
+    if (usesBackingDataTable) {
+      val unrecorded = Incrementalization.unrecordedWindow(
+        analyzed,
+        refreshPolicy,
+        classification.refreshType,
+        propagation,
+        ordinaryCut = clocked.isEmpty && sourceOptions.isEmpty,
+        prefix = WindowPartitionKeys.provenPrefix(spark, tieMemo),
+        refreshed = Some(physicalInitialPlan)
+      )
+      if (unrecorded.nonEmpty)
+        throw Incrementalization.refusal(sqlIdent(name), refreshPolicy, unrecorded.head.code, unrecorded)
+    }
     val dataIdent: TableIdentifier =
       if (usesBackingDataTable) dataTableId(name) else name
     // A managed lakehouse catalog (Fabric) ignores the `LOCATION` clause and
@@ -5704,7 +5793,8 @@ case class CreateMaterializedViewCommand(
       MvMetadata.RefreshPolicyKey,
       DistinctPresence.Property,
       ClockedCdf.Property,
-      RangeAggregateState.Property
+      RangeAggregateState.Property,
+      MvColumnContract.VerifiedUniqueKey
     ) -- WindowPartitionKeys.SettingsKeys
     // Authoritative direct managed-MV dependency map: resolve which sources are
     // managed MVs by PHYSICAL Delta identity (never lexical name matching) and
@@ -5753,7 +5843,7 @@ case class CreateMaterializedViewCommand(
           .get(DeltaSourcePolicy.Property)
           .map(_ => MvMetadata.DefinitionIdentityKey -> DeltaInputs.definition(watermarkProps)) ++
         publicOutputs.properties ++ distinctPresenceProps ++ MvMetadata.refreshPolicyProperties(refreshPolicy) ++
-        readColumnProps ++
+        readColumnProps ++ tieProps ++ ordinalProps ++ MvColumnContract.verifiedProperties(declaredKey) ++
         staticSettings.map(_ => FullSourceSnapshot.StaticIgnoresBinaryStyleKey -> staticIgnoresBinaryStyle.toString) +
         (MvMetadata.CreateRefreshIdKey -> profile.refreshId) + RecomputeDiff.InternalNames
     val now = new Timestamp(System.currentTimeMillis())
@@ -5849,7 +5939,7 @@ case class CreateMaterializedViewCommand(
       if (tblProps.nonEmpty) s"TBLPROPERTIES (${tblProps.mkString(", ")}) " else ""
     }
     val managedDataTarget =
-      spark.conf.getOption("spark.openivm.managedTablesRoot").map(_.trim).filter(_.nonEmpty).map(_ => dataIdent)
+      LakehouseRoots.managedTablesRoot(spark, dataIdent.database).map(_ => dataIdent)
     var initialQuery = viewBodySql
     val target       = physicalDataTarget(dataLocation, managedDataTarget)
     def declareSchema: Option[String] =
@@ -6257,6 +6347,14 @@ case class CreateMaterializedViewCommand(
           CommandConcurrencyInjection.maybePauseAfterCreateDataWrite()
           if (replaced.isEmpty && !protectBeforeLoad && recovering.isEmpty) awaitPreparation()
           MvColumnContract.verify(spark, dataLocation, requiredColumns, partitionColumns)
+          MvColumnContract.requireUniqueKey(
+            spark,
+            sqlIdent(name),
+            dataLocation,
+            declaredKey,
+            publicOutputs,
+            "so CREATE created nothing"
+          )(_ => ())
 
           // CREATE POST: strictly after the successful CTAS retry loop and before
           // catalog registration / metadata publication. Re-read each pinned
@@ -6738,6 +6836,7 @@ case class ShowRefreshEligibilityCommand(name: TableIdentifier, expectedQueryHas
 
   override def run(spark: SparkSession): Seq[Row] = {
     import MvCommandHelper._
+    LakehouseRoots.bind(spark, name, "Materialized view")
     val target = sqlIdent(name)
     def decline(reason: String, policy: String): Seq[Row] =
       Seq(Row("lifecycle_required", expectedQueryHash, target, null, reason, policy))
@@ -6835,6 +6934,7 @@ case class RefreshMaterializedViewCommand(
   // The refresh's shuffle files are deleted when it ends instead of when the driver next collects
   // their dependencies; see RefreshShuffleScope.
   override def run(spark: SparkSession): Seq[Row] = {
+    LakehouseRoots.bind(spark, name, "Materialized view")
     // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
     val published = MvCatalog.publishedName(spark, name)
     if (published != name) return copy(name = published).run(spark)
@@ -9716,6 +9816,26 @@ case class RefreshMaterializedViewCommand(
       var projectionOutput         = Option.empty[MvStateLag.ProjectionTarget]
 
       def finalizeRefresh(): Unit = {
+        // A unique key the view declares holds on every row it publishes. A refresh whose rows repeat it takes its own
+        // commits back out before it fails, so neither readers nor the views that read this one see them.
+        MvColumnContract.verifiedKey(meta.properties).foreach { key =>
+          MvColumnContract.requireUniqueKey(
+            spark,
+            sqlIdent(name),
+            meta.location,
+            key,
+            PublicOutputNames.of(meta.properties),
+            "so the refresh published nothing and left the view's rows as they were. Each refresh fails this way " +
+              "until no rows repeat the key"
+          ) { _ =>
+            val head = publicationBase.deltaLog.update()
+            if (
+              head.version > publicationBase.version && head.metadata.id == publicationBase.metadata.id &&
+              RefreshCommitEvidence.restorable(spark, publicationBase, head)
+            ) RefreshCommitEvidence.restore(spark, publicationBase, head)
+            StagingCatalog.withdrawProducedBy(spark, Set(refreshId))
+          }
+        }
         // A partial refresh can leave rows from both sessions. Only a captured
         // snapshot can establish a new baseline, not a later policy change.
         val capturedSettings = WindowPartitionKeys.SettingsKeys.filter(policyBaselineProperties.contains)
@@ -10682,7 +10802,7 @@ case class RefreshMaterializedViewCommand(
               })
           // Write-ahead guard BEFORE the recompute INSERT OVERWRITE (the first
           // source-consuming MV write); abort before mutation if it can't be set.
-          val warehouse   = spark.conf.get("spark.sql.warehouse.dir").stripSuffix("/")
+          val warehouse   = LakehouseRoots.workRoot(spark).stripSuffix("/")
           val safeMvName  = viewDeltaNamespace(meta.name)
           val cascadePath = s"$warehouse/_ivm/view_deltas/$safeMvName/${UUID.randomUUID()}"
           CommandConcurrencyInjection.maybePauseBeforeRefreshCapture()
@@ -12428,7 +12548,7 @@ case class RefreshMaterializedViewCommand(
       // The fully-qualified MV name (db.table) is used (not just the short
       // name) so two MVs with the same short name in different databases
       // don't collide on disk.
-      val warehouse     = spark.conf.get("spark.sql.warehouse.dir").stripSuffix("/")
+      val warehouse     = LakehouseRoots.workRoot(spark).stripSuffix("/")
       val safeMvName    = viewDeltaNamespace(meta.name)
       val viewDeltaPath = s"$warehouse/_ivm/view_deltas/$safeMvName/${java.util.UUID.randomUUID()}"
       preparedSourceAdvance.foreach(_.trackPath(viewDeltaPath))
@@ -18910,7 +19030,7 @@ case class RefreshMaterializedViewCommand(
 
         if (downstreamSourceKeys.nonEmpty) {
           OpenIvmStateBarrier.admitStateWrite(spark)
-          val warehouse   = spark.conf.get("spark.sql.warehouse.dir").stripSuffix("/")
+          val warehouse   = LakehouseRoots.workRoot(spark).stripSuffix("/")
           val safeName    = viewNameStr.replaceAll("[^A-Za-z0-9_.-]", "_")
           val triggerPath = s"$warehouse/_openivm/triggers/$safeName/${UUID.randomUUID().toString}"
           // The actual write goes through the DataFrame API (Delta needs the
@@ -19038,7 +19158,7 @@ case class RefreshMaterializedViewCommand(
 private[spark] object MaterializedViewLifecycle extends org.apache.spark.internal.Logging {
 
   def viewDeltaDirectory(spark: SparkSession, storedName: TableIdentifier): Path = {
-    val warehouse = spark.conf.get("spark.sql.warehouse.dir").stripSuffix("/")
+    val warehouse = LakehouseRoots.workRoot(spark).stripSuffix("/")
     new Path(s"$warehouse/_ivm/view_deltas/${MvCommandHelper.viewDeltaNamespace(storedName)}")
   }
 
@@ -19061,7 +19181,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
   // Outside the storage it describes and outside the OpenIVM state tree, so a restore keeps it.
   private def deletionReceipt(spark: SparkSession, location: String): Path =
     new Path(
-      new Path(spark.conf.get("spark.sql.warehouse.dir"), "_openivm-materialized-drops-v1"),
+      new Path(LakehouseRoots.workRoot(spark), "_openivm-materialized-drops-v1"),
       s"storage-${digest(location)}"
     )
 
@@ -19671,6 +19791,7 @@ case class DropMaterializedViewCommand(
   override def run(spark: SparkSession): Seq[Row] = {
     import MvCommandHelper._
 
+    LakehouseRoots.bind(spark, name, "Materialized view")
     // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
     val published = MvCatalog.publishedName(spark, name)
     if (published != name) return copy(name = published).run(spark)
@@ -19808,6 +19929,15 @@ case class DropMaterializedViewCommand(
               reclaimInterruptedCreates(spark, name)
               OpenIvmStateSync.retryDropBackup(spark)
             case None =>
+              // A table or view that isn't a materialized view needs its own DROP.
+              if (Try(spark.catalog.tableExists(sqlIdent(name))).getOrElse(false))
+                throw new AnalysisException(
+                  "_LEGACY_ERROR_TEMP_2273",
+                  Map(
+                    "message" -> (s"DROP MATERIALIZED VIEW: ${sqlIdent(name)} is a table or view, not a " +
+                      "materialized view. Drop it with DROP TABLE or DROP VIEW.")
+                  )
+                )
               throw new AnalysisException(
                 "TABLE_OR_VIEW_NOT_FOUND",
                 Map("relationName" -> sqlIdent(name))

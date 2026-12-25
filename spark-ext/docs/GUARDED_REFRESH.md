@@ -276,9 +276,20 @@ clock, and a `snapshot_bound` source vector. For each source the inclusive
 `accepted_ranges`, `skipped_ranges`, `maintenance_ranges` and individual
 `overwrites[].version` values cover `(start_version, version]`. Each reset
 records its operation, scope, previous active files, removals and additions.
+When a skipping input ignored data-changing commits in that interval, its
+entry also gives their count in `skipped_commits` and the version and
+operation of the first one in `first_skipped`.
 `baseline_version` identifies the initial or most recent reset snapshot.
 Use `RefreshEvidence.expected` for comparison: a `logical` input reads the
 recorded retained history, **not** the raw snapshot at the end version.
+`tie_dependent` is `true` when the view's result depends on how rows that tie
+on a window, aggregate or limit ordering are ordered (see
+[deterministic definitions](MATERIALIZED_VIEWS.md#deterministic-definitions-under-incremental-strict)).
+CREATE checks the definition once and each refresh reports that result. It is
+`null` when it couldn't be determined, including for a view created before
+CREATE recorded it. Two correct evaluations of such a
+view can return different rows, so a row-for-row comparison with a recompute
+can fail without a defect. `nondeterministic` doesn't cover ties.
 `RefreshEvidence.verifyRetainedInput(spark, view, refreshId, source, rdd)`
 checks a replay scan against its evidence. A plan that only names an RDD
 like the recorded `retained_scan` does not pass this check. Each of these
@@ -286,6 +297,8 @@ refuses a session whose Spark version or SQL settings differ from the
 refresh's. A fresh session or JVM can replay evidence before running any
 query, including evidence recorded before Spark registered a lazily declared
 default (see [Materialized views](MATERIALIZED_VIEWS.md)).
+[`VERIFY MATERIALIZED VIEW`](VERIFY_MATERIALIZED_VIEW.md) runs this replay
+from SQL and reports why a refresh cannot be replayed as a typed reason.
 
 A latest-distinct subscription that uses text in a maximum, filter or
 projection reads CDF bytes before evaluating expressions or retaining

@@ -26,7 +26,7 @@ class OrdinalHeldRanksCdfSpec extends IvmParitySpecBase("ordinal-held-ranks") wi
        |), members AS (
        |  SELECT id, name, weight FROM (
        |    SELECT id, name, weight, ROW_NUMBER() OVER (
-       |      PARTITION BY id ORDER BY cnt_name DESC, cnt_combo DESC, seen DESC, name ASC NULLS FIRST) AS rn
+       |      PARTITION BY id ORDER BY cnt_name DESC, cnt_combo DESC, seen DESC, name ASC NULLS FIRST, weight ASC NULLS FIRST) AS rn
        |    FROM scored
        |  ) AS s WHERE rn = 1
        |), combined AS (

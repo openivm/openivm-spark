@@ -8,10 +8,11 @@ import shutil
 import signal
 import socket
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import FrameType
 from typing import Any
 
@@ -19,7 +20,7 @@ from ivm_bench.adapters.docker import Docker
 from ivm_bench.adapters.git import SAFE, Git
 from ivm_bench.cli import log
 from ivm_bench.context import RunLayout
-from ivm_bench.domain.comparison import BATCHES, DBT_THREADS, SOURCE_REPO, Comparison
+from ivm_bench.domain.comparison import BATCHES, DBT_THREADS, SOURCE_REPO, Comparison, parse_comparison_id
 from ivm_bench.domain.documents import file_sha256, json_object, read_bounded, read_json_object
 from ivm_bench.domain.errors import BUSY, Ineligible, IvmBenchError, require
 from ivm_bench.services.engine import HARNESS as HARNESS_WORKLOAD
@@ -30,10 +31,14 @@ STAGES = {"build", "inputs", "warmup", "main", "pr", "verify", "convert"}
 OWNED_IMAGE = r"spark-openivm-build-[a-z0-9-]+:[a-z0-9._-]+"
 # The checkout that started a harness container; cleanup removes only its own.
 OWNER = "org.openivm.ivm-bench.owner"
+# A CI harness works in <job workspace>/../ivm-bench-work/bench on the engine host.
+CI_WORK = "ivm-bench-work"
 # How often a CI measurement re-checks that its PR is still current.
 LIVENESS_S = 120.0
 # How long a stopped harness may take to exit before it is killed.
 STOP_GRACE_S = 60.0
+# How long a harness stopped from outside may take to release its own run before it is killed.
+RELEASE_S = 300.0
 
 
 @dataclass(frozen=True)
@@ -178,12 +183,15 @@ class PairedHarness:
         if reasons:
             raise Ineligible(f"Measurement stopped: superseded or no longer eligible ({reasons[0]})")
 
-    def admit(self) -> None:
+    def admit(self, finished: Callable[[str, int], bool] | None = None) -> None:
         """Refuse, before anything is written or removed, while any measurement on this engine may be live.
 
         A live harness or another workspace's running benchmark refuses; this workspace's own dead run is reclaimed.
+        With `finished`, a harness whose GitHub run attempt has finished is stopped first (see reap_finished).
         Admission is what entitles the caller to clean up afterwards: a busy caller owns nothing on the engine.
         """
+        if finished is not None:
+            self.reap_finished(finished)
         require_idle(self.docker, (HARNESS_WORKLOAD,))
         own = self._dead_run()
         running = self.docker.run("container", "ls", "--filter", f"label={RUN_LABEL}",
@@ -191,6 +199,67 @@ class PairedHarness:
         if any(run != own for run in running):
             raise IvmBenchError("Another paired measurement is still running on this Docker engine", BUSY)
         self.reclaim()
+
+    def reap_finished(self, finished: Callable[[str, int], bool]) -> None:
+        """Stop each harness whose GitHub run attempt `finished` reports completed; leave every other container alone.
+
+        A job cancelled while it measures can lose its controller with its job container while the harness that
+        controller started keeps measuring. A harness is stopped only when its name, run identity and working directory
+        under an ivm-bench work directory agree and its attempt has finished; stopping it lets it release its own run.
+        """
+        for container in self.docker.run("container", "ls", "--quiet", "--filter", f"label={HARNESS_WORKLOAD}").split():
+            attempt = self._attempt(container)
+            if attempt is None:
+                continue
+            run_id, number = attempt
+            try:
+                done = finished(run_id, number)
+            except IvmBenchError as error:
+                log(f"cannot tell whether run {run_id} attempt {number} finished; leaving its harness: {error}")
+                continue
+            if done:
+                log(f"stopping the harness of run {run_id} attempt {number}, which finished without stopping it")
+                self._stop(container)
+
+    def _attempt(self, container: str) -> tuple[str, int] | None:
+        """The run attempt a harness container measures, when its name, environment and working directory agree."""
+        shown = self.docker.inspect("container", container, "{{json .}}")
+        if shown is None:
+            return None
+        try:
+            details = json.loads(shown)
+            env = dict(item.split("=", 1) for item in details["Config"]["Env"] if "=" in item)
+            run_id, number = parse_comparison_id(f"{env.get('PAIRED_RUN_ID')}.{env.get('PAIRED_RUN_ATTEMPT')}")
+            work = PurePosixPath(details["Config"]["WorkingDir"])
+            name = details["Name"].removeprefix("/")
+        except (IvmBenchError, KeyError, TypeError, ValueError):
+            return None
+        if name != self.container_name(f"{run_id}.{number}") or not work.is_absolute() \
+                or (work.parent.name, work.name) != (CI_WORK, "bench"):
+            return None
+        return run_id, number
+
+    def stop(self, comparison_id: str) -> None:
+        """Stop this checkout's harness for `comparison_id` if it still runs, after its controller was cancelled."""
+        name = self.container_name(comparison_id)
+        if self.docker.label(name, OWNER) == self.owner:
+            log(f"stopping {name}, which this attempt started and which outlived its controller")
+            self._stop(name)
+
+    def _stop(self, container: str) -> None:
+        """TERM a harness so it releases its own run, KILL it if it outlives that, and remove it once it exited."""
+        for sig, grace in (("TERM", RELEASE_S), ("KILL", STOP_GRACE_S)):
+            self._signal(container, sig)
+            deadline = time.monotonic() + grace
+            while self.docker.inspect("container", container, "{{.State.Running}}") == "true":
+                if time.monotonic() >= deadline:
+                    log(f"the harness outlived its {grace:.0f} s grace period after {sig}")
+                    break
+                time.sleep(1)
+            else:
+                self.docker.discard("container", container)
+                return
+        raise IvmBenchError(f"Could not stop the harness container {container}")
 
     def measure(self, comparison: Comparison, metadata: RunMetadata, layout: RunLayout,
                 still_current: Callable[[], None] | None = None) -> None:

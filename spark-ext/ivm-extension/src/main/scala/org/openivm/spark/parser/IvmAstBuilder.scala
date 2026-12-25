@@ -19,12 +19,13 @@ import org.openivm.spark.commands.ShowRefreshProfileCommand
 import org.openivm.spark.commands.ShowRefreshEligibilityCommand
 import org.openivm.spark.commands.ShowStreamingTablesCommand
 import org.openivm.spark.commands.StopStreamingTableCommand
+import org.openivm.spark.commands.VerifyMaterializedViewCommand
 import org.openivm.spark.commands.BeginOpenIvmInsightsRequestCommand
 import org.openivm.spark.commands.AnnotateOpenIvmMvQueryHashCommand
 import org.openivm.spark.commands.EndOpenIvmInsightsRequestCommand
 import org.openivm.spark.commands.ReleaseOpenIvmInsightsRequestCommand
 import org.openivm.spark.commands.ShowOpenIvmInsightsCommand
-import org.openivm.spark.common.{RefreshPolicy, RewriteLineage}
+import org.openivm.spark.common.{FeatureGate, RefreshPolicy, RewriteLineage}
 import org.openivm.spark.parser.gen.IvmSqlBaseBaseVisitor
 import org.openivm.spark.parser.gen.IvmSqlBaseParser
 import org.openivm.spark.streaming.{StreamingRuntimeOptions, StreamingTableSpec}
@@ -58,11 +59,17 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
       ctx: IvmSqlBaseParser.ExplainCreateMaterializedViewContext
   ): AnyRef = {
     val create = ctx.createMaterializedView()
-    rejectDryRunPolicy(create)
+    if (create.REPLACE() != null) parseError("OR REPLACE is not supported in materialized view dry runs")
+    // Strip relation-local Delta options exactly as CREATE does, so both classify the same query.
+    val (queryText, sourceOptions) = StreamingQuerySql.batch(extractQueryBody(create.queryBody()), delegate)
     ExplainCreateMaterializedViewCommand(
       toTableIdentifier(create.multipartIdentifier()),
-      extractQueryBody(create.queryBody()),
-      clusterColumns(create)
+      queryText,
+      clusterColumns(create),
+      createPolicy(create),
+      sourceOptions,
+      properties =
+        if (create.tableProperties() != null) buildProperties(create.tableProperties()) else Map.empty[String, String]
     )
   }
 
@@ -88,6 +95,10 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
     else if (ctx.FULL() != null) RefreshPolicy.Full
     else if (ctx.STRICT() != null) RefreshPolicy.IncrementalStrict
     else RefreshPolicy.Incremental
+
+  /** The policy a CREATE gets: its clause, else the session's default for CREATE. */
+  private def createPolicy(ctx: IvmSqlBaseParser.CreateMaterializedViewContext): RefreshPolicy =
+    Option(ctx.refreshPolicyClause()).map(refreshPolicy).getOrElse(FeatureGate.createDefaultRefreshPolicy(session))
 
   override def visitSetMaterializedViewRefreshPolicy(
       ctx: IvmSqlBaseParser.SetMaterializedViewRefreshPolicyContext
@@ -160,6 +171,14 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
     val name     = toTableIdentifier(ctx.multipartIdentifier())
     val ifExists = ctx.IF() != null
     DropMaterializedViewCommand(name, ifExists)
+  }
+
+  override def visitVerifyMaterializedView(
+      ctx: IvmSqlBaseParser.VerifyMaterializedViewContext
+  ): AnyRef = {
+    val refreshId = Option(ctx.refreshId).map(token => StreamingQuerySql.parseStringLiteral(token.getText, sqlText))
+    if (refreshId.exists(_.trim.isEmpty)) parseError("AT REFRESH requires a refresh id")
+    VerifyMaterializedViewCommand(toTableIdentifier(ctx.multipartIdentifier()), refreshId)
   }
 
   override def visitShowOpenivmRefreshProfile(
@@ -346,7 +365,7 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
       clusterColumns(ctx),
       partitionColumns =
         Option(ctx.partitionedClause()).toSeq.flatMap(_.multipartIdentifier().asScala.map(multipartColumnName)),
-      refreshPolicy = Option(ctx.refreshPolicyClause()).map(refreshPolicy).getOrElse(RefreshPolicy.Auto),
+      refreshPolicy = createPolicy(ctx),
       orReplace = ctx.REPLACE() != null,
       sourceOptions = sourceOptions,
       statementHash = RewriteLineage.sha256Utf8(sqlText)

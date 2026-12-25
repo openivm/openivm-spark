@@ -34,9 +34,9 @@ class AgedLookupSpec extends IvmParitySpecBase("aged-lookup") with CdfMode with 
     val view   = s"al_${label}_mv"
     val body = s"""WITH cutoff AS (SELECT current_timestamp() ts),
        |events AS (SELECT d.* FROM $driver d CROSS JOIN cutoff WHERE d.occurred <= cutoff.ts),
-       |states AS (SELECT *, lead(n) OVER (PARTITION BY resource ORDER BY n) AS following FROM events)
+       |states AS (SELECT *, lead(n) OVER (PARTITION BY resource ORDER BY n, struct(*)) AS following FROM events)
        |SELECT coalesce(resource,'-') k, n, following, t.tag FROM states s
-       |LEFT JOIN (SELECT id, first(tag) tag FROM $lookup GROUP BY id) t ON s.owner=t.id""".stripMargin
+       |LEFT JOIN (SELECT id, max(tag) tag FROM $lookup GROUP BY id) t ON s.owner=t.id""".stripMargin
     private val query =
       if (mode == "global") body
       else

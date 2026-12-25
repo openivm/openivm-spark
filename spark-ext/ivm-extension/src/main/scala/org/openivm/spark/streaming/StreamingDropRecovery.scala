@@ -6,6 +6,7 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{
   FeatureGate,
+  LakehouseRoots,
   RetainedDeltaRows,
   StreamingDependencyCatalog,
   StreamingDependencySource,
@@ -52,7 +53,7 @@ private[streaming] object StreamingDropRecovery {
   }
 
   def directory(spark: SparkSession): Path =
-    new Path(spark.conf.get("spark.sql.warehouse.dir"), "_openivm-streaming-drops-v1")
+    new Path(LakehouseRoots.workRoot(spark), "_openivm-streaming-drops-v1")
 
   private def pendingPath(spark: SparkSession, identity: String): Path =
     new Path(directory(spark), s"${sha256(identity)}.json")

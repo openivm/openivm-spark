@@ -3,6 +3,7 @@ package org.openivm.spark.commands
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, Inner, LeftOuter}
 import org.apache.spark.sql.catalyst.plans.logical._
+import org.openivm.spark.compiler.RedundantSortKeys
 
 /** A private ROW_NUMBER can identify the same distinct tuple on both sides
   * of a join. Restricting both copies to the same owners then changes only
@@ -32,16 +33,37 @@ private[commands] object PrivateOrdinal extends PredicateHelper {
   }
 
   private def distinctOrder(w: Window): Boolean = {
+    // A struct sort key after a unique prefix, such as an appended struct(*), never changes the order.
+    val redundant = RedundantSortKeys.positions(w)
+    val order     = w.orderSpec.zipWithIndex.collect { case (s, i) if !redundant(i) => s }
     def unique(n: LogicalPlan): Boolean = n match {
-      case d: Distinct      => d.outputSet.subsetOf(AttributeSet(w.orderSpec.map(_.child)))
+      case d: Distinct      => d.outputSet.subsetOf(AttributeSet(order.map(_.child)))
       case a: SubqueryAlias => unique(a.child)
       case p: Project if p.projectList.forall(_.isInstanceOf[Attribute]) => unique(p.child)
       case _                                                             => false
     }
-    w.orderSpec.nonEmpty && w.orderSpec.forall(s =>
+    order.nonEmpty && order.forall(s =>
       s.child.isInstanceOf[Attribute] &&
         CdfNetChangeGrouping.lossless(s.child.dataType)
-    ) && unique(w.child)
+    ) && unique(sortInput(w)._1)
+  }
+
+  // Spark computes a sort key that isn't a column, such as struct(*), in a projection below the window. The window's
+  // input without those keys, and each key's expression.
+  private def sortInput(w: Window): (LogicalPlan, Map[ExprId, Expression]) = w.child match {
+    case p: Project =>
+      val keys = w.orderSpec.collect { case SortOrder(a: Attribute, _, _, _) => a.exprId }.toSet
+      // A window expression references its own ORDER BY, so only its function's arguments count as other uses.
+      val functions = w.windowExpressions.flatMap(_.collect { case e: WindowExpression => e.windowFunction })
+      def reads(e: Expression, id: ExprId): Boolean = e.references.exists(_.exprId == id)
+      val sortOnly = p.projectList.collect {
+        case a: Alias
+            if keys(a.exprId) && !functions.exists(reads(_, a.exprId)) && !w.partitionSpec.exists(reads(_, a.exprId)) =>
+          a
+      }
+      if (sortOnly.isEmpty) w.child                                     -> Map.empty
+      else Project(p.projectList.filterNot(sortOnly.contains), p.child) -> sortOnly.map(a => a.exprId -> a.child).toMap
+    case other => other -> Map.empty
   }
 
   private def connect(j: Join, left: Trace, right: Trace): Option[Trace] = {
@@ -111,14 +133,22 @@ private[commands] object PrivateOrdinal extends PredicateHelper {
                   case a: Attribute => fields(a.exprId)
                   case _            => false
                 }
-                visit(w.child).filterNot(_.joined).flatMap { t =>
+                val (input, computed) = sortInput(w)
+                def sortRefs(o: SortOrder): AttributeSet = o.child match {
+                  case a: Attribute if computed.contains(a.exprId) => computed(a.exprId).references
+                  case other                                       => other.references
+                }
+                visit(input).filterNot(_.joined).flatMap { t =>
+                  // An ID the window is partitioned by is constant in each partition, so sorting by it, say inside
+                  // struct(*), never changes a number.
+                  val constant = w.partitionSpec.collect { case a: Attribute if t.ids(a.exprId) => a.exprId }.toSet
                   if (w.partitionSpec.isEmpty) {
                     if (direct(w.orderSpec.head.child, t.keys)) Some(t.copy(ids = Set(w.windowExpressions.head.exprId)))
                     else None
                   } else if (
                     w.partitionSpec.exists(direct(_, t.keys ++ t.ids)) &&
                     w.partitionSpec.forall(e => !t.readsId(e) || direct(e, t.ids)) &&
-                    !w.orderSpec.exists(t.readsId)
+                    !w.orderSpec.exists(o => sortRefs(o).exists(r => t.ids(r.exprId) && !constant(r.exprId)))
                   ) Some(t)
                   else None
                 }

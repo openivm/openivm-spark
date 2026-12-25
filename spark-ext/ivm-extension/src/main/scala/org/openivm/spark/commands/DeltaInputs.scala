@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import com.fasterxml.jackson.databind.node.ObjectNode
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.delta.{DeltaLog, DeltaTable, Snapshot}
@@ -167,10 +168,13 @@ private[commands] object DeltaInputs {
       spark: SparkSession,
       query: LogicalPlan,
       declarations: Seq[Declaration],
-      sources: Seq[String]
+      sources: Seq[String],
+      view: Option[TableIdentifier] = None,
+      recorded: Map[String, DeltaSourcePolicy] = Map.empty
   ): Map[String, Rule] = {
     requireLiveInputs(query)
-    val leaves = occurrences(query).groupBy(_._1)
+    val listing = view.map(new Listing(spark, _))
+    val leaves  = occurrences(query).groupBy(_._1)
     require(leaves.keySet == sources.toSet, "Every Delta subscription must have a resolved physical input")
     val declared = declarations
       .flatMap { declaration =>
@@ -196,9 +200,11 @@ private[commands] object DeltaInputs {
       require(snapshot.version >= 0L, s"Delta source $name has no committed version")
       val managed = DeltaSourcePolicy.isManaged(spark, log.dataPath.toString, snapshot.metadata.id)
       require(!managed || options.isEmpty, s"Raw Delta options are not allowed on managed input $name")
-      val cdf     = CdfChangePropagation.logHasCdf(log)
-      val default = if (cdf || (!managed && ChangeFeedMode.fromSession(spark) == ChangeFeedMode.Cdf)) "cdf" else "log"
-      val policy  = options.headOption.getOrElse(DeltaSourcePolicy(default, skip = false))
+      val cdf = CdfChangePropagation.logHasCdf(log)
+      val policy = options.headOption
+        .map(written => if (written.mode == DeltaSourcePolicy.Auto) written.copy(mode = feedMode(cdf)) else written)
+        .orElse(recorded.get(name))
+        .getOrElse(defaultChoice(managed, cdf, leaves(name).head._2, log, snapshot, listing)._1)
       require(policy.mode != "cdf" || cdf, s"Delta change data feed is not enabled for $name")
       val schema = leaves(name).head._2.schema
       require(
@@ -220,10 +226,325 @@ private[commands] object DeltaInputs {
     resolved.map { case (name, _, rule) => name -> rule }.toMap
   }
 
+  /** Table property that decides whether a view that does not annotate an input skips the input's change commits. */
+  val SkipChangeCommitsProperty = "openivm.skipChangeCommits"
+
+  private def feedMode(cdf: Boolean): String = if (cdf) "cdf" else "log"
+
+  // An input the definition does not annotate reads its change data feed when enabled, else its log. It stays exact
+  // unless its table property, or else the session's list of databases, says to skip change commits. A managed input
+  // always stays exact. The second value names what decided.
+  private def defaultChoice(
+      managed: Boolean,
+      cdf: Boolean,
+      leaf: LogicalPlan,
+      log: DeltaLog,
+      snapshot: Snapshot,
+      listing: Option[Listing]
+  ): (DeltaSourcePolicy, String) = {
+    val (skip, origin) =
+      if (managed) false -> "managed"
+      else
+        tableSkip(snapshot) match {
+          case Some(value)                                   => value -> "table_property"
+          case None if listing.exists(_.contains(leaf, log)) => true  -> "listed_database"
+          case None                                          => false -> "default"
+        }
+    DeltaSourcePolicy(feedMode(cdf), skip) -> origin
+  }
+
+  private def tableSkip(snapshot: Snapshot): Option[Boolean] =
+    snapshot.metadata.configuration.get(SkipChangeCommitsProperty).map { value =>
+      val normalized = value.trim.toLowerCase(java.util.Locale.ROOT)
+      require(normalized == "true" || normalized == "false", s"$SkipChangeCommitsProperty must be 'true' or 'false'")
+      normalized == "true"
+    }
+
+  private def normalizedLocation(location: Path): String = location.toUri.normalize().toString.stripSuffix("/")
+
+  // The location this session's catalog gives a namespace, as `DESCRIBE SCHEMA` resolves it: `dbo` in the current
+  // lakehouse, `other.dbo` in lakehouse `other`.
+  private def describedLocation(spark: SparkSession, parts: Seq[String]): String =
+    normalizedLocation(new Path(LakehouseRoots.describedLocation(spark, parts)))
+
+  private def namespaceLocation(spark: SparkSession, parts: Seq[String]): Option[String] =
+    Try(describedLocation(spark, parts)).toOption
+
+  /** Each entry of [[FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey]] with the location the session's catalog
+    * gives it, or None when the catalog reports it missing. An entry that is not a database name, or that the catalog
+    * cannot resolve for any other reason, fails the statement.
+    */
+  private def listedEntries(spark: SparkSession): Seq[(String, Option[String])] = {
+    val key = FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey
+    FeatureGate.deltaInputsSkipChangeCommitsDatabases(spark).map { entry =>
+      val parts = Try(spark.sessionState.sqlParser.parseMultipartIdentifier(entry)).getOrElse(
+        throw new IllegalArgumentException(s"$key lists '$entry', which is not a database name")
+      )
+      val location =
+        try Some(describedLocation(spark, parts))
+        catch {
+          case NonFatal(error) if LakehouseRoots.missingDatabase(error) => None
+          case NonFatal(error) =>
+            throw new IllegalArgumentException(
+              s"$key lists '$entry', which this session's catalog cannot resolve",
+              error
+            )
+        }
+      entry -> location
+    }
+  }
+
+  /** Names in `node`, as `unresolved_listed_databases`, each listed database the session's catalog reports missing.
+    * No input can lie in one, so CREATE leaves it out of the list. Nothing when the list itself cannot be read: a
+    * CREATE that consults it reports why.
+    */
+  def putUnresolvedListedDatabases(spark: SparkSession, node: ObjectNode): Unit = {
+    val missing = Try(listedEntries(spark).collect { case (entry, None) => entry }).getOrElse(Nil)
+    if (missing.nonEmpty) {
+      val array = node.putArray("unresolved_listed_databases")
+      missing.foreach(array.add)
+    }
+  }
+
+  /** The databases whose inputs a CREATE of `view` reads skipping change commits, as
+    * [[FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey]] lists them and [[listedEntries]] resolves them. One the
+    * catalog reports missing holds no input and is left out; one that resolves to the view's own database fails the
+    * statement.
+    */
+  private final class Listing(spark: SparkSession, view: TableIdentifier) {
+    private val key = FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey
+
+    private lazy val locations: Set[String] = {
+      val resolved = listedEntries(spark).collect { case (entry, Some(location)) => entry -> location }
+      val own = view.catalog.toSeq ++ view.database.toSeq match {
+        case Seq() => Seq(spark.catalog.currentDatabase)
+        case parts => parts
+      }
+      if (resolved.nonEmpty)
+        namespaceLocation(spark, own).flatMap(location => resolved.find(_._2 == location)).foreach { case (entry, _) =>
+          throw new IllegalArgumentException(
+            s"$key lists '$entry', the database of materialized view ${view.unquotedString}. Its inputs there " +
+              s"stay exact; set the table property $SkipChangeCommitsProperty='true' on a table that should skip " +
+              "change commits."
+          )
+        }
+      resolved.map(_._2).toSet
+    }
+
+    /** Whether the Delta table of `leaf` lies in a listed database: by its catalog database or its folder. */
+    def contains(leaf: LogicalPlan, log: DeltaLog): Boolean =
+      locations.nonEmpty && {
+        val database = WindowRefreshSources.identifier(leaf).flatMap(_.database).flatMap { db =>
+          LakehouseRoots.databaseLocation(spark, db).map(location => normalizedLocation(new Path(location))).toOption
+        }
+        val folder = Option(log.dataPath.getParent).map(normalizedLocation)
+        (database.toSeq ++ folder).exists(locations)
+      }
+  }
+
+  /** The options a view with relation-local inputs recorded for each input, by physical input name. */
+  def recordedPolicies(meta: MvMetadata): Map[String, DeltaSourcePolicy] =
+    meta.properties.get(Property).fold(Map.empty[String, DeltaSourcePolicy]) { encoded =>
+      readCut(encoded)
+        .get("sources")
+        .elements()
+        .asScala
+        .map { node =>
+          node.get("name").asText() ->
+            DeltaSourcePolicy(node.path("change_feed_mode").asText(), node.path("skip_change_commits").asBoolean())
+        }
+        .toMap
+    }
+
+  /** The existing view whose recorded options `create` keeps: the view `IF NOT EXISTS` finds, which it never
+    * redefines, or the view `OR REPLACE` finds with the same definition. `OR REPLACE` with another definition takes
+    * the current defaults, as a new view does. A registration an interrupted CREATE left without metadata keeps
+    * nothing: CREATE reclaims it and builds the view afresh.
+    */
+  def kept(spark: SparkSession, create: CreateMaterializedViewCommand): Option[MvMetadata] = {
+    // Read-only, so CREATE still validates its feeds before anything initializes the catalog.
+    def existing =
+      try MvCatalog.lookupReadOnly(spark, create.name)
+      catch { case error: IllegalStateException if incompleteRegistration(error) => None }
+    if (create.orReplace) existing.filter(MaterializedViewReplacement.sameDefinition(spark, create, _))
+    else if (create.ifNotExists) existing
+    else None
+  }
+
+  private def incompleteRegistration(error: IllegalStateException): Boolean =
+    Option(error.getMessage).exists(_.startsWith("Incomplete MV registration for "))
+
+  /** [[implicitDeclarations]] for `create`, keeping the options of the view it [[kept]]. */
+  def implicitDeclarations(spark: SparkSession, create: CreateMaterializedViewCommand): Seq[Declaration] =
+    implicitDeclarations(spark, create.name, create.originalQueryText, create.refreshPolicy, kept(spark, create))
+
+  /** How CREATE reads each Delta input of `queryText` in this session, as EXPLAIN reports it: whether the inputs are
+    * relation-local and, per input, its change-feed mode, whether it skips change commits and what chose that:
+    * `sql` (written in the definition), `table_property`, `listed_database`, `default`, `managed`, or `session` when
+    * the view reads its inputs the usual way, and each listed database the catalog reports missing. `declarations` are
+    * the options the definition writes, or those the session's defaults give it; without `defaults`, as for a
+    * definition whose exact pins keep the usual path, the session's defaults give it none.
+    */
+  def explain(
+      spark: SparkSession,
+      view: TableIdentifier,
+      queryText: String,
+      policy: RefreshPolicy,
+      declarations: Seq[Declaration] = Nil,
+      defaults: Boolean = true
+  ): String =
+    try {
+      val sql    = PublicOutputNames.plan(spark, queryText).fold(queryText)(_.physicalSql)
+      val query  = spark.sql(sql).queryExecution.analyzed
+      val leaves = occurrences(query).groupBy(_._1).toSeq.sortBy(_._1)
+      val implied =
+        if (declarations.nonEmpty || !defaults) Nil else implicitDeclarations(spark, view, queryText, policy, None)
+      val written = declarations
+        .filterNot(_.defaulted)
+        .flatMap { declaration =>
+          occurrences(spark.table(declaration.identifier.map(quote).mkString(".")).queryExecution.analyzed).map(_._1)
+        }
+        .toSet
+      val rules =
+        if (declarations.isEmpty && implied.isEmpty) Map.empty[String, Rule]
+        else resolve(spark, query, declarations ++ implied, leaves.map(_._1), Some(view))
+      val listing = Some(new Listing(spark, view))
+      val root    = json.createObjectNode().put("relation_local", rules.nonEmpty)
+      val inputs  = root.putArray("inputs")
+      leaves.foreach { case (name, uses) =>
+        val node = inputs.addObject().put("name", name)
+        rules.get(name) match {
+          case Some(rule) =>
+            val origin =
+              if (written(name)) "sql"
+              else {
+                val log = DeltaTableVersion.deltaLogOption(spark, name).get
+                val cdf = CdfChangePropagation.logHasCdf(log)
+                defaultChoice(rule.managed, cdf, uses.head._2, log, log.update(), listing)._2
+              }
+            node
+              .put("managed", rule.managed)
+              .put("change_feed_mode", rule.policy.mode)
+              .put("skip_change_commits", rule.policy.skip)
+              .put("options", origin)
+          case None =>
+            val mode = if (policy == RefreshPolicy.Full) "snapshot" else ChangeFeedMode.fromSession(spark).value
+            node.put("change_feed_mode", mode).put("skip_change_commits", false).put("options", "session")
+        }
+      }
+      putUnresolvedListedDatabases(spark, root)
+      json.writeValueAsString(root)
+    } catch {
+      case NonFatal(error) =>
+        json.writeValueAsString(json.createObjectNode().put("error", String.valueOf(error.getMessage)))
+    }
+
+  /** The relation-local options CREATE declares for the unmanaged inputs of a definition that annotates none. A view
+    * the statement finds keeps the options it recorded, or none: defaults never change an existing view. A new view
+    * declares them when one of its inputs skips change commits, by its table property or the session's list of
+    * databases, and in CDF mode when one has no change data feed, which only its log can serve. None for a `FULL`
+    * view, a time-travel scan, an input that is not a Delta table, or a query the signed input program cannot serve;
+    * those keep the usual path.
+    */
+  def implicitDeclarations(
+      spark: SparkSession,
+      view: TableIdentifier,
+      queryText: String,
+      policy: RefreshPolicy,
+      existing: Option[MvMetadata]
+  ): Seq[Declaration] = {
+    val recorded = existing.map(recordedPolicies)
+    val listing  = FeatureGate.deltaInputsSkipChangeCommitsDatabases(spark).nonEmpty
+    val cdfMode  = ChangeFeedMode.fromSession(spark) == ChangeFeedMode.Cdf
+    // A definition this path cannot read keeps the usual path, which reports its own errors.
+    lazy val analyzed = Try {
+      val sql   = PublicOutputNames.plan(spark, queryText).fold(queryText)(_.physicalSql)
+      val query = spark.sql(sql).queryExecution.analyzed
+      requireLiveInputs(query)
+      sql -> query
+    }.toOption
+    if (recorded.fold(policy == RefreshPolicy.Full || (!listing && !cdfMode))(_.isEmpty)) Nil
+    else
+      analyzed.fold(Seq.empty[Declaration]) { case (sql, query) =>
+        val listed = Some(new Listing(spark, view))
+        val leaves = occurrences(query).groupBy(_._1).toSeq.sortBy(_._1)
+        val inputs = leaves.flatMap { case (name, uses) =>
+          for {
+            log <- DeltaTableVersion.deltaLogOption(spark, name)
+            id  <- WindowRefreshSources.identifier(uses.head._2)
+          } yield {
+            val snapshot = log.update()
+            val managed  = DeltaSourcePolicy.isManaged(spark, log.dataPath.toString, snapshot.metadata.id)
+            val cdf      = CdfChangePropagation.logHasCdf(log)
+            val chosen = recorded
+              .flatMap(_.get(name))
+              .getOrElse(defaultChoice(managed, cdf, uses.head._2, log, snapshot, listed)._1)
+            (name, id, managed, cdf, chosen)
+          }
+        }
+        val unmanaged = inputs.filterNot(_._3)
+        val declared = inputs.size == leaves.size && unmanaged.nonEmpty &&
+          (recorded.nonEmpty || unmanaged.exists(input => input._5.skip || (cdfMode && !input._4)))
+        def servable = signedProgramServes(spark, sql, query, inputs.map(_._1))
+        if (!declared || (recorded.isEmpty && !servable)) Nil
+        else {
+          // Written options annotate each occurrence of an input, so the defaults declare one per occurrence too.
+          val counts = leaves.map { case (name, uses) => name -> uses.size }.toMap
+          unmanaged.flatMap { case (name, id, _, _, inputPolicy) =>
+            Seq.fill(counts(name))(
+              Declaration(id.catalog.toSeq ++ id.database.toSeq :+ id.table, inputPolicy, defaulted = true)
+            )
+          }
+        }
+      }
+  }
+
   def expanded(analyzed: LogicalPlan): LogicalPlan =
     analyzed.transformDownWithSubqueries {
       case v: View if !MvProjectionSource.isProjection(v) => v.child
     }
+
+  // Whether relation-local inputs serve `query` over its Delta `inputs`: the signed input program maintains it.
+  private def signedProgramServes(spark: SparkSession, sql: String, query: LogicalPlan, inputs: Seq[String]): Boolean =
+    RefreshEvidence.viewDefinitions(query).nonEmpty &&
+      Try(ClockedCdf.prepare(spark, sql, expanded(query), inputs, sourceLocal = true)).toOption.flatten.nonEmpty
+
+  /** Whether a definition whose written options only pin reads exact keeps the usual path, as a definition without
+    * options does. Each option must be `skipChangeCommits='false'` alone, under any policy except `FULL`;
+    * relation-local inputs must be unable to serve the definition; and the usual path must read each pinned input
+    * exactly: an unmanaged input, through its change data feed in CDF mode or through the writes it intercepts. The
+    * usual path skips no change commits, so every input of the definition is then read exactly. Any other written
+    * option keeps the relation-local path, which refuses a definition it cannot serve.
+    */
+  def pinsKeepUsualPath(
+      spark: SparkSession,
+      queryText: String,
+      policy: RefreshPolicy,
+      declarations: Seq[Declaration]
+  ): Boolean =
+    policy != RefreshPolicy.Full && declarations.nonEmpty &&
+      declarations.forall(d => !d.defaulted && d.policy.mode == DeltaSourcePolicy.Auto && !d.policy.skip) &&
+      Try {
+        val sql   = PublicOutputNames.plan(spark, queryText).fold(queryText)(_.physicalSql)
+        val query = spark.sql(sql).queryExecution.analyzed
+        requireLiveInputs(query)
+        val inputs = occurrences(query).map(_._1).distinct
+        val pinned = declarations.flatMap { declaration =>
+          occurrences(spark.table(declaration.identifier.map(quote).mkString(".")).queryExecution.analyzed).map(_._1)
+        }.distinct
+        val cdfMode = ChangeFeedMode.fromSession(spark) == ChangeFeedMode.Cdf
+        pinned.nonEmpty && pinned.forall(inputs.contains) && pinned.forall { name =>
+          DeltaTableVersion.deltaLogOption(spark, name).exists { log =>
+            val snapshot = log.update()
+            !DeltaSourcePolicy.isManaged(spark, log.dataPath.toString, snapshot.metadata.id) &&
+            (!cdfMode || CdfChangePropagation.logHasCdf(log))
+          }
+        } && !signedProgramServes(spark, sql, query, inputs)
+      }.getOrElse(false)
+
+  /** No signed plan maintains this query over relation-local Delta inputs. */
+  final class NoInputPlan
+      extends IllegalStateException("MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE: no signed Delta input plan")
 
   def program(
       spark: SparkSession,
@@ -234,7 +555,7 @@ private[commands] object DeltaInputs {
   ): ClockedCdf.Program =
     ClockedCdf
       .prepare(spark, sql, expanded(analyzed), sources, sourceLocal = true, registered = registered)
-      .getOrElse(throw new IllegalStateException("MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE: no signed Delta input plan"))
+      .getOrElse(throw new NoInputPlan)
 
   private val WinnerDecoder = "latest_distinct_cdf_decoder"
   private val RawWinner     = "bytes_v1"
@@ -349,6 +670,12 @@ private[commands] object DeltaInputs {
       ranges("accepted_ranges", change.toSeq.flatMap(_.accepted))
       ranges("skipped_ranges", change.toSeq.flatMap(_.skipped))
       ranges("maintenance_ranges", change.toSeq.flatMap(_.maintenance))
+      change.filter(_.skippedCommits > 0L).foreach { plan =>
+        node.put("skipped_commits", plan.skippedCommits)
+        plan.firstSkipped.foreach { case (version, operation) =>
+          node.putObject("first_skipped").put("version", version).put("operation", operation)
+        }
+      }
       val resets = node.putArray("overwrites")
       change.toSeq.flatMap(_.overwrites).foreach { reset =>
         val proof = resets.addObject()

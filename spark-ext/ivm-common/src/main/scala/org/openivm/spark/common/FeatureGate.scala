@@ -32,10 +32,10 @@ object FeatureGate {
     *
     * Managed cloud Spark (e.g. Microsoft Fabric) sets `spark.sql.warehouse.dir`
     * to a remote object-store URI (`abfss://…`), which RocksDB cannot use —
-    * `RocksDBCodec.requireLocalPath` rejects any non-`file:` scheme. Set this to
-    * a real local path (e.g. `/tmp/openivm-state`); pair it with
-    * [[StateSyncUriKey]] to mirror that local state into OneLake for durability
-    * across the ephemeral Fabric Spark session.
+    * `RocksDBCodec.requireLocalPath` rejects any non-`file:` scheme. Unset there,
+    * it defaults to `/tmp/openivm-state` (see [[LakehouseRoots.localStatePath]]);
+    * pair it with [[StateSyncUriKey]] to mirror that local state into OneLake for
+    * durability across the ephemeral Fabric Spark session.
     */
   val StatePathKey: String = "spark.openivm.statePath"
 
@@ -46,8 +46,10 @@ object FeatureGate {
     * local disk, but the default Hadoop FS IS OneLake (``abfss://…``). When set,
     * openivm restores the local RocksDB tree from this URI on first open and
     * publishes snapshots after MV CREATE, REFRESH and DROP commands,
-    * so IVM state survives Fabric session recycling. Unset (default) → no sync,
-    * local-only behavior unchanged.
+    * so IVM state survives Fabric session recycling. Unset, an application whose
+    * first view or streaming table is in a lakehouse mirrors to that lakehouse's
+    * `Files/_openivm-state-sync` (see [[LakehouseRoots]]); otherwise there is no
+    * sync and the local-only behavior is unchanged.
     */
   val StateSyncUriKey: String        = "spark.openivm.stateSync.uri"
   val GuardedStateSyncUriKey: String = "spark.openivm.stateSync.guarded.uri"
@@ -104,11 +106,12 @@ object FeatureGate {
   val TelemetryOneLakeRetentionKey: String     = "spark.openivm.telemetry.oneLakeDir.retention"
   val TelemetryOneLakeRetentionDefault: String = "7d"
 
-  /** Required Hadoop filesystem root for archived native streaming checkpoints.
+  /** Hadoop filesystem root for archived native streaming checkpoints.
     *
     * Managed Spark environments should point this at durable file storage outside
     * the managed table namespace, for example a OneLake
-    * ``Files/_openivm-archive`` directory.
+    * ``Files/_openivm-archive`` directory. Unset, an application with a home
+    * lakehouse (see [[LakehouseRoots]]) uses that lakehouse's ``Files/_openivm-archive``.
     */
   val StreamingCheckpointArchiveUriKey: String =
     "spark.openivm.streaming.checkpointArchive.uri"
@@ -135,8 +138,10 @@ object FeatureGate {
     * exists for managed Fabric Spark, whose driver log4j is only reachable
     * through a browser-authenticated Spark UI: the benchmark harness cannot
     * scrape the driver log there, so without this mirror the classification
-    * spans never reach dbt-server. Unset preserves the historical log-only
-    * behavior; when set, a failed write is fatal (never a silent gap).
+    * spans never reach dbt-server. Unset, an application with a home lakehouse
+    * (see [[LakehouseRoots]]) mirrors to its ``Files/_openivm-telemetry``; otherwise
+    * the historical log-only behavior is preserved. When a directory applies, a
+    * failed write is fatal (never a silent gap).
     */
   val OneLakeTelemetryDirKey: String = "spark.openivm.telemetry.oneLakeDir"
 
@@ -260,6 +265,21 @@ object FeatureGate {
   val CreateCatalogPublicationDefaultMaxConcurrent: Int = 32
   val CreateCatalogPublicationMaximum: Int              = 32
 
+  /** Session refresh policy of a `CREATE [OR REPLACE] MATERIALIZED VIEW` without a `REFRESH POLICY` clause:
+    * `AUTO` (when unset), `FULL`, `INCREMENTAL` or `INCREMENTAL STRICT`. An explicit clause wins, and CREATE records the
+    * resolved policy on the view, so changing the setting never changes an existing view.
+    */
+  val CreateDefaultRefreshPolicyKey: String = "spark.openivm.create.defaultRefreshPolicy"
+
+  /** Session default for the raw Delta inputs a `CREATE MATERIALIZED VIEW` does not annotate: a comma-separated list
+    * of databases, such as `lakehouse.schema` or `schema`, whose inputs skip change commits. Each entry resolves
+    * through the session catalog and matches an input by location, after views are expanded. An entry that names the
+    * view's own database fails CREATE. An input's `openivm.skipChangeCommits` table property overrides the list, and
+    * every other input stays exact. CREATE records each input's choice, so changing the setting never changes an
+    * existing view. Read per statement, so `SET` can change it. Unset by default.
+    */
+  val DeltaInputsSkipChangeCommitsDatabasesKey: String = "spark.openivm.deltaInputs.skipChangeCommits.databases"
+
   /** Capture a Spark `EXPLAIN FORMATTED` physical plan per executed refresh
     * statement, recorded alongside the SQL in the query log. Default OFF so it
     * never adds planning/formatting overhead to a benchmark run — enable it
@@ -283,8 +303,10 @@ object FeatureGate {
     *    at CREATE time with a clear error). Backing Delta tables of MVs are auto-created with the same
     *    table property so MV-over-MV cascade continues to work end-to-end.
     *
-    * Mutually exclusive at session scope.  Default `intercept` preserves
-    * backwards-compatibility for every existing user / test.
+    * Mutually exclusive at session scope. Unset, the mode is `cdf` when the
+    * application's default filesystem is on OneLake, where writers outside the
+    * session bypass interception, and `intercept` everywhere else, which keeps
+    * every existing intercept deployment unchanged.
     */
   val ChangeFeedModeKey: String = "spark.openivm.changeFeed.mode"
 
@@ -487,6 +509,13 @@ object FeatureGate {
     */
   val AllowNonDeterministicKey: String = "spark.openivm.create.allowNonDeterministic"
 
+  /** Let `EXPLAIN CREATE MATERIALIZED VIEW` and `SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW` register an empty
+    * table under the view's name, so a later dry run in the session can read a view that was only explained.
+    * Default OFF: a dry run then leaves no catalog object or file behind. Turn it on only in a throwaway session,
+    * such as an offline check of a whole DAG. Read from the session conf.
+    */
+  val ExplainStandInsKey: String = "spark.openivm.explain.standIns"
+
   /** Compile-time cost model observability. Default OFF: when opted in, REFRESH
     * records the deterministic WorkloadFacts-derived cost hint in MV metadata.
     */
@@ -519,19 +548,32 @@ object FeatureGate {
   def statePath(conf: SparkConf): Option[String] =
     conf.getOption(StatePathKey).map(_.trim).filter(_.nonEmpty)
 
+  /** The [[StatePathKey]] setting, else a local directory when the warehouse is not on the local filesystem (see
+    * [[LakehouseRoots.localStatePath]]).
+    */
   def statePath(spark: SparkSession): Option[String] =
-    SparkSessionAccess.contextConfOption(spark, StatePathKey).map(_.trim).filter(_.nonEmpty)
+    SparkSessionAccess
+      .contextConfOption(spark, StatePathKey)
+      .map(_.trim)
+      .filter(_.nonEmpty)
+      .orElse(LakehouseRoots.localStatePath(spark))
 
-  /** Base directory for all openivm state paths: the [[StatePathKey]] override
-    * when set, otherwise `spark.sql.warehouse.dir`. */
+  /** Base directory for all openivm state paths: [[statePath]] when it has one, otherwise `spark.sql.warehouse.dir`. */
   def stateWarehouse(spark: SparkSession): String =
     statePath(spark).getOrElse(spark.conf.get("spark.sql.warehouse.dir"))
 
   def stateSyncUri(conf: SparkConf): Option[String] =
     conf.getOption(StateSyncUriKey).map(_.trim).filter(_.nonEmpty)
 
+  /** The [[StateSyncUriKey]] setting, else the state-sync folder of the application's home lakehouse (see
+    * [[LakehouseRoots.home]]).
+    */
   def stateSyncUri(spark: SparkSession): Option[String] =
-    SparkSessionAccess.contextConfOption(spark, StateSyncUriKey).map(_.trim).filter(_.nonEmpty)
+    SparkSessionAccess
+      .contextConfOption(spark, StateSyncUriKey)
+      .map(_.trim)
+      .filter(_.nonEmpty)
+      .orElse(LakehouseRoots.stateSyncUri(spark))
 
   def stateSyncCheckpointEnabled(spark: SparkSession): Boolean =
     SparkSessionAccess.contextConfBoolean(spark, StateSyncCheckpointEnabledKey, default = false)
@@ -591,11 +633,13 @@ object FeatureGate {
       .filter(_.nonEmpty)
       .map(_.stripSuffix("/"))
 
+  /** The [[StreamingCheckpointArchiveUriKey]] setting, else the archive folder of the application's home lakehouse. */
   def streamingCheckpointArchiveUri(spark: SparkSession): Option[String] =
     spark.conf
       .getOption(StreamingCheckpointArchiveUriKey)
       .map(_.trim)
       .filter(_.nonEmpty)
+      .orElse(LakehouseRoots.checkpointArchive(spark))
       .map(_.stripSuffix("/"))
 
   def telemetryUri(spark: SparkSession): Option[String] =
@@ -605,12 +649,14 @@ object FeatureGate {
       .map(_.trim)
       .filter(_.nonEmpty)
 
+  /** The [[OneLakeTelemetryDirKey]] setting, else the telemetry folder of the application's home lakehouse. */
   def oneLakeTelemetryDir(spark: SparkSession): Option[String] =
     spark.conf
       .getOption(OneLakeTelemetryDirKey)
       .orElse(spark.sparkContext.getConf.getOption(OneLakeTelemetryDirKey))
       .map(_.trim)
       .filter(_.nonEmpty)
+      .orElse(LakehouseRoots.telemetryDir(spark))
 
   def catalogBackend(spark: SparkSession): String = {
     val backend = spark.conf.getOption(CatalogBackendKey).getOrElse("rocksdb").trim.toLowerCase(java.util.Locale.ROOT)
@@ -628,7 +674,7 @@ object FeatureGate {
       .getOption(CatalogPathKey)
       .map(_.trim)
       .filter(_.nonEmpty)
-      .getOrElse(spark.conf.get("spark.sql.warehouse.dir").stripSuffix("/") + "/_openivm_catalog")
+      .getOrElse(LakehouseRoots.workRoot(spark).stripSuffix("/") + "/_openivm_catalog")
 
   private def boolConf(conf: SparkConf, key: String, default: Boolean): Boolean =
     conf.getBoolean(key, default)
@@ -686,6 +732,30 @@ object FeatureGate {
 
   def createCatalogPublicationMaxConcurrent(spark: SparkSession): Int =
     createCatalogPublicationMaxConcurrent(spark.sparkContext.getConf)
+
+  /** The refresh policy that [[CreateDefaultRefreshPolicyKey]] gives a CREATE without a `REFRESH POLICY` clause. */
+  def createDefaultRefreshPolicy(spark: SparkSession): RefreshPolicy =
+    spark.conf.getOption(CreateDefaultRefreshPolicyKey).map(_.trim).filter(_.nonEmpty) match {
+      case None => RefreshPolicy.Auto
+      case Some(value) =>
+        try RefreshPolicy.fromSql(value.split("\\s+").mkString(" "))
+        catch {
+          case _: IllegalArgumentException =>
+            throw new IllegalArgumentException(
+              s"$CreateDefaultRefreshPolicyKey must be AUTO, FULL, INCREMENTAL or INCREMENTAL STRICT, found '$value'"
+            )
+        }
+    }
+
+  /** The entries of [[DeltaInputsSkipChangeCommitsDatabasesKey]], in order and without blanks or repeats. */
+  def deltaInputsSkipChangeCommitsDatabases(spark: SparkSession): Seq[String] =
+    spark.conf
+      .getOption(DeltaInputsSkipChangeCommitsDatabasesKey)
+      .toSeq
+      .flatMap(_.split(','))
+      .map(_.trim)
+      .filter(_.nonEmpty)
+      .distinct
 
   def explainCaptureEnabled(spark: SparkSession): Boolean =
     boolConf(spark.sparkContext.getConf, ExplainCaptureKey, default = false)
@@ -822,6 +892,12 @@ object FeatureGate {
     spark.conf
       .getOption(AllowNonDeterministicKey)
       .orElse(spark.sparkContext.getConf.getOption(AllowNonDeterministicKey))
+      .exists(_.trim.equalsIgnoreCase("true"))
+
+  def explainStandIns(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(ExplainStandInsKey)
+      .orElse(spark.sparkContext.getConf.getOption(ExplainStandInsKey))
       .exists(_.trim.equalsIgnoreCase("true"))
 
   def costModelEnabled(conf: SparkConf): Boolean =

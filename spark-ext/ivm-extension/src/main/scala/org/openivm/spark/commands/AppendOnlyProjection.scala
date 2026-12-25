@@ -443,8 +443,11 @@ private[commands] object AppendOnlyProjection {
 
   def dateSnapshot(spark: SparkSession, query: LogicalPlan): DateSnapshot = {
     val zone = spark.sessionState.conf.sessionLocalTimeZone
-    val settings =
-      FullSourceSnapshot.settingsCandidates(spark, ignoreBinaryOutputStyle = !FullSourceSnapshot.usesBinary(query))
+    val settings = FullSourceSnapshot.settingsCandidates(
+      spark,
+      ignoreBinaryOutputStyle = !FullSourceSnapshot.usesBinary(query),
+      plans = Seq(query)
+    )
     DateSnapshot(
       LocalDate.now(ZoneId.of(zone, ZoneId.SHORT_IDS)).toEpochDay.toInt,
       zone,

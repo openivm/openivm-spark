@@ -107,7 +107,7 @@ class InputLogCleanupSpec extends IvmParitySpecBase("input-log-cleanup") with Cd
     else
       s"""WITH cutoff AS (SELECT current_timestamp() AS ts),
          |events AS (SELECT e.* FROM $src e CROSS JOIN cutoff WHERE e.ts <= cutoff.ts),
-         |states AS (SELECT *, lead(v) OVER (PARTITION BY g ORDER BY id) AS following FROM events)
+         |states AS (SELECT *, lead(v) OVER (PARTITION BY g ORDER BY id, struct(*)) AS following FROM events)
          |SELECT coalesce(s.g, '-') AS k, s.id, s.following, o.tag FROM states s
          |LEFT JOIN $lookup o ON s.owner = o.id""".stripMargin
 
@@ -125,7 +125,7 @@ class InputLogCleanupSpec extends IvmParitySpecBase("input-log-cleanup") with Cd
     */
   private def scenario(prefix: String, mode: String, aged: String, clocked: Boolean = false): Unit = {
     val (src, lkp)     = tables(prefix)
-    val lookup         = (opts: String) => s"(SELECT id, first(tag) AS tag FROM $lkp$opts GROUP BY id)"
+    val lookup         = (opts: String) => s"(SELECT id, max(tag) AS tag FROM $lkp$opts GROUP BY id)"
     val oracle         = body(src, lookup(""), clocked)
     val local          = body(src, lookup(s" WITH ('changeFeedMode'='$mode','skipChangeCommits'='false')"), clocked)
     val (auto, strict) = (s"${prefix}_auto", s"${prefix}_strict")

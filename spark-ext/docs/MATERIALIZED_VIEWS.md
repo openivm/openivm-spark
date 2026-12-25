@@ -42,7 +42,12 @@ the source-history checks or the guards on relation-local subscriptions.
 
 A refresh policy applies to one materialized view, not to its sources or its
 consumers. Put `REFRESH POLICY` after any table clauses and immediately before
-`AS`. Omit it to keep the existing `AUTO` behavior.
+`AS`. Omit it to use the session's `spark.openivm.create.defaultRefreshPolicy`
+(`AUTO`, `FULL`, `INCREMENTAL` or `INCREMENTAL STRICT`), which keeps the
+existing `AUTO` behavior when unset. CREATE records the policy it used, so
+changing the setting never changes an existing view; `ALTER ... SET REFRESH
+POLICY` always names its policy. A dbt project can set the default once in its
+session settings instead of on every model.
 
 ```sql
 CREATE MATERIALIZED VIEW sales_summary USING delta
@@ -58,14 +63,16 @@ REFRESH MATERIALIZED VIEW sales_summary;
 | `AUTO` | Use the engine's normal classification and fallback rules. Older registrations without a policy also use `AUTO`. |
 | `FULL` | Recompute from the defining query on refresh rather than applying an incremental update. A later refresh skips the recompute and reports no pending deltas when the query is deterministic, reads no views, user-defined functions or session values (the current catalog, database or user, or a session variable), every source is a Delta table with the identity and version that the last recompute read, and the SQL session settings that can affect its rows (such as the session time zone, ANSI mode and the Spark version) match the last recompute's. In CDF mode its sources do not need `delta.enableChangeDataFeed`: the view reads source snapshots, not change rows, and its own table still records a change feed for incremental consumers. Changing the view to another policy requires the sources to enable the change feed. |
 | `INCREMENTAL` | Require an incrementalizable definition on CREATE or ALTER; allow a safe runtime fallback if incremental maintenance is unavailable for a refresh. |
-| `INCREMENTAL STRICT` | Require an incrementalizable definition and fail a refresh rather than silently switching to full recomputation. |
+| `INCREMENTAL STRICT` | Require an incrementalizable, [deterministic](#deterministic-definitions-under-incremental-strict) definition and fail a refresh rather than silently switching to full recomputation. |
 
 The initial load still materializes the view. `ALTER ... SET REFRESH POLICY`
 changes the policy on the existing registration; it is not a one-time override
 for the next refresh. To inspect the registered policy with a guarded refresh,
-see [Guarded refresh](GUARDED_REFRESH.md). `EXPLAIN CREATE MATERIALIZED VIEW` and
-`SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW` describe the default compiler
-strategy and do not accept an explicit policy clause or `OR REPLACE`.
+see [Guarded refresh](GUARDED_REFRESH.md). [`EXPLAIN CREATE MATERIALIZED VIEW`](#explain-create-materialized-view)
+reports eligibility under the policy clause it is given, or without one under
+the same session default that CREATE uses.
+`SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW` describes the default compiler
+strategy and does not accept an explicit policy clause. Neither accepts `OR REPLACE`.
 
 CREATE, `EXPLAIN CREATE MATERIALIZED VIEW` and `ALTER ... SET REFRESH POLICY`
 away from `FULL` also check that Spark can run the incremental refresh program
@@ -358,6 +365,19 @@ matches NaN, and only `<=>` matches NULL to NULL. The row comparison
 still checks the original floating-point bits, so a sign-only payload
 change is not lost.
 
+**Settings a view records.** The SQL settings a view records, for STRICT
+subscriptions, windows, `FULL` skips and calendar appends, cover every
+`spark.sql.*` setting except two that cannot change its rows:
+`spark.sql.warehouse.dir`, which only places tables a statement creates, and
+the options `spark.sql.catalog.<name>.<option>` of a registered catalog whose
+tables and functions the view's query never uses. The registration
+`spark.sql.catalog.<name>` always counts, because it changes how names
+resolve. A view recorded before this rule keeps matching while those settings
+keep their values; after it is recreated or rebuilt they can change freely.
+The opt-in grouped window state still hashes every setting, so an earlier
+release can read it; after either kind changes, its view refreshes through the
+ordinary incremental window path.
+
 **Upgrading incremental views.**
 Views created before the SQL settings record was introduced lack that record.
 A metadata-only or net-zero cut records the consumed versions without changing
@@ -433,6 +453,298 @@ change images. A text join key need not appear in the output. For example,
 Before extending an unverified historical cut, refresh compares the stored
 bag with the query at **all** prior input versions, including quiet lookups.
 A mismatch stops refresh before writing or advancing any cursor.
+
+### Deterministic definitions under INCREMENTAL STRICT
+
+Incremental maintenance only matches a recompute when the query returns the
+same rows for the same input. `INCREMENTAL STRICT` therefore refuses a
+definition that can return different rows for the same input. CREATE,
+`ALTER ... SET REFRESH POLICY INCREMENTAL STRICT` and
+`EXPLAIN CREATE MATERIALIZED VIEW ... REFRESH POLICY INCREMENTAL STRICT`
+check this before writing anything. A refused CREATE leaves no view behind.
+The refused definitions are:
+
+- a random function such as `rand()` or `uuid()`;
+- a clock such as `current_timestamp()` that the engine can't bind to one
+  instant per refresh (clocks the engine binds stay accepted);
+- `TABLESAMPLE`;
+- a result that depends on how rows that tie are ordered.
+
+The last case covers three shapes:
+
+- A window function that numbers, offsets or picks rows: `ROW_NUMBER`,
+  `NTILE`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`, or an
+  aggregate over a `ROWS` frame.
+- An aggregate that keeps an arbitrary row or lists rows in read order:
+  `first`, `last`, `any_value`, `max_by`, `min_by`, `collect_list` and
+  `collect_set`.
+- A `LIMIT`, `OFFSET` or `tail`.
+
+Any of these is refused when its partition, grouping and ordering don't
+order its input rows totally. `RANK`, `DENSE_RANK`, `PERCENT_RANK`,
+`CUME_DIST`, aggregates over a `RANGE` frame or the whole partition, and
+sorted lists such as `sort_array(collect_set(...))` or
+`array_sort(array_distinct(collect_list(...)))` give tied rows the same
+result, so they are always accepted.
+
+An ordering is total when it determines every input column that the result
+depends on. For a window, that's the columns of the SELECT that computes it.
+For `max_by`, `first` and the other aggregates, it's the columns that their
+value reads, and for a limit, the columns it returns. Any of these makes it
+total:
+
+| Tiebreak | Example |
+| --- | --- |
+| `struct(*)`: all of the input's columns | `ROW_NUMBER() OVER (PARTITION BY id ORDER BY updated_at DESC, struct(*))` |
+| The remaining columns, listed | `ROW_NUMBER() OVER (PARTITION BY id ORDER BY updated_at DESC, status, amount)` |
+| A unique key that the engine proves | `ROW_NUMBER() OVER (PARTITION BY region ORDER BY total DESC, day)` over `GROUP BY region, day` |
+| `struct` in a `max_by` or `min_by` ranking | `max_by(status, struct(updated_at, *))` |
+| The value itself in the ranking | `max_by(a + b, struct(updated_at, a + b))` |
+| A sorted list | `sort_array(collect_set(status))` |
+
+The same tiebreaks work in a named window (`WINDOW w AS (...)`), and a struct
+in a ranking may nest (`struct(struct(updated_at), *)`); structs compare field
+by field.
+
+A window whose SELECT computes other windows must also order their results
+where they can differ between tied rows. Aggregates over the whole partition
+or a `RANGE` frame, and the `RANK` family, give rows with the same partition
+and order values the same value, so `MAX(t) OVER (PARTITION BY id)` beside
+`ROW_NUMBER() OVER (PARTITION BY id ORDER BY t DESC, struct(*))` needs nothing
+more. A `ROW_NUMBER`, `LAG` or `LEAD` with another `OVER` clause can number or
+offset identical rows either way: compute it in a subquery, then append it to
+the outer window's `ORDER BY`.
+
+Beside a partitioned window, a window over all rows (no `PARTITION BY`)
+refreshes under `INCREMENTAL STRICT` only in these forms:
+
+- a `ROW_NUMBER()` that the view outputs as is, ordered in either direction,
+  with NULLs at either end, by columns that the view also outputs, of type
+  `STRING`, `INT`, `BIGINT`, `DATE` or `TIMESTAMP`, such as the surrogate key
+  `ROW_NUMBER() OVER (ORDER BY id, struct(*))` over the latest row per `id`.
+  Sort keys after a key the engine proves unique (see below) are left out, so
+  the appended `struct(*)` costs nothing there. A `struct(...)` sort key that
+  isn't redundant sorts as its fields, which must then be such columns too.
+  A constant member that a `UNION ALL` adds, such as an `Unknown` row, can
+  lead the order and keep rank 1 through a key that is a literal in each
+  branch, or that the data branch's filters fold to one later value, as
+  `CASE WHEN id = -1 THEN 0 ELSE 1 END` does under `WHERE id > 0`.
+- `MIN`, `MAX`, `COUNT` or `SUM` of a column, or `AVG` of a `DECIMAL`
+  column, over all rows beside one ranking, output as is, when the result
+  isn't `FLOAT` or `DOUBLE`.
+- a `ROW_NUMBER()` over `DISTINCT` rows that only matches the view's own rows
+  in a join and isn't output. A window partitioned by that number may also
+  sort by it, for example inside `struct(*)`.
+
+The refresh repairs the changed window partitions first, then renumbers the
+surrogate key from the first changed position and relabels the totals. The
+rows before that position keep their numbers. CREATE records the unique key it
+proves for the refresh, so a view created before this support keeps its
+earlier behavior until it is created again.
+
+CREATE, `ALTER ... SET REFRESH POLICY INCREMENTAL STRICT` and `EXPLAIN`
+refuse any other one with `OPERATOR_NOT_INCREMENTALIZABLE`, because the
+refresh can't renumber it from the view's own rows. A common case is a
+surrogate key ordered by columns that aren't unique, followed by
+`struct(*)` over columns the view doesn't output: output a key the engine
+proves, such as the `GROUP BY` columns of the numbered rows, and order by it
+before `struct(*)`. Otherwise split the view: one materialized view computes
+the partitioned window, such as the latest row per key, and a second computes
+the window over all rows from it.
+
+The engine proves these keys:
+
+- the `GROUP BY` columns or `DISTINCT` output of a subquery, and fewer of
+  them when the rest follow from those through a join to a side unique on
+  its join key: `GROUP BY s.build_id, p.definition_id, s.test` over
+  `s JOIN p ON s.build_id = p.build_id`, with `p` unique on `build_id`, is
+  unique on `(build_id, test)`;
+- the keys of a `DISTINCT`'s input;
+- the `PARTITION BY` columns of `WHERE rn = 1` over `ROW_NUMBER`;
+- the keys of both sides of an inner, cross, left or right join together,
+  and one side's keys when the other side has at most one row or is unique
+  on the columns that the join compares;
+- a `UNION ALL` whose branches are each unique on a key and can't share its
+  values: an Unknown member row `SELECT 'Unknown' AS d, ...` beside a branch
+  filtered with `WHERE d <> 'Unknown'`, or a column that holds a different
+  constant in each branch;
+- the element of `EXPLODE(SEQUENCE(lo, hi [, step]))` over at most one row,
+  such as a date spine over `MIN` and `MAX` of its source, when the step adds
+  whole units of one field (an integer, `INTERVAL 1 DAY`, `INTERVAL 1 MONTH`),
+  and the position of `POSEXPLODE`;
+- the fewest columns of a `VALUES` list on which no two of its rows are equal,
+  such as `(family, variant)` of a list of kinds where each repeats alone,
+  and all of its columns when no row repeats;
+- a CTE's keys at each of its references, also in a definition too large to
+  inline ([#371](https://github.com/openivm/openivm-spark/issues/371));
+- the same keys of an upstream materialized view's definition, including one
+  that `EXPLAIN` only registered;
+- a unique key that a view declares and the engine verifies (see below).
+
+It claims no key it can't prove. For example, `DATE_FORMAT(d, 'yyyyMMdd')` of
+a unique `d` isn't a key, because the session's datetime parser policy can
+format two dates alike. Declare such a key instead.
+
+#### Declared unique keys
+
+When a view's rows are unique on a key the engine can't prove, such as a
+dimension that joins a seed table, declare it in its `TBLPROPERTIES`:
+
+```sql
+CREATE MATERIALIZED VIEW dim_owner
+  TBLPROPERTIES ('openivm.contract.uniqueKey' = '["owner_alias"]')
+  REFRESH POLICY INCREMENTAL STRICT AS ...
+```
+
+The value is a JSON array of the view's output columns, in the format of
+`openivm.contract.notNullColumns`. CREATE checks the key on the rows it
+loads, and every refresh, under every policy, on the rows it is about to
+publish. Each check is one aggregate over the view's rows, and NULLs compare
+equal. When rows repeat the key, the statement fails with
+`MATERIALIZED_VIEW_UNIQUE_KEY_VIOLATED`, names the repeated value, and
+publishes nothing: CREATE creates nothing, and a refresh takes its own commits
+back out, so neither readers nor downstream views see them. Each later refresh
+fails the same way until no rows repeat the key.
+
+Because the key always holds, `INCREMENTAL STRICT` relies on it as on a key it
+proves: the views that read the view are unique where they join it on the
+key, and the view's own surrogate key `ROW_NUMBER() OVER (ORDER BY <key>,
+struct(*))` renumbers by it. `EXPLAIN` takes the property and counts the key as
+CREATE would.
+
+To declare a key on an existing view, restate it with the property. A CREATE
+OR REPLACE, or a CREATE IF NOT EXISTS, with the same definition checks the
+view's current rows and records the key without rebuilding the view, also
+when other views read it. Rows that repeat the key fail the statement, which
+declares nothing. Neither statement can change or remove a declared key that
+something relies on: views that read the view, or the view's own surrogate
+key, whose unique start CREATE proved by the key. It fails with
+`MATERIALIZED_VIEW_UNIQUE_KEY_RELIED_ON` before it changes anything; keep the
+key, or drop the view and create it again. CREATE IF NOT EXISTS without the
+property leaves a declared key in place. `SHOW TBLPROPERTIES` lists a key
+declared this way when the view reads a separate backing table; a view that is
+its own Delta table records it only in OpenIVM's catalog, which would otherwise
+need a commit to the view's table.
+
+An engine without declared keys stores the property as written, without
+checking it. No view relies on a key stored that way: restating the view with
+the same key checks its rows and declares it, as above.
+
+The older `spark.openivm.unique_key` and `spark.openivm.pk` table properties
+are unverified join hints for the compiler, and `INCREMENTAL STRICT` doesn't
+rely on them ([#354](https://github.com/openivm/openivm-spark/issues/354)).
+
+`max_by` and `min_by` skip rows whose ranking is NULL, but a `struct` ranking is
+never NULL. With `max_by(status, struct(updated_at, *))`, a group whose
+`updated_at` values are all NULL returns one of its rows' `status` instead of
+NULL, and `min_by` picks a row whose `updated_at` is NULL first. When the
+ranking can be NULL, the suggested fix keeps those rows out with
+`FILTER (WHERE updated_at IS NOT NULL)`. A ranking that is NULL outside one
+branch, such as `CASE WHEN active THEN struct(updated_at, status) END`, ranks
+rows by that branch.
+
+`struct(*)` names the columns of the query's `FROM` clause. Spark rejects it
+in a query's own `ORDER BY` (list the columns instead) and, outside an
+aggregate function, in a `GROUP BY` query, so the engine suggests it only
+where it is valid. `MAP`, `VARIANT` and `INTERVAL` columns can't be ordered:
+select only the columns that the view needs before the window, then add the
+tiebreak.
+
+Each refusal reports one `CODE: message` line per reason, with the shortest
+fix spelled out:
+
+```text
+MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE: `latest_orders` cannot use INCREMENTAL STRICT: NONDETERMINISTIC_WINDOW_ORDER
+- NONDETERMINISTIC_WINDOW_ORDER: row_number() OVER (PARTITION BY id ORDER BY updated_at DESC) orders rows that tie on (id, updated_at) either way, so the same input can produce different rows. Append struct(*) to its ORDER BY: ORDER BY updated_at DESC, struct(*).
+```
+
+| Code | Reason |
+| --- | --- |
+| `NONDETERMINISTIC_WINDOW_ORDER` | A window's result depends on how tied rows are ordered. |
+| `NONDETERMINISTIC_AGGREGATE_ORDER` | An aggregate keeps an arbitrary row's value or lists values in read order. |
+| `NONDETERMINISTIC_LIMIT_ORDER` | A `LIMIT`, `OFFSET` or `tail` can cut within ties. |
+| `NONDETERMINISTIC_EXPRESSION` | A random function, or a clock that the engine can't bind. |
+| `NONDETERMINISTIC_SAMPLE` | `TABLESAMPLE` reads a different sample each time. |
+| `OPERATOR_NOT_INCREMENTALIZABLE` | The definition compiles only to a full recompute, for example a datetime function such as `try_to_timestamp` that reads its format from each row ([#361](https://github.com/openivm/openivm-spark/issues/361)), or has a window over all rows that the refresh can't repair beside a partitioned window. The message names the operator and its rewrite. |
+| `INPUT_NOT_IN_DELTA` | A source isn't a Delta table, so its changes can't be read. `INCREMENTAL` also refuses it. |
+
+`spark.openivm.create.allowNonDeterministic` doesn't apply to
+`INCREMENTAL STRICT`. `AUTO` and `INCREMENTAL` keep accepting tie-dependent
+definitions. CREATE records whether a definition is tie-dependent, and the
+[refresh evidence](GUARDED_REFRESH.md) reports it as `tie_dependent`. REFRESH
+doesn't recheck a view's definition, so existing `INCREMENTAL STRICT` views
+keep refreshing.
+
+### EXPLAIN CREATE MATERIALIZED VIEW
+
+`EXPLAIN` takes the same table clauses, `REFRESH POLICY` clause and
+relation-local `WITH (...)` options as CREATE. It reports whether the view can
+be refreshed incrementally under that policy, with the reasons that CREATE
+gives. Without a clause, it checks the policy CREATE would get: the session's
+`spark.openivm.create.defaultRefreshPolicy`, `AUTO` when unset.
+
+```sql
+EXPLAIN CREATE MATERIALIZED VIEW latest_orders REFRESH POLICY INCREMENTAL STRICT AS
+WITH ranked AS (
+  SELECT *, ROW_NUMBER() OVER (PARTITION BY id ORDER BY updated_at DESC) AS rn FROM orders)
+SELECT id, status, updated_at FROM ranked WHERE rn = 1;
+```
+
+It returns one row with two columns. `plan` uses Databricks' format, one
+line per reason:
+
+```text
+== Incremental Update Eligibility ==
+The Materialized View cannot be incrementally refreshed.
+
+== Detailed Incrementalization Info ==
+- NONDETERMINISTIC_WINDOW_ORDER: row_number() OVER (PARTITION BY id ORDER BY updated_at DESC) orders rows ...
+```
+
+`explain` is a JSON object. Besides the classification (`refresh_type`,
+`refresh_type_name`, `reason`, `source_tables` and the other existing
+fields), it has these:
+
+| Field | Meaning |
+| --- | --- |
+| `policy` | The policy that was checked. |
+| `eligible` | Whether the view can be refreshed incrementally under `policy`. When it is `false`, CREATE fails under `INCREMENTAL` and `INCREMENTAL STRICT`, and `AUTO` recomputes the view in full. |
+| `tie_dependent` | Whether the result depends on how tied rows are ordered. |
+| `blockers` | `{code, message}` reasons that prevent incremental refresh under `policy`. |
+| `warnings` | `{code, message}` reasons that only `INCREMENTAL STRICT` refuses. |
+
+A definition that doesn't compile reports `OPERATOR_NOT_INCREMENTALIZABLE`
+with reason `compile_failed` instead of failing the statement.
+
+`EXPLAIN` writes no data, IVM state or catalog object. In a throwaway session,
+set `spark.openivm.explain.standIns=true` so that a later `EXPLAIN` can read a
+view that was only explained. `EXPLAIN` then registers an empty Delta table
+with the view's schema under the view's name. It never replaces a table that
+already has that name; a later `EXPLAIN` reads that table instead. A CREATE of
+the view replaces its stand-in.
+
+### Checking definitions offline
+
+A CI job can check every definition without data. Start a local Spark of the
+target's Spark line with the Delta and OpenIVM extensions and the OpenIVM
+assembly JAR. Use the production session settings, for example
+`spark.openivm.enabled=true`, `spark.openivm.changeFeed.mode=cdf` and
+`spark.databricks.delta.properties.defaults.enableChangeDataFeed=true`, and
+set `spark.openivm.explain.standIns=true`. Then:
+
+1. Create every raw input as an empty Delta table with its production name
+   and schema.
+2. Run `EXPLAIN CREATE MATERIALIZED VIEW ...` for each view in dependency
+   order, with the policy clause and `WITH (...)` options it is created with.
+   Create each streaming table that a view reads, or an empty Delta table
+   with its schema, before that view.
+3. Fail the build on any row whose `explain` JSON has `"eligible": false`,
+   and print its `plan` column.
+
+`EXPLAIN` checks the definition the way CREATE does. CREATE also checks the
+live tables, for example that each source records a change feed in CDF mode,
+so an accepted definition can still fail CREATE in a misconfigured
+workspace.
 
 ### Relation-local Delta inputs
 
@@ -540,9 +852,77 @@ stored view applies to its physical inputs. For a CTE, annotate the table
 inside its definition, not the CTE reference. If any input is annotated,
 all inputs must be live: `VERSION AS OF` and `TIMESTAMP AS OF` are rejected
 even inside a stored view or on an unannotated branch. Never annotate managed
-MVs, streaming tables or their aliases: these remain exact. A definition
-without annotations retains the existing session behavior. See also
+MVs, streaming tables or their aliases: these remain exact. See also
 [streaming input options](STREAMING_TABLES.md).
+
+#### Inputs without annotations
+
+**The contract of `spark.openivm.deltaInputs.skipChangeCommits.databases`:** a
+new view reads every unmanaged Delta input in a listed database as an
+append-only log. Appends and proven insert-only MERGEs reach the view. A commit
+that updates, deletes or merges rows is ignored entirely, including any rows it
+also inserts, even when it empties the table. Only a single-commit overwrite or
+replacement of the whole table restarts the input exactly. Every other input,
+including every input in the view's own database, is read exactly. Set
+`openivm.skipChangeCommits='false'` on a table to keep every view reading it
+exactly. The list is empty by default.
+
+The setting is a comma-separated list of databases, resolved by the session
+catalog as `DESCRIBE SCHEMA` resolves them: `dbo` is the `dbo` schema of the
+current lakehouse, and `other.dbo` the `dbo` schema of lakehouse `other`. A
+Delta input, including each table under a stored view, matches when its
+database or its folder has a listed location. CREATE refuses a list that names
+the view's own database, whose tables a project writes and reads exactly, or an
+entry the catalog cannot resolve for any reason other than that it does not
+exist. A listed database that does not exist, as when one environment lacks a
+database another has, holds no input: CREATE leaves it out, and EXPLAIN
+CREATE's `delta_inputs` and the refresh evidence CREATE records name it in
+`unresolved_listed_databases`. A read of a table in that database fails as
+Spark reports any missing table. The setting is read for each statement, so
+each notebook can carry its own list in `SET` or its session configuration.
+Streaming tables never read the list or the table property; their readers keep
+their own options.
+
+An input the definition does not annotate reads its change data feed when
+`delta.enableChangeDataFeed` is `true`, and its Delta log otherwise. A
+definition with no annotations keeps the session's usual path unless CREATE,
+under any policy except `FULL`, declares the options itself. It does so for
+every unmanaged input when one of them skips change commits, and in CDF mode
+when one has no change feed, which only its log can serve. An input skips
+change commits when its table property `openivm.skipChangeCommits` is `'true'`,
+or when it has no such property and its database is listed; otherwise it is
+exact.
+
+A definition can also pin an input exact with `WITH ('skipChangeCommits'='false')`
+alone, without `changeFeedMode`. The view then reads the input's change data
+feed when it is enabled, and its log otherwise. When every option a definition
+writes is such a pin and relation-local inputs cannot serve the definition,
+CREATE keeps the usual path, as for a definition without options, provided the
+usual path reads each pinned input exactly: in CDF mode through its change data
+feed, or through the writes it intercepts. The usual path skips no change
+commits, so every input of such a view is read exactly, and EXPLAIN CREATE
+reports each one as `session`. Any other written option refuses a definition
+that relation-local inputs cannot serve. Refresh evidence counts the commits
+each skipping input ignored (see [Guarded refresh](GUARDED_REFRESH.md)).
+
+CREATE records the options it chose, exactly as written ones. Changing the
+setting or a table property later never changes an existing view: `CREATE ...
+IF NOT EXISTS` and `CREATE OR REPLACE` with the same definition keep the
+options that the view recorded. `CREATE OR REPLACE` with another definition
+takes the current defaults, as a new view does; when they declare options it
+refuses like written options do, so DROP and CREATE the view. A time-travel
+scan, an input that is not a Delta table, a temporary view built from a
+DataFrame, or a definition that relation-local inputs cannot serve keeps the
+usual path, so in CDF mode its inputs still need a change feed. So does `ALTER
+... SET REFRESH POLICY` from `FULL`.
+
+`EXPLAIN CREATE MATERIALIZED VIEW` reports these choices in `delta_inputs`,
+under the policy its CREATE would get:
+`relation_local` says whether CREATE declares options, and each entry of
+`inputs` gives an input's `change_feed_mode`, `skip_change_commits` and the
+`options` that chose them: `sql` (written in the definition),
+`table_property`, `listed_database`, `default`, `managed`, or `session` for an
+input read the usual way.
 
 For a skipping input, the MV's synchronized RocksDB shard retains projected
 rows from the initial snapshot and accepted appends. Lookup changes, clock
@@ -1329,7 +1709,13 @@ ALTER MATERIALIZED VIEW historical_sales
 
 -- Drop
 DROP MATERIALIZED VIEW IF EXISTS sales_summary;
+
+-- Check the latest refresh against the query at the source versions it recorded
+VERIFY MATERIALIZED VIEW sales_summary;
 ```
+
+[`VERIFY MATERIALIZED VIEW`](VERIFY_MATERIALIZED_VIEW.md) is read-only and
+returns `PASS`, `FAIL` or `UNAVAILABLE` with a reason.
 
 `DROP MATERIALIZED VIEW` cascades to all dependent materialized views and
 streaming tables, leaves first.
@@ -1428,7 +1814,8 @@ ALTER MATERIALIZED VIEW sales_summary SET REFRESH POLICY AUTO; -- or its policy
 
 ## Managed initial CTAS namespaces
 
-When `spark.openivm.managedTablesRoot` is set, initial CREATE data writes use the
+When `spark.openivm.managedTablesRoot` is set, or the view's database is a
+[lakehouse database](LAKEHOUSE_DEFAULTS.md), initial CREATE data writes use the
 logical qualified target identifier plus LOCATION, not a `delta.<path>` CTAS
 identifier. This keeps Fabric auto-discovery in the target's real namespace.
 An absolute local root and its `file:/` or `file:///` URI spellings identify the
@@ -1436,7 +1823,9 @@ same managed parents for CREATE locks and the child's direct dependency map.
 Non-managed deployments retain concurrent path CTAS. Ownership, table identity,
 precommit cleanup, committed-path reuse and subsequent registration are unchanged.
 
-A view's managed path is `<managedTablesRoot>/<folder>/<table>`. `<folder>` is the
+A view's managed path is `<managedTablesRoot>/<folder>/<table>`. Without the
+setting, `<managedTablesRoot>` is the `Tables` folder of the view's lakehouse.
+`<folder>` is the
 folder directly under the root that the catalog reports as the location of the view's
 database, or of the current database when the name has none. Otherwise it is the
 database name, and a name without one has no folder. A Fabric lakehouse keeps schema
@@ -1454,5 +1843,7 @@ V2 catalogs and multipart namespaces when their cloned state differs.
 ## Related contracts
 
 - [Guarded refresh](GUARDED_REFRESH.md) describes query-hash and physical-table identity checks.
+- [Lakehouse defaults](LAKEHOUSE_DEFAULTS.md) describes the settings OpenIVM derives from each lakehouse.
+- [Verify a materialized view](VERIFY_MATERIALIZED_VIEW.md) compares a refresh's committed rows with its recorded evidence.
 - [State synchronization](STATE_SYNCHRONIZATION.md) describes checkpoint publication and restore.
 - [Generated SQL](GENERATED_SQL.md) describes native-to-Spark dialect translation.

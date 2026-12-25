@@ -229,12 +229,12 @@ class OwnTableAddColumnsCdfSpec extends IvmParitySpecBase("own-table-add-columns
     val mv  = s"oac_${label}_mv"
 
     private def body(options: String): String = {
-      val lookup = s"(SELECT id, first(tag) AS tag FROM $lkp$options GROUP BY id)"
+      val lookup = s"(SELECT id, max(tag) AS tag FROM $lkp$options GROUP BY id)"
       if (!clocked) s"SELECT d.id, d.v, o.tag FROM $src d LEFT JOIN $lookup o ON d.owner = o.id"
       else
         s"""WITH cutoff AS (SELECT current_timestamp() AS ts),
            |events AS (SELECT e.* FROM $src e CROSS JOIN cutoff WHERE e.ts <= cutoff.ts),
-           |states AS (SELECT *, lead(v) OVER (PARTITION BY g ORDER BY id) AS following FROM events)
+           |states AS (SELECT *, lead(v) OVER (PARTITION BY g ORDER BY id, struct(*)) AS following FROM events)
            |SELECT coalesce(s.g, '-') AS k, s.id, s.following, o.tag FROM states s
            |LEFT JOIN $lookup o ON s.owner = o.id""".stripMargin
     }

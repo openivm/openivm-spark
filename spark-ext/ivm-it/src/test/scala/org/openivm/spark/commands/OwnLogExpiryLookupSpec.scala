@@ -65,13 +65,13 @@ class OwnLogExpiryLookupSpec extends IvmParitySpecBase("own-log-expiry-lookup") 
     private def row(id: Int, g: String, v: Int, owner: String) =
       s"($id, '$g', $v, '$owner', TIMESTAMP'2020-01-01 00:00:00' + INTERVAL $id SECONDS)"
 
-    private def lookup(options: String) = s"(SELECT id, first(tag) AS tag FROM $lkp$options GROUP BY id)"
+    private def lookup(options: String) = s"(SELECT id, max(tag) AS tag FROM $lkp$options GROUP BY id)"
 
     private val shapes: Seq[(String, String => String)] = Seq(
       "lkc" -> (sub => s"SELECT d.id, d.v, o.tag FROM $src d LEFT JOIN $sub o ON d.owner = o.id"),
       "lkcc" -> (sub => s"""WITH cutoff AS (SELECT current_timestamp() AS ts),
            |events AS (SELECT e.* FROM $src e CROSS JOIN cutoff WHERE e.ts <= cutoff.ts),
-           |states AS (SELECT *, lead(v) OVER (PARTITION BY g ORDER BY id) AS following FROM events)
+           |states AS (SELECT *, lead(v) OVER (PARTITION BY g ORDER BY id, struct(*)) AS following FROM events)
            |SELECT coalesce(s.g, '-') AS k, s.id, s.following, o.tag FROM states s
            |LEFT JOIN $sub o ON s.owner = o.id""".stripMargin),
       "agg" -> (sub =>

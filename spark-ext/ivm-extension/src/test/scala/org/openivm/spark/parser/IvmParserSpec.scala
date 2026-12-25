@@ -8,7 +8,7 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.plans.logical.Filter
 import org.apache.spark.sql.catalyst.plans.logical.Project
-import org.apache.spark.sql.types.{BooleanType, IntegerType, LongType, StringType, TimestampType}
+import org.apache.spark.sql.types.{BooleanType, IntegerType, LongType, MapType, StringType, TimestampType}
 import org.openivm.spark.commands.AlterMaterializedViewSetRefreshPolicyCommand
 import org.openivm.spark.commands.AnnotateOpenIvmMvQueryHashCommand
 import org.openivm.spark.commands.BeginOpenIvmInsightsRequestCommand
@@ -24,7 +24,8 @@ import org.openivm.spark.commands.ShowMaterializedViewRefreshSqlCommand
 import org.openivm.spark.commands.ShowOpenIvmInsightsCommand
 import org.openivm.spark.commands.ShowRefreshProfileCommand
 import org.openivm.spark.commands.ShowRefreshEligibilityCommand
-import org.openivm.spark.common.RefreshPolicy
+import org.openivm.spark.commands.VerifyMaterializedViewCommand
+import org.openivm.spark.common.{FeatureGate, RefreshPolicy}
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
@@ -306,7 +307,28 @@ class IvmParserSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
       default.refreshPolicy shouldBe RefreshPolicy.Auto
     }
 
-    it("rejects unknown, repeated and misplaced policies, including unsupported policy dry runs") {
+    it("gives a CREATE without a clause the session's default policy, which a clause overrides") {
+      val parser              = spark.sessionState.sqlParser
+      def policy(sql: String) = parser.parsePlan(sql).asInstanceOf[CreateMaterializedViewCommand].refreshPolicy
+      def explained(sql: String) =
+        parser.parsePlan(sql).asInstanceOf[ExplainCreateMaterializedViewCommand].refreshPolicy
+      val key = FeatureGate.CreateDefaultRefreshPolicyKey
+      try {
+        spark.conf.set(key, " incremental   Strict ")
+        policy("CREATE MATERIALIZED VIEW v AS SELECT 1") shouldBe RefreshPolicy.IncrementalStrict
+        policy("CREATE OR REPLACE MATERIALIZED VIEW v AS SELECT 1") shouldBe RefreshPolicy.IncrementalStrict
+        policy("CREATE MATERIALIZED VIEW v REFRESH POLICY AUTO AS SELECT 1") shouldBe RefreshPolicy.Auto
+        explained("EXPLAIN CREATE MATERIALIZED VIEW v AS SELECT 1") shouldBe RefreshPolicy.IncrementalStrict
+        explained("EXPLAIN CREATE MATERIALIZED VIEW v REFRESH POLICY AUTO AS SELECT 1") shouldBe RefreshPolicy.Auto
+        parser.parsePlan("ALTER MATERIALIZED VIEW v SET REFRESH POLICY FULL") shouldBe
+          AlterMaterializedViewSetRefreshPolicyCommand(TableIdentifier("v"), RefreshPolicy.Full)
+        spark.conf.set(key, "SOMETIMES")
+        intercept[IllegalArgumentException](policy("CREATE MATERIALIZED VIEW v AS SELECT 1")).getMessage should
+          include(key)
+      } finally spark.conf.unset(key)
+    }
+
+    it("rejects unknown, repeated and misplaced policies, including policies in SHOW REFRESH SQL") {
       val create = "CREATE MATERIALIZED VIEW v"
       val alter  = "ALTER MATERIALIZED VIEW v SET REFRESH POLICY"
       Seq(
@@ -315,7 +337,6 @@ class IvmParserSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
         s"$create REFRESH POLICY FULL USING delta AS SELECT 1",
         s"$alter STRICT",
         s"$alter FULL STRICT",
-        s"EXPLAIN $create REFRESH POLICY FULL AS SELECT 1",
         s"SHOW REFRESH SQL FOR $create REFRESH POLICY FULL AS SELECT 1"
       ).foreach(sql => intercept[ParseException](spark.sessionState.sqlParser.parsePlan(sql)))
     }
@@ -383,7 +404,7 @@ class IvmParserSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
       cmd.name shouldBe TableIdentifier("v")
       cmd.queryText shouldBe "SELECT id FROM t"
       cmd.clusterColumns shouldBe empty
-      cmd.output.map(_.name) shouldBe Seq("explain")
+      cmd.output.map(_.name) shouldBe Seq("explain", "plan")
     }
 
     it("carries CLUSTER BY columns through the EXPLAIN wrapper") {
@@ -393,6 +414,20 @@ class IvmParserSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
       val cmd = plan.asInstanceOf[ExplainCreateMaterializedViewCommand]
       cmd.name shouldBe TableIdentifier("v", Some("db"))
       cmd.clusterColumns shouldBe Seq("k")
+    }
+
+    it("explains under the declared policy and strips Delta source options as CREATE does") {
+      val body = "SELECT k FROM t WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
+      val cmd = spark.sessionState.sqlParser
+        .parsePlan(s"EXPLAIN CREATE MATERIALIZED VIEW IF NOT EXISTS v REFRESH POLICY INCREMENTAL STRICT AS $body")
+        .asInstanceOf[ExplainCreateMaterializedViewCommand]
+      val create = spark.sessionState.sqlParser
+        .parsePlan(s"CREATE MATERIALIZED VIEW v REFRESH POLICY INCREMENTAL STRICT AS $body")
+        .asInstanceOf[CreateMaterializedViewCommand]
+      cmd.refreshPolicy shouldBe RefreshPolicy.IncrementalStrict
+      cmd.queryText shouldBe create.originalQueryText
+      cmd.sourceOptions shouldBe create.sourceOptions
+      cmd.sourceOptions should not be empty
     }
 
     it("does not intercept a bare EXPLAIN <query> (delegates to Spark)") {
@@ -580,6 +615,42 @@ class IvmParserSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
       val plan = spark.sessionState.sqlParser.parsePlan("DROP MATERIALIZED VIEW v")
       plan shouldBe a[DropMaterializedViewCommand]
       plan.asInstanceOf[DropMaterializedViewCommand].ifExists shouldBe false
+    }
+  }
+
+  describe("VERIFY MATERIALIZED VIEW") {
+    it("parses the latest and AT REFRESH forms without reserving VERIFY or AT") {
+      val parser = spark.sessionState.sqlParser
+      val latest = parser.parsePlan("verify materialized view `Lakehouse`.`dbo`.`mv`;")
+      latest shouldBe VerifyMaterializedViewCommand(TableIdentifier("mv", Some("dbo"), Some("Lakehouse")), None)
+      parser.parsePlan("VERIFY MATERIALIZED VIEW at AT REFRESH 'db.at_1'") shouldBe
+        VerifyMaterializedViewCommand(TableIdentifier("at"), Some("db.at_1"))
+      parser.parsePlan("DROP MATERIALIZED VIEW verify") shouldBe DropMaterializedViewCommand(
+        TableIdentifier("verify"),
+        false
+      )
+      latest.output.map(attr => (attr.name, attr.dataType)) shouldBe Seq(
+        "status"          -> StringType,
+        "target"          -> StringType,
+        "target_table_id" -> StringType,
+        "refresh_id"      -> StringType,
+        "target_version"  -> LongType,
+        "source_versions" -> MapType(StringType, LongType, valueContainsNull = true),
+        "schema_equal"    -> BooleanType,
+        "missing_rows"    -> LongType,
+        "extra_rows"      -> LongType,
+        "tie_handling"    -> StringType,
+        "reason"          -> StringType,
+        "message"         -> StringType
+      )
+      Seq(
+        "VERIFY MATERIALIZED VIEW mv AT REFRESH",
+        "VERIFY MATERIALIZED VIEW mv AT REFRESH ''",
+        "VERIFY MATERIALIZED VIEW mv AT REFRESH 42",
+        "VERIFY MATERIALIZED VIEW mv REFRESH 'r'",
+        "VERIFY MATERIALIZED VIEW `a`.`b`.`c`.`d`",
+        "VERIFY MATERIALIZED VIEW mv AT REFRESH 'r' EXTRA"
+      ).foreach(sqlText => withClue(sqlText)(an[ParseException] should be thrownBy parser.parsePlan(sqlText)))
     }
   }
 

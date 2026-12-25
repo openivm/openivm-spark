@@ -11,6 +11,8 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Join,
   LogicalPlan,
   Project,
+  RebalancePartitions,
+  RepartitionOperation,
   Sort,
   SubqueryAlias,
   OneRowRelation,
@@ -20,8 +22,18 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.expressions.{Window => Ordered}
 import org.apache.spark.sql.functions.{col, lit, max, min, row_number, sum}
-import org.apache.spark.sql.types.{BinaryType, DateType, IntegerType, LongType, NullType, StringType, TimestampType}
+import org.apache.spark.sql.types.{
+  BinaryType,
+  DataType,
+  DateType,
+  IntegerType,
+  LongType,
+  NullType,
+  StringType,
+  TimestampType
+}
 import org.openivm.spark.common.DeltaCommitClassifier
+import org.openivm.spark.compiler.RedundantSortKeys
 
 /** A projected global ROW_NUMBER can shift following rows, even when the
   * groups that produced those rows are unchanged. Recompute just the changed
@@ -33,9 +45,22 @@ private[commands] final case class OrdinalSuffix(
     unnumbered: LogicalPlan,
     clock: Option[RetainedClock],
     hasConstant: Boolean,
-    fixedRanks: Long = 0L
+    fixedRanks: Long = 0L,
+    descending: Seq[Boolean] = Nil,
+    nullsLast: Seq[Boolean] = Nil,
+    uniquePrefix: Option[Int] = None
 ) {
   import DistinctPresence.quote
+
+  private def ascending(i: Int): Boolean  = !descending.lift(i).getOrElse(false)
+  private def nullsFirst(i: Int): Boolean = !nullsLast.lift(i).getOrElse(false)
+
+  private def sorted(key: Column, i: Int): Column = (ascending(i), nullsFirst(i)) match {
+    case (true, true)   => key.asc_nulls_first
+    case (true, false)  => key.asc_nulls_last
+    case (false, true)  => key.desc_nulls_first
+    case (false, false) => key.desc_nulls_last
+  }
 
   private def publish(rows: DataFrame, input: ClockedCdf.Inputs, filter: String): Unit =
     rows.write
@@ -53,7 +78,7 @@ private[commands] final case class OrdinalSuffix(
   }
 
   private def numbered(saved: DataFrame, changed: DataFrame, offset: Long): DataFrame = {
-    val sort     = order.map(k => col(quote(k)).asc_nulls_first)
+    val sort     = order.zipWithIndex.map { case (k, i) => sorted(col(quote(k)), i) }
     val combined = clock.fold(saved)(_.update(saved)).unionByName(changed)
     val suffix   = if (clock.isEmpty) CompactCdfWrite.forRankedSuffix(combined) else combined
     suffix.withColumn(
@@ -79,11 +104,16 @@ private[commands] final case class OrdinalSuffix(
     val key     = col(quote(order.head))
     val leading = if (rows.schema(order.head).dataType == StringType) key.cast(BinaryType) else key
     val prefix = if (clock.isEmpty && keys.columns.contains(order.head)) {
-      keys.orderBy(key.asc_nulls_first).select(leading).take(1).headOption.map(first => Option(first.get(0)))
+      keys.orderBy(sorted(key, 0)).select(leading).take(1).headOption.map(first => Option(first.get(0)))
     } else Some(None)
     prefix.map { first =>
-      val old    = if (hasConstant) previous.where(col(quote(rank)) > fixedRanks) else previous
-      val before = first.fold(lit(false))(v => key.isNull || leading < lit(v))
+      val old = if (hasConstant) previous.where(col(quote(rank)) > fixedRanks) else previous
+      // The rows that sort strictly before the earliest changed leading key, in the window's own direction. An
+      // unknown or NULL boundary renumbers every row.
+      val before = first.fold(lit(false)) { v =>
+        val earlier = if (ascending(0)) leading < lit(v) else leading > lit(v)
+        if (nullsFirst(0)) key.isNull || earlier else key.isNotNull && earlier
+      }
       val offset = fixedRanks + (if (first.isEmpty) 0L else old.where(before).count())
       val tail   = old.where(!before)
       // A hash collision can widen the suffix repair, but cannot pull a row
@@ -243,12 +273,22 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
 
   // Above the window the rank must only be copied, never used to select
   // rows or calculate another column. The ordering key must survive too.
+  // With `prefix`, an ordering that isn't plain ascending columns the view outputs can still qualify: keys after a
+  // unique prefix are left out, a struct key is spelled as its fields, and keys may sort in either direction with
+  // NULLs at either end.
   def analyze(
-      root: LogicalPlan,
+      definition: LogicalPlan,
       clock: Option[RetainedClock] = None,
       composite: Boolean = false,
-      scopedInputs: Boolean = false
+      scopedInputs: Boolean = false,
+      prefix: Option[Prefix] = None
   ): Option[OrdinalSuffix] = scala.util.Try {
+    // A REPARTITION, COALESCE or REBALANCE hint only redistributes the rows below it: number the plan without it, as
+    // the refresh reads it.
+    val root = definition.transformUp {
+      case r: RepartitionOperation => r.child
+      case r: RebalancePartitions  => r.child
+    }
     // A UNION ALL may append a fixed dimension member. Its rank must be
     // disjoint from ROW_NUMBER, even if its order key also occurs in the data.
     @scala.annotation.tailrec
@@ -284,18 +324,15 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
       case _      => return None
     }
     require(win.child.exists(_.isInstanceOf[Aggregate]) || composite)
+    // A struct sort key after a unique prefix, such as an appended struct(*), never changes the order: leave it out.
+    val redundant = RedundantSortKeys.positions(win)
+    val effective = win.orderSpec.zipWithIndex.collect { case (order, i) if !redundant(i) => order }
     // The default member of a dimension can lead the order through a key that is a
-    // literal in every UNION branch. Number only the data branch after it.
+    // literal in every UNION branch, or that each branch's filters fold to one value.
+    // Number only the data branch after it.
     val defaultMember =
-      if (scopedInputs && extra.isEmpty) win.orderSpec.headOption.flatMap(leadingMember(win, _)) else None
-    val ordering = if (defaultMember.isDefined) win.orderSpec.tail else win.orderSpec
-    val keys = ordering.collect { case SortOrder(a: Attribute, Ascending, NullsFirst, _) =>
-      a
-    }
-    require(keys.nonEmpty && keys.size == ordering.size && (composite || clock.nonEmpty || keys.size == 1))
-    require(keys.forall { key =>
-      key.dataType == StringType || key.dataType == IntegerType || key.dataType == LongType || key.dataType == DateType || (composite && key.dataType == TimestampType)
-    })
+      if (scopedInputs && extra.isEmpty) effective.headOption.flatMap(leadingMember(win, _)) else None
+    val written = if (defaultMember.isDefined) effective.tail else effective
     val rank = win.windowExpressions match {
       case Seq(a @ Alias(WindowExpression(_: RowNumber, _), _)) => a.toAttribute
       case _                                                    => return None
@@ -306,7 +343,7 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
       case c: Cast if c.child.dataType == c.dataType => original(c.child)
       case _                                         => e
     }
-    def exposed(p: LogicalPlan): (Seq[AttributeSet], AttributeSet) = p match {
+    def exposed(p: LogicalPlan, keys: Seq[Attribute]): (Seq[AttributeSet], AttributeSet) = p match {
       case w if w eq win =>
         // A rename in the SELECT list can live below the window. Spark
         // keeps the original too for ORDER BY, then projects it away.
@@ -322,9 +359,9 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
         }
         def origin(a: Attribute) = aliases.getOrElse(a.exprId, a.exprId)
         keys.map(k => AttributeSet(win.child.output.filter(a => origin(a) == origin(k)))) -> AttributeSet(Seq(rank))
-      case a: SubqueryAlias => exposed(a.child)
+      case a: SubqueryAlias => exposed(a.child, keys)
       // A presentation sort only permutes the published rows. It cannot change rank membership.
-      case s: Sort if scopedInputs && s.order.forall(_.child.isInstanceOf[Attribute]) => exposed(s.child)
+      case s: Sort if scopedInputs && s.order.forall(_.child.isInstanceOf[Attribute]) => exposed(s.child, keys)
       // Independent rolling totals are repaired by complete partition.
       // UnionRepairKeys proves the repair key is constant in each partition.
       case w: Window if composite && w.partitionSpec.nonEmpty && w.windowExpressions.forall {
@@ -332,11 +369,11 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
               a.aggregateFunction.isInstanceOf[Sum] && a.dataType == LongType && !a.isDistinct
             case _ => false
           } =>
-        val prior = exposed(w.child)
+        val prior = exposed(w.child, keys)
         require(w.references.intersect(prior._2).isEmpty)
         prior
       case p: Project =>
-        val (k, r) = exposed(p.child)
+        val (k, r) = exposed(p.child, keys)
         def direct(e: Expression, a: Attribute): Boolean = original(e) match {
           case x: Attribute => x.exprId == a.exprId
           case c: Cast if composite && r.contains(a) && a.dataType == IntegerType && c.dataType == LongType =>
@@ -350,7 +387,61 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
         ) -> AttributeSet(outputs.map(_.toAttribute))
       case _ => throw new IllegalArgumentException("rank is consumed")
     }
-    val (visibleKey, visibleRank) = exposed(branch)
+    // Each sort key's column in the view's output, when the view outputs it. An analyzer may keep a computed key,
+    // such as struct(*), in the window rather than below it (Fabric's Spark does): that key names no column, and
+    // the columns before it still do.
+    def names(ordering: Seq[SortOrder]): Seq[Option[String]] = {
+      val attributes = ordering.collect { case SortOrder(a: Attribute, _, _, _) => a }
+      val shown = exposed(branch, attributes)._1.map(columns => root.output.find(columns.contains).map(_.name)).iterator
+      ordering.map {
+        case SortOrder(_: Attribute, _, _, _) => shown.next()
+        case _                                => None
+      }
+    }
+    // A program can spell the same ordering differently, such as struct(*) as its fields, so a recorded prefix
+    // is found by the columns it names.
+    val (ordering, unique) = prefix match {
+      case Some(how) if !plain(written, composite, widened = false) || names(written).exists(_.isEmpty) =>
+        // Spark compares a struct key field by field, so a unique field inside it, such as the key an appended
+        // struct(*) carries, ends the prefix too, and the struct's later fields, which a view needn't output, are
+        // left out (#374).
+        val spelled = fields(win, written)
+        val length = how match {
+          // A unique key the view declares holds on every row it publishes, since CREATE and each refresh check it,
+          // and each of the window's rows is one of them, so a prefix the view outputs as that key is unique too.
+          case Proven(lengthOf, declared) =>
+            def search(ordering: Seq[SortOrder]): Option[Int] =
+              lengthOf(win, ordering).orElse {
+                lazy val shown = names(ordering)
+                if (declared.isEmpty) None
+                else
+                  (1 to ordering.size).find(n =>
+                    shown.take(n).forall(_.isDefined) && declared.forall(shown.take(n).flatten.contains)
+                  )
+              }
+            // A prefix that ends inside the struct is searched only over an input without joins: a refresh can't
+            // yet trace every join that such a prefix proves unique, such as a cross join to several rows.
+            search(written)
+              .filter(n => n > 0 && n < written.size)
+              .map(n => fields(win, written.take(n)).size)
+              .orElse(if (win.child.exists(_.isInstanceOf[Join])) None else search(spelled))
+          case Recorded(columns) if columns.nonEmpty =>
+            val shown = names(spelled)
+            (1 to spelled.size).find(n =>
+              shown.take(n).forall(_.isDefined) && shown.take(n).flatten.distinct == columns
+            )
+          case _ => None
+        }
+        val proven = length.filter(n => n > 0 && n < spelled.size)
+        proven.fold(spelled)(spelled.take) -> proven
+      case _ => written -> None
+    }
+    val keys = ordering.collect { case SortOrder(a: Attribute, _, _, _) => a }
+    require(
+      plain(ordering, composite, widened = prefix.isDefined) &&
+        (composite || clock.nonEmpty || keys.size == 1)
+    )
+    val (visibleKey, visibleRank) = exposed(branch, keys)
     extra.foreach { cols =>
       val index = branch.output.indexWhere(visibleRank.contains)
       require(index >= 0 && (cols(index).eval() match {
@@ -389,9 +480,86 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
       unnumbered,
       clock,
       extra.isDefined || defaultMember.isDefined,
-      if (defaultMember.isDefined) 1L else 0L
+      if (defaultMember.isDefined) 1L else 0L,
+      ordering.map(_.direction == Descending),
+      ordering.map(_.nullOrdering == NullsLast),
+      unique
     )
   }.toOption
+
+  /** The output columns of a widened ordering's unique prefix, as a JSON array, that CREATE proved and recorded for
+    * every refresh.
+    */
+  val UniquePrefixKey = "_ivm_ordinal_unique_prefix"
+
+  /** How a widened ordering finds its unique prefix: proved from the plan's keys, or from the unique key the view
+    * declares (`declared`, by output name), at CREATE and EXPLAIN, or by the columns CREATE recorded
+    * ([[UniquePrefixKey]]).
+    */
+  sealed trait Prefix
+  final case class Proven(length: (Window, Seq[SortOrder]) => Option[Int], declared: Seq[String] = Nil) extends Prefix
+  final case class Recorded(columns: Seq[String])                                                       extends Prefix
+
+  private val json = new com.fasterxml.jackson.databind.ObjectMapper()
+
+  def encodePrefix(columns: Seq[String]): String = json.writeValueAsString(columns.toArray)
+
+  def decodePrefix(value: String): Seq[String] =
+    scala.util.Try(json.readValue(value, classOf[Array[String]]).toSeq).getOrElse(Nil)
+
+  private def supported(dataType: DataType, composite: Boolean): Boolean =
+    dataType == StringType || dataType == IntegerType || dataType == LongType || dataType == DateType ||
+      (composite && dataType == TimestampType)
+
+  // Plain sort keys are columns of a type the suffix compares exactly. Only a widened ordering may sort
+  // descending or put NULLs last.
+  private def plain(ordering: Seq[SortOrder], composite: Boolean, widened: Boolean): Boolean =
+    ordering.nonEmpty && ordering.forall {
+      case SortOrder(a: Attribute, direction, nulls, _) =>
+        (widened || (direction == Ascending && nulls == NullsFirst)) && supported(a.dataType, composite)
+      case _ => false
+    }
+
+  /** The length of the shortest proper prefix of `ordering` that covers one of `keys`. Sort keys after it never
+    * change the order.
+    */
+  def uniquePrefix(keys: => Set[ExpressionSet], ordering: Seq[SortOrder]): Option[Int] = {
+    lazy val known = keys.filter(_.nonEmpty)
+    (1 until ordering.size).find { n =>
+      val fixed = ExpressionSet(ordering.take(n).map(_.child))
+      known.exists(_.forall(fixed.contains))
+    }
+  }
+
+  // Spark orders a struct field by field, each ascending with NULLs first, or each reversed when the struct sorts
+  // descending. A repeated key never changes the order.
+  private def fields(win: Window, ordering: Seq[SortOrder]): Seq[SortOrder] = {
+    val extracted = computed(win.child)
+    def expand(e: Expression, direction: SortDirection): Seq[SortOrder] = e match {
+      case a: Attribute if extracted.contains(a.exprId) => expand(extracted(a.exprId), direction)
+      case struct: CreateNamedStruct                    => struct.valExprs.flatMap(expand(_, direction))
+      case other => Seq(SortOrder(other, direction, direction.defaultNullOrdering, Seq.empty))
+    }
+    ordering
+      .flatMap { order =>
+        order.child match {
+          case a: Attribute if extracted.get(a.exprId).exists(_.isInstanceOf[CreateNamedStruct]) =>
+            expand(a, order.direction)
+          case struct: CreateNamedStruct => expand(struct, order.direction)
+          case _                         => Seq(order)
+        }
+      }
+      .foldLeft(Seq.empty[SortOrder]) { (kept, order) =>
+        if (kept.exists(_.child.semanticEquals(order.child))) kept else kept :+ order
+      }
+  }
+
+  // Spark computes a sort key that isn't a column, such as struct(*), in a projection below the window.
+  private def computed(plan: LogicalPlan): Map[ExprId, Expression] = plan match {
+    case project: Project => project.projectList.collect { case alias: Alias => alias.exprId -> alias.child }.toMap
+    case window: Window   => computed(window.child)
+    case _                => Map.empty
+  }
 
   // Proves that `order` sorts exactly one constant UNION row before every data row
   // and that the row survives each rank-one dedupe on the way up, so it always
@@ -399,33 +567,7 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
   private def leadingMember(win: Window, order: SortOrder): Option[Expression] = {
     val attr = order.child match {
       case a: Attribute => a
-      case _            => return None
-    }
-    def value(e: Expression): Option[Any] = e match {
-      case a: Alias => value(a.child)
-      case _ if e.foldable && e.deterministic && e.references.isEmpty =>
-        Option(e.eval()).filter(_ => e.dataType == attr.dataType)
-      case _ => None
-    }
-    def literalAt(p: LogicalPlan, id: ExprId): Option[Any] = p match {
-      case s: SubqueryAlias => literalAt(s.child, id)
-      case Project(list, child) =>
-        list.find(_.exprId == id).flatMap {
-          case a: Alias =>
-            value(a.child).orElse(a.child match {
-              case b: Attribute => literalAt(child, b.exprId)
-              case _            => None
-            })
-          case b: Attribute => literalAt(child, b.exprId)
-          case _            => None
-        }
-      case _ => None
-    }
-    def constantRow(p: LogicalPlan): Boolean = p match {
-      case s: SubqueryAlias  => constantRow(s.child)
-      case p: Project        => constantRow(p.child)
-      case _: OneRowRelation => true
-      case _                 => false
+      case _            => return derivedMember(win, order)
     }
     val ranks = scala.collection.mutable.ArrayBuffer.empty[ExprId]
     val kept  = scala.collection.mutable.ArrayBuffer.empty[ExprId]
@@ -463,17 +605,187 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
         if (index < 0) None else Some(u -> index)
       case _ => None
     }
-    union(win.child, attr.exprId).filter(_ => kept.forall(ranks.contains)).flatMap { case (u, index) =>
-      val (members, data)    = u.children.partition(constantRow)
-      val ordering           = TypeUtils.getInterpretedOrdering(attr.dataType)
-      def at(c: LogicalPlan) = literalAt(c, c.output(index).exprId)
-      (members, members.flatMap(at), data.map(at).distinct) match {
-        case (Seq(_), Seq(first), Seq(Some(rest))) if data.nonEmpty =>
-          val sign = if (order.direction == Ascending) 1 else -1
-          if (sign * ordering.compare(first, rest) < 0) Some(EqualNullSafe(attr, Literal(rest, attr.dataType)))
-          else None
-        case _ => None
+    union(win.child, attr.exprId)
+      .filter(_ => kept.forall(ranks.contains))
+      .flatMap { case (u, index) =>
+        val (members, data)    = u.children.partition(constantRow)
+        val ordering           = TypeUtils.getInterpretedOrdering(attr.dataType)
+        def at(c: LogicalPlan) = literalAt(c, c.output(index).exprId, attr.dataType)
+        (members, members.flatMap(at), data.map(at).distinct) match {
+          case (Seq(_), Seq(first), Seq(Some(rest))) if data.nonEmpty =>
+            val sign = if (order.direction == Ascending) 1 else -1
+            if (sign * ordering.compare(first, rest) < 0) Some(EqualNullSafe(attr, Literal(rest, attr.dataType)))
+            else None
+          case _ => None
+        }
       }
+      .orElse(derivedMember(win, order))
+  }
+
+  // A leading key computed from UNION columns, such as CASE WHEN id = -1 THEN 0 ELSE 1 END, ranks the constant member
+  // first when it takes one value on the member's row and a later one on every data row, as each data branch's
+  // filters prove. Only projections may sit between the UNION and the window, so the member row always reaches it.
+  private def derivedMember(win: Window, order: SortOrder): Option[Expression] = {
+    // Spark computes such a key in a projection below the window; an analyzer may also keep it in the window.
+    val (key, below) = order.child match {
+      case a: Attribute =>
+        win.child match {
+          case Project(list, child) =>
+            list.collectFirst { case alias: Alias if alias.exprId == a.exprId => alias.child } match {
+              case Some(e) if !e.isInstanceOf[Attribute] => e -> child
+              case _                                     => return None
+            }
+          case _ => return None
+        }
+      case e => e -> win.child
     }
+    if (!key.deterministic || key.references.isEmpty || SubqueryExpression.hasSubquery(key)) return None
+    @scala.annotation.tailrec
+    def column(p: LogicalPlan, id: ExprId): Option[(Union, Int)] = p match {
+      case s: SubqueryAlias => column(s.child, id)
+      case Project(list, child) =>
+        list.find(_.exprId == id) match {
+          case Some(Alias(b: Attribute, _)) => column(child, b.exprId)
+          case Some(b: Attribute)           => column(child, b.exprId)
+          case _                            => None
+        }
+      case u: Union if !u.byName && !u.allowMissingCol =>
+        val index = u.output.indexWhere(_.exprId == id)
+        if (index < 0) None else Some(u -> index)
+      case _ => None
+    }
+    val traced = key.references.toSeq.map(r => r.exprId -> column(below, r.exprId))
+    val union  = traced.head._2.map(_._1).getOrElse(return None)
+    if (!traced.forall(_._2.exists(_._1 eq union))) return None
+    val index           = traced.map { case (id, found) => id -> found.get._2 }.toMap
+    val (members, data) = union.children.partition(constantRow)
+    val member = members match {
+      case Seq(m) if data.nonEmpty => m
+      case _                       => return None
+    }
+    val literals = index.map { case (id, i) =>
+      id -> literalAt(member, member.output(i).exprId, union.output(i).dataType)
+    }
+    if (literals.values.exists(_.isEmpty)) return None
+    val first = scala.util
+      .Try(
+        key
+          .transform {
+            case r: Attribute if literals.contains(r.exprId) => Literal(literals(r.exprId).get, r.dataType)
+          }
+          .eval()
+      )
+      .toOption
+      .flatMap(Option(_))
+    def on(branch: LogicalPlan): Expression =
+      key.transform { case r: Attribute if index.contains(r.exprId) => branch.output(index(r.exprId)) }
+    (first, data.map(branch => foldedOn(on(branch), branch)).distinct) match {
+      case (Some(head), Seq(Some(rest))) if rest != null =>
+        val sign     = if (order.direction == Ascending) 1 else -1
+        val ordering = TypeUtils.getInterpretedOrdering(key.dataType)
+        if (sign * ordering.compare(head, rest) < 0) Some(EqualNullSafe(order.child, Literal(rest, key.dataType)))
+        else None
+      case _ => None
+    }
+  }
+
+  // The one value `e` takes on every row of `branch`, when each CASE or IF condition it reads holds on every row or on
+  // none. A condition comparing a column with constants holds on none when the branch's filters reject each constant,
+  // as WHERE id > 0 rejects id = -1.
+  private def foldedOn(e: Expression, branch: LogicalPlan): Option[Any] = {
+    // What Spark proves about every row of the branch, leaving out anything that depends on when the query runs.
+    lazy val held = scala.util
+      .Try(branch.constraints.toSeq)
+      .getOrElse(Nil)
+      .filter(c => c.deterministic && !c.exists(MvDeterminism.isTimeDependent))
+    // Whether no row of the branch holds `value` in `column`: a fact about that column alone fails at the value.
+    def rejected(column: Attribute, value: Any): Boolean =
+      UniqueKeys.comparable(column.dataType) && held.exists { c =>
+        c.references.size == 1 && c.references.contains(column) && {
+          val bound = c.transform { case a: Attribute if a.exprId == column.exprId => Literal(value, column.dataType) }
+          bound.references.isEmpty && scala.util.Try(bound.eval()).toOption.exists(r => r == null || r == false)
+        }
+      }
+    def nonNull(column: Attribute): Boolean = !column.nullable || rejected(column, null)
+    def matches(column: Attribute, constant: Expression, nullSafe: Boolean): Option[Boolean] =
+      if (!constant.foldable) None
+      else
+        constant.eval() match {
+          case null if nullSafe => if (nonNull(column)) Some(false) else None
+          case null             => Some(false)
+          case v                => if (rejected(column, v)) Some(false) else None
+        }
+    // Some(true) when `c` holds on every row of the branch, Some(false) when it holds on none.
+    def holds(c: Expression): Option[Boolean] = c match {
+      case _ if c.foldable                => Some(c.eval() == true)
+      case EqualTo(a: Attribute, v)       => matches(a, v, nullSafe = false)
+      case EqualTo(v, a: Attribute)       => matches(a, v, nullSafe = false)
+      case EqualNullSafe(a: Attribute, v) => matches(a, v, nullSafe = true)
+      case EqualNullSafe(v, a: Attribute) => matches(a, v, nullSafe = true)
+      case In(a: Attribute, list) =>
+        if (list.forall(matches(a, _, nullSafe = false).contains(false))) Some(false) else None
+      case IsNull(a: Attribute)    => if (nonNull(a)) Some(false) else None
+      case IsNotNull(a: Attribute) => if (nonNull(a)) Some(true) else None
+      case Not(EqualTo(a: Attribute, v)) if v.foldable =>
+        val excluded = v.eval()
+        if (excluded != null && nonNull(a) && rejected(a, excluded)) Some(true) else None
+      case And(l, r) =>
+        (holds(l), holds(r)) match {
+          case (Some(false), _) | (_, Some(false)) => Some(false)
+          case (Some(true), Some(true))            => Some(true)
+          case _                                   => None
+        }
+      case Or(l, r) =>
+        (holds(l), holds(r)) match {
+          case (Some(true), _) | (_, Some(true)) => Some(true)
+          case (Some(false), Some(false))        => Some(false)
+          case _                                 => None
+        }
+      case _ => None
+    }
+    def value(e: Expression): Option[Any] = e match {
+      case _ if e.foldable => Some(e.eval())
+      case CaseWhen(branches, otherwise) =>
+        branches.map { case (c, v) => holds(c) -> v }.dropWhile(_._1.contains(false)).headOption match {
+          case None                  => otherwise.fold[Option[Any]](Some(null))(value)
+          case Some((Some(true), v)) => value(v)
+          case _                     => None
+        }
+      case If(c, t, f) => holds(c).flatMap(h => value(if (h) t else f))
+      case _           => None
+    }
+    scala.util.Try(value(e)).toOption.flatten
+  }
+
+  // A constant's value as the projections above `p` write it, when it is a literal of `dataType`.
+  private def literalAt(p: LogicalPlan, id: ExprId, dataType: DataType): Option[Any] = {
+    def value(e: Expression): Option[Any] = e match {
+      case a: Alias => value(a.child)
+      case _ if e.foldable && e.deterministic && e.references.isEmpty =>
+        Option(e.eval()).filter(_ => e.dataType == dataType)
+      case _ => None
+    }
+    p match {
+      case s: SubqueryAlias => literalAt(s.child, id, dataType)
+      case Project(list, child) =>
+        list.find(_.exprId == id).flatMap {
+          case a: Alias =>
+            value(a.child).orElse(a.child match {
+              case b: Attribute => literalAt(child, b.exprId, dataType)
+              case _            => None
+            })
+          case b: Attribute => literalAt(child, b.exprId, dataType)
+          case _            => None
+        }
+      case _ => None
+    }
+  }
+
+  @scala.annotation.tailrec
+  private def constantRow(p: LogicalPlan): Boolean = p match {
+    case s: SubqueryAlias  => constantRow(s.child)
+    case p: Project        => constantRow(p.child)
+    case _: OneRowRelation => true
+    case _                 => false
   }
 }
