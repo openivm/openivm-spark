@@ -638,18 +638,15 @@ private[commands] object RefreshPolicyTransition {
         .filter(_ => meta.usesBackingDataTable)
         .flatMap(sql => scala.util.Try(spark.sql(sql).queryExecution.analyzed).toOption)
       val carried = restored.nonEmpty && HiddenOrdinalKeys.decode(meta.properties).nonEmpty
-      // Which DISTINCT lookups a refresh counts is a property of the program it runs, which ALTER compiles only for a
-      // view that joins one.
+      // Which DISTINCT lookups a refresh counts, and which window changes it traces, are properties of the program it
+      // runs, which ALTER compiles only for a view that needs one of those checks.
+      lazy val dry = scala.util
+        .Try(MvDryCompile.dryCompile(spark, meta.name, meta.querySql, policy = policy, properties = meta.properties))
+        .toOption
       lazy val distinctProof =
         if (DeduplicatedLookups.unmaintained(plan, meta.refreshType).isEmpty)
           None
-        else
-          scala.util
-            .Try(
-              MvDryCompile.dryCompile(spark, meta.name, meta.querySql, policy = policy, properties = meta.properties)
-            )
-            .toOption
-            .map(result => NestedDistinctMembership.proof(result.compiled.sql))
+        else dry.map(result => NestedDistinctMembership.proof(result.compiled.sql))
       val findings = Incrementalization.determinism(spark, plan, varying, memo) ++
         ((if (carried) Nil else Seq(plan)) ++ restored.toSeq).flatMap { refreshed =>
           Incrementalization.windowOverWindow(
@@ -674,6 +671,23 @@ private[commands] object RefreshPolicyTransition {
           )
         }.distinct
       if (findings.nonEmpty) reject(meta, policy, findings.head.code + Incrementalization.lines(findings))
+      // As CREATE and EXPLAIN do, trace a change to each input to the window partitions the refresh repairs, in the plan
+      // it runs, and refuse with the refresh's reason a change it couldn't trace (#458).
+      val (sources, schemas, _, _) = collectSourceSchemas(plan)
+      val untraced = Incrementalization.untracedWindow(
+        spark,
+        restored.getOrElse(plan),
+        policy,
+        meta.refreshType,
+        ChangePropagationFactory.forSession(spark),
+        ordinaryCut = !bound,
+        meta.name,
+        dry.fold(Seq.empty[String])(_.rewrittenStatements),
+        sources,
+        schemas,
+        meta.properties.get(OrdinalSuffix.UniquePrefixKey).fold(Seq.empty[String])(OrdinalSuffix.decodePrefix)
+      )
+      if (untraced.nonEmpty) reject(meta, policy, untraced.head.code + Incrementalization.lines(untraced))
     }
     if (policy == RefreshPolicy.Full) {
       val obsolete = Set(

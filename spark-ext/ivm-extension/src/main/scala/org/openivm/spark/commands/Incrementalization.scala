@@ -488,7 +488,8 @@ private[spark] object Incrementalization {
 
   /** A partitioned window that the STRICT refresh of its program repairs through the window partitions a change reaches,
     * but that can't trace a change to one of its inputs there (see [[WindowPartitionKeys.untraced]]). The first refresh
-    * after such a change would refuse and leave the view stale, so CREATE and EXPLAIN refuse it with the same reason.
+    * after such a change would refuse and leave the view stale, so CREATE, EXPLAIN and ALTER to INCREMENTAL STRICT refuse
+    * it with the same reason. `program` is built only for such a window.
     */
   def untracedWindow(
       spark: SparkSession,
@@ -498,7 +499,7 @@ private[spark] object Incrementalization {
       propagation: ChangePropagation,
       ordinaryCut: Boolean,
       view: TableIdentifier,
-      program: Seq[String],
+      program: => Seq[String],
       sources: Seq[String],
       schemas: Map[String, StructType],
       prefix: Seq[String]

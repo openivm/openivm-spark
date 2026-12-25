@@ -662,8 +662,8 @@ two ranked subqueries. Such a view
 would otherwise be created, and its first refresh after that change would
 refuse it and leave the view stale. A check that depends on the rows, such as
 a tie between shared values, stays with the refresh. `ALTER MATERIALIZED VIEW
-... SET REFRESH POLICY INCREMENTAL STRICT` doesn't build the trace: such a
-view's refresh refuses the change without writing.
+... SET REFRESH POLICY INCREMENTAL STRICT` builds the same trace and refuses
+such a view with the same reason, and the view keeps its policy.
 
 The engine proves these keys:
 
