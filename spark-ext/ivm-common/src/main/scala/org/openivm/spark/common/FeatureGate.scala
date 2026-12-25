@@ -508,6 +508,12 @@ object FeatureGate {
     */
   val RetainedClockFloorEnabledKey: String = "spark.openivm.deltaInputs.retainedClockFloor.enabled"
 
+  /** Let a refresh read a Delta input that `CREATE OR REPLACE TABLE` or `REPLACE TABLE` replaced in place as the exact
+    * difference between the rows its view last read and the rows it reads now, and maintain the view incrementally.
+    * Default ON. Off, such a replacement resets the input and the refresh rebuilds the view, as before.
+    */
+  val ReplacementDiffEnabledKey: String = "spark.openivm.deltaInputs.replacementDiff.enabled"
+
   /** Let CREATE MATERIALIZED VIEW accept an incrementally maintained query that contains a random or
     * time-dependent expression (`rand()`, `uuid()`, `current_date()`, …). Default OFF: incremental
     * maintenance evaluates such an expression only for changed rows, so the view diverges from a
@@ -926,6 +932,12 @@ object FeatureGate {
     spark.conf
       .getOption(RetainedClockFloorEnabledKey)
       .orElse(spark.sparkContext.getConf.getOption(RetainedClockFloorEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
+
+  def replacementDiffEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(ReplacementDiffEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(ReplacementDiffEnabledKey))
       .forall(!_.trim.equalsIgnoreCase("false"))
 
   def allowNonDeterministic(spark: SparkSession): Boolean =
