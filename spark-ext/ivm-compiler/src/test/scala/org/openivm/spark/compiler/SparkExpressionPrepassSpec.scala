@@ -225,10 +225,16 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
         """SELECT g, MAX(e) - MIN(p) AS d
           |FROM VALUES ('a', CAST('0.0000000004' AS DECIMAL(20,10)), CAST('0.00000004' AS DECIMAL(18,8))) AS t(g, e, p)
           |GROUP BY g HAVING MAX(e) - MIN(p) < 0""".stripMargin
+      // A HAVING over other aggregates is evaluated over theirs, so the output keeps its marker.
+      val other =
+        """SELECT g, MAX(e) - MIN(p) AS d, COUNT(*) AS n
+          |FROM VALUES ('a', CAST('0.0000000004' AS DECIMAL(20,10)), CAST('0.00000004' AS DECIMAL(18,8))) AS t(g, e, p)
+          |GROUP BY g HAVING COUNT(*) >= 1""".stripMargin
       Seq(
         (grouped, 2, Seq("SUM(e) - SUM(f) AS s")),
         (rows, 2, Seq("e - p < 0")),
-        (having, 0, Seq("MAX(e) - MIN(p) AS d"))
+        (having, 0, Seq("MAX(e) - MIN(p) AS d")),
+        (other, 1, Seq("HAVING COUNT(*) >= 1"))
       ).foreach { case (query, markers, kept) =>
         val prepared =
           SparkExpressionPrepass.prepare(

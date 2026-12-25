@@ -4063,26 +4063,30 @@ private[commands] object MvCommandHelper {
   /** AGGREGATE_HAVING data-table columns, discovered by a schema-only (`LIMIT 0`)
     * probe of the incremental view body. Empty for non-AGGREGATE_HAVING views.
     * Read-only: `LIMIT 0` triggers no scan/write.
+    *
+    * The probe reads the initial load as the view runs it, with Spark's expressions restored: the compiler's own
+    * text carries a marker for each, which Spark cannot run (#411).
     */
   def computeAggregateHavingDataColumns(
       spark: SparkSession,
       compiled: CompiledRefresh,
-      originalQueryText: String
+      originalQueryText: String,
+      sparkInitialLoadSql: => String
   ): Option[Set[String]] =
     if (compiled.refreshType != RefreshTypeCode.AggregateHaving) None
     else {
-      val incrementalViewBodySql =
-        if (compiled.initialLoadSql.isEmpty) originalQueryText
-        else compiled.initialLoadSql
-      try
-        Some(
-          spark
-            .sql(s"SELECT * FROM ($incrementalViewBodySql) __openivm_having_preview LIMIT 0")
-            .schema
-            .fieldNames
-            .toSet
-        )
-      catch { case _: Throwable => None }
+      def columns(viewBodySql: => String): Option[Set[String]] =
+        try
+          Some(
+            spark
+              .sql(s"SELECT * FROM ($viewBodySql) __openivm_having_preview LIMIT 0")
+              .schema
+              .fieldNames
+              .toSet
+          )
+        catch { case _: Throwable => None }
+      if (compiled.initialLoadSql.isEmpty) columns(originalQueryText)
+      else columns(sparkInitialLoadSql).orElse(columns(compiled.initialLoadSql))
     }
 
   /** True unless the compiled SIMPLE_PROJECTION delta feed rewrites to a single
@@ -5081,7 +5085,7 @@ case class CreateMaterializedViewCommand(
     val location                              = mvLocation(spark, replacementIdent(name))
     lazy val aggregateHavingDataColumns: Option[Set[String]] =
       profile.timeStep("create_classification_inputs") {
-        computeAggregateHavingDataColumns(spark, compiled, originalQueryText)
+        computeAggregateHavingDataColumns(spark, compiled, originalQueryText, sparkInitialLoadSql)
       }
 
     lazy val simpleProjectionHasDataApply: Boolean =

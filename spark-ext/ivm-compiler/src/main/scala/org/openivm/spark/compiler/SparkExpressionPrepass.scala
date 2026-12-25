@@ -643,21 +643,49 @@ private[spark] object SparkExpressionPrepass {
             .exists(e => e.exists(_.isInstanceOf[AggregateExpression]) || readsAggregates(e))
         case _ => false
       }
-      // A HAVING above output rows takes no marker for them: the native compiler relates the clause to the
-      // arithmetic it repeats. So a view with a HAVING and an output the native types round keeps it exact only by
-      // recomputing it (#411), and one with an output they only widen keeps the native type.
-      def havingOutput(plan: LogicalPlan, having: Boolean): Option[(Aggregate, Boolean)] = plan match {
-        case aggregate: Aggregate => Some(aggregate -> having)
-        case project: Project     => havingOutput(project.child, having)
-        case alias: SubqueryAlias => havingOutput(alias.child, having)
-        case filter: Filter       => havingOutput(filter.child, having = true)
-        case sort: Sort           => havingOutput(sort.child, having)
-        case limit: GlobalLimit   => havingOutput(limit.child, having)
-        case limit: LocalLimit    => havingOutput(limit.child, having)
-        case _                    => None
+      // The native compiler relates a HAVING to an output whose name it reads or whose arithmetic it repeats, and
+      // evaluates the clause over that stored output, so such an output keeps the native arithmetic: one the native
+      // types round keeps the view exact only by recomputing it (#411), and one they only widen keeps the native type.
+      // A HAVING that relates to no such output is evaluated over other aggregates, and the outputs take their markers
+      // as a view's without a HAVING do.
+      def havingConditions(plan: LogicalPlan): Option[(Aggregate, Seq[Expression])] = plan match {
+        case aggregate: Aggregate => Some(aggregate -> Nil)
+        case project: Project     => havingConditions(project.child)
+        case alias: SubqueryAlias => havingConditions(alias.child)
+        case filter: Filter =>
+          havingConditions(filter.child).map { case (output, conditions) => output -> (filter.condition +: conditions) }
+        case sort: Sort         => havingConditions(sort.child)
+        case limit: GlobalLimit => havingConditions(limit.child)
+        case limit: LocalLimit  => havingConditions(limit.child)
+        case _                  => None
       }
-      val widens     = !analyzed.flatMap(havingOutput(_, having = false)).exists(_._2)
-      var projecting = false
+      // An aggregate a HAVING reads by the name Spark's analysis gives it, as the output computes it.
+      def inlined(expr: Expression): Expression = expr.transform {
+        case attribute: AttributeReference
+            if computed.get(attribute.exprId).exists(_.isInstanceOf[AggregateExpression]) =>
+          computed(attribute.exprId)
+      }
+      // Whether a HAVING reads an output that holds arithmetic `kind` finds, or repeats that arithmetic.
+      def havingRelates(kind: Expression => Boolean): Boolean =
+        analyzed.flatMap(havingConditions).exists { case (output, conditions) =>
+          val related = output.aggregateExpressions.flatMap(_.collect { case expr if kind(expr) => expr.canonicalized })
+          related.nonEmpty && conditions.exists(_.exists {
+            case attribute: AttributeReference => computed.get(attribute.exprId).exists(_.exists(kind))
+            case expr                          => related.contains(inlined(expr).canonicalized)
+          })
+        }
+      def roundedArithmetic(expr: Expression): Boolean = expr match {
+        case _: Add | _: Subtract => expr.resolved && !opaque(expr) && nativelyRounded(expr)
+        case _                    => false
+      }
+      def widenedArithmetic(expr: Expression): Boolean = expr match {
+        case _: Add | _: Subtract => expr.resolved && !opaque(expr) && nativelyWidened(expr)
+        case _                    => false
+      }
+      val having       = analyzed.flatMap(havingConditions).exists(_._2.nonEmpty)
+      val markedHaving = having && !havingRelates(roundedArithmetic) && !havingRelates(widenedArithmetic)
+      val widens       = !having || markedHaving
+      var projecting   = false
       // A condition or an ordering stores no value, so one the native types only widen keeps the native arithmetic.
       var conditional = false
       def visitExpression(expr: Expression): Unit = {
@@ -752,18 +780,19 @@ private[spark] object SparkExpressionPrepass {
       // Spark rounds or widens the result. So such a sum or difference among the view's own output rows reaches the
       // native compiler as a marker of Spark's type, like a product, which restores Spark's average and each sum's
       // type.
-      // Under a HAVING, ORDER BY or other operator it keeps the native arithmetic, which the native compiler
-      // relates to the same arithmetic in the clause.
-      // The view applies an ORDER BY and LIMIT above them to its stored rows, which hold such a value as computed. A
-      // HAVING keeps the native arithmetic, which the native compiler relates to the same arithmetic in the clause.
+      // Under another operator, such as a join, it keeps the native arithmetic. The view applies an ORDER BY and LIMIT
+      // above them to its stored rows, which hold such a value as computed. A HAVING that reads or repeats such a value
+      // keeps the native arithmetic, which the native compiler relates to the same arithmetic in the clause, and one
+      // over other aggregates leaves the outputs the markers of a sum or difference the native types round or widen.
       def outputAggregate(plan: LogicalPlan, applied: Boolean): Option[(Aggregate, Boolean)] = plan match {
-        case aggregate: Aggregate => Some(aggregate -> applied)
-        case project: Project     => outputAggregate(project.child, applied)
-        case alias: SubqueryAlias => outputAggregate(alias.child, applied)
-        case sort: Sort           => outputAggregate(sort.child, applied = true)
-        case limit: GlobalLimit   => outputAggregate(limit.child, applied = true)
-        case limit: LocalLimit    => outputAggregate(limit.child, applied = true)
-        case _                    => None
+        case aggregate: Aggregate           => Some(aggregate -> applied)
+        case project: Project               => outputAggregate(project.child, applied)
+        case filter: Filter if markedHaving => outputAggregate(filter.child, applied = true)
+        case alias: SubqueryAlias           => outputAggregate(alias.child, applied)
+        case sort: Sort                     => outputAggregate(sort.child, applied = true)
+        case limit: GlobalLimit             => outputAggregate(limit.child, applied = true)
+        case limit: LocalLimit              => outputAggregate(limit.child, applied = true)
+        case _                              => None
       }
       analyzed
         .flatMap(outputAggregate(_, applied = false))
@@ -781,11 +810,10 @@ private[spark] object SparkExpressionPrepass {
             case _ =>
           })
         }
-      val roundedHaving = analyzed.flatMap(havingOutput(_, having = false)).exists { case (output, having) =>
-        having && output.aggregateExpressions.exists(_.exists {
+      val roundedHaving = having && !markedHaving && analyzed.flatMap(havingConditions).exists { case (output, _) =>
+        output.aggregateExpressions.exists(_.exists {
           case expr @ (_: Add | _: Subtract) =>
-            expr.resolved && !opaque(expr) && expr.exists(_.isInstanceOf[AggregateExpression]) &&
-            nativelyRounded(expr)
+            roundedArithmetic(expr) && expr.exists(_.isInstanceOf[AggregateExpression])
           case _ => false
         })
       }

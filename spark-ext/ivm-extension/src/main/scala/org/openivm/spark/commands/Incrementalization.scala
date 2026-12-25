@@ -131,9 +131,10 @@ private[spark] object Incrementalization {
       Seq(
         Finding(
           OperatorCode,
-          s"A HAVING sits above a DECIMAL sum or difference of this query's aggregates that the incremental compiler " +
-            s"would compute a fractional digit short, such as SUM(e) - SUM(p) of different scales (reason: $reason, " +
-            "#411), so every refresh recomputes the whole view. Use REFRESH POLICY AUTO or FULL."
+          s"A HAVING reads or repeats a DECIMAL sum or difference of this query's aggregates that the incremental " +
+            "compiler would compute a fractional digit short, such as SUM(e) - SUM(p) of different scales (reason: " +
+            s"$reason, #411), so every refresh recomputes the whole view. Use REFRESH POLICY AUTO or FULL, or a HAVING " +
+            "over other aggregates."
         )
       )
     else if (formats.nonEmpty) formats

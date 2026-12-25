@@ -284,7 +284,6 @@ object MvDryCompile {
 
     val location = mvLocation(spark, name)
 
-    val aggregateHavingDataColumns = computeAggregateHavingDataColumns(spark, compiled, queryText)
     val simpleProjectionHasDataApply =
       computeSimpleProjectionHasDataApply(
         spark,
@@ -302,6 +301,8 @@ object MvDryCompile {
       compileRequest,
       ExactDecimalAverage.definitionColumns(analyzed)
     )
+    val aggregateHavingDataColumns =
+      computeAggregateHavingDataColumns(spark, compiled, queryText, sparkInitialLoadSql)
     val topKViewSpec = validateTopKViewSpec(
       spark,
       extractTopKViewSpec(spark, queryText),

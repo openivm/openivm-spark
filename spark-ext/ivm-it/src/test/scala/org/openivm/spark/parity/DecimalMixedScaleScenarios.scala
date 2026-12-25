@@ -220,6 +220,39 @@ abstract class DecimalMixedScaleScenarios(name: String) extends IvmParitySpecBas
   // The native compiler relates the HAVING to the output it repeats, so that output keeps the native type.
   private val widenedHaving = "SELECT g, MAX(e) - MIN(p) AS d FROM SRC GROUP BY g HAVING MAX(e) - MIN(p) > 0"
 
+  it("keeps the marker of every output a HAVING over other aggregates neither reads nor repeats") {
+    check(
+      "ho",
+      ansi = false,
+      Seq(
+        (
+          "hc",
+          "SELECT g, SUM(e) - SUM(p) AS u, COUNT(*) AS n FROM SRC GROUP BY g HAVING COUNT(*) >= 1",
+          "AGGREGATE_HAVING",
+          true
+        ),
+        (
+          "od",
+          "SELECT g, SUM(e) - SUM(p) AS u, SUM(e) AS se FROM SRC GROUP BY g HAVING SUM(e) > 0",
+          "AGGREGATE_HAVING",
+          true
+        ),
+        (
+          "hs",
+          "SELECT g, SUM(e - p) AS s, COUNT(*) AS n FROM SRC GROUP BY g HAVING COUNT(*) >= 1",
+          "AGGREGATE_HAVING",
+          true
+        ),
+        (
+          "hm",
+          "SELECT g, MAX(e) - MIN(p) AS d, COUNT(*) AS n FROM SRC GROUP BY g HAVING COUNT(*) >= 1",
+          recompute,
+          true
+        )
+      )
+    )
+  }
+
   it("keeps the refresh type and rows of a HAVING over a difference the native types would widen") {
     check("hw", ansi = false, Seq(("hw", widenedHaving, recompute, false)), types = false)
   }
@@ -244,7 +277,7 @@ abstract class DecimalMixedScaleScenarios(name: String) extends IvmParitySpecBas
     )
   }
 
-  it("recomputes in full a view whose HAVING sits above such a difference, which INCREMENTAL STRICT refuses") {
+  it("recomputes in full a view whose HAVING reads or repeats such a difference, which INCREMENTAL STRICT refuses") {
     spark.conf.set("spark.sql.ansi.enabled", "false")
     val src = "dms_hv_src"
     sql(
@@ -263,6 +296,26 @@ abstract class DecimalMixedScaleScenarios(name: String) extends IvmParitySpecBas
     val refused = intercept[AnalysisException](create("dms_hv_s", "INCREMENTAL STRICT"))
     refused.getMessage should include("decimal_having_rounded")
     refused.getMessage should include("#411")
+    // So does one that reads the output by name, or one that repeats an output the native types widen beside it.
+    Seq(
+      "al" -> s"SELECT g, SUM(e) - SUM(p) AS u FROM $src GROUP BY g HAVING u > 0",
+      "tw" -> s"SELECT g, SUM(e) - SUM(p) AS u, MAX(e) - MIN(p) AS d FROM $src GROUP BY g HAVING MAX(e) - MIN(p) > 0"
+    ).foreach { case (code, sibling) =>
+      def sole(mv: String, policy: String): Unit =
+        sql(
+          s"CREATE MATERIALIZED VIEW $mv TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+            s"REFRESH POLICY $policy AS $sibling"
+        )
+      intercept[AnalysisException](sole(s"dms_hv_${code}_s", "INCREMENTAL STRICT")).getMessage should include(
+        "decimal_having_rounded"
+      )
+      sole(s"dms_hv_${code}_a", "AUTO")
+      MvCatalog
+        .lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(s"dms_hv_${code}_a"))
+        .get
+        .refreshTypeName shouldBe "FULL_REFRESH"
+      sameRows(spark.table(s"dms_hv_${code}_a"), spark.sql(sibling))
+    }
     create("dms_hv_a", "AUTO")
     MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier("dms_hv_a")).get.refreshTypeName shouldBe
       "FULL_REFRESH"

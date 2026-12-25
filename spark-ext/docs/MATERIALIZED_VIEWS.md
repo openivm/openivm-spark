@@ -1724,10 +1724,13 @@ as `x - y` of a `DECIMAL(37,10)` and a `DECIMAL(27,8)`, in a projection, a
 filter or the argument of an aggregate. Each such sum or difference now
 reaches the compiler as a value of Spark's type, so the initial load and every
 refresh compute it as the query does, and the view keeps its refresh type.
-Sums of one type keep the compiler's arithmetic. Under a `HAVING` such an
-output keeps the compiler's arithmetic too, which the compiler relates to the
-clause, so a view with one recomputes in full under `AUTO`, and `INCREMENTAL`
-and `INCREMENTAL STRICT` refuse it with `decimal_having_rounded` (#411).
+Sums of one type keep the compiler's arithmetic. So does every output of a view
+whose `HAVING` reads or repeats such a sum or difference, which the compiler
+relates to the clause: a view with one the native types round recomputes in
+full under `AUTO`, and `INCREMENTAL` and `INCREMENTAL STRICT` refuse it with
+`decimal_having_rounded` (#411). A `HAVING` over other aggregates, such as
+`HAVING COUNT(*) >= 1`, leaves every output Spark's value and type, and the view
+its refresh type.
 
 Below 38 digits Spark keeps the value of such a sum or difference but gives it
 an integer digit more than the query's type, so the view stored the column
@@ -1738,9 +1741,9 @@ returns `DECIMAL(31,4)`, as were `e - p` in a projection and a difference of
 window aggregates. Such a sum or difference now takes the same marker where the
 view stores it, and the view keeps its refresh type; in a filter, a join
 condition or an ordering, which store no value, it keeps the compiler's
-arithmetic. A view with a `HAVING` keeps the compiler's arithmetic for such an
-output, and with it the wider type, until the compiler can relate a marker to
-the clause (#411). See `DecimalMixedScaleSpec`.
+arithmetic. A view whose `HAVING` reads or repeats such an output keeps the
+compiler's arithmetic, and with it the wider type, until the compiler can relate
+a marker to the clause (#411). See `DecimalMixedScaleSpec`.
 
 On Spark 4.1 a negated `DECIMAL` wider than 34 digits holds the value Spark
 4.1 computes (#350). Spark 4.1 rounds `-x` and `abs(x)` of such a value to 34

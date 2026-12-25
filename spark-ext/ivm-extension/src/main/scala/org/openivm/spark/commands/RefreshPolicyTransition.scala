@@ -707,7 +707,7 @@ private[commands] object RefreshPolicyTransition {
         ),
         computeUpstreamSnapshotTriggerDetail(computeUpstreamMvByQual(spark, sources)),
         having,
-        computeAggregateHavingDataColumns(spark, compiled, meta.querySql),
+        computeAggregateHavingDataColumns(spark, compiled, meta.querySql, sparkInitialLoadSql),
         overrideClass,
         publicationHaving.swap.toOption,
         bridge.roundedHaving
