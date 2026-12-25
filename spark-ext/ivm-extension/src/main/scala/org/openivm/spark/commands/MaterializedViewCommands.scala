@@ -1473,12 +1473,7 @@ private[commands] object MvStateLag {
       // Log cleanup can remove the recorded version's commit while every later commit remains (#315).
       val base = DeltaCommitClassifier
         .stateAt(log, meta.lastVersion, head)
-        .getOrElse(
-          throw new IllegalStateException(
-            s"Unproven target maintenance for $name from ${meta.lastVersion} to ${head.version}: log cleanup " +
-              "removed the history after its last refresh"
-          )
-        )
+        .getOrElse(throw DeltaInputRefresh.unavailableHistory(spark, name.toString, meta, head))
       lazy val maintained =
         DeltaInputRefresh.provesInterval(log, meta.lastVersion, head.version, None, Some(base))
       // An exact rollback permits both a quiet refresh and a projection read at the
@@ -1490,10 +1485,8 @@ private[commands] object MvStateLag {
       // A refresh writes only the columns its definition produces, so it refuses a table whose columns changed.
       if (DeltaInputRefresh.columnsChanged(base, head))
         throw DeltaInputRefresh.changedTarget(spark, name.toString, meta, head)
-      require(
-        DeltaInputRefresh.compatibleTarget(base, head) && (maintained || rolledBack),
-        s"Unproven target maintenance for $name from ${meta.lastVersion} to ${head.version}"
-      )
+      if (!DeltaInputRefresh.compatibleTarget(base, head) || !(maintained || rolledBack))
+        throw DeltaInputRefresh.unprovenMaintenance(spark, name.toString, meta, head)
       val owner     = MaterializedViewLifecycle.liveOwnership(spark, name, meta)
       val confirmed = log.update()
       require(
