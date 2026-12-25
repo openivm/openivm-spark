@@ -740,8 +740,13 @@ publish. Each check is one aggregate over the view's rows, and NULLs compare
 equal. When rows repeat the key, the statement fails with
 `MATERIALIZED_VIEW_UNIQUE_KEY_VIOLATED`, names the repeated value, and
 publishes nothing: CREATE creates nothing, and a refresh takes its own commits
-back out, so neither readers nor downstream views see them. Each later refresh
-fails the same way until no rows repeat the key.
+back out with a `RESTORE` of the version it started from. Those commits leave
+the view's rows as they were, so the views that read it keep refreshing
+against its published rows. Each later refresh fails the same way until no
+rows repeat the key. A refresh that stops before its `RESTORE` leaves rows no
+check proved: the views that read the view then fail with
+`MATERIALIZED_VIEW_UPSTREAM_REFRESH_REFUSED`, which names the refusal, and the
+view's next refresh restores its published rows instead of publishing them.
 
 Because the key always holds, `INCREMENTAL STRICT` relies on it as on a key it
 proves: the views that read the view are unique where they join it on the
