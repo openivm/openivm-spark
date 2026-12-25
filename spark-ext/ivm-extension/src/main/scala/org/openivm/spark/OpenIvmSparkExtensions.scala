@@ -55,6 +55,7 @@ class OpenIvmSparkExtensions extends (SparkSessionExtensions => Unit) {
     ext.injectOptimizerRule(session => new optimizer.BroadcastBoundedSides(session))
     ext.injectPlannerStrategy(session => new optimizer.BroadcastBoundedJoins(session))
     ext.injectColumnar(session => new streaming.StreamWinnerOutput(session))
+    ext.injectColumnar(session => new executor.SourcelessScanConf(session))
     ext.injectPlannerStrategy { session =>
       if (ChangePropagationFactory.forSession(session).requiresDmlInterception)
         new analyzer.IvmStrategy(session)
