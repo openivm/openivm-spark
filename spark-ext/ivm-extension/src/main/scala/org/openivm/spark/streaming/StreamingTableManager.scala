@@ -176,11 +176,14 @@ object StreamingTableManager {
       approval: Option[DeltaInputPlan.Scope]
   )
 
+  /** A cascade plan. Equality compares the plan, not what the pass that found it read on the way, which the pass that
+    * verifies it under the DROP's guards reuses.
+    */
   private[spark] final case class CascadePlan(
       root: StreamingTableCascadeTarget,
       descendants: Seq[StreamingTableCascadeTarget],
       parentsByIdentity: Map[String, Seq[StreamingTableCascadeTarget]]
-  )
+  )(val observed: MaterializedCascadeSources.Observed)
 
   private[spark] def inputPlan(spark: SparkSession, spec: StreamingTableSpec): Option[DeltaInputPlan.Scope] =
     SparkSessionAccess.withActiveSession(spark) {
@@ -766,7 +769,7 @@ object StreamingTableManager {
           StreamingTableRegistry.withTargetLocks(spark, streamingLockKeys, admissionDeadline) {
             if (StreamingDropRecovery.resolve(spark, name) != planned)
               StreamingTableErrors.invalid(s"Target ${target.sqlIdentifier} changed during DROP admission")
-            val verifiedPlan = resolveCascadePlan(spark, dropNode(drop), forDrop = true)
+            val verifiedPlan = resolveCascadePlan(spark, dropNode(drop), forDrop = true, plan.observed)
             if (verifiedPlan != plan)
               StreamingTableErrors.invalid(
                 s"Downstream dependencies for ${target.sqlIdentifier} changed during DROP admission"
@@ -782,7 +785,7 @@ object StreamingTableManager {
             ) {
               if (
                 StreamingDropRecovery.resolve(spark, name) != planned ||
-                resolveCascadePlan(spark, dropNode(drop), forDrop = true) != plan
+                resolveCascadePlan(spark, dropNode(drop), forDrop = true, plan.observed) != plan
               )
                 StreamingTableErrors.invalid(
                   s"Target or dependencies of ${target.sqlIdentifier} changed after stopping"
@@ -1937,11 +1940,15 @@ object StreamingTableManager {
   ): Seq[StreamingTableCascadeTarget] =
     resolveMaterializedCascadePlan(spark, meta).descendants
 
-  private[spark] def resolveMaterializedCascadePlan(spark: SparkSession, meta: MvMetadata): CascadePlan = {
+  private[spark] def resolveMaterializedCascadePlan(
+      spark: SparkSession,
+      meta: MvMetadata,
+      observed: MaterializedCascadeSources.Observed = MaterializedCascadeSources.Observed.Empty
+  ): CascadePlan = {
     val root = materializedNode(spark, meta)
     val recovering = targetAbsent(spark, root.target) &&
       StreamingDropRecovery.materializedRootArchive(spark, root.target).nonEmpty
-    resolveCascadePlan(spark, root.copy(unlinked = recovering), forDrop = true)
+    resolveCascadePlan(spark, root.copy(unlinked = recovering), forDrop = true, observed)
   }
 
   private final case class CascadeNode(
@@ -2034,13 +2041,14 @@ object StreamingTableManager {
   private def resolveCascadePlan(
       spark: SparkSession,
       root: CascadeNode,
-      forDrop: Boolean
+      forDrop: Boolean,
+      observed: MaterializedCascadeSources.Observed = MaterializedCascadeSources.Observed.Empty
   ): CascadePlan = {
     val visiting = mutable.Set.empty[String]
     val visited  = mutable.Set.empty[String]
     val ordered  = mutable.ArrayBuffer.empty[StreamingTableCascadeTarget]
     val parents  = mutable.Map.empty[String, mutable.Map[String, StreamingTableCascadeTarget]]
-    val sources  = new MaterializedCascadeSources(spark)
+    val sources  = new MaterializedCascadeSources(spark, observed)
 
     val parked = mutable.ArrayBuffer.empty[String]
     def visit(parent: CascadeNode, cause: Option[String]): Unit = {
@@ -2074,7 +2082,7 @@ object StreamingTableManager {
       parents.iterator.map { case (identity, byParent) =>
         identity -> byParent.values.toSeq.sortBy(_.identity)
       }.toMap
-    )
+    )(sources.observations(root.target +: ordered.toSeq))
     if (forDrop) plan.descendants.filter(_.kind == "materialized").foreach { target =>
       StreamingDropRecovery.materializedArchive(spark, target, plan.parentsByIdentity(target.identity))
     }
