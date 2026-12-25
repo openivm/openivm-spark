@@ -18,7 +18,14 @@ import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, Log
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types.{DataType, DateType, LongType, StringType, StructType, TimestampType}
-import org.openivm.spark.common.{ChangePropagation, FeatureGate, RefreshPolicy, RefreshTypeCode, SparkRefreshRewriter}
+import org.openivm.spark.common.{
+  ChangePropagation,
+  FeatureGate,
+  NestedDistinctMembership,
+  RefreshPolicy,
+  RefreshTypeCode,
+  SparkRefreshRewriter
+}
 
 import scala.util.Try
 
@@ -400,25 +407,28 @@ private[spark] object Incrementalization {
 
   /** A view over a join to a deduplicated lookup whose changes its program applies wrongly ([[DeduplicatedLookups]]).
     * A refresh recomputes it after the lookup changes, which INCREMENTAL STRICT would refuse, so CREATE, ALTER and
-    * EXPLAIN refuse it instead.
+    * EXPLAIN refuse it instead. `proof` is that of the program the view refreshes with, when it is known.
     */
   def deduplicatedLookup(
       spark: SparkSession,
       analyzed: LogicalPlan,
       policy: RefreshPolicy,
       refreshType: Int,
-      propagation: ChangePropagation
+      propagation: ChangePropagation,
+      proof: Option[NestedDistinctMembership.Proof] = None
   ): Seq[Finding] =
     if (policy != RefreshPolicy.IncrementalStrict) Nil
     else
-      DeduplicatedLookups.refused(spark, analyzed, refreshType, propagation).headOption.toSeq.map { lookup =>
+      DeduplicatedLookups.refused(spark, analyzed, refreshType, propagation, proof).headOption.toSeq.map { lookup =>
         val tables = DeduplicatedLookups.tables(lookup)
         lookup.computed.fold(
           Finding(
             OperatorCode,
             s"The query deduplicates its rows, as SELECT DISTINCT does, over a join to the distinct rows of $tables: " +
               "a DISTINCT subquery, one grouped by its columns alone, or an IN or EXISTS subquery written as one. " +
-              "Its incremental program keeps a count for each row and takes a change in how many rows of the lookup " +
+              "A refresh counts how a change moves those rows only when the lookup reads one table or view row by " +
+              "row, through filters and projections. Over a join, a union, a window or another DISTINCT, its " +
+              "incremental program keeps a count for each row and takes a change in how many rows of the lookup " +
               s"share a key for a change in whether the key is there ($DeduplicatedLookupIssue), so INCREMENTAL " +
               s"STRICT would refuse every refresh after the lookup changes (${MvCommandHelper.DeduplicatedLookupReason})." +
               " Deduplicate the lookup in a materialized view of its own and join that view, or use REFRESH POLICY " +
