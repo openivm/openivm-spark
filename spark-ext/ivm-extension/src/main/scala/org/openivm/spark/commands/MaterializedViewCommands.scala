@@ -3796,13 +3796,15 @@ private[commands] object MvCommandHelper {
   }
 
   /** The compiled initial load as Spark SQL. Each column of `averages`, a DECIMAL AVG by name and argument type, takes
-    * Spark's own AVG arithmetic instead of OpenIVM's DOUBLE derivation (#343).
+    * Spark's own AVG arithmetic instead of OpenIVM's DOUBLE derivation (#343), and each of `rankingCasts` the BIGINT
+    * its definition casts a ranking function to (see [[RankingCasts]]).
     */
   def restoreSparkInitialLoad(
       compiled: CompiledRefresh,
       bridge: => SparkExpressionPrepass.Prepared,
       request: => CompileRequest,
-      averages: Map[String, DecimalType] = Map.empty
+      averages: Map[String, DecimalType] = Map.empty,
+      rankingCasts: Set[String] = Set.empty
   ): String =
     if (compiled.initialLoadSql.isEmpty) ""
     else {
@@ -3815,10 +3817,14 @@ private[commands] object MvCommandHelper {
           excludePublicationHaving = publishesHaving(compiled.refreshType, bridge.hasPublicationHaving)
         )
         // A recomputed standard deviation or variance takes Spark's own aggregate, as the definition does (#341).
-        ExactDecimalAverage.rewriteInitialLoad(
+        RankingCasts.rewriteInitialLoad(
           CatalystSqlParser,
-          SparkRefreshRewriter.nativeStatistics(OpenIvmCompiler.reattachBareInitialLoadSources(restored, request)),
-          averages
+          ExactDecimalAverage.rewriteInitialLoad(
+            CatalystSqlParser,
+            SparkRefreshRewriter.nativeStatistics(OpenIvmCompiler.reattachBareInitialLoadSources(restored, request)),
+            averages
+          ),
+          rankingCasts
         )
       } finally markers.resetSeen()
     }
@@ -5398,7 +5404,8 @@ case class CreateMaterializedViewCommand(
       compiled,
       expressionBridge,
       originalCreateCompileRequest,
-      ExactDecimalAverage.definitionColumns(analyzed)
+      ExactDecimalAverage.definitionColumns(analyzed),
+      RankingCasts.definitionColumns(analyzed)
     )
 
     // Top-K views mirror OpenIVM's table/view split: the compiler classifies and
@@ -11330,13 +11337,22 @@ case class RefreshMaterializedViewCommand(
                   publishesHaving(meta.refreshType, meta.properties.contains("_ivm_having_pred"))
               )
               val targetSchema = spark.read.format("delta").load(meta.location).schema
-              // Keep each DECIMAL AVG the view stores exactly in Spark's arithmetic (#343).
-              val bound = ExactDecimalAverage.rewriteInitialLoad(
+              // Keep each DECIMAL AVG the view stores exactly in Spark's arithmetic (#343), and each ranking
+              // function its definition casts to BIGINT at that type where its table stores it so.
+              val bound = RankingCasts.rewriteInitialLoad(
                 CatalystSqlParser,
-                SparkRefreshRewriter.nativeStatistics(
-                  OpenIvmCompiler.reattachBareInitialLoadSources(restored, compileRequest)
+                ExactDecimalAverage.rewriteInitialLoad(
+                  CatalystSqlParser,
+                  SparkRefreshRewriter.nativeStatistics(
+                    OpenIvmCompiler.reattachBareInitialLoadSources(restored, compileRequest)
+                  ),
+                  ExactDecimalAverage.storedColumns(targetSchema)
                 ),
-                ExactDecimalAverage.storedColumns(targetSchema)
+                RankingCasts.storedAsBigint(
+                  Try(RankingCasts.definitionColumns(spark.sql(meta.querySql).queryExecution.analyzed))
+                    .getOrElse(Set.empty[String]),
+                  targetSchema
+                )
               )
               val resultSchema = spark.sql(bound).schema
               if (

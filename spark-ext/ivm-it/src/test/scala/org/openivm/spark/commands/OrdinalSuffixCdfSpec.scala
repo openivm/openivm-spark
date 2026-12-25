@@ -1,5 +1,6 @@
 package org.openivm.spark.commands
 
+import org.apache.spark.sql.types.{DataType, IntegerType, LongType}
 import org.openivm.spark.common.MvCatalog
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -108,5 +109,58 @@ class OrdinalSuffixCdfSpec extends IvmParitySpecBase("ordinal-suffix") with CdfM
     analyze(s"SELECT k, ROW_NUMBER() OVER (ORDER BY k + 1) AS id FROM $g") shouldBe None
     analyze(s"SELECT * FROM (SELECT k, $rank AS id FROM $g) t WHERE id=1") shouldBe None
     analyze(s"SELECT k, $rank AS id, $rank AS other FROM $g") shouldBe None
+  }
+
+  it("stores the BIGINT a ranking key is cast to, through refreshes that renumber it") {
+    sql("CREATE TABLE rankcast_rel (k STRING, fk INT) USING DELTA")
+    sql("CREATE TABLE rankcast_act (fk INT, v INT) USING DELTA")
+    sql("CREATE TABLE rankcast_days (day INT, duration INT) USING DELTA")
+    sql("INSERT INTO rankcast_rel VALUES (NULL,1),('a',1),('b',2),('c',2)")
+    sql("INSERT INTO rankcast_act VALUES (1,9)")
+    sql("INSERT INTO rankcast_days VALUES (NULL,4),(1,10),(3,12),(3,21),(8,15)")
+    def joined(typed: String) =
+      s"""WITH a AS (SELECT fk, COUNT(*) AS n FROM rankcast_act GROUP BY fk)
+      SELECT CAST(ROW_NUMBER() OVER (ORDER BY r.k, a.n) AS $typed) AS rank_id, r.k, a.n
+      FROM rankcast_rel r LEFT JOIN a ON r.fk=a.fk"""
+    val daily =
+      """WITH g AS (SELECT day, SUM(duration) AS seconds FROM rankcast_days GROUP BY day)
+      SELECT CAST(ROW_NUMBER() OVER (ORDER BY day) AS BIGINT) AS rank_id, day, seconds FROM g"""
+    val plain =
+      "SELECT CAST(ROW_NUMBER() OVER (ORDER BY day, duration) AS BIGINT) AS rank_id, day, duration FROM rankcast_days"
+    val views: Seq[(String, String, String, DataType)] = Seq(
+      ("rankcast_joined_a", "AUTO", joined("BIGINT"), LongType),
+      ("rankcast_joined_s", "INCREMENTAL STRICT", joined("BIGINT"), LongType),
+      ("rankcast_daily_a", "AUTO", daily, LongType),
+      ("rankcast_daily_s", "INCREMENTAL STRICT", daily, LongType),
+      ("rankcast_daily_f", "FULL", daily, LongType),
+      ("rankcast_plain_a", "AUTO", plain, LongType),
+      ("rankcast_int_a", "AUTO", joined("INT"), IntegerType)
+    )
+    views.foreach { case (view, policy, query, _) =>
+      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY $policy AS $query")
+    }
+    sql("ALTER MATERIALIZED VIEW rankcast_daily_f SET REFRESH POLICY AUTO")
+    // Each view's key has the type Spark evaluates its definition to, in the view and in the table that stores it.
+    def check(step: String): Unit = {
+      withClue(s"after $step: ") {
+        views.map { case (view, _, query, _) =>
+          val stored = spark.read.format("delta").load(mvDataLocation(view)).schema("rank_id").dataType
+          (view, spark.sql(query).schema("rank_id").dataType, spark.table(view).schema("rank_id").dataType, stored)
+        } shouldBe views.map { case (view, _, _, typed) => (view, typed, typed, typed) }
+      }
+      views.foreach { case (view, _, query, _) => assertMvCorrect(view, query) }
+    }
+    check("CREATE")
+    Seq(
+      "INSERT INTO rankcast_rel VALUES ('a0',1),('a1',3)",
+      "INSERT INTO rankcast_days VALUES (2,3),(6,11)",
+      "INSERT INTO rankcast_act VALUES (2,1)",
+      "UPDATE rankcast_rel SET k='aa' WHERE k='c'",
+      "DELETE FROM rankcast_days WHERE day=1"
+    ).foreach { change =>
+      sql(change)
+      views.foreach { case (view, _, _, _) => refreshMv(view) }
+      check(change)
+    }
   }
 }

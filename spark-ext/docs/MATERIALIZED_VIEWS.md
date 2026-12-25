@@ -174,6 +174,11 @@ rebuild, `SET REFRESH POLICY` restores its earlier policy (see
 [Policy switches of a subscription](#policy-switches-of-a-subscription)), and
 `DROP` and `CREATE` keeps its policy.
 
+A view whose definition casts `ROW_NUMBER`, `RANK`, `DENSE_RANK` or `NTILE` to
+`BIGINT` stores that column as `BIGINT`, as Spark types it, although OpenIVM's
+compiler drops the cast (#468). A view an earlier build created stores it as
+`INT` and keeps `INT` in every refresh; `DROP` and `CREATE` stores `BIGINT`.
+
 Delta can skip unreadable files when the session enables
 `spark.sql.files.ignoreCorruptFiles` or `spark.sql.files.ignoreMissingFiles`,
 even if the reader sets the option to `false`. In CDF mode, refresh refuses
