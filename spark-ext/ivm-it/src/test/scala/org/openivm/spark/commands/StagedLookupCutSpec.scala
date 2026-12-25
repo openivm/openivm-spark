@@ -35,15 +35,15 @@ class StagedLookupCutSpec extends IvmParitySpecBase("staged-lookup-cut") with In
         assertMvCorrect(child, body)
       }
 
-      val start = versions
       sql(s"INSERT INTO $labels VALUES (1,DATE '2026-01-03','a')")
-      val failure = intercept[RuntimeException] {
-        CommandConcurrencyInjection.withAfterRefreshCollect {
-          sql(s"INSERT INTO $labels VALUES (1,DATE '2026-01-03','b'),(2,DATE '2026-01-04','c')").collect()
-        }(refreshMv(parent))
-      }
-      failure.getMessage should include("Staged lookup cut changed after collection")
-      versions shouldBe start
+      val cut = DeltaTableVersion.requireLatest(spark, labels)
+      CommandConcurrencyInjection.withAfterRefreshCollect {
+        sql(s"INSERT INTO $labels VALUES (1,DATE '2026-01-03','b'),(2,DATE '2026-01-04','c')").collect()
+      }(refreshMv(parent))
+      refreshMv(child)
+      val collected = body.replace(s"JOIN $labels d", s"JOIN $labels VERSION AS OF $cut d")
+      assertMvCorrect(parent, collected)
+      assertMvCorrect(child, collected)
       retry()
 
       if (bridge) {
