@@ -211,7 +211,7 @@ abstract class RecordedProjectionScenarios extends IvmParitySpecBase("recorded-p
     }
   }
 
-  it("rebuilds a view an earlier build recorded on a same-SQL CREATE OR REPLACE, and keeps a current one") {
+  it("recomputes in place on a same-SQL CREATE OR REPLACE a view an earlier build recorded, keeps a current one") {
     val src = "rpr_src"
     seed(src)
     val earlier = Seq(
@@ -224,17 +224,19 @@ abstract class RecordedProjectionScenarios extends IvmParitySpecBase("recorded-p
     sql(s"INSERT INTO $src VALUES (6, 'b', 2, 100000000000000.05, 6.5)")
     views.foreach { case (view, _, _) => refresh(view)._1 shouldBe "incremental_executed" }
     earlier.foreach { case (view, _, _) => recordedByEarlierBuild(view) }
-    val created = views.map { case (view, _, _) => view -> meta(view).properties(MvMetadata.CreateRefreshIdKey) }.toMap
+    def state(view: String) = (meta(view).properties(MvMetadata.CreateRefreshIdKey), meta(view).location)
+    val before              = views.map { case (view, _, _) => view -> (state(view) -> backingVersion(view)) }.toMap
 
     views.foreach { case (view, policy, query) => ddl(view, policy, query, orReplace = true) }
     earlier.foreach { case (view, _, query) =>
       withClue(s"$view: ") {
-        meta(view).properties(MvMetadata.CreateRefreshIdKey) should not be created(view)
+        state(view) shouldBe before(view)._1
+        backingVersion(view) should be > before(view)._2
         assertMvCorrect(view, query)
         keepsExactAverage(view)
       }
     }
-    meta(current._1).properties(MvMetadata.CreateRefreshIdKey) shouldBe created(current._1)
+    (state(current._1) -> backingVersion(current._1)) shouldBe before(current._1)
 
     sql(s"INSERT INTO $src VALUES (7, 'a', 1, 100000000000000.07, 7.5)")
     views.foreach { case (view, _, query) =>

@@ -139,13 +139,14 @@ view then recomputes, with outcome `full_refresh_executed` and reason
 `SET REFRESH POLICY FULL` followed by `SET REFRESH POLICY INCREMENTAL STRICT`,
 a same-SQL `CREATE OR REPLACE MATERIALIZED VIEW`, or `DROP` and `CREATE`
 recovers it (#363). A same-SQL `CREATE OR REPLACE`, which dbt's
-`--full-refresh` issues, makes the same proof without writing and rebuilds a
-view that fails it under every policy. A refresh that already lacks a source's
-pending change rows recomputes without the proof, and a proof that cannot read
-the recorded versions because `VACUUM` removed their files counts as such lost
-history, `cdf_change_data_unavailable`: `AUTO` and `INCREMENTAL` recompute,
-`INCREMENTAL STRICT` refuses, and a same-SQL `CREATE OR REPLACE` rebuilds the
-view (#413). A view an earlier build created with
+`--full-refresh` issues, makes the same proof without writing and recomputes a
+view that fails it in place under every policy, keeping its Delta table and the
+views that read it, also in a lakehouse schema. A refresh that already lacks a
+source's pending change rows recomputes without the proof, and a proof that
+cannot read the recorded versions because `VACUUM` removed their files counts
+as such lost history, `cdf_change_data_unavailable`: `AUTO` and `INCREMENTAL`
+recompute, `INCREMENTAL STRICT` refuses, and a same-SQL `CREATE OR REPLACE`
+recomputes the view in place (#413, #419). A view an earlier build created with
 a DECIMAL `AVG` derived in DOUBLE (#343), whose backing table stores a
 DECIMAL column at another type than Spark gives it, as an earlier build's
 DECIMAL products, quotients and averages inside sums of aggregates (#353,
@@ -1375,6 +1376,20 @@ the view's recorded state acknowledges every commit to its Delta table.
 Otherwise, as after a refresh that stopped after writing, the restatement
 refreshes the view as the next `REFRESH` would: `AUTO` restores or recomputes
 it, and `INCREMENTAL STRICT` restores it or refuses with that refresh's error.
+When each refresh could only recompute the view or, under `INCREMENTAL STRICT`,
+refuse, the restatement first recomputes it in place under `AUTO`, keeping its
+Delta table, its names and the views that read it, and then applies the
+statement's policy, so dbt's `--full-refresh` recovers it under every policy,
+also in a lakehouse schema. In Delta CDF mode that is a view whose source no
+longer holds change rows it has not consumed, because `VACUUM` or log cleanup
+removed them or its change feed was turned off (`cdf_change_data_unavailable`),
+that records no watermark for a source (`cdf_watermark_missing`), or whose
+source was overwritten since it last read it (`source_replaced`) (#413, #419),
+and in either mode a view whose stored rows or recorded projection an earlier
+build left apart from its definition (#363). A view that reads the recomputed
+view then refreshes exactly or, under `INCREMENTAL STRICT`, refuses without
+writing until its own same-definition `CREATE OR REPLACE` recomputes it in
+place too.
 Switching between `AUTO`, `INCREMENTAL` and `INCREMENTAL STRICT` normally
 retains the rows; switching to or from `FULL` rebuilds them.
 The definition is the same only when all of these match the
@@ -1400,11 +1415,7 @@ The same definition is still rebuilt as a redefinition when the columns of the
 view's own Delta table changed after the version its last refresh recorded, as
 `ALTER TABLE ... ADD COLUMNS` does: no refresh writes such a table again
 (`target_contract_changed`). Other commits to that table, such as `OPTIMIZE` or
-a column comment, keep the restatement in place. In Delta CDF mode it is also
-rebuilt when a source no longer holds change rows the view has not consumed,
-because `VACUUM` or log cleanup removed them or its change feed was turned off:
-each refresh could only recompute the view or, under `INCREMENTAL STRICT`,
-refuse with `cdf_change_data_unavailable` (#413, #419). A view that cannot be
+a column comment, keep the restatement in place. A view that cannot be
 redefined, such as one another view reads, refuses with the recovery a refresh
 names.
 

@@ -15,6 +15,7 @@ import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTableType}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.openivm.spark.common.{
+  BatchVerdict,
   CdfChangeAvailability,
   CdfChangeBatch,
   CdfWatermarkCatalog,
@@ -124,14 +125,26 @@ private[spark] object MaterializedViewReplacement extends Logging {
                 reject(cmd.name, "a Delta subscription requires an explicit lifecycle change")
               Some(cmd.copy(orReplace = false, ifNotExists = true))
             case Some(live)
-                if sameDefinition(spark, cmd, live, declaring = true) && changedOwnTable(spark, live).isEmpty &&
-                  RefreshPolicyTransition.wedgedPin(spark, live).isEmpty && lostHistory(spark, live).isEmpty =>
+                if sameDefinition(spark, cmd, live, declaring = true, recomputable = true) &&
+                  changedOwnTable(spark, live).isEmpty && RefreshPolicyTransition.wedgedPin(spark, live).isEmpty =>
               val held = upstream.get
               if (
                 resolveUpstreamMvDependencyLockKeys(spark, cmd.name)._1 != held ||
                 mvLockKeys(spark, cmd.name, Some(live)) != viewKeys
               ) Some(cmd)
               else {
+                // Each refresh of a view whose sources lost change rows it has not consumed, or whose stored rows or
+                // recorded projection an earlier build left apart from its definition, can only recompute it, which
+                // INCREMENTAL STRICT refuses. AUTO recomputes it in place, keeping its table, its names and the views
+                // that read it, before the statement's policy applies again (#363, #413, #419).
+                if (
+                  cmd.refreshPolicy != RefreshPolicy.Full && (lostHistory(spark, live).nonEmpty ||
+                    RecordedProjection.rederived(spark, cmd.name, live).nonEmpty ||
+                    ExactTextCdf.storedRowsChanged(spark, live))
+                ) {
+                  AlterMaterializedViewSetRefreshPolicyCommand(cmd.name, RefreshPolicy.Auto).run(spark)
+                  RefreshMaterializedViewCommand(cmd.name).run(spark)
+                }
                 AlterMaterializedViewSetRefreshPolicyCommand(cmd.name, cmd.refreshPolicy).run(spark)
                 // A refresh that stopped after writing leaves the view stale until a refresh recovers it (#348).
                 if (MvCatalog.lookupForRelation(spark, cmd.name).exists(unacknowledged(spark, _)))
@@ -686,13 +699,16 @@ private[spark] object MaterializedViewReplacement extends Logging {
   }
 
   /** Whether `cmd` restates `meta`'s definition. With `declaring`, the unique key it declares may differ: that path
-    * applies it to the view as it is (see [[MvColumnContract.redeclare]]).
+    * applies it to the view as it is (see [[MvColumnContract.redeclare]]). With `recomputable`, stored rows or a
+    * recorded projection that an earlier build left apart from the definition do not make it another one: that path
+    * recomputes the view in place.
     */
   private[commands] def sameDefinition(
       spark: SparkSession,
       cmd: CreateMaterializedViewCommand,
       meta: MvMetadata,
-      declaring: Boolean = false
+      declaring: Boolean = false,
+      recomputable: Boolean = false
   ): Boolean =
     try {
       val (querySql, names) =
@@ -736,7 +752,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
         samePhysicalSources(spark, meta, analyzed) &&
         // A view an earlier build recorded with another CREATE projection, or whose stored rows are not its
         // definition's at the cut its last refresh recorded, is rebuilt (#363).
-        RecordedProjection.rederived(spark, cmd.name, meta).isEmpty && !ExactTextCdf.storedRowsChanged(spark, meta)
+        (recomputable ||
+          RecordedProjection.rederived(spark, cmd.name, meta).isEmpty && !ExactTextCdf.storedRowsChanged(spark, meta))
     } catch { case NonFatal(_) => false }
 
   /** The latest snapshot of the view's own Delta table when its columns, without their comments, changed after the
@@ -757,10 +774,11 @@ private[spark] object MaterializedViewReplacement extends Logging {
   private def unacknowledged(spark: SparkSession, meta: MvMetadata): Boolean =
     Try(MvStateLag.unacknowledged(spark, meta)).toOption.flatten.isDefined
 
-  /** Why, in Delta CDF mode, a source no longer holds change rows the view has not consumed, as a refresh checks it:
-    * VACUUM or log cleanup removed them or the change feed was turned off. Each refresh can then only recompute the view
-    * or, under INCREMENTAL STRICT, refuse, so restating the same definition rebuilds it, as dbt's --full-refresh
-    * expects, whatever its shape (#413).
+  /** Why, in Delta CDF mode, a refresh could only recompute the view or, under INCREMENTAL STRICT, refuse, as it checks
+    * each source from the version the view last consumed: VACUUM or log cleanup removed change rows the view has not
+    * consumed or the change feed was turned off (#413), the view records no watermark for the source, or the source was
+    * overwritten since, as a reader sees its upstream view recompute. Restating the same definition then recomputes the
+    * view, as dbt's --full-refresh expects, whatever its shape (#419).
     */
   private def lostHistory(spark: SparkSession, meta: MvMetadata): Map[String, String] =
     if (
@@ -772,12 +790,24 @@ private[spark] object MaterializedViewReplacement extends Logging {
     else
       Try {
         val receipts = CdfWatermarkCatalog.getAll(spark, MvCommandHelper.metaName(meta.name), meta.sourceTables)
+        // A view that reads another view reads the Delta table that view maintains.
+        val tables = meta.sourceTables.map { source =>
+          source -> Try(
+            MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(source))
+          ).toOption.flatten
+            .fold(source)(_.location)
+        }.toMap
+        val logs = tables.flatMap { case (source, table) =>
+          Try(DeltaTableVersion.requireSnapshot(spark, table)).toOption.map(source -> _)
+        }
         val pending = meta.sourceTables.flatMap { source =>
           val saved = meta.changeWatermarks.get(source).collect { case ChangeWatermark.DeltaVersion(v) => v }
-          for {
-            consumed <- (receipts.get(source).toSeq ++ saved).reduceOption(_ max _) if consumed >= 0L
-            latest   <- Try(DeltaTableVersion.requireLatest(spark, source)).toOption if latest > consumed
-          } yield CdfChangeBatch(source, consumed, latest)
+          // As a refresh collects: from the later of the receipt and the recorded watermark, else with no baseline.
+          val consumed =
+            (receipts.get(source).toSeq ++ saved).reduceOption(_ max _).getOrElse(CdfChangeBatch.NoBaseline)
+          logs.get(source).collect {
+            case latest if latest.version > consumed => CdfChangeBatch(source, consumed, latest.version)
+          }
         }
         lazy val query = spark.sql(meta.querySql).queryExecution.analyzed
         // As a refresh does, a view that reads a source's rows at the start of its range needs that version too.
@@ -786,15 +816,25 @@ private[spark] object MaterializedViewReplacement extends Logging {
             meta.refreshType == RefreshTypeCode.WindowPartition || meta.refreshType == RefreshTypeCode.GroupRecompute ||
             Try(MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(source))).toOption.flatten
               .exists(_.usesBackingDataTable)
-        CdfChangeAvailability
+        val unavailable = CdfChangeAvailability
           .check(
             spark,
             pending,
             proveAppend = false,
+            resolved = logs.map { case (source, snapshot) => source -> snapshot.deltaLog },
             columns = source => Try(query).toOption.flatMap(SourceColumnIdentity.referenced(_, source)),
             prior = prior
           )
           .reasons
+        // A refresh recomputes a source overwritten since, as it treats one its classifier cannot read.
+        val replaced = pending.collect {
+          case batch
+              if batch.hasBaseline && !unavailable.contains(batch.baseTable) &&
+                Try(DeltaCommitClassifier.classify(logs(batch.baseTable), batch.startVersionExclusive))
+                  .getOrElse(BatchVerdict.Replace) == BatchVerdict.Replace =>
+            batch.baseTable -> "source_replaced"
+        }
+        unavailable ++ replaced
       }.getOrElse(Map.empty)
 
   /** Whether the view's rows can still follow each source from the version the view last consumed: the source is still
