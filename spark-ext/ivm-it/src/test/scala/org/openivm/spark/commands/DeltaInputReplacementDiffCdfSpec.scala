@@ -212,10 +212,23 @@ class DeltaInputReplacementDiffCdfSpec extends IvmParitySpecBase("delta-input-re
       s"CREATE OR REPLACE TABLE $src USING DELTA $feed AS SELECT k, CAST(v AS BIGINT) AS v FROM VALUES (1, 10) AS t(k, v)"
     )
     val error = intercept[Exception](refresh(mv))
-    Iterator
-      .iterate[Throwable](error)(_.getCause)
-      .takeWhile(_ != null)
-      .collectFirst { case refused: DeltaSourceChanges.IncompatibleReplacement => refused } should not be empty
+    def replacement(error: Throwable): Option[DeltaSourceChanges.IncompatibleReplacement] =
+      Iterator
+        .iterate[Throwable](error)(_.getCause)
+        .takeWhile(_ != null)
+        .collectFirst { case refused: DeltaSourceChanges.IncompatibleReplacement => refused }
+    replacement(error) should not be empty
+    // CREATE IF NOT EXISTS of the same view refuses it as the refresh does, naming the view (#478).
+    val created = intercept[Exception](
+      sql(
+        s"CREATE MATERIALIZED VIEW IF NOT EXISTS $mv TBLPROPERTIES " +
+          s"('${MaterializedViewLifecycle.QueryHashKey}'='$hash') REFRESH POLICY INCREMENTAL STRICT AS " +
+          s"SELECT k, v FROM $src $exact"
+      ).collect()
+    )
+    val refused = replacement(created)
+    refused.flatMap(_.subscription) should not be empty
+    refused.get.getMessage should (include(src) and include(s"DROP MATERIALIZED VIEW"))
     mvDataVersion(mv) shouldBe version
     assertMvCorrect(mv, "SELECT * FROM VALUES (1, 10), (2, 20) AS t(k, v)")
   }
@@ -237,9 +250,12 @@ class DeltaInputReplacementDiffCdfSpec extends IvmParitySpecBase("delta-input-re
       s"SELECT a.k, a.v, b.v AS w FROM rdf_explain_a $exact AS a JOIN rdf_explain_b $skip AS b ON a.k = b.k"
     ) shouldBe Seq("snapshot_diff", "snapshot_diff")
     replaces(s"SELECT k, tags FROM rdf_explain_m $exact") shouldBe Seq("rebuild")
-    replaces("SELECT k, v FROM rdf_explain_a") shouldBe Seq("rebaseline")
+    replaces("SELECT k, v FROM rdf_explain_a") shouldBe Seq("snapshot_diff")
+    replaces("SELECT k, tags FROM rdf_explain_m") shouldBe Seq("rebaseline")
     spark.conf.set(FeatureGate.ReplacementDiffEnabledKey, "false")
-    try replaces(s"SELECT k, v FROM rdf_explain_a $exact") shouldBe Seq("rebuild")
-    finally spark.conf.unset(FeatureGate.ReplacementDiffEnabledKey)
+    try {
+      replaces(s"SELECT k, v FROM rdf_explain_a $exact") shouldBe Seq("rebuild")
+      replaces("SELECT k, v FROM rdf_explain_a") shouldBe Seq("rebaseline")
+    } finally spark.conf.unset(FeatureGate.ReplacementDiffEnabledKey)
   }
 }

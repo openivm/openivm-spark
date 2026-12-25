@@ -180,7 +180,7 @@ class TypeWideningCdfSpec extends IvmParitySpecBase("type-widening") with CdfMod
     assertMvCorrect("twd_lows", query)
   }
 
-  it("rebuilds a view that reads a column a whole-table replacement widened, and recomputes one that does not") {
+  it("rebuilds a view that reads a column a whole-table replacement widened, and keeps one that does not incremental") {
     source("twd_rp")
     val tops = "SELECT g, MAX(a) AS top FROM twd_rp GROUP BY g"
     val ids  = "SELECT id, g FROM twd_rp"
@@ -196,7 +196,8 @@ class TypeWideningCdfSpec extends IvmParitySpecBase("type-widening") with CdfMod
       .mode("overwrite")
       .option("overwriteSchema", "true")
       .saveAsTable("twd_rp")
-    refresh("twd_rp_ids") shouldBe "full_refresh_executed"
+    // A view that doesn't read `a` reads the replacement as the difference of its rows (#478).
+    refresh("twd_rp_ids") shouldBe "incremental_executed"
     assertMvCorrect("twd_rp_ids", ids)
     intercept[AnalysisException](refreshMv("twd_rp_tops")).getMessage should
       include("REFRESH MATERIALIZED VIEW `twd_rp_tops` FULL")

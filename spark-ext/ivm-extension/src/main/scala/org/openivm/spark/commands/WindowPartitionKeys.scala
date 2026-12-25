@@ -398,19 +398,37 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   def projectedDistinctUnion(query: LogicalPlan): Boolean =
     AppendOnlyProjection.distinctUnionInput(InlineCTE(alwaysInline = true)(query)).exists(_.isInstanceOf[Project])
 
+  /** Whether a whole-source overwrite of `source` is in this refresh's change range. A replacement is read for the
+    * columns the view reads: one that retypes only other columns is still an overwrite (#477). A range that can't be
+    * proven isn't one.
+    */
   def overwritten(spark: SparkSession, meta: MvMetadata, batches: Seq[CdfChangeBatch], source: String): Boolean =
     batches.filter(_.baseTable == source) match {
       case Seq(batch) if batch.hasBaseline =>
         DeltaTableVersion.deltaLogOption(spark, source).exists { log =>
-          val path  = log.dataPath.toString
-          val id    = log.update().metadata.id
-          val start = batch.startVersionExclusive
+          val path      = log.dataPath.toString
+          val id        = log.update().metadata.id
+          val start     = batch.startVersionExclusive
+          lazy val read = scala.util.Try(SourceReadColumns.ofView(spark, meta)).toOption.flatMap(_.get(source))
           CdfCreateSnapshots.trackedAtCreate(meta.properties, source, path, id, start) &&
           !DeltaSourcePolicy.isManaged(spark, path, id) &&
-          DeltaSourceChanges
-            .plan(log, id, start, batch.endVersionInclusive, "cdf", skip = false, managed = false)
-            .overwrites
-            .nonEmpty
+          scala.util
+            .Try(
+              DeltaSourceChanges
+                .plan(
+                  log,
+                  id,
+                  start,
+                  batch.endVersionInclusive,
+                  "cdf",
+                  skip = false,
+                  managed = false,
+                  readColumns = read
+                )
+                .overwrites
+                .nonEmpty
+            )
+            .getOrElse(false)
         }
       case _ => false
     }
