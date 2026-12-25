@@ -187,14 +187,20 @@ private[commands] object RecordedProjection {
         }
       }.toOption.flatten
 
-  /** Whether a refresh can rewrite `meta`'s backing table with new column types: as a policy switch does, only a
-    * backing table without partition columns, clustering, NOT NULL columns or CHECK constraints.
+  /** Whether a refresh can rewrite `meta`'s backing table with the column types of `rederived`'s projection: Delta's
+    * schema overwrite rewrites a table without partition columns, clustering, NOT NULL columns or CHECK constraints,
+    * and [[BackingRetype]] one that keeps them, when the projection holds every column they name (#451).
     */
-  def rebuildsInPlace(spark: SparkSession, meta: MvMetadata): Boolean =
-    meta.usesBackingDataTable && meta.clusterColumns.isEmpty && Try {
-      val target = DeltaLog.forTable(spark, new Path(meta.location)).update().metadata
-      target.partitionColumns.isEmpty && target.schema.fields.forall(_.nullable) &&
-      !target.configuration.keys.exists(_.startsWith("delta.constraints."))
+  def rebuildsInPlace(spark: SparkSession, meta: MvMetadata, rederived: Rederived): Boolean =
+    meta.usesBackingDataTable && Try {
+      val head = DeltaLog.forTable(spark, new Path(meta.location)).update()
+      !BackingRetype.keepsLayout(head, meta.clusterColumns) ||
+      (meta.properties ++ rederived.properties)
+        .get(SparkExpressionPrepass.RestoredInitialLoadProperty)
+        .exists { projection =>
+          val projected = spark.sql(SparkRefreshRewriter.nativeStatistics(projection)).schema
+          BackingRetype.unkept(spark, head, meta.clusterColumns, projected).isEmpty
+        }
     }.getOrElse(false)
 
   /** The refusal of a refresh of `view` whose rows follow a projection this build no longer records.
@@ -205,14 +211,9 @@ private[commands] object RecordedProjection {
   def refusal(view: String, strict: Boolean, earlier: String, redefinition: Option[String]): AnalysisException = {
     val why =
       if (strict) "INCREMENTAL STRICT never recomputes a view"
-      else
-        "a refresh cannot change the column types of its backing table, which keeps partition columns, " +
-          "clustering or constraints"
-    val remedy = redefinition.getOrElse(
-      s"Let its next refresh rebuild it with ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO, rebuild it in " +
-        s"place with ALTER MATERIALIZED VIEW $view SET REFRESH POLICY FULL, then ALTER MATERIALIZED VIEW $view SET " +
-        "REFRESH POLICY INCREMENTAL STRICT, or restate it with CREATE OR REPLACE MATERIALIZED VIEW"
-    )
+      else "no refresh can rewrite its Delta table in place with this build's columns"
+    val remedy =
+      redefinition.getOrElse(s"Rebuild it in place, keeping its policy, with REFRESH MATERIALIZED VIEW $view FULL")
     error(
       s"$view was created by an earlier build whose CREATE projection $earlier, and its rows follow that projection, " +
         s"so no refresh can make them exact, and $why. $remedy. No source cursor or target rows were advanced."
