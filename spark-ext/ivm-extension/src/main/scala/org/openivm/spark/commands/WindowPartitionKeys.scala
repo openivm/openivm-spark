@@ -238,6 +238,16 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     )
   }
 
+  /** The definition a window refresh plans, and CREATE checks: CTEs inlined, lookups decorrelated, and each RIGHT
+    * JOIN written as the LEFT JOIN that mirrors it, since owners are traced through LEFT JOINs (#431).
+    */
+  private def windowQuery(analyzed: LogicalPlan): LogicalPlan =
+    WindowActiveKeys
+      .decorrelateLookup(InlineCTE(alwaysInline = true)(analyzed), membership = true)
+      .transformUp { case j @ Join(left, right, RightOuter, condition, hint) =>
+        Project(j.output, Join(right, left, LeftOuter, condition, JoinHint(hint.rightHint, hint.leftHint)))
+      }
+
   def recordedPrefix(properties: Map[String, String]): OrdinalSuffix.Prefix =
     OrdinalSuffix.Recorded(
       properties.get(OrdinalSuffix.UniquePrefixKey).fold(Seq.empty[String])(OrdinalSuffix.decodePrefix)
@@ -250,7 +260,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   private def recordedColumns(analyzed: LogicalPlan, proven: OrdinalSuffix.Prefix): Option[Seq[String]] =
     scala.util
       .Try {
-        val query = WindowActiveKeys.decorrelateLookup(InlineCTE(alwaysInline = true)(analyzed), membership = true)
+        val query = windowQuery(analyzed)
         OrdinalSuffix
           .analyze(query, composite = true, scopedInputs = true, prefix = Some(proven))
           .filter(_.uniquePrefix.isDefined)
@@ -341,7 +351,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     if (!whole || !partitioned(analyzed)) return None
     scala.util
       .Try {
-        val query    = WindowActiveKeys.decorrelateLookup(InlineCTE(alwaysInline = true)(analyzed), membership = true)
+        val query    = windowQuery(analyzed)
         val ordinal  = OrdinalSuffix.analyze(query, composite = true, scopedInputs = true, prefix = Some(prefix))
         val numbered = ordinal.fold(query)(_.unnumbered)
         def single(n: LogicalPlan): Boolean = leafSource(n).isDefined || (stableInput(n) && (n match {
@@ -3770,7 +3780,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       joinedOwner: Set[String],
       aged: AgedCdf.Feeds = Map.empty
   )(replace: (DataFrame, DataFrame, Boolean) => Unit): Unit = {
-    val query = WindowActiveKeys.decorrelateLookup(InlineCTE(alwaysInline = true)(analyzed), membership = true)
+    val query = windowQuery(analyzed)
     // Outer projections already checked their baseline before choosing a writer.
     if (meta.refreshType != RefreshTypeCode.SimpleProjection) requireSettings(spark, meta, analyzed)
     val capture = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, query, locked)
