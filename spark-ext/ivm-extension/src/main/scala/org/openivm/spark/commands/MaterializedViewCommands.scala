@@ -8135,7 +8135,8 @@ case class RefreshMaterializedViewCommand(
           DeltaLog.forTable(spark, new Path(loadedMeta.location)).update()
         )
       catch { case failure: IllegalStateException => throw RestoredGeneration.releasable(spark, name, failure) }
-      // With requireScope, a view without relation-local inputs needs its Delta inputs approved too (#429).
+      // With requireScope, a view without relation-local inputs needs its Delta inputs approved too (#429), for the
+      // target this refresh claimed them under (#475).
       if (!loadedMeta.properties.contains(DeltaSourcePolicy.Property))
         DeltaInputPlan.validate(
           spark,
@@ -8148,7 +8149,8 @@ case class RefreshMaterializedViewCommand(
               loadedMeta.querySql,
               spark.sql(loadedMeta.querySql).queryExecution.analyzed,
               policyChange.getOrElse(loadedMeta.refreshPolicy),
-              Some(loadedMeta.properties)
+              Some(loadedMeta.properties),
+              Some(name)
             )
         )
       val advanced = {
