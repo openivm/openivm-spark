@@ -706,11 +706,19 @@ private[commands] object RefreshPolicyTransition {
       val program = clocked.get
       ChangePropagationFactory.forSession(spark).validateSources(spark, meta.sourceTables)
       val c = program.classification
+      // A full refresh never ran the load its compile stored, which can still name the compile bridge's stand-ins for
+      // Spark-only expressions (#447). A clocked program, as CREATE gives one, has no compiled load; a restored load
+      // stays only to carry hidden ordinal keys.
+      val compiledLoad = meta.properties.keySet.filter { key =>
+        key == MvMetadata.CompiledInitialLoadSqlKey || key.startsWith("_ivm_compile_cache") ||
+        key == SparkExpressionPrepass.RestoredInitialLoadProperty &&
+        !meta.properties.contains(HiddenOrdinalKeys.Property)
+      }
       meta.copy(
         refreshType = c.refreshType,
         refreshTypeName = c.refreshTypeName,
-        properties = meta.properties -- Seq(ClockedCdf.UnionPushdownProperty, ClockWindow.Property) ++ requested ++
-          program.state ++ MvMetadata.cascadeViewDeltaProperties(c.emitsCascadeViewDelta) ++
+        properties = meta.properties -- compiledLoad -- Seq(ClockedCdf.UnionPushdownProperty, ClockWindow.Property) ++
+          requested ++ program.state ++ MvMetadata.cascadeViewDeltaProperties(c.emitsCascadeViewDelta) ++
           MvMetadata.refreshClassificationProperties(c.compileRefreshTypeName, c.reason)
       )
     } else if (sourceFreeClassification.nonEmpty) {
