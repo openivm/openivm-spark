@@ -363,5 +363,26 @@ class StreamingInputPlanSpec extends AnyFunSpec with StreamingSqlTestSupport {
       after.operationalHash should not be before.operationalHash
       assertBagEqual(target, "SELECT * FROM VALUES (1, 'old'), (2, 'next')")
     }
+
+    it(
+      "requires approval of an undeclared stream's Delta source, which it then reads as it would without the setting"
+    ) {
+      val source = "strscope_plain_src"
+      val target = "strscope_plain_out"
+      createDeltaSource(source, "id INT")
+      insertRows(source, "(1)")
+      val sql  = s"CREATE STREAMING TABLE $target AS SELECT id FROM STREAM($source)"
+      val plan = explain(sql)
+      plan.get("requires_scope").asBoolean() shouldBe true
+      val inputs = plan.get("sources").elements().asScala.toVector
+      inputs.map(input => input.get("role").asText() -> input.get("change_feed_mode").asText()) shouldBe
+        Seq("stream" -> "log")
+      intercept[Exception](spark.sql(sql).collect()).getMessage should include("Missing Delta input scope approval")
+      spark.catalog.tableExists(target) shouldBe false
+      exists(plan.get("checkpoint_root").asText()) shouldBe false
+      process(execute(sql, plan))
+      assertBagEqual(target, "SELECT 1")
+      StreamingTableMetadata.readOwnedManifest(spark, Seq(target)).inputScopeDigest shouldBe None
+    }
   }
 }
