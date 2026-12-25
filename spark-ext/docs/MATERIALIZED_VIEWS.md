@@ -735,11 +735,12 @@ statement can change or remove a declared key that
 something relies on: views that read the view, or the view's own surrogate
 key, whose unique start CREATE proved by the key. It fails with
 `MATERIALIZED_VIEW_UNIQUE_KEY_RELIED_ON` before it changes anything; keep the
-key, or drop the view and create it again. CREATE IF NOT EXISTS without the
-property leaves a declared key in place. `SHOW TBLPROPERTIES` lists a key
-declared this way when the view reads a separate backing table; a view that is
-its own Delta table records it only in OpenIVM's catalog, which would otherwise
-need a commit to the view's table.
+key, or drop the view and create it again. Otherwise either statement without
+the property removes the key in place, so a run that stops declaring it
+retires it. `SHOW TBLPROPERTIES` lists a key declared this way when the view
+reads a separate backing table; a view that is its own Delta table records it
+only in OpenIVM's catalog, which would otherwise need a commit to the view's
+table.
 
 An engine without declared keys stores the property as written, without
 checking it. No view relies on a key stored that way: restating the view with
