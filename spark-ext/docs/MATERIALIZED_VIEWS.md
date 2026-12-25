@@ -2433,6 +2433,10 @@ refresh of a view that reads it refuse with `[OPENIVM_ORPHANED_REGISTRATION]`
 before they change anything. The refusal names `DROP MATERIALIZED VIEW`, which
 releases the registration together with the views that read it. A bare-name
 `CREATE` refuses the same way rather than register the view a second time.
+A view created under a bare name records no database, so a view that reads it
+looks for it in the database its own query read it from, and a statement that
+names it from another database refuses as orphaned only once no database holds
+its data.
 That DROP also works once the storage went with them, as it does when a
 lakehouse drops a managed table. The view's own registration and its missing
 storage prove the view, the DROP deletes nothing at that location, and with

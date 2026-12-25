@@ -2646,7 +2646,8 @@ private[commands] object MvCommandHelper {
   private[commands] def validateUpstreamMvDependenciesUnderLock(
       spark: SparkSession,
       view: TableIdentifier,
-      deps: Seq[DirectMvDependency]
+      deps: Seq[DirectMvDependency],
+      sources: Seq[String]
   ): Map[DirectMvDependency, Long] = {
     val viewMeta = metaName(view)
     deps.map { dep =>
@@ -2663,7 +2664,7 @@ private[commands] object MvCommandHelper {
       upstreamMeta match {
         case None =>
           mvDependencyMapFailClosed(viewMeta, s"upstream managed materialized view '${dep.key}' no longer exists")
-        case Some(meta) if MaterializedViewLifecycle.detached(spark, upstreamKey, meta) =>
+        case Some(meta) if MaterializedViewLifecycle.detachedUpstream(spark, upstreamKey, meta, sources) =>
           throw MaterializedViewLifecycle.orphanedUpstream(viewMeta, upstreamKey)
         case Some(meta) =>
           mvBackingIdentity(spark, meta) match {
@@ -7477,7 +7478,12 @@ case class RefreshMaterializedViewCommand(
             // Under the acquired upstream locks, re-verify each upstream MV still has
             // the exact physical Delta identity the map recorded at CREATE; a rebind,
             // vanished upstream, or catalog read failure fails the refresh closed.
-            val upstreamCuts = validateUpstreamMvDependenciesUnderLock(spark, name, upstreamMvDeps)
+            val upstreamCuts = validateUpstreamMvDependenciesUnderLock(
+              spark,
+              name,
+              upstreamMvDeps,
+              currentMeta.toSeq.flatMap(_.sourceTables)
+            )
             currentMeta.foreach(meta => requireReadableStreamingSources(spark, viewMeta, meta.sourceTables))
             val lockAcqMs = (System.nanoTime() - lockT0) / 1000000L
             OpenIvmMetrics.RefreshInflight.incrementAndGet()
@@ -20333,7 +20339,9 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
 
   /** Whether the public relation of `meta`, registered as `name`, and its backing table no longer exist: DDL outside
     * OpenIVM dropped them, or a DROP stopped after removing them (#377). The registration then names nothing but its
-    * Delta data, which only DROP MATERIALIZED VIEW releases. A pending replacement is left to its own recovery.
+    * Delta data, which only DROP MATERIALIZED VIEW releases. A pending replacement is left to its own recovery. When
+    * neither `name` nor the row records a database, as a bare-name CREATE leaves them, the current database's names
+    * prove nothing: the view may live in another one, and is detached only once no database registers its data.
     */
   def detached(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Boolean = {
     import MvCommandHelper._
@@ -20344,7 +20352,48 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
       else MvCatalog.relationExists(spark, sqlIdent(id))
     val public = MvCatalog.qualifiedName(spark, name)
     !meta.properties.contains(MaterializedViewReplacement.JournalKey) && !registered(public) &&
-    (!meta.usesBackingDataTable || !registered(dataTableId(public)))
+    (!meta.usesBackingDataTable || !registered(dataTableId(public))) &&
+    (name.database.isDefined || meta.name.database.isDefined || !dataRegistered(spark, name, meta))
+  }
+
+  /** Whether any database registers the Delta data of `meta` under `name`'s table, or its backing table's, name. A
+    * listing that fails cannot prove the view dropped, so it counts as registered.
+    */
+  private def dataRegistered(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Boolean = {
+    val bare                           = TableIdentifier(name.table)
+    val data                           = if (meta.usesBackingDataTable) MvCommandHelper.dataTableId(bare) else bare
+    def home(location: String): String = StreamingTableMetadata.normalizePath(spark, new Path(location))
+    val catalog                        = spark.sessionState.catalog
+    scala.util
+      .Try {
+        catalog.listDatabases().exists { database =>
+          val registered = data.copy(database = Some(database))
+          catalog.tableExists(registered) &&
+          home(catalog.getTableMetadata(registered).location.toString) == home(meta.location)
+        }
+      }
+      .getOrElse(true)
+  }
+
+  /** Whether the upstream that a reader's dependency `key` names is [[detached]]. A key stored without a database, as
+    * a bare-name CREATE of the upstream records it, names the upstream in the database the reader's SQL read it from:
+    * the database of each of the reader's `sources` that names the upstream, or its backing table.
+    */
+  def detachedUpstream(spark: SparkSession, key: TableIdentifier, meta: MvMetadata, sources: Seq[String]): Boolean = {
+    val resolver = spark.sessionState.conf.resolver
+    val names    = Seq(key.table, MvCommandHelper.dataTableId(key).table)
+    val read =
+      if (key.database.isDefined) Nil
+      else
+        sources
+          .flatMap(source => scala.util.Try(spark.sessionState.sqlParser.parseMultipartIdentifier(source)).toOption)
+          .collect {
+            case Seq(database, table) if names.exists(resolver(_, table)) => key.copy(database = Some(database))
+            case Seq(catalog, database, table) if names.exists(resolver(_, table)) =>
+              key.copy(database = Some(database), catalog = Some(catalog))
+          }
+          .distinct
+    if (read.isEmpty) detached(spark, key, meta) else read.forall(detached(spark, _, meta))
   }
 
   /** Refuses a statement on a [[detached]] registration before it changes anything. */
@@ -20386,17 +20435,9 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
     MvCatalog.lookupStored(spark, bare).filter { meta =>
       val data                           = if (meta.usesBackingDataTable) dataTableId(bare) else bare
       def home(location: String): String = StreamingTableMetadata.normalizePath(spark, new Path(location))
-      val catalog                        = spark.sessionState.catalog
-      scala.util
-        .Try {
-          home(meta.location) == home(mvLocation(spark, data)) && detached(spark, bare, meta) &&
-          !catalog.listDatabases().exists { database =>
-            val registered = data.copy(database = Some(database))
-            catalog.tableExists(registered) &&
-            home(catalog.getTableMetadata(registered).location.toString) == home(meta.location)
-          }
-        }
-        .getOrElse(false)
+      // A bare row and a bare name: detached also proves that no database registers the row's data.
+      def homed = home(meta.location) == home(mvLocation(spark, data))
+      scala.util.Try(meta.name.database.isEmpty && homed && detached(spark, bare, meta)).getOrElse(false)
     }
   }
 
