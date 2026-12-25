@@ -2381,6 +2381,20 @@ Set `spark.openivm.clockWindow.enabled=false` to stop `CREATE` from choosing
 `CLOCK_WINDOW_RECOMPUTE`: a view then gets the verdict it would have without
 it, and views already created with it keep refreshing.
 
+## Reloads that change nothing
+
+A refresh whose inputs only deleted rows and appended them again, as an
+in-place seed reload does, checks whether those change rows cancel on the
+columns each view reads. When they do, the view's rows can't change: the
+refresh commits nothing, reports `cdf_net_zero_skip`, and advances its input
+cursors, so the next refresh reports `no_pending_deltas`. That holds for
+inputs read through their change data feed and for those read from their
+Delta log. A view whose query reads the clock still refreshes. The check
+costs one aggregate of the change rows. Set
+`spark.openivm.refresh.netZeroReloadSkip.enabled=false` to turn it off.
+Inputs that `UPDATE` or `MERGE` changed are checked only with
+`spark.openivm.refresh.runtimeEmptyDeltaSkip.enabled=true`.
+
 ## Opt-in running-window refresh
 
 Set `spark.openivm.refresh.windowRunningIncremental.enabled=true` before starting
