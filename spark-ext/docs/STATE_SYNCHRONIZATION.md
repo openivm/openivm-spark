@@ -212,9 +212,21 @@ The holder renews its lease in the background every quarter of
 `spark.openivm.stateSync.writerLease.ttl` (default `120s`, read at startup), so
 long commands keep it. It releases the lease when the application ends, after
 its last publication. If its driver is lost, another application can take the
-lease over a quarter TTL after it expires. An application rerun right after a
-crashed one therefore waits for that lease: with the default TTL, its writes
-fail as a conflict for up to 150 seconds after the crash.
+lease over a quarter TTL after it expires: up to 150 seconds after the crash
+with the default TTL.
+
+A command that finds another application's lease watches it before refusing.
+A holder that renews the lease meanwhile is still running, so the command is
+refused at that renewal, within a quarter TTL; once an application has seen a
+holder renew, its later commands are refused at once. A holder that stops
+renewing has lost its driver, so the command waits for its lease to expire or
+be released, then takes it over. An application rerun right after a crash
+therefore proceeds on its first command. The command waits at most
+`spark.openivm.stateSync.writerLease.wait` (default one and a half times the
+TTL, so `180s`; read per session), and `0` refuses at once. The threads of one
+application share its lease: while several of them wait, the first to change
+OpenIVM state takes the lease over for all of them. A background publication
+does not wait.
 
 Every publication checks the lease just before and just after its commit. The
 lease is a log of small records under `.openivm-state-sync/writer/`, and each
@@ -251,7 +263,7 @@ names the `holder`.
 
 | Error class | SQLSTATE | What happened | What to do |
 | --- | --- | --- | --- |
-| `OPENIVM_STATE_SYNC_WRITER_CONFLICT` | `55P03` | Another application holds the root's lease. The message names its application ID and name, host, process and local state, and when its lease expires. Nothing was changed. | Retry after it ends, or after its lease expires if its driver is gone. To run both at once, give one its own `spark.openivm.stateSync.uri`. |
+| `OPENIVM_STATE_SYNC_WRITER_CONFLICT` | `55P03` | Another application holds the root's lease and is still running, or its lease outlasted `spark.openivm.stateSync.writerLease.wait`. The message names its application ID and name, host, process and local state, when its lease expires, and whether it is running or how long the command waited. Nothing was changed. | Retry after it ends. If its driver is gone, the next command waits for its lease to expire and takes it over; raise the wait if the lease outlasts it. To run both at once, give one its own `spark.openivm.stateSync.uri`. |
 | `OPENIVM_STATE_SYNC_STALE_STATE` | `40001` | Another application published a newer generation after this one restored the root. Writing would roll it back, so OpenIVM refused. | Restart the application so that it restores the newest generation, then rerun the command. |
 | `OPENIVM_STATE_SYNC_STALE_LOCAL_STATE` | `55000` | Restore found this application's local state older than the root's newest generation, as when another application published while this driver kept its `spark.openivm.statePath`, or incomplete. It refused to use it, and nothing was changed. | Delete the local state directory the message names, or set `spark.openivm.statePath` to an empty directory, then restart the application. |
 | `OPENIVM_STATE_SYNC_WRITER_LEASE_LOST` | `40001` | This application lost the lease, for example after a pause longer than the TTL, and another application took it over. Its publication was refused. | Restart the application and rerun the command. A refresh that was not published is recovered as after a lost driver. |
