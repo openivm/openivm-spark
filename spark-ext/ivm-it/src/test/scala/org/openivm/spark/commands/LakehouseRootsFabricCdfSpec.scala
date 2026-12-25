@@ -17,7 +17,7 @@ class LakehouseRootsFabricCdfSpec extends IvmParitySpecBase("lakehouse-roots-fab
 
   override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
 
-  private def house = s"$warehouseDir/insights"
+  private def house = s"$warehouseDir/lhfab_house"
 
   private def path(location: String): String = new Path(location).toUri.getPath.stripSuffix("/")
 
