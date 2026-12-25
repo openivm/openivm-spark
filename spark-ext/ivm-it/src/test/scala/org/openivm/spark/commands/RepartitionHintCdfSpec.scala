@@ -90,4 +90,40 @@ class RepartitionHintCdfSpec extends IvmParitySpecBase("repartition-hint") with 
       )
     )
   }
+
+  it("numbers a monthly snapshot by its group keys under a hint on the SELECT that numbers it") {
+    sql(
+      "CREATE TABLE rph_c_inv (item STRING, month_key INT, ts INT, k2 INT, k3 INT, f BOOLEAN, cores INT) USING DELTA"
+    )
+    sql(
+      "INSERT INTO rph_c_inv VALUES ('m1', 1, 1, 1, 1, TRUE, 4), ('m1', 1, 2, 2, 1, FALSE, 8), " +
+        "('m2', 1, 1, 1, 1, TRUE, 2), ('m3', 2, 1, 1, 2, FALSE, 6)"
+    )
+    maintains(
+      Seq(
+        "rph_c_snapshot" -> """WITH latest AS (
+           | SELECT *, ROW_NUMBER() OVER (PARTITION BY item, month_key ORDER BY ts DESC, STRUCT(*)) AS rn FROM rph_c_inv
+           |), deduped AS (SELECT * FROM latest WHERE rn = 1),
+           |agg AS (
+           | SELECT month_key, k2, k3, SUM(CASE WHEN f THEN 1 ELSE 0 END) AS flagged, COUNT(DISTINCT item) AS items,
+           |  SUM(cores) AS cores
+           | FROM deduped GROUP BY ALL
+           |)
+           |SELECT /*+ REPARTITION(1) */
+           | CAST(ROW_NUMBER() OVER (ORDER BY month_key, k2, k3) AS INT) AS primary_key, month_key, k2, k3,
+           | CAST(flagged AS INT) AS flagged, CAST(items AS INT) AS items, CAST(cores AS INT) AS cores
+           |FROM agg WHERE items > 0
+           |SORT BY month_key, k2, k3 ASC""".stripMargin
+      ),
+      Seq(
+        // A new item in a new group renumbers every later group.
+        "INSERT INTO rph_c_inv VALUES ('m4', 1, 1, 1, 0, FALSE, 1)",
+        // A newer event moves an item to another group, and an older one changes nothing.
+        "INSERT INTO rph_c_inv VALUES ('m2', 1, 5, 2, 1, TRUE, 3), ('m3', 2, 0, 9, 9, TRUE, 9)",
+        "UPDATE rph_c_inv SET cores = 7 WHERE item = 'm3'",
+        "INSERT INTO rph_c_inv VALUES ('m5', 0, 1, 3, 3, TRUE, 5)",
+        "DELETE FROM rph_c_inv WHERE item = 'm1'"
+      )
+    )
+  }
 }

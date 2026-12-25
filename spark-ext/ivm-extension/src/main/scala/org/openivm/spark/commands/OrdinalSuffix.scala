@@ -11,6 +11,8 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Join,
   LogicalPlan,
   Project,
+  RebalancePartitions,
+  RepartitionOperation,
   Sort,
   SubqueryAlias,
   OneRowRelation,
@@ -184,12 +186,18 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
   // unique prefix are left out, a struct key is spelled as its fields, and keys may sort in either direction with
   // NULLs at either end.
   def analyze(
-      root: LogicalPlan,
+      definition: LogicalPlan,
       clock: Option[RetainedClock] = None,
       composite: Boolean = false,
       scopedInputs: Boolean = false,
       prefix: Option[Prefix] = None
   ): Option[OrdinalSuffix] = scala.util.Try {
+    // A REPARTITION, COALESCE or REBALANCE hint only redistributes the rows below it: number the plan without it, as
+    // the refresh reads it.
+    val root = definition.transformUp {
+      case r: RepartitionOperation => r.child
+      case r: RebalancePartitions  => r.child
+    }
     // A UNION ALL may append a fixed dimension member. Its rank must be
     // disjoint from ROW_NUMBER, even if its order key also occurs in the data.
     @scala.annotation.tailrec
