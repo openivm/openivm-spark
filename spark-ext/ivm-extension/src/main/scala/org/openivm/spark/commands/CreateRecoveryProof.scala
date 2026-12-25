@@ -15,6 +15,7 @@ import org.openivm.spark.common.{
   MvCatalog,
   MvProjectionSource,
   RewriteLineage,
+  SessionCatalogLookup,
   StreamingDependencyCatalog
 }
 import org.openivm.spark.common.rocksdb.OpenIvmStateSync
@@ -88,7 +89,7 @@ private[commands] final class CreateRecoveryProof(
       // Only an unmarked load from before CREATE proofs keeps the legacy sealed, source-verified path-only contract.
       if (
         !target.metadata.configuration.contains(CreateRecoveryProof.RequiredKey) && !registered &&
-        !spark.catalog.tableExists(MvCommandHelper.sqlIdent(command.name))
+        !MvCatalog.relationExists(spark, MvCommandHelper.sqlIdent(command.name))
       ) return
       throw new IllegalStateException(
         s"Missing the original CREATE proof for the Delta data at $location. If no other relation uses that " +
@@ -231,9 +232,8 @@ private[commands] object CreateRecoveryProof {
       select: String,
       generation: String
   ): Unit = {
-    val catalog = spark.sessionState.catalog
-    val view    = catalog.getTableMetadata(name)
-    val backing = catalog.getTableMetadata(dataTableId(name))
+    val view    = SessionCatalogLookup.getTableMetadata(spark, name)
+    val backing = SessionCatalogLookup.getTableMetadata(spark, dataTableId(name))
     val target  = DeltaTableVersion.requireSnapshot(spark, location)
     require(
       view.tableType == CatalogTableType.VIEW && view.viewText.contains(select) &&
@@ -255,9 +255,11 @@ private[commands] object CreateRecoveryProof {
     val name    = MvCatalog.qualifiedName(spark, requested).copy(catalog = None)
     val data    = dataTableId(name)
     val catalog = spark.sessionState.catalog
+    // The names a statement spells, which a managed lakehouse refuses in a direct lookup (#430).
+    def describe(id: TableIdentifier): CatalogTable = SessionCatalogLookup.getTableMetadata(spark, id)
     if (requested.database.isEmpty && catalog.getTempView(requested.table).nonEmpty) return false
-    if (!catalog.tableExists(name)) return false
-    val view = catalog.getTableMetadata(name)
+    if (!SessionCatalogLookup.tableExists(spark, name)) return false
+    val view = describe(name)
     if (view.tableType != CatalogTableType.VIEW) return false
     def check(ok: Boolean): Unit = if (!ok) {
       val published = MvCatalog.publishedName(spark, requested)
@@ -276,8 +278,8 @@ private[commands] object CreateRecoveryProof {
       check(!view.properties.contains(Generation) && !view.properties.contains(MvProjectionSource.CatalogProperty))
       return false
     }
-    check(view.viewText.nonEmpty && catalog.tableExists(data))
-    val backing = catalog.getTableMetadata(data)
+    check(view.viewText.nonEmpty && SessionCatalogLookup.tableExists(spark, data))
+    val backing = describe(data)
     check(backing.tableType == CatalogTableType.EXTERNAL && backing.provider.exists(_.equalsIgnoreCase("delta")))
     val path = new Path(backing.location)
     check(!StreamingDependencyWitness.archivedPath(spark, StreamingTableMetadata.normalizePath(spark, path)))
@@ -329,11 +331,11 @@ private[commands] object CreateRecoveryProof {
       now.metadata.id == id && now.version == target.version
     }
     check(
-      MvCatalog.lookupForRelation(spark, name).isEmpty && catalog.getTableMetadata(name) == view &&
-        catalog.getTableMetadata(data) == backing && unchanged()
+      MvCatalog.lookupForRelation(spark, name).isEmpty && describe(name) == view &&
+        describe(data) == backing && unchanged()
     )
     spark.sql(s"DROP VIEW ${sqlIdent(name)}")
-    check(catalog.getTableMetadata(data) == backing && unchanged())
+    check(describe(data) == backing && unchanged())
     spark.sql(s"DROP TABLE ${sqlIdent(data)}")
     check(unchanged() && path.getFileSystem(conf).delete(path, true))
     DeltaLog.invalidateCache(spark, path)

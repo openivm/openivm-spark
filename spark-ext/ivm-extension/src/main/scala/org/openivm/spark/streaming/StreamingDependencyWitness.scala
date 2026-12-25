@@ -401,7 +401,8 @@ private[spark] object StreamingDependencyWitness {
     val exactRef = StreamingTableMetadata.quoteMultipart(
       spark.sessionState.sqlParser.parseMultipartIdentifier(source)
     )
-    lazy val tryShort = (name.database.isDefined || name.catalog.isDefined) && !spark.catalog.tableExists(exactRef)
+    lazy val tryShort =
+      (name.database.isDefined || name.catalog.isDefined) && !MvCatalog.relationExists(spark, exactRef)
     val materialized = MvCatalog.lookupForRelation(spark, name).orElse {
       if (tryShort) MvCatalog.lookupForRelation(spark, TableIdentifier(name.table))
       else None

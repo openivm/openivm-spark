@@ -1410,7 +1410,7 @@ object MvCatalog {
             TableIdentifier(table, Some(database))
           case Seq(table) if session && catalog.getTempView(table).isEmpty => TableIdentifier(table)
         }
-        .flatMap(id => Try(catalog.getTableMetadata(id)).toOption)
+        .flatMap(id => Try(SessionCatalogLookup.tableMetadata(spark, id)).toOption.flatten)
         .filter(_.tableType == CatalogTableType.VIEW)
         .map(view => parts(view.identifier))
     }
@@ -1460,7 +1460,7 @@ object MvCatalog {
     */
   private def catalogDatabase(spark: SparkSession, name: TableIdentifier): Option[String] =
     if (!name.catalog.fold(spark.catalog.currentCatalog() == "spark_catalog")(_.equalsIgnoreCase("spark_catalog"))) None
-    else name.database.flatMap(db => Try(spark.sessionState.catalog.getDatabaseMetadata(db).name).toOption)
+    else name.database.flatMap(db => Try(SessionCatalogLookup.databaseName(spark, db)).toOption.flatten)
 
   private def tableSql(name: TableIdentifier): String =
     (name.catalog.toSeq ++ name.database.toSeq :+ name.table)
@@ -1516,18 +1516,26 @@ object MvCatalog {
       path.getFileSystem(hconf).makeQualified(path).toUri.normalize()
     relation.catalog.forall(_.equalsIgnoreCase("spark_catalog")) &&
     Try {
-      val registered = spark.sessionState.catalog.getTableMetadata(TableIdentifier(relation.table, relation.database))
-      qualified(new org.apache.hadoop.fs.Path(registered.location)) == qualified(location)
+      SessionCatalogLookup
+        .tableMetadata(spark, TableIdentifier(relation.table, relation.database))
+        .exists(registered => qualified(new org.apache.hadoop.fs.Path(registered.location)) == qualified(location))
     }.getOrElse(false)
   }
 
   /** `spark.catalog.tableExists`, except that a relation the session catalog still registers exists even when
     * analyzing it fails. Spark 4.1 answers by analyzing the relation, and Delta refuses a registration whose storage
-    * is gone, as a DROP that stopped after deleting it leaves one; Spark 3.5 reports the registration.
+    * is gone, as a DROP that stopped after deleting it leaves one; Spark 3.5 reports the registration. A name in the
+    * session catalog is read through [[SessionCatalogLookup]]: Spark 3.5 looks a one- or two-part name up there
+    * directly, which a managed lakehouse refuses for a schema's own name (#430).
     */
   private[spark] def relationExists(spark: SparkSession, sqlName: String): Boolean =
-    try spark.catalog.tableExists(sqlName)
-    catch { case _: AnalysisException if sessionRegistered(spark, sqlName) => true }
+    Try(spark.sessionState.sqlParser.parseMultipartIdentifier(sqlName)).toOption
+      .flatMap(SessionCatalogLookup.sessionIdentifier(spark, _)) match {
+      case Some(id) => spark.sessionState.catalog.isTempView(id) || SessionCatalogLookup.tableExists(spark, id)
+      case None =>
+        try spark.catalog.tableExists(sqlName)
+        catch { case _: AnalysisException if sessionRegistered(spark, sqlName) => true }
+    }
 
   private def sessionRegistered(spark: SparkSession, sqlName: String): Boolean =
     Try {
