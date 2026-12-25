@@ -865,14 +865,19 @@ private[spark] object MaterializedViewReplacement extends Logging {
     ) Map.empty
     else
       Try {
-        val receipts = CdfWatermarkCatalog.getAll(spark, MvCommandHelper.metaName(meta.name), meta.sourceTables)
-        // A view that reads another view reads the Delta table that view maintains.
-        val tables = meta.sourceTables.map { source =>
-          source -> Try(
-            MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(source))
+        val receipts       = CdfWatermarkCatalog.getAll(spark, MvCommandHelper.metaName(meta.name), meta.sourceTables)
+        lazy val published = MvCatalog.listReadOnly(spark)
+        def upstream(source: String): Option[MvMetadata] =
+          Try(
+            MvCatalog.lookupRelation(
+              spark,
+              spark.sessionState.sqlParser.parseTableIdentifier(source),
+              MvCatalog.lookup(spark, _),
+              published
+            )
           ).toOption.flatten
-            .fold(source)(_.location)
-        }.toMap
+        // A view that reads another view reads the Delta table that view maintains.
+        val tables = meta.sourceTables.map(source => source -> upstream(source).fold(source)(_.location)).toMap
         val logs = tables.flatMap { case (source, table) =>
           Try(DeltaTableVersion.requireSnapshot(spark, table)).toOption.map(source -> _)
         }
@@ -890,8 +895,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
         def prior(source: String): Boolean =
           meta.properties.contains(ClockedCdf.Property) || meta.queryHasJoin ||
             meta.refreshType == RefreshTypeCode.WindowPartition || meta.refreshType == RefreshTypeCode.GroupRecompute ||
-            Try(MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(source))).toOption.flatten
-              .exists(_.usesBackingDataTable)
+            upstream(source).exists(_.usesBackingDataTable)
         val unavailable = CdfChangeAvailability
           .check(
             spark,

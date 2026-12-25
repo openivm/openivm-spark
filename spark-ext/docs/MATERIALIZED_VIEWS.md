@@ -2592,7 +2592,9 @@ database, or of the current database when the name has none. Otherwise it is the
 database name, and a name without one has no folder. A Fabric lakehouse keeps schema
 `dbo` in `Tables/dbo` under an internal database, which is also the current database of
 its notebooks. A view named without a schema therefore lives in `Tables/dbo`, like one
-named `dbo.<view>`.
+named `dbo.<view>`. A view that reads another view finds it by either name its relation
+reports: it gets the other view's unique keys, derived or declared, and a same-SQL
+CREATE OR REPLACE rebuilds it when its refresh can't read the other view's history.
 
 ## Native namespace session isolation
 
