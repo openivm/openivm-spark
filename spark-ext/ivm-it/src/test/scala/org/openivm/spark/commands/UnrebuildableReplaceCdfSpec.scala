@@ -12,7 +12,8 @@ import org.scalatest.Inspectors.forEvery
   * from changing its column types. It switched such a view to AUTO for an in-place recompute that then refused, leaving
   * the policy changed and naming the statement that had just failed. It now rebuilds the view through the
   * redefinition, decided before anything changes. A key a restatement declares is checked first on the rows it leaves
-  * the view, including those a switch of its policy rebuilds.
+  * the view, including those a switch of its policy rebuilds. A refresh of such a view that the redefinition refuses
+  * names that refusal and DROP and CREATE, where it named the refused redefinition (#451).
   */
 class UnrebuildableReplaceCdfSpec extends SourceHistoryLossScenarios("unrebuildable-replace") {
 
@@ -176,6 +177,18 @@ class UnrebuildableReplaceCdfSpec extends SourceHistoryLossScenarios("unrebuilda
     val refused = intercept[Exception](ddl("urr_mv", "", "CLUSTER BY (g) ", query, orReplace = true))
     refused.getMessage should include("other materialized views or streaming tables read it")
     state("urr_mv") shouldBe before
+    val stuck = intercept[Exception](refresh("urr_mv")).getMessage
+    stuck should include("CREATE OR REPLACE refuses it, as other materialized views or streaming tables read it")
+    stuck should include("which also drops the views and streaming tables that read it")
+    stuck should not include "Restate it with CREATE OR REPLACE"
+    state("urr_mv") shouldBe before
+    val root = "spark.openivm.managedTablesRoot"
+    spark.conf.set(root, s"$warehouseDir/Tables")
+    try
+      RefreshPolicyTransition.redefinitionRecovery(spark, "`urr_mv`", meta("urr_mv")) should include(
+        "CREATE OR REPLACE refuses it, as spark.openivm.managedTablesRoot is set"
+      )
+    finally spark.conf.unset(root)
   }
 
   it("refuses before anything changes a key the restated view's rows would repeat") {

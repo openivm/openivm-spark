@@ -1385,7 +1385,10 @@ When each refresh could only recompute the view or, under `INCREMENTAL STRICT`,
 refuse, the restatement first recomputes it in place under `AUTO`, keeping its
 Delta table, its names and the views that read it, and then applies the
 statement's policy, so dbt's `--full-refresh` recovers it under every policy,
-also in a lakehouse schema. In Delta CDF mode that is a view whose source no
+also in a lakehouse schema. When that recompute fails, as a cast under ANSI
+mode or a `CHECK` constraint on the view's own Delta table can make it, or the
+view refuses the statement's policy, the statement raises that error and the
+view keeps the policy it had (#453). In Delta CDF mode that is a view whose source no
 longer holds change rows it has not consumed, because `VACUUM` or log cleanup
 removed them or its change feed was turned off (`cdf_change_data_unavailable`),
 that records no watermark for a source (`cdf_watermark_missing`), or whose
@@ -1397,7 +1400,11 @@ writing until its own same-definition `CREATE OR REPLACE` recomputes it in
 place too. A view whose recorded projection this build records otherwise, and
 whose backing table keeps partition columns, clustering, `NOT NULL` columns or
 `CHECK` constraints that stop a refresh from changing its column types, is
-instead rebuilt through the redefinition, decided before anything changes. A
+instead rebuilt through the redefinition, decided before anything changes. Its
+refresh refuses and names that redefinition, or, when the redefinition refuses
+the view, as it does when other views read it or its database is a lakehouse
+that manages table locations, that refusal and `DROP` and `CREATE` of the view
+and the views that read it (#451). A
 unique key the restatement declares is checked, before anything changes, on the
 rows the view will hold: the definition's when it is recomputed first or its new
 policy rebuilds it.

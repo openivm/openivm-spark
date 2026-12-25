@@ -199,20 +199,20 @@ private[commands] object RecordedProjection {
 
   /** The refusal of a refresh of `view` whose rows follow a projection this build no longer records.
     *
-    * @param earlier what that projection does, as [[Rederived.earlier]] names it
+    * @param earlier      what that projection does, as [[Rederived.earlier]] names it
+    * @param redefinition what rebuilds the view when no refresh can rewrite its table in place
     */
-  def refusal(view: String, strict: Boolean, inPlace: Boolean, earlier: String): AnalysisException = {
+  def refusal(view: String, strict: Boolean, earlier: String, redefinition: Option[String]): AnalysisException = {
     val why =
       if (strict) "INCREMENTAL STRICT never recomputes a view"
       else
         "a refresh cannot change the column types of its backing table, which keeps partition columns, " +
           "clustering or constraints"
-    val remedy =
-      if (inPlace)
-        s"Let its next refresh rebuild it with ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO, rebuild it in " +
-          s"place with ALTER MATERIALIZED VIEW $view SET REFRESH POLICY FULL, then ALTER MATERIALIZED VIEW $view SET " +
-          "REFRESH POLICY INCREMENTAL STRICT, or restate it with CREATE OR REPLACE MATERIALIZED VIEW"
-      else s"Restate it with CREATE OR REPLACE MATERIALIZED VIEW, or DROP MATERIALIZED VIEW $view and CREATE it again"
+    val remedy = redefinition.getOrElse(
+      s"Let its next refresh rebuild it with ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO, rebuild it in " +
+        s"place with ALTER MATERIALIZED VIEW $view SET REFRESH POLICY FULL, then ALTER MATERIALIZED VIEW $view SET " +
+        "REFRESH POLICY INCREMENTAL STRICT, or restate it with CREATE OR REPLACE MATERIALIZED VIEW"
+    )
     error(
       s"$view was created by an earlier build whose CREATE projection $earlier, and its rows follow that projection, " +
         s"so no refresh can make them exact, and $why. $remedy. No source cursor or target rows were advanced."

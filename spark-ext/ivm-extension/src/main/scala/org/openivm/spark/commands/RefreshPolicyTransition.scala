@@ -297,7 +297,27 @@ private[commands] object RefreshPolicyTransition {
     * tables that read it, and CREATE.
     */
   def wedgedRecovery(spark: SparkSession, view: String, meta: MvMetadata): String =
-    if (scala.util.Try(MaterializedViewReplacement.readBy(spark, meta)).getOrElse(true))
+    dropAndCreate(view, readers(spark, meta))
+
+  /** What rebuilds a view that no refresh can rebuild in place: CREATE OR REPLACE, where a replacement accepts the
+    * view, otherwise DROP, which also drops the views and streaming tables that read it, and CREATE, naming why the
+    * replacement refuses it (#451).
+    */
+  def redefinitionRecovery(spark: SparkSession, view: String, meta: MvMetadata): String = {
+    val read = readers(spark, meta)
+    scala.util.Try(MaterializedViewReplacement.refusal(spark, meta.name, meta)) match {
+      case scala.util.Success(None) =>
+        s"Restate it with CREATE OR REPLACE MATERIALIZED VIEW, or ${dropAndCreate(view, read)}"
+      case scala.util.Success(Some(reason)) => s"CREATE OR REPLACE refuses it, as $reason: ${dropAndCreate(view, read)}"
+      case _                                => dropAndCreate(view, read)
+    }
+  }
+
+  private def readers(spark: SparkSession, meta: MvMetadata): Boolean =
+    scala.util.Try(MaterializedViewReplacement.readBy(spark, meta)).getOrElse(true)
+
+  private def dropAndCreate(view: String, read: Boolean): String =
+    if (read)
       s"DROP MATERIALIZED VIEW $view, which also drops the views and streaming tables that read it, and CREATE " +
         "them again"
     else s"DROP MATERIALIZED VIEW $view and CREATE it again"
@@ -539,6 +559,28 @@ private[commands] object RefreshPolicyTransition {
     policy != meta.refreshPolicy && (policy == RefreshPolicy.Full || meta.refreshPolicy == RefreshPolicy.Full ||
       meta.refreshType == RefreshTypeCode.FullRefresh && !meta.properties.contains(ClockedCdf.Property) &&
       (policy == RefreshPolicy.Incremental || policy == RefreshPolicy.IncrementalStrict))
+
+  /** Puts back the policy `live` held once a same-definition CREATE OR REPLACE that switched its view to AUTO to
+    * recompute it fails before the statement's policy applies (#453). It writes the view's registration once and
+    * directly, undoing only that switch: an ALTER would check again the ownership and pins the switch checked, wait on
+    * the recovery a failed refresh leaves, and revalidate a policy the view already held, and any of those can refuse
+    * it. A restore that fails is kept on `failure`, the error the statement raises.
+    */
+  def restorePolicy(spark: SparkSession, name: TableIdentifier, live: MvMetadata, failure: Throwable): Unit =
+    if (live.refreshPolicy != RefreshPolicy.Auto)
+      try
+        MvCatalog.lookupForRelation(spark, name).filter(_.refreshPolicy == RefreshPolicy.Auto).foreach { switched =>
+          val restored =
+            if (live.refreshPolicy == RefreshPolicy.Full) prepare(spark, switched, RefreshPolicy.Full)
+            else
+              switched.copy(properties = switched.properties ++ MvMetadata.refreshPolicyProperties(live.refreshPolicy))
+          MvCatalog.upsert(spark, restored)
+        }
+      catch {
+        case restore: Throwable if NonFatal(restore) || restore.isInstanceOf[InterruptedException] =>
+          if (restore.isInstanceOf[InterruptedException]) Thread.currentThread().interrupt()
+          failure.addSuppressed(restore)
+      }
 
   def prepare(spark: SparkSession, meta: MvMetadata, policy: RefreshPolicy): MvMetadata = {
     val requested        = MvMetadata.refreshPolicyProperties(policy)

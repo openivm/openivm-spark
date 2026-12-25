@@ -8165,7 +8165,9 @@ case class RefreshMaterializedViewCommand(
         if (strict || !inPlace) {
           decisionReason = Some(RecordedProjection.Reason)
           emitEnd(if (strict) "incremental_strict_rejected" else "projection_rebuild_rejected", meta.refreshTypeName, 0)
-          throw RecordedProjection.refusal(viewLabel, strict, inPlace, rederived.earlier)
+          val redefinition =
+            if (inPlace) None else Some(RefreshPolicyTransition.redefinitionRecovery(spark, viewLabel, previous))
+          throw RecordedProjection.refusal(viewLabel, strict, rederived.earlier, redefinition)
         }
         meta = meta.copy(properties = meta.properties ++ rederived.properties)
       }

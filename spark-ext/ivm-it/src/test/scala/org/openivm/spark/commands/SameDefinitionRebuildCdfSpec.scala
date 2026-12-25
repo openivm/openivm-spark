@@ -2,12 +2,14 @@ package org.openivm.spark.commands
 
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.delta.DeltaLog
-import org.openivm.spark.common.{CdfWatermarkCatalog, MvCatalog, MvMetadata}
+import org.openivm.spark.common.{CdfWatermarkCatalog, MvCatalog, MvMetadata, RefreshPolicy}
 
 /** A same-definition CREATE OR REPLACE, as dbt's --full-refresh issues, recomputes in place a view whose every refresh
   * could only recompute it, which INCREMENTAL STRICT refuses: one that records no watermark for its source
   * (cdf_watermark_missing), or whose source was overwritten since it last read it (source_replaced). It restated the
-  * policy and kept such a view, so only DROP and CREATE recovered it under INCREMENTAL STRICT (#419).
+  * policy and kept such a view, so only DROP and CREATE recovered it under INCREMENTAL STRICT (#419). When that
+  * recompute fails, as a cast under ANSI mode or a CHECK on the view's own table can make it, the statement raises its
+  * error and the view keeps the policy it held, where the switch to AUTO used to stay (#453).
   */
 class SameDefinitionRebuildCdfSpec extends SourceHistoryLossScenarios("same-definition-rebuild") {
 
@@ -98,5 +100,70 @@ class SameDefinitionRebuildCdfSpec extends SourceHistoryLossScenarios("same-defi
     )
     rebuiltByReplace(views, Seq("INCREMENTAL STRICT refuses a full refresh"))
     incremental("sdo", views)
+  }
+
+  /** Runs `body` with ANSI casts, which raise on a value they cannot cast. */
+  private def withAnsi(body: => Unit): Unit = {
+    val key      = "spark.sql.ansi.enabled"
+    val previous = spark.conf.getOption(key)
+    spark.conf.set(key, "true")
+    try body
+    finally previous.fold(spark.conf.unset(key))(spark.conf.set(key, _))
+  }
+
+  private def messages(failure: Throwable): String =
+    Iterator.iterate(failure)(_.getCause).takeWhile(_ != null).map(e => String.valueOf(e.getMessage)).mkString(" | ")
+
+  /** A same-SQL CREATE OR REPLACE under `policy` whose in-place recompute fails with `error` raises that error and
+    * leaves `view`'s policy and table as they were.
+    */
+  private def failsKeepingPolicy(view: String, policy: String, query: String, error: String): Unit = {
+    val (held, version) = (meta(view).refreshPolicy, backingVersion(view))
+    val failed          = intercept[Exception](create(view, policy, query, orReplace = true))
+    messages(failed) should include(error)
+    meta(view).refreshPolicy shouldBe held
+    backingVersion(view) shouldBe version
+  }
+
+  /** `view` still refreshes under INCREMENTAL STRICT, which refuses before any write the recompute its overwritten
+    * source needs, and its same-SQL CREATE OR REPLACE then recomputes it in place.
+    */
+  private def stillStrict(view: String, query: String): Unit = {
+    val version = backingVersion(view)
+    intercept[Exception](refresh(view)).getMessage should include("INCREMENTAL STRICT refuses a full refresh")
+    backingVersion(view) shouldBe version
+    create(view, "INCREMENTAL STRICT", query, orReplace = true)
+    meta(view).refreshPolicy shouldBe RefreshPolicy.IncrementalStrict
+    assertMvCorrect(view, query)
+  }
+
+  it("keeps INCREMENTAL STRICT when the recompute fails a cast under ANSI mode") {
+    withAnsi {
+      sql("CREATE TABLE sdc_src (id INT, v STRING) USING DELTA")
+      sql("INSERT INTO sdc_src VALUES (1, '10'), (2, '20')")
+      val query = "SELECT id, CAST(v AS INT) AS n FROM sdc_src"
+      create("sdc_mv", "INCREMENTAL STRICT", query)
+      sql("INSERT INTO sdc_src VALUES (3, '30')")
+      refresh("sdc_mv")._1 shouldBe "incremental_executed"
+      sql("INSERT OVERWRITE sdc_src VALUES (1, '10'), (2, 'twenty'), (3, '30')")
+      failsKeepingPolicy("sdc_mv", "INCREMENTAL STRICT", query, "CAST_INVALID_INPUT")
+      sql("UPDATE sdc_src SET v = '20' WHERE id = 2")
+      stillStrict("sdc_mv", query)
+    }
+  }
+
+  it("keeps the policy a view held, not the statement's, when a CHECK on its own table fails the recompute") {
+    sql("CREATE TABLE sdk_src (g STRING, v INT) USING DELTA")
+    sql("INSERT INTO sdk_src VALUES ('a', 1), ('b', 2)")
+    val query = "SELECT g, SUM(v) AS s FROM sdk_src GROUP BY g"
+    create("sdk_mv", "INCREMENTAL STRICT", query)
+    val table = s"delta.`${meta("sdk_mv").location}`"
+    sql(s"ALTER TABLE $table ADD CONSTRAINT small CHECK (s < 100)")
+    acknowledgeTarget("sdk_mv")
+    sql("INSERT OVERWRITE sdk_src VALUES ('a', 1), ('b', 500)")
+    failsKeepingPolicy("sdk_mv", "INCREMENTAL", query, "CHECK constraint small")
+    sql(s"ALTER TABLE $table DROP CONSTRAINT small")
+    acknowledgeTarget("sdk_mv")
+    stillStrict("sdk_mv", query)
   }
 }
