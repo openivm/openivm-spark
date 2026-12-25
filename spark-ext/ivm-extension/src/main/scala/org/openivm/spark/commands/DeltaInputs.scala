@@ -1273,7 +1273,9 @@ private[commands] object DeltaInputs extends Logging {
       originalTables: Set[String],
       reconcileOwners: Boolean,
       recoveryReason: Option[String] = None,
-      replaced: Set[String] = Set.empty
+      replaced: Set[String] = Set.empty,
+      // How the cut replays each input, for state a clock-window view keeps of its whole reads.
+      policies: Map[String, MaintainedReads.Policy] = Map.empty
   )
 
   /** How a refresh read an input that a table replacement reset: as `feed`, the signed difference between the rows its
@@ -2031,7 +2033,10 @@ private[commands] object DeltaInputs extends Logging {
       cutJson.writeValueAsString(next),
       originalTables,
       reconcile,
-      replaced = replaced
+      replaced = replaced,
+      policies = old.map { case (name, p) =>
+        name -> new MaintainedReads.Policy(p.rule.policy.mode, p.rule.policy.skip, p.rule.read, () => p.rule.managed)
+      }
     )
   }
 }

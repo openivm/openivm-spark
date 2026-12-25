@@ -556,6 +556,13 @@ object FeatureGate {
 
   val ClockWindowMaxProbeBytesDefault: Long = 8L * 1024L * 1024L * 1024L
 
+  /** Whether a CLOCK_WINDOW_RECOMPUTE view in CDF or Delta-input mode keeps an input it reads whole only to summarize
+    * it, such as a global MAX or the latest row per key, as state next to the view, maintained from the input's changes,
+    * instead of reading the input whole at each refresh. Such an input is not a lookup, so no lookup limit applies to it.
+    * Read from the session conf. Default true.
+    */
+  val ClockWindowMaintainedReadsEnabledKey: String = "spark.openivm.clockWindow.maintainedReads.enabled"
+
   /** Compile-time cost model observability. Default OFF: when opted in, REFRESH
     * records the deterministic WorkloadFacts-derived cost hint in MV metadata.
     */
@@ -965,6 +972,12 @@ object FeatureGate {
       .flatMap(value => scala.util.Try(org.apache.spark.network.util.JavaUtils.byteStringAsBytes(value.trim)).toOption)
       .filter(_ >= 0L)
       .getOrElse(ClockWindowMaxLookupBytesDefault)
+
+  def clockWindowMaintainedReadsEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(ClockWindowMaintainedReadsEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(ClockWindowMaintainedReadsEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
 
   def clockWindowMaxProbeBytes(spark: SparkSession): Long =
     spark.conf

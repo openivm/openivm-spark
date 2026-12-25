@@ -137,7 +137,8 @@ private[commands] object ClockWindow extends PredicateHelper {
     * `limitSetting` names the setting that set `limit`. `windows` holds, for each input that a window bounds at every
     * read, the disjunction of those windows: a row of the input that fails it at some instant affects no result from
     * that instant on. `probes` are read like lookups under `probeLimit`, the larger of the probe and lookup limits,
-    * which `probeLimitSetting` set.
+    * which `probeLimitSetting` set. `maintained` summarizes inputs that would otherwise be read whole, a lookup or a
+    * windowed view, by aggregates the refresh keeps as state; no limit applies to them.
     */
   final case class Admission(
       plan: LogicalPlan,
@@ -149,7 +150,8 @@ private[commands] object ClockWindow extends PredicateHelper {
       windows: Map[String, Expression] = Map.empty,
       probes: Seq[Probe] = Nil,
       probeLimit: Long = FeatureGate.ClockWindowMaxProbeBytesDefault,
-      probeLimitSetting: String = FeatureGate.ClockWindowMaxProbeBytesKey
+      probeLimitSetting: String = FeatureGate.ClockWindowMaxProbeBytesKey,
+      maintained: Seq[MaintainedReads.Summary] = Nil
   ) {
     def oversized: Seq[Lookup]      = lookups.filter(_.bytes > limit)
     def oversizedProbes: Seq[Probe] = probes.filter(_.bytes > probeLimit)
@@ -182,6 +184,7 @@ private[commands] object ClockWindow extends PredicateHelper {
           .put("max_probe_bytes", probeLimit)
           .put("oversized", probe.bytes > probeLimit)
       }
+      if (maintained.nonEmpty) MaintainedReads.report(maintained, node.putArray("maintained"))
       node
     }
 
@@ -386,6 +389,10 @@ private[commands] object ClockWindow extends PredicateHelper {
     val unhandled = mutable.ArrayBuffer.empty[String]
     // Each read that no window bounds but keys restrict, with its keys over the input's columns.
     val probes = mutable.ArrayBuffer.empty[(String, Seq[Expression])]
+    // The node of each of those reads, in the same order.
+    val probed = mutable.ArrayBuffer.empty[LogicalPlan]
+    // Each read of a lookup or a windowed view whole, with the node that reads it.
+    val whole = mutable.ArrayBuffer.empty[(String, LogicalPlan)]
     // The window of each read of an input, or None for a read that no window bounds.
     val reads = mutable.LinkedHashMap.empty[String, Vector[Option[Expression]]]
 
@@ -556,11 +563,17 @@ private[commands] object ClockWindow extends PredicateHelper {
           reads(input) = reads.getOrElse(input, Vector.empty) :+ window
           window match {
             case None =>
-              if (windowedView(input)) views += input
-              else
+              if (windowedView(input)) {
+                views += input
+                whole += input -> plan
+              } else
                 probe.flatMap(keysWithin(_, plan)) match {
-                  case Some(keys) => probes += input -> keys
-                  case None       => lookups += input
+                  case Some(keys) =>
+                    probes += input -> keys
+                    probed += plan
+                  case None =>
+                    lookups += input
+                    whole += input -> plan
                 }
               plan
             case Some(condition) =>
@@ -705,14 +718,16 @@ private[commands] object ClockWindow extends PredicateHelper {
 
   /** The proven windows of `analyzed`, which reads `sources`, or why it has none. Lookups and probes are measured now:
     * CREATE (`refuseOversized`) refuses one over the limit of a view with `properties`; a refresh admits it and
-    * records it as oversized.
+    * records it as oversized. With `maintain`, an input read whole only through supported aggregates is maintained as
+    * state instead of being a lookup or a windowed view.
     */
   def admit(
       spark: SparkSession,
       analyzed: LogicalPlan,
       sources: Seq[String],
       refuseOversized: Boolean = true,
-      properties: Map[String, String] = Map.empty
+      properties: Map[String, String] = Map.empty,
+      maintain: Boolean = false
   ): Either[Refusal, Admission] = {
     if (!clocked(analyzed)) return scala.util.Left(Refusal(Unsupported, "the query reads no clock"))
     if (sources.isEmpty) return scala.util.Left(Refusal(Unsupported, "the query reads no table to maintain"))
@@ -741,9 +756,18 @@ private[commands] object ClockWindow extends PredicateHelper {
       return scala.util.Left(
         Refusal(Unsupported, s"the query reads ${proof.unhandled.distinct.mkString(", ")}, not a Delta table")
       )
+    // An input read whole only through aggregates it keeps as state is neither a lookup nor a windowed view, and a probe
+    // read only through one is no probe.
+    val (maintained, summarized) =
+      if (maintain)
+        MaintainedReads.detect(plan, sourceOf, proof.whole.toSeq, proof.probes.map(_._1).zip(proof.probed).toSeq)
+      else (Nil, java.util.Collections.emptySet[LogicalPlan]())
+    val kept = maintained.map(_.input).toSet
     // A read of an input whole makes it a lookup, whatever keys its other reads use.
-    val whole = proof.lookups.distinct
-    val keyed = proof.probes.filterNot(p => whole.contains(p._1))
+    val whole = proof.lookups.distinct.filterNot(kept)
+    val keyed = proof.probes.zip(proof.probed).collect {
+      case (probe, leaf) if !whole.contains(probe._1) && !summarized.contains(leaf) => probe
+    }
     val read  = (whole ++ keyed.map(_._1)).distinct
     val sizes = read.map(input => input -> bytes(spark, input)).toMap
     read.find(sizes(_).isEmpty) match {
@@ -769,12 +793,13 @@ private[commands] object ClockWindow extends PredicateHelper {
       proof.bounds.distinct.toSeq,
       lookups.toSeq,
       limit,
-      proof.views.distinct.toSeq,
+      proof.views.distinct.filterNot(kept).toSeq,
       setting,
       proof.windows,
       probes.toSeq,
       keyedLimit,
-      keyedSetting
+      keyedSetting,
+      maintained
     )
     oversizedRefusal(admission).filter(_ => refuseOversized) match {
       case Some(refused) => scala.util.Left(refused)
@@ -830,9 +855,12 @@ private[commands] object ClockWindow extends PredicateHelper {
       freeze(spark, admission.plan, DateTimeUtils.instantToMicros(previous)).exists(_.fastEquals(frozen))
 
     def changes(input: ClockedCdf.Inputs): Option[ClockedCdf.Result] =
-      Some(
-        ClockedCdf.Update(Reason, () => write(input.spark, input.meta, input.pinned.initialRows(input.spark, frozen)))
-      )
+      Some(ClockedCdf.Update(Reason, () => write(input.spark, input.meta, rows(input))))
+
+    // Without the replay policy of each maintained input, the recompute reads that input whole, as without state.
+    private def rows(input: ClockedCdf.Inputs): DataFrame =
+      if (admission.maintained.isEmpty || input.policies.isEmpty) input.pinned.initialRows(input.spark, frozen)
+      else MaintainedReads.rows(input, frozen, admission.maintained)
   }
 
   def plan(
@@ -843,7 +871,14 @@ private[commands] object ClockWindow extends PredicateHelper {
       refuseOversized: Boolean,
       properties: Map[String, String] = Map.empty
   ): Option[ClockedCdf.Plan] =
-    admit(spark, analyzed, sources, refuseOversized, properties).toOption.flatMap { admission =>
+    admit(
+      spark,
+      analyzed,
+      sources,
+      refuseOversized,
+      properties,
+      maintain = FeatureGate.clockWindowMaintainedReadsEnabled(spark)
+    ).toOption.flatMap { admission =>
       freeze(spark, admission.plan, DateTimeUtils.instantToMicros(now)).map(Recompute(spark, admission, _))
     }
 
