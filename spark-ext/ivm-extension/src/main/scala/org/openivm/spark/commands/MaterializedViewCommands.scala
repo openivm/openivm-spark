@@ -5708,6 +5708,21 @@ case class CreateMaterializedViewCommand(
     val usesBackingDataTable =
       forceFull || isHavingViewIncremental || topKViewSuffix.nonEmpty || requiresPublicProjection ||
         requiresCasePreservingView || publicOutputs.nonEmpty
+    // The backing table stores each output under the name the initial load gives it. An output name the compiled
+    // program respelled without a mapping isn't there, so the view is refused before anything is written.
+    if (usesBackingDataTable)
+      analyzed.output.find(column => physicalOutput.count(_.name.equalsIgnoreCase(column.name)) != 1).foreach {
+        column =>
+          throw new AnalysisException(
+            "_LEGACY_ERROR_TEMP_2273",
+            Map(
+              "message" -> (s"openivm-spark: materialized view ${sqlIdent(name)} can't store its output column " +
+                s"`${publicOutputs.publicName(column.name)}` under that name: the compiled program spells output " +
+                "names as letters and digits joined by single underscores. Give the column an alias of that form, " +
+                "and list the columns of a `*` that covers it.")
+            )
+          )
+      }
     // REFRESH of a backed view runs this initial load (RestoredInitialLoadProperty), not the definition, and finds the
     // ordinal's unique prefix there only by the columns recorded above.
     if (usesBackingDataTable) {
