@@ -1593,6 +1593,16 @@ recomputes once for the range that crosses the switch, which an
 `INCREMENTAL STRICT` consumer refuses as it refuses any upstream overwrite, and
 afterwards applies the public diff between the range's two snapshots.
 
+**Output names.** The compiled program owns the `openivm_` prefix and spells
+every output name as letters and digits joined by single underscores, so it
+would store `_rn` as `rn`, `v__next` as `v_next` and `Order-Id` as `Order_Id`.
+A view whose output names take another form stores those columns under
+generated `ivm_alias_` names in its backing table, and its public view gives
+them back the names the definition wrote. That covers aliases, columns read as
+written and the columns of a single `*`, which CREATE writes out as the columns
+it reads. Where no such mapping is proven, as for a name that two stars cover,
+CREATE refuses the view before writing it and names the column to alias.
+
 ### CREATE OR REPLACE
 
 `CREATE OR REPLACE MATERIALIZED VIEW` declares the complete desired state of a
