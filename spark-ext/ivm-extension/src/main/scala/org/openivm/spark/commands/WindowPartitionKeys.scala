@@ -275,7 +275,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
   /** Whether the output column `name` holds a literal in every row, possibly a different one in each UNION branch,
     * such as a scope label. It can't split or move a window owner, so the refresh traces owners through the
-    * ordinal's next key instead (#405).
+    * ordinal's next key instead (#405). A join keeps a label from a side it doesn't NULL-extend.
     */
   private[commands] def labelColumn(plan: LogicalPlan, name: String): Boolean = {
     def literal(node: LogicalPlan, e: Expression): Boolean = e match {
@@ -293,6 +293,14 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             (term.references.isEmpty || functionOf(term, a.groupingExpressions)) && literal(a.child, term)
           case u: Union  => u.children.forall(c => literal(c, through(e, u.output, c.output)))
           case w: Window => e.references.subsetOf(w.child.outputSet) && literal(w.child, e)
+          case j: Join =>
+            val kept = j.joinType match {
+              case Inner | Cross => Seq(j.left, j.right)
+              case RightOuter    => Seq(j.right)
+              case FullOuter     => Nil
+              case _             => Seq(j.left)
+            }
+            kept.exists(side => e.references.subsetOf(side.outputSet) && literal(side, e))
           case _: Filter | _: SubqueryAlias | _: Sort | _: Distinct => literal(node.children.head, e)
           case _                                                    => false
         }
