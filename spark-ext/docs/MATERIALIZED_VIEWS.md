@@ -16,6 +16,12 @@ does not conflict. `EXPLAIN CREATE` and `SHOW REFRESH SQL` check the same
 rule. An explicit `REFRESH POLICY FULL` uses the defining query, but switching
 to a policy that needs the native plan requires distinct source names.
 
+A CDF refresh reads each source through a relation bound to the version it
+collected. A source the definition names without an alias keeps its own name
+as that relation's alias, so a column qualified by its table name, as in
+`FROM s WHERE s.k IN (SELECT k FROM a)`, resolves as it does in the defining
+query ([#409](https://github.com/openivm/openivm-spark/issues/409)).
+
 A projection refresh reads a collected CDF range only through a whole Delta
 table or an OpenIVM public projection of its backing columns. Replacing a
 source table with a filtered view over the same log is not equivalent, even
@@ -362,12 +368,18 @@ and the input changes pending for retry. An unsafe lookup preimage or an
 unsupported public comparison (such as a `MAP` in the unstaged result)
 stops the repair before either target write.
 
-Before choosing an intercept writer, Spark checks the SQL settings recorded
-at CREATE and matches the collected stages to the source snapshots, even
-when only the preserved input changed. A write between collection and
-capture requires a `REFRESH` retry. Probes, appends and replacements read
-the same snapshots, so later changes remain pending. Restore incompatible
-settings before retrying; recreate a view that lacks the settings record.
+In intercept mode, a `SIMPLE_PROJECTION` over a join collects its staged
+changes and records the version of each source that they reach, together,
+under the lock that orders intercepted writes. Every read of a source in the
+refresh, including a lookup, uses that version, so a write that commits after
+collection stays pending and the next refresh applies it once. If no staged
+change describes a source's version, or another application keeps staging
+changes while the refresh collects, the refresh fails before writing and asks
+for a `REFRESH` retry. Before choosing a writer for an outer join, Spark
+checks the SQL settings recorded at CREATE, even when only the preserved
+input changed. Probes, appends and replacements read the same snapshots.
+Restore incompatible settings before retrying; recreate a view that lacks the
+settings record.
 
 The default STRICT CDF repair checks the same SQL settings and committed
 cut, then follows both change images to the preserved keys and replaces
@@ -399,6 +411,20 @@ back on, is refused before a cursor or row changes, with `INCREMENTAL STRICT
 refuses a full refresh of <view>: unverified_input_history (...)` and
 `incremental_strict_rejected`. `ALTER MATERIALIZED VIEW ... SET REFRESH POLICY
 AUTO` lets the next refresh apply it; set `INCREMENTAL STRICT` again afterwards.
+
+A filter that tests a `DISTINCT` lookup a `LEFT JOIN` compares on more than one
+column, as in `LEFT JOIN (SELECT DISTINCT k, k2 FROM codes) c ON f.k = c.k AND
+f.k2 = c.k2 WHERE c.k IS NULL`, needs this keyed repair under every policy. Its
+compiled program applies the filter before it finds the rows a lookup change
+moves ([#392](https://github.com/openivm/openivm-spark/issues/392)). In CDF
+mode, `AUTO` and `INCREMENTAL` use the repair while the SQL settings recorded at
+CREATE still hold. In intercept mode, Spark finds the preserved keys from both
+signs of the staged lookup rows and replaces those keys' rows at the collected
+cut, staging the signed difference for downstream views. A refresh finds the
+filter in the stored definition, so a view created before this repair needs no
+`CREATE OR REPLACE`. When the repair can't prove a change, for example after a
+SQL setting recorded at CREATE changes, `AUTO` recomputes the view with reason
+`grouped_lookup_null_test` and `INCREMENTAL STRICT` refuses.
 
 For row-local `LEFT JOIN` projections, STRICT CDF uses Spark equality to
 find affected `FLOAT` and `DOUBLE` keys. Both signs of zero match, NaN
