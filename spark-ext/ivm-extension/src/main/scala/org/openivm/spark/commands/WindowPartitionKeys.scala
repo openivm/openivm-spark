@@ -2901,6 +2901,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               val l    = share(Union(viaOwn, viaLookup))
               val keys = Domain(pair.right, project(l, pair.left), pair.ordinary, sharedLookup = d.sharedBy(pair.left))
               d.restrict(j.copy(left = l, right = read(j.right, keys, old)))
+            } else if (left.isEmpty && refreshType == RefreshTypeCode.WindowPartition) {
+              // No domain term reads the preserved side alone, as when a lookup above keys on a value computed from
+              // both sides, and the join ranks rows. Read the whole join at the cut and restrict the complete tuple:
+              // each window inside then ranks all of its rows, in the order STRICT proved total, as the view did.
+              d.restrict(sharedSnapshot(j, old))
             } else {
               prove(left.nonEmpty, "Cannot restrict the preserved window input")
               val complete    = left.size == d.terms.size
