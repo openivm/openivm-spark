@@ -735,9 +735,18 @@ CREATE MATERIALIZED VIEW dim_owner
 The value is a JSON array of the view's output columns, in the format of
 `openivm.contract.notNullColumns`. CREATE checks the key on the rows it
 loads, and every refresh, under every policy, on the rows it is about to
-publish. Each check is one aggregate over the view's rows, and NULLs compare
-equal. When rows repeat the key, the statement fails with
-`MATERIALIZED_VIEW_UNIQUE_KEY_VIOLATED`, names the repeated value, and
+publish. NULLs compare equal. A refresh that starts from rows a check last
+proved unique counts only the keys of the rows it wrote: an earlier row can
+repeat a key only with one of those. Those are the rows of the version of the
+view's table that the check recorded, or of a later version that only
+maintenance such as `OPTIMIZE`, or a `RESTORE` back to those rows, follows. It
+reads the rows that hold those keys, which Delta's file statistics usually
+narrow to a few files, so its cost follows the change rather than the view.
+Any other refresh, such as the first one after CREATE, checks every row with
+one aggregate, as does one that rewrote more than a quarter of the table. The
+refresh profile records which it ran as the step `unique_key_check`, with
+`scope=written` or `scope=full`. When rows repeat the key, the statement fails
+with `MATERIALIZED_VIEW_UNIQUE_KEY_VIOLATED`, names the repeated value, and
 publishes nothing: CREATE creates nothing, and a refresh takes its own commits
 back out with a `RESTORE` of the version it started from. Those commits leave
 the view's rows as they were, so the views that read it keep refreshing
