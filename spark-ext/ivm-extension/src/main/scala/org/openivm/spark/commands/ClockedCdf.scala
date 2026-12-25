@@ -599,14 +599,19 @@ private[commands] object ClockedCdf {
         )
       } else
         collected.fold(
-          spark.read
-            .format("delta")
-            .option("ignoreMissingFiles", "false")
-            .option("ignoreCorruptFiles", "false")
-            .option("readChangeFeed", "true")
-            .option("startingVersion", batch.startVersionExclusive + 1L)
-            .option("endingVersion", source.version)
-            .load(source.dataPath)
+          // A log input is read from its Delta log (LogInputs).
+          LogInputs
+            .logOf(spark, source.dataPath)
+            .fold(
+              spark.read
+                .format("delta")
+                .option("ignoreMissingFiles", "false")
+                .option("ignoreCorruptFiles", "false")
+                .option("readChangeFeed", "true")
+                .option("startingVersion", batch.startVersionExclusive + 1L)
+                .option("endingVersion", source.version)
+                .load(source.dataPath)
+            )(log => LogInputs.changes(spark, log, batch.startVersionExclusive, source.version))
         ) { end =>
           require(
             end.version == source.version && end.metadata.id == source.tableId &&

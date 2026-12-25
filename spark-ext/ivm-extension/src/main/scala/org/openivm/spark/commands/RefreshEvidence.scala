@@ -20,6 +20,7 @@ import org.openivm.spark.common.{
   ChangeWatermark,
   DeltaSourcePolicy,
   DeltaTableVersion,
+  LogInputs,
   MvCatalog,
   MvMetadata,
   PublicOutputNames,
@@ -495,6 +496,8 @@ object RefreshEvidence extends Logging {
     node.put("settings_digest", sha256(FullSourceSnapshot.settings(spark)))
     // CREATE is the statement that consults the session's list of databases.
     if (operation == "create") DeltaInputs.putUnresolvedListedDatabases(spark, node)
+    // The sources this view reads from their Delta logs because they have no change data feed.
+    LogInputs.put(node, meta.properties)
     if (analyzed.isEmpty) {
       node.putNull("clock_dependent")
       node.putNull("nondeterministic")
