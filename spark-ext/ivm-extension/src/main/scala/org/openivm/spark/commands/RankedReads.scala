@@ -225,7 +225,7 @@ private[commands] object RankedReads extends Logging {
       dir: Path,
       fs: FileSystem,
       recorded: mutable.ArrayBuffer[MaintainedReads.Outcome]
-  ): Option[(MaintainedReads.Summary, LogicalPlan => LogicalPlan)] = {
+  ): Option[(MaintainedReads.Summary, MaintainedReads.Summary => LogicalPlan => LogicalPlan)] = {
     val spark = input.spark
     val read  = ids(ranked.leaf)
     for {
@@ -301,14 +301,28 @@ private[commands] object RankedReads extends Logging {
         .filter(g => g.version <= version && !kept(g.path))
         .foreach(g => MaintainedReads.delete(spark, fs, g.path))
       val replacement = aligned(state)
-      val splice: LogicalPlan => LogicalPlan = {
-        case w: Window =>
-          w.withNewChildren(Seq(w.child.transformUp {
-            case node if ids(node) == read && !node.children.exists(ids(_) == read) => replacement
-          }))
-        case other => other
+      // Each copy of the read takes the state under its own leaf's IDs, and another copy reads it again, so no two
+      // copies share the state's IDs.
+      def splice(copy: MaintainedReads.Summary): LogicalPlan => LogicalPlan = {
+        val leaf = copy.ranked.fold(ranked.leaf)(_.leaf)
+        val own  = ids(leaf)
+        val taken =
+          if (copy eq summary) replacement
+          else
+            current
+              .flatMap(path => MaintainedReads.read(spark, MaintainedReads.Generation(version, path)))
+              .flatMap(columns(leaf, _, fresh = false))
+              .getOrElse(throw new IllegalStateException(s"Cannot read the ranked state of ${summary.input} again"))
+        val spliced: LogicalPlan => LogicalPlan = {
+          case w: Window =>
+            w.withNewChildren(Seq(w.child.transformUp {
+              case node if ids(node) == own && !node.children.exists(ids(_) == own) => taken
+            }))
+          case other => other
+        }
+        spliced
       }
-      (summary, splice)
+      (summary, splice _)
     }
   }
 
