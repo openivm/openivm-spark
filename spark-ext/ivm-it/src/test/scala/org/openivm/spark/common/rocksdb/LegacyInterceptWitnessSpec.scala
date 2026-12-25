@@ -6,7 +6,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Paths}
 import java.util.concurrent.TimeUnit
 
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{AnalysisException, SparkSession}
 import org.openivm.spark.commands.{CommandConcurrencyInjection, SimulatedReplaceCrash}
 import org.openivm.spark.common.{
   ChangeFeedMode,
@@ -246,7 +246,9 @@ class LegacyInterceptWitnessSpec extends IvmParitySpecBase("legacy-intercept-wit
     val advanced = MvCatalog.lookup(spark, id).get
     advanced.lastVersion should be > original.dataVersion
     restoreWitness()
-    intercept[IllegalArgumentException](refreshMv(mv)).getMessage should include("Delta subscription")
+    intercept[AnalysisException](refreshMv(mv)).getMessage should include(
+      "MATERIALIZED_VIEW_SUBSCRIPTION_CHANGE_REFUSED"
+    )
     mvDataVersion(mv) shouldBe advanced.lastVersion
     MvCatalog.lookup(spark, id).get.changeWatermarks shouldBe advanced.changeWatermarks
   }
