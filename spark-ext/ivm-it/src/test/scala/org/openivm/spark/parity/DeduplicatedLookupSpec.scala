@@ -147,12 +147,14 @@ abstract class DeduplicatedLookupScenarios extends SemiAntiStrictScenarios("dedu
     }
   }
 
-  it("refuses an anti-join that compares a column its lookup computes in intercept mode only") {
+  it("recomputes an anti-join that compares a column its lookup computes, refusing it in intercept mode only") {
     val (a, b) = tables("dlk_computed")
     create("dlk_computed_lower", s"SELECT lower(k) AS lk, k2, w FROM $b")
     val views = Seq(
       "dlk_computed_exists" ->
         s"SELECT x.* FROM $a x WHERE NOT EXISTS (SELECT 1 FROM $b y WHERE lower(y.k) = x.k)",
+      "dlk_computed_cast" ->
+        s"SELECT x.* FROM $a x WHERE NOT EXISTS (SELECT 1 FROM $b y WHERE CAST(y.k2 AS STRING) = x.v)",
       "dlk_computed_join" ->
         (s"SELECT x.* FROM $a x LEFT JOIN (SELECT DISTINCT CAST(k2 AS STRING) AS k0 FROM $b) z ON x.v = z.k0 " +
           "WHERE z.k0 IS NULL")
@@ -167,14 +169,26 @@ abstract class DeduplicatedLookupScenarios extends SemiAntiStrictScenarios("dedu
       s"DELETE FROM $b WHERE k = 'B'",
       s"UPDATE $b SET k = 'C' WHERE k = 'x'",
       s"INSERT INTO $a VALUES ('f', 9, '2'), ('c', 4, 'w')",
-      s"DELETE FROM $b WHERE k2 = 9"
+      s"DELETE FROM $b WHERE k2 = 9",
+      // 'c' collides with 'C' under lower(), and 'C' shares its k2 with 'y'.
+      s"INSERT INTO $b VALUES ('c', 3, 6)",
+      s"DELETE FROM $b WHERE k = 'C'",
+      s"DELETE FROM $b WHERE lower(k) = 'c'"
     )
     viewed.foreach { case (view, query) => create(view, query) }
     if (modeLabel == "cdf") {
+      // INCREMENTAL STRICT stays incremental in CDF mode, and AUTO recomputes after the lookup changes.
+      val auto = views.map { case (view, query) => s"${view}_auto" -> query }
       views.foreach { case (view, query) => create(view, query) }
-      refreshed(views ++ viewed, changes, inputs = Seq("dlk_computed_lower"))
+      auto.foreach { case (view, query) => create(view, query, "AUTO") }
+      refreshed(
+        views ++ auto ++ viewed,
+        changes,
+        inputs = Seq("dlk_computed_lower"),
+        recomputes = (view, change) => auto.exists(_._1 == view) && change.contains(b)
+      )
     } else {
-      Seq("lower(k)", "CAST(k2 AS STRING)").zip(views).foreach { case (column, (view, query)) =>
+      Seq("lower(k)", "CAST(k2 AS STRING)", "CAST(k2 AS STRING)").zip(views).foreach { case (column, (view, query)) =>
         refused(s"${view}_strict", query, "computed_lookup_null_test", s"the distinct values of $column from `$b`")
         create(view, query, "AUTO")
       }
@@ -198,13 +212,18 @@ abstract class DeduplicatedLookupScenarios extends SemiAntiStrictScenarios("dedu
     val computed = (v: Long) =>
       s"SELECT x.* FROM $a x LEFT JOIN (SELECT DISTINCT CAST(k2 AS STRING) AS s0 FROM $b VERSION AS OF $v) s " +
         "ON x.v = s.s0 WHERE s.s0 IS NULL"
+    val excluded = (v: Long) =>
+      s"SELECT x.* FROM $a x WHERE NOT EXISTS (SELECT 1 FROM $b VERSION AS OF $v y WHERE CAST(y.k2 AS STRING) = x.v)"
     val counted = (v: Long) =>
       s"SELECT DISTINCT x.k FROM $a x JOIN (SELECT DISTINCT k2 AS s0 FROM $b VERSION AS OF $v) s ON x.k2 = s.s0"
-    val views = Seq(
+    val views = (if (modeLabel == "cdf")
+                   Seq(("dlk_pinned_excluded", "INCREMENTAL STRICT", "computed_lookup_null_test", excluded))
+                 else Nil) ++ Seq(
       ("dlk_pinned_count", "AUTO", "deduplicated_lookup_count", counted),
       ("dlk_pinned_grouped", "AUTO", "grouped_lookup_null_test", grouped),
-      ("dlk_pinned_grouped_strict", "INCREMENTAL STRICT", "grouped_lookup_null_test", grouped)
-    ) ++ (if (modeLabel == "cdf") Nil else Seq(("dlk_pinned_computed", "AUTO", "computed_lookup_null_test", computed)))
+      ("dlk_pinned_grouped_strict", "INCREMENTAL STRICT", "grouped_lookup_null_test", grouped),
+      ("dlk_pinned_computed", "AUTO", "computed_lookup_null_test", computed)
+    )
     val factsAt = (v: Long) =>
       s"SELECT DISTINCT x.k FROM $a VERSION AS OF $v x JOIN (SELECT DISTINCT k2 AS s0 FROM $b VERSION AS OF $b0) s " +
         "ON x.k2 = s.s0"
@@ -230,6 +249,39 @@ abstract class DeduplicatedLookupScenarios extends SemiAntiStrictScenarios("dedu
     val a1 = version(a)
     sql(s"ALTER MATERIALIZED VIEW dlk_pinned_facts ADVANCE SOURCE VERSIONS ($a = $a1, $b = $b0)")
     assertMvCorrect("dlk_pinned_facts", factsAt(a1))
+  }
+
+  it("keeps anti-joins on a computed lookup key exact as rows sharing a key come and go") {
+    sql("CREATE TABLE dlk_dup_f (k STRING, s STRING) USING DELTA")
+    sql("CREATE TABLE dlk_dup_c (k STRING, n INT) USING DELTA")
+    sql("INSERT INTO dlk_dup_f VALUES ('a', '1'), ('b', '2'), ('c', '3'), ('d', '4')")
+    sql("INSERT INTO dlk_dup_c VALUES ('A', 1), ('b', 2), ('x', 2)")
+    val views = Seq(
+      "dlk_dup_lower" ->
+        "SELECT x.* FROM dlk_dup_f x WHERE NOT EXISTS (SELECT 1 FROM dlk_dup_c y WHERE lower(y.k) = x.k)",
+      "dlk_dup_cast" ->
+        "SELECT x.* FROM dlk_dup_f x WHERE NOT EXISTS (SELECT 1 FROM dlk_dup_c y WHERE CAST(y.n AS STRING) = x.s)"
+    )
+    // INCREMENTAL STRICT refuses these in intercept mode; in CDF mode it refreshes them beside AUTO.
+    val twins = views.flatMap { case (view, query) =>
+      Seq((s"${view}_auto", query, "AUTO")) ++
+        (if (modeLabel == "cdf") Seq((s"${view}_strict", query, "INCREMENTAL STRICT")) else Nil)
+    }
+    twins.foreach { case (view, query, policy) => create(view, query, policy) }
+    refreshed(
+      twins.map { case (view, query, _) => view -> query },
+      Seq(
+        "INSERT INTO dlk_dup_c VALUES ('C', 4)",
+        "INSERT INTO dlk_dup_c VALUES ('c', 4)",
+        "DELETE FROM dlk_dup_c WHERE k = 'C'",
+        "DELETE FROM dlk_dup_c WHERE k = 'c'",
+        "UPDATE dlk_dup_c SET k = 'D' WHERE k = 'x'",
+        "INSERT INTO dlk_dup_f VALUES ('e', '6'), ('a', '7')",
+        "INSERT INTO dlk_dup_c VALUES ('a', 2)",
+        "DELETE FROM dlk_dup_c WHERE lower(k) = 'a'"
+      ),
+      recomputes = (view, change) => view.endsWith("_auto") && change.contains("dlk_dup_c")
+    )
   }
 }
 

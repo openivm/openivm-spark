@@ -12835,7 +12835,12 @@ case class RefreshMaterializedViewCommand(
       // returned, so recompute it when a lookup changed.
       val unmaintainedLookups =
         if (!meta.queryHasJoin) Nil
-        else Try(DeduplicatedLookups.unmaintained(scopeQuery, meta.refreshType, propagation)).getOrElse(Nil)
+        else
+          Try(DeduplicatedLookups.unmaintained(scopeQuery, meta.refreshType))
+            .getOrElse(Nil)
+            // INCREMENTAL STRICT refreshes an anti-join on a computed column exactly from a committed CDF cut, which
+            // ADVANCE SOURCE VERSIONS doesn't take.
+            .filterNot(lookup => lookup.computed.nonEmpty && requireCommittedCut)
       if (unmaintainedLookups.nonEmpty) {
         val read = DeduplicatedLookups.sources(spark, unmaintainedLookups, meta.sourceTables)
         if (changeBatches.exists(batch => read(batch.baseTable) || !meta.sourceTables.contains(batch.baseTable)))
