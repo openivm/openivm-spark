@@ -122,6 +122,14 @@ class DeclaredUniqueKeyCdfSpec extends IvmParitySpecBase("declared-unique-key") 
     sql("DELETE FROM duk_b_seed WHERE team = 'gray'")
     create("duk_b_owner", owners("duk_b"), Some("""["alias"]"""))
     assertMvCorrect("duk_b_owner", owners("duk_b"))
+    // A run that stops declaring the key restates the view without it, which removes the key in place (#449).
+    val id = tableId("duk_b_owner")
+    create("IF NOT EXISTS duk_b_owner", owners("duk_b"))
+    tableId("duk_b_owner") shouldBe id
+    contract("duk_b_owner").take(2) shouldBe Seq(None, None)
+    sql("INSERT INTO duk_b_seed VALUES ('bob', 'gray')")
+    refresh("duk_b_owner")
+    assertMvCorrect("duk_b_owner", owners("duk_b"))
   }
 
   it("fails a refresh whose rows would repeat the key, publishing nothing, until its rows are unique again") {
@@ -320,6 +328,9 @@ class DeclaredUniqueKeyCdfSpec extends IvmParitySpecBase("declared-unique-key") 
       refused.getMessage should include("DROP MATERIALIZED VIEW and CREATE it again")
       contract("duk_i_dim") shouldBe before
     }
+    // So is a run that restates it without the key (#449).
+    intercept[AnalysisException](create("IF NOT EXISTS duk_i_dim", dim)).getMessage should include(ReliedOn)
+    contract("duk_i_dim") shouldBe before
     create("duk_i_dim", dim, Some("""["image"]"""), verb = "CREATE OR REPLACE")
     create("IF NOT EXISTS duk_i_dim", dim, Some("""["image"]"""))
     contract("duk_i_dim") shouldBe before
