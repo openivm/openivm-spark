@@ -1008,7 +1008,16 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             w,
             Option(required.get(w)).getOrElse(AttributeSet.empty) ++ observed.getOrElse(w.child.outputSet)
           )
-        case j: Join if groupedRange(j)                                                                   => ()
+        case j: Join if groupedRange(j) => ()
+        // A LEFT JOIN on no equality between its sides, such as a prefix match. The trace replays each side's changed
+        // rows, by the columns the condition reads, against the other side whole, so neither side may rank rows.
+        case j @ Join(l, r, LeftOuter, Some(on), _)
+            if refreshType == RefreshTypeCode.WindowPartition && !anchored(j) && !j.exists(_.isInstanceOf[Window]) &&
+              Seq(l, r).forall { side =>
+                val compared = side.output.filter(on.references.contains)
+                compared.nonEmpty && compared.forall(a => CdfNetChangeGrouping.lossless(a.dataType))
+              } =>
+          ()
         case j @ Join(_, _, Inner | LeftOuter | FullOuter | LeftAnti | LeftSemi | _: ExistenceJoin, _, _) => link(j)
         case _ => throw new Unproven(s"Unsupported window input: ${node.nodeName}")
       }
@@ -1077,6 +1086,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       }
 
     private def link(j: Join): Link = joinLink(j, probeType)
+
+    // Whether a join holds an equality between its sides that the trace can probe, as `link` requires.
+    private def anchored(j: Join): Boolean =
+      UnionRepairKeys.equalities(j, j.right, probeType).exists { case (a, _, _) =>
+        a.references.nonEmpty && a.references.subsetOf(j.left.outputSet)
+      }
 
     private def probe(
         terms: Terms,
@@ -1344,6 +1359,36 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         }
       }
       union(pairs(onLeft = true), pairs(onLeft = false))
+    }
+
+    // A LEFT JOIN on no equality between its sides keeps each left row with every right row its condition admits, or
+    // with NULLs. A changed left row reaches the owners of its own joined rows. A changed right row reaches those of the
+    // left rows it matches in either image, which can also gain or lose the row that null-extends them. Replay each
+    // side's changed rows, by the columns the condition reads, against the other side whole.
+    private def unanchoredLookup(j: Join, terms: Terms): Option[LogicalPlan] = {
+      val on                          = j.condition.get
+      def compared(side: LogicalPlan) = side.output.filter(on.references.contains)
+      val fromLeft = affected(j.left, compared(j.left)).map { keys =>
+        val domain = Domain(compared(j.left), share(keys))
+        Union(Seq(true, false).map { old =>
+          project(j.copy(left = replay(j.left, domain, old), right = sharedSnapshot(j.right, old)), terms)
+        })
+      }
+      val fromRight = affected(j.right, compared(j.right)).map { keys =>
+        val domain = Domain(compared(j.right), share(keys))
+        val nulls = j.right.output.map(a =>
+          Alias(Literal.create(null, a.dataType), a.name)(exprId = a.exprId, qualifier = a.qualifier)
+        )
+        val ownLeft = terms.forall(_.references.subsetOf(j.left.outputSet))
+        Union(Seq(true, false).flatMap { old =>
+          val whole    = sharedSnapshot(j.left, old)
+          val changed  = replay(j.right, domain, old)
+          val extended = Project(j.left.output ++ nulls, Join(whole, changed, LeftSemi, Some(on), JoinHint.NONE))
+          val matched  = Join(whole, changed, Inner, Some(on), JoinHint.NONE)
+          project(extended, terms) +: (if (ownLeft) Nil else Seq(project(matched, terms)))
+        })
+      }
+      union(fromLeft, fromRight)
     }
 
     // A replay supplies keys, not rows for publication. A different winner
@@ -2274,6 +2319,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               project(Join(sharedSnapshot(j.left, old = false), delta, LeftSemi, predicate, JoinHint.NONE), terms)
             }
             union(affected(j.left, terms), matched)
+          case j @ Join(_, _, LeftOuter, Some(_), _) if !anchored(j) => unanchoredLookup(j, terms)
           case j: Join if terms.forall(_.references.subsetOf(j.left.outputSet)) =>
             fanIn(j, terms).orElse {
               val pair = link(j)
@@ -2760,6 +2806,14 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           case j: Join if j.joinType == FullOuter =>
             val (left, right) = fullKeys(j, d.terms)
             j.copy(left = read(j.left, d.copy(terms = left), old), right = read(j.right, d.copy(terms = right), old))
+          // Read the left rows the domain selects, or all of them, and join each with the whole right side.
+          case j @ Join(l, r, LeftOuter, Some(_), _) if !anchored(j) =>
+            val own                       = d.terms.indices.filter(i => d.terms(i).references.subsetOf(l.outputSet))
+            val keyed                     = own.exists(i => d.terms(i).references.nonEmpty)
+            def joined(left: LogicalPlan) = j.copy(left = left, right = sharedSnapshot(r, old))
+            if (keyed && own.size == d.terms.size) joined(read(l, d, old))
+            else if (keyed) d.restrict(joined(read(l, d.subset(own), old)))
+            else d.restrict(joined(sharedSnapshot(l, old)))
           case j: Join if groupedRange(j) =>
             prove(
               d.terms.forall(_.references.subsetOf(j.left.outputSet)) && sourceRows(j.left, d.terms),
