@@ -95,6 +95,46 @@ class DeltaInputPlanSpec extends IvmParitySpecBase("delta-scope") with CdfMode {
     }
   }
 
+  it("approves and refreshes a view without input options in a non-current catalog under the target it claims") {
+    Seq("rocksdb", "delta").foreach { backend =>
+      val saved = spark.conf.getOption(FeatureGate.CatalogBackendKey)
+      spark.conf.set(FeatureGate.CatalogBackendKey, backend)
+      try {
+        val table  = s"dip_plain_$backend"
+        val target = s"`dip_catalog`.`default`.`$table`"
+        val owner  = s"`default`.`$table`"
+        val raw    = s"dip_plain_${backend}_src"
+        sql(s"CREATE TABLE $raw (region STRING, id INT) USING DELTA")
+        sql(s"INSERT INTO $raw VALUES ('east', 1)")
+        val create = s"CREATE MATERIALIZED VIEW IF NOT EXISTS $target TBLPROPERTIES " +
+          s"('${MaterializedViewLifecycle.QueryHashKey}'='$hash') REFRESH POLICY INCREMENTAL STRICT AS " +
+          s"SELECT region, id FROM $raw"
+        val refresh = s"REFRESH MATERIALIZED VIEW $target EXPECT QUERY HASH '$hash' IF EXISTS"
+        inspect(create).get("target").asText() shouldBe target
+        authorized(create)(spark.sql(create).collect())
+        MvCatalog
+          .lookupReadOnly(spark, spark.sessionState.sqlParser.parseTableIdentifier(owner))
+          .get
+          .properties
+          .contains(DeltaSourcePolicy.Property) shouldBe false
+        // Each run restates CREATE before its refresh.
+        authorized(create)(spark.sql(create).collect())
+        sql(s"INSERT INTO $raw VALUES ('west', 2)")
+        val plan   = inspect(refresh)
+        val ticket = bind(refresh, plan)
+        val receipt =
+          try spark.sql(refresh).head()
+          finally DeltaInputPlan.release(spark, ticket)
+        receipt.getString(5) shouldBe "incremental_executed"
+        plan.get("target").asText() shouldBe target
+        plan.get("owner").asText() shouldBe s"default.$table"
+        assertMvCorrect(owner, s"SELECT region, id FROM $raw")
+        spark.catalog.currentCatalog() shouldBe "spark_catalog"
+      } finally
+        saved.fold(spark.conf.unset(FeatureGate.CatalogBackendKey))(spark.conf.set(FeatureGate.CatalogBackendKey, _))
+    }
+  }
+
   it("rejects a time-travel scan hidden by nested stored views before approving or publishing a subscription") {
     val src    = "dip_frozen_src"
     val inner  = "dip_frozen_inner"

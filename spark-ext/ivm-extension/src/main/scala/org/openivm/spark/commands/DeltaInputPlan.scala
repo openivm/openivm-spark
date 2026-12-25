@@ -395,7 +395,10 @@ object DeltaInputPlan {
       }
     case c: RefreshMaterializedViewCommand =>
       LakehouseRoots.bind(spark, c.name, "Materialized view")
-      MvCatalog.lookupReadOnly(spark, c.name).flatMap { meta =>
+      // The refresh claims its approval under the name it publishes the view with, which keeps the catalog the
+      // statement names, while the catalog row of a view without input options keeps only its db.table (#475).
+      val published = MvCatalog.publishedName(spark, c.name)
+      MvCatalog.lookupReadOnly(spark, published).flatMap { meta =>
         lazy val query = spark.sql(meta.querySql).queryExecution.analyzed
         if (meta.properties.contains(DeltaSourcePolicy.Property)) {
           val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(query)
@@ -408,7 +411,8 @@ object DeltaInputPlan {
             meta.querySql,
             query,
             c.policyChange.getOrElse(meta.refreshPolicy),
-            Some(meta.properties)
+            Some(meta.properties),
+            Some(published)
           )
         else None
       }
@@ -602,7 +606,8 @@ object DeltaInputPlan {
     * take no relation-local options: every Delta input it reads, as the session reads it, with no change commits
     * skipped (#429). None when it reads no Delta input. A view whose reads no scope describes is refused, naming each
     * input, why and what to do: one kept by write interception or by REFRESH POLICY FULL, one read at a pinned
-    * version, through a view whose definition cannot be replayed, or by a path no table name resolves to.
+    * version, through a view whose definition cannot be replayed, or by a path no table name resolves to. Its target
+    * is the one `claimed` names, the name a statement claims its approval under, else `name`; its owner is `name`.
     */
   private[commands] def plain(
       spark: SparkSession,
@@ -610,7 +615,8 @@ object DeltaInputPlan {
       sql: String,
       query: LogicalPlan,
       policy: RefreshPolicy,
-      registered: Option[Map[String, String]]
+      registered: Option[Map[String, String]],
+      claimed: Option[TableIdentifier] = None
   ): Option[Scope] = {
     val scans = deltaScans(query)
     if (scans.isEmpty) return None
@@ -669,7 +675,7 @@ object DeltaInputPlan {
       scope(
         spark,
         "mv",
-        mvKey(spark, name),
+        mvKey(spark, claimed.getOrElse(name)),
         MvCommandHelper.metaName(name),
         None,
         targetId,
