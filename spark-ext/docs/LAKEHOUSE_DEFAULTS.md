@@ -63,12 +63,32 @@ archive, telemetry and work-area defaults then follow that lakehouse for the
 rest of the application.
 
 A later CREATE, REFRESH, ALTER, DROP, EXPLAIN or `SHOW REFRESH SQL` of a view,
-or a streaming-table command, for an object in another lakehouse fails before
-it changes anything. Its state would land in a tree that the object's own
-lakehouse never restores. Maintain it from another Spark application, one per
-lakehouse, or set `spark.openivm.stateSync.uri` to a location outside every
-lakehouse to keep one state location for several lakehouses. Reading inputs from
-other lakehouses is unaffected.
+or a streaming-table command, for an object in another lakehouse fails with
+`LakehouseHomeConflictException` before it changes anything. Its state would
+land in a tree that the object's own lakehouse never restores. Maintain it from
+another Spark application, one per lakehouse, or set
+`spark.openivm.stateSync.uri` to a location outside every lakehouse to keep one
+state location for several lakehouses. Reading inputs from other lakehouses is
+unaffected.
+
+Off OneLake, the views of a database outside every lakehouse keep their state
+only on the driver. The first view or streaming table decides that for the
+whole application too, so its state stays in one place:
+
+- After a first object outside every lakehouse, the application keeps its state
+  only on its driver. A command for an object in a lakehouse fails before it
+  changes anything, because binding the lakehouse then would publish the
+  driver's state to it and restore the lakehouse's own state over that.
+- After a first object in a lakehouse, a command for an object outside every
+  lakehouse fails before it changes anything. Its state would land in the
+  lakehouse, and an application that starts with that object never restores
+  it.
+
+Both fail with `LakehouseHomeConflictException`, which names the application's
+first view or streaming table. Maintain the views of a lakehouse from an
+application whose first view or streaming table is in that lakehouse, and views
+outside every lakehouse from another application, or set
+`spark.openivm.stateSync.uri` to keep one state location for both.
 
 One application at a time may maintain views in a home lakehouse. Two
 applications that share a home lakehouse, or the same
@@ -119,9 +139,12 @@ application restores the state its home lakehouse published only when its first
 view or streaming-table command binds that home, so before then these commands
 would show only the driver's own state. When the current database is in a
 lakehouse that has published state, they fail with `OPENIVM_STATE_NOT_RESTORED`
-instead of returning that partial answer: run them after the application's
-first view or streaming-table command, or set `spark.openivm.stateSync.uri` when
-the application starts. They never bind the home themselves, because the
+instead of returning that partial answer: run them after a command on a view or
+streaming table in that lakehouse, or set `spark.openivm.stateSync.uri` when the
+application starts. An application whose first view or streaming table is
+outside every lakehouse never restores a lakehouse's state, so there they fail
+the same way: run them from an application whose first view or streaming table
+is in that lakehouse. They never bind the home themselves, because the
 application's first view may be in another lakehouse.
 
 ## Runtime and startup settings
