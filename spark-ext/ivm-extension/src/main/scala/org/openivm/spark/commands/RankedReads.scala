@@ -28,13 +28,15 @@ import scala.util.control.NonFatal
   *
   * The view keeps `rn = 1` of `ROW_NUMBER() OVER (PARTITION BY keys ORDER BY terms)` over the read, which reaches the
   * window through projections, filters and inner joins. Each of their conditions reads the input's columns either
-  * alone and without the clock, so the state applies it first, or only through the window's keys and at most one more
-  * column, the slice, such as a month compared with the clock or a key matched to another side. So every row of a
-  * partition meets the same rows of the other sides, and the rows of a partition that reach the window are whole slices
-  * of it. The ranking's terms over the input's columns alone decide which of its rows comes first, because the other
-  * terms compare rows a whole partition shares; a term that mixes both refuses the read. The first row of a partition
-  * is then the first of its slices' first rows, so the state holds the first row of each partition and slice, and the
-  * view reads it in place of the input.
+  * alone and without the clock, so the state applies it first, or only through columns that are themselves partition
+  * keys and at most one more column, the slice, such as a month compared with the clock or a key matched to another
+  * side. A key computed from a column, such as `LOWER(node_key)`, puts rows whose column differs in one partition, so a
+  * condition on that column makes it the slice. So the rows of one partition and slice meet the same rows of the other
+  * sides, and the rows of a partition that reach the window are whole slices of it. Against any one row of the other
+  * sides, the ranking's terms over the input's columns alone decide which row of a slice comes first, because the
+  * other terms are equal for all of them; a term that mixes both refuses the read. The first row of a partition is then
+  * the first of its slices' first rows, so the state holds the first row of each partition and slice, and the view
+  * reads it in place of the input.
   *
   * A refresh merges the rows the input's accepted changes added into the state. A change that removed a row which
   * passes the state's conditions recomputes the slices it touched from the input, or the whole state without a slice.
@@ -158,7 +160,8 @@ private[commands] object RankedReads extends Logging {
     val terms = window.orderSpec.map(term)
     val (filters, linked) =
       found.conditions.map(resolve).filterNot(shared).partition(alone)
-    val keyed = AttributeSet(keys.flatMap(_.references))
+    // Only a key that is a column gives every row of a partition one value of it.
+    val keyed = AttributeSet(keys.collect { case a: Attribute => a })
     val extra = AttributeSet(linked.flatMap(_.references)).filter(a => own.contains(a) && !keyed.contains(a))
     if (
       !keys.forall(alone) || terms.exists(_.isEmpty) || terms.forall(_.get.isEmpty) || extra.size > 1 ||

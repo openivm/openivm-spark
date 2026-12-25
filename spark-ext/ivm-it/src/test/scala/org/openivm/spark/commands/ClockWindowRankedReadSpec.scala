@@ -201,6 +201,48 @@ class ClockWindowRankedReadSpec extends IvmParitySpecBase("clock-window-ranked-r
     refreshed(view, q, at(4, 1)) shouldBe "updated"
   }
 
+  it("keeps apart the rows a lowered partition key shares but a join on the column tells apart") {
+    statuses("cwrr_case")
+    // N1 shares n1's partition and holds its latest statuses, but has no heartbeat.
+    sql("""INSERT INTO cwrr_case_events VALUES
+          |('N1', 'up', TIMESTAMP '2026-03-09 23:00:00', '202603'),
+          |('N1', 'down', TIMESTAMP '2026-02-27 23:00:00', '202602')""".stripMargin)
+    val view = "cwrr_case_v"
+    val q =
+      """WITH params AS (
+        |  SELECT TRUNC(ADD_MONTHS(current_date(), -1), 'MM') AS source_start_date
+        |), tracked AS (
+        |  SELECT DISTINCT node_key FROM cwrr_case_beats
+        |  WHERE beat_ts >= CAST(DATE_SUB(current_date(), 60) AS TIMESTAMP)
+        |), in_window AS (
+        |  SELECT e.node_key, e.status, e.ingest_ts FROM cwrr_case_events e CROSS JOIN params p
+        |  WHERE e.event_month >= DATE_FORMAT(p.source_start_date, 'yyyyMM')
+        |), latest AS (
+        |  SELECT node_key, status, ingest_ts FROM (
+        |    SELECT e.node_key, e.status, e.ingest_ts,
+        |           ROW_NUMBER() OVER (PARTITION BY LOWER(e.node_key) ORDER BY e.ingest_ts DESC, STRUCT(*)) AS rn
+        |    FROM cwrr_case_events e INNER JOIN tracked t ON e.node_key = t.node_key
+        |  ) s WHERE rn = 1
+        |)
+        |SELECT node_key, status, ingest_ts, 'latest' AS part FROM latest
+        |UNION ALL
+        |SELECT node_key, status, ingest_ts, 'window' AS part FROM in_window""".stripMargin
+    create(view, q)
+    MvCatalog
+      .lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view))
+      .get
+      .refreshTypeName shouldBe RefreshTypeCode.ClockWindowRecomputeName
+    assertMvCorrect(view, frozen(q, T0))
+    val first = refresh(view, at(1, 1))
+    assertMvCorrect(view, frozen(q, at(1, 1)))
+    val kept = first.path("clock_window").path("maintained").get(0)
+    kept.path("shape").asText() shouldBe "ranked"
+    kept.path("slice").asText() shouldBe "node_key"
+    ranked(first) shouldBe "rebuilt:no_state"
+    sql("DELETE FROM cwrr_case_events WHERE node_key = 'N1'")
+    refreshed(view, q, at(1, 2)) shouldBe "updated 1"
+  }
+
   it("reads the history whole when the ranking mixes its columns with another input's") {
     statuses("cwrr_mixed")
     val mixed   = query("cwrr_mixed", "CONCAT(e.status, t.node_key) DESC, e.ingest_ts DESC, STRUCT(*)")
