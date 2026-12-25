@@ -166,7 +166,7 @@ class AdaptiveFileSizeCdfSpec extends IvmParitySpecBase("adaptive-file-size") wi
     create(mv, "SELECT id FROM afs_foreign_src")
     val before = meta(mv)
     val log    = target(mv)
-    val failure = intercept[IllegalArgumentException] {
+    val failure = intercept[DeltaInputRefresh.UnprovenTarget] {
       CommandConcurrencyInjection.withAfterRefreshCollect {
         compact(log, auto = true)
         spark.newSession().sql(s"INSERT INTO delta.`${before.location}` VALUES (9)").collect()
@@ -190,7 +190,7 @@ class AdaptiveFileSizeCdfSpec extends IvmParitySpecBase("adaptive-file-size") wi
       }
       val before = meta(mv)
       val end    = compact(target(mv), auto = true, Map("test.other" -> "changed"), repeat)
-      intercept[IllegalArgumentException](guarded(mv)).getMessage should include("Unproven target maintenance")
+      intercept[DeltaInputRefresh.UnprovenTarget](guarded(mv)).getMessage should include("Unproven target maintenance")
       val log = target(mv)
       intercept[IllegalArgumentException] {
         CdfCreateSnapshots.verifyChanges(
