@@ -14,7 +14,8 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, StandardOpenOption}
 import java.util.UUID
 
-/** A whole-table replacement of a relation-local input resets it, as an overwrite or TRUNCATE does, and its downstream
+/** With the replacement difference off (see [[DeltaInputReplacementDiffCdfSpec]] for the default), a whole-table
+  * replacement of a relation-local input resets it, as an overwrite or TRUNCATE does, and its downstream
   * views stay incremental: REPLACE TABLE and CREATE OR REPLACE TABLE [AS SELECT], with new metadata and table ID as OSS
   * Delta writes them or without metadata as Fabric's Delta does, and a Data Factory copy that commits `ReplaceTable`
   * with a new table ID and no rows, then `Update` with the rows, without commit timestamps. Rewrites with deletion
@@ -23,8 +24,9 @@ import java.util.UUID
   */
 class DeltaInputResetCdfSpec extends IvmParitySpecBase("delta-input-reset") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
-    FeatureGate.ProfileRefreshKey        -> "true",
-    FeatureGate.StateSyncAsyncEnabledKey -> "false"
+    FeatureGate.ProfileRefreshKey         -> "true",
+    FeatureGate.StateSyncAsyncEnabledKey  -> "false",
+    FeatureGate.ReplacementDiffEnabledKey -> "false"
   )
 
   private val hash        = "6b0f3c2a9d8e47f1a5c4b3d2e1f0a9b8"
