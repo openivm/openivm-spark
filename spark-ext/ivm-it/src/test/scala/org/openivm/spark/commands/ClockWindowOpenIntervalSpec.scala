@@ -58,6 +58,15 @@ class ClockWindowOpenIntervalSpec extends IvmParitySpecBase("clock-window-open-i
   private def lookups(window: JsonNode): Seq[String] =
     window.path("lookups").elements().asScala.map(_.path("input").asText().split('.').last).toVector
 
+  private def reads(window: JsonNode, field: String, table: String): Seq[JsonNode] =
+    window.path(field).elements().asScala.filter(_.path("input").asText().split('.').last == table).toVector
+
+  /** Checks that no window bounds `table`, so each refresh reads it whole, as a lookup, or keeps it as state. */
+  private def unbounded(window: JsonNode, table: String): Unit = {
+    reads(window, "bounds", table) shouldBe empty
+    (reads(window, "lookups", table) ++ reads(window, "maintained", table)) should not be empty
+  }
+
   // Server s1 changed state on 2026-03-05, s2 on 2026-03-08, s3 ended long ago, and s4 starts in the future.
   private def history(table: String): Unit = {
     sql(s"CREATE TABLE $table (server_id STRING, status STRING, valid_from TIMESTAMP, valid_to TIMESTAMP) USING DELTA")
@@ -140,7 +149,7 @@ class ClockWindowOpenIntervalSpec extends IvmParitySpecBase("clock-window-open-i
         |FROM cwoi_outer_servers s LEFT JOIN cwoi_outer h ON s.server_id = h.server_id
         |WHERE h.valid_to IS NULL OR h.valid_to >= CAST(DATE_SUB(current_date(), 7) AS TIMESTAMP)""".stripMargin
     create("cwoi_outer_v", query, wide)
-    lookups(refreshed("cwoi_outer_v", query, at(3))) should contain("cwoi_outer")
+    unbounded(refreshed("cwoi_outer_v", query, at(3)), "cwoi_outer")
     refreshed("cwoi_outer_v", query, at(12))
   }
 
@@ -155,7 +164,7 @@ class ClockWindowOpenIntervalSpec extends IvmParitySpecBase("clock-window-open-i
         |  FROM cwoi_ordered
         |) WHERE valid_to IS NULL OR valid_to >= CAST(DATE_SUB(current_date(), 7) AS TIMESTAMP)""".stripMargin
     create("cwoi_ordered_v", query, wide)
-    lookups(refreshed("cwoi_ordered_v", query, at(3))) should contain("cwoi_ordered")
+    unbounded(refreshed("cwoi_ordered_v", query, at(3)), "cwoi_ordered")
     refreshed("cwoi_ordered_v", query, at(12))
   }
 }
