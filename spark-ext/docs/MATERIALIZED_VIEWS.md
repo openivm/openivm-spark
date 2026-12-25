@@ -286,7 +286,11 @@ each report date ([#406](https://github.com/openivm/openivm-spark/issues/406)),
 is a filter over the cross join of its sides. Spark replays each side's changed
 rows, in both images, against every row of the other side, and keeps only the
 pairs the filter admits. The other side can't contain a window, so a cross
-join of two ranked subqueries is refused.
+join of two ranked subqueries is refused. A `LEFT JOIN` whose condition has no
+equality between its sides, such as `STARTSWITH(s.path, d.location)`, is traced
+the same way: a changed row on either side reaches the rows its condition pairs
+it with, and the left rows that gain or lose their last match. Neither side of
+such a join can contain a window.
 
 An unprovable scope fails before the target or its consumption cursors change.
 If a snapshot-pinned lookup precludes keyed repair, the rejection does not
