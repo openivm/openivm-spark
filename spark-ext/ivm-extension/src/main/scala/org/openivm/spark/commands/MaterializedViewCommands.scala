@@ -10980,6 +10980,19 @@ case class RefreshMaterializedViewCommand(
               emitEnd("refresh_failed", meta.refreshTypeName, changeBatches.size)
               throw refusal
             }
+        // A clock-window recompute stops as typed before it scans a probe that has outgrown its limit, before the
+        // journal or any write below. An analysis that fails here fails again, as before, in the recompute.
+        val clockWindowLimits =
+          if (meta.refreshType != RefreshTypeCode.ClockWindowRecompute) None
+          else if (!clocked) Try(clockWindowAdmission).toOption.flatten
+          else
+            Try(clockedProgram).toOption.flatten.map(_.plan).collect { case window: ClockWindow.Recompute =>
+              window.admission
+            }
+        clockWindowLimits.flatMap(ClockWindow.probeRefusal(name, _)).foreach { refusal =>
+          emitEnd("refresh_failed", meta.refreshTypeName, changeBatches.size)
+          throw refusal
+        }
         var stmtCounter     = 0
         var journalPath     = Option.empty[String]
         var rangeRebaseline = Option.empty[RangeAggregateState.Prepared]

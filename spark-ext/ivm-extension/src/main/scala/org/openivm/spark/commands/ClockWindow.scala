@@ -2,10 +2,10 @@ package org.openivm.spark.commands
 
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import com.fasterxml.jackson.databind.node.ObjectNode
-import org.apache.spark.sql.{functions, DataFrame, SparkSession}
+import org.apache.spark.sql.{functions, AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.optimizer.InlineCTE
+import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, ReplaceDistinctWithAggregate}
 import org.apache.spark.sql.catalyst.plans.{
   Cross,
   ExistenceJoin,
@@ -52,10 +52,11 @@ import scala.util.Try
   * An input that no window bounds is a lookup, read whole at each refresh. CREATE refuses one larger than the view's
   * [[LookupLimitProperty]] or else [[FeatureGate.ClockWindowMaxLookupBytesKey]]; a refresh always runs and records a
   * lookup that outgrew it. A lookup whose rows reach the result only by matching keys is a probe: it is equi-joined to
-  * a side that reads no input whole, as an inner join, the optional side of an outer join or a semi or anti join, or a
-  * filter keeps only constant keys of it. Its keys pass through projections, filters, UNION ALL branches, and GROUP
-  * BY, window partition and deduplication keys. A refresh still scans a probe, so its limit is its own:
-  * [[ProbeLimitProperty]] or else [[FeatureGate.ClockWindowMaxProbeBytesKey]].
+  * a side whose keys are bounded, because a clock window bounds every row of that side or it reads no input whole, as
+  * an inner join, the optional side of an outer join or a semi or anti join, or a filter keeps only constant keys of
+  * it. Its keys pass through projections, filters, UNION ALL branches, and GROUP BY, window partition and
+  * deduplication keys. A refresh still scans a probe, so its limit is its own: [[ProbeLimitProperty]] or else
+  * [[FeatureGate.ClockWindowMaxProbeBytesKey]]; a refresh stops before scanning one that has outgrown it.
   */
 private[commands] object ClockWindow extends PredicateHelper {
   val Reason         = "clock_window_recompute"
@@ -141,6 +142,31 @@ private[commands] object ClockWindow extends PredicateHelper {
             "raise the limit."
         )
       })
+
+  /** The error that stops a refresh of `view` before it scans a probe that has outgrown its limit since CREATE, naming
+    * the input, its size and the setting to raise, so a larger scan than the view allows never runs unnoticed.
+    */
+  def probeRefusal(view: TableIdentifier, admission: Admission): Option[AnalysisException] =
+    admission.oversizedProbes.headOption.map { large =>
+      new AnalysisException(
+        "_LEGACY_ERROR_TEMP_2273",
+        Map(
+          "message" -> (s"$ProbeTooLarge: ${MvCommandHelper.sqlIdent(view)} cannot refresh: input ${large.input} " +
+            s"reaches the result only through its keys ${large.keys.mkString(", ")}, and each refresh scans it, but " +
+            s"its ${human(large.bytes)} (${large.bytes} bytes) now exceed ${admission.probeLimitSetting} " +
+            s"(${human(admission.probeLimit)}). Raise ${admission.probeLimitSetting} above that size, or bound the " +
+            "input's rows by a clock window. The refresh stopped before scanning it and left the view unchanged.")
+        )
+      )
+    }
+
+  /** Throws the [[probeRefusal]] of a clocked `plan` of `view` that recomputes a clock window. Each refresh path that
+    * reads its inputs checks it first: an incremental write, a full recompute or a recovery.
+    */
+  def requireProbesWithinLimit(view: TableIdentifier, plan: ClockedCdf.Plan): Unit = plan match {
+    case window: Recompute => probeRefusal(view, window.admission).foreach(refused => throw refused)
+    case _                 =>
+  }
 
   /** Why CREATE would not choose this strategy, given a verdict computed without refusing oversized lookups. */
   def refusal(verdict: Either[Refusal, Admission]): Option[Refusal] = verdict.fold(Some(_), oversizedRefusal)
@@ -440,7 +466,7 @@ private[commands] object ClockWindow extends PredicateHelper {
       sourceOf: LogicalPlan => Option[String],
       constants: Map[ExprId, Expression],
       windowedView: String => Boolean,
-      // Whether each subtree, under each set of demands, reads no input whole. A trial proof shares it.
+      // Whether the keys of each subtree's rows, under each set of demands, are bounded. A trial proof shares it.
       anchors: java.util.IdentityHashMap[LogicalPlan, mutable.Map[Seq[Demand], Boolean]] =
         new java.util.IdentityHashMap[LogicalPlan, mutable.Map[Seq[Demand], Boolean]]()
   ) {
@@ -508,9 +534,10 @@ private[commands] object ClockWindow extends PredicateHelper {
       }).filter(_.nonEmpty)
     }
 
-    /** Whether `plan`, given `wanted`, reads no input whole, so the keys of its rows are bounded. Each join below `plan`
-      * asks the same of its own side, so every answer is kept: retrying a subtree at each join above it doubles the
-      * work with every join in a chain.
+    /** Whether the keys of `plan`'s rows, given `wanted`, are bounded: a clock window bounds every row it outputs, or it
+      * reads no input whole. A side whose rows a window bounds may still join them to an input it reads whole, such as
+      * a mapping of each row's account. Each join below `plan` asks the same of its own side, so every answer is kept:
+      * retrying a subtree at each join above it doubles the work with every join in a chain.
       */
     private def anchored(plan: LogicalPlan, wanted: Seq[Demand]): Boolean = {
       val known = Option(anchors.get(plan)).getOrElse {
@@ -519,7 +546,8 @@ private[commands] object ClockWindow extends PredicateHelper {
         created
       }
       known.getOrElseUpdate(
-        wanted, {
+        wanted,
+        windowed(plan) || {
           val trial = new Proof(sourceOf, constants, windowedView, anchors)
           trial.visit(plan, wanted)
           trial.lookups.isEmpty && trial.unhandled.isEmpty
@@ -728,8 +756,8 @@ private[commands] object ClockWindow extends PredicateHelper {
               val right =
                 side(j.right, rightNulls, rightOn) ++ (if (fromLeft) transitive(condition, facts(j.left), j.right)
                                                        else Nil)
-              // A side whose rows reach the result only by matching the keys of a side that reads no input whole is
-              // read through those keys.
+              // A side whose rows reach the result only by matching the keys of a side whose keys are bounded is read
+              // through those keys.
               val keys = condition.collect {
                 case EqualTo(l, r)
                     if row(l) && row(r) && l.references.subsetOf(j.left.outputSet) &&
@@ -876,7 +904,8 @@ private[commands] object ClockWindow extends PredicateHelper {
     val sourceOf = WindowRefreshSources
       .resolve(spark, sources)
       .getOrElse(return scala.util.Left(Refusal(Unsupported, "two inputs share one table name")))
-    val inlined  = InlineCTE(alwaysInline = true)(analyzed)
+    // SELECT DISTINCT is a GROUP BY of every column, which a maintained read keeps as state like any other.
+    val inlined  = ReplaceDistinctWithAggregate(InlineCTE(alwaysInline = true)(analyzed))
     val windowed = mutable.Map.empty[String, Boolean]
     val proof =
       new Proof(
@@ -991,8 +1020,10 @@ private[commands] object ClockWindow extends PredicateHelper {
     override def unchanged(previous: Instant): Boolean =
       freeze(spark, admission.plan, DateTimeUtils.instantToMicros(previous)).exists(_.fastEquals(frozen))
 
-    def changes(input: ClockedCdf.Inputs): Option[ClockedCdf.Result] =
+    def changes(input: ClockedCdf.Inputs): Option[ClockedCdf.Result] = {
+      requireProbesWithinLimit(input.meta.name, this)
       Some(ClockedCdf.Update(Reason, () => write(input.spark, input.meta, rows(input))))
+    }
 
     // Without the replay policy of each maintained input, the recompute reads that input whole, as without state.
     private def rows(input: ClockedCdf.Inputs): DataFrame =

@@ -2,7 +2,9 @@ package org.openivm.spark.commands
 
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshTypeCode}
 import org.openivm.spark.parity.base.{IvmParityMode, IvmParitySpecBase}
 
@@ -377,7 +379,10 @@ abstract class ClockWindowScenarios(slug: String, p: String) extends IvmParitySp
     check(view, query, hours(96), refresh(view, hours(96)))
   }
 
-  it("refuses an unbounded input over the lookup limit at CREATE and records one that outgrew it at refresh") {
+  it(
+    "refuses an unbounded input over the lookup limit at CREATE, records one that outgrew it at refresh and stops " +
+      "before scanning a probe that outgrew its limit"
+  ) {
     val src  = s"${p}catalog"
     val view = s"${p}catalog_age"
     val query =
@@ -427,6 +432,38 @@ abstract class ClockWindowScenarios(slug: String, p: String) extends IvmParitySp
       check(ages, over(recent), hours(2), windowed)
       windowed.get("clock_window").get("lookups").size() shouldBe 0
       windowed.get("clock_window").get("windowed_views").get(0).asText().split('.').last shouldBe recent
+
+      // A probe that outgrows the view's limit after CREATE stops each refresh before it is scanned, whether an append
+      // or a replacement grew it. The view keeps its rows until a larger limit admits the probe.
+      val usage    = s"${p}probe_usage"
+      val accounts = s"${p}probe_accounts"
+      val access   = s"${p}probe_access"
+      val keyed =
+        s"SELECT r.k, c.account_key, CAST((UNIX_SECONDS(current_timestamp()) - UNIX_SECONDS(r.t)) / 3600 AS BIGINT) " +
+          s"AS age_hours FROM $usage r INNER JOIN $accounts c ON r.account_id = c.account_id " +
+          "WHERE r.t >= current_timestamp() - INTERVAL 24 HOURS"
+      sql(s"CREATE TABLE $usage (k INT, account_id BIGINT, t TIMESTAMP) USING DELTA")
+      sql(s"CREATE TABLE $accounts (account_key BIGINT, account_id BIGINT) USING DELTA")
+      sql(
+        s"INSERT INTO $usage VALUES (1, 100, TIMESTAMP '2026-03-10 09:00:00'), " +
+          "(2, 200, TIMESTAMP '2026-03-10 01:00:00')"
+      )
+      sql(s"INSERT INTO $accounts VALUES (1, 100), (2, 200)")
+      def accountBytes: Long = DeltaLog.forTable(spark, TableIdentifier(accounts)).update().sizeInBytes
+      create(access, keyed, T0, Map(ClockWindow.ProbeLimitProperty -> accountBytes.toString))
+      strategy(access) shouldBe RefreshTypeCode.ClockWindowRecomputeName
+      def stopped(at: Instant): Unit = {
+        val halted = intercept[AnalysisException](refresh(access, at)).getMessage
+        Seq(ClockWindow.ProbeTooLarge, access, accounts, s"($accountBytes bytes)", ClockWindow.ProbeLimitProperty)
+          .foreach(part => halted should include(part))
+        assertMvCorrect(access, frozen(keyed, T0))
+      }
+      sql(s"INSERT INTO $accounts VALUES (3, 300)")
+      stopped(hours(3))
+      sql(s"INSERT OVERWRITE TABLE $accounts SELECT id, id * 100 FROM range(1, 1000)")
+      stopped(hours(4))
+      spark.conf.set(FeatureGate.ClockWindowMaxLookupBytesKey, "16m")
+      check(access, keyed, hours(5), refresh(access, hours(5)))
     } finally spark.conf.unset(FeatureGate.ClockWindowMaxLookupBytesKey)
   }
 
