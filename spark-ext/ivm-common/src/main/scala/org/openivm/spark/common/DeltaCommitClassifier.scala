@@ -186,8 +186,8 @@ object DeltaCommitClassifier {
     shapeOf(classify(spark, tableNameOrPath, lastConsumedVersion))
 
   /** Whether the table's rows at its latest version equal its rows at `version`: every later
-    * commit changes no rows, counting from the last RESTORE back to `version` when there is one.
-    * Unreadable history answers `false`.
+    * commit changes no rows, counting from the last RESTORE back to `version`, or to a later version
+    * proven to hold its rows, when there is one. Unreadable history answers `false`.
     *
     * @param spark           active session
     * @param tableNameOrPath table name or Delta path
@@ -198,7 +198,7 @@ object DeltaCommitClassifier {
     unchangedSuffixStart(deltaLog, version, deltaLog.update().version).isDefined
   }
 
-  // The suffix starts at the recorded version or the last RESTORE back to it.
+  // The suffix starts at the recorded version or the last RESTORE back to its rows.
   private[spark] def unchangedSuffixStart(deltaLog: DeltaLog, version: Long, latest: Long): Option[Long] =
     unchangedSuffixStart(deltaLog, version, latest, (_: Seq[Action]) => false)
 
@@ -309,10 +309,22 @@ object DeltaCommitClassifier {
       .map { case (commitVersion, actions) => commitVersion -> actions.toVector }
       .toVector
     if (commits.map(_._1) != (version + 1L to latest)) return None
-    val restored = commits.lastIndexWhere { case (_, actions) => restoresTo(actions, version) }
-    if (commits.drop(restored + 1).forall { case (_, actions) => ignored(actions) || classifyCommit(actions) == Noop })
-      Some(if (restored < 0) version else commits(restored)._1)
-    else None
+    // Versions proven to hold `version`'s rows. A RESTORE to any of them returns to those rows: a refresh refused for a
+    // repeated unique key restores the version it started from, which can itself follow such a RESTORE or proven
+    // maintenance (#462). A commit `ignored` accepts keeps the suffix but proves no version.
+    val same  = scala.collection.mutable.Set(version)
+    var start = Option(version)
+    var exact = true
+    commits.foreach { case (commitVersion, actions) =>
+      if (restoredVersion(actions).exists(same.contains)) {
+        start = Some(commitVersion)
+        exact = true
+      } else if (start.nonEmpty && classifyCommit(actions) != Noop) {
+        if (ignored(actions)) exact = false else start = None
+      }
+      if (start.nonEmpty && exact) same += commitVersion
+    }
+    start
   }
 
   private final case class AttributedCommit(
@@ -434,15 +446,17 @@ object DeltaCommitClassifier {
       UnpublishedRefreshes(own.flatMap(_.id).toSet, own.exists(_.id.isEmpty))
     }
 
-  private def restoresTo(actions: Seq[Action], version: Long): Boolean =
-    actions.collectFirst { case info: CommitInfo => info }.exists { info =>
-      info.operation.trim.equalsIgnoreCase("RESTORE") &&
-      info.operationParameters
-        .get("version")
-        .map(normalizeParameter)
-        .flatMap(value => scala.util.Try(value.toLong).toOption)
-        .contains(version)
-    }
+  // The version a RESTORE commit returned the table to.
+  private def restoredVersion(actions: Seq[Action]): Option[Long] =
+    actions
+      .collectFirst { case info: CommitInfo => info }
+      .filter(_.operation.trim.equalsIgnoreCase("RESTORE"))
+      .flatMap { info =>
+        info.operationParameters
+          .get("version")
+          .map(normalizeParameter)
+          .flatMap(value => scala.util.Try(value.toLong).toOption)
+      }
 
   def shapeOf(verdict: BatchVerdict): DeltaShape =
     verdict match {

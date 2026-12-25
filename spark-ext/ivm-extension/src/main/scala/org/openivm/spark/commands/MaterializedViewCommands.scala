@@ -867,6 +867,23 @@ private[spark] object CommandConcurrencyInjection {
     if (hook != null) hook()
   }
 
+  @volatile private var beforeRefusalRestore: () => Unit = null
+
+  /** Fires after a REFRESH that a repeated unique key refused withdrew its staged changes, before it restores the
+    * version it started from.
+    */
+  def withBeforeRefusalRestore[A](hook: => Unit)(body: => A): A = synchronized {
+    val previous = beforeRefusalRestore
+    beforeRefusalRestore = () => hook
+    try body
+    finally beforeRefusalRestore = previous
+  }
+
+  private[commands] def maybePauseBeforeRefusalRestore(): Unit = {
+    val hook = beforeRefusalRestore
+    if (hook != null) hook()
+  }
+
   @volatile private var duringRecomputeCapture: () => Unit = null
 
   /** Fires while an intercept recompute holds its sources' mutation locks, after reconciling them and before
@@ -2707,6 +2724,7 @@ private[commands] object MvCommandHelper {
               s"${sqlIdent(upstream.name)}, which also drops '$viewMeta', and CREATE both again"
           )
         }
+        MvColumnContract.refusedUpstream(spark, s"'$viewMeta'", upstream).foreach(throw _)
         throw new IllegalStateException(
           s"Upstream materialized view '${metaName(upstream.name)}' is at Delta version $live, which its recorded " +
             s"version ${upstream.lastVersion} does not acknowledge; refresh it before '$viewMeta'"
@@ -10570,7 +10588,8 @@ case class RefreshMaterializedViewCommand(
 
       def finalizeRefresh(): Unit = {
         // A unique key the view declares holds on every row it publishes. A refresh whose rows repeat it takes its own
-        // commits back out before it fails, so neither readers nor the views that read this one see them.
+        // commits back out with a RESTORE before it fails. That leaves the rows readers see as they were, so the views
+        // that read this one keep refreshing against them (#462).
         MvColumnContract.verifiedKey(meta.properties).foreach { key =>
           MvColumnContract.requireUniqueKey(
             spark,
@@ -10580,13 +10599,19 @@ case class RefreshMaterializedViewCommand(
             PublicOutputNames.of(meta.properties),
             "so the refresh published nothing and left the view's rows as they were. Each refresh fails this way " +
               "until no rows repeat the key"
-          ) { _ =>
-            val head = publicationBase.deltaLog.update()
-            if (
-              head.version > publicationBase.version && head.metadata.id == publicationBase.metadata.id &&
-              RefreshCommitEvidence.restorable(spark, publicationBase, head)
-            ) RefreshCommitEvidence.restore(spark, publicationBase, head)
+          ) { error =>
+            val head  = publicationBase.deltaLog.update()
+            val wrote = head.version > publicationBase.version && head.metadata.id == publicationBase.metadata.id
+            // Readers that must wait on these commits name the refusal until a refresh publishes.
+            if (wrote)
+              try MvColumnContract.rememberRefused(spark, name, head, error)
+              catch { case NonFatal(e) => error.addSuppressed(e) }
+            // Staged changes go first: a refresh that stops before the restore leaves readers waiting on its commits,
+            // never reading changes of rows the restore took back out.
             StagingCatalog.withdrawProducedBy(spark, Set(refreshId))
+            CommandConcurrencyInjection.maybePauseBeforeRefusalRestore()
+            if (wrote && RefreshCommitEvidence.restorable(spark, publicationBase, head))
+              RefreshCommitEvidence.restore(spark, publicationBase, head)
           }
         }
         // A partial refresh can leave rows from both sessions. Only a captured
@@ -10700,6 +10725,13 @@ case class RefreshMaterializedViewCommand(
         clockedTextWindow.foreach(_.remember(dataVersion))
         repairQuietCursors()
         preparedSourceAdvance.foreach(_.markCommitted())
+        // A refusal recorded before this refresh no longer describes the view's table.
+        if (MvColumnContract.verifiedKey(meta.properties).nonEmpty)
+          try MvColumnContract.forgetRefused(spark, name)
+          catch {
+            case NonFatal(e) =>
+              logWarning(s"[openivm-mv] refresh view='${sqlIdent(name)}' unique_key_refusal_record_failed: $e")
+          }
       }
 
       // Once we know we'll be doing real work, record the user-supplied CREATE-MV
