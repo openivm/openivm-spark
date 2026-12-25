@@ -1649,7 +1649,9 @@ supported at depth ≤ 2 (`ChainedSpec`); depth > 2 is out of scope.
 filters to the distinct keys of its subquery: an inner join for a semi-join, and
 a left join that keeps the rows without a match for an anti-join. The table keeps
 its alias and columns, so `*` and `struct(*)` read the same columns, and
-duplicate subquery rows never repeat a row. `NOT IN` keeps SQL's NULL rules: a
+duplicate subquery rows never repeat a row. An anti-join may compare several
+columns, and so may a `NOT IN` whose compared columns are kept from being NULL
+on both sides, for example with `IS NOT NULL`. `NOT IN` keeps SQL's NULL rules: a
 NULL in the subquery removes every row, and a NULL value is removed while the
 subquery returns any row. When the query as written would be recomputed in full,
 CREATE keeps this form as the view's query if it is incrementally maintainable. A
@@ -1663,9 +1665,9 @@ anti-join that correlates through anything else, sits under `OR`, `NOT` or
 `CASE` or in `HAVING`, compares columns of more than one table or of a table an
 outer join pads with NULLs, correlates a subquery that aggregates, deduplicates
 or limits rows, compares subquery values as a type that can make two of them
-equal or through an implicit cast, or is an anti-join or `NOT IN` that compares
-more than one column, including a correlated `NOT IN`
-([#392](https://github.com/openivm/openivm-spark/issues/392)), or matches NULLs
+equal or through an implicit cast, or is a `NOT IN` that compares values that
+can be NULL with a correlated subquery, or several columns that can be NULL
+([#423](https://github.com/openivm/openivm-spark/issues/423)), or matches NULLs
 with `<=>` between two nullable columns. It also refuses a query that keeps rows
 through more than one anti-join or `NOT IN` that the compiler can't maintain
 together, as in a query without `DISTINCT` or `GROUP BY` above them; split it

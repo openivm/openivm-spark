@@ -428,14 +428,12 @@ private[spark] object SemiJoins extends PredicateHelper {
   }
 
   /** A left join tests a key it compares with `=` for NULL, since the compiler misses changes to its right side when
-    * the test reads another column, and compares one column, since it misses some changes to a right side read from
-    * the DML log through several.
+    * the test reads another column. It may compare several columns: the refresh repairs the rows a change to the
+    * subquery's keys moves (#392).
     */
   private def leftJoinable(what: String)(shape: Shape): Either[Finding, Shape] = {
     val keys = shape.roles.toSeq.flatten.collect { case k: KeyRole => k }
-    if (shape.kind == Semi) Right(shape)
-    else if (keys.exists(_.nullSafe)) Left(refusal(what, NullSafeWhy, NullSafeFix))
-    else if (keys.size + shape.inTypes.size > 1) Left(refusal(what, CompositeWhy, CompositeFix))
+    if (shape.kind != Semi && keys.exists(_.nullSafe)) Left(refusal(what, NullSafeWhy, NullSafeFix))
     else Right(shape)
   }
 
@@ -1070,7 +1068,8 @@ private[spark] object SemiJoins extends PredicateHelper {
   private val NonEqualityFix =
     "Correlate it only through equalities between a column of each side, and filter the subquery's rows inside it"
   private val NullableWhy =
-    "compares several columns that can be NULL, so its result depends on each combination of NULLs"
+    "compares several columns that can be NULL, so its result depends on each combination of NULLs " +
+      s"(${Incrementalization.NullableNotInIssue})"
   private val NullableFix =
     "Filter NULLs out on both sides with IS NOT NULL, or use NOT EXISTS with equalities if rows with NULLs should stay"
   private val CorrelatedNullableWhy =
@@ -1082,9 +1081,6 @@ private[spark] object SemiJoins extends PredicateHelper {
   private val CastFix      = "Cast the value and the subquery's column to one type explicitly"
   private val NullSafeWhy  = "matches NULL to NULL with <=> between columns that can both be NULL"
   private val NullSafeFix  = "Filter NULLs out with IS NOT NULL and compare with =, or deduplicate in a view of its own"
-  private val CompositeWhy =
-    s"compares more than one column, and the incremental plan misses some changes to such an anti-join (${Incrementalization.MultiColumnAntiJoinIssue})"
-  private val CompositeFix = "Compare one column, such as a key that combines them, inside the subquery"
   private val PaddedWhy    = "which an outer join pads with NULLs"
   private val PaddedFix =
     "Read that table through an inner join, or write the condition as a join to the subquery's keys"
