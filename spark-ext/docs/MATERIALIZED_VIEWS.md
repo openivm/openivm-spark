@@ -2415,7 +2415,8 @@ and the query pins, pin telemetry, source watermarks, and MV version are
 published together only after the data apply succeeds. Repeating the same map is
 a no-op. A change to a pinned lookup that a refresh would recompute
 (`deduplicated_lookup_count`, `computed_lookup_null_test` or
-`grouped_lookup_null_test`) refuses the advance and leaves the view as it was;
+`grouped_lookup_null_test`) refuses the advance with
+`ADVANCE_SOURCE_VERSIONS_NOT_INCREMENTALIZABLE` and leaves the view as it was;
 drop the view and create it at the new versions. Before advancing a pin, refresh any changed unpinned CDF inputs.
 Their paths, table IDs and versions must still match the consumed cut, even
 when a replacement table has the same version as its predecessor.

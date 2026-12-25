@@ -3855,6 +3855,9 @@ private[commands] object MvCommandHelper {
   /** The lookup changes a refresh recomputes but ADVANCE SOURCE VERSIONS refuses. */
   val LookupRecomputeReasons: Set[String] = Set(GroupedLookupReason, DeduplicatedLookupReason, ComputedLookupReason)
 
+  /** The error code of an ADVANCE SOURCE VERSIONS refusal for one of [[LookupRecomputeReasons]]. */
+  val AdvanceRecomputeCode = "ADVANCE_SOURCE_VERSIONS_NOT_INCREMENTALIZABLE"
+
   /** Why the program compiled as `refreshType` would miss changes to a view of `plan`. */
   def unmaintained(plan: LogicalPlan)(refreshType: Int): Option[String] = refreshType match {
     case RefreshTypeCode.SimpleAggregate if wholeAggregateOperator(plan) => Some(WholeAggregateOperatorReason)
@@ -10832,10 +10835,14 @@ case class RefreshMaterializedViewCommand(
         // This recompute would read an advance's pinned sources at their previous versions while the advance publishes
         // the new ones.
         if (preparedSourceAdvance.nonEmpty && MvCommandHelper.LookupRecomputeReasons(reason))
-          throw new IllegalStateException(
-            s"Cannot advance source versions for ${sqlIdent(name)}: its program can't apply this change to a lookup " +
-              s"($reason), and ADVANCE SOURCE VERSIONS refuses to recompute the materialized-view output. Drop the " +
-              "view and create it at the new versions"
+          throw new AnalysisException(
+            "_LEGACY_ERROR_TEMP_2273",
+            Map(
+              "message" -> (s"${MvCommandHelper.AdvanceRecomputeCode}: Cannot advance source versions for " +
+                s"${sqlIdent(name)}: its program can't apply this change to a lookup ($reason), and ADVANCE SOURCE " +
+                "VERSIONS refuses to recompute the materialized-view output. Drop the view and create it at the new " +
+                "versions")
+            )
           )
         decisionReason = Some(reason)
         val strictRepair =
