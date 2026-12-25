@@ -5163,9 +5163,14 @@ case class CreateMaterializedViewCommand(
       val inputs = Incrementalization.inputs(analyzed)
       if (inputs.nonEmpty) throw Incrementalization.refusal(sqlIdent(name), refreshPolicy, inputs.head.code, inputs)
     }
+    // In CDF mode an unmaintained Delta table without a change data feed is read from its Delta log (LogInputs).
+    val logInputs =
+      if (refreshPolicy == RefreshPolicy.Full || sourceRules.nonEmpty || propagation.mode != ChangeFeedMode.Cdf) Nil
+      else LogInputs.eligible(spark, qualNames)
+    val logInputProps = LogInputs.record(spark, logInputs)
     if (refreshPolicy != RefreshPolicy.Full && sourceRules.isEmpty)
       profile.timeStep("create_validate_sources") {
-        propagation.validateSources(spark, qualNames)
+        propagation.validateSources(spark, qualNames.filterNot(logInputs.contains))
       }
     // With requireScope, a view whose inputs take no relation-local options needs its Delta inputs approved too (#429).
     if (sourceRules.isEmpty && DeltaInputPlan.required(spark))
@@ -6224,7 +6229,7 @@ case class CreateMaterializedViewCommand(
         readColumnProps ++ tieProps ++ ordinalProps ++ MvColumnContract.verifiedProperties(declaredKey) ++
         clockWindow.toSeq.flatMap(ClockWindow.state(spark, _)) ++
         staticSettings.map(_ => FullSourceSnapshot.StaticIgnoresBinaryStyleKey -> staticIgnoresBinaryStyle.toString) +
-        (MvMetadata.CreateRefreshIdKey -> profile.refreshId) + RecomputeDiff.InternalNames
+        (MvMetadata.CreateRefreshIdKey -> profile.refreshId) + RecomputeDiff.InternalNames ++ logInputProps
     val now = new Timestamp(System.currentTimeMillis())
 
     val meta = MvMetadata(
@@ -9013,6 +9018,8 @@ case class RefreshMaterializedViewCommand(
           }
         } else Map.empty
       val frozenSources: Set[String] = snapshotPinsByQualified.keySet.map(_.toLowerCase)
+      // Every change-feed read of a source this view reads from its Delta log reads that log instead (LogInputs).
+      LogInputs.remember(spark, meta.properties)
       // A frozen CDF range was not consumed into the MV. Do not collect or
       // advance its cursor just to suppress repeated no-op observations.
       // Intercept staging can still be pruned: ADVANCE derives its exact signed
@@ -11015,12 +11022,15 @@ case class RefreshMaterializedViewCommand(
           val raw = inputCut
             .get(source)
             .fold(
-              spark.read
-                .format("delta")
-                .option("readChangeFeed", "true")
-                .option("startingVersion", batch.startVersionExclusive + 1L)
-                .option("endingVersion", batch.endVersionInclusive)
-                .load(log.dataPath.toString)
+              if (LogInputs.isLogInput(log))
+                LogInputs.changes(spark, log, batch.startVersionExclusive, batch.endVersionInclusive)
+              else
+                spark.read
+                  .format("delta")
+                  .option("readChangeFeed", "true")
+                  .option("startingVersion", batch.startVersionExclusive + 1L)
+                  .option("endingVersion", batch.endVersionInclusive)
+                  .load(log.dataPath.toString)
             ) { end =>
               require(
                 end.version == batch.endVersionInclusive && end.metadata.id == tableId &&

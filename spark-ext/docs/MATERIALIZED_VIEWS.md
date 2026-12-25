@@ -1037,8 +1037,17 @@ takes the current defaults, as a new view does; when they declare options it
 refuses like written options do, so DROP and CREATE the view. A time-travel
 scan, an input that is not a Delta table, a temporary view built from a
 DataFrame, or a definition that relation-local inputs cannot serve keeps the
-usual path, so in CDF mode its inputs still need a change feed. So does `ALTER
-... SET REFRESH POLICY` from `FULL`.
+usual path.
+
+In CDF mode the usual path reads an unmanaged Delta input without a change
+feed from its Delta log as well, exactly and including deletion vectors, under
+any policy. CREATE, and `ALTER ... SET REFRESH POLICY` from `FULL`, record it
+on the view, and EXPLAIN CREATE and refresh evidence list it in `log_inputs`
+with mode `log` and reason `cdf_unavailable`. Every later read of that table
+reads its log, even after its change feed is turned on. An interval that
+overwrites or replaces the whole table reads as the exact difference of the two
+snapshots. Such an input still needs a change feed when its columns include a
+`MAP`, whose rows Spark cannot compare as bags, and CREATE refuses it.
 
 `EXPLAIN CREATE MATERIALIZED VIEW` reports these choices in `delta_inputs`,
 under the policy its CREATE would get:
