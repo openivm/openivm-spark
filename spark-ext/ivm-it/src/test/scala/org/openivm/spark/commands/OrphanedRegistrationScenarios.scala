@@ -13,8 +13,9 @@ import org.openivm.spark.parity.base.{IvmParityMode, IvmParitySpecBase}
 
 /** DROP VIEW and DROP TABLE of a materialized view's public view and backing table, run outside OpenIVM, leave its
   * registration (#377). Every statement that would act on that view, or refresh a view that reads it, refuses typed
-  * before it changes anything and names DROP MATERIALIZED VIEW, which releases the registration. A bare-name CREATE
-  * does not register such a view a second time, but still registers past a bare row that another database holds.
+  * before it changes anything and names DROP MATERIALIZED VIEW, which releases the registration, also once the
+  * storage went with them (#433). A bare-name CREATE does not register such a view a second time, but still registers
+  * past a bare row that another database holds.
   */
 abstract class OrphanedRegistrationScenarios extends IvmParitySpecBase("orphaned-registration") {
   self: IvmParityMode =>
@@ -143,9 +144,26 @@ abstract class OrphanedRegistrationScenarios extends IvmParitySpecBase("orphaned
     exact("default.orr", "orr_src", "default.orr_dn")
   }
 
+  it("drops a view dropped outside OpenIVM whose storage went with it, and the view that reads it") {
+    val (registered, _) = orphan("default.ors", "ors_src", Some("default.ors_dn"))
+    // A lakehouse deletes a managed table's storage with its DROP TABLE (#433).
+    val data = new org.apache.hadoop.fs.Path(registered.location)
+    data.getFileSystem(spark.sessionState.newHadoopConf()).delete(data, true) shouldBe true
+    sql("DROP MATERIALIZED VIEW default.ors")
+    spark.catalog.tableExists("default.ors_dn") shouldBe false
+    rows("default.ors") shouldBe empty
+    rows("default.ors_dn") shouldBe empty
+    sql(s"CREATE MATERIALIZED VIEW ${definition("default.ors", "ors_src")}")
+    sql(s"CREATE MATERIALIZED VIEW default.ors_dn AS ${reads("default.ors")}")
+    refreshMv("default.ors_dn")
+    exact("default.ors", "ors_src", "default.ors_dn")
+  }
+
   it("refuses a bare-name CREATE of a view dropped outside OpenIVM rather than register it twice") {
     val left = orphan("orb", "orb_src", Some("orb_dn"))
     refuses(s"CREATE MATERIALIZED VIEW ${definition("orb", "orb_src")}", "orb")
+    unchanged("orb", left)
+    refuses("REFRESH MATERIALIZED VIEW orb", "orb")
     unchanged("orb", left)
     refuses("REFRESH MATERIALIZED VIEW orb_dn", "orb")
     sql("DROP MATERIALIZED VIEW orb")
