@@ -2152,6 +2152,27 @@ With `spark.openivm.profile.refresh=true`, `SHOW OPENIVM REFRESH PROFILE` record
 one `projection_candidate_limit` step per refresh whose detail reports the gate,
 whether it was applied, and the inherited and effective values.
 
+## Deletion-vector checks of copied scans
+
+Spark copies a common table expression into every reference, so a definition
+whose CTEs read one another several times plans many scans of a few tables. When
+Delta plans a scan of a table that can hold deletion vectors, as every view
+OpenIVM creates can, it lists the table's files to learn whether any holds one:
+a Spark job, and the planning of Delta's own query, for every copy. A definition
+that Spark expands to a thousand scans spends most of its CREATE and REFRESH
+planning on these listings.
+
+With OpenIVM enabled, a query asks once per table version instead. A version's
+files never change, so the answer serves every scan of it: a version without
+deletion vectors is read unchanged, and a version with them still filters the
+deleted rows in each scan, so results are the same. Delta still lists the files
+of a version with deletion vectors once for each scan that reads them, so the
+saving is largest when the inputs hold none. The check covers scans
+that Delta pinned to a version, except change-data reads, and only while
+`spark.databricks.delta.deletionVectors.useMetadataRowIndex` is on, as it is by
+default. Set `spark.openivm.optimizer.deletionVectorScans.enabled=false` to let
+Delta list the files for every scan again.
+
 ## CDF window net-change detection
 
 For a downstream-fed window MV that has selected bounded single-pass

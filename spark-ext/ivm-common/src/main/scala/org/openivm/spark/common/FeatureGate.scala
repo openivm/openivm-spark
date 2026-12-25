@@ -514,6 +514,13 @@ object FeatureGate {
     */
   val ReplacementDiffEnabledKey: String = "spark.openivm.deltaInputs.replacementDiff.enabled"
 
+  /** Let one look at a Delta table version settle Delta's deletion-vector check for every scan of that version in a
+    * query, instead of a listing of the table's files per scan
+    * ([[org.openivm.spark.optimizer.DeletionVectorScans]]). Default ON. Off, Delta's planner lists the files again
+    * for each scan, as before.
+    */
+  val DeletionVectorScansEnabledKey: String = "spark.openivm.optimizer.deletionVectorScans.enabled"
+
   /** Let CREATE MATERIALIZED VIEW accept an incrementally maintained query that contains a random or
     * time-dependent expression (`rand()`, `uuid()`, `current_date()`, …). Default OFF: incremental
     * maintenance evaluates such an expression only for changed rows, so the view diverges from a
@@ -939,6 +946,12 @@ object FeatureGate {
     spark.conf
       .getOption(RetainedClockFloorEnabledKey)
       .orElse(spark.sparkContext.getConf.getOption(RetainedClockFloorEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
+
+  def deletionVectorScansEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(DeletionVectorScansEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(DeletionVectorScansEnabledKey))
       .forall(!_.trim.equalsIgnoreCase("false"))
 
   def replacementDiffEnabled(spark: SparkSession): Boolean =
