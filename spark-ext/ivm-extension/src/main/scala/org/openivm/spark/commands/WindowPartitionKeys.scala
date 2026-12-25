@@ -520,12 +520,19 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     private val sources       = new java.util.IdentityHashMap[LogicalPlan, String]()
     private val reducedGroups = new java.util.IdentityHashMap[LogicalPlan, Aggregate]()
     // A REPARTITION, COALESCE or REBALANCE hint only redistributes the rows below it, so the refresh traces and reads
-    // the plan without it. An inner join on no condition, as a restored program can spell a cross join, is one.
+    // the plan without it. An inner join on no condition, as a restored program can spell a cross join, is one. An
+    // inner join on no equality between its sides, such as a range, is a filter over their cross join.
     private val query = definition.transformUp {
       case r: RepartitionOperation => r.child
       case r: RebalancePartitions  => r.child
       case j @ Join(_, _, Inner, condition, _) if condition.forall(_ == Literal.TrueLiteral) =>
         j.copy(joinType = Cross, condition = None)
+      case j @ Join(l, _, Inner, Some(condition), _)
+          if refreshType == RefreshTypeCode.WindowPartition &&
+            !UnionRepairKeys.equalities(j, j.right, _ => true).exists { case (a, _, _) =>
+              a.references.nonEmpty && a.references.subsetOf(l.outputSet)
+            } =>
+        Filter(condition, j.copy(joinType = Cross, condition = None))
     }
     private val bound =
       cut.bind(spark, query, (leaf, s) => sources.put(leaf, s.name), pinSmallInputs = true).transformUp {
@@ -1315,6 +1322,29 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     // The owner keys of both images of `node`, read whole.
     private def images(node: LogicalPlan, terms: Terms): LogicalPlan =
       Union(Seq(true, false).map(old => project(sharedSnapshot(node, old), terms)))
+
+    // Owners that read both sides of a cross join: a changed row on either side pairs with every row on the other.
+    // Replay each side's changed rows, in both images, against the other side's rows in the same image, and keep the
+    // pairs that a filter above the join admits there.
+    private def crossPairs(j: Join, terms: Terms, condition: Option[Expression]): Option[LogicalPlan] = {
+      val referenced = AttributeSet(terms.flatMap(_.references))
+      def pairs(onLeft: Boolean): Option[LogicalPlan] = {
+        val (side, other) = if (onLeft) (j.left, j.right) else (j.right, j.left)
+        val parts         = side.output.filter(referenced.contains)
+        prove(parts.nonEmpty, "A grid requires a key on the varying side")
+        affected(side, parts).map { keys =>
+          prove(!other.exists(_.isInstanceOf[Window]), "A grid's parameter side requires no window")
+          val domain = Domain(parts, share(keys))
+          Union(Seq(true, false).map { old =>
+            val rows   = replay(side, domain, old)
+            val whole  = sharedSnapshot(other, old)
+            val joined = if (onLeft) j.copy(left = rows, right = whole) else j.copy(left = whole, right = rows)
+            project(condition.fold[LogicalPlan](joined)(Filter(_, joined)), terms)
+          })
+        }
+      }
+      union(pairs(onLeft = true), pairs(onLeft = false))
+    }
 
     // A replay supplies keys, not rows for publication. A different winner
     // can hide a tuple even if both winners lie inside the same restriction.
@@ -2141,6 +2171,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               def bind(e: Expression) = through(e, attrs, images.output)
               project(Filter(bind(f.condition), images), terms.map(bind))
             }
+          case Filter(condition, j @ Join(l, r, Cross, None, _))
+              if !terms
+                .forall(_.references.subsetOf(l.outputSet)) && !terms.forall(_.references.subsetOf(r.outputSet)) =>
+            crossPairs(j, terms, Some(condition))
           case f: Filter if refreshType == RefreshTypeCode.WindowPartition =>
             val subset = matchingArms(f.child, f.condition)
             affected(if ((subset ne f.child) && !changedInput(subset)) f.child else subset, terms)
@@ -2183,6 +2217,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               affected(right, terms).orElse {
                 if (changedInput(left)) Some(project(LocalRelation(right.output), terms)) else None
               }
+          case j @ Join(_, _, Cross, None, _) => crossPairs(j, terms, None)
           case u: Union =>
             val arms = u.children.flatMap(c => affected(c, terms.map(through(_, u.output, c.output))))
             arms.headOption.map(first => if (arms.size == 1) first else Union(arms))
@@ -2605,12 +2640,23 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             def keys(side: LogicalPlan) = d.terms.indices.filter(i => d.terms(i).references.subsetOf(side.outputSet))
             val onLeft                  = keys(left).nonEmpty
             val owners                  = if (onLeft) keys(left) else keys(right)
-            prove(owners.nonEmpty, "A grid requires a key on the varying side")
-            prove(onLeft || !left.exists(_.isInstanceOf[Window]), "A grid's parameter side requires no window")
-            def grid(domain: Domain) =
-              if (onLeft) j.copy(left = read(left, domain, old), right = sharedSnapshot(right, old))
-              else j.copy(left = sharedSnapshot(left, old), right = read(right, domain, old))
-            if (owners.size == d.terms.size) grid(d) else d.restrict(grid(d.subset(owners)))
+            if (owners.isEmpty) {
+              // Every owner term reads both sides, so neither side alone restricts the pairs: read both whole.
+              prove(!j.exists(_.isInstanceOf[Window]), "A grid requires a key on the varying side")
+              d.restrict(j.copy(left = sharedSnapshot(left, old), right = sharedSnapshot(right, old)))
+            } else {
+              // A one-row parameter, such as the latest date of a table, selects all of the other side's rows or none.
+              // A ranked side is then read whole, so each of its windows, whose order STRICT proved total, ranks every
+              // row as the view did.
+              prove(
+                onLeft || !left.exists(_.isInstanceOf[Window]) || CalendarDomain.singleton(right),
+                "A grid's parameter side requires no window"
+              )
+              def grid(domain: Domain) =
+                if (onLeft) j.copy(left = read(left, domain, old), right = sharedSnapshot(right, old))
+                else j.copy(left = sharedSnapshot(left, old), right = read(right, domain, old))
+              if (owners.size == d.terms.size) grid(d) else d.restrict(grid(d.subset(owners)))
+            }
           case u: Union => u.withNewChildren(u.children.map(c => throughChild(c, c.output, allowPeers)))
           case w: Window =>
             val peers = w.partitionSpec ++ w.orderSpec.map(_.child)
