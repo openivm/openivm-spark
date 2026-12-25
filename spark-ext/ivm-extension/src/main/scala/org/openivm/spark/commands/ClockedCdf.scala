@@ -368,7 +368,12 @@ private[commands] object ClockedCdf {
       val pinned = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, plan.frozen, locked, collected)
       val inputs = pinned.sources.map(s => s.name -> s).toMap
       lazy val projected = projectedSchemas(spark, plan.frozen, meta.sourceTables)
-      val changed        = batches.map(b => b.baseTable -> b).toMap
+      // A table only an unused CTE names has no relation in the plan and no projection, so no change to it can reach
+      // the view (#424): its batches are not read. A source the plan reads still refuses without a projection.
+      val unread = inputs.values.collect {
+        case s if !CdfCreateSnapshots.reads(plan.frozen, s) && Try(projected(s)).isFailure => s.name
+      }.toSet
+      val changed = batches.map(b => b.baseTable -> b).toMap
       require(changed.size == batches.size && changed.keySet.subsetOf(inputs.keySet))
       require(appends.isEmpty || appends.keySet == changed.keySet)
       val watermarks = meta.changeWatermarks
@@ -469,7 +474,7 @@ private[commands] object ClockedCdf {
           current,
           last,
           snapshots,
-          batches,
+          batches.filterNot(batch => unread.contains(batch.baseTable)),
           batch => {
             val source = inputs(batch.baseTable)
             val exact  = plan.byteExactOrder || plan.textWindow(source)
