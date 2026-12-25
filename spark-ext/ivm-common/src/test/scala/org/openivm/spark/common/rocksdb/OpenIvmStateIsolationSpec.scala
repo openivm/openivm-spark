@@ -2,6 +2,7 @@ package org.openivm.spark.common.rocksdb
 
 import org.apache.spark.sql.SparkSession
 import org.openivm.spark.common.OpenIvmStatePaths
+import org.rocksdb.RocksDBException
 import org.scalatest.BeforeAndAfterEach
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
@@ -63,6 +64,16 @@ class OpenIvmStateIsolationSpec extends AnyFunSpec with BeforeAndAfterEach with 
   private def readName(store: String): OpenIvmRocksDB.CommittedRead[Option[String]] =
     OpenIvmRocksDB.readCommitted(store, Set("meta"))(_.get("meta", Key).map(RocksDBCodec.fromUtf8))
 
+  /** Moves aside the RocksDB MANIFEST that the store's CURRENT names, as its owner deletes it after writing the next
+    * one. Running the result moves it back.
+    */
+  private def removeManifest(store: String): () => Unit = {
+    val manifests = Option(new File(store).listFiles()).toSeq.flatten.filter(_.getName.startsWith("MANIFEST-"))
+    manifests should not be empty
+    val moved = manifests.map(m => m.toPath -> Files.move(m.toPath, m.toPath.resolveSibling(s"${m.getName}.aside")))
+    () => moved.foreach { case (manifest, aside) => Files.move(aside, manifest) }
+  }
+
   describe("A committed read of a store another handle holds") {
     it("takes no lock and writes nothing to the store") {
       val store = viewStore(newDir("snapshot"), "db.owned")
@@ -91,6 +102,20 @@ class OpenIvmStateIsolationSpec extends AnyFunSpec with BeforeAndAfterEach with 
         }
         readName(store) shouldBe OpenIvmRocksDB.CommittedRead.Read(Some("unpublished"))
       } finally owner.close()
+    }
+  }
+
+  // RocksJava lists no column family, instead of failing, while the MANIFEST that CURRENT names is being replaced.
+  describe("A committed read of a store whose owner replaces its MANIFEST") {
+    it("fails with a RocksDBException, which a later read outlasts, never an IllegalArgumentException") {
+      val store = viewStore(newDir("manifest"), "db.replaced")
+      val owner = new OpenIvmRocksDB(store, OpenIvmRocksDBConf.default, Seq("meta"))
+      try put(owner, "meta", Key, "kept")
+      finally owner.close()
+      val restore = removeManifest(store)
+      intercept[RocksDBException](readName(store))
+      restore()
+      readName(store) shouldBe OpenIvmRocksDB.CommittedRead.Read(Some("kept"))
     }
   }
 
@@ -146,6 +171,38 @@ class OpenIvmStateIsolationSpec extends AnyFunSpec with BeforeAndAfterEach with 
       OpenIvmRocksDBRegistry.handleSnapshotForTesting.liveHandleCount shouldBe 0
       read() shouldBe Some(Some("second"))
       decoded shouldBe 2
+    }
+
+    it("reads a store whose MANIFEST is being replaced once it is back, and fails typed if its patience ends first") {
+      val spark = SparkSession
+        .builder()
+        .master("local[1]")
+        .appName("state-isolation")
+        .config("spark.ui.enabled", "false")
+        .config("spark.driver.host", "localhost")
+        .config("spark.driver.bindAddress", "127.0.0.1")
+        .config("spark.sql.warehouse.dir", newDir("registry-manifest").getAbsolutePath)
+        .getOrCreate()
+      sparks += spark
+      val store = OpenIvmStatePaths.perMvDbPath(spark, "db.replaced")
+      put(OpenIvmRocksDBRegistry.getOrOpen(spark, store, Seq("meta")), "meta", Key, "kept")
+      OpenIvmRocksDBRegistry.close(store)
+      def read(patienceMs: Long): Option[Option[String]] =
+        OpenIvmRocksDBRegistry.read(spark, store, Set("meta"), None, Some(patienceMs)) { reader =>
+          reader.get("meta", Key).map(RocksDBCodec.fromUtf8)
+        }
+
+      val restore = removeManifest(store)
+      val busy    = intercept[OpenIvmStateLockedException](read(200L))
+      busy.condition shouldBe OpenIvmStateLockedException.Busy
+      busy.getCause shouldBe a[RocksDBException]
+      val owner = new Thread(() => {
+        Thread.sleep(300L)
+        restore()
+      })
+      owner.start()
+      try read(30000L) shouldBe Some(Some("kept"))
+      finally owner.join()
     }
   }
 }

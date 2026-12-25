@@ -432,6 +432,11 @@ object OpenIvmRocksDB {
     var db: RocksDB   = null
     try {
       val existing = RocksDB.listColumnFamilies(listOptions, path).asScala.map(RocksDBCodec.fromUtf8).toSet
+      // RocksJava drops this listing's status: while the owner replaces or deletes the MANIFEST that CURRENT names, it
+      // lists no family instead of failing. Every store has the default family, so a listing without it is that race,
+      // which a later read outlasts, as it does the RocksDBException the open fails with on older RocksJava.
+      if (!existing.contains(DefaultColumnFamilyName))
+        throw new RocksDBException(s"RocksDB listed no column family of $path, whose MANIFEST is missing or replaced")
       val opened =
         (DefaultColumnFamilyName +: InternalTxnColumnFamilyName +: families.toSeq.sorted).distinct
           .filter(existing.contains)
