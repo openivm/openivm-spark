@@ -52,6 +52,8 @@ last refresh, which it cannot prove keeps that refresh's rows, fails with a type
 error that names the commit and how to recover: `ALTER MATERIALIZED VIEW ...
 SET REFRESH POLICY FULL` lets the next refresh rewrite the view's rows, and a
 `RESTORE` back to the recorded version or `DROP` and `CREATE` also recover it.
+That error, like the `target_contract_changed` refusal below, starts with the
+error class `MATERIALIZED_VIEW_TARGET_UNPROVEN`.
 This consumes no new input and does not advance the
 evaluation clock. Only after source and target verification can a lagging
 secondary cursor catch up to an already committed input version. Older

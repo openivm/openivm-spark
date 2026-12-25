@@ -41,12 +41,18 @@ private[commands] object DeltaInputRefresh {
   private[commands] val StateLag = "state_lag"
   private val Recovery           = "recovery"
 
+  /** The class of the error a refresh raises when its view's own Delta table holds history it cannot prove. Each such
+    * refusal keeps its decision reason, which tells them apart.
+    */
+  val TargetUnproven = "MATERIALIZED_VIEW_TARGET_UNPROVEN"
+
   /** The view's own Delta table holds history this refresh cannot prove, and the refresh may not rebuild the view.
-    * It fails before writing anything.
+    * It fails before writing anything, with a message that starts with [[TargetUnproven]].
     *
     * @param reason refresh decision reason
     */
-  final class UnprovenTarget(val reason: String, message: String) extends IllegalStateException(message)
+  final class UnprovenTarget(val reason: String, message: String)
+      extends IllegalStateException(s"$TargetUnproven: $message")
 
   final case class Result(
       meta: MvMetadata,

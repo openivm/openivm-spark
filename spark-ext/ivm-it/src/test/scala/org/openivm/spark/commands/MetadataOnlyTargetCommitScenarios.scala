@@ -85,6 +85,7 @@ abstract class MetadataOnlyTargetCommitScenarios extends IvmParitySpecBase("meta
     val end     = mvDataVersion(mv)
     val refused = intercept[DeltaInputRefresh.UnprovenTarget](guarded(mv))
     refused.reason shouldBe "target_maintenance_unproven"
+    refused.getMessage should startWith("MATERIALIZED_VIEW_TARGET_UNPROVEN: Unproven target maintenance for ")
     refused.getMessage should include(s"version $end of its Delta table (")
     refused.getMessage should include("SET REFRESH POLICY FULL")
     refused.getMessage should include("No source cursor or target rows were advanced")
