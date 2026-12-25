@@ -22,6 +22,8 @@ import org.openivm.spark.compiler.{SparkExpressionPrepass, SparkTimeTravelSql}
 
 import java.util.concurrent.ConcurrentHashMap
 
+import scala.collection.mutable
+import scala.util.Try
 import scala.util.control.NonFatal
 
 /** STRING inputs must stay in Catalyst until the projection, key or extremum has been evaluated. */
@@ -259,6 +261,10 @@ private[commands] object ExactTextCdf {
       )
       val proof = key(targetVersion, prior)
       if (verified.contains(proof)) return
+      if (provenEarlier(spark, proof)) {
+        record(proof)
+        return
+      }
       val rows = StatementClockProjection.previousRows(spark, meta.copy(lastVersion = targetVersion))
       // A legacy retraction can shift a count between two still-present keys. Presence-only
       // views recheck membership against the source and do not consume the backing count.
@@ -292,6 +298,29 @@ private[commands] object ExactTextCdf {
       }
       if (ClockedCdf.differs(stored, expected)) throw new StoredRowsChanged(targetVersion)
       record(proof)
+    }
+
+    // Whether this JVM proved the same cut at an earlier version of the target that `proof`'s version still holds the
+    // rows of: no commit since changed rows except a RESTORE back to rows proven equal, and the schema is the same.
+    // OPTIMIZE leaves such a version, and so does a refresh that a repeated unique key refused, whose RESTORE the next
+    // refresh starts from (#455). Proving it again would read the view and its definition's rows again.
+    private def provenEarlier(spark: SparkSession, proof: Key): Boolean = {
+      val earlier = mutable.ArrayBuffer.empty[Long]
+      val known   = verified.iterator()
+      while (known.hasNext) {
+        val other = known.next()
+        if (other.version < proof.version && other.copy(version = proof.version) == proof) earlier += other.version
+      }
+      earlier.nonEmpty && Try {
+        val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
+        val log  = head.deltaLog
+        head.metadata.id == proof.id && DeltaCommitClassifier.stateAt(log, proof.version, head).exists { target =>
+          earlier.exists { version =>
+            DeltaCommitClassifier.unchangedSuffixStart(log, version, proof.version).isDefined &&
+            DeltaCommitClassifier.stateAt(log, version, head).exists(_.schema == target.schema)
+          }
+        }
+      }.getOrElse(false)
     }
   }
 }
