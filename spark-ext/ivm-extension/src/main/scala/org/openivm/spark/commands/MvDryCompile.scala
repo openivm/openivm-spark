@@ -379,10 +379,18 @@ object MvDryCompile {
 
     // Best-effort workload facts. Cold-DAG stub tables are plain parquet (not
     // Delta), so stats/constraint discovery may throw — fall back to defaults.
+    // As CREATE does, reuse the schemas this analysis resolved, except a pinned relation's, which may be historical:
+    // resolving each input again would list its log.
     val workloadFacts: WorkloadFacts =
       try {
-        val constraintFacts = WorkloadFactsRegistry.forRefresh().discover(spark, qualNames)
-        val statsFacts      = SparkDeltaStatsService.forRefresh().workloadFactsFor(spark, qualNames)
+        val constraintFacts = WorkloadFactsRegistry
+          .forRefresh()
+          .discover(
+            spark,
+            qualNames,
+            resolvedSourceSchemas = qualSchemas -- pinBinding.resolvedPins.map(_.operationalSource.alias)
+          )
+        val statsFacts = SparkDeltaStatsService.forRefresh().workloadFactsFor(spark, qualNames)
         statsFacts.copy(
           fkRelations = constraintFacts.fkRelations,
           uniqueKeys = constraintFacts.uniqueKeys
