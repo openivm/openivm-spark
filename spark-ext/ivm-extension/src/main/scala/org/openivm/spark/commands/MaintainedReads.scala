@@ -57,16 +57,34 @@ private[commands] object MaintainedReads extends Logging {
     lazy val managed: Boolean = isManaged()
   }
 
-  /** A summarized whole read of `input`: `node` is the aggregate whose output the state replaces, and `leaf` the read
-    * of the input below it.
+  /** A summarized read of `input`: `node` is the aggregate whose output the state replaces, and `leaf` the read of the
+    * input below it. A sliced summary also reads the other inputs of its `slice`.
     */
-  final case class Summary(input: String, node: Aggregate, leaf: LogicalPlan, keys: Seq[String]) {
+  final case class Summary(
+      input: String,
+      node: Aggregate,
+      leaf: LogicalPlan,
+      keys: Seq[String],
+      slice: Option[SlicedReads.Slice] = None
+  ) {
     private val output = node.output.map(_.exprId)
 
     def matches(plan: LogicalPlan): Boolean = plan match {
       case a: Aggregate => a.output.map(_.exprId) == output
       case _            => false
     }
+
+    def inputs: Seq[String] = slice.fold(Seq(input))(_.reads.map(_.input).distinct)
+
+    def leaves: Seq[LogicalPlan] = slice.fold(Seq(leaf))(_.reads.map(_.leaf))
+  }
+
+  /** What a view keeps as state: its summaries, the reads they cover, and the inputs whose every whole read they cover.
+    */
+  final case class Detection(summaries: Seq[Summary], covered: java.util.Set[LogicalPlan], inputs: Set[String])
+
+  object Detection {
+    val Empty: Detection = Detection(Nil, identities(Nil), Set.empty)
   }
 
   /** Where an output of a summarized aggregate comes from in its state: a grouping key or an aggregate value. */
@@ -80,17 +98,21 @@ private[commands] object MaintainedReads extends Logging {
     */
   val Step = "maintained_read"
 
-  private final case class Outcome(
+  private[commands] final case class Outcome(
       input: String,
       outcome: String,
       reason: Option[String],
       version: Long,
-      from: Option[Long]
+      from: Option[Long],
+      details: Seq[(String, Long)] = Nil,
+      shape: Option[String] = None
   ) {
     def json: String = {
       val node = mapper.createObjectNode().put("input", input).put("outcome", outcome).put("version", version)
       reason.fold(node.putNull("reason"))(node.put("reason", _))
       from.fold(node.putNull("from_version"))(node.put("from_version", _))
+      shape.foreach(node.put("shape", _))
+      details.foreach { case (key, value) => node.put(key, value) }
       mapper.writeValueAsString(node)
     }
   }
@@ -99,12 +121,14 @@ private[commands] object MaintainedReads extends Logging {
   private val ChangeType = "_change_type"
   private val Rows       = "_ivm_rows"
 
-  private def plain(e: Expression): Boolean =
-    e.deterministic && !SubqueryExpression.hasSubquery(e) && !e.exists(MvDeterminism.isTimeDependent) &&
-      !e.exists {
-        case _: CurrentTimestamp | _: Now | _: CurrentDate | _: LocalTimestamp => true
-        case _                                                                 => false
-      }
+  private[commands] def clocked(e: Expression): Boolean =
+    e.exists(MvDeterminism.isTimeDependent) || e.exists {
+      case _: CurrentTimestamp | _: Now | _: CurrentDate | _: LocalTimestamp => true
+      case _                                                                 => false
+    }
+
+  private[commands] def plain(e: Expression): Boolean =
+    e.deterministic && !SubqueryExpression.hasSubquery(e) && !clocked(e)
 
   private def supported(ae: AggregateExpression): Boolean =
     ae.mode == Complete && !ae.isDistinct && ae.filter.isEmpty && (ae.aggregateFunction match {
@@ -165,7 +189,7 @@ private[commands] object MaintainedReads extends Logging {
         }
     }
 
-  private def identities(plans: Seq[LogicalPlan]): java.util.Set[LogicalPlan] = {
+  private[commands] def identities(plans: Seq[LogicalPlan]): java.util.Set[LogicalPlan] = {
     val set = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean])
     plans.foreach(set.add)
     set
@@ -182,17 +206,21 @@ private[commands] object MaintainedReads extends Logging {
       sourceOf: LogicalPlan => Option[String],
       whole: Seq[(String, LogicalPlan)],
       keyed: Seq[(String, LogicalPlan)]
-  ): (Seq[Summary], java.util.Set[LogicalPlan]) =
-    if (whole.isEmpty && keyed.isEmpty) (Nil, identities(Nil))
+  ): Detection =
+    if (whole.isEmpty && keyed.isEmpty) Detection.Empty
     else {
-      val leaves = identities((whole ++ keyed).map(_._2))
-      val found  = mutable.ArrayBuffer.empty[Summary]
+      val candidates = identities((whole ++ keyed).map(_._2))
+      val found      = mutable.ArrayBuffer.empty[Summary]
       def visit(p: LogicalPlan): Unit = {
         val summary = p match {
-          case a: Aggregate if slots(a).isDefined =>
-            chain(a.child, sourceOf, leaves).map { case (input, leaf) =>
-              Summary(input, a, leaf, a.groupingExpressions.map(render))
-            }
+          case a: Aggregate =>
+            slots(a)
+              .flatMap(_ => chain(a.child, sourceOf, candidates))
+              .map { case (input, leaf) => Summary(input, a, leaf, a.groupingExpressions.map(render)) }
+              .orElse(SlicedReads.detect(a, sourceOf, candidates).map { slice =>
+                val first = slice.reads.find(r => candidates.contains(r.leaf)).get
+                Summary(first.input, a, first.leaf, a.groupingExpressions.map(render), Some(slice))
+              })
           case _ => None
         }
         summary match {
@@ -206,22 +234,33 @@ private[commands] object MaintainedReads extends Logging {
         }
       }
       visit(plan)
-      val covered = identities(found.map(_.leaf).toSeq)
-      val inputs = found.map(_.input).toSet.filter { input =>
-        whole.forall { case (read, leaf) => read != input || covered.contains(leaf) }
+      // The candidate reads each summary covers. A sliced summary also reads bounded inputs, which stay bounds.
+      def reads(s: Summary): Seq[(String, LogicalPlan)] =
+        s.slice.fold(Seq(s.input -> s.leaf))(_.reads.collect {
+          case r if candidates.contains(r.leaf) => r.input -> r.leaf
+        })
+      val covered = identities(found.flatMap(reads).map(_._2).toSeq)
+      def whollyCovered(input: String): Boolean = whole.forall { case (read, leaf) =>
+        read != input || covered.contains(leaf)
       }
-      val kept = found.filter(s => inputs(s.input))
+      val kept = found.filter(s => reads(s).forall { case (input, _) => whollyCovered(input) })
       // Inlining a CTE read twice copies its aggregate, output IDs and all; one state serves every copy.
       val distinct = mutable.LinkedHashMap.empty[Seq[ExprId], Summary]
       kept.foreach(s => distinct.getOrElseUpdate(s.node.output.map(_.exprId), s))
-      (distinct.values.toVector, identities(kept.map(_.leaf).toSeq))
+      val keptReads = kept.flatMap(reads).toVector
+      Detection(distinct.values.toVector, identities(keptReads.map(_._2)), keptReads.map(_._1).toSet)
     }
 
   def report(summaries: Seq[Summary], array: ArrayNode): Unit =
     summaries.foreach { s =>
-      val node = array.addObject().put("input", s.input).put("shape", "aggregate")
+      val node = array.addObject().put("input", s.input).put("shape", if (s.slice.isDefined) "sliced" else "aggregate")
       val keys = node.putArray("keys")
       s.keys.foreach(key => keys.add(key))
+      s.slice.foreach { slice =>
+        node.put("slice", slice.column.name)
+        val inputs = node.putArray("inputs")
+        s.inputs.foreach(input => inputs.add(input))
+      }
     }
 
   private def sha(parts: Seq[String]): String = {
@@ -243,22 +282,32 @@ private[commands] object MaintainedReads extends Logging {
       meta: MvMetadata,
       index: Int,
       summary: Summary,
-      source: CdfCreateSnapshots.Source,
-      policy: Policy
+      inputs: Seq[(CdfCreateSnapshots.Source, Policy)]
   ): String = {
     val conf = spark.sessionState.conf
-    sha(
+    def signed(source: CdfCreateSnapshots.Source, policy: Policy): Seq[String] =
       Seq(
-        "openivm-maintained-read-v1",
-        meta.properties.getOrElse(MvMetadata.TargetDeltaTableIdKey, ""),
-        meta.querySql,
-        index.toString,
-        summary.input,
         source.dataPath,
         source.tableId,
         SourceColumns.withoutComments(SourceColumns.readOnly(source.schema, policy.read)).json,
         policy.mode,
-        policy.skip.toString,
+        policy.skip.toString
+      )
+    val read = summary.slice match {
+      case None => signed(inputs.head._1, inputs.head._2)
+      case Some(slice) =>
+        slice.column.name +: inputs.sortBy(_._1.name).flatMap { case (source, policy) =>
+          source.name +: signed(source, policy)
+        }
+    }
+    sha(
+      Seq(
+        if (summary.slice.isEmpty) "openivm-maintained-read-v1" else "openivm-maintained-read-sliced-v1",
+        meta.properties.getOrElse(MvMetadata.TargetDeltaTableIdKey, ""),
+        meta.querySql,
+        index.toString,
+        summary.input
+      ) ++ read ++ Seq(
         spark.version,
         conf.ansiEnabled.toString,
         conf.caseSensitiveAnalysis.toString,
@@ -268,11 +317,11 @@ private[commands] object MaintainedReads extends Logging {
     )
   }
 
-  private final case class Generation(version: Long, path: Path)
+  private[commands] final case class Generation(version: Long, path: Path)
 
   private val GenerationName = """v(\d{20})-[0-9a-f-]{36}""".r
 
-  private def list(fs: FileSystem, dir: Path): Seq[Generation] =
+  private[commands] def list(fs: FileSystem, dir: Path): Seq[Generation] =
     Try(fs.listStatus(dir).toSeq)
       .getOrElse(Nil)
       .filter(_.isDirectory)
@@ -285,7 +334,7 @@ private[commands] object MaintainedReads extends Logging {
       .sortBy(g => -g.version)
 
   // A generation is written once. Data-preserving maintenance such as OPTIMIZE may rewrite its files afterwards.
-  private def read(spark: SparkSession, generation: Generation): Option[DataFrame] =
+  private[commands] def read(spark: SparkSession, generation: Generation): Option[DataFrame] =
     Try {
       val log      = DeltaLog.forTable(spark, generation.path)
       val snapshot = StatementSnapshots.latest(log)
@@ -308,7 +357,7 @@ private[commands] object MaintainedReads extends Logging {
         .load(generation.path.toString)
     }.toOption
 
-  private def delete(spark: SparkSession, fs: FileSystem, path: Path): Unit =
+  private[commands] def delete(spark: SparkSession, fs: FileSystem, path: Path): Unit =
     try {
       fs.delete(path, true)
       DeltaLog.invalidateCache(spark, path)
@@ -326,9 +375,10 @@ private[commands] object MaintainedReads extends Logging {
       }
     } catch { case NonFatal(e) => logWarning(s"[openivm-mv] Could not remove the maintained state of $location: $e") }
 
-  private def rowsOf(spark: SparkSession, plan: LogicalPlan): DataFrame = StreamingDatasetAccess.ofRows(spark, plan)
+  private[commands] def rowsOf(spark: SparkSession, plan: LogicalPlan): DataFrame =
+    StreamingDatasetAccess.ofRows(spark, plan)
 
-  private def locate(plan: LogicalPlan, summary: Summary): Option[Aggregate] =
+  private[commands] def locate(plan: LogicalPlan, summary: Summary): Option[Aggregate] =
     plan.collectWithSubqueries { case a: Aggregate if summary.matches(a) => a }.headOption
 
   /** The aggregate `a` keeps as state over `child`: its keys, each value with the count of its non-null arguments, and
@@ -483,50 +533,58 @@ private[commands] object MaintainedReads extends Logging {
     }
   }
 
-  /** The rows of `frozen`, a recompute plan whose `summaries` are aggregates of whole reads, over `input`'s pinned cut,
-    * each summary read from its state. A summary whose state cannot be prepared reads its input, as without state.
+  /** The rows of `frozen`, a recompute plan frozen at `micros` whose `summaries` are aggregates of whole reads, over
+    * `input`'s pinned cut, each summary read from its state. A summary whose state cannot be prepared reads its inputs,
+    * as without state.
     */
-  def rows(input: ClockedCdf.Inputs, frozen: LogicalPlan, summaries: Seq[Summary]): DataFrame = {
+  def rows(input: ClockedCdf.Inputs, frozen: LogicalPlan, summaries: Seq[Summary], micros: Long): DataFrame = {
     val spark    = input.spark
     val bound    = input.pinned.bind(spark, frozen, (_, _) => ())
     val root     = rootOf(spark, input.meta.location)
     val fs       = root.getFileSystem(spark.sessionState.newHadoopConf())
     val recorded = mutable.ArrayBuffer.empty[Outcome]
-    // A summary the refresh cannot keep reads its input whole, and the evidence says why.
+    // A summary the refresh cannot keep reads its inputs whole, and the evidence says why.
     def unavailable(summary: Summary, reason: String, version: Long): None.type = {
       recorded += Outcome(summary.input, "unavailable", Some(reason), version, None)
       None
     }
     // Strict, so every summary records its outcome before the outcomes are reported.
     val signed = summaries.toVector.zipWithIndex.flatMap { case (summary, index) =>
-      (for {
-        source <- input.pinned.sources.find(_.name == summary.input)
-        policy <- input.policies.get(summary.input)
-      } yield (summary, source, policy, signature(spark, input.meta, index, summary, source, policy)))
-        .orElse(unavailable(summary, "no_replay_policy", -1L))
+      val inputs = summary.inputs.flatMap { name =>
+        for {
+          source <- input.pinned.sources.find(_.name == name)
+          policy <- input.policies.get(name)
+        } yield (source, policy)
+      }
+      if (inputs.size != summary.inputs.size) unavailable(summary, "no_replay_policy", -1L)
+      else Some((summary, inputs, signature(spark, input.meta, index, summary, inputs)))
     }
-    val ready = signed.flatMap { case (summary, source, policy, folder) =>
-      try
-        prepare(input, bound, frozen, summary, source, policy, new Path(root, folder), fs, recorded)
-          .orElse(unavailable(summary, "plan_changed", source.version))
-      catch {
+    val ready = signed.flatMap { case (summary, inputs, folder) =>
+      val dir     = new Path(root, folder)
+      val version = inputs.find(_._1.name == summary.input).fold(-1L)(_._1.version)
+      try {
+        val state = summary.slice match {
+          case Some(slice) => SlicedReads.prepare(input, bound, summary, slice, inputs, micros, dir, fs, recorded)
+          case None        => prepare(input, bound, frozen, summary, inputs.head._1, inputs.head._2, dir, fs, recorded)
+        }
+        state.orElse(unavailable(summary, "plan_changed", version))
+      } catch {
         case NonFatal(e) =>
-          logWarning(s"[openivm-mv] ${input.meta.name} reads ${summary.input} whole this refresh: $e")
-          unavailable(summary, e.getClass.getSimpleName, source.version)
+          logWarning(s"[openivm-mv] ${input.meta.name} reads ${summary.inputs.mkString(", ")} whole this refresh: $e")
+          unavailable(summary, e.getClass.getSimpleName, version)
       }
     }
     Try(fs.listStatus(root).toSeq).getOrElse(Nil).foreach { folder =>
-      if (folder.isDirectory && !signed.exists(_._4 == folder.getPath.getName)) delete(spark, fs, folder.getPath)
+      if (folder.isDirectory && !signed.exists(_._3 == folder.getPath.getName)) delete(spark, fs, folder.getPath)
     }
     recorded.foreach(outcome => input.profile.appendStep(Step, outcome.json, 0L))
     val spliced = bound.transformDownWithSubqueries {
-      case a: Aggregate if ready.exists(_._1.matches(a)) =>
-        val (_, slotted, state) = ready.find(_._1.matches(a)).get
-        splice(a, slotted, state)
+      case a: Aggregate if ready.exists(_._1.matches(a)) => ready.find(_._1.matches(a)).get._2(a)
     }
     rowsOf(spark, spliced)
   }
 
+  /** The state of `summary`, with how to read it in place of its aggregate. */
   private def prepare(
       input: ClockedCdf.Inputs,
       bound: LogicalPlan,
@@ -537,7 +595,7 @@ private[commands] object MaintainedReads extends Logging {
       dir: Path,
       fs: FileSystem,
       recorded: mutable.ArrayBuffer[Outcome]
-  ): Option[(Summary, Seq[Slot], DataFrame)] = {
+  ): Option[(Summary, Aggregate => LogicalPlan)] = {
     val spark = input.spark
     for {
       pinned            <- locate(bound, summary)
@@ -587,7 +645,7 @@ private[commands] object MaintainedReads extends Logging {
       // The two newest generations up to this version stay, so a reader of the previous one never loses it.
       val kept = list(fs, dir).filter(_.version <= version).take(2).map(_.path).toSet ++ current
       list(fs, dir).filter(g => g.version <= version && !kept(g.path)).foreach(g => delete(spark, fs, g.path))
-      (summary, slotted, state)
+      (summary, (a: Aggregate) => splice(a, slotted, state))
     }
   }
 
