@@ -4449,7 +4449,7 @@ case class CreateMaterializedViewCommand(
     inputDefaults: Boolean = true
 ) extends LeafRunnableCommand {
 
-  override def run(spark: SparkSession): Seq[Row] = StatementSnapshots(statement(spark))
+  override def run(spark: SparkSession): Seq[Row] = StatementSnapshots.scanningLatest(statement(spark))
 
   private def statement(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Materialized view")

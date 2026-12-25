@@ -794,30 +794,35 @@ private[commands] object ClockWindow extends PredicateHelper {
     Try(e.transform { case a: AttributeReference => a.withQualifier(Nil) }.sql).getOrElse(e.toString)
 
   /** The bytes of each of `inputs`' current Delta snapshot, None for one that is not a Delta table. A size Delta knows
-    * from a checksum costs nothing. The others are summed from their file lists by one Spark job for all of them, not
-    * one job per input, which on object storage reads each input's log again (#437). The job sums the sizes in each
-    * snapshot's state rows as Delta does, without decoding them into file actions. Each input's sum reduces in a stage
-    * of its own: a stage over every input's state would ship all of their plans to each of its tasks.
+    * from a checksum costs nothing, and so does Delta's size of a snapshot the running statement scans whole, such as
+    * a CREATE's: Spark's statistics of the scan ask Delta for it anyway. Elsewhere the others are summed from their file
+    * lists by one Spark job for all of them, not one job per input, which on object storage reads each input's log
+    * again (#437). The job sums the sizes in each snapshot's state rows as Delta does, without decoding them into file
+    * actions. Each input's sum reduces in a stage of its own: a stage over every input's state would ship all of their
+    * plans to each of its tasks.
     */
   def bytes(spark: SparkSession, inputs: Seq[String]): Map[String, Option[Long]] = {
     val snapshots = inputs.distinct.map { input =>
       input -> Try(DeltaTableVersion.deltaLogOption(spark, input).map(StatementSnapshots.latest)).toOption.flatten
     }
     val unknown = snapshots.collect { case (input, Some(s)) if s.checksumOpt.isEmpty => input -> s }
-    val summed = Try {
-      val sizes = unknown.zipWithIndex.map { case ((_, s), i) =>
-        s.stateDF
-          .where(functions.col("add").isNotNull)
-          .select(functions.col("add.size"))
-          .queryExecution
-          .toRdd
-          .mapPartitions(rows => Iterator.single(i -> rows.foldLeft(0L)((sum, row) => sum + row.getLong(0))))
-          .reduceByKey(_ + _, 1)
-      }
-      val totals = new Array[Long](unknown.size)
-      if (sizes.nonEmpty) spark.sparkContext.union(sizes).collect().foreach { case (i, sum) => totals(i) += sum }
-      unknown.map(_._1).zip(totals).toMap
-    }.toOption
+    val summed =
+      if (StatementSnapshots.scansLatest) None
+      else
+        Try {
+          val sizes = unknown.zipWithIndex.map { case ((_, s), i) =>
+            s.stateDF
+              .where(functions.col("add").isNotNull)
+              .select(functions.col("add.size"))
+              .queryExecution
+              .toRdd
+              .mapPartitions(rows => Iterator.single(i -> rows.foldLeft(0L)((sum, row) => sum + row.getLong(0))))
+              .reduceByKey(_ + _, 1)
+          }
+          val totals = new Array[Long](unknown.size)
+          if (sizes.nonEmpty) spark.sparkContext.union(sizes).collect().foreach { case (i, sum) => totals(i) += sum }
+          unknown.map(_._1).zip(totals).toMap
+        }.toOption
     snapshots.map { case (input, snapshot) =>
       input -> snapshot.flatMap { s =>
         s.checksumOpt
