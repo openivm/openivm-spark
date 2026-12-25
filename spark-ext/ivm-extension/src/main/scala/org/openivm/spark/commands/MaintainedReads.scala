@@ -579,8 +579,16 @@ private[commands] object MaintainedReads extends Logging {
       recorded += Outcome(summary.input, "unavailable", Some(reason), version, None)
       None
     }
+    // Spark gives each further copy of an inlined CTE new IDs, so each copy is a summary of its own. Copies keep one
+    // state: the first prepares it, and every other copy reads it under its own IDs.
+    val copies = mutable.LinkedHashMap.empty[LogicalPlan, Vector[Summary]]
+    summaries.foreach { summary =>
+      val content = Try(summary.node.canonicalized).getOrElse(summary.node)
+      copies(content) = copies.getOrElse(content, Vector.empty) :+ summary
+    }
     // Strict, so every summary records its outcome before the outcomes are reported.
-    val signed = summaries.toVector.zipWithIndex.flatMap { case (summary, index) =>
+    val signed = copies.values.toVector.zipWithIndex.flatMap { case (group, index) =>
+      val summary = group.head
       val inputs = summary.inputs.flatMap { name =>
         for {
           source <- input.pinned.sources.find(_.name == name)
@@ -588,13 +596,14 @@ private[commands] object MaintainedReads extends Logging {
         } yield (source, policy)
       }
       if (inputs.size != summary.inputs.size) unavailable(summary, "no_replay_policy", -1L)
-      else Some((summary, inputs, signature(spark, input.meta, index, summary, inputs)))
+      else Some((group, inputs, signature(spark, input.meta, index, summary, inputs)))
     }
-    val ready = signed.flatMap { case (summary, inputs, folder) =>
+    val ready = signed.flatMap { case (group, inputs, folder) =>
+      val summary = group.head
       val dir     = new Path(root, folder)
       val version = inputs.find(_._1.name == summary.input).fold(-1L)(_._1.version)
       // Each state replaces its node, an aggregate or a ranked read's window.
-      def aggregate(f: Aggregate => LogicalPlan): LogicalPlan => LogicalPlan = {
+      def aggregate(f: Aggregate => LogicalPlan): Summary => LogicalPlan => LogicalPlan = _ => {
         case a: Aggregate => f(a)
         case other        => other
       }
@@ -603,18 +612,23 @@ private[commands] object MaintainedReads extends Logging {
           case (Some(slice), _) =>
             SlicedReads
               .prepare(input, bound, summary, slice, inputs, micros, dir, fs, recorded)
-              .map { case (s, f) => s -> aggregate(f) }
+              .map { case (_, f) => aggregate(f) }
           case (_, Some(ranked)) =>
-            RankedReads.prepare(input, bound, summary, ranked, inputs.head._1, inputs.head._2, dir, fs, recorded)
+            RankedReads
+              .prepare(input, bound, summary, ranked, inputs.head._1, inputs.head._2, dir, fs, recorded)
+              .map(_._2)
           case _ =>
             prepare(input, bound, frozen, summary, inputs.head._1, inputs.head._2, dir, fs, recorded)
-              .map { case (s, f) => s -> aggregate(f) }
+              .map { case (_, f) => aggregate(f) }
         }
-        state.orElse(unavailable(summary, "plan_changed", version))
+        state match {
+          case Some(splice) => group.map(copy => copy -> splice(copy))
+          case None         => unavailable(summary, "plan_changed", version).toVector
+        }
       } catch {
         case NonFatal(e) =>
           logWarning(s"[openivm-mv] ${input.meta.name} reads ${summary.inputs.mkString(", ")} whole this refresh: $e")
-          unavailable(summary, e.getClass.getSimpleName, version)
+          unavailable(summary, e.getClass.getSimpleName, version).toVector
       }
     }
     Try(fs.listStatus(root).toSeq).getOrElse(Nil).foreach { folder =>
@@ -688,7 +702,12 @@ private[commands] object MaintainedReads extends Logging {
       // The two newest generations up to this version stay, so a reader of the previous one never loses it.
       val kept = list(fs, dir).filter(_.version <= version).take(2).map(_.path).toSet ++ current
       list(fs, dir).filter(g => g.version <= version && !kept(g.path)).foreach(g => delete(spark, fs, g.path))
-      (summary, (a: Aggregate) => splice(a, slotted, state))
+      // Another copy of the aggregate reads the state again, so no two copies share its columns' IDs.
+      def again(): DataFrame =
+        current
+          .flatMap(path => read(spark, Generation(version, path)))
+          .getOrElse(throw new IllegalStateException(s"Cannot read the state of ${summary.input} again"))
+      (summary, (a: Aggregate) => splice(a, slotted, if (summary.matches(a)) state else again()))
     }
   }
 
