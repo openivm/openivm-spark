@@ -224,7 +224,7 @@ private[commands] final case class OrdinalSuffix(
         .agg(sum(was).as(was), sum(now).as(now), max(low).as(high), min(low).as(low))
       WindowRankOne.withStagedChanges(blocks) { counted =>
         def first(of: DataFrame) =
-          of.orderBy(key.asc_nulls_first).select(leading).take(1).headOption.map(row => Option(row.get(0)))
+          of.orderBy(sorted(key, 0)).select(leading).take(1).headOption.map(row => Option(row.get(0)))
         // The rows of a key hold one dense run of ranks. New rows fill the run their key already has.
         def placed(of: DataFrame): DataFrame = {
           val run   = counted.select(cells.zipWithIndex.map { case (c, i) => c.as(s"$cell$i") } :+ col(low): _*)
@@ -252,8 +252,12 @@ private[commands] final case class OrdinalSuffix(
           case Some(shift) =>
             // One commit cannot both replace rows by key and renumber a suffix
             // without a predicate for the keys. Renumber from the first of them.
-            val start  = if (scope.nonEmpty) shift else first(counted).get
-            val before = start.fold(lit(false))(v => key.isNull || leading < lit(v))
+            val start = if (scope.nonEmpty) shift else first(counted).get
+            // In the window's own direction, as in `suffix`. A NULL boundary renumbers every row.
+            val before = start.fold(lit(false)) { v =>
+              val earlier = if (ascending(0)) leading < lit(v) else leading > lit(v)
+              if (nullsFirst(0)) key.isNull || earlier else key.isNotNull && earlier
+            }
             val offset = fixedRanks + (if (start.isEmpty) 0L else old.where(before).count())
             val suffix = numbered(retained(old.where(!before)), fresh.where(!before), offset)
             scope match {
