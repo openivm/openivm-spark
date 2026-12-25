@@ -829,6 +829,21 @@ object DeltaSourceChanges {
       }
       ._2
 
+  /** Whether a commit of `log` after `start` through `end` replaced the whole table in place, by CREATE OR REPLACE
+    * TABLE or REPLACE TABLE, while each commit kept its ID `tableId`. `false` when the log no longer holds the range.
+    */
+  private[spark] def replacedInPlace(log: DeltaLog, tableId: String, start: Long, end: Long): Boolean =
+    start >= 0L && end > start && end - start <= Int.MaxValue && (try {
+      val commits = log
+        .getChanges(start + 1L, failOnDataLoss = true)
+        .take((end - start).toInt)
+        .map { case (version, actions) => version -> actions.toVector }
+        .toVector
+      commits.map(_._1) == (start + 1L to end) &&
+      commits.forall(_._2.forall { case m: Metadata => m.id == tableId; case _ => true }) &&
+      commits.exists(_._2.exists { case info: CommitInfo => replacesTable(info); case _ => false })
+    } catch { case scala.util.control.NonFatal(_) => false })
+
   // A replacement is read as the snapshot it leaves, so only the columns a reader reads must keep their names, types
   // and nullability. Its table ID, partitioning, protocol, properties and every other column may change.
   private def requireFits(
