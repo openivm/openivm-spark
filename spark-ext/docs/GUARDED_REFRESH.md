@@ -289,6 +289,8 @@ refuses a session whose Spark version or SQL settings differ from the
 refresh's. A fresh session or JVM can replay evidence before running any
 query, including evidence recorded before Spark registered a lazily declared
 default (see [Materialized views](MATERIALIZED_VIEWS.md)).
+[`VERIFY MATERIALIZED VIEW`](VERIFY_MATERIALIZED_VIEW.md) runs this replay
+from SQL and reports why a refresh cannot be replayed as a typed reason.
 
 A latest-distinct subscription that uses text in a maximum, filter or
 projection reads CDF bytes before evaluating expressions or retaining

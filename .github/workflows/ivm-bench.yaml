@@ -113,7 +113,10 @@ jobs:
           retention-days: 7
       - name: Release this attempt's containers, volumes and mutable state
         # The comparison output exists only once this attempt was admitted; a busy attempt owns nothing to release.
+        # A cancelled measure step's controller keeps running in the job container: cleanup stops this attempt's own
+        # harness, then waits for that controller to release the engine.
         if: always() && steps.measure.outputs.comparison != ''
+        timeout-minutes: 40
         run: npx --no-install nx run ivm-bench:cleanup
 
   report:

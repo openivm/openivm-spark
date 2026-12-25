@@ -8,7 +8,7 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.plans.logical.Filter
 import org.apache.spark.sql.catalyst.plans.logical.Project
-import org.apache.spark.sql.types.{BooleanType, IntegerType, LongType, StringType, TimestampType}
+import org.apache.spark.sql.types.{BooleanType, IntegerType, LongType, MapType, StringType, TimestampType}
 import org.openivm.spark.commands.AlterMaterializedViewSetRefreshPolicyCommand
 import org.openivm.spark.commands.AnnotateOpenIvmMvQueryHashCommand
 import org.openivm.spark.commands.BeginOpenIvmInsightsRequestCommand
@@ -24,6 +24,7 @@ import org.openivm.spark.commands.ShowMaterializedViewRefreshSqlCommand
 import org.openivm.spark.commands.ShowOpenIvmInsightsCommand
 import org.openivm.spark.commands.ShowRefreshProfileCommand
 import org.openivm.spark.commands.ShowRefreshEligibilityCommand
+import org.openivm.spark.commands.VerifyMaterializedViewCommand
 import org.openivm.spark.common.{FeatureGate, RefreshPolicy}
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funspec.AnyFunSpec
@@ -597,6 +598,42 @@ class IvmParserSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
       val plan = spark.sessionState.sqlParser.parsePlan("DROP MATERIALIZED VIEW v")
       plan shouldBe a[DropMaterializedViewCommand]
       plan.asInstanceOf[DropMaterializedViewCommand].ifExists shouldBe false
+    }
+  }
+
+  describe("VERIFY MATERIALIZED VIEW") {
+    it("parses the latest and AT REFRESH forms without reserving VERIFY or AT") {
+      val parser = spark.sessionState.sqlParser
+      val latest = parser.parsePlan("verify materialized view `Lakehouse`.`dbo`.`mv`;")
+      latest shouldBe VerifyMaterializedViewCommand(TableIdentifier("mv", Some("dbo"), Some("Lakehouse")), None)
+      parser.parsePlan("VERIFY MATERIALIZED VIEW at AT REFRESH 'db.at_1'") shouldBe
+        VerifyMaterializedViewCommand(TableIdentifier("at"), Some("db.at_1"))
+      parser.parsePlan("DROP MATERIALIZED VIEW verify") shouldBe DropMaterializedViewCommand(
+        TableIdentifier("verify"),
+        false
+      )
+      latest.output.map(attr => (attr.name, attr.dataType)) shouldBe Seq(
+        "status"          -> StringType,
+        "target"          -> StringType,
+        "target_table_id" -> StringType,
+        "refresh_id"      -> StringType,
+        "target_version"  -> LongType,
+        "source_versions" -> MapType(StringType, LongType, valueContainsNull = true),
+        "schema_equal"    -> BooleanType,
+        "missing_rows"    -> LongType,
+        "extra_rows"      -> LongType,
+        "tie_handling"    -> StringType,
+        "reason"          -> StringType,
+        "message"         -> StringType
+      )
+      Seq(
+        "VERIFY MATERIALIZED VIEW mv AT REFRESH",
+        "VERIFY MATERIALIZED VIEW mv AT REFRESH ''",
+        "VERIFY MATERIALIZED VIEW mv AT REFRESH 42",
+        "VERIFY MATERIALIZED VIEW mv REFRESH 'r'",
+        "VERIFY MATERIALIZED VIEW `a`.`b`.`c`.`d`",
+        "VERIFY MATERIALIZED VIEW mv AT REFRESH 'r' EXTRA"
+      ).foreach(sqlText => withClue(sqlText)(an[ParseException] should be thrownBy parser.parsePlan(sqlText)))
     }
   }
 

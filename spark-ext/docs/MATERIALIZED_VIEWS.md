@@ -601,8 +601,15 @@ exact.
 
 A definition can also pin an input exact with `WITH ('skipChangeCommits'='false')`
 alone, without `changeFeedMode`. The view then reads the input's change data
-feed when it is enabled, and its log otherwise. Refresh evidence counts the
-commits each skipping input ignored (see [Guarded refresh](GUARDED_REFRESH.md)).
+feed when it is enabled, and its log otherwise. When every option a definition
+writes is such a pin and relation-local inputs cannot serve the definition,
+CREATE keeps the usual path, as for a definition without options, provided the
+usual path reads each pinned input exactly: in CDF mode through its change data
+feed, or through the writes it intercepts. The usual path skips no change
+commits, so every input of such a view is read exactly, and EXPLAIN CREATE
+reports each one as `session`. Any other written option refuses a definition
+that relation-local inputs cannot serve. Refresh evidence counts the commits
+each skipping input ignored (see [Guarded refresh](GUARDED_REFRESH.md)).
 
 CREATE records the options it chose, exactly as written ones. Changing the
 setting or a table property later never changes an existing view: `CREATE ...
@@ -1407,7 +1414,13 @@ ALTER MATERIALIZED VIEW historical_sales
 
 -- Drop
 DROP MATERIALIZED VIEW IF EXISTS sales_summary;
+
+-- Check the latest refresh against the query at the source versions it recorded
+VERIFY MATERIALIZED VIEW sales_summary;
 ```
+
+[`VERIFY MATERIALIZED VIEW`](VERIFY_MATERIALIZED_VIEW.md) is read-only and
+returns `PASS`, `FAIL` or `UNAVAILABLE` with a reason.
 
 `DROP MATERIALIZED VIEW` cascades to all dependent materialized views and
 streaming tables, leaves first.
@@ -1536,5 +1549,6 @@ V2 catalogs and multipart namespaces when their cloned state differs.
 
 - [Guarded refresh](GUARDED_REFRESH.md) describes query-hash and physical-table identity checks.
 - [Lakehouse defaults](LAKEHOUSE_DEFAULTS.md) describes the settings OpenIVM derives from each lakehouse.
+- [Verify a materialized view](VERIFY_MATERIALIZED_VIEW.md) compares a refresh's committed rows with its recorded evidence.
 - [State synchronization](STATE_SYNCHRONIZATION.md) describes checkpoint publication and restore.
 - [Generated SQL](GENERATED_SQL.md) describes native-to-Spark dialect translation.
