@@ -7,7 +7,9 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 /** Each dimension shape below is unique on its join key in a way the engine now proves: a UNION ALL whose Unknown
   * member a filter keeps apart, a date spine exploded from one row of bounds, a DISTINCT over a keyed view and a GROUP
   * BY whose columns a keyed join fixes. A fact that numbers its latest rows over a join to it is then accepted under
-  * INCREMENTAL STRICT and refreshes incrementally to its query; the same fact over the unproven shape is refused.
+  * INCREMENTAL STRICT and refreshes incrementally to its query. Over the unproven shape, the same fact keeps the fields
+  * of its STRUCT(*) tiebreak as hidden sort keys and refreshes the same way (#374), unless a join below its ordinal has
+  * no equality to trace it by.
   */
 class StrictKeyProofsCdfSpec extends IvmParitySpecBase("strict-key-proofs") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
@@ -55,7 +57,7 @@ class StrictKeyProofsCdfSpec extends IvmParitySpecBase("strict-key-proofs") with
        |SELECT CAST(ROW_NUMBER() OVER (ORDER BY l.k, STRUCT(*)) AS INT) AS fk, l.k, l.d, l.v, x.attr
        |FROM latest l LEFT JOIN $dim x ON l.d = x.d""".stripMargin
 
-  it("numbers a fact over a dimension whose Unknown member a filter keeps apart, and refuses one it doesn't") {
+  it("numbers a fact over a dimension whose Unknown member a filter keeps apart, and by hidden keys one it doesn't") {
     sql("CREATE TABLE skp_u_fact (k INT, d STRING, v INT) USING DELTA")
     sql("CREATE TABLE skp_u_dim (d STRING, attr STRING) USING DELTA")
     sql("INSERT INTO skp_u_fact VALUES (1, 'a', 1), (1, 'b', 2), (2, 'b', 5), (3, 'zz', 1)")
@@ -65,20 +67,22 @@ class StrictKeyProofsCdfSpec extends IvmParitySpecBase("strict-key-proofs") with
         "UNION ALL SELECT 'Unknown' AS d, 'Unknown' AS attr"
     create("skp_u_apart", member("WHERE d <> 'Unknown'"))
     create("skp_u_shared", member(""), policy = "AUTO")
-    refused("skp_u_fact_shared", numbered("skp_u_fact", "skp_u_shared"))
     maintains(
-      Seq("skp_u_numbered" -> numbered("skp_u_fact", "skp_u_apart")),
+      Seq(
+        "skp_u_numbered"    -> numbered("skp_u_fact", "skp_u_apart"),
+        "skp_u_fact_shared" -> numbered("skp_u_fact", "skp_u_shared")
+      ),
       Seq(
         "INSERT INTO skp_u_fact VALUES (4, 'Unknown', 1), (2, 'a', 9)",
         "INSERT INTO skp_u_dim VALUES ('zz', 'w'), ('Unknown', 'u')",
         "UPDATE skp_u_dim SET attr = 'q' WHERE d = 'a'",
         "DELETE FROM skp_u_fact WHERE k = 1"
       ),
-      upstream = Seq("skp_u_apart")
+      upstream = Seq("skp_u_apart", "skp_u_shared")
     )
   }
 
-  it("numbers a fact over a date spine exploded from one row of bounds, and refuses a spine over several rows") {
+  it("numbers a fact over a date spine exploded from one row of bounds, and by hidden keys one over several rows") {
     sql("CREATE TABLE skp_s_fact (k INT, d DATE, v INT) USING DELTA")
     sql("CREATE TABLE skp_s_days (k INT, d DATE) USING DELTA")
     sql("INSERT INTO skp_s_fact VALUES (1, DATE'2026-12-01', 1), (1, DATE'2026-12-03', 2), (2, DATE'2026-12-02', 5)")
@@ -88,28 +92,32 @@ class StrictKeyProofsCdfSpec extends IvmParitySpecBase("strict-key-proofs") with
         s"(SELECT EXPLODE(SEQUENCE(lo, hi, INTERVAL 1 DAY)) AS d FROM ($bounds))"
     create("skp_s_spine", spine("SELECT MIN(d) AS lo, MAX(d) AS hi FROM skp_s_days"))
     create("skp_s_spines", spine("SELECT k, MIN(d) AS lo, MAX(d) AS hi FROM skp_s_days GROUP BY k"), policy = "AUTO")
-    refused("skp_s_fact_spines", numbered("skp_s_fact", "skp_s_spines"))
     maintains(
-      Seq("skp_s_numbered" -> numbered("skp_s_fact", "skp_s_spine")),
+      Seq(
+        "skp_s_numbered"    -> numbered("skp_s_fact", "skp_s_spine"),
+        "skp_s_fact_spines" -> numbered("skp_s_fact", "skp_s_spines")
+      ),
       Seq(
         "INSERT INTO skp_s_fact VALUES (3, DATE'2026-12-05', 1), (2, DATE'2026-11-30', 9)",
         "INSERT INTO skp_s_days VALUES (3, DATE'2026-12-06')",
         "UPDATE skp_s_fact SET d = DATE'2026-12-06' WHERE k = 1",
         "DELETE FROM skp_s_days WHERE d = DATE'2026-11-30'"
       ),
-      upstream = Seq("skp_s_spine")
+      upstream = Seq("skp_s_spine", "skp_s_spines")
     )
   }
 
-  it("numbers a fact over a DISTINCT of a keyed view, and refuses a DISTINCT whose input isn't keyed") {
+  it("numbers a fact over a DISTINCT of a keyed view, and by hidden keys one whose input isn't keyed") {
     sql("CREATE TABLE skp_d_fact (k INT, d STRING, v INT) USING DELTA")
     sql("CREATE TABLE skp_d_dim (d STRING, attr STRING) USING DELTA")
     sql("INSERT INTO skp_d_fact VALUES (1, 'a', 1), (1, 'b', 2), (2, 'b', 5)")
     sql("INSERT INTO skp_d_dim VALUES ('a', 'x'), ('b', 'y'), ('b', 'z')")
     create("skp_d_grouped", "SELECT d, MAX(attr) AS attr, COUNT(*) AS n FROM skp_d_dim GROUP BY d")
-    refused("skp_d_fact_raw", numbered("skp_d_fact", "(SELECT DISTINCT d, attr FROM skp_d_dim)"))
     maintains(
-      Seq("skp_d_numbered" -> numbered("skp_d_fact", "(SELECT DISTINCT d, attr, n FROM skp_d_grouped)")),
+      Seq(
+        "skp_d_numbered" -> numbered("skp_d_fact", "(SELECT DISTINCT d, attr, n FROM skp_d_grouped)"),
+        "skp_d_fact_raw" -> numbered("skp_d_fact", "(SELECT DISTINCT d, attr FROM skp_d_dim)")
+      ),
       Seq(
         "INSERT INTO skp_d_fact VALUES (3, 'c', 1), (2, 'a', 9)",
         "INSERT INTO skp_d_dim VALUES ('c', 'w'), ('a', 'v')",
@@ -120,7 +128,7 @@ class StrictKeyProofsCdfSpec extends IvmParitySpecBase("strict-key-proofs") with
     )
   }
 
-  it("numbers test outcomes grouped with columns a keyed join fixes, beside their failure streaks") {
+  it("numbers test outcomes grouped with columns a keyed join fixes, and by hidden keys ones it doesn't") {
     sql("CREATE TABLE skp_t_runs (build INT, pipeline INT, seq INT, finish DATE, fetched INT) USING DELTA")
     sql("CREATE TABLE skp_t_results (build INT, suite STRING, test STRING, outcome STRING) USING DELTA")
     sql(
@@ -158,9 +166,8 @@ class StrictKeyProofsCdfSpec extends IvmParitySpecBase("strict-key-proofs") with
          | tr.build, tr.suite, tr.test, tr.seq, tr.outcome_date, tr.outcome, CAST(COALESCE(fs.streak, 0) AS INT) AS streak
          |FROM test_runs tr LEFT JOIN failure_streaks fs
          | ON tr.pipeline = fs.pipeline AND tr.suite = fs.suite AND tr.test = fs.test AND tr.build = fs.build""".stripMargin
-    refused("skp_t_outcome_raw", outcomes("skp_t_runs"))
     maintains(
-      Seq("skp_t_outcome" -> outcomes("skp_t_builds")),
+      Seq("skp_t_outcome" -> outcomes("skp_t_builds"), "skp_t_outcome_raw" -> outcomes("skp_t_runs")),
       Seq(
         "INSERT INTO skp_t_results VALUES (12, 's', 't2', 'Failed'), (20, 'r', 't2', 'Passed')",
         "INSERT INTO skp_t_runs VALUES (13, 1, 4, DATE'2026-12-04', 1)",
