@@ -325,11 +325,15 @@ class DeclaredUniqueKeyCdfSpec extends IvmParitySpecBase("declared-unique-key") 
     Seq("INCREMENTAL STRICT", "AUTO").foreach { policy =>
       val refused = intercept[AnalysisException](create("duk_i_dim", dim, policy = policy, verb = "CREATE OR REPLACE"))
       refused.getMessage should include(ReliedOn)
+      refused.getMessage should include("CREATE OR REPLACE cannot redefine materialized view")
       refused.getMessage should include("DROP MATERIALIZED VIEW and CREATE it again")
       contract("duk_i_dim") shouldBe before
     }
-    // So is a run that restates it without the key (#449).
-    intercept[AnalysisException](create("IF NOT EXISTS duk_i_dim", dim)).getMessage should include(ReliedOn)
+    // So is a run that restates it without the key, and its refusal names that statement (#449).
+    val restated = intercept[AnalysisException](create("IF NOT EXISTS duk_i_dim", dim)).getMessage
+    restated should include(ReliedOn)
+    restated should include("CREATE MATERIALIZED VIEW IF NOT EXISTS cannot restate materialized view")
+    restated should not include "CREATE OR REPLACE"
     contract("duk_i_dim") shouldBe before
     create("duk_i_dim", dim, Some("""["image"]"""), verb = "CREATE OR REPLACE")
     create("IF NOT EXISTS duk_i_dim", dim, Some("""["image"]"""))

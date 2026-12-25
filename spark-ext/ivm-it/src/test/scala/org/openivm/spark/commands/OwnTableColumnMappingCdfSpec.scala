@@ -102,6 +102,7 @@ class OwnTableColumnMappingCdfSpec extends IvmParitySpecBase("own-table-column-m
       withClue(s"$mv: ${error.getMessage}") {
         error shouldBe a[DeltaInputRefresh.UnprovenTarget]
         error.asInstanceOf[DeltaInputRefresh.UnprovenTarget].reason shouldBe "target_contract_changed"
+        error.getMessage should startWith("MATERIALIZED_VIEW_TARGET_UNPROVEN: Materialized view ")
         error.getMessage should include("DROP MATERIALIZED VIEW")
         if (restores) error.getMessage should include(s"RESTORE TABLE ${ownTable(mv)} TO VERSION AS OF $version")
         else error.getMessage should not include "RESTORE TABLE"
