@@ -1,5 +1,6 @@
 package org.openivm.spark.parity
 
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.catalog.CatalogTableType
 import org.openivm.spark.commands.CommandConcurrencyInjection
 import org.openivm.spark.common.{
@@ -134,6 +135,72 @@ abstract class PublicMvSchemaScenarios extends IvmParitySpecBase("public-mv-sche
       sql("DELETE FROM ps_literal WHERE id = 1")
       refreshMv("ps_literal_mv")
       assertMappedState("ps_literal_mv", query, Seq("openivm_kept"))
+    }
+
+    it("maps output names the compiled program would respell, written as aliases or read as source columns") {
+      sql("CREATE TABLE ps_spelled (k STRING, v INT, _src INT) USING DELTA")
+      sql("INSERT INTO ps_spelled VALUES ('a', 1, 10), ('a', 2, 20), ('b', 3, 30)")
+      val views = Seq(
+        ("ps_spelled_mv", "SELECT k, v, 1 AS _rn, v + 1 AS v__next, k AS k_, _src FROM ps_spelled"),
+        (
+          "ps_ranked_mv",
+          "SELECT k, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY v, STRUCT(*)) AS _rn FROM ps_spelled"
+        )
+      )
+      val publics = Map("ps_spelled_mv" -> Seq("_rn", "v__next", "k_", "_src"), "ps_ranked_mv" -> Seq("_rn"))
+      views.foreach { case (name, query) =>
+        sql(s"CREATE MATERIALIZED VIEW default.$name REFRESH POLICY INCREMENTAL STRICT AS $query")
+        assertMappedState(name, query, publics(name))
+      }
+      Seq(
+        Seq("INSERT INTO ps_spelled VALUES ('c', 4, 40)", "UPDATE ps_spelled SET _src = 31 WHERE k = 'b'"),
+        Seq("DELETE FROM ps_spelled WHERE v = 1", "INSERT INTO ps_spelled VALUES ('a', 5, 10)")
+      ).foreach { changes =>
+        changes.foreach(sql)
+        views.foreach { case (name, query) =>
+          refreshMv(name)
+          assertMappedState(name, query, publics(name))
+        }
+      }
+    }
+
+    it("maps respelled names a star covers, over a subquery or a ranked CTE") {
+      sql("CREATE TABLE ps_star (k STRING, v INT, t INT) USING DELTA")
+      sql("INSERT INTO ps_star VALUES ('a', 1, 1), ('a', 2, 2), ('b', 3, 1)")
+      val queries = Seq(
+        "ps_star_rows_mv" -> "SELECT * FROM (SELECT k, v, 1 AS _rn FROM ps_star) s",
+        "ps_star_latest_mv" ->
+          """WITH ranked AS (
+            |  SELECT k, v, t, ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC, STRUCT(*)) AS _rn FROM ps_star
+            |)
+            |SELECT * FROM ranked WHERE _rn = 1""".stripMargin
+      )
+      queries.foreach { case (name, query) =>
+        sql(s"CREATE MATERIALIZED VIEW default.$name REFRESH POLICY INCREMENTAL STRICT AS $query")
+        assertMappedState(name, query, Seq("_rn"))
+      }
+      sql("INSERT INTO ps_star VALUES ('a', 3, 3), ('c', 4, 1)")
+      sql("UPDATE ps_star SET t = 0 WHERE k = 'b'")
+      sql("DELETE FROM ps_star WHERE v = 2")
+      queries.foreach { case (name, query) =>
+        refreshMv(name)
+        assertMappedState(name, query, Seq("_rn"))
+      }
+    }
+
+    it("refuses by name a respelled output that two stars cover, before writing the view") {
+      sql("CREATE TABLE ps_two_a (k STRING, _x INT) USING DELTA")
+      sql("CREATE TABLE ps_two_b (kb STRING, y INT) USING DELTA")
+      sql("INSERT INTO ps_two_a VALUES ('a', 1)")
+      sql("INSERT INTO ps_two_b VALUES ('a', 2)")
+      val failure = intercept[AnalysisException](
+        sql(
+          "CREATE MATERIALIZED VIEW default.ps_two_mv REFRESH POLICY INCREMENTAL STRICT AS " +
+            "SELECT a.*, b.* FROM ps_two_a a JOIN ps_two_b b ON a.k = b.kb"
+        )
+      )
+      failure.getMessage should include("can't store its output column `_x`")
+      spark.catalog.tableExists("default.ps_two_mv") shouldBe false
     }
 
     it("hides DISTINCT occurrence state while preserving duplicate and NULL transitions") {
