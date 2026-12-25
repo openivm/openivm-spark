@@ -12235,6 +12235,16 @@ case class RefreshMaterializedViewCommand(
           }
           .map(plan => org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, plan) -> target)
       }
+      // A small target is rewritten copy-on-write: Delta's deletion-vector pass is a second
+      // set of Spark jobs, and each of them costs more than rewriting a file of a few megabytes.
+      def writeDiffRows(changed: DataFrame, target: StructType, output: MvStateLag.ProjectionTarget): (Long, Long) = {
+        val timed = new RecomputeDiff.Timed {
+          def apply[A](step: String)(body: => A): A = profile.timeStep(step)(body)
+        }
+        withSessionConf(spark, smallTargetWriteConf(spark, meta.location, "merge")) {
+          RecomputeDiff.write(spark, meta.location, changed, target, Some(output), timed)
+        }
+      }
       // The diff's prior image and its MERGE must start from one proven target cut, and
       // publication must find only that MERGE after it. A retry proves the cut again.
       def writeRecomputeDiff(current: DataFrame, target: StructType): Unit = {
@@ -12242,7 +12252,7 @@ case class RefreshMaterializedViewCommand(
         val prior   = spark.read.format("delta").option("versionAsOf", output.readVersion).load(meta.location)
         val changed = RecomputeDiff.changes(current, prior, target).persist()
         try {
-          val (shrunk, appended) = RecomputeDiff.write(spark, meta.location, changed, target, Some(output))
+          val (shrunk, appended) = writeDiffRows(changed, target, output)
           projectionOutput = Some(output)
           profile.appendStep("recompute_diff", s"shrunk_rows=$shrunk;appended_rows=$appended", 0L)
         } finally changed.unpersist()
@@ -15711,11 +15721,14 @@ case class RefreshMaterializedViewCommand(
               } else if (groupDiff.isDefined) {
                 val (current, target) = groupDiff.get
                 val output            = new MvStateLag.ProjectionTarget(spark, name, meta)
-                val prior   = spark.read.format("delta").option("versionAsOf", output.readVersion).load(meta.location)
-                val changed = RecomputeDiff.changes(current, prior, target).persist()
+                val prior = spark.read.format("delta").option("versionAsOf", output.readVersion).load(meta.location)
+                // Caching plans the recomputation: the optimizer lists each input's files.
+                val changed = profile.timeStep("recompute_diff_plan") {
+                  RecomputeDiff.changes(current, prior, target).persist()
+                }
                 try {
                   val (shrunk, appended) = profile.timeStep("recompute_diff_write") {
-                    RecomputeDiff.write(spark, meta.location, changed, target, Some(output))
+                    writeDiffRows(changed, target, output)
                   }
                   projectionOutput = Some(output)
                   profile.appendStep("group_recompute_diff", s"shrunk_rows=$shrunk;appended_rows=$appended", 0L)
