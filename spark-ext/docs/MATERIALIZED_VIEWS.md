@@ -2455,6 +2455,10 @@ refresh of a view that reads it refuse with `[OPENIVM_ORPHANED_REGISTRATION]`
 before they change anything. The refusal names `DROP MATERIALIZED VIEW`, which
 releases the registration together with the views that read it. A bare-name
 `CREATE` refuses the same way rather than register the view a second time.
+That DROP also works once the storage went with them, as it does when a
+lakehouse drops a managed table. The view's own registration and its missing
+storage prove the view, the DROP deletes nothing at that location, and with
+state sync it records the view's retirement, as any DROP does.
 
 A cascade of materialized views needs no streaming checkpoint archive.
 If it includes a streaming table, configure
