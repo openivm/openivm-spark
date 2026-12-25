@@ -208,8 +208,9 @@ private[commands] object MvColumnContract {
   }
 
   /** Refuses, before anything changes, a unique key that a same-definition statement newly declares on `meta`'s view
-    * when the rows the view will hold repeat it: its rows, or the definition's when a refresh first recomputes or
-    * completes them. [[redeclare]] checks the view's rows again after that refresh.
+    * when the rows the view will hold repeat it: its rows, or with `refreshed` the definition's, when a refresh first
+    * recomputes or completes them or the statement's policy switch rebuilds them. [[redeclare]] checks the view's rows
+    * again afterwards.
     */
   def requireDeclarable(
       spark: SparkSession,

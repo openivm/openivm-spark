@@ -530,6 +530,16 @@ private[commands] object RefreshPolicyTransition {
       )
     )
 
+  /** Whether switching `meta`'s view to `policy` rebuilds its rows from its definition rather than only recording the
+    * policy. A switch to or from FULL does, and so does one to INCREMENTAL or INCREMENTAL STRICT that first binds a
+    * FULL_REFRESH view to a clock ([[prepare]]). This also counts such a switch that [[prepare]] then refuses, before
+    * any write.
+    */
+  def rebuilds(meta: MvMetadata, policy: RefreshPolicy): Boolean =
+    policy != meta.refreshPolicy && (policy == RefreshPolicy.Full || meta.refreshPolicy == RefreshPolicy.Full ||
+      meta.refreshType == RefreshTypeCode.FullRefresh && !meta.properties.contains(ClockedCdf.Property) &&
+      (policy == RefreshPolicy.Incremental || policy == RefreshPolicy.IncrementalStrict))
+
   def prepare(spark: SparkSession, meta: MvMetadata, policy: RefreshPolicy): MvMetadata = {
     val requested        = MvMetadata.refreshPolicyProperties(policy)
     val needsIncremental = policy == RefreshPolicy.Incremental || policy == RefreshPolicy.IncrementalStrict

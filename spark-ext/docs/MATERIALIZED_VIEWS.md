@@ -656,8 +656,10 @@ CREATE would.
 To declare a key on an existing view, restate it with the property. A CREATE
 OR REPLACE, or a CREATE IF NOT EXISTS, with the same definition checks the
 view's current rows and records the key without rebuilding the view, also
-when other views read it. Rows that repeat the key fail the statement, which
-declares nothing. Neither statement can change or remove a declared key that
+when other views read it. A CREATE OR REPLACE whose policy switch rebuilds the
+view, such as one to or from `FULL`, checks the rows it rebuilds instead. Rows
+that repeat the key fail the statement, which declares nothing. Neither
+statement can change or remove a declared key that
 something relies on: views that read the view, or the view's own surrogate
 key, whose unique start CREATE proved by the key. It fails with
 `MATERIALIZED_VIEW_UNIQUE_KEY_RELIED_ON` before it changes anything; keep the
@@ -1397,7 +1399,8 @@ whose backing table keeps partition columns, clustering, `NOT NULL` columns or
 `CHECK` constraints that stop a refresh from changing its column types, is
 instead rebuilt through the redefinition, decided before anything changes. A
 unique key the restatement declares is checked, before anything changes, on the
-rows the view will hold: the definition's when it is recomputed first.
+rows the view will hold: the definition's when it is recomputed first or its new
+policy rebuilds it.
 Switching between `AUTO`, `INCREMENTAL` and `INCREMENTAL STRICT` normally
 retains the rows; switching to or from `FULL` rebuilds them.
 The definition is the same only when all of these match the

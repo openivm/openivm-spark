@@ -143,12 +143,13 @@ private[spark] object MaterializedViewReplacement extends Logging {
                 val recompute = cmd.refreshPolicy != RefreshPolicy.Full && (lostHistory(spark, live).nonEmpty ||
                   RecordedProjection.rederived(spark, cmd.name, live).nonEmpty ||
                   ExactTextCdf.storedRowsChanged(spark, live))
-                // So is a key it declares that the rows the view will hold repeat.
+                // So is a key it declares that the rows the view will hold repeat: the definition's when it is
+                // recomputed or recovered, or when its new policy rebuilds it, as a switch to or from FULL does.
                 MvColumnContract.requireDeclarable(
                   spark,
                   live,
                   cmd.properties,
-                  recompute || unacknowledged(spark, live)
+                  recompute || unacknowledged(spark, live) || RefreshPolicyTransition.rebuilds(live, cmd.refreshPolicy)
                 )
                 if (recompute) {
                   AlterMaterializedViewSetRefreshPolicyCommand(cmd.name, RefreshPolicy.Auto).run(spark)

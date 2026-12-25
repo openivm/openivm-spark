@@ -3,14 +3,16 @@ package org.openivm.spark.commands
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations}
 import org.apache.spark.sql.types.{DecimalType, DoubleType, LongType, StructType}
-import org.openivm.spark.common.{MvCatalog, RefreshPolicy}
+import org.openivm.spark.common.{MvCatalog, RefreshPolicy, RefreshTypeCode}
 import org.openivm.spark.compiler.SparkExpressionPrepass
+import org.scalatest.Inspectors.forEvery
 
 /** A same-SQL CREATE OR REPLACE of a view whose recorded projection an earlier build left apart from this build's, and
   * whose backing table keeps partition columns, clustering, NOT NULL columns or CHECK constraints, which keep a refresh
   * from changing its column types. It switched such a view to AUTO for an in-place recompute that then refused, leaving
   * the policy changed and naming the statement that had just failed. It now rebuilds the view through the
-  * redefinition, decided before anything changes.
+  * redefinition, decided before anything changes. A key a restatement declares is checked first on the rows it leaves
+  * the view, including those a switch of its policy rebuilds.
   */
 class UnrebuildableReplaceCdfSpec extends SourceHistoryLossScenarios("unrebuildable-replace") {
 
@@ -23,12 +25,22 @@ class UnrebuildableReplaceCdfSpec extends SourceHistoryLossScenarios("unrebuilda
   private def storedType(view: String, column: String) =
     spark.read.format("delta").load(meta(view).location).schema(column).dataType
 
-  /** CREATE, or with `orReplace` the same-SQL restatement, of `view` with `props` and `clauses` as written. */
-  private def ddl(view: String, props: String, clauses: String, query: String, orReplace: Boolean = false): Unit =
+  /** CREATE, or with `orReplace` the same-SQL restatement, of `view` under `policy` with `props` and `clauses`. */
+  private def ddl(
+      view: String,
+      props: String,
+      clauses: String,
+      query: String,
+      orReplace: Boolean = false,
+      policy: String = strict
+  ): Unit =
     sql(
       s"CREATE ${if (orReplace) "OR REPLACE " else ""}MATERIALIZED VIEW $view TBLPROPERTIES " +
-        s"($props'${MaterializedViewLifecycle.QueryHashKey}'='$hash') ${clauses}REFRESH POLICY $strict AS $query"
+        s"($props'${MaterializedViewLifecycle.QueryHashKey}'='$hash') ${clauses}REFRESH POLICY $policy AS $query"
     )
+
+  /** The TBLPROPERTIES entry that declares the unique key `column`. */
+  private def declares(column: String) = s"""'${MvColumnContract.UniqueKeyProperty}'='["$column"]', """
 
   /** Puts `view` in the state an earlier build left when it recorded `earlier` where this build records `current`: its
     * rows at that projection's types in the same partitions, with the same NOT NULL columns and CHECK constraints, and
@@ -174,11 +186,57 @@ class UnrebuildableReplaceCdfSpec extends SourceHistoryLossScenarios("unrebuilda
     sql("INSERT INTO urk_src VALUES (5, 'a', 2, 1.5, 9)")
     val before = state("urk_mv")
     val refused = intercept[org.apache.spark.sql.AnalysisException](
-      ddl("urk_mv", s"'${MvColumnContract.UniqueKeyProperty}'=" + """'["g"]', """, "", query, orReplace = true)
+      ddl("urk_mv", declares("g"), "", query, orReplace = true)
     )
     refused.getMessage should include(MvColumnContract.UniqueKeyViolation)
     refused.getMessage should include("so the key was not declared and the view is unchanged")
     state("urk_mv") shouldBe before
     meta("urk_mv").refreshPolicy shouldBe RefreshPolicy.Auto
+  }
+
+  it("declares a key that the rows a switch to or from FULL rebuilds hold, though the rows the view stored repeat it") {
+    sql("CREATE TABLE upf_src (alias STRING, team STRING) USING DELTA")
+    sql("INSERT INTO upf_src VALUES ('ab', 'red'), ('cy', 'gray'), ('cy', 'pink')")
+    // To FULL for an output stored under another name, and from FULL.
+    val views = Seq(
+      ("upf_to", "INCREMENTAL", "FULL", "SELECT alias AS `Order-Id`, team FROM upf_src", "Order-Id"),
+      ("upf_from", "FULL", "INCREMENTAL", "SELECT alias, team FROM upf_src", "alias")
+    )
+    views.foreach { case (view, created, _, query, _) => ddl(view, "", "", query, policy = created) }
+    sql("DELETE FROM upf_src WHERE team = 'pink'")
+    forEvery(views) { case (view, _, restated, query, key) =>
+      val id = target(view).id
+      ddl(view, declares(key), "", query, orReplace = true, policy = restated)
+      meta(view).refreshPolicy.sql shouldBe restated
+      meta(view).properties.get(MvColumnContract.UniqueKeyProperty) shouldBe Some(s"""["$key"]""")
+      target(view).id shouldBe id
+      assertMvCorrect(view, query)
+    }
+  }
+
+  it("refuses before anything changes a key that the rows a policy switch rebuilds would repeat") {
+    sql("CREATE TABLE upr_src (alias STRING, team STRING, since DATE) USING DELTA")
+    sql(
+      "INSERT INTO upr_src VALUES ('ab', 'red', date_sub(current_date(), 3)), " +
+        "('cy', 'gray', date_sub(current_date(), 2))"
+    )
+    val plain = "SELECT alias, team FROM upr_src"
+    val views = Seq(
+      ("upr_to", "INCREMENTAL", "FULL", plain),
+      ("upr_from", "FULL", "INCREMENTAL", plain),
+      ("upr_clock", "AUTO", strict, s"$plain WHERE since <= current_date()")
+    )
+    views.foreach { case (view, created, _, query) => ddl(view, "", "", query, policy = created) }
+    // AUTO keeps the clock's view FULL_REFRESH, so INCREMENTAL STRICT would first bind it to a clock.
+    meta("upr_clock").refreshType shouldBe RefreshTypeCode.FullRefresh
+    sql("INSERT INTO upr_src VALUES ('cy', 'pink', date_sub(current_date(), 1))")
+    forEvery(views) { case (view, _, restated, query) =>
+      val before = (state(view), meta(view).properties.get(MvColumnContract.UniqueKeyProperty))
+      val refused = intercept[org.apache.spark.sql.AnalysisException](
+        ddl(view, declares("alias"), "", query, orReplace = true, policy = restated)
+      )
+      refused.getMessage should include(MvColumnContract.UniqueKeyViolation)
+      (state(view), meta(view).properties.get(MvColumnContract.UniqueKeyProperty)) shouldBe before
+    }
   }
 }
