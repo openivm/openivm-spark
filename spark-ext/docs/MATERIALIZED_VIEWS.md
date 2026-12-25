@@ -650,8 +650,9 @@ the window over all rows from it.
 
 A refresh that repairs a view by its changed window partitions traces each
 change on an input to the partitions it reaches. CREATE and `EXPLAIN` build
-that same trace for a change to each input, without reading rows, and refuse
-a view whose change the refresh couldn't trace, with
+that same trace for a change to each input, over the load that refresh runs
+(the backing table's load for a view that has one), without reading rows, and
+refuse a view whose change the refresh couldn't trace, with
 `OPERATOR_NOT_INCREMENTALIZABLE`, the input and the refresh's reason. One
 example is a window partitioned by a value from each side of a cross join of
 two ranked subqueries. Such a view
