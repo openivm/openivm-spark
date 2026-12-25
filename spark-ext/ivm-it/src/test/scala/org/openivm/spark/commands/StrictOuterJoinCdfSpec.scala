@@ -247,7 +247,7 @@ class StrictOuterJoinCdfSpec extends IvmParitySpecBase("strict-outer-join") with
     guarded(view).getAs[String]("outcome") shouldBe "no_pending_deltas"
   }
 
-  it("retains the domain proof for a constant-projected lookup even when the last lookup has no owner") {
+  it("reads a constant-projected lookup by its constant key, even when the last lookup has no owner") {
     val view = "sjo_constant"
     sql("CREATE TABLE sjo_constant_facts (id INT) USING DELTA")
     sql("CREATE TABLE sjo_constant_codes (v INT) USING DELTA")
@@ -258,11 +258,19 @@ class StrictOuterJoinCdfSpec extends IvmParitySpecBase("strict-outer-join") with
                  |LEFT JOIN (SELECT 1 AS k, v FROM sjo_constant_codes) a ON f.id=a.k
                  |LEFT JOIN sjo_constant_labels b ON f.id=b.id""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
-    sql("INSERT INTO sjo_constant_labels VALUES (7,3)")
-    def state  = (mvDataVersion(view), metadata(view).changeWatermarks)
-    val before = state
-    intercept[WindowPartitionKeys.Unproven](guarded(view)).getMessage should include("Unsafe window key")
-    state shouldBe before
+    // Every lookup row holds the key 1, so a domain selects all of them or none.
+    Seq(
+      "INSERT INTO sjo_constant_labels VALUES (7,3)",
+      "INSERT INTO sjo_constant_codes VALUES (4)",
+      "INSERT INTO sjo_constant_labels VALUES (1,5)",
+      "DELETE FROM sjo_constant_codes WHERE v = 3"
+    ).foreach { change =>
+      sql(change)
+      withClue(s"after $change: ") {
+        guarded(view).getAs[String]("outcome") shouldBe "incremental_executed"
+        assertMvCorrect(view, body)
+      }
+    }
   }
 
   it("finds owners through both missing and null-valued assignments without selecting unrelated keys") {
