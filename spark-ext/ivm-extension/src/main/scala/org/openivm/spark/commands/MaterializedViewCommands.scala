@@ -18185,10 +18185,11 @@ case class RefreshMaterializedViewCommand(
               val sqlSnippet = rewritten.statements.zipWithIndex
                 .map { case (s, i) => s"[${i + 1}] ${SparkRefreshRewriter.stripExecutionMarker(s)}" }
                 .mkString("\n---\n")
+              val cause = MvColumnContract.notNullViolation(t)
               throw new RuntimeException(
-                s"Incremental refresh of '${sqlIdent(name)}' failed: ${t.getMessage}\n" +
+                s"Incremental refresh of '${sqlIdent(name)}' failed: ${cause.getMessage}\n" +
                   s"Rewritten SQL:\n$sqlSnippet",
-                t
+                cause
               )
           } finally {
             rewritten.aggregateInputPath.foreach(deletePathIfExists)
@@ -18312,10 +18313,10 @@ case class RefreshMaterializedViewCommand(
           case Some(advance) =>
             advance.rollback(spark, t)
             emitEnd("refresh_failed", refreshTypeForFailure, pendingDeltasForFailure)
-            throw t
+            throw MvColumnContract.notNullViolation(t)
           case None =>
             emitEnd("refresh_failed", refreshTypeForFailure, pendingDeltasForFailure)
-            throw t
+            throw MvColumnContract.notNullViolation(t)
         }
     } finally {
       try {
