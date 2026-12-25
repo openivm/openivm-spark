@@ -467,7 +467,7 @@ private[spark] object Incrementalization {
       )
     }
 
-  private def scopedWindowRefresh(
+  private[commands] def scopedWindowRefresh(
       policy: RefreshPolicy,
       refreshType: Int,
       propagation: ChangePropagation,
