@@ -36,9 +36,10 @@ import org.openivm.spark.common.{ChangeFeedMode, ChangePropagation, MvCatalog, R
   *   - a view that keeps a count for each row, as SELECT DISTINCT does, takes the change in how many rows of the lookup
   *     share a key for the change in whether the key is there. Deleting one of two rows of a key drops the key, and
   *     deleting both leaves a count below zero that never drops it.
-  *   - in intercept mode, a row-level view that keeps the rows a lookup doesn't match misses the rows a change to the
-  *     lookup moves when the join compares a column the lookup computes, such as `lower(k)`.
-  * A refresh recomputes such a view after its lookup changes, so INCREMENTAL STRICT refuses it at CREATE.
+  *   - a row-level view that keeps the rows a lookup doesn't match misses the rows a change to the lookup moves when
+  *     the join compares a column the lookup computes, such as `lower(k)`.
+  * A refresh recomputes such a view after its lookup changes, so INCREMENTAL STRICT refuses it at CREATE, except the
+  * latter in CDF mode, where an INCREMENTAL STRICT refresh keeps it exact.
   */
 private[commands] object DeduplicatedLookups extends PredicateHelper {
 
@@ -46,11 +47,11 @@ private[commands] object DeduplicatedLookups extends PredicateHelper {
   final case class Lookup(join: Join, side: LogicalPlan, computed: Option[Expression])
 
   /** The lookups of a view of `plan`, compiled as `refreshType`, whose changes its program applies wrongly. */
-  def unmaintained(plan: => LogicalPlan, refreshType: Int, propagation: ChangePropagation): Seq[Lookup] = {
+  def unmaintained(plan: => LogicalPlan, refreshType: Int): Seq[Lookup] = {
     lazy val inlined = Try(InlineCTE(alwaysInline = true)(plan)).getOrElse(plan)
     if (refreshType == RefreshTypeCode.AggregateGroup)
       inlined.collect { case join: Join => join.children.filter(deduplicated).map(Lookup(join, _, None)) }.flatten
-    else if (refreshType == RefreshTypeCode.SimpleProjection && propagation.requiresDmlInterception) {
+    else if (refreshType == RefreshTypeCode.SimpleProjection) {
       val tested  = nullTested(inlined)
       val grouped = LeftJoinAffectedKeys.groupedLookups(inlined).map(_.join).toSet
       inlined.collect {
@@ -64,7 +65,8 @@ private[commands] object DeduplicatedLookups extends PredicateHelper {
     * over joins of materialized views that compare their columns as they are, by the keys the changes reach.
     */
   def refused(spark: SparkSession, plan: LogicalPlan, refreshType: Int, propagation: ChangePropagation): Seq[Lookup] = {
-    val lookups = unmaintained(plan, refreshType, propagation)
+    val lookups =
+      unmaintained(plan, refreshType).filter(lookup => lookup.computed.isEmpty || propagation.requiresDmlInterception)
     val keyed = lookups.nonEmpty && refreshType == RefreshTypeCode.AggregateGroup &&
       propagation.mode == ChangeFeedMode.Cdf && !propagation.requiresDmlInterception &&
       !plan.exists(_.isInstanceOf[Union]) && lookups.forall(l => columnsCompared(l.join)) &&

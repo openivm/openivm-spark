@@ -1719,20 +1719,21 @@ A view that keeps a count for each of its rows, as `SELECT DISTINCT` does
 subquery, one grouped by its columns alone, or an `IN` or `EXISTS` subquery
 written as one) has a program that takes a change in how many rows of the lookup
 share a key for a change in whether the key is there
-([#444](https://github.com/openivm/openivm-spark/issues/444)). In
-intercept mode, a row-level view that keeps the rows a deduplicated lookup
-doesn't match also misses the rows a change to the lookup moves when the join
-compares a column the lookup computes, such as `lower(k)`
-([#443](https://github.com/openivm/openivm-spark/issues/443)). A refresh
-recomputes such a view when its lookup changed, with reason
+([#444](https://github.com/openivm/openivm-spark/issues/444)). A row-level view
+that keeps the rows a deduplicated lookup doesn't match also misses the rows a
+change to the lookup moves when the join compares a column the lookup computes,
+such as `lower(k)` ([#443](https://github.com/openivm/openivm-spark/issues/443)).
+A refresh recomputes such a view when its lookup changed, with reason
 `deduplicated_lookup_count` or `computed_lookup_null_test`, and refreshes it
 incrementally when only its other inputs changed. `ADVANCE SOURCE VERSIONS`
-refuses such a change to a pinned lookup instead of recomputing. CREATE, `ALTER ... SET REFRESH
-POLICY` and `EXPLAIN` refuse it under `INCREMENTAL STRICT`, which would refuse
-each such recompute. In CDF mode, a count over joins of materialized views that
-compare their columns as they are stays incremental, since the refresh
-recomputes the groups the changes reach. Deduplicate the lookup, or compute the
-compared column, in a materialized view of its own and join that view instead
+refuses such a change to a pinned lookup instead of recomputing. CREATE, `ALTER
+... SET REFRESH POLICY` and `EXPLAIN` refuse it under `INCREMENTAL STRICT`, which
+would refuse each such recompute. In CDF mode, `INCREMENTAL STRICT` accepts the
+anti-join on a computed column, whose refresh keeps it exact, and a count over
+joins of materialized views that compare
+their columns as they are stays incremental, since the refresh recomputes the
+groups the changes reach. Deduplicate the lookup, or compute the compared
+column, in a materialized view of its own and join that view instead
 (`DeduplicatedLookupSpec`).
 
 When an `AGGREGATE_GROUP` or `AGGREGATE_HAVING` refresh recomputes its affected
