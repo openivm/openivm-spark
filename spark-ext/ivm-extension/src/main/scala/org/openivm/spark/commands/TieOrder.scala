@@ -119,7 +119,7 @@ private[commands] object TieOrder {
   private val OrderInsensitive = Set("ArraySort", "SortArray", "Size", "ArrayMax", "ArrayMin")
 
   def findings(spark: SparkSession, plan: LogicalPlan, memo: UniqueKeys.Memo = new UniqueKeys.Memo): Seq[Finding] = {
-    val keys = new UniqueKeys(spark, 0, memo)
+    val keys = new UniqueKeys(spark, memo)
     // An inlined CTE repeats once per reference: check each distinct operator once.
     val checked                           = mutable.HashSet.empty[LogicalPlan]
     def first(node: LogicalPlan): Boolean = checked.add(Try(node.canonicalized).getOrElse(node))
@@ -145,12 +145,11 @@ private[commands] object TieOrder {
   def outputKeys(
       spark: SparkSession,
       plan: LogicalPlan,
-      depth: Int = 0,
       memo: UniqueKeys.Memo = new UniqueKeys.Memo
   ): Seq[Seq[String]] = {
     val inlined = inline(plan)
     val output  = inlined.output
-    val keys    = new UniqueKeys(spark, depth, memo)
+    val keys    = new UniqueKeys(spark, memo)
     keys.registerCtes(inlined)
     keys.keysOf(inlined).toSeq.flatMap { key =>
       val columns = key.toSeq.flatMap {
@@ -454,7 +453,6 @@ private[commands] final case class OrderGap(
 /** Unique keys of a plan's output that the engine can prove from the plan itself. */
 private[commands] final class UniqueKeys(
     spark: SparkSession,
-    depth: Int = 0,
     memo: UniqueKeys.Memo = new UniqueKeys.Memo,
     assumed: Map[TableIdentifier, Seq[Seq[String]]] = Map.empty
 ) {
@@ -476,7 +474,7 @@ private[commands] final class UniqueKeys(
 
   /** These keys, with each view in `keys` also unique on the columns listed for it. */
   def assuming(keys: Map[TableIdentifier, Seq[Seq[String]]]): UniqueKeys = {
-    val more = new UniqueKeys(spark, depth, memo, assumed ++ keys)
+    val more = new UniqueKeys(spark, memo, assumed ++ keys)
     registered.toList.foreach(more.registerCtes)
     more
   }
@@ -606,15 +604,19 @@ private[commands] final class UniqueKeys(
     case _                              => None
   }
 
-  // The view a reader names `identifier`, read without taking its state. Published views are listed once per check.
-  private def publishedView(identifier: TableIdentifier): Option[MvMetadata] = {
-    def views = memo.published.getOrElse {
-      val listed = Try(MvCatalog.listReadOnly(spark)).getOrElse(Nil)
-      memo.published = Some(listed)
-      listed
-    }
-    Try(MvCatalog.lookupPublishedRelation(spark, identifier, views)).toOption.flatten
-  }
+  // The view a reader names `identifier`, read without taking its state, once per check. Published views are listed
+  // once per check.
+  private def publishedView(identifier: TableIdentifier): Option[MvMetadata] =
+    memo.views.getOrElseUpdate(
+      identifier, {
+        def views = memo.published.getOrElse {
+          val listed = Try(MvCatalog.listReadOnly(spark)).getOrElse(Nil)
+          memo.published = Some(listed)
+          listed
+        }
+        Try(MvCatalog.lookupPublishedRelation(spark, identifier, views)).toOption.flatten
+      }
+    )
 
   def keysOf(plan: LogicalPlan): Set[ExpressionSet] = Try(marked(plan).distinctKeys).getOrElse(Set.empty)
 
@@ -1070,35 +1072,57 @@ private[commands] final class UniqueKeys(
     case _ => false
   }
 
-  // Each upstream view's keys are read once per check, however often its definition and the views above it read it.
-  // A view first met deeper has fewer levels left to prove its keys, so it is read again when met shallower, from the
-  // definition analyzed the first time. Another application may maintain an upstream view, so this reads what it
-  // published without claiming its state.
-  private def upstream(identifier: TableIdentifier, output: Seq[Attribute]): Option[Seq[Seq[Attribute]]] =
-    if (depth >= MaxDepth) None
-    else {
-      val keys = memo.upstream.get(identifier) match {
-        case Some((seen, keys)) if seen <= depth => keys
-        case _ =>
-          val keys = publishedView(identifier).flatMap { meta =>
-            val definition = memo.analyzed.getOrElseUpdate(
-              meta.querySql,
-              Try(spark.sql(meta.querySql).queryExecution.analyzed).toOption
-            )
-            val derived =
-              definition.flatMap(plan => Try(TieOrder.outputKeys(spark, plan, depth + 1, memo)).toOption)
-            // A key the view declared holds on every row it publishes: its CREATE and each refresh check it.
-            val declared = MvColumnContract.verifiedKey(meta.properties).toSeq
-            if (derived.isEmpty && declared.isEmpty) None else Some(derived.getOrElse(Nil) ++ declared)
-          }
-          memo.upstream.update(identifier, depth -> keys)
-          keys
-      }
-      (keys.toSeq.flatten ++ assumed.getOrElse(identifier, Nil)) match {
-        case Nil => keys.map(resolve(_, output)).filter(_.nonEmpty)
-        case all => Some(resolve(all, output)).filter(_.nonEmpty)
+  // Each upstream view's keys are derived once per check, the same whichever reader asks, however many views above it
+  // read it. Another application may maintain an upstream view, so this reads what it published without claiming its
+  // state.
+  private def upstream(identifier: TableIdentifier, output: Seq[Attribute]): Option[Seq[Seq[Attribute]]] = {
+    val keys = derived(identifier)
+    (keys.toSeq.flatten ++ assumed.getOrElse(identifier, Nil)) match {
+      case Nil => keys.map(resolve(_, output)).filter(_.nonEmpty)
+      case all => Some(resolve(all, output)).filter(_.nonEmpty)
+    }
+  }
+
+  // The keys of the view a reader names `identifier`, derived after those of each view its definition reads, so a
+  // chain of views of any depth takes one derivation per view and none waits inside another. A view met again before
+  // its own reads are derived, as in a cycle, has no keys there.
+  private def derived(identifier: TableIdentifier): Option[Seq[Seq[String]]] = {
+    var pending = List(identifier -> false)
+    while (pending.nonEmpty) {
+      val (next, ready) = pending.head
+      pending = pending.tail
+      if (!memo.upstream.contains(next)) {
+        if (ready) memo.upstream(next) = derive(next)
+        else if (memo.visiting.add(next))
+          pending = reads(next).filterNot(memo.upstream.contains).map(_ -> false).toList ++ ((next -> true) :: pending)
       }
     }
+    memo.upstream.getOrElse(identifier, None)
+  }
+
+  // A view's keys: those its definition proves, and the one it declares, which its CREATE and each refresh check.
+  private def derive(identifier: TableIdentifier): Option[Seq[Seq[String]]] =
+    publishedView(identifier).flatMap { meta =>
+      val proven   = definition(meta).flatMap(plan => Try(TieOrder.outputKeys(spark, plan, memo)).toOption)
+      val declared = MvColumnContract.verifiedKey(meta.properties).toSeq
+      if (proven.isEmpty && declared.isEmpty) None else Some(proven.getOrElse(Nil) ++ declared)
+    }
+
+  // The relations the definition of the view a reader names `identifier` reads, by the names its plan gives them.
+  private def reads(identifier: TableIdentifier): Seq[TableIdentifier] =
+    publishedView(identifier)
+      .flatMap(definition)
+      .toSeq
+      .flatMap(_.collectWithSubqueries {
+        case view: View if !view.isTempView                    => view.desc.identifier
+        case relation: LogicalRelation if relation.catalogTable.isDefined => relation.catalogTable.get.identifier
+        case relation: DataSourceV2Relation if relation.identifier.isDefined =>
+          TableIdentifier(relation.identifier.get.name(), relation.identifier.get.namespace().lastOption)
+      })
+      .distinct
+
+  private def definition(meta: MvMetadata): Option[LogicalPlan] =
+    memo.analyzed.getOrElseUpdate(meta.querySql, Try(spark.sql(meta.querySql).queryExecution.analyzed).toOption)
 
   private def stub(properties: Map[String, String], output: Seq[Attribute]): Option[Seq[Seq[Attribute]]] =
     DryRunMvRegistry.keys(properties).map(resolve(_, output)).filter(_.nonEmpty)
@@ -1113,8 +1137,6 @@ private[commands] final class UniqueKeys(
 }
 
 private[commands] object UniqueKeys {
-  private val MaxDepth = 4
-
   // Combinations of branch keys a UNION ALL is checked for, and how deep a column's constants are traced.
   private val MaxUnionKeys  = 16
   private val MaxValueDepth = 64
@@ -1126,13 +1148,16 @@ private[commands] object UniqueKeys {
   /** Tags the aggregate that only marks a proven key of its input (see `withKeys`). */
   val Marker: TreeNodeTag[Unit] = TreeNodeTag[Unit]("openivm.uniqueKeys.marker")
 
-  /** What one check reads once and reuses: each upstream view's keys by name, with the depth they were read at, and
-    * its analyzed definition, the published views, and how many rows each plan node can have. One CREATE or EXPLAIN
-    * shares one memo between its checks. `declared` is the unique key the view being checked declares (see
-    * [[MvColumnContract.UniqueKeyProperty]]), by output name, which its CREATE and every refresh verify.
+  /** What one check reads once and reuses: each upstream view's keys and the views whose keys are being derived, the
+    * view each reader's name finds, each definition analyzed, the published views, and how many rows each plan node
+    * can have. One CREATE or EXPLAIN shares one memo between its checks. `declared` is the unique key the view being
+    * checked declares (see [[MvColumnContract.UniqueKeyProperty]]), by output name, which its CREATE and every refresh
+    * verify.
     */
   final class Memo(val declared: Seq[String] = Nil) {
-    val upstream                           = mutable.HashMap.empty[TableIdentifier, (Int, Option[Seq[Seq[String]]])]
+    val upstream                           = mutable.HashMap.empty[TableIdentifier, Option[Seq[Seq[String]]]]
+    val visiting                           = mutable.HashSet.empty[TableIdentifier]
+    val views                              = mutable.HashMap.empty[TableIdentifier, Option[MvMetadata]]
     val analyzed                           = mutable.HashMap.empty[String, Option[LogicalPlan]]
     var published: Option[Seq[MvMetadata]] = None
     val bounds                             = new java.util.IdentityHashMap[LogicalPlan, Option[Long]]()

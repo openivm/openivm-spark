@@ -689,8 +689,8 @@ The engine proves these keys:
   and all of its columns when no row repeats;
 - a CTE's keys at each of its references, also in a definition too large to
   inline ([#371](https://github.com/openivm/openivm-spark/issues/371));
-- the same keys of an upstream materialized view's definition, including one
-  that `EXPLAIN` only registered;
+- the same keys of an upstream materialized view's definition, through any
+  chain of views, including one that `EXPLAIN` only registered;
 - a unique key that a view declares and the engine verifies (see below).
 
 It claims no key it can't prove. For example, `DATE_FORMAT(d, 'yyyyMMdd')` of
