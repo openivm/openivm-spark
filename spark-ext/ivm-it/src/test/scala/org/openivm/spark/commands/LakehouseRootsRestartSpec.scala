@@ -2,7 +2,7 @@ package org.openivm.spark.commands
 
 import java.io.File
 
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{AnalysisException, SparkSession}
 import org.openivm.spark.common.{DeltaSourcePolicy, FeatureGate, LakehouseRoots, MvCatalog, MvMetadata}
 import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
@@ -101,5 +101,44 @@ class LakehouseRootsRestartSpec extends IvmParitySpecBase("lakehouse-roots-resta
     locations shouldBe before
     assertMvCorrect("lhrs_dbo.lhrs_skip", "SELECT k, SUM(v) AS total FROM lhrs_dbo.lhrs_src GROUP BY k")
     assertMvCorrect("lhrs_dbo.lhrs_count", "SELECT k, COUNT(*) AS n FROM lhrs_dbo.lhrs_src GROUP BY k")
+  }
+
+  it("refuses a state read before a view restores its lakehouse's published state, then shows that state") {
+    val profiles = s"file:$warehouseDir/lhrs_profiles"
+    val fresh    = s"file:$warehouseDir/lhrs_fresh"
+    val profiled = shared + (FeatureGate.ProfileRefreshKey -> "true")
+    def restart(): Unit = {
+      stopSpark()
+      deleteDir(new File(driverRoot))
+      startSpark(profiled)
+    }
+    def refreshIds = sql("SHOW OPENIVM REFRESH PROFILE").collect().map(_.getString(0)).toSet
+    val totals     = "SELECT k, SUM(v) AS total FROM lhrs_pdbo.lhrs_psrc GROUP BY k"
+    restart()
+    sql(s"CREATE DATABASE lhrs_pdbo LOCATION '$profiles/Tables/lhrs_pdbo'")
+    sql("CREATE TABLE lhrs_pdbo.lhrs_psrc (k INT, v BIGINT) USING DELTA")
+    sql("INSERT INTO lhrs_pdbo.lhrs_psrc VALUES (1, 10)")
+    sql(s"CREATE MATERIALIZED VIEW lhrs_pdbo.lhrs_ptotals AS $totals")
+    sql("INSERT INTO lhrs_pdbo.lhrs_psrc VALUES (2, 20)")
+    refreshMv("lhrs_pdbo.lhrs_ptotals")
+    val published = refreshIds
+    published should not be empty
+
+    // A new driver, whose current database is the lakehouse's as in a notebook, has restored nothing yet.
+    restart()
+    sql(s"CREATE DATABASE lhrs_pfresh LOCATION '$fresh/Tables/lhrs_pfresh'")
+    sql("USE lhrs_pfresh")
+    refreshIds shouldBe empty
+    sql("USE lhrs_pdbo")
+    Seq("SHOW OPENIVM REFRESH PROFILE", "SHOW OPENIVM QUERY LOG").foreach { command =>
+      val refused = intercept[AnalysisException](sql(command).collect()).getMessage
+      refused should include("OPENIVM_STATE_NOT_RESTORED")
+      refused should include(command)
+      refused should include(s"lhrs_profiles/${LakehouseRoots.StateSyncFolder}")
+      refused should include(FeatureGate.StateSyncUriKey)
+    }
+    refreshMv("lhrs_pdbo.lhrs_ptotals")
+    refreshIds.intersect(published) should not be empty
+    assertMvCorrect("lhrs_pdbo.lhrs_ptotals", totals)
   }
 }
