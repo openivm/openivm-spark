@@ -17,6 +17,7 @@ import org.openivm.spark.compiler.{
   SparkTimeTravelSql
 }
 
+import scala.util.Try
 import scala.util.control.NonFatal
 
 private[commands] object RefreshPolicyTransition {
@@ -816,8 +817,18 @@ private[commands] object RefreshPolicyTransition {
             overrideClass = Some(authoritativeFullRefreshClassification("COMPILE_FAILED", "compile_failed"))
             CompiledRefresh(RefreshTypeCode.FullRefresh, RefreshTypeCode.FullRefreshName, "", "")
         }
+      // A table an earlier build created keeps a ranking function the definition casts to BIGINT at its own type.
       lazy val sparkInitialLoadSql =
-        restoreSparkInitialLoad(compiled, bridge, request, ExactDecimalAverage.definitionColumns(plan))
+        restoreSparkInitialLoad(
+          compiled,
+          bridge,
+          request,
+          ExactDecimalAverage.definitionColumns(plan),
+          RankingCasts.storedAsBigint(
+            RankingCasts.definitionColumns(plan),
+            Try(DeltaLog.forTable(spark, new Path(meta.location)).update().metadata.schema).getOrElse(new StructType())
+          )
+        )
       val topK =
         validateTopKViewSpec(
           spark,
