@@ -38,14 +38,21 @@ When an incremental refresh has no pending deltas, the catalog and new
 `mv_version` evidence can still advance past target-only maintenance. The
 same Delta table must have a continuous log of row-preserving `OPTIMIZE`
 or `REORG ... APPLY (PURGE)` rewrites (`dataChange=false`), file-free
-`VACUUM START` / `VACUUM END` entries, or file-free `SET` / `UNSET
-TBLPROPERTIES` commits. Ordinary labels, the
+`VACUUM START` / `VACUUM END` entries, or file-free commits of metadata and
+protocol alone, such as `SET` / `UNSET TBLPROPERTIES`, `ALTER TABLE ... ADD
+CONSTRAINT` and `DROP CONSTRAINT`. Ordinary labels, the
 [read-neutral](MATERIALIZED_VIEWS.md#relation-local-delta-inputs) retention,
-checkpoint, statistics, auto-optimization, file-size and V-Order settings, and
-the writer-only `allowColumnDefaults`
-feature are permitted. Each commit must preserve schema, partitioning, column
+checkpoint, statistics, auto-optimization, file-size and V-Order settings,
+`CHECK` constraints, which bind only the rows later writes add, and support for
+the writer-only `allowColumnDefaults` and `checkConstraints` features are
+permitted. Each commit must preserve schema, partitioning, column
 mapping, change feed, reader features and OpenIVM bindings, even when a later
-commit reverses the change. This consumes no new input and does not advance the
+commit reverses the change. A refresh that finds any other commit after its
+last refresh, which it cannot prove keeps that refresh's rows, fails with a typed
+error that names the commit and how to recover: `ALTER MATERIALIZED VIEW ...
+SET REFRESH POLICY FULL` lets the next refresh rewrite the view's rows, and a
+`RESTORE` back to the recorded version or `DROP` and `CREATE` also recover it.
+This consumes no new input and does not advance the
 evaluation clock. Only after source and target verification can a lagging
 secondary cursor catch up to an already committed input version. Older
 receipts keep their original versions and require those files.
