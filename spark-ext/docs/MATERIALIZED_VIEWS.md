@@ -71,7 +71,7 @@ REFRESH MATERIALIZED VIEW sales_summary FULL;
 | Policy | Behavior |
 | --- | --- |
 | `AUTO` | Use the engine's normal classification and fallback rules. Older registrations without a policy also use `AUTO`. |
-| `FULL` | Recompute from the defining query on refresh rather than applying an incremental update. A later refresh skips the recompute and reports no pending deltas when the query is deterministic, reads no views, user-defined functions or session values (the current catalog, database or user, or a session variable), every source is a Delta table with the identity and version that the last recompute read, and the SQL session settings that can affect its rows (such as the session time zone, ANSI mode and the Spark version) match the last recompute's. In CDF mode its sources do not need `delta.enableChangeDataFeed`: the view reads source snapshots, not change rows, and its own table still records a change feed for incremental consumers. Changing the view to another policy requires the sources to enable the change feed. |
+| `FULL` | Recompute from the defining query on refresh rather than applying an incremental update. A later refresh, other than `REFRESH ... FULL`, skips the recompute and reports no pending deltas when the query is deterministic, reads no views, user-defined functions or session values (the current catalog, database or user, or a session variable), every source is a Delta table with the identity and version that the last recompute read, and the SQL session settings that can affect its rows (such as the session time zone, ANSI mode and the Spark version) match the last recompute's. In CDF mode its sources do not need `delta.enableChangeDataFeed`: the view reads source snapshots, not change rows, and its own table still records a change feed for incremental consumers. Changing the view to another policy requires the sources to enable the change feed. |
 | `INCREMENTAL` | Require an incrementalizable definition on CREATE or ALTER; allow a safe runtime fallback if incremental maintenance is unavailable for a refresh. |
 | `INCREMENTAL STRICT` | Require an incrementalizable, [deterministic](#deterministic-definitions-under-incremental-strict) definition and fail a refresh rather than silently switching to full recomputation. |
 
@@ -79,11 +79,11 @@ The initial load still materializes the view. `ALTER ... SET REFRESH POLICY`
 changes the policy on the existing registration; it is not a one-time override
 for the next refresh. `REFRESH MATERIALIZED VIEW <name> FULL` is one: it
 recomputes the view once from this build's projection, in place and under every
-policy, and keeps its registered policy. It is one refresh, which holds the
-view's lock and publishes once: it never registers `FULL` or drops the
-incremental columns of the view's table, one that fails leaves the view as it
-was, and an `ALTER` of the view waits until it ends (#451). It takes no `EXPECT`
-clause. To inspect the registered policy with a guarded refresh,
+policy, even when none of its inputs changed, and keeps its registered policy.
+It is one refresh, which holds the view's lock and publishes once: it never
+registers `FULL` or drops the incremental columns of the view's table, one that
+fails leaves the view as it was, and an `ALTER` of the view waits until it ends
+(#451). It takes no `EXPECT` clause. To inspect the registered policy with a guarded refresh,
 see [Guarded refresh](GUARDED_REFRESH.md). [`EXPLAIN CREATE MATERIALIZED VIEW`](#explain-create-materialized-view)
 reports eligibility under the policy clause it is given, or without one under
 the same session default that CREATE uses.
