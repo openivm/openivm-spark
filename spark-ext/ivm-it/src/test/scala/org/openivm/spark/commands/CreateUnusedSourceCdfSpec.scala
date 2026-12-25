@@ -76,4 +76,45 @@ class CreateUnusedSourceCdfSpec extends IvmParitySpecBase("create-unused-source"
     EvaluationClock.withFixedClock(T1)(refreshMv("cus_cw"))
     assertMvCorrect("cus_cw", frozen(T1))
   }
+
+  private def unusedClocked(prefix: String, view: String, select: String): Unit = {
+    sql(s"CREATE TABLE ${prefix}_e (id INT, d DATE, v INT) USING DELTA")
+    sql(s"CREATE TABLE ${prefix}_x (id INT) USING DELTA")
+    sql(
+      s"INSERT INTO ${prefix}_e VALUES (1, DATE '2026-03-01', 10), (1, DATE '2026-03-05', 11), (2, DATE '2026-01-15', 20)"
+    )
+    sql(s"INSERT INTO ${prefix}_x VALUES (1)")
+    val query = s"WITH unused AS (SELECT id FROM ${prefix}_x) $select"
+    val T0    = Instant.parse("2026-03-10T10:30:00Z")
+    def frozen(at: Instant): String =
+      query.replace("current_date()", s"DATE '${at.atOffset(ZoneOffset.UTC).toLocalDate}'")
+    EvaluationClock.withFixedClock(T0) {
+      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query").collect()
+    }
+    strategy(view) should not be RefreshTypeCode.FullRefreshName
+    assertMvCorrect(view, frozen(T0))
+
+    // The first write to the table only the unused CTE names, alone and then beside a write the view reads.
+    sql(s"INSERT INTO ${prefix}_x VALUES (2)")
+    EvaluationClock.withFixedClock(T0)(refreshMv(view))
+    assertMvCorrect(view, frozen(T0))
+    sql(s"INSERT INTO ${prefix}_e VALUES (2, DATE '2026-03-12', 21), (3, DATE '2026-03-11', 30)")
+    sql(s"DELETE FROM ${prefix}_x WHERE id = 1")
+    val T1 = T0.plusSeconds(3 * 86400L)
+    EvaluationClock.withFixedClock(T1)(refreshMv(view))
+    assertMvCorrect(view, frozen(T1))
+  }
+
+  it("refreshes a STRICT clock-bounded projection after a table only its unused CTE names changes") {
+    unusedClocked("cus_cp", "cus_cp", "SELECT id, d, v FROM cus_cp_e WHERE d >= DATE_SUB(current_date(), 30)")
+  }
+
+  it("refreshes a STRICT clock-bounded latest row after a table only its unused CTE names changes") {
+    unusedClocked(
+      "cus_cr",
+      "cus_cr",
+      "SELECT id, d, v FROM (SELECT id, d, v, ROW_NUMBER() OVER (PARTITION BY id ORDER BY d DESC, v DESC) AS rn " +
+        "FROM cus_cr_e WHERE d >= DATE_SUB(current_date(), 30)) WHERE rn = 1"
+    )
+  }
 }
