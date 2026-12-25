@@ -115,8 +115,7 @@ private[spark] object CollectedChangeFeed {
 
     try read(first, last, snapshot)
     catch {
-      case conflict: DeltaUnsupportedOperationException
-          if schemaConflict(conflict) && snapshot.metadata.columnMappingMode != NoMapping =>
+      case conflict: DeltaUnsupportedOperationException if schemaConflict(conflict) =>
         val conf = spark.sessionState.conf
         if (conf.ignoreMissingFiles || conf.ignoreCorruptFiles)
           throw new IncompatibleSchema(first, last, "strict file reads are required", conflict)
@@ -133,7 +132,8 @@ private[spark] object CollectedChangeFeed {
   }
 
   // Delta rejects an entire batch even when only an unread field changed. Prove the
-  // projection at every boundary before opening any segment, including empty ones.
+  // projection at every boundary before opening any segment, including empty ones. Without column mapping a column is
+  // known by its name alone, and each column read keeps its type in every segment, while others may widen (#476).
   private def checkedSegments(
       snapshot: Snapshot,
       first: Long,
@@ -144,12 +144,13 @@ private[spark] object CollectedChangeFeed {
     def refuse(reason: String): Nothing = throw new IncompatibleSchema(first, last, reason, conflict)
     val log                             = snapshot.deltaLog
     val expected                        = snapshot.metadata
+    val mapped                          = expected.columnMappingMode != NoMapping
     def fields(schema: StructType, version: Long): Seq[StructField] = {
       val byName = schema.fields.groupBy(_.name)
       columns.map { name =>
         byName.get(name) match {
           case Some(Array(field))
-              if DeltaColumnMapping.hasColumnId(field) && DeltaColumnMapping.hasPhysicalName(field) =>
+              if !mapped || DeltaColumnMapping.hasColumnId(field) && DeltaColumnMapping.hasPhysicalName(field) =>
             field
           case _ => refuse(s"column '$name' has no unique mapping at version $version")
         }
@@ -163,15 +164,15 @@ private[spark] object CollectedChangeFeed {
       ) refuse(s"table identity, mapping mode, format or partitioning changed at version $version")
       fields(metadata.schema, version).zip(required).foreach { case (current, target) =>
         if (
-          current.dataType != target.dataType || current.nullable != target.nullable ||
-          DeltaColumnMapping.getColumnId(current) != DeltaColumnMapping.getColumnId(target) ||
-          DeltaColumnMapping.getPhysicalName(current) != DeltaColumnMapping.getPhysicalName(target)
+          current.dataType != target.dataType || current.nullable != target.nullable || mapped &&
+          (DeltaColumnMapping.getColumnId(current) != DeltaColumnMapping.getColumnId(target) ||
+            DeltaColumnMapping.getPhysicalName(current) != DeltaColumnMapping.getPhysicalName(target))
         ) refuse(s"column '${target.name}' changed mapping or type at version $version")
       }
     }
     def at(version: Long): Snapshot = {
       val part = if (version == snapshot.version) snapshot else StatementSnapshots.at(log, version)
-      if (part.version != version || part.protocol != snapshot.protocol)
+      if (part.version != version || !readsAlike(part.protocol, snapshot.protocol))
         refuse(s"unverified snapshot or protocol at version $version")
       verify(part.metadata, version)
       part
@@ -195,14 +196,27 @@ private[spark] object CollectedChangeFeed {
             start = version
             schema = metadata.schema
           }
-        case protocol: Protocol if protocol != snapshot.protocol => refuse(s"protocol changed at version $version")
-        case _                                                   => ()
+        case protocol: Protocol if !readsAlike(protocol, snapshot.protocol) =>
+          refuse(s"protocol changed at version $version")
+        case _ => ()
       }
     }
     if (start == first) refuse("no schema boundary explains Delta's refusal")
     segments += start -> at(last)
     segments.result()
   }
+
+  private val TypeWideningFeatures = Set("typeWidening", "typeWidening-preview")
+
+  /** Whether a segment under `earlier` reads as one under `later`: the same protocol, or one that only adds type
+    * widening, which changes no segment's rows (#476).
+    */
+  private def readsAlike(earlier: Protocol, later: Protocol): Boolean =
+    earlier == later || {
+      def features(protocol: Protocol) = protocol.implicitlyAndExplicitlySupportedFeatures.map(_.name)
+      val (before, after)              = (features(earlier), features(later))
+      before.subsetOf(after) && (after -- before).subsetOf(TypeWideningFeatures)
+    }
 
   /** Delta's change-feed scan follows the session's file-read settings, not read options, so a lenient session
     * would skip a missing or corrupt file and return only part of the collected range.
