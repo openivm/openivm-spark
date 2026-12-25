@@ -20,7 +20,7 @@ import scala.collection.mutable
   * case builds a clock-window view over K one-row inputs and counts the jobs of its EXPLAIN, its CREATE, a REFRESH
   * after a row lands in one input and one after two commits land in each. It writes them, with each job's engine call
   * site, to `target/per-input-jobs.tsv`. Sizing the inputs a view reads whole runs one job that reads each input's
-  * state in a stage of its own.
+  * state in a stage of its own, except in a CREATE, whose scans' statistics ask Delta for those sizes anyway.
   */
 class PerInputJobCountSpec extends IvmParitySpecBase("per-input-jobs") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
@@ -250,6 +250,44 @@ class PerInputJobCountSpec extends IvmParitySpecBase("per-input-jobs") with CdfM
       sized shouldBe tables.map(t => t -> Some(DeltaLog.forTable(spark, TableIdentifier(t)).update().sizeInBytes)).toMap
       stateReads.max shouldBe 1
     }
+  }
+
+  it("reads each input's Delta state in at most two stages of a CREATE: one for its size and one for its files") {
+    // Key joins make every input after the first a probe the CREATE sizes. Spark's statistics of the CREATE's scans ask
+    // Delta for the same sizes, which it aggregates from each input's state, so sizing the inputs apart reads it again.
+    val n = 4
+    sql("CREATE TABLE pij_create_t0 (k BIGINT, d DATE, v BIGINT) USING DELTA")
+    spark.sql("INSERT INTO pij_create_t0 VALUES (1, current_date(), 10), (2, date_sub(current_date(), 40), 20)")
+    (1 to n).foreach { i =>
+      sql(s"CREATE TABLE pij_create_t$i (k BIGINT, v BIGINT) USING DELTA")
+      spark.sql(s"INSERT INTO pij_create_t$i VALUES (1, $i), (2, $i)")
+    }
+    val query =
+      "WITH parameters AS (SELECT date_sub(current_date(), 28) AS start_date, current_date() AS end_date) " +
+        s"SELECT t0.k, t0.d, ${(1 to n).map(i => s"COALESCE(t$i.v, 0)").mkString(" + ")} AS total " +
+        "FROM pij_create_t0 t0 CROSS JOIN parameters p " +
+        (1 to n).map(i => s"JOIN pij_create_t$i t$i ON t$i.k = t${i - 1}.k ").mkString +
+        "WHERE t0.d BETWEEN p.start_date AND p.end_date"
+    // Delta persists each snapshot's state as one RDD named after it. Count the stages that read each.
+    val reads = mutable.Map.empty[Int, Int].withDefaultValue(0)
+    val stages = new SparkListener {
+      override def onStageSubmitted(e: SparkListenerStageSubmitted): Unit = reads.synchronized {
+        e.stageInfo.rddInfos
+          .filter(r => r.storageLevel.isValid && r.name.startsWith("Delta Table State #"))
+          .foreach(r => reads(r.id) += 1)
+      }
+    }
+    // Logs loaded again, as a new session loads them: no snapshot holds its size in memory.
+    DeltaLog.clearCache()
+    spark.sparkContext.addSparkListener(stages)
+    try spark.sql(s"CREATE MATERIALIZED VIEW pij_create_v REFRESH POLICY INCREMENTAL STRICT AS $query").collect()
+    finally {
+      org.apache.spark.OpenIvmCostCountBus.drain(spark.sparkContext)
+      spark.sparkContext.removeSparkListener(stages)
+    }
+    assertMvCorrect("pij_create_v", query)
+    reads.size should be > n
+    reads.values.max should be <= 2
   }
 }
 object PerInputJobCountSpec {

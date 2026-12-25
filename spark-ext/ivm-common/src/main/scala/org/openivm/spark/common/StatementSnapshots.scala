@@ -16,7 +16,7 @@ import scala.collection.mutable
   * the lock never stands in for one after it. Outside a statement every read lists.
   */
 object StatementSnapshots {
-  private final class Scope(var since: Long) {
+  private final class Scope(var since: Long, val scansLatest: Boolean) {
     val plans    = mutable.ArrayBuffer.empty[(SparkSession, String, LogicalPlan)]
     val versions = mutable.Map.empty[(String, Long), Snapshot]
   }
@@ -24,10 +24,21 @@ object StatementSnapshots {
   private val scope = new ThreadLocal[Scope]
 
   /** Runs `body` as one statement, or as part of the statement this thread is already running. */
-  def apply[T](body: => T): T =
+  def apply[T](body: => T): T = statement(scansLatest = false)(body)
+
+  /** Runs `body` as one statement that plans a scan of each input's latest snapshot, as a CREATE does to write its
+    * view, or as part of the statement this thread is already running. Spark's statistics of such a scan are Delta's
+    * size of the snapshot, which aggregates the snapshot's state when no checksum records it.
+    */
+  def scanningLatest[T](body: => T): T = statement(scansLatest = true)(body)
+
+  /** Whether the statement running on this thread plans a scan of each input's latest snapshot. */
+  def scansLatest: Boolean = Option(scope.get).exists(_.scansLatest)
+
+  private def statement[T](scansLatest: Boolean)(body: => T): T =
     if (scope.get != null) body
     else {
-      scope.set(new Scope(System.currentTimeMillis()))
+      scope.set(new Scope(System.currentTimeMillis(), scansLatest))
       try body
       finally scope.remove()
     }
