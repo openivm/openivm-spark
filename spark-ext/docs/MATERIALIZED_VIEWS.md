@@ -414,9 +414,12 @@ AUTO` lets the next refresh apply it; set `INCREMENTAL STRICT` again afterwards.
 
 A filter that tests a `DISTINCT` lookup a `LEFT JOIN` compares on more than one
 column, as in `LEFT JOIN (SELECT DISTINCT k, k2 FROM codes) c ON f.k = c.k AND
-f.k2 = c.k2 WHERE c.k IS NULL`, needs this keyed repair under every policy. Its
-compiled program applies the filter before it finds the rows a lookup change
-moves ([#392](https://github.com/openivm/openivm-spark/issues/392)). In CDF
+f.k2 = c.k2 WHERE c.k IS NULL`, or on one column whose value the lookup's rows
+don't keep unique, as in `ON f.k = c.k AND c.k2 = 1`
+([#436](https://github.com/openivm/openivm-spark/issues/436)), needs this keyed
+repair under every policy. Its compiled program applies the filter before it
+finds the rows a lookup change moves
+([#392](https://github.com/openivm/openivm-spark/issues/392)). In CDF
 mode, `AUTO` and `INCREMENTAL` use the repair while the SQL settings recorded at
 CREATE still hold. In intercept mode, Spark finds the preserved keys from both
 signs of the staged lookup rows and replaces those keys' rows at the collected
@@ -424,7 +427,13 @@ cut, staging the signed difference for downstream views. A refresh finds the
 filter in the stored definition, so a view created before this repair needs no
 `CREATE OR REPLACE`. When the repair can't prove a change, for example after a
 SQL setting recorded at CREATE changes, `AUTO` recomputes the view with reason
-`grouped_lookup_null_test` and `INCREMENTAL STRICT` refuses.
+`grouped_lookup_null_test` and `INCREMENTAL STRICT` refuses. The repair finds
+those rows only through columns of the kept side, so CREATE, `ALTER ... SET
+REFRESH POLICY INCREMENTAL STRICT` and `EXPLAIN` refuse such a filter under
+`INCREMENTAL STRICT` when it compares an expression such as `upper(f.k)`, which
+`NOT EXISTS` and `LEFT ANTI JOIN` over several columns become, and, in intercept
+mode, when the lookup is the left side of a `RIGHT JOIN`. `AUTO` recomputes
+those views after a lookup change.
 
 For row-local `LEFT JOIN` projections, STRICT CDF uses Spark equality to
 find affected `FLOAT` and `DOUBLE` keys. Both signs of zero match, NaN

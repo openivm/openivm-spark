@@ -321,6 +321,43 @@ private[spark] object Incrementalization {
     }
   }
 
+  /** A query that keeps the rows a grouped lookup ([[LeftJoinAffectedKeys.groupedLookupTest]]) doesn't match where a
+    * refresh can't find the rows a change to that lookup moves: it compares the lookup with an expression, not a
+    * column, or, in intercept mode, the lookup is the left side of a RIGHT JOIN. INCREMENTAL STRICT would refuse every
+    * refresh after the lookup changes, so CREATE, ALTER and EXPLAIN refuse it instead.
+    */
+  def untracedLookup(
+      analyzed: LogicalPlan,
+      policy: RefreshPolicy,
+      refreshType: Int,
+      propagation: ChangePropagation
+  ): Seq[Finding] =
+    if (policy != RefreshPolicy.IncrementalStrict || refreshType != RefreshTypeCode.SimpleProjection) Nil
+    else {
+      val lookups = LeftJoinAffectedKeys.groupedLookups(analyzed)
+      val refused = s"(${MvCommandHelper.GroupedLookupReason}), so INCREMENTAL STRICT would refuse every refresh " +
+        "after the subquery's rows change."
+      val computed = lookups.flatMap(_.keys).find(!_.isInstanceOf[Attribute]).map { key =>
+        Finding(
+          OperatorCode,
+          "The query keeps the rows that a subquery or DISTINCT lookup doesn't match, as NOT EXISTS, LEFT ANTI JOIN " +
+            s"or a LEFT JOIN tested for NULL do, and compares ${key.sql}, which isn't a column, with it. A refresh " +
+            "finds the rows a change to the subquery moves only through compared columns when it compares several, " +
+            s"or one whose value its rows don't keep unique $refused Compare columns, for example by computing the " +
+            "expression as a column of a view that this one reads, or use REFRESH POLICY AUTO or FULL."
+        )
+      }
+      lazy val mirrored = lookups.find(_.mirrored).filter(_ => propagation.requiresDmlInterception).map { _ =>
+        Finding(
+          OperatorCode,
+          "The query keeps the rows that a DISTINCT lookup on the left of a RIGHT JOIN doesn't match. In intercept " +
+            "mode a refresh finds the rows a change to such a lookup moves only when a LEFT JOIN has it on its right " +
+            s"$refused Write it as a LEFT JOIN with the lookup on the right, or use REFRESH POLICY AUTO or FULL."
+        )
+      }
+      computed.orElse(mirrored).toSeq
+    }
+
   /** A window over all rows that CREATE takes out with the unique prefix of its ordering it proves, but that REFRESH
     * can't take out of the plan it runs, `refreshed` (by default the definition), with the columns CREATE records for
     * that prefix. REFRESH never proves the prefix again, so accepting such a view would leave it unable to refresh.
