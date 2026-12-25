@@ -2395,6 +2395,19 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       hinted should not include "BROADCAST(l)"
     }
 
+    it("names a quoted alias, which is how a collected snapshot keeps its source name") {
+      val sql =
+        """SELECT f.id, dim_customer.name
+          |FROM `db`.`fact_sales` AS f
+          |JOIN `openivm_source_snapshot_dim_customer` AS `dim_customer` ON f.customer_id = dim_customer.id""".stripMargin
+      SparkRefreshRewriter.injectSelectiveBroadcastHints(
+        sql,
+        Seq(
+          SparkRefreshRewriter.SelectiveBroadcastTable("`openivm_source_snapshot_dim_customer`", "db.dim_customer", 1L)
+        )
+      ) should include("SELECT /*+ BROADCAST(`dim_customer`) */ f.id")
+    }
+
     it("leaves non-join statements unchanged even when a table is small") {
       val sql = "SELECT id FROM `db`.`dim_customer`"
 
@@ -2920,6 +2933,30 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
         .head
       statement should include("FROM `prices_at_cut` AS `prices`")
       statement should include("FROM `prices_at_cut` AS p")
+    }
+
+    it("keeps an unaliased source's own name as the qualifier of its collected snapshot") {
+      val body =
+        """CREATE OR REPLACE TEMP TABLE openivm_new_wradm_mv AS
+          |SELECT g.k, prices.label FROM (SELECT ticks.k, count_star() AS n FROM memory.main.ticks
+          |WHERE (ticks.k = ANY(SELECT k FROM memory.main.allowed)) GROUP BY ticks.k) AS g
+          |LEFT JOIN memory.main.prices ON ((g.n = prices.t)) LEFT JOIN memory.main.prices p2 ON g.k = p2.t""".stripMargin
+      val statement = SparkRefreshRewriter
+        .rewrite(
+          compiledSql = body,
+          mvName = p52MvName,
+          mvLocation = mvLocation,
+          viewLogicalName = p52ViewLogicalName,
+          sourceTempViews = Map.empty,
+          viewDeltaPath = viewDeltaPath,
+          sourceQualifiedNames = Map("allowed" -> "openivm_source_snapshot_allowed"),
+          sourceCurrentRelations = Map("default.prices" -> "`prices_at_cut`")
+        )
+        .statements
+        .head
+      statement should include("SELECT k FROM `openivm_source_snapshot_allowed` AS `allowed`)")
+      statement should include("LEFT JOIN `prices_at_cut` AS `prices` ON ((g.n = prices.t))")
+      statement should include("LEFT JOIN `prices_at_cut` p2 ON")
     }
 
     it("CTAS-creates the view-delta on the fallback cascade and APPENDS the fast cascade") {
