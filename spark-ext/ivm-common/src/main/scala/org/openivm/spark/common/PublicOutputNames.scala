@@ -59,10 +59,11 @@ object PublicOutputNames {
   val ChangeFeedNames: Seq[String] = Seq("_change_type", "_commit_version", "_commit_timestamp")
 
   /** Refuses a definition with an output named as one of [[ChangeFeedNames]]: Delta refuses to write such a column to a
-    * table whose change data feed is on, and a read of such a feed would carry two columns of that name (#434).
+    * table whose change data feed is on, and a read of such a feed would carry two columns of that name (#434). It reads
+    * the statement's one analysis of `sql`, which classifying the definition reuses, so it lists no input's log again.
     */
   def requireNoChangeFeedOutputs(spark: SparkSession, view: String, sql: String): Unit = {
-    val clashes = Try(spark.sql(sql).queryExecution.analyzed.output.map(_.name)).getOrElse(Nil).filter { name =>
+    val clashes = Try(StatementSnapshots.analyzed(spark, sql).output.map(_.name)).getOrElse(Nil).filter { name =>
       ChangeFeedNames.exists(_.equalsIgnoreCase(name))
     }
     if (clashes.nonEmpty) {
