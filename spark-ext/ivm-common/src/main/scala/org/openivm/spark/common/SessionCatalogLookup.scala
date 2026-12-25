@@ -1,6 +1,7 @@
 package org.openivm.spark.common
 
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 import scala.util.Try
 import scala.util.control.NonFatal
@@ -13,6 +14,7 @@ import org.apache.spark.sql.catalyst.catalog.{CatalogTable, HiveTableRelation}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, SubqueryAlias, View}
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
+import org.apache.spark.sql.openivm.SparkSessionAccess
 
 /** Session-catalog reads of a relation by the name a statement or OpenIVM's own catalog spells (#430).
   *
@@ -23,34 +25,30 @@ import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
   * name to. A relation SQL cannot analyze, such as a view pinned to a version log cleanup removed (#344), is read under
   * the listed database whose location SQL reports for the schema. A relation SQL reports missing is absent. One that
   * no database answers for is registered, and a read of its entry fails with the catalog's refusal.
+  *
+  * The database a refused schema resolves to is the same for every relation in it while a session runs, so a session
+  * learns it from its first refusal and asks every later read in that schema under it directly: one round trip, where
+  * a refusal costs three. Clones of the session share what it learns.
   */
 private[spark] object SessionCatalogLookup {
 
   /** Whether the session catalog registers a table or view as `id`. */
   def tableExists(spark: SparkSession, id: TableIdentifier): Boolean = {
     val catalog = spark.sessionState.catalog
-    try catalog.tableExists(id)
-    catch {
-      case refused: Throwable if refusal(refused) =>
-        resolve(spark, id, refused) match {
-          case Resolved(entry) => catalog.tableExists(entry)
-          case _: Missing      => false
-          case Unreadable      => true
-        }
+    read(spark, id)(catalog.tableExists) {
+      case (Resolved(entry), _) => catalog.tableExists(entry)
+      case (_: Missing, _)      => false
+      case (Unreadable, _)      => true
     }
   }
 
   /** The session catalog's entry for `id`. Fails as the catalog does when it registers nothing as `id`. */
   def getTableMetadata(spark: SparkSession, id: TableIdentifier): CatalogTable = {
     val catalog = spark.sessionState.catalog
-    try catalog.getTableMetadata(id)
-    catch {
-      case refused: Throwable if refusal(refused) =>
-        resolve(spark, id, refused) match {
-          case Resolved(entry)  => catalog.getTableMetadata(entry)
-          case Missing(missing) => throw missing
-          case Unreadable       => throw refused
-        }
+    read(spark, id)(catalog.getTableMetadata) {
+      case (Resolved(entry), _)  => catalog.getTableMetadata(entry)
+      case (Missing(missing), _) => throw missing
+      case (Unreadable, refused) => throw refused
     }
   }
 
@@ -66,12 +64,26 @@ private[spark] object SessionCatalogLookup {
   /** The name the session catalog keeps database `name` under, or None when it knows no such database. A managed
     * lakehouse reports a schema's internal database, and refuses the schema's own name in this lookup too.
     */
-  def databaseName(spark: SparkSession, name: String): Option[String] =
-    try Some(spark.sessionState.catalog.getDatabaseMetadata(name).name)
-    catch {
-      case missing: Throwable if NonFatal(missing) && LakehouseRoots.missingDatabase(missing) => None
-      case refused: Throwable if refusal(refused) => listedDatabase(spark, name).orElse(throw refused)
+  def databaseName(spark: SparkSession, name: String): Option[String] = {
+    val catalog = spark.sessionState.catalog
+    def asked: Option[String] =
+      try Some(catalog.getDatabaseMetadata(name).name)
+      catch {
+        case missing: Throwable if NonFatal(missing) && LakehouseRoots.missingDatabase(missing) => None
+        case refused: Throwable if refusal(refused) =>
+          val listed = listedDatabase(spark, name).getOrElse(throw refused)
+          learn(spark, None, name, listed)
+          Some(listed)
+      }
+    learned(spark, None, name).fold(asked) { database =>
+      try Some(catalog.getDatabaseMetadata(database).name)
+      catch {
+        case failed: Throwable if NonFatal(failed) =>
+          forget(spark, None, name)
+          asked
+      }
     }
+  }
 
   /** The session-catalog relation a one-, two- or `spark_catalog`-qualified three-part SQL name addresses. */
   def sessionIdentifier(spark: SparkSession, parts: Seq[String]): Option[TableIdentifier] = {
@@ -91,6 +103,50 @@ private[spark] object SessionCatalogLookup {
   private final case class Missing(error: AnalysisException) extends Resolution
   private case object Unreadable                             extends Resolution
 
+  // Per session lineage, the database a managed lakehouse keeps a refused schema under: (catalog, schema) -> database.
+  private val schemas =
+    java.util.Collections.synchronizedMap(
+      new java.util.WeakHashMap[AnyRef, ConcurrentHashMap[(String, String), String]]()
+    )
+
+  private def learnedSchemas(spark: SparkSession): ConcurrentHashMap[(String, String), String] =
+    schemas.computeIfAbsent(
+      SparkSessionAccess.lineage(spark),
+      (_: AnyRef) => new ConcurrentHashMap[(String, String), String]()
+    )
+
+  private def schemaKey(spark: SparkSession, catalog: Option[String], schema: String): (String, String) =
+    (catalog.getOrElse(spark.catalog.currentCatalog()).toLowerCase(Locale.ROOT), schema.toLowerCase(Locale.ROOT))
+
+  private def learned(spark: SparkSession, catalog: Option[String], schema: String): Option[String] =
+    Option(learnedSchemas(spark).get(schemaKey(spark, catalog, schema)))
+
+  private def learn(spark: SparkSession, catalog: Option[String], schema: String, database: String): Unit =
+    learnedSchemas(spark).put(schemaKey(spark, catalog, schema), database)
+
+  private def forget(spark: SparkSession, catalog: Option[String], schema: String): Unit =
+    learnedSchemas(spark).remove(schemaKey(spark, catalog, schema))
+
+  /** `lookup` of `id`, under the database the session learned for its schema when it has, else under `id` itself. A
+    * refusal of `id` goes to `resolved` with SQL's resolution of `id`. A learned database that fails is forgotten.
+    */
+  private def read[A](spark: SparkSession, id: TableIdentifier)(lookup: TableIdentifier => A)(
+      resolved: (Resolution, Throwable) => A
+  ): A = {
+    val schema = id.database.getOrElse(spark.sessionState.catalog.getCurrentDatabase)
+    def asked: A =
+      try lookup(id)
+      catch { case refused: Throwable if refusal(refused) => resolved(resolve(spark, id, refused), refused) }
+    learned(spark, id.catalog, schema).fold(asked) { database =>
+      try lookup(TableIdentifier(id.table, Some(database)))
+      catch {
+        case failed: Throwable if NonFatal(failed) && !failed.isInstanceOf[NoSuchTableException] =>
+          forget(spark, id.catalog, schema)
+          asked
+      }
+    }
+  }
+
   private def refusal(error: Throwable): Boolean =
     NonFatal(error) && !error.isInstanceOf[NoSuchTableException] && !LakehouseRoots.missingDatabase(error)
 
@@ -98,7 +154,8 @@ private[spark] object SessionCatalogLookup {
     (id.catalog.toSeq ++ id.database.toSeq :+ id.table).map(part => s"`${part.replace("`", "``")}`").mkString(".")
 
   /** Resolves `id`, which the catalog refused, as SQL resolves it. A name without a database is in the current one,
-    * which a refresh under a statement's name sets to the schema that statement spells.
+    * which a refresh under a statement's name sets to the schema that statement spells. A database that SQL keeps the
+    * refused schema under is learned for the session.
     */
   private def resolve(spark: SparkSession, id: TableIdentifier, refused: Throwable): Resolution = {
     val asked = id.database.getOrElse(spark.sessionState.catalog.getCurrentDatabase)
@@ -112,7 +169,7 @@ private[spark] object SessionCatalogLookup {
       }
     def listed: Option[Resolution] =
       listedDatabase(spark, asked).map(db => Resolved(TableIdentifier(id.table, Some(db))))
-    analyzed match {
+    val resolution = analyzed match {
       case Left(error) if names(error, id) => Missing(error)
       case Left(_)                         => listed.getOrElse(Unreadable)
       case Right(plan)                     =>
@@ -123,6 +180,12 @@ private[spark] object SessionCatalogLookup {
           .orElse(listed)
           .getOrElse(throw refused)
     }
+    resolution match {
+      case Resolved(found) if found.table.equalsIgnoreCase(id.table) =>
+        found.database.foreach(learn(spark, id.catalog, asked, _))
+      case _ => ()
+    }
+    resolution
   }
 
   /** The database the session catalog keeps schema `name` under, found without resolving a relation in it: the listed
