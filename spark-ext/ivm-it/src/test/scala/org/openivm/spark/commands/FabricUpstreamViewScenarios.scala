@@ -140,4 +140,24 @@ abstract class FabricUpstreamViewScenarios extends IvmParitySpecBase("fabric-ups
     refreshMv("dbo.fuv_d_big")
     exact("fuv_d")
   }
+
+  it("asks a lakehouse under a schema's own name once per session, not on every view over another view") {
+    internal
+    chain("fuv_e")
+    sql(s"CREATE MATERIALIZED VIEW dbo.fuv_e_top $props AS ${large("dbo.fuv_e_sum", 25)}")
+    val session = spark.newSession()
+    def refused(): Long = {
+      val before = FabricLakehouseCatalog.refusedRelationLookups(spark)
+      Seq("fuv_e_sum", "fuv_e_big", "fuv_e_top").foreach(view =>
+        session.sql(s"REFRESH MATERIALIZED VIEW dbo.$view").collect()
+      )
+      FabricLakehouseCatalog.refusedRelationLookups(spark) - before
+    }
+    change("fuv_e")
+    refused() should be > 0L
+    sql("INSERT INTO dbo.fuv_e_src VALUES (7, 'e', 50)")
+    refused() shouldBe 0L
+    exact("fuv_e")
+    assertMvCorrect("dbo.fuv_e_top", large(s"(${sums("dbo.fuv_e_src")})", 25))
+  }
 }
