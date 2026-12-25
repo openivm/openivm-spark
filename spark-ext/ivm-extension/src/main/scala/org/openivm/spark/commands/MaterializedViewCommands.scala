@@ -10582,12 +10582,19 @@ case class RefreshMaterializedViewCommand(
                 s"${sqlIdent(name)} SET REFRESH POLICY FULL, then ALTER MATERIALIZED VIEW ${sqlIdent(name)} SET " +
                 "REFRESH POLICY INCREMENTAL STRICT"
             else if (sources.isEmpty && reason != "replacement_or_unavailable_classifier") ""
-            else
-              ". Recompute it in place with a same-definition CREATE OR REPLACE, as dbt's --full-refresh issues" +
-                (if (strictRepairCandidate.isEmpty) ""
-                 else s", with one refresh while ${FeatureGate.StrictRepairEnabledKey} is true") +
-                s", or run ALTER MATERIALIZED VIEW ${sqlIdent(name)} SET REFRESH POLICY INCREMENTAL so a refresh can " +
+            else {
+              // A source of another table or column identity is rebuilt through a redefinition, which refuses a view
+              // other views read, so only the other causes recompute in place with CREATE OR REPLACE.
+              val inPlace =
+                (if (cdfRebaselineReasons.values.exists(_ == "source_identity_changed")) Nil
+                 else Seq("with a same-definition CREATE OR REPLACE, as dbt's --full-refresh issues")) ++
+                  strictRepairCandidate.map(_ =>
+                    s"with one refresh while ${FeatureGate.StrictRepairEnabledKey} is true"
+                  )
+              (if (inPlace.isEmpty) ". Run" else s". Recompute it in place ${inPlace.mkString(", or ")}, or run") +
+                s" ALTER MATERIALIZED VIEW ${sqlIdent(name)} SET REFRESH POLICY INCREMENTAL so a refresh can " +
                 "recompute it. DROP MATERIALIZED VIEW and CREATE rebuild it too, but drop the views that read it"
+            }
           // Name where the view's own table stopped being provable.
           val lagDetail =
             if (reason != "state_lag") ""
