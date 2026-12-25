@@ -4,6 +4,7 @@ import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
 
 import java.io.{ByteArrayInputStream, ByteArrayOutputStream}
+import java.nio.ByteBuffer
 import java.util.zip.{Deflater, DeflaterOutputStream, Inflater, InflaterInputStream}
 import scala.util.Random
 
@@ -34,6 +35,20 @@ class DirectZlibSpec extends AnyFunSpec with Matchers {
     sink.toByteArray
   }
 
+  // The documented Deflater loop: all input, then finish, then deflate until finished. Bounded, so a stall fails.
+  private def drain(codec: Deflater, data: Array[Byte])(step: (Deflater, Array[Byte]) => Int): Array[Byte] = {
+    codec.setInput(data)
+    codec.finish()
+    val sink  = new ByteArrayOutputStream()
+    val chunk = new Array[Byte](DirectZlib.SliceBytes)
+    var calls = 0
+    while (!codec.finished() && calls < 1000) {
+      sink.write(chunk, 0, step(codec, chunk))
+      calls += 1
+    }
+    sink.toByteArray
+  }
+
   private val sizes = Seq(0, 1, DirectZlib.SliceBytes - 1, DirectZlib.SliceBytes, DirectZlib.SliceBytes + 1, 3 << 18)
 
   it("writes the JDK's exact zlib and raw deflate bytes, and each side reads the other's") {
@@ -56,5 +71,32 @@ class DirectZlibSpec extends AnyFunSpec with Matchers {
     val written = blocks.map(data => DirectZlib.compressing(deflate(data, _, 1000, 1 << 16)))
     written.map(_.toSeq) shouldBe blocks.map(deflate(_, new Deflater(), 1000, 1 << 16).toSeq)
     written.map(data => DirectZlib.decompressing(inflate(data, _, 777, 1 << 16)).toSeq) shouldBe blocks.map(_.toSeq)
+  }
+
+  it("finishes a stream only after the last slice of a larger input, through either deflate overload") {
+    val data = payload(3 << 18)
+    val jdk  = drain(new Deflater(), data)(_.deflate(_))
+    val ours = drain(new DirectZlib.Compressor(Deflater.DEFAULT_COMPRESSION, false), data)(_.deflate(_))
+    val viaBuffer = drain(new DirectZlib.Compressor(Deflater.DEFAULT_COMPRESSION, false), data) { (codec, chunk) =>
+      val out = ByteBuffer.wrap(chunk)
+      codec.deflate(out)
+      out.position()
+    }
+    inflate(ours, new Inflater(), 1 << 16, 1 << 16) shouldBe data
+    ours shouldBe jdk
+    viaBuffer shouldBe jdk
+  }
+
+  it("inflates array input larger than a slice into a ByteBuffer") {
+    val data     = payload(3 << 18)
+    val inflater = new DirectZlib.Decompressor(false)
+    inflater.setInput(drain(new Deflater(), data)(_.deflate(_)))
+    val restored = ByteBuffer.allocate(data.length)
+    var calls    = 0
+    while (!inflater.finished() && calls < 1000) {
+      inflater.inflate(restored)
+      calls += 1
+    }
+    restored.array() shouldBe data
   }
 }

@@ -49,8 +49,9 @@ private[spark] object DirectZlib {
   }
 
   final class Compressor(level: Int, nowrap: Boolean) extends Deflater(level, nowrap) {
-    private val pending = new Pending
-    private val output  = ByteBuffer.allocateDirect(SliceBytes)
+    private val pending   = new Pending
+    private val output    = ByteBuffer.allocateDirect(SliceBytes)
+    private var finishing = false
     super.setInput(pending.buffer)
 
     override def setInput(input: Array[Byte], off: Int, len: Int): Unit = {
@@ -60,9 +61,20 @@ private[spark] object DirectZlib {
 
     override def needsInput(): Boolean = pending.remaining == 0 && super.needsInput()
 
+    // zlib ends the stream with the slice it holds, so a finish waits for the caller's last slice.
+    override def finish(): Unit = if (pending.remaining == 0) super.finish() else finishing = true
+
+    private def load(): Unit = {
+      pending.refill()
+      if (finishing && pending.remaining == 0) {
+        finishing = false
+        super.finish()
+      }
+    }
+
     override def deflate(b: Array[Byte], off: Int, len: Int, flush: Int): Int = {
       Objects.checkFromIndexSize(off, len, b.length)
-      pending.refill()
+      load()
       output.clear()
       output.limit(math.min(len, output.capacity))
       val n = super.deflate(output, flush)
@@ -71,9 +83,15 @@ private[spark] object DirectZlib {
       n
     }
 
+    override def deflate(out: ByteBuffer, flush: Int): Int = {
+      load()
+      super.deflate(out, flush)
+    }
+
     override def reset(): Unit = {
       super.reset()
       pending.clear()
+      finishing = false
       super.setInput(pending.buffer)
     }
   }
@@ -101,6 +119,11 @@ private[spark] object DirectZlib {
       output.flip()
       output.get(b, off, n)
       n
+    }
+
+    override def inflate(out: ByteBuffer): Int = {
+      pending.refill()
+      super.inflate(out)
     }
 
     override def reset(): Unit = {
