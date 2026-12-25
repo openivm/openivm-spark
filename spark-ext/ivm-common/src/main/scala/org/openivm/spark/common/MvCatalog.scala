@@ -1531,6 +1531,56 @@ object MvCatalog {
     )
   }
 
+  /** A relation [[legacyMatches]] found to be the Delta table a legacy row names. */
+  private final case class LegacyRegistration(
+      catalog: String,
+      relation: String,
+      location: String,
+      backingTable: Boolean,
+      tableId: Option[String]
+  )
+
+  private val heldLegacyRegistrations = new ThreadLocal[scala.collection.mutable.Set[LegacyRegistration]]
+
+  /** Runs `body`, in which [[legacyMatchesHeld]] verifies the relation of each legacy row once.
+    *
+    * A refresh looks up each upstream view several times while it holds that view's refresh lock: to verify its
+    * identity, to check its publication and to bind it to a source. A row stored under a bare name passes
+    * [[legacyMatches]] on each of them, which costs a session-catalog lookup and an analysis of the relation, and
+    * every metastore read they make is serialized through Spark's Hive client across all concurrent refreshes.
+    *
+    * The caller holds the refresh locks of the views `body` looks up, so no CREATE, DROP or replacement registers
+    * another table under their names before `body` returns. Only a match is remembered, for the relation, location
+    * and Delta table ID it was found with; the row itself is read again on every lookup. A nested call remembers
+    * nothing after it returns, since its locks are released then.
+    */
+  private[spark] def verifyingLegacyRegistrationsOnce[A](body: => A): A = {
+    val outer = heldLegacyRegistrations.get()
+    heldLegacyRegistrations.set(scala.collection.mutable.Set.empty)
+    try body
+    finally if (outer == null) heldLegacyRegistrations.remove() else heldLegacyRegistrations.set(outer)
+  }
+
+  /** [[legacyMatches]], answered from the match this thread already found inside
+    * [[verifyingLegacyRegistrationsOnce]]. Outside of it, and on any other thread, every call verifies the relation.
+    */
+  private[spark] def legacyMatchesHeld(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Option[Boolean] =
+    Option(heldLegacyRegistrations.get()).fold(legacyMatches(spark, name, meta)) { held =>
+      val registration = LegacyRegistration(
+        name.catalog.getOrElse(spark.catalog.currentCatalog()),
+        tableSql(name),
+        meta.location,
+        meta.usesBackingDataTable,
+        meta.properties.get(MvMetadata.TargetDeltaTableIdKey)
+      )
+      if (held(registration)) Some(true)
+      else {
+        val matches = legacyMatches(spark, name, meta)
+        if (matches.contains(true)) held += registration
+        matches
+      }
+    }
+
   private def resolveLookup(
       spark: SparkSession,
       name: TableIdentifier,
@@ -1541,7 +1591,7 @@ object MvCatalog {
     val found = read(qualified).orElse {
       val legacy = TableIdentifier(name.table)
       read(legacy).filter { meta =>
-        legacyMatches(spark, qualified, meta).getOrElse(allowUnresolvedLegacy && name.database.isEmpty)
+        legacyMatchesHeld(spark, qualified, meta).getOrElse(allowUnresolvedLegacy && name.database.isEmpty)
       }
     }
     for (meta <- found; registered <- meta.name.catalog; requested <- name.catalog)
