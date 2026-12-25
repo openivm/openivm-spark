@@ -202,6 +202,34 @@ object DeltaCommitClassifier {
   private[spark] def unchangedSuffixStart(deltaLog: DeltaLog, version: Long, latest: Long): Option[Long] =
     unchangedSuffixStart(deltaLog, version, latest, (_: Seq[Action]) => false)
 
+  /** Whether the commits after `start` through `end` delete rows and append rows and change rows in no other way, as an
+    * in-place reload that deletes a table's rows and inserts them again does: each is a DELETE, a proven append or a
+    * commit that changes no rows, and there are both. Unreadable or incomplete history answers `false`.
+    *
+    * @param deltaLog table log
+    * @param start    last version already read
+    * @param end      newest version of the range
+    */
+  private[spark] def reloadShaped(deltaLog: DeltaLog, start: Long, end: Long): Boolean =
+    end > start && (try {
+      val commits = deltaLog
+        .getChanges(start + 1L, failOnDataLoss = false)
+        .takeWhile(_._1 <= end)
+        .map { case (version, actions) => version -> actions.toVector }
+        .toVector
+      val kinds = commits.map { case (_, actions) =>
+        val operation = actions.collectFirst { case info: CommitInfo => info.operation.trim.toUpperCase }
+        classifyCommit(actions) match {
+          case Noop                                     => Some(Noop)
+          case InsertOnly                               => Some(InsertOnly)
+          case Mutating if operation.contains("DELETE") => Some(Mutating)
+          case _                                        => None
+        }
+      }
+      commits.map(_._1) == (start + 1L to end) && kinds.forall(_.nonEmpty) &&
+      kinds.contains(Some(Mutating)) && kinds.contains(Some(InsertOnly))
+    } catch { case NonFatal(_) => false })
+
   /** Whether log cleanup removed the commits right after `version` while every commit that remains through `latest`
     * changes no rows. A removed commit cannot be told apart from maintenance; only a remaining one shows a row change.
     *
