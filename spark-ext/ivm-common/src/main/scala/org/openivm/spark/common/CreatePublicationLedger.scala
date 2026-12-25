@@ -36,20 +36,20 @@ private[spark] object CreatePublicationLedger {
         ()
       }
 
-  def requireUnpublished(spark: SparkSession, location: String, targetId: String): Unit = {
-    val published =
-      if (FeatureGate.deltaCatalogEnabled(spark))
-        marker(location).getFileSystem(spark.sessionState.newHadoopConf()).exists(marker(location))
-      else
-        OpenIvmRocksDBRegistry
-          .read(spark, dbPath(spark), Set(Cf), cacheKey = None)(_.get(Cf, RocksDBCodec.utf8(targetId)).isDefined)
-          .contains(true)
-    if (published)
+  def published(spark: SparkSession, location: String, targetId: String): Boolean =
+    if (FeatureGate.deltaCatalogEnabled(spark))
+      marker(location).getFileSystem(spark.sessionState.newHadoopConf()).exists(marker(location))
+    else
+      OpenIvmRocksDBRegistry
+        .read(spark, dbPath(spark), Set(Cf), cacheKey = None)(_.get(Cf, RocksDBCodec.utf8(targetId)).isDefined)
+        .contains(true)
+
+  def requireUnpublished(spark: SparkSession, location: String, targetId: String): Unit =
+    if (published(spark, location, targetId))
       throw new IllegalStateException(
         s"The Delta data at $location was published by an earlier materialized view, so CREATE will not adopt " +
           "its rows. If no other relation uses that location, remove it and run CREATE again"
       )
-  }
 
   def forget(spark: SparkSession, location: String, targetId: String): Unit =
     if (FeatureGate.deltaCatalogEnabled(spark)) {
