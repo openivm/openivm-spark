@@ -502,7 +502,7 @@ private[commands] object ClockedCdf {
             case window: ClockWindow.Recompute =>
               lazy val targets = DeltaSourcePolicy.managedTargets(spark)
               window.admission.maintained
-                .map(_.input)
+                .flatMap(_.inputs)
                 .distinct
                 .flatMap { name =>
                   inputs.get(name).map { s =>

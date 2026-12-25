@@ -758,15 +758,15 @@ private[commands] object ClockWindow extends PredicateHelper {
       )
     // An input read whole only through aggregates it keeps as state is neither a lookup nor a windowed view, and a probe
     // read only through one is no probe.
-    val (maintained, summarized) =
+    val detection =
       if (maintain)
         MaintainedReads.detect(plan, sourceOf, proof.whole.toSeq, proof.probes.map(_._1).zip(proof.probed).toSeq)
-      else (Nil, java.util.Collections.emptySet[LogicalPlan]())
-    val kept = maintained.map(_.input).toSet
+      else MaintainedReads.Detection.Empty
+    val kept = detection.inputs
     // A read of an input whole makes it a lookup, whatever keys its other reads use.
     val whole = proof.lookups.distinct.filterNot(kept)
     val keyed = proof.probes.zip(proof.probed).collect {
-      case (probe, leaf) if !whole.contains(probe._1) && !summarized.contains(leaf) => probe
+      case (probe, leaf) if !whole.contains(probe._1) && !detection.covered.contains(leaf) => probe
     }
     val read  = (whole ++ keyed.map(_._1)).distinct
     val sizes = read.map(input => input -> bytes(spark, input)).toMap
@@ -799,7 +799,7 @@ private[commands] object ClockWindow extends PredicateHelper {
       probes.toSeq,
       keyedLimit,
       keyedSetting,
-      maintained
+      detection.summaries
     )
     oversizedRefusal(admission).filter(_ => refuseOversized) match {
       case Some(refused) => scala.util.Left(refused)
@@ -840,11 +840,12 @@ private[commands] object ClockWindow extends PredicateHelper {
     EvaluationClock.bind(spark, folded, micros)
   }
 
-  /** A view that reads only bounded inputs, recomputed at the instant of each refresh. */
+  /** A view that reads only bounded inputs, recomputed at the instant of each refresh, `micros`. */
   private[commands] final case class Recompute(
       spark: SparkSession,
       admission: Admission,
-      frozen: LogicalPlan
+      frozen: LogicalPlan,
+      micros: Long
   ) extends ClockedCdf.Plan {
     val reason          = Reason
     val refreshType     = RefreshTypeCode.ClockWindowRecompute
@@ -860,7 +861,7 @@ private[commands] object ClockWindow extends PredicateHelper {
     // Without the replay policy of each maintained input, the recompute reads that input whole, as without state.
     private def rows(input: ClockedCdf.Inputs): DataFrame =
       if (admission.maintained.isEmpty || input.policies.isEmpty) input.pinned.initialRows(input.spark, frozen)
-      else MaintainedReads.rows(input, frozen, admission.maintained)
+      else MaintainedReads.rows(input, frozen, admission.maintained, micros)
   }
 
   def plan(
@@ -879,7 +880,8 @@ private[commands] object ClockWindow extends PredicateHelper {
       properties,
       maintain = FeatureGate.clockWindowMaintainedReadsEnabled(spark)
     ).toOption.flatMap { admission =>
-      freeze(spark, admission.plan, DateTimeUtils.instantToMicros(now)).map(Recompute(spark, admission, _))
+      val micros = DateTimeUtils.instantToMicros(now)
+      freeze(spark, admission.plan, micros).map(Recompute(spark, admission, _, micros))
     }
 
   /** Replaces the rows of `meta`'s table by `rows`, writing only those that changed. Each attempt compares with the
