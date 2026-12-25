@@ -29,8 +29,12 @@ including `OUTER`. This does not extend to map generators, wildcard lateral
 projections, or multi-column `STACK` in the SELECT list. Deterministic source-free
 calendars are STATIC and eligible for STRICT. REFRESH writes no Delta commit
 when the stored rows are intact and the relevant Spark settings are unchanged.
-If a settings change or recovery requires a rebuild, AUTO can rebuild the view
-and STRICT rejects the refresh. Source-free calendars with changing inputs such as `CURRENT_DATE()`
+When a session's settings differ from the ones CREATE recorded, as a new
+session's catalog options or ids do, REFRESH recomputes the view's rows and
+still writes no commit if they equal the rows it holds. If the rows differ,
+the recompute fails (as it can after ANSI mode changes), or a recovery requires
+a rebuild, AUTO rebuilds the view and STRICT rejects the refresh, naming
+`static_settings_changed` for a settings change. Source-free calendars with changing inputs such as `CURRENT_DATE()`
 use the original Spark query for AUTO full refresh and SHOW.
 
 Struct ordering keys are bridged only for bounded `MAX_BY` shapes;
