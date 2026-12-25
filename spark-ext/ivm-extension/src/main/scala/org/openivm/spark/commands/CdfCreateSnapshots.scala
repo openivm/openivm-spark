@@ -632,8 +632,8 @@ private[spark] object CdfCreateSnapshots {
       val sourcePins = pins.filter(_.emitsResolved == name)
       sourcePins.foreach { pin =>
         require(
-          path(pin.operationalSource.deltaLogDataPath) == path(log.dataPath.toString) &&
-            pin.operationalSource.deltaTableMetadataId == snapshot.metadata.id,
+          path(MvCommandHelper.normalizedDeltaPath(pin.operationalSource.deltaLogDataPath).toString) ==
+            path(log.dataPath.toString) && pin.operationalSource.deltaTableMetadataId == snapshot.metadata.id,
           s"CREATE pinned source '$name' changed physical Delta identity"
         )
       }
