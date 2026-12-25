@@ -257,6 +257,40 @@ abstract class AntiJoinStrictScenarios extends SemiAntiStrictScenarios("anti-joi
     )
   }
 
+  it("maintains NOT EXISTS, LEFT ANTI JOIN and NOT IN that compare two columns, with NULL keys on both sides") {
+    val (a, b) = inputs(
+      "sas_pair",
+      "('a', 1, 'x'), ('a', 2, 'y'), ('b', 2, 'x'), ('c', 3, 'z'), (NULL, 4, 'n'), ('d', NULL, 'm')",
+      "('a', 1, 5), ('a', 1, 6), (NULL, 4, 1), ('d', NULL, 1), ('b', 9, 1)"
+    )
+    val absent = s"NOT EXISTS (SELECT 1 FROM $b y WHERE y.k = x.k AND y.k2 = x.k2)"
+    maintained(
+      (a, b),
+      Seq(
+        "sas_pair_rows"     -> s"SELECT x.* FROM $a x WHERE $absent",
+        "sas_pair_distinct" -> s"SELECT DISTINCT x.k FROM $a x WHERE $absent",
+        "sas_pair_anti"     -> s"SELECT x.k, x.k2 FROM $a x LEFT ANTI JOIN $b y ON x.k = y.k AND x.k2 = y.k2",
+        "sas_pair_not_in" ->
+          (s"SELECT x.k, x.v FROM $a x WHERE x.k IS NOT NULL AND x.k NOT IN " +
+            s"(SELECT y.k FROM $b y WHERE y.k2 = x.k2 AND y.k IS NOT NULL)"),
+        "sas_pair_tuple" ->
+          (s"SELECT k, k2, v FROM $a WHERE k IS NOT NULL AND k2 IS NOT NULL AND (k, k2) NOT IN " +
+            s"(SELECT k, k2 FROM $b WHERE k IS NOT NULL AND k2 IS NOT NULL)")
+      ),
+      Seq(
+        "DELETE FROM sas_pair_b WHERE k = 'a' AND w = 5",
+        "DELETE FROM sas_pair_b WHERE k = 'a'",
+        "INSERT INTO sas_pair_b VALUES ('c', 3, 1), (NULL, 3, 1), ('c', NULL, 1)",
+        "INSERT INTO sas_pair_a VALUES ('e', 5, 'q'), (NULL, NULL, 'u'), ('b', 9, 'r')",
+        "UPDATE sas_pair_b SET k = 'b', k2 = 2 WHERE k = 'c' AND k2 = 3",
+        "UPDATE sas_pair_a SET k2 = 7 WHERE k = 'b' AND v = 'x'",
+        "UPDATE sas_pair_b SET k2 = NULL WHERE k = 'b'",
+        "UPDATE sas_pair_a SET k = NULL WHERE k = 'e'",
+        "DELETE FROM sas_pair_b"
+      )
+    )
+  }
+
   it("refuses LEFT JOIN NULL tests the row-level program misses, and recomputes them under AUTO") {
     val (a, b) = inputs(
       "sas_tested",
@@ -316,16 +350,13 @@ abstract class AntiJoinStrictScenarios extends SemiAntiStrictScenarios("anti-joi
       s"SELECT x.k FROM $a x WHERE x.v = 'q' OR x.k IN (SELECT k FROM $b)"        -> "through OR, NOT or CASE",
       s"SELECT x.k FROM $a x JOIN $b y ON x.k = y.k WHERE EXISTS (SELECT 1 FROM $b z WHERE z.k = x.k AND z.w = y.w)" ->
         "while it can filter only one table",
-      s"SELECT x.k FROM $a x WHERE (x.k, x.k2) NOT IN (SELECT k, k2 FROM $b)" -> "can be NULL",
+      s"SELECT x.k FROM $a x WHERE (x.k, x.k2) NOT IN (SELECT k, k2 FROM $b)" -> "openivm-spark/issues/423",
       s"SELECT x.k FROM $a x WHERE CAST(x.k2 AS DOUBLE) IN (SELECT CAST(w AS BIGINT) FROM $b)" ->
         "which can make two of them equal",
       s"SELECT x.k FROM $a x LEFT ANTI JOIN $b y ON x.k2 <=> y.k" -> "matches NULL to NULL with <=>",
       s"SELECT x.k FROM $a x WHERE x.k NOT IN (SELECT y.k FROM $b y WHERE y.k2 = x.k2)" ->
         "so each correlation's NULLs decide its result",
       s"SELECT x.* FROM $a x LEFT ANTI JOIN $b y ON x.k IS NOT DISTINCT FROM y.k" -> "matches NULL to NULL with <=>",
-      s"SELECT x.k FROM $a x LEFT ANTI JOIN $b y ON x.k = y.k AND x.k2 = y.k2"    -> "compares more than one column",
-      (s"SELECT x.k FROM $a x WHERE x.k IS NOT NULL AND x.k NOT IN " +
-        s"(SELECT y.k FROM $b y WHERE y.k2 = x.k2 AND y.k IS NOT NULL)") -> "compares more than one column",
       (s"SELECT x.k FROM $a x WHERE NOT EXISTS (SELECT 1 FROM $b y WHERE y.k = x.k) AND " +
         s"NOT EXISTS (SELECT 1 FROM $b z WHERE z.k2 = x.k2)") -> "more than one anti-join or NOT IN",
       (s"SELECT DISTINCT x.k FROM $a x WHERE NOT EXISTS (SELECT 1 FROM $b y WHERE y.k = x.k) AND " +
