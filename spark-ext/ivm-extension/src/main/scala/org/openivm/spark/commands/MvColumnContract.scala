@@ -1,15 +1,17 @@
 package org.openivm.spark.commands
 
 import scala.jdk.CollectionConverters._
+import scala.util.Try
 
 import com.fasterxml.jackson.core.JsonProcessingException
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.CatalogTableType
-import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.functions.{col, count, lit}
 import org.apache.spark.sql.types.{DataType, StructType}
-import org.openivm.spark.common.{MvCatalog, MvMetadata, PublicOutputNames, SessionCatalogLookup}
+import org.openivm.spark.common.{DeltaTableVersion, MvCatalog, MvMetadata, PublicOutputNames, SessionCatalogLookup}
 
 private[commands] object MvColumnContract {
   val Property     = "openivm.contract.notNullColumns"
@@ -174,6 +176,56 @@ private[commands] object MvColumnContract {
         catch { case cleanup: Throwable => error.addSuppressed(cleanup) }
         throw error
       }
+    }
+
+  /** A refresh of the view that a repeated key refused, as the Delta table ID and version its commits left the view's
+    * table at, a newline and the refusal's message. It is recorded before the refresh takes those commits back out.
+    */
+  val UniqueKeyRefusedProperty = "_ivm_contract_unique_key_refused"
+
+  /** The class of the error a view raises when it must wait on rows of an upstream view's refresh that a repeated key
+    * refused and that remain in the upstream's table.
+    */
+  val UpstreamRefreshRefused = "MATERIALIZED_VIEW_UPSTREAM_REFRESH_REFUSED"
+
+  /** Records on `name`'s view that a refresh failed with `error` after its commits left the view's table at `head`. */
+  def rememberRefused(spark: SparkSession, name: TableIdentifier, head: Snapshot, error: AnalysisException): Unit =
+    MvCatalog.lookupStored(spark, name).foreach { meta =>
+      val message = Option(error.getMessageParameters.get("message")).getOrElse(error.getMessage)
+      MvCatalog.updateProperties(
+        spark,
+        meta.name,
+        meta.properties + (UniqueKeyRefusedProperty -> s"${head.metadata.id}@${head.version}\n$message")
+      )
+    }
+
+  /** Removes the refusal [[rememberRefused]] recorded on `name`'s view, whose refresh has published since. */
+  def forgetRefused(spark: SparkSession, name: TableIdentifier): Unit =
+    MvCatalog.lookupStored(spark, name).filter(_.properties.contains(UniqueKeyRefusedProperty)).foreach { meta =>
+      MvCatalog.updateProperties(spark, meta.name, meta.properties - UniqueKeyRefusedProperty)
+    }
+
+  /** The error for `reader`, which must wait on the commits after `upstream`'s recorded version, when they are still
+    * those of a refresh that a repeated key refused: it stopped before it could take them back out.
+    */
+  def refusedUpstream(spark: SparkSession, reader: String, upstream: MvMetadata): Option[AnalysisException] =
+    upstream.properties.get(UniqueKeyRefusedProperty).flatMap { record =>
+      val (at, message) = record.span(_ != '\n')
+      Try(DeltaTableVersion.requireSnapshot(spark, upstream.location)).toOption
+        .filter(head => head.version > upstream.lastVersion && at == s"${head.metadata.id}@${head.version}")
+        .map { _ =>
+          val view = MvCommandHelper.sqlIdent(upstream.name)
+          new AnalysisException(
+            "_LEGACY_ERROR_TEMP_2273",
+            Map(
+              "message" ->
+                (s"$UpstreamRefreshRefused: $reader cannot read the materialized view $view while its table holds " +
+                  s"the rows of a refresh it refused and has not taken back out. That refresh failed with " +
+                  s"${message.drop(1)} Correct the input rows that repeat the key and REFRESH $view, which takes " +
+                  s"those rows back out, then REFRESH $reader.")
+            )
+          )
+        }
     }
 
   /** Refuses a statement that would change the unique key `meta`'s view declares, or remove it, while something relies
