@@ -5043,6 +5043,8 @@ case class CreateMaterializedViewCommand(
           val cut   = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, live)
           val scope = DeltaInputPlan.batch(spark, meta.name, originalQueryText, live, cut, rules, Some(meta.properties))
           DeltaInputPlan.validate(spark, approval, Some(scope))
+          if (meta.querySql == originalQueryText && scope.digest != DeltaInputs.definition(meta.properties))
+            DeltaInputs.requireInputsRead(spark, meta, live, cut)
           require(
             meta.querySql == originalQueryText && scope.digest == DeltaInputs.definition(meta.properties) &&
               meta.properties.get(MvMetadata.DefinitionIdentityKey).contains(scope.digest),
@@ -10350,6 +10352,36 @@ case class RefreshMaterializedViewCommand(
       }
       // A file that disappears after admission must fail this attempt, not turn
       // the same stale cut into a recompute or a partially applied refresh.
+      // A source replaced in place, by CREATE OR REPLACE TABLE or REPLACE TABLE, keeps its change feed, but reading
+      // it would delete and insert every row, and one that retypes a column the view doesn't read can't be read at
+      // all. Its range is read instead as the exact difference between the rows the view last read and the rows it
+      // reads now, as a log-mode input's is, and the view stays incremental (#477, #478). Per source: whether the
+      // difference has any row.
+      val diffedReplacements = scala.collection.mutable.Map.empty[String, Boolean]
+      def replacementDiff(batch: CdfChangeBatch, end: Snapshot): Option[AgedCdf.Feed] = {
+        val source = batch.baseTable
+        val start  = batch.startVersionExclusive
+        val replaced =
+          ordinaryCdfCut && batch.hasBaseline && FeatureGate.replacementDiffEnabled(spark) &&
+            ordinaryCdf.count(_.baseTable == source) == 1 && !upstreamBySource.contains(source) &&
+            Try(DeltaCommitClassifier.classify(end, start)).toOption.contains(BatchVerdict.Replace) &&
+            DeltaSourceChanges.replacedInPlace(end.deltaLog, end.metadata.id, start, end.version) &&
+            !DeltaSourcePolicy.isManaged(end.metadata, end.metadata.id, DeltaSourcePolicy.managedTargets(spark))
+        if (!replaced) None
+        else
+          profile
+            .timeObservedStep("replacement_diff", s"source=$source") {
+              staging.replaced(spark, batch, end, projectionRows.getOrElse(source, boundRows(source)), readColumns)
+            }
+            .map { case (feed, changed) =>
+              diffedReplacements.update(source, changed)
+              logInfo(
+                s"[openivm-mv] refresh view='${sqlIdent(name)}' source='$source' outcome='replacement_diff' " +
+                  s"changed=$changed range=($start,${end.version}]"
+              )
+              feed
+            }
+      }
       val agedFeeds: AgedCdf.Feeds =
         if (
           !readsCdf || forcedFull || initializingPolicy || stateLag.nonEmpty ||
@@ -10360,14 +10392,16 @@ case class RefreshMaterializedViewCommand(
             val source = batch.baseTable
             val end    = feedEnds(source)
             try {
-              staging
-                .collect(
-                  spark,
-                  batch,
-                  end,
-                  projectionRows.getOrElse(source, boundRows(source)),
-                  readColumns,
-                  readsPrior = readsPrior(source)
+              replacementDiff(batch, end)
+                .orElse(
+                  staging.collect(
+                    spark,
+                    batch,
+                    end,
+                    projectionRows.getOrElse(source, boundRows(source)),
+                    readColumns,
+                    readsPrior = readsPrior(source)
+                  )
                 )
                 .map(batch -> _)
             } catch {
@@ -10438,6 +10472,8 @@ case class RefreshMaterializedViewCommand(
               if (replacedSources.contains(source)) BatchVerdict.Replace
               else if (cdfRebaselineReasons.contains(source) || wrapperResets.contains(source)) BatchVerdict.Replace
               else if (layoutBatches.contains(source)) BatchVerdict.Mutating
+              else if (diffedReplacements.contains(source))
+                if (diffedReplacements(source)) BatchVerdict.Mutating else BatchVerdict.Noop
               else
                 try
                   profile.timeObservedStep("cdf_commit_classify", s"source=$source") {
@@ -11445,14 +11481,16 @@ case class RefreshMaterializedViewCommand(
             else if (sources.isEmpty && reason != "replacement_or_unavailable_classifier") ""
             else {
               // A source of another table or column identity is rebuilt through a redefinition, which refuses a view
-              // other views read, so only the other causes recompute in place with CREATE OR REPLACE.
+              // other views read, so only the other causes recompute in place with CREATE OR REPLACE. REFRESH ... FULL
+              // recomputes it in place whatever the cause, and keeps its policy and the views that read it.
               val inPlace =
-                (if (cdfRebaselineReasons.values.exists(_ == "source_identity_changed")) Nil
-                 else Seq("with a same-definition CREATE OR REPLACE, as dbt's --full-refresh issues")) ++
+                Seq(s"with REFRESH MATERIALIZED VIEW ${sqlIdent(name)} FULL") ++
+                  (if (cdfRebaselineReasons.values.exists(_ == "source_identity_changed")) Nil
+                   else Seq("with a same-definition CREATE OR REPLACE, as dbt's --full-refresh issues")) ++
                   strictRepairCandidate.map(_ =>
                     s"with one refresh while ${FeatureGate.StrictRepairEnabledKey} is true"
                   )
-              (if (inPlace.isEmpty) ". Run" else s". Recompute it in place ${inPlace.mkString(", or ")}, or run") +
+              s". Recompute it in place ${inPlace.mkString(", or ")}, or run" +
                 s" ALTER MATERIALIZED VIEW ${sqlIdent(name)} SET REFRESH POLICY INCREMENTAL so a refresh can " +
                 "recompute it. DROP MATERIALIZED VIEW and CREATE rebuild it too, but drop the views that read it"
             }
