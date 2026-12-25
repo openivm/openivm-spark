@@ -20,7 +20,10 @@ A CDF refresh reads each source through a relation bound to the version it
 collected. A source the definition names without an alias keeps its own name
 as that relation's alias, so a column qualified by its table name, as in
 `FROM s WHERE s.k IN (SELECT k FROM a)`, resolves as it does in the defining
-query ([#409](https://github.com/openivm/openivm-spark/issues/409)).
+query ([#409](https://github.com/openivm/openivm-spark/issues/409)). CREATE
+and every refresh read a `VERSION AS OF` or `TIMESTAMP AS OF` source at its
+verified Delta path, and it keeps its own name there the same way
+([#421](https://github.com/openivm/openivm-spark/issues/421)).
 
 A projection refresh reads a collected CDF range only through a whole Delta
 table or an OpenIVM public projection of its backing columns. Replacing a

@@ -124,7 +124,7 @@ class OpenIvmCompilerInitialLoadPinSpec extends AnyFunSpec with Matchers {
           pinnedPaths = Map("accounts" -> path("accounts"))
         )
       )
-      out shouldBe s"SELECT id FROM delta.`${path("accounts")}` VERSION AS OF 5"
+      out shouldBe s"SELECT id FROM delta.`${path("accounts")}` VERSION AS OF 5 AS `accounts`"
     }
 
     it("refuses ambiguous CTE shadowing rather than binding the wrong source") {
@@ -153,7 +153,8 @@ class OpenIvmCompilerInitialLoadPinSpec extends AnyFunSpec with Matchers {
           pinnedPaths = Map("arm_collection_dim" -> path("arm_collection_dim"))
         )
       )
-      out shouldBe s"SELECT arm_collection_id FROM delta.`${path("arm_collection_dim")}` VERSION AS OF 46094"
+      out shouldBe
+        s"SELECT arm_collection_id FROM delta.`${path("arm_collection_dim")}` VERSION AS OF 46094 AS `arm_collection_dim`"
       out should not include "memory.main"
       out should not include "arc_sql_db_bi"
       noException should be thrownBy CatalystSqlParser.parsePlan(out)
@@ -169,7 +170,7 @@ class OpenIvmCompilerInitialLoadPinSpec extends AnyFunSpec with Matchers {
           pinnedPaths = Map("accounts" -> path("accounts"))
         )
       )
-      out shouldBe s"SELECT id FROM delta.`${path("accounts")}` $ts"
+      out shouldBe s"SELECT id FROM delta.`${path("accounts")}` $ts AS `accounts`"
       out.toUpperCase should not include "VERSION AS OF"
     }
 
@@ -196,7 +197,7 @@ class OpenIvmCompilerInitialLoadPinSpec extends AnyFunSpec with Matchers {
           pinnedPaths = Map("accounts" -> weird)
         )
       )
-      out shouldBe "SELECT id FROM delta.`s3://bucket/weird``name` VERSION AS OF 9"
+      out shouldBe "SELECT id FROM delta.`s3://bucket/weird``name` VERSION AS OF 9 AS `accounts`"
     }
 
     it("path-binds only pinned reads and keeps the friendly qualified name for unpinned reads") {

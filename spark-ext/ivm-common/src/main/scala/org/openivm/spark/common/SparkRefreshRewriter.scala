@@ -3932,7 +3932,8 @@ object SparkRefreshRewriter {
 
   /** Replace `memory.main.<identifier>` (bare or backticked) → either
     *   - ``delta.`<verified path>` <clause>`` if `<identifier>` is a
-    *     snapshot-PINNED source (registered in [[activeSnapshotPins]]); OR
+    *     snapshot-PINNED source (registered in [[activeSnapshotPins]]),
+    *     aliased by `<identifier>` when the program gives it no alias; OR
     *   - the collected current relation for a joined CDF input; OR
     *   - a session-local snapshot view for a captured intercept input; OR
     *   - `` `<db>`.`<table>` `` if `<identifier>` is an UNPINNED tracked source
@@ -3981,7 +3982,7 @@ object SparkRefreshRewriter {
           pinnedPathFor(short, pathMap) match {
             case Some(path) =>
               val escaped = path.replace("`", "``")
-              s"delta.`$escaped` $clause"
+              MemoryMainRefs.keepSourceName(sql, end, short, s"delta.`$escaped` $clause")
             case None =>
               throw new PinnedSourcePathMissingException(
                 s"snapshot-pinned source '$short' has no verified Delta path; refusing to emit a " +
@@ -3991,54 +3992,20 @@ object SparkRefreshRewriter {
         case None =>
           currentMap
             .get(short.toLowerCase(java.util.Locale.ROOT))
-            .map(keepSourceName(sql, end, short, _))
+            .map(MemoryMainRefs.keepSourceName(sql, end, short, _))
             .getOrElse {
               qualifiedMap.get(short) match {
                 case Some(qual) =>
                   val parts    = qual.split("\\.")
                   val relation = parts.map(p => s"`$p`").mkString(".")
-                  if (parts.last.equalsIgnoreCase(short)) relation else keepSourceName(sql, end, short, relation)
+                  if (parts.last.equalsIgnoreCase(short)) relation
+                  else MemoryMainRefs.keepSourceName(sql, end, short, relation)
                 case _ => s"`$short`"
               }
             }
       }
     }
   }
-
-  /** A source read through a relation of another name keeps the name the program qualifies its columns by, so
-    * `FROM s WHERE s.k = 1` reads a collected snapshot as `FROM openivm_source_snapshot_s AS s` (#409). A reference
-    * that already has an alias keeps it.
-    */
-  private def keepSourceName(sql: String, end: Int, short: String, relation: String): String = {
-    val next = skipWhitespace(sql, end)
-    val unaliased = next >= sql.length || ",);".indexOf(sql.charAt(next)) >= 0 ||
-      RelationEnds(sql.substring(next, scanBareToken(sql, next)).toUpperCase(java.util.Locale.ROOT))
-    if (unaliased) s"$relation AS `$short`" else relation
-  }
-
-  // Words that can directly follow a relation without an alias. A reference followed by anything else is left as is.
-  private val RelationEnds = Set(
-    "WHERE",
-    "GROUP",
-    "ORDER",
-    "HAVING",
-    "LIMIT",
-    "OFFSET",
-    "WINDOW",
-    "UNION",
-    "EXCEPT",
-    "INTERSECT",
-    "MINUS",
-    "JOIN",
-    "INNER",
-    "LEFT",
-    "RIGHT",
-    "FULL",
-    "CROSS",
-    "NATURAL",
-    "ON",
-    "USING"
-  )
 
   /** Case-insensitive lookup of the snapshot pin registered for a short source
     * name, or `None` when the source is not pinned.
