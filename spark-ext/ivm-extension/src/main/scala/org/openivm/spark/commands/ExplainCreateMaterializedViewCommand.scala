@@ -6,10 +6,12 @@ import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference}
 import org.apache.spark.sql.execution.command.LeafRunnableCommand
 import org.apache.spark.sql.types._
 import org.openivm.spark.common.{
+  ChangeFeedMode,
   ChangePropagationFactory,
   DeltaSourcePolicy,
   FeatureGate,
   LakehouseRoots,
+  LogInputs,
   NestedDistinctMembership,
   PublicOutputNames,
   RefreshPolicy,
@@ -255,6 +257,14 @@ case class ExplainCreateMaterializedViewCommand(
           s""""reason":${ExplainCreateMaterializedViewCommand.jsonStr(classification.reason)},""" +
           clockWindow +
           s""""source_tables":${ExplainCreateMaterializedViewCommand.jsonStrArray(result.sourceTables)},""" +
+          // As CREATE does, CDF mode reads an unmaintained Delta input without a change data feed from its log.
+          s""""log_inputs":${LogInputs.encode(
+              if (
+                refreshPolicy == RefreshPolicy.Full || sourceOptions.nonEmpty ||
+                ChangePropagationFactory.forSession(spark).mode != ChangeFeedMode.Cdf
+              ) Nil
+              else Try(LogInputs.eligible(spark, result.sourceTables)).getOrElse(Nil)
+            )},""" +
           s""""delta_inputs":${DeltaInputs.explain(
               spark,
               name,
