@@ -429,7 +429,10 @@ integer digits, the prepass writes out the `DECIMAL` casts Spark adds to each
 operand of the comparison or the list, and to each branch's column of a
 `UNION`, keeping a bare column's name. A constant keeps its written form unless
 Spark's type changes its value, as a literal with more fraction digits than the
-column it meets; such a constant is written as the value Spark compares.
+column it meets; such a constant is written as the value Spark compares. One
+that Spark's type overflows to `NULL` keeps its cast instead, which Spark
+evaluates to that `NULL`: DuckDB would fold a typed `NULL` comparison into an
+empty plan, which the native compiler can't maintain.
 
 A datetime parse that reads its format from each row, `to_timestamp`,
 `try_to_timestamp`, `to_timestamp_ltz` or `to_date` with a format that isn't a
