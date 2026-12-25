@@ -764,6 +764,13 @@ where it is valid. `MAP`, `VARIANT` and `INTERVAL` columns can't be ordered:
 select only the columns that the view needs before the window, then add the
 tiebreak.
 
+Rows can also tie because a view the query joins matches a row more than once.
+When the columns that would break the tie reach the output only through an
+expression, such as a dimension's surrogate key in `COALESCE(d.key, -1)`, and
+keys on the joined views would make the order total, the fix names each of
+those materialized views with the key to declare on the columns it's joined
+on, for example `'openivm.contract.uniqueKey'='["region","name"]'`.
+
 Each refusal reports one `CODE: message` line per reason, with the shortest
 fix spelled out:
 
