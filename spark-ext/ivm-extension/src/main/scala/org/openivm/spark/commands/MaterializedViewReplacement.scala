@@ -238,7 +238,9 @@ private[spark] object MaterializedViewReplacement extends Logging {
               mvLockKeys(spark, cmd.name, Some(live)) != viewKeys
             ) true
             else {
-              MvColumnContract.requireKeyKept(spark, live, cmd.properties)
+              // Only a CREATE IF NOT EXISTS is refused here: a CREATE OR REPLACE of a view with a Delta subscription
+              // runs as one only when it states the key the view declares.
+              MvColumnContract.requireKeyKept(spark, live, cmd.properties, restating = true)
               if (approval.nonEmpty || DeltaInputPlan.required(spark))
                 DeltaInputPlan.validate(spark, approval, DeltaInputPlan.inspect(spark, cmd))
               DeltaInputPlan.within(DeltaInputPlan.mvKey(spark, cmd.name)) {
@@ -248,7 +250,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
                 if (recovering) RefreshMaterializedViewCommand(cmd.name).run(spark)
                 MvCatalog
                   .lookupForRelation(spark, cmd.name)
-                  .foreach(MvColumnContract.redeclare(spark, _, cmd.properties))
+                  .foreach(MvColumnContract.redeclare(spark, _, cmd.properties, restating = true))
               }
               false
             }
@@ -258,14 +260,17 @@ private[spark] object MaterializedViewReplacement extends Logging {
     }
   }
 
-  def reject(name: TableIdentifier, reason: String): Nothing =
+  /** Refuses a CREATE OR REPLACE that would redefine the view `name`, or with `restating` a CREATE IF NOT EXISTS that
+    * would restate it, for `reason`, naming the statement that was run.
+    */
+  def reject(name: TableIdentifier, reason: String, restating: Boolean = false): Nothing = {
+    val statement =
+      if (restating) "CREATE MATERIALIZED VIEW IF NOT EXISTS cannot restate" else "CREATE OR REPLACE cannot redefine"
     throw new AnalysisException(
       "_LEGACY_ERROR_TEMP_2273",
-      Map(
-        "message" ->
-          s"CREATE OR REPLACE cannot redefine materialized view ${sqlIdent(name)}: $reason. The existing view is unchanged."
-      )
+      Map("message" -> s"$statement materialized view ${sqlIdent(name)}: $reason. The existing view is unchanged.")
     )
+  }
 
   /** Admits a redefinition of `meta`, rejecting every view whose state the swap cannot restore. */
   def admit(spark: SparkSession, name: TableIdentifier, meta: MvMetadata, lockedPath: Option[String]): MvMetadata = {
