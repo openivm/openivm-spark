@@ -1096,7 +1096,12 @@ private[commands] object DeltaInputRefresh {
       case ClockedCdf.Unchanged =>
         val (outcome, reason) =
           if (cut.intervals.isEmpty) "no_pending_deltas" -> None
-          else "noop_fast_exit" -> Some(if (cut.skipped) "skip_change_commits" else "maintenance_only")
+          else
+            "noop_fast_exit" -> Some(
+              if (cut.replaced.nonEmpty) "input_replaced"
+              else if (cut.skipped) "skip_change_commits"
+              else "maintenance_only"
+            )
         result(meta, cut.pinned, base, cut.encoded, clock, outcome, reason, scope)
       case update: ClockedCdf.Update =>
         val ready = target.update()

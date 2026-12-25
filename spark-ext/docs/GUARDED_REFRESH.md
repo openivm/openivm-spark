@@ -232,10 +232,12 @@ For a scoped joined `GROUP_RECOMPUTE` refresh, the same seven columns report
 A lookup remap can remove one group key and add another for the same fact.
 
 For a [relation-local Delta input](MATERIALIZED_VIEWS.md#relation-local-delta-inputs),
-the seven columns stay unchanged. A whole-source reset, including a whole-table
-replacement such as `REPLACE TABLE`, has exactly
+the seven columns stay unchanged. A whole-source reset has exactly
 `outcome=correctness_repair_executed` and `reason=whole_source_overwrite`,
-not a `strict_repair:*` reason. A skip-only cut reports `noop_fast_exit`
+not a `strict_repair:*` reason. A whole-table replacement such as
+`REPLACE TABLE` whose earlier rows are still readable is read as its exact
+difference instead and reports an incremental outcome, or `noop_fast_exit`
+with reason `input_replaced` when nothing changed. A skip-only cut reports `noop_fast_exit`
 and `skip_change_commits`; an unchanged cut reports `no_pending_deltas`.
 Signed changes can cancel (`cdf_net_zero_skip`) without a target write.
 When a proven reset replaces a partitioned MV, the replacement removes
