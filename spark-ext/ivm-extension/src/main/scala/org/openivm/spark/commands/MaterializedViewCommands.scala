@@ -5620,7 +5620,14 @@ case class CreateMaterializedViewCommand(
           .filter(carried => unscoped(carried.plan).isEmpty)
     val unscopedWindows = (if (carriedKeys.isDefined) Nil else definitionWindows) ++
       Incrementalization.untracedLookup(analyzed, refreshPolicy, classification.refreshType, propagation) ++
-      Incrementalization.deduplicatedLookup(spark, analyzed, refreshPolicy, classification.refreshType, propagation)
+      Incrementalization.deduplicatedLookup(
+        spark,
+        analyzed,
+        refreshPolicy,
+        classification.refreshType,
+        propagation,
+        Some(NestedDistinctMembership.proof(compiled.sql))
+      )
     if (recompute.nonEmpty || nondeterminism.nonEmpty || unscopedWindows.nonEmpty) {
       val findings = ClockWindow.withFinding(nondeterminism ++ recompute ++ unscopedWindows, clockWindowRefusal)
       throw Incrementalization.refusal(sqlIdent(name), refreshPolicy, findings.head.code, findings)
@@ -13191,25 +13198,6 @@ case class RefreshMaterializedViewCommand(
         }
       }
 
-      // The program applies a change to a deduplicated lookup wrongly; the paths above that maintain such a view have
-      // returned, so recompute it when a lookup changed.
-      val unmaintainedLookups =
-        if (!meta.queryHasJoin) Nil
-        else
-          Try(DeduplicatedLookups.unmaintained(scopeQuery, meta.refreshType))
-            .getOrElse(Nil)
-            // INCREMENTAL STRICT refreshes an anti-join on a computed column exactly from a committed CDF cut, which
-            // ADVANCE SOURCE VERSIONS doesn't take.
-            .filterNot(lookup => lookup.computed.nonEmpty && requireCommittedCut)
-      if (unmaintainedLookups.nonEmpty) {
-        val read = DeduplicatedLookups.sources(spark, unmaintainedLookups, meta.sourceTables)
-        if (changeBatches.exists(batch => read(batch.baseTable) || !meta.sourceTables.contains(batch.baseTable)))
-          return executeFull(
-            if (unmaintainedLookups.exists(_.computed.isEmpty)) MvCommandHelper.DeduplicatedLookupReason
-            else MvCommandHelper.ComputedLookupReason
-          )
-      }
-
       // -----------------------------------------------------------------------
       // Incremental path — recompile, register source temp views, rewrite the
       // openivm-emitted multi-statement program, execute it.
@@ -13300,6 +13288,27 @@ case class RefreshMaterializedViewCommand(
         preparedSourceAdvance.isEmpty && (compiled.refreshType == RefreshTypeCode.FullRefresh || compiled.sql.trim.isEmpty)
       )
         return executeFull("runtime_incremental_program_unavailable")
+      // The program applies a change to a deduplicated lookup wrongly unless it counts the lookup's membership. The
+      // paths above that maintain such a view have returned, so recompute it when such a lookup changed.
+      val unmaintainedLookups =
+        if (!meta.queryHasJoin) Nil
+        else
+          Try(
+            DeduplicatedLookups.unmaintained(
+              scopeQuery,
+              meta.refreshType,
+              propagation,
+              Some(NestedDistinctMembership.proof(compiled.sql))
+            )
+          ).getOrElse(Nil)
+      if (unmaintainedLookups.nonEmpty) {
+        val read = DeduplicatedLookups.sources(spark, unmaintainedLookups, meta.sourceTables)
+        if (changeBatches.exists(batch => read(batch.baseTable) || !meta.sourceTables.contains(batch.baseTable)))
+          return executeFull(
+            if (unmaintainedLookups.exists(_.computed.isEmpty)) MvCommandHelper.DeduplicatedLookupReason
+            else MvCommandHelper.ComputedLookupReason
+          )
+      }
       if (compileCacheEnabled && compiled.sql.nonEmpty && (cached.isEmpty || refreshProperties != meta.properties)) {
         val backfilled = refreshProperties ++
           MvMetadata.compiledProperties(
