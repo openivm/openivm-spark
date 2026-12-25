@@ -1,6 +1,6 @@
 package org.openivm.spark.commands
 
-import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.{Column, DataFrame}
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Count, Sum}
@@ -19,7 +19,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 }
 import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.expressions.{Window => Ordered}
-import org.apache.spark.sql.functions.{col, lit, row_number}
+import org.apache.spark.sql.functions.{col, lit, max, min, row_number, sum}
 import org.apache.spark.sql.types.{BinaryType, DateType, IntegerType, LongType, NullType, StringType, TimestampType}
 import org.openivm.spark.common.DeltaCommitClassifier
 
@@ -130,26 +130,117 @@ private[commands] final case class OrdinalSuffix(
     probe.persist()
     try {
       val local = input.spark.sparkContext.isLocal && (clock.isEmpty || repairGroups.nonEmpty)
-      def target = {
+      lazy val target = {
         val prior = StatementClockProjection.previousRows(input.spark, input.meta)
         if (local) LockedDeltaScan.pinned(prior, input.meta.lastVersion) else prior
       }
       // Project the cached distinct result so predicate generation does not
       // re-read the lookup join.
-      def scope =
+      val scope =
         if (local) input.keyPredicate(probe.select(probe.columns.toSeq.map(k => col(quote(k))): _*)) else None
-      suffix(probe, rows, target, scope, repairGroups).foreach { case (_, updated, offset) =>
-        // A global ROW_NUMBER already has a single writer. For a small
-        // pinned target, carry the prefix without publishing it as changes.
-        val filter = s"${quote(rank)} > $offset"
-        if (!CompactCdfWrite.trySlice(updated, input.meta, filter, singleWriter = true))
-          publish(updated, input, filter)
-      }
+      lazy val old = if (hasConstant) target.where(col(quote(rank)) > fixedRanks) else target
+      // A predicate can only name a bounded number of keys. Beyond that, replacing rows
+      // key by key costs more than one rewrite once a quarter of the keys changed.
+      if (
+        clock.isEmpty && probe.columns.contains(order.head) &&
+        (scope.nonEmpty || probe.count() <= old.count() / OrdinalSuffix.RewriteShare)
+      ) replaceChanged(input, probe, rows, old, scope, repairGroups)
+      else
+        suffix(probe, rows, target, scope, repairGroups).foreach { case (_, updated, offset) =>
+          replaceSlice(input, updated, s"${quote(rank)} > $offset")
+        }
     } finally probe.unpersist()
+  }
+
+  // A global ROW_NUMBER already has a single writer. For a small
+  // pinned target, carry the other rows without publishing them as changes.
+  private def replaceSlice(input: ClockedCdf.Inputs, updated: DataFrame, filter: String): Unit =
+    if (!CompactCdfWrite.trySlice(updated, input.meta, filter, singleWriter = true)) publish(updated, input, filter)
+
+  /** Ranks are positions in the sorted bag of order keys, so none moves before the
+    * first key that gains or loses a row. Changed keys before it keep their stored
+    * ranks and only their rows are replaced. Every one of them is, because SQL
+    * equality cannot tell a changed row from a stored one ('n1' and 'N1' in a
+    * case-insensitive column, 0.0 and -0.0).
+    */
+  private def replaceChanged(
+      input: ClockedCdf.Inputs,
+      keys: DataFrame,
+      rows: DataFrame,
+      old: DataFrame,
+      scope: Option[String],
+      repairGroups: Option[String => DataFrame]
+  ): Unit = {
+    val cells   = order.distinct.map(k => col(quote(k)))
+    val ordinal = col(quote(rank))
+    val key     = cells.head
+    val leading = if (rows.schema(order.head).dataType == StringType) key.cast(BinaryType) else key
+    // Use the same test to remove and recompute whole keys, so a hash collision only adds work.
+    def changed(of: DataFrame) = scope.fold(UnionRepairKeys.restrict(of, keys))(f => of.where(f))
+    def retained(of: DataFrame) =
+      scope.fold(UnionRepairKeys.restrict(of, keys, exclude = true))(f => of.where(s"NOT coalesce(($f), false)"))
+    val current = scope.fold(UnionRepairKeys.restrict(rows, keys))(f => repairGroups.fold(rows)(_(f)).where(f))
+    val taken   = rows.columns.map(_.toLowerCase(java.util.Locale.ROOT))
+    val Seq(was, now, low, high, slot, cell) = Seq("stored", "fresh", "low", "high", "slot", "cell").map { name =>
+      Iterator.iterate(s"openivm_ordinal_$name")(_ + "_").find(n => !taken.exists(_.startsWith(n))).get
+    }
+    // The comparison, the stored ranks and the write must all see one evaluation of the changed keys.
+    WindowRankOne.withStagedChanges(current) { fresh =>
+      def side(of: DataFrame, stored: Long, value: Column) =
+        of.select(cells ++ Seq(lit(stored).as(was), lit(1L - stored).as(now), value.cast(LongType).as(low)): _*)
+      val blocks = side(changed(old), 1L, ordinal)
+        .union(side(fresh, 0L, lit(null)))
+        .groupBy(cells: _*)
+        .agg(sum(was).as(was), sum(now).as(now), max(low).as(high), min(low).as(low))
+      WindowRankOne.withStagedChanges(blocks) { counted =>
+        def first(of: DataFrame) =
+          of.orderBy(key.asc_nulls_first).select(leading).take(1).headOption.map(row => Option(row.get(0)))
+        // The rows of a key hold one dense run of ranks. New rows fill the run their key already has.
+        def placed(of: DataFrame): DataFrame = {
+          val run   = counted.select(cells.zipWithIndex.map { case (c, i) => c.as(s"$cell$i") } :+ col(low): _*)
+          val slots = of.withColumn(slot, row_number().over(Ordered.partitionBy(cells: _*).orderBy(cells: _*)))
+          val same  = order.distinct.zipWithIndex.map { case (k, i) => slots(quote(k)) <=> run(s"$cell$i") }
+          val place = (col(low) + col(slot) - 1L).cast(IntegerType).cast(of.schema(rank).dataType)
+          slots
+            .join(run, same.reduce(_ && _))
+            .withColumn(rank, place)
+            .select(old.columns.toSeq.map(c => col(quote(c))): _*)
+        }
+        val moved = counted.where(col(was) =!= col(now) || col(high) - col(low) + 1L =!= col(was))
+        first(moved) match {
+          case None if counted.isEmpty => ()
+          case None =>
+            val replaced = placed(fresh)
+            val slice    = scope.map(f => s"${quote(rank)} > $fixedRanks AND ($f)")
+            RefreshProfile.timeActiveStep("ordinal_held_ranks") {
+              if (!slice.exists(CompactCdfWrite.trySlice(replaced, input.meta, _, singleWriter = true)))
+                WindowRankOne.withStagedChanges(replaced) { staged =>
+                  // A fixed UNION member may share the key, but never the positive rank.
+                  WindowActiveKeys.replaceKeys(input.target, staged.select(cells :+ ordinal: _*), staged)
+                }
+            }
+          case Some(shift) =>
+            // One commit cannot both replace rows by key and renumber a suffix
+            // without a predicate for the keys. Renumber from the first of them.
+            val start  = if (scope.nonEmpty) shift else first(counted).get
+            val before = start.fold(lit(false))(v => key.isNull || leading < lit(v))
+            val offset = fixedRanks + (if (start.isEmpty) 0L else old.where(before).count())
+            val suffix = numbered(retained(old.where(!before)), fresh.where(!before), offset)
+            scope match {
+              case Some(f) =>
+                val filter = s"(${quote(rank)} > $fixedRanks AND ($f)) OR ${quote(rank)} > $offset"
+                replaceSlice(input, suffix.unionByName(placed(fresh.where(before))), filter)
+              case None => replaceSlice(input, suffix, s"${quote(rank)} > $offset")
+            }
+        }
+      }
+    }
   }
 }
 
 private[commands] object OrdinalSuffix extends PredicateHelper {
+  private val RewriteShare = 4L
+
   // Above the window the rank must only be copied, never used to select
   // rows or calculate another column. The ordering key must survive too.
   def analyze(
