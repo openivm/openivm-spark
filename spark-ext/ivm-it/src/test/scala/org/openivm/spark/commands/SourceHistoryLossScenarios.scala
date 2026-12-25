@@ -41,7 +41,7 @@ abstract class SourceHistoryLossScenarios(slug: String)
         s"TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') REFRESH POLICY $policy AS $query"
     )
 
-  private def refresh(view: String): (String, String) = {
+  protected def refresh(view: String): (String, String) = {
     val row = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
     row.getAs[String]("outcome") -> row.getAs[String]("reason")
   }

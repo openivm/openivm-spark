@@ -126,7 +126,7 @@ class StoredRowsChangedCdfSpec extends IvmParitySpecBase("stored-rows-changed") 
     }
   }
 
-  it("rebuilds on a same-SQL CREATE OR REPLACE a view whose stored rows changed, and keeps one whose rows hold") {
+  it("recomputes in place on a same-SQL CREATE OR REPLACE a view whose stored rows changed, keeps one that holds") {
     val src     = "srcr_src"
     val changed = Seq("srcr_auto" -> "AUTO", "srcr_strict" -> "INCREMENTAL STRICT")
     val current = "srcr_current" -> "INCREMENTAL STRICT"
@@ -138,17 +138,19 @@ class StoredRowsChangedCdfSpec extends IvmParitySpecBase("stored-rows-changed") 
     changed.foreach { case (view, _) => roundedByEarlierBuild(view, sums(src)) }
     // The proof checks the cut the last refresh recorded, whatever the sources hold since.
     sql(s"INSERT INTO $src VALUES (5, 'b', 0.0000004444)")
-    val created = views.map { case (view, _) => view -> meta(view).properties(MvMetadata.CreateRefreshIdKey) }.toMap
+    def state(view: String) = (meta(view).properties(MvMetadata.CreateRefreshIdKey), meta(view).location)
+    val before              = views.map { case (view, _) => view -> (state(view) -> backingVersion(view)) }.toMap
 
-    // dbt's --full-refresh restates the same definition.
+    // dbt's --full-refresh restates the same definition, which recomputes a changed view in its own table.
     views.foreach { case (view, policy) => create(view, policy, sums(src), orReplace = true) }
     changed.foreach { case (view, _) =>
       withClue(s"$view: ") {
-        meta(view).properties(MvMetadata.CreateRefreshIdKey) should not be created(view)
+        state(view) shouldBe before(view)._1
+        backingVersion(view) should be > before(view)._2
         assertMvCorrect(view, sums(src))
       }
     }
-    meta(current._1).properties(MvMetadata.CreateRefreshIdKey) shouldBe created(current._1)
+    (state(current._1) -> backingVersion(current._1)) shouldBe before(current._1)
 
     sql(s"INSERT INTO $src VALUES (6, 'a', 0.5555555555)")
     views.foreach { case (view, _) =>

@@ -10331,7 +10331,7 @@ case class RefreshMaterializedViewCommand(
       // The typed reasons that let an INCREMENTAL STRICT view recompute from captured snapshots
       // (`spark.openivm.refresh.strictRepair.enabled`): every replaced source has one, and nothing
       // else in this refresh requires a recompute.
-      lazy val strictRepairReasons: Option[Seq[String]] = {
+      lazy val strictRepairCandidate: Option[Seq[String]] = {
         val replaced = cdfBatchVerdicts.collect { case (source, BatchVerdict.Replace) => source }.toSeq.sorted
         val typed = replaced.map { source =>
           cdfRebaselineReasons.get(source).map(_.takeWhile(c => c != ' ' && c != '(')).orElse {
@@ -10342,7 +10342,7 @@ case class RefreshMaterializedViewCommand(
           (meta.refreshType == RefreshTypeCode.WindowPartition && WindowPartitionKeys.partitioned(originalAnalyzed)))
 
         if (
-          FeatureGate.strictRepairEnabled(spark) && propagation.mode == ChangeFeedMode.Cdf && !forcedFull &&
+          propagation.mode == ChangeFeedMode.Cdf && !forcedFull &&
           !initializingPolicy && stateLag.isEmpty && !staticSettingsChanged && preparedSourceAdvance.isEmpty &&
           policyChange.isEmpty && layoutBatches.isEmpty && wrapperResets.isEmpty &&
           meta.refreshType != RefreshTypeCode.FullRefresh &&
@@ -10354,6 +10354,8 @@ case class RefreshMaterializedViewCommand(
         ) Some(typed.flatten.distinct.sorted)
         else None
       }
+      lazy val strictRepairReasons: Option[Seq[String]] =
+        strictRepairCandidate.filter(_ => FeatureGate.strictRepairEnabled(spark))
       lazy val ordinaryCdfState =
         !forcedFull && !initializingPolicy && policyChange.isEmpty &&
           propagation.requiresMvCdf && !propagation.requiresDmlInterception &&
@@ -10581,8 +10583,11 @@ case class RefreshMaterializedViewCommand(
                 "REFRESH POLICY INCREMENTAL STRICT"
             else if (sources.isEmpty && reason != "replacement_or_unavailable_classifier") ""
             else
-              s". Recreate the view, or run ALTER MATERIALIZED VIEW ${sqlIdent(name)} SET REFRESH POLICY " +
-                "INCREMENTAL so a refresh can recompute it"
+              ". Recompute it in place with a same-definition CREATE OR REPLACE, as dbt's --full-refresh issues" +
+                (if (strictRepairCandidate.isEmpty) ""
+                 else s", with one refresh while ${FeatureGate.StrictRepairEnabledKey} is true") +
+                s", or run ALTER MATERIALIZED VIEW ${sqlIdent(name)} SET REFRESH POLICY INCREMENTAL so a refresh can " +
+                "recompute it. DROP MATERIALIZED VIEW and CREATE rebuild it too, but drop the views that read it"
           // Name where the view's own table stopped being provable.
           val lagDetail =
             if (reason != "state_lag") ""
