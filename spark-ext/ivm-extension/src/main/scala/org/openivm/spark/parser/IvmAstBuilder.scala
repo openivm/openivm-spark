@@ -13,6 +13,7 @@ import org.openivm.spark.commands.DropStreamingTableCommand
 import org.openivm.spark.commands.ExplainCreateMaterializedViewCommand
 import org.openivm.spark.commands.AdvanceMaterializedViewSourceVersionsCommand
 import org.openivm.spark.commands.RefreshMaterializedViewCommand
+import org.openivm.spark.commands.RefreshMaterializedViewFullCommand
 import org.openivm.spark.commands.ShowMaterializedViewRefreshSqlCommand
 import org.openivm.spark.commands.ShowQueryLogCommand
 import org.openivm.spark.commands.ShowRefreshProfileCommand
@@ -112,13 +113,21 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
   override def visitRefreshMaterializedView(
       ctx: IvmSqlBaseParser.RefreshMaterializedViewContext
   ): AnyRef = {
-    val expectedQueryHash = Option(ctx.expectedQueryHash).map(token => parseExpectedQueryHash(token.getText))
-    RefreshMaterializedViewCommand(
-      toTableIdentifier(ctx.multipartIdentifier()),
-      expectedQueryHash = expectedQueryHash,
-      expectedTableId = Option(ctx.expectedTableId).map(token => parseExpectedTableId(token.getText)),
-      statementHash = RewriteLineage.sha256Utf8(sqlText)
-    )
+    if (ctx.fullRecompute != null) {
+      if (ctx.expectedQueryHash != null) parseError("REFRESH MATERIALIZED VIEW ... FULL takes no EXPECT clause")
+      RefreshMaterializedViewFullCommand(
+        toTableIdentifier(ctx.multipartIdentifier()),
+        RewriteLineage.sha256Utf8(sqlText)
+      )
+    } else {
+      val expectedQueryHash = Option(ctx.expectedQueryHash).map(token => parseExpectedQueryHash(token.getText))
+      RefreshMaterializedViewCommand(
+        toTableIdentifier(ctx.multipartIdentifier()),
+        expectedQueryHash = expectedQueryHash,
+        expectedTableId = Option(ctx.expectedTableId).map(token => parseExpectedTableId(token.getText)),
+        statementHash = RewriteLineage.sha256Utf8(sqlText)
+      )
+    }
   }
 
   private def parseExpectedQueryHash(literal: String): String = {
