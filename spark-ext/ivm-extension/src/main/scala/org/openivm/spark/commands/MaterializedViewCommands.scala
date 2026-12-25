@@ -5463,7 +5463,7 @@ case class CreateMaterializedViewCommand(
       propagation,
       ordinaryCut = clocked.isEmpty && sourceOptions.isEmpty,
       prefix = WindowPartitionKeys.provenPrefix(spark, tieMemo)
-    )
+    ) ++ Incrementalization.untracedLookup(analyzed, refreshPolicy, classification.refreshType, propagation)
     if (recompute.nonEmpty || nondeterminism.nonEmpty || unscopedWindows.nonEmpty) {
       val findings = ClockWindow.withFinding(nondeterminism ++ recompute ++ unscopedWindows, clockWindowRefusal)
       throw Incrementalization.refusal(sqlIdent(name), refreshPolicy, findings.head.code, findings)
@@ -10857,9 +10857,10 @@ case class RefreshMaterializedViewCommand(
                 s"${sqlIdent(name)} SET REFRESH POLICY FULL, then ALTER MATERIALIZED VIEW ${sqlIdent(name)} SET " +
                 "REFRESH POLICY INCREMENTAL STRICT"
             else if (reason == MvCommandHelper.GroupedLookupReason)
-              " (its filter tests a DISTINCT or grouped lookup that a join compares on more than one column, and this " +
-                s"refresh can't trace that lookup's changes to the rows they move (${Incrementalization.MultiColumnAntiJoinIssue})" +
-                "). Compare that lookup on one column, or use REFRESH POLICY AUTO, which recomputes the view"
+              " (its filter tests a DISTINCT or grouped lookup that a join compares on more than one column, or on " +
+                "one whose value the lookup's rows don't keep unique, and this refresh can't trace that lookup's " +
+                s"changes to the rows they move (${Incrementalization.MultiColumnAntiJoinIssue})). Compare that " +
+                "lookup on one column it keeps unique, or use REFRESH POLICY AUTO, which recomputes the view"
             else if (sources.isEmpty && reason != "replacement_or_unavailable_classifier") ""
             else {
               // A source of another table or column identity is rebuilt through a redefinition, which refuses a view
