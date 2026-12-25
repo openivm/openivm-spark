@@ -13355,14 +13355,33 @@ case class RefreshMaterializedViewCommand(
           val lookupCut =
             if (pinsLookupCut) {
               if (nullableInputs.nonEmpty) WindowPartitionKeys.requireSettings(spark, meta, scopeQuery)
+              // A pinned source stays at its verified path, even if its name is repointed while the refresh applies.
+              val captured =
+                if (refreshResolvedPins.isEmpty) scopeQuery
+                else
+                  spark
+                    .sql(
+                      MvCommandHelper
+                        .pathBindUserFullQuery(
+                          name,
+                          meta.querySql,
+                          refreshBinding,
+                          meta.sourceTables,
+                          refreshResolvedPins
+                        )
+                    )
+                    .queryExecution
+                    .analyzed
               Some(
                 CdfCreateSnapshots.capture(
                   spark,
                   meta.sourceTables,
                   freshSchemas,
                   refreshResolvedPins,
-                  scopeQuery,
-                  collected = lookupEnds
+                  captured,
+                  collected = lookupEnds,
+                  paths =
+                    refreshResolvedPins.map(pin => pin.emitsResolved -> pin.operationalSource.deltaLogDataPath).toMap
                 )
               )
             } else None
