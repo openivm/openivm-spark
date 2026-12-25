@@ -1040,7 +1040,8 @@ private[commands] object DeltaInputRefresh {
           profile = profile,
           originalTables = cut.originalTables,
           reconcileOwners = cut.reconcileOwners,
-          agedPrior = Option(staging).filter(_.sources.nonEmpty)
+          agedPrior = Option(staging).filter(_.sources.nonEmpty),
+          policies = cut.policies
         )
         try
           program

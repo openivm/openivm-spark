@@ -400,7 +400,22 @@ object MvDryCompile {
             .flatten
             .exists(program => !program.plan.isInstanceOf[ClockWindow.Recompute])
         if (claimed) None
-        else Some(ClockWindow.admit(spark, analyzed, qualNames, refuseOversized = false, properties = properties))
+        else {
+          // Intercept mode reads every input no window bounds whole; CDF and Delta-input views keep state of those
+          // they only aggregate.
+          val maintain = FeatureGate.clockWindowMaintainedReadsEnabled(spark) &&
+            !(signed.isEmpty && ChangePropagationFactory.forSession(spark).requiresDmlInterception)
+          Some(
+            ClockWindow.admit(
+              spark,
+              analyzed,
+              qualNames,
+              refuseOversized = false,
+              properties = properties,
+              maintain = maintain
+            )
+          )
+        }
       }
     DryCompileResult(
       name,

@@ -5312,7 +5312,17 @@ case class CreateMaterializedViewCommand(
       if (!ClockWindow.clocked(analyzed) || qualNames.isEmpty || !FeatureGate.clockWindowEnabled(spark)) None
       else
         clockWindowVerdict
-          .getOrElse(ClockWindow.admit(spark, analyzed, qualNames, properties = properties))
+          .getOrElse(
+            ClockWindow.admit(
+              spark,
+              analyzed,
+              qualNames,
+              properties = properties,
+              // Only intercept mode reads every input no window bounds whole.
+              maintain = FeatureGate.clockWindowMaintainedReadsEnabled(spark) &&
+                !(sourceRules.isEmpty && propagation.requiresDmlInterception)
+            )
+          )
           .swap
           .toOption
     val fullRecompute = incrementalRequired && classification.refreshType == RefreshTypeCode.FullRefresh
@@ -6749,6 +6759,7 @@ case class CreateMaterializedViewCommand(
       groupedInitial.foreach(_.close())
     }
     replaced.foreach(RangeAggregateState.retireStored(spark, _))
+    replaced.foreach(old => MaintainedReads.retire(spark, old.location))
 
     recordInsightClassification(
       OpenIvmMaterializedViewInsightEvents.Classification(
@@ -11540,7 +11551,8 @@ case class RefreshMaterializedViewCommand(
                     checkOutput = clockedProgram.exists(p => LatestDistinctSnapshot.textOutput(p.plan)) &&
                       allMvsListing.forall(views => RefreshPolicyTransition.consumers(spark, meta, views).nonEmpty),
                     aged = agedFeeds,
-                    staging = Some(staging)
+                    staging = Some(staging),
+                    profile = profile
                   )
                 )
               }
@@ -19866,6 +19878,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
         .get(MvMetadata.TargetDeltaTableIdKey)
         .foreach(CreatePublicationLedger.forget(spark, meta.location, _))
     RangeAggregateState.retireStored(spark, meta)
+    MaintainedReads.retire(spark, meta.location)
     val mvQual  = metaName(meta.name)
     val mvShort = meta.name.identifier
     if (meta.properties.contains(DeltaSourcePolicy.Property)) SkippedCompensation.retire(spark, meta.location)
