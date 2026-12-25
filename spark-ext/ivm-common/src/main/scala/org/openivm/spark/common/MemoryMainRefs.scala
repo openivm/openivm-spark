@@ -43,11 +43,50 @@ object MemoryMainRefs {
   def rewrite(sql: String)(replacement: String => String): String =
     rewriteAt(sql)((short, _) => replacement(short))
 
-  private[common] def rewriteAt(sql: String)(replacement: (String, Int) => String): String =
+  private[spark] def rewriteAt(sql: String)(replacement: (String, Int) => String): String =
     if (sql == null || sql.isEmpty) sql
     else
       Ref.replaceAllIn(
         sql,
         m => java.util.regex.Matcher.quoteReplacement(Option(m.group(2)).fold(m.matched)(replacement(_, m.end)))
       )
+
+  /** `relation`, which reads the reference ending at `end` of `sql` under another name, aliased by the reference's
+    * own name `short` when the SQL gives it none, so the columns it qualifies by that name still resolve. `FROM s WHERE
+    * s.k = 1` reads a collected snapshot as ``FROM openivm_source_snapshot_s AS `s` `` (#409) and a pinned source as
+    * ``FROM delta.`<path>` VERSION AS OF 3 AS `s` `` (#421). A reference that already has an alias keeps it.
+    */
+  def keepSourceName(sql: String, end: Int, short: String, relation: String): String = {
+    var next = end
+    while (next < sql.length && Character.isWhitespace(sql.charAt(next))) next += 1
+    var word = next
+    while (word < sql.length && (Character.isLetterOrDigit(sql.charAt(word)) || sql.charAt(word) == '_')) word += 1
+    val unaliased = next >= sql.length || ",);".indexOf(sql.charAt(next)) >= 0 ||
+      RelationEnds(sql.substring(next, word).toUpperCase(java.util.Locale.ROOT))
+    if (unaliased) s"$relation AS `${short.replace("`", "``")}`" else relation
+  }
+
+  // Words that can directly follow a relation without an alias. A reference followed by anything else is left as is.
+  private val RelationEnds = Set(
+    "WHERE",
+    "GROUP",
+    "ORDER",
+    "HAVING",
+    "LIMIT",
+    "OFFSET",
+    "WINDOW",
+    "UNION",
+    "EXCEPT",
+    "INTERSECT",
+    "MINUS",
+    "JOIN",
+    "INNER",
+    "LEFT",
+    "RIGHT",
+    "FULL",
+    "CROSS",
+    "NATURAL",
+    "ON",
+    "USING"
+  )
 }

@@ -2959,6 +2959,29 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       statement should include("LEFT JOIN `prices_at_cut` p2 ON")
     }
 
+    it("keeps an unaliased pinned source's own name as the qualifier of its verified path") {
+      val body =
+        """CREATE OR REPLACE TEMP TABLE openivm_new_wradm_mv AS
+          |SELECT g.k, prices.label FROM (SELECT ticks.k, count_star() AS n FROM memory.main.ticks
+          |GROUP BY ticks.k) AS g
+          |LEFT JOIN memory.main.prices ON ((g.n = prices.t)) LEFT JOIN memory.main.prices p2 ON g.k = p2.t""".stripMargin
+      val statement = SparkRefreshRewriter
+        .rewrite(
+          compiledSql = body,
+          mvName = p52MvName,
+          mvLocation = mvLocation,
+          viewLogicalName = p52ViewLogicalName,
+          sourceTempViews = Map.empty,
+          viewDeltaPath = viewDeltaPath,
+          sourceSnapshotPins = Map("prices" -> "VERSION AS OF 3"),
+          sourceSnapshotPinnedPaths = Map("prices" -> "/w/prices")
+        )
+        .statements
+        .head
+      statement should include("LEFT JOIN delta.`/w/prices` VERSION AS OF 3 AS `prices` ON ((g.n = prices.t))")
+      statement should include("LEFT JOIN delta.`/w/prices` VERSION AS OF 3 p2 ON")
+    }
+
     it("CTAS-creates the view-delta on the fallback cascade and APPENDS the fast cascade") {
       // Cascade-source running window (force_view_delta_cascade=true): openivm
       // emits TWO `INSERT INTO openivm_delta_<view>` — the fallback signed

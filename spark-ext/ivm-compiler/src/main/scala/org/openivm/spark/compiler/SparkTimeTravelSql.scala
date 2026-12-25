@@ -7,7 +7,7 @@ import org.apache.spark.sql.catalyst.analysis.{RelationTimeTravel, UnresolvedRel
 import org.apache.spark.sql.catalyst.expressions.Literal
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
-import org.openivm.spark.common.{TimeTravelPinReason, TimeTravelPinStatus}
+import org.openivm.spark.common.{MemoryMainRefs, TimeTravelPinReason, TimeTravelPinStatus}
 
 import scala.util.control.NonFatal
 
@@ -501,7 +501,9 @@ object SparkTimeTravelSql {
     * path, preserving the temporal clause verbatim and every occurrence. This
     * eliminates the alias-rebind TOCTOU: the frozen reads bind to the exact Delta
     * table the identity was verified against, not a logical name that could
-    * rebind between verification and read.
+    * rebind between verification and read. A relation without an alias keeps
+    * its name as one (``delta.`<path>` VERSION AS OF 3 AS `t` ``), so the
+    * columns the query qualifies by that name still resolve (#421).
     *
     * `pathByTableRef` maps each pinned relation reference (exactly as written) to
     * its verified `DeltaLog.dataPath`. The rewrite reuses the scanner, replaces
@@ -531,9 +533,14 @@ object SparkTimeTravelSql {
             if (relationStart < 0 || acc.substring(relationStart, relationEnd) != ref.pin.tableRef)
               Left(s"cannot locate the relation span for pinned relation '${ref.pin.tableRef}'")
             else {
-              val escaped     = path.replace("`", "``")
-              val replacement = s"delta.`$escaped`"
-              Right(acc.substring(0, relationStart) + replacement + acc.substring(relationEnd))
+              val escaped = path.replace("`", "``")
+              val clause = MemoryMainRefs.keepSourceName(
+                acc,
+                ref.clauseEnd,
+                caseSensitiveSegments(ref.pin.tableRef).last,
+                acc.substring(relationEnd, ref.clauseEnd)
+              )
+              Right(acc.substring(0, relationStart) + s"delta.`$escaped`" + clause + acc.substring(ref.clauseEnd))
             }
         }
       }
