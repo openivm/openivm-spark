@@ -16,9 +16,9 @@ import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.files.TahoeLogFileIndex
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
-import org.apache.spark.sql.functions.lit
+import org.apache.spark.sql.functions.{col, lit}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StructType}
 import org.openivm.spark.common._
 
 import java.io.FileNotFoundException
@@ -513,9 +513,18 @@ private[commands] object DeltaInputs extends Logging {
               if (rule.policy.skip) node.put("accepted_source", "retained")
               floorReport(rule.projection).foreach(node.set[JsonNode]("retained_floor", _))
             }
+            if (!rule.managed)
+              node.put(
+                "on_replace",
+                onReplace(spark, rule, uses.head._2.schema, snapshotInput(snapshotInputs, rule, uses.head._2.schema))
+              )
           case None =>
             val mode = if (policy == RefreshPolicy.Full) "snapshot" else ChangeFeedMode.fromSession(spark).value
-            node.put("change_feed_mode", mode).put("skip_change_commits", false).put("options", "session")
+            node
+              .put("change_feed_mode", mode)
+              .put("skip_change_commits", false)
+              .put("options", "session")
+              .put("on_replace", "rebaseline")
         }
       }
       putUnresolvedListedDatabases(spark, root)
@@ -849,7 +858,12 @@ private[commands] object DeltaInputs extends Logging {
       open.copy(head = Some(chain), released = Some(floor.get.micros.get -> clock))
     }
 
-    def entry(view: String, start: Long, change: Option[DeltaSourceChanges.Plan]): ObjectNode = {
+    def entry(
+        view: String,
+        start: Long,
+        change: Option[DeltaSourceChanges.Plan],
+        replacement: Option[Replacement] = None
+    ): ObjectNode = {
       val node = json.createObjectNode()
       node.put("name", name)
       node.put("path", source.dataPath)
@@ -909,6 +923,7 @@ private[commands] object DeltaInputs extends Logging {
         proof.put("removed_files", reset.removedFiles)
         proof.put("added_files", reset.addedFiles)
       }
+      replacement.foreach(_.record(node))
       node
     }
   }
@@ -1256,8 +1271,89 @@ private[commands] object DeltaInputs extends Logging {
       encoded: String,
       originalTables: Set[String],
       reconcileOwners: Boolean,
-      recoveryReason: Option[String] = None
+      recoveryReason: Option[String] = None,
+      replaced: Set[String] = Set.empty
   )
+
+  /** How a refresh read an input that a table replacement reset: as `feed`, the signed difference between the rows its
+    * view last read, from its `prior` snapshot or the rows it retained, and the rows it reads now, `after`.
+    */
+  private final case class Replacement(
+      from: Source,
+      to: Source,
+      prior: String,
+      after: DataFrame,
+      feed: DataFrame,
+      deleted: Long,
+      inserted: Long
+  ) {
+    def changed: Boolean = deleted > 0L || inserted > 0L
+
+    def record(node: ObjectNode): Unit = {
+      node.put("change_capture", "snapshot_diff")
+      node.put("change_capture_reason", "input_replaced")
+      val diff = node.putObject("snapshot_diff")
+      diff.put("prior", prior)
+      diff.put("from_version", from.version)
+      diff.put("from_table_id", from.tableId)
+      diff.put("to_version", to.version)
+      diff.put("to_table_id", to.tableId)
+      diff.put("deleted_rows", deleted)
+      diff.put("inserted_rows", inserted)
+      ()
+    }
+  }
+
+  /** The columns of an input its view compares rows on: a skipping input's retained columns, or the columns an exact
+    * input's view reads.
+    */
+  private def comparedColumns(p: Point): Seq[String] =
+    if (p.rule.policy.skip) p.rule.columns
+    else SourceColumns.readOnly(p.source.schema, p.rule.read).fieldNames.toSeq
+
+  /** How a refresh reads a table replacement of an unmanaged input with `rule` and `schema`: as the exact difference
+    * of its rows, or by rebuilding the view from its inputs' snapshots.
+    */
+  private def onReplace(spark: SparkSession, rule: Rule, schema: StructType, snapshot: Boolean): String = {
+    val columns =
+      if (rule.policy.skip) rule.columns else SourceColumns.readOnly(schema, rule.read).fieldNames.toSeq
+    val comparable = columns.forall(c => schema.find(_.name == c).forall(f => setComparable(f.dataType)))
+    if (FeatureGate.replacementDiffEnabled(spark) && !snapshot && comparable) "snapshot_diff" else "rebuild"
+  }
+
+  // Spark's set operations reject maps and variants at any depth.
+  private def setComparable(dataType: DataType): Boolean = dataType match {
+    case _: MapType       => false
+    case array: ArrayType => setComparable(array.elementType)
+    case struct: StructType =>
+      struct.fields.forall(field => setComparable(field.dataType))
+    case other => other.typeName != "variant"
+  }
+
+  /** `after` less `before` as change rows in `schema`, with `_change_type` `delete` for each row of `before` that
+    * `after` no longer has and `insert` for each row `after` adds, counting duplicates. Only `columns` are compared,
+    * and floating-point values by their bits; the other columns are NULL in every change row.
+    */
+  private def snapshotDiff(
+      before: DataFrame,
+      after: DataFrame,
+      schema: StructType,
+      columns: Seq[String]
+  ): DataFrame = {
+    def shaped(rows: DataFrame): DataFrame = {
+      val present = rows.schema.fieldNames.map(_.toLowerCase(java.util.Locale.ROOT)).toSet
+      rows.select(schema.fields.toSeq.map { field =>
+        if (columns.contains(field.name) && present(field.name.toLowerCase(java.util.Locale.ROOT)))
+          col(quote(field.name)).cast(field.dataType).as(field.name, field.metadata)
+        else lit(null).cast(field.dataType).as(field.name, field.metadata)
+      }: _*)
+    }
+    val (was, now) = (shaped(before), shaped(after))
+    FloatingPointBits
+      .exceptAll(was, now)
+      .withColumn("_change_type", lit("delete"))
+      .unionByName(FloatingPointBits.exceptAll(now, was).withColumn("_change_type", lit("insert")))
+  }
 
   /** Why rebuilding from the captured input snapshots would not reproduce this subscription, if it would not. */
   private[commands] def rebuildRefusal(
@@ -1647,11 +1743,35 @@ private[commands] object DeltaInputs extends Logging {
         case missing: MissingHistory => return recover(missing)
       }
     CommandConcurrencyInjection.maybePauseAfterRefreshCollect()
-    val overwrite    = changes.values.exists(_.overwrites.nonEmpty)
+    val now                            = captured.sources.map(s => s.name -> s).toMap
+    def location(path: String): String = new Path(path).toUri.normalize().toString.stripSuffix("/")
+    // The snapshot an exact input's view last read, while its log still holds it and every file it reads exists.
+    def priorReadable(name: String, p: Point): Boolean =
+      Try {
+        val snapshot = logs(name).getSnapshotAt(p.source.version)
+        snapshot.version == p.source.version && snapshot.metadata.id == p.source.tableId && {
+          DeltaSourceChanges.verifyFiles(logs(name), snapshot.allFiles.collect().toSeq)
+          true
+        }
+      }.getOrElse(false)
+    def replaceable(name: String, change: DeltaSourceChanges.Plan): Boolean = {
+      val p = old(name)
+      FeatureGate.replacementDiffEnabled(spark) && !p.rule.managed && !p.snapshot && !change.agedFeed &&
+      change.overwrites.forall(_.replacement) &&
+      now.get(name).exists(s => location(s.dataPath) == location(p.source.dataPath)) &&
+      comparedColumns(p).forall(c => p.source.schema.find(_.name == c).forall(f => setComparable(f.dataType))) &&
+      (if (p.rule.policy.skip) p.head.nonEmpty else priorReadable(name, p))
+    }
+    // A table replaced in place, by CREATE OR REPLACE TABLE or REPLACE TABLE, is read as the exact difference between
+    // the rows its view last read and the rows it reads now, so the view stays incremental. Any other reset, or a
+    // replacement whose earlier rows are no longer readable, rebuilds the view from its inputs' snapshots.
+    val resets       = changes.collect { case (name, change) if change.overwrites.nonEmpty => name }.toSet
+    val overwrite    = resets.nonEmpty && !resets.forall(name => replaceable(name, changes(name)))
+    val replaced     = if (overwrite) Set.empty[String] else resets
     lazy val reads   = plan.beforeImagePlans
     lazy val ordered = reads.flatMap(orderedInputs).map(name => old(name).source.tableId).toSet
     val candidates = changes.filter { case (name, change) =>
-      !overwrite && !old(name).rule.policy.skip && change.maintenance.nonEmpty && reads.nonEmpty
+      !overwrite && !replaced(name) && !old(name).rule.policy.skip && change.maintenance.nonEmpty && reads.nonEmpty
     }
     val (original, relocated) = candidates.partition { case (name, _) => ordered(old(name).source.tableId) }
     val originalTables        = original.keySet.map(name => old(name).source.tableId)
@@ -1669,7 +1789,7 @@ private[commands] object DeltaInputs extends Logging {
         changes.filter { case (name, change) =>
           val p = old(name)
           try {
-            !p.snapshot && (!overwrite || p.rule.policy.skip) && (change.agedFeed ||
+            !p.snapshot && !replaced(name) && (!overwrite || p.rule.policy.skip) && (change.agedFeed ||
               (needPrior && !p.rule.policy.skip && change.pastRetention(exactBefore.getOrElse(name, p.source.version))))
           } catch {
             case NonFatal(failure) if CdfChangeAvailability.isChangeDataUnavailable(failure) =>
@@ -1684,11 +1804,14 @@ private[commands] object DeltaInputs extends Logging {
       proof.register(logs(name), old(name).source.tableId, name)
     }
     // After a proved reset only skipping inputs need their accepted rows. A snapshot point's view reads its snapshot,
-    // so it needs no feed: a commit that appended to it only marks its interval active.
+    // so it needs no feed: a commit that appended to it only marks its interval active. A replaced exact input's
+    // difference already holds the rows accepted after its replacement.
     def appended(name: String, change: DeltaSourceChanges.Plan): Boolean =
       change.accepted.nonEmpty && (!overwrite || old(name).rule.policy.skip)
     val feeds = changes.collect {
-      case (name, change) if compare(name) || (appended(name, change) && !old(name).snapshot) =>
+      case (name, change)
+          if compare(name) ||
+            (appended(name, change) && !old(name).snapshot && (old(name).rule.policy.skip || !replaced(name))) =>
         val p = old(name)
         // Owner probes use the raw images transiently; their payloads come from the pinned snapshot.
         val raw = plan.byteExactOwnerProbes && !p.rule.policy.skip && p.rule.policy.mode == "cdf" &&
@@ -1720,24 +1843,67 @@ private[commands] object DeltaInputs extends Logging {
             ).failure("History disappeared during refresh; retry under AUTO to recover from the current snapshots.")
         }
     }
+    // Each replaced input's difference, read once: its rows are the input's feed, counted for its evidence.
+    val replacements = replaced.toSeq.sorted.map { name =>
+      val p     = old(name)
+      val to    = now(name)
+      val reset = changes(name).overwrites.last.version
+      val (prior, before, after, columns) =
+        if (p.rule.policy.skip) {
+          // What a restart at the replacement retains: its snapshot and the appends accepted after it.
+          val projection = p.rule.projection.get
+          val appends    = changes(name).accepted.lastOption.map(_._2).filter(_ > reset)
+          val rows = (projection.select(CdfCreateSnapshots.readSnapshot(spark, to.copy(version = reset))) +:
+            appends.toSeq.map(_ => projection.select(acceptedInserts(feeds(name))))).reduce(_.unionByName(_))
+          ("retained", retained(name)(), projection.restore(rows, p.source.schema), projection.columns)
+        } else
+          (
+            "snapshot",
+            CdfCreateSnapshots.readSnapshot(spark, p.source),
+            CdfCreateSnapshots.readSnapshot(spark, to),
+            comparedColumns(p)
+          )
+      val feed = MvProjectionSource
+        .project(
+          snapshotDiff(before, after, p.source.schema, columns),
+          p.source.schema,
+          Seq("_change_type"),
+          MvProjectionSource.outputNames(spark, name)
+        )
+        .localCheckpoint(eager = true)
+      val counts = feed.groupBy("_change_type").count().collect().map(r => r.getString(0) -> r.getLong(1)).toMap
+      name -> Replacement(
+        p.source,
+        to,
+        prior,
+        after,
+        feed,
+        counts.getOrElse("delete", 0L),
+        counts.getOrElse("insert", 0L)
+      )
+    }.toMap
+    val signed = feeds -- replaced ++ replacements.collect { case (name, r) if r.changed => name -> r.feed }
     val active = intervals.filter { b =>
-      feeds.contains(b.baseTable) || (old(b.baseTable).snapshot && changes
+      signed.contains(b.baseTable) || (old(b.baseTable).snapshot && changes
         .get(b.baseTable)
         .exists(appended(b.baseTable, _)))
     }
-    val insertOnly = active.nonEmpty && active.forall(b => changes(b.baseTable).insertOnly)
-    val agedPrior  = staging.filter(_.sources.nonEmpty)
+    val insertOnly = active.nonEmpty && active.forall { b =>
+      replacements.get(b.baseTable).fold(changes(b.baseTable).insertOnly)(_.deleted == 0L)
+    }
+    val agedPrior = staging.filter(_.sources.nonEmpty)
     val before = prior
       .atVersions(exactBefore)
       .withInputs(retained)
       .withCollectedHistory(spark, agedPrior.fold(Set.empty[String])(_.sources))
     // Mixed cuts must prove prior reads before even staging a retained segment.
     // Preview new projected appends ahead of their parent, just as the retained scan does.
-    if ((originalTables.nonEmpty || agedPrior.nonEmpty) && feeds.keys.exists(retained.contains)) {
+    if ((originalTables.nonEmpty || agedPrior.nonEmpty) && (feeds.keySet ++ replaced).exists(retained.contains)) {
       val preview = retained.map { case (name, previous) =>
         val point = old(name)
         val rows =
-          if (!feeds.contains(name)) previous
+          if (replaced(name)) () => replacements(name).after
+          else if (!feeds.contains(name)) previous
           else
             () => {
               val projection = point.rule.projection.get
@@ -1753,7 +1919,7 @@ private[commands] object DeltaInputs extends Logging {
         program.previous(meta.properties),
         captured.withInputs(preview, Some(before)),
         active,
-        b => feeds(b.baseTable),
+        b => signed(b.baseTable),
         insertOnly,
         _ => false,
         originalTables = originalTables,
@@ -1795,7 +1961,7 @@ private[commands] object DeltaInputs extends Logging {
     // The check follows the result, not the reader: binary input can still project text.
     for {
       check <- checkWinner
-      name  <- captured.sources.map(_.name) if overwrite || feeds.contains(name)
+      name  <- captured.sources.map(_.name) if overwrite || feeds.contains(name) || replaced(name)
     } {
       val proposed = additions.get(name).fold(captured) { case (restart, rows, _) =>
         val projection = restart.rule.projection.get
@@ -1852,18 +2018,19 @@ private[commands] object DeltaInputs extends Logging {
     next.put("definition", signature)
     previousClock.fold(next.putNull("previous_clock_micros"))(next.put("previous_clock_micros", _))
     val array = next.putArray("sources")
-    current.foreach(p => array.add(p.entry(view, versions(p.name), changes.get(p.name))))
+    current.foreach(p => array.add(p.entry(view, versions(p.name), changes.get(p.name), replacements.get(p.name))))
     Cut(
       captured.withInputs(after, Some(before)),
       intervals,
       active,
-      feeds,
+      signed,
       insertOnly,
       overwrite,
       changes.values.exists(_.skipped.nonEmpty),
       cutJson.writeValueAsString(next),
       originalTables,
-      reconcile
+      reconcile,
+      replaced = replaced
     )
   }
 }

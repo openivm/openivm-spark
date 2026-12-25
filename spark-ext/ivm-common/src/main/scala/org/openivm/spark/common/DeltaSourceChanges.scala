@@ -26,12 +26,17 @@ import scala.collection.mutable
 
 /** A relation-local replay of an immutable (start, end] Delta interval. No watermark or session state is modified. */
 object DeltaSourceChanges {
+
+  /** A reset of an input at `version`: `replacement` when a whole-table replacement, such as CREATE OR REPLACE TABLE,
+    * made it, rather than an overwrite or TRUNCATE.
+    */
   final case class Overwrite(
       version: Long,
       operation: String,
       previousFiles: Long,
       removedFiles: Long,
-      addedFiles: Long
+      addedFiles: Long,
+      replacement: Boolean = false
   )
 
   /** A commit changed how an input's rows are read. Subscriptions stop before writing or advancing a cursor. */
@@ -458,13 +463,13 @@ object DeltaSourceChanges {
       val info   = entries.collectFirst { case i: CommitInfo => i }
       val noRows = added.isEmpty && removed.isEmpty
       require(!noRows || cdc.isEmpty, s"Delta CDC without a data change at $version")
-      def reset(operation: String, previousFiles: Long): Unit = {
-        overwrites += Overwrite(version, operation, previousFiles, removed.size.toLong, added.size.toLong)
+      def reset(operation: String, previousFiles: Long, replacement: Boolean = false): Unit = {
+        overwrites += Overwrite(version, operation, previousFiles, removed.size.toLong, added.size.toLong, replacement)
         changes.clear()
         skippedChanges.clear()
         if (deferChecks) resetFiles = added else added.foreach(checks.data)
       }
-      if (replacements(version)) reset(info.fold("")(operationName), before)
+      if (replacements(version)) reset(info.fold("")(operationName), before, replacement = true)
       // A rewrite that changes no rows is maintenance under any operation name, as Fabric's V-Order rewrites are.
       else if (noRows && (files.nonEmpty || tombstones.nonEmpty || !info.exists(isOverwrite))) maintenance += version
       else {

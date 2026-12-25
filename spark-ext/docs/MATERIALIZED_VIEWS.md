@@ -1079,6 +1079,30 @@ view last read: no commit connects the two tables. Both leave the view and its
 cursors as they were; DROP and CREATE the view to read the new table. State lag
 on the view's own table is described below.
 
+A whole-table replacement does not rebuild the view while the rows the view
+last read from that input are still readable. The refresh reads the
+replacement as the exact difference between those rows and the rows the input
+gives the view now: each row it no longer has is a delete and each new row an
+insert, counting duplicates, comparing the columns the view reads and
+floating-point values by their bits. It then maintains the view incrementally
+from that difference, under `AUTO` and `INCREMENTAL STRICT` alike, so a
+replacement that writes the same rows again changes nothing. An exact input's
+earlier rows are the snapshot its view last read, which the log and its files
+must still hold. A skipping input's are the rows it retained, which need no
+source history, and the difference ends at what a restart at the replacement
+retains: a skipping input never skips a replacement. The input's evidence
+records `change_capture` `snapshot_diff`, `change_capture_reason`
+`input_replaced` and a `snapshot_diff` object with both versions and table IDs
+and the deleted and inserted row counts. A refresh whose difference is empty
+reports `noop_fast_exit` with reason `input_replaced`. `EXPLAIN CREATE` reports
+each input's `on_replace`: `snapshot_diff`; `rebuild` for an input read as a
+snapshot or whose read columns hold a map or a variant, which set operations
+cannot compare; or `rebaseline` for an input read the usual way, outside a
+subscription. An earlier snapshot that is gone (VACUUM, log cleanup), an
+overwrite or `TRUNCATE`, and a cut that also resets another input that way
+rebuild the view as above. `spark.openivm.deltaInputs.replacementDiff.enabled`
+set to `false` restores the rebuild for every replacement.
+
 Table properties that cannot change the rows read are maintenance. These are
 the retention settings (`delta.logRetentionDuration`,
 `delta.deletedFileRetentionDuration`, `delta.checkpointRetentionDuration`,
