@@ -519,7 +519,8 @@ private[spark] object SparkExpressionPrepass {
       // is stored in fewer bits: 16, 32, 64 or 128 for at most 4, 9, 18 or 38 digits. Spark adds its own carry digit
       // to such a cast operand, so where the common type has 38 digits it computes the result with a fractional digit
       // fewer: over DECIMAL(20,10) and DECIMAL(18,8), SUM(e) - SUM(p) as DECIMAL(38,9) where the query keeps
-      // DECIMAL(31,10) (#388).
+      // DECIMAL(31,10) (#388). Where the common type has fewer digits, Spark computes the same value with more integer
+      // digits than the query's type: MAX(e) - MIN(p) as DECIMAL(22,10) where the query keeps DECIMAL(21,10) (#427).
       val analyzed = analyzedPlan
       val computed = mutable.Map.empty[ExprId, Expression]
       val recorded = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
@@ -561,6 +562,7 @@ private[spark] object SparkExpressionPrepass {
       // The type the native compiler gives a value it adds or subtracts.
       val nativeTypes = new java.util.IdentityHashMap[Expression, Option[DecimalType]]()
       val rounded     = new java.util.IdentityHashMap[Expression, java.lang.Boolean]()
+      val widened     = new java.util.IdentityHashMap[Expression, java.lang.Boolean]()
       def nativeType(expr: Expression): Option[DecimalType] = Option(nativeTypes.get(expr)).getOrElse {
         val found = nativeTypeOf(expr)
         nativeTypes.put(expr, found)
@@ -594,24 +596,44 @@ private[spark] object SparkExpressionPrepass {
       }
       def roundsNatively(expr: Expression): Boolean = (expr, expr.dataType) match {
         case (_: Add | _: Subtract, own: DecimalType) =>
-          val operands = Seq(expr.children.head, expr.children.last)
-          operands.exists(operand =>
+          Seq(expr.children.head, expr.children.last).exists(operand =>
             (operand.isInstanceOf[Add] || operand.isInstanceOf[Subtract]) && nativelyRounded(operand)
-          ) || (operands.map(nativeType) match {
-            case Seq(Some(left), Some(right)) =>
-              val target = common(left, right)
-              val written = operands.zip(Seq(left, right)).map { case (operand, native) =>
-                if (native.scale == target.scale && storage(native) == storage(target)) asDecimal(operand.dataType)
-                else Some(target)
-              }
-              written.forall(_.nonEmpty) &&
-              (expr.withNewChildren(written.flatten.map(t => Literal.create(null, t))).dataType match {
-                case decimal: DecimalType => decimal.scale != own.scale
-                case _                    => false
-              })
-            case _ => false
-          })
+          ) || nativeWritten(expr).exists(_.scale != own.scale)
         case _ => false
+      }
+      // The type at which Spark computes the native compiler's addition or subtraction as the compiler writes it: each
+      // operand as it is, or cast to the common type where it has another scale or storage.
+      def nativeWritten(expr: Expression): Option[DecimalType] = {
+        val operands = Seq(expr.children.head, expr.children.last)
+        operands.map(nativeType) match {
+          case Seq(Some(left), Some(right)) =>
+            val target = common(left, right)
+            val written = operands.zip(Seq(left, right)).map { case (operand, native) =>
+              if (native.scale == target.scale && storage(native) == storage(target)) asDecimal(operand.dataType)
+              else Some(target)
+            }
+            if (written.exists(_.isEmpty)) None
+            else
+              expr.withNewChildren(written.flatten.map(t => Literal.create(null, t))).dataType match {
+                case decimal: DecimalType => Some(decimal)
+                case _                    => None
+              }
+          case _ => None
+        }
+      }
+      // Whether Spark computes it at the query's scale but with more integer digits, or one of its operands, which a
+      // marker then covers too: a cast operand's common type already holds a carry digit, and Spark adds its own. No
+      // value changes, but the view would store the column wider than the query's type (#427).
+      def nativelyWidened(expr: Expression): Boolean = Option(widened.get(expr)).map(_.booleanValue).getOrElse {
+        val found = (expr, expr.dataType) match {
+          case (_: Add | _: Subtract, own: DecimalType) if !nativelyRounded(expr) =>
+            Seq(expr.children.head, expr.children.last).exists(operand =>
+              (operand.isInstanceOf[Add] || operand.isInstanceOf[Subtract]) && nativelyWidened(operand)
+            ) || nativeWritten(expr).exists(_.precision != own.precision)
+          case _ => false
+        }
+        widened.put(expr, java.lang.Boolean.valueOf(found))
+        found
       }
       // Whether an expression reads a value an aggregate or window computes above its own rows.
       def readsAggregates(expr: Expression): Boolean = expr.exists {
@@ -621,7 +643,23 @@ private[spark] object SparkExpressionPrepass {
             .exists(e => e.exists(_.isInstanceOf[AggregateExpression]) || readsAggregates(e))
         case _ => false
       }
+      // A HAVING above output rows takes no marker for them: the native compiler relates the clause to the
+      // arithmetic it repeats. So a view with a HAVING and an output the native types round keeps it exact only by
+      // recomputing it (#411), and one with an output they only widen keeps the native type.
+      def havingOutput(plan: LogicalPlan, having: Boolean): Option[(Aggregate, Boolean)] = plan match {
+        case aggregate: Aggregate => Some(aggregate -> having)
+        case project: Project     => havingOutput(project.child, having)
+        case alias: SubqueryAlias => havingOutput(alias.child, having)
+        case filter: Filter       => havingOutput(filter.child, having = true)
+        case sort: Sort           => havingOutput(sort.child, having)
+        case limit: GlobalLimit   => havingOutput(limit.child, having)
+        case limit: LocalLimit    => havingOutput(limit.child, having)
+        case _                    => None
+      }
+      val widens     = !analyzed.flatMap(havingOutput(_, having = false)).exists(_._2)
       var projecting = false
+      // A condition or an ordering stores no value, so one the native types only widen keeps the native arithmetic.
+      var conditional = false
       def visitExpression(expr: Expression): Unit = {
         expr match {
           case subquery: SubqueryExpression => visitPlan(subquery.plan)
@@ -677,15 +715,16 @@ private[spark] object SparkExpressionPrepass {
           // keeps their integer digits. The native compiler casts both operands to DECIMAL(38) at the larger scale
           // instead, which has no room for an INT's ten digits beside DECIMAL(38,30), so the cast returns NULL with
           // ANSI off. Such an addition or subtraction over rows reaches it as a marker of Spark's type, and so does one
-          // the native types make Spark compute at another scale: over rows, or in a projection of window SUMs or of a
-          // derived table's sums. One over aggregates keeps the derivation below, and a HAVING or ORDER BY over them the
-          // native arithmetic.
+          // the native types make Spark compute at another scale, or with more integer digits where the view stores
+          // it: over rows, or in a projection of window SUMs or of a derived table's sums. One over aggregates keeps
+          // the derivation below, and a HAVING or ORDER BY over them the native arithmetic.
           case _: Add | _: Subtract
               if expr.resolved && !opaque(expr) && !expr.exists(_.isInstanceOf[AggregateExpression]) =>
             (expr.dataType, span(expr)) match {
               case (decimal: DecimalType, Some(location))
                   if past38(expr.children.map(_.dataType)) ||
-                    (nativelyRounded(expr) && (projecting || !readsAggregates(expr))) =>
+                    ((nativelyRounded(expr) || widens && !conditional && nativelyWidened(expr)) &&
+                      (projecting || !readsAggregates(expr))) =>
                 arithmetic.update(location, DecimalArithmetic(decimal, overAggregates = false, expr.canonicalized))
               case _ =>
             }
@@ -696,10 +735,12 @@ private[spark] object SparkExpressionPrepass {
       def visitPlan(plan: LogicalPlan): Unit = {
         if (!visited.containsKey(plan)) {
           visited.put(plan, java.lang.Boolean.TRUE)
-          val enclosing = projecting
+          val (enclosing, enclosingCondition) = (projecting, conditional)
           projecting = plan.isInstanceOf[Project]
+          conditional = plan.isInstanceOf[Filter] || plan.isInstanceOf[Join] || plan.isInstanceOf[Sort]
           plan.expressions.foreach(visitExpression)
           projecting = enclosing
+          conditional = enclosingCondition
           plan.children.foreach(visitPlan)
           plan.innerChildren.collect { case child: LogicalPlan => child }.foreach(visitPlan)
         }
@@ -708,8 +749,9 @@ private[spark] object SparkExpressionPrepass {
       // Refresh derives a sum or difference of aggregates from the aggregates the native compiler keeps, and Spark
       // evaluates it, rounding each step as the definition does. An AVG of a DECIMAL among them is OpenIVM's DOUBLE
       // derivation from its sum and count, though, and the native compiler can cast an operand to a type at which
-      // Spark rounds the result. So such a sum or difference among the view's own output rows reaches the native
-      // compiler as a marker of Spark's type, like a product, which restores Spark's average and each sum's type.
+      // Spark rounds or widens the result. So such a sum or difference among the view's own output rows reaches the
+      // native compiler as a marker of Spark's type, like a product, which restores Spark's average and each sum's
+      // type.
       // Under a HAVING, ORDER BY or other operator it keeps the native arithmetic, which the native compiler
       // relates to the same arithmetic in the clause.
       // The view applies an ORDER BY and LIMIT above them to its stored rows, which hold such a value as computed. A
@@ -729,7 +771,8 @@ private[spark] object SparkExpressionPrepass {
           output.aggregateExpressions.foreach(_.foreach {
             case expr @ (_: Add | _: Subtract)
                 if expr.resolved && !opaque(expr) && ((!applied && averagesDecimal(expr)) ||
-                  (expr.exists(_.isInstanceOf[AggregateExpression]) && nativelyRounded(expr))) =>
+                  (expr.exists(_.isInstanceOf[AggregateExpression]) &&
+                    (nativelyRounded(expr) || widens && nativelyWidened(expr)))) =>
               (expr.dataType, span(expr)) match {
                 case (decimal: DecimalType, Some(location)) =>
                   arithmetic.update(location, DecimalArithmetic(decimal, overAggregates = true, expr.canonicalized))
@@ -738,19 +781,6 @@ private[spark] object SparkExpressionPrepass {
             case _ =>
           })
         }
-      // A HAVING above output rows takes no marker for them: the native compiler relates the clause to the
-      // arithmetic it repeats. So a view with a HAVING and an output the native types round keeps it exact only by
-      // recomputing it (#411).
-      def havingOutput(plan: LogicalPlan, having: Boolean): Option[(Aggregate, Boolean)] = plan match {
-        case aggregate: Aggregate => Some(aggregate -> having)
-        case project: Project     => havingOutput(project.child, having)
-        case alias: SubqueryAlias => havingOutput(alias.child, having)
-        case filter: Filter       => havingOutput(filter.child, having = true)
-        case sort: Sort           => havingOutput(sort.child, having)
-        case limit: GlobalLimit   => havingOutput(limit.child, having)
-        case limit: LocalLimit    => havingOutput(limit.child, having)
-        case _                    => None
-      }
       val roundedHaving = analyzed.flatMap(havingOutput(_, having = false)).exists { case (output, having) =>
         having && output.aggregateExpressions.exists(_.exists {
           case expr @ (_: Add | _: Subtract) =>

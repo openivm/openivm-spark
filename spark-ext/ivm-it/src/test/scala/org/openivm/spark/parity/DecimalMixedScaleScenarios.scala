@@ -10,8 +10,9 @@ import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParityMode, Ivm
   * apart from Spark (#388). It sums a DECIMAL(p, s) in DECIMAL(38, s) and integers in HUGEINT, and casts an operand of
   * another scale, or one stored in fewer bits, to a common type of 38 digits, to which Spark adds a carry digit by
   * dropping a fractional one. Over a DECIMAL(20,10) `e` and a DECIMAL(18,8) `p`, SUM(e) - SUM(p) was DECIMAL(38,9)
-  * where the query keeps DECIMAL(31,10), from CREATE on. Each AUTO and INCREMENTAL STRICT view stores Spark's type and
-  * rows at CREATE and after every refresh, which keeps its refresh type.
+  * where the query keeps DECIMAL(31,10), from CREATE on. Below 38 digits Spark keeps the value with an integer digit
+  * more: MAX(e) - MIN(p) was DECIMAL(22,10) where the query keeps DECIMAL(21,10) (#427). Each AUTO and INCREMENTAL
+  * STRICT view stores Spark's type and rows at CREATE and after every refresh, which keeps its refresh type.
   */
 abstract class DecimalMixedScaleScenarios(name: String) extends IvmParitySpecBase(name) {
   self: IvmParityMode =>
@@ -54,8 +55,14 @@ abstract class DecimalMixedScaleScenarios(name: String) extends IvmParitySpecBas
     * the types Spark gives the query and returns its rows at CREATE and after each round.
     *
     * @param views code, query and refresh type of each view, and whether it also has an INCREMENTAL STRICT twin
+    * @param types whether each view stores the types Spark gives its query
     */
-  private def check(tag: String, ansi: Boolean, views: Seq[(String, String, String, Boolean)]): Unit = {
+  private def check(
+      tag: String,
+      ansi: Boolean,
+      views: Seq[(String, String, String, Boolean)],
+      types: Boolean = true
+  ): Unit = {
     spark.conf.set("spark.sql.ansi.enabled", ansi.toString)
     val src = s"dms_${tag}_src"
     sql(
@@ -80,10 +87,14 @@ abstract class DecimalMixedScaleScenarios(name: String) extends IvmParitySpecBas
       MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get.refreshTypeName shouldBe
         refreshType
       val expected = spark.sql(query)
-      val stored =
-        spark.read.format("delta").load(mvDataLocation(mv)).select(expected.columns.toSeq.map(c => col(s"`$c`")): _*)
-      stored.schema.map(_.dataType) shouldBe expected.schema.map(_.dataType)
-      spark.table(mv).schema.map(_.dataType) shouldBe expected.schema.map(_.dataType)
+      if (types) {
+        val stored = spark.read
+          .format("delta")
+          .load(mvDataLocation(mv))
+          .select(expected.columns.toSeq.map(c => col(s"`$c`")): _*)
+        stored.schema.map(_.dataType) shouldBe expected.schema.map(_.dataType)
+        spark.table(mv).schema.map(_.dataType) shouldBe expected.schema.map(_.dataType)
+      }
       sameRows(spark.table(mv), expected)
     }
     created.foreach { case (mv, query, refreshType) => withClue(s"$mv at CREATE: ")(exact(mv, query, refreshType)) }
@@ -188,13 +199,34 @@ abstract class DecimalMixedScaleScenarios(name: String) extends IvmParitySpecBas
     )
   }
 
-  // TODO: #427 -- under AGGREGATE_GROUP the native compiler stores these one integer digit wider than Spark.
-  ignore("keeps an extremum difference and a sum of row differences of different scales at Spark's type") {
+  it("keeps differences the native types would widen at Spark's type") {
     check(
-      "mm",
+      "wd",
       ansi = false,
-      Seq(("mm", "SELECT g, MAX(e) - MIN(p) AS d, SUM(e - p) AS s FROM SRC GROUP BY g", grouped, false))
+      Seq(
+        ("mm", "SELECT g, MAX(e) - MIN(p) AS d, SUM(e - p) AS s FROM SRC GROUP BY g", grouped, true),
+        ("ep", "SELECT id, g, e - p AS d, m + c AS o FROM SRC", projected, false),
+        ("lo", "SELECT g, MAX(m) - MIN(c) AS d, SUM(m) + SUM(c) AS o FROM SRC GROUP BY g", recompute, false),
+        (
+          "wx",
+          "SELECT g, id, MAX(e) OVER (PARTITION BY g) - MIN(p) OVER (PARTITION BY g) AS w FROM SRC",
+          "WINDOW_PARTITION",
+          false
+        )
+      )
     )
+  }
+
+  // The native compiler relates the HAVING to the output it repeats, so that output keeps the native type.
+  private val widenedHaving = "SELECT g, MAX(e) - MIN(p) AS d FROM SRC GROUP BY g HAVING MAX(e) - MIN(p) > 0"
+
+  it("keeps the refresh type and rows of a HAVING over a difference the native types would widen") {
+    check("hw", ansi = false, Seq(("hw", widenedHaving, recompute, false)), types = false)
+  }
+
+  // TODO: #411 -- a marker the native compiler relates to the HAVING would store Spark's type.
+  ignore("keeps an output a HAVING repeats at Spark's type where the native types would widen it") {
+    check("hx", ansi = false, Seq(("hx", widenedHaving, recompute, false)))
   }
 
   it("keeps sums and differences the native types already compute as Spark does") {
