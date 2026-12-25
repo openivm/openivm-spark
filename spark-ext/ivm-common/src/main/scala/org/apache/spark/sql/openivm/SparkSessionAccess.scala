@@ -25,10 +25,18 @@ object SparkSessionAccess {
   def contextConfBoolean(spark: SparkSession, key: String, default: Boolean): Boolean =
     spark.sparkContext.conf.getBoolean(key, default)
 
+  private val lineages = java.util.Collections.synchronizedMap(new java.util.WeakHashMap[SparkSession, AnyRef]())
+
+  /** A token that a session shares with the clones [[cloneSession]] makes of it, which copy its settings and so see
+    * the same catalogs. A cache that holds for a session's settings can be kept per lineage.
+    */
+  def lineage(spark: SparkSession): AnyRef = lineages.computeIfAbsent(spark, (_: SparkSession) => new Object)
+
   /** Returns a cloned SparkSession that shares this one's SparkContext and
     * table cache while copying its SQLConf, registered temp views, UDFs,
     * and session-state catalog. Already inherited namespace state is not
     * reapplied through public catalog setters, which can reject native names.
+    * The clone joins this session's [[lineage]].
     */
   def cloneSession(spark: SparkSession): SparkSession = {
     val currentCatalog  = spark.catalog.currentCatalog()
@@ -38,6 +46,7 @@ object SparkSessionAccess {
       cloned.catalog.setCurrentCatalog(currentCatalog)
     if (cloned.catalog.currentDatabase != currentDatabase)
       cloned.catalog.setCurrentDatabase(currentDatabase)
+    lineages.put(cloned, lineage(spark))
     cloned
   }
 
