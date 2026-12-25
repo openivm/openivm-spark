@@ -8,6 +8,11 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import java.time.{Instant, ZoneOffset}
 import java.time.format.DateTimeFormatter
+import java.util.concurrent.{Executors, TimeoutException}
+
+import scala.concurrent.{Await, ExecutionContext, Future}
+import scala.concurrent.duration._
+import scala.jdk.CollectionConverters._
 
 /** A clock-window view reads a dimension whole at each refresh, but when only the dimension's rows matching keys of a
   * clock-bounded side, or constant keys, reach the result, the dimension is a probe with a limit of its own. The lookup
@@ -208,5 +213,38 @@ class ClockWindowProbeSpec extends IvmParitySpecBase("clock-window-probe") with 
       create("cwp_limited_typo", query, Map(ClockWindow.ProbeLimitProperty -> "lots"))
     )
     invalid.getMessage should include(s"${ClockWindow.ProbeLimitProperty} must be a size in bytes")
+  }
+
+  it("probes every dimension of a 28-join key chain without proving each join's side again") {
+    val joins = 28
+    sql("CREATE TABLE cwp_chain_t0 (k BIGINT, t TIMESTAMP, v BIGINT) USING DELTA")
+    (1 to joins).foreach(i => sql(s"CREATE TABLE cwp_chain_t$i (k BIGINT, v BIGINT) USING DELTA"))
+    val query =
+      s"""WITH parameters AS (SELECT CURRENT_TIMESTAMP() - INTERVAL 28 DAYS AS start_ts, CURRENT_TIMESTAMP() AS end_ts)
+         |SELECT t0.k, t0.t, ${(1 to joins).map(i => s"t$i.v").mkString(" + ")} AS total
+         |FROM cwp_chain_t0 t0
+         |CROSS JOIN parameters p
+         |${(1 to joins).map(i => s"JOIN cwp_chain_t$i t$i ON t$i.k = t${i - 1}.k").mkString("\n")}
+         |WHERE t0.t BETWEEN p.start_ts AND p.end_ts""".stripMargin
+    // Each join once asked again whether the side below it reads an input whole, so the proof doubled with every join
+    // and such a CREATE ran for hours. A daemon thread keeps a regression from holding up the suite.
+    val prover = Executors.newSingleThreadExecutor { (task: Runnable) =>
+      val thread = new Thread(task, "cwp-chain-explain")
+      thread.setDaemon(true)
+      thread
+    }
+    val explained =
+      try {
+        val explaining = Future(
+          spark.sql(s"EXPLAIN CREATE MATERIALIZED VIEW cwp_chain REFRESH POLICY INCREMENTAL STRICT AS $query").head()
+        )(ExecutionContext.fromExecutor(prover))
+        try json.readTree(Await.result(explaining, 2.minutes).getString(0))
+        catch { case _: TimeoutException => fail(s"EXPLAIN of $joins chained key joins ran for over two minutes") }
+      } finally prover.shutdownNow()
+    explained.get("refresh_type_name").asText() shouldBe RefreshTypeCode.ClockWindowRecomputeName
+    val window = explained.get("clock_window")
+    window.get("lookups").size() shouldBe 0
+    window.get("probes").elements().asScala.map(p => short(p.get("input").asText())).toSet shouldBe
+      (1 to joins).map(i => s"cwp_chain_t$i").toSet
   }
 }

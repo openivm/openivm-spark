@@ -439,7 +439,10 @@ private[commands] object ClockWindow extends PredicateHelper {
   private final class Proof(
       sourceOf: LogicalPlan => Option[String],
       constants: Map[ExprId, Expression],
-      windowedView: String => Boolean
+      windowedView: String => Boolean,
+      // Whether each subtree, under each set of demands, reads no input whole. A trial proof shares it.
+      anchors: java.util.IdentityHashMap[LogicalPlan, mutable.Map[Seq[Demand], Boolean]] =
+        new java.util.IdentityHashMap[LogicalPlan, mutable.Map[Seq[Demand], Boolean]]()
   ) {
     val bounds    = mutable.ArrayBuffer.empty[Bound]
     val lookups   = mutable.ArrayBuffer.empty[String]
@@ -505,11 +508,23 @@ private[commands] object ClockWindow extends PredicateHelper {
       }).filter(_.nonEmpty)
     }
 
-    /** Whether `plan`, given `wanted`, reads no input whole, so the keys of its rows are bounded. */
+    /** Whether `plan`, given `wanted`, reads no input whole, so the keys of its rows are bounded. Each join below `plan`
+      * asks the same of its own side, so every answer is kept: retrying a subtree at each join above it doubles the
+      * work with every join in a chain.
+      */
     private def anchored(plan: LogicalPlan, wanted: Seq[Demand]): Boolean = {
-      val trial = new Proof(sourceOf, constants, windowedView)
-      trial.visit(plan, wanted)
-      trial.lookups.isEmpty && trial.unhandled.isEmpty
+      val known = Option(anchors.get(plan)).getOrElse {
+        val created = mutable.Map.empty[Seq[Demand], Boolean]
+        anchors.put(plan, created)
+        created
+      }
+      known.getOrElseUpdate(
+        wanted, {
+          val trial = new Proof(sourceOf, constants, windowedView, anchors)
+          trial.visit(plan, wanted)
+          trial.lookups.isEmpty && trial.unhandled.isEmpty
+        }
+      )
     }
 
     private def projected(p: Project): Map[ExprId, Expression] =
