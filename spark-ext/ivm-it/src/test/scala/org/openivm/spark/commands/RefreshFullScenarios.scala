@@ -179,4 +179,31 @@ abstract class RefreshFullScenarios extends IvmParitySpecBase("refresh-full") {
     backing("rfa_cnt").schema shouldBe layout
     assertMvCorrect("rfa_cnt", query)
   }
+
+  it("recomputes once with nothing pending under every policy, after which an ordinary refresh skips again") {
+    sql("CREATE TABLE rfa_idle_src (k INT, v INT) USING DELTA")
+    sql("INSERT INTO rfa_idle_src VALUES (1, 4), (1, 7), (2, 9)")
+    val query = "SELECT k, SUM(v) AS total FROM rfa_idle_src GROUP BY k"
+    Seq(RefreshPolicy.Auto, RefreshPolicy.Incremental, RefreshPolicy.IncrementalStrict, RefreshPolicy.Full).foreach {
+      policy =>
+        val view = s"rfa_idle_${policy.sql.toLowerCase(java.util.Locale.ROOT).replace(' ', '_')}"
+        withClue(s"$view: ") {
+          ddl(view, policy.sql, query)
+          refresh(view) shouldBe "no_pending_deltas"
+          val (version, layout) = (backing(view).version, backing(view).schema)
+          val (seen, result)    = recomputes(view)(_ => ())(sql(s"REFRESH MATERIALIZED VIEW $view FULL"))
+          result match {
+            case Left(error) => throw error
+            case Right(_)    =>
+          }
+          seen shouldBe List(policy -> layout)
+          backing(view).version shouldBe version + 1
+          meta(view).refreshPolicy shouldBe policy
+          assertMvCorrect(view, query)
+          val after = (meta(view), backing(view).version)
+          refresh(view) shouldBe "no_pending_deltas"
+          (meta(view), backing(view).version) shouldBe after
+        }
+    }
+  }
 }
