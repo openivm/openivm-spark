@@ -446,6 +446,9 @@ view's definition, as STRICT's check of an upstream view's keys does, reads it t
   snapshot in which a transaction without a published manifest changed a family it reads. Bulk view state
   in `default` never delays a metadata reader. A transaction whose owner stopped is recovered first, as any
   open would.
+- A reader also retries when the owner deletes a file it is opening, as a compaction, a log rollover, a reopen
+  or a DROP does. While the RocksDB MANIFEST that `CURRENT` names is being replaced, RocksJava lists no column
+  family instead of failing, and the reader retries that listing too.
 - Results are cached by the store's RocksDB `IDENTITY` and newest manifest version.
 
 Writes outside a command's own view are made only when needed and never keep a store open. Pruning another
