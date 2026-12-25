@@ -24,7 +24,8 @@ so OpenIVM then reads the location `DESCRIBE SCHEMA` reports. It refuses a table
 or view looked up by that name the same way (#430). A view's catalog row, and
 the dependency key of every view that reads it, keep the schema's own name, such
 as `dbo`, so OpenIVM then reads those relations under the database SQL resolves
-the name to.
+the name to. A session learns that database at its first refused lookup in the
+schema and reads every later relation in it there directly.
 
 ## What OpenIVM derives
 
