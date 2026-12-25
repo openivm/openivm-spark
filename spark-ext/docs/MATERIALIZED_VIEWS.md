@@ -270,7 +270,9 @@ lookup can be shared. A shared grouped `SUM` or `AVG` with a floating-point
 accumulator must have at most one non-null contributor per selected group:
 merging partial sums in another order can change the result. This includes
 `AVG` of integers. The check does not apply to exact sums or to a fact
-aggregate whose entire output group is being repaired.
+aggregate whose entire output group is being repaired. Finding the owners a
+lookup change reaches checks only the aggregate values that its keys read, so a
+floating `SUM` beside the `MIN` a lookup joins on isn't checked.
 
 Only a clock-independent, constant calendar is fixed. A single-row parameter
 or calendar bound must also be stable: Spark checks nested aggregates even
