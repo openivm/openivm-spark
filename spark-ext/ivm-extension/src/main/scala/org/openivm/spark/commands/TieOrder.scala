@@ -1114,7 +1114,7 @@ private[commands] final class UniqueKeys(
       .flatMap(definition)
       .toSeq
       .flatMap(_.collectWithSubqueries {
-        case view: View if !view.isTempView                    => view.desc.identifier
+        case view: View if !view.isTempView                               => view.desc.identifier
         case relation: LogicalRelation if relation.catalogTable.isDefined => relation.catalogTable.get.identifier
         case relation: DataSourceV2Relation if relation.identifier.isDefined =>
           TableIdentifier(relation.identifier.get.name(), relation.identifier.get.namespace().lastOption)
