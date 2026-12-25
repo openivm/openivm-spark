@@ -5,8 +5,9 @@ import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParityMode}
 /** A definition may name a relation, a column or a CTE with a word DuckDB's parser reads as a keyword, as the alias `do`
   * in `deployment_owner do`, or alias a column with one without AS, as `year`. Spark reads each as a name, but the
   * native compiler failed to parse the definition, so AUTO fell back to a full refresh and INCREMENTAL STRICT refused it
-  * (#368). A view named with such a word, as `select` or `pivot`, failed the same way. Each view keeps its incremental
-  * refresh and returns Spark's rows at CREATE and after every refresh.
+  * (#368). A view named with such a word, as `select` or `pivot`, failed the same way, as did a view over a source table
+  * named with one, as `do` (#397). Each view keeps its incremental refresh and returns Spark's rows at CREATE and after
+  * every refresh.
   */
 abstract class CompileBridgeKeywordNameScenarios(name: String) extends CompileBridgeRefreshScenarios(name) {
   self: IvmParityMode =>
@@ -80,6 +81,47 @@ abstract class CompileBridgeKeywordNameScenarios(name: String) extends CompileBr
         ("`pivot`", "INCREMENTAL STRICT", "SELECT v, COUNT(*) AS n FROM ckn_v_base GROUP BY v", "AGGREGATE_GROUP")
       ),
       rounds
+    )
+  }
+
+  it("maintains views over source tables named with words DuckDB reserves") {
+    // A view of this suite's default database is named `pivot`, so that source lives in a database of its own.
+    sql("CREATE DATABASE ckn_r")
+    sql("CREATE TABLE do (k INT, v STRING) USING DELTA")
+    sql("CREATE TABLE qualify (k INT, w STRING) USING DELTA")
+    sql("CREATE TABLE ckn_r.pivot (k INT, n INT) USING DELTA")
+    sql("INSERT INTO do VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+    sql("INSERT INTO qualify VALUES (1, 'x'), (3, 'y')")
+    sql("INSERT INTO ckn_r.pivot VALUES (1, 10), (2, 20), (2, 5)")
+    check(
+      "ckn_r",
+      Seq(
+        ("v1", "SELECT k, v FROM do WHERE k > 0", "SIMPLE_PROJECTION"),
+        (
+          "v2",
+          "SELECT default.do.k, default.do.v, q.w FROM default.do JOIN qualify q ON default.do.k = q.k",
+          "SIMPLE_PROJECTION"
+        ),
+        (
+          "v3",
+          "SELECT pivot.k, COUNT(*) AS c, SUM(pivot.n) AS s FROM spark_catalog.ckn_r.pivot GROUP BY pivot.k",
+          "AGGREGATE_GROUP"
+        ),
+        ("v4", "SELECT k, n, row_number() OVER (PARTITION BY k ORDER BY n) AS rn FROM ckn_r.pivot", "WINDOW_PARTITION")
+      ),
+      Seq(
+        Seq(
+          "INSERT INTO do VALUES (4, 'd')",
+          "INSERT INTO qualify VALUES (4, 'z')",
+          "INSERT INTO ckn_r.pivot VALUES (4, 40), (2, 30)"
+        ),
+        Seq(
+          "UPDATE do SET v = 'bb' WHERE k = 2",
+          "UPDATE qualify SET w = 'xx' WHERE k = 1",
+          "UPDATE ckn_r.pivot SET n = 7 WHERE n = 5"
+        ),
+        Seq("DELETE FROM do WHERE k = 3", "DELETE FROM qualify WHERE k = 4", "DELETE FROM ckn_r.pivot WHERE k = 1")
+      )
     )
   }
 

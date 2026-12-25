@@ -413,7 +413,9 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
       "WITH do(k, n) AS (SELECT k, v FROM t), x AS (SELECT k FROM do) " +
         "SELECT y.do FROM x JOIN (SELECT k FROM t) AS y(do) ON x.k = y.do" ->
         ("WITH `do`(k, n) AS (SELECT k, v FROM t), x AS (SELECT k FROM `do`) " +
-          "SELECT y.do FROM x JOIN (SELECT k FROM t) AS y(`do`) ON x.k = y.do")
+          "SELECT y.do FROM x JOIN (SELECT k FROM t) AS y(`do`) ON x.k = y.do"),
+      "SELECT do.k, p.n FROM do JOIN r.pivot p ON do.k = p.k WHERE do.k IN (SELECT k FROM qualify)" ->
+        "SELECT `do`.k, p.n FROM `do` JOIN r.pivot p ON `do`.k = p.k WHERE `do`.k IN (SELECT k FROM `qualify`)"
     ).foreach { case (sql, quoted) => withClue(sql)(prepared(sql) shouldBe quoted) }
     Seq(
       "SELECT v, COUNT(*) AS c FROM t GROUP BY ALL",
