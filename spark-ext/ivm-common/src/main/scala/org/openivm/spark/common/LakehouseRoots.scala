@@ -6,7 +6,7 @@ import java.util.Locale
 
 import org.apache.hadoop.fs.Path
 import org.apache.spark.SparkContext
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{AnalysisException, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.{NoSuchDatabaseException, NoSuchNamespaceException}
 import org.apache.spark.sql.connector.catalog.CatalogNotFoundException
@@ -143,6 +143,32 @@ object LakehouseRoots {
   /** The application's home lakehouse, once a view or streaming table in a lakehouse has bound it (see [[bind]]). */
   def home(spark: SparkSession): Option[String] =
     if (stateSyncNamed(spark)) None else homes.synchronized(Option(homes.get(spark.sparkContext)))
+
+  /** The error code of [[requireRestoredState]]. */
+  val StateNotRestored: String = "OPENIVM_STATE_NOT_RESTORED"
+
+  /** Fails `command`, which reads the application's OpenIVM state and names no object, when it would silently miss the
+    * state a lakehouse publishes. An application that names no state-sync location restores that state only once its
+    * first view or streaming table binds its home lakehouse (see [[bind]]). Before then such a command reads only the
+    * driver's local state, so it fails when the current database is in a lakehouse that has published state. A read
+    * never binds the home itself: the application's first view or streaming table may be in another lakehouse.
+    */
+  def requireRestoredState(spark: SparkSession, command: String): Unit =
+    if (!stateSyncNamed(spark) && home(spark).isEmpty)
+      Try(spark.catalog.currentDatabase).toOption.flatMap(ofDatabase(spark, _)).foreach { root =>
+        val published = new Path(s"$root/$StateSyncFolder")
+        if (Try(published.getFileSystem(spark.sessionState.newHadoopConf()).exists(published)).getOrElse(false))
+          throw new AnalysisException(
+            "_LEGACY_ERROR_TEMP_2273",
+            Map(
+              "message" -> (s"$StateNotRestored: $command reads this application's OpenIVM state. An application " +
+                "restores that state from the lakehouse of the first view or streaming table it maintains, and this " +
+                s"one has maintained none yet, so $command would show only this driver's state and none of the " +
+                s"state published at $published. Run it after a command on a view or streaming table, or set " +
+                s"${FeatureGate.StateSyncUriKey} to that location when the application starts. Nothing was read.")
+            )
+          )
+      }
 
   /** Binds the application's home lakehouse to the lakehouse of `id` the first time the application maintains an
     * object in one, before that command opens any state. Afterwards it fails, before any change, for an object kept
