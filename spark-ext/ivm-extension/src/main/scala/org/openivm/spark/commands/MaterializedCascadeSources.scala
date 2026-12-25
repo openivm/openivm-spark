@@ -213,6 +213,11 @@ private[spark] final class MaterializedCascadeSources(
       normalizeDeltaPath(new Path(location)) == path || (id.nonEmpty && tableId == id)
     def exact(location: String, tableId: String): Boolean =
       id.nonEmpty && tableId == id && normalizeDeltaPath(new Path(location)) == path
+    // Dependency maps and pins record a location as normalizeDeltaPath gives it: a URI, in which a space is %20 (#463).
+    def touchesRecorded(normalized: String, tableId: String): Boolean =
+      touches(normalizedDeltaPath(normalized).toString, tableId)
+    def exactRecorded(normalized: String, tableId: String): Boolean =
+      exact(normalizedDeltaPath(normalized).toString, tableId)
 
     lazy val original = relation(StreamingTableMetadata.quoteMultipart(parent.name)).flatMap(_.snapshot).filter { s =>
       exact(s.deltaLog.dataPath.toString, s.metadata.id)
@@ -230,14 +235,14 @@ private[spark] final class MaterializedCascadeSources(
     def candidate(view: Inputs): Boolean =
       view.deps.isLeft || view.stored.isEmpty ||
         view.deps.exists(
-          _.exists(d => (isView && d.key == key) || touches(d.deltaLogDataPath, d.deltaTableMetadataId))
+          _.exists(d => (isView && d.key == key) || touchesRecorded(d.deltaLogDataPath, d.deltaTableMetadataId))
         ) ||
         view.stored.exists(
           _.exists(e => e.parentIdentity == parent.identity || touches(e.parentPath, e.parentDeltaTableId))
         ) ||
         view.recorded.exists(s => touches(s.dataPath, s.tableId)) ||
         view.pins.exists(p =>
-          touches(p.operationalSource.deltaLogDataPath, p.operationalSource.deltaTableMetadataId)
+          touchesRecorded(p.operationalSource.deltaLogDataPath, p.operationalSource.deltaTableMetadataId)
         ) ||
         view.meta.sourceTables.exists { source =>
           val parts = spark.sessionState.sqlParser.parseMultipartIdentifier(source)
@@ -248,11 +253,11 @@ private[spark] final class MaterializedCascadeSources(
     def child(view: Inputs): Boolean = {
       val meta = view.meta
       val direct = view.deps.toOption.toSeq.flatten.filter(d =>
-        (isView && d.key == key) || touches(d.deltaLogDataPath, d.deltaTableMetadataId)
+        (isView && d.key == key) || touchesRecorded(d.deltaLogDataPath, d.deltaTableMetadataId)
       )
       if (
         direct.nonEmpty && !(isView && direct.size == 1 && direct.head.key == key &&
-          exact(direct.head.deltaLogDataPath, direct.head.deltaTableMetadataId))
+          exactRecorded(direct.head.deltaLogDataPath, direct.head.deltaTableMetadataId))
       )
         view.refuse(s"stale managed dependency on '${parent.identity}'")
 
@@ -276,7 +281,8 @@ private[spark] final class MaterializedCascadeSources(
         val pins   = view.pins.filter(_.emitsResolved == source).map(_.operationalSource)
         val staged = if (isView || saved.nonEmpty || pins.nonEmpty) None else ledger(source)
         val claimed = saved.exists(s => touches(s.dataPath, s.tableId)) ||
-          pins.exists(p => touches(p.deltaLogDataPath, p.deltaTableMetadataId)) || staged.exists(_.tableId == id)
+          pins.exists(p => touchesRecorded(p.deltaLogDataPath, p.deltaTableMetadataId)) ||
+          staged.exists(_.tableId == id)
         val reads = live.exists(r => r.paths.contains(path) || r.snapshot.exists(_.metadata.id == id))
         if (reads) boundNames += nameKey(parts)
         val created = meta.createdAt.getTime
@@ -286,7 +292,7 @@ private[spark] final class MaterializedCascadeSources(
           StreamingTableMetadata
             .qualifiedNameParts(spark, spark.sessionState.sqlParser.parseMultipartIdentifier(d.key))
             .corresponds(StreamingTableMetadata.qualifiedNameParts(spark, parts))(matches) &&
-          !touches(d.deltaLogDataPath, d.deltaTableMetadataId)
+          !touchesRecorded(d.deltaLogDataPath, d.deltaTableMetadataId)
         })
         lazy val leafDependencies = view.deps.toOption.toSeq.flatten.filter { d =>
           matches(spark.sessionState.sqlParser.parseMultipartIdentifier(d.key).last, parts.last)
@@ -305,14 +311,14 @@ private[spark] final class MaterializedCascadeSources(
           ((isView && direct.nonEmpty && original.isEmpty && live.isEmpty) || (unlinked && live.isEmpty)) &&
           (same || claimed) && staged.forall(_.tableId == id) &&
           saved.forall(s => exact(s.dataPath, s.tableId)) &&
-          pins.forall(p => exact(p.deltaLogDataPath, p.deltaTableMetadataId))
+          pins.forall(p => exactRecorded(p.deltaLogDataPath, p.deltaTableMetadataId))
         ) true
         // The parent's own name now holds an unowned replacement at the registered location; the
         // exact dependency still binds the child to the retired generation.
         else if (
           isView && direct.nonEmpty && same && original.isEmpty && live.exists(_.paths == Set(path)) &&
           saved.forall(s => exact(s.dataPath, s.tableId)) &&
-          pins.forall(p => exact(p.deltaLogDataPath, p.deltaTableMetadataId))
+          pins.forall(p => exactRecorded(p.deltaLogDataPath, p.deltaTableMetadataId))
         ) true
         else if (same || claimed || reads) {
           // A pre-generation MV records no stored parents. Its qualified name may follow the exact live
@@ -323,7 +329,7 @@ private[spark] final class MaterializedCascadeSources(
           if (
             !exact(current.deltaLog.dataPath.toString, current.metadata.id) ||
             saved.exists(s => !exact(s.dataPath, s.tableId) || s.version > current.version) ||
-            pins.exists(p => !exact(p.deltaLogDataPath, p.deltaTableMetadataId)) ||
+            pins.exists(p => !exactRecorded(p.deltaLogDataPath, p.deltaTableMetadataId)) ||
             staged.exists(s => s.tableId != id || s.version > current.version) ||
             (!isView && saved.isEmpty && pins.isEmpty && !storedExact && !legacy &&
               (parts.size == 1 || staged.isEmpty || newer))
@@ -337,11 +343,13 @@ private[spark] final class MaterializedCascadeSources(
           // stops resolving once DDL outside OpenIVM drops the view (#377). The exact dependency map still names the
           // one managed view of this leaf the child read: this parent, or another registered view.
           val bound = leafDependencies.head
-          touches(bound.deltaLogDataPath, bound.deltaTableMetadataId)
+          touchesRecorded(bound.deltaLogDataPath, bound.deltaTableMetadataId)
         } else if (leaf && parts.size > 1 && live.isEmpty && (saved.nonEmpty || pins.nonEmpty)) {
           // No path or ID touches this parent. Only one consistent, immutable generation rules it out.
           val distinct = (saved.map(s => normalizeDeltaPath(new Path(s.dataPath)) -> s.tableId) ++
-            pins.map(p => normalizeDeltaPath(new Path(p.deltaLogDataPath)) -> p.deltaTableMetadataId)).distinct
+            pins.map(p =>
+              normalizeDeltaPath(normalizedDeltaPath(p.deltaLogDataPath)) -> p.deltaTableMetadataId
+            )).distinct
           if (id.isEmpty || distinct.size != 1) view.refuse(s"ambiguous source '$source'")
           false
         } else if (leaf && (live.flatMap(_.snapshot).isEmpty || parts.size == 1)) {

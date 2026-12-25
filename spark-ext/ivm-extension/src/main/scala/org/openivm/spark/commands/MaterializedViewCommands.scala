@@ -1666,6 +1666,12 @@ private[commands] object MvCommandHelper {
   private[commands] def normalizeDeltaPath(path: Path): String =
     path.toUri.normalize().toString.stripSuffix("/")
 
+  /** The location a [[normalizeDeltaPath]] string names. That string is a URI, so a space in it is `%20`, which
+    * `new Path` would read as those three characters (#463). A string that is no URI names its path as written.
+    */
+  private[commands] def normalizedDeltaPath(normalized: String): Path =
+    scala.util.Try(new Path(java.net.URI.create(normalized))).getOrElse(new Path(normalized))
+
   /** Physical identity `(normalized DeltaLog.dataPath, Delta metadata id)` of a
     * table reference, or `None` when it is not a readable committed Delta table.
     * `DeltaLog.update()` lists the log segment only (no Spark job), the same read
@@ -3317,7 +3323,7 @@ private[commands] object MvCommandHelper {
         lazy val deltaIdentity: Option[(Option[String], Map[String, String])] =
           if (relation.tableId.isDefined && relation.properties.isDefined)
             Some((relation.tableId, relation.properties.get))
-          else deltaIdentityAt(spark, actualPath.toString)
+          else deltaIdentityAt(spark, new Path(actualPath).toString)
         val idOk = expectedTableId match {
           case Some(expected) =>
             // Post-registration: the relation must be the very table we wrote.

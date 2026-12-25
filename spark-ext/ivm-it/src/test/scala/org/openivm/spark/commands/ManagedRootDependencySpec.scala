@@ -193,6 +193,16 @@ abstract class ManagedRootDependencySpec(slug: String, prefix: String, root: Str
       assertMvCorrect(child, body)
     }
   }
+
+  it("drops a managed parent together with the view that reads it") {
+    val src    = s"default.${prefix}_drop_src"
+    val parent = s"${prefix}_drop_totals"
+    val child  = s"${prefix}_drop_rollup"
+    totals(src, Seq(parent))
+    strict(child, rollup(parent))
+    sql(s"DROP MATERIALIZED VIEW $parent")
+    Seq(parent, child).filter(spark.catalog.tableExists) shouldBe empty
+  }
 }
 
 class ManagedRootDependencyUnsetSpec extends ManagedRootDependencySpec("managed-root-unset", "mrdu", _ => None)
@@ -202,3 +212,5 @@ class ManagedRootDependencyLocalSpec
     extends ManagedRootDependencySpec("managed-root-local", "mrdl", dir => Some(s"$dir/Tables"))
 class ManagedRootDependencyTripleSlashSpec
     extends ManagedRootDependencySpec("managed-root-triple", "mrdt", dir => Some(s"file://$dir/Tables"))
+class ManagedRootDependencySpacedSpec
+    extends ManagedRootDependencySpec("managed-root-spaced", "mrds", dir => Some(s"$dir/Lake Tables"))
