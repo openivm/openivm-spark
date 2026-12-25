@@ -1678,8 +1678,10 @@ filter or the argument of an aggregate. Each such sum or difference now
 reaches the compiler as a value of Spark's type, so the initial load and every
 refresh compute it as the query does, and the view keeps its refresh type.
 Sums of one type, and those of at most 6 fractional digits, which Spark does
-not round, keep the compiler's arithmetic, and so does an output that a
-`HAVING` repeats, which the compiler relates to the clause (#411). See
+not round, keep the compiler's arithmetic. Under a `HAVING` such an output
+keeps the compiler's arithmetic too, which the compiler relates to the clause,
+so a view with one recomputes in full under `AUTO`, and `INCREMENTAL` and
+`INCREMENTAL STRICT` refuse it with `decimal_having_rounded` (#411). See
 `DecimalMixedScaleSpec`.
 
 On Spark 4.1 a negated `DECIMAL` wider than 34 digits holds the value Spark

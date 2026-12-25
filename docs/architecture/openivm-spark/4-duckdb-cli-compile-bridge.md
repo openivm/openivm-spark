@@ -364,10 +364,13 @@ operand, so where the common type has 38 digits it computes the result with a
 fractional digit fewer. The prepass replays both typings for each addition and
 subtraction, over rows anywhere and over aggregates among the output rows or in
 a projection of window or subquery sums, and gives one that Spark would compute
-at another scale the marker, which also covers the arithmetic around it. An
-output that a `HAVING` repeats keeps the native arithmetic, which DuckDB relates
-to the clause (#411). Refresh derives the others from the aggregates the program
-keeps, and Spark rounds each of their steps.
+at another scale the marker, which also covers the arithmetic around it. Under a
+`HAVING` an output keeps the native arithmetic, which DuckDB relates to the
+clause, so the prepass flags a view with such an output there
+(`Prepared.roundedHaving`), and its classification recomputes it in full with
+reason `decimal_having_rounded`, which `INCREMENTAL` and `INCREMENTAL STRICT`
+refuse (#411). Refresh derives the others from the aggregates the program keeps,
+and Spark rounds each of their steps.
 
 A negation of a `DECIMAL` wider than 34 digits follows the Spark line (#350):
 Spark 4.1 rounds it to 34 significant digits, while DuckDB negates exactly,

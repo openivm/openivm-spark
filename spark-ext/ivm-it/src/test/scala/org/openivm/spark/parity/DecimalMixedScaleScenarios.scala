@@ -1,6 +1,6 @@
 package org.openivm.spark.parity
 
-import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.{AnalysisException, DataFrame}
 import org.apache.spark.sql.functions.col
 import org.openivm.spark.commands.MaterializedViewLifecycle
 import org.openivm.spark.common.{FeatureGate, MvCatalog}
@@ -210,6 +210,36 @@ abstract class DecimalMixedScaleScenarios(name: String) extends IvmParitySpecBas
         )
       )
     )
+  }
+
+  it("recomputes in full a view whose HAVING sits above such a difference, which INCREMENTAL STRICT refuses") {
+    spark.conf.set("spark.sql.ansi.enabled", "false")
+    val src = "dms_hv_src"
+    sql(
+      s"CREATE TABLE $src (id INT, g STRING, e DECIMAL(20,10), f DECIMAL(20,10), p DECIMAL(18,8), q DECIMAL(38,18), " +
+        "r DECIMAL(12,10), i INT, n BIGINT, m DECIMAL(18,2), c DECIMAL(20,4), x DECIMAL(37,10), y DECIMAL(27,8)) " +
+        "USING DELTA"
+    )
+    sql(s"INSERT INTO $src VALUES ${initial.mkString(", ")}")
+    // The HAVING repeats the output, which the native compiler would keep a fractional digit short (#411).
+    val query = s"SELECT g, SUM(e) - SUM(p) AS u FROM $src GROUP BY g HAVING SUM(e) - SUM(p) > 0"
+    def create(mv: String, policy: String): Unit =
+      sql(
+        s"CREATE MATERIALIZED VIEW $mv TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+          s"REFRESH POLICY $policy AS $query"
+      )
+    val refused = intercept[AnalysisException](create("dms_hv_s", "INCREMENTAL STRICT"))
+    refused.getMessage should include("decimal_having_rounded")
+    refused.getMessage should include("#411")
+    create("dms_hv_a", "AUTO")
+    MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier("dms_hv_a")).get.refreshTypeName shouldBe
+      "FULL_REFRESH"
+    sameRows(spark.table("dms_hv_a"), spark.sql(query))
+    rounds.zipWithIndex.foreach { case (statement, round) =>
+      sql(statement.replace("SRC", src))
+      sql(s"REFRESH MATERIALIZED VIEW dms_hv_a EXPECT QUERY HASH '$hash' IF EXISTS").collect()
+      withClue(s"round ${round + 1}: ")(sameRows(spark.table("dms_hv_a"), spark.sql(query)))
+    }
   }
 }
 
