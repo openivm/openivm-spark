@@ -43,9 +43,10 @@ import org.openivm.spark.common.{
   *     share a key for the change in whether the key is there, unless the refresh counts the lookup's membership
   *     ([[NestedDistinctMembership]]). Deleting one of two rows of a key drops the key, and deleting both leaves a
   *     count below zero that never drops it.
-  *   - in intercept mode, a row-level view that keeps the rows a lookup doesn't match misses the rows a change to the
-  *     lookup moves when the join compares a column the lookup computes, such as `lower(k)`.
-  * A refresh recomputes such a view after its lookup changes, so INCREMENTAL STRICT refuses it at CREATE.
+  *   - a row-level view that keeps the rows a lookup doesn't match misses the rows a change to the lookup moves when
+  *     the join compares a column the lookup computes, such as `lower(k)`.
+  * A refresh recomputes such a view after its lookup changes, so INCREMENTAL STRICT refuses it at CREATE, except the
+  * latter in CDF mode, where an INCREMENTAL STRICT refresh keeps it exact.
   */
 private[commands] object DeduplicatedLookups extends PredicateHelper {
 
@@ -59,7 +60,6 @@ private[commands] object DeduplicatedLookups extends PredicateHelper {
   def unmaintained(
       plan: => LogicalPlan,
       refreshType: Int,
-      propagation: ChangePropagation,
       proof: Option[NestedDistinctMembership.Proof] = None
   ): Seq[Lookup] = {
     lazy val inlined = Try(InlineCTE(alwaysInline = true)(plan)).getOrElse(plan)
@@ -67,7 +67,7 @@ private[commands] object DeduplicatedLookups extends PredicateHelper {
       val lookups =
         inlined.collect { case join: Join => join.children.filter(deduplicated).map(Lookup(join, _, None)) }.flatten
       if (proof.exists(_.covers(lookups.size))) Nil else lookups
-    } else if (refreshType == RefreshTypeCode.SimpleProjection && propagation.requiresDmlInterception) {
+    } else if (refreshType == RefreshTypeCode.SimpleProjection) {
       val tested  = nullTested(inlined)
       val grouped = LeftJoinAffectedKeys.groupedLookups(inlined).map(_.join).toSet
       inlined.collect {
@@ -87,7 +87,9 @@ private[commands] object DeduplicatedLookups extends PredicateHelper {
       propagation: ChangePropagation,
       proof: Option[NestedDistinctMembership.Proof] = None
   ): Seq[Lookup] = {
-    val lookups = unmaintained(plan, refreshType, propagation, proof)
+    val lookups = unmaintained(plan, refreshType, proof).filter(lookup =>
+      lookup.computed.isEmpty || propagation.requiresDmlInterception
+    )
     val keyed = lookups.nonEmpty && refreshType == RefreshTypeCode.AggregateGroup &&
       propagation.mode == ChangeFeedMode.Cdf && !propagation.requiresDmlInterception &&
       !plan.exists(_.isInstanceOf[Union]) && lookups.forall(l => columnsCompared(l.join)) &&

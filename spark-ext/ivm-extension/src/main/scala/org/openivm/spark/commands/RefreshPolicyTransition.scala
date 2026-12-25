@@ -641,9 +641,7 @@ private[commands] object RefreshPolicyTransition {
       // Which DISTINCT lookups a refresh counts is a property of the program it runs, which ALTER compiles only for a
       // view that joins one.
       lazy val distinctProof =
-        if (
-          DeduplicatedLookups.unmaintained(plan, meta.refreshType, ChangePropagationFactory.forSession(spark)).isEmpty
-        )
+        if (DeduplicatedLookups.unmaintained(plan, meta.refreshType).isEmpty)
           None
         else
           scala.util
