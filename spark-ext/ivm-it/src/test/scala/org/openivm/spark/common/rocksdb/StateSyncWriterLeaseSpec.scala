@@ -3,6 +3,7 @@ package org.openivm.spark.common.rocksdb
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.openivm.spark.common.{FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
+import org.openivm.spark.testkit.TestPools
 import org.scalatest.concurrent.Eventually.{eventually, interval, timeout}
 import org.scalatest.time.{Millis, Seconds, Span}
 
@@ -11,6 +12,8 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path, Paths, StandardCopyOption}
 import java.util.UUID
 import java.util.concurrent.{Executors, TimeUnit}
+import scala.concurrent.duration._
+import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.jdk.CollectionConverters._
 
 /** Another Spark application's writer: holds the writer lease of a state-sync root and renews it until its stdin
@@ -156,6 +159,15 @@ class StateSyncWriterLeaseSpec extends IvmParitySpecBase("state-sync-writer-leas
   private def ownLease: StateSyncWriterLease =
     OpenIvmStateSync.writerLeaseForTesting(spark).getOrElse(fail("this application holds no writer lease"))
 
+  /** Runs `body` while this session's commands wait up to `wait` for a lost driver's writer lease. */
+  private def withWait[A](wait: String)(body: => A): A = {
+    spark.conf.set(FeatureGate.StateSyncWriterLeaseWaitKey, wait)
+    try body
+    finally spark.conf.unset(FeatureGate.StateSyncWriterLeaseWaitKey)
+  }
+
+  private def millisSince(start: Long): Long = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
+
   it("refuses a second writer of a root before it changes anything, and proceeds once the first releases") {
     withRoot("conflict") { root =>
       sql("CREATE TABLE wl_conflict_src (id INT) USING DELTA")
@@ -200,21 +212,93 @@ class StateSyncWriterLeaseSpec extends IvmParitySpecBase("state-sync-writer-leas
     }
   }
 
-  it("takes over a crashed writer's lease only after it expires") {
+  it("takes over a lost writer's lease on the first command after the crash, once the lease expires") {
     withRoot("crash") { root =>
       sql("CREATE TABLE wl_crash_src (id INT) USING DELTA")
       sql("INSERT INTO wl_crash_src VALUES (1)")
       val create = "CREATE MATERIALIZED VIEW wl_crash_mv AS SELECT id FROM wl_crash_src"
-      val token = withHolder(root, ttlMs = 8000L) { holder =>
+      val crashed = withHolder(root, ttlMs = 8000L) { holder =>
         holder.crash()
-        newestRecord(root).held shouldBe true
-        refusal(sql(create).collect()).errorClass shouldBe WriterConflict
-        holder.tenure
+        newestRecord(root)
       }
-      eventually(timeout(Span(60, Seconds)), interval(Span(500, Millis))) { sql(create).collect() }
+      crashed.held shouldBe true
+      // Rerun at once, its first command waits for the lost driver's lease to expire, then takes it over.
+      withWait("60s")(sql(create).collect())
+      System.currentTimeMillis() should be > crashed.expiresAtMs + crashed.ttlMs / 4L
       assertMvCorrect("wl_crash_mv", "SELECT id FROM wl_crash_src")
-      ownLease.tenure should be > token
+      ownLease.tenure shouldBe crashed.sequence + 1L
       newestRecord(root).applicationId shouldBe spark.sparkContext.applicationId
+    }
+  }
+
+  it("refuses a running writer at its next renewal, long before the wait runs out, and then at once") {
+    withRoot("running") { root =>
+      sql("CREATE TABLE wl_running_src (id INT) USING DELTA")
+      sql("INSERT INTO wl_running_src VALUES (1)")
+      val create = "CREATE MATERIALIZED VIEW wl_running_mv AS SELECT id FROM wl_running_src"
+      withHolder(root, ttlMs = 8000L) { holder =>
+        withWait("60s") {
+          // It renews every 2 s, so the command is refused at a renewal, not after the minute it may wait.
+          val start   = System.nanoTime()
+          val refused = refusal(sql(create).collect())
+          millisSince(start) should be < 20000L
+          refused.errorClass shouldBe WriterConflict
+          refused.holder.map(h => h.applicationId -> h.pid) shouldBe Some("holder-app" -> holder.pid)
+          refused.getMessage should include("still running")
+          val again = System.nanoTime()
+          refusal(sql(create).collect()).getMessage should include("still running")
+          millisSince(again) should be < 10000L
+        }
+        MvCatalog.lookup(spark, TableIdentifier("wl_running_mv")) shouldBe empty
+        commits(root) shouldBe empty
+        holder.release()
+      }
+      sql(create).collect()
+      assertMvCorrect("wl_running_mv", "SELECT id FROM wl_running_src")
+    }
+  }
+
+  it("refuses once the wait runs out, naming the lost writer and when its lease expires, and at once without one") {
+    withRoot("timeout") { root =>
+      sql("CREATE TABLE wl_timeout_src (id INT) USING DELTA")
+      sql("INSERT INTO wl_timeout_src VALUES (1)")
+      val create = "CREATE MATERIALIZED VIEW wl_timeout_mv AS SELECT id FROM wl_timeout_src"
+      withHolder(root, ttlMs = 120000L) { holder =>
+        holder.crash()
+        val start   = System.nanoTime()
+        val refused = withWait("2s")(refusal(sql(create).collect()))
+        millisSince(start) should be >= 2000L
+        refused.errorClass shouldBe WriterConflict
+        refused.holder.map(h => h.applicationId -> h.pid) shouldBe Some("holder-app" -> holder.pid)
+        refused.getMessage should include(s"valid until ${refused.holder.get.validUntil}")
+        refused.getMessage should include("as spark.openivm.stateSync.writerLease.wait allows")
+        withWait("0")(refusal(sql(create).collect())).getMessage should not include ("waited")
+        MvCatalog.lookup(spark, TableIdentifier("wl_timeout_mv")) shouldBe empty
+        commits(root) shouldBe empty
+      }
+    }
+  }
+
+  it("converges 32 waiting threads of one application on a single takeover of a lost writer's lease") {
+    withRoot("threads") { root =>
+      sql("CREATE TABLE wl_threads_src (id INT) USING DELTA")
+      sql(s"INSERT INTO wl_threads_src VALUES ${(0 until 64).map(id => s"($id)").mkString(", ")}")
+      val views = (0 until 32).map(i => s"wl_threads_mv_$i" -> s"SELECT id FROM wl_threads_src WHERE id % 32 = $i")
+      val crashed = withHolder(root, ttlMs = 8000L) { holder =>
+        holder.crash()
+        newestRecord(root)
+      }
+      // Like a dbt run with 32 threads, each thread's first command waits for the lost driver's lease.
+      withWait("60s") {
+        TestPools.withPool(32) { implicit ec: ExecutionContext =>
+          val creates = views.map { case (view, query) =>
+            Future(sql(s"CREATE MATERIALIZED VIEW $view AS $query").collect())
+          }
+          Await.result(Future.sequence(creates), 300.seconds)
+        }
+      }
+      ownLease.tenure shouldBe crashed.sequence + 1L
+      views.foreach { case (view, query) => assertMvCorrect(view, query) }
     }
   }
 

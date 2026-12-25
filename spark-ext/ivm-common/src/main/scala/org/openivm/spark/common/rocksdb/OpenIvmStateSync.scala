@@ -1155,8 +1155,9 @@ object OpenIvmStateSync {
         val uri   = qualifyStateSyncUri(spark, configured)
         val lease = writerBindingFor(spark, uri, root).lease
         lease.synchronized {
+          // A lost driver's lease is waited for; another thread of this application may take it meanwhile.
+          if (!lease.held) lease.requireAvailable(FeatureGate.stateSyncWriterLeaseWaitMs(spark))
           if (!lease.held) {
-            lease.requireAvailable()
             val namespace = new Path(uri)
             val fs        = namespace.getFileSystem(spark.sessionState.newHadoopConf())
             val committed = committedGenerations(fs, namespace)
@@ -1209,6 +1210,9 @@ object OpenIvmStateSync {
       if (publishing) {
         lease.confirm()
         lease.takenOver("Its state was not published.").foreach(refused => throw refused)
+      } else if (!lease.usable && !lease.held) {
+        // A command, unlike a publication, waits for a lost driver's lease; another thread may take it meanwhile.
+        lease.requireAvailable(FeatureGate.stateSyncWriterLeaseWaitMs(spark))
       }
       if (!lease.usable) {
         if (lease.held) lease.renew()
