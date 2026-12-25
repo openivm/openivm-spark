@@ -38,11 +38,16 @@ import scala.util.Try
   *
   * An input is bounded when its rows reach the result only through a lower-bound clock window: a predicate
   * `row >= floor` (or `>`, `= floor`, `BETWEEN floor AND ...`) whose `floor` reads only the clock and never decreases
-  * as the clock advances, such as `t >= current_timestamp() - INTERVAL 168 HOURS`. Clock values a one-row CTE defines
+  * as the clock advances, such as `t >= current_timestamp() - INTERVAL 168 HOURS`, the same bound beside
+  * `row IS NULL`, which also keeps the rows without a value, such as intervals that have not ended, or a disjunction of
+  * such bounds on different rows, such as `day >= floor OR seen_at >= floor_ts`. Clock values a one-row CTE defines
   * and a join brings in count as clock values. The proof follows each window down to the scans whose rows it
   * restricts: through projections, filters, UNION ALL branches, joins, GROUP BY keys, window partition keys, windows
-  * that only read later rows of their ordering, and inequality join conditions (`i.t >= L AND i.t <= d.t` bounds `d`).
-  * A refresh reads each bounded scan through its window, so Delta skips the files outside it.
+  * that only read later rows of their ordering, and inequality join conditions (`i.t >= L AND i.t <= d.t` bounds `d`),
+  * also through a lookback that never decreases (`e.t >= CAST(d.day AS TIMESTAMP) - INTERVAL 28 DAYS` bounds `e`
+  * when a window bounds `d.day`). A window that keeps null rows moves below neither the null-extended side of an outer
+  * join nor a window ordered by its row. A refresh reads each bounded scan through its window, so Delta skips the files
+  * outside it.
   *
   * An input that no window bounds is a lookup, read whole at each refresh. CREATE refuses one larger than the view's
   * [[LookupLimitProperty]] or else [[FeatureGate.ClockWindowMaxLookupBytesKey]]; a refresh always runs and records a
@@ -71,10 +76,28 @@ private[commands] object ClockWindow extends PredicateHelper {
 
   private val json = new ObjectMapper()
 
-  /** A proven floor of one read of `input`: its rows whose `row` is below `floor` cannot affect the result. */
-  final case class Bound(input: String, row: Expression, floor: Expression, strict: Boolean) {
-    def sql: String = s"${render(row)} ${if (strict) ">" else ">="} ${render(floor)}"
+  /** A proven floor of one read of `input`: its rows whose `row` is below `floor` cannot affect the result. With
+    * `nulls`, a row whose `row` is null, such as an interval that has not ended, can. With `alternatives`, so can a row
+    * that one of them admits.
+    */
+  final case class Bound(
+      input: String,
+      row: Expression,
+      floor: Expression,
+      strict: Boolean,
+      nulls: Boolean = false,
+      alternatives: Seq[Bound] = Nil
+  ) {
+    def sql: String = (copy(alternatives = Nil) +: alternatives)
+      .map { b =>
+        val bound = s"${render(b.row)} ${if (b.strict) ">" else ">="} ${render(b.floor)}"
+        if (b.nulls) s"${render(b.row)} IS NULL OR $bound" else bound
+      }
+      .mkString(" OR ")
   }
+
+  private def bound(input: String, d: Demand): Bound =
+    Bound(input, d.row, d.floor, d.strict, d.nulls, d.alternatives.map(bound(input, _)))
 
   /** An input that no clock window bounds, with the bytes of its current Delta snapshot. */
   final case class Lookup(input: String, bytes: Long)
@@ -191,8 +214,30 @@ private[commands] object ClockWindow extends PredicateHelper {
     def describe: String = json.writeValueAsString(report)
   }
 
-  private[commands] final case class Demand(row: Expression, floor: Expression, strict: Boolean) {
-    def predicate: Expression = if (strict) GreaterThan(row, floor) else GreaterThanOrEqual(row, floor)
+  /** Every row of a plan satisfies `row >= floor` (`>` when `strict`), or `row` is null when `nulls`, or one of the
+    * `alternatives`, each such a bound itself. As the clock advances each floor rises, so the rows it admits only shrink.
+    */
+  private[commands] final case class Demand(
+      row: Expression,
+      floor: Expression,
+      strict: Boolean,
+      nulls: Boolean = false,
+      alternatives: Seq[Demand] = Nil
+  ) {
+    def terms: Seq[Demand]       = copy(alternatives = Nil) +: alternatives
+    def single: Boolean          = alternatives.isEmpty
+    def references: AttributeSet = AttributeSet(terms.flatMap(_.row.references))
+    def or(other: Demand): Demand = {
+      val all = terms ++ other.terms
+      all.head.copy(alternatives = all.tail)
+    }
+
+    def predicate: Expression = terms
+      .map { t =>
+        val bound = if (t.strict) GreaterThan(t.row, t.floor) else GreaterThanOrEqual(t.row, t.floor)
+        if (t.nulls) Or(IsNull(t.row), bound) else bound
+      }
+      .reduce(Or)
   }
 
   private def clock(e: Expression): Boolean = e match {
@@ -321,6 +366,16 @@ private[commands] object ClockWindow extends PredicateHelper {
     case EqualTo(r, f) if row(r) && monotone(f)            => Seq(Demand(r, f, strict = false))
     case EqualTo(f, r) if row(r) && monotone(f)            => Seq(Demand(r, f, strict = false))
     case And(left, right)                                  => demands(left) ++ demands(right)
+    // `row IS NULL OR row >= floor` keeps the rows that have no value yet, such as intervals that have not ended, and
+    // bounds the others. Only a bound on that same row survives the disjunction.
+    case Or(IsNull(n), other) =>
+      demands(other).filter(d => d.single && d.row.semanticEquals(n)).map(_.copy(nulls = true))
+    case Or(other, IsNull(n)) =>
+      demands(other).filter(d => d.single && d.row.semanticEquals(n)).map(_.copy(nulls = true))
+    // A row that passes `a OR b` satisfies a bound of `a` or one of `b`, whatever columns they bound, such as
+    // `day >= floor OR (seen_at >= floor_ts AND seen_at < end_ts)`. A few pairs are enough to bound a read.
+    case Or(left, right) =>
+      (for { l <- demands(left); r <- demands(right) } yield l.or(r)).take(MaxDisjunctions)
     // Spark 4 keeps BETWEEN as one expression. CTE inlining and the binding of one-row CTE clock values rewrite its
     // replacement, `value >= lower AND value <= upper`, but not its parameter list, so the bound comes from there.
     case b: RuntimeReplaceable with InheritAnalysisRules if b.prettyName == "between" && b.parameters.length == 3 =>
@@ -346,6 +401,9 @@ private[commands] object ClockWindow extends PredicateHelper {
 
   /** `timestamp + interval`: `TimeAdd` on Spark 3.5, `TimestampAddInterval` on Spark 4. */
   private val TimestampPlusInterval = Set("TimeAdd", "TimestampAddInterval")
+
+  /** The most disjunctions of bounds one OR yields, so that a chain of ORs stays small. */
+  private val MaxDisjunctions = 8
 
   /** Clock values that one-row projections define and joins bring in, by attribute. A UNION reuses the attribute IDs
     * of its first branch for values of every branch, so its outputs are never constant.
@@ -410,14 +468,19 @@ private[commands] object ClockWindow extends PredicateHelper {
     private def conjuncts(condition: Expression): Seq[Expression] =
       splitConjunctivePredicates(condition).map(bind)
 
-    private def within(d: Demand, plan: LogicalPlan): Boolean = d.row.references.subsetOf(plan.outputSet)
+    private def within(d: Demand, plan: LogicalPlan): Boolean = d.references.subsetOf(plan.outputSet)
 
-    private def remap(d: Demand, mapping: Map[ExprId, Expression], to: LogicalPlan): Option[Demand] =
-      if (!d.row.references.forall(a => mapping.contains(a.exprId))) None
-      else {
-        val mapped = d.row.transform { case a: Attribute if mapping.contains(a.exprId) => mapping(a.exprId) }
-        if (row(mapped) && mapped.references.subsetOf(to.outputSet)) Some(d.copy(row = mapped)) else None
+    // A disjunction moves only when every bound in it does.
+    private def remap(d: Demand, mapping: Map[ExprId, Expression], to: LogicalPlan): Option[Demand] = {
+      val terms = d.terms.flatMap { t =>
+        if (!t.row.references.forall(a => mapping.contains(a.exprId))) None
+        else {
+          val mapped = t.row.transform { case a: Attribute if mapping.contains(a.exprId) => mapping(a.exprId) }
+          if (row(mapped) && mapped.references.subsetOf(to.outputSet)) Some(t.copy(row = mapped)) else None
+        }
       }
+      if (terms.size == d.terms.size) Some(terms.reduce(_ or _)) else None
+    }
 
     // Probe keys over a node's output, rewritten over `to`, when every key maps to a row expression of it.
     private def rekey(keys: Seq[Expression], mapping: Map[ExprId, Expression], to: LogicalPlan) = {
@@ -510,7 +573,9 @@ private[commands] object ClockWindow extends PredicateHelper {
           }
       })
 
-    // `x <= y` (or `<`, `=`) with every row of x's side above a floor bounds the rows of y's side that can match.
+    // `x <= y` (or `<`, `=`) with every row of x's side above a floor bounds the rows of y's side that can match. So
+    // does `g(x) <= y` for a `g` that never decreases, such as `x - INTERVAL 28 DAYS` or a cast to a wider type: the
+    // floor of y is `g(floor)`, which must again read only the clock and rise with it.
     private def transitive(condition: Seq[Expression], from: Seq[Demand], to: LogicalPlan): Seq[Demand] = {
       def ordered(c: Expression): Seq[(Expression, Expression, Boolean)] = c match {
         case LessThanOrEqual(a, b)    => Seq((a, b, false))
@@ -520,17 +585,33 @@ private[commands] object ClockWindow extends PredicateHelper {
         case EqualTo(a, b)            => Seq((a, b, false), (b, a, false))
         case _                        => Nil
       }
+      def shifted(lower: Expression, fact: Demand): Option[(Expression, Boolean)] =
+        if (fact.row.semanticEquals(lower)) Some(fact.floor -> fact.strict)
+        else {
+          // A runtime-replaceable function, such as `ts - INTERVAL 28 DAYS`, runs its replacement, which holds the row.
+          val runnable = lower.transformUp { case r: RuntimeReplaceable => r.replacement }
+          // A null row matches nothing only through a g that keeps it null.
+          if (!runnable.exists(_.semanticEquals(fact.row)) || (fact.nulls && !nullsOut(runnable))) None
+          else
+            // A non-decreasing g keeps `>=` but may flatten `>`, so the shifted floor is never strict.
+            Some(runnable.transformDown { case e if e.semanticEquals(fact.row) => fact.floor })
+              .filter(monotone)
+              .map(_ -> false)
+        }
       for {
         c                        <- condition
         (lower, upper, strictly) <- ordered(c)
         if row(upper) && upper.references.subsetOf(to.outputSet)
-        fact <- from if fact.row.semanticEquals(lower)
-      } yield Demand(upper, fact.floor, fact.strict || strictly)
+        fact            <- from if fact.single
+        (floor, strict) <- shifted(lower, fact)
+      } yield Demand(upper, floor, strict || strictly)
     }
 
     private def windowSafe(w: Window)(d: Demand): Boolean =
-      d.row.references.subsetOf(w.child.outputSet) && (
-        d.row.references.forall(r => w.partitionSpec.exists(_.semanticEquals(r))) || forwardOnly(w, d)
+      d.references.subsetOf(w.child.outputSet) && (
+        d.references.forall(r => w.partitionSpec.exists(_.semanticEquals(r))) ||
+          // A null first key sorts first, so a row without a value reads the rows a floor would remove.
+          (d.single && !d.nulls && forwardOnly(w, d))
       )
 
     // Rows sorted after a row of the window never precede it, so a frame starting at or after the current row of an
@@ -577,7 +658,7 @@ private[commands] object ClockWindow extends PredicateHelper {
                 }
               plan
             case Some(condition) =>
-              bounds ++= usable.map(d => Bound(input, d.row, d.floor, d.strict))
+              bounds ++= usable.map(bound(input, _))
               Filter(condition, plan)
           }
         case None =>
@@ -622,8 +703,9 @@ private[commands] object ClockWindow extends PredicateHelper {
                 case Inner | Cross | RightOuter => true
                 case _                          => false
               }
+              // A null-extended row passes a demand that keeps nulls, so only a demand that drops it moves below.
               def side(out: LogicalPlan, nulls: Boolean, on: Boolean): Seq[Demand] =
-                wanted.filter(d => within(d, out) && (!nulls || nullsOut(d.row))) ++
+                wanted.filter(d => within(d, out) && (!nulls || d.terms.forall(t => !t.nulls && nullsOut(t.row)))) ++
                   (if (on) local.filter(within(_, out)) else Nil)
               val left =
                 side(j.left, leftNulls, leftOn) ++ (if (fromRight) transitive(condition, facts(j.right), j.left)
@@ -667,7 +749,7 @@ private[commands] object ClockWindow extends PredicateHelper {
                 Seq(
                   visit(
                     d.child,
-                    wanted.filter(_.row.references.subsetOf(keys)),
+                    wanted.filter(_.references.subsetOf(keys)),
                     probe.filter(_.forall(_.references.subsetOf(keys)))
                   )
                 )
