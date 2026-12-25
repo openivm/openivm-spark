@@ -62,12 +62,15 @@ class CdfCreateBaselineSpec extends IvmParitySpecBase("cdf-create-baseline-race"
       refreshMv(hashedName)
       assert(version(hashed.location) == hashed.lastVersion)
       assertMvCorrect(hashedName, hashedBody)
-      val binary = "cdf_create_static_binary"
-      sql(s"CREATE MATERIALIZED VIEW $binary REFRESH POLICY INCREMENTAL STRICT AS SELECT named_struct('b', X'61') AS s")
-        .collect()
+      val binary     = "cdf_create_static_binary"
+      val binaryBody = "SELECT named_struct('b', X'61') AS s"
+      sql(s"CREATE MATERIALIZED VIEW $binary REFRESH POLICY INCREMENTAL STRICT AS $binaryBody").collect()
+      val binaryMeta = MvCatalog.lookup(spark, TableIdentifier(binary)).get
+      // The display style is in the settings digest of a view of binary values, but it changes none of its rows.
       spark.conf.set(binaryStyleKey, "HEX")
-      val failure = intercept[IllegalStateException](refreshMv(binary))
-      assert(failure.getMessage.contains("static_settings_changed"))
+      refreshMv(binary)
+      assert(version(binaryMeta.location) == binaryMeta.lastVersion)
+      assertMvCorrect(binary, binaryBody)
     } finally originalStyle.fold(spark.conf.unset(binaryStyleKey))(spark.conf.set(binaryStyleKey, _))
     assert(version(fresh.location) == freshVersion)
     assertMvCorrect(s"default.$freshName", body)
@@ -95,10 +98,11 @@ class CdfCreateBaselineSpec extends IvmParitySpecBase("cdf-create-baseline-race"
     val zoneKey      = "spark.sql.session.timeZone"
     val originalZone = spark.conf.get(zoneKey)
     try {
+      // Its rows read no time zone, so another zone changes the settings digest but none of the rows.
       spark.conf.set(zoneKey, if (originalZone == "America/Los_Angeles") "UTC" else "America/Los_Angeles")
-      val failure = intercept[IllegalStateException](refreshMv(s"default.$reusedName"))
-      assert(failure.getMessage.contains("static_settings_changed"))
+      refreshMv(s"default.$reusedName")
       assert(version(location) == reusedVersion)
+      assertMvCorrect(s"default.$reusedName", body)
     } finally spark.conf.set(zoneKey, originalZone)
   }
 
