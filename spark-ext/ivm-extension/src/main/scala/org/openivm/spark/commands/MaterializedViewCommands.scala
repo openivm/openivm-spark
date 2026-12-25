@@ -4482,15 +4482,14 @@ case class CreateMaterializedViewCommand(
     if (orReplace) {
       requireDistinctFeedsBeforeCatalog(spark)
       MaterializedViewReplacement.run(spark, this)
-    } else {
-      // IF NOT EXISTS that restates an existing view with a unique key declares the key on the view as it is.
-      if (ifNotExists && properties.contains(MvColumnContract.UniqueKeyProperty))
-        MaterializedViewReplacement.declare(spark, this)
+    } else
       DeltaInputPlan.withApproval(spark, statementHash, DeltaInputPlan.mvKey(spark, name)) { approval =>
         if (sourceOptions.nonEmpty) DeltaInputPlan.requireApproval(spark, approval)
+        // IF NOT EXISTS that restates an existing view with a unique key declares the key on the view as it is.
+        if (ifNotExists && properties.contains(MvColumnContract.UniqueKeyProperty))
+          MaterializedViewReplacement.declare(spark, this, approval)
         runStatement(spark, approval)
       }
-    }
   }
 
   // On the first Delta-backed CREATE even the existence probe initializes the catalog.
@@ -4831,7 +4830,19 @@ case class CreateMaterializedViewCommand(
             )
             ClockedCdf.verifyBaseline(spark, original, previous, committed, target, meta.lastVersion)
           }
-        }
+        } else if (DeltaInputPlan.required(spark))
+          DeltaInputPlan.validate(
+            spark,
+            approval,
+            DeltaInputPlan.plain(
+              spark,
+              name,
+              originalQueryText,
+              spark.sql(originalQueryText).queryExecution.analyzed,
+              refreshPolicy,
+              Some(meta.properties)
+            )
+          )
         if (OpenIvmExecutionSpan.hasActiveExport) {
           profile.timeObservedStep("create_guard_validation") {
             recordExistingCreateTelemetry(spark, meta, profile.refreshId)
@@ -4948,6 +4959,13 @@ case class CreateMaterializedViewCommand(
       profile.timeStep("create_validate_sources") {
         propagation.validateSources(spark, qualNames)
       }
+    // With requireScope, a view whose inputs take no relation-local options needs its Delta inputs approved too (#429).
+    if (sourceRules.isEmpty && DeltaInputPlan.required(spark))
+      DeltaInputPlan.validate(
+        spark,
+        approval,
+        DeltaInputPlan.plain(spark, name, originalQueryText, analyzed, refreshPolicy, None)
+      )
 
     // Snapshot-pin telemetry contract.  Derived from the USER's body plus this
     // view's tracked sources — never from compiled text, whose delta statements
@@ -6644,7 +6662,11 @@ case class CreateMaterializedViewCommand(
             }
           }
           OpenIvmStateBarrier.withMutation(spark) {
-            DeltaInputPlan.bindTarget(approval, writtenDataTableId.get)
+            DeltaInputPlan.bindTarget(
+              approval,
+              writtenDataTableId.get,
+              replaced.flatMap(_.properties.get(MvMetadata.TargetDeltaTableIdKey))
+            )
             val witnessToken =
               if (interceptWitnessEnabled(spark)) Some(UUID.randomUUID().toString) else None
             groupedInitial.foreach { initial =>
@@ -6916,11 +6938,16 @@ case class CreateMaterializedViewCommand(
 
 case class AdvanceMaterializedViewSourceVersionsCommand(
     name: TableIdentifier,
-    versionsBySource: Map[String, Long]
+    versionsBySource: Map[String, Long],
+    statementHash: String = ""
 ) extends LeafRunnableCommand {
 
   override def run(spark: SparkSession): Seq[Row] =
-    RefreshMaterializedViewCommand(name, Some(SourceVersionAdvanceRequest(versionsBySource))).run(spark)
+    RefreshMaterializedViewCommand(
+      name,
+      Some(SourceVersionAdvanceRequest(versionsBySource)),
+      statementHash = statementHash
+    ).run(spark)
 }
 
 final case class SourceVersionAdvanceRequest(versionsBySource: Map[String, Long])
@@ -6993,10 +7020,13 @@ case class ShowRefreshEligibilityCommand(name: TableIdentifier, expectedQueryHas
   }
 }
 
-case class AlterMaterializedViewSetRefreshPolicyCommand(name: TableIdentifier, refreshPolicy: RefreshPolicy)
-    extends LeafRunnableCommand {
+case class AlterMaterializedViewSetRefreshPolicyCommand(
+    name: TableIdentifier,
+    refreshPolicy: RefreshPolicy,
+    statementHash: String = ""
+) extends LeafRunnableCommand {
   override def run(spark: SparkSession): Seq[Row] =
-    RefreshMaterializedViewCommand(name, policyChange = Some(refreshPolicy)).run(spark)
+    RefreshMaterializedViewCommand(name, policyChange = Some(refreshPolicy), statementHash = statementHash).run(spark)
 }
 
 case class RefreshMaterializedViewCommand(
@@ -8105,7 +8135,22 @@ case class RefreshMaterializedViewCommand(
           DeltaLog.forTable(spark, new Path(loadedMeta.location)).update()
         )
       catch { case failure: IllegalStateException => throw RestoredGeneration.releasable(spark, name, failure) }
-      if (!loadedMeta.properties.contains(DeltaSourcePolicy.Property)) DeltaInputPlan.validate(spark, approval, None)
+      // With requireScope, a view without relation-local inputs needs its Delta inputs approved too (#429).
+      if (!loadedMeta.properties.contains(DeltaSourcePolicy.Property))
+        DeltaInputPlan.validate(
+          spark,
+          approval,
+          if (!DeltaInputPlan.required(spark)) None
+          else
+            DeltaInputPlan.plain(
+              spark,
+              loadedMeta.name,
+              loadedMeta.querySql,
+              spark.sql(loadedMeta.querySql).queryExecution.analyzed,
+              policyChange.getOrElse(loadedMeta.refreshPolicy),
+              Some(loadedMeta.properties)
+            )
+        )
       val advanced = {
         val recovered = recoverInterruptedSourceVersionAdvance(spark, loadedMeta)
         // A switch pins and journals the latest version of the view's table, which cleanup must not remove (#344).

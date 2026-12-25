@@ -136,33 +136,56 @@ private[spark] object MaterializedViewReplacement extends Logging {
               else {
                 // A key the view relies on can't change or go, so that is refused before the policy or rows change.
                 MvColumnContract.requireKeyKept(spark, live, cmd.properties)
-                // Each refresh of a view whose sources lost change rows it has not consumed, or whose stored rows or
-                // recorded projection an earlier build left apart from its definition, can only recompute it, which
-                // INCREMENTAL STRICT refuses. AUTO recomputes it in place, keeping its table, its names and the views
-                // that read it, before the statement's policy applies again (#363, #413, #419).
-                val recompute = cmd.refreshPolicy != RefreshPolicy.Full && (lostHistory(spark, live).nonEmpty ||
-                  RecordedProjection.rederived(spark, cmd.name, live).nonEmpty ||
-                  ExactTextCdf.storedRowsChanged(spark, live))
-                // So is a key it declares that the rows the view will hold repeat: the definition's when it is
-                // recomputed or recovered, or when its new policy rebuilds it, as a switch to or from FULL does.
-                MvColumnContract.requireDeclarable(
-                  spark,
-                  live,
-                  cmd.properties,
-                  recompute || unacknowledged(spark, live) || RefreshPolicyTransition.rebuilds(live, cmd.refreshPolicy)
-                )
-                if (recompute) {
-                  AlterMaterializedViewSetRefreshPolicyCommand(cmd.name, RefreshPolicy.Auto).run(spark)
-                  RefreshMaterializedViewCommand(cmd.name).run(spark)
+                val target = DeltaInputPlan.mvKey(spark, cmd.name)
+                DeltaInputPlan.withApproval(spark, cmd.statementHash, target) { approval =>
+                  // With requireScope, the unchanged definition's scope is this statement's to approve (#429).
+                  DeltaInputPlan.validate(
+                    spark,
+                    approval,
+                    if (!DeltaInputPlan.required(spark)) None
+                    else
+                      DeltaInputPlan.plain(
+                        spark,
+                        cmd.name,
+                        cmd.originalQueryText,
+                        spark.sql(cmd.originalQueryText).queryExecution.analyzed,
+                        cmd.refreshPolicy,
+                        Some(live.properties)
+                      )
+                  )
+                  DeltaInputPlan.within(target) {
+                    // Each refresh of a view whose sources lost change rows it has not consumed, or whose stored rows
+                    // or recorded projection an earlier build left apart from its definition, can only recompute it,
+                    // which INCREMENTAL STRICT refuses. AUTO recomputes it in place, keeping its table, its names and
+                    // the views that read it, before the statement's policy applies again (#363, #413, #419).
+                    val recompute = cmd.refreshPolicy != RefreshPolicy.Full && (lostHistory(spark, live).nonEmpty ||
+                      RecordedProjection.rederived(spark, cmd.name, live).nonEmpty ||
+                      ExactTextCdf.storedRowsChanged(spark, live))
+                    // So is a key it declares that the rows the view will hold repeat: the definition's when it is
+                    // recomputed or recovered, or when its new policy rebuilds it, as a switch to or from FULL does.
+                    MvColumnContract.requireDeclarable(
+                      spark,
+                      live,
+                      cmd.properties,
+                      recompute || unacknowledged(spark, live) || RefreshPolicyTransition.rebuilds(
+                        live,
+                        cmd.refreshPolicy
+                      )
+                    )
+                    if (recompute) {
+                      AlterMaterializedViewSetRefreshPolicyCommand(cmd.name, RefreshPolicy.Auto).run(spark)
+                      RefreshMaterializedViewCommand(cmd.name).run(spark)
+                    }
+                    AlterMaterializedViewSetRefreshPolicyCommand(cmd.name, cmd.refreshPolicy).run(spark)
+                    // A refresh that stopped after writing leaves the view stale until a refresh recovers it (#348).
+                    if (MvCatalog.lookupForRelation(spark, cmd.name).exists(unacknowledged(spark, _)))
+                      RefreshMaterializedViewCommand(cmd.name).run(spark)
+                    // Declaring a unique key checks the rows the view holds rather than rebuilding it.
+                    MvCatalog
+                      .lookupForRelation(spark, cmd.name)
+                      .foreach(MvColumnContract.redeclare(spark, _, cmd.properties))
+                  }
                 }
-                AlterMaterializedViewSetRefreshPolicyCommand(cmd.name, cmd.refreshPolicy).run(spark)
-                // A refresh that stopped after writing leaves the view stale until a refresh recovers it (#348).
-                if (MvCatalog.lookupForRelation(spark, cmd.name).exists(unacknowledged(spark, _)))
-                  RefreshMaterializedViewCommand(cmd.name).run(spark)
-                // Declaring a unique key checks the rows the view holds rather than rebuilding it.
-                MvCatalog
-                  .lookupForRelation(spark, cmd.name)
-                  .foreach(MvColumnContract.redeclare(spark, _, cmd.properties))
                 None
               }
             case Some(live) =>
@@ -176,9 +199,10 @@ private[spark] object MaterializedViewReplacement extends Logging {
   /** Declares the unique key that a CREATE IF NOT EXISTS states on the view it names, when the view exists with the
     * same definition, under the locks of a same-definition CREATE OR REPLACE: the view's rows must hold the key, and
     * the view is not rebuilt (see [[MvColumnContract.redeclare]]). A statement that states the view's own key or
-    * another definition leaves the view as it is, as IF NOT EXISTS does.
+    * another definition leaves the view as it is, as IF NOT EXISTS does. With `approval`, or under
+    * `spark.openivm.retention.requireScope`, the statement's scope is validated before it touches the view (#429).
     */
-  def declare(spark: SparkSession, cmd: CreateMaterializedViewCommand): Unit = {
+  def declare(spark: SparkSession, cmd: CreateMaterializedViewCommand, approval: Option[String]): Unit = {
     // An older engine stored a key without checking it, so restating that key checks it too.
     def stated(meta: MvMetadata): Boolean = {
       val key = cmd.properties.get(MvColumnContract.UniqueKeyProperty)
@@ -202,16 +226,22 @@ private[spark] object MaterializedViewReplacement extends Logging {
             ) true
             else {
               MvColumnContract.requireKeyKept(spark, live, cmd.properties)
-              val recovering = unacknowledged(spark, live)
-              MvColumnContract.requireDeclarable(spark, live, cmd.properties, recovering)
-              // A refresh that stopped after writing leaves the view stale until a refresh recovers it (#348).
-              if (recovering) RefreshMaterializedViewCommand(cmd.name).run(spark)
-              MvCatalog.lookupForRelation(spark, cmd.name).foreach(MvColumnContract.redeclare(spark, _, cmd.properties))
+              if (approval.nonEmpty || DeltaInputPlan.required(spark))
+                DeltaInputPlan.validate(spark, approval, DeltaInputPlan.inspect(spark, cmd))
+              DeltaInputPlan.within(DeltaInputPlan.mvKey(spark, cmd.name)) {
+                val recovering = unacknowledged(spark, live)
+                MvColumnContract.requireDeclarable(spark, live, cmd.properties, recovering)
+                // A refresh that stopped after writing leaves the view stale until a refresh recovers it (#348).
+                if (recovering) RefreshMaterializedViewCommand(cmd.name).run(spark)
+                MvCatalog
+                  .lookupForRelation(spark, cmd.name)
+                  .foreach(MvColumnContract.redeclare(spark, _, cmd.properties))
+              }
               false
             }
         }
       }
-      if (changed) declare(spark, cmd)
+      if (changed) declare(spark, cmd, approval)
     }
   }
 
