@@ -138,23 +138,45 @@ case class ExplainCreateMaterializedViewCommand(
         classification.refreshType,
         ChangePropagationFactory.forSession(spark)
       )
-      // As CREATE does, the trace follows the plan a refresh runs, which carries those keys.
-      val refreshed = carried.fold(result.analyzed)(_.plan)
+      // As CREATE does, the trace follows the plan a refresh runs: the load a backed view stores, which carries any
+      // hidden keys, and otherwise the definition. A view is backed when that load outputs other columns than the
+      // definition, or its public names differ from the ones its program writes.
+      def refreshed = {
+        val publicOutputs = PublicOutputNames.plan(spark, queryText).fold(PublicOutputNames.Empty)(_.names)
+        val load = carried.map(_.plan).orElse(Try(spark.sql(result.physicalLoad()).queryExecution.analyzed).toOption)
+        val backed = publicOutputs.nonEmpty || load.exists { plan =>
+          plan.output.size != result.analyzed.output.size ||
+          plan.output.zip(result.analyzed.output).exists { case (physical, logical) =>
+            !physical.name.equalsIgnoreCase(logical.name) || physical.dataType != logical.dataType
+          }
+        } || (result.analyzed.output.exists { column =>
+          val public = publicOutputs.publicName(column.name)
+          public != public.toLowerCase(java.util.Locale.ROOT)
+        } && !MvCommandHelper.catalogPreservesColumnCase(spark, name))
+        load.filter(_ => backed).getOrElse(result.analyzed)
+      }
+      val propagation = ChangePropagationFactory.forSession(spark)
+      val ordinaryCut = !result.clocked && sourceOptions.isEmpty
       val untracedWindows =
-        if (unscopedWindows.nonEmpty) Nil
+        if (
+          unscopedWindows.nonEmpty ||
+          !Incrementalization.scopedWindowRefresh(refreshPolicy, classification.refreshType, propagation, ordinaryCut)
+        ) Nil
         else
           Incrementalization.untracedWindow(
             spark,
             refreshed,
             refreshPolicy,
             classification.refreshType,
-            ChangePropagationFactory.forSession(spark),
-            ordinaryCut = !result.clocked && sourceOptions.isEmpty,
+            propagation,
+            ordinaryCut,
             name,
             result.rewrittenStatements,
             result.sourceTables,
             result.sourceSchemas,
-            WindowPartitionKeys.ordinalPrefix(spark, refreshed, tieMemo).getOrElse(Nil)
+            // As CREATE records it, the ordinal's unique prefix comes from the plan it numbers: the carried load, or
+            // else the definition.
+            WindowPartitionKeys.ordinalPrefix(spark, carried.fold(result.analyzed)(_.plan), tieMemo).getOrElse(Nil)
           )
       val listed =
         Incrementalization.inputs(result.analyzed) ++ refused ++ recompute ++ unscopedWindows ++ untracedWindows
