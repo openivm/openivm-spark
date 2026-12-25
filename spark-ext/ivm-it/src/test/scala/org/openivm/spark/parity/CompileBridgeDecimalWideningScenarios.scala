@@ -127,6 +127,23 @@ abstract class CompileBridgeDecimalWideningScenarios(name: String) extends Compi
     }
   }
 
+  it("compares a DECIMAL with an integer constant Spark's type nulls, as Spark does") {
+    modes { mode =>
+      val prefix = s"cdw_n$mode"
+      val src    = s"${prefix}_src"
+      val rounds = source(prefix)
+      check(
+        prefix,
+        Seq(
+          ("v1", s"SELECT id, w FROM $src WHERE w < 123456789", "SIMPLE_PROJECTION"),
+          ("v2", s"SELECT id, v FROM $src WHERE v >= 1 OR v IS NULL", "SIMPLE_PROJECTION"),
+          ("v3", s"SELECT id FROM $src WHERE w IN (0.5, 123456789)", "SIMPLE_PROJECTION")
+        ),
+        rounds
+      )
+    }
+  }
+
   it("compares a DECIMAL with a string as Spark does") {
     modes { mode =>
       val prefix = s"cdw_s$mode"
