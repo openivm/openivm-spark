@@ -309,10 +309,14 @@ class CdfCreateBaselineSpec extends IvmParitySpecBase("cdf-create-baseline-race"
         sql(s"DROP TABLE $source").collect()
         sql(s"CREATE TABLE $source (k INT) USING DELTA").collect()
       } finally release.countDown()
-      val error = intercept[IllegalArgumentException] { Await.result(create, 300.seconds) }
+      val error = intercept[IllegalStateException] { Await.result(create, 300.seconds) }
       assert(error.getMessage.contains("does not match its saved physical snapshot"))
+      assert(error.getMessage.contains("reason=stale_create_load"))
     }
     assert(!spark.catalog.tableExists("default.cdf_create_recover_rebind_mv"))
     assert(io.delta.tables.DeltaTable.isDeltaTable(spark, location))
+    sql(s"INSERT INTO $source VALUES (3)").collect()
+    sql(s"CREATE MATERIALIZED VIEW default.cdf_create_recover_rebind_mv AS $query").collect()
+    assertMvCorrect("default.cdf_create_recover_rebind_mv", query)
   }
 }
