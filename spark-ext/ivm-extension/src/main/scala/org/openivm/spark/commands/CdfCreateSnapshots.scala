@@ -45,7 +45,7 @@ private[spark] object CdfCreateSnapshots {
   /** Whether a relation in `plan`, or in a subquery of it, names `source` or reads its Delta table. A definition can
     * name a table only in a common table expression it never uses, which leaves no relation for it in the plan.
     */
-  private def reads(plan: LogicalPlan, source: Source): Boolean = {
+  private[commands] def reads(plan: LogicalPlan, source: Source): Boolean = {
     def named(identifier: TableIdentifier): Boolean =
       identifier.database.fold(identifier.table)(db => s"$db.${identifier.table}").equalsIgnoreCase(source.name)
     plan
