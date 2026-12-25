@@ -1541,17 +1541,20 @@ object MvCatalog {
     }.getOrElse(false)
 
   private[spark] def legacyMatches(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Option[Boolean] = {
-    val target       = tableSql(name)
-    val backingId    = TableIdentifier(s"${name.table}__ivm_data", name.database, name.catalog)
-    val backing      = tableSql(backingId)
-    val publicExists = relationExists(spark, target)
+    val target    = tableSql(name)
+    val backingId = TableIdentifier(s"${name.table}__ivm_data", name.database, name.catalog)
+    val backing   = tableSql(backingId)
+    // A relation that analyzes exists, and its plan names the Delta log. Any other answer is found as before.
+    val analyzed     = Try(spark.table(target).queryExecution.analyzed).toOption
+    val publicExists = analyzed.isDefined || relationExists(spark, target)
     if (!publicExists && !(meta.usesBackingDataTable && relationExists(spark, backing))) return None
     // A stopped DROP's registration has nothing to analyze, but it still names this view's location.
     val relation = if (meta.usesBackingDataTable) backingId else name
     if (registeredOverDeletedStorage(spark, relation, meta)) return Some(true)
     val log =
       try
-        if (publicExists) DeltaTableVersion.analyzedDeltaLogOption(spark, target)
+        if (publicExists)
+          analyzed.fold(DeltaTableVersion.analyzedDeltaLogOption(spark, target))(DeltaTableVersion.deltaLogFromPlan)
         else DeltaTableVersion.registeredDeltaLogOption(spark, backing)
       catch {
         // So does one whose DROP stopped partway through deleting the storage and left no Delta table there.
@@ -1588,7 +1591,9 @@ object MvCatalog {
     * A refresh looks up each upstream view several times while it holds that view's refresh lock: to verify its
     * identity, to check its publication and to bind it to a source. A row stored under a bare name passes
     * [[legacyMatches]] on each of them, which costs a session-catalog lookup and an analysis of the relation, and
-    * every metastore read they make is serialized through Spark's Hive client across all concurrent refreshes.
+    * every metastore read they make is serialized through Spark's Hive client across all concurrent refreshes. A
+    * CREATE that is not a replacement does the same for each upstream it reads: to admit it and to record it as a
+    * dependency.
     *
     * The caller holds the refresh locks of the views `body` looks up, so no CREATE, DROP or replacement registers
     * another table under their names before `body` returns. Only a match is remembered, for the relation, location

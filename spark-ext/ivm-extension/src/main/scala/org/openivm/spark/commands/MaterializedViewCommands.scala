@@ -4678,27 +4678,33 @@ case class CreateMaterializedViewCommand(
                       )
                     }
                 // Held from before the first reverse-index write until publication or rollback cleans up.
+                // The locks cover the upstream views this CREATE looks up by name. A replacement registers
+                // another table under its own name, so it verifies every lookup.
+                def underLocks[A](body: => A): A =
+                  if (replacing.isEmpty) MvCatalog.verifyingLegacyRegistrationsOnce(body) else body
                 MvCatalog.withLifecycle(isolated, create.name) {
-                  create.runCreate(
-                    isolated,
-                    profile,
-                    sqlLog,
-                    createUpstreamReadKeys.toSet,
-                    createSourceKeys.toSet,
-                    managedParents,
-                    replacedDataPath,
-                    archived,
-                    approval,
-                    classification => createInsightClassification = Some(classification),
-                    attempted => {
-                      // A failure after metadata publication starts must leave a binding its retry can verify.
-                      if (attempted && publication.binding.isEmpty)
-                        publication.binding = Some(
-                          publication.previousFailure.flatten.getOrElse(OpenIvmStateSync.publicationBinding(spark))
-                        )
-                      publication.metadataPublicationAttempted = attempted
-                    }
-                  )
+                  underLocks {
+                    create.runCreate(
+                      isolated,
+                      profile,
+                      sqlLog,
+                      createUpstreamReadKeys.toSet,
+                      createSourceKeys.toSet,
+                      managedParents,
+                      replacedDataPath,
+                      archived,
+                      approval,
+                      classification => createInsightClassification = Some(classification),
+                      attempted => {
+                        // A failure after metadata publication starts must leave a binding its retry can verify.
+                        if (attempted && publication.binding.isEmpty)
+                          publication.binding = Some(
+                            publication.previousFailure.flatten.getOrElse(OpenIvmStateSync.publicationBinding(spark))
+                          )
+                        publication.metadataPublicationAttempted = attempted
+                      }
+                    )
+                  }
                 }
               }
             } finally OpenIvmMetrics.CreateInflight.decrementAndGet()
