@@ -445,9 +445,10 @@ private[commands] object ClockWindow extends PredicateHelper {
   private val MaxDisjunctions = 8
 
   /** Clock values that one-row projections define and joins bring in, by attribute. A UNION reuses the attribute IDs
-    * of its first branch for values of every branch, so its outputs are never constant.
+    * of its first branch for values of every branch, so its outputs are never constant. Without `nullExtended`, neither
+    * is a value from a side an outer join extends with nulls, nor anything projected from it above that join.
     */
-  private def clockConstants(plan: LogicalPlan): Map[ExprId, Expression] = {
+  private def clockConstants(plan: LogicalPlan, nullExtended: Boolean = true): Map[ExprId, Expression] = {
     val known = mutable.Map.empty[ExprId, Expression]
     def bind(e: Expression): Expression = e.transform {
       case a: Attribute if known.contains(a.exprId) => known(a.exprId)
@@ -467,12 +468,21 @@ private[commands] object ClockWindow extends PredicateHelper {
                 known(a.exprId) = value
             case _ => ()
           }
-        case _: Union | _: Expand => node.output.foreach(a => known.remove(a.exprId))
-        case _                    => ()
+        case _: Union | _: Expand     => node.output.foreach(a => known.remove(a.exprId))
+        case j: Join if !nullExtended => padded(j).foreach(a => known.remove(a.exprId))
+        case _                        => ()
       }
     }
     visit(plan)
     known.toMap
+  }
+
+  /** The outputs of `join` that it extends with nulls for rows without a match. */
+  private def padded(join: Join): Seq[Attribute] = join.joinType match {
+    case LeftOuter  => join.right.output
+    case RightOuter => join.left.output
+    case FullOuter  => join.left.output ++ join.right.output
+    case _          => Nil
   }
 
   private final class Proof(
@@ -1079,26 +1089,14 @@ private[commands] object ClockWindow extends PredicateHelper {
   /** The output columns of `plan` that hold one clock value in every row, with that value. Each is defined by a
     * projection of the clock and constants alone, such as a one-row CTE of instants, and reaches the output through
     * projections, filters, inner joins, GROUP BY keys and windows, never from a side that an outer join extends with
-    * nulls. A UNION or a grouping set makes such a value one of several, so its output is no such column
-    * ([[clockConstants]]).
+    * nulls, whether a projection above that join passes it on, renames it or derives another value from it. A UNION or
+    * a grouping set makes such a value one of several, so its output is no such column ([[clockConstants]]).
     */
   private[commands] def uniformClockColumns(plan: LogicalPlan): Seq[(Attribute, Expression)] = {
-    val constants = clockConstants(plan)
-    val padded = plan
-      .collectWithSubqueries { case j: Join =>
-        j.joinType match {
-          case LeftOuter  => j.right.output
-          case RightOuter => j.left.output
-          case FullOuter  => j.left.output ++ j.right.output
-          case _          => Nil
-        }
-      }
-      .flatten
-      .map(_.exprId)
-      .toSet
+    val constants = clockConstants(plan, nullExtended = false)
     plan.output.collect {
       case a
-          if !padded(a.exprId) && exactlyComparable(a.dataType) && constants
+          if exactlyComparable(a.dataType) && constants
             .get(a.exprId)
             .exists(_.exists(e => clock(e) || MvDeterminism.isTimeDependent(e))) =>
         a -> constants(a.exprId)
