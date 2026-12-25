@@ -1976,6 +1976,32 @@ every input is bounded:
   holds only that window's rows. It is read whole without the size limit and
   listed under `windowed_views`. Its window is not applied to the reading view,
   because it holds the window of its own last refresh.
+- **As maintained state**: in CDF and `WITH (...)` views, a read of a lookup, a
+  probe or a windowed view that only feeds an aggregate is kept as state next to
+  the view instead. Each such read is a `MIN`, `MAX`, `COUNT` or integral `SUM`,
+  with or without `GROUP BY`, of projections and filters of the input that do not
+  read the clock, such as
+  `SELECT MAX(CAST(event_ts AS DATE)) FROM usage WHERE event_ts IS NOT NULL`. An
+  input is maintained when every read of it whole is such a read; its other
+  probes stay probes. No size limit applies, and `EXPLAIN CREATE` and refresh
+  evidence list the input under `maintained` with its grouping keys. Each refresh
+  brings the state to the input version it pins by applying the input's accepted
+  changes since the state's version, read as the view reads them, and the
+  recompute reads the state instead of the input. Refresh evidence records under
+  `maintained_reads` whether the state was `reused`, `updated` or `rebuilt`
+  from the input, with the reason: `no_state` (the first refresh after
+  `CREATE`), `input_replaced` (a whole-table replacement), `history_unavailable`
+  (the changes since the state's version are gone), `extremum_deleted` (a
+  delete removed a group's minimum or maximum and no inserted row restores it)
+  or `input_columns_changed`. The state at an input version is a function of
+  that version and of the view's definition and own table, so a refresh that
+  stops after writing it leaves nothing to repair, and a view created again
+  under the same name never reuses an earlier view's state. It is kept as
+  immutable Delta tables under the work root (`_ivm/whole_reads`); a refresh
+  keeps the newest two per aggregate, data-preserving maintenance such as
+  `OPTIMIZE` keeps them valid, and `DROP` removes them. Intercept-mode views
+  read such inputs whole. Set `spark.openivm.clockWindow.maintainedReads.enabled`
+  to `false` to read them whole in every mode.
 
 Each `CREATE` and `REFRESH` evaluates the view at one instant: every clock call
 binds to it in the session time zone `CREATE` recorded, and refresh evidence
@@ -1989,9 +2015,9 @@ log-mode (`WITH (...)`) views, a refresh without input changes whose clock
 expressions all keep their values (such as `DATE_TRUNC('HOUR', now())` within one
 hour) writes nothing. `EXPLAIN CREATE MATERIALIZED VIEW` keeps its default-policy
 verdict and reports under `clock_window` how `INCREMENTAL` and
-`INCREMENTAL STRICT` maintain the view: the strategy, each bound and each lookup,
-with a warning for an oversized lookup. A view that fails the rule keeps its
-refusal, which now names the first unbounded input.
+`INCREMENTAL STRICT` maintain the view: the strategy, each bound, each lookup and
+each maintained input, with a warning for an oversized lookup. A view that fails
+the rule keeps its refusal, which now names the first unbounded input.
 
 A `skipChangeCommits` input keeps no copy of its rows. `CREATE` and each refresh
 read its snapshot at the captured version through the view's windows, so both

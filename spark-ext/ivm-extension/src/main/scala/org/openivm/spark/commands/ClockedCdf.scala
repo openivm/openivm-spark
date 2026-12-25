@@ -84,7 +84,9 @@ private[commands] object ClockedCdf {
       checkOutput: Boolean = false,
       originalTables: Set[String] = Set.empty,
       reconcileOwners: Boolean = false,
-      agedPrior: Option[AgedCdf] = None
+      agedPrior: Option[AgedCdf] = None,
+      // How the refresh replays each input whose whole read a clock-window view keeps as state, by name.
+      policies: Map[String, MaintainedReads.Policy] = Map.empty
   ) {
     lazy val before: CdfCreateSnapshots.Captured = pinned.before(batches)
 
@@ -362,7 +364,8 @@ private[commands] object ClockedCdf {
         collected: Map[String, Snapshot] = Map.empty,
         checkOutput: => Boolean = false,
         aged: AgedCdf.Feeds = Map.empty,
-        staging: Option[AgedCdf] = None
+        staging: Option[AgedCdf] = None,
+        profile: RefreshProfile = RefreshProfile.NoOp
     ): Option[Result] = {
       val last   = previous(meta.properties)
       val pinned = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, plan.frozen, locked, collected)
@@ -492,8 +495,33 @@ private[commands] object ClockedCdf {
           appends.nonEmpty || insertOnly,
           slice => writeSlice(current, slice),
           keyPredicate,
+          profile = profile,
           checkOutput = checkOutput,
-          agedPrior = staging.filter(_ => aged.nonEmpty && plan.beforeImagePlans.nonEmpty)
+          agedPrior = staging.filter(_ => aged.nonEmpty && plan.beforeImagePlans.nonEmpty),
+          policies = plan match {
+            case window: ClockWindow.Recompute =>
+              lazy val targets = DeltaSourcePolicy.managedTargets(spark)
+              window.admission.maintained
+                .map(_.input)
+                .distinct
+                .flatMap { name =>
+                  inputs.get(name).map { s =>
+                    name -> new MaintainedReads.Policy(
+                      "cdf",
+                      skip = false,
+                      read = read.get(name),
+                      isManaged = () =>
+                        DeltaSourcePolicy.isManaged(
+                          StatementSnapshots.latest(pinned.verifiedLog(spark, s)).metadata,
+                          s.tableId,
+                          targets
+                        )
+                    )
+                  }
+                }
+                .toMap
+            case _ => Map.empty[String, MaintainedReads.Policy]
+          }
         ),
         head
       ).map {
