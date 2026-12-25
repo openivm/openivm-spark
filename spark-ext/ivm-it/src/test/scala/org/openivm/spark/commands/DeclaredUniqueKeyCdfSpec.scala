@@ -370,4 +370,80 @@ class DeclaredUniqueKeyCdfSpec extends IvmParitySpecBase("declared-unique-key") 
     create("duk_h_fact", fact)
     assertMvCorrect("duk_h_fact", fact)
   }
+
+  // Two dimensions that number rows they can't prove unique on the columns a fact joins them on, as (view, query, key).
+  private def dimensions(prefix: String): Seq[(String, String, String)] = {
+    sql(s"CREATE TABLE ${prefix}_raw (rid INT, aid INT, grp STRING, step STRING, code STRING) USING DELTA")
+    sql(s"CREATE TABLE ${prefix}_step_raw (grp STRING, step STRING) USING DELTA")
+    sql(s"CREATE TABLE ${prefix}_code_raw (code STRING) USING DELTA")
+    sql(s"INSERT INTO ${prefix}_raw VALUES (1, 1, 'g', 's1', 'e1'), (1, 2, 'g', 's2', NULL), (2, 1, 'h', 's1', 'e2')")
+    sql(s"INSERT INTO ${prefix}_step_raw VALUES ('g', 's1'), ('g', 's2'), ('h', 's1')")
+    sql(s"INSERT INTO ${prefix}_code_raw VALUES ('e1'), ('e2')")
+    val dims = Seq(
+      (
+        s"${prefix}_steps",
+        "SELECT CAST(ROW_NUMBER() OVER (ORDER BY grp, step, STRUCT(*)) AS INT) AS step_key, grp, step " +
+          s"FROM ${prefix}_step_raw",
+        """["grp","step"]"""
+      ),
+      (
+        s"${prefix}_codes",
+        s"SELECT CAST(ROW_NUMBER() OVER (ORDER BY code, STRUCT(*)) AS INT) AS code_key, code FROM ${prefix}_code_raw",
+        """["code"]"""
+      )
+    )
+    dims.foreach { case (view, query, _) => create(view, query) }
+    dims
+  }
+
+  // A fact numbered over its rows, whose dimensions' surrogate keys reach its output only through COALESCE.
+  private def coalescedFact(prefix: String, facts: String): String =
+    s"""SELECT CAST(ROW_NUMBER() OVER (ORDER BY f.rid, f.aid) AS INT) AS fact_key, f.rid, f.aid,
+       |  COALESCE(s.step_key, -1) AS step_key, COALESCE(c.code_key, -1) AS code_key
+       |FROM $facts f
+       |LEFT JOIN ${prefix}_steps s ON f.grp = s.grp AND f.step = s.step
+       |LEFT JOIN ${prefix}_codes c ON f.code = c.code""".stripMargin
+
+  it("names the joined views and keys to declare when a window's tied columns reach the output through COALESCE") {
+    val dims = dimensions("duk_i")
+    create(
+      "duk_i_facts",
+      "SELECT rid, aid, MAX(grp) AS grp, MAX(step) AS step, MAX(code) AS code FROM duk_i_raw " +
+        "GROUP BY rid, aid"
+    )
+    val fact    = coalescedFact("duk_i", "duk_i_facts")
+    val advice  = dims.map { case (view, _, key) => s"'openivm.contract.uniqueKey'='$key' on `default`.`$view`" }
+    val refused = intercept[AnalysisException](create("duk_i_fact", fact)).getMessage
+    refused should include("NONDETERMINISTIC_WINDOW_ORDER: row_number() OVER (ORDER BY rid, aid)")
+    refused should include("reach the output only through an expression")
+    refused should not include "to its ORDER BY"
+    val explained =
+      sql(s"EXPLAIN CREATE MATERIALIZED VIEW duk_i_fact REFRESH POLICY INCREMENTAL STRICT AS $fact")
+        .head()
+        .getAs[String]("plan")
+    advice.foreach { declaration =>
+      refused should include(declaration)
+      explained should include(declaration)
+    }
+    dims.foreach { case (view, query, key) => create(s"IF NOT EXISTS $view", query, Some(key)) }
+    create("duk_i_fact", fact)
+    assertMvCorrect("duk_i_fact", fact)
+    maintains(
+      Seq("duk_i_fact" -> fact),
+      Seq(
+        "INSERT INTO duk_i_raw VALUES (3, 1, 'h', 's2', 'e1')",
+        "INSERT INTO duk_i_step_raw VALUES ('h', 's2')",
+        "DELETE FROM duk_i_raw WHERE rid = 1 AND aid = 2"
+      ),
+      upstream = Seq("duk_i_facts", "duk_i_steps", "duk_i_codes")
+    )
+  }
+
+  it("keeps the append advice when keys on the joined views would still leave the order tied") {
+    dimensions("duk_j")
+    val refused = intercept[AnalysisException](create("duk_j_fact", coalescedFact("duk_j", "duk_j_raw"))).getMessage
+    refused should include("NONDETERMINISTIC_WINDOW_ORDER: row_number() OVER (ORDER BY rid, aid)")
+    refused should include("to its ORDER BY: ORDER BY rid, aid, ")
+    refused should not include "openivm.contract.uniqueKey"
+  }
 }
