@@ -780,12 +780,14 @@ fields), it has these:
 A definition that doesn't compile reports `OPERATOR_NOT_INCREMENTALIZABLE`
 with reason `compile_failed` instead of failing the statement.
 
-`EXPLAIN` writes no data, IVM state or catalog object. In a throwaway session,
-set `spark.openivm.explain.standIns=true` so that a later `EXPLAIN` can read a
-view that was only explained. `EXPLAIN` then registers an empty Delta table
-with the view's schema under the view's name. It never replaces a table that
-already has that name; a later `EXPLAIN` reads that table instead. A CREATE of
-the view replaces its stand-in.
+`EXPLAIN` writes no data, IVM state or catalog object. Set
+`spark.openivm.explain.standIns=true` so that a later `EXPLAIN` can read a
+view that was only explained. `EXPLAIN` then registers a stand-in with the
+view's schema: an empty Delta table at a scratch path of the driver, outside
+every database. Only a later dry run reads the view's name as that stand-in,
+and only while the catalog has nothing by that name, so it never replaces or
+shadows a table that already has the name. A CREATE of the view forgets its
+stand-in.
 
 ### Checking definitions offline
 

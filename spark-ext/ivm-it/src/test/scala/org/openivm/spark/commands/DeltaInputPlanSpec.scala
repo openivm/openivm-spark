@@ -301,7 +301,7 @@ class DeltaInputPlanSpec extends IvmParitySpecBase("delta-scope") with CdfMode {
     }
   }
 
-  it("refuses a stale subscription approval before restoring a replacement's unpublished refresh") {
+  it("refuses a stale subscription approval before recovering a replacement's unpublished refresh") {
     val src     = "dip_replaced_source"
     val view    = "dip_replaced_view"
     val refresh = s"REFRESH MATERIALIZED VIEW $view"
@@ -330,8 +330,10 @@ class DeltaInputPlanSpec extends IvmParitySpecBase("delta-scope") with CdfMode {
     mvDataVersion(view) shouldBe written
     meta shouldBe before
     assertMvCorrect(view, body)
+    // That refresh marked its final commit, so the next one publishes it instead of restoring (#389).
     refreshMv(view)
-    mvDataVersion(view) should be > written
+    mvDataVersion(view) shouldBe written
+    meta.lastVersion shouldBe written
     assertMvCorrect(view, body)
   }
 

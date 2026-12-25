@@ -20,7 +20,11 @@ example `abfss://<workspace>@onelake.dfs.fabric.microsoft.com/<lakehouse>`.
 OpenIVM reads that location from the database a view or streaming table names,
 or from the current database when the name has none. A Fabric session catalog
 refuses to look a schema up by the schema's own name, although SQL resolves it,
-so OpenIVM then reads the location `DESCRIBE SCHEMA` reports.
+so OpenIVM then reads the location `DESCRIBE SCHEMA` reports. It refuses a table
+or view looked up by that name the same way (#430). A view's catalog row, and
+the dependency key of every view that reads it, keep the schema's own name, such
+as `dbo`, so OpenIVM then reads those relations under the database SQL resolves
+the name to.
 
 ## What OpenIVM derives
 

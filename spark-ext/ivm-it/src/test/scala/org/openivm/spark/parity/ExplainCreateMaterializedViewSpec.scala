@@ -127,17 +127,6 @@ class ExplainCreateMaterializedViewSpec extends IvmParitySpecBase("explain-creat
       }
     }
 
-    it("leaves a table that already has the view's name as it is") {
-      sql("CREATE TABLE expl_live_src (k INT, v INT) USING DELTA")
-      sql("INSERT INTO expl_live_src VALUES (1, 10)")
-      sql("CREATE TABLE expl_live (k INT, s BIGINT) USING DELTA")
-      sql("INSERT INTO expl_live VALUES (7, 70)")
-      standIns(
-        explain("EXPLAIN CREATE MATERIALIZED VIEW expl_live AS SELECT k, SUM(v) AS s FROM expl_live_src GROUP BY k")
-      )
-      spark.table("expl_live").collect().map(r => (r.getInt(0), r.getLong(1))) shouldBe Array((7, 70L))
-    }
-
     it("exposes the explain JSON and the Databricks-format plan text") {
       sql("CREATE TABLE expl_schema_src (id INT) USING DELTA")
       val df = spark.sql("EXPLAIN CREATE MATERIALIZED VIEW expl_mv_schema AS SELECT id FROM expl_schema_src")

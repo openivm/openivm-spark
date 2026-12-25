@@ -180,6 +180,8 @@ class ShowMaterializedViewRefreshSqlSpec extends IvmParitySpecBase("show-refresh
       val verdict   = spark.read.json(spark.createDataset(Seq(explained))(Encoders.STRING)).head()
       verdict.getAs[String]("refresh_type_name") shouldBe RefreshTypeCode.FullRefreshName
       verdict.getAs[String]("reason") shouldBe "no_real_delta"
+      // A dry run creates no table; the program writes the view's own.
+      sql(s"CREATE TABLE ${name}_show (day DATE) USING DELTA")
       sql(program.stripSuffix(";"))
       assertMvCorrect(s"${name}_show", query)
 

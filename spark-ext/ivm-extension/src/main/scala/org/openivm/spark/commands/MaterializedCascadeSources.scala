@@ -11,6 +11,7 @@ import org.openivm.spark.common.{
   SourceLedgerEntry,
   StagingCatalog,
   StagingDelta,
+  SessionCatalogLookup,
   StreamingDependencyCatalog
 }
 import org.openivm.spark.compiler.SparkTimeTravelSql
@@ -83,7 +84,7 @@ private[spark] final class MaterializedCascadeSources(spark: SparkSession) {
   private def registrationPredates(parts: Seq[String], created: Long): Boolean =
     parts match {
       case Seq(db, table) if spark.catalog.currentCatalog() == "spark_catalog" =>
-        val registered = spark.sessionState.catalog.getTableMetadata(TableIdentifier(table, Some(db)))
+        val registered = SessionCatalogLookup.getTableMetadata(spark, TableIdentifier(table, Some(db)))
         registered.createTime > 0L && registered.createTime <= created
       case _ => false
     }

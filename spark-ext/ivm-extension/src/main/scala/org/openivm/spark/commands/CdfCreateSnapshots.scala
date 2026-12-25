@@ -499,29 +499,39 @@ private[spark] object CdfCreateSnapshots {
       )
     }
 
-  def verifyRecovered(spark: SparkSession, properties: Map[String, String], sourceNames: Seq[String]): Unit =
+  /** Fails with [[CreateLoadInputs.Reason]] unless each source of the recovered CREATE vector in `properties` still
+    * resolves to the Delta table and version it recorded; `remedy` tells the caller's user how to proceed.
+    */
+  def verifyRecovered(
+      spark: SparkSession,
+      properties: Map[String, String],
+      sourceNames: Seq[String],
+      remedy: String = ""
+  ): Unit =
     properties.get(Property).foreach { encoded =>
+      def stale(detail: String): Nothing =
+        throw new IllegalStateException(
+          s"$detail (reason=${CreateLoadInputs.Reason})" + (if (remedy.isEmpty) "" else s". $remedy")
+        )
       val names = decode(encoded).map { case Recorded(name, dataPath, tableId, version, tracked) =>
         val log = DeltaTableVersion.deltaLogOption(spark, name).getOrElse {
-          throw new IllegalStateException(s"Recovered CREATE source '$name' no longer resolves to a Delta table")
+          stale(s"Recovered CREATE source '$name' no longer resolves to a Delta table")
         }
         val snapshot = StatementSnapshots.latest(log)
-        require(
-          path(log.dataPath.toString) == path(dataPath) &&
+        if (
+          !(path(log.dataPath.toString) == path(dataPath) &&
             snapshot.metadata.id == tableId && version >= 0L && snapshot.version >= version &&
             (!tracked || properties
               .get(s"${MvMetadata.WatermarkKeyPrefix}$name")
-              .contains(ChangeWatermark.DeltaVersion(version).encode)),
-          s"Recovered CREATE source '$name' does not match its saved physical snapshot"
-        )
+              .contains(ChangeWatermark.DeltaVersion(version).encode)))
+        ) stale(s"Recovered CREATE source '$name' does not match its saved physical snapshot")
         name -> tracked
       }
-      require(
-        names.map(_._1).distinct.size == names.size && names.collect { case (name, true) =>
+      if (
+        names.map(_._1).distinct.size != names.size || names.collect { case (name, true) =>
           name
-        }.toSet == sourceNames.toSet,
-        "CREATE source vector changed"
-      )
+        }.toSet != sourceNames.toSet
+      ) stale("CREATE source vector changed")
     }
 
   def capture(

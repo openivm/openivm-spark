@@ -33,6 +33,7 @@ import org.openivm.spark.common.{
   PublicOutputNames,
   RefreshPolicy,
   RefreshTypeCode,
+  SessionCatalogLookup,
   SourceColumnIdentity
 }
 import org.openivm.spark.common.rocksdb.OpenIvmStateBarrier
@@ -286,7 +287,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
       .orElse(check(!readBy(spark, meta), "other materialized views or streaming tables read it"))
       .orElse(
         check(
-          spark.sessionState.catalog.getTableMetadata(registered).tableType == CatalogTableType.EXTERNAL &&
+          SessionCatalogLookup.getTableMetadata(spark, registered).tableType == CatalogTableType.EXTERNAL &&
             registrationResolvesTo(spark, registered, meta.location),
           "its catalog registration is not an external table at its data location"
         )
@@ -322,7 +323,6 @@ private[spark] object MaterializedViewReplacement extends Logging {
 
   /** Keep the published name and its backing table intact while the swap is prepared. */
   def prepare(spark: SparkSession, name: TableIdentifier, old: MvMetadata, newPaths: Seq[String]): Journal = {
-    val catalog   = spark.sessionState.catalog
     val qualified = plain(MvCatalog.qualifiedName(spark, name))
     val table     = if (old.usesBackingDataTable) dataTableId(qualified) else qualified
     val oldId = mvBackingIdentity(spark, old)
@@ -333,7 +333,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
     val view =
       if (!old.usesBackingDataTable) None
       else {
-        val desc = catalog.getTableMetadata(name)
+        val desc = SessionCatalogLookup.getTableMetadata(spark, name)
         if (desc.tableType != CatalogTableType.VIEW || desc.viewText.isEmpty)
           throw new IllegalStateException(s"${sqlIdent(name)} is not the public view of its materialized view")
         Some(SavedView(qualified, desc.viewText.get, savedProperties(desc), desc.viewCatalogAndNamespace))
@@ -373,12 +373,12 @@ private[spark] object MaterializedViewReplacement extends Logging {
     validateCatalogRegistration(spark, oldTable, oldPath, requireExists = true, expectedTableId = Some(oldId))
     val table = if (meta.usesBackingDataTable) dataTableId(before.name) else before.name
     require(view.isDefined == meta.usesBackingDataTable, "Incomplete replacement view")
-    if (table != oldTable && table != before.name && spark.sessionState.catalog.tableExists(table))
+    if (table != oldTable && table != before.name && SessionCatalogLookup.tableExists(spark, table))
       reject(before.name, s"${sqlIdent(table)} already exists")
     val after   = Journal(before.name, Nil, Seq(table -> meta.location), view, before.previous)
     val pending = meta.copy(properties = meta.properties.updated(JournalKey, encode(after)))
     before.view.foreach { saved =>
-      val current = spark.sessionState.catalog.getTableMetadata(saved.ident)
+      val current = SessionCatalogLookup.getTableMetadata(spark, saved.ident)
       require(matches(current, saved), s"Public view ${sqlIdent(saved.ident)} changed during replacement")
       spark.sql(s"DROP VIEW ${sqlIdent(saved.ident)}")
     }
@@ -608,7 +608,6 @@ private[spark] object MaterializedViewReplacement extends Logging {
 
   private def restoreJournal(spark: SparkSession, meta: MvMetadata): MvMetadata = {
     val journal   = decode(meta.properties(JournalKey))
-    val catalog   = spark.sessionState.catalog
     val fenced    = journal.previous.nonEmpty
     val committed = fenced && journal.newPaths.isEmpty
     // Before anything else, so a journal whose relation lost its table changes nothing.
@@ -626,8 +625,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
       )
     }
     val newPaths = journal.newPaths.filterNot(samePath(spark, _, meta.location))
-    def describe(id: TableIdentifier): Option[CatalogTable] =
-      if (catalog.tableExists(id)) Some(catalog.getTableMetadata(id)) else None
+    def describe(id: TableIdentifier): Option[CatalogTable] = SessionCatalogLookup.tableMetadata(spark, id)
     CommandLocalState.withDmlBypass {
       val registrations = journal.name +: journal.tables.map(_._1)
       val inspect       = if (fenced) registrations else registrations :+ dataTableId(journal.name)
@@ -653,7 +651,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
       }
       journal.tables.foreach { case (id, path) =>
         CreateCatalogPublicationAdmission.withPermit(spark) {
-          if (!catalog.tableExists(id)) spark.sql(createCatalogRegistrationSql(id, path))
+          if (!SessionCatalogLookup.tableExists(spark, id)) spark.sql(createCatalogRegistrationSql(id, path))
           if (fenced)
             validateCatalogRegistration(spark, id, path, requireExists = true, expectedTableId = expectedId)
           else if (
@@ -662,7 +660,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
             throw new IllegalStateException(s"Cannot re-register ${sqlIdent(id)} at $path")
         }
       }
-      journal.view.filterNot(saved => catalog.tableExists(saved.ident)).foreach { saved =>
+      journal.view.filterNot(saved => SessionCatalogLookup.tableExists(spark, saved.ident)).foreach { saved =>
         org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { isolated =>
           saved.namespace.lastOption.foreach(isolated.catalog.setCurrentDatabase)
           isolated.sql(saved.ddl(saved.ident))
