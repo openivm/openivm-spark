@@ -1,0 +1,194 @@
+package org.openivm.spark.commands
+
+import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
+import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.apache.spark.sql.functions.desc
+import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+import java.time.{Instant, ZoneOffset}
+import java.time.format.DateTimeFormatter
+
+/** Clock-window views whose rows all hold one clock value, such as the first hour of a window. When that value moves,
+  * no recomputed row equals a stored row, so the refresh writes the recomputed rows in one overwrite instead of
+  * comparing them with the stored rows, and the views reading it stay exact. A clock value that not every row holds
+  * keeps the comparison.
+  */
+class ClockWindowReplacedRowsCdfSpec extends IvmParitySpecBase("clock-window-replaced-cdf") with CdfMode {
+
+  private val p = "cwrc_"
+
+  override protected def extraSparkConf: Map[String, String] = Map(
+    FeatureGate.ProfileRefreshKey        -> "true",
+    FeatureGate.StateSyncAsyncEnabledKey -> "false",
+    "spark.sql.session.timeZone"         -> "UTC"
+  )
+
+  private val json      = new ObjectMapper()
+  private val hash      = "5f0c1a6e6b2b4f3d9a8e7c6b5a493827"
+  private val timestamp = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSSSSS").withZone(ZoneOffset.UTC)
+  private val T0        = Instant.parse("2026-03-10T10:30:00Z")
+
+  private def minutes(n: Long): Instant = T0.plusSeconds(n * 60L)
+
+  private def frozen(query: String, at: Instant): String =
+    query.replaceAll("(?i)current_timestamp\\(\\)", s"TIMESTAMP '${timestamp.format(at)}'")
+
+  private def create(view: String, query: String, at: Instant): Unit =
+    EvaluationClock.withFixedClock(at) {
+      sql(
+        s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+          s"REFRESH POLICY INCREMENTAL STRICT AS $query"
+      ).collect()
+    }
+
+  private def refresh(view: String, at: Instant): JsonNode = EvaluationClock.withFixedClock(at) {
+    val receipt = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
+    json.readTree(RefreshEvidence.evidence(spark, view, receipt.getString(4)))
+  }
+
+  private def latest(view: String) =
+    spark.sql(s"DESCRIBE HISTORY delta.`${mvDataLocation(view)}`").orderBy(desc("version")).head()
+
+  /** The view equals its query at `at` and VERIFY replays the refresh from its evidence. Returns how the refresh
+    * wrote its rows: `overwrite` or `merge`.
+    */
+  private def check(view: String, query: String, at: Instant): String = {
+    val before   = latest(view).getAs[Long]("version")
+    val evidence = refresh(view, at)
+    assertMvCorrect(view, frozen(query, at))
+    evidence.get("evaluation_clock").get("micros").asLong() shouldBe DateTimeUtils.instantToMicros(at)
+    val refreshId = evidence.get("refresh_id").asText()
+    val actual    = RefreshEvidence.actual(spark, view, refreshId)
+    val columns   = actual.columns.toSeq
+    val replayed  = RefreshEvidence.expected(spark, view, refreshId).select(columns.head, columns.tail: _*)
+    replayed.exceptAll(actual).count() shouldBe 0L
+    actual.exceptAll(replayed).count() shouldBe 0L
+    val commit = latest(view)
+    commit.getAs[Long]("version") should be > before
+    commit.getAs[String]("operation") match {
+      case "WRITE" =>
+        RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == refreshId).map(_.stepName) should contain(
+          "clock_window_overwrite"
+        )
+        "overwrite"
+      case "MERGE" => "merge"
+      case other   => fail(s"$view: unexpected commit $other")
+    }
+  }
+  private def tables(prefix: String): Unit = {
+    sql(s"CREATE TABLE ${prefix}events (resource_type STRING, resource_key STRING, event_time TIMESTAMP) USING DELTA")
+    sql(s"CREATE TABLE ${prefix}cutoffs (resource_type STRING, cutoff_at TIMESTAMP) USING DELTA")
+    sql(s"""INSERT INTO ${prefix}events VALUES
+           |  ('vm', 'a', TIMESTAMP '2026-03-09 08:00:00'), ('vm', 'a', TIMESTAMP '2026-03-09 08:00:00'),
+           |  ('vm', 'a', TIMESTAMP '2026-03-09 15:00:00'), ('vm', 'a', TIMESTAMP '2026-03-10 02:00:00'),
+           |  ('vm', 'b', TIMESTAMP '2026-03-09 13:00:00'), ('db', 'c', TIMESTAMP '2026-03-09 20:15:00'),
+           |  ('db', 'c', TIMESTAMP '2026-03-10 09:00:00'), ('db', 'd', TIMESTAMP '2026-03-10 10:40:00')""".stripMargin)
+    sql(s"INSERT INTO ${prefix}cutoffs VALUES ('vm', TIMESTAMP '2026-03-10 08:00:00')")
+  }
+
+  // Intervals of each resource's events in a window of whole hours, each measured from the window's first hour.
+  private def intervals(prefix: String): String =
+    s"""WITH parameters AS (
+       |  SELECT DATE_TRUNC('HOUR', current_timestamp()) - INTERVAL 23 HOURS AS window_first,
+       |         DATE_TRUNC('HOUR', current_timestamp()) AS window_last,
+       |         current_timestamp() AS cutoff_at
+       |), deduplicated AS (
+       |  SELECT resource_type, resource_key, event_time, COUNT(*) AS occurrences
+       |  FROM ${prefix}events GROUP BY resource_type, resource_key, event_time
+       |), ordered AS (
+       |  SELECT *, LEAD(event_time) OVER (PARTITION BY resource_type, resource_key ORDER BY event_time) AS next_event_time
+       |  FROM deduplicated
+       |)
+       |SELECT o.resource_type, o.resource_key, o.event_time, o.next_event_time, o.occurrences, p.window_first,
+       |       COALESCE(LEAST(h.cutoff_at, p.cutoff_at), p.cutoff_at) AS cutoff_at,
+       |       CAST(CEIL((UNIX_MICROS(o.event_time) - UNIX_MICROS(p.window_first)) / 3600000000.0) AS INT) AS start_index
+       |FROM ordered o CROSS JOIN parameters p
+       |LEFT JOIN ${prefix}cutoffs h ON o.resource_type = h.resource_type
+       |WHERE o.event_time >= p.window_first - INTERVAL 6 HOURS AND o.event_time <= p.window_last""".stripMargin
+
+  it("overwrites a view whose first hour moves, merges one whose hour stays, and keeps its consumer exact") {
+    val view     = s"${p}intervals"
+    val consumer = s"${p}ranges"
+    tables(p)
+    val query = intervals(p)
+    val consumed =
+      s"""SELECT resource_type, resource_key, 'tracked' AS range_type, start_index FROM $view
+         |WHERE next_event_time IS NOT NULL
+         |UNION ALL
+         |SELECT resource_type, resource_key, 'open' AS range_type, start_index FROM $view
+         |WHERE next_event_time IS NULL""".stripMargin
+    create(view, query, T0)
+    sql(s"CREATE MATERIALIZED VIEW $consumer REFRESH POLICY INCREMENTAL STRICT AS $consumed").collect()
+    def consumerExact(): Unit = {
+      refreshMv(consumer)
+      assertMvCorrect(consumer, consumed)
+    }
+
+    // Within the hour only the rows that read the clock directly move, so the refresh writes just those.
+    check(view, query, minutes(20)) shouldBe "merge"
+    consumerExact()
+    check(view, query, minutes(60)) shouldBe "overwrite"
+    consumerExact()
+    sql(
+      s"INSERT INTO ${p}events VALUES ('vm', 'b', TIMESTAMP '2026-03-10 11:15:00'), ('db', 'e', TIMESTAMP '2026-03-10 12:05:00')"
+    )
+    sql(s"UPDATE ${p}cutoffs SET cutoff_at = TIMESTAMP '2026-03-10 12:00:00' WHERE resource_type = 'vm'")
+    check(view, query, minutes(120)) shouldBe "overwrite"
+    consumerExact()
+    check(view, query, minutes(130)) shouldBe "merge"
+    consumerExact()
+    // A day later most events have left the window.
+    check(view, query, minutes(26 * 60)) shouldBe "overwrite"
+    consumerExact()
+  }
+
+  it("records the rows a merging refresh compared and wrote") {
+    val view = s"${p}steps"
+    tables(s"${p}s_")
+    val query = intervals(s"${p}s_")
+    create(view, query, T0)
+    val evidence  = refresh(view, minutes(25))
+    val refreshId = evidence.get("refresh_id").asText()
+    val details = RefreshProfileCatalog
+      .scanAll(spark)
+      .filter(_.refreshId == refreshId)
+      .map(r => r.stepName -> r.detail)
+      .toMap
+    details("clock_window_diff") should startWith("changed_rows=")
+    details("clock_window_merged") should fullyMatch regex "removed_rows=[0-9]+;appended_rows=[0-9]+"
+    assertMvCorrect(view, frozen(query, minutes(25)))
+  }
+
+  it("merges when the moved clock value comes from the side an outer join extends with nulls") {
+    val view = s"${p}padded"
+    tables(s"${p}n_")
+    // Events before the window's first hour plus twelve hours get no first hour, so their rows can stay unchanged.
+    val query =
+      s"""WITH parameters AS (SELECT DATE_TRUNC('HOUR', current_timestamp()) - INTERVAL 23 HOURS AS window_first)
+         |SELECT e.resource_type, e.resource_key, e.event_time, p.window_first
+         |FROM ${p}n_events e LEFT JOIN parameters p ON e.event_time >= p.window_first + INTERVAL 12 HOURS
+         |WHERE e.event_time >= current_timestamp() - INTERVAL 30 HOURS""".stripMargin
+    create(view, query, T0)
+    check(view, query, minutes(60)) shouldBe "merge"
+    check(view, query, minutes(180)) shouldBe "merge"
+  }
+
+  it("merges when a column holds one of several clock values") {
+    val view = s"${p}several"
+    tables(s"${p}u_")
+    val query =
+      s"""WITH parameters AS (
+         |  SELECT DATE_TRUNC('HOUR', current_timestamp()) - INTERVAL 23 HOURS AS window_first,
+         |         DATE_TRUNC('HOUR', current_timestamp()) AS window_last
+         |)
+         |SELECT e.resource_type, e.event_time, p.window_first AS boundary FROM ${p}u_events e CROSS JOIN parameters p
+         |WHERE e.event_time >= p.window_first AND e.resource_type = 'vm'
+         |UNION ALL
+         |SELECT e.resource_type, e.event_time, p.window_last AS boundary FROM ${p}u_events e CROSS JOIN parameters p
+         |WHERE e.event_time >= p.window_first AND e.resource_type = 'db'""".stripMargin
+    create(view, query, T0)
+    check(view, query, minutes(60)) shouldBe "merge"
+    check(view, query, minutes(150)) shouldBe "merge"
+  }
+}
