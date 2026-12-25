@@ -254,6 +254,43 @@ class ClockWindowMaintainedReadSpec extends IvmParitySpecBase("clock-window-main
     outcomes(refreshed("cwmr_latest", query, days(4))) shouldBe Map("cwmr_recent" -> "updated")
   }
 
+  it("keeps a whole read that only feeds SELECT DISTINCT as state, dropping a row with the last input row behind it") {
+    sql("CREATE TABLE cwmr_pairs_map (sub_id STRING, tenant_id STRING, seen_at TIMESTAMP) USING DELTA")
+    sql(
+      """INSERT INTO cwmr_pairs_map VALUES
+          |  ('s1', 't1', TIMESTAMP '2025-01-01 00:00:00'), ('s1', 't1', TIMESTAMP '2025-06-01 00:00:00'),
+          |  ('s2', 't2', TIMESTAMP '2025-02-01 00:00:00'), ('s3', 't2', TIMESTAMP '2025-03-01 00:00:00')""".stripMargin
+    )
+    sql("CREATE TABLE cwmr_pairs_m (d DATE, sub_id STRING, units INT) USING DELTA")
+    sql("""INSERT INTO cwmr_pairs_m VALUES
+          |  (DATE '2026-03-09', 's1', 3), (DATE '2026-03-01', 's2', 1), (DATE '2026-01-01', 's3', 1),
+          |  (DATE '2026-03-10', 's4', 2)""".stripMargin)
+    // Each subscription's tenant, and how many tenants there are, over the recent usage rows. Counting the tenants
+    // reads the mapping whole, so only its state admits the view under the one-byte lookup limit.
+    val query =
+      """WITH params AS (SELECT DATE_SUB(CURRENT_DATE(), 30) AS start_date),
+        |pairs AS (SELECT DISTINCT sub_id, tenant_id FROM cwmr_pairs_map),
+        |tenants AS (SELECT COUNT(*) AS tenants FROM (SELECT DISTINCT tenant_id FROM pairs))
+        |SELECT m.d, m.sub_id, m.units, p.tenant_id, t.tenants
+        |FROM cwmr_pairs_m m CROSS JOIN params w CROSS JOIN tenants t
+        |LEFT JOIN pairs p ON m.sub_id = p.sub_id
+        |WHERE m.d >= w.start_date""".stripMargin
+    created("cwmr_pairs_v", query)
+    val first = refreshed("cwmr_pairs_v", query, days(1))
+    maintained(first) shouldBe Set("cwmr_pairs_map")
+    first.path("clock_window").path("lookups").size() shouldBe 0
+    first.path("clock_window").path("probes").size() shouldBe 0
+    outcomes(first) shouldBe Map("cwmr_pairs_map" -> "rebuilt:no_state")
+    // One of the two rows behind s1's pair goes, so the pair stays.
+    sql("DELETE FROM cwmr_pairs_map WHERE seen_at = TIMESTAMP '2025-01-01 00:00:00'")
+    outcomes(refreshed("cwmr_pairs_v", query, days(2))) shouldBe Map("cwmr_pairs_map" -> "updated")
+    // Its last row goes, s2 moves to a new tenant, and s4 gets one.
+    sql("DELETE FROM cwmr_pairs_map WHERE sub_id = 's1'")
+    sql("UPDATE cwmr_pairs_map SET tenant_id = 't9' WHERE sub_id = 's2'")
+    sql("INSERT INTO cwmr_pairs_map VALUES ('s4', 't4', TIMESTAMP '2026-03-11 00:00:00')")
+    outcomes(refreshed("cwmr_pairs_v", query, days(3))) shouldBe Map("cwmr_pairs_map" -> "updated")
+  }
+
   it("reads an aggregated input whole, as a lookup, when maintained reads are off") {
     val (view, query) = coverageOf("cwmr_off")
     spark.conf.set(gate, "false")

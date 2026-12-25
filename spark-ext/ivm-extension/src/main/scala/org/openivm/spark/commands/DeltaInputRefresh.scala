@@ -1012,6 +1012,7 @@ private[commands] object DeltaInputRefresh {
     val current = meta.copy(lastVersion = base)
     val clock   = program.state(ClockedCdf.Property)
     def fullRecompute(cut: DeltaInputs.Cut): ClockedCdf.Update = {
+      ClockWindow.requireProbesWithinLimit(meta.name, program.plan)
       val rows = cut.pinned.initialRows(spark, program.plan.frozen)
       ClockedCdf.Update(
         Reset,

@@ -2,7 +2,9 @@ package org.openivm.spark.commands
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshTypeCode}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -193,6 +195,46 @@ class ClockWindowProbeSpec extends IvmParitySpecBase("clock-window-probe") with 
     ) shouldBe ((Set("cwp_events"), Set("cwp_kept"), Map.empty[String, Seq[String]]))
   }
 
+  it("probes a dimension keyed to a side a clock window bounds, though that side reads another input whole") {
+    accounts("cwp_tier_dim")
+    sql("CREATE TABLE cwp_tier_usage (k INT, account_id BIGINT, units INT, t TIMESTAMP) USING DELTA")
+    sql(
+      """INSERT INTO cwp_tier_usage VALUES
+          |  (1, 100, 5, TIMESTAMP '2026-03-10 09:00:00'), (2, 200, 50, TIMESTAMP '2026-03-09 20:00:00'),
+          |  (3, 300, 500, TIMESTAMP '2026-03-01 08:00:00'), (4, 900, 7, TIMESTAMP '2026-03-10 10:00:00')""".stripMargin
+    )
+    sql("CREATE TABLE cwp_tiers (lo INT, hi INT, tier STRING) USING DELTA")
+    sql("INSERT INTO cwp_tiers VALUES (0, 10, 'small'), (10, 100, 'medium'), (100, 1000, 'large')")
+    // Each usage row takes the tier its units fall in, so every refresh reads the tiers whole.
+    def usage(window: String) =
+      s"""WITH tiered AS (
+         |  SELECT u.k, u.account_id, u.t, tr.tier FROM cwp_tier_usage u
+         |  LEFT JOIN cwp_tiers tr ON u.units >= tr.lo AND u.units < tr.hi
+         |  $window
+         |)
+         |SELECT x.k, x.tier, c.account_key,
+         |  CAST((UNIX_SECONDS(CURRENT_TIMESTAMP()) - UNIX_SECONDS(x.t)) / 3600 AS BIGINT) AS age_hours
+         |FROM tiered x LEFT JOIN cwp_tier_dim c ON x.account_id = c.account_id""".stripMargin
+    val query = usage("WHERE u.t >= CURRENT_TIMESTAMP() - INTERVAL 48 HOURS")
+    // A window bounds every usage row, so the accounts they join are bounded too.
+    admitted(query) shouldBe
+      ((Set("cwp_tier_usage"), Set("cwp_tiers"), Map("cwp_tier_dim" -> Seq("account_id"))))
+    // Without it every account can match, so the dimension stays a lookup.
+    admitted(usage("")) shouldBe
+      ((none, Set("cwp_tier_usage", "cwp_tiers", "cwp_tier_dim"), Map.empty[String, Seq[String]]))
+    created("cwp_tiered", query, Map(ClockWindow.LookupLimitProperty -> "1m"))
+    sql("UPDATE cwp_tier_dim SET account_key = 22 WHERE account_id = 200")
+    sql("INSERT INTO cwp_tier_usage VALUES (5, 300, 70, TIMESTAMP '2026-03-10 12:00:00')")
+    val window = EvaluationClock.withFixedClock(hours(3)) {
+      val receipt = sql(s"REFRESH MATERIALIZED VIEW cwp_tiered EXPECT QUERY HASH '$hash' IF EXISTS").head()
+      json.readTree(RefreshEvidence.evidence(spark, "cwp_tiered", receipt.getString(4))).get("clock_window")
+    }
+    assertMvCorrect("cwp_tiered", frozen(query, hours(3)))
+    window.get("lookups").elements().asScala.map(l => short(l.get("input").asText())).toSet shouldBe Set("cwp_tiers")
+    window.get("probes").elements().asScala.map(p => short(p.get("input").asText())).toSet shouldBe
+      Set("cwp_tier_dim")
+  }
+
   it("refuses a probe over both limits, naming the input and its keys, unless the view raises one") {
     grants("cwp_limited_grants")
     accounts("cwp_limited")
@@ -213,6 +255,36 @@ class ClockWindowProbeSpec extends IvmParitySpecBase("clock-window-probe") with 
       create("cwp_limited_typo", query, Map(ClockWindow.ProbeLimitProperty -> "lots"))
     )
     invalid.getMessage should include(s"${ClockWindow.ProbeLimitProperty} must be a size in bytes")
+  }
+
+  it("stops a refresh of change-feed reads before it scans a probe that outgrew the view's limit") {
+    grants("cwp_feed_grants")
+    accounts("cwp_feed_dim")
+    val log            = "WITH ('changeFeedMode' = 'log', 'skipChangeCommits' = 'true')"
+    val plain          = access("cwp_feed_grants", "cwp_feed_dim")
+    val query          = access(s"cwp_feed_grants $log", s"cwp_feed_dim $log")
+    def dimBytes: Long = DeltaLog.forTable(spark, TableIdentifier("cwp_feed_dim")).update().sizeInBytes
+    create("cwp_feed_access", query, Map(ClockWindow.ProbeLimitProperty -> dimBytes.toString))
+    MvCatalog
+      .lookup(spark, TableIdentifier("cwp_feed_access"))
+      .get
+      .refreshTypeName shouldBe RefreshTypeCode.ClockWindowRecomputeName
+    assertMvCorrect("cwp_feed_access", frozen(plain, T0))
+    sql("INSERT INTO cwp_feed_dim VALUES (5, 500, 'litware')")
+    val refused = EvaluationClock.withFixedClock(hours(2)) {
+      intercept[AnalysisException] {
+        sql(s"REFRESH MATERIALIZED VIEW cwp_feed_access EXPECT QUERY HASH '$hash' IF EXISTS").collect()
+      }.getMessage
+    }
+    refused should include(ClockWindow.ProbeTooLarge)
+    refused should include("cwp_feed_access")
+    refused should include("cwp_feed_dim")
+    refused should include(s"($dimBytes bytes)")
+    refused should include(ClockWindow.ProbeLimitProperty)
+    assertMvCorrect("cwp_feed_access", frozen(plain, T0))
+    spark.conf.set(FeatureGate.ClockWindowMaxLookupBytesKey, "16m")
+    try refreshAndCheck("cwp_feed_access", plain, hours(2), "cwp_feed_dim")
+    finally spark.conf.set(FeatureGate.ClockWindowMaxLookupBytesKey, "1")
   }
 
   it("probes every dimension of a 28-join key chain without proving each join's side again") {

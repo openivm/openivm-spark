@@ -1980,20 +1980,26 @@ every input is bounded:
   `EXPLAIN CREATE` and every refresh of that view use it instead of the
   session's, and `CREATE` fails on a value that is not a size in bytes.
 - **As a probe**: a lookup whose rows reach the result only by matching keys.
-  Either it is equi-joined to a side that reads no input whole (an inner join,
-  the optional side of an outer join, or a semi or anti join), or a filter keeps
-  only constant values of a column, such as `account_id = -1`. The keys
-  reach its scan through projections, filters, UNION ALL branches, and GROUP BY,
-  window partition and deduplication keys. A refresh still scans it (Spark reads
-  only the columns the view uses), so it has a limit of its own:
+  Either it is equi-joined to a side whose keys are bounded (an inner join, the
+  optional side of an outer join, or a semi or anti join), or a filter keeps
+  only constant values of a column, such as `account_id = -1`. A side's keys
+  are bounded when a clock window bounds every row it outputs, such as rows
+  dated within the window, even if it also joins them to an input it reads
+  whole, or when it reads no input whole. The keys reach its scan through
+  projections, filters, UNION ALL branches, and GROUP BY, window partition and
+  deduplication keys. A refresh still scans it (Spark reads only the columns
+  the view uses), so it has a limit of its own:
   `spark.openivm.clockWindow.maxProbeBytes` (default `8g`), or the view's
   `TBLPROPERTIES ('openivm.clockWindow.maxProbeBytes' = ...)`. The lookup limit
   admits a probe too when it is larger, so raising it never leaves a view
   refused for a probe it covers. `CREATE` refuses a probe over both limits with
   `CLOCK_WINDOW_PROBE_TOO_LARGE`, naming the input, its keys, its size and the
-  setting of the larger limit. `EXPLAIN CREATE` and refresh evidence list
-  probes under `probes` with `keys`, `probe_bytes` and `oversized`. An input
-  that any read takes whole stays a lookup.
+  setting of the larger limit. Unlike a lookup, a probe that outgrows the limit
+  after `CREATE` stops each refresh before it is scanned, with the same error,
+  which also names the view and the size in bytes. The view keeps its rows.
+  `EXPLAIN CREATE` and refresh evidence list probes under `probes` with `keys`,
+  `probe_bytes` and `oversized`. An input that any read takes whole stays a
+  lookup.
 - **As a windowed view**: an input that is itself a materialized view whose
   own clock window bounds every row, directly or through the views it reads,
   holds only that window's rows. It is read whole without the size limit and
@@ -2002,9 +2008,12 @@ every input is bounded:
 - **As maintained state**: in CDF and `WITH (...)` views, a read of a lookup, a
   probe or a windowed view that only feeds an aggregate is kept as state next to
   the view instead. Each such read is a `MIN`, `MAX`, `COUNT` or integral `SUM`,
-  with or without `GROUP BY`, of projections and filters of the input that do not
-  read the clock, such as
-  `SELECT MAX(CAST(event_ts AS DATE)) FROM usage WHERE event_ts IS NOT NULL`. An
+  with or without `GROUP BY`, or a `SELECT DISTINCT`, of projections and filters
+  of the input that do not read the clock, such as
+  `SELECT MAX(CAST(event_ts AS DATE)) FROM usage WHERE event_ts IS NOT NULL` or
+  `SELECT DISTINCT subscription_id, tenant_id FROM tenant_map`. The state of a
+  `DISTINCT` read counts the input rows of each of its rows, so a row leaves
+  only with the last input row behind it. An
   input is maintained when every read of it whole is such a read; its other
   probes stay probes. No size limit applies, and `EXPLAIN CREATE` and refresh
   evidence list the input under `maintained` with its grouping keys. Each refresh
