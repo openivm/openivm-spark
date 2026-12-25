@@ -31,6 +31,12 @@ final class LakehouseHomeUnresolvedException(message: String, cause: Throwable)
 final class LakehouseRootMismatchException(val key: String, val lakehouse: String, val target: String, message: String)
     extends IllegalStateException(message)
 
+/** A view or streaming table whose OpenIVM state would land somewhere other than where its Spark application, which
+  * names no state-sync location, already keeps its state: in another lakehouse, in a lakehouse while the application
+  * keeps its state only on its driver, or outside every lakehouse while the application keeps its state in one.
+  */
+final class LakehouseHomeConflictException(message: String) extends IllegalStateException(message)
+
 /** Where OpenIVM keeps its files when no setting names them, so one Spark environment serves any number of
   * lakehouses.
   *
@@ -38,9 +44,10 @@ final class LakehouseRootMismatchException(val key: String, val lakehouse: Strin
   * `<root>/Tables/<schema>`; `<root>` is its lakehouse. A view or streaming table in such a database keeps its data
   * where the catalog keeps the database's tables. A Spark application keeps one OpenIVM state tree, so the locations
   * of that tree (state sync, the telemetry mirror, the checkpoint archive and the work area) follow one home
-  * lakehouse: the lakehouse of the first view or streaming table the application maintains. An application that
-  * names its state-sync location derives none of them, and every explicit setting wins, inside the lakehouse of the
-  * view or streaming table only: a setting whose location is in another lakehouse fails before any change.
+  * lakehouse: the lakehouse of the first view or streaming table the application maintains. When that first object is
+  * outside every lakehouse, the application keeps the tree only on its driver. An application that names its
+  * state-sync location derives none of them, and every explicit setting wins, inside the lakehouse of the view or
+  * streaming table only: a setting whose location is in another lakehouse fails before any change.
   */
 object LakehouseRoots {
   val ManagedTablesRootKey: String = "spark.openivm.managedTablesRoot"
@@ -124,7 +131,15 @@ object LakehouseRoots {
       SparkSessionAccess.contextConfOption(spark, key).exists(_.trim.nonEmpty)
     }
 
-  private val homes     = new java.util.WeakHashMap[SparkContext, String]()
+  /** Where an application that names no state-sync location keeps its OpenIVM state, once its first view or streaming
+    * table has decided it (see [[bind]]): synchronized with the lakehouse at `root`, or only on its driver after
+    * `first`, a view or streaming table outside every lakehouse.
+    */
+  private sealed trait Home
+  private final case class InLakehouse(root: String) extends Home
+  private final case class OnDriver(first: String)   extends Home
+
+  private val homes     = new java.util.WeakHashMap[SparkContext, Home]()
   private val workRoots = new java.util.WeakHashMap[SparkContext, String]()
   private val stateDirs = new java.util.WeakHashMap[SparkContext, Option[String]]()
   private val oneLake   = new java.util.WeakHashMap[SparkContext, java.lang.Boolean]()
@@ -142,41 +157,63 @@ object LakehouseRoots {
 
   /** The application's home lakehouse, once a view or streaming table in a lakehouse has bound it (see [[bind]]). */
   def home(spark: SparkSession): Option[String] =
-    if (stateSyncNamed(spark)) None else homes.synchronized(Option(homes.get(spark.sparkContext)))
+    if (stateSyncNamed(spark)) None else decided(spark).collect { case InLakehouse(root) => root }
+
+  private def decided(spark: SparkSession): Option[Home] = homes.synchronized(Option(homes.get(spark.sparkContext)))
 
   /** The error code of [[requireRestoredState]]. */
   val StateNotRestored: String = "OPENIVM_STATE_NOT_RESTORED"
 
   /** Fails `command`, which reads the application's OpenIVM state and names no object, when it would silently miss the
     * state a lakehouse publishes. An application that names no state-sync location restores that state only once its
-    * first view or streaming table binds its home lakehouse (see [[bind]]). Before then such a command reads only the
-    * driver's local state, so it fails when the current database is in a lakehouse that has published state. A read
-    * never binds the home itself: the application's first view or streaming table may be in another lakehouse.
+    * first view or streaming table binds its home lakehouse (see [[bind]]). Until then, and for good when that first
+    * object is outside every lakehouse, such a command reads only the driver's local state, so it fails when the
+    * current database is in a lakehouse that has published state. A read never binds the home itself: the
+    * application's first view or streaming table may be in another lakehouse.
     */
   def requireRestoredState(spark: SparkSession, command: String): Unit =
     if (!stateSyncNamed(spark) && home(spark).isEmpty)
       Try(spark.catalog.currentDatabase).toOption.flatMap(ofDatabase(spark, _)).foreach { root =>
         val published = new Path(s"$root/$StateSyncFolder")
-        if (Try(published.getFileSystem(spark.sessionState.newHadoopConf()).exists(published)).getOrElse(false))
+        if (Try(published.getFileSystem(spark.sessionState.newHadoopConf()).exists(published)).getOrElse(false)) {
+          val (missed, remedy) = decided(spark) match {
+            case Some(OnDriver(first)) =>
+              (
+                s"This one keeps that state only on its driver, because the first view or streaming table it " +
+                  s"maintained, $first, is outside every lakehouse, so $command would show none of the state " +
+                  s"published at $published.",
+                "Run it from a Spark application whose first view or streaming table is in that lakehouse"
+              )
+            case _ =>
+              (
+                "An application restores that state from the lakehouse of the first view or streaming table it " +
+                  s"maintains, and this one has maintained none yet, so $command would show only this driver's " +
+                  s"state and none of the state published at $published.",
+                "Run it after a command on a view or streaming table in that lakehouse"
+              )
+          }
           throw new AnalysisException(
             "_LEGACY_ERROR_TEMP_2273",
             Map(
-              "message" -> (s"$StateNotRestored: $command reads this application's OpenIVM state. An application " +
-                "restores that state from the lakehouse of the first view or streaming table it maintains, and this " +
-                s"one has maintained none yet, so $command would show only this driver's state and none of the " +
-                s"state published at $published. Run it after a command on a view or streaming table, or set " +
-                s"${FeatureGate.StateSyncUriKey} to that location when the application starts. Nothing was read.")
+              "message" -> (s"$StateNotRestored: $command reads this application's OpenIVM state. $missed $remedy, " +
+                s"or set ${FeatureGate.StateSyncUriKey} to that location when the application starts. Nothing was " +
+                "read.")
             )
           )
+        }
       }
 
-  /** Binds the application's home lakehouse to the lakehouse of `id` the first time the application maintains an
-    * object in one, before that command opens any state. Afterwards it fails, before any change, for an object kept
-    * in another lakehouse: its state would land in a state tree that the object's own lakehouse never restores. On
-    * OneLake it also fails for an object in a database that is no lakehouse schema, whose state would not outlive the
-    * session. Whether or not the application names its state-sync location, it fails, before any change, when a
-    * setting puts one of OpenIVM's locations for `id` in another lakehouse than `id`'s (see [[explicitRoots]]), and on
-    * OneLake when `id`'s table would land under `spark.sql.warehouse.dir` because its database is no lakehouse schema.
+  /** Binds where the application keeps its OpenIVM state the first time it maintains a view or streaming table, before
+    * that command opens any state: the lakehouse of `id` when `id` is in one, else, off OneLake, only the driver.
+    * Afterwards it fails, before any change, for an object whose state would land elsewhere: an object in another
+    * lakehouse, whose own lakehouse never restores that state tree; an object in a lakehouse while the application
+    * keeps its state only on its driver, where binding the lakehouse would publish that driver's state to it and
+    * restore the lakehouse's state over it; and an object outside every lakehouse while the application keeps its
+    * state in one, whose state an application that starts with that object never restores. On OneLake it also fails
+    * for an object in a database that is no lakehouse schema, whose state would not outlive the session. Whether or not
+    * the application names its state-sync location, it fails, before any change, when a setting puts one of OpenIVM's
+    * locations for `id` in another lakehouse than `id`'s (see [[explicitRoots]]), and on OneLake when `id`'s table
+    * would land under `spark.sql.warehouse.dir` because its database is no lakehouse schema.
     */
   def bind(spark: SparkSession, id: TableIdentifier, kind: String): Unit = {
     val database = Try(id.database.getOrElse(spark.catalog.currentDatabase))
@@ -189,14 +226,25 @@ object LakehouseRoots {
     } else
       target match {
         case Some(own) =>
-          val root = memo(homes, spark.sparkContext)(own)
-          if (!same(spark, own, root))
-            throw new IllegalStateException(
-              s"$kind ${id.unquotedString} is in the lakehouse at $own, but this Spark application keeps its OpenIVM " +
-                s"state in the lakehouse at $root, the lakehouse of the first view or streaming table it maintained. " +
-                s"Maintain it from another Spark application, or set ${FeatureGate.StateSyncUriKey} to a location " +
-                "outside every lakehouse to keep one state location for several lakehouses. Nothing was changed."
-            )
+          memo[Home](homes, spark.sparkContext)(InLakehouse(own)) match {
+            case InLakehouse(root) =>
+              if (!same(spark, own, root))
+                throw new LakehouseHomeConflictException(
+                  s"$kind ${id.unquotedString} is in the lakehouse at $own, but this Spark application keeps its " +
+                    s"OpenIVM state in the lakehouse at $root, the lakehouse of the first view or streaming table it " +
+                    s"maintained. Maintain it from another Spark application, or set ${FeatureGate.StateSyncUriKey} " +
+                    "to a location outside every lakehouse to keep one state location for several lakehouses. " +
+                    "Nothing was changed."
+                )
+            case OnDriver(first) =>
+              throw new LakehouseHomeConflictException(
+                s"$kind ${id.unquotedString} is in the lakehouse at $own, but this Spark application keeps its " +
+                  s"OpenIVM state only on its driver, because the first view or streaming table it maintained, " +
+                  s"$first, is outside every lakehouse. Maintain it from a Spark application whose first view or " +
+                  s"streaming table is in a lakehouse, or set ${FeatureGate.StateSyncUriKey} when the application " +
+                  "starts to keep one state location for both. Nothing was changed."
+              )
+          }
         case None if onOneLake(spark.sparkContext) =>
           val where = location.fold(
             _ => "which this session's catalog cannot locate",
@@ -209,7 +257,20 @@ object LakehouseRoots {
               s"schema, or set ${FeatureGate.StateSyncUriKey} and $ManagedTablesRootKey. Nothing was changed.",
             location.failed.toOption.orNull
           )
-        case None => ()
+        case None =>
+          val name = TableIdentifier(id.table, database.toOption).unquotedString
+          memo[Home](homes, spark.sparkContext)(OnDriver(name)) match {
+            case InLakehouse(root) =>
+              throw new LakehouseHomeConflictException(
+                s"$kind $name is outside every lakehouse, but this Spark application keeps its OpenIVM state in the " +
+                  s"lakehouse at $root, the lakehouse of the first view or streaming table it maintained, where a " +
+                  s"Spark application that starts with $name would never restore it. Create it in a lakehouse " +
+                  "schema, maintain it from a Spark application whose first view or streaming table is outside " +
+                  s"every lakehouse, or set ${FeatureGate.StateSyncUriKey} when the application starts. Nothing " +
+                  "was changed."
+              )
+            case OnDriver(_) => ()
+          }
       }
   }
 
