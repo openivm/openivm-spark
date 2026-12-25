@@ -161,17 +161,28 @@ class ClockWindowReplacedRowsCdfSpec extends IvmParitySpecBase("clock-window-rep
   }
 
   it("merges when the moved clock value comes from the side an outer join extends with nulls") {
-    val view = s"${p}padded"
-    tables(s"${p}n_")
-    // Events before the window's first hour plus twelve hours get no first hour, so their rows can stay unchanged.
-    val query =
-      s"""WITH parameters AS (SELECT DATE_TRUNC('HOUR', current_timestamp()) - INTERVAL 23 HOURS AS window_first)
-         |SELECT e.resource_type, e.resource_key, e.event_time, p.window_first
-         |FROM ${p}n_events e LEFT JOIN parameters p ON e.event_time >= p.window_first + INTERVAL 12 HOURS
-         |WHERE e.event_time >= current_timestamp() - INTERVAL 30 HOURS""".stripMargin
-    create(view, query, T0)
-    check(view, query, minutes(60)) shouldBe "merge"
-    check(view, query, minutes(180)) shouldBe "merge"
+    // Events before the window's first hour plus twelve hours get no first hour, so their rows can stay unchanged
+    // however the projection above the join names or derives it.
+    val writes = Seq(
+      "direct"  -> "p.window_first",
+      "alias"   -> "p.window_first AS boundary",
+      "derived" -> "p.window_first + INTERVAL 1 HOUR AS boundary"
+    ).map { case (shape, column) =>
+      val view = s"${p}padded_$shape"
+      tables(s"${p}n${shape}_")
+      val query =
+        s"""WITH parameters AS (SELECT DATE_TRUNC('HOUR', current_timestamp()) - INTERVAL 23 HOURS AS window_first)
+           |SELECT e.resource_type, e.resource_key, e.event_time, $column
+           |FROM ${p}n${shape}_events e LEFT JOIN parameters p ON e.event_time >= p.window_first + INTERVAL 12 HOURS
+           |WHERE e.event_time >= current_timestamp() - INTERVAL 30 HOURS""".stripMargin
+      create(view, query, T0)
+      shape -> Seq(check(view, query, minutes(60)), check(view, query, minutes(180)))
+    }
+    writes.toMap shouldBe Map(
+      "direct"  -> Seq("merge", "merge"),
+      "alias"   -> Seq("merge", "merge"),
+      "derived" -> Seq("merge", "merge")
+    )
   }
 
   it("merges when a column holds one of several clock values") {
