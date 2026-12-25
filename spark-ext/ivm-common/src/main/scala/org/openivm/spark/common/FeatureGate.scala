@@ -100,6 +100,13 @@ object FeatureGate {
   val StateSyncWriterLeaseTtlKey: String     = "spark.openivm.stateSync.writerLease.ttl"
   val StateSyncWriterLeaseTtlDefault: String = "120s"
 
+  /** How long a command waits for the writer lease of another application that stopped renewing it, as a lost
+    * driver's does, before it is refused (default one and a half times this application's TTL; `0` refuses at once).
+    * Such a lease expires a TTL and a quarter after its last renewal, and the command then takes it over. A holder that
+    * renews its lease while the command waits is running, and the command is refused then. Read per session.
+    */
+  val StateSyncWriterLeaseWaitKey: String = "spark.openivm.stateSync.writerLease.wait"
+
   /** Whether OpenIVM deletes staging, view-delta and trigger locations that no durable state
     * references any more (default `true`).
     */
@@ -692,6 +699,11 @@ object FeatureGate {
           .getOrElse(StateSyncWriterLeaseTtlDefault)
       )
     )
+
+  def stateSyncWriterLeaseWaitMs(spark: SparkSession): Long =
+    sessionConf(spark, StateSyncWriterLeaseWaitKey)
+      .map(value => math.max(0L, JavaUtils.timeStringAsMs(value)))
+      .getOrElse(stateSyncWriterLeaseTtlMs(spark) * 3L / 2L)
 
   def gcEnabled(spark: SparkSession): Boolean =
     boolConf(spark.sparkContext.getConf, GcEnabledKey, default = true)

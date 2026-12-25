@@ -18,6 +18,7 @@ import java.nio.file.{
 import java.security.MessageDigest
 import java.time.Instant
 import java.util.{Arrays, Locale, UUID}
+import java.util.concurrent.TimeUnit
 import scala.jdk.CollectionConverters._
 import scala.util.Try
 import scala.util.control.NonFatal
@@ -57,7 +58,22 @@ object StateSyncWriterException {
 
   private val Restart = "Restart the application to restore the newest published state, then rerun the command."
 
-  private[rocksdb] def conflict(root: String, holder: StateSyncWriterHolder): StateSyncWriterException =
+  /** @param waitedMs how long the command waited for the lease to expire
+    * @param running  whether the holder renewed its lease while this application watched it
+    */
+  private[rocksdb] def conflict(
+      root: String,
+      holder: StateSyncWriterHolder,
+      waitedMs: Long = 0L,
+      running: Boolean = false
+  ): StateSyncWriterException = {
+    val retry =
+      if (running) "It keeps renewing the lease, so it is still running. Retry after it ends."
+      else
+        (if (waitedMs > 0L)
+           f"This command waited ${waitedMs / 1000.0}%.1fs for that lease to expire, as " +
+             "spark.openivm.stateSync.writerLease.wait allows. "
+         else "") + "Retry after that application ends, or after its lease expires if its driver is gone."
     new StateSyncWriterException(
       WriterConflict,
       "55P03",
@@ -66,10 +82,10 @@ object StateSyncWriterException {
       Some(holder),
       s"Another Spark application writes the OpenIVM state-sync root $root: $holder, with writer lease token " +
         s"${holder.token} valid until ${holder.validUntil}. One application at a time may change the views and " +
-        "streaming tables of a state-sync root, so nothing was changed. Retry after that application ends, or after " +
-        "its lease expires if its driver is gone. To run writers at the same time, give each its own " +
-        "spark.openivm.stateSync.uri."
+        s"streaming tables of a state-sync root, so nothing was changed. $retry To run writers at the same time, " +
+        "give each its own spark.openivm.stateSync.uri."
     )
+  }
 
   private[rocksdb] def leaseLost(
       root: String,
@@ -166,6 +182,9 @@ private[rocksdb] final class StateSyncWriterLease(
   @volatile private var lostReason   = Option.empty[String]
   @volatile private var lostToHolder = Option.empty[StateSyncWriterHolder]
   @volatile private var lastTenure   = 0L
+  // Another owner's newest record as this lease last saw it, when (System.nanoTime), and when it last saw that owner
+  // write one. Guarded by this.
+  private var watched = Option.empty[(Record, Long, Option[Long])]
 
   def tenure: Long = lastTenure
 
@@ -174,14 +193,58 @@ private[rocksdb] final class StateSyncWriterLease(
   /** Whether the lease is held with more than a margin of validity left, without storage access. */
   def usable: Boolean = lostReason.isEmpty && clock() + marginMs < validUntilMs
 
-  /** Fails with [[StateSyncWriterException.WriterConflict]] while another owner holds an unexpired lease. */
-  def requireAvailable(): Unit = synchronized {
-    if (current.isEmpty) {
+  /** Fails with [[StateSyncWriterException.WriterConflict]] while another owner holds an unexpired lease.
+    *
+    * With `waitMs` above zero it watches that lease first. A holder that writes a record meanwhile, or that this lease
+    * saw write one within its last renewal interval and a half, is running and is refused at once. A holder that stops
+    * renewing has lost its driver: this waits up to `waitMs` for its lease to expire or be released, then returns, so
+    * that the next [[acquire]] takes it over. Waiting releases this lease's monitor, so the application's other threads
+    * wait alongside, and the first of them to acquire takes the lease over for all.
+    */
+  def requireAvailable(waitMs: Long = 0L): Unit = synchronized {
+    val started  = System.nanoTime()
+    val deadline = started + TimeUnit.MILLISECONDS.toNanos(math.max(0L, waitMs))
+    var waiting  = false
+    var free     = current.nonEmpty
+    while (!free) {
       val now = clock()
-      newestRecord().filter(r => r.held && r.owner != owner.id && !expired(r, now)).foreach { holder =>
-        throw StateSyncWriterException.conflict(root, holder.holder)
+      newestRecord().filter(r => r.held && r.owner != owner.id && !expired(r, now)) match {
+        case None => free = true
+        case Some(holder) =>
+          val at = System.nanoTime()
+          if (running(holder, at)) throw StateSyncWriterException.conflict(root, holder.holder, running = true)
+          if (at - deadline >= 0L)
+            throw StateSyncWriterException.conflict(
+              root,
+              holder.holder,
+              if (waitMs > 0L) TimeUnit.NANOSECONDS.toMillis(at - started) else 0L
+            )
+          if (!waiting) {
+            log.info(
+              s"openivm state-sync: waiting up to $waitMs ms for the writer lease of $root, held by ${holder.holder} " +
+                s"with token ${holder.tenure} until ${Instant.ofEpochMilli(holder.expiresAtMs)}, to expire or be released"
+            )
+            waiting = true
+          }
+          wait(math.max(1L, math.min(pollMs(holder), TimeUnit.NANOSECONDS.toMillis(deadline - at) + 1L)))
+          free = current.nonEmpty
       }
     }
+  }
+
+  /** Whether `newest`, another owner's unexpired record seen at `at`, shows its holder running: a record written since
+    * this lease last looked, within a renewal interval and a half, or one it saw written at most that long ago. A
+    * running holder renews its lease every renewal interval, a quarter of its TTL.
+    */
+  private def running(newest: Record, at: Long): Boolean = {
+    val window = TimeUnit.MILLISECONDS.toNanos(renewalMs(newest) * 3L / 2L)
+    val written = watched match {
+      case Some((seen, seenAt, _)) if !same(seen, newest) => Some(at).filter(_ => at - seenAt <= window)
+      case Some((_, _, writtenAt))                        => writtenAt
+      case None                                           => None
+    }
+    watched = Some((newest, at, written))
+    written.exists(at - _ <= window)
   }
 
   /** Takes the lease, or fails with [[StateSyncWriterException.WriterConflict]] while another owner holds it. */
@@ -207,6 +270,8 @@ private[rocksdb] final class StateSyncWriterLease(
         lastTenure = next.tenure
         lostReason = None
         lostToHolder = None
+        // Threads of this application that wait in requireAvailable now find the lease taken.
+        notifyAll()
       } else {
         attempts += 1
         if (attempts >= MaxAttempts)
@@ -454,7 +519,13 @@ private[rocksdb] object StateSyncWriterLease {
 
   /** Expired once a margin has passed after its expiry, so a holder whose clock runs behind still renews in time. */
   private[rocksdb] def expired(record: Record, now: Long): Boolean =
-    now > record.expiresAtMs + math.max(1L, record.ttlMs / 4L)
+    now > record.expiresAtMs + renewalMs(record)
+
+  /** How often the holder of `record` renews it, which is also the margin it keeps: a quarter of its TTL. */
+  private def renewalMs(record: Record): Long = math.max(1L, record.ttlMs / 4L)
+
+  /** How often a command waiting for the lease of `record` looks at it again. */
+  private def pollMs(record: Record): Long = math.min(2000L, math.max(10L, renewalMs(record) / 8L))
 
   private[rocksdb] def fileName(sequence: Long): String = f"$sequence%019d.lease"
 
