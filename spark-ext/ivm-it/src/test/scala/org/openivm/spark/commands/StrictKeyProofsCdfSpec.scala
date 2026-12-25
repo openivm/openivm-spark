@@ -13,7 +13,7 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
   * BY whose columns a keyed join fixes. A fact that numbers its latest rows over a join to it is then accepted under
   * INCREMENTAL STRICT and refreshes incrementally to its query. Over the unproven shape, the same fact keeps the fields
   * of its STRUCT(*) tiebreak as hidden sort keys and refreshes the same way (#374), unless a join below its ordinal has
-  * no equality to trace it by. A proof through wide unions deep in a chain of views stays fast.
+  * no equality to trace it by. A key proof reads through upstream views of any depth, and stays fast over wide unions.
   */
 class StrictKeyProofsCdfSpec extends IvmParitySpecBase("strict-key-proofs") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
@@ -228,27 +228,44 @@ class StrictKeyProofsCdfSpec extends IvmParitySpecBase("strict-key-proofs") with
     )
   }
 
-  it("proves the key of a view six levels above UNION ALLs of 56 single-row branches each, in bounded time") {
-    sql("CREATE TABLE skp_w_src (g INT, v INT) USING DELTA")
-    sql("INSERT INTO skp_w_src VALUES (1, 10), (2, 20), (2, 5)")
-    // Each view unions one-row aggregates of the view below, so each view a key proof reads is such a union.
-    val top = (1 to 6).foldLeft("skp_w_src") { (source, level) =>
-      val view     = s"skp_w_l$level"
-      val branches = (1 to 56).map(kind => s"SELECT $kind AS kind, COUNT(*) AS n, SUM(v) AS v FROM $source")
-      create(view, branches.mkString(" UNION ALL "), policy = "FULL")
-      view
-    }
+  // Whether INCREMENTAL STRICT accepts a view numbering `source`'s rows by their key beside a partitioned window, waited
+  // on from another thread for at most two minutes.
+  private def numberedWithin(view: String, source: String): Boolean = {
     val query =
-      s"SELECT kind, n, v, ROW_NUMBER() OVER (ORDER BY kind) AS rk, SUM(v) OVER (PARTITION BY n) AS by_n FROM $top"
-    // Spark's own row bound of such a union takes time exponential in its branches, so this waits on another thread.
+      s"SELECT kind, n, v, ROW_NUMBER() OVER (ORDER BY kind) AS rk, SUM(v) OVER (PARTITION BY n) AS by_n FROM $source"
     val explained = Await.result(
-      Future(
-        sql(s"EXPLAIN CREATE MATERIALIZED VIEW skp_w_numbered REFRESH POLICY INCREMENTAL STRICT AS $query").head()
-      )(
+      Future(sql(s"EXPLAIN CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query").head())(
         ExecutionContext.global
       ),
       2.minutes
     )
-    new ObjectMapper().readTree(explained.getAs[String]("explain")).get("eligible").asBoolean() shouldBe true
+    new ObjectMapper().readTree(explained.getAs[String]("explain")).get("eligible").asBoolean()
+  }
+
+  // A UNION ALL of 56 one-row aggregates of `source`, one for each `kind`.
+  private def kinds(source: String): String =
+    (1 to 56).map(kind => s"SELECT $kind AS kind, COUNT(*) AS n, SUM(v) AS v FROM $source").mkString(" UNION ALL ")
+
+  it("proves the key of a view six levels above UNION ALLs of 56 single-row branches each, in bounded time") {
+    sql("CREATE TABLE skp_w_src (g INT, v INT) USING DELTA")
+    sql("INSERT INTO skp_w_src VALUES (1, 10), (2, 20), (2, 5)")
+    // Each view unions one-row aggregates of the view below, so each view a key proof reads is such a union, whose
+    // row bound Spark 3.5 reads in time exponential in its branches.
+    val top = (1 to 6).foldLeft("skp_w_src") { (source, level) =>
+      create(s"skp_w_l$level", kinds(source), policy = "FULL")
+      s"skp_w_l$level"
+    }
+    numberedWithin("skp_w_numbered", top) shouldBe true
+  }
+
+  it("proves a UNION ALL's key through ten views that pass it through, in bounded time") {
+    sql("CREATE TABLE skp_p_src (g INT, v INT) USING DELTA")
+    sql("INSERT INTO skp_p_src VALUES (1, 10), (2, 20), (2, 5)")
+    create("skp_p_l0", kinds("skp_p_src"), policy = "FULL")
+    val top = (1 to 10).foldLeft("skp_p_l0") { (source, level) =>
+      create(s"skp_p_l$level", s"SELECT kind, n, v FROM $source", policy = "FULL")
+      s"skp_p_l$level"
+    }
+    numberedWithin("skp_p_numbered", top) shouldBe true
   }
 }
