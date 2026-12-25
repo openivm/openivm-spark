@@ -2047,7 +2047,9 @@ every input is bounded:
   under the same name never reuses an earlier view's state. It is kept as
   immutable Delta tables under the work root (`_ivm/whole_reads`); a refresh
   keeps the newest two per aggregate, data-preserving maintenance such as
-  `OPTIMIZE` keeps them valid, and `DROP` removes them. Intercept-mode views
+  `OPTIMIZE` keeps them valid, and `DROP` removes them. Copies of one read, such
+  as those Spark makes of a CTE that the view reads more than once, share one
+  state: a refresh writes it once and every copy reads it. Intercept-mode views
   read such inputs whole. Set `spark.openivm.clockWindow.maintainedReads.enabled`
   to `false` to read them whole in every mode.
 

@@ -358,7 +358,12 @@ private[commands] object SlicedReads extends Logging {
         .drop(2)
         .filterNot(g => current.contains(g.path))
         .foreach(g => MaintainedReads.delete(spark, fs, g.path))
-      (summary, (a: Aggregate) => splice(a, state))
+      // Another copy of the aggregate reads the state again, so no two copies share its columns' IDs.
+      def again(): DataFrame =
+        current
+          .flatMap(path => MaintainedReads.read(spark, MaintainedReads.Generation(micros, path)))
+          .getOrElse(throw new IllegalStateException(s"Cannot read the slices of ${summary.input} again"))
+      (summary, (a: Aggregate) => splice(a, if (summary.matches(a)) state else again()))
     }
   }
 
