@@ -1107,13 +1107,17 @@ Turning an input's change feed off leaves no new contract to adopt, only
 commits without change data. While the change feed of a `cdf` input is off,
 refresh refuses under every policy and names the input and the `ALTER TABLE
 ... SET TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')` that turns it on
-again. Once it is on, or as soon as it is turned off on a `log` input, which
-reads no change feed, `AUTO` rebuilds the view once from its inputs' current
+again. Once it is on, `AUTO` rebuilds the view once from its inputs' current
 snapshots, with the same eligibility as the history rebuild above, and never
 reads the commits made while the feed was off. It reports
 `outcome=correctness_repair_executed` and `reason=delta_input_history_rebuilt`.
 `INCREMENTAL STRICT` and `INCREMENTAL` refuse and name `ALTER MATERIALIZED VIEW
-... SET REFRESH POLICY AUTO`.
+... SET REFRESH POLICY AUTO`. A `log` input reads each commit's added and
+removed files, never its change feed, so a commit that only turns the feed on
+or off, with any writer protocol upgrade Delta makes for it, is maintenance.
+Its views stay incremental under every policy, `INCREMENTAL STRICT` included,
+keep reading the input's log, and read the commits made before, while and after
+the feed was off (#464).
 
 For a partitioned source, an unscoped `INSERT OVERWRITE TABLE` that replaces
 every old file can look like a dynamic write covering every old partition.

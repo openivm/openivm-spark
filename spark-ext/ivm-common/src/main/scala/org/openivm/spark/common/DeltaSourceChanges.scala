@@ -366,7 +366,7 @@ object DeltaSourceChanges {
     var protocol   = base.protocol
     var equivalent = start
     commits.foreach { case (version, entries) =>
-      validateActions(log, protocol, previous, version, entries, readColumns, replacements(version))
+      validateActions(log, protocol, previous, version, entries, readColumns, replacements(version), cdf)
       // A later compaction must never move the before image past a real change.
       if (equivalent == version - 1L && preservesSnapshot(previous, entries)) equivalent = version
       entries.collectFirst { case m: Metadata => m }.foreach(m => previous = m)
@@ -638,15 +638,52 @@ object DeltaSourceChanges {
       case _           => Vector.empty[String]
     }
 
+  private val ChangeDataFeedProperty = "delta.enableChangeDataFeed"
+
+  /** Whether the commit `actions` only turns the change data feed on or off, with any writer protocol upgrade Delta
+    * makes for it. A log reader reads each commit's added and removed files, never change data, so such a commit
+    * changes no row it reads.
+    */
+  private def feedToggleOnly(
+      protocol: Protocol,
+      previous: Metadata,
+      actions: Seq[Action],
+      readColumns: Option[Set[String]]
+  ): Boolean = {
+    def feed(m: Metadata) =
+      m.configuration.collectFirst { case (k, v) if k.equalsIgnoreCase(ChangeDataFeedProperty) => v }
+    def withoutFeed(m: Metadata) =
+      m.copy(configuration = m.configuration.filterNot { case (k, _) => k.equalsIgnoreCase(ChangeDataFeedProperty) })
+    actions.collectFirst { case m: Metadata => m }.exists { next =>
+      feed(next) != feed(previous) && readContractChanges(withoutFeed(previous), withoutFeed(next), readColumns).isEmpty
+    } && actions.forall {
+      case p: Protocol => p.minReaderVersion == protocol.minReaderVersion && p.readerFeatures == protocol.readerFeatures
+      case _           => true
+    }
+  }
+
+  // A reader of the change data feed needs it in every commit, so only a log reader reads across a feed toggle.
+  private def contractChangesFor(
+      cdf: Boolean,
+      protocol: Protocol,
+      previous: Metadata,
+      actions: Seq[Action],
+      readColumns: Option[Set[String]]
+  ): Seq[String] =
+    if (!cdf && feedToggleOnly(protocol, previous, actions, readColumns)) Nil
+    else contractChanges(protocol, previous, actions, readColumns)
+
   /** Throws [[ReadContractChange]] at the first commit in (start, end] that can change the rows read by a reader of
     * the `readColumns` columns, or of every column when it is `None`. A whole-table replacement resets those rows
-    * instead, and throws [[IncompatibleReplacement]] only when it changed a column the reader reads.
+    * instead, and throws [[IncompatibleReplacement]] only when it changed a column the reader reads. A log reader
+    * (`cdf` false) reads across a commit that only turns the change data feed on or off.
     */
   private[spark] def requireReadContract(
       log: DeltaLog,
       start: Long,
       end: Long,
-      readColumns: Option[Set[String]] = None
+      readColumns: Option[Set[String]] = None,
+      cdf: Boolean = true
   ): Unit = {
     val base     = log.getSnapshotAt(start)
     var previous = base.metadata
@@ -654,7 +691,7 @@ object DeltaSourceChanges {
     log.getChanges(start + 1L, failOnDataLoss = true).takeWhile(_._1 <= end).foreach { case (version, actions) =>
       if (replaces(previous.id, version, actions)) requireFits(log, previous, version, actions, readColumns)
       else {
-        val changes = contractChanges(protocol, previous, actions, readColumns)
+        val changes = contractChangesFor(cdf, protocol, previous, actions, readColumns)
         if (changes.nonEmpty) throw new ReadContractChange(log.dataPath.toString, version, changes)
       }
       actions.collectFirst { case m: Metadata => m }.foreach(m => previous = m)
@@ -715,7 +752,8 @@ object DeltaSourceChanges {
       version: Long,
       actions: Seq[Action],
       readColumns: Option[Set[String]],
-      replacement: Boolean
+      replacement: Boolean,
+      cdf: Boolean
   ): Unit = {
     require(
       actions.nonEmpty && actions.count(_.isInstanceOf[CommitInfo]) <= 1 &&
@@ -728,7 +766,7 @@ object DeltaSourceChanges {
     }
     if (replacement) requireFits(log, previous, version, actions, readColumns)
     else {
-      val changes = contractChanges(protocol, previous, actions, readColumns)
+      val changes = contractChangesFor(cdf, protocol, previous, actions, readColumns)
       if (changes.nonEmpty) throw new ReadContractChange(log.dataPath.toString, version, changes)
     }
     actions.foreach {

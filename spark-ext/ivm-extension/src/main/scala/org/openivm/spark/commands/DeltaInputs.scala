@@ -918,8 +918,9 @@ private[commands] object DeltaInputs {
             throw new DeltaSourceChanges.RecreatedTable(s.dataPath, start, recorded, found)
           }
         val read = rules.get(name).flatMap(_.read)
+        val cdf  = !rules.get(name).exists(_.policy.mode == "log")
         if (start < s.version)
-          scala.util.Try(DeltaSourceChanges.requireReadContract(log, start, s.version, read)) match {
+          scala.util.Try(DeltaSourceChanges.requireReadContract(log, start, s.version, read, cdf)) match {
             case scala.util.Failure(change: DeltaSourceChanges.ReadContractChange)        => throw change
             case scala.util.Failure(replaced: DeltaSourceChanges.IncompatibleReplacement) => throw replaced
             case _                                                                        => ()
