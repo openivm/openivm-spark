@@ -33,7 +33,14 @@ Find a refresh id in the `refresh_id` column of a guarded
 
 Without `AT REFRESH`, VERIFY checks the refresh that committed the view's
 current version. If that refresh recorded no evidence, VERIFY returns
-`UNAVAILABLE` rather than check an older one.
+`UNAVAILABLE` rather than check an older one. If the view's table has commits
+after that version that no recorded refresh made, such as an `UPDATE`, a
+`RESTORE` to another version or a refresh stopped after its write, readers may
+see rows that refresh did not commit, so VERIFY returns `UNAVAILABLE` with
+`TARGET_ADVANCED` and names both versions and the commits. Commits that change
+no rows, such as `OPTIMIZE`, and a `RESTORE` back to that version keep its rows,
+so VERIFY still checks it. `AT REFRESH` checks the named refresh at the version
+it committed, whatever followed.
 
 ## Output
 
@@ -117,6 +124,7 @@ depend on how other orderings break ties.
 | `REFRESH_EVIDENCE_UNSUPPORTED` | `UNAVAILABLE` | evidence of an unknown format, or more than one row for the refresh |
 | `REFRESH_EVIDENCE_INCOMPLETE` | `UNAVAILABLE` | the evidence lacks a field the replay needs |
 | `TARGET_REPLACED` | `UNAVAILABLE` | the view was dropped and created again, or its table replaced, after that refresh |
+| `TARGET_ADVANCED` | `UNAVAILABLE` | without `AT REFRESH`, the view's table has commits after that refresh's version that no recorded refresh made and that may change its rows |
 | `QUERY_CHANGED` | `UNAVAILABLE` | the defining query changed after that refresh |
 | `SOURCE_POLICY_CHANGED` | `UNAVAILABLE` | the view's relation-local Delta input options changed |
 | `PUBLIC_WRAPPER_CHANGED` | `UNAVAILABLE` | the view's public filter or limit changed |
