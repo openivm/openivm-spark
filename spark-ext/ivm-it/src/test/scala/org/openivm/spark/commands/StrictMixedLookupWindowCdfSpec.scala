@@ -183,17 +183,15 @@ class StrictMixedLookupWindowCdfSpec extends IvmParitySpecBase("strict-mixed-loo
     refresh(p, q)
   }
 
-  it("refuses a mixed key whose lookup operand survives a missing lookup row") {
+  it("refreshes a mixed key whose lookup operand survives a missing lookup row") {
     val p = "smxr"
-    setup(p, "COALESCE(r0.b, CASE WHEN r1.b IS NULL THEN 'b0' ELSE r1.b END)")
+    val q = setup(p, "COALESCE(r0.b, CASE WHEN r1.b IS NULL THEN 'b0' ELSE r1.b END)")
     sql(s"INSERT INTO ${p}_three VALUES ('b0', 2, ${time(600)}, 'k98')")
-    parents.foreach(n => refreshMv(s"${p}_$n"))
-    val start = mvDataVersion(s"${p}_dim")
-    val error = intercept[Exception] {
-      sql(s"REFRESH MATERIALIZED VIEW ${p}_dim EXPECT QUERY HASH '$hash' IF EXISTS").collect()
-    }
-    Iterator.iterate[Throwable](error)(_.getCause).takeWhile(_ != null).map(_.getMessage).mkString(" ") should
-      include("Cannot restrict the preserved window input")
-    mvDataVersion(s"${p}_dim") shouldBe start
+    refresh(p, q)
+    // Losing its first lookup row moves an owner onto that key.
+    sql(s"DELETE FROM ${p}_one WHERE a = '/res/r3'")
+    refresh(p, q)
+    sql(s"INSERT INTO ${p}_three VALUES ('b0', 0, ${time(610)}, 'k99')")
+    refresh(p, q)
   }
 }
