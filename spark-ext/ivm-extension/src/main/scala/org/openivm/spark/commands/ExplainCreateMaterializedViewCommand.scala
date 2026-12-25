@@ -102,14 +102,29 @@ case class ExplainCreateMaterializedViewCommand(
         else if (incremental && !FeatureGate.allowNonDeterministic(spark))
           determinism.filter(_.code == Incrementalization.ExpressionCode)
         else Nil
-      val unscopedWindows = Incrementalization.windowOverWindow(
-        result.analyzed,
-        refreshPolicy,
-        classification.refreshType,
-        ChangePropagationFactory.forSession(spark),
-        ordinaryCut = !result.clocked && sourceOptions.isEmpty,
-        prefix = WindowPartitionKeys.provenPrefix(spark, tieMemo)
-      ) ++ Incrementalization.untracedLookup(
+      val proven = WindowPartitionKeys.provenPrefix(spark, tieMemo)
+      def unscoped(plan: org.apache.spark.sql.catalyst.plans.logical.LogicalPlan): Seq[Finding] =
+        Incrementalization.windowOverWindow(
+          plan,
+          refreshPolicy,
+          classification.refreshType,
+          ChangePropagationFactory.forSession(spark),
+          ordinaryCut = !result.clocked && sourceOptions.isEmpty,
+          prefix = proven
+        )
+      val definitionWindows = unscoped(result.analyzed)
+      // As CREATE does, a view keeps the sort keys its ordinal needs and doesn't output as hidden columns (#374).
+      val carried =
+        if (definitionWindows.isEmpty) None
+        else
+          HiddenOrdinalKeys
+            .carry(
+              spark,
+              HiddenOrdinalKeys.source(spark, result.definitionLoad(), result.physicalLoad(), result.analyzed),
+              proven
+            )
+            .filter(c => unscoped(c.plan).isEmpty)
+      val unscopedWindows = (if (carried.isDefined) Nil else definitionWindows) ++ Incrementalization.untracedLookup(
         result.analyzed,
         refreshPolicy,
         classification.refreshType,
@@ -121,12 +136,14 @@ case class ExplainCreateMaterializedViewCommand(
         classification.refreshType,
         ChangePropagationFactory.forSession(spark)
       )
+      // As CREATE does, the trace follows the plan a refresh runs, which carries those keys.
+      val refreshed = carried.fold(result.analyzed)(_.plan)
       val untracedWindows =
         if (unscopedWindows.nonEmpty) Nil
         else
           Incrementalization.untracedWindow(
             spark,
-            result.analyzed,
+            refreshed,
             refreshPolicy,
             classification.refreshType,
             ChangePropagationFactory.forSession(spark),
@@ -135,7 +152,7 @@ case class ExplainCreateMaterializedViewCommand(
             result.rewrittenStatements,
             result.sourceTables,
             result.sourceSchemas,
-            WindowPartitionKeys.ordinalPrefix(spark, result.analyzed, tieMemo).getOrElse(Nil)
+            WindowPartitionKeys.ordinalPrefix(spark, refreshed, tieMemo).getOrElse(Nil)
           )
       val listed =
         Incrementalization.inputs(result.analyzed) ++ refused ++ recompute ++ unscopedWindows ++ untracedWindows
