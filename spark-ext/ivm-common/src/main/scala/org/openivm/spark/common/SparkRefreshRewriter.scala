@@ -2793,6 +2793,7 @@ object SparkRefreshRewriter {
     s = pruneFkRedundantDeltaUnionTerms(s, deltaShape, semiJoinPruneEnabled && fkTermPruneEnabled, fkRelations)
     s = semiJoinPruneFullSourceCtes(s, deltaShape, semiJoinPruneEnabled)
     s = deduplicateCteColumnAliases(s, caseSensitive)
+    s = NestedDistinctMembership.rewrite(s)
     s = stripTimestampPredicate(s)
     s = rewriteRegularOldStateUnions(s, sourceSnapshotVersions, advancingPinnedSources, sourceSnapshotRelations)
     s = rewriteMemoryMainPrefix(s)
@@ -2801,7 +2802,14 @@ object SparkRefreshRewriter {
     s
   }
 
-  private case class ParsedCte(name: String, columns: String, bodyStart: Int, bodyEnd: Int, body: String)
+  private[common] case class ParsedCte(
+      name: String,
+      columns: String,
+      bodyStart: Int,
+      bodyEnd: Int,
+      body: String,
+      start: Int
+  )
 
   final case class RegularNtermKeyRequest(sourceShortName: String, outputColumn: String, castType: Option[String])
 
@@ -2962,13 +2970,14 @@ object SparkRefreshRewriter {
             .mkString(".")
     }
 
-  private def parseLeadingCtes(sql: String): Seq[ParsedCte] = {
+  private[common] def parseLeadingCtes(sql: String): Seq[ParsedCte] = {
     val withStart = findTopLevelSqlKeyword(sql, 0, sql.length, "WITH").getOrElse(return Seq.empty)
     val parsed    = scala.collection.mutable.ArrayBuffer.empty[ParsedCte]
     var pos       = withStart + "WITH".length
     var more      = true
     while (more) {
       pos = skipWhitespace(sql, pos)
+      val start   = pos
       val nameEnd = scanBareToken(sql, pos)
       if (nameEnd <= pos) return parsed.toVector
       val name = sql.substring(pos, nameEnd).replace("`", "")
@@ -2983,7 +2992,7 @@ object SparkRefreshRewriter {
       if (pos >= sql.length || sql.charAt(pos) != '(') return parsed.toVector
       val bodyEnd = findMatchingCloseParen(sql, pos)
       if (bodyEnd < 0) return parsed.toVector
-      parsed += ParsedCte(name, columns, pos + 1, bodyEnd, sql.substring(pos + 1, bodyEnd))
+      parsed += ParsedCte(name, columns, pos + 1, bodyEnd, sql.substring(pos + 1, bodyEnd), start)
       pos = skipWhitespace(sql, bodyEnd + 1)
       if (pos < sql.length && sql.charAt(pos) == ',') pos += 1 else more = false
     }
@@ -3038,7 +3047,7 @@ object SparkRefreshRewriter {
   }
 
   // Replacements and insertions are disjoint and appear in their original SQL order.
-  private def replaceSqlRanges(sql: String, replacements: Seq[(Int, Int, String)]): String = {
+  private[common] def replaceSqlRanges(sql: String, replacements: Seq[(Int, Int, String)]): String = {
     if (replacements.isEmpty) return sql
     val out    = new java.lang.StringBuilder(sql.length)
     var offset = 0
@@ -3194,10 +3203,10 @@ object SparkRefreshRewriter {
     }.distinct
   }
 
-  private def parsedCteColumns(cte: ParsedCte): Seq[String] =
+  private[common] def parsedCteColumns(cte: ParsedCte): Seq[String] =
     splitTopLevelCsv(cte.columns).map(value => stripBackticks(value.trim))
 
-  private def splitTopLevelCsv(value: String): Seq[String] = {
+  private[common] def splitTopLevelCsv(value: String): Seq[String] = {
     val parts = scala.collection.mutable.ArrayBuffer.empty[String]
     var start = 0
     var i     = 0
@@ -3880,7 +3889,7 @@ object SparkRefreshRewriter {
       viewLogicalName: String,
       viewDeltaPath: String
   ): String = {
-    var s           = rewriteLeftJoinSecondaryLateral(stripTimestampPredicate(stmt))
+    var s           = rewriteLeftJoinSecondaryLateral(stripTimestampPredicate(NestedDistinctMembership.rewrite(stmt)))
     val escapedPath = viewDeltaPath.replace("`", "``")
     val insertTargetRe = ("(?i)INSERT\\s+INTO\\s+`?openivm_delta_" +
       java.util.regex.Pattern.quote(viewLogicalName) + "`?").r
@@ -4799,7 +4808,12 @@ object SparkRefreshRewriter {
     }
   }
 
-  private def findTopLevelSqlKeyword(sql: String, start: Int, endExclusive: Int, keyword: String): Option[Int] = {
+  private[common] def findTopLevelSqlKeyword(
+      sql: String,
+      start: Int,
+      endExclusive: Int,
+      keyword: String
+  ): Option[Int] = {
     var depth = 0
     var i     = start
     while (i < endExclusive) {
@@ -4820,7 +4834,7 @@ object SparkRefreshRewriter {
     None
   }
 
-  private def startsWithSqlKeyword(sql: String, start: Int, keyword: String): Boolean = {
+  private[common] def startsWithSqlKeyword(sql: String, start: Int, keyword: String): Boolean = {
     val end = start + keyword.length
     end <= sql.length &&
     sql.regionMatches(true, start, keyword, 0, keyword.length) &&
@@ -6525,14 +6539,14 @@ object SparkRefreshRewriter {
     }
   }
 
-  private def stripBackticks(s: String): String =
+  private[common] def stripBackticks(s: String): String =
     if (s.startsWith("`") && s.endsWith("`")) s.substring(1, s.length - 1).replace("``", "`")
     else s
 
   /** Split a SQL predicate text on top-level `AND` (depth=0, case-insensitive,
     * word-boundary aware). Empty input yields Nil.
     */
-  private def splitTopLevelAnd(text: String): Seq[String] = {
+  private[common] def splitTopLevelAnd(text: String): Seq[String] = {
     val parts = scala.collection.mutable.ArrayBuffer.empty[String]
     var depth = 0
     var i     = 0
