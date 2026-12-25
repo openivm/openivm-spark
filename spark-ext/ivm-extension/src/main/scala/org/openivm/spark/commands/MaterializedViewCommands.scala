@@ -5924,9 +5924,16 @@ case class CreateMaterializedViewCommand(
           )
     val staticIgnoresBinaryStyle = effectiveRefreshType == RefreshTypeCode.Static &&
       !FullSourceSnapshot.usesBinary(analyzed) && !FullSourceSnapshot.usesBinary(physicalInitialPlan)
+    // The options of catalogs a view does not read stay out of its settings, and a source-free view reads none.
     val staticSettings =
       if (effectiveRefreshType == RefreshTypeCode.Static)
-        Some(FullSourceSnapshot.settings(spark, ignoreBinaryOutputStyle = staticIgnoresBinaryStyle))
+        Some(
+          FullSourceSnapshot.settings(
+            spark,
+            ignoreBinaryOutputStyle = staticIgnoresBinaryStyle,
+            plans = Seq(analyzed, physicalInitialPlan)
+          )
+        )
       else None
     val compiledProps = initialLoadProps ++ cacheCompiledProps
     val fullSourceSnapshot =
@@ -9724,18 +9731,34 @@ case class RefreshMaterializedViewCommand(
         changeBatches.groupBy(_.baseTable).map { case (source, batches) => source -> batches.size }
       )
 
+      // A source-free view's rows depend only on its definition and the session's settings. Its load reads no catalog,
+      // so the options of the catalogs it does not read stay out of its settings, as CREATE left them out.
+      lazy val staticLoad = meta.properties.getOrElse(SparkExpressionPrepass.RestoredInitialLoadProperty, meta.querySql)
       val staticSettings =
         if (meta.refreshType == RefreshTypeCode.Static)
           Some(
             FullSourceSnapshot.settingsCandidates(
               spark,
               ignoreBinaryOutputStyle =
-                meta.properties.get(FullSourceSnapshot.StaticIgnoresBinaryStyleKey).contains("true")
+                meta.properties.get(FullSourceSnapshot.StaticIgnoresBinaryStyleKey).contains("true"),
+              plans = Try(Seq(meta.querySql, staticLoad).distinct.map(spark.sql(_).queryExecution.analyzed))
+                .getOrElse(Nil)
             )
           )
         else None
+      // Settings that still differ from the ones its last recompute recorded, as an earlier version's record of every
+      // catalog option or a setting that appears after a session's first statement do, change nothing unless the rows
+      // its load gives now differ from the rows it holds.
       val staticSettingsChanged = staticSettings.exists { settings =>
-        !meta.properties.get(FullSourceSnapshot.StaticSettingsKey).exists(settings.contains)
+        !meta.properties.get(FullSourceSnapshot.StaticSettingsKey).exists(settings.contains) && {
+          val held = FullSourceSnapshot.holdsRows(spark, meta.location, staticLoad)
+          if (held)
+            logInfo(
+              s"[openivm-mv] refresh view='${sqlIdent(name)}' refresh_type='${meta.refreshTypeName}' " +
+                "outcome='static_rows_unchanged' reason='settings_differ'"
+            )
+          !held
+        }
       }
 
       val cdfChangeBatches   = changeBatches.collect { case b: CdfChangeBatch => b }
