@@ -128,6 +128,7 @@ private[spark] object Incrementalization {
     val clocks     = clockPlaces(analyzed).map { case (name, place) => placedClock(name, place) }
     val aggregates = unmaintained(analyzed)
     val formats    = if (reason == "compile_failed") perRowFormats(analyzed) else Nil
+    val shared     = if (reason == "compile_failed") sharedTableNames(sources) else Nil
     if (reason == MvDryCompile.NoSignedInputPlanReason) Seq(noInputPlan(analyzed, sources))
     else if (reason == MvCommandHelper.DecimalHavingReason)
       Seq(
@@ -139,6 +140,7 @@ private[spark] object Incrementalization {
             "over other aggregates."
         )
       )
+    else if (shared.nonEmpty) shared
     else if (formats.nonEmpty) formats
     else if (clocks.nonEmpty && RecomputeReasons(reason)) clocks
     else if (aggregates.nonEmpty && RecomputeReasons(reason))
@@ -166,6 +168,24 @@ private[spark] object Incrementalization {
         )
     }
   }
+
+  /** Inputs that share a table name across databases. The native compiler names each input by its table name, so a
+    * definition over them compiles only to a full recompute.
+    */
+  private def sharedTableNames(sources: Seq[String]): Seq[Finding] =
+    sources.distinct
+      .groupBy(_.split('.').last.toLowerCase(java.util.Locale.ROOT))
+      .toSeq
+      .sortBy(_._1)
+      .collect {
+        case (table, names) if names.size > 1 =>
+          Finding(
+            OperatorCode,
+            s"${names.sorted.mkString(" and ")} share the table name $table, and the incremental compiler names each " +
+              "input by its table name, so it can't tell their columns apart. Rename one of the tables, or use " +
+              "REFRESH POLICY AUTO or FULL."
+          )
+      }
 
   /** Tracks maintaining the LEFT JOIN NULL tests the row-level program gets wrong. */
   private[spark] val LeftJoinIssue = "https://github.com/openivm/openivm-spark/issues/383"
