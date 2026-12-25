@@ -1847,6 +1847,48 @@ object MvCatalog {
     resolveLookup(spark, name, selected.lookupPublished(spark, _), allowUnresolvedLegacy = false)
   }
 
+  /** [[lookupPublished]] by the name a reader's plan gives a view (see [[lookupRelation]]). Nothing here takes or keeps
+    * a view's state.
+    */
+  private[spark] def lookupPublishedRelation(
+      spark: SparkSession,
+      name: TableIdentifier,
+      published: => Seq[MvMetadata]
+  ): Option[MvMetadata] =
+    lookupRelation(spark, name, lookupPublished(spark, _), published)
+
+  /** [[lookup]] by the name a reader's plan or recorded lineage gives a view (see [[lookupRelation]]). */
+  private[spark] def lookupRelation(spark: SparkSession, name: TableIdentifier): Option[MvMetadata] =
+    lookupRelation(spark, name, lookup(spark, _), listReadOnly(spark))
+
+  /** `read` by the name a reader's plan, or the lineage recorded from one, gives a view. A managed lakehouse reports a
+    * view's relation under its internal database while the view's row keeps the schema it was published in (see
+    * [[catalogEntry]]), so on a miss this reads the one view of that name published under another database whose
+    * relation is the same entry. `published` lists the published rows.
+    */
+  private[spark] def lookupRelation(
+      spark: SparkSession,
+      name: TableIdentifier,
+      read: TableIdentifier => Option[MvMetadata],
+      published: => Seq[MvMetadata]
+  ): Option[MvMetadata] =
+    read(name).orElse {
+      val qualified = qualifiedName(spark, name)
+      val resolver  = spark.sessionState.conf.resolver
+      val others = published.filter { meta =>
+        meta.name.database.nonEmpty && resolver(meta.name.table, qualified.table) &&
+        !meta.name.database.zip(qualified.database).exists { case (a, b) => resolver(a, b) }
+      }
+      if (others.isEmpty) None
+      else
+        catalogEntry(spark, tableSql(qualified)).flatMap { entry =>
+          others.filter(meta => catalogEntry(spark, tableSql(meta.name)).contains(entry)) match {
+            case Seq(only) => read(only.name)
+            case _         => None
+          }
+        }
+    }
+
   def lookupReadOnly(spark: SparkSession, name: TableIdentifier): Option[MvMetadata] = {
     val selected = backend(spark)
     resolveLookup(spark, name, selected.lookupReadOnly(spark, _), allowUnresolvedLegacy = false)
