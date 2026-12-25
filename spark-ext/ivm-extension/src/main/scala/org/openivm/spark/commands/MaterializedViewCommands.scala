@@ -7320,8 +7320,33 @@ case class ShowRefreshEligibilityCommand(name: TableIdentifier, expectedQueryHas
           else if (!MaterializedViewLifecycle.liveQueryHash(spark, name, ownership).contains(expectedQueryHash))
             decline("query_hash_policy", policy)
           else if (FeatureGate.stateSyncAsyncEnabled(spark)) decline("async_unsupported", policy)
+          // Every refresh refuses a view whose rows follow a projection an earlier build recorded under INCREMENTAL
+          // STRICT, or when its table cannot be rewritten in place, as the refresh decides (#451).
+          else if (
+            RecordedProjection.rederived(spark, name, meta).exists { rederived =>
+              meta.refreshPolicy == RefreshPolicy.IncrementalStrict ||
+              !RecordedProjection.rebuildsInPlace(spark, meta, rederived)
+            }
+          ) decline(RecordedProjection.Reason, policy)
           else Seq(Row("eligible", expectedQueryHash, target, tableId, null, policy))
       }
+    }
+  }
+}
+
+/** REFRESH MATERIALIZED VIEW ... FULL recomputes the view from this build's projection, as a switch to FULL and back to
+  * its registered policy does, and keeps that policy (#451).
+  */
+case class RefreshMaterializedViewFullCommand(name: TableIdentifier, statementHash: String = "")
+    extends LeafRunnableCommand {
+  override def run(spark: SparkSession): Seq[Row] = {
+    def refresh(policy: Option[RefreshPolicy]): Seq[Row] =
+      RefreshMaterializedViewCommand(name, policyChange = policy, statementHash = statementHash).run(spark)
+    MvCatalog.lookupReadOnly(spark, name).map(_.refreshPolicy).filterNot(_ == RefreshPolicy.Full) match {
+      case Some(registered) =>
+        refresh(Some(RefreshPolicy.Full))
+        refresh(Some(registered))
+      case None => refresh(None)
     }
   }
 }
@@ -8700,7 +8725,7 @@ case class RefreshMaterializedViewCommand(
         else RecordedProjection.rederived(spark, name, previous)
       rederivedProjection.foreach { rederived =>
         val strict  = previous.refreshPolicy == RefreshPolicy.IncrementalStrict
-        val inPlace = RecordedProjection.rebuildsInPlace(spark, previous)
+        val inPlace = RecordedProjection.rebuildsInPlace(spark, previous, rederived)
         if (strict || !inPlace) {
           decisionReason = Some(RecordedProjection.Reason)
           emitEnd(if (strict) "incremental_strict_rejected" else "projection_rebuild_rejected", meta.refreshTypeName, 0)
@@ -11847,24 +11872,26 @@ case class RefreshMaterializedViewCommand(
                                   df.schema,
                                   spark.read.format("delta").load(meta.location).schema
                                 )
-                            if (schemaChange) {
-                              val target = DeltaLog.forTable(spark, new Path(meta.location)).update().metadata
-                              require(
-                                target.partitionColumns.isEmpty && meta.clusterColumns.isEmpty &&
-                                  !target.schema.fields.exists(!_.nullable) && !target.configuration.keys
-                                    .exists(_.startsWith("delta.constraints.")),
-                                s"Cannot change the backing schema of $viewLabel without preserving its physical constraints"
+                            // Delta's schema overwrite drops a layout the backing table keeps, so such a table
+                            // changes its column types in a commit that keeps it (#451).
+                            if (
+                              schemaChange && BackingRetype.keepsLayout(
+                                DeltaLog.forTable(spark, new Path(meta.location)).update(),
+                                meta.clusterColumns
                               )
-                              writer.option("overwriteSchema", "true")
-                            } else {
-                              writer.option("replaceWhere", "true")
-                              if (propagation.mode == ChangeFeedMode.Cdf)
-                                writer.option(
-                                  "userMetadata",
-                                  DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.FullRecomputeCdfCommit)
-                                )
+                            ) BackingRetype.overwrite(spark, viewLabel, meta.location, meta.clusterColumns, df)
+                            else {
+                              if (schemaChange) writer.option("overwriteSchema", "true")
+                              else {
+                                writer.option("replaceWhere", "true")
+                                if (propagation.mode == ChangeFeedMode.Cdf)
+                                  writer.option(
+                                    "userMetadata",
+                                    DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.FullRecomputeCdfCommit)
+                                  )
+                              }
+                              writer.save(meta.location)
                             }
-                            writer.save(meta.location)
                             policyLayoutChanged = schemaChange
                             sqlLog.recordExecutedStatement(fullRefreshSql)
                           }
@@ -12075,6 +12102,8 @@ case class RefreshMaterializedViewCommand(
               catch { case NonFatal(recoveryFailure) => t.addSuppressed(recoveryFailure) }
             }
             emitEnd("full_refresh_failed", meta.refreshTypeName, changeBatches.size)
+            // A rewrite that cannot keep its table's layout refused before it wrote anything, under its own type (#451).
+            if (t.isInstanceOf[BackingRetype.LayoutRefusal]) throw t
             val sqlSnippet = assembled.statements.mkString(";\n---\n")
             throw new RuntimeException(
               s"Full refresh of '${sqlIdent(name)}' failed: ${t.getMessage}\nAssembled SQL:\n$sqlSnippet",

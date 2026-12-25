@@ -65,6 +65,7 @@ CREATE MATERIALIZED VIEW sales_summary USING delta
 
 ALTER MATERIALIZED VIEW sales_summary SET REFRESH POLICY FULL;
 REFRESH MATERIALIZED VIEW sales_summary;
+REFRESH MATERIALIZED VIEW sales_summary FULL;
 ```
 
 | Policy | Behavior |
@@ -76,7 +77,10 @@ REFRESH MATERIALIZED VIEW sales_summary;
 
 The initial load still materializes the view. `ALTER ... SET REFRESH POLICY`
 changes the policy on the existing registration; it is not a one-time override
-for the next refresh. To inspect the registered policy with a guarded refresh,
+for the next refresh. `REFRESH MATERIALIZED VIEW <name> FULL` is one: it
+recomputes the view from this build's projection, in place and under every
+policy, as a switch to `FULL` and back to its registered policy does, and keeps
+that policy (#451). It takes no `EXPECT` clause. To inspect the registered policy with a guarded refresh,
 see [Guarded refresh](GUARDED_REFRESH.md). [`EXPLAIN CREATE MATERIALIZED VIEW`](#explain-create-materialized-view)
 reports eligibility under the policy clause it is given, or without one under
 the same session default that CREATE uses.
@@ -163,9 +167,15 @@ DECIMAL products, quotients and averages inside sums of aggregates (#353,
 sums an `AVG` of integral values in their own type (#390), keeps that
 projection in every refresh. `AUTO` and
 `INCREMENTAL` rebuild it once with this build's projection and column types,
-with reason `projection_changed`. `INCREMENTAL STRICT` refuses with the same
-error and names `SET REFRESH POLICY AUTO` among its remedies, and a same-SQL
-`CREATE OR REPLACE MATERIALIZED VIEW` rebuilds it. Any other recompute
+with reason `projection_changed`, in one commit that keeps its backing table's
+partition columns, clustering, `NOT NULL` columns and `CHECK` constraints, so
+dbt's `CREATE IF NOT EXISTS` and `REFRESH` recover it (#451). A switch to or
+from `FULL` keeps that layout too. `INCREMENTAL STRICT` refuses with the same
+error and names `REFRESH MATERIALIZED VIEW <name> FULL`, which rebuilds it in
+place and keeps its policy, as a same-SQL `CREATE OR REPLACE MATERIALIZED VIEW`
+does. `SHOW OPENIVM REFRESH
+ELIGIBILITY` reports a view that every refresh refuses this way as
+`lifecycle_required` with reason `projection_changed`. Any other recompute
 replays the CREATE projection the view recorded, so rows an earlier build
 derived with other DECIMAL arithmetic at Spark's column types (#353, #375,
 #350, #364, #388, #398, #427) recompute again in each new session until
@@ -1659,14 +1669,14 @@ and in either mode a view whose stored rows or recorded projection an earlier
 build left apart from its definition (#363). A view that reads the recomputed
 view then refreshes exactly or, under `INCREMENTAL STRICT`, refuses without
 writing until its own same-definition `CREATE OR REPLACE` recomputes it in
-place too. A view whose recorded projection this build records otherwise, and
-whose backing table keeps partition columns, clustering, `NOT NULL` columns or
-`CHECK` constraints that stop a refresh from changing its column types, is
-instead rebuilt through the redefinition, decided before anything changes. Its
-refresh refuses and names that redefinition, or, when the redefinition refuses
-the view, as it does when other views read it or its database is a lakehouse
-that manages table locations, that refusal and `DROP` and `CREATE` of the view
-and the views that read it (#451). A
+place too. A recompute that changes the columns of a backing table keeps
+its partition columns, clustering, `NOT NULL` columns and `CHECK` constraints
+(#451). Where this build's projection lacks a column that layout names, the view
+is instead rebuilt through the redefinition, decided before anything changes,
+and a switch of its policy refuses. Its refresh refuses and names that
+redefinition, or, when the redefinition refuses the view, as it does when other
+views read it or its database is a lakehouse that manages table locations, that
+refusal and `DROP` and `CREATE` of the view and the views that read it. A
 unique key the restatement declares is checked, before anything changes, on the
 rows the view will hold: the definition's when it is recomputed first or its new
 policy rebuilds it.
