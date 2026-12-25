@@ -1243,8 +1243,10 @@ and the deleted and inserted row counts. A refresh whose difference is empty
 reports `noop_fast_exit` with reason `input_replaced`. `EXPLAIN CREATE` reports
 each input's `on_replace`: `snapshot_diff`; `rebuild` for an input read as a
 snapshot or whose read columns hold a map or a variant, which set operations
-cannot compare; or `rebaseline` for an input read the usual way, outside a
-subscription. An earlier snapshot that is gone (VACUUM, log cleanup), an
+cannot compare; or, for an input read the usual way, outside a subscription,
+`snapshot_diff` for an unmanaged change-data-feed input in CDF mode, which a
+refresh reads the same way (see below), and `rebaseline` for any other. An
+earlier snapshot that is gone (VACUUM, log cleanup), an
 overwrite or `TRUNCATE`, and a cut that also resets another input that way
 rebuild the view as above. `spark.openivm.deltaInputs.replacementDiff.enabled`
 set to `false` restores the rebuild for every replacement.
@@ -1425,7 +1427,26 @@ above). Delta's change feed reader can
 still refuse a range in which a column the view does not read was renamed or
 dropped after other pending changes; that refresh fails with Delta's
 `DELTA_CHANGE_DATA_FEED_INCOMPATIBLE_*` error.
-`INCREMENTAL STRICT` normally rejects that recomputation without writing. Recreate
+A change-data-feed source replaced in place, by `CREATE OR REPLACE TABLE` or
+`REPLACE TABLE` with or without `AS SELECT` (as a DataFrame overwrite with
+`overwriteSchema` records it), keeps its table ID. Its change feed would delete
+and insert every row, and cannot be read across a replacement that retypes a
+column. Refresh reads such a range instead as the exact difference between the
+rows the view last read and the rows the source gives it now, as for a
+relation-local input (see above): each row the source no longer has is a delete
+and each new row an insert, counting duplicates and comparing only the columns
+the view reads. The view stays incremental under every policy, `INCREMENTAL
+STRICT` included, whether the replacement keeps the schema or changes only
+columns the view does not read, and an identical reload reports
+`noop_fast_exit` (#477, #478). The difference needs the rows the view last read:
+when VACUUM or log cleanup removed them, a column the view reads changed its
+type, the view reads a map or a variant, or the source is another materialized
+view, the replacement takes the paths below, as do `INSERT OVERWRITE` and
+`TRUNCATE`. `spark.openivm.deltaInputs.replacementDiff.enabled=false` turns it
+off.
+`INCREMENTAL STRICT` normally rejects that recomputation without writing.
+`REFRESH MATERIALIZED VIEW <name> FULL` recomputes it in place and keeps its
+policy and the views that read it, and the refusal names it. Or recreate
 the view (a `CREATE OR REPLACE` with the same definition rebuilds it), switch it to
 `REFRESH POLICY INCREMENTAL`, or set
 `spark.openivm.refresh.strictRepair.enabled=true` (session or Spark
