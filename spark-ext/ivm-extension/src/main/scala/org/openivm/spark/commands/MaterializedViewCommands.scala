@@ -9939,6 +9939,9 @@ case class RefreshMaterializedViewCommand(
             directTextCut.verifyBatches(spark, scopeQuery, viewNameStr, batches, textTargetVersion)
           }(identity)
         catch {
+          // A column the view reads changed type or name since that cut, so its rows cannot be read there. The source
+          // fingerprint check below refuses the refresh, or a switch to FULL rebuilds the view (#476).
+          case _: CdfCreateSnapshots.SchemaChanged => ()
           case changed: ExactTextCdf.StoredRowsChanged =>
             decisionReason = Some(ExactTextCdf.StoredRowsChanged.Reason)
             if (meta.refreshPolicy == RefreshPolicy.IncrementalStrict) {
@@ -10861,6 +10864,15 @@ case class RefreshMaterializedViewCommand(
             (schemas, relations.result(), identityMap)
           }
         }
+      // A recompute reads its sources' current columns. A switch to FULL, as REFRESH ... FULL makes, and a refresh under
+      // FULL rebuild a view whose read columns are all still there, as after a type widening, retyping its table, and
+      // record its sources as they are now (#476).
+      val recomputesSources =
+        policyChange.contains(RefreshPolicy.Full) || policyChange.isEmpty && meta.refreshPolicy == RefreshPolicy.Full
+      lazy val readColumnsKept = recordedRead.exists(_.forall { case (source, columns) =>
+        freshSchemas.get(source).exists(schema => columns.forall(c => schema.fieldNames.exists(_.equalsIgnoreCase(c))))
+      })
+      var sourcesRetyped = false
       val sourceRead = SourceFingerprint.verify(
         spark,
         meta,
@@ -10868,6 +10880,16 @@ case class RefreshMaterializedViewCommand(
         freshIdentities,
         () => StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed
       ) match {
+        case SourceFingerprint.Changed(freshFingerprint) if recomputesSources && readColumnsKept =>
+          val read = recordedRead.get
+          recordFingerprint(
+            meta.name,
+            meta.sourceSchemaFingerprint,
+            freshFingerprint,
+            SourceReadColumns.properties(read, freshSchemas)
+          )
+          sourcesRetyped = true
+          read
         case SourceFingerprint.Changed(freshFingerprint) =>
           emitEnd("schema_drift", meta.refreshTypeName, changeBatches.size)
           throw new AnalysisException(
@@ -10877,7 +10899,10 @@ case class RefreshMaterializedViewCommand(
               "colName"     -> "source schema fingerprint",
               "expectedNum" -> meta.sourceSchemaFingerprint,
               "actualCols"  -> freshFingerprint,
-              "suggestion"  -> "DROP and recreate the materialized view"
+              "suggestion" -> (if (readColumnsKept)
+                                 s"REFRESH MATERIALIZED VIEW ${sqlIdent(name)} FULL, which rebuilds it from its " +
+                                   "sources' current columns, or DROP and recreate the materialized view"
+                               else "DROP and recreate the materialized view")
             )
           )
         case widened: SourceFingerprint.Widened => throw widenedSchema(widened)
@@ -11675,7 +11700,8 @@ case class RefreshMaterializedViewCommand(
             )
           )
         // A recompute keeps the columns of a view's own table unless a backing table holds its rows, so a view whose
-        // table no longer has the columns the recompute writes refuses before the journal or any write below.
+        // table no longer has the columns the recompute writes refuses before the journal or any write below. One that
+        // a source retype rebuilds keeps their names and order, and takes the types its definition gives now (#476).
         if (!meta.usesBackingDataTable)
           DeltaInputRefresh
             .changedColumns(
@@ -11683,7 +11709,9 @@ case class RefreshMaterializedViewCommand(
               viewLabel,
               meta,
               DeltaTableVersion.requireSnapshot(spark, meta.location),
-              fullRefreshRows.schema.fields.toSeq.map(field => field.name -> Some(field.dataType))
+              fullRefreshRows.schema.fields.toSeq.map(field =>
+                field.name -> Some(field.dataType).filterNot(_ => sourcesRetyped)
+              )
             )
             .foreach { refusal =>
               emitEnd("refresh_failed", meta.refreshTypeName, changeBatches.size)
@@ -11969,10 +11997,11 @@ case class RefreshMaterializedViewCommand(
                             if (df ne grouped) profile.appendStep("full_refresh_fixed_duration", "", 0L)
                             val writer = df.write.format("delta").mode("overwrite")
                             // Only a backing table changes its columns. A view's own table holds the ones written
-                            // here, by name as Spark resolves them, which the check before the journal proved.
+                            // here, by name as Spark resolves them, which the check before the journal proved, and
+                            // after a source retype takes the types its definition gives now (#476).
                             val schemaChange =
-                              (policyChange.nonEmpty || rederivedProjection.nonEmpty) && meta.usesBackingDataTable &&
-                                !DataType.equalsIgnoreNullability(
+                              (policyChange.nonEmpty || rederivedProjection.nonEmpty || sourcesRetyped) &&
+                                (meta.usesBackingDataTable || sourcesRetyped) && !DataType.equalsIgnoreNullability(
                                   df.schema,
                                   spark.read.format("delta").load(meta.location).schema
                                 )
@@ -12039,19 +12068,33 @@ case class RefreshMaterializedViewCommand(
           // batch whose downstream feed was lost. A terminal view records no
           // staging row, so its delta is always swept; it is still written
           // because it is the audit record of what this refresh changed.
+          // A rebuild after a source retype keeps the public columns' names and order, and takes the types its
+          // definition gives now; a backing table's view publishes them (#476).
+          var publishedSchema = publicSchema
           if (policyLayoutChanged) {
             spark.catalog.refreshTable(sqlIdent(fullRefreshTarget))
+            if (sourcesRetyped) {
+              val written = spark.read.format("delta").load(meta.location).schema
+              publishedSchema = StructType(publicSchema.fields.map { column =>
+                written.fields
+                  .find(_.name.equalsIgnoreCase(publicNames.physical(column.name)))
+                  .fold(column)(stored => column.copy(dataType = stored.dataType))
+              })
+              // Before Spark reads the view again: it would bind the narrower types the view recorded.
+              if (meta.usesBackingDataTable && publishedSchema != publicSchema)
+                RefreshPolicyTransition.publishView(spark, name, meta, publishedSchema)
+            }
             spark.catalog.refreshTable(sqlIdent(name))
             require(
-              DataType.equalsIgnoreNullability(publicSchema, spark.table(sqlIdent(name)).schema),
+              DataType.equalsIgnoreNullability(publishedSchema, spark.table(sqlIdent(name)).schema),
               s"Policy transition changed the public schema of $viewLabel"
             )
           }
           baseline.foreach(_.capture.verify(spark))
           if (wrapperChange) {
-            RefreshPolicyTransition.publishView(spark, name, meta, publicSchema)
+            RefreshPolicyTransition.publishView(spark, name, meta, publishedSchema)
             require(
-              DataType.equalsIgnoreNullability(publicSchema, spark.table(sqlIdent(name)).schema),
+              DataType.equalsIgnoreNullability(publishedSchema, spark.table(sqlIdent(name)).schema),
               s"Policy transition changed the public schema of $viewLabel"
             )
           }
