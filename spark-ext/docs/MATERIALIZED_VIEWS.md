@@ -1392,7 +1392,12 @@ and in either mode a view whose stored rows or recorded projection an earlier
 build left apart from its definition (#363). A view that reads the recomputed
 view then refreshes exactly or, under `INCREMENTAL STRICT`, refuses without
 writing until its own same-definition `CREATE OR REPLACE` recomputes it in
-place too.
+place too. A view whose recorded projection this build records otherwise, and
+whose backing table keeps partition columns, clustering, `NOT NULL` columns or
+`CHECK` constraints that stop a refresh from changing its column types, is
+instead rebuilt through the redefinition, decided before anything changes. A
+unique key the restatement declares is checked, before anything changes, on the
+rows the view will hold: the definition's when it is recomputed first.
 Switching between `AUTO`, `INCREMENTAL` and `INCREMENTAL STRICT` normally
 retains the rows; switching to or from `FULL` rebuilds them.
 The definition is the same only when all of these match the

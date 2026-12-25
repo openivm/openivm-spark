@@ -126,7 +126,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
               Some(cmd.copy(orReplace = false, ifNotExists = true))
             case Some(live)
                 if sameDefinition(spark, cmd, live, declaring = true, recomputable = true) &&
-                  changedOwnTable(spark, live).isEmpty && RefreshPolicyTransition.wedgedPin(spark, live).isEmpty =>
+                  changedOwnTable(spark, live).isEmpty && RefreshPolicyTransition.wedgedPin(spark, live).isEmpty &&
+                  recomputesInPlace(spark, cmd.name, live) =>
               val held = upstream.get
               if (
                 resolveUpstreamMvDependencyLockKeys(spark, cmd.name)._1 != held ||
@@ -139,11 +140,17 @@ private[spark] object MaterializedViewReplacement extends Logging {
                 // recorded projection an earlier build left apart from its definition, can only recompute it, which
                 // INCREMENTAL STRICT refuses. AUTO recomputes it in place, keeping its table, its names and the views
                 // that read it, before the statement's policy applies again (#363, #413, #419).
-                if (
-                  cmd.refreshPolicy != RefreshPolicy.Full && (lostHistory(spark, live).nonEmpty ||
-                    RecordedProjection.rederived(spark, cmd.name, live).nonEmpty ||
-                    ExactTextCdf.storedRowsChanged(spark, live))
-                ) {
+                val recompute = cmd.refreshPolicy != RefreshPolicy.Full && (lostHistory(spark, live).nonEmpty ||
+                  RecordedProjection.rederived(spark, cmd.name, live).nonEmpty ||
+                  ExactTextCdf.storedRowsChanged(spark, live))
+                // So is a key it declares that the rows the view will hold repeat.
+                MvColumnContract.requireDeclarable(
+                  spark,
+                  live,
+                  cmd.properties,
+                  recompute || unacknowledged(spark, live)
+                )
+                if (recompute) {
                   AlterMaterializedViewSetRefreshPolicyCommand(cmd.name, RefreshPolicy.Auto).run(spark)
                   RefreshMaterializedViewCommand(cmd.name).run(spark)
                 }
@@ -194,8 +201,10 @@ private[spark] object MaterializedViewReplacement extends Logging {
             ) true
             else {
               MvColumnContract.requireKeyKept(spark, live, cmd.properties)
+              val recovering = unacknowledged(spark, live)
+              MvColumnContract.requireDeclarable(spark, live, cmd.properties, recovering)
               // A refresh that stopped after writing leaves the view stale until a refresh recovers it (#348).
-              if (unacknowledged(spark, live)) RefreshMaterializedViewCommand(cmd.name).run(spark)
+              if (recovering) RefreshMaterializedViewCommand(cmd.name).run(spark)
               MvCatalog.lookupForRelation(spark, cmd.name).foreach(MvColumnContract.redeclare(spark, _, cmd.properties))
               false
             }
@@ -700,6 +709,14 @@ private[spark] object MaterializedViewReplacement extends Logging {
       path -> live.get
     }.toMap
   }
+
+  /** Whether a refresh can recompute `meta`'s view in place, as a same-definition CREATE OR REPLACE then has it do: this
+    * build records the projection the view recorded, or the view's backing table can take this build's column types,
+    * hidden ones included (see [[RecordedProjection.rederived]]). A view that holds neither is rebuilt through the
+    * redefinition, before anything changes, rather than switched to AUTO for a refresh that would refuse it.
+    */
+  private def recomputesInPlace(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Boolean =
+    RecordedProjection.rederived(spark, name, meta).isEmpty || RecordedProjection.rebuildsInPlace(spark, meta)
 
   /** Whether `cmd` restates `meta`'s definition. With `declaring`, the unique key it declares may differ: that path
     * applies it to the view as it is (see [[MvColumnContract.redeclare]]). With `recomputable`, stored rows or a
