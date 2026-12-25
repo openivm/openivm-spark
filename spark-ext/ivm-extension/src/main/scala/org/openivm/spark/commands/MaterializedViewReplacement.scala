@@ -208,10 +208,11 @@ private[spark] object MaterializedViewReplacement extends Logging {
     }
   }
 
-  /** Declares the unique key that a CREATE IF NOT EXISTS states on the view it names, when the view exists with the
-    * same definition, under the locks of a same-definition CREATE OR REPLACE: the view's rows must hold the key, and
-    * the view is not rebuilt (see [[MvColumnContract.redeclare]]). A statement that states the view's own key or
-    * another definition leaves the view as it is, as IF NOT EXISTS does. With `approval`, or under
+  /** Declares the unique key that a CREATE IF NOT EXISTS states on the view it names, or removes the view's key when
+    * the statement states none, when the view exists with the same definition, under the locks of a same-definition
+    * CREATE OR REPLACE: a new key must hold on the view's rows, and the view is not rebuilt (see
+    * [[MvColumnContract.redeclare]]). A statement that states the view's own key takes no lock and leaves the view as
+    * it is, as one with another definition does under the locks. With `approval`, or under
     * `spark.openivm.retention.requireScope`, the statement's scope is validated before it touches the view (#429).
     */
   def declare(spark: SparkSession, cmd: CreateMaterializedViewCommand, approval: Option[String]): Unit = {
