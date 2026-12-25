@@ -175,6 +175,24 @@ abstract class ManagedRootDependencySpec(slug: String, prefix: String, root: Str
     refreshMv(child)
     assertMvCorrect(child, body)
   }
+
+  it("refreshes a global ordinal whose suffix reads its own rows at the recorded location") {
+    val src    = s"default.${prefix}_ordinal_src"
+    val parent = s"${prefix}_ordinal_totals"
+    val child  = s"${prefix}_ordinal_numbered"
+    totals(src, Seq(parent))
+    // The child's refresh must bind its previous rows to the Delta table at its location, however the root spells it.
+    val body = s"SELECT CAST(ROW_NUMBER() OVER (ORDER BY id) AS INT) AS n, id, total FROM $parent"
+    strict(child, body)
+    Seq(
+      Seq(s"INSERT INTO $src VALUES (2, 20), (3, 30), (1, 5)"),
+      Seq(s"UPDATE $src SET v = v + 1 WHERE id = 3", s"DELETE FROM $src WHERE id = 1")
+    ).foreach { changes =>
+      changes.foreach(sql)
+      Seq(parent, child).foreach(refreshMv)
+      assertMvCorrect(child, body)
+    }
+  }
 }
 
 class ManagedRootDependencyUnsetSpec extends ManagedRootDependencySpec("managed-root-unset", "mrdu", _ => None)
