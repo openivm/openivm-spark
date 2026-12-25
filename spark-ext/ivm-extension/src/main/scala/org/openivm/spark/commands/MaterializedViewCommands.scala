@@ -2311,12 +2311,16 @@ private[commands] object MvCommandHelper {
     * Fail-closed: the CREATE aborts if the catalog cannot be enumerated (the map
     * cannot be proven) or if a source's identity matches more than one managed MV.
     * A source that is a base table (or any Delta table that is not a managed MV)
-    * contributes no entry. */
+    * contributes no entry.
+    *
+    * `captured` holds the identities the caller has just resolved for its sources
+    * and verifies again before it publishes; those sources are not resolved here. */
   private[commands] def resolveDirectMvDependencies(
       spark: SparkSession,
       self: TableIdentifier,
       qualNames: Seq[String],
-      analyzed: Option[LogicalPlan] = None
+      analyzed: Option[LogicalPlan] = None,
+      captured: Map[String, (String, String)] = Map.empty
   ): Seq[DirectMvDependency] = {
     val selfMeta = metaName(self)
     val managed: Seq[MvMetadata] =
@@ -2344,9 +2348,10 @@ private[commands] object MvCommandHelper {
         .flatMap(candidate => mvBackingIdentity(spark, candidate).map(identity => identity -> candidate))
         .groupBy(_._1)
         .map { case (identity, entries) => identity -> entries.map(_._2) }
-    def sources        = qualNames.distinct.map(qn => qn -> deltaPhysicalIdentity(spark, qn))
-    val prunedIndex    = index(relevant)
-    val currentSources = sources
+    def sources     = qualNames.distinct.map(qn => qn -> deltaPhysicalIdentity(spark, qn))
+    val prunedIndex = index(relevant)
+    val currentSources =
+      qualNames.distinct.map(qn => qn -> captured.get(qn).orElse(deltaPhysicalIdentity(spark, qn)))
     val (byIdentity, resolvedSources) =
       if (sourcePaths.exists(paths => currentSources.exists(_._2.exists(identity => !paths.contains(identity._1))))) {
         // An alias was rebound, or its relation was not understood by the hint
@@ -5836,7 +5841,9 @@ case class CreateMaterializedViewCommand(
     // empty map is persisted explicitly to positively prove a base-only view.
     val mvDependencyMapProps =
       profile.timeStep("create_resolve_direct_mv_dependency_map", s"sources=${qualNames.size}") {
-        val dependencies = resolveDirectMvDependencies(spark, name, qualNames, Some(analyzed))
+        // The CREATE snapshots resolved each source just above and are verified around the data write.
+        val captured     = cdfCreateSnapshots.fold(Map.empty[String, (String, String)])(_.identities)
+        val dependencies = resolveDirectMvDependencies(spark, name, qualNames, Some(analyzed), captured)
         dependencies.foreach { dep =>
           MvCatalog
             .lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(dep.key))

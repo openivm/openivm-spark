@@ -473,8 +473,12 @@ private[commands] object DeltaInputs {
         val leaves = occurrences(query).groupBy(_._1).toSeq.sortBy(_._1)
         val inputs = leaves.flatMap { case (name, uses) =>
           for {
-            log <- DeltaTableVersion.deltaLogOption(spark, name)
-            id  <- WindowRefreshSources.identifier(uses.head._2)
+            // The relation analyzed just above names its log; any other input is looked up by name.
+            log <- DeltaTableVersion
+              .deltaLogFromPlan(uses.head._2)
+              .filter(_.tableExists)
+              .orElse(DeltaTableVersion.deltaLogOption(spark, name))
+            id <- WindowRefreshSources.identifier(uses.head._2)
           } yield {
             val snapshot = log.update()
             val managed  = DeltaSourcePolicy.isManaged(spark, log.dataPath.toString, snapshot.metadata.id)

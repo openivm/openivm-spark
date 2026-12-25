@@ -18,13 +18,13 @@ private final case class MetastoreCall(command: String, table: String, within: S
   def verifying: Boolean = within("legacyMatches")
 }
 
-/** Pins how often one CREATE reads the metastore for the upstream views it reads.
+/** Pins how often one CREATE reads the metastore for the sources and upstream views it reads.
   *
   * A view created by its bare name, as dbt creates every model, is looked up through `MvCatalog.legacyMatches`.
   * Every metastore read runs inside Spark's globally synchronized Hive client (`HiveExternalCatalog.withClient`),
   * so concurrent CREATEs pay them one after another while the executors idle. A CREATE verifies the relation of
   * each upstream once to discover the locks it takes and once more under them, and one verification analyzes the
-  * relation once.
+  * relation once. It does not resolve by name again a source whose relation or Delta identity it already holds.
   *
   * The reads are counted against a real (Derby-backed) Hive metastore because only the Hive path emits the audit
   * records that make them observable.
@@ -40,8 +40,8 @@ class CreateCatalogBudgetSpec extends IvmParitySpecBase("create-catalog-budget")
   private val upstreams = Seq("ccb_events", "ccb_customer", "ccb_tier")
   private val sources   = upstreams :+ "ccb_src_region"
 
-  /** The verification of a bare-name row. */
-  private val watched = Set("legacyMatches")
+  /** The verification of a bare-name row, the input defaults of a CREATE and its direct dependency map. */
+  private val watched = Set("legacyMatches", "implicitDeclarations", "resolveDirectMvDependencies")
 
   // Sources are named with their database, as dbt names them.
   private val star =
@@ -141,6 +141,18 @@ class CreateCatalogBudgetSpec extends IvmParitySpecBase("create-catalog-budget")
       info(s"get_table reads to verify a relation: $perLookup; in the CREATE: $inCreate")
       withClue("verifications in the CREATE: ")(inCreate shouldBe perLookup.map { case (k, v) => k -> v * 2 })
       assertMvCorrect("ccb_star", star)
+    }
+
+    it("resolves no source by name for its input defaults or its dependency map") {
+      val perAnalysis = analysisReads(sources)
+      def reads(method: String): Map[String, Int] =
+        sources.map(source => source -> tableReads(createCalls.filter(_.within(method)), source)).toMap
+      // The input defaults analyze the definition once and take each input's log from the analyzed relation.
+      withClue("reads for the input defaults: ")(reads("implicitDeclarations") shouldBe perAnalysis)
+      // The dependency map matches the Delta identities the CREATE snapshots captured.
+      withClue("reads for the dependency map: ") {
+        reads("resolveDirectMvDependencies") shouldBe sources.map(_ -> 0).toMap
+      }
     }
   }
 }
