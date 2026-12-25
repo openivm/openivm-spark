@@ -632,13 +632,14 @@ private[commands] object RefreshPolicyTransition {
         .filterNot(e => bound && MvDeterminism.isTimeDependent(e))
       val memo = new UniqueKeys.Memo
       // REFRESH of a backed view runs its restored initial load, not the definition, so its window must be taken out
-      // of both.
+      // of both. One that keeps hidden ordinal keys takes it out of the restored load alone, which carries them.
       val restored = meta.properties
         .get(SparkExpressionPrepass.RestoredInitialLoadProperty)
         .filter(_ => meta.usesBackingDataTable)
         .flatMap(sql => scala.util.Try(spark.sql(sql).queryExecution.analyzed).toOption)
+      val carried = restored.nonEmpty && HiddenOrdinalKeys.decode(meta.properties).nonEmpty
       val findings = Incrementalization.determinism(spark, plan, varying, memo) ++
-        (plan +: restored.toSeq).flatMap { refreshed =>
+        ((if (carried) Nil else Seq(plan)) ++ restored.toSeq).flatMap { refreshed =>
           Incrementalization.windowOverWindow(
             refreshed,
             policy,
@@ -665,6 +666,7 @@ private[commands] object RefreshPolicyTransition {
       val obsolete = Set(
         MvMetadata.CompiledInitialLoadSqlKey,
         SparkExpressionPrepass.RestoredInitialLoadProperty,
+        HiddenOrdinalKeys.Property,
         MvMetadata.LastCostModelHintKey,
         CdfCreateSnapshots.Property,
         ClockedCdf.Property,
