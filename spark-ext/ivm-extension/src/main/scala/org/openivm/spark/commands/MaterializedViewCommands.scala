@@ -20547,7 +20547,10 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
   }
 
   /** DROP deletes owned storage before it removes the registration, so a DROP that stopped in between left a
-    * registration that names nothing. Finish that step first, but only for the retirement the stopped DROP proved.
+    * registration that names nothing. Finish that step first, but only for the retirement the stopped DROP proved, or
+    * that this DROP recorded for a view whose storage was deleted outside OpenIVM. That releases the view's own
+    * relations left over the storage, also its public view alone, which a lakehouse's DROP TABLE of the managed backing
+    * table leaves (#438).
     */
   private def releaseRegistrationOverDeletedStorage(
       spark: SparkSession,
@@ -20556,22 +20559,19 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
   ): Unit = {
     import MvCommandHelper._
 
-    val relation = if (meta.usesBackingDataTable) dataTableId(name) else name
-    if (
-      MvCatalog.registeredOverDeletedStorage(spark, relation, meta) &&
-      StreamingDependencyWitness.retiredUnderRegistration(spark, meta)
-    ) {
-      val wrapper = meta.usesBackingDataTable &&
+    val relation   = if (meta.usesBackingDataTable) dataTableId(name) else name
+    val registered = MvCatalog.registeredOverDeletedStorage(spark, relation, meta)
+    val wrapper    = !registered && meta.usesBackingDataTable && MvCatalog.keptOverDeletedStorage(spark, name, meta)
+    if ((registered || wrapper) && StreamingDependencyWitness.retiredUnderRegistration(spark, meta)) {
+      val view = wrapper || meta.usesBackingDataTable &&
         (try {
           val existing = SessionCatalogLookup.getTableMetadata(spark, name)
           existing.tableType == org.apache.spark.sql.catalyst.catalog.CatalogTableType.VIEW &&
           existing.viewText.exists(_.contains(relation.table))
         } catch { case NonFatal(_) => false })
-      if (wrapper) spark.sql(s"DROP VIEW IF EXISTS ${sqlIdent(name)}")
-      spark.sql(s"DROP TABLE IF EXISTS ${sqlIdent(relation)}")
-      logWarning(
-        s"[openivm] removed the registration a stopped DROP left over the deleted storage of ${metaName(name)}"
-      )
+      if (view) spark.sql(s"DROP VIEW IF EXISTS ${sqlIdent(name)}")
+      if (registered) spark.sql(s"DROP TABLE IF EXISTS ${sqlIdent(relation)}")
+      logWarning(s"[openivm] removed the relations left over the deleted storage of ${metaName(name)}")
     }
   }
 

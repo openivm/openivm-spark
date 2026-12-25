@@ -160,6 +160,26 @@ abstract class OrphanedRegistrationScenarios extends IvmParitySpecBase("orphaned
     exact("default.ors", "ors_src", "default.ors_dn")
   }
 
+  it("releases a view whose backing table went with its storage while its public view remains") {
+    Seq("default.orw", "orv").foreach { view =>
+      withClue(view) {
+        source(s"${view}_src")
+        sql(s"CREATE MATERIALIZED VIEW ${definition(view, s"${view}_src")}")
+        val registered = rows(view)
+        registered should have size 1
+        // A lakehouse's DROP TABLE of the managed backing table takes its storage and keeps the public view (#438).
+        sql(s"DROP TABLE ${view}__ivm_data")
+        val data = new org.apache.hadoop.fs.Path(registered.head.location)
+        data.getFileSystem(spark.sessionState.newHadoopConf()).delete(data, true) shouldBe true
+        sql(s"DROP MATERIALIZED VIEW $view")
+        spark.sessionState.catalog.tableExists(id(view)) shouldBe false
+        rows(view) shouldBe empty
+        sql(s"CREATE MATERIALIZED VIEW ${definition(view, s"${view}_src")}")
+        exact(view, s"${view}_src")
+      }
+    }
+  }
+
   it("refuses a bare-name CREATE of a view dropped outside OpenIVM rather than register it twice") {
     val left = orphan("orb", "orb_src", Some("orb_dn"))
     refuses(s"CREATE MATERIALIZED VIEW ${definition("orb", "orb_src")}", "orb")

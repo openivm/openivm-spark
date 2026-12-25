@@ -2466,6 +2466,13 @@ That DROP also works once the storage went with them, as it does when a
 lakehouse drops a managed table. The view's own registration and its missing
 storage prove the view, the DROP deletes nothing at that location, and with
 state sync it records the view's retirement, as any DROP does.
+It works too when the storage went and the view's relations stayed: deleting
+the table folder keeps its public view and backing table, and a lakehouse's
+`DROP TABLE` of the managed backing table keeps the public view. The DROP then
+removes those relations from the catalog with the registration. It never
+removes a relation at the view's names that is not its own, such as another
+view or a backing table at another location: with state sync the DROP refuses
+and changes nothing, and without it the DROP keeps that relation.
 
 A cascade of materialized views needs no streaming checkpoint archive.
 If it includes a streaming table, configure
