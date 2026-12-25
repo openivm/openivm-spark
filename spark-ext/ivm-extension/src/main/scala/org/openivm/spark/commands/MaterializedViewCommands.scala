@@ -9679,11 +9679,14 @@ case class RefreshMaterializedViewCommand(
             .getBoolean(AppendOnlyProjection.EnabledKey, false))))
       // Even a single-source child binds its parent's public projection at the consumed
       // watermark during SQL rewriting. That version can be old while the first change is fresh.
+      // A clocked CLOCK_WINDOW_RECOMPUTE view keeps that plan (ClockedCdf). It reads each input at the version this
+      // refresh captures, and a maintained read takes its changes itself (MaintainedReads): it needs neither the
+      // version this refresh starts from nor this refresh's change rows.
+      val recomputesInputs = clocked && meta.refreshType == RefreshTypeCode.ClockWindowRecompute
       def readsPrior(source: String): Boolean =
-        clocked || meta.queryHasJoin || meta.refreshType == RefreshTypeCode.WindowPartition ||
-          meta.refreshType == RefreshTypeCode.GroupRecompute || upstreamBySource
-            .get(source)
-            .exists(_.usesBackingDataTable)
+        (!recomputesInputs && (clocked || meta.queryHasJoin || meta.refreshType == RefreshTypeCode.WindowPartition ||
+          meta.refreshType == RefreshTypeCode.GroupRecompute)) ||
+          upstreamBySource.get(source).exists(_.usesBackingDataTable)
       val checkedCdf =
         if (cdfChangeBatches.isEmpty || !readsCdf || stateLag.nonEmpty)
           CdfChangeAvailability.Checked(Map.empty, Map.empty)
@@ -9737,7 +9740,7 @@ case class RefreshMaterializedViewCommand(
       val agedFeeds: AgedCdf.Feeds =
         if (
           !readsCdf || forcedFull || initializingPolicy || stateLag.nonEmpty ||
-          cdfRebaselineReasons.nonEmpty || wrapperResets.nonEmpty
+          cdfRebaselineReasons.nonEmpty || wrapperResets.nonEmpty || recomputesInputs
         ) Map.empty
         else
           ordinaryCdf.flatMap { batch =>

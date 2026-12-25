@@ -4,6 +4,7 @@ import org.apache.spark.sql.{Column, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
+import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.functions.{
   coalesce,
   col,
@@ -230,6 +231,9 @@ private[commands] object RecomputeDiff {
       schema: StructType,
       output: Option[MvStateLag.ProjectionTarget] = None
   ): (Long, Long) = {
+    // Delta plans a MERGE's source again. Read from the rows a caller cached, it plans none of their inputs again,
+    // each of which would list that input's files once more (#437).
+    val cached                     = StreamingDatasetAccess.ofRows(spark, changed.queryExecution.withCachedData)
     def commit(dml: => Unit): Unit = output.fold(dml)(_.write(dml))
     val shrinks                    = col(NewRows) < col(OldRows)
     val copies: Column =
@@ -243,7 +247,7 @@ private[commands] object RecomputeDiff {
           }
           .reduceOption(_ + _)
           .map(max)
-    val stats = changed
+    val stats = cached
       .agg(
         sum(when(shrinks, 1L).otherwise(0L)),
         sum(when(copies > 0, copies.cast("long")).otherwise(0L)) +:
@@ -268,13 +272,13 @@ private[commands] object RecomputeDiff {
       }
     }
     val columns = schema.fieldNames.toSeq.map(n => col(quote(n)))
-    val appended = changed
+    val appended = cached
       .where(copies > 0)
       .select(columns :+ copies.as("openivm_diff_copies"): _*)
       .withColumn("openivm_diff_copy", explode(sequence(lit(1L), col("openivm_diff_copies"))))
       .select(columns: _*)
     if (deleted > 0L) {
-      val shrunk = changed.where(shrinks).select(columns :+ lit(true).as(Delete): _*)
+      val shrunk = cached.where(shrinks).select(columns :+ lit(true).as(Delete): _*)
       val source = if (count > 0L) compact(shrunk.unionByName(appended.withColumn(Delete, lit(false)))) else shrunk
       val view   = "openivm_diff_rows_" + java.util.UUID.randomUUID().toString.replace("-", "")
       val names  = schema.fieldNames.toSeq.map(quote)
