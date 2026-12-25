@@ -231,7 +231,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     * spells the ordering differently.
     */
   def provenPrefix(spark: SparkSession, memo: UniqueKeys.Memo): OrdinalSuffix.Prefix = {
-    val keys = new UniqueKeys(spark, 0, memo)
+    val keys = new UniqueKeys(spark, memo)
     OrdinalSuffix.Proven(
       (window, ordering) => OrdinalSuffix.uniquePrefix(keys.keysOf(window.child), ordering),
       memo.declared
