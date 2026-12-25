@@ -146,12 +146,14 @@ do not depend on the original files.
 
 A view a `STRING` input feeds also proves, on its first refresh in each
 session, that the rows it stores are the rows its definition gives at the
-input versions its last refresh recorded. Rows an earlier build wrote
-differently, such as a DECIMAL `AVG` derived in DOUBLE (#343), a DECIMAL
-`SUM` rounded to 6 places (#345) or DECIMAL products and quotients typed
-differently from Spark (#353), fail that proof. An `AUTO` or `INCREMENTAL`
-view then recomputes, with outcome `full_refresh_executed` and reason
-`cdf_rebaseline`. `INCREMENTAL STRICT` refuses before writing with
+input versions its last refresh recorded. Its later refreshes in the session
+keep that proof, also after maintenance such as `OPTIMIZE` or a refresh that a
+repeated unique key refused, since neither changes the proven rows. Rows an
+earlier build wrote differently, such as a DECIMAL `AVG` derived in DOUBLE
+(#343), a DECIMAL `SUM` rounded to 6 places (#345) or DECIMAL products and
+quotients typed differently from Spark (#353), fail that proof. An `AUTO` or
+`INCREMENTAL` view then recomputes, with outcome `full_refresh_executed` and
+reason `cdf_rebaseline`. `INCREMENTAL STRICT` refuses before writing with
 `MATERIALIZED_VIEW_REQUIRES_RECOMPUTE`, and `SET REFRESH POLICY AUTO`,
 `SET REFRESH POLICY FULL` followed by `SET REFRESH POLICY INCREMENTAL STRICT`,
 a same-SQL `CREATE OR REPLACE MATERIALIZED VIEW`, or `DROP` and `CREATE`
