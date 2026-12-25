@@ -4685,9 +4685,9 @@ case class CreateMaterializedViewCommand(
     } else
       DeltaInputPlan.withApproval(spark, statementHash, DeltaInputPlan.mvKey(spark, name)) { approval =>
         if (sourceOptions.nonEmpty) DeltaInputPlan.requireApproval(spark, approval)
-        // IF NOT EXISTS that restates an existing view with a unique key declares the key on the view as it is.
-        if (ifNotExists && properties.contains(MvColumnContract.UniqueKeyProperty))
-          MaterializedViewReplacement.declare(spark, this, approval)
+        // IF NOT EXISTS that restates an existing view declares the unique key it states on the view as it is, or
+        // removes the view's key when it states none, as a run that stops declaring the key restates it (#449).
+        if (ifNotExists) MaterializedViewReplacement.declare(spark, this, approval)
         runStatement(spark, approval)
       }
   }

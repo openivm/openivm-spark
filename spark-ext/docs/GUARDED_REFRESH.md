@@ -394,11 +394,11 @@ one `ALTER MATERIALIZED VIEW ... SET REFRESH POLICY` or `... ADVANCE SOURCE
 VERSIONS` runs), or streaming table declaration that reads a Delta input: with
 or without relation-local options, by a two- or three-part name, through a
 shortcut schema or a view, or by path. An unchanged `CREATE OR REPLACE`
-approves the policy switch it runs, and an `IF NOT EXISTS` that declares a
-unique key approves the recovery refresh it may run. A blank value leaves the
-setting unset; any value other than `true` or `false` fails the statements it
-governs. Use the **same SparkSession and exact SQL**, including comments, that
-the SQL client will dispatch. For example, in a Python client:
+approves the policy switch it runs, and an `IF NOT EXISTS` that declares or
+removes a unique key approves the recovery refresh it may run. A blank value
+leaves the setting unset; any value other than `true` or `false` fails the
+statements it governs. Use the **same SparkSession and exact SQL**, including
+comments, that the SQL client will dispatch. For example, in a Python client:
 
 ```python
 import json
