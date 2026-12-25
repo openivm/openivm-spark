@@ -234,10 +234,10 @@ abstract class DeduplicatedLookupScenarios extends SemiAntiStrictScenarios("dedu
     val b1 = version(b)
     views.foreach { case (view, policy, reason, query) =>
       withClue(s"$view: ") {
-        val error = intercept[IllegalStateException](
+        val error = intercept[AnalysisException](
           sql(s"ALTER MATERIALIZED VIEW $view ADVANCE SOURCE VERSIONS ($b = $b1)")
         )
-        error.getMessage should include("Cannot advance source versions")
+        error.getMessage should include("ADVANCE_SOURCE_VERSIONS_NOT_INCREMENTALIZABLE")
         error.getMessage should include(reason)
         assertMvCorrect(view, query(b0))
         sql(s"DROP MATERIALIZED VIEW $view")
