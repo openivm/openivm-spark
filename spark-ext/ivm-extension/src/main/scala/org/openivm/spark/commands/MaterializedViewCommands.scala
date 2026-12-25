@@ -3071,8 +3071,8 @@ private[commands] object MvCommandHelper {
     }
     val claimed =
       !dataIdent.catalog.getOrElse(spark.catalog.currentCatalog()).equalsIgnoreCase(sessionCatalog) ||
-        (!(own && name == dataIdent) && spark.catalog.tableExists(sqlIdent(name))) ||
-        (!own && spark.catalog.tableExists(sqlIdent(dataIdent))) ||
+        (!(own && name == dataIdent) && MvCatalog.relationExists(spark, sqlIdent(name))) ||
+        (!own && MvCatalog.relationExists(spark, sqlIdent(dataIdent))) ||
         MvCatalog.lookupForRelation(spark, name).isDefined ||
         MvCatalog.list(spark).exists(m => qualified(new Path(m.location)) == target) || hasRegistration
     !claimed
@@ -3467,8 +3467,7 @@ private[commands] object MvCommandHelper {
   def registeredCatalogEntry(spark: SparkSession, ident: TableIdentifier): Option[CatalogTable] = {
     val namespace = (ident.catalog.toSeq ++ ident.database.toSeq).map(part => s"`${part.replace("`", "``")}`")
     val database  = if (namespace.isEmpty) None else Some(spark.catalog.getDatabase(namespace.mkString(".")).name)
-    try Some(spark.sessionState.catalog.getTableMetadata(TableIdentifier(ident.table, database)))
-    catch { case _: NoSuchTableException => None }
+    SessionCatalogLookup.tableMetadata(spark, TableIdentifier(ident.table, database))
   }
 
   /** Clears what a CREATE cancelled before its first Delta commit left at `location`, the storage of the view's
@@ -3541,9 +3540,8 @@ private[commands] object MvCommandHelper {
       location: String,
       ownedDataTableId: Option[String] = None
   ): Unit = {
-    val catalog = spark.sessionState.catalog
     val namedRegistrationPublished =
-      try catalog.tableExists(dataIdent)
+      try SessionCatalogLookup.tableExists(spark, dataIdent)
       catch {
         case _: Throwable => true
       }
@@ -5748,7 +5746,7 @@ case class CreateMaterializedViewCommand(
         "Recovery needs a fresh Delta location and matching layout"
       )
     }
-    if (replaced.isEmpty && archived.isEmpty && usesBackingDataTable && spark.catalog.tableExists(sqlIdent(name)))
+    if (replaced.isEmpty && archived.isEmpty && usesBackingDataTable && MvCatalog.relationExists(spark, sqlIdent(name)))
       throw new AnalysisException("TABLE_OR_VIEW_ALREADY_EXISTS", Map("relationName" -> sqlIdent(name)))
     if (replaced.isEmpty && archived.isEmpty && recovery.isEmpty)
       reclaimUncommittedCreate(spark, name, dataIdent, dataLocation).foreach { reclaimed =>
@@ -7296,7 +7294,9 @@ case class RefreshMaterializedViewCommand(
     val initialMeta = MaterializedViewReplacement.recoverInterrupted(spark, name, foundMeta)
     initialMeta match {
       case Some(meta) if metaName(meta.name) != metaName(name) =>
-        val storedName = TableIdentifier(meta.name.table, meta.name.database, name.catalog.orElse(meta.name.catalog))
+        // A row a notebook published by a bare name has no database to carry the statement's catalog.
+        val catalog    = if (meta.name.database.isEmpty) None else name.catalog.orElse(meta.name.catalog)
+        val storedName = TableIdentifier(meta.name.table, meta.name.database, catalog)
         val rows = org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { isolated =>
           name.catalog.foreach(isolated.catalog.setCurrentCatalog)
           name.database.foreach(isolated.catalog.setCurrentDatabase)
@@ -7462,7 +7462,7 @@ case class RefreshMaterializedViewCommand(
         if (missing) {
           if (expectedTableId.isDefined)
             throw new IllegalStateException(s"Pinned materialized view ${sqlIdent(name)} is absent")
-          if (spark.catalog.tableExists(sqlIdent(name)))
+          if (MvCatalog.relationExists(spark, sqlIdent(name)))
             throw new IllegalStateException(s"Relation ${sqlIdent(name)} exists but is not a managed materialized view")
           absent = true
           Seq(Row("absent", expectedQueryHash.get, sqlIdent(name), null, null, null, null))
@@ -20083,7 +20083,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
     def absent(path: Path): Boolean = !path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path)
     MvCatalog.lookupStored(spark, name).isEmpty &&
     Seq(name, MvCatalog.qualifiedName(spark, name)).distinct.forall { id =>
-      !spark.catalog.tableExists(sqlIdent(id)) && !spark.catalog.tableExists(sqlIdent(dataTableId(id)))
+      !MvCatalog.relationExists(spark, sqlIdent(id)) && !MvCatalog.relationExists(spark, sqlIdent(dataTableId(id)))
     } && absent(data) && absent(viewDeltaDirectory(spark, name))
   }
 
@@ -20198,7 +20198,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
     def held(id: TableIdentifier): Boolean = MvCatalog.relationExists(spark, sqlIdent(id))
     def wrapperOnly: Boolean = !meta.usesBackingDataTable || !held(name) ||
       Try {
-        val existing = spark.sessionState.catalog.getTableMetadata(name)
+        val existing = SessionCatalogLookup.getTableMetadata(spark, name)
         existing.tableType == CatalogTableType.VIEW && existing.viewText.exists(_.contains(relation.table))
       }.getOrElse(false)
     val deleted = !location.getFileSystem(spark.sessionState.newHadoopConf()).exists(location)
@@ -20352,7 +20352,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
         val backing = dataTableId(public)
         scala.util
           .Try {
-            val view = spark.sessionState.catalog.getTableMetadata(public)
+            val view = SessionCatalogLookup.getTableMetadata(spark, public)
             view.tableType == CatalogTableType.VIEW &&
             view.viewText.exists(_.contains(s"${sqlIdent(TableIdentifier(backing.table))} VERSION AS OF $pin")) &&
             registrationResolvesTo(spark, backing, meta.location)
@@ -20366,10 +20366,10 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
     */
   def detached(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Boolean = {
     import MvCommandHelper._
-    // A metastore lookup, never an analysis of the view: this runs before every refresh.
+    // A metastore lookup, never an analysis of the view: this runs before every refresh. A managed lakehouse refuses
+    // the schema an upstream's dependency key spells in that lookup, and answers under the name SQL resolves (#430).
     def registered(id: TableIdentifier): Boolean =
-      if (id.catalog.forall(_.equalsIgnoreCase("spark_catalog")))
-        spark.sessionState.catalog.tableExists(id.copy(catalog = None))
+      if (id.catalog.forall(_.equalsIgnoreCase("spark_catalog"))) SessionCatalogLookup.tableExists(spark, id)
       else MvCatalog.relationExists(spark, sqlIdent(id))
     val public = MvCatalog.qualifiedName(spark, name)
     !meta.properties.contains(MaterializedViewReplacement.JournalKey) && !registered(public) &&
@@ -20463,7 +20463,8 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
       }
       // An interrupted swap can leave an intact old Delta log at the registered path.
       if (
-        StreamingDependencyWitness.configured(spark) && spark.catalog.tableExists(MvCommandHelper.sqlIdent(name)) &&
+        StreamingDependencyWitness
+          .configured(spark) && MvCatalog.relationExists(spark, MvCommandHelper.sqlIdent(name)) &&
         !liveOwnership(spark, name, meta).publicOwned
       )
         throw new IllegalStateException(
@@ -20507,7 +20508,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
     ) {
       val wrapper = meta.usesBackingDataTable &&
         (try {
-          val existing = spark.sessionState.catalog.getTableMetadata(name)
+          val existing = SessionCatalogLookup.getTableMetadata(spark, name)
           existing.tableType == org.apache.spark.sql.catalyst.catalog.CatalogTableType.VIEW &&
           existing.viewText.exists(_.contains(relation.table))
         } catch { case NonFatal(_) => false })
@@ -20591,6 +20592,11 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
         )
       )
     }
+    // Whether the backing registration is the view's own, decided while its storage exists: a managed lakehouse
+    // answers for a schema's own name only through SQL, which cannot read a Delta table whose storage is gone (#430).
+    val backing = dataTableId(name)
+    val ownedBacking =
+      meta.usesBackingDataTable && ownership.dataOwned && registrationResolvesTo(spark, backing, meta.location)
     val hadoopPath  = new Path(meta.location)
     val fs          = hadoopPath.getFileSystem(spark.sessionState.newHadoopConf())
     val pathExisted = fs.exists(hadoopPath)
@@ -20621,8 +20627,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
           details = Seq("object_kind" -> "view")
         )
       }
-      val backing = dataTableId(name)
-      if (ownership.dataOwned && registrationResolvesTo(spark, backing, meta.location)) {
+      if (ownedBacking) {
         spark.sql(s"DROP TABLE IF EXISTS ${sqlIdent(backing)}")
         OpenIvmInsightEvents.action(
           spark,
@@ -20922,7 +20927,7 @@ case class DropMaterializedViewCommand(
               OpenIvmStateSync.retryDropBackup(spark)
             case None =>
               // A table or view that isn't a materialized view needs its own DROP.
-              if (Try(spark.catalog.tableExists(sqlIdent(name))).getOrElse(false))
+              if (Try(MvCatalog.relationExists(spark, sqlIdent(name))).getOrElse(false))
                 throw new AnalysisException(
                   "_LEGACY_ERROR_TEMP_2273",
                   Map(
