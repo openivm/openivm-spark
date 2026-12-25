@@ -61,6 +61,12 @@ class ClockWindowAsOfRangeSpec extends IvmParitySpecBase("clock-window-as-of-ran
   private def boundsOf(window: JsonNode, table: String): Seq[String] =
     window.path("bounds").elements().asScala.filter(short(_) == table).map(_.path("bound").asText()).toVector
 
+  /** Checks that no window bounds `table`, so each refresh reads it whole, as a lookup, or keeps it as state. */
+  private def unbounded(window: JsonNode, table: String): Unit = {
+    boundsOf(window, table) shouldBe empty
+    (names(window, "lookups") ++ names(window, "maintained")) should contain(table)
+  }
+
   // Days from 2026-01-01, and an event per node every 3 days from 2025-11-01, scored by day and node.
   private def tables(prefix: String): Unit = {
     sql(s"CREATE TABLE ${prefix}_days (day DATE) USING DELTA")
@@ -111,7 +117,7 @@ class ClockWindowAsOfRangeSpec extends IvmParitySpecBase("clock-window-as-of-ran
         |  FROM recent d INNER JOIN cwar_fall_events e ON e.score >= 20530 - UNIX_DATE(d.day)
         |) r WHERE rn = 1""".stripMargin
     create("cwar_fall_v", query, wide)
-    names(refreshed("cwar_fall_v", query, at(2)), "lookups") should contain("cwar_fall_events")
+    unbounded(refreshed("cwar_fall_v", query, at(2)), "cwar_fall_events")
     refreshed("cwar_fall_v", query, at(9))
   }
 
@@ -176,7 +182,7 @@ class ClockWindowAsOfRangeSpec extends IvmParitySpecBase("clock-window-as-of-ran
         |  WHERE s.event_date >= p.source_start_date OR s.server_key = 'pinned'
         |) WHERE rn = 1""".stripMargin
     create("cwar_pin_v", query, wide)
-    names(refreshed("cwar_pin_v", query, at(1)), "lookups") should contain("cwar_pin_status")
+    unbounded(refreshed("cwar_pin_v", query, at(1)), "cwar_pin_status")
     refreshed("cwar_pin_v", query, at(40))
   }
 }
