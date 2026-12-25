@@ -50,26 +50,27 @@ class StrictRefreshTraceCdfSpec extends IvmParitySpecBase("strict-refresh-trace"
     }
   }
 
-  it("refuses the latest row per key over a range-only join, and keeps the same join with an equality") {
-    sql("CREATE TABLE srt_a_u (k STRING, dt DATE, v INT) USING DELTA")
-    sql("INSERT INTO srt_a_u VALUES ('a', DATE'2026-12-01', 1), ('b', DATE'2026-12-10', 2)")
-    val changes = Seq(
-      "INSERT INTO srt_a_u VALUES ('a', DATE'2026-12-15', 7), ('c', DATE'2026-12-12', 3)",
-      "UPDATE srt_a_u SET v = 9 WHERE k = 'b'",
-      "DELETE FROM srt_a_u WHERE k = 'a' AND dt = DATE'2026-12-01'"
-    )
-    def latest(days: String, on: String) =
+  it("refreshes the latest row per key over a range-only inner join, and refuses it over a LEFT JOIN on that range") {
+    def readings(t: String): Seq[String] = {
+      sql(s"CREATE TABLE $t (k STRING, dt DATE, v INT) USING DELTA")
+      sql(s"INSERT INTO $t VALUES ('a', DATE'2026-12-01', 1), ('b', DATE'2026-12-10', 2)")
+      Seq(
+        s"INSERT INTO $t VALUES ('a', DATE'2026-12-15', 7), ('c', DATE'2026-12-12', 3)",
+        s"UPDATE $t SET v = 9 WHERE k = 'b'",
+        s"DELETE FROM $t WHERE k = 'a' AND dt = DATE'2026-12-01'"
+      )
+    }
+    def latest(t: String, join: String, on: String = "") =
       s"""SELECT sd, k, v FROM (
          | SELECT d.sd, u.k, u.v, ROW_NUMBER() OVER (PARTITION BY d.sd, u.k ORDER BY u.dt DESC, STRUCT(*)) AS rn
-         | FROM ($days) d INNER JOIN srt_a_u u ON $on u.dt > DATE_SUB(d.sd, 28) AND u.dt < DATE_ADD(d.sd, 1)
+         | FROM (SELECT DISTINCT ${if (on.isEmpty) "" else "k AS dk, "}dt AS sd FROM $t) d
+         | $join JOIN $t u ON $on u.dt > DATE_SUB(d.sd, 28) AND u.dt < DATE_ADD(d.sd, 1)
          |) WHERE rn = 1""".stripMargin
-    val refused = refusedOrExact("srt_a_range", latest("SELECT DISTINCT dt AS sd FROM srt_a_u", ""), changes)
-    refused.foreach(_ should include("Joined window requires an equality anchor"))
-    refusedOrExact(
-      "srt_a_keyed",
-      latest("SELECT DISTINCT k AS dk, dt AS sd FROM srt_a_u", "u.k = d.dk AND"),
-      changes
-    ) shouldBe None
+    refusedOrExact("srt_a_range", latest("srt_a_r", "INNER"), readings("srt_a_r")) shouldBe None
+    refusedOrExact("srt_a_keyed", latest("srt_a_k", "INNER", "u.k = d.dk AND"), readings("srt_a_k")) shouldBe None
+    // A LEFT JOIN keeps a date without readings, so it is no filter over the cross join of its sides.
+    refusedOrExact("srt_a_outer", latest("srt_a_o", "LEFT"), readings("srt_a_o"))
+      .getOrElse(fail("srt_a_outer was created")) should include("Joined window requires an equality anchor")
   }
 
   it("refuses a global ROW_NUMBER ordered by a constant label of groups over a LAG, or refreshes it exactly") {

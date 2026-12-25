@@ -277,6 +277,17 @@ cuts. A projected global `ROW_NUMBER` above scoped groups
 can also shift later rows. Spark numbers that suffix using retained rows and
 the repaired groups, without reevaluating the earlier partitions.
 
+A window can also partition by values from both sides of a cross join, or by
+one value computed from both, such as a key that falls back to a default
+member: `COALESCE(m.member_key, d.member_key)` over
+`... CROSS JOIN (SELECT member_key FROM members WHERE code = -1) d`. An inner
+join whose only condition is a range, such as the readings within 28 days of
+each report date ([#406](https://github.com/openivm/openivm-spark/issues/406)),
+is a filter over the cross join of its sides. Spark replays each side's changed
+rows, in both images, against every row of the other side, and keeps only the
+pairs the filter admits. The other side can't contain a window, so a cross
+join of two ranked subqueries is refused.
+
 An unprovable scope fails before the target or its consumption cursors change.
 If a snapshot-pinned lookup precludes keyed repair, the rejection does not
 leave a pending pinned operation.
@@ -633,8 +644,8 @@ change on an input to the partitions it reaches. CREATE and `EXPLAIN` build
 that same trace for a change to each input, without reading rows, and refuse
 a view whose change the refresh couldn't trace, with
 `OPERATOR_NOT_INCREMENTALIZABLE`, the input and the refresh's reason. One
-example is a window over a join whose only condition is a range
-([#406](https://github.com/openivm/openivm-spark/issues/406)). Such a view
+example is a window partitioned by a value from each side of a cross join of
+two ranked subqueries. Such a view
 would otherwise be created, and its first refresh after that change would
 refuse it and leave the view stale. A check that depends on the rows, such as
 a tie between shared values, stays with the refresh. `ALTER MATERIALIZED VIEW
