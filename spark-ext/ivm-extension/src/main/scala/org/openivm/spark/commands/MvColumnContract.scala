@@ -11,6 +11,7 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.CatalogTableType
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.actions.{AddFile, CommitInfo, RemoveFile}
+import org.apache.spark.sql.delta.schema.DeltaInvariantViolationException
 import org.apache.spark.sql.functions.{col, count, lit, max, min}
 import org.apache.spark.sql.types.{
   ByteType,
@@ -95,6 +96,19 @@ private[commands] object MvColumnContract {
     }
     require(columns.distinct.size == columns.size, s"$Property contains duplicate columns")
     columns.toSet
+  }
+
+  /** A NOT NULL violation, such as of a column [[Property]] declares, that a partial overwrite (`replaceWhere`) hit.
+    * Delta 3.2 reports it as `DELTA_REPLACE_WHERE_MISMATCH` on the overwrite's condition, which can be the hidden hash
+    * of the view's group keys, so a refresh fails with the violation itself, which names the column, as it does on a
+    * write without such a condition (#469). Any other error, a row outside the condition included, stays as it is.
+    */
+  def notNullViolation(error: Throwable): Throwable = (error, error.getCause) match {
+    case (mismatch: AnalysisException, violation: DeltaInvariantViolationException)
+        if SparkCommandCompat.errorCondition(mismatch).contains("DELTA_REPLACE_WHERE_MISMATCH") &&
+          SparkCommandCompat.errorCondition(violation).contains("DELTA_NOT_NULL_CONSTRAINT_VIOLATED") =>
+      violation
+    case _ => error
   }
 
   /** The declared unique key's columns as written, or none. CREATE and EXPLAIN refuse a value that is not a nonempty
