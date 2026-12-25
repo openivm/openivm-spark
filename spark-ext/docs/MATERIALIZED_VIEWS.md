@@ -2017,9 +2017,11 @@ every input is bounded:
   - A read that only feeds the first row of each partition of
     `ROW_NUMBER() OVER (PARTITION BY ... ORDER BY ...)`, kept by `= 1`, such as
     each node's latest status before the window starts. Its filters and joins
-    may read the input's columns alone and without the clock, or through the
-    partition keys and at most one more column, the slice, such as a month
-    compared with the clock or a key joined to another input. The ordering's
+    may read the input's columns alone and without the clock, or only through
+    columns that are themselves partition keys and at most one more column, the
+    slice, such as a month compared with the clock or a key joined to another
+    input. A key computed from a column, such as `LOWER(node_key)`, does not
+    count: a join on `node_key` makes `node_key` the slice. The ordering's
     terms over the input's columns alone must decide which of its rows comes
     first; a term that mixes them with another input's columns refuses the
     read. Its state holds the first row of each partition and slice. A refresh
