@@ -114,9 +114,15 @@ would land under `spark.sql.warehouse.dir`, so when that is in a lakehouse the
 command fails with the same exception. Create the object in a lakehouse schema,
 or set `spark.openivm.managedTablesRoot` to the `Tables` folder of its lakehouse.
 
-`SHOW OPENIVM REFRESH PROFILE` and `SHOW OPENIVM QUERY LOG` name no object.
-Before an application's first view or streaming-table command they read only
-local state, so run them after it.
+`SHOW OPENIVM REFRESH PROFILE` and `SHOW OPENIVM QUERY LOG` name no object. An
+application restores the state its home lakehouse published only when its first
+view or streaming-table command binds that home, so before then these commands
+would show only the driver's own state. When the current database is in a
+lakehouse that has published state, they fail with `OPENIVM_STATE_NOT_RESTORED`
+instead of returning that partial answer: run them after the application's
+first view or streaming-table command, or set `spark.openivm.stateSync.uri` when
+the application starts. They never bind the home themselves, because the
+application's first view may be in another lakehouse.
 
 ## Runtime and startup settings
 
