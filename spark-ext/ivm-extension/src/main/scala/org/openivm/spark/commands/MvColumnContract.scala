@@ -4,7 +4,7 @@ import scala.jdk.CollectionConverters._
 
 import com.fasterxml.jackson.core.JsonProcessingException
 import com.fasterxml.jackson.databind.ObjectMapper
-import org.apache.spark.sql.{AnalysisException, SparkSession}
+import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.catalog.CatalogTableType
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.functions.{col, count, lit}
@@ -128,8 +128,19 @@ private[commands] object MvColumnContract {
       names: PublicOutputNames,
       outcome: String
   )(onViolation: AnalysisException => Unit): Unit =
+    requireUniqueRows(spark, view, spark.read.format("delta").load(location), key, names, outcome)(onViolation)
+
+  /** As [[requireUniqueKey]], over `rows`. */
+  def requireUniqueRows(
+      spark: SparkSession,
+      view: String,
+      stored: => DataFrame,
+      key: Seq[String],
+      names: PublicOutputNames,
+      outcome: String
+  )(onViolation: AnalysisException => Unit): Unit =
     if (key.nonEmpty) {
-      val rows     = spark.read.format("delta").load(location)
+      val rows     = stored
       val resolver = spark.sessionState.conf.resolver
       val columns = key.map { column =>
         val physical = names.physical(column)
@@ -194,6 +205,40 @@ private[commands] object MvColumnContract {
           s"(${stored.map(UniqueKeys.ident).mkString(", ")}) it declares in $UniqueKeyProperty. Keep the key, or " +
           "DROP MATERIALIZED VIEW and CREATE it again"
       )
+  }
+
+  /** Refuses, before anything changes, a unique key that a same-definition statement newly declares on `meta`'s view
+    * when the rows the view will hold repeat it: its rows, or with `refreshed` the definition's, when a refresh first
+    * recomputes or completes them or the statement's policy switch rebuilds them. [[redeclare]] checks the view's rows
+    * again afterwards.
+    */
+  def requireDeclarable(
+      spark: SparkSession,
+      meta: MvMetadata,
+      properties: Map[String, String],
+      refreshed: Boolean
+  ): Unit = {
+    val wanted = properties.get(UniqueKeyProperty)
+    if (
+      wanted.nonEmpty &&
+      (wanted != meta.properties.get(UniqueKeyProperty) || !meta.properties.contains(VerifiedUniqueKey))
+    ) {
+      val view = MvCommandHelper.sqlIdent(meta.name)
+      val key  = uniqueKey(spark, properties, spark.table(view).schema.fields.map(f => f.name -> f.dataType).toSeq)
+      val rows =
+        if (refreshed) scala.util.Try(spark.sql(meta.querySql)).toOption
+        else Some(spark.read.format("delta").load(meta.location))
+      rows.foreach { frame =>
+        requireUniqueRows(
+          spark,
+          view,
+          frame,
+          key,
+          PublicOutputNames.of(meta.properties),
+          "so the key was not declared and the view is unchanged"
+        )(_ => ())
+      }
+    }
   }
 
   /** Applies the unique key a same-definition CREATE OR REPLACE declares to `meta`'s view without rebuilding it, as

@@ -1,6 +1,6 @@
 package org.openivm.spark.commands
 
-import org.apache.spark.sql.Row
+import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.openivm.spark.common.{
@@ -166,7 +166,7 @@ class MultiSourceTextCdfSpec extends IvmParitySpecBase("multi-source-text") with
     consumePeer()
     val before = progress
     sql("INSERT INTO mstx_hot VALUES ('two')")
-    intercept[IllegalArgumentException](guarded(mv)).getMessage should include("historical CDF text cut")
+    intercept[AnalysisException](guarded(mv)).getMessage should include("historical CDF text cut")
     progress shouldBe before
     assertMvCorrect(mv, "SELECT 'one' AS k UNION ALL SELECT CAST(X'EFBFBD' AS STRING)")
   }

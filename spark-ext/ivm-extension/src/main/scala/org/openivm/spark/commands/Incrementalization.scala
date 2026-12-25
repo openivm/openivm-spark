@@ -127,6 +127,16 @@ private[spark] object Incrementalization {
     val aggregates = unmaintained(analyzed)
     val formats    = if (reason == "compile_failed") perRowFormats(analyzed) else Nil
     if (reason == MvDryCompile.NoSignedInputPlanReason) Seq(noInputPlan(analyzed, sources))
+    else if (reason == MvCommandHelper.DecimalHavingReason)
+      Seq(
+        Finding(
+          OperatorCode,
+          s"A HAVING reads or repeats a DECIMAL sum or difference of this query's aggregates that the incremental " +
+            "compiler would compute a fractional digit short, such as SUM(e) - SUM(p) of different scales (reason: " +
+            s"$reason, #411), so every refresh recomputes the whole view. Use REFRESH POLICY AUTO or FULL, or a HAVING " +
+            "over other aggregates."
+        )
+      )
     else if (formats.nonEmpty) formats
     else if (clocks.nonEmpty && RecomputeReasons(reason)) clocks
     else if (aggregates.nonEmpty && RecomputeReasons(reason))

@@ -80,6 +80,11 @@ class SourceIdentityRepairSpec extends IvmParitySpecBase("source-identity-repair
     replace
     sql(s"INSERT INTO ${p}_seed VALUES (3, 'c')")
     sql(s"INSERT INTO ${p}_fact VALUES (2, 2)")
+    // Without the repair the view refuses and names what recovers it. A source of another identity takes a
+    // redefinition, which refuses a view other views read, so its refusal names no CREATE OR REPLACE.
+    val refused = intercept[Exception](guarded(p)).getMessage
+    refused should include(s"with one refresh while ${FeatureGate.StrictRepairEnabledKey} is true, or run ALTER")
+    refused.contains("same-definition CREATE OR REPLACE") shouldBe (code != "source_identity_changed")
     var fired = false
     val receipt = CommandConcurrencyInjection.withAfterRefreshCollect {
       if (!fired) {

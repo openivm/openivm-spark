@@ -22,6 +22,8 @@ import org.apache.spark.sql.types.{DataType, StructType}
 import org.openivm.spark.analyzer.SourceChangeLedger
 import org.openivm.spark.common._
 
+import scala.util.control.NonFatal
+
 /** The only path from a source-local subscription to a write. Ordinary CDF repair,
   * staging and the live-snapshot shortcuts must never see this subscription.
   */
@@ -673,6 +675,11 @@ private[commands] object DeltaInputRefresh {
     // Rows of a table this refresh cannot prove are rebuilt, never read as the view's old state.
     val unprovenTarget = if (recovering) staged.isEmpty else !maintained
     lazy val exactText = DeltaInputs.exactCdf(meta) && ExactTextCdf.applies(meta, query)
+    // Rows that are not Spark's result of the definition at the committed cut, such as rows an earlier build wrote,
+    // cannot be proven either (#363).
+    var changedRows = Option.empty[ExactTextCdf.StoredRowsChanged]
+    // Nor can rows at a cut whose files VACUUM removed (#413).
+    var unreadableCut = Option.empty[String]
     val exact =
       if (
         !unprovenTarget &&
@@ -681,10 +688,20 @@ private[commands] object DeltaInputRefresh {
       ) {
         require(committed.versions == positions, "Delta input cursor differs from the committed cut")
         val cut = new ExactTextCdf.Cut(meta, pinned)
-        cut.verify(spark, query, stored, positions)
-        Some(cut)
+        try {
+          cut.verify(spark, query, stored, positions)
+          Some(cut)
+        } catch {
+          case changed: ExactTextCdf.StoredRowsChanged =>
+            changedRows = Some(changed)
+            None
+          case NonFatal(missing) if CdfChangeAvailability.isChangeDataUnavailable(missing) =>
+            unreadableCut = Some(CdfChangeAvailability.unreadableCut(missing))
+            None
+        }
       } else None
-    val exactOutput = exact.nonEmpty || windowSources.nonEmpty || unprovenTarget && exactText
+    val unprovenRows = unprovenTarget || changedRows.nonEmpty || unreadableCut.nonEmpty
+    val exactOutput  = exact.nonEmpty || windowSources.nonEmpty || unprovenRows && exactText
     lazy val checkChild = LatestDistinctSnapshot.textOutput(program.plan) &&
       RefreshPolicyTransition.consumers(spark, meta, inventory).nonEmpty
     lazy val checkWinner: Option[CdfCreateSnapshots.Captured => Unit] =
@@ -757,15 +774,20 @@ private[commands] object DeltaInputRefresh {
         // An unwritten rebuild leaves the history it was to replace.
         if (reset && !maintained) superseded = Some(intent)
         superseded.nonEmpty
-      case _ => unprovenTarget
+      case _ => unprovenRows
     }
     val previousMicros = if (EvaluationClock.dependsOn(query)) Some(DateTimeUtils.instantToMicros(previous)) else None
     // History the view's own table cannot prove leaves no baseline to extend. Only AUTO may rebuild it.
     val rebuild =
       if (!unproven) None
       else {
-        val detail = s"${unprovenCommit(target, meta.lastVersion, snapshot)} is not proven to keep the rows of " +
-          s"version ${meta.lastVersion}"
+        val detail = changedRows
+          .map(_.getMessage)
+          .orElse(unreadableCut)
+          .getOrElse(
+            s"${unprovenCommit(target, meta.lastVersion, snapshot)} is not proven to keep the rows of " +
+              s"version ${meta.lastVersion}"
+          )
         if (meta.refreshPolicy != RefreshPolicy.Auto) {
           val recovery =
             DeltaInputs.rebuildRefusal(
@@ -784,7 +806,9 @@ private[commands] object DeltaInputRefresh {
                 s"AUTO cannot rebuild it because $reason; DROP MATERIALIZED VIEW $view and CREATE it again"
               case None =>
                 s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO lets the next refresh rebuild it once from its " +
-                  "inputs' current snapshots"
+                  s"inputs' current snapshots, and ALTER MATERIALIZED VIEW $view SET REFRESH POLICY " +
+                  s"${meta.refreshPolicy.sql} after that refresh restores its policy; DROP MATERIALIZED VIEW $view and " +
+                  s"CREATE it again also keeps ${meta.refreshPolicy.sql}"
             }
           throw new UnprovenTarget(
             StateLag,

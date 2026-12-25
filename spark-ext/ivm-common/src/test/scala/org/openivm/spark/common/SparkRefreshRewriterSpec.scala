@@ -1388,6 +1388,29 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       rewritten.statements.exists(_.contains("rowid")) shouldBe false
     }
 
+    it("nets and matches change rows at the type each DECIMAL or floating-point column stores") {
+      def netView(storedType: DataType, floating: Set[String]): String =
+        SparkRefreshRewriter
+          .rewrite(
+            compiledSql = currentSimpleProjectionInput,
+            mvName = mvName,
+            mvLocation = mvLocation,
+            viewLogicalName = viewLogicalName,
+            sourceTempViews = Map("users" -> "openivm_delta_users"),
+            viewDeltaPath = viewDeltaPath,
+            mvVersionBeforeRefresh = Some(42L),
+            floatingColumns = floating,
+            storedTypes = Map("age" -> storedType)
+          )
+          .statements(1)
+      val decimal = netView(DecimalType(38, 6), Set.empty)
+      decimal should include("SELECT `name`, CAST(`age` AS DECIMAL(38,6)) AS `age`,")
+      decimal should include("GROUP BY `name`, CAST(`age` AS DECIMAL(38,6))")
+      val double = netView(DoubleType, Set("age"))
+      double should include("SELECT `name`, MAX(CAST(`age` AS DOUBLE)) AS `age`,")
+      double should include("GROUP BY `name`, CAST(CAST(`age` AS DOUBLE) AS STRING)")
+    }
+
     it("fuses the bag program while retaining the pinned count and target pruning") {
       val rewritten = SparkRefreshRewriter.rewrite(
         compiledSql = currentSimpleProjectionInput,
