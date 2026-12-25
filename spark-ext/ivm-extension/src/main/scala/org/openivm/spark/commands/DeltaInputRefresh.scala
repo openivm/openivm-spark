@@ -1071,6 +1071,27 @@ private[commands] object DeltaInputRefresh {
     }
     val current = meta.copy(lastVersion = base)
     val clock   = program.state(ClockedCdf.Property)
+    // An input that only deleted rows and appended them again, as an in-place seed reload does, leaves the view's rows
+    // as they were when its change rows cancel exactly on the columns the view reads, so nothing is written (#459).
+    val netZero =
+      !cut.overwrite && !cut.insertOnly && cut.recoveryReason.isEmpty && cut.replaced.isEmpty && cut.active.nonEmpty &&
+        !EvaluationClock.dependsOn(query) && FeatureGate.netZeroReloadSkipEnabled(spark) &&
+        cut.active.groupBy(_.baseTable).forall { case (source, batches) =>
+          cut.feeds.get(source).exists { feed =>
+            DeltaTableVersion.deltaLogOption(spark, source).exists { log =>
+              DeltaCommitClassifier.reloadShaped(
+                log,
+                batches.map(_.startVersionExclusive).min,
+                batches.map(_.endVersionInclusive).max
+              )
+            } && profile.timeStep("delta_input_net_change_probe", s"source=$source") {
+              CdfNetChangeGrouping.projectionUnchanged(
+                feed.withColumn(CdfChangePropagation.SignColumn, NetProjection.changeWeight),
+                feed.columns.filterNot(_.equalsIgnoreCase("_change_type")).toSet
+              )
+            }
+          }
+        }
     def fullRecompute(cut: DeltaInputs.Cut): ClockedCdf.Update = {
       ClockWindow.requireProbesWithinLimit(meta.name, program.plan)
       val rows = cut.pinned.initialRows(spark, program.plan.frozen)
@@ -1088,6 +1109,7 @@ private[commands] object DeltaInputRefresh {
     }
     val instruction =
       if (cut.overwrite) fullRecompute(cut)
+      else if (netZero) ClockedCdf.Unchanged
       else {
         val inputs = ClockedCdf.Inputs(
           spark,
@@ -1157,7 +1179,8 @@ private[commands] object DeltaInputRefresh {
         throw new IllegalStateException("Range groups cannot consume a Delta subscription directly")
       case ClockedCdf.Unchanged =>
         val (outcome, reason) =
-          if (cut.intervals.isEmpty) "no_pending_deltas" -> None
+          if (netZero) "cdf_net_zero_skip" -> None
+          else if (cut.intervals.isEmpty) "no_pending_deltas" -> None
           else
             "noop_fast_exit" -> Some(
               if (cut.replaced.nonEmpty) "input_replaced"

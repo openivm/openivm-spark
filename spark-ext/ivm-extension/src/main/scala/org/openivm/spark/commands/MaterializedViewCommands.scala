@@ -10436,6 +10436,26 @@ case class RefreshMaterializedViewCommand(
       // A clocked program without a clock in its query changes only through its sources.
       lazy val canConsumeNetZeroCdf =
         sourcesOnlyConsume && (!clocked || !ClockedCdf.timed(spark.sql(meta.querySql).queryExecution.analyzed))
+      // Inputs that only deleted rows and appended them again, as an in-place seed reload does, usually net to no
+      // change, so probing their change rows pays for itself (#459). Other mutations are probed only on request.
+      lazy val reloadOnly =
+        FeatureGate.netZeroReloadSkipEnabled(spark) && cdfBatchVerdicts.values.exists(_ == BatchVerdict.Mutating) &&
+          cdfChangeBatches.groupBy(_.baseTable).forall { case (source, batches) =>
+            cdfBatchVerdicts.get(source).contains(BatchVerdict.Noop) ||
+            cdfBatchVerdicts.get(source).contains(BatchVerdict.Mutating) &&
+            collectedCut
+              .get(source)
+              .map(_.deltaLog)
+              .orElse(resolvedCdf.get(source).map(_.log))
+              .orElse(DeltaTableVersion.deltaLogOption(spark, source))
+              .exists { log =>
+                DeltaCommitClassifier.reloadShaped(
+                  log,
+                  batches.map(_.startVersionExclusive).min,
+                  batches.map(_.endVersionInclusive).max
+                )
+              }
+          }
       val noWriteOutcome =
         if (checkedUnionAppends.nonEmpty) None // These bounded CDF ranges contain inserts.
         else if (
@@ -10448,7 +10468,7 @@ case class RefreshMaterializedViewCommand(
         // sources are identical to the snapshot this MV last consumed, so the MV is
         // unchanged and the refresh only has to consume the batches.
         else if (
-          FeatureGate.runtimeEmptyDeltaSkipEnabled(spark) && canConsumeNetZeroCdf &&
+          (FeatureGate.runtimeEmptyDeltaSkipEnabled(spark) || reloadOnly) && canConsumeNetZeroCdf &&
           !propagation.requiresDmlInterception && cdfRebaselineReasons.isEmpty &&
           preparedSourceAdvance.isEmpty &&
           !cdfBatchVerdicts.values.exists(_ == BatchVerdict.InsertOnly) && {

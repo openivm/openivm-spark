@@ -596,6 +596,13 @@ object FeatureGate {
     */
   val RuntimeEmptyDeltaSkipEnabledKey: String = "spark.openivm.refresh.runtimeEmptyDeltaSkip.enabled"
 
+  /** Consume, without writing the view, a refresh whose inputs only deleted rows and appended them again, as an
+    * in-place reload of a seed does, when their change rows cancel exactly on the columns the view reads (#459). The
+    * view's rows can't change, so it commits nothing and its cursors still advance. Default ON; an input that UPDATE
+    * or MERGE changed is probed only under [[RuntimeEmptyDeltaSkipEnabledKey]].
+    */
+  val NetZeroReloadSkipEnabledKey: String = "spark.openivm.refresh.netZeroReloadSkip.enabled"
+
   /** Optional process-wide admission for driver-heavy CREATE/REFRESH work.
     * Default OFF: normal dbt concurrency should scale like vanilla Spark CTAS.
     * Operators may opt in only for pathological data-volume runs where driver
@@ -1038,6 +1045,12 @@ object FeatureGate {
 
   def runtimeEmptyDeltaSkipEnabled(spark: SparkSession): Boolean =
     runtimeEmptyDeltaSkipEnabled(spark.sparkContext.getConf)
+
+  def netZeroReloadSkipEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(NetZeroReloadSkipEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(NetZeroReloadSkipEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
 
   def driverAdmissionEnabled(conf: SparkConf): Boolean =
     boolConf(conf, DriverAdmissionEnabledKey, default = false)
