@@ -290,7 +290,10 @@ join of two ranked subqueries is refused. A `LEFT JOIN` whose condition has no
 equality between its sides, such as `STARTSWITH(s.path, d.location)`, is traced
 the same way: a changed row on either side reaches the rows its condition pairs
 it with, and the left rows that gain or lose their last match. Neither side of
-such a join can contain a window.
+such a join can contain a window. A `UNION ALL` constant member, such as an
+unknown-member row, or an arm that labels its rows with a literal, such as
+`'TOTAL' AS label`, holds one constant key: a change under it reaches only that
+key, which selects all of the arm's rows or none.
 
 An unprovable scope fails before the target or its consumption cursors change.
 If a snapshot-pinned lookup precludes keyed repair, the rejection does not
