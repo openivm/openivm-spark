@@ -42,6 +42,8 @@ Packing samples full 64 KiB blocks as it reads them. When a sample saves less
 than 2%, the writer uses level-zero DEFLATE for that block. This keeps ZIP CRC
 and SHA256 verification intact without a second read. Archives can be slightly
 larger, so captures near the size limit retain default compression throughout.
+Packing feeds zlib through direct buffers, so it never pins a Java array in a
+JNI critical region, during which every garbage collection would have to wait.
 
 The capture barrier coordinates threads within one driver JVM. Existing
 per-database multi-process locking remains in force, but the barrier does not

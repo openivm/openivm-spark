@@ -5,6 +5,7 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.{Files, LinkOption}
 import java.security.{DigestOutputStream, MessageDigest}
 import java.util.zip.{CRC32, Deflater, ZipEntry, ZipFile, ZipOutputStream}
+import org.openivm.spark.common.DirectZlib
 import scala.jdk.CollectionConverters._
 
 /** Bounded immutable state archives, verified before recovery is published. */
@@ -36,10 +37,16 @@ private[rocksdb] object OpenIvmSnapshotArchive {
     }
   }
 
-  private final class AdaptiveZip(sink: java.io.OutputStream) extends ZipOutputStream(sink) {
+  // ZipOutputStream's own deflater pins its arrays for each native call; this one never does (see DirectZlib).
+  private class DirectZip(sink: java.io.OutputStream) extends ZipOutputStream(sink) {
+    `def`.end()
+    `def` = new DirectZlib.Compressor(Deflater.DEFAULT_COMPRESSION, true)
+  }
+
+  private final class AdaptiveZip(sink: java.io.OutputStream) extends DirectZip(sink) {
     // Drain a whole block on a level change, rather than feeding zlib in 512-byte slices.
     buf = new Array[Byte](2 * BlockBytes)
-    private val probe      = new Deflater(Deflater.BEST_SPEED, true)
+    private val probe      = new DirectZlib.Compressor(Deflater.BEST_SPEED, true)
     private val sample     = new Array[Byte](4096)
     private val compressed = new Array[Byte](sample.length * 98 / 100)
     private var level      = Deflater.DEFAULT_COMPRESSION
@@ -82,7 +89,7 @@ private[rocksdb] object OpenIvmSnapshotArchive {
     val adaptive = hasCompressionHeadroom(files)
     val digest   = MessageDigest.getInstance("SHA-256")
     val sink     = new BufferedOutputStream(new DigestOutputStream(new FileOutputStream(archive), digest))
-    val output   = if (adaptive) new AdaptiveZip(sink) else new ZipOutputStream(sink)
+    val output   = if (adaptive) new AdaptiveZip(sink) else new DirectZip(sink)
     val buffer   = new Array[Byte](BlockBytes)
     var total    = 0L
     try
