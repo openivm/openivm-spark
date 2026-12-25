@@ -40,7 +40,7 @@ final class CdfChangePropagation extends ChangePropagation {
       if (enabled) None else Some(src)
     }
     if (missing.nonEmpty) {
-      val missingList = missing.mkString(", ")
+      val missingList = missing.map(PathInputs.display).mkString(", ")
       val msg =
         s"openivm-spark: changeFeed.mode = 'cdf' requires every source Delta " +
           s"table to have 'delta.enableChangeDataFeed' = 'true', but the following " +

@@ -500,7 +500,12 @@ class DeltaSourceChangesSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
       assertChanges(changes, "(1,'external','insert',1L),(2,'external','insert',5L)")
       assertChanges(plan(table, 1, 2), "(1,'external','delete',2L)")
       publish(6, "Write", second.remove.json, file(3).json)
-      intercept[IllegalStateException](plan(table, 5, 6, skip = true)).getMessage should include("Cannot classify")
+      assertChanges(plan(table, 5, 6), "(2,'external','delete',6L),(3,'external','insert',6L)")
+      val restart = plan(table, 5, 6, skip = true)
+      restart.overwrites.map(_.version) shouldBe Vector(6L)
+      restart.read(spark).isEmpty shouldBe true
+      val unclassified = intercept[IllegalStateException](plan(table, 5, 6, skip = true, managed = true))
+      unclassified.getMessage should include("Cannot classify")
     }
 
     it("reads change ranges written before a column-mapped rename or add with their own schema (#320)") {

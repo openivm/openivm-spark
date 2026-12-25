@@ -10,7 +10,14 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.{Row, SparkSession}
 import org.apache.spark.sql.types._
-import org.openivm.spark.common.{DeltaShape, ForeignKeyRelation, SparkRefreshRewriter, UniqueKey, WorkloadFacts}
+import org.openivm.spark.common.{
+  DeltaShape,
+  ForeignKeyRelation,
+  PathInputs,
+  SparkRefreshRewriter,
+  UniqueKey,
+  WorkloadFacts
+}
 import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.flatspec.AnyFlatSpec
@@ -2176,6 +2183,30 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
       sharedCompiler.stripSparkBacktickIdentifiers(sql),
       Map("src" -> """`cat.with.dot`.`10_lake"qa`.src""")
     ) shouldBe "SELECT * FROM src"
+  }
+
+  it should "reduce every spelling of a Delta path to the one path input it can denote" in {
+    def input(location: String): String = PathInputs.short(new org.apache.hadoop.fs.Path(location))
+    val local                           = input("file:/data/x.y/accounts")
+    val remote                          = input("abfss://ws@onelake.dfs.fabric.microsoft.com/lh/Tables/accounts")
+    val sql =
+      "SELECT a.id FROM DELTA.`/data/x.y/accounts` a JOIN delta.`file:/data/x.y/accounts/` b ON a.id = b.id " +
+        "JOIN delta.`abfss://ws@onelake.dfs.fabric.microsoft.com/lh/Tables/accounts` c ON a.id = c.id " +
+        "JOIN delta.`Tables/accounts` d ON a.id = d.id JOIN delta.`/elsewhere` e ON a.id = e.id"
+    sharedCompiler.stripDbQualifiers(
+      sharedCompiler.stripSparkBacktickIdentifiers(sql),
+      Map(local -> s"openivm_path.$local", remote -> s"openivm_path.$remote"),
+      Set(local, remote)
+    ) shouldBe
+      s"SELECT a.id FROM $local a JOIN $local b ON a.id = b.id JOIN $remote c ON a.id = c.id " +
+      s"""JOIN $remote d ON a.id = d.id JOIN delta."/elsewhere" e ON a.id = e.id"""
+
+    val mirror = input("hdfs://nn/data/x.y/accounts")
+    sharedCompiler.stripDbQualifiers(
+      sharedCompiler.stripSparkBacktickIdentifiers("SELECT id FROM DELTA.`/data/x.y/accounts`"),
+      Map(local -> s"openivm_path.$local", mirror -> s"openivm_path.$mirror"),
+      Set(local, mirror)
+    ) shouldBe """SELECT id FROM DELTA."/data/x.y/accounts""""
   }
 
   // ── Test 13: compile-failure diagnostics ──────────────────────────────────

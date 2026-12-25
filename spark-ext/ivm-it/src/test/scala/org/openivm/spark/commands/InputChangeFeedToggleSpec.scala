@@ -13,9 +13,10 @@ import org.openivm.spark.common.{
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** A view with a relation-local Delta input whose change data feed was turned off (#318). While the feed of a `cdf`
-  * input is off, every refresh refuses and names the ALTER TABLE that turns it on. Once it is on again, or for a `log`
-  * input, AUTO rebuilds the view once from its inputs' current snapshots without reading the commits made while it was
-  * off, and the other policies refuse and name SET REFRESH POLICY AUTO.
+  * input is off, every refresh refuses and names the ALTER TABLE that turns it on. Once it is on again, AUTO rebuilds
+  * the view once from its inputs' current snapshots without reading the commits made while it was off, and the other
+  * policies refuse and name SET REFRESH POLICY AUTO. A `log` input reads its log, which needs no change data, across
+  * the feed turned off and on again and stays incremental (#464).
   */
 class InputChangeFeedToggleSpec extends IvmParitySpecBase("input-change-feed-toggle") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
@@ -192,11 +193,19 @@ class InputChangeFeedToggleSpec extends IvmParitySpecBase("input-change-feed-tog
     }
   }
 
-  it("rebuilds a view once after the change feed of its log-mode lookup was turned off, without waiting for it") {
+  it("keeps a view incremental across the change feed of its log-mode lookup turned off and on, without a rebuild") {
     val view = new Lookup("log_off", mode = "log")
     view.feed(view.lkp, enabled = false)
     view.gapWrites()
-    view.rebuildsThenStaysIncremental(1)
+    view.change(1)
+    view.refresh()._1 shouldBe "incremental_executed"
+    view.correct()
+    view.consistent()
+    view.feed(view.lkp, enabled = true)
+    view.change(2)
+    view.refresh()._1 shouldBe "incremental_executed"
+    view.correct()
+    view.consistent()
   }
 
   it("refuses to rebuild a skipping subscription after a change feed gap and names DROP and CREATE") {

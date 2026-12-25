@@ -195,7 +195,7 @@ private[commands] object DeltaInputs {
       )
       val log = DeltaTableVersion
         .deltaLogOption(spark, name)
-        .getOrElse(throw new IllegalArgumentException(s"Delta source $name has no physical log"))
+        .getOrElse(throw new IllegalArgumentException(s"Delta source ${PathInputs.display(name)} has no physical log"))
       val snapshot = log.update()
       require(snapshot.version >= 0L, s"Delta source $name has no committed version")
       val managed = DeltaSourcePolicy.isManaged(spark, log.dataPath.toString, snapshot.metadata.id)
@@ -205,7 +205,7 @@ private[commands] object DeltaInputs {
         .map(written => if (written.mode == DeltaSourcePolicy.Auto) written.copy(mode = feedMode(cdf)) else written)
         .orElse(recorded.get(name))
         .getOrElse(defaultChoice(managed, cdf, leaves(name).head._2, log, snapshot, listing)._1)
-      require(policy.mode != "cdf" || cdf, s"Delta change data feed is not enabled for $name")
+      require(policy.mode != "cdf" || cdf, s"Delta change data feed is not enabled for ${PathInputs.display(name)}")
       val schema = leaves(name).head._2.schema
       require(
         !schema.fieldNames.exists(n =>
@@ -413,6 +413,7 @@ private[commands] object DeltaInputs {
       val inputs  = root.putArray("inputs")
       leaves.foreach { case (name, uses) =>
         val node = inputs.addObject().put("name", name)
+        PathInputs.pathOf(name).foreach(path => node.put("location", path.toString))
         rules.get(name) match {
           case Some(rule) =>
             val origin =
@@ -442,9 +443,10 @@ private[commands] object DeltaInputs {
   /** The relation-local options CREATE declares for the unmanaged inputs of a definition that annotates none. A view
     * the statement finds keeps the options it recorded, or none: defaults never change an existing view. A new view
     * declares them when one of its inputs skips change commits, by its table property or the session's list of
-    * databases, and in CDF mode when one has no change data feed, which only its log can serve. None for a `FULL`
-    * view, a time-travel scan, an input that is not a Delta table, or a query the signed input program cannot serve;
-    * those keep the usual path.
+    * databases, in CDF mode when one has no change data feed, which only its log can serve, and in intercept mode when
+    * it reads a Delta table by path, whose writes DML interception cannot see. None for a `FULL` view, a time-travel
+    * scan, an input that is not a Delta table, or a query the signed input program cannot serve; those keep the usual
+    * path.
     */
   def implicitDeclarations(
       spark: SparkSession,
@@ -456,6 +458,7 @@ private[commands] object DeltaInputs {
     val recorded = existing.map(recordedPolicies)
     val listing  = FeatureGate.deltaInputsSkipChangeCommitsDatabases(spark).nonEmpty
     val cdfMode  = ChangeFeedMode.fromSession(spark) == ChangeFeedMode.Cdf
+    def byPath   = Try(PathInputs.readsByPath(spark.sessionState.sqlParser.parsePlan(queryText))).getOrElse(false)
     // A definition this path cannot read keeps the usual path, which reports its own errors.
     lazy val analyzed = Try {
       val sql   = PublicOutputNames.plan(spark, queryText).fold(queryText)(_.physicalSql)
@@ -463,7 +466,7 @@ private[commands] object DeltaInputs {
       requireLiveInputs(query)
       sql -> query
     }.toOption
-    if (recorded.fold(policy == RefreshPolicy.Full || (!listing && !cdfMode))(_.isEmpty)) Nil
+    if (recorded.fold(policy == RefreshPolicy.Full || (!listing && !cdfMode && !byPath))(_.isEmpty)) Nil
     else
       analyzed.fold(Seq.empty[Declaration]) { case (sql, query) =>
         val listed = Some(new Listing(spark, view))
@@ -484,7 +487,9 @@ private[commands] object DeltaInputs {
         }
         val unmanaged = inputs.filterNot(_._3)
         val declared = inputs.size == leaves.size && unmanaged.nonEmpty &&
-          (recorded.nonEmpty || unmanaged.exists(input => input._5.skip || (cdfMode && !input._4)))
+          (recorded.nonEmpty || unmanaged.exists { case (name, _, _, cdf, chosen) =>
+            chosen.skip || (if (cdfMode) !cdf else PathInputs.isName(name))
+          })
         def servable = signedProgramServes(spark, sql, query, inputs.map(_._1))
         if (!declared || (recorded.isEmpty && !servable)) Nil
         else {
@@ -512,9 +517,9 @@ private[commands] object DeltaInputs {
   /** Whether a definition whose written options only pin reads exact keeps the usual path, as a definition without
     * options does. Each option must be `skipChangeCommits='false'` alone, under any policy except `FULL`;
     * relation-local inputs must be unable to serve the definition; and the usual path must read each pinned input
-    * exactly: an unmanaged input, through its change data feed in CDF mode or through the writes it intercepts. The
-    * usual path skips no change commits, so every input of the definition is then read exactly. Any other written
-    * option keeps the relation-local path, which refuses a definition it cannot serve.
+    * exactly: an unmanaged input, through its change data feed in CDF mode or, read by name, through the writes it
+    * intercepts. The usual path skips no change commits, so every input of the definition is then read exactly. Any
+    * other written option keeps the relation-local path, which refuses a definition it cannot serve.
     */
   def pinsKeepUsualPath(
       spark: SparkSession,
@@ -537,7 +542,7 @@ private[commands] object DeltaInputs {
           DeltaTableVersion.deltaLogOption(spark, name).exists { log =>
             val snapshot = log.update()
             !DeltaSourcePolicy.isManaged(spark, log.dataPath.toString, snapshot.metadata.id) &&
-            (!cdfMode || CdfChangePropagation.logHasCdf(log))
+            (if (cdfMode) CdfChangePropagation.logHasCdf(log) else !PathInputs.isName(name))
           }
         } && !signedProgramServes(spark, sql, query, inputs)
       }.getOrElse(false)
@@ -776,6 +781,11 @@ private[commands] object DeltaInputs {
     accepted.get
   }
 
+  // The table ID of each input in a recorded cut. A whole-table replacement since then gives an input another one,
+  // which only the input's history can prove.
+  private def recordedIds(nodes: Seq[JsonNode]): Map[String, String] =
+    nodes.map(n => n.get("name").asText() -> n.path("table_id").asText()).toMap
+
   private def vector(
       spark: SparkSession,
       view: String,
@@ -897,15 +907,24 @@ private[commands] object DeltaInputs {
       rules: Map[String, Rule]
   ): Unit =
     state.get("sources").elements().asScala.foreach { entry =>
-      val start = entry.path("version").asLong(-1L)
-      val name  = entry.path("name").asText()
-      cut.sources.find(s => s.name == name && start >= 0L && start < s.version).foreach { s =>
+      val start    = entry.path("version").asLong(-1L)
+      val name     = entry.path("name").asText()
+      val recorded = entry.path("table_id").asText()
+      cut.sources.find(s => s.name == name && start >= 0L && start <= s.version).foreach { s =>
+        val log = cut.verifiedLog(spark, s)
+        // A table dropped and created again has the version the view last read under another table ID.
+        if (recorded != s.tableId)
+          scala.util.Try(log.getSnapshotAt(start).metadata.id).toOption.filter(_ != recorded).foreach { found =>
+            throw new DeltaSourceChanges.RecreatedTable(s.dataPath, start, recorded, found)
+          }
         val read = rules.get(name).flatMap(_.read)
-        scala.util
-          .Try(DeltaSourceChanges.requireReadContract(cut.verifiedLog(spark, s), start, s.version, read)) match {
-          case scala.util.Failure(change: DeltaSourceChanges.ReadContractChange) => throw change
-          case _                                                                 => ()
-        }
+        val cdf  = !rules.get(name).exists(_.policy.mode == "log")
+        if (start < s.version)
+          scala.util.Try(DeltaSourceChanges.requireReadContract(log, start, s.version, read, cdf)) match {
+            case scala.util.Failure(change: DeltaSourceChanges.ReadContractChange)        => throw change
+            case scala.util.Failure(replaced: DeltaSourceChanges.IncompatibleReplacement) => throw replaced
+            case _                                                                        => ()
+          }
       }
     }
 
@@ -950,7 +969,7 @@ private[commands] object DeltaInputs {
       require(version >= 0 && version <= source.version, "Captured source version is no longer available")
       CdfChangeBatch(source.name, version, source.version)
     }
-    val cut    = captured.before(intervals)
+    val cut    = captured.before(intervals).withTableIds(recordedIds(entries))
     val points = vector(spark, view, query, cut, entries, winner, provenExact, read)
     require(state.get("definition").asText() == digest, "Recovered Delta input definition changed")
     () =>
@@ -1186,16 +1205,23 @@ private[commands] object DeltaInputs {
     val entries  = state.get("sources").elements().asScala.toVector
     val versions = meta.changeWatermarks.collect { case (s, ChangeWatermark.DeltaVersion(v)) => s -> v }
     require(versions.keySet == captured.versions.keySet, "Missing Delta input baseline")
+    val ids = recordedIds(entries)
     val intervals = captured.sources.flatMap { source =>
-      val start = versions(source.name)
+      val start    = versions(source.name)
+      val recorded = ids.getOrElse(source.name, source.tableId)
       require(
         source.tracked && start <= source.version &&
-          CdfCreateSnapshots.trackedAtCreate(meta.properties, source.name, source.dataPath, source.tableId, start),
+          CdfCreateSnapshots.trackedAtCreate(meta.properties, source.name, source.dataPath, recorded, start),
         s"Delta input ${source.name} changed identity or moved backwards"
       )
-      if (start == source.version) None else Some(CdfChangeBatch(source.name, start, source.version))
+      if (start < source.version) Some(CdfChangeBatch(source.name, start, source.version))
+      // Only a commit after the version the view last read can replace the table it read.
+      else if (recorded == source.tableId) None
+      else
+        throw new DeltaSourceChanges.RecreatedTable(source.dataPath, start, recorded, source.tableId)
+          .named(view, source.name)
     }
-    val prior     = captured.before(intervals)
+    val prior     = captured.before(intervals).withTableIds(ids)
     val points    = vector(spark, view, analyzed, prior, entries, winner, provenExact, recordedReads(meta, analyzed))
     val signature = state.get("definition").asText()
     val old       = points.map(p => p.name -> p).toMap
@@ -1206,7 +1232,21 @@ private[commands] object DeltaInputs {
         DeltaSourcePolicy.isManaged(spark, s.dataPath, s.tableId) == rule.managed,
         "Delta input ownership changed"
       )
-      if (rule.policy.mode == "cdf" && !CdfChangePropagation.logHasCdf(log)) {
+      // A whole-table replacement is read from its snapshot, not the change data feed. One that turned the feed off
+      // still resets an input that has no later change to read.
+      def resetOnly = versions(s.name) < s.version && Try(
+        DeltaSourceChanges.plan(
+          log,
+          old(s.name).source.tableId,
+          versions(s.name),
+          s.version,
+          "log",
+          rule.policy.skip,
+          rule.managed,
+          rule.read
+        )
+      ).toOption.exists(_.resetsOnly)
+      if (rule.policy.mode == "cdf" && !CdfChangePropagation.logHasCdf(log) && !resetOnly) {
         val next =
           rebuildRefusal(spark, meta, target, analyzed, captured, program, winner, checkWinner, provenExact) match {
             case Some(reason) =>

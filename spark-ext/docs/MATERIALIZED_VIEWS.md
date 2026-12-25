@@ -931,8 +931,9 @@ An input the definition does not annotate reads its change data feed when
 `delta.enableChangeDataFeed` is `true`, and its Delta log otherwise. A
 definition with no annotations keeps the session's usual path unless CREATE,
 under any policy except `FULL`, declares the options itself. It does so for
-every unmanaged input when one of them skips change commits, and in CDF mode
-when one has no change feed, which only its log can serve. An input skips
+every unmanaged input when one of them skips change commits, in CDF mode when
+one has no change feed, which only its log can serve, and in intercept mode
+when one is read by path (see below). An input skips
 change commits when its table property `openivm.skipChangeCommits` is `'true'`,
 or when it has no such property and its database is listed; otherwise it is
 exact.
@@ -943,11 +944,11 @@ feed when it is enabled, and its log otherwise. When every option a definition
 writes is such a pin and relation-local inputs cannot serve the definition,
 CREATE keeps the usual path, as for a definition without options, provided the
 usual path reads each pinned input exactly: in CDF mode through its change data
-feed, or through the writes it intercepts. The usual path skips no change
-commits, so every input of such a view is read exactly, and EXPLAIN CREATE
-reports each one as `session`. Any other written option refuses a definition
-that relation-local inputs cannot serve. Refresh evidence counts the commits
-each skipping input ignored (see [Guarded refresh](GUARDED_REFRESH.md)).
+feed, and otherwise, read by name, through the writes it intercepts. The usual
+path skips no change commits, so every input of such a view is read exactly, and
+EXPLAIN CREATE reports each one as `session`. Any other written option refuses a
+definition that relation-local inputs cannot serve. Refresh evidence counts the
+commits each skipping input ignored (see [Guarded refresh](GUARDED_REFRESH.md)).
 
 CREATE records the options it chose, exactly as written ones. Changing the
 setting or a table property later never changes an existing view: `CREATE ...
@@ -968,12 +969,42 @@ under the policy its CREATE would get:
 `table_property`, `listed_database`, `default`, `managed`, or `session` for an
 input read the usual way.
 
+#### Inputs read by path
+
+A definition can read a Delta table by its folder, as
+``DELTA.`abfss://<workspace>@<host>/<lakehouse>/Tables/accounts` ``, wherever it
+can read a catalog table. Such an input is maintained as a catalog table at
+that location would be: it takes the same change-feed choice and relation-local
+options, the same defaults (a listed database matches its folder), the same
+identity checks by Delta table id and location, and the same EXPLAIN, refresh
+evidence and `VERIFY MATERIALIZED VIEW` reports. Every spelling of one folder,
+such as `file:/data/accounts` and `/data/accounts`, is one input.
+
+OpenIVM names such an input `openivm_path.p_<location>`, the normalized
+location in lower-case base32, and `delta_inputs` in `EXPLAIN CREATE` also
+gives its `location`. Errors name it as ``delta.`<location>` ``. The
+`openivm_path` namespace is reserved.
+
+DML interception captures the statements a session runs on catalog tables,
+never the writes to a folder. In intercept mode, CREATE therefore reads every
+input of a definition that reads a path from its Delta log, declaring
+relation-local options as above. A definition those options cannot serve, and
+`ALTER ... SET REFRESH POLICY` from `FULL` on a view that reads a path, fail
+with an error that names the input; declare `REFRESH POLICY FULL` for such a
+view.
+
 For a skipping input, the MV's synchronized RocksDB shard retains projected
 rows from the initial snapshot and accepted appends. Lookup changes, clock
 advances and historical evidence can use those rows after a source delete
 and VACUUM. The published result remains in Delta. Keep state sync enabled
 when moving between drivers. Changing the input policy requires a new
 definition, not an offset edit.
+
+A latest-snapshot read selects the rows of one input's newest pull (its
+maximum sequence) within its newest partition (its maximum partition), both
+maxima over the same unfiltered input. It refreshes incrementally in every
+surface form: keeping duplicate rows, or as a set through `DISTINCT` or a
+`GROUP BY` of every output column, with or without a row-local filter.
 
 When one input feeds independently filtered groups joined by their
 single shared grouping key with `LEFT JOIN`, `group_recompute_keys` uses both images of
@@ -993,19 +1024,41 @@ evaluation could fail on a transient change or a row excluded by `STACK`.
 This includes unsafe conversions in `HAVING` or a filter on a grouping alias.
 
 The only full recomputation allowed for these subscriptions is a proved
-whole-source overwrite (including an empty one). The operation, scope and
-removed file set must agree. After validating every commit through the
-captured end version, exact inputs use that pinned snapshot, not the latest
-table. Skipping inputs retain their own history, restarting at their last
-proved overwrite and adding only accepted rows through the cut. For these
-inputs, files superseded by that overwrite may expire, but the full log
-interval, the replacement snapshot and files needed for later accepted
-changes must remain readable. Restore missing required files before retrying.
-Predicate and dynamic overwrites, removing the last partition with DELETE,
-and internal MV writes are not reset proofs. Missing history or required
-files, ambiguous resets, identity or incompatible schema changes and
-unsupported plans fail instead of advancing the cursor. State lag on the
-view's own table is described below.
+whole-source reset (including an empty one). A whole-source overwrite or
+`TRUNCATE` is one when its operation, scope and removed file set agree. So is a
+whole-table replacement: `REPLACE TABLE`, `CREATE OR REPLACE TABLE`, with or
+without `AS SELECT`, another writer's `ReplaceTable`, or any commit whose
+metadata gives the table at the same location another table ID. The operation
+alone proves it, whether or not the commit writes new metadata: OSS Delta gives
+the table a new ID, Fabric keeps it. A replacement can add no rows and can
+change the table ID, partitioning, protocol, properties and every column the
+view does not read; each column the view reads must keep its name, type and
+nullability. The view keeps the identity it subscribed to. A later commit that
+only adds files, such as the `Update` a Data Factory copy commits after its
+`ReplaceTable` (neither carries a commit timestamp), reads as an append. A
+commit that changes no rows, such as Fabric's V-Order rewrite, is maintenance
+under any operation name. Deletion-vector rewrites by `DELETE`, `UPDATE` and
+`MERGE` stay changes. An exact input reads a commit of an operation it cannot
+classify as the rows of the files it adds and removes; a skipping input
+restarts at it, as at a reset. A replacement that turns the change data feed of
+a `cdf` input off still resets it, but its later changes cannot be read until
+the feed is on again. After validating every commit through the captured end
+version, exact inputs use that pinned snapshot, not the latest table. Skipping
+inputs retain their own history, restarting at their last proved reset and
+adding only accepted rows through the cut. For these inputs, files superseded
+by that reset may expire, but the full log interval, the replacement snapshot
+and files needed for later accepted changes must remain readable. Restore
+missing required files before retrying. Predicate and dynamic overwrites,
+removing the last partition with DELETE, and internal MV writes are not reset
+proofs. Missing history or required files, ambiguous resets, incompatible
+schema changes and unsupported plans fail instead of advancing the cursor. A
+replacement that drops or retypes a column the view reads fails with
+`DeltaSourceChanges.IncompatibleReplacement`, which names the input, the
+version, the operation and each such column. A table dropped and created again
+fails with `DeltaSourceChanges.RecreatedTable`, which names the table ID the
+view last read: no commit connects the two tables. Both leave the view and its
+cursors as they were; DROP and CREATE the view to read the new table. State lag
+on the view's own table is described below.
 
 Table properties that cannot change the rows read are maintenance. These are
 the retention settings (`delta.logRetentionDuration`,
@@ -1022,8 +1075,9 @@ file-size and layout settings `delta.targetFileSize`,
 whether they change alone or in a `dataChange=false` `OPTIMIZE`. Any other
 `delta.*` change, such as column mapping, and any change to
 a column the view reads, to partitioning or to the protocol stops the refresh
-before it writes. Column comments, and columns the view does not read, are not
-part of this contract. The error names the view, the input, the version and
+before it writes. A whole-table replacement may change all but the columns the
+view reads (see above). Column comments, and columns the view does not read,
+are not part of this contract. The error names the view, the input, the version and
 each change, and leaves the view and its cursors as they were. To read the new
 contract, run `DROP MATERIALIZED VIEW` and `CREATE` the view again.
 
@@ -1053,13 +1107,17 @@ Turning an input's change feed off leaves no new contract to adopt, only
 commits without change data. While the change feed of a `cdf` input is off,
 refresh refuses under every policy and names the input and the `ALTER TABLE
 ... SET TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')` that turns it on
-again. Once it is on, or as soon as it is turned off on a `log` input, which
-reads no change feed, `AUTO` rebuilds the view once from its inputs' current
+again. Once it is on, `AUTO` rebuilds the view once from its inputs' current
 snapshots, with the same eligibility as the history rebuild above, and never
 reads the commits made while the feed was off. It reports
 `outcome=correctness_repair_executed` and `reason=delta_input_history_rebuilt`.
 `INCREMENTAL STRICT` and `INCREMENTAL` refuse and name `ALTER MATERIALIZED VIEW
-... SET REFRESH POLICY AUTO`.
+... SET REFRESH POLICY AUTO`. A `log` input reads each commit's added and
+removed files, never its change feed, so a commit that only turns the feed on
+or off, with any writer protocol upgrade Delta makes for it, is maintenance.
+Its views stay incremental under every policy, `INCREMENTAL STRICT` included,
+keep reading the input's log, and read the commits made before, while and after
+the feed was off (#464).
 
 For a partitioned source, an unscoped `INSERT OVERWRITE TABLE` that replaces
 every old file can look like a dynamic write covering every old partition.

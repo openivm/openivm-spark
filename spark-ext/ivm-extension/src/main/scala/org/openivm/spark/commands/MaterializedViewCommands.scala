@@ -3557,6 +3557,8 @@ private[commands] object MvCommandHelper {
           val id        = view.desc.identifier
           val qualified = id.database.fold(id.table)(db => s"$db.${id.table}")
           Seq((qualified, id.table, view.schema))
+        case scan @ PathInputs.Scan(path) =>
+          Seq((PathInputs.name(path), PathInputs.short(path), scan.schema))
         case r: LogicalRelation if r.catalogTable.isDefined =>
           val id        = r.catalogTable.get.identifier
           val qualified = id.database.fold(id.table)(db => s"$db.${id.table}")
@@ -8537,7 +8539,7 @@ case class RefreshMaterializedViewCommand(
           !forcedFull && clocked && !initializingPolicy && refreshResolvedPins.isEmpty,
           "Delta subscription has no incremental baseline"
         )
-        val query = evidenceQuery.getOrElse(spark.sql(meta.querySql).queryExecution.analyzed)
+        val query = evidenceQuery.getOrElse(DeltaInputRefresh.analyzed(spark, meta))
         evidenceQuery = Some(query)
         val completed =
           try

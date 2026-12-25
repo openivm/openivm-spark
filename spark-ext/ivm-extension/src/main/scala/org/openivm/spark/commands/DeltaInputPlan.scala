@@ -9,7 +9,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
-import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.openivm.SparkSessionAccess
 import org.apache.spark.sql.types.StructType
 import org.openivm.spark.common._
@@ -17,6 +17,7 @@ import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 import org.openivm.spark.streaming.StreamingTableManager
 
 import scala.collection.mutable
+import scala.jdk.CollectionConverters._
 import scala.util.Try
 
 /** Read-only inspection and statement admission for clients that cannot change the submitted SQL.
@@ -27,6 +28,55 @@ object DeltaInputPlan {
 
   val RequireScope = "spark.openivm.retention.requireScope"
   private val json = new ObjectMapper()
+
+  /** Per input, the physical identity a view's scope keeps hashing once whole-table replacements gave the input
+    * another table ID, physical schema, protocol or partitioning: the one it had when the view subscribed. A refresh
+    * records it when it proves the first replacement; each refresh proves the replacements in its own interval.
+    */
+  private[commands] val ReplacedProperty = "_ivm_delta_input_replaced_v1"
+
+  // The facets of an input's physical table that a scope hashes.
+  private final case class Identity(tableId: String, read: String, whole: String, protocol: String, partitions: String)
+
+  private object Identity {
+    def of(snapshot: Snapshot, read: Option[Set[String]]): Identity =
+      Identity(
+        snapshot.metadata.id,
+        sha256Utf8(SourceColumns.withoutComments(SourceColumns.readOnly(snapshot.metadata.schema, read)).json),
+        sha256Utf8(snapshot.metadata.schema.json),
+        sha256Utf8(snapshot.protocol.json),
+        sha256Utf8(json.writeValueAsString(snapshot.metadata.partitionColumns.toArray))
+      )
+
+    def decode(encoded: String): Map[String, Identity] = {
+      val root = json.readTree(encoded)
+      root
+        .fieldNames()
+        .asScala
+        .map { name =>
+          val node              = root.get(name)
+          def text(key: String) = node.get(key).asText()
+          name -> Identity(text("table_id"), text("read"), text("whole"), text("protocol"), text("partitions"))
+        }
+        .toMap
+    }
+
+    def encode(identities: Map[String, Identity]): Map[String, String] =
+      if (identities.isEmpty) Map.empty
+      else {
+        val node = json.createObjectNode()
+        identities.toSeq.sortBy(_._1).foreach { case (name, identity) =>
+          node
+            .putObject(name)
+            .put("table_id", identity.tableId)
+            .put("read", identity.read)
+            .put("whole", identity.whole)
+            .put("protocol", identity.protocol)
+            .put("partitions", identity.partitions)
+        }
+        Map(ReplacedProperty -> json.writeValueAsString(node))
+      }
+  }
 
   private[spark] final case class Source(
       name: String,
@@ -66,7 +116,8 @@ object DeltaInputPlan {
       private[DeltaInputPlan] val targetId: Option[String],
       private[DeltaInputPlan] val reads: Option[(Boolean, Boolean)],
       val digest: String,
-      binding: OpenIvmStateSync.PublicationBinding
+      binding: OpenIvmStateSync.PublicationBinding,
+      private[commands] val replaced: Map[String, String] = Map.empty
   ) {
     def verifyRoots(spark: SparkSession): Unit =
       require(OpenIvmStateSync.publicationBinding(spark) == binding, "Delta input state ownership changed")
@@ -80,7 +131,8 @@ object DeltaInputPlan {
   }
 
   // A view's scope, and a streaming table's read scope, hash only the input columns they read, without comments; a view
-  // scope recorded before that, and a streaming table's admission scope, hash the whole schemas (`whole`).
+  // scope recorded before that, and a streaming table's admission scope, hash the whole schemas (`whole`). An input in
+  // `identities` keeps the physical identity recorded there.
   private def scope(
       spark: SparkSession,
       kind: String,
@@ -91,7 +143,8 @@ object DeltaInputPlan {
       definition: String,
       inputs: Seq[Source],
       reads: Option[(Boolean, Boolean)] = None,
-      whole: Boolean = true
+      whole: Boolean = true,
+      identities: Map[String, Identity] = Map.empty
   ): Scope = {
     val binding = OpenIvmStateSync.publicationBinding(spark)
     val node    = json.createObjectNode()
@@ -118,14 +171,15 @@ object DeltaInputPlan {
       )
       def hashed(schema: StructType) =
         if (whole) schema else SourceColumns.withoutComments(SourceColumns.readOnly(schema, input.read))
+      val identity = identities.getOrElse(input.name, Identity.of(snapshot, input.read))
       entry.put("name", input.name)
       entry.put("role", input.role)
       entry.put("path", input.path)
-      entry.put("table_id", input.tableId)
+      entry.put("table_id", identity.tableId)
       entry.put("schema_sha256", sha256Utf8(hashed(input.schema).json))
-      entry.put("physical_schema_sha256", sha256Utf8(hashed(snapshot.metadata.schema).json))
-      entry.put("protocol_sha256", sha256Utf8(snapshot.protocol.json))
-      entry.put("partitions_sha256", sha256Utf8(json.writeValueAsString(snapshot.metadata.partitionColumns.toArray)))
+      entry.put("physical_schema_sha256", if (whole) identity.whole else identity.read)
+      entry.put("protocol_sha256", identity.protocol)
+      entry.put("partitions_sha256", identity.partitions)
       entry.put("change_feed_mode", input.policy.mode)
       // Native skip is pinned for this dispatch, but not part of the checkpoint's semantic identity.
       entry.put("skip_change_commits", input.policy.skip && !input.operationalSkip)
@@ -141,10 +195,11 @@ object DeltaInputPlan {
     val digest = sha256Utf8(json.writeValueAsString(node))
     node.put("scope_sha256", digest)
     entries.foreach { case (entry, pin) =>
+      entry.put("table_id", pin.tableId)
       entry.put("skip_change_commits", pin.policy.skip)
       entry.put("version", pin.version)
     }
-    new Scope(node, entries.map(_._2), targetId, reads, digest, binding)
+    new Scope(node, entries.map(_._2), targetId, reads, digest, binding, Identity.encode(identities))
   }
 
   private[spark] def streaming(
@@ -205,7 +260,8 @@ object DeltaInputPlan {
       .lookupReadOnly(spark, name)
       .flatMap(_.properties.get(MvMetadata.TargetDeltaTableIdKey))
       .orElse(registered.flatMap(_.get(MvMetadata.TargetDeltaTableIdKey)))
-    def scoped(whole: Boolean): Scope = scope(
+    val kept = registered.flatMap(_.get(ReplacedProperty)).fold(Map.empty[String, Identity])(Identity.decode)
+    def scoped(whole: Boolean, identities: Map[String, Identity] = kept): Scope = scope(
       spark,
       "mv",
       mvKey(spark, name),
@@ -215,15 +271,50 @@ object DeltaInputPlan {
       s"${sha256Utf8(sql)}:$views:${settings.scope}",
       inputs,
       Some(fileReads(spark)),
-      whole
+      whole,
+      identities
     )
     val current = scoped(whole = false)
     // The digest is the view's identity, so one recorded over whole input schemas stays valid while they do.
     registered
-      .flatMap(properties => Try(DeltaInputs.definition(properties)).toOption)
-      .filter(_ != current.digest)
-      .flatMap(recorded => Some(scoped(whole = true)).filter(_.digest == recorded))
+      .flatMap(properties => Try(DeltaInputs.definition(properties)).toOption.map(properties -> _))
+      .filter(_._2 != current.digest)
+      .flatMap { case (properties, recorded) =>
+        Some(scoped(whole = true)).filter(_.digest == recorded).orElse {
+          // So does one recorded before a whole-table replacement gave an input another physical identity.
+          val replaced = kept ++ subscribed(spark, properties, inputs).filter { case (input, _) =>
+            !kept.contains(input)
+          }
+          if (replaced.size == kept.size) None
+          else Seq(false, true).iterator.map(scoped(_, replaced)).find(_.digest == recorded)
+        }
+      }
       .getOrElse(current)
+  }
+
+  // Each input's physical identity at the version the view last recorded for it, where that differs from its current
+  // one. Only the input's history can prove what changed it since.
+  private def subscribed(
+      spark: SparkSession,
+      properties: Map[String, String],
+      inputs: Seq[Source]
+  ): Map[String, Identity] = {
+    val recorded = properties
+      .get(DeltaSourcePolicy.Property)
+      .flatMap(encoded => Try(json.readTree(encoded).get("sources").elements().asScala.toVector).toOption)
+      .getOrElse(Vector.empty)
+      .map(node => node.path("name").asText() -> node)
+      .toMap
+    inputs.flatMap { input =>
+      recorded.get(input.name).flatMap { node =>
+        Try {
+          val log  = DeltaLog.forTable(spark, new Path(input.path))
+          val last = log.getSnapshotAt(node.path("version").asLong())
+          require(last.metadata.id == node.path("table_id").asText())
+          (Identity.of(last, input.read), Identity.of(log.update(), input.read))
+        }.toOption.collect { case (identity, now) if identity != now => input.name -> identity }
+      }
+    }.toMap
   }
 
   // A registration can accept a saved lenient pair from a strict session, so the scope digest
