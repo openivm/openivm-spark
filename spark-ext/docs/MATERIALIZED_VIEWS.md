@@ -2016,7 +2016,30 @@ every input is bounded:
   `CREATE`), `input_replaced` (a whole-table replacement), `history_unavailable`
   (the changes since the state's version are gone), `extremum_deleted` (a
   delete removed a group's minimum or maximum and no inserted row restores it)
-  or `input_columns_changed`. The state at an input version is a function of
+  or `input_columns_changed`. Two more kinds of read are kept the same way, with
+  `shape` `sliced` or `ranked` in `maintained`:
+  - A `GROUP BY` over the input's whole history that groups by a date,
+    timestamp or integer column, the slice, which its filters may compare with
+    the clock and nothing else may read it with, such as daily totals with a
+    clock inside a conditional `MAX`. Its state holds the groups. A refresh
+    recomputes only the slices that input changes touched or that the clock
+    crossed, from all their rows, so any aggregate qualifies, floating-point
+    sums too.
+  - A read that only feeds the first row of each partition of
+    `ROW_NUMBER() OVER (PARTITION BY ... ORDER BY ...)`, kept by `= 1`, such as
+    each node's latest status before the window starts. Its filters and joins
+    may read the input's columns alone and without the clock, or through the
+    partition keys and at most one more column, the slice, such as a month
+    compared with the clock or a key joined to another input. The ordering's
+    terms over the input's columns alone must decide which of its rows comes
+    first; a term that mixes them with another input's columns refuses the
+    read. Its state holds the first row of each partition and slice. A refresh
+    merges the rows that changes added without reading the input. A change that
+    removed a row recomputes the slices it touched from the input, or, with no
+    slice, rebuilds the state for the reason `rows_deleted`.
+
+  Either kind rebuilds for the reason `too_many_slices` when changes touch more
+  than 10,000 slices. The state at an input version is a function of
   that version and of the view's definition and own table, so a refresh that
   stops after writing it leaves nothing to repair, and a view created again
   under the same name never reuses an earlier view's state. It is kept as
