@@ -113,6 +113,12 @@ case class ExplainCreateMaterializedViewCommand(
         refreshPolicy,
         classification.refreshType,
         ChangePropagationFactory.forSession(spark)
+      ) ++ Incrementalization.deduplicatedLookup(
+        spark,
+        result.analyzed,
+        refreshPolicy,
+        classification.refreshType,
+        ChangePropagationFactory.forSession(spark)
       )
       val listed     = Incrementalization.inputs(result.analyzed) ++ refused ++ recompute ++ unscopedWindows
       val maintained = refreshPolicy == RefreshPolicy.Incremental || refreshPolicy == RefreshPolicy.IncrementalStrict

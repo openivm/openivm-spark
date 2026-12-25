@@ -624,6 +624,12 @@ private[commands] object RefreshPolicyTransition {
             policy,
             meta.refreshType,
             ChangePropagationFactory.forSession(spark)
+          ) ++ Incrementalization.deduplicatedLookup(
+            spark,
+            refreshed,
+            policy,
+            meta.refreshType,
+            ChangePropagationFactory.forSession(spark)
           )
         }.distinct
       if (findings.nonEmpty) reject(meta, policy, findings.head.code + Incrementalization.lines(findings))
