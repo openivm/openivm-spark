@@ -461,6 +461,12 @@ object MvDryCompile {
           unmaintained = MvCommandHelper.unmaintained(analyzed)
         )
 
+    // As CREATE does, refuse an output the backing table would store under another name.
+    if (classification.refreshType != RefreshTypeCode.FullRefresh && compiled.initialLoadSql.nonEmpty)
+      Try(spark.sql(sparkInitialLoadSql).queryExecution.analyzed.output).foreach { physical =>
+        requireStoredOutputs(name, analyzed.output, physical, PublicOutputNames.Empty)
+      }
+
     val (verdict, rewrittenStatements, _) = validatedProgram(
       spark,
       name,

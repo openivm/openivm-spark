@@ -1608,7 +1608,11 @@ generated `ivm_alias_` names in its backing table, and its public view gives
 them back the names the definition wrote. That covers aliases, columns read as
 written and the columns of a single `*`, which CREATE writes out as the columns
 it reads. Where no such mapping is proven, as for a name that two stars cover,
-CREATE refuses the view before writing it and names the column to alias.
+EXPLAIN and CREATE refuse the view with `MATERIALIZED_VIEW_OUTPUT_NAME_UNSUPPORTED`
+before writing it, and name the column to alias. A view can't output
+`_change_type`, `_commit_version` or `_commit_timestamp`, the columns Delta
+adds to a read of a change data feed: EXPLAIN and CREATE refuse it with
+`MATERIALIZED_VIEW_RESERVED_COLUMN_NAME`.
 
 ### CREATE OR REPLACE
 

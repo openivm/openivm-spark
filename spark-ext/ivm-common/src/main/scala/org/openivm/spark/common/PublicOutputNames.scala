@@ -5,7 +5,7 @@ import java.util.Locale
 import scala.util.Try
 
 import com.fasterxml.jackson.databind.ObjectMapper
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{AnalysisException, SparkSession}
 import org.apache.spark.sql.catalyst.analysis.{UnresolvedAttribute, UnresolvedHaving, UnresolvedStar}
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Expression, NamedExpression}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
@@ -54,6 +54,31 @@ object PublicOutputNames {
   private val NativeIdentifier = "[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*"
 
   final case class Plan(physicalSql: String, names: PublicOutputNames)
+
+  /** The columns Delta adds to every read of a table's change data feed. */
+  val ChangeFeedNames: Seq[String] = Seq("_change_type", "_commit_version", "_commit_timestamp")
+
+  /** Refuses a definition with an output named as one of [[ChangeFeedNames]]: Delta refuses to write such a column to a
+    * table whose change data feed is on, and a read of such a feed would carry two columns of that name (#434).
+    */
+  def requireNoChangeFeedOutputs(spark: SparkSession, view: String, sql: String): Unit = {
+    val clashes = Try(spark.sql(sql).queryExecution.analyzed.output.map(_.name)).getOrElse(Nil).filter { name =>
+      ChangeFeedNames.exists(_.equalsIgnoreCase(name))
+    }
+    if (clashes.nonEmpty) {
+      val names = clashes.map(name => s"`${name.replace("`", "``")}`").mkString(", ")
+      val it    = if (clashes.size == 1) "it" else "them"
+      throw new AnalysisException(
+        "_LEGACY_ERROR_TEMP_2273",
+        Map(
+          "message" ->
+            (s"MATERIALIZED_VIEW_RESERVED_COLUMN_NAME: $view outputs $names, which Delta reserves for the columns " +
+              s"it adds to a read of a change data feed. Rename $it in the definition, for example " +
+              "`_change_type AS change_type`.")
+        )
+      )
+    }
+  }
 
   def of(properties: Map[String, String]): PublicOutputNames =
     properties.get(CatalogProperty).fold(Empty)(decode)
