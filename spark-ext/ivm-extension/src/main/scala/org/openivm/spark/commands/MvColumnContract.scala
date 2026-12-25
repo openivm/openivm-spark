@@ -115,6 +115,10 @@ private[commands] object MvColumnContract {
   def verifiedProperties(key: Seq[String]): Map[String, String] =
     if (key.isEmpty) Map.empty else Map(VerifiedUniqueKey -> json.writeValueAsString(key.toArray))
 
+  /** The TBLPROPERTIES entry that declares `key`, as a view's definition writes it. */
+  def declaration(key: Seq[String]): String =
+    s"'$UniqueKeyProperty'='${json.writeValueAsString(key.toArray).replace("'", "\\'")}'"
+
   /** Fails with [[UniqueKeyViolation]] when two rows of the Delta table at `location`, at its latest version, share a
     * value of the key `key` names as `view` outputs it, in the columns `names` maps it to. Values compare as GROUP BY
     * compares them, NULLs as equal. `onViolation` first takes back what the caller wrote, and `outcome` says what the
