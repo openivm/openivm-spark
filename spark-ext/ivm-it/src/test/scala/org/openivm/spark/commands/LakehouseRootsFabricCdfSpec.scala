@@ -40,7 +40,6 @@ class LakehouseRootsFabricCdfSpec extends IvmParitySpecBase("lakehouse-roots-fab
 
   it("keeps a view named by a schema the catalog refuses by name, and the application's state, in its lakehouse") {
     val internal = FabricLakehouseCatalog.schema(spark, "dbo", Some(s"$house/Tables"))
-    FabricLakehouseCatalog.refuseDirectLookup(spark, "dbo")
     intercept[RuntimeException](spark.sessionState.catalog.getDatabaseMetadata("dbo")).getMessage should
       startWith("Failed to decode multipart name: 'dbo'.")
     path(spark.sessionState.catalog.getDatabaseMetadata(internal).locationUri.toString) shouldBe s"$house/Tables/dbo"
