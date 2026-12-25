@@ -148,4 +148,32 @@ class RestoredDropGenerationSpec extends StateSyncLostCreateSpec("restored-drop-
     (after.metadata.id, after.version) shouldBe ((live.metadata.id, live.version))
     assertMvCorrect(view, body)
   }
+
+  // DDL outside OpenIVM dropped the view's table, and its storage went with it (#433). The DROP that released it
+  // recorded the retirement that its restored registration needs once a lost CREATE built the view again.
+  it("releases the restored registration of a view whose table and storage were dropped outside OpenIVM") {
+    val view = "default.rdg_lost_mv"
+    val body = "SELECT id, v FROM default.rdg_lost_src"
+    sql("CREATE TABLE default.rdg_lost_src (id INT, v INT) USING DELTA")
+    sql("INSERT INTO default.rdg_lost_src VALUES (1,10),(2,-20),(3,10)")
+    create(view, body)
+    val original = stored(view).get
+    sql(s"DROP TABLE $view")
+    remove(new Path(original.location))
+    losePair(view, body)
+    val live = DeltaTableVersion.requireSnapshot(spark, original.location)
+    original.properties(MvMetadata.TargetDeltaTableIdKey) should not be live.metadata.id
+    coldStart()
+    stored(view) shouldBe Some(original)
+    sql(s"DROP MATERIALIZED VIEW $view").collect()
+    coldStart()
+    stored(view) shouldBe empty
+    val after = DeltaTableVersion.requireSnapshot(spark, original.location)
+    (after.metadata.id, after.version) shouldBe ((live.metadata.id, live.version))
+    assertMvCorrect(view, body)
+    create(view, body)
+    sql("INSERT INTO default.rdg_lost_src VALUES (4,40)")
+    refreshMv(view)
+    assertMvCorrect(view, body)
+  }
 }
