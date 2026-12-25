@@ -316,12 +316,16 @@ private[commands] object MaintainedReads extends Logging {
         policy.mode,
         policy.skip.toString
       )
-    val read = summary.slice match {
-      case None => signed(inputs.head._1, inputs.head._2)
-      case Some(slice) =>
+    val read = (summary.slice, summary.ranked) match {
+      case (Some(slice), _) =>
         slice.column.name +: inputs.sortBy(_._1.name).flatMap { case (source, policy) =>
           source.name +: signed(source, policy)
         }
+      // The rows a ranked state keeps follow from how the read was classified, which the definition alone does not fix.
+      case (None, Some(ranked)) =>
+        (ranked.keys ++ ranked.terms ++ ranked.filters).map(render) ++ ranked.slice.map(_.name).toSeq ++
+          signed(inputs.head._1, inputs.head._2)
+      case (None, None) => signed(inputs.head._1, inputs.head._2)
     }
     sha(
       Seq(
