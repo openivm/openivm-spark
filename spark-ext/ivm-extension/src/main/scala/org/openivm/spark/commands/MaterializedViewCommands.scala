@@ -3900,6 +3900,27 @@ private[commands] object MvCommandHelper {
     */
   val DecimalHavingReason = "decimal_having_rounded"
 
+  /** Refuses a view whose initial load names one of its outputs otherwise, or more than once: its backing table would
+    * store that output under another name, as when the compiled program respells a name no public name maps (#434).
+    */
+  def requireStoredOutputs(
+      name: TableIdentifier,
+      outputs: Seq[Attribute],
+      physical: Seq[Attribute],
+      publicOutputs: PublicOutputNames
+  ): Unit =
+    outputs.find(column => physical.count(_.name.equalsIgnoreCase(column.name)) != 1).foreach { column =>
+      throw new AnalysisException(
+        "_LEGACY_ERROR_TEMP_2273",
+        Map(
+          "message" -> (s"MATERIALIZED_VIEW_OUTPUT_NAME_UNSUPPORTED: materialized view ${sqlIdent(name)} can't store " +
+            s"its output column `${publicOutputs.publicName(column.name)}` under that name: the compiled program " +
+            "spells output names as letters and digits joined by single underscores. Give the column an alias of " +
+            "that form, and list the columns of a `*` that covers it.")
+        )
+      )
+    }
+
   /** The reason a view is recomputed in full when WHERE, HAVING or UNION ALL above its aggregate without GROUP BY
     * decides which rows it outputs: the SIMPLE_AGGREGATE program maintains only the aggregate's values.
     */
@@ -4635,6 +4656,7 @@ case class CreateMaterializedViewCommand(
     val published = MvCatalog.publishedName(spark, name)
     if (published != name) return copy(name = published).run(spark)
     if (properties.contains(MvColumnContract.UniqueKeyProperty)) MvColumnContract.declaredKey(properties)
+    PublicOutputNames.requireNoChangeFeedOutputs(spark, MvCommandHelper.sqlIdent(name), originalQueryText)
     // An invalid lookup or probe limit fails CREATE even when no clock window would read it.
     if (properties.contains(ClockWindow.LookupLimitProperty)) ClockWindow.lookupLimit(spark, properties)
     if (properties.contains(ClockWindow.ProbeLimitProperty)) ClockWindow.probeLimit(spark, properties)
@@ -5741,19 +5763,7 @@ case class CreateMaterializedViewCommand(
         requiresCasePreservingView || publicOutputs.nonEmpty
     // The backing table stores each output under the name the initial load gives it. An output name the compiled
     // program respelled without a mapping isn't there, so the view is refused before anything is written.
-    if (usesBackingDataTable)
-      analyzed.output.find(column => physicalOutput.count(_.name.equalsIgnoreCase(column.name)) != 1).foreach {
-        column =>
-          throw new AnalysisException(
-            "_LEGACY_ERROR_TEMP_2273",
-            Map(
-              "message" -> (s"openivm-spark: materialized view ${sqlIdent(name)} can't store its output column " +
-                s"`${publicOutputs.publicName(column.name)}` under that name: the compiled program spells output " +
-                "names as letters and digits joined by single underscores. Give the column an alias of that form, " +
-                "and list the columns of a `*` that covers it.")
-            )
-          )
-      }
+    if (usesBackingDataTable) MvCommandHelper.requireStoredOutputs(name, analyzed.output, physicalOutput, publicOutputs)
     // REFRESH of a backed view runs this initial load (RestoredInitialLoadProperty), not the definition, and finds the
     // ordinal's unique prefix there only by the columns recorded above.
     if (usesBackingDataTable) {

@@ -145,9 +145,14 @@ abstract class PublicMvSchemaScenarios extends IvmParitySpecBase("public-mv-sche
         (
           "ps_ranked_mv",
           "SELECT k, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY v, STRUCT(*)) AS _rn FROM ps_spelled"
-        )
+        ),
+        ("ps_grouped_mv", "SELECT k, SUM(v) AS _sum, COUNT(*) AS cnt_ FROM ps_spelled GROUP BY k")
       )
-      val publics = Map("ps_spelled_mv" -> Seq("_rn", "v__next", "k_", "_src"), "ps_ranked_mv" -> Seq("_rn"))
+      val publics = Map(
+        "ps_spelled_mv" -> Seq("_rn", "v__next", "k_", "_src"),
+        "ps_ranked_mv"  -> Seq("_rn"),
+        "ps_grouped_mv" -> Seq("_sum", "cnt_")
+      )
       views.foreach { case (name, query) =>
         sql(s"CREATE MATERIALIZED VIEW default.$name REFRESH POLICY INCREMENTAL STRICT AS $query")
         assertMappedState(name, query, publics(name))
@@ -193,14 +198,36 @@ abstract class PublicMvSchemaScenarios extends IvmParitySpecBase("public-mv-sche
       sql("CREATE TABLE ps_two_b (kb STRING, y INT) USING DELTA")
       sql("INSERT INTO ps_two_a VALUES ('a', 1)")
       sql("INSERT INTO ps_two_b VALUES ('a', 2)")
-      val failure = intercept[AnalysisException](
-        sql(
-          "CREATE MATERIALIZED VIEW default.ps_two_mv REFRESH POLICY INCREMENTAL STRICT AS " +
-            "SELECT a.*, b.* FROM ps_two_a a JOIN ps_two_b b ON a.k = b.kb"
-        )
-      )
-      failure.getMessage should include("can't store its output column `_x`")
+      val create = "CREATE MATERIALIZED VIEW default.ps_two_mv REFRESH POLICY INCREMENTAL STRICT AS " +
+        "SELECT a.*, b.* FROM ps_two_a a JOIN ps_two_b b ON a.k = b.kb"
+      Seq(s"EXPLAIN $create", create).foreach { statement =>
+        val failure = intercept[AnalysisException](sql(statement))
+        failure.getMessage should include("MATERIALIZED_VIEW_OUTPUT_NAME_UNSUPPORTED")
+        failure.getMessage should include("can't store its output column `_x`")
+      }
       spark.catalog.tableExists("default.ps_two_mv") shouldBe false
+    }
+
+    it("refuses at EXPLAIN and CREATE an output named as a column of a change data feed") {
+      sql("CREATE TABLE ps_feed (k STRING, g STRING, v INT) USING DELTA")
+      sql("INSERT INTO ps_feed VALUES ('a', 'x', 1), ('b', 'y', 2)")
+      Seq(
+        ("ps_feed_rows_mv", "_change_type", "SELECT k, v, 1 AS _change_type FROM ps_feed"),
+        ("ps_feed_grouped_mv", "_COMMIT_VERSION", "SELECT k, COUNT(*) AS _COMMIT_VERSION FROM ps_feed GROUP BY k"),
+        (
+          "ps_feed_ranked_mv",
+          "_commit_timestamp",
+          "SELECT k, g, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY v, g) AS _commit_timestamp FROM ps_feed"
+        )
+      ).foreach { case (name, column, query) =>
+        val create = s"CREATE MATERIALIZED VIEW default.$name AS $query"
+        Seq(s"EXPLAIN $create", create).foreach { statement =>
+          val failure = intercept[AnalysisException](sql(statement))
+          failure.getMessage should include("MATERIALIZED_VIEW_RESERVED_COLUMN_NAME")
+          failure.getMessage should include(s"`$column`")
+        }
+        spark.catalog.tableExists(s"default.$name") shouldBe false
+      }
     }
 
     it("hides DISTINCT occurrence state while preserving duplicate and NULL transitions") {

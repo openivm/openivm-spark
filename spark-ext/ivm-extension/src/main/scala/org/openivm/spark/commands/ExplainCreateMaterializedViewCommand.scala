@@ -10,6 +10,7 @@ import org.openivm.spark.common.{
   DeltaSourcePolicy,
   FeatureGate,
   LakehouseRoots,
+  PublicOutputNames,
   RefreshPolicy,
   RefreshTypeCode,
   StatementSnapshots
@@ -55,7 +56,8 @@ case class ExplainCreateMaterializedViewCommand(
   private def statement(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Materialized view")
     if (properties.contains(MvColumnContract.UniqueKeyProperty)) MvColumnContract.declaredKey(properties)
-    // An invalid lookup or probe limit fails here as it fails CREATE.
+    // So does an output named as a column of a change data feed, and an invalid lookup or probe limit.
+    PublicOutputNames.requireNoChangeFeedOutputs(spark, MvCommandHelper.sqlIdent(name), queryText)
     if (properties.contains(ClockWindow.LookupLimitProperty)) ClockWindow.lookupLimit(spark, properties)
     if (properties.contains(ClockWindow.ProbeLimitProperty)) ClockWindow.probeLimit(spark, properties)
     // As CREATE does, give a definition that writes no options those the session's defaults declare, so every verdict
