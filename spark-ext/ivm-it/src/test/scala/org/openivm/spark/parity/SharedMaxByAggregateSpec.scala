@@ -121,6 +121,50 @@ class SharedMaxByAggregateSpec extends IvmParitySpecBase("shared-max-by-aggregat
     steps should contain("max_by_stored_winners")
     steps should not contain "terminal_current_diff_merge"
   }
+
+  it("rejects a query without MAX_BY before optimizing it") {
+    sql("CREATE TABLE plain_groups USING DELTA AS SELECT id % 3 AS key, id AS value FROM range(9)")
+    val optimized = new java.util.concurrent.atomic.AtomicInteger()
+    val counting =
+      new org.apache.spark.sql.catalyst.rules.Rule[org.apache.spark.sql.catalyst.plans.logical.LogicalPlan] {
+        def apply(
+            plan: org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+        ): org.apache.spark.sql.catalyst.plans.logical.LogicalPlan = {
+          optimized.incrementAndGet()
+          plan
+        }
+      }
+    val source = spark.table("plain_groups")
+    val signed = sql("SELECT * FROM VALUES (1, 9, 1) AS delta(key, value, openivm_multiplicity)")
+    val grouped =
+      "SELECT a.key, a.n, m.total FROM (SELECT key, count(DISTINCT value) AS n FROM plain_groups GROUP BY key) a " +
+        "LEFT JOIN (SELECT key, sum(value) AS total FROM plain_groups GROUP BY key) m ON a.key = m.key"
+    val winner  = "SELECT key, max_by(value, value) AS top, count(*) AS n FROM plain_groups GROUP BY key"
+    val earlier = spark.experimental.extraOptimizations
+    spark.experimental.extraOptimizations = earlier :+ counting
+    try {
+      var eligibility = ""
+      SharedMaxByAggregateRule.keyedRecompute(
+        spark,
+        grouped,
+        source,
+        signed,
+        reason => eligibility = reason
+      ) shouldBe empty
+      eligibility shouldBe "winner_shape"
+      optimized.get() shouldBe 0
+      // A MAX_BY of another shape is still told apart on its optimized plan.
+      SharedMaxByAggregateRule.keyedRecompute(
+        spark,
+        winner,
+        source,
+        signed,
+        reason => eligibility = reason
+      ) shouldBe empty
+      eligibility shouldBe "output_projection"
+      optimized.get() should be > 0
+    } finally spark.experimental.extraOptimizations = earlier
+  }
 }
 
 class SharedMaxByAggregateCdfSpec extends IvmParitySpecBase("shared-max-by-cdf") with CdfMode {

@@ -211,6 +211,13 @@ private[commands] object RecomputeDiff {
 
   private val Delete = "openivm_diff_delete"
 
+  /** Times the parts of a write: computing the changed rows, then the MERGE or the append. */
+  trait Timed { def apply[A](step: String)(body: => A): A }
+  object Untimed extends Timed { def apply[A](step: String)(body: => A): A = body }
+  val ChangedRowsStep = "recompute_diff_changed_rows_stage"
+  val MergeStep       = "recompute_diff_merge"
+  val AppendStep      = "recompute_diff_append"
+
   private def usesMergeVectors(spark: SparkSession, path: String): Boolean =
     spark.sessionState.conf.getConf(DeltaSQLConf.MERGE_USE_PERSISTENT_DELETION_VECTORS) &&
       DeltaTableVersion.deltaLogOption(spark, path).exists { log =>
@@ -229,7 +236,8 @@ private[commands] object RecomputeDiff {
       location: String,
       changed: DataFrame,
       schema: StructType,
-      output: Option[MvStateLag.ProjectionTarget] = None
+      output: Option[MvStateLag.ProjectionTarget] = None,
+      timed: Timed = Untimed
   ): (Long, Long) = {
     // Delta plans a MERGE's source again. Read from the rows a caller cached, it plans none of their inputs again,
     // each of which would list that input's files once more (#437).
@@ -247,13 +255,16 @@ private[commands] object RecomputeDiff {
           }
           .reduceOption(_ + _)
           .map(max)
-    val stats = cached
-      .agg(
-        sum(when(shrinks, 1L).otherwise(0L)),
-        sum(when(copies > 0, copies.cast("long")).otherwise(0L)) +:
-          try_sum(when(shrinks, col(OldRows)).otherwise(0L)) +: width.toSeq: _*
-      )
-      .head()
+    // The first read of the cached rows runs the recomputation and the comparison.
+    val stats = timed(ChangedRowsStep) {
+      cached
+        .agg(
+          sum(when(shrinks, 1L).otherwise(0L)),
+          sum(when(copies > 0, copies.cast("long")).otherwise(0L)) +:
+            try_sum(when(shrinks, col(OldRows)).otherwise(0L)) +: width.toSeq: _*
+        )
+        .head()
+    }
     def total(i: Int): Long = if (stats.isNullAt(i)) 0L else stats.getLong(i)
     val (deleted, count)    = (total(0), total(1))
     // Each shrinking tuple is one source marker, but emits a CDC delete per old copy.
@@ -289,17 +300,20 @@ private[commands] object RecomputeDiff {
         else ""
       source.createOrReplaceTempView(view)
       try
-        commit {
-          spark
-            .sql(
-              s"MERGE INTO delta.${quote(location)} AS v USING ${quote(view)} AS d ON d.${quote(Delete)} AND " +
-                schema.fields.map(same(_, "v", "d")).mkString(" AND ") + " WHEN MATCHED THEN DELETE" + insert
-            )
-            .collect()
-          ()
+        timed(MergeStep) {
+          commit {
+            spark
+              .sql(
+                s"MERGE INTO delta.${quote(location)} AS v USING ${quote(view)} AS d ON d.${quote(Delete)} AND " +
+                  schema.fields.map(same(_, "v", "d")).mkString(" AND ") + " WHEN MATCHED THEN DELETE" + insert
+              )
+              .collect()
+            ()
+          }
         }
       finally spark.catalog.dropTempView(view)
-    } else if (count > 0L) commit { compact(appended).write.format("delta").mode("append").save(location) }
+    } else if (count > 0L)
+      timed(AppendStep) { commit { compact(appended).write.format("delta").mode("append").save(location) } }
     (deleted, count)
   }
 }
