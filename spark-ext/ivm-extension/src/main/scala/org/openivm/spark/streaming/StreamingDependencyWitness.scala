@@ -644,8 +644,26 @@ private[spark] object StreamingDependencyWitness {
 
   private def retired(spark: SparkSession, target: StreamingTableCascadeTarget): Boolean =
     configured(spark) && absent(spark, target.dataPath) &&
-      matches(spark, receipt(spark, "retire", target.identity), retirementDigest(target)) &&
-      !StreamingTableMetadata.catalogTableExists(spark, target.name)
+      matches(spark, receipt(spark, "retire", target.identity), retirementDigest(target)) && released(spark, target)
+
+  /** Whether `target`'s name holds no relation, or only what the view it names left over its deleted storage (#438). */
+  private def released(spark: SparkSession, target: StreamingTableCascadeTarget): Boolean =
+    !StreamingTableMetadata.catalogTableExists(spark, target.name) ||
+      ownRow(spark, target).exists(meta => MvCatalog.keptOverDeletedStorage(spark, meta.name, meta))
+
+  /** The row of the view `target` names, while it still names exactly that generation, with no replacement in flight. */
+  private def ownRow(spark: SparkSession, target: StreamingTableCascadeTarget): Option[MvMetadata] =
+    if (target.kind != "materialized") None
+    else
+      target.name.lastOption.flatMap { table =>
+        MvCatalog.lookupStored(spark, TableIdentifier(table, target.name.dropRight(1).lastOption)).filter { meta =>
+          identityOf(meta) == target.identity && nameParts(meta) == target.name &&
+          meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(target.deltaTableId) &&
+          MvCatalog.mvIdentity(meta) == target.tableId &&
+          StreamingTableMetadata.normalizePath(spark, meta.location) == target.dataPath &&
+          !meta.properties.contains(org.openivm.spark.commands.MaterializedViewReplacement.JournalKey)
+        }
+      }
 
   def requireRetired(spark: SparkSession, target: StreamingTableCascadeTarget): Unit = {
     val proven = if (configured(spark)) retired(spark, target) else absent(spark, target.dataPath)
@@ -663,23 +681,14 @@ private[spark] object StreamingDependencyWitness {
   private def nameParts(meta: MvMetadata): Seq[String] =
     meta.name.catalog.toSeq ++ meta.name.database.toSeq :+ meta.name.table
 
-  /** A view whose storage and public relation were removed outside OpenIVM, by DDL or with a lakehouse's managed table
-    * (#433). Its own row still names exactly this generation, with no replacement in flight, and no DROP archived it or
-    * recorded deleting it: a DROP whose publication was lost leaves those, and its receipt must prove it instead. The
-    * reverse edges went with the storage, so only that row proves the generation, and its DROP drops the readers the
-    * catalog records.
+  /** A view whose storage was removed outside OpenIVM, by DDL or with a lakehouse's managed table, with or without its
+    * relations (#433, #438). Its own row still names exactly this generation, with no replacement in flight, its name
+    * holds nothing but what the view left over that storage, and no DROP archived it or recorded deleting it: a DROP
+    * whose publication was lost leaves those, and its receipt must prove it instead. The reverse edges went with the
+    * storage, so only that row proves the generation, and its DROP drops the readers the catalog records.
     */
   private[streaming] def orphaned(spark: SparkSession, target: StreamingTableCascadeTarget): Boolean =
-    target.kind == "materialized" && absent(spark, target.dataPath) &&
-      target.name.lastOption.exists { table =>
-        MvCatalog.lookupStored(spark, TableIdentifier(table, target.name.dropRight(1).lastOption)).exists { meta =>
-          identityOf(meta) == target.identity && nameParts(meta) == target.name &&
-          meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(target.deltaTableId) &&
-          MvCatalog.mvIdentity(meta) == target.tableId &&
-          StreamingTableMetadata.normalizePath(spark, meta.location) == target.dataPath &&
-          !meta.properties.contains(org.openivm.spark.commands.MaterializedViewReplacement.JournalKey)
-        }
-      } && !StreamingTableMetadata.catalogTableExists(spark, target.name) &&
+    absent(spark, target.dataPath) && ownRow(spark, target).nonEmpty && released(spark, target) &&
       !StreamingDropRecovery.materializedArchived(spark, target) &&
       !org.openivm.spark.commands.MaterializedViewLifecycle
         .deletionRecorded(spark, target.dataPath, target.deltaTableId, target.tableId)

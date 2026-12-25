@@ -2,6 +2,7 @@ package org.openivm.spark.common
 
 import org.apache.spark.sql.{AnalysisException, Row, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
 import org.apache.spark.sql.catalyst.catalog.CatalogTableType
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, SubqueryAlias, View}
@@ -1487,6 +1488,53 @@ object MvCatalog {
     registeredAt(spark, relation, location)
   }
 
+  /** True when no data remains at the location of the view `meta` registers as `name`, while the relation at `name` is
+    * still its own: its table registered there, or its public view over its backing table, which is registered there or
+    * gone. DDL outside OpenIVM can delete the storage and keep both, and a lakehouse's DROP TABLE of the managed backing
+    * table takes the storage with it and keeps the public view (#438).
+    */
+  private[spark] def keptOverDeletedStorage(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Boolean =
+    if (!meta.usesBackingDataTable) registeredOverDeletedStorage(spark, name, meta)
+    else {
+      val backing  = TableIdentifier(s"${name.table}__ivm_data", name.database, name.catalog)
+      val location = new org.apache.hadoop.fs.Path(meta.location)
+      def gone: Boolean = !location.getFileSystem(spark.sessionState.newHadoopConf()).exists(location) &&
+        !relationExists(spark, tableSql(backing))
+      (registeredOverDeletedStorage(spark, backing, meta) || gone) && wraps(spark, name, backing)
+    }
+
+  /** Whether `name` registers a view that reads nothing but `backing`, in the view's own database, as the public view
+    * OpenIVM's CREATE writes over its backing table does. Its text is parsed, not analyzed: `backing` can be gone.
+    */
+  private def wraps(spark: SparkSession, name: TableIdentifier, backing: TableIdentifier): Boolean =
+    name.catalog.forall(_.equalsIgnoreCase("spark_catalog")) && Try {
+      val resolver = spark.sessionState.conf.resolver
+      SessionCatalogLookup.tableMetadata(spark, TableIdentifier(name.table, name.database)).exists { view =>
+        def database(qualifier: Seq[String]): Option[String] = {
+          // A name without a database resolves in the namespace the view's CREATE recorded.
+          val namespace = qualifier match {
+            case Seq()   => view.viewCatalogAndNamespace
+            case Seq(db) => Seq("spark_catalog", db)
+            case parts   => parts
+          }
+          namespace match {
+            case Seq(catalog, db) => catalogDatabase(spark, TableIdentifier(backing.table, Some(db), Some(catalog)))
+            case _                => None
+          }
+        }
+        view.tableType == CatalogTableType.VIEW && view.viewText.exists { text =>
+          val reads =
+            spark.sessionState.sqlParser.parsePlan(text).collectWithSubqueries { case relation: UnresolvedRelation =>
+              relation.multipartIdentifier
+            }
+          reads.nonEmpty && reads.forall { parts =>
+            resolver(parts.last, backing.table) &&
+            database(parts.init).exists(db => view.identifier.database.exists(resolver(_, db)))
+          }
+        }
+      }
+    }.getOrElse(false)
+
   /** [[registeredOverDeletedStorage]], also when the delete stopped partway and left files without a Delta table. */
   private[spark] def registeredWithoutDeltaTable(
       spark: SparkSession,
@@ -1564,6 +1612,8 @@ object MvCatalog {
       catch {
         // So does one whose DROP stopped partway through deleting the storage and left no Delta table there.
         case _: AnalysisException if registeredWithoutDeltaTable(spark, relation, meta) => return Some(true)
+        // And a public view whose backing table went with the storage (#438).
+        case _: AnalysisException if publicExists && keptOverDeletedStorage(spark, name, meta) => return Some(true)
         // A public view that reads a backing version log cleanup removed resolves nothing; its backing table does.
         case _: AnalysisException if publicExists && meta.usesBackingDataTable =>
           DeltaTableVersion.registeredDeltaLogOption(spark, backing)
