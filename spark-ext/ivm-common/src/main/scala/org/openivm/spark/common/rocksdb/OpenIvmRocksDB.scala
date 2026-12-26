@@ -1730,30 +1730,17 @@ final class OpenIvmRocksDB(
     }
   }
 
-  /** Returns a snapshot iterator of `(key,value)` pairs for the prefix.
-    *
-    * In single-process mode this is a lazy iterator over the live RocksDB
-    * `newIterator(...)`. In multi-process mode we cannot return a live
-    * iterator (the RocksDB handle is closed after this method returns), so
-    * we materialise the full result into a Vector inside the lock. The
-    * caller observes the same `Iterator[(Array[Byte], Array[Byte])]` shape.
+  /** The `(key,value)` pairs of the prefix, read into memory under this store's lock. A live RocksDB iterator never
+    * leaves the lock: a close of the store, by another statement's DROP or by shutdown, would free it mid-scan.
     */
   def prefixScan(columnFamily: String, prefix: Array[Byte]): Iterator[(Array[Byte], Array[Byte])] =
-    if (conf.multiProcess) {
-      withNativeHandle("prefix_scan") {
-        val it = new PrefixScanIterator(dbHandle, cf(columnFamily), columnFamily, prefix.clone())
-        try {
-          val buffer = scala.collection.mutable.ArrayBuffer.empty[(Array[Byte], Array[Byte])]
-          while (it.hasNext) buffer += it.next()
-          buffer.iterator
-        } finally {
-          it.close()
-        }
-      }
-    } else {
-      withNativeHandle("prefix_scan") {
-        new PrefixScanIterator(dbHandle, cf(columnFamily), columnFamily, prefix.clone())
-      }
+    withNativeHandle("prefix_scan") {
+      val it = new PrefixScanIterator(dbHandle, cf(columnFamily), columnFamily, prefix.clone())
+      try {
+        val buffer = scala.collection.mutable.ArrayBuffer.empty[(Array[Byte], Array[Byte])]
+        while (it.hasNext) buffer += it.next()
+        buffer.iterator
+      } finally it.close()
     }
 
   /** Visit a prefix under one native handle, closing the iterator even if the visitor fails. */
@@ -1851,12 +1838,10 @@ final class OpenIvmRocksDB(
     }
   }
 
-  def sstFileCount: Int = {
+  /** The live table files, counted under this store's lock so that a concurrent close cannot free the handle. */
+  def sstFileCount: Int =
     if (closed) 0
-    else if (conf.multiProcess) {
-      withNativeHandle("sst_file_count")(sstFileCountInternal(dbHandle))
-    } else {
-      sstFileCountInternal(ensureLoaded())
-    }
-  }
+    else
+      try withNativeHandle("sst_file_count")(sstFileCountInternal(dbHandle))
+      catch { case _: IllegalStateException if closed => 0 }
 }
