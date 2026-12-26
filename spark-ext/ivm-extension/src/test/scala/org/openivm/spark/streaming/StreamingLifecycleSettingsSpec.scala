@@ -34,7 +34,7 @@ class StreamingLifecycleSettingsSpec extends AnyFunSpec with Matchers {
 
       requested.toSeq shouldBe keys :+ FeatureGate.StreamingRepairExpiredCommittedBatchReplayKey
       settings.repairExpiredCommittedBatchReplay shouldBe true
-      settings.lifecycleAdmissionTimeout shouldBe 60.seconds
+      settings.lifecycleAdmissionTimeout shouldBe 5.minutes
       settings.stopTimeout shouldBe 60.seconds
       settings.firstProgressTimeout shouldBe 5.minutes
       settings.catalogRetryTimeout shouldBe 5.minutes
@@ -55,7 +55,7 @@ class StreamingLifecycleSettingsSpec extends AnyFunSpec with Matchers {
       settings.stopTimeout shouldBe 250.millis
       settings.firstProgressTimeout shouldBe 750.millis
       val stopOnly = StreamingLifecycleSettings.parse(Map(FeatureGate.StreamingStopTimeoutKey -> "2s").get)
-      stopOnly.lifecycleAdmissionTimeout shouldBe 60.seconds
+      stopOnly.lifecycleAdmissionTimeout shouldBe 5.minutes
       stopOnly.firstProgressTimeout shouldBe 5.minutes
     }
 
