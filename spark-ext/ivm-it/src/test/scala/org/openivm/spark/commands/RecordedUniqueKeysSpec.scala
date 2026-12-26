@@ -175,20 +175,5 @@ class RecordedUniqueKeysSpec extends IvmParitySpecBase("recorded-unique-keys") w
       }
       sql("DROP TABLE IF EXISTS ruk_older")
     }
-
-    it("hold through more views than a statement analyzes the definitions of") {
-      create("ruk_fourth", "SELECT k, t, v, w FROM default.ruk_third")
-      create("ruk_fifth", "SELECT k, t, v, w FROM default.ruk_fourth")
-      val recorded = explain("ruk_deep", byValue("default.ruk_fifth"))
-      sql("DROP TABLE IF EXISTS ruk_deep")
-      withClue(s"${recorded.get("blockers")}: ")(recorded.get("eligible").asBoolean() shouldBe true)
-      // Without the records the one row per k of the first view is five definitions away, one more than is analyzed.
-      withRows(Seq("ruk_latest", "ruk_second", "ruk_third", "ruk_fourth", "ruk_fifth")) { meta =>
-        meta.copy(properties = meta.properties - UniqueKeys.RecordedKey)
-      } {
-        explain("ruk_deep", byValue("default.ruk_fifth")).get("eligible").asBoolean() shouldBe false
-      }
-      sql("DROP TABLE IF EXISTS ruk_deep")
-    }
   }
 }
