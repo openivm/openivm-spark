@@ -25,6 +25,10 @@ import scala.util.control.NonFatal
   * mirrors DuckDB-OpenIVM's `openivm_refresh_profile` table 1:1, including
   * the `<view>_<nanos>` / `<view>_create_mv_<nanos>` refresh-id convention.
   *
+  * The `refresh_evidence` step ([[RefreshEvidence]]) is also recorded when
+  * only `spark.openivm.queryLog.enabled=true`. Such a collector records no
+  * other step and keeps only the details the evidence carries.
+  *
   * Dual-write semantics: when active, every emitted step is ALSO recorded in
   * the existing [[RefreshPerf]] Log4j stream so log-based debug workflows
   * remain untouched. The Log4j stream is retired in a follow-up PR.
@@ -35,6 +39,7 @@ final class RefreshProfile private (
     val viewName: String,
     private val mode: RefreshProfile.Mode,
     private val active: Boolean,
+    private val evidence: Boolean,
     private val rocksdbTelemetry: Option[OpenIvmRocksDBTelemetry.Session],
     private val spanStartEpochMs: Long,
     private val spanStartNanos: Long,
@@ -43,6 +48,7 @@ final class RefreshProfile private (
 
   private val stepOrder = new AtomicInteger(0)
   private val buffer    = scala.collection.mutable.ArrayBuffer.empty[RefreshProfileRow]
+  private val carried   = scala.collection.mutable.ArrayBuffer.empty[(String, String)]
   private val phaseTimeline =
     if (spark != null && spark.sparkContext.getConf.getBoolean(BoundedTelemetryQueue.EnabledKey, false))
       Some(
@@ -101,6 +107,11 @@ final class RefreshProfile private (
     * pay zero allocation per step.
     */
   def isActive: Boolean = active
+
+  /** True when this command records its refresh evidence, as with either
+    * the refresh profile or the query log enabled.
+    */
+  private[commands] def recordsEvidence: Boolean = evidence
 
   /** Time `body` and append a profile row tagged with `stepName` + `detail`.
     * Body is always executed even when the profile is inactive. The inactive
@@ -189,7 +200,7 @@ final class RefreshProfile private (
     * example while another application writes the profile, only logs a warning.
     */
   private[commands] def recordNow(stepName: String, detail: String): Unit =
-    if (active)
+    if (evidence)
       try
         RefreshProfileCatalog.record(
           spark,
@@ -211,9 +222,12 @@ final class RefreshProfile private (
     appendStepInternal(stepName, detail, durationMs, succeeded = true)
   }
 
-  /** The details of the steps named `stepName` this profile has buffered so far, in order. */
+  /** The details of the steps named `stepName` this profile has buffered so far, in order. Without
+    * profiling, only the steps the refresh evidence carries are kept.
+    */
   private[commands] def details(stepName: String): Seq[String] =
-    buffer.filter(_.stepName == stepName).map(_.detail).toSeq
+    if (active) buffer.filter(_.stepName == stepName).map(_.detail).toSeq
+    else carried.collect { case (name, detail) if name == stepName => detail }.toSeq
 
   private def appendStepInternal(
       stepName: String,
@@ -228,7 +242,10 @@ final class RefreshProfile private (
       durationMs * 1000000L
     )
     emitStepInsight(stepName, detail, durationMs, succeeded)
-    if (!active) return
+    if (!active) {
+      if (evidence && RefreshEvidence.CarriedSteps(stepName)) carried += stepName -> detail
+      return
+    }
     buffer += RefreshProfileRow(
       refreshId = refreshId,
       viewName = viewName,
@@ -436,9 +453,11 @@ object RefreshProfile {
   /** Construct a profile collector for `viewName` (fully-qualified db.table
     * form). When the gate is OFF the returned instance is a noop (no buffer
     * allocation, no measurement) — callers do not need to check the gate.
+    * With the query log enabled, it still records the refresh evidence.
     */
   def start(spark: SparkSession, viewName: String, mode: Mode): RefreshProfile = {
-    val active = FeatureGate.profileRefreshEnabled(spark)
+    val active   = FeatureGate.profileRefreshEnabled(spark)
+    val evidence = active || FeatureGate.queryLogEnabled(spark)
     val suffix = mode match {
       case Mode.Refresh => s"_${System.nanoTime()}"
       case Mode.Create  => s"_create_mv_${System.nanoTime()}"
@@ -487,6 +506,7 @@ object RefreshProfile {
       viewName,
       mode,
       active,
+      evidence,
       rocksdbTelemetry,
       System.currentTimeMillis(),
       System.nanoTime(),
@@ -505,6 +525,7 @@ object RefreshProfile {
       "",
       Mode.Refresh,
       active = false,
+      evidence = false,
       rocksdbTelemetry = None,
       0L,
       0L,

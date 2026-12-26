@@ -9420,7 +9420,7 @@ case class RefreshMaterializedViewCommand(
             AppendOnlyProjection.analyzeWithResolvedSources(spark, meta.querySql, inputs)
           }
         else None
-      if (profile.isActive)
+      if (profile.recordsEvidence)
         evidenceQuery = lockedDefinition.orElse(RefreshEvidence.analyzedQuery(spark, profile, meta))
       // Keep unlocked handles local to this refresh and separate from resolvedCdf.
       // The schema check resolves the name again. A proven append still
@@ -9429,8 +9429,10 @@ case class RefreshMaterializedViewCommand(
         spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.CdfUnionEnabledKey, true) &&
         AppendOnlyProjection.hasUnionAll(meta.querySql) && !SparkTimeTravelSql.hasSnapshotPin(meta.querySql)
       lazy val collectUnion = canBindCdf && !forcedFull && changeFeedSources.size > 1 && appendUnion
+      // Evidence the query log records without profiling leaves the planner's analysis as it was.
       lazy val scopeQuery =
         evidenceQuery
+          .filter(_ => profile.isActive)
           .orElse(lockedDefinition)
           .getOrElse(StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed)
       // The columns of a source the view reads: only their physical identity decides whether its change feed applies.
