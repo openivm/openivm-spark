@@ -131,6 +131,13 @@ object LakehouseRoots {
       SparkSessionAccess.contextConfOption(spark, key).exists(_.trim.nonEmpty)
     }
 
+  /** Binds the home for a read of `id`, as a command on it does, when the application names no state-sync location
+    * and `id` is in a lakehouse: an application whose first statement reads such a view restores the state its
+    * lakehouse publishes.
+    */
+  def bindForRead(spark: SparkSession, id: TableIdentifier, kind: String): Unit =
+    if (!stateSyncNamed(spark) && ofObject(spark, id).nonEmpty) bind(spark, id, kind)
+
   /** Where an application that names no state-sync location keeps its OpenIVM state, once its first view or streaming
     * table has decided it (see [[bind]]): synchronized with the lakehouse at `root`, or only on its driver after
     * `first`, a view or streaming table outside every lakehouse.
