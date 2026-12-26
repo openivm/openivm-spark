@@ -1171,10 +1171,11 @@ feed from its Delta log as well, exactly and including deletion vectors, under
 any policy. CREATE, and `ALTER ... SET REFRESH POLICY` from `FULL`, record it
 on the view, and EXPLAIN CREATE and refresh evidence list it in `log_inputs`
 with mode `log` and reason `cdf_unavailable`. Every later read of that table
-reads its log, even after its change feed is turned on, and so does the check a
-`CREATE IF NOT EXISTS` or `CREATE OR REPLACE` that restates the view makes for
-change rows it lost, also as an application's first statement on the view: a
-seed reloaded in place since is no reason to rebuild it. An interval that
+by that view reads its log, even after its change feed is turned on, and so does
+the check a `CREATE IF NOT EXISTS` or `CREATE OR REPLACE` that restates the view
+makes for change rows it lost, also as an application's first statement on the
+view: a seed reloaded in place since is no reason to rebuild it. Another view
+that reads the same table keeps its own change-feed contract. An interval that
 overwrites or replaces the whole table reads as the exact difference of the two
 snapshots. Such an input still needs a change feed when its columns include a
 `MAP`, whose rows Spark cannot compare as bags, and CREATE refuses it.

@@ -7,13 +7,13 @@ import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.functions.{col, lit}
 
 import java.sql.Timestamp
-import java.util.concurrent.ConcurrentHashMap
 import scala.jdk.CollectionConverters._
 
 /** Delta tables that a view reads from their logs in CDF mode because they have no change data feed. CREATE records
   * each one on its view, with mode `log` and reason `cdf_unavailable`. Every change-feed read of such a table then
-  * reads its log instead, so turning its feed on later never changes how it is read. The changes of a commit are the
-  * rows of the files it removed and added, deletion vectors included, less the rows it copied unchanged.
+  * reads its log instead, so turning its feed on later never changes how it is read. That holds for that view only:
+  * another view reading the same table keeps its own contract (see [[scoped]]). The changes of a commit are the rows of
+  * the files it removed and added, deletion vectors included, less the rows it copied unchanged.
   */
 object LogInputs {
   val Property = "_ivm_log_inputs_v1"
@@ -29,8 +29,10 @@ object LogInputs {
           "cursor or target rows were advanced."
       )
 
-  private val json  = new ObjectMapper()
-  private val paths = ConcurrentHashMap.newKeySet[String]()
+  private val json = new ObjectMapper()
+
+  // The log inputs of the view whose statement runs on this thread, keyed by their Delta tables (see [[scoped]]).
+  private val active = new ThreadLocal[Set[String]]
 
   private def key(log: DeltaLog): String = log.dataPath.toUri.normalize().toString.stripSuffix("/")
 
@@ -54,21 +56,34 @@ object LogInputs {
   def put(node: ObjectNode, properties: Map[String, String]): Unit =
     properties.get(Property).foreach(value => node.set[ObjectNode]("log_inputs", json.readTree(value)))
 
-  /** Marks the recorded log inputs of the view with `properties`, so that every change-feed read reads their logs. */
+  /** Runs `body`, one view's statement, reading no input from its log until [[remember]] or [[record]] names that
+    * view's own. A table that another view recorded, even one since dropped or one whose CREATE then failed, never
+    * changes how this view reads it.
+    */
+  def scoped[T](body: => T): T = {
+    val outer = active.get
+    active.set(Set.empty)
+    try body
+    finally if (outer == null) active.remove() else active.set(outer)
+  }
+
+  /** Marks the recorded log inputs of the view with `properties` as the inputs the running statement reads from their
+    * logs.
+    */
   def remember(spark: SparkSession, properties: Map[String, String]): Unit =
-    recorded(properties).foreach(source =>
-      DeltaTableVersion.deltaLogOption(spark, source).foreach(log => paths.add(key(log)))
-    )
+    active.set(recorded(properties).flatMap(source => DeltaTableVersion.deltaLogOption(spark, source)).map(key).toSet)
 
-  /** Whether `log` belongs to a recorded log input. */
-  def isLogInput(log: DeltaLog): Boolean = !paths.isEmpty && paths.contains(key(log))
+  /** Whether `log` belongs to a log input of the view whose statement runs on this thread. */
+  def isLogInput(log: DeltaLog): Boolean =
+    Option(active.get).exists(inputs => inputs.nonEmpty && inputs.contains(key(log)))
 
-  /** Forgets every marked log input, as a new application starts with none. */
-  private[openivm] def forgetForTesting(): Unit = paths.clear()
+  /** Forgets the running statement's log inputs, as a new application starts with none. */
+  private[openivm] def forgetForTesting(): Unit = active.remove()
 
-  /** The Delta log of `source` when it is a recorded log input. */
+  /** The Delta log of `source` when it is a log input of the view whose statement runs on this thread. */
   def logOf(spark: SparkSession, source: String): Option[DeltaLog] =
-    if (paths.isEmpty) None else DeltaTableVersion.deltaLogOption(spark, source).filter(isLogInput)
+    if (Option(active.get).forall(_.isEmpty)) None
+    else DeltaTableVersion.deltaLogOption(spark, source).filter(isLogInput)
 
   /** The sources among `sources` that a CDF-mode view reads from their logs: Delta tables of the session catalog that
     * no view or streaming table maintains, whose change data feed is off, and whose rows Spark can compare as bags.

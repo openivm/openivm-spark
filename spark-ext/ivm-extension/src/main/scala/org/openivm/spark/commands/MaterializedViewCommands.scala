@@ -4731,7 +4731,7 @@ case class CreateMaterializedViewCommand(
 ) extends LeafRunnableCommand {
 
   override def run(spark: SparkSession): Seq[Row] =
-    LakehouseRoots.command(spark)(StatementSnapshots.scanningLatest(statement(spark)))
+    LakehouseRoots.command(spark)(StatementSnapshots.scanningLatest(LogInputs.scoped(statement(spark))))
 
   private def statement(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Materialized view")
@@ -7709,7 +7709,7 @@ case class RefreshMaterializedViewCommand(
       if (resumeInputs || lossyResume || full || reconciled.nonEmpty || policyChange.nonEmpty) None
       else if (sourceVersionAdvance.nonEmpty) None
       else DeltaInputRefresh.resumable(spark, name)
-    try LakehouseRoots.command(spark)(StatementSnapshots(statement(spark)))
+    try LakehouseRoots.command(spark)(StatementSnapshots(LogInputs.scoped(statement(spark))))
     catch {
       case NonFatal(refused) if ResumeMaterializedViewInputsCommand.rebaselines(refused) && resumable.exists(_()) =>
         copy(reconciled = Some(DeltaInputRefresh.Resumed), resumeInputs = true).run(spark)
