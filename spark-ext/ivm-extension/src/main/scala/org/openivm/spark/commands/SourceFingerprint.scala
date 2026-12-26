@@ -3,8 +3,17 @@ package org.openivm.spark.commands
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.types.StructType
-import org.openivm.spark.common.{ChangeWatermark, DeltaHistoryCompat, DeltaTableVersion, MvCatalog, MvMetadata}
+import org.openivm.spark.common.{
+  ChangeWatermark,
+  DeltaHistoryCompat,
+  DeltaTableVersion,
+  MvCatalog,
+  MvMetadata,
+  MvProjectionSource,
+  StatementSnapshots
+}
 
+import scala.util.Try
 import scala.util.control.NonFatal
 
 /** Whether a materialized view's sources still have the columns it read when its fingerprint was recorded (#297). */
@@ -48,6 +57,46 @@ private[commands] object SourceFingerprint {
               schemas.get(source).exists(schema => columns.forall(c => schema.fieldNames.exists(_.equalsIgnoreCase(c))))
             })
         case _ => false
+      }
+    } catch { case NonFatal(_) => false }
+
+  /** [[retyped]], when each source `meta`'s view reads is still the one it subscribed to, which an automatic rebuild
+    * then reads. Its query binds to the sources CREATE recorded, with no session-local view in the way. A Delta table
+    * is the whole table its name resolves to and, where CREATE recorded one, that physical table. An upstream
+    * materialized view keeps the backing table the view recorded, and its public relation is the projection CREATE
+    * generates over it. A decoy, a recreated source or a view of the same name proves nothing, so the refresh refuses
+    * or completes as it would without the rebuild. An explicit REFRESH ... FULL does not ask.
+    */
+  def retypedCommitted(spark: SparkSession, meta: MvMetadata): Boolean =
+    retyped(spark, meta) && committed(spark, meta)
+
+  private def committed(spark: SparkSession, meta: MvMetadata): Boolean =
+    try {
+      def key(name: String) = MvCommandHelper.qualifiedSourceKey(spark, name)
+      val read              = MvCommandHelper.collectSourceSchemas(spark.sql(meta.querySql).queryExecution.analyzed)._1
+      val upstreams         = MvCommandHelper.readMvDependencyMap(meta.properties).toOption
+      upstreams.nonEmpty && read.map(key).toSet == meta.sourceTables.map(key).toSet && meta.sourceTables.forall {
+        source =>
+          val rows = spark.table(source)
+          val plan = rows.queryExecution.analyzed
+          val view = MvProjectionSource.projection(plan)
+          val log  = DeltaTableVersion.registeredDeltaLogOption(view.fold(plan)(_.child))
+          val live = log.map(l => (MvCommandHelper.normalizeDeltaPath(l.dataPath), l.update().metadata.id))
+          upstreams.get.find(dep => key(dep.key) == key(source)) match {
+            case Some(dep) =>
+              live.contains((dep.deltaLogDataPath, dep.deltaTableMetadataId)) &&
+              MvCatalog.lookupStored(spark, spark.sessionState.sqlParser.parseTableIdentifier(dep.key)).exists {
+                upstream =>
+                  MvCommandHelper.mvBackingIdentity(spark, upstream) == live &&
+                  (if (upstream.usesBackingDataTable)
+                     view.exists(PublicProjectionLayout.verdict(spark, _, upstream) == PublicProjectionLayout.Generated)
+                   else view.isEmpty)
+              }
+            case None =>
+              view.isEmpty && log.exists { l =>
+                Try(CdfCreateSnapshots.verifyProjectionFeed(source, rows, StatementSnapshots.latest(l), None)).isSuccess
+              } && CdfCreateSnapshots.replacedSources(spark, meta.properties, Seq(source)).isEmpty
+          }
       }
     } catch { case NonFatal(_) => false }
 

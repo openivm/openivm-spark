@@ -8588,11 +8588,13 @@ case class RefreshMaterializedViewCommand(
       // A column the view reads changed type while every column it read is still there. AUTO and INCREMENTAL rebuild
       // the view once from its sources' current columns, as REFRESH ... FULL does (#476), with reason
       // source_schema_changed, rather than refuse it below. INCREMENTAL STRICT refuses it and names REFRESH ... FULL,
-      // which a CREATE IF NOT EXISTS that restates the view then runs.
+      // which a CREATE IF NOT EXISTS that restates the view then runs. Neither rebuilds from a source that is not the
+      // one the view subscribed to: the refresh then refuses or completes as it would otherwise.
       val retypedRead =
         !full && policyChange.isEmpty && sourceVersionAdvance.isEmpty &&
           (loadedMeta.refreshPolicy == RefreshPolicy.Auto || loadedMeta.refreshPolicy == RefreshPolicy.Incremental) &&
-          !loadedMeta.properties.contains(DeltaSourcePolicy.Property) && SourceFingerprint.retyped(spark, loadedMeta)
+          !loadedMeta.properties.contains(DeltaSourcePolicy.Property) &&
+          SourceFingerprint.retypedCommitted(spark, loadedMeta)
       val rebuild = full || retypedRead
       val advanced = {
         val recovered = recoverInterruptedSourceVersionAdvance(spark, loadedMeta)

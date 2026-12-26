@@ -99,6 +99,15 @@ A view with a Delta subscription is never restated this way, and a statement
 with another definition keeps the view as it is. `AUTO` and `INCREMENTAL` run
 the same rebuild in the `REFRESH` itself, with the same reason.
 
+Neither rebuilds a `source_schema_changed` view from a stand-in. Each source
+must still be the one the view subscribed to: a Delta table its name resolves
+to whole, and the table `CREATE` recorded; an upstream view with the backing
+table the view recorded, read through the projection `CREATE` generates. With
+a decoy, a recreated source or a view of the same name in the way, the
+statement does what it does without the rebuild: the refresh refuses, for
+example with `Cannot verify the committed CDF source`, or completes as usual.
+An explicit `REFRESH ... FULL` is not held to this.
+
 The initial load still materializes the view. `ALTER ... SET REFRESH POLICY`
 changes the policy on the existing registration; it is not a one-time override
 for the next refresh. `REFRESH MATERIALIZED VIEW <name> FULL` is one: it
