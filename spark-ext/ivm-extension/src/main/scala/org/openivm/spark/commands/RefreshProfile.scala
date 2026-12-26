@@ -10,6 +10,7 @@ import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
 
 import java.sql.Timestamp
 import java.util.concurrent.atomic.AtomicInteger
+import scala.util.control.NonFatal
 
 /** Per-refresh / per-create lifecycle profile collector.
   *
@@ -184,24 +185,27 @@ final class RefreshProfile private (
     * outside the lock body).
     */
   /** Persist one step row now, ahead of the buffered rows, so state the command publishes before
-    * its profile is flushed already contains it.
+    * its profile is flushed already contains it. Like the buffered rows, a write that fails, for
+    * example while another application writes the profile, only logs a warning.
     */
   private[commands] def recordNow(stepName: String, detail: String): Unit =
     if (active)
-      RefreshProfileCatalog.record(
-        spark,
-        Seq(
-          RefreshProfileRow(
-            refreshId,
-            viewName,
-            new Timestamp(System.currentTimeMillis()),
-            stepOrder.getAndIncrement(),
-            stepName,
-            0L,
-            detail
+      try
+        RefreshProfileCatalog.record(
+          spark,
+          Seq(
+            RefreshProfileRow(
+              refreshId,
+              viewName,
+              new Timestamp(System.currentTimeMillis()),
+              stepOrder.getAndIncrement(),
+              stepName,
+              0L,
+              detail
+            )
           )
         )
-      )
+      catch { case NonFatal(error) => RefreshPerfBridge.logProfileFailure(refreshId, viewName, error) }
 
   def appendStep(stepName: String, detail: String, durationMs: Long): Unit = {
     appendStepInternal(stepName, detail, durationMs, succeeded = true)
@@ -461,7 +465,9 @@ object RefreshProfile {
         terminal = Some(false)
       )
     }
-    if (active) RefreshProfileCatalog.ensureTables(spark)
+    if (active)
+      try RefreshProfileCatalog.ensureTables(spark)
+      catch { case NonFatal(error) => RefreshPerfBridge.logProfileFailure(refreshId, viewName, error) }
     val rocksdbTelemetry = if (active) Some(OpenIvmRocksDBTelemetry.start()) else None
     val executionSpan = OpenIvmExecutionSpan.start(
       spark,

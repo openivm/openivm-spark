@@ -263,6 +263,221 @@ object OpenIvmRocksDB {
       }
     }
 
+  /** Point reads and prefix scans of one store, materialized before they return. A family the store does not
+    * have reads as empty.
+    */
+  private[common] trait StateReader {
+    def get(columnFamily: String, key: Array[Byte]): Option[Array[Byte]]
+    def multiGet(columnFamily: String, keys: Seq[Array[Byte]]): Seq[Option[Array[Byte]]]
+    def scan(columnFamily: String, prefix: Array[Byte]): Vector[(Array[Byte], Array[Byte])]
+  }
+
+  /** The outcome of reading a store's committed state without its lock. */
+  private[rocksdb] sealed trait CommittedRead[+A]
+
+  private[rocksdb] object CommittedRead {
+    final case class Read[A](value: A) extends CommittedRead[A]
+
+    /** No store exists at the path. */
+    case object Absent extends CommittedRead[Nothing]
+
+    /** Transactions without a published manifest that changed a family the reader needs. */
+    final case class InFlight(transactions: Set[String]) extends CommittedRead[Nothing]
+  }
+
+  private[rocksdb] val DefaultLockWaitMs = 2000L
+  // A snapshot opens table files on demand, so a store with large view state stays cheap to read.
+  private val SnapshotMaxOpenFiles = 64
+  private val TouchedFamilyTag     = RocksDBCodec.utf8("openivm-touched-family")
+  private val LegacyCommittedTag   = RocksDBCodec.utf8("committed")
+
+  private def txnPrefix(txnId: String): Array[Byte] =
+    RocksDBCodec.compositeKey(Seq(RocksDBCodec.utf8(txnId)))
+
+  private def txnPrefixEnd(txnId: String): Array[Byte] =
+    txnPrefix(txnId) ++ Array(0xff.toByte)
+
+  // Every key of a transaction continues its id with the part separator 0x00 0x00, so this sorts after all of them.
+  private def nextTransaction(txnId: String): Array[Byte] =
+    txnPrefix(txnId) ++ Array(0.toByte, 1.toByte)
+
+  /** Written with a transaction's first change to `family`, and deleted with its undo rows. */
+  private def touchedFamilyKey(txnId: String, family: String): Array[Byte] =
+    RocksDBCodec.compositeKey(Seq(RocksDBCodec.utf8(txnId), TouchedFamilyTag, RocksDBCodec.utf8(family)))
+
+  private def touchedFamilyPrefix(txnId: String): Array[Byte] =
+    RocksDBCodec.compositeKey(Seq(RocksDBCodec.utf8(txnId), TouchedFamilyTag, Array.emptyByteArray))
+
+  private def prefixed(bytes: Array[Byte], prefix: Array[Byte]): Boolean =
+    bytes.length >= prefix.length && java.util.Arrays.equals(bytes.take(prefix.length), prefix)
+
+  /** Transactions a complete manifest in `manifests` records as committed. */
+  private def committedTransactions(manifests: Path): Set[String] =
+    if (!Files.isDirectory(manifests)) Set.empty
+    else {
+      val stream = Files.newDirectoryStream(manifests, s"$ManifestPrefix*")
+      try
+        stream
+          .iterator()
+          .asScala
+          .flatMap { file =>
+            parseManifestVersion(file.getFileName.toString).flatMap { version =>
+              // Retention may delete an old manifest after the listing; its transaction was cleaned up long before.
+              val bytes =
+                try Some(Files.readAllBytes(file))
+                catch { case _: java.nio.file.NoSuchFileException => None }
+              bytes.flatMap(parseManifest(version, _)).flatten
+            }
+          }
+          .toSet
+      finally stream.close()
+    }
+
+  private def touchedFamilies(db: RocksDB, internal: ColumnFamilyHandle, txnId: String): Set[String] = {
+    val prefix = touchedFamilyPrefix(txnId)
+    val it     = db.newIterator(internal)
+    try {
+      val families = Set.newBuilder[String]
+      it.seek(prefix)
+      while (it.isValid && prefixed(it.key(), prefix)) {
+        RocksDBCodec
+          .splitComposite(it.key(), maxParts = 3)
+          .lift(2)
+          .foreach(name => families += RocksDBCodec.fromUtf8(name))
+        it.next()
+      }
+      it.status()
+      families.result()
+    } finally it.close()
+  }
+
+  /** Transactions in `internal` that no manifest in `committed` publishes and that may have changed `families`. */
+  private def uncommitted(
+      db: RocksDB,
+      internal: ColumnFamilyHandle,
+      committed: Set[String],
+      families: Set[String]
+  ): Set[String] = {
+    val found = Set.newBuilder[String]
+    val it    = db.newIterator(internal)
+    try {
+      it.seekToFirst()
+      while (it.isValid) {
+        val key = it.key()
+        if (java.util.Arrays.equals(key, NativeHead)) it.next()
+        else {
+          val txnId = RocksDBCodec.fromUtf8(RocksDBCodec.splitComposite(key, maxParts = 2).head)
+          val legacyCommitted =
+            db.get(internal, RocksDBCodec.compositeKey(Seq(RocksDBCodec.utf8(txnId), LegacyCommittedTag))) != null
+          if (!committed.contains(txnId) && !legacyCommitted) {
+            val touched = touchedFamilies(db, internal, txnId)
+            // An earlier release recorded no families, so any family may hold that transaction's writes.
+            if (touched.isEmpty || touched.exists(families.contains)) found += txnId
+          }
+          it.seek(nextTransaction(txnId))
+        }
+      }
+      it.status()
+    } finally it.close()
+    found.result()
+  }
+
+  private final class SnapshotReader(db: RocksDB, families: Map[String, ColumnFamilyHandle]) extends StateReader {
+    override def get(columnFamily: String, key: Array[Byte]): Option[Array[Byte]] =
+      families.get(columnFamily).flatMap(handle => Option(db.get(handle, key)))
+
+    override def multiGet(columnFamily: String, keys: Seq[Array[Byte]]): Seq[Option[Array[Byte]]] =
+      families.get(columnFamily) match {
+        case Some(handle) if keys.nonEmpty =>
+          db.multiGetAsList(java.util.Collections.nCopies(keys.size, handle), keys.map(_.clone()).asJava)
+            .asScala
+            .map(Option(_))
+            .toVector
+        case _ => keys.map(_ => Option.empty[Array[Byte]]).toVector
+      }
+
+    override def scan(columnFamily: String, prefix: Array[Byte]): Vector[(Array[Byte], Array[Byte])] =
+      families.get(columnFamily).fold(Vector.empty[(Array[Byte], Array[Byte])]) { handle =>
+        val it = db.newIterator(handle)
+        try {
+          val rows = Vector.newBuilder[(Array[Byte], Array[Byte])]
+          it.seek(prefix)
+          while (it.isValid && prefixed(it.key(), prefix)) {
+            rows += it.key() -> it.value()
+            it.next()
+          }
+          it.status()
+          rows.result()
+        } finally it.close()
+      }
+  }
+
+  /** The committed state of the store at `path`, read through a RocksDB read-only instance. That instance takes
+    * no lock, writes no file and is closed before this returns, so the owner of the store, in this or another
+    * process, is never blocked. A transaction commits when its manifest is published, so the manifests are read
+    * before the snapshot opens: one that commits in between counts as in flight. A snapshot in which such a
+    * transaction changed one of `families` is not read.
+    */
+  private[rocksdb] def readCommitted[A](path: String, families: Set[String])(
+      body: StateReader => A
+  ): CommittedRead[A] = {
+    val dir             = Paths.get(path)
+    def absent: Boolean = !Files.isRegularFile(dir.resolve("CURRENT"))
+    if (absent) return CommittedRead.Absent
+    val committed     = committedTransactions(dir.resolve("openivm-manifests"))
+    val listOptions   = new Options()
+    val options       = new DBOptions().setMaxOpenFiles(SnapshotMaxOpenFiles)
+    val familyOptions = new ColumnFamilyOptions()
+    val handles       = new java.util.ArrayList[ColumnFamilyHandle]()
+    var db: RocksDB   = null
+    try {
+      val existing = RocksDB.listColumnFamilies(listOptions, path).asScala.map(RocksDBCodec.fromUtf8).toSet
+      // RocksJava drops this listing's status: while the owner replaces or deletes the MANIFEST that CURRENT names, it
+      // lists no family instead of failing. Every store has the default family, so a listing without it is that race,
+      // which a later read outlasts, as it does the RocksDBException the open fails with on older RocksJava.
+      if (!existing.contains(DefaultColumnFamilyName))
+        throw new RocksDBException(s"RocksDB listed no column family of $path, whose MANIFEST is missing or replaced")
+      val opened =
+        (DefaultColumnFamilyName +: InternalTxnColumnFamilyName +: families.toSeq.sorted).distinct
+          .filter(existing.contains)
+      db = RocksDB.openReadOnly(
+        options,
+        path,
+        opened.map(name => new ColumnFamilyDescriptor(RocksDBCodec.utf8(name), familyOptions)).asJava,
+        handles
+      )
+      val byName = opened.zip(handles.asScala).toMap
+      val inFlight =
+        byName.get(InternalTxnColumnFamilyName).fold(Set.empty[String])(uncommitted(db, _, committed, families))
+      if (inFlight.nonEmpty) CommittedRead.InFlight(inFlight)
+      else CommittedRead.Read(body(new SnapshotReader(db, byName)))
+    } catch {
+      case _: RocksDBException if absent => CommittedRead.Absent
+    } finally {
+      handles.asScala.foreach(closeQuietly)
+      closeQuietly(db)
+      familyOptions.close()
+      options.close()
+      listOptions.close()
+    }
+  }
+
+  /** Changes whenever the store at `path` commits or is replaced by a new store: its RocksDB identity and its newest
+    * transaction manifest. None when that cannot be read.
+    */
+  private[rocksdb] def commitToken(path: String): Option[String] =
+    try {
+      val dir      = Paths.get(path)
+      val identity = dir.resolve("IDENTITY")
+      if (!Files.isRegularFile(identity)) None
+      else {
+        val id        = new String(Files.readAllBytes(identity), java.nio.charset.StandardCharsets.UTF_8).trim
+        val manifests = dir.resolve("openivm-manifests")
+        val newest    = if (Files.isDirectory(manifests)) versionsIn(manifests).lastOption.getOrElse(0L) else 0L
+        if (id.isEmpty) None else Some(s"$id/$newest")
+      }
+    } catch { case _: IOException | _: java.nio.file.DirectoryIteratorException => None }
+
   /** The fsync boundary of the external commit manifest, which is the durable commit decision. Tests replace it to
     * model which manifest writes survive a power loss.
     */
@@ -306,9 +521,20 @@ object OpenIvmRocksDB {
   }
 }
 
-final class OpenIvmRocksDB(dbPath: String, val conf: OpenIvmRocksDBConf, columnFamilies: Seq[String]) {
+/** One RocksDB state store.
+  *
+  * @param lockWait how long an open waits for another process to release the store's RocksDB lock before it
+  *                 fails with [[OpenIvmStateLockedException]]; bounded by the configured lock timeout
+  */
+final class OpenIvmRocksDB(
+    dbPath: String,
+    val conf: OpenIvmRocksDBConf,
+    columnFamilies: Seq[String],
+    lockWait: Long = OpenIvmRocksDB.DefaultLockWaitMs
+) {
   import OpenIvmRocksDB._
 
+  private val lockWaitMs = math.max(0L, math.min(lockWait, conf.lockTimeoutMs))
   private val writeMutex = new ReentrantLock()
   private final class BatchStats {
     var activeKeys: Long                                    = 0L
@@ -322,6 +548,8 @@ final class OpenIvmRocksDB(dbPath: String, val conf: OpenIvmRocksDBConf, columnF
       else s"${Thread.currentThread().getId}-${System.nanoTime()}"
     var undoSeq: Long   = 0L
     var manifestWritten = false
+    // Families this transaction changed so far, each announced by a marker in its internal family.
+    val touchedFamilies: mutable.HashSet[String] = mutable.HashSet.empty[String]
 
     def add(bytes: Long): Unit = {
       activeKeys += 1L
@@ -660,12 +888,6 @@ final class OpenIvmRocksDB(dbPath: String, val conf: OpenIvmRocksDBConf, columnF
     }
   }
 
-  private def txnPrefix(txnId: String): Array[Byte] =
-    RocksDBCodec.compositeKey(Seq(RocksDBCodec.utf8(txnId)))
-
-  private def txnPrefixEnd(txnId: String): Array[Byte] =
-    txnPrefix(txnId) ++ Array(0xff.toByte)
-
   private def undoKey(txnId: String, sequence: Long, columnFamily: String, key: Array[Byte]): Array[Byte] =
     RocksDBCodec.compositeKey(
       Seq(
@@ -678,6 +900,14 @@ final class OpenIvmRocksDB(dbPath: String, val conf: OpenIvmRocksDBConf, columnF
 
   private def recordUndo(batch: WriteBatch, stats: BatchStats, columnFamily: String, key: Array[Byte]): Unit = {
     if (columnFamily == InternalTxnColumnFamilyName) return
+    if (stats.touchedFamilies.add(columnFamily)) {
+      // Lands in the same physical batch as the first change to the family, so a reader that does not take the
+      // lock can tell which families an unpublished transaction may already have changed.
+      val marker = touchedFamilyKey(stats.txnId, columnFamily)
+      stats.touch(InternalTxnColumnFamilyName)
+      stats.addPhysical(marker.length.toLong)
+      batch.put(cf(InternalTxnColumnFamilyName), marker, Array.emptyByteArray)
+    }
     val localDb = ensureLoaded()
     val old     = Option(localDb.get(cf(columnFamily), key))
     val value = old match {
@@ -997,10 +1227,7 @@ final class OpenIvmRocksDB(dbPath: String, val conf: OpenIvmRocksDBConf, columnF
         }
         if (measureWait) recordWaitNanos(System.nanoTime() - waitStarted)
         if (acquired == null) {
-          throw new RuntimeException(
-            s"OpenIVM RocksDB external lock acquisition timed out after ${conf.lockTimeoutMs}ms on $externalLockPath",
-            lastError
-          )
+          throw OpenIvmStateLockedException.externalLockTimeout(normalizedDbPath, conf.lockTimeoutMs, lastError)
         }
         externalLockOwner = current
         externalLockDepth = 1
@@ -1015,6 +1242,31 @@ final class OpenIvmRocksDB(dbPath: String, val conf: OpenIvmRocksDBConf, columnF
         closeQuietly(ch)
       }
     }
+  }
+
+  /** Opens the store, waiting up to `lockWaitMs` while another process holds its RocksDB lock, as a short read-write
+    * open by another application does. A store still held after that fails with [[OpenIvmStateLockedException]].
+    */
+  private def openNative(
+      options: DBOptions,
+      descriptors: Seq[ColumnFamilyDescriptor],
+      handles: java.util.ArrayList[ColumnFamilyHandle]
+  ): RocksDB = {
+    val deadline        = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(lockWaitMs)
+    var pause           = 10L
+    var opened: RocksDB = null
+    while (opened == null) {
+      try opened = RocksDB.open(options, normalizedDbPath, descriptors.asJava, handles)
+      catch {
+        case error: RocksDBException if OpenIvmStateLockedException.isLockConflict(error) =>
+          handles.clear()
+          if (System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(pause) - deadline > 0L)
+            throw OpenIvmStateLockedException.held(normalizedDbPath, error)
+          Thread.sleep(pause)
+          pause = math.min(pause * 2L, 200L)
+      }
+    }
+    opened
   }
 
   private def openInternal(): Unit = {
@@ -1032,7 +1284,7 @@ final class OpenIvmRocksDB(dbPath: String, val conf: OpenIvmRocksDBConf, columnF
       .setAtomicFlush(true)
     var openedDb: RocksDB = null
     try {
-      openedDb = RocksDB.open(options, normalizedDbPath, descriptors.asJava, handles)
+      openedDb = openNative(options, descriptors, handles)
       dbHandle = openedDb
       columnFamilyHandles = allColumnFamilies.zip(handles.asScala).toMap
       dirtySinceFlush = false
@@ -1289,6 +1541,27 @@ final class OpenIvmRocksDB(dbPath: String, val conf: OpenIvmRocksDBConf, columnF
     * RocksDB shard in multi-process mode.
     */
   def withSession[A](body: => A): A = withNativeHandle("session")(body)
+
+  /** This store as a [[OpenIvmRocksDB.StateReader]]. Read inside [[withSession]] for one consistent view. */
+  private[common] lazy val reader: StateReader = new StateReader {
+    private def has(columnFamily: String): Boolean =
+      withNativeHandle("has_family")(columnFamilyHandles.contains(columnFamily))
+
+    override def get(columnFamily: String, key: Array[Byte]): Option[Array[Byte]] =
+      if (has(columnFamily)) OpenIvmRocksDB.this.get(columnFamily, key) else None
+
+    override def multiGet(columnFamily: String, keys: Seq[Array[Byte]]): Seq[Option[Array[Byte]]] =
+      if (has(columnFamily)) OpenIvmRocksDB.this.multiGet(columnFamily, keys)
+      else keys.map(_ => Option.empty[Array[Byte]])
+
+    override def scan(columnFamily: String, prefix: Array[Byte]): Vector[(Array[Byte], Array[Byte])] =
+      if (!has(columnFamily)) Vector.empty
+      else {
+        val rows = Vector.newBuilder[(Array[Byte], Array[Byte])]
+        foreachPrefix(columnFamily, prefix)((key, value) => rows += key -> value)
+        rows.result()
+      }
+  }
 
   private def sealLegacyCommit(lineage: => Option[Seq[String]]): Unit =
     if (versionValue > 0L && !hasRows(dbHandle, cf(InternalTxnColumnFamilyName)))
