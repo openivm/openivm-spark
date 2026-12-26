@@ -14,6 +14,8 @@
  *
  *   ALTER MATERIALIZED VIEW <multipart_identifier> SET REFRESH POLICY <policy>
  *
+ *   ALTER MATERIALIZED VIEW <multipart_identifier> RESUME INPUTS FROM CURRENT SNAPSHOT
+ *
  *   DROP MATERIALIZED VIEW [IF EXISTS] <multipart_identifier>
  *
  *   VERIFY MATERIALIZED VIEW <multipart_identifier> [AT REFRESH '<refresh-id>']
@@ -81,6 +83,7 @@ ivmStatement
       | refreshMaterializedView
       | setMaterializedViewRefreshPolicy
       | advanceMaterializedViewSourceVersions
+      | resumeMaterializedViewInputs
       | dropMaterializedView
       | verifyMaterializedView
       | showOpenivmRefreshEligibility
@@ -145,6 +148,10 @@ advanceMaterializedViewSourceVersions
 
 sourceVersionEntry
     : multipartIdentifier EQ INTEGER_VALUE
+    ;
+
+resumeMaterializedViewInputs
+    : ALTER MATERIALIZED VIEW multipartIdentifier RESUME INPUTS FROM CURRENT SNAPSHOT
     ;
 
 dropMaterializedView
@@ -262,6 +269,7 @@ nonReserved
     | INSIGHTS | BEGIN | REQUEST | RUN | NODE | AFTER | LIMIT | END | STATUS | SUCCEEDED | FAILED | RELEASE
     | MATERIALIZATION | TARGET | ERROR_CLASS | ERROR_CODE | ANNOTATE | HASH | OLD | NEW | POLICY | DECISION | REASON
     | ELIGIBILITY | ID | SET | AUTO | FULL | INCREMENTAL | STRICT | OR | REPLACE | VERIFY | AT
+    | RESUME | INPUTS | FROM | CURRENT | SNAPSHOT
     ;
 
 CREATE        : [Cc][Rr][Ee][Aa][Tt][Ee];
@@ -333,6 +341,11 @@ NEW           : [Nn][Ee][Ww];
 POLICY        : [Pp][Oo][Ll][Ii][Cc][Yy];
 DECISION      : [Dd][Ee][Cc][Ii][Ss][Ii][Oo][Nn];
 REASON        : [Rr][Ee][Aa][Ss][Oo][Nn];
+RESUME        : [Rr][Ee][Ss][Uu][Mm][Ee];
+INPUTS        : [Ii][Nn][Pp][Uu][Tt][Ss];
+FROM          : [Ff][Rr][Oo][Mm];
+CURRENT       : [Cc][Uu][Rr][Rr][Ee][Nn][Tt];
+SNAPSHOT      : [Ss][Nn][Aa][Pp][Ss][Hh][Oo][Tt];
 
 EQ            : '=' | '==';
 SEMICOLON     : ';';

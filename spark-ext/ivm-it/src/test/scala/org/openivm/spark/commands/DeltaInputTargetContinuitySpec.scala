@@ -274,15 +274,12 @@ class DeltaInputTargetContinuitySpec extends IvmParitySpecBase("delta-input-targ
     view.rebuildsThenStaysIncremental(2)
   }
 
-  it("refuses to rebuild a skipping subscription after a RESTORE of its own table and names DROP and CREATE") {
+  it("rebuilds a skipping subscription exactly after a RESTORE of its own table") {
     val view = new Lookup("skipping", skip = true)
     view.restorePrevious()
     view.change(1)
-    val before = view.progress()
-    val error  = intercept[IllegalStateException](view.refresh())
-    error.getMessage should include("state_lag")
-    error.getMessage should include("skipChangeCommits=true")
-    error.getMessage should include("DROP MATERIALIZED VIEW")
-    view.progress() shouldBe before
+    // The skipping input re-cuts at its snapshot with every commit it skipped, so the rebuild keeps what it accepted.
+    view.refresh() shouldBe rebuilt
+    view.correct()
   }
 }

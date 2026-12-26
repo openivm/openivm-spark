@@ -24,6 +24,7 @@ import java.net.URI
 import java.sql.Timestamp
 import java.util.Locale
 import scala.collection.mutable
+import scala.util.Try
 
 /** A relation-local replay of an immutable (start, end] Delta interval. No watermark or session state is modified. */
 object DeltaSourceChanges {
@@ -189,6 +190,35 @@ object DeltaSourceChanges {
       def scan(files: Vector[AddFile]): DataFrame =
         log.createDataFrame(snapshot, files.toList, isStreaming = false).select(dataColumns(snapshot): _*)
       skippedChanges.map(change => scan(change.removed) -> scan(change.added))
+    }
+
+    /** This plan without the skipped commits whose files are gone, as VACUUM leaves those of a commit no reader read
+      * in time, and their versions. A reader that resumes past such a commit accepts its change, since nothing can tell
+      * which rows it removed.
+      */
+    private[spark] def readableSkipped: (Plan, Vector[Long]) = {
+      val checks         = new FileChecks(log, cdf = false)
+      val (kept, unread) = skippedChanges.partition(change => Try(checks.verify(change)).isSuccess)
+      val plan = new Plan(
+        log,
+        snapshot,
+        end,
+        cdf,
+        changes,
+        beforeImageVersion,
+        firstRetirement,
+        accepted,
+        skipped,
+        maintenance,
+        overwrites,
+        readColumns,
+        baseMetadata,
+        metadataChanges,
+        skippedCommits,
+        firstSkipped,
+        kept
+      )
+      plan -> unread.map(_.version)
     }
 
     /** The caller supplies the last overwrite snapshot. Replay only the accepted commits following that snapshot. */
@@ -357,7 +387,9 @@ object DeltaSourceChanges {
   }
 
   /** Plans the interval for a reader of the columns in `readColumns`, or of every column when it is `None`. A
-    * metadata change of another column, or of a comment, leaves that reader's rows unchanged.
+    * metadata change of another column, or of a comment, leaves that reader's rows unchanged. Without `verify` it does
+    * not check that the files the interval's accepted commits and resets wrote still exist, for a reader that reads
+    * the end snapshot instead of them.
     */
   /** The change rows Delta's change-feed reader gives `version` of the table `tableId` at `log`, read from the commit's
     * files whose paths `admit` keeps (see [[Plan.changeFeed]]).
@@ -379,7 +411,8 @@ object DeltaSourceChanges {
       mode: String,
       skip: Boolean,
       managed: Boolean,
-      readColumns: Option[Set[String]] = None
+      readColumns: Option[Set[String]] = None,
+      verify: Boolean = true
   ): Plan = {
     require(
       start >= -1L && end >= 0L && end >= start && end - start >= 0 && end - start <= Int.MaxValue,
@@ -520,7 +553,7 @@ object DeltaSourceChanges {
         overwrites += Overwrite(version, operation, previousFiles, removed.size.toLong, added.size.toLong, replacement)
         changes.clear()
         skippedChanges.clear()
-        if (deferChecks) resetFiles = added else added.foreach(checks.data)
+        if (deferChecks) resetFiles = added else if (verify) added.foreach(checks.data)
       }
       if (replacements(version)) reset(info.fold("")(operationName), before, replacement = true)
       // A rewrite that changes no rows is maintenance under any operation name, as Fabric's V-Order rewrites are.
@@ -554,7 +587,7 @@ object DeltaSourceChanges {
                   .orElse(Option(commit.timestamp))
                   .getOrElse(new Timestamp(log.getSnapshotAt(version).timestamp))
                 val change = Change(version, timestamp, added, removed, cdc, append)
-                if (!deferChecks) checks.verify(change)
+                if (verify && !deferChecks) checks.verify(change)
                 accepted += version
                 changes += change
               }
@@ -565,7 +598,7 @@ object DeltaSourceChanges {
     // A skipping input replays only the last proven replacement and its accepted tail.
     // Keep the full interval above for coverage, classification and evidence.
     val replay = changes.result()
-    if (deferChecks) {
+    if (verify && deferChecks) {
       resetFiles.foreach(checks.data)
       replay.foreach(checks.verify)
     }

@@ -90,8 +90,9 @@ Read top-to-bottom; each module depends only on the one above it
   rule), and an `IvmStrategy` (planner). All behaviour is gated by
   `spark.openivm.enabled` (`FeatureGate.EnabledKey`, default `false`).
 - **Parser**: `IvmSqlBase.g4` declares `CREATE / REFRESH / DROP MATERIALIZED
-VIEW` plus exact-map `ALTER MATERIALIZED VIEW ... ADVANCE SOURCE VERSIONS` and
-  per-view `ALTER MATERIALIZED VIEW ... SET REFRESH POLICY`.
+VIEW` plus exact-map `ALTER MATERIALIZED VIEW ... ADVANCE SOURCE VERSIONS`,
+  per-view `ALTER MATERIALIZED VIEW ... SET REFRESH POLICY` and
+  `ALTER MATERIALIZED VIEW ... RESUME INPUTS FROM CURRENT SNAPSHOT`.
   Everything else (including the MV body, captured as raw
   text `.+?`) is re-parsed via Spark's own `ParserInterface`. No `REFRESH
 EVERY`, no generic ALTER surface, no double-quoted identifiers.
