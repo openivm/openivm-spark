@@ -1862,6 +1862,25 @@ of the program reads, and applies only those changes in membership
 and deleting both removes it once. This holds for a `DISTINCT` that reads one
 table or view row by row, through filters and projections.
 
+An aggregate over the groups of another, such as
+`SELECT COUNT(*) FROM (SELECT g, SUM(i) AS u FROM t GROUP BY g) s` or the same
+over a CTE, changes by those groups' rows: a refresh reads each group a change
+touches at the refresh's current state of its source, and applies its
+aggregates before the change as removed and after it as added
+(`GroupedInputAggregateSpec`). A row inserted into a group that exists leaves the
+count of groups as it was
+([#495](https://github.com/openivm/openivm-spark/issues/495)). This holds for an
+inner aggregate that reads one table or view row by row, through filters and
+projections, and whose groups the query keeps. Otherwise, as through a `HAVING`
+or a filter on the inner groups, over another aggregate or over a union, a
+refresh recomputes the view after a change with reason `nested_group_change`,
+and CREATE, `ALTER ... SET REFRESH POLICY` and `EXPLAIN` refuse it under
+`INCREMENTAL STRICT`. Aggregate the inner groups in a materialized view of its
+own and aggregate that view instead. A view that plans as `GROUP_RECOMPUTE`,
+such as one that groups the inner groups again by a key, joins them to another
+table or aggregates the groups of a join, already recomputes the groups a change
+reaches and keeps its plan.
+
 A row-level (`SIMPLE_PROJECTION`) view also recomputes in full under `AUTO`, and
 `INCREMENTAL STRICT` refuses it, when it tests a `LEFT JOIN`'s right side for
 `NULL` in a way its program misses: a column the join doesn't compare, of a right
@@ -2650,9 +2669,10 @@ sources. It never resolves "latest": each supplied Delta version is validated,
 the old/new snapshot delta is applied through the existing incremental program,
 and the query pins, pin telemetry, source watermarks, and MV version are
 published together only after the data apply succeeds. Repeating the same map is
-a no-op. A change to a pinned lookup that a refresh would recompute
-(`deduplicated_lookup_count`, `computed_lookup_null_test` or
-`grouped_lookup_null_test`) refuses the advance with
+a no-op. A change to a pinned lookup, or to the groups a view aggregates again,
+that a refresh would recompute (`deduplicated_lookup_count`,
+`computed_lookup_null_test`, `grouped_lookup_null_test` or `nested_group_change`)
+refuses the advance with
 `ADVANCE_SOURCE_VERSIONS_NOT_INCREMENTALIZABLE` and leaves the view as it was;
 drop the view and create it at the new versions. Before advancing a pin, refresh any changed unpinned CDF inputs.
 Their paths, table IDs and versions must still match the consumed cut, even

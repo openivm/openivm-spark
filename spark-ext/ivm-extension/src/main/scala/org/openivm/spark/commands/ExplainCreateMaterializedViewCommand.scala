@@ -13,6 +13,7 @@ import org.openivm.spark.common.{
   LakehouseRoots,
   LogInputs,
   NestedDistinctMembership,
+  NestedGroupChanges,
   PublicOutputNames,
   RefreshPolicy,
   RefreshTypeCode,
@@ -141,6 +142,11 @@ case class ExplainCreateMaterializedViewCommand(
         classification.refreshType,
         ChangePropagationFactory.forSession(spark),
         Some(NestedDistinctMembership.proof(result.compiled.sql))
+      ) ++ Incrementalization.nestedGroups(
+        result.analyzed,
+        refreshPolicy,
+        classification.refreshType,
+        Some(NestedGroupChanges.proof(result.compiled.sql))
       )
       // As CREATE does, the trace follows the plan a refresh runs: the load a backed view stores, which carries any
       // hidden keys, and otherwise the definition. A view is backed when that load outputs other columns than the

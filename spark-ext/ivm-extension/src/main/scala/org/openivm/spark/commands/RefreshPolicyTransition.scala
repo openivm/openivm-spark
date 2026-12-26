@@ -648,6 +648,11 @@ private[commands] object RefreshPolicyTransition {
         if (DeduplicatedLookups.unmaintained(plan, meta.refreshType).isEmpty)
           None
         else dry.map(result => NestedDistinctMembership.proof(result.compiled.sql))
+      // So is whether it rewrites the change of an aggregate below another, for a view that aggregates another
+      // aggregate's groups.
+      lazy val groupProof =
+        if (!NestedGroups.nested(plan)) None
+        else dry.map(result => NestedGroupChanges.proof(result.compiled.sql))
       val findings = Incrementalization.determinism(spark, plan, varying, memo) ++
         ((if (carried) Nil else Seq(plan)) ++ restored.toSeq).flatMap { refreshed =>
           Incrementalization.windowOverWindow(
@@ -669,7 +674,7 @@ private[commands] object RefreshPolicyTransition {
             meta.refreshType,
             ChangePropagationFactory.forSession(spark),
             distinctProof
-          )
+          ) ++ Incrementalization.nestedGroups(refreshed, policy, meta.refreshType, groupProof)
         }.distinct
       if (findings.nonEmpty) reject(meta, policy, findings.head.code + Incrementalization.lines(findings))
       // As CREATE and EXPLAIN do, trace a change to each input to the window partitions the refresh repairs, in the plan
