@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# Long-horizon harness driver. Run INSIDE the openivm-spark devcontainer from the repo root.
+#   bash lh.sh build                       # compile ivm-it tests, snapshot a stable classpath
+#   bash lh.sh launch <lane> <profile> <from> <to> [seed] [extra key=value ...]
+#   bash lh.sh status                      # one line per lane: last summary row
+#   bash lh.sh stop <lane>
+set -euo pipefail
+REPO="${REPO:-$(pwd)}"
+LH="${LH:-$REPO/.temp/lh}"
+mkdir -p "$LH"
+export JAVA_HOME="${OPENIVM_JAVA_HOME_SPARK_35:-$JAVA_HOME}"
+export PATH="$JAVA_HOME/bin:$PATH"
+export OPENIVM_NATIVE_DIR="${OPENIVM_NATIVE_DIR:-/opt/openivm}"
+export OPENIVM_CLI_PATH="${OPENIVM_CLI_PATH:-$OPENIVM_NATIVE_DIR/duckdb}"
+export OPENIVM_EXTENSION_PATH="${OPENIVM_EXTENSION_PATH:-$OPENIVM_NATIVE_DIR/openivm.duckdb_extension}"
+JOPTS="$(grep -oE '^-J--add-(opens|exports)=.*' "$REPO/spark-ext/.sbtopts" | sed 's/^-J//' | xargs)"
+
+snapshot_cp() { # $1 = label, $2 = raw classpath
+  local label="$1" raw="$2" out="$LH/cp-$label" entry name parts=()
+  rm -rf "$out"; mkdir -p "$out"
+  IFS=':' read -ra entries <<< "$raw"
+  for entry in "${entries[@]}"; do
+    if [[ -d "$entry" ]]; then
+      name="$(echo "${entry#"$REPO/"}" | tr '/' '_')"
+      cp -a "$entry" "$out/$name"; parts+=("$out/$name")
+    elif [[ -f "$entry" ]]; then
+      parts+=("$entry")
+    fi
+  done
+  (IFS=':'; echo "${parts[*]}") > "$LH/cp-$label.txt"
+  echo "classpath $label: ${#parts[@]} entries"
+}
+
+# A classpath that runs the harness against another build's assembly: the assembly first, then every
+# dependency of the current classpath except the OpenIVM modules' main classes.
+cp_for() { # $1 = label, $2 = assembly jar
+  local label="$1" jar="$2" kept
+  mkdir -p "$LH/jars"; cp "$jar" "$LH/jars/$label.jar"
+  kept="$(tr ':' '\n' < "$LH/cp-current.txt" \
+    | grep -vE 'spark-ext_ivm-(common|compiler|extension|executor)_target|spark-ext_ivm-it_target_scala-[0-9.]+_classes$' \
+    | paste -sd: -)"
+  echo "$LH/jars/$label.jar:$kept" > "$LH/cp-$label.txt"
+  echo "classpath $label: $(tr ':' '\n' < "$LH/cp-$label.txt" | wc -l) entries"
+}
+
+build() {
+  cd "$REPO"
+  npx --no-install nx run spark-ext:test --configuration=spark-3.5 -- 'ivmIt/Test/compile'
+  npx --no-install nx run spark-ext:test --configuration=spark-3.5 -- 'export ivmIt/Test/fullClasspath' \
+    | sed 's/\x1b\[[0-9;]*m//g' > "$LH/export.log"
+  local raw
+  raw="$(grep -E '^/.*\.jar' "$LH/export.log" | tail -1)"
+  [[ -n "$raw" ]] || { echo "no classpath in export.log" >&2; exit 1; }
+  snapshot_cp current "$raw"
+  cat > "$LH/log4j2.properties" <<'EOF'
+rootLogger.level = warn
+rootLogger.appenderRef.stdout.ref = console
+appender.console.type = Console
+appender.console.name = console
+appender.console.target = SYSTEM_ERR
+appender.console.layout.type = PatternLayout
+appender.console.layout.pattern = %d{HH:mm:ss.SSS} %p [%t] %c{1}: %m%n
+logger.openivm.name = org.openivm
+logger.openivm.level = info
+EOF
+}
+
+launch() {
+  local lane="$1" profile="$2" from="$3" to="$4" seed="${5:-1}"; shift 5 || shift $#
+  local root="$LH/$lane"; mkdir -p "$root"
+  # shellcheck disable=SC2086
+  nohup java $JOPTS -Xmx768m -cp "$(cat "$LH/cp-current.txt")" org.openivm.spark.longhorizon.LhLauncher \
+    root="$root" lane="$lane" from="$from" to="$to" seed="$seed" profile="$profile" "$@" \
+    >> "$root/launcher.out" 2>&1 < /dev/null &
+  echo $! > "$root/launcher.pid"
+  echo "launched $lane pid $(cat "$root/launcher.pid")"
+}
+
+status() {
+  for d in "$LH"/*/; do
+    [[ -f "$d/summary.csv" ]] || continue
+    local pid alive="dead"; pid="$(cat "$d/launcher.pid" 2>/dev/null || true)"
+    [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null && alive="alive"
+    echo "$(basename "$d") $alive cycles=$(wc -l < "$d/summary.csv") last=$(tail -1 "$d/summary.csv")"
+    grep -h '"oracle":"fail"' "$d"/results/*.jsonl 2>/dev/null | head -3 | cut -c1-300
+  done
+}
+
+stop() { local pid; pid="$(cat "$LH/$1/launcher.pid")"; kill "$pid" && echo "stopped $1 ($pid)"; }
+
+probe() { # $1 = root, $2 = cp label, then phase=... day=...
+  local root="$1" label="$2"; shift 2
+  mkdir -p "$root"
+  # shellcheck disable=SC2086
+  java $JOPTS -Xmx3g -Dlog4j2.configurationFile="file:$LH/log4j2.properties" -Dderby.stream.error.file="$root/derby.log" \
+    -cp "$(cat "$LH/cp-$label.txt")" org.openivm.spark.longhorizon.LhUpgradeProbe root="$root" "$@" 2>>"$root/probe.err" \
+    | grep -E '^LH_PROBE' || true
+}
+
+# One two-build cell: seed, CINE + REFRESH on build $1 at day 1, new rows, REFRESH on build $2 at day 2.
+b1() { # $1 = first label, $2 = second label, $3 = variant
+  local first="$1" second="$2" variant="$3" root="$LH/b1-$1-to-$2-$3"
+  rm -rf "$root"
+  probe "$root" "$first" phase=seed "variant=$variant"
+  probe "$root" "$first" phase=create day=1 "variant=$variant"
+  probe "$root" "$first" phase=mutate "variant=$variant"
+  probe "$root" "$second" phase=refresh day=2 "variant=$variant"
+  probe "$root" "$second" phase=refresh day=3 "variant=$variant"
+}
+
+cmd="${1:-}"; shift || true
+case "$cmd" in
+  build) build ;;
+  cp-for) cp_for "$@" ;;
+  launch) launch "$@" ;;
+  status) status ;;
+  stop) stop "$@" ;;
+  probe) probe "$@" ;;
+  b1) b1 "$@" ;;
+  *) echo "usage: lh.sh build|cp-for|launch|status|stop|probe|b1" >&2; exit 2 ;;
+esac
