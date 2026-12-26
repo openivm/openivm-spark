@@ -2539,7 +2539,14 @@ every input is bounded:
   `GROUPING SETS`, `ROLLUP` and `CUBE` count too: the state keeps each grouping
   set's groups, keyed by the set's ID as well, so `GROUPING()` and
   `GROUPING_ID()` come from the state, and a delete removes a group of one set
-  with its last input row. The
+  with its last input row. So does an aggregate over the branches of a
+  `UNION ALL` of such reads, of one input or several, such as a count over
+  several tables of one shape: one state keeps the aggregate over every branch,
+  and a refresh passes each input's changes through its own branches only. The
+  state records every input's version, a whole-table replacement of any of them
+  rebuilds it, and `maintained` lists it with `shape` `union` and its `inputs`.
+  A branch that a clock window bounds leaves the union's whole reads lookups.
+  The
   state of a `DISTINCT` read counts the input rows of each of its rows, so a row
   leaves only with the last input row behind it. An
   input is maintained when every read of it whole is such a read; its other
