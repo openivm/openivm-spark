@@ -159,6 +159,10 @@ Delta still reads every other commit and keeps the offsets, admission limits
 and checkpoint. This covers raw tables and tables OpenIVM maintains, such as
 views' tables and streaming tables, alike.
 
+Only the files the stream admits count: a file its `excludeRegex` excludes is
+neither checked nor replayed, as Delta's source reads none of its rows. Delta
+3.2 passes such vectors itself, so a stream there replays nothing.
+
 It has limits:
 
 - A table with a `MAP` column fails such a commit with a streaming-table error
