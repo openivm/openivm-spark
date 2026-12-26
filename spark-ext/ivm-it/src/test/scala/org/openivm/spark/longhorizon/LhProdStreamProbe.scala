@@ -27,7 +27,7 @@ import scala.util.control.NonFatal
   *
   * `root=<dir> phase=seed|ingest|run|tamper|bump|expire [cycle=<n>] [async=true|false] [keys=explicit|derived]
   * [views=on|off] [partitions=<n>]`. `run` prints `LH_STREAM <table> cycle=<n> PASS|FAIL|ERROR`. A stream whose replay
-  * start left its source's log: `seed f1=<source>` checkpoints that source at every version with a one-hour log
+  * start left its source's log: `seed f1=<source>` checkpoints that source at every version with a 7-day log
   * retention, `bump=<source>` commits a metadata-only change to it, and `expire=<source> [stream=<table>]` ages its log
   * below the newest version and commits once, so Delta cleans the log up to that version.
   */
@@ -364,12 +364,14 @@ object LhProdStreamProbe {
 
   private def tables(spec: Option[String]): Seq[String] = spec.toSeq.flatMap(_.split('+')).filter(_.nonEmpty)
 
-  /** A source whose log can expire: a checkpoint at every version and a one-hour log retention. */
+  /** A source whose log can expire: a checkpoint at every version and a 7-day log retention (Delta's floor here is
+    * the 7-day deleted-file retention).
+    */
   private def shortLog(spark: SparkSession, table: String): Unit = {
     spark
       .sql(
         s"ALTER TABLE $table SET TBLPROPERTIES ('delta.checkpointInterval' = '1', " +
-          "'delta.logRetentionDuration' = 'interval 1 hours')"
+          "'delta.logRetentionDuration' = 'interval 7 days')"
       )
       .collect()
     println(s"LH_STREAM $table SHORTLOG version=${logVersions(spark, table).lastOption.getOrElse(-1L)}")
@@ -388,7 +390,7 @@ object LhProdStreamProbe {
   private def expire(spark: SparkSession, table: String, cycle: Int, stream: Option[String]): Unit = {
     val log      = new java.io.File(location(spark, table), "_delta_log")
     val newest   = logVersions(spark, table).last
-    val aged     = System.currentTimeMillis() - 3L * 24L * 3600L * 1000L
+    val aged     = System.currentTimeMillis() - 10L * 24L * 3600L * 1000L
     val Numbered = "^(\\d{20})\\..*".r
     val touched = Option(log.listFiles()).toSeq.flatten.count { file =>
       file.getName match {
