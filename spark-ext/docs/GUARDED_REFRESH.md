@@ -355,6 +355,9 @@ not the strategy that a future refresh is guaranteed to execute. `eligible` has 
 `legacy_identity_missing`, `query_hash_policy`, `public_relation_missing`,
 `async_unsupported`, or `projection_changed`, for a view whose rows follow a
 projection an earlier build recorded and that every refresh refuses (#451).
+`projection_changed` comes before `async_unsupported`: it holds in every
+session, while asynchronous state synchronization only keeps this session's
+guard from running.
 A client handles every `lifecycle_required` reason the same way; the reason
 only explains it.
 The command does not refresh or publish state. Unsafe
