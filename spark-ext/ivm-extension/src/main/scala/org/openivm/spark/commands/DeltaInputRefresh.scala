@@ -481,10 +481,12 @@ private[commands] object DeltaInputRefresh {
   /** Whether an INCREMENTAL STRICT refresh restores the recorded version of `meta` and replays a stopped refresh rather
     * than publish it from its write's evidence: a skipping input keeps a retained chain (see [[retainsChain]]), or the
     * view's inputs skip change commits and no commit of its table after the recorded version carries a refresh's
-    * intent, as a release before #516 wrote them.
+    * intent, as a release before #516 wrote them. Either holds only while the view's state has none of that refresh's
+    * intent: a state that still holds it, as after a stop in the same application, publishes the refresh exactly.
     */
   private[commands] def restoresStopped(spark: SparkSession, meta: MvMetadata): Boolean =
-    retainsChain(meta) || skipsChangeCommits(meta) && !writtenIntent(spark, meta)
+    (retainsChain(meta) || skipsChangeCommits(meta) && !writtenIntent(spark, meta)) &&
+      RetainedDeltaRows.pending(spark, metaName(meta.name)).isEmpty
 
   // Whether a commit of `meta`'s table after its recorded version carries a refresh's intent. A log that cannot be read
   // counts as one, so the refresh keeps the path that refuses.
