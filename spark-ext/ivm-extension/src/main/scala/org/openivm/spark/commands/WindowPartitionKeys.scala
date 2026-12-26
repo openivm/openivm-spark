@@ -2511,6 +2511,21 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       case other                 => CdfNetChangeGrouping.supports(other)
     }
 
+    /** Checks that the tied peers of `w`, replayed in every partition, agree on their payload. */
+    private def wholePeers(w: Window, old: Boolean): Unit = {
+      val calls    = w.windowExpressions.flatMap(_.collect { case e: WindowExpression => e })
+      val numbered = calls.exists(_.windowFunction.isInstanceOf[RowNumber])
+      if (numbered || calls.exists(positionSensitive)) {
+        stableLookup(
+          sharedSnapshot(w.child, old),
+          w.partitionSpec ++ w.orderSpec.map(_.child),
+          w.child.output,
+          if (numbered) "ROW_NUMBER" else "window"
+        )
+        ()
+      }
+    }
+
     // An unchanged lookup can feed a retained owner and a newly selected
     // one. Replaying a tie is safe only if the possible payloads agree.
     private def stableLookup(
@@ -2710,11 +2725,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         def bind(e: Expression) = through(e, node.output, expressions)
         val terms               = d.terms.map(bind)
         // A key that is constant below this node, such as a UNION ALL arm's literal label, selects all of the child's
-        // rows or none. Read those rows whole, unless a window inside them would need its ties checked.
-        if (
-          terms.forall(t => t.references.isEmpty && t.deterministic && d.supported(t.dataType)) &&
-          !child.exists(_.isInstanceOf[Window])
-        ) {
+        // rows or none. Read those rows whole. Each window inside them is then replayed in every partition, so its
+        // tied peers must agree on their payload, as they must where a window's key selects no partition (#482).
+        if (terms.forall(t => t.references.isEmpty && t.deterministic && d.supported(t.dataType))) {
+          child.foreach {
+            case w: Window => wholePeers(w, old)
+            case _         =>
+          }
           val matches = terms.indices.map { i =>
             if (d.nonNull(i)) EqualTo(terms(i), d.keys.output(i)): Expression
             else EqualNullSafe(terms(i), d.keys.output(i)): Expression
