@@ -461,7 +461,7 @@ private[spark] object RefreshMutex {
       }
 
     // Source admission is not a same-MV wait or a managed target acquisition.
-    if (key.startsWith(InterceptSourcePrefix)) return acquire(body)
+    if (key.startsWith(InterceptSourcePrefix)) return acquire { StatementSnapshots.locked(); body }
     OpenIvmMetrics.RefreshQueued.incrementAndGet()
     val waitStarted      = System.nanoTime()
     val requestedEpochMs = System.currentTimeMillis()
@@ -474,6 +474,7 @@ private[spark] object RefreshMutex {
       acquiredEpochMs = System.currentTimeMillis()
       OpenIvmMetrics.RefreshQueued.decrementAndGet()
       OpenIvmMetrics.updateTimer("refresh.lock.wait", acquiredAtNanos - waitStarted)
+      StatementSnapshots.locked()
       body
     }
     try acquire(entered)
@@ -1636,7 +1637,7 @@ private[commands] object MvCommandHelper {
   def deltaPhysicalIdentity(spark: SparkSession, tableRef: String): Option[(String, String)] =
     DeltaTableVersion.deltaLogOption(spark, tableRef).flatMap { deltaLog =>
       try {
-        val snapshot = deltaLog.update()
+        val snapshot = StatementSnapshots.latest(deltaLog)
         if (snapshot.version < 0L) None
         else Some((normalizeDeltaPath(deltaLog.dataPath), snapshot.metadata.id))
       } catch { case NonFatal(_) => None }
@@ -4448,12 +4449,17 @@ case class CreateMaterializedViewCommand(
     inputDefaults: Boolean = true
 ) extends LeafRunnableCommand {
 
-  override def run(spark: SparkSession): Seq[Row] = {
+  override def run(spark: SparkSession): Seq[Row] = StatementSnapshots.scanningLatest(statement(spark))
+
+  private def statement(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Materialized view")
     // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
     val published = MvCatalog.publishedName(spark, name)
     if (published != name) return copy(name = published).run(spark)
     if (properties.contains(MvColumnContract.UniqueKeyProperty)) MvColumnContract.declaredKey(properties)
+    // An invalid lookup or probe limit fails CREATE even when no clock window would read it.
+    if (properties.contains(ClockWindow.LookupLimitProperty)) ClockWindow.lookupLimit(spark, properties)
+    if (properties.contains(ClockWindow.ProbeLimitProperty)) ClockWindow.probeLimit(spark, properties)
     if (sourceOptions.isEmpty && replacing.isEmpty && inputDefaults) {
       val declared = DeltaInputs.implicitDeclarations(spark, this)
       if (declared.nonEmpty) return copy(sourceOptions = declared).run(spark)
@@ -4461,7 +4467,7 @@ case class CreateMaterializedViewCommand(
     // Exact pins that relation-local inputs cannot serve keep the usual path, which reads every input exactly.
     if (
       replacing.isEmpty &&
-      DeltaInputs.pinsKeepUsualPath(spark, originalQueryText, refreshPolicy, sourceOptions)
+      DeltaInputs.pinsKeepUsualPath(spark, originalQueryText, refreshPolicy, sourceOptions, properties)
     ) return copy(sourceOptions = Nil, inputDefaults = false).run(spark)
     require(
       !properties.keys.exists { key =>
@@ -4476,15 +4482,14 @@ case class CreateMaterializedViewCommand(
     if (orReplace) {
       requireDistinctFeedsBeforeCatalog(spark)
       MaterializedViewReplacement.run(spark, this)
-    } else {
-      // IF NOT EXISTS that restates an existing view with a unique key declares the key on the view as it is.
-      if (ifNotExists && properties.contains(MvColumnContract.UniqueKeyProperty))
-        MaterializedViewReplacement.declare(spark, this)
+    } else
       DeltaInputPlan.withApproval(spark, statementHash, DeltaInputPlan.mvKey(spark, name)) { approval =>
         if (sourceOptions.nonEmpty) DeltaInputPlan.requireApproval(spark, approval)
+        // IF NOT EXISTS that restates an existing view with a unique key declares the key on the view as it is.
+        if (ifNotExists && properties.contains(MvColumnContract.UniqueKeyProperty))
+          MaterializedViewReplacement.declare(spark, this, approval)
         runStatement(spark, approval)
       }
-    }
   }
 
   // On the first Delta-backed CREATE even the existence probe initializes the catalog.
@@ -4498,7 +4503,7 @@ case class CreateMaterializedViewCommand(
       MvCommandHelper.requireDistinctCdfSourceNames(
         spark,
         sources,
-        usesCompiler = ClockedCdf.admit(spark, refreshPolicy, originalQueryText, plan, sources).isEmpty
+        usesCompiler = ClockedCdf.admit(spark, refreshPolicy, originalQueryText, plan, sources, properties).isEmpty
       )
     }
 
@@ -4596,8 +4601,10 @@ case class CreateMaterializedViewCommand(
                 (Seq.empty[String], Seq.empty[String], Seq.empty[StreamingDependencySource])
               else {
                 lazy val listed = MvCatalog.list(isolated)
+                // The clone resolves the body as the caller's session does, which declared its inputs' options
+                // from the same analysis moments ago.
                 val first =
-                  try isolated.sql(originalQueryText).queryExecution.analyzed
+                  try StatementSnapshots.analyzed(spark, originalQueryText)
                   catch {
                     case e: AnalysisException
                         if SparkCommandCompat.errorCondition(e).exists(_.startsWith("UNRESOLVED_COLUMN")) &&
@@ -4823,7 +4830,19 @@ case class CreateMaterializedViewCommand(
             )
             ClockedCdf.verifyBaseline(spark, original, previous, committed, target, meta.lastVersion)
           }
-        }
+        } else if (DeltaInputPlan.required(spark))
+          DeltaInputPlan.validate(
+            spark,
+            approval,
+            DeltaInputPlan.plain(
+              spark,
+              name,
+              originalQueryText,
+              spark.sql(originalQueryText).queryExecution.analyzed,
+              refreshPolicy,
+              Some(meta.properties)
+            )
+          )
         if (OpenIvmExecutionSpan.hasActiveExport) {
           profile.timeObservedStep("create_guard_validation") {
             recordExistingCreateTelemetry(spark, meta, profile.refreshId)
@@ -4877,7 +4896,7 @@ case class CreateMaterializedViewCommand(
       )
     MaterializedViewReplacement.requirePublishedSources(spark, name, analyzed, managedCatalog)
 
-    lazy val clockedCdf = ClockedCdf.admit(spark, refreshPolicy, originalQueryText, analyzed, qualNames)
+    lazy val clockedCdf = ClockedCdf.admit(spark, refreshPolicy, originalQueryText, analyzed, qualNames, properties)
     if (sourceOptions.isEmpty && refreshPolicy != RefreshPolicy.Full)
       requireDistinctCdfSourceNames(spark, qualNames, usesCompiler = clockedCdf.isEmpty)
     CdfWatermarkCatalog.ensureTables(spark)
@@ -4940,6 +4959,13 @@ case class CreateMaterializedViewCommand(
       profile.timeStep("create_validate_sources") {
         propagation.validateSources(spark, qualNames)
       }
+    // With requireScope, a view whose inputs take no relation-local options needs its Delta inputs approved too (#429).
+    if (sourceRules.isEmpty && DeltaInputPlan.required(spark))
+      DeltaInputPlan.validate(
+        spark,
+        approval,
+        DeltaInputPlan.plain(spark, name, originalQueryText, analyzed, refreshPolicy, None)
+      )
 
     // Snapshot-pin telemetry contract.  Derived from the USER's body plus this
     // view's tracked sources — never from compiled text, whose delta statements
@@ -5011,7 +5037,7 @@ case class CreateMaterializedViewCommand(
     val clocked =
       if (sourceRules.nonEmpty)
         Some(
-          try DeltaInputs.program(spark, originalQueryText, analyzed, qualNames)
+          try DeltaInputs.program(spark, originalQueryText, analyzed, qualNames, properties = properties)
           catch {
             case _: DeltaInputs.NoInputPlan =>
               val finding = Incrementalization.noInputPlan(analyzed, qualNames)
@@ -5019,9 +5045,22 @@ case class CreateMaterializedViewCommand(
           }
         )
       else clockedCdf
+    // Intercept mode has no clocked CDF program. A view whose clock reads only bounded inputs is recomputed at the
+    // instant of each refresh instead.
+    lazy val clockWindowVerdict: Option[Either[ClockWindow.Refusal, ClockWindow.Admission]] =
+      if (
+        clocked.isEmpty && sourceRules.isEmpty && propagation.requiresDmlInterception &&
+        (refreshPolicy == RefreshPolicy.Incremental || refreshPolicy == RefreshPolicy.IncrementalStrict) &&
+        pinBinding.resolvedPins.isEmpty && ClockWindow.clocked(analyzed) && FeatureGate.clockWindowEnabled(spark)
+      ) Some(ClockWindow.admit(spark, analyzed, qualNames, properties = properties))
+      else None
+    val clockWindow = clockWindowVerdict.flatMap(_.toOption)
     val compiled: CompiledRefresh = if (clocked.isDefined) {
       authoritativeClassification = clocked.map(_.classification)
       clocked.get.compiled
+    } else if (clockWindow.isDefined) {
+      authoritativeClassification = Some(ClockWindow.classification)
+      CompiledRefresh(RefreshTypeCode.ClockWindowRecompute, RefreshTypeCode.ClockWindowRecomputeName, "", "")
     } else if (forceFull) {
       authoritativeClassification = Some(
         authoritativeFullRefreshClassification(RefreshTypeCode.FullRefreshName, "policy_full")
@@ -5286,6 +5325,24 @@ case class CreateMaterializedViewCommand(
           s"effective_refresh_type='FULL_REFRESH' reason='${MvDryCompile.RefreshSqlInvalidReason}' cause=$cause"
       )
     }
+    // Why CLOCK_WINDOW_RECOMPUTE cannot bound a view that reads the clock, reported beside the clock reasons.
+    lazy val clockWindowRefusal: Option[ClockWindow.Refusal] =
+      if (!ClockWindow.clocked(analyzed) || qualNames.isEmpty || !FeatureGate.clockWindowEnabled(spark)) None
+      else
+        clockWindowVerdict
+          .getOrElse(
+            ClockWindow.admit(
+              spark,
+              analyzed,
+              qualNames,
+              properties = properties,
+              // Only intercept mode reads every input no window bounds whole.
+              maintain = FeatureGate.clockWindowMaintainedReadsEnabled(spark) &&
+                !(sourceRules.isEmpty && propagation.requiresDmlInterception)
+            )
+          )
+          .swap
+          .toOption
     val fullRecompute = incrementalRequired && classification.refreshType == RefreshTypeCode.FullRefresh
     // STRICT also refuses a definition whose rows a recompute need not reproduce. The most specific reasons come first.
     val recompute =
@@ -5311,7 +5368,10 @@ case class CreateMaterializedViewCommand(
             MvDeterminism.varyingExpressions(clocked.fold(analyzed)(_.plan.frozen)),
             tieMemo
           )
-          .filterNot(f => f.clock && recompute.exists(_.clock))
+          // A clock-window view binds every clock to the instant of each refresh, so only its clock reasons go.
+          .filterNot(f =>
+            f.clock && (recompute.exists(_.clock) || classification.refreshType == RefreshTypeCode.ClockWindowRecompute)
+          )
     val unscopedWindows = Incrementalization.windowOverWindow(
       analyzed,
       refreshPolicy,
@@ -5321,7 +5381,7 @@ case class CreateMaterializedViewCommand(
       prefix = WindowPartitionKeys.provenPrefix(spark, tieMemo)
     )
     if (recompute.nonEmpty || nondeterminism.nonEmpty || unscopedWindows.nonEmpty) {
-      val findings = nondeterminism ++ recompute ++ unscopedWindows
+      val findings = ClockWindow.withFinding(nondeterminism ++ recompute ++ unscopedWindows, clockWindowRefusal)
       throw Incrementalization.refusal(sqlIdent(name), refreshPolicy, findings.head.code, findings)
     }
     // Checked once here for the evidence of every refresh. A STRICT view that got this far has no ties.
@@ -5380,8 +5440,12 @@ case class CreateMaterializedViewCommand(
 
     // Incremental maintenance evaluates an expression only for the rows, groups or partitions a
     // refresh touches, so a random or time-dependent one leaves the view diverging from a
-    // recompute of its query. A FULL_REFRESH view is recomputed on every refresh and unaffected.
-    if (effectiveRefreshType != RefreshTypeCode.FullRefresh) {
+    // recompute of its query. A FULL_REFRESH view is recomputed on every refresh and unaffected,
+    // and so is a CLOCK_WINDOW_RECOMPUTE view, which binds its clock to the instant of each refresh.
+    if (
+      effectiveRefreshType != RefreshTypeCode.FullRefresh &&
+      effectiveRefreshType != RefreshTypeCode.ClockWindowRecompute
+    ) {
       val varying = MvDeterminism.varyingExpressions(clocked.fold(analyzed)(_.plan.frozen))
       if (varying.nonEmpty) {
         val described = varying.map(MvDeterminism.describe).mkString(", ")
@@ -5398,7 +5462,10 @@ case class CreateMaterializedViewCommand(
                 s"incrementally ($effectiveRefreshTypeName), but its query contains random or time-dependent " +
                 s"expressions: $described. Incremental maintenance evaluates them only for the rows a refresh " +
                 "touches, so the view would diverge from a recompute of its query. Remove them, or set " +
-                s"${FeatureGate.AllowNonDeterministicKey}=true to accept that divergence.")
+                s"${FeatureGate.AllowNonDeterministicKey}=true to accept that divergence" +
+                clockWindowRefusal.fold("")(r =>
+                  s". It reads the clock, and ${RefreshTypeCode.ClockWindowRecomputeName} cannot bound it: ${r.message}"
+                ) + ".")
             )
           )
       }
@@ -5731,7 +5798,15 @@ case class CreateMaterializedViewCommand(
               else {
                 val scope = DeltaInputPlan.batch(spark, name, originalQueryText, analyzed, captured, sourceRules)
                 DeltaInputPlan.validate(spark, approval, Some(scope))
-                DeltaInputs.create(spark, metaName(name), sourceRules, captured, scope)
+                DeltaInputs.create(
+                  spark,
+                  metaName(name),
+                  sourceRules,
+                  captured,
+                  scope,
+                  clocked.map(_.now),
+                  snapshotInputs = clocked.exists(_.plan.isInstanceOf[ClockWindow.Recompute])
+                )
               }
             MvMetadata.changeWatermarkProperties(
               captured.versions.map { case (source, version) => source -> ChangeWatermark.DeltaVersion(version) }
@@ -5870,6 +5945,7 @@ case class CreateMaterializedViewCommand(
           .map(_ => MvMetadata.DefinitionIdentityKey -> DeltaInputs.definition(watermarkProps)) ++
         publicOutputs.properties ++ distinctPresenceProps ++ MvMetadata.refreshPolicyProperties(refreshPolicy) ++
         readColumnProps ++ tieProps ++ ordinalProps ++ MvColumnContract.verifiedProperties(declaredKey) ++
+        clockWindow.toSeq.flatMap(ClockWindow.state(spark, _)) ++
         staticSettings.map(_ => FullSourceSnapshot.StaticIgnoresBinaryStyleKey -> staticIgnoresBinaryStyle.toString) +
         (MvMetadata.CreateRefreshIdKey -> profile.refreshId) + RecomputeDiff.InternalNames
     val now = new Timestamp(System.currentTimeMillis())
@@ -6275,6 +6351,22 @@ case class CreateMaterializedViewCommand(
                   }
                   profile.appendStep("create_distinct_count_predicates", "", 0L)
                 }
+                // A CLOCK_WINDOW_RECOMPUTE view without a captured cut binds its clock to the CREATE instant too.
+                if (
+                  groupedInitial.isEmpty && cdfInitialView.isEmpty &&
+                  effectiveRefreshType == RefreshTypeCode.ClockWindowRecompute
+                ) {
+                  val temp = "openivm_clock_window_initial_" + UUID.randomUUID().toString.replace("-", "")
+                  val (rows, clock) = EvaluationClock.bindFrame(
+                    spark,
+                    org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, physicalInitialPlan),
+                    createClockMicros
+                  )
+                  createClock = clock
+                  rows.createOrReplaceTempView(temp)
+                  cdfInitialView = Some(temp)
+                  initialQuery = s"SELECT * FROM `$temp`"
+                }
                 val ctasStmtKind = RefreshPerf.classify(dataWriteSql, "")
                 val loadShape    = CreateLoadShape.parallelismDetail(spark)
                 dataWriteDetail = ";" + loadShape
@@ -6570,7 +6662,11 @@ case class CreateMaterializedViewCommand(
             }
           }
           OpenIvmStateBarrier.withMutation(spark) {
-            DeltaInputPlan.bindTarget(approval, writtenDataTableId.get)
+            DeltaInputPlan.bindTarget(
+              approval,
+              writtenDataTableId.get,
+              replaced.flatMap(_.properties.get(MvMetadata.TargetDeltaTableIdKey))
+            )
             val witnessToken =
               if (interceptWitnessEnabled(spark)) Some(UUID.randomUUID().toString) else None
             groupedInitial.foreach { initial =>
@@ -6685,6 +6781,7 @@ case class CreateMaterializedViewCommand(
       groupedInitial.foreach(_.close())
     }
     replaced.foreach(RangeAggregateState.retireStored(spark, _))
+    replaced.foreach(old => MaintainedReads.retire(spark, old.location))
 
     recordInsightClassification(
       OpenIvmMaterializedViewInsightEvents.Classification(
@@ -6841,11 +6938,16 @@ case class CreateMaterializedViewCommand(
 
 case class AdvanceMaterializedViewSourceVersionsCommand(
     name: TableIdentifier,
-    versionsBySource: Map[String, Long]
+    versionsBySource: Map[String, Long],
+    statementHash: String = ""
 ) extends LeafRunnableCommand {
 
   override def run(spark: SparkSession): Seq[Row] =
-    RefreshMaterializedViewCommand(name, Some(SourceVersionAdvanceRequest(versionsBySource))).run(spark)
+    RefreshMaterializedViewCommand(
+      name,
+      Some(SourceVersionAdvanceRequest(versionsBySource)),
+      statementHash = statementHash
+    ).run(spark)
 }
 
 final case class SourceVersionAdvanceRequest(versionsBySource: Map[String, Long])
@@ -6918,10 +7020,13 @@ case class ShowRefreshEligibilityCommand(name: TableIdentifier, expectedQueryHas
   }
 }
 
-case class AlterMaterializedViewSetRefreshPolicyCommand(name: TableIdentifier, refreshPolicy: RefreshPolicy)
-    extends LeafRunnableCommand {
+case class AlterMaterializedViewSetRefreshPolicyCommand(
+    name: TableIdentifier,
+    refreshPolicy: RefreshPolicy,
+    statementHash: String = ""
+) extends LeafRunnableCommand {
   override def run(spark: SparkSession): Seq[Row] =
-    RefreshMaterializedViewCommand(name, policyChange = Some(refreshPolicy)).run(spark)
+    RefreshMaterializedViewCommand(name, policyChange = Some(refreshPolicy), statementHash = statementHash).run(spark)
 }
 
 case class RefreshMaterializedViewCommand(
@@ -6959,7 +7064,9 @@ case class RefreshMaterializedViewCommand(
 
   // The refresh's shuffle files are deleted when it ends instead of when the driver next collects
   // their dependencies; see RefreshShuffleScope.
-  override def run(spark: SparkSession): Seq[Row] = {
+  override def run(spark: SparkSession): Seq[Row] = StatementSnapshots(statement(spark))
+
+  private def statement(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Materialized view")
     // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
     val published = MvCatalog.publishedName(spark, name)
@@ -8028,7 +8135,24 @@ case class RefreshMaterializedViewCommand(
           DeltaLog.forTable(spark, new Path(loadedMeta.location)).update()
         )
       catch { case failure: IllegalStateException => throw RestoredGeneration.releasable(spark, name, failure) }
-      if (!loadedMeta.properties.contains(DeltaSourcePolicy.Property)) DeltaInputPlan.validate(spark, approval, None)
+      // With requireScope, a view without relation-local inputs needs its Delta inputs approved too (#429), for the
+      // target this refresh claimed them under (#475).
+      if (!loadedMeta.properties.contains(DeltaSourcePolicy.Property))
+        DeltaInputPlan.validate(
+          spark,
+          approval,
+          if (!DeltaInputPlan.required(spark)) None
+          else
+            DeltaInputPlan.plain(
+              spark,
+              loadedMeta.name,
+              loadedMeta.querySql,
+              spark.sql(loadedMeta.querySql).queryExecution.analyzed,
+              policyChange.getOrElse(loadedMeta.refreshPolicy),
+              Some(loadedMeta.properties),
+              Some(name)
+            )
+        )
       val advanced = {
         val recovered = recoverInterruptedSourceVersionAdvance(spark, loadedMeta)
         // A switch pins and journals the latest version of the view's table, which cleanup must not remove (#344).
@@ -9475,9 +9599,11 @@ case class RefreshMaterializedViewCommand(
 
       // Defensive backstop: the cheap existence probe above and the full collect
       // can diverge if another refresh consumes the same rows before we collect.
+      // A CLOCK_WINDOW_RECOMPUTE view also changes as the clock advances, so it always recomputes.
       if (
         !initializingPolicy && !forcedFull && meta.refreshType != RefreshTypeCode.FullRefresh && changeBatches.isEmpty &&
-        stateLag.isEmpty && !staticSettingsChanged && !clocked && storedRowsChanged.isEmpty
+        stateLag.isEmpty && !staticSettingsChanged && !clocked && storedRowsChanged.isEmpty &&
+        meta.refreshType != RefreshTypeCode.ClockWindowRecompute
       ) {
         // No source-consuming mutation, but the frozen deltas are still consumed
         // here: gate on pinned identity first so a rebound pinned MV never reports
@@ -9555,11 +9681,14 @@ case class RefreshMaterializedViewCommand(
             .getBoolean(AppendOnlyProjection.EnabledKey, false))))
       // Even a single-source child binds its parent's public projection at the consumed
       // watermark during SQL rewriting. That version can be old while the first change is fresh.
+      // A clocked CLOCK_WINDOW_RECOMPUTE view keeps that plan (ClockedCdf). It reads each input at the version this
+      // refresh captures, and a maintained read takes its changes itself (MaintainedReads): it needs neither the
+      // version this refresh starts from nor this refresh's change rows.
+      val recomputesInputs = clocked && meta.refreshType == RefreshTypeCode.ClockWindowRecompute
       def readsPrior(source: String): Boolean =
-        clocked || meta.queryHasJoin || meta.refreshType == RefreshTypeCode.WindowPartition ||
-          meta.refreshType == RefreshTypeCode.GroupRecompute || upstreamBySource
-            .get(source)
-            .exists(_.usesBackingDataTable)
+        (!recomputesInputs && (clocked || meta.queryHasJoin || meta.refreshType == RefreshTypeCode.WindowPartition ||
+          meta.refreshType == RefreshTypeCode.GroupRecompute)) ||
+          upstreamBySource.get(source).exists(_.usesBackingDataTable)
       val checkedCdf =
         if (cdfChangeBatches.isEmpty || !readsCdf || stateLag.nonEmpty)
           CdfChangeAvailability.Checked(Map.empty, Map.empty)
@@ -9613,7 +9742,7 @@ case class RefreshMaterializedViewCommand(
       val agedFeeds: AgedCdf.Feeds =
         if (
           !readsCdf || forcedFull || initializingPolicy || stateLag.nonEmpty ||
-          cdfRebaselineReasons.nonEmpty || wrapperResets.nonEmpty
+          cdfRebaselineReasons.nonEmpty || wrapperResets.nonEmpty || recomputesInputs
         ) Map.empty
         else
           ordinaryCdf.flatMap { batch =>
@@ -10577,7 +10706,12 @@ case class RefreshMaterializedViewCommand(
             s" (staged changes of $stages no longer exist; recompute the view with ALTER MATERIALIZED VIEW " +
               s"${sqlIdent(name)} SET REFRESH POLICY FULL, then set its policy back)"
           }
-        if (meta.refreshPolicy == RefreshPolicy.IncrementalStrict && !initializingPolicy && strictRepair.isEmpty) {
+        // A CLOCK_WINDOW_RECOMPUTE view is maintained by recomputing it at one instant over bounded inputs, which is
+        // exact whatever routed the refresh here.
+        if (
+          meta.refreshPolicy == RefreshPolicy.IncrementalStrict && !initializingPolicy && strictRepair.isEmpty &&
+          meta.refreshType != RefreshTypeCode.ClockWindowRecompute
+        ) {
           emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
           val sources = cdfRebaselineReasons.toSeq.sorted.map { case (source, why) => s"$source: $why" }
           val remedy =
@@ -10643,7 +10777,7 @@ case class RefreshMaterializedViewCommand(
           val recompileBridge =
             if (
               !clocked && !initializingPolicy && meta.refreshType != RefreshTypeCode.FullRefresh &&
-              meta.refreshType != RefreshTypeCode.Static &&
+              meta.refreshType != RefreshTypeCode.Static && meta.refreshType != RefreshTypeCode.ClockWindowRecompute &&
               (restoredInitialLoad.isEmpty || refreshResolvedPins.nonEmpty) &&
               ((expressionBridge.supportsNativeCompile && expressionBridge.sql != meta.querySql) ||
                 refreshResolvedPins.nonEmpty)
@@ -10708,9 +10842,24 @@ case class RefreshMaterializedViewCommand(
               WindowRefreshSources.identifier(df.queryExecution.analyzed).isDefined
             }
           else Map.empty[String, DataFrame]
+        // An intercept-mode CLOCK_WINDOW_RECOMPUTE reads each bounded input through its clock window. A refresh never
+        // fails on the analysis: without it, the recompute reads the inputs whole and is still exact.
+        lazy val clockWindowAdmission =
+          if (meta.refreshType != RefreshTypeCode.ClockWindowRecompute || clocked) None
+          else
+            ClockWindow
+              .admit(
+                spark,
+                fullRefreshRows.queryExecution.analyzed,
+                meta.sourceTables,
+                refuseOversized = false,
+                properties = meta.properties
+              )
+              .toOption
         lazy val fullRefreshPlan =
           if (clocked)
             clockedProgram.getOrElse(throw new IllegalStateException("Clocked CDF plan no longer valid")).plan.frozen
+          else if (clockWindowAdmission.isDefined) clockWindowAdmission.get.plan
           else if (policyInputs.isEmpty) fullRefreshRows.queryExecution.analyzed
           else
             AppendOnlyProjection
@@ -10833,6 +10982,19 @@ case class RefreshMaterializedViewCommand(
               emitEnd("refresh_failed", meta.refreshTypeName, changeBatches.size)
               throw refusal
             }
+        // A clock-window recompute stops as typed before it scans a probe that has outgrown its limit, before the
+        // journal or any write below. An analysis that fails here fails again, as before, in the recompute.
+        val clockWindowLimits =
+          if (meta.refreshType != RefreshTypeCode.ClockWindowRecompute) None
+          else if (!clocked) Try(clockWindowAdmission).toOption.flatten
+          else
+            Try(clockedProgram).toOption.flatten.map(_.plan).collect { case window: ClockWindow.Recompute =>
+              window.admission
+            }
+        clockWindowLimits.flatMap(ClockWindow.probeRefusal(name, _)).foreach { refusal =>
+          emitEnd("refresh_failed", meta.refreshTypeName, changeBatches.size)
+          throw refusal
+        }
         var stmtCounter     = 0
         var journalPath     = Option.empty[String]
         var rangeRebaseline = Option.empty[RangeAggregateState.Prepared]
@@ -11017,6 +11179,7 @@ case class RefreshMaterializedViewCommand(
             FullSourceSnapshot.StaticSettingsKey -> settings.head
           )
           policyBaselineProperties ++= clockedProgram.toSeq.flatMap(_.state)
+          policyBaselineProperties ++= clockWindowAdmission.toSeq.flatMap(ClockWindow.state(spark, _))
           val publicSchema = spark.table(sqlIdent(name)).schema
           val publicNames  = PublicOutputNames.of(meta.properties)
           // HAVING and Top-K change the public view's filter or limit together with the backing rows.
@@ -11295,7 +11458,9 @@ case class RefreshMaterializedViewCommand(
           // commit all succeeded -> clear the write-ahead guard.
           clearPinnedGuardOnSuccess()
           emitEnd(
-            if (strictRepair.nonEmpty) "correctness_repair_executed" else "full_refresh_executed",
+            if (strictRepair.nonEmpty) "correctness_repair_executed"
+            else if (meta.refreshType == RefreshTypeCode.ClockWindowRecompute) "incremental_executed"
+            else "full_refresh_executed",
             meta.refreshTypeName,
             changeBatches.size
           )
@@ -11449,7 +11614,8 @@ case class RefreshMaterializedViewCommand(
                     checkOutput = clockedProgram.exists(p => LatestDistinctSnapshot.textOutput(p.plan)) &&
                       allMvsListing.forall(views => RefreshPolicyTransition.consumers(spark, meta, views).nonEmpty),
                     aged = agedFeeds,
-                    staging = Some(staging)
+                    staging = Some(staging),
+                    profile = profile
                   )
                 )
               }
@@ -11536,10 +11702,24 @@ case class RefreshMaterializedViewCommand(
       lazy val sqlSettingsChanged =
         meta.refreshPolicy != RefreshPolicy.IncrementalStrict && !clocked && preparedSourceAdvance.isEmpty &&
           settingsDrift.nonEmpty && WindowPartitionKeys.readsSessionZone(scopeQuery)
+      // An intercept-mode CLOCK_WINDOW_RECOMPUTE view binds its clock in the session time zone CREATE recorded.
+      val clockWindowRecompute = meta.refreshType == RefreshTypeCode.ClockWindowRecompute && !clocked
+      if (clockWindowRecompute && meta.refreshPolicy == RefreshPolicy.IncrementalStrict)
+        ClockWindow
+          .recordedZone(meta.properties)
+          .filter(_ != spark.sessionState.conf.sessionLocalTimeZone)
+          .foreach { zone =>
+            emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
+            throw new IllegalStateException(
+              s"INCREMENTAL STRICT refuses to refresh ${sqlIdent(name)} in session time zone " +
+                s"${spark.sessionState.conf.sessionLocalTimeZone}: its clock binds in $zone, which CREATE recorded. " +
+                s"Set spark.sql.session.timeZone to $zone"
+            )
+          }
       if (
         forcedFull || initializingPolicy || meta.refreshType == RefreshTypeCode.FullRefresh ||
         stateLag.nonEmpty || staticSettingsChanged || sqlSettingsChanged || storedRowsChanged.nonEmpty ||
-        (checkedUnionAppends.isEmpty && replaceBatch) || missingStages.nonEmpty
+        (checkedUnionAppends.isEmpty && replaceBatch) || missingStages.nonEmpty || clockWindowRecompute
       ) {
         val reason =
           if (forcedFull) "policy_full"
@@ -11549,6 +11729,7 @@ case class RefreshMaterializedViewCommand(
           else if (staticSettingsChanged) "static_settings_changed"
           else if (sqlSettingsChanged) "sql_settings_changed"
           else if (meta.refreshType == RefreshTypeCode.FullRefresh) "persisted_full_refresh"
+          else if (clockWindowRecompute) ClockWindow.Reason
           else if (missingStages.nonEmpty) "missing_staged_changes"
           else if (cdfRebaselineReasons.nonEmpty) "cdf_rebaseline"
           else "replacement_or_unavailable_classifier"
@@ -19760,8 +19941,10 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
         .get(MvMetadata.TargetDeltaTableIdKey)
         .foreach(CreatePublicationLedger.forget(spark, meta.location, _))
     RangeAggregateState.retireStored(spark, meta)
+    MaintainedReads.retire(spark, meta.location)
     val mvQual  = metaName(meta.name)
     val mvShort = meta.name.identifier
+    if (meta.properties.contains(DeltaSourcePolicy.Property)) SkippedCompensation.retire(spark, meta.location)
     if (meta.properties.contains(DeltaSourcePolicy.Property) && FeatureGate.deltaCatalogEnabled(spark))
       RetainedDeltaRows.retire(spark, mvQual)
     val shortOwnedByAnother = mvShort != mvQual &&

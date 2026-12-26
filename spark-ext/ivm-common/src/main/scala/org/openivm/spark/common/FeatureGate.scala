@@ -501,6 +501,26 @@ object FeatureGate {
     */
   val StrictRepairEnabledKey: String = "spark.openivm.refresh.strictRepair.enabled"
 
+  /** Let CREATE freeze a skipping Delta input's lower clock bound, such as
+    * `ymd >= date_format(date_sub(current_date(), 7), 'yyyyMMdd')`, so its retained-row capture reads only rows a
+    * later evaluation can select. Default ON. Off, a new view retains its whole input as before. Views keep what
+    * they recorded at CREATE either way.
+    */
+  val RetainedClockFloorEnabledKey: String = "spark.openivm.deltaInputs.retainedClockFloor.enabled"
+
+  /** Let a refresh read a Delta input that `CREATE OR REPLACE TABLE` or `REPLACE TABLE` replaced in place as the exact
+    * difference between the rows its view last read and the rows it reads now, and maintain the view incrementally.
+    * Default ON. Off, such a replacement resets the input and the refresh rebuilds the view, as before.
+    */
+  val ReplacementDiffEnabledKey: String = "spark.openivm.deltaInputs.replacementDiff.enabled"
+
+  /** Let one look at a Delta table version settle Delta's deletion-vector check for every scan of that version in a
+    * query, instead of a listing of the table's files per scan
+    * ([[org.openivm.spark.optimizer.DeletionVectorScans]]). Default ON. Off, Delta's planner lists the files again
+    * for each scan, as before.
+    */
+  val DeletionVectorScansEnabledKey: String = "spark.openivm.optimizer.deletionVectorScans.enabled"
+
   /** Let CREATE MATERIALIZED VIEW accept an incrementally maintained query that contains a random or
     * time-dependent expression (`rand()`, `uuid()`, `current_date()`, …). Default OFF: incremental
     * maintenance evaluates such an expression only for changed rows, so the view diverges from a
@@ -515,6 +535,40 @@ object FeatureGate {
     * such as an offline check of a whole DAG. Read from the session conf.
     */
   val ExplainStandInsKey: String = "spark.openivm.explain.standIns"
+
+  /** Whether CREATE may maintain a view that reads the clock as CLOCK_WINDOW_RECOMPUTE when no exact clocked strategy
+    * accepts it. When false, such a view gets the verdict it had without that strategy; views already created with it
+    * keep refreshing. Read from the session conf. Default true.
+    */
+  val ClockWindowEnabledKey: String = "spark.openivm.clockWindow.enabled"
+
+  /** Largest input, in bytes of its current Delta snapshot, that a CLOCK_WINDOW_RECOMPUTE view reads whole at each
+    * refresh because no lower-bound clock window bounds it (a lookup such as a small dimension). CREATE refuses a
+    * larger one. A refresh always runs and records an input that has since outgrown it in its refresh evidence.
+    * Accepts byte strings such as `16m`. Default 16 MiB. A view's TBLPROPERTIES
+    * ('openivm.clockWindow.maxLookupBytes' = ...) set its own limit instead.
+    */
+  val ClockWindowMaxLookupBytesKey: String = "spark.openivm.clockWindow.maxLookupBytes"
+
+  val ClockWindowMaxLookupBytesDefault: Long = 16L * 1024L * 1024L
+
+  /** Largest probe, in bytes of its current Delta snapshot, that a CLOCK_WINDOW_RECOMPUTE view reads at each refresh.
+    * A probe is an input no clock window bounds whose rows reach the result only by matching keys: equi-joined to a
+    * side whose every read is bounded, or filtered to constant keys. Its scan reads the columns the view uses. CREATE
+    * refuses a larger one; a refresh stops with CLOCK_WINDOW_PROBE_TOO_LARGE before it scans one that has since
+    * outgrown it, and the view keeps its rows. Accepts byte strings such as `8g`. Default 8 GiB. A view's TBLPROPERTIES
+    * ('openivm.clockWindow.maxProbeBytes' = ...) set its own limit. A larger lookup limit admits a probe too.
+    */
+  val ClockWindowMaxProbeBytesKey: String = "spark.openivm.clockWindow.maxProbeBytes"
+
+  val ClockWindowMaxProbeBytesDefault: Long = 8L * 1024L * 1024L * 1024L
+
+  /** Whether a CLOCK_WINDOW_RECOMPUTE view in CDF or Delta-input mode keeps an input it reads whole only to summarize
+    * it, such as a global MAX or the latest row per key, as state next to the view, maintained from the input's changes,
+    * instead of reading the input whole at each refresh. Such an input is not a lookup, so no lookup limit applies to it.
+    * Read from the session conf. Default true.
+    */
+  val ClockWindowMaintainedReadsEnabledKey: String = "spark.openivm.clockWindow.maintainedReads.enabled"
 
   /** Compile-time cost model observability. Default OFF: when opted in, REFRESH
     * records the deterministic WorkloadFacts-derived cost hint in MV metadata.
@@ -888,6 +942,24 @@ object FeatureGate {
       .orElse(spark.sparkContext.getConf.getOption(StrictRepairEnabledKey))
       .exists(_.trim.equalsIgnoreCase("true"))
 
+  def retainedClockFloorEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(RetainedClockFloorEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(RetainedClockFloorEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
+
+  def deletionVectorScansEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(DeletionVectorScansEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(DeletionVectorScansEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
+
+  def replacementDiffEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(ReplacementDiffEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(ReplacementDiffEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
+
   def allowNonDeterministic(spark: SparkSession): Boolean =
     spark.conf
       .getOption(AllowNonDeterministicKey)
@@ -899,6 +971,34 @@ object FeatureGate {
       .getOption(ExplainStandInsKey)
       .orElse(spark.sparkContext.getConf.getOption(ExplainStandInsKey))
       .exists(_.trim.equalsIgnoreCase("true"))
+
+  def clockWindowEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(ClockWindowEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(ClockWindowEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
+
+  def clockWindowMaxLookupBytes(spark: SparkSession): Long =
+    spark.conf
+      .getOption(ClockWindowMaxLookupBytesKey)
+      .orElse(spark.sparkContext.getConf.getOption(ClockWindowMaxLookupBytesKey))
+      .flatMap(value => scala.util.Try(org.apache.spark.network.util.JavaUtils.byteStringAsBytes(value.trim)).toOption)
+      .filter(_ >= 0L)
+      .getOrElse(ClockWindowMaxLookupBytesDefault)
+
+  def clockWindowMaintainedReadsEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(ClockWindowMaintainedReadsEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(ClockWindowMaintainedReadsEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
+
+  def clockWindowMaxProbeBytes(spark: SparkSession): Long =
+    spark.conf
+      .getOption(ClockWindowMaxProbeBytesKey)
+      .orElse(spark.sparkContext.getConf.getOption(ClockWindowMaxProbeBytesKey))
+      .flatMap(value => scala.util.Try(org.apache.spark.network.util.JavaUtils.byteStringAsBytes(value.trim)).toOption)
+      .filter(_ >= 0L)
+      .getOrElse(ClockWindowMaxProbeBytesDefault)
 
   def costModelEnabled(conf: SparkConf): Boolean =
     boolConf(conf, CostModelEnabledKey, default = false)

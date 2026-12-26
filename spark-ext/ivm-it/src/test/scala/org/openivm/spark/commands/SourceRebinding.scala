@@ -7,6 +7,7 @@ import io.delta.storage.HDFSLogStore
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileStatus, Path}
 import org.apache.spark.sql.SparkSession
+import org.openivm.spark.common.StatementSnapshots
 
 import scala.jdk.CollectionConverters._
 
@@ -24,11 +25,16 @@ class ListingTriggerLogStore(conf: Configuration) extends HDFSLogStore(conf) {
   }
 }
 
+/** Arms an action for the next look at one table: a listing of its log, or a statement's read of the snapshot it
+  * already holds, which lists nothing.
+  */
 object SourceRebinding {
   val logStore: (String, String) = "spark.delta.logStore.class" -> classOf[ListingTriggerLogStore].getName
 
   private var armed: Option[(String, () => Unit)] = None
   private var fired                               = false
+
+  StatementSnapshots.afterReadForTesting = log => take(log.logPath).foreach(_())
 
   def onNextListing(table: String)(action: => Unit): Unit = synchronized {
     armed = Some(key(new Path(new Path(table), "_delta_log")) -> (() => action))

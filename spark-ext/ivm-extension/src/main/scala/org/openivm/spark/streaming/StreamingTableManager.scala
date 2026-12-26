@@ -28,6 +28,7 @@ import org.openivm.spark.common.{
   LifecycleLockTimeoutException,
   MvCatalog,
   MvMetadata,
+  StatementSnapshots,
   StreamingDependencyCatalog,
   StreamingDependencySource,
   StreamingDependencyTarget
@@ -170,7 +171,9 @@ object StreamingTableManager {
       definition: StreamingTableDefinition,
       plannedPath: Option[String],
       expandsViews: Boolean,
-      inputs: Option[StreamingInputScope]
+      inputs: Option[StreamingInputScope],
+      // What a dispatch must have approved: the inputs' scope, or with requireScope that of every Delta source (#429).
+      approval: Option[DeltaInputPlan.Scope]
   )
 
   private[spark] final case class CascadePlan(
@@ -181,7 +184,7 @@ object StreamingTableManager {
 
   private[spark] def inputPlan(spark: SparkSession, spec: StreamingTableSpec): Option[DeltaInputPlan.Scope] =
     SparkSessionAccess.withActiveSession(spark) {
-      prepare(spark, spec).inputs.map(_.scope)
+      prepare(spark, spec).approval
     }
 
   private def prepare(spark: SparkSession, spec: StreamingTableSpec): Prepared = {
@@ -216,7 +219,13 @@ object StreamingTableManager {
       inputScopeDigest = inputs.map(_.scope.digest),
       inputReadScopeDigest = inputs.flatMap(_.readDigest)
     )
-    Prepared(frame, runtime, identity, scoped, plannedPath, !(expandedQuery eq spec.query), inputs)
+    val approval = inputs
+      .map(_.scope)
+      .orElse(
+        if (DeltaInputPlan.required(spark)) StreamingInputScope.approval(spark, spec, identity, plannedPath, definition)
+        else None
+      )
+    Prepared(frame, runtime, identity, scoped, plannedPath, !(expandedQuery eq spec.query), inputs, approval)
   }
 
   private def createInternal(
@@ -225,8 +234,9 @@ object StreamingTableManager {
       insight: InsightOperation,
       expectedScope: Option[String]
   ): StreamingTableStatus = {
-    val Prepared(frame, runtime, identity, definition, plannedPath, expandsViews, preparedInputs) = prepare(spark, spec)
-    DeltaInputPlan.validate(spark, expectedScope, preparedInputs.map(_.scope))
+    val Prepared(frame, runtime, identity, definition, plannedPath, expandsViews, preparedInputs, approval) =
+      prepare(spark, spec)
+    DeltaInputPlan.validate(spark, expectedScope, approval)
     val inputs            = if (expectedScope.isDefined) preparedInputs.map(_.forApprovedDispatch) else preparedInputs
     val dependencySources = resolveManagedDependencySources(spark, definition)
     val rebuildAdmission = prepareRebuildAdmission(
@@ -2778,7 +2788,7 @@ object StreamingTableManager {
     def available(identity: String, path: String): Unit =
       if (admitted) requireAvailableSource(spark, identity, path, dependent)
     val resolved = logs.flatten.distinct.flatMap { log =>
-      val head = log.update()
+      val head = StatementSnapshots.latest(log)
       val path = StreamingTableMetadata.normalizePath(spark, log.dataPath)
       streamingSource(spark, path, head.metadata.id, head).map { source =>
         available(source.parentIdentity, source.parentPath)

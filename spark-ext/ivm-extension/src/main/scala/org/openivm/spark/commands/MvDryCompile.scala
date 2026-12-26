@@ -139,7 +139,8 @@ object MvDryCompile {
 
   /** The dry-compile result surfaced to the two introspection commands. `frozen` is `analyzed` with any clock
     * the classification binds already fixed, as CREATE checks it for random or time-dependent expressions, and
-    * `clocked` says whether the view refreshes through that clock binding.
+    * `clocked` says whether the view refreshes through that clock binding. `clockWindow` is the
+    * CLOCK_WINDOW_RECOMPUTE analysis of a definition that reads the clock and no exact recognizer claims.
     */
   final case class DryCompileResult(
       name: TableIdentifier,
@@ -150,7 +151,8 @@ object MvDryCompile {
       outputSchema: StructType,
       analyzed: LogicalPlan,
       frozen: LogicalPlan,
-      clocked: Boolean = false
+      clocked: Boolean = false,
+      clockWindow: Option[Either[ClockWindow.Refusal, ClockWindow.Admission]] = None
   )
 
   /** The reason recorded when relation-local Delta inputs admit no signed incremental plan. */
@@ -162,7 +164,8 @@ object MvDryCompile {
       userQueryText: String,
       clusterColumns: Seq[String] = Seq.empty,
       policy: RefreshPolicy = RefreshPolicy.Auto,
-      sourceOptions: Seq[DeltaSourcePolicy.Declaration] = Seq.empty
+      sourceOptions: Seq[DeltaSourcePolicy.Declaration] = Seq.empty,
+      properties: Map[String, String] = Map.empty
   ): DryCompileResult = {
     import MvCommandHelper._
     // Clustering is a physical-layout hint only; it changes neither the refresh
@@ -173,7 +176,7 @@ object MvDryCompile {
       PublicOutputNames.plan(spark, userQueryText).fold(userQueryText)(_.physicalSql)
 
     val (qualNames, qualSchemas, compileSchemas, shortToQual) =
-      collectSourceSchemas(spark, queryText)
+      collectSourceSchemas(StatementSnapshots.analyzed(spark, queryText))
 
     // Same centralized VALIDATED binding the CREATE/REFRESH paths use, so the dry
     // classification resolves, validates, and compiles against the SQL-visible
@@ -188,8 +191,8 @@ object MvDryCompile {
       shortToQual,
       Map.empty
     )
-    val analyzed     = spark.sql(queryText).queryExecution.analyzed
-    val outputSchema = spark.sql(userQueryText).schema
+    val analyzed     = StatementSnapshots.analyzed(spark, queryText)
+    val outputSchema = StatementSnapshots.analyzed(spark, userQueryText).schema
     if (qualNames.isEmpty && FullSourceSnapshot.isConstant(analyzed))
       return DryCompileResult(
         name,
@@ -207,10 +210,10 @@ object MvDryCompile {
       if (sourceOptions.isEmpty) None
       else {
         DeltaInputs.resolve(spark, analyzed, sourceOptions, qualNames)
-        try Some(Some(DeltaInputs.program(spark, queryText, analyzed, qualNames)))
+        try Some(Some(DeltaInputs.program(spark, queryText, analyzed, qualNames, properties = properties)))
         catch { case _: DeltaInputs.NoInputPlan => Some(None) }
       }
-    val program = signed.getOrElse(ClockedCdf.admit(spark, policy, queryText, analyzed, qualNames))
+    val program = signed.getOrElse(ClockedCdf.admit(spark, policy, queryText, analyzed, qualNames, properties))
     if (signed.isEmpty) requireDistinctCdfSourceNames(spark, qualNames, usesCompiler = program.isEmpty)
     signed match {
       case Some(None) =>
@@ -237,7 +240,35 @@ object MvDryCompile {
           outputSchema,
           analyzed,
           p.plan.frozen,
-          clocked = true
+          clocked = true,
+          clockWindow = p.plan match {
+            case window: ClockWindow.Recompute => Some(scala.util.Right(window.admission))
+            case _                             => None
+          }
+        )
+      case None =>
+    }
+    // Intercept mode has no clocked CDF program. As CREATE does, INCREMENTAL and INCREMENTAL STRICT recompute a view
+    // whose clock reads only bounded inputs at the instant of each refresh.
+    val intercepted =
+      if (
+        signed.isEmpty && ChangePropagationFactory.forSession(spark).requiresDmlInterception &&
+        (policy == RefreshPolicy.Incremental || policy == RefreshPolicy.IncrementalStrict) &&
+        pinBinding.resolvedPins.isEmpty && ClockWindow.clocked(analyzed) && FeatureGate.clockWindowEnabled(spark)
+      ) ClockWindow.admit(spark, analyzed, qualNames, properties = properties).toOption
+      else None
+    intercepted match {
+      case Some(admission) =>
+        return DryCompileResult(
+          name,
+          ClockWindow.classification,
+          CompiledRefresh(RefreshTypeCode.ClockWindowRecompute, RefreshTypeCode.ClockWindowRecomputeName, "", ""),
+          qualNames,
+          Seq.empty,
+          outputSchema,
+          analyzed,
+          analyzed,
+          clockWindow = Some(scala.util.Right(admission))
         )
       case None =>
     }
@@ -354,7 +385,49 @@ object MvDryCompile {
           pathBindUserFullQuery(name, queryText, pinBinding, qualNames, pinBinding.resolvedPins)
         )
     )
-    DryCompileResult(name, verdict, compiled, qualNames, rewrittenStatements, outputSchema, analyzed, analyzed)
+    // The verdict above is the default policy's. Under INCREMENTAL or INCREMENTAL STRICT, CREATE recomputes a bounded
+    // clock-reading view at each refresh's instant, unless an exact clocked CDF recognizer claims it first.
+    val clockWindow =
+      if (
+        !ClockWindow.clocked(analyzed) || qualNames.isEmpty || pinBinding.resolvedPins.nonEmpty ||
+        !FeatureGate.clockWindowEnabled(spark)
+      ) None
+      else {
+        val claimed = ChangePropagationFactory.forSession(spark).mode == ChangeFeedMode.Cdf &&
+          scala.util
+            .Try(ClockedCdf.prepare(spark, queryText, analyzed, qualNames, properties = properties))
+            .toOption
+            .flatten
+            .exists(program => !program.plan.isInstanceOf[ClockWindow.Recompute])
+        if (claimed) None
+        else {
+          // Intercept mode reads every input no window bounds whole; CDF and Delta-input views keep state of those
+          // they only aggregate.
+          val maintain = FeatureGate.clockWindowMaintainedReadsEnabled(spark) &&
+            !(signed.isEmpty && ChangePropagationFactory.forSession(spark).requiresDmlInterception)
+          Some(
+            ClockWindow.admit(
+              spark,
+              analyzed,
+              qualNames,
+              refuseOversized = false,
+              properties = properties,
+              maintain = maintain
+            )
+          )
+        }
+      }
+    DryCompileResult(
+      name,
+      verdict,
+      compiled,
+      qualNames,
+      rewrittenStatements,
+      outputSchema,
+      analyzed,
+      analyzed,
+      clockWindow = clockWindow
+    )
   }
 
   /** A refresh statement that Spark cannot run: it does not parse, or it calls a table function or generator that does
