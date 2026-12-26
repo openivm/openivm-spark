@@ -9914,7 +9914,7 @@ case class RefreshMaterializedViewCommand(
         try directTextCut.verifyBatches(spark, scopeQuery, viewNameStr, batches, textTargetVersion)
         catch {
           // A column the view reads changed type or name since that cut, so its rows cannot be read there. The source
-          // fingerprint check below refuses the refresh, or a switch to FULL rebuilds the view (#476).
+          // fingerprint check below refuses the refresh; REFRESH ... FULL or a switch to FULL rebuilds it (#476).
           case _: CdfCreateSnapshots.SchemaChanged => ()
           case changed: ExactTextCdf.StoredRowsChanged =>
             decisionReason = Some(ExactTextCdf.StoredRowsChanged.Reason)
@@ -10828,11 +10828,11 @@ case class RefreshMaterializedViewCommand(
             (schemas, relations.result(), identityMap)
           }
         }
-      // A recompute reads its sources' current columns. A switch to FULL, as REFRESH ... FULL makes, and a refresh under
-      // FULL rebuild a view whose read columns are all still there, as after a type widening, retyping its table, and
+      // A recompute reads its sources' current columns. REFRESH ... FULL, a switch to FULL and a refresh under FULL
+      // rebuild a view whose read columns are all still there, as after a type widening, retyping its table, and
       // record its sources as they are now (#476).
-      val recomputesSources =
-        policyChange.contains(RefreshPolicy.Full) || policyChange.isEmpty && meta.refreshPolicy == RefreshPolicy.Full
+      val recomputesSources = full || policyChange.contains(RefreshPolicy.Full) ||
+        policyChange.isEmpty && meta.refreshPolicy == RefreshPolicy.Full
       lazy val readColumnsKept = recordedRead.exists(_.forall { case (source, columns) =>
         freshSchemas.get(source).exists(schema => columns.forall(c => schema.fieldNames.exists(_.equalsIgnoreCase(c))))
       })
