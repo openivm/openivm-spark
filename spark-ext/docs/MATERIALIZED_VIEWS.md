@@ -2693,7 +2693,11 @@ incremental rank index.
 The cache stores exact group counts and distinct-value frequencies. Creation
 seeds it from the grouped input, and refresh applies the compiled signed input
 delta before evaluating the window. Checkpoints bind it to source identities,
-schemas and consumed versions, and to the target's identity and version.
+schemas and consumed versions, and to the target's identity and version. Each
+string of a checkpoint is written with its length, so a source schema of any
+width fits, such as one with hundreds of documented columns (#535). A checkpoint
+an earlier engine wrote still reads, and one that cannot be read is a cache
+miss.
 Unsupported shapes or a cache miss retain the native incremental program.
 Exceeding a cache capacity limit during preparation also uses that program,
 without publishing partial cache state. Identity and integrity failures still
