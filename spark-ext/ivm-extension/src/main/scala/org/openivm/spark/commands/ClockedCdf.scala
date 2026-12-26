@@ -407,7 +407,7 @@ private[commands] object ClockedCdf {
         )
         if (appends.nonEmpty) {
           require(appends(name) == CdfChangeAvailability.ProvenAppend(s.dataPath, s.tableId))
-          batch -> false
+          (batch, false, false)
         } else {
           val log = collected
             .get(name)
@@ -417,6 +417,8 @@ private[commands] object ClockedCdf {
             .getOrElse(throw new IllegalStateException(s"Clocked CDF source '$name' has no readable Delta log"))
           val feed      = !LogInputs.isLogInput(log)
           var keepsRows = !aged.contains(batch)
+          // A staged feed can hold any change.
+          var retracts = aged.contains(batch)
           // The signed feed carries every row a RESTORE changes, such as one that takes an upstream view's failed
           // refresh back out. Only a commit that changes how rows are read refuses (#441).
           val start = CdfCreateSnapshots.verifyChanges(
@@ -428,9 +430,12 @@ private[commands] object ClockedCdf {
             read = read.get(name),
             keepContract = true,
             startUnread = !plan.readsPriorInputs,
-            observe = (previous, actions) => keepsRows &&= DeltaSourceChanges.addsNoChangeRows(previous, actions, feed)
+            observe = (previous, actions) => {
+              keepsRows &&= DeltaSourceChanges.addsNoChangeRows(previous, actions, feed)
+              retracts ||= DeltaSourceChanges.mayRetract(actions)
+            }
           )
-          batch.copy(startVersionExclusive = start) -> keepsRows
+          (batch.copy(startVersionExclusive = start), keepsRows, retracts)
         }
       }
       val before = verified.map(_._1)
@@ -438,8 +443,15 @@ private[commands] object ClockedCdf {
       // govern how rows are read, as OPTIMIZE, VACUUM and ALTER TABLE ... SET TBLPROPERTIES do, has no change rows.
       // Its reader returns them as a scan the optimizer cannot prove empty, so every join the feed reaches would
       // read its other inputs first (#507).
-      val keptRows = verified.collect { case (batch, true) => batch.baseTable }.toSet
+      val keptRows = verified.collect { case (batch, true, _) => batch.baseTable }.toSet
       if (keptRows.nonEmpty) profile.appendStep("clocked_rows_kept", s"inputs=${keptRows.size}", 0L)
+      // An update of only columns the plan does not read leaves images that cancel, yet each would name a key to
+      // repair (#544). Only a range that can take a row out holds such images.
+      val cancelling =
+        if (CdfNetChangeGrouping.valueDetermined(plan.frozen))
+          verified.collect { case (batch, false, true) => batch.baseTable }.toSet
+        else Set.empty[String]
+      if (cancelling.nonEmpty) profile.appendStep("change_images_netted", s"inputs=${cancelling.size}", 0L)
       // Rebind only the before-image files. The signed feed and the published
       // watermark still describe the entire interval collected by the caller.
       val agedNames = aged.keysIterator.map(_.baseTable).toSet
@@ -515,6 +527,8 @@ private[commands] object ClockedCdf {
                 spark,
                 LocalRelation(feed.queryExecution.analyzed.output.map(_.newInstance()))
               )
+            else if (cancelling(batch.baseTable))
+              NetProjection.withoutCancelledImages(feed, projected(source).fieldNames.toSeq)
             else feed
           },
           appends.nonEmpty || insertOnly,

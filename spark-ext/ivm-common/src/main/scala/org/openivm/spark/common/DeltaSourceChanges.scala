@@ -845,6 +845,15 @@ object DeltaSourceChanges {
       case _                                                     => false
     }
 
+  /** Whether a commit can take a row out of its table's changes: it removes a file with its rows, or writes change data,
+    * which holds the images of updated and deleted rows. A commit that only adds rows cannot (#544).
+    */
+  private[spark] def mayRetract(actions: Seq[Action]): Boolean = actions.exists {
+    case file: RemoveFile => file.dataChange
+    case _: AddCDCFile    => true
+    case _                => false
+  }
+
   private def validateActions(
       log: DeltaLog,
       protocol: Protocol,
