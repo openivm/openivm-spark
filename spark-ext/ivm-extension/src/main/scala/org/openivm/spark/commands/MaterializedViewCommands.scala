@@ -7483,9 +7483,22 @@ case class RefreshMaterializedViewCommand(
           "Delta can skip writes to the view or its catalog."
       )
     DeltaInputPlan.withApproval(spark, statementHash, DeltaInputPlan.mvKey(spark, name)) { approval =>
-      org.apache.spark.openivm.RefreshShuffleScope(spark.sparkContext)(runRefresh(spark, approval))
+      org.apache.spark.openivm.RefreshShuffleScope(spark.sparkContext) {
+        recoveredPublication = false
+        val rows = runRefresh(spark, approval)
+        // A refresh that published a refresh whose state publication was lost stopped at that refresh's cut. The same
+        // statement then applies the source commits after it, from the state it published (#516).
+        if (!recoveredPublication) rows
+        else {
+          recoveredPublication = false
+          runRefresh(spark, approval)
+        }
+      }
     }
   }
+
+  // Set by a refresh that published a stopped refresh from its write's evidence, and read by `statement`.
+  @transient private var recoveredPublication = false
 
   private def runRefresh(spark: SparkSession, approval: Option[String]): Seq[Row] = {
     import MvCommandHelper._
@@ -7499,11 +7512,13 @@ case class RefreshMaterializedViewCommand(
         // A row a notebook published by a bare name has no database to carry the statement's catalog.
         val catalog    = if (meta.name.database.isEmpty) None else name.catalog.orElse(meta.name.catalog)
         val storedName = TableIdentifier(meta.name.table, meta.name.database, catalog)
+        val stored     = copy(name = storedName)
         val rows = org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { isolated =>
           name.catalog.foreach(isolated.catalog.setCurrentCatalog)
           name.database.foreach(isolated.catalog.setCurrentDatabase)
-          copy(name = storedName).runRefresh(isolated, approval)
+          stored.runRefresh(isolated, approval)
         }
+        recoveredPublication = stored.recoveredPublication
         return if (expectedQueryHash.isEmpty) rows
         else rows.map(row => Row.fromSeq(row.toSeq.updated(2, sqlIdent(name))))
       case _ => ()
@@ -8099,7 +8114,10 @@ case class RefreshMaterializedViewCommand(
       else propagation.mode == ChangeFeedMode.Cdf && !propagation.requiresDmlInterception
     if (
       meta.refreshPolicy != RefreshPolicy.IncrementalStrict || !supported ||
-      meta.properties.contains(DeltaSourcePolicy.Property) || meta.lastVersion < 0L ||
+      // A view that reads relation-local Delta inputs publishes a stopped refresh from its write's evidence, unless a
+      // skipping input keeps a retained chain that the lost publication held (#516).
+      (meta.properties.contains(DeltaSourcePolicy.Property) && !DeltaInputRefresh.retainsChain(meta)) ||
+      meta.lastVersion < 0L ||
       spark.sessionState.conf.ignoreMissingFiles || spark.sessionState.conf.ignoreCorruptFiles
     ) return meta
     val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
@@ -9234,9 +9252,16 @@ case class RefreshMaterializedViewCommand(
                 refused.reason == DeltaInputRefresh.StateLag && meta.refreshPolicy == RefreshPolicy.IncrementalStrict
               emitEnd(if (strict) "incremental_strict_rejected" else "refresh_failed", meta.refreshTypeName, 0)
               throw refused
+            case refused: OpenIvmInputRebaselineRequiredException =>
+              decisionReason = Some(DeltaInputRefresh.StateLag)
+              val strict = meta.refreshPolicy == RefreshPolicy.IncrementalStrict
+              emitEnd(if (strict) "incremental_strict_rejected" else "refresh_failed", meta.refreshTypeName, 0)
+              throw refused
           }
         if (propagation.requiresDmlInterception && completed.meta.lastVersion > meta.lastVersion)
           DeltaInputRefresh.publishInterceptCascade(spark, meta, completed)
+        if (completed.recovered && sourceVersionAdvance.isEmpty && policyChange.isEmpty && !full)
+          recoveredPublication = true
         evidenceCapture = Some(completed.inputs)
         decisionReason = completed.reason
         val observed = completed.inputs.sources.map { source =>

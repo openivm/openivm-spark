@@ -1,0 +1,229 @@
+package org.openivm.spark.common.rocksdb
+
+import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
+import org.openivm.spark.commands.{EvaluationClock, MaterializedViewLifecycle}
+import org.openivm.spark.common.{
+  DeltaSourcePolicy,
+  FeatureGate,
+  OpenIvmInputRebaselineRequiredException,
+  RefreshTypeCode
+}
+
+import java.time.{Instant, ZoneOffset}
+import java.time.format.DateTimeFormatter
+import scala.jdk.CollectionConverters._
+
+/** A refresh of a view over skip-listed inputs whose state publication was lost: the next application restores the
+  * state from before it, and dbt's CREATE IF NOT EXISTS and REFRESH run. A view whose inputs keep no copy publishes
+  * the stopped refresh from the cut its write recorded, keeping the rows its skipped commits removed. A STRICT view
+  * whose retained chain the lost publication held restores and replays it. One it can neither publish nor restore
+  * refuses with the re-baseline, changing nothing, and a foreign write keeps its refusal (#516).
+  */
+class SkipListedStoppedRefreshSpec extends StrictRefreshLagSpecBase("skip-listed-stopped-refresh") {
+  override protected def extraSparkConf: Map[String, String] =
+    super.extraSparkConf ++ Map(
+      unmarkedRefreshes                                    -> "false",
+      FeatureGate.DeltaAutoCompactKey                      -> "false",
+      FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey -> "slr_landing",
+      "spark.sql.session.timeZone"                         -> "UTC"
+    )
+
+  private val json    = new ObjectMapper()
+  private val hash    = "5b2e1d0c9f8a7b6c5d4e3f2a1b0c9d8e"
+  private val props   = s"TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash')"
+  private val instant = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSSSSS").withZone(ZoneOffset.UTC)
+  private val text    = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneOffset.UTC)
+  private val month   = DateTimeFormatter.ofPattern("yyyyMM").withZone(ZoneOffset.UTC)
+  private val T0      = Instant.parse("2026-03-05T10:30:00Z")
+
+  private def hours(n: Long): Instant = T0.plusSeconds(n * 3600L)
+
+  private def frozen(query: String, at: Instant): String =
+    query.replaceAll("(?i)current_timestamp\\(\\)", s"TIMESTAMP '${instant.format(at)}'")
+
+  /** The recorded cut entry of each skip-listed input of `view`. */
+  private def entries(view: String): Seq[JsonNode] =
+    json
+      .readTree(meta(view).properties(DeltaSourcePolicy.Property))
+      .get("sources")
+      .elements()
+      .asScala
+      .filter(_.get("skip_change_commits").asBoolean())
+      .toVector
+
+  /** Two skip-listed inputs under an hour window, recomputed from their snapshots, and a ledger of each one's accepted
+    * rows.
+    */
+  private final class Feeds(p: String) {
+    val inputs: Seq[String]  = Seq(0, 1).map(i => s"slr_landing.${p}_t$i")
+    val ledgers: Seq[String] = Seq(0, 1).map(i => s"${p}_l$i")
+    val view                 = s"${p}_events"
+
+    def id(i: Int, k: Int): String = s"${p}_${i}_$k"
+
+    def row(i: Int, id: String, at: Instant): String =
+      s"('$id', '${text.format(at)}', 'eastus', '${month.format(at)}')"
+
+    def seed(): Unit = {
+      spark.sql("CREATE DATABASE IF NOT EXISTS slr_landing")
+      (inputs ++ ledgers).foreach { table =>
+        sql(
+          s"CREATE TABLE $table (id STRING, logged_at STRING, region STRING, event_month STRING) " +
+            "USING DELTA PARTITIONED BY (event_month)"
+        )
+      }
+      Seq(0, 1).foreach(i =>
+        append(
+          i,
+          Seq(-150L, -20L, -3L, -1L).zipWithIndex.map { case (h, k) =>
+            row(i, id(i, k), hours(h))
+          }
+        )
+      )
+    }
+
+    def append(i: Int, rows: Seq[String]): Unit =
+      Seq(inputs(i), ledgers(i)).foreach(t => sql(s"INSERT INTO $t VALUES ${rows.mkString(", ")}"))
+
+    def body(tables: Seq[String]): String = {
+      val months = "s.event_month BETWEEN date_format(CAST(date_sub(to_date(current_timestamp()), 9) AS TIMESTAMP), " +
+        "'yyyyMM') AND date_format(current_timestamp(), 'yyyyMM')"
+      val branches = tables.zipWithIndex.map { case (table, i) =>
+        s"""SELECT '${p}_t$i' AS feed_name, CAST(s.id AS STRING) AS message_id,
+           |  TRY_CAST(s.logged_at AS TIMESTAMP) AS event_time, CAST(s.region AS STRING) AS source_region
+           |FROM $table AS s
+           |WHERE $months""".stripMargin
+      }
+      s"""WITH source_rows AS (
+         |${branches.mkString("\nUNION ALL\n")}
+         |)
+         |SELECT r.feed_name, r.message_id, r.event_time, r.source_region
+         |FROM source_rows AS r
+         |WHERE r.event_time >= DATE_TRUNC('HOUR', CURRENT_TIMESTAMP()) - INTERVAL 197 HOURS
+         |  AND r.event_time <= CURRENT_TIMESTAMP()""".stripMargin
+    }
+
+    /** dbt's statement for the view: CREATE at the first run, CREATE IF NOT EXISTS at every later one. */
+    def create(at: Instant): Unit = EvaluationClock.withFixedClock(at) {
+      sql(
+        s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view $props REFRESH POLICY INCREMENTAL STRICT AS ${body(inputs)}"
+      ).collect()
+    }
+
+    def refresh(at: Instant): Unit = EvaluationClock.withFixedClock(at)(refreshMv(view))
+
+    def check(at: Instant): Unit = assertMvCorrect(view, frozen(body(ledgers), at))
+
+    def compensated(i: Int): Long =
+      entries(view)
+        .find(_.get("name").asText().endsWith(s"${p}_t$i"))
+        .flatMap(entry => Option(entry.get("compensation")))
+        .fold(0L)(_.get("rows").asLong())
+  }
+
+  it("publishes a refresh whose state publication was lost, keeping the rows its inputs' skipped DELETEs removed") {
+    val feeds = new Feeds("slrw")
+    feeds.seed()
+    feeds.create(T0)
+    meta(feeds.view).refreshTypeName shouldBe RefreshTypeCode.ClockWindowRecomputeName
+    entries(feeds.view).map(_.get("accepted_source").asText()).toSet shouldBe Set("snapshot")
+    sql(s"DELETE FROM ${feeds.inputs(1)} WHERE id = '${feeds.id(1, 2)}'").collect()
+    feeds.refresh(hours(1))
+    feeds.check(hours(1))
+    feeds.compensated(1) shouldBe 1L
+    val recorded = meta(feeds.view).lastVersion
+
+    feeds.append(0, Seq(feeds.row(0, "late", hours(2))))
+    sql(s"DELETE FROM ${feeds.inputs(0)} WHERE id = '${feeds.id(0, 3)}'").collect()
+    EvaluationClock.withFixedClock(hours(3))(losePublication(feeds.view))
+    mvDataVersion(feeds.view) should be > recorded
+
+    coldStart()
+    meta(feeds.view).lastVersion shouldBe recorded
+    feeds.create(hours(4))
+    feeds.refresh(hours(4))
+    // The refresh published the stopped one as it wrote it, at its clock, rather than restoring its rows.
+    feeds.check(hours(3))
+    meta(feeds.view).lastVersion shouldBe mvDataVersion(feeds.view)
+    commits(feeds.view, recorded).map(_._1) should not contain "RESTORE"
+    Seq(0, 1).map(feeds.compensated) shouldBe Seq(1L, 1L)
+
+    feeds.append(1, Seq(feeds.row(1, "next", hours(5))))
+    feeds.refresh(hours(6))
+    feeds.check(hours(6))
+  }
+
+  private def latest(src: String): String =
+    "SELECT observation_id, seq, v FROM (SELECT observation_id, seq, v, ROW_NUMBER() OVER (PARTITION BY " +
+      s"observation_id ORDER BY seq DESC, v) AS rn FROM $src) WHERE rn = 1"
+
+  /** A view whose skip-listed input keeps a retained chain, refreshed into a lost publication, with a ledger of the
+    * input's accepted rows.
+    */
+  private def lostChain(tag: String, view: String): (String, String, Long) = {
+    spark.sql("CREATE DATABASE IF NOT EXISTS slr_landing")
+    val src    = s"slr_landing.${tag}_obs"
+    val ledger = s"${tag}_accepted"
+    Seq(src, ledger).foreach(t => sql(s"CREATE TABLE $t (observation_id STRING, seq INT, v INT) USING DELTA"))
+    def append(rows: String): Unit = Seq(src, ledger).foreach(t => sql(s"INSERT INTO $t VALUES $rows"))
+    append("('a', 1, 10), ('a', 2, 20), ('b', 1, 30)")
+    val create = s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view $props REFRESH POLICY INCREMENTAL STRICT AS " +
+      latest(src)
+    sql(create).collect()
+    entries(view).foreach(_.has("history_id") shouldBe true)
+    sql(s"DELETE FROM $src WHERE observation_id = 'b'").collect()
+    append("('a', 3, 5), ('c', 1, 7)")
+    val recorded = meta(view).lastVersion
+    losePublication(view)
+    mvDataVersion(view) should be > recorded
+    (create, latest(ledger), recorded)
+  }
+
+  it("restores and replays a view whose retained chain the lost publication held, keeping its skipped DELETE") {
+    val view                       = "slrc_latest"
+    val (create, oracle, recorded) = lostChain("slrc", view)
+
+    coldStart()
+    sql(create).collect()
+    refreshMv(view)
+    assertMvCorrect(view, oracle)
+    meta(view).lastVersion shouldBe mvDataVersion(view)
+    commits(view, recorded).map(_._1) should contain("RESTORE")
+  }
+
+  it("refuses with the re-baseline a lost refresh it can neither publish nor restore, changing nothing") {
+    val view                  = "slrv_latest"
+    val (create, _, recorded) = lostChain("slrv", view)
+    vacuum(meta(view).location, recorded)
+    val live = mvDataVersion(view)
+
+    coldStart()
+    sql(create).collect()
+    assertUnchangedAfter(view, recorded, live) {
+      val refused = intercept[OpenIvmInputRebaselineRequiredException](refreshMv(view))
+      refused.condition shouldBe OpenIvmInputRebaselineRequiredException.Condition
+      refused.getMessage should startWith(s"[${OpenIvmInputRebaselineRequiredException.Condition}]")
+      refused.getMessage should include("RESUME INPUTS FROM CURRENT SNAPSHOT")
+      refused.getMessage should include("Nothing was modified")
+      refused.getMessage should not include "DROP MATERIALIZED VIEW"
+    }
+  }
+
+  it("keeps refusing a foreign write after a skip-listed view's lost publication") {
+    val view                  = "slrf_latest"
+    val (create, _, recorded) = lostChain("slrf", view)
+    foreignWrite(meta(view).location, "")
+    val live = mvDataVersion(view)
+
+    coldStart()
+    assertUnchangedAfter(view, recorded, live) {
+      // dbt's run: either of its statements may refuse.
+      val refused = intercept[IllegalStateException] {
+        sql(create).collect()
+        refreshMv(view)
+      }
+      refused should not be an[OpenIvmInputRebaselineRequiredException]
+      refused.getMessage should include("state_lag")
+    }
+  }
+}
