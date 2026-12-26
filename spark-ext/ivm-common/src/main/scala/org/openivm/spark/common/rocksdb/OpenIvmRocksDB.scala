@@ -6,6 +6,7 @@ import org.rocksdb.{
   ColumnFamilyDescriptor,
   ColumnFamilyHandle,
   ColumnFamilyOptions,
+  CompactRangeOptions,
   DBOptions,
   FlushOptions,
   Options,
@@ -1548,6 +1549,38 @@ final class OpenIvmRocksDB(
       } finally batch.close()
     }
 
+  /** Drops every row of `columnFamily` below `endKey` with one range tombstone, then compacts the family so the rows
+    * leave its files. Like [[appendUnsynced]] this skips the logical-transaction undo log and the manifest version, so
+    * it is only for diagnostic rows that age out, for which either outcome of a crash is fine. Returns whether any
+    * row was below `endKey`.
+    */
+  private[common] def expireUnsynced(columnFamily: String, endKey: Array[Byte]): Boolean =
+    withNativeHandle("expire_unsynced") {
+      val handle = cf(columnFamily)
+      val first  = dbHandle.newIterator(handle)
+      val expired =
+        try {
+          first.seekToFirst()
+          first.isValid && java.util.Arrays.compareUnsigned(first.key(), endKey) < 0
+        } finally first.close()
+      if (expired) {
+        val batch = new WriteBatch()
+        val stats = new BatchStats
+        try {
+          stats.touch(columnFamily)
+          stats.add(endKey.length.toLong)
+          batch.deleteRange(handle, Array.emptyByteArray, endKey)
+          writePhysicalBatch(batch, stats, syncWalWrite = false)
+        } finally batch.close()
+        // The expired rows sit mostly in the bottommost level, which a default manual compaction skips.
+        val options = new CompactRangeOptions()
+          .setBottommostLevelCompaction(CompactRangeOptions.BottommostLevelCompaction.kForceOptimized)
+        try dbHandle.compactRange(handle, null, null, options)
+        finally options.close()
+      }
+      expired
+    }
+
   /** Keep this database's native handle open for one short, logical catalog
     * operation. Nested reads, scans, and batches reuse the handle and the
     * cross-process lock instead of reopening RocksDB for every key.
@@ -1849,6 +1882,25 @@ final class OpenIvmRocksDB(
     compactCalls.incrementAndGet()
     ()
   }
+
+  /** Compacts every column family once the live table files number more than `minFiles` and average under
+    * `smallBytes`. That is what a store opened and closed for each small write leaves: RocksDB's own compaction only
+    * moves such files, unmerged, to the bottommost level, which a default manual compaction then skips. A store of
+    * large files is left to RocksDB. Returns whether it compacted.
+    */
+  private[rocksdb] def compactSmallTables(minFiles: Int, smallBytes: Long): Boolean =
+    withNativeHandle("compact_small_tables") {
+      val files = dbHandle.getLiveFilesMetaData.asScala
+      val small = files.size > minFiles && files.iterator.map(_.size).sum < smallBytes * files.size
+      if (small) {
+        val options = new CompactRangeOptions()
+          .setBottommostLevelCompaction(CompactRangeOptions.BottommostLevelCompaction.kForceOptimized)
+        try columnFamilyHandles.values.foreach(handle => dbHandle.compactRange(handle, null, null, options))
+        finally options.close()
+        compactCalls.incrementAndGet()
+      }
+      small
+    }
 
   def close(): Unit = withWriteLock {
     if (closed) return

@@ -654,6 +654,26 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       an[IllegalStateException] should be thrownBy db.currentVersion
     }
 
+    it("retires old manifests and compacts table files of a store opened for one operation at a time") {
+      val spark  = newSpark("registry-transient-maintenance")
+      val dbDir  = newDir("transient-maintenance-db")
+      val writes = 2 * OpenIvmRocksDBConf.default.compactionThresholdSstCount
+      (1 to writes).foreach { index =>
+        OpenIvmRocksDBRegistry.withTransient(spark, dbDir.getAbsolutePath, Seq("meta")) { db =>
+          db.withBatch(batch =>
+            OpenIvmRocksDBBatchOps.put(db, batch, "meta", RocksDBCodec.utf8(s"k$index"), Array[Byte](1))
+          )
+        }
+      }
+      val manifests = new File(dbDir, "openivm-manifests").list().filter(_.startsWith("MANIFEST-"))
+      manifests.length should be <= OpenIvmRocksDBConf.default.minVersionsToRetain + 1
+      // Each write leaves a table file in each of its two families; compaction runs once they pass the threshold.
+      dbDir.list().count(_.endsWith(".sst")) should be <= OpenIvmRocksDBConf.default.compactionThresholdSstCount + 2
+      OpenIvmRocksDBRegistry.withTransient(spark, dbDir.getAbsolutePath, Seq("meta")) { db =>
+        (1 to writes).forall(index => db.get("meta", RocksDBCodec.utf8(s"k$index")).isDefined) shouldBe true
+      }
+    }
+
     it("waits for same-path reopen while allowing other paths to open") {
       val spark    = newSpark("registry-reopen-race")
       val dbDir    = newDir("reopen-db")
