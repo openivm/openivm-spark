@@ -618,6 +618,88 @@ private[commands] object RefreshPolicyTransition {
       )
     )
 
+  /** What a refresh of type `refreshType` can't scope in the definition `plan` or in `restored`, the load a backed
+    * view's refresh runs: a window over all rows beside a partitioned one, a lookup whose changes it can't trace, or
+    * the groups of another aggregate whose changes it can't rewrite. A view whose hidden ordinal keys `carried` takes
+    * the window out of the restored load alone, which carries them.
+    */
+  private def unscopedFindings(
+      spark: SparkSession,
+      meta: MvMetadata,
+      policy: RefreshPolicy,
+      plan: LogicalPlan,
+      refreshType: Int,
+      restored: Option[LogicalPlan],
+      carried: Boolean,
+      bound: Boolean,
+      distinctProof: => Option[NestedDistinctMembership.Proof],
+      groupProof: => Option[NestedGroupChanges.Proof]
+  ): Seq[Finding] = {
+    val propagation = ChangePropagationFactory.forSession(spark)
+    ((if (carried) Nil else Seq(plan)) ++ restored.toSeq).flatMap { refreshed =>
+      Incrementalization.windowOverWindow(
+        refreshed,
+        policy,
+        refreshType,
+        propagation,
+        ordinaryCut = !bound,
+        prefix = WindowPartitionKeys.recordedPrefix(meta.properties)
+      ) ++ Incrementalization.untracedLookup(refreshed, policy, refreshType, propagation) ++
+        Incrementalization.deduplicatedLookup(spark, refreshed, policy, refreshType, propagation, distinctProof) ++
+        Incrementalization.nestedGroups(refreshed, policy, refreshType, groupProof)
+    }.distinct
+  }
+
+  /** Refuses the switch when a refresh of type `refreshType`, running `program` over `restored` (or the definition
+    * `plan`), can't trace a change to the window partitions or groups it repairs, as CREATE and EXPLAIN refuse such a
+    * view.
+    */
+  private def refuseUntraced(
+      spark: SparkSession,
+      meta: MvMetadata,
+      policy: RefreshPolicy,
+      plan: LogicalPlan,
+      refreshType: Int,
+      restored: Option[LogicalPlan],
+      bound: Boolean,
+      program: => Seq[String]
+  ): Unit = {
+    val (sources, schemas, _, _) = collectSourceSchemas(plan)
+    val propagation              = ChangePropagationFactory.forSession(spark)
+    val untraced = Incrementalization.untracedWindow(
+      spark,
+      restored.getOrElse(plan),
+      policy,
+      refreshType,
+      propagation,
+      ordinaryCut = !bound,
+      meta.name,
+      program,
+      sources,
+      schemas,
+      meta.properties.get(OrdinalSuffix.UniquePrefixKey).fold(Seq.empty[String])(OrdinalSuffix.decodePrefix)
+    )
+    if (untraced.nonEmpty) reject(meta, policy, untraced.head.code + Incrementalization.lines(untraced))
+    // So do they a grouped join whose STRICT refresh can't key the groups it recomputes (#498).
+    val untracedGroups = Incrementalization.untracedGroup(
+      spark,
+      plan,
+      restored.getOrElse(plan),
+      policy,
+      refreshType,
+      propagation,
+      ordinaryCut = !bound,
+      having =
+        meta.usesBackingDataTable && !MvProjectionSource.isProjection(spark, MvCommandHelper.sqlIdent(meta.name)),
+      meta.name,
+      program,
+      sources,
+      schemas
+    )
+    if (untracedGroups.nonEmpty)
+      reject(meta, policy, untracedGroups.head.code + Incrementalization.lines(untracedGroups))
+  }
+
   /** Whether switching `meta`'s view to `policy` rebuilds its rows from its definition rather than only recording the
     * policy. A switch to or from FULL does, and so does one to INCREMENTAL or INCREMENTAL STRICT that first binds a
     * FULL_REFRESH view to a clock ([[prepare]]). This also counts such a switch that [[prepare]] then refuses, before
@@ -694,64 +776,31 @@ private[commands] object RefreshPolicyTransition {
         if (!NestedGroups.nested(plan)) None
         else dry.map(result => NestedGroupChanges.proof(result.compiled.sql))
       val findings = Incrementalization.determinism(spark, plan, varying, memo) ++
-        ((if (carried) Nil else Seq(plan)) ++ restored.toSeq).flatMap { refreshed =>
-          Incrementalization.windowOverWindow(
-            refreshed,
-            policy,
-            meta.refreshType,
-            ChangePropagationFactory.forSession(spark),
-            ordinaryCut = !bound,
-            prefix = WindowPartitionKeys.recordedPrefix(meta.properties)
-          ) ++ Incrementalization.untracedLookup(
-            refreshed,
-            policy,
-            meta.refreshType,
-            ChangePropagationFactory.forSession(spark)
-          ) ++ Incrementalization.deduplicatedLookup(
-            spark,
-            refreshed,
-            policy,
-            meta.refreshType,
-            ChangePropagationFactory.forSession(spark),
-            distinctProof
-          ) ++ Incrementalization.nestedGroups(refreshed, policy, meta.refreshType, groupProof)
-        }.distinct
+        unscopedFindings(
+          spark,
+          meta,
+          policy,
+          plan,
+          meta.refreshType,
+          restored,
+          carried,
+          bound,
+          distinctProof,
+          groupProof
+        )
       if (findings.nonEmpty) reject(meta, policy, findings.head.code + Incrementalization.lines(findings))
-      // As CREATE and EXPLAIN do, trace a change to each input to the window partitions the refresh repairs, in the plan
-      // it runs, and refuse with the refresh's reason a change it couldn't trace (#458).
-      val (sources, schemas, _, _) = collectSourceSchemas(plan)
-      val untraced = Incrementalization.untracedWindow(
+      // As CREATE and EXPLAIN do, trace a change to each input to the window partitions or groups the refresh repairs,
+      // in the plan it runs, and refuse with the refresh's reason a change it couldn't trace (#458, #498).
+      refuseUntraced(
         spark,
-        restored.getOrElse(plan),
+        meta,
         policy,
-        meta.refreshType,
-        ChangePropagationFactory.forSession(spark),
-        ordinaryCut = !bound,
-        meta.name,
-        dry.fold(Seq.empty[String])(_.rewrittenStatements),
-        sources,
-        schemas,
-        meta.properties.get(OrdinalSuffix.UniquePrefixKey).fold(Seq.empty[String])(OrdinalSuffix.decodePrefix)
-      )
-      if (untraced.nonEmpty) reject(meta, policy, untraced.head.code + Incrementalization.lines(untraced))
-      // So do they a grouped join whose STRICT refresh can't key the groups it recomputes (#498).
-      val untracedGroups = Incrementalization.untracedGroup(
-        spark,
         plan,
-        restored.getOrElse(plan),
-        policy,
         meta.refreshType,
-        ChangePropagationFactory.forSession(spark),
-        ordinaryCut = !bound,
-        having =
-          meta.usesBackingDataTable && !MvProjectionSource.isProjection(spark, MvCommandHelper.sqlIdent(meta.name)),
-        meta.name,
-        dry.fold(Seq.empty[String])(_.rewrittenStatements),
-        sources,
-        schemas
+        restored,
+        bound,
+        dry.fold(Seq.empty[String])(_.rewrittenStatements)
       )
-      if (untracedGroups.nonEmpty)
-        reject(meta, policy, untracedGroups.head.code + Incrementalization.lines(untracedGroups))
     }
     if (policy == RefreshPolicy.Full) {
       val obsolete = Set(
@@ -926,10 +975,10 @@ private[commands] object RefreshPolicyTransition {
         reject(meta, policy, classificationReason(classification, publicationHaving.swap.toOption))
       val incremental = classification.refreshType != RefreshTypeCode.FullRefresh
       // Spark cannot run every program the compiler emits. One it cannot run is handled as at CREATE.
-      val verdict =
-        if (!incremental) classification
-        else
-          MvDryCompile
+      val (verdict, refreshProgram) =
+        if (!incremental) (classification, Seq.empty[String])
+        else {
+          val (validated, statements, _) = MvDryCompile
             .validatedProgram(
               spark,
               meta.name,
@@ -951,10 +1000,38 @@ private[commands] object RefreshPolicyTransition {
                   pathBindUserFullQuery(meta.name, meta.querySql, binding, sources, binding.resolvedPins)
                 )
             )
-            ._1
+          (validated, statements)
+        }
       val maintained = verdict.refreshType != RefreshTypeCode.FullRefresh
       if (maintained && MvDeterminism.varyingExpressions(plan).nonEmpty && !FeatureGate.allowNonDeterministic(spark))
         reject(meta, policy, "definition contains random or time-dependent expressions")
+      // The STRICT checks above judged the full recompute this view held. Judge the program this switch compiled, over
+      // the load its refresh then runs from the view's backing table, before anything is written (#458).
+      if (policy == RefreshPolicy.IncrementalStrict && maintained) {
+        val restored =
+          if (!meta.usesBackingDataTable || compiled.initialLoadSql.isEmpty) None
+          else Try(spark.sql(sparkInitialLoadSql).queryExecution.analyzed).toOption
+        val bound =
+          meta.properties.contains(ClockedCdf.Property) || meta.properties.contains(DeltaSourcePolicy.Property)
+        lazy val proof = NestedDistinctMembership.proof(compiled.sql)
+        lazy val groups =
+          if (!NestedGroups.nested(plan)) None else Some(NestedGroupChanges.proof(compiled.sql))
+        val findings =
+          unscopedFindings(
+            spark,
+            meta,
+            policy,
+            plan,
+            verdict.refreshType,
+            restored,
+            carried = false,
+            bound,
+            Some(proof),
+            groups
+          )
+        if (findings.nonEmpty) reject(meta, policy, findings.head.code + Incrementalization.lines(findings))
+        refuseUntraced(spark, meta, policy, plan, verdict.refreshType, restored, bound, refreshProgram)
+      }
       val havingPred = having.filter(_ => maintained)
       val suffix     = topK.suffixSql.filter(_ => maintained)
       if ((suffix.nonEmpty || havingPred.nonEmpty) && !meta.usesBackingDataTable)

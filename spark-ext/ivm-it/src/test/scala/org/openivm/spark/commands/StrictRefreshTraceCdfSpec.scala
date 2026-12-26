@@ -170,4 +170,67 @@ class StrictRefreshTraceCdfSpec extends IvmParitySpecBase("strict-refresh-trace"
       }
     }
   }
+
+  it("refuses at ALTER from FULL to STRICT what the switched view's refresh would refuse, and keeps what it traces") {
+    sql("CREATE TABLE srt_f_n (k STRING, dt DATE, v INT) USING DELTA")
+    sql("INSERT INTO srt_f_n VALUES ('a', DATE'2026-12-01', 1), ('b', DATE'2026-12-10', 2)")
+    sql("CREATE TABLE srt_f_s (id STRING, dt DATE, t TIMESTAMP, a STRING) USING DELTA")
+    sql(
+      """INSERT INTO srt_f_s VALUES
+        | ('i1', DATE'2026-12-20', TIMESTAMP'2026-12-20 01:00:00', 'x1'),
+        | ('i1', DATE'2026-12-20', TIMESTAMP'2026-12-20 03:00:00', 'x2'),
+        | ('i2', DATE'2026-12-20', TIMESTAMP'2026-12-20 02:00:00', 'y1')""".stripMargin
+    )
+    // The refresh would read the ranked side of a join on no equality whole, which CREATE refuses (#458).
+    val query =
+      """SELECT sd, k, v FROM (
+        | SELECT d.sd, u.k, u.v, ROW_NUMBER() OVER (PARTITION BY d.sd, u.k ORDER BY u.dt DESC, STRUCT(*)) AS rn
+        | FROM (SELECT DISTINCT dt AS sd FROM srt_f_n) d
+        | LEFT JOIN (SELECT k, dt, v FROM (
+        |   SELECT *, ROW_NUMBER() OVER (PARTITION BY k, dt ORDER BY v DESC, STRUCT(*)) AS rk FROM srt_f_n
+        | ) WHERE rk = 1) u ON u.dt > DATE_SUB(d.sd, 28) AND u.dt < DATE_ADD(d.sd, 1)
+        |) WHERE rn = 1""".stripMargin
+    // A view on FULL refreshes from its backing table's load, where the latest date is a join it traces.
+    val latest =
+      """WITH r AS (SELECT id, dt, t, a, MAX(t) OVER (PARTITION BY id) AS mt FROM srt_f_s
+        |  WHERE dt = (SELECT MAX(dt) FROM srt_f_s))
+        |SELECT id, dt, t, a FROM r WHERE t = mt""".stripMargin
+    val views = Seq("srt_f_ranked" -> query, "srt_f_latest" -> latest)
+    views.foreach { case (view, body) =>
+      sql(
+        s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash') " +
+          s"REFRESH POLICY FULL AS $body"
+      )
+    }
+    def policy(view: String) =
+      MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get.refreshPolicy
+    val version = mvDataVersion("srt_f_ranked")
+    val refusal = intercept[AnalysisException](
+      sql("ALTER MATERIALIZED VIEW srt_f_ranked SET REFRESH POLICY INCREMENTAL STRICT")
+    ).getMessage
+    refusal should include(
+      "Cannot set REFRESH POLICY INCREMENTAL STRICT on `srt_f_ranked`: OPERATOR_NOT_INCREMENTALIZABLE"
+    )
+    refusal should include("Joined window requires an equality anchor")
+    policy("srt_f_ranked") shouldBe RefreshPolicy.Full
+    mvDataVersion("srt_f_ranked") shouldBe version
+    sql("ALTER MATERIALIZED VIEW srt_f_latest SET REFRESH POLICY INCREMENTAL STRICT")
+    policy("srt_f_latest") shouldBe RefreshPolicy.IncrementalStrict
+    Seq(
+      "INSERT INTO srt_f_n VALUES ('a', DATE'2026-12-15', 7), ('c', DATE'2026-12-12', 3)",
+      "UPDATE srt_f_n SET v = 9 WHERE k = 'b'",
+      "INSERT INTO srt_f_s VALUES ('i2', DATE'2026-12-20', TIMESTAMP'2026-12-20 04:00:00', 'y2')",
+      "INSERT INTO srt_f_s VALUES ('i1', DATE'2026-12-21', TIMESTAMP'2026-12-21 01:00:00', 'x3')",
+      "DELETE FROM srt_f_s WHERE dt = DATE'2026-12-21'"
+    ).foreach { change =>
+      sql(change)
+      views.foreach { case (view, body) =>
+        withClue(s"$view after $change: ") {
+          val outcome = refresh(view).getAs[String]("outcome")
+          if (view == "srt_f_latest" && change.contains("srt_f_s")) outcome shouldBe "incremental_executed"
+          assertMvCorrect(view, body)
+        }
+      }
+    }
+  }
 }
