@@ -1225,7 +1225,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     // defaults to, each such image selects every owner without that lookup. Only those
     // feeds keep one image of each row whose count changed, and only when the feed is the
     // Delta change feed itself: a payload named _change_type is never read as its sign.
-    // Ranked inputs and every other feed are used unchanged.
+    // A strict lookup refresh nets every feed that is not ranked. The images hold the columns the
+    // view reads, so a row whose other columns changed, such as the latest version of a history that
+    // moved on, cancels too and selects no owner. Ranked inputs and every other feed are used unchanged.
     private lazy val ranked: Set[String] =
       root.collect { case w: Window => w.collect { case n if sources.containsKey(n) => sources.get(n) } }.flatten.toSet
     private lazy val defaulted: Set[String] = root
@@ -1246,8 +1248,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         name,
         cut.sources.find(_.name == name).map(_.schema) match {
           case Some(schema)
-              if (refreshType == RefreshTypeCode.WindowPartition || strictLookup) && rawChanges.contains(name) &&
-                defaulted(name) && !ranked(name) && !schema.exists(_.name.equalsIgnoreCase("_change_type")) =>
+              if (strictLookup || (refreshType == RefreshTypeCode.WindowPartition && defaulted(name))) &&
+                rawChanges.contains(name) && !ranked(name) &&
+                !schema.exists(_.name.equalsIgnoreCase("_change_type")) =>
             val changes = rawChanges(name)()
             if (
               changes.columns.count(_.equalsIgnoreCase("_change_type")) == 1 &&

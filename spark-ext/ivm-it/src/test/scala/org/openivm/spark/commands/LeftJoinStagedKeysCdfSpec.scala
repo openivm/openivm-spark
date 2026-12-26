@@ -57,6 +57,7 @@ class LeftJoinStagedKeysCdfSpec extends IvmParitySpecBase("left-join-staged-keys
       val domains: Seq[LogicalPlan],
       val selected: Seq[LogicalPlan],
       val steps: Map[String, String],
+      val nets: Seq[String],
       val shuffled: Long
   )
 
@@ -91,12 +92,11 @@ class LeftJoinStagedKeysCdfSpec extends IvmParitySpecBase("left-join-staged-keys
     row.getAs[String]("outcome") shouldBe "incremental_executed"
     row.getAs[String]("reason") shouldBe "left_join_affected_keys"
     assertMvCorrect(view, body)
-    val steps = RefreshProfileCatalog
-      .scanAll(spark)
-      .filter(_.refreshId == row.getAs[String]("refresh_id"))
-      .map(s => s.stepName -> s.detail)
-      .toMap
-    new Refreshed(domains.toSeq, selected.toSeq, steps, shuffled.get())
+    val profile = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == row.getAs[String]("refresh_id"))
+    val steps   = profile.map(s => s.stepName -> s.detail).toMap
+    // One count for each domain that reads a net no earlier domain read.
+    val nets = profile.filter(_.stepName == "left_join_lookup_net_count").sortBy(_.stepOrder).map(_.detail)
+    new Refreshed(domains.toSeq, selected.toSeq, steps, nets, shuffled.get())
   }
 
   it("reads lookups too large to broadcast by staged keys, and no owner arm of a republished lookup") {
@@ -127,7 +127,10 @@ class LeftJoinStagedKeysCdfSpec extends IvmParitySpecBase("left-join-staged-keys
     // The republished lookup nets to nothing, so no domain joins the registry to the lookup that leads to it.
     appended.domains should not be empty
     appended.domains.flatMap(lookups(_, "ljk_matches")) shouldBe empty
-    appended.steps.get("left_join_lookup_net_count") shouldBe Some("nets=1;empty=1")
+    // The nets of the appended registry row and facts hold rows.
+    appended.steps.get("left_join_lookup_net") shouldBe
+      Some("ranked=;netted=default.ljk_events,default.ljk_households,default.ljk_registry")
+    appended.nets shouldBe Seq("nets=2;empty=1", "nets=1;empty=0")
     // Each large lookup is probed with the keys of the selected rows before it is joined to them.
     appended.selected.map(lookups(_, "ljk_matches")) shouldBe Seq(Seq(true))
     appended.selected.map(lookups(_, "ljk_households")) shouldBe Seq(Seq(true))
@@ -139,7 +142,7 @@ class LeftJoinStagedKeysCdfSpec extends IvmParitySpecBase("left-join-staged-keys
     sql("DELETE FROM ljk_matches WHERE account = 3")
     sql("UPDATE ljk_households SET hkey = 999 WHERE household = 5")
     val changed = refresh()
-    changed.steps.get("left_join_lookup_net_count") shouldBe Some("nets=1;empty=0")
+    changed.nets shouldBe Seq("nets=2;empty=0")
     changed.selected.map(lookups(_, "ljk_matches")) shouldBe Seq(Seq(true))
     changed.selected.map(lookups(_, "ljk_households")) shouldBe Seq(Seq(true))
 
