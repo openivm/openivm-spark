@@ -107,9 +107,22 @@ merged into or rolled back over the existing tree.
 
 V1 committed tree snapshots and legacy flat snapshots remain readable. Older
 readers cannot read V2: downgrades must not silently reuse V2 state. Old
-generations are pruned according to the configured retention. Archives are bounded to
-100,000 entries and 64 GiB compressed/expanded bytes; links and unsafe paths are
-rejected.
+generations are pruned according to the configured retention.
+
+### When a V2 archive reaches its limit
+
+V2 limits each ZIP to 100,000 entries, 64 GiB of expanded file contents and
+64 GiB of encoded bytes. Packing and extraction enforce all three bounds and
+reject links and unsafe paths. The limits apply to **all stores in the root**
+together. A small view can therefore fail to publish when an unrelated view
+retains a large input history. Compressing the data further cannot fix an
+expanded-size failure.
+
+With synchronous publication a size failure can surface after the command
+has committed its Delta target. Preserve the driver's local state, the
+last published generation and the target history. Restarting from the old
+generation alone can hit the same limit on replay. Do not remove individual
+SSTs, transaction manifests or source cursors to make an archive fit.
 
 ### Asynchronous publication
 
