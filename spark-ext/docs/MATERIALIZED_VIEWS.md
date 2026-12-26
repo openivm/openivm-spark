@@ -1305,7 +1305,11 @@ policy before it writes, keeps its rows, and names
 `REFRESH MATERIALIZED VIEW <name> FULL`. That rebuilds it in place from its
 sources' current columns with the types its definition gives now, keeps its
 policy and the views that read it, and records the new types; later refreshes
-are incremental again. `ALTER ... SET REFRESH POLICY FULL` rebuilds it the same
+are incremental again. The rebuild journals the version of the view's table
+before it writes and pins a backing table's public view to that version until it
+publishes the new types, as a policy change does, so a failure or a crash before
+it publishes leaves the view's rows and types as they were once recovered.
+`ALTER ... SET REFRESH POLICY FULL` rebuilds it the same
 way, and a view under `REFRESH POLICY FULL` on its next refresh (#476).
 
 Turning an input's change feed off leaves no new contract to adopt, only
