@@ -5,6 +5,7 @@ import java.util.UUID
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.expressions.Cast
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.types.StructType
@@ -103,13 +104,31 @@ private[commands] object RefreshPolicyTransition {
 
   def signedRows(oldRows: DataFrame, newRows: DataFrame): DataFrame = {
     require(
-      org.apache.spark.sql.types.DataType.equalsIgnoreNullability(oldRows.schema, newRows.schema),
+      oldRows.schema.length == newRows.schema.length &&
+        oldRows.schema.fields.zip(newRows.schema.fields).forall { case (older, newer) => older.name == newer.name },
       "Public materialized-view schema changed across a policy transition"
+    )
+    // A rebuild that adopts its sources' new types changes a column's type, never its name or position. The earlier rows
+    // take the new types: a view that reads such a column refuses before it reads them, and one that reads only the
+    // others reads the change of its rows (#476, #492).
+    val aligned = oldRows.select(
+      oldRows.schema.fields
+        .zip(newRows.schema.fields)
+        .map { case (older, newer) =>
+          val column = s"`${older.name.replace("`", "``")}`"
+          val value =
+            if (org.apache.spark.sql.types.DataType.equalsIgnoreNullability(older.dataType, newer.dataType))
+              oldRows.col(column)
+            else if (Cast.canUpCast(older.dataType, newer.dataType)) oldRows.col(column).cast(newer.dataType)
+            else org.apache.spark.sql.functions.expr(s"try_cast($column AS ${newer.dataType.sql})")
+          value.as(newer.name)
+        }
+        .toSeq: _*
     )
     requireSignedColumns(newRows.schema)
     val exact   = supportsExactDiffCascade(newRows.schema)
-    val removed = if (exact) FloatingPointBits.exceptAll(oldRows, newRows) else oldRows
-    val added   = if (exact) FloatingPointBits.exceptAll(newRows, oldRows) else newRows
+    val removed = if (exact) FloatingPointBits.exceptAll(aligned, newRows) else aligned
+    val added   = if (exact) FloatingPointBits.exceptAll(newRows, aligned) else newRows
     import org.apache.spark.sql.functions.lit
     removed.withColumn("openivm_multiplicity", lit(-1)).unionByName(added.withColumn("openivm_multiplicity", lit(1)))
   }
@@ -274,6 +293,29 @@ private[commands] object RefreshPolicyTransition {
   /** Journaled backing version that the public view was pinned to while its filter or limit changes. */
   val ViewPinVersionKey = "_ivm_policy_view_pin_version"
 
+  /** Journaled schema of the public view when it was pinned, which recovery publishes it with again: a rebuild that
+    * retypes the backing table publishes the view with other types only after the write (#476).
+    */
+  val ViewPinSchemaKey = "_ivm_policy_view_pin_schema"
+
+  /** Marks a restore journal of a rebuild that adopts its sources' new types. Until the view publishes it or the next
+    * refresh restores its table, a view that reads it refuses, naming that rebuild (#494).
+    */
+  val RetypeJournalKey = "_ivm_policy_retype_journal"
+
+  /** The refusal of a refresh of `reader`, which reads `upstream` while a rebuild of `upstream` that adopted its sources'
+    * new types has stopped before it published, so its table can hold rows its view doesn't (#494).
+    */
+  def interruptedRetype(reader: String, upstream: String): AnalysisException =
+    new AnalysisException(
+      "_LEGACY_ERROR_TEMP_2273",
+      Map(
+        "message" -> (s"MATERIALIZED_VIEW_UPSTREAM_REBUILD_INTERRUPTED: $reader reads $upstream, whose rebuild with " +
+          "its sources' current column types stopped before it published. Run REFRESH MATERIALIZED VIEW " +
+          s"$upstream FULL, then refresh $reader. Neither view changed.")
+      )
+    )
+
   /** Whether a RESTORE of the view's own table at `location` to `version` returns every file that version holds: log
     * cleanup removes the version and VACUUM the files it re-adds (#337).
     */
@@ -294,8 +336,8 @@ private[commands] object RefreshPolicyTransition {
       .flatMap(raw => scala.util.Try(raw.toLong).toOption)
       .filterNot(restorable(spark, meta.location, _))
 
-  /** What rebuilds a view whose interrupted switch can never finish: DROP, which also drops the views and streaming
-    * tables that read it, and CREATE.
+  /** What rebuilds a view whose interrupted switch can never finish, as its refused reads and refreshes name it
+    * (#379): DROP, which also drops the views and streaming tables that read it, and CREATE.
     */
   def wedgedRecovery(spark: SparkSession, view: String, meta: MvMetadata): String =
     dropAndCreate(view, readers(spark, meta))
@@ -312,23 +354,6 @@ private[commands] object RefreshPolicyTransition {
       case scala.util.Success(Some(reason)) => s"CREATE OR REPLACE refuses it, as $reason: ${dropAndCreate(view, read)}"
       case _                                => dropAndCreate(view, read)
     }
-  }
-
-  /** What rebuilds a view whose stopped switch can never finish, as its refused reads and refreshes name it (#379):
-    * CREATE OR REPLACE, which dbt's --full-refresh runs, where a replacement would accept the view once it releases the
-    * stale journal, otherwise [[wedgedRecovery]].
-    */
-  def pinnedRecovery(spark: SparkSession, view: String, meta: MvMetadata): String = {
-    val read = readers(spark, meta)
-    if (read) s"Other views or streaming tables read it, so CREATE OR REPLACE refuses it: ${dropAndCreate(view, read)}"
-    else if (
-      scala.util
-        .Try(MaterializedViewReplacement.refusal(spark, meta.name, withoutStaleJournal(spark, meta)).isEmpty)
-        .getOrElse(false)
-    )
-      s"Run CREATE OR REPLACE MATERIALIZED VIEW $view with its definition, as dbt run --full-refresh does, or " +
-        dropAndCreate(view, read)
-    else dropAndCreate(view, read)
   }
 
   private def readers(spark: SparkSession, meta: MvMetadata): Boolean =
@@ -501,15 +526,17 @@ private[commands] object RefreshPolicyTransition {
 
   /** The reason and error with which the Delta subscription `meta`, a view that reads relation-local Delta inputs,
     * refuses this refresh or ALTER, if it does. It isn't repaired from the witness of a refresh its recorded state
-    * doesn't describe, pins no source versions to advance, and has no FULL form. A switch among AUTO, INCREMENTAL and
-    * INCREMENTAL STRICT writes nothing: every refresh proves its inputs and its own table under each of them, and only
-    * AUTO rebuilds the view when that proof fails. So a switch to INCREMENTAL or INCREMENTAL STRICT needs its own
-    * table to hold the rows its last refresh recorded, and a switch to AUTO, the remedy the others name, needs nothing.
+    * doesn't describe, pins no source versions to advance, and has no FULL form: neither a switch to FULL nor REFRESH
+    * ... FULL recomputes it, and only DROP and CREATE rebuild it. A switch among AUTO, INCREMENTAL and INCREMENTAL
+    * STRICT writes nothing: every refresh proves its inputs and its own table under each of them, and only AUTO
+    * rebuilds the view when that proof fails. So a switch to INCREMENTAL or INCREMENTAL STRICT needs its own table to
+    * hold the rows its last refresh recorded, and a switch to AUTO, the remedy the others name, needs nothing.
     *
     * @param view        the view, as its errors name it
     * @param policy      the policy an ALTER sets
     * @param advance     whether the ALTER advances source versions
     * @param unpublished whether the view's recorded state differs from the witness of its last completed refresh
+    * @param full        whether the statement is REFRESH ... FULL
     */
   def subscriptionRefusal(
       spark: SparkSession,
@@ -517,7 +544,8 @@ private[commands] object RefreshPolicyTransition {
       meta: MvMetadata,
       policy: Option[RefreshPolicy],
       advance: Boolean,
-      unpublished: Boolean
+      unpublished: Boolean,
+      full: Boolean = false
   ): Option[(String, AnalysisException)] = {
     def refusal(reason: String, message: String) =
       Some(
@@ -540,6 +568,12 @@ private[commands] object RefreshPolicyTransition {
         "source_version_advance",
         s"Cannot advance the source versions of $view: it reads relation-local Delta inputs, which pin no VERSION AS " +
           s"OF snapshot, and its cursors on them advance only through REFRESH MATERIALIZED VIEW $view."
+      )
+    else if (full)
+      refusal(
+        "refresh_full",
+        s"REFRESH MATERIALIZED VIEW $view FULL cannot recompute $view: it reads relation-local Delta inputs, and a " +
+          s"recompute reads their snapshots without reading their changes. ${wedgedRecovery(spark, view, meta)}."
       )
     else
       policy.filter(_ != meta.refreshPolicy).flatMap {

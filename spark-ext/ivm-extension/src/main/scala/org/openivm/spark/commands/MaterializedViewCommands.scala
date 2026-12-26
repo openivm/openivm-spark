@@ -776,6 +776,28 @@ private[spark] object CommandConcurrencyInjection {
 
   @volatile private var beforeRefreshPublication: () => Unit = null
 
+  @volatile private var afterSchemaRewrite: String => Unit = null
+
+  /** Fires at each step of a recompute that rewrites its table's schema, before the view's metadata is published:
+    * `journal` once its journal is published, before the write, `table` after the write, `view` after its public view
+    * is published again. A hook that throws [[SimulatedCrash]] stops the refresh as a crash of its driver would, so the
+    * next statement recovers it.
+    */
+  def withAfterSchemaRewrite[A](hook: String => Unit)(body: => A): A = synchronized {
+    val previous = afterSchemaRewrite
+    afterSchemaRewrite = hook
+    try body
+    finally afterSchemaRewrite = previous
+  }
+
+  private[commands] def maybeAfterSchemaRewrite(step: String): Unit = {
+    val hook = afterSchemaRewrite
+    if (hook != null) hook(step)
+  }
+
+  /** Stops a refresh as a crash of its driver would: the refresh skips its own recovery. */
+  final class SimulatedCrash(step: String) extends RuntimeException(s"simulated crash after the $step step")
+
   @volatile private var beforeLaterTargetWrite: () => Unit = null
 
   /** Fires before a REFRESH writes the view's table again after an earlier write of the same refresh, so a test can
@@ -2685,6 +2707,9 @@ private[commands] object MvCommandHelper {
         case Some(meta) =>
           mvBackingIdentity(spark, meta) match {
             case Some((path, id)) if path == dep.deltaLogDataPath && id == dep.deltaTableMetadataId =>
+              // Before the reader reads anything: the upstream's table can hold rows of a rebuild that stopped (#494).
+              if (meta.properties.contains(RefreshPolicyTransition.RetypeJournalKey))
+                throw RefreshPolicyTransition.interruptedRetype(sqlIdent(view), sqlIdent(upstreamKey))
               requireAcknowledgedUpstream(spark, viewMeta, meta)
               // The published cut, against which the snapshot actually collected is checked again.
               dep -> meta.lastVersion
@@ -5051,6 +5076,8 @@ case class CreateMaterializedViewCommand(
           val cut   = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, live)
           val scope = DeltaInputPlan.batch(spark, meta.name, originalQueryText, live, cut, rules, Some(meta.properties))
           DeltaInputPlan.validate(spark, approval, Some(scope))
+          if (meta.querySql == originalQueryText && scope.digest != DeltaInputs.definition(meta.properties))
+            DeltaInputs.requireInputsRead(spark, meta, live, cut)
           require(
             meta.querySql == originalQueryText && scope.digest == DeltaInputs.definition(meta.properties) &&
               meta.properties.get(MvMetadata.DefinitionIdentityKey).contains(scope.digest),
@@ -7408,6 +7435,10 @@ case class RefreshMaterializedViewCommand(
 
   require(expectedTableId.isEmpty || expectedQueryHash.isDefined, "A table ID pin requires an expected query hash")
 
+  // How long a rebuild waits for its journal to be published, behind other commands' state writes, before it fails
+  // without writing (#494).
+  private val JournalPublicationTimeoutMs = 15L * 60L * 1000L
+
   private case class KeyedMaxByRefresh(
       currentIndex: Int,
       currentName: String,
@@ -8143,7 +8174,7 @@ case class RefreshMaterializedViewCommand(
       version,
       s"Materialized view $view cannot finish its interrupted refresh policy change: log cleanup or VACUUM removed " +
         s"version $version of its Delta table, which the change journaled, so neither its committed result nor its " +
-        s"layout can be restored. ${RefreshPolicyTransition.pinnedRecovery(spark, view, meta)}"
+        s"layout can be restored. ${RefreshPolicyTransition.wedgedRecovery(spark, view, meta)}"
     )
   }
 
@@ -8193,7 +8224,11 @@ case class RefreshMaterializedViewCommand(
       throw unrestorableSwitch(spark, meta, preVersion)
     }
     val viewPin = meta.properties.get(RefreshPolicyTransition.ViewPinVersionKey).map { raw =>
-      val schema = spark.table(MvCommandHelper.sqlIdent(name)).schema
+      // A rebuild that retyped the backing table journaled the view's schema before the view took the new types.
+      val schema = meta.properties
+        .get(RefreshPolicyTransition.ViewPinSchemaKey)
+        .map(DataType.fromJson(_).asInstanceOf[StructType])
+        .getOrElse(spark.table(MvCommandHelper.sqlIdent(name)).schema)
       RefreshPolicyTransition.pinView(spark, name, meta, schema, raw.toLong)
       schema
     }
@@ -8204,13 +8239,22 @@ case class RefreshMaterializedViewCommand(
       }
     }
     viewPin.foreach(RefreshPolicyTransition.publishView(spark, name, meta, _))
+    val restored = if (restorable) DeltaTableVersion.requireLatest(spark, meta.location) else meta.lastVersion
+    // A view that reads one whose rebuild with its sources' new types stopped reads the change of its rows across the
+    // retyped write and the restore, which their change feed can't describe, and finds none (#494).
+    val retypeRestored =
+      if (restorable && current.nonEmpty && meta.properties.contains(RefreshPolicyTransition.RetypeJournalKey))
+        Map(RefreshPolicyTransition.LayoutVersionKey -> restored.toString)
+      else Map.empty[String, String]
     val recovered = meta.copy(
-      lastVersion = if (restorable) DeltaTableVersion.requireLatest(spark, meta.location) else meta.lastVersion,
+      lastVersion = restored,
       properties = meta.properties -- Seq(
         MvMetadata.SourceVersionAdvancePreMvVersionKey,
         MvMetadata.SourceVersionAdvanceCascadePathKey,
-        RefreshPolicyTransition.ViewPinVersionKey
-      )
+        RefreshPolicyTransition.ViewPinVersionKey,
+        RefreshPolicyTransition.ViewPinSchemaKey,
+        RefreshPolicyTransition.RetypeJournalKey
+      ) ++ retypeRestored
     )
     MvCatalog.upsert(spark, recovered)
     logWarning(
@@ -8541,8 +8585,9 @@ case class RefreshMaterializedViewCommand(
         )
       val advanced = {
         val recovered = recoverInterruptedSourceVersionAdvance(spark, loadedMeta)
-        // A switch pins and journals the latest version of the view's table, which cleanup must not remove (#344).
-        if (policyChange.nonEmpty) RefreshPolicyTransition.anchor(spark, recovered) else recovered
+        // A switch pins and journals the latest version of the view's table, which cleanup must not remove (#344). So
+        // does REFRESH ... FULL when it rewrites the table's schema (#476).
+        if (policyChange.nonEmpty || full) RefreshPolicyTransition.anchor(spark, recovered) else recovered
       }
       // Publishes a stopped intercept refresh as its own finalization would have. The views that read this one read its
       // rows, so they get the change of its public rows from the recorded version to the published one.
@@ -8741,9 +8786,10 @@ case class RefreshMaterializedViewCommand(
             spark,
             viewLabel,
             previous,
-            if (full) Some(RefreshPolicy.Full) else policyChange,
+            policyChange,
             sourceVersionAdvance.nonEmpty,
-            staleWitness.nonEmpty
+            staleWitness.nonEmpty,
+            full
           )
           .foreach { case (reason, refusal) =>
             decisionReason = Some(reason)
@@ -8779,7 +8825,13 @@ case class RefreshMaterializedViewCommand(
           emitEnd(if (strict) "incremental_strict_rejected" else "projection_rebuild_rejected", meta.refreshTypeName, 0)
           val redefinition =
             if (inPlace) None else Some(RefreshPolicyTransition.redefinitionRecovery(spark, viewLabel, previous))
-          throw RecordedProjection.refusal(viewLabel, strict, rederived.earlier, redefinition)
+          throw RecordedProjection.refusal(
+            viewLabel,
+            strict,
+            rederived.earlier,
+            redefinition,
+            RecordedProjection.interruptedRebuild(spark, loadedMeta)
+          )
         }
         meta = meta.copy(properties = meta.properties ++ rederived.properties)
       }
@@ -9590,7 +9642,7 @@ case class RefreshMaterializedViewCommand(
       // change rows relative to the view's rows, and its restarted versions can sit at or below the
       // consumed version. Report its current snapshot as a batch without a baseline so the refresh
       // recomputes the view from captured snapshots instead of applying the new table's changes.
-      val replacedSources: Map[String, Long] =
+      val identityChanged: Map[String, Long] =
         if (
           propagation.mode == ChangeFeedMode.Cdf && !forcedFull && !initializingPolicy &&
           preparedSourceAdvance.isEmpty && meta.refreshType != RefreshTypeCode.FullRefresh &&
@@ -9615,6 +9667,51 @@ case class RefreshMaterializedViewCommand(
             .fold(batch)(start => cdf.copy(startVersionExclusive = start))
         case other => other
       }
+      // A source that a whole-table replacement gave a new table ID while it continued the source's Delta log, as
+      // CREATE OR REPLACE TABLE AS SELECT does, still holds the rows the view last read. Its range is read as the
+      // difference between those rows and the rows it reads now, as a source replaced in place is, and the view adopts
+      // the new ID (#503). Every other source with another identity, or one whose rows cannot be compared, is rebuilt
+      // from as before. By source: the ID the view last read and the version it last read.
+      val connectedReplacements: Map[String, (String, Long)] =
+        if (identityChanged.isEmpty || !ordinaryCdfCut || !FeatureGate.replacementDiffEnabled(spark)) Map.empty
+        else {
+          lazy val maintained = DeltaSourcePolicy.managedTargets(spark)
+          val batches         = collectedChangeBatches.map(afterLogCleanup).collect { case b: CdfChangeBatch => b }
+          identityChanged.keys.toSeq.flatMap { source =>
+            batches.filter(_.baseTable == source) match {
+              case Seq(batch) if batch.hasBaseline =>
+                val start = batch.startVersionExclusive
+                feedEnds.get(source).filter(_.version == batch.endVersionInclusive).flatMap { end =>
+                  CdfCreateSnapshots
+                    .replacedFrom(meta.properties, source, start, end)
+                    .filter(id =>
+                      !DeltaSourcePolicy.isManaged(end.metadata, end.metadata.id, maintained) &&
+                        AgedCdf.comparable(spark, start, id, end, readColumns(source))
+                    )
+                    .map(id => source -> (id -> start))
+                }
+              case _ => None
+            }
+          }.toMap
+        }
+      connectedReplacements.foreach { case (source, (id, start)) =>
+        val end = feedEnds(source)
+        ReplacedTableIds.prove(end.deltaLog.dataPath.toString, end.metadata.id, start, id)
+        logInfo(
+          s"[openivm-mv] refresh view='${sqlIdent(name)}' source='$source' outcome='source_replaced_with_new_id' " +
+            s"from_table_id='$id' to_table_id='${end.metadata.id}' range=($start,${end.version}]"
+        )
+      }
+      // The new IDs, which this refresh publishes with the cursors it moves past them.
+      val adoptedIdentity: Map[String, String] =
+        CdfCreateSnapshots.adopt(
+          meta.properties,
+          connectedReplacements.map { case (source, _) =>
+            source -> feedEnds(source).metadata.id
+          }
+        )
+      if (adoptedIdentity.nonEmpty) meta = meta.copy(properties = meta.properties ++ adoptedIdentity)
+      val replacedSources: Map[String, Long] = identityChanged -- connectedReplacements.keySet
       val identityCheckedBatches =
         if (replacedSources.isEmpty) collectedChangeBatches.map(afterLogCleanup)
         else {
@@ -9953,6 +10050,9 @@ case class RefreshMaterializedViewCommand(
             directTextCut.verifyBatches(spark, scopeQuery, viewNameStr, batches, textTargetVersion)
           }(identity)
         catch {
+          // A column the view reads changed type or name since that cut, so its rows cannot be read there. The source
+          // fingerprint check below refuses the refresh; REFRESH ... FULL or a switch to FULL rebuilds it (#476).
+          case _: CdfCreateSnapshots.SchemaChanged => ()
           case changed: ExactTextCdf.StoredRowsChanged =>
             decisionReason = Some(ExactTextCdf.StoredRowsChanged.Reason)
             if (meta.refreshPolicy == RefreshPolicy.IncrementalStrict) {
@@ -10327,7 +10427,8 @@ case class RefreshMaterializedViewCommand(
                 resolved = if (collectInputs) inputCut.map { case (s, end) => s -> end.deltaLog }
                 else resolvedCdf.map { case (s, r) => s -> r.log } ++ appendLogs,
                 columns = readColumns,
-                prior = readsPrior
+                prior = readsPrior,
+                diffed = connectedReplacements.contains
               )
             }
           }
@@ -10343,9 +10444,50 @@ case class RefreshMaterializedViewCommand(
       val provesTextCut =
         exactText && cdfChangeBatches.nonEmpty && cdfChangeBatches.forall(_.hasBaseline) && layoutBatches.isEmpty &&
           wrapperResets.isEmpty
+      // Why a source with another identity is rebuilt from instead of read as the difference of its rows (#503).
+      def identityChange(source: String): String = {
+        val start = collectedChangeBatches
+          .map(afterLogCleanup)
+          .collectFirst {
+            case b: CdfChangeBatch if b.baseTable == source && b.hasBaseline => b.startVersionExclusive
+          }
+          .orElse(acknowledgedCursors.get(source))
+        Try(
+          feedEnds
+            .get(source)
+            .orElse(DeltaTableVersion.deltaLogOption(spark, source).map(StatementSnapshots.latest))
+        ).toOption.flatten.fold("its Delta table can no longer be read") { end =>
+          CdfCreateSnapshots.identityChange(
+            meta.properties,
+            source,
+            start,
+            end,
+            if (!FeatureGate.replacementDiffEnabled(spark)) s"${FeatureGate.ReplacementDiffEnabledKey} is false"
+            else if (!ordinaryCdfCut) "this refresh reads its sources at a clock or at pinned versions"
+            else if (
+              DeltaSourcePolicy.isManaged(end.metadata, end.metadata.id, DeltaSourcePolicy.managedTargets(spark))
+            )
+              "it is a view or streaming table that OpenIVM maintains"
+            else
+              "the rows the view reads from it cannot be compared as a set: a column holds a map or a variant or " +
+                "changed its type, or reads ignore missing or corrupt files"
+          )
+        }
+      }
       val lostHistory: Map[String, String] =
-        checkedCdf.reasons ++ layoutReasons ++
-          replacedSources.map { case (source, _) => source -> "source_identity_changed" }
+        checkedCdf.reasons.map {
+          // A source that a replacement gave a new ID is read only as the difference of its rows: without the rows it
+          // last read, it is no longer the table the view read (#503).
+          case (source, why) if connectedReplacements.contains(source) =>
+            val (id, start) = connectedReplacements(source)
+            source -> (s"source_identity_changed (a whole-table replacement after version $start, which the view " +
+              s"last read under table ID $id, gave it table ID ${feedEnds(source).metadata.id}, and the rows the " +
+              s"view last read can no longer be read: $why)")
+          case other => other
+        } ++ layoutReasons ++
+          replacedSources.map { case (source, _) =>
+            source -> s"source_identity_changed (${identityChange(source)})"
+          }
       // A view that rebuilds from current snapshots needs no proof of its rows at a cut whose history is gone (#413).
       if (provesTextCut && lostHistory.isEmpty) proveTextCut(cdfChangeBatches)
       val cdfRebaselineReasons: Map[String, String] = storedRowsChanged ++ unreadableCut ++ lostHistory
@@ -10361,6 +10503,57 @@ case class RefreshMaterializedViewCommand(
       }
       // A file that disappears after admission must fail this attempt, not turn
       // the same stale cut into a recompute or a partially applied refresh.
+      // A source replaced in place, by CREATE OR REPLACE TABLE or REPLACE TABLE, keeps its change feed, but reading
+      // it would delete and insert every row, and one that retypes a column the view doesn't read can't be read at
+      // all. Its range is read instead as the exact difference between the rows the view last read and the rows it
+      // reads now, as a log-mode input's is, and the view stays incremental (#477, #478). Per source: whether the
+      // difference has any row.
+      val diffedReplacements = scala.collection.mutable.Map.empty[String, Boolean]
+      def replacementDiff(batch: CdfChangeBatch, end: Snapshot): Option[AgedCdf.Feed] = {
+        val source    = batch.baseTable
+        val start     = batch.startVersionExclusive
+        val connected = connectedReplacements.get(source).filter(_._2 == start).map(_._1)
+        val replaced =
+          ordinaryCdfCut && batch.hasBaseline && FeatureGate.replacementDiffEnabled(spark) &&
+            ordinaryCdf.count(_.baseTable == source) == 1 && !upstreamBySource.contains(source) &&
+            (connected.nonEmpty || Try(DeltaCommitClassifier.classify(end, start)).toOption
+              .contains(BatchVerdict.Replace) &&
+              DeltaSourceChanges.replacedInPlace(end.deltaLog, end.metadata.id, start, end.version)) &&
+            !DeltaSourcePolicy.isManaged(end.metadata, end.metadata.id, DeltaSourcePolicy.managedTargets(spark))
+        if (!replaced) None
+        else
+          profile
+            .timeObservedStep("replacement_diff", s"source=$source") {
+              staging.replaced(
+                spark,
+                batch,
+                end,
+                projectionRows.getOrElse(source, boundRows(source)),
+                readColumns,
+                connected.getOrElse(end.metadata.id)
+              )
+            }
+            .map { case (feed, changed) =>
+              diffedReplacements.update(source, changed)
+              logInfo(
+                s"[openivm-mv] refresh view='${sqlIdent(name)}' source='$source' outcome='replacement_diff' " +
+                  s"changed=$changed range=($start,${end.version}]"
+              )
+              feed
+            }
+      }
+      // A source a replacement gave a new table ID is read only as that difference: its change feed is the new table's.
+      def refuseUndiffedReplacement(batch: CdfChangeBatch, end: Snapshot): Nothing = {
+        decisionReason = Some("cdf_rebaseline")
+        if (meta.refreshPolicy == RefreshPolicy.IncrementalStrict)
+          emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
+        throw new IllegalStateException(
+          s"cdf_rebaseline: ${batch.baseTable} was replaced with table ID ${end.metadata.id} in " +
+            s"(${batch.startVersionExclusive},${end.version}], and the rows ${sqlIdent(name)} last read at version " +
+            s"${batch.startVersionExclusive} could not be read as the difference from its rows now. No rows or " +
+            "cursors advanced; retry the refresh, which rebuilds the view under AUTO when those rows are gone."
+        )
+      }
       val agedFeeds: AgedCdf.Feeds =
         if (
           !readsCdf || forcedFull || initializingPolicy || stateLag.nonEmpty ||
@@ -10371,14 +10564,18 @@ case class RefreshMaterializedViewCommand(
             val source = batch.baseTable
             val end    = feedEnds(source)
             try {
-              staging
-                .collect(
-                  spark,
-                  batch,
-                  end,
-                  projectionRows.getOrElse(source, boundRows(source)),
-                  readColumns,
-                  readsPrior = readsPrior(source)
+              val diffed = replacementDiff(batch, end)
+              if (diffed.isEmpty && connectedReplacements.contains(source)) refuseUndiffedReplacement(batch, end)
+              diffed
+                .orElse(
+                  staging.collect(
+                    spark,
+                    batch,
+                    end,
+                    projectionRows.getOrElse(source, boundRows(source)),
+                    readColumns,
+                    readsPrior = readsPrior(source)
+                  )
                 )
                 .map(batch -> _)
             } catch {
@@ -10449,6 +10646,8 @@ case class RefreshMaterializedViewCommand(
               if (replacedSources.contains(source)) BatchVerdict.Replace
               else if (cdfRebaselineReasons.contains(source) || wrapperResets.contains(source)) BatchVerdict.Replace
               else if (layoutBatches.contains(source)) BatchVerdict.Mutating
+              else if (diffedReplacements.contains(source))
+                if (diffedReplacements(source)) BatchVerdict.Mutating else BatchVerdict.Noop
               else
                 try
                   profile.timeObservedStep("cdf_commit_classify", s"source=$source") {
@@ -10610,8 +10809,10 @@ case class RefreshMaterializedViewCommand(
         } else DeltaTableVersion.requireLatest(spark, meta.location)
       }
 
+      // A view that adopted a source's new table ID publishes it with the cut, before the cursors move past the
+      // replacement (#503).
       def publishSkippedCut(properties: Map[String, String]): Unit =
-        if (recordCommittedCut && consumedCut.nonEmpty)
+        if ((recordCommittedCut || adoptedIdentity.nonEmpty) && consumedCut.nonEmpty)
           MvCatalog.updateProperties(spark, meta.name, properties ++ consumedCut)
 
       if (noWriteOutcome.nonEmpty) {
@@ -10751,7 +10952,9 @@ case class RefreshMaterializedViewCommand(
           (invalidateSettings || (recordCommittedCut && dataVersion == cleanupMeta.lastVersion))
         )
           policyBaselineProperties = consumedCut
-        if (policyChange.nonEmpty || rederivedProjection.nonEmpty)
+        // Readers whose range crosses a rewrite of this view's table read the change of its rows across it. So does a
+        // rebuild that retyped the table under any request, as REFRESH ... FULL makes, not only a switch (#476).
+        if (policyChange.nonEmpty || rederivedProjection.nonEmpty || policyLayoutChanged)
           policyBaselineProperties += RefreshPolicyTransition.LayoutVersionKey -> dataVersion.toString
         if (
           policyChange.nonEmpty &&
@@ -10786,6 +10989,11 @@ case class RefreshMaterializedViewCommand(
               identityResetSources(b.baseTable.toLowerCase(java.util.Locale.ROOT))
             )
           )
+        // The new table IDs this refresh read sources at, with their cursors, published in the same commit (#503).
+        val adoptedCursors = consumedBatches.collect {
+          case b: CdfChangeBatch if connectedReplacements.contains(b.baseTable) =>
+            b.baseTable -> ChangeWatermark.DeltaVersion(b.endVersionInclusive)
+        }.toMap
         postRefreshCleanup(
           spark,
           name,
@@ -10797,7 +11005,10 @@ case class RefreshMaterializedViewCommand(
           qlogOrder,
           Some(dataVersion),
           replacementMeta,
-          suppressNonCascadeTrigger = preparedSourceAdvance.nonEmpty
+          suppressNonCascadeTrigger = preparedSourceAdvance.nonEmpty,
+          cursorProperties =
+            if (adoptedCursors.isEmpty) Map.empty
+            else adoptedIdentity ++ MvMetadata.changeWatermarkProperties(adoptedCursors)
         )
         rememberText(dataVersion)
         clockedTextWindow.foreach(_.remember(dataVersion))
@@ -10875,6 +11086,15 @@ case class RefreshMaterializedViewCommand(
             (schemas, relations.result(), identityMap)
           }
         }
+      // A recompute reads its sources' current columns. REFRESH ... FULL, a switch to FULL and a refresh under FULL
+      // rebuild a view whose read columns are all still there, as after a type widening, retyping its table, and
+      // record its sources as they are now (#476).
+      val recomputesSources = full || policyChange.contains(RefreshPolicy.Full) ||
+        policyChange.isEmpty && meta.refreshPolicy == RefreshPolicy.Full
+      lazy val readColumnsKept = recordedRead.exists(_.forall { case (source, columns) =>
+        freshSchemas.get(source).exists(schema => columns.forall(c => schema.fieldNames.exists(_.equalsIgnoreCase(c))))
+      })
+      var sourcesRetyped = false
       val sourceRead = SourceFingerprint.verify(
         spark,
         meta,
@@ -10882,6 +11102,16 @@ case class RefreshMaterializedViewCommand(
         freshIdentities,
         () => StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed
       ) match {
+        case SourceFingerprint.Changed(freshFingerprint) if recomputesSources && readColumnsKept =>
+          val read = recordedRead.get
+          recordFingerprint(
+            meta.name,
+            meta.sourceSchemaFingerprint,
+            freshFingerprint,
+            SourceReadColumns.properties(read, freshSchemas)
+          )
+          sourcesRetyped = true
+          read
         case SourceFingerprint.Changed(freshFingerprint) =>
           emitEnd("schema_drift", meta.refreshTypeName, changeBatches.size)
           throw new AnalysisException(
@@ -10891,7 +11121,10 @@ case class RefreshMaterializedViewCommand(
               "colName"     -> "source schema fingerprint",
               "expectedNum" -> meta.sourceSchemaFingerprint,
               "actualCols"  -> freshFingerprint,
-              "suggestion"  -> "DROP and recreate the materialized view"
+              "suggestion" -> (if (readColumnsKept)
+                                 s"REFRESH MATERIALIZED VIEW ${sqlIdent(name)} FULL, which rebuilds it from its " +
+                                   "sources' current columns, or DROP and recreate the materialized view"
+                               else "DROP and recreate the materialized view")
             )
           )
         case widened: SourceFingerprint.Widened => throw widenedSchema(widened)
@@ -10900,6 +11133,19 @@ case class RefreshMaterializedViewCommand(
             recordFingerprint(meta.name, meta.sourceSchemaFingerprint, freshFingerprint, properties)
           read
       }
+      // A rebuild that adopts its sources' new types computes and records the projection a CREATE of its definition over
+      // them would: the one the view recorded computes a column such as an exact DECIMAL AVG at its sources' earlier
+      // types, which turns a wider value into NULL or a wrong one. One that can't refuses before anything is written
+      // (#491).
+      if (sourcesRetyped)
+        RecordedProjection.forRetypedSources(spark, meta) match {
+          case Right(projection) =>
+            meta = meta.copy(properties = meta.properties ++ projection)
+            refreshProperties = refreshProperties ++ projection
+          case Left(why) =>
+            emitEnd("schema_drift", meta.refreshTypeName, changeBatches.size)
+            throw DefinitionTypes.refusal(viewLabel, why)
+        }
       def verdictForSource(source: String): Option[BatchVerdict] =
         cdfBatchVerdicts
           .get(source)
@@ -11433,17 +11679,9 @@ case class RefreshMaterializedViewCommand(
                 "recomputes the view"
             else if (sources.isEmpty && reason != "replacement_or_unavailable_classifier") ""
             else {
-              // A source of another table or column identity is rebuilt through a redefinition, which refuses a view
-              // other views read, so only the other causes recompute in place with CREATE OR REPLACE.
-              val inPlace =
-                (if (cdfRebaselineReasons.values.exists(_ == "source_identity_changed")) Nil
-                 else Seq("with a same-definition CREATE OR REPLACE, as dbt's --full-refresh issues")) ++
-                  strictRepairCandidate.map(_ =>
-                    s"with one refresh while ${FeatureGate.StrictRepairEnabledKey} is true"
-                  )
-              (if (inPlace.isEmpty) ". Run" else s". Recompute it in place ${inPlace.mkString(", or ")}, or run") +
-                s" ALTER MATERIALIZED VIEW ${sqlIdent(name)} SET REFRESH POLICY INCREMENTAL so a refresh can " +
-                "recompute it. DROP MATERIALIZED VIEW and CREATE rebuild it too, but drop the views that read it"
+              // REFRESH ... FULL recomputes the view in place whatever the cause, and keeps its policy and the views
+              // that read it.
+              s". Recompute it in place with REFRESH MATERIALIZED VIEW ${sqlIdent(name)} FULL"
             }
           // Name where the view's own table stopped being provable.
           val lagDetail =
@@ -11453,10 +11691,17 @@ case class RefreshMaterializedViewCommand(
               s" (${DeltaInputRefresh.unprovenCommit(head.deltaLog, meta.lastVersion, head)} is not proven to keep " +
                 s"the rows of version ${meta.lastVersion})"
             }
-          throw new IllegalStateException(
+          val refusal =
             s"INCREMENTAL STRICT refuses a full refresh of ${sqlIdent(name)}: $reason$lagDetail$missingDetail" +
               (if (sources.isEmpty) "" else sources.mkString(" (", "; ", ")")) + remedy
-          )
+          // A source that is no longer the table the view read is named, with the version the view last read and why
+          // its change cannot be read, in a typed refusal (#503).
+          if (cdfRebaselineReasons.values.exists(_.startsWith("source_identity_changed")))
+            throw new AnalysisException(
+              "_LEGACY_ERROR_TEMP_2273",
+              Map("message" -> s"${CdfCreateSnapshots.SourceReplacedErrorClass}: $refusal")
+            )
+          throw new IllegalStateException(refusal)
         }
         if (reason == "replacement_or_unavailable_classifier")
           logInfo(
@@ -11689,7 +11934,8 @@ case class RefreshMaterializedViewCommand(
             )
           )
         // A recompute keeps the columns of a view's own table unless a backing table holds its rows, so a view whose
-        // table no longer has the columns the recompute writes refuses before the journal or any write below.
+        // table no longer has the columns the recompute writes refuses before the journal or any write below. One that
+        // a source retype rebuilds keeps their names and order, and takes the types its definition gives now (#476).
         if (!meta.usesBackingDataTable)
           DeltaInputRefresh
             .changedColumns(
@@ -11697,7 +11943,9 @@ case class RefreshMaterializedViewCommand(
               viewLabel,
               meta,
               DeltaTableVersion.requireSnapshot(spark, meta.location),
-              fullRefreshRows.schema.fields.toSeq.map(field => field.name -> Some(field.dataType))
+              fullRefreshRows.schema.fields.toSeq.map(field =>
+                field.name -> Some(field.dataType).filterNot(_ => sourcesRetyped)
+              )
             )
             .foreach { refusal =>
               emitEnd("refresh_failed", meta.refreshTypeName, changeBatches.size)
@@ -11903,10 +12151,21 @@ case class RefreshMaterializedViewCommand(
           policyBaselineProperties ++= clockWindowAdmission.toSeq.flatMap(ClockWindow.state(spark, _))
           val publicSchema = spark.table(sqlIdent(name)).schema
           val publicNames  = PublicOutputNames.of(meta.properties)
-          // HAVING and Top-K change the public view's filter or limit together with the backing rows.
-          val wrapperChange = policyChange.nonEmpty && preparedSourceAdvance.isEmpty && meta.usesBackingDataTable &&
-            RefreshPolicyTransition.wrapper(previous) != RefreshPolicyTransition.wrapper(meta)
-          if ((policyChange.nonEmpty || forcedFull || rederivedProjection.nonEmpty) && preparedSourceAdvance.isEmpty) {
+          // After its sources' types change, every public column, a derived one included, takes the type a CREATE of
+          // the definition over them gives it, which the rebuilt table must store. A definition that no longer outputs
+          // the view's columns refuses here, before anything is written (#491).
+          val definitionSchema =
+            if (sourcesRetyped) DefinitionTypes.published(spark, viewLabel, meta.querySql, publicSchema)
+            else publicSchema
+          // HAVING and Top-K change the public view's filter or limit together with the backing rows. A rebuild that
+          // adopts its sources' new types rewrites its table's schema, and a backing table's public view takes the new
+          // types once the write is done (#476): both are journaled as a policy change is, under any request.
+          val wrapperChange = preparedSourceAdvance.isEmpty && meta.usesBackingDataTable && (sourcesRetyped ||
+            policyChange.nonEmpty && RefreshPolicyTransition.wrapper(previous) != RefreshPolicyTransition.wrapper(meta))
+          if (
+            (policyChange.nonEmpty || forcedFull || rederivedProjection.nonEmpty || sourcesRetyped) &&
+            preparedSourceAdvance.isEmpty
+          ) {
             // The existing restore journal protects both backing schema and rows. Its presence
             // also prevents a downstream fingerprint from accepting an uncommitted cascade.
             val pinVersion = DeltaTableVersion.requireLatest(spark, previous.location)
@@ -11914,11 +12173,26 @@ case class RefreshMaterializedViewCommand(
             val journal = previous.properties ++ Map(
               MvMetadata.SourceVersionAdvancePreMvVersionKey -> preVersion.toString,
               MvMetadata.SourceVersionAdvanceCascadePathKey  -> cascadePath
-            ) ++ (if (wrapperChange) Map(RefreshPolicyTransition.ViewPinVersionKey -> pinVersion.toString)
-                  else Map.empty)
+            ) ++ (if (wrapperChange)
+                    Map(
+                      RefreshPolicyTransition.ViewPinVersionKey -> pinVersion.toString,
+                      RefreshPolicyTransition.ViewPinSchemaKey  -> publicSchema.json
+                    )
+                  else Map.empty) ++
+              (if (sourcesRetyped) Map(RefreshPolicyTransition.RetypeJournalKey -> "true") else Map.empty)
             MvCatalog.upsert(spark, previous.copy(properties = journal))
             journalPath = Some(cascadePath)
             if (wrapperChange) RefreshPolicyTransition.pinView(spark, name, previous, publicSchema, pinVersion)
+            // A driver that restores the published state after this one is lost recovers a rebuild that rewrites the
+            // table's schema only from this journal, and its readers only refuse it by it, so the journal is published
+            // before anything it names is written, and again when the refresh completes (#494).
+            if (
+              (policyChange.nonEmpty || rederivedProjection.nonEmpty || sourcesRetyped) &&
+              (meta.usesBackingDataTable || sourcesRetyped)
+            ) {
+              OpenIvmStateSync.publishWithinCommand(spark, JournalPublicationTimeoutMs)
+              CommandConcurrencyInjection.maybeAfterSchemaRewrite("journal")
+            }
           }
           beginPinnedGuardBeforeMutation()
           preparedSourceAdvance.foreach { advance => advance.trackPath(cascadePath); advance.begin(spark, meta) }
@@ -11981,12 +12255,17 @@ case class RefreshMaterializedViewCommand(
                             if (grouped ne distinct) profile.appendStep("full_refresh_grouped_integer_count", "", 0L)
                             val df = FixedDurationAdd(grouped)
                             if (df ne grouped) profile.appendStep("full_refresh_fixed_duration", "", 0L)
+                            // Before anything is written: a view's own table, which no public view casts, stores each
+                            // column at the type its definition gives, as a CREATE does (#491).
+                            if (sourcesRetyped && !meta.usesBackingDataTable)
+                              DefinitionTypes.requireStored(viewLabel, df.schema, definitionSchema, publicNames)
                             val writer = df.write.format("delta").mode("overwrite")
                             // Only a backing table changes its columns. A view's own table holds the ones written
-                            // here, by name as Spark resolves them, which the check before the journal proved.
+                            // here, by name as Spark resolves them, which the check before the journal proved, and
+                            // after a source retype takes the types its definition gives now (#476).
                             val schemaChange =
-                              (policyChange.nonEmpty || rederivedProjection.nonEmpty) && meta.usesBackingDataTable &&
-                                !DataType.equalsIgnoreNullability(
+                              (policyChange.nonEmpty || rederivedProjection.nonEmpty || sourcesRetyped) &&
+                                (meta.usesBackingDataTable || sourcesRetyped) && !DataType.equalsIgnoreNullability(
                                   df.schema,
                                   spark.read.format("delta").load(meta.location).schema
                                 )
@@ -12053,21 +12332,31 @@ case class RefreshMaterializedViewCommand(
           // batch whose downstream feed was lost. A terminal view records no
           // staging row, so its delta is always swept; it is still written
           // because it is the audit record of what this refresh changed.
+          // A rebuild after a source retype keeps the public columns' names and order, and takes the types its
+          // definition gives now, a column derived from hidden ones included; a backing table's view, pinned to the
+          // journaled version meanwhile, publishes them below (#476, #491).
+          var publishedSchema = publicSchema
           if (policyLayoutChanged) {
+            CommandConcurrencyInjection.maybeAfterSchemaRewrite("table")
             spark.catalog.refreshTable(sqlIdent(fullRefreshTarget))
+            if (sourcesRetyped) publishedSchema = definitionSchema
             spark.catalog.refreshTable(sqlIdent(name))
             require(
-              DataType.equalsIgnoreNullability(publicSchema, spark.table(sqlIdent(name)).schema),
+              DataType.equalsIgnoreNullability(
+                if (wrapperChange) publicSchema else publishedSchema,
+                spark.table(sqlIdent(name)).schema
+              ),
               s"Policy transition changed the public schema of $viewLabel"
             )
           }
           baseline.foreach(_.capture.verify(spark))
           if (wrapperChange) {
-            RefreshPolicyTransition.publishView(spark, name, meta, publicSchema)
+            RefreshPolicyTransition.publishView(spark, name, meta, publishedSchema)
             require(
-              DataType.equalsIgnoreNullability(publicSchema, spark.table(sqlIdent(name)).schema),
+              DataType.equalsIgnoreNullability(publishedSchema, spark.table(sqlIdent(name)).schema),
               s"Policy transition changed the public schema of $viewLabel"
             )
+            if (policyLayoutChanged) CommandConcurrencyInjection.maybeAfterSchemaRewrite("view")
           }
           if (preparedSourceAdvance.nonEmpty) RefreshFailureInjection.maybeFailSourceVersionAdvanceBeforeCommit(spark)
           cascadePreRefreshVersion.foreach { preVersion =>
@@ -12194,6 +12483,8 @@ case class RefreshMaterializedViewCommand(
           case r: SourceIdentityRebindingException =>
             emitEnd("full_refresh_failed", meta.refreshTypeName, changeBatches.size)
             throw r
+          // A test that stops the refresh as a crash would leaves its journal to the next statement's recovery.
+          case crash: CommandConcurrencyInjection.SimulatedCrash => throw crash
           case t: Throwable =>
             journalPath.foreach { path =>
               try
@@ -20184,7 +20475,8 @@ case class RefreshMaterializedViewCommand(
       committedDataVersion: Option[Long] = None,
       replacementMeta: Option[MvMetadata] = None,
       suppressNonCascadeTrigger: Boolean = false,
-      producerRefreshId: Option[String] = None
+      producerRefreshId: Option[String] = None,
+      cursorProperties: Map[String, String] = Map.empty
   ): Unit = {
     import MvCommandHelper._
     val sourceLocal = meta.properties.contains(DeltaSourcePolicy.Property)
@@ -20213,7 +20505,8 @@ case class RefreshMaterializedViewCommand(
             spark,
             updated.copy(
               lastVersion = newVersion,
-              properties = updated.properties ++ witnessToken.map(StagingCatalog.CompletedRefreshTokenKey -> _)
+              properties =
+                updated.properties ++ cursorProperties ++ witnessToken.map(StagingCatalog.CompletedRefreshTokenKey -> _)
             )
           )
           consumedWithAdvance = sourceLocal && !FeatureGate.deltaCatalogEnabled(spark)
@@ -20226,7 +20519,8 @@ case class RefreshMaterializedViewCommand(
             .groupBy(_._1)
             .map { case (baseTable, versions) => baseTable -> versions.map(_._2).max }
           // Record consumption in the same commit when the witness check that
-          // separates the two writes has nothing to verify.
+          // separates the two writes has nothing to verify. Properties that belong to the moved cursors, such as a
+          // source's new table ID, go with them.
           consumedWithAdvance = witnessToken.isEmpty && propagation.isInstanceOf[CdfChangePropagation] &&
             MvCatalog.advanceStoredWithCdfWatermarksAndConsumed(
               spark,
@@ -20234,10 +20528,11 @@ case class RefreshMaterializedViewCommand(
               viewNameStr,
               newVersion,
               cdfWatermarks,
-              CdfChangePropagation.consumedVersions(changeBatches)
+              CdfChangePropagation.consumedVersions(changeBatches),
+              cursorProperties
             )
           if (!consumedWithAdvance)
-            MvCatalog.advanceStoredWithCdfWatermarks(spark, meta.name, newVersion, cdfWatermarks)
+            MvCatalog.advanceStoredWithCdfWatermarks(spark, meta.name, newVersion, cdfWatermarks, cursorProperties)
         case None if witnessToken.isDefined =>
           MvCatalog.advanceWithInterceptWitness(spark, meta.name, newVersion, witnessToken.get)
         case None => MvCatalog.advance(spark, name, newVersion)

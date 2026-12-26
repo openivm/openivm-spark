@@ -166,15 +166,16 @@ reason `cdf_rebaseline`. `INCREMENTAL STRICT` refuses before writing with
 `MATERIALIZED_VIEW_REQUIRES_RECOMPUTE`, and `SET REFRESH POLICY AUTO`,
 `SET REFRESH POLICY FULL` followed by `SET REFRESH POLICY INCREMENTAL STRICT`,
 a same-SQL `CREATE OR REPLACE MATERIALIZED VIEW`, or `DROP` and `CREATE`
-recovers it (#363). A same-SQL `CREATE OR REPLACE`, which dbt's
-`--full-refresh` issues, makes the same proof without writing and recomputes a
-view that fails it in place under every policy, keeping its Delta table and the
-views that read it, also in a lakehouse schema. A refresh that already lacks a
-source's pending change rows recomputes without the proof, and a proof that
-cannot read the recorded versions because `VACUUM` removed their files counts
-as such lost history, `cdf_change_data_unavailable`: `AUTO` and `INCREMENTAL`
-recompute, `INCREMENTAL STRICT` refuses, and a same-SQL `CREATE OR REPLACE`
-recomputes the view in place (#413, #419). A view an earlier build created with
+recovers it (#363). A same-SQL `CREATE OR REPLACE` makes the same proof without
+writing and recomputes a view that fails it in place under every policy,
+keeping its Delta table and the views that read it, also in a lakehouse schema.
+A refresh that already lacks a source's pending change rows recomputes without
+the proof, and a proof that cannot read the recorded versions because `VACUUM`
+removed their files counts as such lost history, `cdf_change_data_unavailable`:
+`AUTO` and `INCREMENTAL` recompute, `INCREMENTAL STRICT` refuses and names
+`REFRESH MATERIALIZED VIEW <name> FULL`, and that statement or a same-SQL
+`CREATE OR REPLACE` recomputes the view in place (#413, #419). A view an
+earlier build created with
 a DECIMAL `AVG` derived in DOUBLE (#343), a further `AVG` of the same
 argument derived in DOUBLE (#496) or a function of a DECIMAL `AVG`, such as
 `ROUND(AVG(x), 2)`, applied to its DOUBLE derivation at any type (#497),
@@ -1243,8 +1244,10 @@ and the deleted and inserted row counts. A refresh whose difference is empty
 reports `noop_fast_exit` with reason `input_replaced`. `EXPLAIN CREATE` reports
 each input's `on_replace`: `snapshot_diff`; `rebuild` for an input read as a
 snapshot or whose read columns hold a map or a variant, which set operations
-cannot compare; or `rebaseline` for an input read the usual way, outside a
-subscription. An earlier snapshot that is gone (VACUUM, log cleanup), an
+cannot compare; or, for an input read the usual way, outside a subscription,
+`snapshot_diff` for an unmanaged change-data-feed input in CDF mode, which a
+refresh reads the same way (see below), and `rebaseline` for any other. An
+earlier snapshot that is gone (VACUUM, log cleanup), an
 overwrite or `TRUNCATE`, and a cut that also resets another input that way
 rebuild the view as above. `spark.openivm.deltaInputs.replacementDiff.enabled`
 set to `false` restores the rebuild for every replacement.
@@ -1291,6 +1294,42 @@ renamed or dropped a column with that range's own schema. It matches a renamed
 column by its column-mapping ID and reads a column added later as `NULL`, as
 Delta reads it in rows written before it existed. A range it cannot read that
 way stops the refresh with the error above, naming the view and the input.
+
+Type widening (`delta.enableTypeWidening`) changes a column's type in place, by
+`ALTER TABLE ... ALTER COLUMN ... TYPE` or by a `MERGE` or an append that
+evolves the schema, whether or not the input maps its columns. Delta's change
+feed reader refuses a range across it, so refresh reads that range the same
+way, each part with its own schema, also across the commit that enables type
+widening: a view that does not read the widened column stays incremental. A
+view that reads it fails with `INCOMPATIBLE_VIEW_SCHEMA_CHANGE` under every
+policy before it writes, keeps its rows, and names
+`REFRESH MATERIALIZED VIEW <name> FULL`. That rebuilds it in place from its
+sources' current columns with the types its definition gives now, keeps its
+policy and the views that read it, and records the new types; later refreshes
+are incremental again. Each column takes the type a `CREATE` of the definition
+over the current columns gives it, a DECIMAL `AVG` the view derives from hidden
+sum and count columns included: the rebuild records the projection that
+`CREATE` would, and stores and publishes what it does. One that can't refuses
+with `MATERIALIZED_VIEW_COLUMN_TYPE_CHANGE_REFUSED` before it writes and names
+`DROP` and `CREATE` (#491). A view that reads it applies the change of its rows on
+its next refresh, or refuses the same way if it reads a column whose type
+changed. The rebuild journals the version of the view's table
+before it writes and pins a backing table's public view to that version until it
+publishes the new types, as a policy change does, so a failure or a crash before
+it publishes leaves the view's rows and types as they were once recovered.
+Until its next statement recovers it, a view that reads it refuses with
+`MATERIALIZED_VIEW_UPSTREAM_REBUILD_INTERRUPTED`, naming its
+`REFRESH ... FULL`; it then reads the restored rows, and follows the completed
+rebuild without a `FULL` of its own (#494). With state synchronization, the
+rebuild publishes its journal before it writes, also with asynchronous
+publication, so a driver lost at any later point leaves the next application
+the same recovery. A publication that does not complete within 15 minutes fails
+the rebuild before it writes. A view whose stopped rebuild left no journal, as
+an earlier build could after a lost driver, is restored as after any lost
+refresh, and its refusal names that stopped rebuild, not an earlier build's
+projection, and its `REFRESH ... FULL`.
+`ALTER ... SET REFRESH POLICY FULL` rebuilds it the same
+way, and a view under `REFRESH POLICY FULL` on its next refresh (#476).
 
 Turning an input's change feed off leaves no new contract to adopt, only
 commits without change data. While the change feed of a `cdf` input is off,
@@ -1380,6 +1419,9 @@ reports `outcome=subscription_change_rejected` with the reason in parentheses.
   inputs' snapshots without reading their changes. Keep its policy, use `AUTO`,
   or `DROP` the view and `CREATE` it with `REFRESH POLICY FULL` and no `WITH`
   options.
+- `REFRESH ... FULL` (`refresh_full`), which would recompute it from its inputs'
+  snapshots without reading their changes the same way. `DROP` the view and
+  `CREATE` it again, a `DROP` that also drops the views that read it.
 - `SET REFRESH POLICY INCREMENTAL` or `INCREMENTAL STRICT` while its own table
   holds history its last refresh did not record (`state_lag` or
   `target_history_unavailable`).
@@ -1405,11 +1447,32 @@ version in the pending range, such as a column-mapped column dropped and added
 again with the same name and type, two columns that swap names, or a column
 renamed away and back; the change feed cannot be applied across such versions.
 Columns the view does not read never take part in this check, and a changed type
-still fails with `INCOMPATIBLE_VIEW_SCHEMA_CHANGE`. Delta's change feed reader can
+still fails with `INCOMPATIBLE_VIEW_SCHEMA_CHANGE`, which
+`REFRESH MATERIALIZED VIEW <name> FULL` repairs in place (see type widening
+above). Delta's change feed reader can
 still refuse a range in which a column the view does not read was renamed or
 dropped after other pending changes; that refresh fails with Delta's
 `DELTA_CHANGE_DATA_FEED_INCOMPATIBLE_*` error.
-`INCREMENTAL STRICT` normally rejects that recomputation without writing. Recreate
+A change-data-feed source replaced in place, by `CREATE OR REPLACE TABLE` or
+`REPLACE TABLE` with or without `AS SELECT` (as a DataFrame overwrite with
+`overwriteSchema` records it), keeps its table ID. Its change feed would delete
+and insert every row, and cannot be read across a replacement that retypes a
+column. Refresh reads such a range instead as the exact difference between the
+rows the view last read and the rows the source gives it now, as for a
+relation-local input (see above): each row the source no longer has is a delete
+and each new row an insert, counting duplicates and comparing only the columns
+the view reads. The view stays incremental under every policy, `INCREMENTAL
+STRICT` included, whether the replacement keeps the schema or changes only
+columns the view does not read, and an identical reload reports
+`noop_fast_exit` (#477, #478). The difference needs the rows the view last read:
+when VACUUM or log cleanup removed them, a column the view reads changed its
+type, the view reads a map or a variant, or the source is another materialized
+view, the replacement takes the paths below, as do `INSERT OVERWRITE` and
+`TRUNCATE`. `spark.openivm.deltaInputs.replacementDiff.enabled=false` turns it
+off.
+`INCREMENTAL STRICT` normally rejects that recomputation without writing.
+`REFRESH MATERIALIZED VIEW <name> FULL` recomputes it in place and keeps its
+policy and the views that read it, and the refusal names it. Or recreate
 the view (a `CREATE OR REPLACE` with the same definition rebuilds it), switch it to
 `REFRESH POLICY INCREMENTAL`, or set
 `spark.openivm.refresh.strictRepair.enabled=true` (session or Spark
@@ -1639,11 +1702,9 @@ that version's files, a read refuses with `[OPENIVM_PINNED_VERSION_REMOVED]`
 before it scans a file. Every later refresh of the view, or of a view that reads
 it, refuses with the same condition, since neither its committed result nor its
 layout can be restored. The refusals of the view's own reads and refreshes name
-`CREATE OR REPLACE`, which dbt's `--full-refresh` runs, only where it would
-accept the view. It refuses, for example, a view that another view or streaming
-table reads, or whose table locations a lakehouse manages. Otherwise they name
-`DROP` and `CREATE`, and that `DROP` also drops the views that read it. A refresh
-with `spark.openivm.refresh.strictRepair.enabled` refuses the same way: that
+`DROP` and `CREATE`, and that `DROP` also drops the views and streaming tables
+that read it. A refresh with `spark.openivm.refresh.strictRepair.enabled`
+refuses the same way: that
 setting repairs lost source history, not the view's own table. `VACUUM` at its
 default retention keeps
 the pinned files for seven days, so `OPTIMIZE` and `VACUUM` between refreshes
@@ -1696,7 +1757,7 @@ it, and `INCREMENTAL STRICT` restores it or refuses with that refresh's error.
 When each refresh could only recompute the view or, under `INCREMENTAL STRICT`,
 refuse, the restatement first recomputes it in place under `AUTO`, keeping its
 Delta table, its names and the views that read it, and then applies the
-statement's policy, so dbt's `--full-refresh` recovers it under every policy,
+statement's policy, so the restatement recovers it under every policy,
 also in a lakehouse schema. When that recompute fails, as a cast under ANSI
 mode or a `CHECK` constraint on the view's own Delta table can make it, or the
 view refuses the statement's policy, the statement raises that error and the
@@ -2375,7 +2436,11 @@ every input is bounded:
   `CREATE`), `input_replaced` (a whole-table replacement), `history_unavailable`
   (the changes since the state's version are gone), `extremum_deleted` (a
   delete removed a group's minimum or maximum and no inserted row restores it)
-  or `input_columns_changed`. Two more kinds of read are kept the same way, with
+  or `input_columns_changed`. A republish that gives an input a new table ID,
+  as SQL `CREATE OR REPLACE TABLE` does, is read by recomputing the window at
+  the refresh's clock from the inputs' new snapshots, without the state, under
+  every policy; the next refresh rebuilds the state once (`no_state`) and reads
+  changes again. Two more kinds of read are kept the same way, with
   `shape` `sliced` or `ranked` in `maintained`:
   - A `GROUP BY` over the input's whole history that groups by a date,
     timestamp or integer column, the slice, which its filters may compare with

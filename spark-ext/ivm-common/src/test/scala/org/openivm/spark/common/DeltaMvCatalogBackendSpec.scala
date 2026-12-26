@@ -247,7 +247,8 @@ class DeltaMvCatalogBackendSpec extends AnyFunSpec with BeforeAndAfterAll with M
                       writer,
                       entry.name,
                       version,
-                      Map(entry.sourceTables.head -> (version + 10L))
+                      Map(entry.sourceTables.head -> (version + 10L)),
+                      Map.empty
                     )
                   } finally arrival.close()
                 }

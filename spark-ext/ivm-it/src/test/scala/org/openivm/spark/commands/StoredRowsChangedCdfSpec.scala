@@ -9,11 +9,11 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 /** A view a STRING input feeds proves, on its first refresh in a session, that the rows it stores are the rows its
   * definition gives at the cut its last refresh recorded. Rows an earlier build left, such as DECIMAL sums it rounded
   * to 6 places (#345), fail that proof: AUTO and INCREMENTAL recompute the view once and maintain it from then on, and
-  * INCREMENTAL STRICT refuses before any write and names remedies that work (#363). A same-SQL CREATE OR REPLACE,
-  * as dbt's --full-refresh issues, makes the same proof without writing: it rebuilds such a view under every policy
-  * and keeps one whose rows hold. A Delta subscription rebuilds such rows under AUTO and refuses them otherwise, as
-  * rows it cannot prove. DECIMAL products keep Spark's type (#353), so a new session proves them and refreshes
-  * incrementally, and products an earlier build rounded recompute once, as the sums do.
+  * INCREMENTAL STRICT refuses before any write and names remedies that work (#363). A same-SQL CREATE OR REPLACE
+  * makes the same proof without writing: it rebuilds such a view under every policy and keeps one whose rows hold. A
+  * Delta subscription rebuilds such rows under AUTO and refuses them otherwise, as rows it cannot prove. DECIMAL
+  * products keep Spark's type (#353), so a new session proves them and refreshes incrementally, and products an earlier
+  * build rounded recompute once, as the sums do.
   */
 class StoredRowsChangedCdfSpec extends IvmParitySpecBase("stored-rows-changed") with CdfMode {
 
@@ -141,7 +141,7 @@ class StoredRowsChangedCdfSpec extends IvmParitySpecBase("stored-rows-changed") 
     def state(view: String) = (meta(view).properties(MvMetadata.CreateRefreshIdKey), meta(view).location)
     val before              = views.map { case (view, _) => view -> (state(view) -> backingVersion(view)) }.toMap
 
-    // dbt's --full-refresh restates the same definition, which recomputes a changed view in its own table.
+    // Restating the same definition recomputes a changed view in its own table.
     views.foreach { case (view, policy) => create(view, policy, sums(src), orReplace = true) }
     changed.foreach { case (view, _) =>
       withClue(s"$view: ") {

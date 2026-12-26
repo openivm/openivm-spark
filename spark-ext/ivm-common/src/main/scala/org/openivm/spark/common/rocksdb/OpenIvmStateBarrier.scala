@@ -288,6 +288,24 @@ private[openivm] object OpenIvmStateBarrier {
       if (ticket != null) markDirty(ticket)
     }
 
+  /** Ends the barrier epoch of the admitted command on this thread: a ticket that holds the read barrier finishes its
+    * mutation and releases the barrier, so a capture observes every state write the command made so far, and the
+    * command's next state write takes the barrier again. Returns whether this thread then holds no read barrier, as a
+    * capture needs; a scope that took the barrier other than through a ticket keeps it until it ends.
+    */
+  private[openivm] def endAdmittedEpoch(spark: SparkSession): Boolean = {
+    val state  = forRoot(root(spark))
+    val ticket = ticketFor(state)
+    if (ticket != null && ticket.dirty)
+      try if (ticket.tracked) state.finishMutation()
+      finally {
+        ticket.dirty = false
+        ticket.tracked = false
+        state.lock.readLock().unlock()
+      }
+    state.lock.getReadHoldCount == 0
+  }
+
   private def reportBarrier(
       report: (Long, Long, Long, Long, Long, Boolean) => Unit,
       requestedEpochMs: Long,

@@ -29,6 +29,7 @@ import org.openivm.spark.common.{
   MvMetadata,
   MvProjectionSource,
   PublicOutputNames,
+  ReplacedTableIds,
   StatementSnapshots
 }
 import org.openivm.spark.compiler.SparkTimeTravelSql
@@ -38,6 +39,11 @@ import scala.util.Try
 private[spark] object CdfCreateSnapshots {
   val Property     = "_ivm_cdf_create_snapshots_v1"
   private val json = new ObjectMapper()
+
+  /** The error class of an INCREMENTAL STRICT refusal of a view with a source that is no longer the table it read and
+    * that no replacement it can read as the difference of its rows connects to that table (#503).
+    */
+  val SourceReplacedErrorClass = "MATERIALIZED_VIEW_SOURCE_REPLACED"
 
   // One directory, however a location spells it. One without a scheme, as a view under a scheme-less managed root
   // records, is on the default file system, where Delta qualifies its logs and file indexes. An empty authority, as
@@ -88,6 +94,12 @@ private[spark] object CdfCreateSnapshots {
       schema: StructType,
       tracked: Boolean
   )
+
+  /** A snapshot of `source` that lacks a column the plan reads, or types it otherwise than the cut captured, as after
+    * that column was retyped, renamed or dropped since the snapshot.
+    */
+  final class SchemaChanged(val source: String)
+      extends IllegalArgumentException(s"CREATE source '$source' schema changed while capturing its snapshot")
 
   final class Captured private[CdfCreateSnapshots] (
       val sources: Seq[Source],
@@ -141,7 +153,8 @@ private[spark] object CdfCreateSnapshots {
             val log      = verifiedLog(spark, source)
             val snapshot = StatementSnapshots.at(log, source.version)
             require(
-              snapshot.version == source.version && snapshot.metadata.id == source.tableId,
+              snapshot.version == source.version &&
+                ReplacedTableIds.matches(source.dataPath, source.tableId, source.version, snapshot.metadata.id),
               s"Invalid CDF before image for ${source.name} at ${source.version}"
             )
             val relation = log.createRelation(Nil, Some(snapshot), None, true)
@@ -231,10 +244,7 @@ private[spark] object CdfCreateSnapshots {
           case Some(relation) => MvProjectionSource.projection(relation.queryExecution.analyzed)
           case None           => MvProjectionSource.projectionView(spark, source.name)
         }
-        require(
-          !schemaChanged || projection.isDefined,
-          s"CREATE source '${source.name}' schema changed while capturing its snapshot"
-        )
+        if (schemaChanged && projection.isEmpty) throw new SchemaChanged(source.name)
         source.name -> MvProjectionSource.project(
           raw,
           source.schema,
@@ -378,8 +388,12 @@ private[spark] object CdfCreateSnapshots {
         .getOrElse(end)
     }
     val base = StatementSnapshots.at(log, baseline)
+    // A whole-table replacement that continued the log can give the table its ID `id` after `start` (#503). No commit
+    // through `baseline` changes the table's metadata, so it has the ID it had at `start`.
+    val replaced = base.metadata.id != id
     verify(
-      base.version == baseline && base.metadata.id == id && start <= end,
+      base.version == baseline && ReplacedTableIds.matches(log.dataPath.toString, id, start, base.metadata.id) &&
+        start <= end,
       s"Invalid Delta baseline at version $start"
     )
     // Only the latest switch is recorded. Earlier layout overwrites in the
@@ -411,7 +425,16 @@ private[spark] object CdfCreateSnapshots {
           case _: Protocol => true
           case _           => false
         }
-        lazy val contract = DeltaSourceChanges.contractChanges(protocol, previous, changed, read)
+        // The replacement that gave the table its ID `id` keeps how a reader reads its rows when nothing else changed.
+        lazy val contract = DeltaSourceChanges.contractChanges(
+          protocol,
+          previous,
+          changed.map {
+            case m: Metadata if replaced && m.id == id && previous.id != id => m.copy(id = previous.id)
+            case other                                                      => other
+          },
+          read
+        )
         verify(
           maintenance || changed.isEmpty || (keepContract && contract.isEmpty),
           if (keepContract) s"Delta metadata or protocol change at version $v: ${contract.mkString("; ")}"
@@ -459,7 +482,8 @@ private[spark] object CdfCreateSnapshots {
     }.flatten
     require(
       indexes.size == 1 && path(indexes.head.path.toString) == path(location) &&
-        indexes.head.metadata.id == id && indexes.head.versionToUse.contains(version),
+        ReplacedTableIds.matches(location, id, version, indexes.head.metadata.id) &&
+        indexes.head.versionToUse.contains(version),
       s"Source '${name}' did not bind the captured Delta snapshot"
     )
   }
@@ -724,6 +748,83 @@ private[spark] object CdfCreateSnapshots {
           }
       }
     }.toMap
+  }
+
+  /** The table ID `properties` recorded for the tracked `source` when `end`, the snapshot a refresh reads it at, is a
+    * whole-table replacement of that table that continued its Delta log at the same location after `start`, the
+    * version the view last read, as CREATE OR REPLACE TABLE is when it gives the table a new ID (#503). `None` for a
+    * table with the recorded ID, at another location, or dropped and created again, whose log no longer holds `start`
+    * under the recorded ID.
+    */
+  def replacedFrom(properties: Map[String, String], source: String, start: Long, end: Snapshot): Option[String] =
+    recordedIdentities(properties).get(source.toLowerCase(java.util.Locale.ROOT)).collect {
+      case (dataPath, tableId)
+          if path(dataPath) == path(end.deltaLog.dataPath.toString) &&
+            DeltaSourceChanges.replacedFrom(tableId, start, end) =>
+        tableId
+    }
+
+  /** Why the tracked `source`, which a refresh reads at `end`, is no longer the table `properties` recorded, for its
+    * refusal: it is at another location, it was dropped and created again, or a whole-table replacement gave it a new
+    * ID that the refresh cannot read as the difference of its rows, `because` (#503). `start` is the version the view
+    * last read.
+    */
+  def identityChange(
+      properties: Map[String, String],
+      source: String,
+      start: Option[Long],
+      end: Snapshot,
+      because: => String
+  ): String =
+    recordedIdentities(properties).get(source.toLowerCase(java.util.Locale.ROOT)).fold("the view recorded no table") {
+      case (dataPath, tableId) =>
+        val now = end.metadata.id
+        if (path(dataPath) != path(end.deltaLog.dataPath.toString))
+          s"it is now the Delta table at ${end.deltaLog.dataPath}, not the one at $dataPath that the view read"
+        else
+          start.filter(_ >= 0L) match {
+            case None => s"it now has table ID $now, not $tableId, and the view recorded no version of it to compare"
+            case Some(version) =>
+              Try(StatementSnapshots.at(end.deltaLog, version)).toOption.filter(_.version == version) match {
+                case Some(read) if read.metadata.id == tableId =>
+                  s"a whole-table replacement after version $version, which the view last read, gave it table ID " +
+                    s"$now, and $because"
+                case Some(read) =>
+                  s"version $version of its Delta log, which the view last read, belongs to table ID " +
+                    s"${read.metadata.id}, not $tableId: it was dropped and created again, and no commit connects " +
+                    "the two tables"
+                case None =>
+                  s"its Delta log no longer holds version $version, which the view last read under table ID $tableId: " +
+                    "it was dropped and created again, or log cleanup removed that version"
+              }
+          }
+    }
+
+  /** `properties`' CREATE vector with the table ID each tracked source has at its cursor in `to`, for each one that a
+    * whole-table replacement which continued its Delta log gave a new ID after its cursor in `from` (see
+    * [[replacedFrom]]); empty when none did.
+    */
+  private[commands] def adoptReplaced(
+      spark: SparkSession,
+      properties: Map[String, String],
+      from: Map[String, Long],
+      to: Map[String, Long]
+  ): Map[String, String] = {
+    val ids = properties
+      .get(Property)
+      .toSeq
+      .flatMap(decode)
+      .flatMap { recorded =>
+        for {
+          start <- from.get(recorded.name)
+          end   <- to.get(recorded.name) if recorded.tracked && end > start
+          log   <- Try(DeltaTableVersion.deltaLogOption(spark, recorded.name)).toOption.flatten
+          found <- Try(StatementSnapshots.at(log, end)).toOption
+          if found.version == end && replacedFrom(properties, recorded.name, start, found).nonEmpty
+        } yield recorded.name -> found.metadata.id
+      }
+      .toMap
+    if (ids.isEmpty) Map.empty else adopt(properties, ids)
   }
 
   /** Reading CDF by path bypasses the named relation. Only a whole scan or the public projection
