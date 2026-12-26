@@ -34,7 +34,7 @@ import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.util.toPrettySQL
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.{AddFile, CommitInfo, RemoveFile}
-import org.apache.spark.sql.functions.{coalesce, col, greatest, least, lit, max, when}
+import org.apache.spark.sql.functions.{coalesce, col, greatest, least, lit, max, min, sum, when}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{ByteType, IntegerType, LongType, ShortType}
 import org.apache.spark.storage.StorageLevel
@@ -767,8 +767,8 @@ private[commands] object MaintainedReads extends Logging {
   }
 
   /** The state after applying `inserts` and `deletes`, the summarized rows a change added and removed, to `state`,
-    * written by `save`. None when a delete removed an extremum no inserted value restores, or the state disagrees with
-    * the changes.
+    * written by `save`. None when a delete removed an extremum no inserted value restores, once the inserts and deletes
+    * of the same values cancel, or the state disagrees with the changes.
     */
   private def merge(
       spark: SparkSession,
@@ -781,14 +781,22 @@ private[commands] object MaintainedReads extends Logging {
   ): Option[DataFrame] = {
     val keys    = a.groupingExpressions.indices.map(j => s"k$j")
     val metrics = Rows +: values.indices.flatMap(i => Seq(s"v$i", s"c$i"))
+    val extrema = values.indices.filter(i => extremum(values(i).aggregateFunction))
     val tagged =
       Seq(state, rowsOf(spark, partial(a, values, inserts)), rowsOf(spark, partial(a, values, deletes))).zipWithIndex
         .map { case (rows, tag) => rows.select((keys ++ metrics).map(col) :+ lit(tag).as("_ivm_t"): _*) }
-    val all = tagged.reduce(_.union(_))
-    // Each of the three holds at most one row per group, so its value is the maximum over that tag's rows.
+    val all = {
+      val summed = tagged.reduce(_.union(_))
+      if (extrema.isEmpty) summed
+      else summed.unionByName(netted(spark, a, values, extrema, inserts, deletes), allowMissingColumns = true)
+    }
+    // Each of the three holds at most one row per group, so its value is the maximum over that tag's rows. Only the
+    // netted extrema, one row per group, set `a$i` and `r$i`.
     val gathered = {
       val columns =
-        for (tag <- 0 to 2; metric <- metrics) yield max(when(col("_ivm_t") === tag, col(metric))).as(s"${metric}_$tag")
+        (for (tag <- 0 to 2; metric <- metrics)
+          yield max(when(col("_ivm_t") === tag, col(metric))).as(s"${metric}_$tag")) ++
+          extrema.flatMap(i => Seq(s"a$i", s"r$i")).map(c => max(col(c)).as(c))
       all.groupBy(keys.map(col): _*).agg(columns.head, columns.tail: _*)
     }
     def z(c: String): Column = coalesce(col(c), lit(0L))
@@ -796,21 +804,24 @@ private[commands] object MaintainedReads extends Logging {
     var invalid              = rows < 0
     val measured             = mutable.ArrayBuffer.empty[Column]
     values.zipWithIndex.foreach { case (ae, i) =>
-      val (old, added, removed) = (col(s"v${i}_0"), col(s"v${i}_1"), col(s"v${i}_2"))
-      val count                 = z(s"c${i}_0") + z(s"c${i}_1") - z(s"c${i}_2")
-      val deleted               = z(s"c${i}_2") > 0
+      val (old, put, taken) = (col(s"v${i}_0"), col(s"a$i"), col(s"r$i"))
+      val count             = z(s"c${i}_0") + z(s"c${i}_1") - z(s"c${i}_2")
       invalid = invalid || count < 0 || count > rows
       val value = ae.aggregateFunction match {
         case _: Count => count
         case _: Sum =>
           when(count === 0, lit(null).cast(LongType)).otherwise(z(s"v${i}_0") + z(s"v${i}_1") - z(s"v${i}_2"))
         case _: Max =>
-          // A delete at or above the old maximum loses it, unless an inserted value reaches it too.
-          invalid = invalid || (deleted && old.isNotNull && removed >= old && (added.isNull || added < old))
-          when(count === 0, lit(null).cast(ae.dataType)).otherwise(greatest(old, added))
+          // Net of each other, a delete takes a row the state holds and an insert puts a row the input holds. A delete
+          // below the old maximum leaves it, an insert at or above it is the new one, and a delete above it or with no
+          // old maximum disagrees with the state.
+          invalid = invalid ||
+            (taken.isNotNull && (old.isNull || taken > old || (taken === old && (put.isNull || put < old))))
+          when(count === 0, lit(null).cast(ae.dataType)).otherwise(greatest(old, put))
         case _: Min =>
-          invalid = invalid || (deleted && old.isNotNull && removed <= old && (added.isNull || added > old))
-          when(count === 0, lit(null).cast(ae.dataType)).otherwise(least(old, added))
+          invalid = invalid ||
+            (taken.isNotNull && (old.isNull || taken < old || (taken === old && (put.isNull || put > old))))
+          when(count === 0, lit(null).cast(ae.dataType)).otherwise(least(old, put))
         case other => throw new IllegalArgumentException(s"Unsupported maintained aggregate ${other.prettyName}")
       }
       measured += value.as(s"v$i")
@@ -825,6 +836,44 @@ private[commands] object MaintainedReads extends Logging {
         .persist(StorageLevel.MEMORY_AND_DISK)
     try if (kept.where(col("_ivm_invalid")).count() > 0) None else Some(save(kept.drop("_ivm_invalid")))
     finally kept.unpersist()
+  }
+
+  private def extremum(f: AggregateFunction): Boolean = f match {
+    case _: Max | _: Min => true
+    case _               => false
+  }
+
+  /** Per group of `a`, the largest argument of each MAX in `extrema` of `values`, or the smallest of each MIN, among the
+    * rows `inserts` adds, `a$i`, and among those `deletes` removes, `r$i`, once the rows with the same keys and extremum
+    * arguments on both sides cancel: an insert a later commit of the same changes deletes, or an update that keeps
+    * them. Each delete left then takes a row the state holds, and each insert left puts a row the input still holds.
+    */
+  private def netted(
+      spark: SparkSession,
+      a: Aggregate,
+      values: Seq[AggregateExpression],
+      extrema: Seq[Int],
+      inserts: LogicalPlan,
+      deletes: LogicalPlan
+  ): DataFrame = {
+    def side(plan: LogicalPlan, sign: Long): DataFrame = {
+      val keys      = a.groupingExpressions.zipWithIndex.map { case (g, j) => Alias(g, s"k$j")() }
+      val arguments = extrema.map(i => Alias(argument(values(i).aggregateFunction), s"x$i")())
+      rowsOf(spark, Project(keys ++ arguments :+ Alias(Literal(sign), "_ivm_s")(), plan))
+    }
+    val keys = a.groupingExpressions.indices.map(j => col(s"k$j"))
+    val net = side(inserts, 1L)
+      .union(side(deletes, -1L))
+      .groupBy(keys ++ extrema.map(i => col(s"x$i")): _*)
+      .agg(sum(col("_ivm_s")).as("_ivm_n"))
+    val ends = extrema.flatMap { i =>
+      val end: Column => Column = values(i).aggregateFunction match {
+        case _: Max => c => max(c)
+        case _      => c => min(c)
+      }
+      Seq(end(when(col("_ivm_n") > 0, col(s"x$i"))).as(s"a$i"), end(when(col("_ivm_n") < 0, col(s"x$i"))).as(s"r$i"))
+    }
+    net.groupBy(keys: _*).agg(ends.head, ends.tail: _*)
   }
 
   /** The state of `summary`, aggregate `frozen` over the input relation, at the version the cut pins, written by `save`,
