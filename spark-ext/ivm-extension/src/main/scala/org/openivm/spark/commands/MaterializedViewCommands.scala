@@ -6012,7 +6012,9 @@ case class CreateMaterializedViewCommand(
     // absorbed via the CTAS).  Encoded opaquely so the same property key
     // round-trips both `intercept`-mode timestamps and `cdf`-mode versions.
     var cdfCreateSnapshots = Option.empty[CdfCreateSnapshots.Captured]
-    val protectBeforeLoad  = propagation.requiresDmlInterception && !forceFull && qualNames.nonEmpty
+    // An intercept load's snapshot, when the ledger proves each tracked source's version under its lock (#358).
+    var interceptCreateSnapshots = Option.empty[CdfCreateSnapshots.Captured]
+    val protectBeforeLoad        = propagation.requiresDmlInterception && !forceFull && qualNames.nonEmpty
     // FULL reads source snapshots, not intercept cuts, and a reused load records no FULL snapshot.
     def reusableLoad(properties: Map[String, String]): Map[String, String] =
       if (!forceFull) properties
@@ -6185,7 +6187,6 @@ case class CreateMaterializedViewCommand(
               )
           } else {
             val tracked = qualNames.filterNot(pinnedVersions.contains)
-            if (!forceFull && propagation.requiresDmlInterception) SourceChangeLedger.reconcile(spark, tracked)
             val load =
               if (protectBeforeLoad) Map(InterceptLoadKey -> UUID.randomUUID().toString)
               else Map.empty[String, String]
@@ -6197,9 +6198,24 @@ case class CreateMaterializedViewCommand(
               projectedUnion = false,
               repairQuery = Some(analyzed)
             )
-            MvMetadata.changeWatermarkProperties(
-              propagation.currentWatermarks(spark, tracked)
-            ) ++ pinnedWatermarks ++ load ++ settings
+            val watermarks =
+              if (!propagation.requiresDmlInterception || !profile.isActive) {
+                if (!forceFull && propagation.requiresDmlInterception) SourceChangeLedger.reconcile(spark, tracked)
+                propagation.currentWatermarks(spark, tracked)
+              } else
+                // Refresh evidence names the versions the load read (#358). An intercepted write waits for these
+                // locks, so each ledger records the version that the staged changes of its source reach while the
+                // watermarks are taken, and the load reads those versions.
+                PolicyBaselineLocks.withLocks(tracked) {
+                  SourceChangeLedger.reconcile(spark, tracked)
+                  if (clocked.isEmpty && qualNames.nonEmpty)
+                    interceptCreateSnapshots = Try(
+                      CdfCreateSnapshots
+                        .capture(spark, qualNames, qualSchemas, pinBinding.resolvedPins, physicalInitialPlan)
+                    ).toOption.filter(InterceptCut.covers(spark, _, tracked))
+                  propagation.currentWatermarks(spark, tracked)
+                }
+            MvMetadata.changeWatermarkProperties(watermarks) ++ pinnedWatermarks ++ load ++ settings
           }
       }
     }
@@ -6498,6 +6514,7 @@ case class CreateMaterializedViewCommand(
     var groupedInitial                          = Option.empty[GroupedWindowStatePlan.Initial]
     var groupedInitialView                      = Option.empty[String]
     var cdfInitialView                          = Option.empty[String]
+    var interceptLoadBound                      = false
     // An interval or cumulative grid is written by many tasks and relies on
     // Delta compacting it straight after the load.
     var gridInitialLoad         = false
@@ -6708,6 +6725,16 @@ case class CreateMaterializedViewCommand(
                   cdfInitialView = Some(temp)
                   initialQuery = s"SELECT * FROM `$temp`"
                 }
+                if (groupedInitial.isEmpty && cdfInitialView.isEmpty) interceptCreateSnapshots.foreach { snapshots =>
+                  val temp = "openivm_intercept_initial_" + UUID.randomUUID().toString.replace("-", "")
+                  val (rows, clock) =
+                    EvaluationClock.bindFrame(spark, snapshots.initialRows(spark, initialCountPlan), createClockMicros)
+                  createClock = clock
+                  rows.createOrReplaceTempView(temp)
+                  cdfInitialView = Some(temp)
+                  initialQuery = s"SELECT * FROM `$temp`"
+                  interceptLoadBound = true
+                }
                 if (groupedInitial.isEmpty && (initialCountPlan ne physicalInitialPlan)) {
                   if (cdfInitialView.isEmpty) {
                     val temp = "openivm_initial_count_" + UUID.randomUUID().toString.replace("-", "")
@@ -6751,6 +6778,7 @@ case class CreateMaterializedViewCommand(
                   try {
                     CommandConcurrencyInjection.maybePauseBeforeCreateDataWrite()
                     cdfCreateSnapshots.foreach(_.verify(spark))
+                    interceptCreateSnapshots.foreach(_.verify(spark))
                     groupedInitial.foreach(_.verifySources(spark))
                     val dataWriteT0 = System.nanoTime()
                     val observer    = CreateLoadShape.observe(spark, profile.isActive)
@@ -6867,6 +6895,7 @@ case class CreateMaterializedViewCommand(
           if (createPinnedIdentities.nonEmpty)
             verifyPinnedSourceIdentitiesAtPath(spark, name, createPinnedIdentities)
           cdfCreateSnapshots.foreach(_.verify(spark))
+          interceptCreateSnapshots.foreach(_.verify(spark))
           if (reusedDeltaPath)
             CdfCreateSnapshots.verifyRecovered(spark, watermarkProps, qualNames, CreateLoadInputs.RetryRemedy)
           groupedInitial.foreach(_.verifySources(spark))
@@ -7183,7 +7212,8 @@ case class CreateMaterializedViewCommand(
       classification.refreshTypeName,
       MvCatalog.lookupReadOnly(spark, name),
       createClock,
-      analyzed
+      analyzed,
+      interceptCreateSnapshots.filter(_ => interceptLoadBound)
     )
     "create_executed"
   }
@@ -8415,6 +8445,8 @@ case class RefreshMaterializedViewCommand(
     var decisionReason = Option.empty[String]
 
     var evidenceCapture = Option.empty[CdfCreateSnapshots.Captured]
+    // The versions an intercept refresh's staged changes reach, collected under the sources' locks (#358).
+    var evidenceCut     = Map.empty[String, Snapshot]
     var evidenceQuery   = Option.empty[LogicalPlan]
     var evaluationClock = EvaluationClock.NotEvaluated
 
@@ -8458,7 +8490,8 @@ case class RefreshMaterializedViewCommand(
             evaluationClock,
             liveRead = outcome == "full_refresh_executed" && evidenceCapture.isEmpty,
             query = evidenceQuery,
-            reason = decisionReason
+            reason = decisionReason,
+            stagedCut = evidenceCut
           )
         profile.timeStep("profile_persist") {
           profile.persist()
@@ -9471,6 +9504,24 @@ case class RefreshMaterializedViewCommand(
       // with them under the lock that orders intercepted writes. A later commit belongs to the next refresh.
       val pinsLookupCut = interceptProjection && preparedSourceAdvance.isEmpty && meta.queryHasJoin
       var lookupEnds    = Map.empty[String, Snapshot]
+      // Under the sources' mutation locks, the version each one's staged changes reach: a locked upstream view keeps
+      // its version under its read lock, and any other source has the version its ledger records. An input without
+      // such a position is left out.
+      def stagedEnds(live: Seq[String]): Seq[(String, Snapshot)] = {
+        val upstreams = lockedUpstreams.map(dep => dep.deltaLogDataPath -> dep.deltaTableMetadataId).toSet
+        live.flatMap { source =>
+          DeltaTableVersion.deltaLogOption(spark, source).flatMap { log =>
+            val head = log.update()
+            if (upstreams.contains(normalizeDeltaPath(log.dataPath) -> head.metadata.id)) Some(source -> head)
+            else
+              StagingCatalog
+                .ledger(spark, source)
+                .filter(_.tableId == head.metadata.id)
+                .map(entry => source -> log.getSnapshotAt(entry.version))
+          }
+        }
+      }
+      val stagedEvidence = profile.isActive && propagation.requiresDmlInterception && !forcedFull && !initializingPolicy
       def collectPinned(): Seq[ChangeBatch] = {
         val live      = changeFeedSources.filterNot(executionSnapshotPinsByQualified.contains)
         val upstreams = lockedUpstreams.map(dep => dep.deltaLogDataPath -> dep.deltaTableMetadataId).toSet
@@ -9502,7 +9553,7 @@ case class RefreshMaterializedViewCommand(
             .continually {
               val cut     = ends()
               val pending = collectRegular()
-              if (versions(ends()) == versions(cut)) { lookupEnds = cut; Some(pending) }
+              if (versions(ends()) == versions(cut)) { lookupEnds = cut; evidenceCut = cut; Some(pending) }
               else None
             }
             .take(3)
@@ -9530,22 +9581,14 @@ case class RefreshMaterializedViewCommand(
             // An intercepted write waits for these locks, so the changes collected here are exactly those staged up
             // to the version each ledger records, and an upstream view keeps its version under its read lock. A write
             // committed after collection stays pending. An input without such a position leaves every input unbound.
-            val live      = changeFeedSources.filterNot(source => frozenSources.contains(source.toLowerCase))
-            val upstreams = lockedUpstreams.map(dep => dep.deltaLogDataPath -> dep.deltaTableMetadataId).toSet
+            val live = changeFeedSources.filterNot(source => frozenSources.contains(source.toLowerCase))
             PolicyBaselineLocks.withLocks(live) {
               SourceChangeLedger.reconcile(spark, live)
-              val cut = live.flatMap { source =>
-                DeltaTableVersion.deltaLogOption(spark, source).flatMap { log =>
-                  val head = log.update()
-                  if (upstreams.contains(normalizeDeltaPath(log.dataPath) -> head.metadata.id)) Some(source -> head)
-                  else
-                    StagingCatalog
-                      .ledger(spark, source)
-                      .filter(_.tableId == head.metadata.id)
-                      .map(entry => source -> log.getSnapshotAt(entry.version))
-                }
+              val cut = stagedEnds(live)
+              if (cut.size == live.size) {
+                inputSnapshots ++= cut
+                evidenceCut = cut.toMap
               }
-              if (cut.size == live.size) inputSnapshots ++= cut
               collectRegular()
             }
           } else
@@ -9564,7 +9607,16 @@ case class RefreshMaterializedViewCommand(
                 advance.retainFrozenStaging(pendingRegular)
                 advance.changeBatches
               case None if pinsLookupCut => collectPinned()
-              case None                  => collectRegular()
+              // The evidence of any other intercept refresh names the versions its consumed changes reach (#358).
+              case None if stagedEvidence =>
+                val live = changeFeedSources.filterNot(source => frozenSources.contains(source.toLowerCase))
+                PolicyBaselineLocks.withLocks(live) {
+                  SourceChangeLedger.reconcile(spark, live)
+                  val cut = stagedEnds(live)
+                  if (cut.size == live.size) evidenceCut = cut.toMap
+                  collectRegular()
+                }
+              case None => collectRegular()
             }
         }
       }
@@ -11899,7 +11951,45 @@ case class RefreshMaterializedViewCommand(
               )
             else if (datedQuery.isDefined || checkClock || checkSet || checkRange)
               Try(RefreshPolicyTransition.baseline(spark, meta, freshSchemas, executionPins, fullRefreshPlan)).toOption
-            else None
+            else if (
+              profile.isActive && propagation.requiresDmlInterception &&
+              (forcedFull || meta.refreshType == RefreshTypeCode.FullRefresh) && !initializingPolicy && !clocked &&
+              preparedSourceAdvance.isEmpty && meta.refreshType != RefreshTypeCode.Static
+            ) {
+              // Refresh evidence names the versions a FULL recompute read (#358): it reads the proven cut when every
+              // live source has one, and retires every change the cut includes. A source the ledger can't place leaves
+              // it a read of the live sources, as before.
+              val live = changeFeedSources.filterNot(source => frozenSources.contains(source.toLowerCase))
+              val collected = (changeBatches ++ frozenChangeBatches).flatMap {
+                case batch: StagingChangeBatch => batch.deltas.map(_.stagingPath)
+                case _                         => Nil
+              }.toSet
+              PolicyBaselineLocks
+                .withLocks(live) {
+                  SourceChangeLedger.reconcile(spark, live)
+                  Try(
+                    CdfCreateSnapshots.capture(spark, meta.sourceTables, freshSchemas, executionPins, fullRefreshPlan)
+                  ).toOption.filter(InterceptCut.covers(spark, _, live)).map { captured =>
+                    val pending = propagation.collectChanges(spark, viewNameStr, live, collectWatermarks)
+                    recomputeRetired = pending.collect {
+                      case batch: StagingChangeBatch if batch.deltas.exists(d => !collected(d.stagingPath)) =>
+                        batch.copy(deltas = batch.deltas.filterNot(d => collected(d.stagingPath)))
+                    }
+                    captured
+                  }
+                }
+                .map { cut =>
+                  val consumed = (changeBatches ++ recomputeRetired)
+                    .collect { case batch: StagingChangeBatch => batch }
+                    .groupBy(_.baseTable)
+                    .map { case (table, batches) =>
+                      table -> batches.maxBy(_.deltas.map(_.txnTs.getTime).max).endWatermark
+                    }
+                  val watermarks =
+                    if (forcedFull) MvMetadata.changeWatermarkProperties(consumed) else Map.empty[String, String]
+                  RefreshPolicyTransition.Baseline(cut.initialRows(spark, fullRefreshPlan), cut, watermarks)
+                }
+            } else None
           evidenceCapture = baseline.map(_.capture)
           if (checkClock) {
             val locked = lockedUpstreams.map(dep => dep.deltaLogDataPath -> dep.deltaTableMetadataId).toSet
