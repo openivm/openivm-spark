@@ -489,15 +489,17 @@ private[commands] object RefreshPolicyTransition {
 
   /** The reason and error with which the Delta subscription `meta`, a view that reads relation-local Delta inputs,
     * refuses this refresh or ALTER, if it does. It isn't repaired from the witness of a refresh its recorded state
-    * doesn't describe, pins no source versions to advance, and has no FULL form. A switch among AUTO, INCREMENTAL and
-    * INCREMENTAL STRICT writes nothing: every refresh proves its inputs and its own table under each of them, and only
-    * AUTO rebuilds the view when that proof fails. So a switch to INCREMENTAL or INCREMENTAL STRICT needs its own
-    * table to hold the rows its last refresh recorded, and a switch to AUTO, the remedy the others name, needs nothing.
+    * doesn't describe, pins no source versions to advance, and has no FULL form: neither a switch to FULL nor REFRESH
+    * ... FULL recomputes it, and only DROP and CREATE rebuild it. A switch among AUTO, INCREMENTAL and INCREMENTAL
+    * STRICT writes nothing: every refresh proves its inputs and its own table under each of them, and only AUTO
+    * rebuilds the view when that proof fails. So a switch to INCREMENTAL or INCREMENTAL STRICT needs its own table to
+    * hold the rows its last refresh recorded, and a switch to AUTO, the remedy the others name, needs nothing.
     *
     * @param view        the view, as its errors name it
     * @param policy      the policy an ALTER sets
     * @param advance     whether the ALTER advances source versions
     * @param unpublished whether the view's recorded state differs from the witness of its last completed refresh
+    * @param full        whether the statement is REFRESH ... FULL
     */
   def subscriptionRefusal(
       spark: SparkSession,
@@ -505,7 +507,8 @@ private[commands] object RefreshPolicyTransition {
       meta: MvMetadata,
       policy: Option[RefreshPolicy],
       advance: Boolean,
-      unpublished: Boolean
+      unpublished: Boolean,
+      full: Boolean = false
   ): Option[(String, AnalysisException)] = {
     def refusal(reason: String, message: String) =
       Some(
@@ -528,6 +531,12 @@ private[commands] object RefreshPolicyTransition {
         "source_version_advance",
         s"Cannot advance the source versions of $view: it reads relation-local Delta inputs, which pin no VERSION AS " +
           s"OF snapshot, and its cursors on them advance only through REFRESH MATERIALIZED VIEW $view."
+      )
+    else if (full)
+      refusal(
+        "refresh_full",
+        s"REFRESH MATERIALIZED VIEW $view FULL cannot recompute $view: it reads relation-local Delta inputs, and a " +
+          s"recompute reads their snapshots without reading their changes. ${wedgedRecovery(spark, view, meta)}."
       )
     else
       policy.filter(_ != meta.refreshPolicy).flatMap {
