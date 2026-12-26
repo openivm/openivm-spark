@@ -8,7 +8,9 @@ set -euo pipefail
 REPO="${REPO:-$(pwd)}"
 LH="${LH:-$REPO/.temp/lh}"
 mkdir -p "$LH"
-export JAVA_HOME="${OPENIVM_JAVA_HOME_SPARK_35:-$JAVA_HOME}"
+LH_SPARK="${LH_SPARK:-3.5}"
+if [[ "$LH_SPARK" == 4.1 ]]; then export JAVA_HOME="${OPENIVM_JAVA_HOME_SPARK_41:-$JAVA_HOME}"
+else export JAVA_HOME="${OPENIVM_JAVA_HOME_SPARK_35:-$JAVA_HOME}"; fi
 export PATH="$JAVA_HOME/bin:$PATH"
 export OPENIVM_NATIVE_DIR="${OPENIVM_NATIVE_DIR:-/opt/openivm}"
 export OPENIVM_CLI_PATH="${OPENIVM_CLI_PATH:-$OPENIVM_NATIVE_DIR/duckdb}"
@@ -46,8 +48,8 @@ cp_for() { # $1 = label, $2 = assembly jar
 
 build() {
   cd "$REPO"
-  npx --no-install nx run spark-ext:test --configuration=spark-3.5 -- 'ivmIt/Test/compile'
-  npx --no-install nx run spark-ext:test --configuration=spark-3.5 -- 'export ivmIt/Test/fullClasspath' \
+  npx --no-install nx run spark-ext:test --configuration="spark-$LH_SPARK" -- 'ivmIt/Test/compile'
+  npx --no-install nx run spark-ext:test --configuration="spark-$LH_SPARK" -- 'export ivmIt/Test/fullClasspath' \
     | sed 's/\x1b\[[0-9;]*m//g' > "$LH/export.log"
   local raw
   raw="$(grep -E '^/.*\.jar' "$LH/export.log" | tail -1)"
@@ -142,7 +144,7 @@ scell() { # $1 = cell name, then phase specs
     echo "== $name $label $phase ${cycle:-} ${extra:-}"
     # shellcheck disable=SC2086
     java $JOPTS -Xmx3g -Dlog4j2.configurationFile="file:$LH/log4j2.properties" -Dderby.stream.error.file="$root/derby.log" \
-      -cp "$(cat "$LH/cp-$label.txt")" org.openivm.spark.longhorizon.LhStreamProbe root="$root" "phase=$phase" \
+      -cp "$(cat "$LH/cp-$label.txt")" "org.openivm.spark.longhorizon.${SC_PROBE:-LhStreamProbe}" root="$root" "phase=$phase" \
       ${cycle:+"cycle=$cycle"} "${more[@]}" 2>>"$root/probe.err" | grep -E '^LH_STREAM' || true
   done
 }

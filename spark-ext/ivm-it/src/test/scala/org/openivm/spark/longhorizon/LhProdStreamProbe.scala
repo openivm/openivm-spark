@@ -1,0 +1,358 @@
+package org.openivm.spark.longhorizon
+
+import java.sql.Timestamp
+import java.time.{Instant, LocalDate, ZoneOffset}
+
+import org.apache.hadoop.fs.{Path => HPath}
+import org.apache.spark.sql.SparkSession
+
+import scala.util.Random
+import scala.util.control.NonFatal
+
+/** Production's streaming-table shapes across a JAR upgrade, in one lakehouse's state tree. Each phase is one
+  * application with the classpath of the build under test; every OpenIVM application restores its state from state
+  * sync into an empty local root, as each product run does.
+  *
+  * Layout: lakehouse `lh_raw` holds the sources (`bronze`, at `Tables/bronze`) and the streams and views (`raw`, at
+  * `Tables/dbo`), as production's insights_raw does. `keys=explicit` sets the four roots and the warehouse to that
+  * lakehouse, as production does today; `keys=derived` unsets the four roots, as go-live does, so OpenIVM derives
+  * them from the lakehouse. Settings follow production: RocksDB state store, `compactOnCommit`,
+  * `minDeltasForSnapshot=2`, `minBatchesToRetain=25`, CDF mode, Delta defaults.
+  *
+  * Shapes (production's inventory): A one source with ignoreChanges+ignoreDeletes, 3 partition columns; B one source
+  * with ignoreDeletes (three of them); C UNION ALL of three sources; D UNION ALL of two watermarked sources,
+  * 1-day windows and MAX_BY over structs (stateful); E a LEFT JOIN to an aggregated static lookup; F UNION ALL over
+  * the three managed B streams; and `st_feed`, rebuilt at cycles 5 and 15 and dropped and declared again at cycle 8.
+  *
+  * `root=<dir> phase=seed|ingest|run [cycle=<n>] [async=true|false] [keys=explicit|derived] [views=on|off]
+  * [partitions=<n>]`. `run` prints `LH_STREAM <table> cycle=<n> PASS|FAIL|ERROR`.
+  */
+object LhProdStreamProbe {
+  private val T0          = Instant.parse("2027-01-10T02:00:00Z")
+  private val RebuildAt   = Seq(5, 15)
+  private val RedeclareAt = 8
+  private val OptionsA    = "WITH ('ignoreChanges' = 'true', 'ignoreDeletes' = 'true', 'maxFilesPerTrigger' = '10000')"
+  private val OptionsB    = "WITH ('ignoreDeletes' = 'true')"
+
+  private final case class Stream(name: String, declaration: Int => String, check: (SparkSession, Int) => Int)
+  private final case class View(name: String, query: String)
+
+  private def day(cycle: Int): Instant  = T0.plusSeconds(cycle * 86400L)
+  private def date(cycle: Int): LocalDate = day(cycle).atZone(ZoneOffset.UTC).toLocalDate
+  private def ts(at: Instant, offset: Int): String = s"TIMESTAMP'${Timestamp.from(at.plusSeconds(offset * 61L))}'"
+
+  private def create(name: String, partitions: String, extra: String = ""): String =
+    s"CREATE STREAMING TABLE IF NOT EXISTS $name PARTITIONED BY ($partitions) " +
+      s"OPTIONS ('trigger' = 'availableNow'$extra) AS "
+
+  private def bag(oracle: String)(spark: SparkSession, cycle: Int, name: String): Int =
+    LhStreamProbe.compare(spark, name, oracle, name, cycle)
+
+  private def feed(c: Int): String = RebuildAt.count(_ <= c) match {
+    case 0 => "id, v, event_date"
+    case 1 => "id, v, v * 2 AS v2, event_date"
+    case _ => "id, v, v * 2 AS v2, v + 1 AS v3, event_date"
+  }
+
+  private val DQuery =
+    s"""SELECT key, is_delete, region, w.`start` AS window_start, w.`end` AS window_end,
+       |  latest.value AS value, latest.status AS status,
+       |  date_format(w.`start`, 'yyyyMM') AS event_year_month, to_date(w.`start`) AS event_date
+       |FROM (
+       |  SELECT key, is_delete, region, window(eventtime, '1 day') AS w,
+       |    max_by(struct(value, status), struct(updated_ts, seq)) AS latest
+       |  FROM (
+       |    SELECT key, false AS is_delete, region, eventtime, value, status, updated_ts, seq
+       |    FROM STREAM bronze.d_changes $OptionsA WATERMARK eventtime DELAY OF INTERVAL 1 DAY AS c
+       |    UNION ALL
+       |    SELECT key, true AS is_delete, region, eventtime, value, status, updated_ts, seq
+       |    FROM STREAM bronze.d_deletes $OptionsA WATERMARK eventtime DELAY OF INTERVAL 1 DAY AS d
+       |  ) u
+       |  GROUP BY key, is_delete, region, window(eventtime, '1 day')
+       |) g""".stripMargin
+
+  private val DOracle =
+    """SELECT key, is_delete, region, w.`start` AS window_start, w.`end` AS window_end,
+      |  latest.value AS value, latest.status AS status
+      |FROM (
+      |  SELECT key, is_delete, region, window(eventtime, '1 day') AS w,
+      |    max_by(struct(value, status), struct(updated_ts, seq)) AS latest
+      |  FROM ledger.d GROUP BY key, is_delete, region, window(eventtime, '1 day')
+      |) g""".stripMargin
+
+  /** An append-mode window is final once the watermark passes its end: every window ending by the start of cycle
+    * `c - 2`'s day must be there, none starting on or after cycle `c - 1`'s day may be, and each row must be right.
+    */
+  private def windows(spark: SparkSession, cycle: Int, name: String): Int =
+    try {
+      val columns = "key, is_delete, region, window_start, window_end, value, status"
+      val actual  = spark.sql(s"SELECT $columns FROM $name")
+      val full    = spark.sql(DOracle)
+      val due     = full.where(s"window_end <= TIMESTAMP'${date(cycle - 2)} 00:00:00'")
+      val extra   = actual.exceptAll(full).count()
+      val missing = due.exceptAll(actual).count()
+      val early   = actual.where(s"window_start >= TIMESTAMP'${date(cycle - 1)} 00:00:00'").count()
+      val verdict = if (extra == 0L && missing == 0L && early == 0L) "PASS" else "FAIL"
+      println(s"LH_STREAM $name cycle=$cycle $verdict missing=$missing extra=$extra early=$early rows=${actual.count()}")
+      if (verdict == "PASS") 0 else 3
+    } catch {
+      case NonFatal(error) =>
+        println(s"LH_STREAM $name cycle=$cycle ERROR oracle ${LhSession.describe(error).take(500)}")
+        1
+    }
+
+  private val Streams: Seq[Stream] = Seq(
+    Stream(
+      "raw.st_a",
+      _ =>
+        create("raw.st_a", "event_year_month, event_date, region") +
+          s"SELECT id, eventtime, region, value, event_year_month, event_date FROM STREAM bronze.a_src $OptionsA AS s",
+      (s, c) => bag("SELECT id, eventtime, region, value, event_year_month, event_date FROM ledger.a")(s, c, "raw.st_a")
+    )
+  ) ++ (1 to 3).map { i =>
+    Stream(
+      s"raw.st_b$i",
+      _ =>
+        create(s"raw.st_b$i", "event_date") +
+          s"SELECT id, machine, observed_at, event_date FROM STREAM bronze.b${i}_src $OptionsB AS s",
+      (s, c) => bag(s"SELECT id, machine, observed_at, event_date FROM ledger.b$i")(s, c, s"raw.st_b$i")
+    )
+  } ++ Seq(
+    Stream(
+      "raw.st_c",
+      _ =>
+        create("raw.st_c", "event_date") + (1 to 3)
+          .map(i => s"SELECT 'c$i' AS src, id, metric, val, ts, event_date FROM STREAM bronze.c$i $OptionsA AS s$i")
+          .mkString(" UNION ALL "),
+      (s, c) => bag("SELECT src, id, metric, val, ts, event_date FROM ledger.c")(s, c, "raw.st_c")
+    ),
+    Stream("raw.st_d", _ => create("raw.st_d", "event_year_month, event_date, region") + DQuery, windows(_, _, "raw.st_d")),
+    Stream(
+      "raw.st_e",
+      _ =>
+        create("raw.st_e", "event_date") +
+          s"SELECT s.id, s.k, s.ts, s.event_date, l.n, l.v FROM STREAM bronze.e_src $OptionsA AS s " +
+          "LEFT JOIN (SELECT k, COUNT(*) AS n, MAX(v) AS v FROM bronze.e_lookup GROUP BY k) AS l ON s.k = l.k",
+      (s, c) => bag("SELECT id, k, ts, event_date, n, v FROM ledger.e")(s, c, "raw.st_e")
+    ),
+    Stream(
+      "raw.st_f",
+      _ =>
+        create("raw.st_f", "event_date") + (1 to 3)
+          .map(i => s"SELECT 'b$i' AS src, id, machine, observed_at, event_date FROM STREAM raw.st_b$i $OptionsB AS x$i")
+          .mkString(" UNION ALL "),
+      (s, c) =>
+        bag(
+          (1 to 3).map(i => s"SELECT 'b$i' AS src, id, machine, observed_at, event_date FROM ledger.b$i").mkString(" UNION ALL ")
+        )(s, c, "raw.st_f")
+    ),
+    Stream(
+      "raw.st_feed",
+      c => create("raw.st_feed", "event_date", ", 'onQueryChange' = 'rebuild'") + s"SELECT ${feed(c)} FROM STREAM bronze.feed $OptionsA AS s",
+      (s, c) => bag(s"SELECT ${feed(c)} FROM ledger.feed")(s, c, "raw.st_feed")
+    )
+  )
+
+  private val Views = Seq(
+    View("raw.mv_a", "SELECT event_date, region, COUNT(*) AS n, SUM(value) AS total FROM raw.st_a GROUP BY event_date, region"),
+    View("raw.mv_d", "SELECT key, region, COUNT(*) AS windows, MAX(window_end) AS last_window FROM raw.st_d GROUP BY key, region"),
+    View("raw.mv_e", "SELECT k, COUNT(*) AS n, MAX(v) AS v FROM raw.st_e GROUP BY k"),
+    View("raw.mv_f", "SELECT src, event_date, COUNT(*) AS n FROM raw.st_f GROUP BY src, event_date")
+  )
+
+  def main(args: Array[String]): Unit = {
+    val a       = LhArgs.parse(args)
+    val phase   = a("phase")
+    val cycle   = a.get("cycle").map(_.toInt).getOrElse(0)
+    val openivm = phase == "run"
+    val lake    = a.root.resolve("lh_raw").toAbsolutePath.toString
+    val local   = a.root.resolve("local-state")
+    if (openivm) LhSession.wipe(local.toFile)
+    val production = Map(
+      "spark.sql.streaming.stateStore.providerClass" ->
+        "org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider",
+      "spark.sql.streaming.stateStore.rocksdb.compactOnCommit"                 -> "true",
+      "spark.sql.streaming.stateStore.minDeltasForSnapshot"                    -> "2",
+      "spark.sql.streaming.stateStore.maintenanceInterval"                     -> "30s",
+      "spark.sql.streaming.minBatchesToRetain"                                 -> "25",
+      "spark.sql.streaming.maxBatchesToRetainInMemory"                         -> "0",
+      "spark.sql.shuffle.partitions"                                           -> a.get("partitions").getOrElse("500"),
+      "spark.databricks.delta.schema.autoMerge.enabled"                        -> "true",
+      "spark.databricks.delta.properties.defaults.enableDeletionVectors"       -> "false",
+      "spark.databricks.delta.properties.defaults.logRetentionDuration"        -> "interval 30 days",
+      "spark.databricks.delta.properties.defaults.deletedFileRetentionDuration" -> "interval 7 days"
+    )
+    val engine =
+      if (!openivm) Map.empty[String, String]
+      else
+        Map(
+          "spark.openivm.enabled"                            -> "true",
+          "spark.openivm.changeFeed.mode"                    -> "cdf",
+          "spark.openivm.statePath"                          -> local.toString,
+          "spark.openivm.stateSync.async.enabled"            -> a.get("async").getOrElse("false"),
+          "spark.openivm.streaming.firstProgressTimeout"     -> "6h",
+          "spark.openivm.streaming.lifecycleAdmissionTimeout" -> "5m",
+          "spark.sql.warehouse.dir"                          -> s"file:$lake/Files/_ivm-warehouse"
+        ) ++ (if (a.get("keys").contains("derived")) Map.empty[String, String]
+              else
+                Map(
+                  "spark.openivm.stateSync.uri"                   -> s"file:$lake/Files/_openivm-state-sync",
+                  "spark.openivm.streaming.checkpointArchive.uri" -> s"file:$lake/Files/_openivm-archive",
+                  "spark.openivm.managedTablesRoot"               -> s"file:$lake/Tables",
+                  "spark.openivm.telemetry.oneLakeDir"            -> s"file:$lake/Files/_openivm-telemetry"
+                ))
+    val spark = LhSession.build(a.root, s"lh-prodstream-$phase", openivm, production ++ engine)
+    var exit  = 0
+    try phase match {
+      case "seed"   => seed(spark, lake, a.root.resolve("oracle").toAbsolutePath.toString)
+      case "ingest" => if (cycle > 1) maintain(spark); ingest(spark, cycle)
+      case "run"    => exit = run(spark, lake, cycle, !a.get("views").contains("off"))
+      case other    => throw new IllegalArgumentException(s"unknown phase $other")
+    } catch {
+      case error: Throwable =>
+        println(s"LH_STREAM all $phase cycle=$cycle ERROR ${LhSession.describe(error).take(700)}")
+        exit = 1
+    } finally spark.stop()
+    sys.exit(exit)
+  }
+
+  private def run(spark: SparkSession, lake: String, cycle: Int, views: Boolean): Int = {
+    var exit     = 0
+    val listener = new LhStreamProbe.Terminations
+    spark.streams.addListener(listener)
+    try Streams.foreach { stream =>
+      val started = System.nanoTime()
+      try {
+        if (cycle == RedeclareAt && stream.name == "raw.st_feed") {
+          spark.sql("DROP STREAMING TABLE IF EXISTS raw.st_feed").collect()
+          println(s"LH_STREAM raw.st_feed cycle=$cycle DROPPED")
+        }
+        val row     = spark.sql(stream.declaration(cycle)).collect().head
+        val runId   = row.getAs[String]("run_id")
+        val failure = listener.await(row.getAs[String]("query_id"), runId, 30L * 60L * 1000L)
+        val state   = LhStreamProbe.shown(spark, stream.name, runId)
+        if (failure.nonEmpty || !state.matches("(stopped|completed)/active=false/failure=none")) {
+          println(
+            s"LH_STREAM ${stream.name} cycle=$cycle UNCLEAN status=$state " +
+              s"terminated=${failure.map(_.take(400)).getOrElse("ok")}"
+          )
+          exit = 1
+        }
+      } catch {
+        case NonFatal(error) =>
+          println(s"LH_STREAM ${stream.name} cycle=$cycle ERROR ${LhSession.describe(error).take(700)}")
+          exit = 1
+      }
+      exit = math.max(exit, stream.check(spark, cycle))
+      println(s"LH_STREAM ${stream.name} cycle=$cycle seconds=${(System.nanoTime() - started) / 1000000000L}")
+    } finally spark.streams.removeListener(listener)
+    if (views) Views.foreach { view =>
+      try {
+        spark
+          .sql(s"CREATE MATERIALIZED VIEW IF NOT EXISTS ${view.name} REFRESH POLICY INCREMENTAL STRICT AS ${view.query}")
+          .collect()
+        spark.sql(s"REFRESH MATERIALIZED VIEW ${view.name}").collect()
+      } catch {
+        case NonFatal(error) =>
+          println(s"LH_STREAM ${view.name} cycle=$cycle ERROR ${LhSession.describe(error).take(700)}")
+          exit = 1
+      }
+      exit = math.max(exit, LhStreamProbe.compare(spark, view.name, view.query, view.name, cycle))
+    }
+    println(s"LH_STREAM archive cycle=$cycle checkpoints=${LhStreamProbe.archivesUnder(spark, s"$lake/Files/_openivm-archive").mkString(",")}")
+    println(s"LH_STREAM tree cycle=$cycle ${tree(spark, s"$lake/Files/_openivm-state-sync")}")
+    exit
+  }
+
+  /** The state tree's published generations: how many, and the newest. */
+  private def tree(spark: SparkSession, root: String): String = {
+    val glob  = new HPath(s"file:$root/commits/*.commit")
+    val fs    = glob.getFileSystem(spark.sessionState.newHadoopConf())
+    val names = Option(fs.globStatus(glob)).map(_.toSeq).getOrElse(Seq.empty).map(_.getPath.getName).sorted
+    s"generations=${names.size} newest=${names.lastOption.getOrElse("none")}"
+  }
+
+  private def seed(spark: SparkSession, lake: String, oracle: String): Unit = {
+    def sql(text: String): Unit = { spark.sql(text).collect(); () }
+    sql(s"CREATE DATABASE IF NOT EXISTS bronze LOCATION 'file:$lake/Tables/bronze'")
+    sql(s"CREATE DATABASE IF NOT EXISTS raw LOCATION 'file:$lake/Tables/dbo'")
+    sql(s"CREATE DATABASE IF NOT EXISTS ledger LOCATION 'file:$oracle'")
+    val a = "id BIGINT, eventtime TIMESTAMP, region STRING, value DOUBLE, event_year_month STRING, event_date DATE"
+    sql(s"CREATE TABLE bronze.a_src ($a) USING DELTA PARTITIONED BY (event_date)")
+    sql(s"CREATE TABLE ledger.a ($a) USING DELTA")
+    val b = "id BIGINT, machine STRING, observed_at TIMESTAMP, event_date DATE"
+    (1 to 3).foreach { i =>
+      sql(s"CREATE TABLE bronze.b${i}_src ($b) USING DELTA PARTITIONED BY (event_date)")
+      sql(s"CREATE TABLE ledger.b$i ($b) USING DELTA")
+    }
+    val c = "id BIGINT, metric STRING, val DOUBLE, ts TIMESTAMP, event_date DATE"
+    (1 to 3).foreach(i => sql(s"CREATE TABLE bronze.c$i ($c) USING DELTA PARTITIONED BY (event_date)"))
+    sql(s"CREATE TABLE ledger.c (src STRING, $c) USING DELTA")
+    val d = "key STRING, region STRING, eventtime TIMESTAMP, updated_ts TIMESTAMP, seq INT, value STRING, status STRING"
+    Seq("bronze.d_changes", "bronze.d_deletes").foreach(t => sql(s"CREATE TABLE $t ($d) USING DELTA"))
+    sql(s"CREATE TABLE ledger.d (is_delete BOOLEAN, $d) USING DELTA")
+    sql("CREATE TABLE bronze.e_src (id BIGINT, k STRING, ts TIMESTAMP, event_date DATE) USING DELTA PARTITIONED BY (event_date)")
+    sql("CREATE TABLE bronze.e_lookup (k STRING, v INT) USING DELTA")
+    sql("INSERT INTO bronze.e_lookup VALUES ('k0', 1), ('k1', 2), ('k1', 3), ('k2', 4)")
+    sql("CREATE TABLE ledger.e (id BIGINT, k STRING, ts TIMESTAMP, event_date DATE, n BIGINT, v INT) USING DELTA")
+    sql("CREATE TABLE bronze.feed (id BIGINT, v INT, event_date DATE) USING DELTA PARTITIONED BY (event_date)")
+    sql("CREATE TABLE ledger.feed (id BIGINT, v INT, event_date DATE) USING DELTA")
+  }
+
+  /** Cycle `c`'s appends (every source, so both watermarks advance), the lookup's changes, the ledgers, and every
+    * seventh cycle a partition-aligned retention delete the streams ignore.
+    */
+  private def ingest(spark: SparkSession, c: Int): Unit = {
+    def sql(text: String): Unit = { spark.sql(text).collect(); () }
+    def both(source: String, ledger: String, rows: Seq[String]): Unit =
+      Seq(source, ledger).foreach(t => sql(s"INSERT INTO $t VALUES ${rows.mkString(", ")}"))
+    val rng = new Random(5000L + c)
+    val at  = day(c)
+    val dt  = s"DATE'${date(c)}'"
+    val ym  = date(c).toString.take(7).replace("-", "")
+    both("bronze.a_src", "ledger.a", (0 until 20).map { i =>
+      s"(${c * 1000L + i}, ${ts(at, i)}, 'r${i % 3}', ${rng.nextInt(1000) / 10.0}, '$ym', $dt)"
+    })
+    (1 to 3).foreach { b =>
+      both(s"bronze.b${b}_src", s"ledger.b$b", (0 until 10).map(i => s"(${c * 1000L + i}, 'm${rng.nextInt(7)}', ${ts(at, i)}, $dt)"))
+    }
+    (1 to 3).foreach { n =>
+      val rows = (0 until 8).map(i => s"(${c * 1000L + i}, 'q${rng.nextInt(4)}', ${rng.nextInt(100)}.5, ${ts(at, i)}, $dt)")
+      sql(s"INSERT INTO bronze.c$n VALUES ${rows.mkString(", ")}")
+      sql(s"INSERT INTO ledger.c VALUES ${rows.map(r => s"('c$n', ${r.drop(1)}").mkString(", ")}")
+    }
+    def d(i: Int, tag: String): String =
+      s"('k${rng.nextInt(5)}', 'r${i % 2}', ${ts(at, i)}, ${ts(at.plusSeconds(17), i)}, $i, '$tag$c-$i', 's${rng.nextInt(3)}')"
+    val changes = (0 until 6).map(d(_, "v"))
+    val deletes = (0 until 3).map(d(_, "x"))
+    sql(s"INSERT INTO bronze.d_changes VALUES ${changes.mkString(", ")}")
+    sql(s"INSERT INTO bronze.d_deletes VALUES ${deletes.mkString(", ")}")
+    sql(s"INSERT INTO ledger.d VALUES ${(changes.map("(false, " + _.drop(1)) ++ deletes.map("(true, " + _.drop(1))).mkString(", ")}")
+    sql(s"INSERT INTO bronze.e_lookup VALUES ('k$c', ${rng.nextInt(50)})")
+    if (c % 2 == 0) sql(s"UPDATE bronze.e_lookup SET v = v + 100 WHERE k = 'k${rng.nextInt(c)}'")
+    if (c % 3 == 0) sql(s"DELETE FROM bronze.e_lookup WHERE k = 'k${rng.nextInt(c)}'")
+    sql(s"INSERT INTO bronze.e_src VALUES ${(0 until 10).map(i => s"(${c * 1000L + i}, 'k${rng.nextInt(c + 3)}', ${ts(at, i)}, $dt)").mkString(", ")}")
+    sql(
+      "INSERT INTO ledger.e SELECT s.id, s.k, s.ts, s.event_date, l.n, l.v FROM bronze.e_src s " +
+        "LEFT JOIN (SELECT k, COUNT(*) AS n, MAX(v) AS v FROM bronze.e_lookup GROUP BY k) l ON s.k = l.k " +
+        s"WHERE s.id >= ${c * 1000L} AND s.id < ${c * 1000L + 1000}"
+    )
+    both("bronze.feed", "ledger.feed", (0 until 8).map(i => s"(${c * 1000L + i}, ${rng.nextInt(100)}, $dt)"))
+    if (c % 7 == 0) {
+      val cutoff = s"DATE'${date(c - 6)}'"
+      (Seq("bronze.a_src", "bronze.e_src", "bronze.feed") ++ (1 to 3).map(i => s"bronze.b${i}_src") ++
+        (1 to 3).map(i => s"bronze.c$i")).foreach(t => sql(s"DELETE FROM $t WHERE event_date < $cutoff"))
+    }
+  }
+
+  /** OPTIMIZE and VACUUM every stream, view and source, as the product's maintenance does between runs. */
+  private def maintain(spark: SparkSession): Unit =
+    Seq("raw", "bronze").foreach { db =>
+      spark.catalog.listTables(db).collect().foreach { table =>
+        Seq(s"OPTIMIZE $db.${table.name}", s"VACUUM $db.${table.name} RETAIN 168 HOURS").foreach { statement =>
+          try spark.sql(statement).collect()
+          catch { case NonFatal(_) => () }
+        }
+      }
+    }
+}

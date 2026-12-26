@@ -215,7 +215,7 @@ object LhStreamProbe {
   }
 
   /** Prints PASS when `table` holds exactly the rows of `oracle`, as a bag, over the oracle's columns. */
-  private def compare(spark: SparkSession, table: String, oracle: String, label: String, cycle: Int): Int =
+  private[longhorizon] def compare(spark: SparkSession, table: String, oracle: String, label: String, cycle: Int): Int =
     try {
       val expected = spark.sql(oracle)
       val columns  = expected.columns.map(c => s"`$c`").mkString(", ")
@@ -232,8 +232,10 @@ object LhStreamProbe {
     }
 
   /** The archived checkpoints under the archive root, per table directory. */
-  private def archives(spark: SparkSession, root: Path): Seq[String] = {
-    val base = root.resolve("archive").toAbsolutePath.toString
+  private def archives(spark: SparkSession, root: Path): Seq[String] =
+    archivesUnder(spark, root.resolve("archive").toAbsolutePath.toString)
+
+  private[longhorizon] def archivesUnder(spark: SparkSession, base: String): Seq[String] = {
     val glob = new HPath(s"file:$base/*/*/*/_openivm-checkpoint-*")
     val fs   = glob.getFileSystem(spark.sessionState.newHadoopConf())
     val found = Option(fs.globStatus(glob)).map(_.toSeq).getOrElse(Seq.empty).map(_.getPath.getParent.getName)
@@ -242,7 +244,7 @@ object LhStreamProbe {
   }
 
   /** Polls dbt's SHOW for `runId` until the run is inactive, and returns `status/active/failure`. */
-  private def shown(spark: SparkSession, name: String, runId: String): String = {
+  private[longhorizon] def shown(spark: SparkSession, name: String, runId: String): String = {
     val parts       = name.split('.')
     val (db, table) = (parts(0), parts(1))
     val deadline    = System.nanoTime() + TimeUnit.SECONDS.toNanos(60)
@@ -262,7 +264,7 @@ object LhStreamProbe {
   }
 
   /** Waits for the termination event of one run and returns its exception, if any. */
-  private final class Terminations extends StreamingQueryListener {
+  private[longhorizon] final class Terminations extends StreamingQueryListener {
     private val done = new ConcurrentHashMap[String, (CountDownLatch, Array[Option[String]])]()
 
     private def slot(key: String) =
