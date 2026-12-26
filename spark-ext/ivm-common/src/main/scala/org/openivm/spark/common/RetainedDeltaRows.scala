@@ -36,6 +36,9 @@ private[spark] object RetainedDeltaRows {
   private val Family  = RocksDBCodec.fromUtf8(RocksDB.DEFAULT_COLUMN_FAMILY)
   private val Pending = RocksDBCodec.utf8("accepted_input:pending")
   private val Staged  = RocksDBCodec.utf8("accepted_input:staged:")
+  // A segment's seal stays in the default family. The V3 snapshot layout keeps the blocks and checksums of segments
+  // written after it in a family of their own, which a store that never used it lacks.
+  private val Payloads = Seq(Family, "retained_blocks")
 
   final case class Head(id: String, version: Long, digest: String)
 
@@ -132,6 +135,46 @@ private[spark] object RetainedDeltaRows {
       val staged = db.prefixScan(Family, Staged).map { case (_, id) => RocksDBCodec.fromUtf8(id) }.toVector
       staged.filterNot(keep).foreach(discard(spark, view, _))
       if (staged.nonEmpty) db.withBatch(batch => committed(db, batch))
+    }
+
+  /** Removes every committed segment of `view` that no chain from `heads` reaches, as after an input stops keeping a
+    * copy of its rows, then compacts the ranges it removed so the files it synchronizes shrink. `heads` holds each head
+    * of the view's recorded cut with its subscription identity, and is read only after proving there was no
+    * unfinalized target write. Returns whether it removed any segment.
+    */
+  def retireUnreachable(spark: SparkSession, view: String, heads: Seq[(Head, String)]): Boolean =
+    if (isStream(view) || !OpenIvmStatePaths.isExistingDb(statePath(spark, view))) false
+    else {
+      val db = open(spark, view)
+      db.withSession {
+        val kept = heads
+          .flatMap { case (head, identity) =>
+            Iterator
+              .iterate(Option(head))(_.flatMap(current => stamp(db, current, identity)._3))
+              .takeWhile(_.nonEmpty)
+              .map(_.get.id)
+          }
+          .distinct
+          .sorted
+        // Segment keys sort by their fixed-length ids, so the gaps between kept segments hold all the others.
+        def at(suffix: String) = RocksDBCodec.utf8(s"accepted_input:v1:$suffix")
+        val starts             = at("") +: kept.map(id => at(s"$id;"))
+        val ends               = kept.map(id => at(s"$id:")) :+ RocksDBCodec.utf8("accepted_input:v1;")
+        val gaps = Payloads.map(family =>
+          family -> starts.zip(ends).filter { case (from, until) => db.anyKeyInRange(family, from, until) }
+        )
+        if (gaps.exists(_._2.nonEmpty)) {
+          db.withBatch { batch =>
+            gaps.foreach { case (family, ranges) =>
+              ranges.foreach { case (from, until) =>
+                OpenIvmRocksDBBatchOps.deleteRange(db, batch, family, from, until)
+              }
+            }
+          }
+          gaps.foreach { case (family, ranges) => db.reclaimRanges(family, ranges) }
+        }
+        gaps.exists(_._2.nonEmpty)
+      }
     }
 
   def committedLookup(spark: SparkSession, view: String, identity: String, head: Head): Unit = {
@@ -343,6 +386,16 @@ private[spark] object RetainedDeltaRows {
     }
   }
 
+  /** A version 7 UUID, whose leading 48 bits count milliseconds since the epoch: segments then sort by when they were
+    * written, so the keys of a chain retired as a whole form few contiguous runs.
+    */
+  private def timeOrderedId(): String = {
+    val random = java.util.concurrent.ThreadLocalRandom.current()
+    val most   = (System.currentTimeMillis() << 16) | 0x7000L | (random.nextLong() & 0x0fffL)
+    val least  = (random.nextLong() & 0x3fffffffffffffffL) | Long.MinValue
+    new UUID(most, least).toString
+  }
+
   def append(
       rows: DataFrame,
       view: String,
@@ -355,7 +408,7 @@ private[spark] object RetainedDeltaRows {
     val schema = rows.schema
     val blocks = rows.queryExecution.toRdd.mapPartitions(encode(_, schema)).persist(StorageLevel.DISK_ONLY)
     val db     = open(rows.sparkSession, view)
-    val id     = UUID.randomUUID().toString
+    val id     = timeOrderedId()
     val marker = stage ++ RocksDBCodec.utf8(id)
     val hash   = MessageDigest.getInstance("SHA-256")
     var count  = 0L
