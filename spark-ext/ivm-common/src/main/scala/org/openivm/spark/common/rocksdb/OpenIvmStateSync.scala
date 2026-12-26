@@ -2861,8 +2861,22 @@ object OpenIvmStateSync {
     if ((!listing && !marks.values().asScala.exists(now - _ >= graceMs)) || !fs.exists(objectsRoot)) return 0L
     val snapshotsRoot = new Path(controlRoot, "snapshots")
     val live          = scala.collection.mutable.HashSet.empty[String]
+    // A page that cannot be read leaves the live set unknown, so nothing is deleted. It also means an object a
+    // generation references is missing or damaged: stop trusting the confirmed generation, as a listing that finds an
+    // object missing does, so the next publication checks each object it keeps and uploads what is missing.
     def keep(snapshot: Path, digest: String): Unit =
-      OpenIvmIncrementalSnapshot.references(fs, controlRoot, snapshot, digest)(ref => live += objectName(ref))
+      try OpenIvmIncrementalSnapshot.references(fs, controlRoot, snapshot, digest)(ref => live += objectName(ref))
+      catch {
+        case error: java.io.IOException if !error.isInstanceOf[java.io.InterruptedIOException] =>
+          for {
+            key       <- confirmedKey
+            confirmed <- Option(confirmedGenerations.get(key))
+          } {
+            confirmedGenerations.remove(key, confirmed)
+            log.warn(s"openivm state-sync: cannot read the objects generation ${snapshot.getName} references: $error")
+          }
+          throw error
+      }
     val commitTimes = retained.map { generation =>
       val commit = fs.getFileStatus(new Path(new Path(controlRoot, "commits"), s"$generation.commit"))
       readCommitRecord(fs, commit, generation)

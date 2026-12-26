@@ -263,6 +263,25 @@ class IncrementalStateSyncSafetySpec extends IncrementalStateSyncFixtures {
       read(spark, restored, "b") shouldBe rows("b", 1)
     }
 
+    it("publishes a complete generation again once collection cannot read the pages a generation references") {
+      val remote = newDir("remote")
+      val spark  = newSpark(remote)
+      OpenIvmStateSync.setObjectListingMsForTesting(Some(0L))
+      Seq("a", "b").foreach(store => write(spark, store, rows(store, 1)))
+      OpenIvmStateSync.backupNow(spark)
+      val lost = referenced(remote, commits(remote).last)
+      newApplication(spark)
+      lost.foreach(name => Files.delete(objectFile(remote, name)))
+      // Collection cannot walk the generation's root page, so it deletes nothing and stops trusting the generation.
+      OpenIvmStateSync.backupNow(spark)
+      an[IOException] should be thrownBy restoreInto(spark)
+      OpenIvmStateSync.backupNow(spark)
+      referenced(remote, commits(remote).last).diff(stored(remote)) shouldBe empty
+      val restored = restoreInto(spark)
+      read(spark, restored, "a") shouldBe rows("a", 1)
+      read(spark, restored, "b") shouldBe rows("b", 1)
+    }
+
     it("fails closed, and never reads other rows, when an object is replaced after a restore") {
       val remote = newDir("remote")
       val spark  = newSpark(remote)
