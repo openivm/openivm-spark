@@ -46,16 +46,23 @@ private[spark] final case class RetainedProjection(
     filtered.select(columns.map(n => col(quote(n))): _*)
   }
 
-  /** How many rows `frame` holds, and how many of them [[select]] drops, counted in one pass. */
-  def dropped(frame: DataFrame): (Long, Long) =
-    condition(frame).fold(frame.count() -> 0L) { case (rebound, plan) =>
-      val kept = Alias(Coalesce(Seq(rebound, Literal(false))), "kept")()
+  /** How many rows `frame` holds, and how many of them [[select]] drops under each of `floors`, counted in one pass. */
+  def dropped(frame: DataFrame, floors: Seq[RetainedFloor]): (Long, Seq[Long]) = {
+    val conditions = floors.map(f => copy(floor = Some(f)).condition(frame))
+    if (conditions.forall(_.isEmpty)) frame.count() -> floors.map(_ => 0L)
+    else {
+      val plan = frame.queryExecution.analyzed
+      val kept = conditions.zipWithIndex.map { case (condition, i) =>
+        Alias(condition.fold[Expression](Literal(true))(c => Coalesce(Seq(c._1, Literal(false)))), s"kept_$i")()
+      }
+      val counts = kept.indices.map(i => count(when(!col(s"kept_$i"), 1)))
       val row = StreamingDatasetAccess
-        .ofRows(frame.sparkSession, Project(Seq(kept), plan))
-        .agg(count(lit(1)), count(when(!col("kept"), 1)))
+        .ofRows(frame.sparkSession, Project(kept, plan))
+        .agg(count(lit(1)), counts: _*)
         .head()
-      row.getLong(0) -> row.getLong(1)
+      row.getLong(0) -> kept.indices.map(i => row.getLong(i + 1))
     }
+  }
 
   def restore(frame: DataFrame, full: StructType): DataFrame =
     frame.select(full.fields.toSeq.map { f =>
@@ -94,21 +101,10 @@ private[spark] final case class RetainedFloor(
       if higher.bound(zone).map(RetainedFloor.folded) != bound(zone).map(RetainedFloor.folded)
     } yield higher
 
-  /** Whether counting the rows that raising this floor to `higher` drops can find a quarter of those held. After a
-    * count at a lower candidate found too few, it waits until those rows, grown in proportion to how far the floor
-    * moves, would reach a quarter; after one found none, until the floor moves twice as far.
+  /** Whether a count of the rows raising this floor to `higher` drops can find a quarter of those held: not before
+    * `higher` reaches the floor the latest count expected that of.
     */
-  def due(higher: RetainedFloor): Boolean =
-    (for {
-      from <- micros
-      to   <- higher.micros
-      last <- counted
-      if last.micros > from
-    } yield {
-      val moved = (to - from).toDouble
-      val reach = (last.micros - from).toDouble
-      if (last.dropped == 0L) moved >= 2 * reach else last.dropped * moved * 4 >= last.held * reach
-    }).getOrElse(true)
+  def due(higher: RetainedFloor): Boolean = counted.forall(c => higher.micros.exists(_ >= c.due))
 }
 
 private[spark] object RetainedFloor {
@@ -130,10 +126,38 @@ private[spark] object RetainedFloor {
     */
   def worthRaising(held: Long, dropped: Long): Boolean = dropped > 0L && dropped * 4L >= held
 
-  /** A refresh's count of the `held` rows an input retains and the `dropped` ones a floor raised to `micros` drops,
-    * too few to raise it.
+  // Rungs above a candidate floor, each about a fifth higher than the last, up to about five years above it.
+  private val Rungs = 48
+
+  /** `candidate`, then the floors a count also tries above it, rising from `StepMicros` above it. */
+  def ladder(candidate: RetainedFloor): Seq[RetainedFloor] =
+    candidate +: (0 until Rungs).map { i =>
+      candidate.copy(micros = candidate.micros.map(_ + (StepMicros * math.pow(2.0, i / 4.0)).toLong))
+    }
+
+  /** A refresh's count of the `held` rows an input retains, too few of which (`dropped`) a floor raised to `micros`
+    * drops. `due` is the floor at which the next count can expect to drop a quarter of the rows held then.
     */
-  final case class Count(micros: Long, held: Long, dropped: Long)
+  final case class Count(micros: Long, held: Long, dropped: Long, due: Long)
+
+  object Count {
+
+    /** The count of `held` rows that each floor of a [[ladder]], at `floors`, drops `dropped` of. After a `previous`
+      * count of the same floor, the input holds rows appended since as the floor moves. The next count is due at the
+      * floor below the lowest that drops a quarter of the rows held then, so the ladder's spacing never delays it past
+      * that floor; without one, at the highest.
+      */
+    def of(floors: Seq[Long], held: Long, dropped: Seq[Long], previous: Option[Count]): Count = {
+      val candidate = floors.head
+      val growth = previous
+        .filter(p => candidate > p.micros && held >= p.held)
+        .fold(0.0)(p => (held - p.held).toDouble / (candidate - p.micros))
+      val quarter = floors.zip(dropped).indexWhere { case (at, rows) =>
+        at > candidate && 4.0 * rows >= held + growth * (at - candidate)
+      }
+      Count(candidate, held, dropped.head, if (quarter < 0) floors.last else floors(quarter - 1))
+    }
+  }
 
   /** Why a refresh refused a clock too far behind the floor its input's rows were dropped below. */
   val ClockRegression = "RETAINED_FLOOR_CLOCK_REGRESSION"

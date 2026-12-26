@@ -1447,9 +1447,13 @@ bound's threshold moves, and at least a quarter of the copy's rows fall below
 it. It then rewrites the rows above it as one segment. Each rewrite so writes at
 most three rows per row it drops, and a copy holds at most a third more rows
 than the raised floor would keep: under a seven-day window refreshed daily,
-about every three days. A count that finds too few is recorded as
-`retained_floor_counted`, and the next count waits until the rows it found,
-grown in proportion to how far the floor moves, would reach a quarter. Refresh
+about every three days. A count also counts, in the same pass, the rows each of
+a ladder of higher floors would drop. One that finds too few is recorded as
+`retained_floor_counted`, with `due_instant`: the floor just below the lowest
+of those that drops a quarter of the rows held then, allowing for the rows
+appended since the previous count. The next count waits for the floor to reach
+it, so a copy whose oldest rows lie far above its floor, as after a CREATE with
+less history than the window, still keeps at most a third more rows. Refresh
 evidence reports a raise as `retained_floor_raised` (`from_instant`,
 `to_instant`, `pruned_rows`), and `retained_floor` then shows `"raised": true`.
 A clock that went back raises nothing, and a refresh whose clock is more than a
