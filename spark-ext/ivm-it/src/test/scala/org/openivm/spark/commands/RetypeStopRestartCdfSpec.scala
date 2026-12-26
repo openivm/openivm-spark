@@ -137,8 +137,8 @@ private[commands] object RetypeStopRestart {
 
 /** A driver lost during a REFRESH ... FULL that retypes a view's table, at any step after its journal is published,
   * leaves the view's readers typed in the next application: each refuses naming the view's FULL and keeps its rows. The
-  * view's next statement restores it and refuses its sources' new types, as before. Once its FULL completes, the reader
-  * follows its rows without a FULL of its own (#494).
+  * view's next statement, dbt's CREATE IF NOT EXISTS, restores it and rebuilds it with its sources' new types (#500),
+  * and its reader then follows its rows without a FULL of its own (#494).
   */
 abstract class RetypeStopRestartScenarios(backing: Boolean) extends AnyFunSpec with Matchers {
   import RetypeStopRestart._
@@ -186,18 +186,16 @@ abstract class RetypeStopRestartScenarios(backing: Boolean) extends AnyFunSpec w
         refused should include("MATERIALIZED_VIEW_UPSTREAM_REBUILD_INTERRUPTED")
         refused should include(s"`${s.view.stripPrefix("default.")}` FULL")
         rows(s.reader) shouldBe before
-        // dbt then creates the view if it is missing and refreshes it, which restores it and refuses its new types.
+        // dbt then restates the view, which restores the stopped rebuild from its journal and, since a column it reads
+        // changed type, completes it with its sources' new types, as the REFRESH ... FULL its refusal names would (#500).
         create(spark, s.view, s.query, ifNotExists = true)
-        val restored = intercept[AnalysisException](
-          spark.sql(s"REFRESH MATERIALIZED VIEW ${s.view} EXPECT QUERY HASH '$Hash' IF EXISTS").collect()
-        ).getMessage
-        restored should include("INCOMPATIBLE_VIEW_SCHEMA_CHANGE")
-        restored should not include "earlier build"
-        refresh(s.reader)
-        correct(s.reader, s.read)
-        spark.sql(s"REFRESH MATERIALIZED VIEW ${s.view} FULL").collect()
         spark.table(s.view).schema.map(_.dataType) shouldBe spark.sql(s.query).schema.map(_.dataType)
         correct(s.view, s.query)
+        // The restatement rebuilt it once, so its next refresh has nothing left to recompute.
+        spark
+          .sql(s"REFRESH MATERIALIZED VIEW ${s.view} EXPECT QUERY HASH '$Hash' IF EXISTS")
+          .head()
+          .getAs[String]("outcome") shouldBe "no_pending_deltas"
         refresh(s.reader)
         correct(s.reader, s.read)
         spark.sql(s"INSERT INTO ${s.source} VALUES (5, 'c', ${s.wider})").collect()
