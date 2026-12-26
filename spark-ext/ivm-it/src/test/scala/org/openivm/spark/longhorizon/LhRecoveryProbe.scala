@@ -6,6 +6,8 @@ import java.time.Instant
 import java.time.format.DateTimeFormatter
 
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.openivm.spark.common.{DeltaSourcePolicy, MvCatalog}
 
 import scala.util.control.NonFatal
 
@@ -170,13 +172,30 @@ object LhRecoveryProbe {
     } finally setter.invoke(sync, Array[AnyRef](null): _*)
   }
 
-  /** The retained-floor notes a view's Delta-input record carries, from its `_ivm_delta_inputs_v1` table property. */
+  /** The retained-floor notes of a view's live Delta-input record, from its catalog entry (the table property holds
+    * only the CREATE-time copy): each `retained_floor*` key, with the fields of the raised, released and counted ones.
+    */
   private def floorNotes(spark: SparkSession, view: String): String =
     try {
-      val record = spark.sql(s"SHOW TBLPROPERTIES $view ('_ivm_delta_inputs_v1')").collect().headOption.map(_.getString(1)).getOrElse("")
-      val notes  = "\"(retained_floor[a-z_]*)\"".r.findAllMatchIn(record).map(_.group(1)).toSeq.distinct.sorted
+      val parts  = view.split('.')
+      val record = MvCatalog
+        .lookup(spark, TableIdentifier(parts(1), Some(parts(0))))
+        .flatMap(_.properties.get(DeltaSourcePolicy.Property))
+        .getOrElse("")
+      val sources = new com.fasterxml.jackson.databind.ObjectMapper().readTree(if (record.isEmpty) "{}" else record).path("sources")
+      val notes = (0 until sources.size()).flatMap { i =>
+        val entry = sources.get(i)
+        val keys  = entry.fieldNames()
+        val found = Seq.newBuilder[String]
+        while (keys.hasNext) {
+          val key = keys.next()
+          if (key == "retained_floor") found += key
+          else if (key.startsWith("retained_floor")) found += key + entry.get(key).toString.replace("\"", "").take(200)
+        }
+        found.result()
+      }.distinct
       if (notes.isEmpty) "none" else notes.mkString("+")
-    } catch { case NonFatal(_) => "unreadable" }
+    } catch { case NonFatal(error) => s"unreadable:${error.getClass.getSimpleName}" }
 
   // A skipping input's row: its date, the text timestamp and month partition a staging view reads.
   private def row(k: Int, v: Int, day: String): String =
