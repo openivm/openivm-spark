@@ -16,6 +16,8 @@ import java.util.zip.{Deflater, DeflaterOutputStream, InflaterInputStream}
 import org.apache.hadoop.fs.{FileSystem, Path}
 import org.openivm.spark.common.DirectZlib
 
+import scala.collection.mutable
+
 /** A complete V3 file inventory. The commit proves a fixed-size root, and each edge proves the
   * encoded length and SHA-256 of its child. No generation needs an earlier generation to restore.
   *
@@ -46,11 +48,24 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
     sha256(owner.getBytes(StandardCharsets.UTF_8)).take(2) + sha256(name.getBytes(StandardCharsets.UTF_8))
   }
 
-  private final case class Entry(name: String, file: File, length: Long) {
+  private final case class Entry(name: String, file: Option[File], length: Long, listed: Option[Listed] = None) {
     val route: String = address(name)
     // An upper bound for modified UTF-8, length fields and inline bytes or one object reference.
     val weight: Long = 2L + 3L * name.length + 8 + (if (length <= InlineBytes) length else RefBytes.toLong)
   }
+
+  /** How an inventory holds a file's bytes: inline, or in the object `ref`. For a file larger than a block, `nested`
+    * names every object below `ref`.
+    */
+  sealed trait Content
+  final case class Inline(bytes: Array[Byte])            extends Content
+  final case class Stored(ref: Ref, nested: Vector[Ref]) extends Content
+
+  /** A file of an inventory: its length and where its bytes are. */
+  final case class Listed(length: Long, content: Content)
+
+  /** A complete inventory: every file by name, and every object it references. */
+  final case class Inventory(files: Map[String, Listed], objects: Set[Ref])
 
   private def encode(write: DataOutputStream => Unit): Array[Byte] = {
     val buffer = new ByteArrayOutputStream()
@@ -95,9 +110,24 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
       manifest: File,
       objects: Writer,
       beforeCopy: File => Unit
-  ): String = {
+  ): String = packInventory(root, files, manifest, objects, beforeCopy)._1
+
+  /** Packs `files` below `root`, and the `carried` files of the inventory this one descends from, into a new
+    * inventory written to `manifest`. A carried file, and a captured file larger than [[InlineBytes]] that `reuse`
+    * identifies by name and length, keep their bytes without being read. Returns the root's SHA-256 and the
+    * inventory.
+    */
+  def packInventory(
+      root: File,
+      files: Seq[File],
+      manifest: File,
+      objects: Writer,
+      beforeCopy: File => Unit,
+      carried: Map[String, Listed] = Map.empty,
+      reuse: (String, Long) => Option[Listed] = (_, _) => None
+  ): (String, Inventory) = {
     var bytes = 0L
-    val entries = files.iterator.map { file =>
+    val captured = files.iterator.map { file =>
       OpenIvmSnapshotArchive.checkInterrupted()
       val name = root.toPath.relativize(file.toPath).toString.replace(File.separatorChar, '/')
       OpenIvmSnapshotArchive.safeName(name)
@@ -110,11 +140,20 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
       val size = attrs.size()
       check(size <= Long.MaxValue - bytes, "inventory size")
       bytes += size
-      Entry(name, file, size)
+      Entry(name, Some(file), size)
     }.toVector
+    val capturedNames = captured.iterator.map(_.name).toSet
+    val entries = captured ++ carried.iterator.filterNot(file => capturedNames.contains(file._1)).map {
+      case (name, listed) =>
+        OpenIvmSnapshotArchive.safeName(name)
+        check(listed.length >= 0 && listed.length <= Long.MaxValue - bytes, "inventory size")
+        bytes += listed.length
+        Entry(name, None, listed.length, Some(listed))
+    }
+    val listedFiles = mutable.HashMap.empty[String, Listed]
 
     val probe = new OpenIvmSnapshotArchive.CompressionProbe(new DirectZlib.Compressor(Deflater.BEST_SPEED, true))
-    def writeFile(in: DataInputStream, length: Long): Ref = {
+    def writeFile(in: DataInputStream, length: Long, nested: mutable.ArrayBuffer[Ref]): Ref = {
       if (length <= BlockBytes) {
         val data = new Array[Byte](length.toInt)
         in.readFully(data)
@@ -122,7 +161,49 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
         // so already compressed SSTs can use the original bytes with no extra framing.
         val encoded = if (probe.compressible(data, 0, data.length)) compress(data) else data
         objects.put(if (encoded.length < data.length) encoded else data)
-      } else objects.put(encode(out => fileParts(length)(n => writeFile(in, n).write(out))))
+      } else
+        objects.put(encode { out =>
+          fileParts(length) { n =>
+            val child = writeFile(in, n, nested)
+            nested += child
+            child.write(out)
+          }
+        })
+    }
+
+    def writeEntry(entry: Entry, out: DataOutputStream): Unit = {
+      val known = entry.listed.orElse(
+        if (entry.length > InlineBytes) reuse(entry.name, entry.length).filter(_.length == entry.length) else None
+      )
+      known match {
+        case Some(listed @ Listed(length, Inline(data))) =>
+          check(length == entry.length && data.length.toLong == length && length <= InlineBytes, "carried file")
+          out.write(data)
+          listedFiles(entry.name) = listed
+        case Some(listed @ Listed(length, Stored(ref, nested))) =>
+          check(length == entry.length && length > InlineBytes, "carried file")
+          ref.write(out)
+          objects.carried(ref, length, nested)
+          listedFiles(entry.name) = listed
+        case None =>
+          val file = entry.file.getOrElse(throw new IOException("openivm state-sync: invalid V3 carried file"))
+          beforeCopy(file)
+          val in = new DataInputStream(Files.newInputStream(file.toPath, LinkOption.NOFOLLOW_LINKS))
+          try {
+            if (entry.length <= InlineBytes) {
+              val data = new Array[Byte](entry.length.toInt)
+              in.readFully(data)
+              out.write(data)
+              listedFiles(entry.name) = Listed(entry.length, Inline(data))
+            } else {
+              val nested = mutable.ArrayBuffer.empty[Ref]
+              val ref    = writeFile(in, entry.length, nested)
+              ref.write(out)
+              listedFiles(entry.name) = Listed(entry.length, Stored(ref, nested.toVector))
+            }
+            check(in.read() == -1, "growing snapshot file")
+          } finally in.close()
+      }
     }
 
     def writePage(group: Vector[Entry], depth: Int): Ref = {
@@ -137,16 +218,7 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
             previous = entry.name
             out.writeUTF(entry.name)
             out.writeLong(entry.length)
-            beforeCopy(entry.file)
-            val in = new DataInputStream(Files.newInputStream(entry.file.toPath, LinkOption.NOFOLLOW_LINKS))
-            try {
-              if (entry.length <= InlineBytes) {
-                val data = new Array[Byte](entry.length.toInt)
-                in.readFully(data)
-                out.write(data)
-              } else writeFile(in, entry.length).write(out)
-              check(in.read() == -1, "growing snapshot file")
-            } finally in.close()
+            writeEntry(entry, out)
           }
         } else {
           val first = group.head.route
@@ -177,7 +249,7 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
       inventory.write(out)
     }
     Files.write(manifest.toPath, raw, StandardOpenOption.CREATE_NEW)
-    sha256(raw)
+    sha256(raw) -> Inventory(listedFiles.toMap, objects.references.toSet)
   }
 
   /** Extract only into the caller's private staging directory. Even a warm proof checks every object. */
@@ -189,6 +261,20 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
       local: File,
       full: Boolean
   )(include: String => Boolean): Unit = {
+    extractInventory(fs, control, snapshot, digest, local, full, collect = false)(include)
+    ()
+  }
+
+  /** [[extract]], also returning the inventory it verified when `collect` is set. */
+  def extractInventory(
+      fs: FileSystem,
+      control: Path,
+      snapshot: Path,
+      digest: String,
+      local: File,
+      full: Boolean,
+      collect: Boolean
+  )(include: String => Boolean): Option[Inventory] = {
     val raw  = verified(fs, new Path(snapshot, ManifestName), Ref(RootBytes, digest))
     val root = new DataInputStream(new ByteArrayInputStream(raw))
     check(root.readInt() == Magic, "root magic")
@@ -198,9 +284,11 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
     Files.createDirectories(local.toPath)
     if (full && bytes > Files.getFileStore(local.toPath).getUsableSpace)
       throw new IOException("openivm state-sync: insufficient local space to restore " + bytes + " bytes")
+    val listedFiles = mutable.HashMap.empty[String, Listed]
+    val objects     = mutable.HashSet.empty[Ref]
 
     def get(ref: Ref): Array[Byte] = verified(fs, ref.path(control), ref)
-    def readFile(ref: Ref, length: Long, out: OutputStream): Unit = {
+    def readFile(ref: Ref, length: Long, out: OutputStream, nested: mutable.ArrayBuffer[Ref]): Unit = {
       if (length <= BlockBytes) {
         check(ref.length <= length, "block length")
         val data  = get(ref)
@@ -210,13 +298,18 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
       } else {
         check(ref.length <= Fanout * RefBytes, "file index size")
         val in = new DataInputStream(new ByteArrayInputStream(get(ref)))
-        fileParts(length)(n => readFile(readRef(in), n, out))
+        fileParts(length) { n =>
+          val child = readRef(in)
+          nested += child
+          readFile(child, n, out, nested)
+        }
         check(in.read() == -1, "trailing block references")
       }
     }
 
     def readPage(ref: Ref, route: List[(Int, Char)]): Unit = {
       check(ref.length <= 2 * PageBytes, "compressed page length")
+      if (collect) objects += ref
       val in = new DataInputStream(new ByteArrayInputStream(inflate(get(ref), PageBytes)))
       in.readUnsignedByte() match {
         case Leaf =>
@@ -246,7 +339,17 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
                 val data = new Array[Byte](length.toInt)
                 in.readFully(data)
                 out.write(data)
-              } else readFile(readRef(in), length, out)
+                if (collect) listedFiles(name) = Listed(length, Inline(data))
+              } else {
+                val ref    = readRef(in)
+                val nested = mutable.ArrayBuffer.empty[Ref]
+                readFile(ref, length, out, nested)
+                if (collect) {
+                  listedFiles(name) = Listed(length, Stored(ref, nested.toVector))
+                  objects += ref
+                  objects ++= nested
+                }
+              }
             } finally out.close()
           }
         case Branch =>
@@ -270,5 +373,80 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
 
     readPage(readRef(root), Nil)
     check(files == 0L && bytes == 0L, "inventory totals")
+    if (collect) Some(Inventory(listedFiles.toMap, objects.toSet)) else None
+  }
+
+  private val MaxRememberedLinks = 1L << 21
+  private var rememberedLinks    = 0L
+  // The objects each page or block index references. An object never changes, so neither do its references.
+  private val links = new java.util.LinkedHashMap[Ref, Vector[(Ref, Long)]](1024, 0.75f, true)
+
+  /** Visits every object the inventory whose root has SHA-256 `digest` references: its pages, block indexes and
+    * blocks. Only pages and block indexes are read, and only those no earlier walk read.
+    */
+  def references(fs: FileSystem, control: Path, snapshot: Path, digest: String)(visit: Ref => Unit): Unit = {
+    val raw  = verified(fs, new Path(snapshot, ManifestName), Ref(RootBytes, digest))
+    val root = new DataInputStream(new ByteArrayInputStream(raw))
+    check(root.readInt() == Magic, "root magic")
+    root.readLong()
+    root.readLong()
+    // A negative length marks a page; any other length is the length of the file an object holds.
+    def linksOf(ref: Ref, length: Long): Vector[(Ref, Long)] =
+      links.synchronized(Option(links.get(ref))).getOrElse {
+        OpenIvmSnapshotArchive.checkInterrupted()
+        val found = Vector.newBuilder[(Ref, Long)]
+        if (length < 0) {
+          check(ref.length <= 2 * PageBytes, "compressed page length")
+          val in = new DataInputStream(new ByteArrayInputStream(inflate(verified(fs, ref.path(control), ref), PageBytes)))
+          in.readUnsignedByte() match {
+            case Leaf =>
+              val count = in.readInt()
+              check(count >= 0 && count <= PageEntries, "leaf count")
+              (0 until count).foreach { _ =>
+                in.readUTF()
+                val size = in.readLong()
+                check(size >= 0, "file length")
+                if (size <= InlineBytes) in.readFully(new Array[Byte](size.toInt))
+                else found += readRef(in) -> size
+              }
+            case Branch =>
+              in.readUnsignedByte()
+              val count = in.readUnsignedByte()
+              check(count >= 2 && count <= 16, "branch")
+              (0 until count).foreach { _ =>
+                in.readUnsignedByte()
+                found += readRef(in) -> -1L
+              }
+            case _ => check(condition = false, "page kind")
+          }
+          check(in.read() == -1, "trailing directory entries")
+        } else {
+          check(ref.length <= Fanout * 68, "file index size")
+          val in = new DataInputStream(new ByteArrayInputStream(verified(fs, ref.path(control), ref)))
+          fileParts(length)(n => found += readRef(in) -> n)
+          check(in.read() == -1, "trailing block references")
+        }
+        val result = found.result()
+        links.synchronized {
+          links.put(ref, result)
+          rememberedLinks += result.size
+          val eldest = links.entrySet().iterator()
+          while (rememberedLinks > MaxRememberedLinks && eldest.hasNext) {
+            rememberedLinks -= eldest.next().getValue.size
+            eldest.remove()
+          }
+        }
+        result
+      }
+    def walk(ref: Ref, length: Long): Unit = {
+      visit(ref)
+      if (length < 0 || length > BlockBytes) linksOf(ref, length).foreach { case (child, size) => walk(child, size) }
+    }
+    walk(readRef(root), -1L)
+  }
+
+  private[rocksdb] def forgetLinksForTesting(): Unit = links.synchronized {
+    links.clear()
+    rememberedLinks = 0L
   }
 }

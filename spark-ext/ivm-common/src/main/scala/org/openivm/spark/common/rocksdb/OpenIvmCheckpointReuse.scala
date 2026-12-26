@@ -23,7 +23,13 @@ private[rocksdb] object OpenIvmCheckpointReuse {
 
   private final case class FileCopy(name: String, bytes: Array[Byte], digest: Vector[Byte])
   private final case class Entry(identity: Identity, files: Vector[FileCopy], bytes: Long)
-  final case class Capture(outcome: String, requiresV3: Boolean, retain: Option[() => Unit] = None)
+  /** A store's capture. `sequence` is the store's sequence number at the capture, when it was read. */
+  final case class Capture(
+      outcome: String,
+      requiresV3: Boolean,
+      retain: Option[() => Unit] = None,
+      sequence: Option[Long] = None
+  )
   private val log           = LoggerFactory.getLogger(getClass)
   private val maxBytes      = 128L * 1024L * 1024L
   private val maxEntries    = 256

@@ -325,9 +325,15 @@ private[rocksdb] final class StateSyncWriterLease(
   }
 
   /** Just before a commit: the newest record must still be this tenure's, with at least a margin of validity left. */
-  def beforeCommit(): Unit = synchronized {
-    val outcome = "Nothing was published."
-    val mine    = current.getOrElse(throw lost(lostReason.getOrElse("it was released"), outcome))
+  def beforeCommit(): Unit = synchronized(requireHeld("Nothing was published."))
+
+  /** Just before deleting objects that generations share: the same check as [[beforeCommit]], so a writer whose
+    * lease ended deletes nothing a newer writer may reference.
+    */
+  def beforeDelete(): Unit = synchronized(requireHeld("Nothing was deleted."))
+
+  private def requireHeld(outcome: String): Unit = {
+    val mine = current.getOrElse(throw lost(lostReason.getOrElse("it was released"), outcome))
     if (clock() + marginMs >= validUntilMs) extend(outcome)
     else requireNewest(mine, outcome)
     if (clock() + marginMs >= validUntilMs)

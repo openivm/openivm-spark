@@ -140,12 +140,13 @@ object OpenIvmRocksDB {
     }
 
   /** Upgrade only the private copy, before the restore becomes visible to readers. */
-  private[rocksdb] def sealRestoredStore(root: Path, store: String, generation: Option[String]): Unit = {
+  /** Seals a restored store's newest commit with its lineage. Returns whether it had to write the store. */
+  private[rocksdb] def sealRestoredStore(root: Path, store: String, generation: Option[String]): Boolean = {
     val path      = root.resolve(store)
     val manifests = path.resolve("openivm-manifests")
     if (!Files.isRegularFile(path.resolve("CURRENT"))) throw new IOException(Incomplete)
-    if (Files.notExists(manifests)) return
-    versionsIn(manifests).lastOption.foreach { version =>
+    if (Files.notExists(manifests)) return false
+    versionsIn(manifests).lastOption.exists { version =>
       val txn = manifestTxn(manifests, version)
       def sealedCommit(db: RocksDB, internal: ColumnFamilyHandle): Boolean =
         !hasRows(db, internal, skipHead = true) &&
@@ -165,6 +166,7 @@ object OpenIvmRocksDB {
           }
         finally restored.close()
       }
+      !sealedAlready
     }
   }
 
@@ -1616,6 +1618,10 @@ final class OpenIvmRocksDB(
     finally manifests.close()
     columnFamilyHandles.keySet
   }
+
+  /** The sequence number of the newest write. Every write advances it; flushes and compactions do not. */
+  private[rocksdb] def latestSequenceNumber: Long =
+    withNativeHandle("latest_sequence")(dbHandle.getLatestSequenceNumber)
 
   private[rocksdb] def withCheckpointIdentity[A](body: OpenIvmCheckpointReuse.Identity => A): Option[A] =
     withWriteLock {

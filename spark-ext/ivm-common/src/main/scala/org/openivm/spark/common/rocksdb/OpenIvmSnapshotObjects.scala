@@ -74,34 +74,63 @@ private[rocksdb] object OpenIvmSnapshotObjects {
     case _                  => None
   }
 
-  final class Writer(fs: FileSystem, control: Path, receipts: Receipts) {
+  final class Writer(
+      fs: FileSystem,
+      control: Path,
+      receipts: Receipts,
+      confirmed: Ref => Boolean = _ => false
+  ) {
     private val seen          = mutable.LinkedHashMap.empty[Ref, Option[String]]
+    private val referenced    = mutable.HashSet.empty[Ref]
     private var uploaded      = 0L
     private var created       = 0L
     private var reused        = 0L
     private var hits          = 0L
     private var verifiedBytes = 0L
+    private var statusCalls   = 0L
     private var nanos         = 0L
     private var sealedWriter  = false
-    def uploadedBytes: Long   = uploaded
-    def uploadedObjects: Long = created
-    def reusedBytes: Long     = reused
-    def reusedObjects: Long   = hits
-    def readBackBytes: Long   = verifiedBytes
-    def objectIoNanos: Long   = nanos
+    def uploadedBytes: Long     = uploaded
+    def uploadedObjects: Long   = created
+    def reusedBytes: Long       = reused
+    def reusedObjects: Long     = hits
+    def readBackBytes: Long     = verifiedBytes
+    def objectStatusCalls: Long = statusCalls
+    def objectIoNanos: Long     = nanos
+
+    /** Every object this publication's inventory references, whether written, found or carried. */
+    def references: collection.Set[Ref] = referenced
 
     def committed(): Unit = {
       sealedWriter = true
       receipts.replace(seen)
     }
 
+    /** Records objects an unchanged file keeps from the generation this publication descends from. */
+    def carried(ref: Ref, bytes: Long, nested: Iterable[Ref]): Unit = {
+      require(!sealedWriter)
+      referenced += ref
+      referenced ++= nested
+      reused += bytes
+      hits += 1
+    }
+
     def put(data: Array[Byte]): Ref = {
       OpenIvmSnapshotArchive.checkInterrupted()
       require(!sealedWriter && data.nonEmpty && data.length <= BlockBytes)
       val ref = Ref(data.length, sha256(data))
+      referenced += ref
+      // The generation this publication descends from references the object, so it exists and stays.
+      if (!seen.contains(ref) && confirmed(ref)) {
+        reused += ref.length
+        hits += 1
+        if (seen.size >= receipts.capacity) seen.remove(seen.head._1)
+        seen.put(ref, None)
+      }
       if (!seen.contains(ref)) {
         val started = System.nanoTime()
         val path    = ref.path(control)
+        statusCalls += 1
         val existing =
           try Some(fs.getFileStatus(path))
           catch { case _: FileNotFoundException => None }

@@ -641,6 +641,7 @@ object OpenIvmStateSync {
     private var archiveBytes                     = Option.empty[Long]
     private var uploadedBytes                    = Option.empty[Long]
     private var objectReadBackBytes              = Option.empty[Long]
+    private var objectStatusCalls                = Option.empty[Long]
     private var objectIoNanos                    = Option.empty[Long]
     private var snapshotVersion                  = Option.empty[Long]
     private var uploadedObjects                  = Option.empty[Long]
@@ -703,6 +704,7 @@ object OpenIvmStateSync {
     def markArchive(bytes: Long, objects: Option[OpenIvmSnapshotObjects.Writer]): Unit = if (enabled) {
       archiveBytes = Some(bytes)
       objectReadBackBytes = objects.map(_.readBackBytes)
+      objectStatusCalls = objects.map(_.objectStatusCalls)
       objectIoNanos = objects.map(_.objectIoNanos)
       snapshotVersion = Some(if (objects.isDefined) 3L else 2L)
       uploadedObjects = objects.map(_.uploadedObjects)
@@ -761,6 +763,7 @@ object OpenIvmStateSync {
         "captured_files"         -> capturedFileCount,
         "captured_bytes"         -> capturedBytes,
         "object_read_back_bytes" -> objectReadBackBytes,
+        "object_status_calls"    -> objectStatusCalls,
         "object_io_nanos"        -> objectIoNanos,
         "snapshot_version"       -> snapshotVersion,
         "v2_max_bytes"           -> Some(OpenIvmSnapshotArchive.MaxBytes),
@@ -1169,6 +1172,123 @@ object OpenIvmStateSync {
 
   private def incrementalSnapshotCommitted(spark: SparkSession, uri: String): Boolean =
     Option(destinationLineage.get(lineageKey(OpenIvmStateBarrier.root(spark), uri))).exists(_.incremental)
+
+  /** What shows a later capture that a store did not change: with the store open, its RocksDB identity, sequence
+    * number and transaction manifests (`logical`); with it closed, its files as they are on disk (`closed`).
+    */
+  private final case class StoreState(logical: Option[String], closed: Option[String])
+
+  /** A store of a confirmed generation: the RocksDB identity of the instance captured, and its state since. */
+  private final case class StoreRecord(identity: Option[String], state: Option[StoreState])
+
+  /** A V3 generation this application committed or restored for one local root and destination: its inventory, and
+    * its stores. It names the objects the next publication may reuse without a status call or a read-back, the files
+    * of stores unchanged since, and the table files a changed store still has.
+    */
+  private final case class Confirmed(
+      generation: String,
+      inventory: OpenIvmIncrementalSnapshot.Inventory,
+      stores: Map[String, StoreRecord]
+  )
+
+  private val confirmedGenerations = new ConcurrentHashMap[String, Confirmed]()
+  private val TableFileName        = """[0-9]+\.sst""".r
+
+  /** The confirmed generation `root` descends from at `uri`, if this application committed or restored it. */
+  private def confirmedGeneration(root: java.nio.file.Path, uri: String): Option[Confirmed] =
+    Option(confirmedGenerations.get(lineageKey(root, uri))).filter(c => lineage(root, uri).flatten.contains(c.generation))
+
+  // Another process can change a store without this JVM seeing it.
+  private def changedStoreCaptureEnabled(spark: SparkSession): Boolean =
+    FeatureGate.stateSyncChangedStoreCaptureEnabled(spark) && !OpenIvmRocksDBConf.fromSpark(spark).multiProcess
+
+  /** The store among `stores` that the file `name` belongs to, if any. */
+  private def ownerOf(name: String, stores: collection.Set[String]): Option[String] = {
+    val parts = name.split("/")
+    parts.indices.iterator
+      .filter(index => parts(index) == "rocksdb" && index < parts.length - 1)
+      .map(index => parts.take(index + 1).mkString("/"))
+      .find(stores.contains)
+  }
+
+  /** The identity RocksDB recorded when it created the store at `db`, if it has one. */
+  private def storeIdentity(db: java.nio.file.Path): Option[String] = {
+    val file = db.resolve("IDENTITY")
+    if (!Files.isRegularFile(file, java.nio.file.LinkOption.NOFOLLOW_LINKS) || Files.size(file) > 256) None
+    else Some(new String(Files.readAllBytes(file), StandardCharsets.UTF_8).trim).filter(_.nonEmpty)
+  }
+
+  private def closedStoreState(db: java.nio.file.Path): Option[String] =
+    directorySignature(db, name => !isTransientRocksDbFile(name) && name != "openivm-jvm.lock", withTimes = true)
+
+  private def logicalStoreState(db: java.nio.file.Path, manifests: java.nio.file.Path, sequence: Long): Option[String] =
+    for {
+      identity <- storeIdentity(db)
+      listing  <- directorySignature(manifests, _.startsWith("MANIFEST-"), withTimes = false)
+    } yield s"$identity:$sequence:$listing"
+
+  /** Whether the store at `db` is unchanged since the capture that recorded `state`. A write advances an open
+    * store's sequence number, and opening or writing a closed one rewrites its files, so both show any change.
+    */
+  private def storeUnchanged(db: java.nio.file.Path, state: StoreState): Boolean =
+    OpenIvmRocksDBRegistry.openSequence(db.toString) match {
+      case Some(sequence) =>
+        state.logical.exists(expected => logicalStoreState(db, db.resolve("openivm-manifests"), sequence).contains(expected))
+      case None => state.closed.exists(expected => closedStoreState(db).contains(expected))
+    }
+
+  /** The state of the store at `db` just after it was captured into `captured`. */
+  private def capturedState(
+      db: java.nio.file.Path,
+      captured: java.nio.file.Path,
+      outcome: OpenIvmCheckpointReuse.Capture
+  ): StoreState =
+    StoreState(
+      outcome.sequence.flatMap(logicalStoreState(db, captured.resolve("openivm-manifests"), _)),
+      if (OpenIvmRocksDBRegistry.openSequence(db.toString).isEmpty) closedStoreState(db) else None
+    )
+
+  /** A summary of the regular files below `dir` whose names `include` selects: their paths and sizes and, with
+    * `withTimes`, their modification times and file identities. Equal summaries mean no selected file was added,
+    * removed, replaced or resized, or with `withTimes` touched. None when the directory cannot be summarized safely.
+    */
+  private def directorySignature(
+      dir: java.nio.file.Path,
+      include: String => Boolean,
+      withTimes: Boolean
+  ): Option[String] =
+    if (!Files.exists(dir, java.nio.file.LinkOption.NOFOLLOW_LINKS)) Some("absent")
+    else if (!Files.isDirectory(dir, java.nio.file.LinkOption.NOFOLLOW_LINKS)) None
+    else
+      try {
+        val lines  = scala.collection.mutable.ArrayBuffer.empty[String]
+        val stream = Files.walk(dir)
+        var safe   = true
+        try
+          stream.iterator().asScala.foreach { path =>
+            val attrs = Files.readAttributes(
+              path,
+              classOf[java.nio.file.attribute.BasicFileAttributes],
+              java.nio.file.LinkOption.NOFOLLOW_LINKS
+            )
+            if (attrs.isRegularFile) {
+              if (include(path.getFileName.toString)) {
+                val relative = dir.relativize(path).iterator().asScala.mkString("/")
+                if (withTimes && attrs.fileKey() == null) safe = false
+                lines += (
+                  if (!withTimes) s"$relative\t${attrs.size()}"
+                  else
+                    s"$relative\t${attrs.size()}\t${attrs.lastModifiedTime().to(TimeUnit.NANOSECONDS)}\t${attrs.fileKey()}"
+                )
+              }
+            } else if (!attrs.isDirectory) safe = false
+          }
+        finally stream.close()
+        if (safe) Some(OpenIvmSnapshotObjects.sha256(lines.sorted.mkString("\n").getBytes(StandardCharsets.UTF_8)))
+        else None
+      } catch {
+        case _: java.io.IOException | _: java.io.UncheckedIOException => None
+      }
 
   // A test that replaces the whole publication has no real destination to fence.
   private def writerLeaseApplies(spark: SparkSession): Boolean =
@@ -1885,8 +2005,9 @@ object OpenIvmStateSync {
     val restorable  = committed.orElse(unpublished)
     val generation  = restorable.map(_.root.getName)
     val stores      = scala.collection.mutable.Set.empty[String]
+    var restored    = Option.empty[OpenIvmIncrementalSnapshot.Inventory]
     def read(destination: File, full: Boolean, localState: Boolean): Boolean =
-      readSnapshot(fs, remoteRoot, destination, restorable, localState, full) {
+      readSnapshot(fs, remoteRoot, destination, restorable, localState, full, inventory => restored = Some(inventory)) {
         case StoreFile(store, name) =>
           stores += store
           full || name == "CURRENT" || name.startsWith("MANIFEST-")
@@ -1897,13 +2018,14 @@ object OpenIvmStateSync {
       if (firstPublication && unpublished.isEmpty) {
         log.warn(s"openivm state-sync: ignoring an incomplete first publication at $uri; starting with empty state")
         Files.createDirectories(local.toPath)
-      } else
+      } else {
+        val resealed = scala.collection.mutable.Set.empty[String]
         try
           installSnapshot(local) { staged =>
             read(staged, full = true, localState = false)
             stores.foreach { store =>
               OpenIvmSnapshotArchive.checkInterrupted()
-              OpenIvmRocksDB.sealRestoredStore(staged.toPath, store, generation)
+              if (OpenIvmRocksDB.sealRestoredStore(staged.toPath, store, generation)) resealed += store
             }
           }
         catch {
@@ -1911,6 +2033,22 @@ object OpenIvmStateSync {
               if unpublished.isDefined && !error.isInstanceOf[java.io.InterruptedIOException] =>
             throw unverifiablePending(remoteRoot, generation.get, error.getMessage, error)
         }
+        // The first publication reuses what restore verified: objects without a status call or a read-back, and
+        // stores restore did not have to seal without capturing them, until they change.
+        for (inventory <- restored; restoredGeneration <- generation if backupPassHookForTesting == null) {
+          val records = stores.iterator.map { store =>
+            val db = local.toPath.resolve(store)
+            store -> StoreRecord(
+              storeIdentity(db),
+              if (resealed(store)) None else Some(StoreState(None, closedStoreState(db)))
+            )
+          }.toMap
+          confirmedGenerations.put(
+            lineageKey(OpenIvmStateBarrier.root(spark), qualifyStateSyncUri(spark, uri)),
+            Confirmed(restoredGeneration, inventory, records)
+          )
+        }
+      }
     } else {
       val live = files.iterator
         .map(f => local.toPath.relativize(f.toPath).toString.replace(File.separatorChar, '/'))
@@ -1984,19 +2122,23 @@ object OpenIvmStateSync {
       local: File,
       committed: Option[CommittedSnapshot],
       localState: Boolean,
-      full: Boolean
+      full: Boolean,
+      onInventory: OpenIvmIncrementalSnapshot.Inventory => Unit = _ => ()
   )(include: String => Boolean): Boolean = {
     val snapshotRoot = committed.map(_.root).getOrElse(remoteRoot)
     committed.flatMap(_.archive).foreach { info =>
       if (info.incremental)
-        OpenIvmIncrementalSnapshot.extract(
-          fs,
-          new Path(remoteRoot, ".openivm-state-sync"),
-          snapshotRoot,
-          info.digest,
-          local,
-          full
-        )(include)
+        OpenIvmIncrementalSnapshot
+          .extractInventory(
+            fs,
+            new Path(remoteRoot, ".openivm-state-sync"),
+            snapshotRoot,
+            info.digest,
+            local,
+            full,
+            collect = full
+          )(include)
+          .foreach(onInventory)
       else {
         val remote = new Path(snapshotRoot, "snapshot.zip")
         if (fs.getFileStatus(remote).getLen != info.bytes)
@@ -2036,7 +2178,9 @@ object OpenIvmStateSync {
       archiveBytes: Long,
       mutationGeneration: Option[Long],
       inventory: OpenIvmSnapshotArchive.Inventory,
-      objects: Option[OpenIvmSnapshotObjects.Writer]
+      objects: Option[OpenIvmSnapshotObjects.Writer],
+      contents: Option[OpenIvmIncrementalSnapshot.Inventory] = None,
+      stores: Map[String, StoreRecord] = Map.empty
   )
   private final case class PruneResult(deletedPaths: Long, failure: Option[Throwable])
 
@@ -2071,9 +2215,12 @@ object OpenIvmStateSync {
       throw new java.io.IOException(s"openivm state-sync: cannot create snapshot $remoteRoot")
     trace.setSnapshotGeneration(generation)
     var publication = Option.empty[SnapshotPublication]
-    val objects     = new OpenIvmSnapshotObjects.Writer(fs, controlRoot, state.receipts)
+    val confirmed   = confirmedGeneration(OpenIvmStateBarrier.root(spark), uri)
+    // The generation this root descends from is retained, so every object it references exists and stays.
+    val objects =
+      new OpenIvmSnapshotObjects.Writer(fs, controlRoot, state.receipts, ref => confirmed.exists(_.inventory.objects(ref)))
     val incremental = FeatureGate.stateSyncIncrementalEnabled(spark) || incrementalSnapshotCommitted(spark, uri)
-    withPackedSnapshot(spark, local, generation, trace, Some(state), Some(objects), incremental) {
+    withPackedSnapshot(spark, local, generation, trace, Some(state), Some(objects), incremental, confirmed) {
       (archive, packed, onCommitted) =>
         publishSnapshot(
           spark,
@@ -2102,7 +2249,8 @@ object OpenIvmStateSync {
       trace: BackupPassTrace,
       backup: Option[BackupState],
       objects: Option[OpenIvmSnapshotObjects.Writer],
-      incremental: Boolean
+      incremental: Boolean,
+      confirmed: Option[Confirmed] = None
   )(
       consume: (File, PackedArchive, () => Unit) => Unit
   ): Unit = {
@@ -2117,6 +2265,8 @@ object OpenIvmStateSync {
     var coveredCleanups    = Vector.empty[() => Unit]
     var capturedMutationGeneration = Option.empty[Long]
     var requiresV3                 = incremental
+    var stores                     = Map.empty[String, StoreRecord]
+    var carriedFiles               = Map.empty[String, OpenIvmIncrementalSnapshot.Listed]
     try {
       val captureHook = beforeCaptureHookForTesting
       if (captureHook != null) captureHook()
@@ -2143,18 +2293,39 @@ object OpenIvmStateSync {
               .map(_.getParentFile.toPath)
               .distinct
               .sortBy(_.toString)
+            def statePath(db: java.nio.file.Path): String = localBase.relativize(db).iterator().asScala.mkString("/")
+            // With V3 certain, a store unchanged since the generation this root descends from keeps that
+            // generation's files: it is neither checkpointed nor read.
+            val tracked   = incremental && objects.isDefined && changedStoreCaptureEnabled(spark)
+            val carryFrom = confirmed.filter(_ => tracked)
+            val clean = carryFrom.fold(Set.empty[java.nio.file.Path]) { base =>
+              databases.filter(db => base.stores.get(statePath(db)).flatMap(_.state).exists(storeUnchanged(db, _))).toSet
+            }
+            val dirty = databases.filterNot(clean)
             val captures = trace.measure("spark.backup.capture.databases", "durability") {
               OpenIvmMetrics.time("state_sync.capture.databases") {
                 OpenIvmStateBarrier.captureDatabases(
                   spark,
-                  databases.iterator.map { db =>
+                  dirty.iterator.map { db =>
                     db.toFile.getCanonicalPath -> capture.toPath.resolve(localBase.relativize(db))
                   }.toVector,
                   reuse
                 )
               }
             }
-            if (reuse) outcomes = databases.map(_.toString).zip(captures).toVector
+            if (reuse) outcomes = dirty.map(_.toString).zip(captures).toVector
+            carryFrom.foreach { base =>
+              val owners = clean.map(statePath)
+              stores = owners.iterator.map(owner => owner -> base.stores(owner)).toMap
+              carriedFiles = base.inventory.files.filter { case (name, _) => ownerOf(name, owners).nonEmpty }
+            }
+            stores ++= dirty.iterator.zip(captures.iterator).map { case (db, outcome) =>
+              val captured = capture.toPath.resolve(localBase.relativize(db))
+              statePath(db) -> StoreRecord(
+                storeIdentity(captured),
+                if (tracked) Some(capturedState(db, captured, outcome)) else None
+              )
+            }
             // The local root may have moved to another destination since adopting V3.
             // Inspect the actual cut so an older reader can never receive V3-only seals inside a V2 ZIP.
             if (captures.exists(_.requiresV3)) {
@@ -2175,7 +2346,7 @@ object OpenIvmStateSync {
               Files.copy(file.toPath, target)
             }
             CapturedState(
-              databases.size,
+              dirty.size,
               if (FeatureGate.stateSyncCheckpointEnabled(spark))
                 Some(OpenIvmStateBarrier.currentMutationGeneration(spark))
               else None
@@ -2220,8 +2391,29 @@ object OpenIvmStateSync {
           if (hook != null) hook(file)
         }
         def packIncremental(): PackedArchive = {
-          val checksum = OpenIvmIncrementalSnapshot.pack(capture, files, archive, objects.get, beforeCopy)
-          PackedArchive(checksum, archive.length(), capturedMutationGeneration, inventory, objects)
+          val base = confirmed.filter(_ => changedStoreCaptureEnabled(spark))
+          // A table file of a changed store keeps its bytes when the store is the same RocksDB instance and the
+          // file has the same number and length: RocksDB never reuses a file number within one instance.
+          def reuseTable(name: String, length: Long): Option[OpenIvmIncrementalSnapshot.Listed] =
+            for {
+              previous <- base
+              owner    <- ownerOf(name, previous.stores.keySet)
+              if TableFileName.pattern.matcher(name.substring(owner.length + 1)).matches()
+              identity <- previous.stores(owner).identity
+              if stores.get(owner).flatMap(_.identity).contains(identity)
+              listed <- previous.inventory.files.get(name)
+              if listed.length == length && listed.content.isInstanceOf[OpenIvmIncrementalSnapshot.Stored]
+            } yield listed
+          val (checksum, contents) = OpenIvmIncrementalSnapshot.packInventory(
+            capture,
+            files,
+            archive,
+            objects.get,
+            beforeCopy,
+            carriedFiles,
+            reuseTable
+          )
+          PackedArchive(checksum, archive.length(), capturedMutationGeneration, inventory, objects, Some(contents), stores)
         }
         val result =
           if (requiresV3 || (objects.isDefined && inventory.exceedsV2)) packIncremental()
@@ -2308,10 +2500,11 @@ object OpenIvmStateSync {
       onCommitted: () => Unit,
       writer: Option[StateSyncWriterLease]
   ): Unit = {
-    val incremental  = packed.objects.isDefined
-    val archiveBytes = packed.archiveBytes
-    val checksum     = packed.checksum
-    val version      = if (incremental) "V3" else "V2"
+    val publishStarted = System.nanoTime()
+    val incremental    = packed.objects.isDefined
+    val archiveBytes   = packed.archiveBytes
+    val checksum       = packed.checksum
+    val version        = if (incremental) "V3" else "V2"
     val remoteArchive =
       new Path(remoteRoot, if (incremental) OpenIvmIncrementalSnapshot.ManifestName else "snapshot.zip")
     val copyHook = copyLocalFileHookForTesting
@@ -2351,16 +2544,27 @@ object OpenIvmStateSync {
       }
       promoteCommit(fs, pendingCommit, committed, record)
       recordLineage(OpenIvmStateBarrier.root(spark), uri, Some(generation), incremental)
+      val key = lineageKey(OpenIvmStateBarrier.root(spark), uri)
+      packed.contents match {
+        case Some(contents) => confirmedGenerations.put(key, Confirmed(generation, contents, packed.stores))
+        case None            => confirmedGenerations.remove(key)
+      }
       OpenIvmStateBarrier.verifiedPublication(spark, Some(generation))
       trace.markPublished()
       writer.foreach(_.afterCommit(generation))
       packed.objects.foreach(_.committed())
     }
     onCommitted()
+    longestPublicationMs.accumulateAndGet(
+      (System.nanoTime() - publishStarted) / 1000000L,
+      (a: Long, b: Long) => math.max(a, b)
+    )
+    packed.objects.foreach(objects => lastObjectsForTesting = Some(objects))
     val detail = packed.objects.fold("") { objects =>
       s" uploaded_objects=${objects.uploadedObjects} uploaded_object_bytes=${objects.uploadedBytes}" +
         s" reused_objects=${objects.reusedObjects} reused_bytes=${objects.reusedBytes}" +
-        s" object_read_back_bytes=${objects.readBackBytes} object_io_nanos=${objects.objectIoNanos}"
+        s" object_read_back_bytes=${objects.readBackBytes} object_status_calls=${objects.objectStatusCalls}" +
+        s" object_io_nanos=${objects.objectIoNanos} carried_stores=${packed.stores.size}"
     }
     log.info(
       s"openivm state-sync: published $version snapshot $generation at $uri" +
@@ -2369,7 +2573,13 @@ object OpenIvmStateSync {
         s" archive_bytes=$archiveBytes$detail"
     )
     val pruneStarted = trace.beginPhase("spark.backup.prune", "lifecycle")
-    val pruned       = pruneGenerations(fs, controlRoot, FeatureGate.stateSyncRetainGenerations(spark))
+    val pruned = pruneGenerations(
+      fs,
+      controlRoot,
+      FeatureGate.stateSyncRetainGenerations(spark),
+      writer,
+      collectionGraceMs(spark)
+    )
     trace.markPruned(pruned.deletedPaths)
     trace.endPhase(
       pruneStarted,
@@ -2441,8 +2651,16 @@ object OpenIvmStateSync {
     * commit markers older than every retained generation, which interrupted publishes left behind.
     * A generation is unpublished before its archive is deleted, so restore never selects it. At
     * most [[MaxPrunedPerPublish]] entries go per publish, so a large backlog never stalls one.
+    * V3 objects go as [[collectObjects]] describes. With a writer lease, nothing is deleted before
+    * the lease is confirmed.
     */
-  private def pruneGenerations(fs: FileSystem, controlRoot: Path, retain: Int): PruneResult = {
+  private def pruneGenerations(
+      fs: FileSystem,
+      controlRoot: Path,
+      retain: Int,
+      writer: Option[StateSyncWriterLease],
+      graceMs: Long
+  ): PruneResult = {
     var deletedPaths = 0L
     try {
       val commitRoot    = new Path(controlRoot, "commits")
@@ -2455,6 +2673,7 @@ object OpenIvmStateSync {
         .sorted
       val retained = committed.takeRight(retain)
       val expired  = committed.dropRight(retain).take(MaxPrunedPerPublish)
+      if (expired.nonEmpty) writer.foreach(_.beforeDelete())
       expired.foreach { generation =>
         if (fs.delete(new Path(commitRoot, s"$generation.commit"), false)) deletedPaths += 1
         if (fs.delete(new Path(snapshotsRoot, generation), true)) deletedPaths += 1
@@ -2474,16 +2693,143 @@ object OpenIvmStateSync {
             name.startsWith(".") && name.endsWith(".pending") && name.stripPrefix(".") < oldestRetained
           }
           .map(_.getPath)
-        (staleSnapshots ++ stalePending).take(budget).foreach { path =>
+        val stale = (staleSnapshots ++ stalePending).take(budget)
+        if (stale.nonEmpty) writer.foreach(_.beforeDelete())
+        stale.foreach { path =>
           if (fs.delete(path, true)) deletedPaths += 1
         }
       }
+      deletedPaths += collectObjects(fs, controlRoot, retained, writer, graceMs)
       PruneResult(deletedPaths, None)
     } catch {
       case NonFatal(error) =>
         log.warn(s"openivm state-sync: cannot prune old snapshot generations: $error")
         PruneResult(deletedPaths, Some(error))
     }
+  }
+
+  // The least time an object stays unreferenced before it is deleted: an application that began restoring a
+  // generation while it was the newest can still read it.
+  private val ObjectGraceMs = 30L * 60L * 1000L
+  private val ClockSkewMs   = 5L * 60L * 1000L
+  // How old a staged upload must be before it is deleted. An upload in flight is younger.
+  private val StaleUploadMs = 24L * 60L * 60L * 1000L
+  // How often a destination's objects are listed for those no generation references.
+  private val ObjectListingMs                                     = 60L * 60L * 1000L
+  private val MaxObjectDeletesPerPublish                          = 1024
+  private val DeleteBatch                                         = 256
+  private val DeleteParallelism                                   = 8
+  @volatile private var objectGraceMsForTesting: Option[Long]     = None
+  @volatile private var objectListingMsForTesting: Option[Long]   = None
+  @volatile private var maxObjectDeletesForTesting: Option[Int]   = None
+  private val longestPublicationMs                                = new java.util.concurrent.atomic.AtomicLong(0L)
+  private val objectListings                                      = new ConcurrentHashMap[String, java.lang.Long]()
+  // Objects found unreferenced, by destination, with when each was first found so.
+  private val collectionMarks = new ConcurrentHashMap[String, ConcurrentHashMap[String, java.lang.Long]]()
+  private val StoredObject    = """[0-9a-f]{2}/[0-9a-f]{64}""".r
+  private val StagedObject    = """[0-9a-f]{2}/\.[0-9a-f-]{36}\.pending""".r
+
+  /** How long an object must stay unreferenced before it is deleted: at least [[ObjectGraceMs]], and long enough
+    * for a writer whose lease ended to notice, for the longest publication seen here to finish, and for clocks to
+    * disagree.
+    */
+  private def collectionGraceMs(spark: SparkSession): Long =
+    objectGraceMsForTesting.getOrElse(
+      math.max(ObjectGraceMs, FeatureGate.stateSyncWriterLeaseTtlMs(spark) + longestPublicationMs.get() + ClockSkewMs)
+    )
+
+  private def objectName(ref: OpenIvmSnapshotObjects.Ref): String = ref.digest.take(2) + "/" + ref.digest
+
+  /** Deletes the V3 objects that no retained generation and no newer snapshot references. Objects are found by
+    * listing the destination at most once per [[ObjectListingMs]], and marked. A marked object is deleted only once
+    * it has stayed unreferenced for `graceMs` and still is, at most [[MaxObjectDeletesPerPublish]] per publish: a
+    * reader of a recently replaced generation can finish, and with the writer lease confirmed before each batch of
+    * deletes, nothing a newer writer references is deleted. A publish with no listing due and no mark old enough
+    * reads nothing. Returns the deleted objects.
+    */
+  private def collectObjects(
+      fs: FileSystem,
+      controlRoot: Path,
+      retained: Seq[String],
+      writer: Option[StateSyncWriterLease],
+      graceMs: Long
+  ): Long = {
+    val objectsRoot = new Path(controlRoot, "objects-v3")
+    val destination = controlRoot.toString
+    val now         = System.currentTimeMillis()
+    val marks       = collectionMarks.computeIfAbsent(destination, _ => new ConcurrentHashMap[String, java.lang.Long]())
+    val listedAt    = objectListings.get(destination)
+    val listing     = listedAt == null || now - listedAt >= objectListingMsForTesting.getOrElse(ObjectListingMs)
+    if ((!listing && !marks.values().asScala.exists(now - _ >= graceMs)) || !fs.exists(objectsRoot)) return 0L
+    val snapshotsRoot = new Path(controlRoot, "snapshots")
+    val live          = scala.collection.mutable.HashSet.empty[String]
+    def keep(snapshot: Path, digest: String): Unit =
+      OpenIvmIncrementalSnapshot.references(fs, controlRoot, snapshot, digest)(ref => live += objectName(ref))
+    retained.foreach { generation =>
+      val commit = fs.getFileStatus(new Path(new Path(controlRoot, "commits"), s"$generation.commit"))
+      readCommitRecord(fs, commit, generation)
+        .filter(_.incremental)
+        .foreach(proof => keep(new Path(snapshotsRoot, generation), proof.digest))
+    }
+    // A newer snapshot, committed or not, may be a writer's publication in progress or a recorded first upload.
+    fs.listStatus(snapshotsRoot)
+      .iterator
+      .map(_.getPath)
+      .filter(snapshot => !retained.contains(snapshot.getName) && retained.headOption.forall(snapshot.getName > _))
+      .foreach { snapshot =>
+        val manifest = new Path(snapshot, OpenIvmIncrementalSnapshot.ManifestName)
+        if (fs.exists(manifest)) {
+          val bytes = new Array[Byte](OpenIvmIncrementalSnapshot.RootBytes)
+          val input = fs.open(manifest)
+          try input.readFully(0L, bytes)
+          finally input.close()
+          keep(snapshot, OpenIvmSnapshotObjects.sha256(bytes))
+        }
+      }
+    if (listing) {
+      objectListings.put(destination, now)
+      val unreferenced = scala.collection.mutable.HashSet.empty[String]
+      val it           = fs.listFiles(objectsRoot, true)
+      while (it.hasNext) {
+        val status = it.next()
+        val name   = relativize(objectsRoot, status.getPath)
+        if (
+          (StoredObject.pattern.matcher(name).matches() && !live.contains(name)) ||
+          (StagedObject.pattern.matcher(name).matches() && now - status.getModificationTime >= StaleUploadMs)
+        ) {
+          unreferenced += name
+          marks.putIfAbsent(name, now)
+        }
+      }
+      marks.keySet().retainAll(unreferenced.asJava)
+    } else marks.keySet().removeIf(name => live.contains(name))
+    // Only an object a previous pass marked can be due, so every deletion needs two passes.
+    val due = marks
+      .entrySet()
+      .asScala
+      .iterator
+      .filter(entry => entry.getValue < now && now - entry.getValue >= graceMs && !live.contains(entry.getKey))
+      .map(_.getKey)
+      .take(maxObjectDeletesForTesting.getOrElse(MaxObjectDeletesPerPublish))
+      .toVector
+    var deleted = 0L
+    due.grouped(DeleteBatch).foreach { batch =>
+      writer.foreach(_.beforeDelete())
+      val pool = java.util.concurrent.Executors.newFixedThreadPool(math.min(DeleteParallelism, batch.size))
+      try {
+        val results = batch.map { name =>
+          name -> pool.submit(new java.util.concurrent.Callable[Boolean] {
+            override def call(): Boolean = fs.delete(new Path(objectsRoot, name), false)
+          })
+        }
+        results.foreach { case (name, result) =>
+          if (result.get()) deleted += 1
+          marks.remove(name)
+        }
+      } finally pool.shutdownNow()
+    }
+    if (deleted > 0) log.info(s"openivm state-sync: collected $deleted unreferenced V3 objects at $controlRoot")
+    deleted
   }
 
   private[rocksdb] def backupFiles(local: File): Seq[File] =
@@ -2753,7 +3099,28 @@ object OpenIvmStateSync {
     destinationLocks.clear()
     stateSyncRootsByUri.clear()
     sharedStateSyncUris.clear()
+    confirmedGenerations.clear()
+    collectionMarks.clear()
+    objectListings.clear()
+    longestPublicationMs.set(0L)
+    objectGraceMsForTesting = None
+    objectListingMsForTesting = None
+    maxObjectDeletesForTesting = None
+    lastObjectsForTesting = None
+    OpenIvmIncrementalSnapshot.forgetLinksForTesting()
   }
+
+  @volatile private var lastObjectsForTesting: Option[OpenIvmSnapshotObjects.Writer]   = None
+
+  private[rocksdb] def setObjectGraceMsForTesting(graceMs: Option[Long]): Unit = objectGraceMsForTesting = graceMs
+
+  private[rocksdb] def setObjectListingMsForTesting(intervalMs: Option[Long]): Unit =
+    objectListingMsForTesting = intervalMs
+
+  private[rocksdb] def setMaxObjectDeletesForTesting(limit: Option[Int]): Unit = maxObjectDeletesForTesting = limit
+
+  /** The object writer of the last V3 publication this JVM committed. */
+  private[rocksdb] def lastObjectsForTestingSnapshot: Option[OpenIvmSnapshotObjects.Writer] = lastObjectsForTesting
 
   private def relativize(root: Path, child: Path): String = {
     val r = root.toUri.getPath.stripSuffix("/")
