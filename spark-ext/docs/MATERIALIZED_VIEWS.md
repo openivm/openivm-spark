@@ -489,6 +489,11 @@ every stored row of each changed join key. The view's change feed then carries
 only the changed rows. A lookup change, or any other operator over a changed
 input, keeps the keyed replacement.
 
+A `WINDOW_PARTITION` view whose windows read only its lookups, such as a
+`LEFT JOIN` to the latest row of another table, appends an insert-only change to
+its other input directly, as a projection does. It reads the appended rows and
+evaluates the lookups once at the refresh's cut, never the view's own rows.
+
 In intercept mode, a joined lookup can move a row out of one key even if
 its new key has no match. Spark traces both images to find the keys for
 the native replacement, including when the view has no consumer. When

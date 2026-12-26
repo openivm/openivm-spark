@@ -13234,8 +13234,15 @@ case class RefreshMaterializedViewCommand(
 
       // A row-local CDF projection writes its signed append directly to the
       // public backing Delta table. No native program or scratch CDF is required.
+      // So does a window view whose every window reads only lookups the append
+      // leaves unchanged: each appended row adds exactly the rows it produces (#34).
+      lazy val windowedLookups = meta.refreshType == RefreshTypeCode.WindowPartition &&
+        appendCdfBatch.exists { batch =>
+          LeftJoinAffectedKeys.preservedChange(spark, scopeQuery, meta.sourceTables, Set(batch.baseTable)) &&
+          meta.sourceTables.forall(source => source == batch.baseTable || inputCut.contains(source))
+        }
       val directCdfAppend =
-        if (meta.refreshType == RefreshTypeCode.SimpleProjection && !filteredBackingCascade)
+        if ((meta.refreshType == RefreshTypeCode.SimpleProjection || windowedLookups) && !filteredBackingCascade)
           appendCdfBatch.flatMap { batch =>
             Try {
               // Preserve native physical columns such as the LEFT JOIN repair
@@ -13246,11 +13253,12 @@ case class RefreshMaterializedViewCommand(
               val lookups = meta.sourceTables.filterNot(_ == batch.baseTable)
               for {
                 log <- DeltaTableVersion.deltaLogOption(spark, batch.baseTable)
-                if lookups.forall(upstreamView(_, MvCatalog.lookupForRelation(spark, _)).isDefined)
+                if windowedLookups || lookups.forall(upstreamView(_, MvCatalog.lookupForRelation(spark, _)).isDefined)
                 if MvDeterminism.varyingExpressions(query).isEmpty &&
                   !query.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
                 inserts <- projectionAppends(batch)(readCdfAppends(batch, log, log.update().metadata.id))
-                rows    <- AppendOnlyProjection.projectCdfAppends(spark, query, batch.baseTable, inserts, lookups)
+                rows <- AppendOnlyProjection
+                  .projectCdfAppends(spark, query, batch.baseTable, inserts, lookups, constantLookups = windowedLookups)
                 target = spark.read.format("delta").load(meta.location).schema
                 if rows.schema.fields.map(f => f.name -> f.dataType).toSeq ==
                   target.fields.map(f => f.name -> f.dataType).toSeq
