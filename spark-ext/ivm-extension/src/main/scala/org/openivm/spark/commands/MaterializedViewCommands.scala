@@ -13693,6 +13693,7 @@ case class RefreshMaterializedViewCommand(
                 spark
                   .sql(s"""MERGE INTO $target AS v USING (
                  |SELECT $tombstones, FALSE AS $marker FROM ${quoteCol(keysView)}
+                 |WHERE ${heldLeftKey(target, targetKey)}
                  |UNION ALL SELECT $select, TRUE AS $marker FROM ${quoteCol(rowsView)}
                  |) AS d ON v.$targetKey <=> d.$targetKey AND NOT d.$marker
                  |WHEN MATCHED THEN DELETE
@@ -15391,11 +15392,12 @@ case class RefreshMaterializedViewCommand(
                         }
                         .mkString(", ")
                       val values = columns.map(c => s"d.$c").mkString(", ")
-                      // Each affected key has one delete marker. Replacement rows
-                      // never match the target, so the MERGE preserves duplicates.
+                      // Each affected key has one delete marker, except a NULL key the target does
+                      // not hold. Replacement rows never match the target, so the MERGE preserves duplicates.
                       Some(s"""MERGE INTO ${sqlIdent(mergeTargetId)} AS v USING (
                        |WITH openivm_affected AS ($keys)
                        |SELECT $tombstones, FALSE AS $marker FROM openivm_affected
+                       |WHERE ${heldLeftKey(sqlIdent(mergeTargetId), targetKey)}
                        |UNION ALL
                        |SELECT $select, TRUE AS $marker FROM ($current) AS current_rows
                        |) AS d ON v.$targetKey <=> d.$targetKey AND NOT d.$marker
@@ -18773,6 +18775,13 @@ case class RefreshMaterializedViewCommand(
 
   // Apply the same predicate to both sides of a replacement. A collision
   // only widens the slice. Grouping still uses the original columns.
+  /** Keeps the delete marker of a NULL left key only when the target holds a NULL key. With deletion vectors,
+    * Delta 4.2 re-tests the null-safe ON clause on null-padded rows, so an unmatched NULL marker appears matched,
+    * reaches no clause and fails the MERGE. A marker that matches no row deletes nothing.
+    */
+  private def heldLeftKey(target: String, targetKey: String): String =
+    s"openivm_left_key IS NOT NULL OR EXISTS (SELECT 1 FROM $target WHERE $targetKey IS NULL)"
+
   private def hashedKeyPredicate(keys: DataFrame, keepDistinct: Boolean = false): Option[String] = {
     val bucket = keys.columns.map(quoteCol).mkString("xxhash64(", ",", ")")
     val limit  = MaxHashedRepairKeys
