@@ -112,7 +112,15 @@ private[spark] object MaterializedViewReplacement extends Logging {
   def run(spark: SparkSession, cmd: CreateMaterializedViewCommand): Seq[Row] = {
     MvCatalog.ensureTables(spark)
     recoverInterrupted(spark, cmd.name, MvCatalog.lookupForRelation(spark, cmd.name)) match {
-      case None       => cmd.copy(orReplace = false).run(spark)
+      case None =>
+        // What an earlier driver left of a view whose state it kept is released, and the view created again (#486).
+        LostViewState.leftover(spark, cmd.name).foreach { left =>
+          LostViewState.requireUnread(spark, left, "CREATE OR REPLACE MATERIALIZED VIEW")
+          RefreshMutex.withLocks(Nil, mvLockKeys(spark, cmd.name, None)) {
+            MvCatalog.withLifecycle(spark, cmd.name)(LostViewState.release(spark, left))
+          }
+        }
+        cmd.copy(orReplace = false).run(spark)
       case Some(meta) =>
         // An unchanged definition refreshes under these locks, and that refresh takes this view's keys and its
         // upstream keys again. Requesting one it does not hold while it holds the view inverts the global lock order,
