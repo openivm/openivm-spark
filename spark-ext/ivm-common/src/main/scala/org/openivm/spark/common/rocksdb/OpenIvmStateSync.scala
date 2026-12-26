@@ -100,7 +100,8 @@ object OpenIvmStateSync {
       generation: String,
       capturedMutationGeneration: Option[Long],
       archiveSha256: String,
-      archiveBytes: Long
+      archiveBytes: Long,
+      trusted: Boolean = true
   )
 
   private final case class SynchronousCandidateRequest(
@@ -2219,9 +2220,38 @@ object OpenIvmStateSync {
       stores: Map[String, StoreRecord] = Map.empty,
       tables: Map[String, String] = Map.empty
   )
-  private final case class PruneResult(deletedPaths: Long, failure: Option[Throwable])
+  private[rocksdb] final case class PruneResult(deletedPaths: Long, failure: Option[Throwable])
 
+  /** Publishes the local state at `uri`. When collection finds that the V3 generation just committed references a
+    * missing or damaged object, it stops trusting that generation, which then cannot restore. Publish once more,
+    * checking each object kept and replacing what is missing or damaged, before anything acknowledges the requests;
+    * if that generation is lost too, fail them.
+    */
   private def backupNowInternal(
+      spark: SparkSession,
+      uri: String,
+      trace: BackupPassTrace,
+      state: BackupState
+  ): Option[SnapshotPublication] =
+    publishOnce(spark, uri, trace, state).map { publication =>
+      if (publication.trusted) publication
+      else {
+        log.warn(
+          s"openivm state-sync: generation ${publication.generation} at $uri references missing or damaged objects;" +
+            " publishing it again in full"
+        )
+        publishOnce(spark, uri, trace, state)
+          .filter(_.trusted)
+          .getOrElse(
+            throw new java.io.IOException(
+              s"openivm state-sync: objects the generation published at $uri references went missing again; " +
+                "no request was acknowledged"
+            )
+          )
+      }
+    }
+
+  private def publishOnce(
       spark: SparkSession,
       uri: String,
       trace: BackupPassTrace,
@@ -2252,8 +2282,10 @@ object OpenIvmStateSync {
       throw new java.io.IOException(s"openivm state-sync: cannot create snapshot $remoteRoot")
     trace.setSnapshotGeneration(generation)
     var publication = Option.empty[SnapshotPublication]
+    // A generation that is no longer committed here, as after the destination was put back to an older copy or
+    // retention removed it, cannot vouch for its objects.
     val confirmed = confirmedGeneration(OpenIvmStateBarrier.root(spark), uri)
-      .filter(_ => FeatureGate.stateSyncConfirmedReuseEnabled(spark))
+      .filter(base => FeatureGate.stateSyncConfirmedReuseEnabled(spark) && committed.contains(base.generation))
     // The generation this root descends from is retained, so every object it references exists and stays.
     val objects =
       new OpenIvmSnapshotObjects.Writer(
@@ -2281,8 +2313,16 @@ object OpenIvmStateSync {
           onCommitted,
           writer
         )
-        publication =
-          Some(SnapshotPublication(generation, packed.mutationGeneration, packed.checksum, packed.archiveBytes))
+        publication = Some(
+          SnapshotPublication(
+            generation,
+            packed.mutationGeneration,
+            packed.checksum,
+            packed.archiveBytes,
+            trusted = packed.contents.isEmpty ||
+              confirmedGeneration(OpenIvmStateBarrier.root(spark), uri).exists(_.generation == generation)
+          )
+        )
     }
     publication
   }
@@ -2747,7 +2787,7 @@ object OpenIvmStateSync {
     * V3 objects go as [[collectObjects]] describes. With a writer lease, nothing is deleted before
     * the lease is confirmed.
     */
-  private def pruneGenerations(
+  private[rocksdb] def pruneGenerations(
       fs: FileSystem,
       controlRoot: Path,
       retain: Int,
@@ -2858,24 +2898,31 @@ object OpenIvmStateSync {
     val marks       = collectionMarks.computeIfAbsent(destination, _ => new ConcurrentHashMap[String, java.lang.Long]())
     val listedAt    = objectListings.get(destination)
     val listing     = listedAt == null || now - listedAt >= objectListingMsForTesting.getOrElse(ObjectListingMs)
-    if ((!listing && !marks.values().asScala.exists(now - _ >= graceMs)) || !fs.exists(objectsRoot)) return 0L
+    if (!listing && !marks.values().asScala.exists(now - _ >= graceMs)) return 0L
+    // Stop trusting the confirmed generation when `lost` holds for it, so the next publication checks each object it
+    // keeps and replaces what is missing or damaged.
+    def distrust(reason: => String)(lost: Confirmed => Boolean): Unit =
+      for {
+        key       <- confirmedKey
+        confirmed <- Option(confirmedGenerations.get(key))
+        if lost(confirmed)
+      } {
+        confirmedGenerations.remove(key, confirmed)
+        log.warn(s"openivm state-sync: generation ${confirmed.generation} at $controlRoot $reason")
+      }
+    if (!fs.exists(objectsRoot)) {
+      distrust("references objects, but no object is left")(_.inventory.objects.nonEmpty)
+      return 0L
+    }
     val snapshotsRoot = new Path(controlRoot, "snapshots")
     val live          = scala.collection.mutable.HashSet.empty[String]
-    // A page that cannot be read leaves the live set unknown, so nothing is deleted. It also means an object a
-    // generation references is missing or damaged: stop trusting the confirmed generation, as a listing that finds an
-    // object missing does, so the next publication checks each object it keeps and uploads what is missing.
+    val unreadable    = scala.collection.mutable.ArrayBuffer.empty[(String, java.io.IOException)]
+    // A page that cannot be read leaves the live set unknown, so nothing is deleted.
     def keep(snapshot: Path, digest: String): Unit =
       try OpenIvmIncrementalSnapshot.references(fs, controlRoot, snapshot, digest)(ref => live += objectName(ref))
       catch {
         case error: java.io.IOException if !error.isInstanceOf[java.io.InterruptedIOException] =>
-          for {
-            key       <- confirmedKey
-            confirmed <- Option(confirmedGenerations.get(key))
-          } {
-            confirmedGenerations.remove(key, confirmed)
-            log.warn(s"openivm state-sync: cannot read the objects generation ${snapshot.getName} references: $error")
-          }
-          throw error
+          unreadable += snapshot.getName -> error
       }
     val commitTimes = retained.map { generation =>
       val commit = fs.getFileStatus(new Path(new Path(controlRoot, "commits"), s"$generation.commit"))
@@ -2906,6 +2953,13 @@ object OpenIvmStateSync {
           keep(snapshot, OpenIvmSnapshotObjects.sha256(bytes))
         }
       }
+    unreadable.headOption.foreach { case (_, error) =>
+      // A lost page of an older generation leaves the confirmed one alone, whose own pages were all read.
+      distrust(s"references objects that cannot be read: $error")(confirmed =>
+        unreadable.exists(_._1 == confirmed.generation)
+      )
+      throw error
+    }
     if (listing) {
       objectListings.put(destination, now)
       val unreferenced = scala.collection.mutable.HashSet.empty[String]
@@ -2926,15 +2980,10 @@ object OpenIvmStateSync {
       marks.keySet().retainAll(unreferenced.asJava)
       // Reuse skips the status call for objects the confirmed generation names: only the collector deletes objects,
       // and never one a retained generation references. If something else removed or resized one, stop trusting that
-      // generation, so the next publication checks each object and uploads what is missing.
-      for {
-        key       <- confirmedKey
-        confirmed <- Option(confirmedGenerations.get(key))
-        if confirmed.inventory.objects.exists(ref => !present.get(objectName(ref)).contains(ref.length.toLong))
-      } {
-        confirmedGenerations.remove(key, confirmed)
-        log.warn(s"openivm state-sync: objects of generation ${confirmed.generation} are missing at $controlRoot")
-      }
+      // generation.
+      distrust("references objects that are missing or resized")(
+        _.inventory.objects.exists(ref => !present.get(objectName(ref)).contains(ref.length.toLong))
+      )
     } else marks.keySet().removeIf(name => live.contains(name))
     val due = marks
       .entrySet()
@@ -2942,23 +2991,34 @@ object OpenIvmStateSync {
       .iterator
       .filter(entry => entry.getValue < now && now - entry.getValue >= graceMs && !live.contains(entry.getKey))
       .map(_.getKey)
-      .take(maxObjectDeletesForTesting.getOrElse(MaxObjectDeletesPerPublish))
       .toVector
+      .sorted
+      .take(maxObjectDeletesForTesting.getOrElse(MaxObjectDeletesPerPublish))
     var deleted = 0L
     due.grouped(DeleteBatch).foreach { batch =>
       writer.foreach(_.beforeDelete())
       val pool = java.util.concurrent.Executors.newFixedThreadPool(math.min(DeleteParallelism, batch.size))
-      try {
-        val results = batch.map { name =>
-          name -> pool.submit(new java.util.concurrent.Callable[Boolean] {
-            override def call(): Boolean = fs.delete(new Path(objectsRoot, name), false)
-          })
-        }
+      val results = batch.map { name =>
+        name -> pool.submit(new java.util.concurrent.Callable[Boolean] {
+          override def call(): Boolean = fs.delete(new Path(objectsRoot, name), false)
+        })
+      }
+      try
         results.foreach { case (name, result) =>
           if (result.get()) deleted += 1
           marks.remove(name)
         }
-      } finally pool.shutdownNow()
+      finally {
+        // Cancel what has not started and wait for every delete already sent, even on failure or interruption: one
+        // that landed after this publication returned could remove an object a later commit references again.
+        results.foreach(_._2.cancel(false))
+        pool.shutdown()
+        var interrupted = false
+        while (!pool.isTerminated)
+          try pool.awaitTermination(1L, java.util.concurrent.TimeUnit.SECONDS)
+          catch { case _: InterruptedException => interrupted = true }
+        if (interrupted) Thread.currentThread().interrupt()
+      }
     }
     if (deleted > 0) log.info(s"openivm state-sync: collected $deleted unreferenced V3 objects at $controlRoot")
     deleted

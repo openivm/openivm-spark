@@ -135,16 +135,20 @@ private[rocksdb] object OpenIvmSnapshotObjects {
           try Some(fs.getFileStatus(path))
           catch { case _: FileNotFoundException => None }
         val tag = existing match {
-          case Some(value) =>
-            if (value.getLen != ref.length || !value.isFile)
-              throw new IOException("openivm state-sync: invalid V3 object length at " + path)
-            // A timestamp cannot prove identity. Re-read unless the backend exposes the same strong ETag
-            // as the last confirmed publication. No ETag or an evicted receipt is a safe cache miss.
-            val current = version(value)
-            if (!receipts.contains(ref, current)) readBack(path, data)
+          case Some(value) if !value.isFile =>
+            throw new IOException("openivm state-sync: invalid V3 object at " + path)
+          // A timestamp cannot prove identity. Re-read unless the backend exposes the same strong ETag
+          // as the last confirmed publication. No ETag or an evicted receipt is a safe cache miss.
+          case Some(value)
+              if value.getLen == ref.length && (receipts.contains(ref, version(value)) || sameBytes(path, data)) =>
             reused += ref.length
             hits += 1
-            current
+            version(value)
+          case Some(_) =>
+            // The name is the digest of these bytes, so other bytes there damage every generation that references
+            // them. Replace them.
+            fs.delete(path, false)
+            install(path, ref, data)
           case None =>
             install(path, ref, data)
         }
@@ -158,22 +162,27 @@ private[rocksdb] object OpenIvmSnapshotObjects {
     // The writer already has the authenticated bytes. Compare them directly in bounded slices
     // instead of allocating and hashing a second full copy of every block on a cache miss.
     private lazy val buffer = new Array[Byte](64 * 1024)
-    private def readBack(path: Path, expected: Array[Byte]): Unit = {
+    private def sameBytes(path: Path, expected: Array[Byte]): Boolean = {
       val in = fs.open(path)
       try {
         var offset = 0
-        while (offset < expected.length) {
+        var same   = true
+        while (same && offset < expected.length) {
           OpenIvmSnapshotArchive.checkInterrupted()
           val n = math.min(buffer.length, expected.length - offset)
           in.readFully(buffer, 0, n)
-          if (!java.util.Arrays.equals(buffer, 0, n, expected, offset, offset + n))
-            throw new IOException("openivm state-sync: V3 object checksum mismatch at " + path)
+          same = java.util.Arrays.equals(buffer, 0, n, expected, offset, offset + n)
           offset += n
         }
-        if (in.read() != -1) throw new IOException("openivm state-sync: V3 object length mismatch at " + path)
-        verifiedBytes += expected.length
+        same = same && in.read() == -1
+        if (same) verifiedBytes += expected.length
+        same
       } finally in.close()
     }
+
+    private def readBack(path: Path, expected: Array[Byte]): Unit =
+      if (!sameBytes(path, expected))
+        throw new IOException("openivm state-sync: V3 object checksum mismatch at " + path)
 
     private def install(path: Path, ref: Ref, data: Array[Byte]): Option[String] = {
       // A short write must not poison an immutable name. Install only a closed, verified object.
@@ -183,6 +192,7 @@ private[rocksdb] object OpenIvmSnapshotObjects {
         val output = fs.create(temp, false)
         try output.write(data)
         finally output.close()
+        statusCalls += 1
         val pending = fs.getFileStatus(temp)
         if (!pending.isFile || pending.getLen != ref.length)
           throw new IOException("openivm state-sync: V3 temporary upload length mismatch at " + temp)
@@ -190,6 +200,7 @@ private[rocksdb] object OpenIvmSnapshotObjects {
         // reusable name. A tag observed only after rename cannot prove the identity of those bytes.
         readBack(temp, data)
         installed = fs.rename(temp, path)
+        statusCalls += 1
         val value = fs.getFileStatus(path)
         if (!value.isFile || value.getLen != ref.length)
           throw new IOException("openivm state-sync: V3 upload length mismatch at " + path)

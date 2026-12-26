@@ -128,32 +128,37 @@ class IncrementalStateSyncSpec extends IvmParitySpecBase("incremental-state-sync
     records(".commit") shouldBe empty
   }
 
-  it("rejects a corrupt shared object without installing staged files and retries after repair") {
+  it("puts back a corrupt shared object when it publishes, and a restore refuses one without installing staged files") {
     // Without confirmed reuse, a publication checks every object it keeps, even one its own generation names.
     spark.conf.set(FeatureGate.StateSyncConfirmedReuseEnabledKey, "false")
     try {
       freshRoot()
-      val early = Files.write(local.resolve("a"), Array[Byte](1))
-      val blob  = publishLargeFile()
-      val bytes = Files.readAllBytes(blob)
-      // Rewrite through Hadoop so that the local filesystem's checksum remains valid.
+      val early    = Files.write(local.resolve("a"), Array[Byte](1))
+      val blob     = publishLargeFile()
+      val original = Files.readAllBytes(blob)
+      val corrupt  = original.clone()
+      corrupt(0) = (corrupt(0) ^ 1).toByte
+      // Rewrite through Hadoop so that the local filesystem's checksum remains valid, keeping the modification time.
       val path = new HadoopPath(blob.toUri)
-      def flip(): Unit = {
-        bytes(0) = (bytes(0) ^ 1).toByte
-        val out = path.getFileSystem(spark.sessionState.newHadoopConf()).create(path, true)
+      def rewrite(bytes: Array[Byte]): Unit = {
+        val time = Files.getLastModifiedTime(blob)
+        val out  = path.getFileSystem(spark.sessionState.newHadoopConf()).create(path, true)
         try out.write(bytes)
         finally out.close()
+        Files.setLastModifiedTime(blob, time)
       }
-      val originalTime = Files.getLastModifiedTime(blob)
-      flip()
-      Files.setLastModifiedTime(blob, originalTime)
-      intercept[IOException](OpenIvmStateSync.backupNow(spark)).getMessage should include("checksum")
-      records(".commit") should have size 1
+      rewrite(corrupt)
+      // The publication holds the bytes whose digest names the object, so it puts them back.
+      OpenIvmStateSync.backupNow(spark)
+      records(".commit") should have size 2
+      Files.readAllBytes(blob) shouldBe original
+
+      rewrite(corrupt)
       reset()
       intercept[IOException](OpenIvmStateSync.maybeRestore(spark)).getMessage should include("checksum")
       Files.exists(early) shouldBe false
       Files.exists(local.resolve("large")) shouldBe false
-      flip()
+      rewrite(original)
       OpenIvmStateSync.maybeRestore(spark)
       Files.readAllBytes(early) shouldBe Array[Byte](1)
       OpenIvmSnapshotArchive.sha256(local.resolve("large").toFile) shouldBe OpenIvmSnapshotArchive.sha256(blob.toFile)

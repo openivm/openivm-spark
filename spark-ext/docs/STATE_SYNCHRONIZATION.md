@@ -168,8 +168,9 @@ must also pass the usual post-commit lease check.
 
 Publication hashes the captured contents and verifies new objects before
 installing them under `.openivm-state-sync/objects-v3/`. When this application
-committed or restored the generation the root descends from, publication
-reuses what that generation holds:
+committed or restored the generation the root descends from, and that
+generation is still committed at the destination, publication reuses what that
+generation holds:
 
 - A store unchanged since that generation is neither checkpointed nor read,
   and its files keep their entries. An open store is unchanged while its
@@ -193,11 +194,15 @@ reuses what that generation holds:
   OpenIVM's fenced collection deletes them, never one that a retained
   generation references. Nothing else may delete or rewrite files under
   `objects-v3`. If something does, restore detects it, since it checks every
-  object's length and SHA-256, and refuses. The next object listing also stops
-  trusting a generation whose objects are missing or resized, so the next
-  publication checks each object and uploads what is missing again. The same
-  holds on storage without ETags. A replaced object is therefore found by the
-  next restore, not by the next publication.
+  object's length and SHA-256, and refuses. An object listing that finds one
+  of them missing or resized, or the whole directory gone, stops trusting the
+  generation, and so does collection that cannot read one of its pages. When
+  that happens to the generation a publication has just committed, the
+  publication runs once more before it acknowledges anything: it checks each
+  object it keeps, uploads what is missing and replaces what has other bytes.
+  If that generation loses objects too, the request fails. The same holds on
+  storage without ETags. A same-size replacement is found by the next restore,
+  not by a listing.
 
 Set `spark.openivm.stateSync.confirmedReuse.enabled=false` to capture every
 store and check every object on each publication, as before.
@@ -262,9 +267,12 @@ generation that references an object again, as when the same bytes return,
 clears its mark when it commits, so the object waits a whole grace period
 again once that generation is replaced. A reader slower than the grace period
 finds an object missing and refuses; it never reads other rows. Each
-publication deletes at most 1,024 objects and confirms the writer lease
-before each batch of deletes, so a writer whose lease ended deletes nothing.
-Staged uploads older than a day are collected the same way. A publication
+publication deletes at most 1,024 objects. It confirms the writer lease before
+each batch of deletes and waits for every delete it started before it
+returns, even when one fails. A writer that stalls between that check and its
+deletes for longer than the lease TTL can still delete an object that the
+writer that took over references again; restores of that generation then
+refuse. Staged uploads older than a day are collected the same way. A publication
 with no listing due and no mark old enough reads nothing for collection. Do
 not apply your own time-based deletion policy to this directory.
 
@@ -274,7 +282,8 @@ For V3, `archive_bytes` and the receipt SHA-256 describe the root manifest.
 `uploaded_bytes` includes new objects and the root. `uploaded_objects`,
 `reused_objects`, `reused_bytes`, `object_read_back_bytes`,
 `object_status_calls` and `object_io_nanos` describe object traffic during
-packing. The separate upload
+packing. `object_status_calls` counts every status read: one for each object
+checked, and two more for each object uploaded. The separate upload
 phase transfers the root. Lease traffic and the commit marker are excluded.
 
 ### Rolling back to a build without V3

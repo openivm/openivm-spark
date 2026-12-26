@@ -242,7 +242,7 @@ class IncrementalStateSyncSafetySpec extends IncrementalStateSyncFixtures {
       read(spark, restoreInto(spark), "a") shouldBe rows("a", 3)
     }
 
-    it("publishes a complete generation again once a listing finds an object removed after a restore") {
+    it("publishes a complete generation before it returns once a listing finds an object removed after a restore") {
       val remote = newDir("remote")
       val spark  = newSpark(remote)
       OpenIvmStateSync.setObjectListingMsForTesting(Some(0L))
@@ -251,11 +251,8 @@ class IncrementalStateSyncSafetySpec extends IncrementalStateSyncFixtures {
       val lost = referenced(remote, commits(remote).last).toSeq.min
       newApplication(spark)
       Files.delete(objectFile(remote, lost))
-      // The first publication trusts what restore verified, so its generation still names the object, and restore
-      // refuses it. Its collection then lists the objects and stops trusting that generation.
-      OpenIvmStateSync.backupNow(spark)
-      an[IOException] should be thrownBy restoreInto(spark)
-      // The next publication checks each object it keeps and uploads what is missing.
+      // The publication trusts what restore verified, so its generation names the object. Its collection then lists
+      // the objects and stops trusting that generation, so it publishes again, checking each object it keeps.
       OpenIvmStateSync.backupNow(spark)
       referenced(remote, commits(remote).last).diff(stored(remote)) shouldBe empty
       val restored = restoreInto(spark)
@@ -263,7 +260,7 @@ class IncrementalStateSyncSafetySpec extends IncrementalStateSyncFixtures {
       read(spark, restored, "b") shouldBe rows("b", 1)
     }
 
-    it("publishes a complete generation again once collection cannot read the pages a generation references") {
+    it("publishes a complete generation before it returns once collection cannot read the pages it references") {
       val remote = newDir("remote")
       val spark  = newSpark(remote)
       OpenIvmStateSync.setObjectListingMsForTesting(Some(0L))
@@ -272,9 +269,7 @@ class IncrementalStateSyncSafetySpec extends IncrementalStateSyncFixtures {
       val lost = referenced(remote, commits(remote).last)
       newApplication(spark)
       lost.foreach(name => Files.delete(objectFile(remote, name)))
-      // Collection cannot walk the generation's root page, so it deletes nothing and stops trusting the generation.
-      OpenIvmStateSync.backupNow(spark)
-      an[IOException] should be thrownBy restoreInto(spark)
+      // Collection cannot walk the new generation's root page, so it deletes nothing and stops trusting it.
       OpenIvmStateSync.backupNow(spark)
       referenced(remote, commits(remote).last).diff(stored(remote)) shouldBe empty
       val restored = restoreInto(spark)
@@ -287,7 +282,8 @@ class IncrementalStateSyncSafetySpec extends IncrementalStateSyncFixtures {
       val spark  = newSpark(remote)
       write(spark, "a", rows("a", 1))
       OpenIvmStateSync.backupNow(spark)
-      val replaced = objectFile(remote, referenced(remote, commits(remote).last).toSeq.min)
+      // The largest object is a data block. Collection reads pages, so a replaced page is found and published again.
+      val replaced = referenced(remote, commits(remote).last).map(objectFile(remote, _)).maxBy(Files.size(_))
       newApplication(spark)
       val bytes = Files.readAllBytes(replaced)
       bytes(bytes.length / 2) = (bytes(bytes.length / 2) ^ 0x5a).toByte
