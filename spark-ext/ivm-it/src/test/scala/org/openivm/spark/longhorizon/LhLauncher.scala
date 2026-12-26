@@ -50,7 +50,12 @@ object LhLauncher {
       schedule.find { case (lo, hi, _) => cycle >= lo && cycle <= hi }.map(_._3).getOrElse("current")
     def classpath(label: String): String =
       if (label == "current") System.getProperty("java.class.path")
-      else new String(Files.readAllBytes(root.resolve(s"cp-$label.txt")), UTF_8).trim
+      else {
+        // `lh.sh cp-for` writes one classpath per build beside the lanes; a lane may hold its own.
+        val own  = root.resolve(s"cp-$label.txt")
+        val file = if (Files.exists(own)) own else root.getParent.resolve(s"cp-$label.txt")
+        new String(Files.readAllBytes(file), UTF_8).trim
+      }
     var dbtSeconds = Vector.empty[Double]
     (from to to).foreach { cycle =>
       val jar = jarFor(cycle)
