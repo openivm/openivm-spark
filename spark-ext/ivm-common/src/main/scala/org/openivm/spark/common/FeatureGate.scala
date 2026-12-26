@@ -625,6 +625,12 @@ object FeatureGate {
     */
   val NetZeroReloadSkipEnabledKey: String = "spark.openivm.refresh.netZeroReloadSkip.enabled"
 
+  /** Refresh a view whose every input skips change commits from the view's own rows when the refresh only appends:
+    * the keys the appends reach take their rows from the stored rows of those keys and the appended rows, never from
+    * the inputs' accepted history (#522). Read from the session conf. Default true.
+    */
+  val AppendStateEnabledKey: String = "spark.openivm.refresh.appendState.enabled"
+
   /** Optional process-wide admission for driver-heavy CREATE/REFRESH work.
     * Default OFF: normal dbt concurrency should scale like vanilla Spark CTAS.
     * Operators may opt in only for pathological data-volume runs where driver
@@ -1095,6 +1101,12 @@ object FeatureGate {
     spark.conf
       .getOption(NetZeroReloadSkipEnabledKey)
       .orElse(spark.sparkContext.getConf.getOption(NetZeroReloadSkipEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
+
+  def appendStateEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(AppendStateEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(AppendStateEnabledKey))
       .forall(!_.trim.equalsIgnoreCase("false"))
 
   def driverAdmissionEnabled(conf: SparkConf): Boolean =

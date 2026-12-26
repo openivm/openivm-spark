@@ -1149,6 +1149,42 @@ under the policy its CREATE would get:
 `table_property`, `listed_database`, `default`, `managed`, or `session` for an
 input read the usual way.
 
+#### Views over append-only inputs
+
+When every input of a view skips change commits, a refresh whose inputs only
+appended rows takes the view's new rows from its stored rows and the appended
+rows alone. It reads none of the inputs' history, so its cost follows the
+appended rows and the keys they reach rather than the days since `CREATE`
+(#522). This covers these views over projections, filters and `UNION ALL` of
+those inputs:
+
+- The first row of each partition of `ROW_NUMBER() OVER (PARTITION BY ...
+  ORDER BY ...)`, kept by `= 1` or `<= 1`, such as the latest row per key or
+  one row per content hash. Each partition key must be an output column, and
+  each ordering term an output column or a `struct(...)` of them, such as
+  `struct(*)` over columns the view outputs.
+- A `GROUP BY` that outputs its grouping keys and `COUNT`, `COUNT_IF`, `SUM`
+  of integers, `MIN`, `MAX`, `BOOL_OR` or `BOOL_AND` as is, or no aggregate,
+  without `HAVING`.
+
+The view must not read the clock, and CREATE must have found it tie-free, as
+`INCREMENTAL STRICT` requires (`tie_dependent` is `false` in refresh evidence).
+Its keys must have an exact type: not `FLOAT` or `DOUBLE`, a collated string
+or a nested type. One `MERGE` inserts each new key, replaces a stored winner
+that an appended row ranks before, and adds the appended counts, sums and
+extremes to a stored group. A key whose row the appends don't change keeps it.
+With deletion vectors, which views use by default, it also keeps its file, so
+the view's change feed holds only rows that changed. Without them, or when the
+appended rows hold a key that is `NULL` in every key column, Delta rewrites
+each file holding a key the appends reach, as the usual maintenance does.
+
+A reset, a whole-table replacement and every rebuild recompute the view as
+before. Any other view or refresh keeps its usual maintenance, which reads the
+inputs' accepted rows. Refresh evidence records `append_state`: `applied`, with
+the `shape` (`ranked` or `grouped`) and its `keys`, or the `reason` the refresh
+kept its usual maintenance. Set `spark.openivm.refresh.appendState.enabled` to
+`false` to keep it for every view.
+
 #### Inputs read by path
 
 A definition can read a Delta table by its folder, as

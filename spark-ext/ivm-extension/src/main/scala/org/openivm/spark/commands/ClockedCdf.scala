@@ -306,7 +306,9 @@ private[commands] object ClockedCdf {
       now: Instant,
       signature: String,
       proofQuery: Option[LogicalPlan],
-      pushedIntoUnions: Boolean = false
+      pushedIntoUnions: Boolean = false,
+      // The view's query as written, before a plan froze its clock or folded its subqueries.
+      definition: Option[LogicalPlan] = None
   ) {
     def usesRanges: Boolean = plan.isInstanceOf[RangeGroups]
 
@@ -351,7 +353,8 @@ private[commands] object ClockedCdf {
       if (input.batches.isEmpty && plan.unchanged(input.previous)) Some(Unchanged)
       else if (plan.drivingTable.exists(emptyDriver) && emptyTarget)
         Some(Update("clocked_empty_driver", () => ()))
-      else plan.changes(input)
+      // A view whose inputs only appended keeps its rows as its state (#522).
+      else definition.flatMap(AppendState.changes(plan, _, input)).orElse(plan.changes(input))
     }
 
     def refresh(
@@ -803,7 +806,7 @@ private[commands] object ClockedCdf {
       // A plan that reads its inputs only at the captured cut rewrites whatever rows the view holds: it proves none.
       val prove = p.readsPriorInputs && signed.lenient && registered.nonEmpty && !conf.ignoreCorruptFiles &&
         !conf.ignoreMissingFiles
-      Program(p, now, signed.signature, if (prove) Some(analyzed) else None, pushed)
+      Program(p, now, signed.signature, if (prove) Some(analyzed) else None, pushed, Some(analyzed))
     }
   }
 }

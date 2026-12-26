@@ -548,6 +548,11 @@ object RefreshEvidence extends Logging {
       val reads = node.putArray("maintained_reads")
       maintained.foreach(detail => reads.add(json.readTree(detail)))
     }
+    // Whether the view took its new rows from its stored rows and its inputs' appends, or why not.
+    profile
+      .details(AppendState.Step)
+      .lastOption
+      .foreach(detail => node.set[JsonNode]("append_state", json.readTree(detail)))
     profile.recordNow(StepName, json.writeValueAsString(node))
   }
 
