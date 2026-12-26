@@ -2517,7 +2517,8 @@ the rows they removed, which the view still sees, and the rows they added, which
 it never sees. Each refresh nets the rows of those commits that the input's
 windows can still select (at the refresh clock less 48 hours, so a later clock
 that falls back up to a day still finds them; one that falls back further
-fails) and adds the result to the snapshot. A commit whose rows the windows
+fails with `RETAINED_FLOOR_CLOCK_REGRESSION` before anything advances) and adds
+the result to the snapshot. A commit whose rows the windows
 have passed, such as a retention delete of old partitions, leaves nothing
 behind. The net is an immutable Delta table under the work root
 (`_ivm/skipped_changes`), named by the view's recorded cut as `compensation`.

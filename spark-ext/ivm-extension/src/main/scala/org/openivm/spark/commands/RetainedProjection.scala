@@ -7,6 +7,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.{Cross, Inner, LeftAnti, LeftOuter, LeftSemi, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.functions.{col, lit}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{DataType, DateType, StringType, StructType, TimestampType}
@@ -65,6 +66,33 @@ private[spark] object RetainedFloor {
     * margin, a refresh clock up to a day behind its capture's clock still relies on it.
     */
   val SettleMicros: Long = TimeUnit.HOURS.toMicros(24)
+
+  /** Why a refresh refused a clock too far behind the floor its input's rows were dropped below. */
+  val ClockRegression = "RETAINED_FLOOR_CLOCK_REGRESSION"
+
+  /** The highest floor a refresh evaluating at `clock` can drop an input's rows below, after its view last evaluated
+    * at `previous`: `MarginMicros` before the earlier of `clock` and `wall`, the actual time, and `SettleMicros`
+    * before `previous`. Every evaluation that refresh makes, at `clock` or `previous`, and every later one at or after
+    * `clock` still finds its rows, while a clock set ahead of the actual time never drops a row. None when the clock
+    * went back: only a clock that keeps moving forward may drop rows.
+    */
+  def next(clock: Long, previous: Long, wall: Long): Option[Long] =
+    if (clock < previous) None else Some(math.min(math.min(clock, wall) - MarginMicros, previous - SettleMicros))
+
+  /** A refresh evaluating at a clock too far behind the floor below which an earlier refresh dropped its input's
+    * rows, so it could select rows that are gone.
+    */
+  final class Regression(view: String, input: String, val clock: Long, val floor: Long)
+      extends IllegalStateException(
+        s"$ClockRegression: The refresh clock ${DateTimeUtils.microsToInstant(clock)} of materialized view '$view' " +
+          s"is too far behind the floor ${DateTimeUtils.microsToInstant(floor)} below which an earlier refresh " +
+          s"dropped rows of its input $input, so this refresh could select rows that are gone. Correct the driver " +
+          "clock, or DROP and CREATE the view again. No source cursor or target rows were advanced."
+      )
+
+  /** Refuses a refresh of `view` evaluating at `clock` unless the rows of `input` kept above `floor` cover it. */
+  def requireCovers(view: String, input: String, floor: Long, clock: Long): Unit =
+    if (clock < floor + SettleMicros) throw new Regression(view, input, clock, floor)
 }
 
 private[spark] object RetainedProjection extends PredicateHelper {

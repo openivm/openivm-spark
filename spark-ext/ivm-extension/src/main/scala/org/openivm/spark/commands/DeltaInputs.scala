@@ -817,15 +817,7 @@ private[commands] object DeltaInputs extends Logging {
       val columns    = projection.columns
       val restarted  = copy(baseline = reset.getOrElse(baseline), legacy = if (reset.isEmpty) legacy else None)
       val clock      = micros + RetainedFloor.MarginMicros
-      pruned.filter(floor => window.nonEmpty && clock < floor + RetainedFloor.SettleMicros).foreach { floor =>
-        throw new IllegalStateException(
-          s"The refresh clock ${DateTimeUtils.microsToInstant(clock)} of materialized view '$view' is too far " +
-            s"behind the floor ${DateTimeUtils.microsToInstant(floor)} from which an earlier refresh kept the rows " +
-            s"its input $name's skipped commits changed, so this refresh could select rows that are gone. " +
-            "Correct the driver clock, or DROP and CREATE the view again. No source cursor or target rows were " +
-            "advanced."
-        )
-      }
+      pruned.filter(_ => window.nonEmpty).foreach(RetainedFloor.requireCovers(view, name, _, clock))
       if (prior.isEmpty && files.isEmpty) return restarted.copy(compensation = None)
       val bound = window.map(EvaluationClock.bind(_, spark.sessionState.conf.sessionLocalTimeZone, micros))
       def kept(rows: DataFrame): DataFrame      = bound.fold(rows)(SkippedCompensation.where(rows, _))
