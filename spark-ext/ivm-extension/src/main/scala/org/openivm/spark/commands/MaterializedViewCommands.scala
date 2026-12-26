@@ -8034,6 +8034,7 @@ case class RefreshMaterializedViewCommand(
       meta: MvMetadata,
       binding: String,
       cursors: Map[String, Long],
+      profile: RefreshProfile,
       interceptReplay: Option[InterceptRefreshInput.Replay] = None
   ): MvMetadata = {
     val propagation = ChangePropagationFactory.forSession(spark)
@@ -8059,7 +8060,15 @@ case class RefreshMaterializedViewCommand(
       )
       meta
     }
-    val base = RefreshCommitEvidence.provenBase(spark, meta, binding, cursors, head) match {
+    // When the commits are refreshes' own, this compares the file lists of the recorded version and the head, which
+    // grows with the files of the view's table.
+    val proven = profile.timeObservedStepWith(
+      "unacknowledged_refresh_recovery",
+      s"recorded_version=${meta.lastVersion};live_version=${head.version}"
+    )(RefreshCommitEvidence.provenBase(spark, meta, binding, cursors, head))(base =>
+      if (base.isDefined) "outcome=proven" else "outcome=unproven"
+    )
+    val base = proven match {
       case Some(snapshot) => snapshot
       case None           => return decline("unacknowledged_refresh_unproven")
     }
@@ -8626,6 +8635,7 @@ case class RefreshMaterializedViewCommand(
           from,
           commitBinding,
           acknowledgedCursors,
+          profile,
           interceptCut.filter(_ => interceptReplay).map(InterceptRefreshInput.Replay(_, collected))
         )
       val recoveredMeta =
@@ -9911,7 +9921,10 @@ case class RefreshMaterializedViewCommand(
       // refuses that recompute (#413).
       var unreadableCut = Map.empty[String, String]
       def proveTextCut(batches: Seq[CdfChangeBatch]): Unit =
-        try directTextCut.verifyBatches(spark, scopeQuery, viewNameStr, batches, textTargetVersion)
+        try
+          profile.timeObservedStepWith("stored_rows_proof", "") {
+            directTextCut.verifyBatches(spark, scopeQuery, viewNameStr, batches, textTargetVersion)
+          }(identity)
         catch {
           case changed: ExactTextCdf.StoredRowsChanged =>
             decisionReason = Some(ExactTextCdf.StoredRowsChanged.Reason)
@@ -10462,8 +10475,16 @@ case class RefreshMaterializedViewCommand(
           )
         }
         .orElse(agedFeeds.get(batch).map(_.rows(byteExact = false)))
+      // This driver keeps the proof, and the view records it for the first refresh of a later one (#481).
       def rememberText(version: Long): Unit =
-        textCut.foreach(_.remember(version))
+        textCut.foreach { cut =>
+          cut.remember(version)
+          try cut.evidence(spark, version).foreach(ExactTextCdf.rememberProven(spark, name, _))
+          catch {
+            case NonFatal(e) =>
+              logWarning(s"[openivm-mv] refresh view='${sqlIdent(name)}' stored_rows_record_failed: $e")
+          }
+        }
       val sourcesOnlyConsume =
         !initializingPolicy && !forcedFull && stateLag.isEmpty && layoutBatches.isEmpty && wrapperResets.isEmpty &&
           meta.refreshType != RefreshTypeCode.FullRefresh &&
