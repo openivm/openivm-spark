@@ -95,6 +95,46 @@ class DeltaInputPlanSpec extends IvmParitySpecBase("delta-scope") with CdfMode {
     }
   }
 
+  it("approves and refreshes a view without input options in a non-current catalog under the target it claims") {
+    Seq("rocksdb", "delta").foreach { backend =>
+      val saved = spark.conf.getOption(FeatureGate.CatalogBackendKey)
+      spark.conf.set(FeatureGate.CatalogBackendKey, backend)
+      try {
+        val table  = s"dip_plain_$backend"
+        val target = s"`dip_catalog`.`default`.`$table`"
+        val owner  = s"`default`.`$table`"
+        val raw    = s"dip_plain_${backend}_src"
+        sql(s"CREATE TABLE $raw (region STRING, id INT) USING DELTA")
+        sql(s"INSERT INTO $raw VALUES ('east', 1)")
+        val create = s"CREATE MATERIALIZED VIEW IF NOT EXISTS $target TBLPROPERTIES " +
+          s"('${MaterializedViewLifecycle.QueryHashKey}'='$hash') REFRESH POLICY INCREMENTAL STRICT AS " +
+          s"SELECT region, id FROM $raw"
+        val refresh = s"REFRESH MATERIALIZED VIEW $target EXPECT QUERY HASH '$hash' IF EXISTS"
+        inspect(create).get("target").asText() shouldBe target
+        authorized(create)(spark.sql(create).collect())
+        MvCatalog
+          .lookupReadOnly(spark, spark.sessionState.sqlParser.parseTableIdentifier(owner))
+          .get
+          .properties
+          .contains(DeltaSourcePolicy.Property) shouldBe false
+        // Each run restates CREATE before its refresh.
+        authorized(create)(spark.sql(create).collect())
+        sql(s"INSERT INTO $raw VALUES ('west', 2)")
+        val plan   = inspect(refresh)
+        val ticket = bind(refresh, plan)
+        val receipt =
+          try spark.sql(refresh).head()
+          finally DeltaInputPlan.release(spark, ticket)
+        receipt.getString(5) shouldBe "incremental_executed"
+        plan.get("target").asText() shouldBe target
+        plan.get("owner").asText() shouldBe s"default.$table"
+        assertMvCorrect(owner, s"SELECT region, id FROM $raw")
+        spark.catalog.currentCatalog() shouldBe "spark_catalog"
+      } finally
+        saved.fold(spark.conf.unset(FeatureGate.CatalogBackendKey))(spark.conf.set(FeatureGate.CatalogBackendKey, _))
+    }
+  }
+
   it("rejects a time-travel scan hidden by nested stored views before approving or publishing a subscription") {
     val src    = "dip_frozen_src"
     val inner  = "dip_frozen_inner"
@@ -161,7 +201,7 @@ class DeltaInputPlanSpec extends IvmParitySpecBase("delta-scope") with CdfMode {
     assertMvCorrect(target, "SELECT * FROM VALUES (1),(2),(8),(9) AS t(id)")
   }
 
-  it("checks decorated SQL and session at execution, pruning through a star view without freezing a rolling filter") {
+  it("checks decorated SQL and session at execution, pruning through a star view to a rolling filter's floor") {
     val src  = "dip_raw"
     val view = "dip_visible"
     val mv   = "dip_projection"
@@ -215,7 +255,9 @@ class DeltaInputPlanSpec extends IvmParitySpecBase("delta-scope") with CdfMode {
     val leaf      = reference.queryExecution.analyzed.collect { case r: LogicalRDD => r }.head
     val stored    = StreamingDatasetAccess.ofRows(spark, leaf)
     stored.columns.toSet shouldBe Set("id", "region", "observed")
-    val expected = spark.sql(s"SELECT id,region,observed FROM $src WHERE region='east'")
+    // The rolling filter is frozen only as the input's floor, which EXPLAIN reports, never in its static filter.
+    val floor    = approved.get("sources").get(0).get("retained_floor").get("bound").asText()
+    val expected = spark.sql(s"SELECT id,region,observed FROM $src WHERE region='east' AND $floor")
     stored.exceptAll(expected).count() shouldBe 0L
     expected.exceptAll(stored).count() shouldBe 0L
   }
@@ -299,7 +341,7 @@ class DeltaInputPlanSpec extends IvmParitySpecBase("delta-scope") with CdfMode {
     }
   }
 
-  it("refuses a stale subscription approval before restoring a replacement's unpublished refresh") {
+  it("refuses a stale subscription approval before recovering a replacement's unpublished refresh") {
     val src     = "dip_replaced_source"
     val view    = "dip_replaced_view"
     val refresh = s"REFRESH MATERIALIZED VIEW $view"
@@ -310,26 +352,32 @@ class DeltaInputPlanSpec extends IvmParitySpecBase("delta-scope") with CdfMode {
     val proposal = inspect(refresh)
     sql(s"DROP MATERIALIZED VIEW $view")
 
-    val body = s"SELECT id, SUM(v) AS total FROM $src GROUP BY id"
-    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $body")
+    val body        = s"SELECT id, SUM(v) AS total FROM $src GROUP BY id"
+    val replacement = s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $body"
+    authorized(replacement)(spark.sql(replacement).collect())
     val name   = spark.sessionState.sqlParser.parseTableIdentifier(view)
     def meta   = MvCatalog.lookupReadOnly(spark, name).get
     val before = meta
     sql(s"INSERT INTO $src VALUES (1, 5)")
-    refreshMv(view)
+    authorized(refresh)(spark.sql(refresh).collect())
     val written = mvDataVersion(view)
     written should be > before.lastVersion
     // Restore the catalog cut preceding the replacement's target commit, not the Delta rows.
     MvCatalog.upsert(spark, before)
     CdfWatermarkCatalog.removeForView(spark, MvCommandHelper.metaName(before.name))
     val ticket = bind(refresh, proposal)
-    try intercept[IllegalStateException](spark.sql(refresh).collect()).getMessage should include("disappeared")
+    try
+      intercept[IllegalArgumentException](spark.sql(refresh).collect()).getMessage should include(
+        "target changed since approval"
+      )
     finally DeltaInputPlan.release(spark, ticket)
     mvDataVersion(view) shouldBe written
     meta shouldBe before
     assertMvCorrect(view, body)
-    refreshMv(view)
-    mvDataVersion(view) should be > written
+    // That refresh marked its final commit, so the next one publishes it instead of restoring (#389).
+    authorized(refresh)(spark.sql(refresh).collect())
+    mvDataVersion(view) shouldBe written
+    meta.lastVersion shouldBe written
     assertMvCorrect(view, body)
   }
 

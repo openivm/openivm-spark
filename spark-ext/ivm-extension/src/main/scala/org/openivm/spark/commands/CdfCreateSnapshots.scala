@@ -2,6 +2,8 @@ package org.openivm.spark.commands
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
   Attribute,
@@ -14,6 +16,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan, 
 import org.apache.spark.sql.delta.{DeltaLog, DeltaTable, Snapshot}
 import org.apache.spark.sql.delta.files.{TahoeFileIndex, TahoeLogFileIndex}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.functions.lit
 import org.apache.spark.sql.types.{DataType, StructType}
 import org.openivm.spark.common.{
@@ -25,7 +28,8 @@ import org.openivm.spark.common.{
   FeatureGate,
   MvMetadata,
   MvProjectionSource,
-  PublicOutputNames
+  PublicOutputNames,
+  StatementSnapshots
 }
 import org.openivm.spark.compiler.SparkTimeTravelSql
 
@@ -37,6 +41,29 @@ private[spark] object CdfCreateSnapshots {
 
   private def path(value: String): String =
     new org.apache.hadoop.fs.Path(value).toUri.normalize().toString.stripSuffix("/")
+
+  /** Whether a relation in `plan`, or in a subquery of it, names `source` or reads its Delta table. A definition can
+    * name a table only in a common table expression it never uses, which leaves no relation for it in the plan.
+    */
+  private[commands] def reads(plan: LogicalPlan, source: Source): Boolean = {
+    def named(identifier: TableIdentifier): Boolean =
+      identifier.database.fold(identifier.table)(db => s"$db.${identifier.table}").equalsIgnoreCase(source.name)
+    plan
+      .collectWithSubqueries {
+        case relation: LogicalRelation =>
+          relation.catalogTable.exists(table => named(table.identifier)) || (relation.relation match {
+            case files: HadoopFsRelation =>
+              files.location.rootPaths.exists(root => path(root.toString) == path(source.dataPath))
+            case _ => false
+          })
+        case relation: HiveTableRelation => named(relation.tableMeta.identifier)
+        case relation: DataSourceV2Relation =>
+          relation.identifier.exists(id => (id.namespace :+ id.name).mkString(".").equalsIgnoreCase(source.name)) ||
+          relation.table.name.equalsIgnoreCase(source.name)
+        case view: View => named(view.desc.identifier)
+      }
+      .contains(true)
+  }
 
   final case class Source(
       name: String,
@@ -52,7 +79,9 @@ private[spark] object CdfCreateSnapshots {
       locked: Map[String, CdfChangePropagation.ResolvedSource],
       val emptySources: Set[String] = Set.empty,
       retained: Map[String, () => DataFrame] = Map.empty,
-      previous: Option[Captured] = None
+      previous: Option[Captured] = None,
+      // Sources read at a recorded data path, such as a VERSION AS OF pin's verified one, rather than by name.
+      paths: Map[String, String] = Map.empty
   ) {
     def versions: Map[String, Long] = sources.filter(_.tracked).map(s => s.name -> s.version).toMap
 
@@ -65,7 +94,7 @@ private[spark] object CdfCreateSnapshots {
         prior: Option[Captured] = None
     ): Captured =
       // A skipped delete can empty the Delta table while its retained rows still drive a future clock tick.
-      new Captured(sources, locked, emptySources -- rows.keySet, rows, prior)
+      new Captured(sources, locked, emptySources -- rows.keySet, rows, prior, paths)
 
     private[commands] def hasLogicalInputs: Boolean = previous.nonEmpty
 
@@ -76,7 +105,7 @@ private[spark] object CdfCreateSnapshots {
       previous.getOrElse(atVersions(batches.map(b => b.baseTable -> b.startVersionExclusive).toMap))
 
     def atVersions(versions: Map[String, Long]): Captured =
-      new Captured(sources.map(s => s.copy(version = versions.getOrElse(s.name, s.version))), locked)
+      new Captured(sources.map(s => s.copy(version = versions.getOrElse(s.name, s.version))), locked, paths = paths)
 
     /** This cut with the table IDs a view last recorded for its sources, by name. A whole-table replacement since then
       * gave a source another; the source's history proves the replacement.
@@ -87,7 +116,8 @@ private[spark] object CdfCreateSnapshots {
         locked,
         emptySources,
         retained,
-        previous
+        previous,
+        paths
       )
 
     // A clocked lookup may need the old side as well as its signed feed. Bind only
@@ -98,7 +128,7 @@ private[spark] object CdfCreateSnapshots {
         case source if source.tracked && aged(source.name) && !retained.contains(source.name) =>
           source.name -> (() => {
             val log      = verifiedLog(spark, source)
-            val snapshot = log.getSnapshotAt(source.version)
+            val snapshot = StatementSnapshots.at(log, source.version)
             require(
               snapshot.version == source.version && snapshot.metadata.id == source.tableId,
               s"Invalid CDF before image for ${source.name} at ${source.version}"
@@ -109,7 +139,7 @@ private[spark] object CdfCreateSnapshots {
             rows
           })
       }.toMap
-      new Captured(sources, locked, emptySources, retained ++ bound, previous)
+      new Captured(sources, locked, emptySources, retained ++ bound, previous, paths)
     }
 
     def properties: Map[String, String] = {
@@ -132,14 +162,15 @@ private[spark] object CdfCreateSnapshots {
 
     def verify(spark: SparkSession): Unit = sources.foreach(verifiedLog(spark, _))
 
-    /** The log `source`'s name resolves to, provided it is still the captured data path and table ID. A byte
-      * copy of the table elsewhere shares the table ID, so the ID alone does not identify it.
+    /** The log `source`'s name resolves to, or the log at the path the cut reads it at, provided it is still the
+      * captured data path and table ID. A byte copy of the table elsewhere shares the table ID, so the ID alone does
+      * not identify it.
       */
     private[commands] def verifiedLog(spark: SparkSession, source: Source): DeltaLog = {
-      val log = DeltaTableVersion.deltaLogOption(spark, source.name).getOrElse {
+      val log = DeltaTableVersion.deltaLogOption(spark, paths.getOrElse(source.name, source.name)).getOrElse {
         throw new IllegalStateException(s"CREATE source '${source.name}' no longer resolves to a Delta table")
       }
-      val snapshot = log.update()
+      val snapshot = StatementSnapshots.latest(log)
       if (
         path(log.dataPath.toString) != path(source.dataPath) ||
         snapshot.metadata.id != source.tableId || snapshot.version < source.version
@@ -284,7 +315,13 @@ private[spark] object CdfCreateSnapshots {
           }
       }
       val bound = bind(plan)
-      require(sources.forall(s => used.contains(s.name)), "CREATE initial plan did not bind every source snapshot")
+      // A source the plan never reads has nothing to bind. One it reads through a relation the binding does not know
+      // would read the live table instead of its snapshot.
+      val unbound = sources.filter(s => !used.contains(s.name) && reads(plan, s))
+      require(
+        unbound.isEmpty,
+        s"CREATE initial plan did not bind every source snapshot: ${unbound.map(_.name).mkString(", ")}"
+      )
       bound
     }
   }
@@ -301,6 +338,10 @@ private[spark] object CdfCreateSnapshots {
   // A reader that applies the change rows of every commit in the range can
   // also accept, with `keepContract`, a commit such as a RESTORE whose
   // metadata and protocol keep how those rows are read (#317).
+  // A reader of the input only at `end`, with `startUnread`, takes the
+  // metadata and protocol of `start` from the last version before the first
+  // commit that changes them, or from `end` when none does, so the log need
+  // not rebuild `start` (#437).
   def verifyChanges(
       log: org.apache.spark.sql.delta.DeltaLog,
       id: String,
@@ -309,13 +350,27 @@ private[spark] object CdfCreateSnapshots {
       allowMaintenance: Boolean = false,
       layout: Option[ProjectedLayout] = None,
       read: Option[Set[String]] = None,
-      keepContract: Boolean = false
+      keepContract: Boolean = false,
+      startUnread: Boolean = false
   ): Long = {
     import org.apache.spark.sql.delta.actions.{Action, Metadata, Protocol}
     def verify(condition: Boolean, reason: => String): Unit =
       if (!condition) throw new UnverifiedHistory(reason)
-    val base = log.getSnapshotAt(start)
-    verify(base.version == start && base.metadata.id == id && start <= end, s"Invalid Delta baseline at version $start")
+    def commitRange = log.getChanges(start + 1L, failOnDataLoss = true).takeWhile(_._1 <= end)
+    val listed      = if (startUnread && end > start) Some(commitRange.toVector) else None
+    val baseline = listed.fold(start) { commits =>
+      commits
+        .collectFirst {
+          case (version, actions) if actions.exists(a => a.isInstanceOf[Metadata] || a.isInstanceOf[Protocol]) =>
+            version - 1L
+        }
+        .getOrElse(end)
+    }
+    val base = StatementSnapshots.at(log, baseline)
+    verify(
+      base.version == baseline && base.metadata.id == id && start <= end,
+      s"Invalid Delta baseline at version $start"
+    )
     // Only the latest switch is recorded. Earlier layout overwrites in the
     // registered public diff must preserve every binding and all non-schema metadata.
     def projectedChange(v: Long, next: Metadata, actions: Seq[Action]): Boolean = layout.exists { change =>
@@ -333,7 +388,7 @@ private[spark] object CdfCreateSnapshots {
     var previous   = base.metadata
     var protocol   = base.protocol
     if (end > start) {
-      val commits = log.getChanges(start + 1L, failOnDataLoss = true).takeWhile(_._1 <= end)
+      val commits = listed.fold(commitRange)(_.iterator)
       for (v <- start + 1L to end) {
         verify(commits.hasNext, s"Missing Delta version $v")
         val (observed, actions) = commits.next()
@@ -360,12 +415,22 @@ private[spark] object CdfCreateSnapshots {
   }
 
   private[commands] def readSnapshot(spark: SparkSession, source: Source): DataFrame = {
-    val reader = spark.read
-      .format("delta")
-      .option("ignoreMissingFiles", "false")
-      .option("ignoreCorruptFiles", "false")
-      .option("versionAsOf", source.version)
-      .load(source.dataPath)
+    // At the version the statement already holds, read that snapshot as Delta's version read would, without resolving
+    // the version again: that lists the log twice, once from its first commit.
+    val reader =
+      Try(StatementSnapshots.latest(DeltaLog.forTable(spark, new org.apache.hadoop.fs.Path(source.dataPath)))).toOption
+        .filter(snapshot => snapshot.version == source.version && snapshot.metadata.id == source.tableId)
+        .fold(
+          spark.read
+            .format("delta")
+            .option("ignoreMissingFiles", "false")
+            .option("ignoreCorruptFiles", "false")
+            .option("versionAsOf", source.version)
+            .load(source.dataPath)
+        ) { snapshot =>
+          val relation = snapshot.deltaLog.createRelation(Nil, Some(snapshot), None, true)
+          org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, LogicalRelation(relation))
+        }
     verifyRead(reader, source.name, source.dataPath, source.tableId, source.version)
     reader
   }
@@ -456,29 +521,39 @@ private[spark] object CdfCreateSnapshots {
       )
     }
 
-  def verifyRecovered(spark: SparkSession, properties: Map[String, String], sourceNames: Seq[String]): Unit =
+  /** Fails with [[CreateLoadInputs.Reason]] unless each source of the recovered CREATE vector in `properties` still
+    * resolves to the Delta table and version it recorded; `remedy` tells the caller's user how to proceed.
+    */
+  def verifyRecovered(
+      spark: SparkSession,
+      properties: Map[String, String],
+      sourceNames: Seq[String],
+      remedy: String = ""
+  ): Unit =
     properties.get(Property).foreach { encoded =>
+      def stale(detail: String): Nothing =
+        throw new IllegalStateException(
+          s"$detail (reason=${CreateLoadInputs.Reason})" + (if (remedy.isEmpty) "" else s". $remedy")
+        )
       val names = decode(encoded).map { case Recorded(name, dataPath, tableId, version, tracked) =>
         val log = DeltaTableVersion.deltaLogOption(spark, name).getOrElse {
-          throw new IllegalStateException(s"Recovered CREATE source '$name' no longer resolves to a Delta table")
+          stale(s"Recovered CREATE source '$name' no longer resolves to a Delta table")
         }
-        val snapshot = log.update()
-        require(
-          path(log.dataPath.toString) == path(dataPath) &&
+        val snapshot = StatementSnapshots.latest(log)
+        if (
+          !(path(log.dataPath.toString) == path(dataPath) &&
             snapshot.metadata.id == tableId && version >= 0L && snapshot.version >= version &&
             (!tracked || properties
               .get(s"${MvMetadata.WatermarkKeyPrefix}$name")
-              .contains(ChangeWatermark.DeltaVersion(version).encode)),
-          s"Recovered CREATE source '$name' does not match its saved physical snapshot"
-        )
+              .contains(ChangeWatermark.DeltaVersion(version).encode)))
+        ) stale(s"Recovered CREATE source '$name' does not match its saved physical snapshot")
         name -> tracked
       }
-      require(
-        names.map(_._1).distinct.size == names.size && names.collect { case (name, true) =>
+      if (
+        names.map(_._1).distinct.size != names.size || names.collect { case (name, true) =>
           name
-        }.toSet == sourceNames.toSet,
-        "CREATE source vector changed"
-      )
+        }.toSet != sourceNames.toSet
+      ) stale("CREATE source vector changed")
     }
 
   def capture(
@@ -488,7 +563,8 @@ private[spark] object CdfCreateSnapshots {
       pins: Seq[SparkTimeTravelSql.ResolvedSnapshotPin],
       analyzedInitial: LogicalPlan,
       locked: Map[String, CdfChangePropagation.ResolvedSource] = Map.empty,
-      collected: Map[String, Snapshot] = Map.empty
+      collected: Map[String, Snapshot] = Map.empty,
+      paths: Map[String, String] = Map.empty
   ): Captured = {
     def scans(plan: LogicalPlan): Seq[(LogicalRelation, TahoeFileIndex)] = {
       val local = plan match {
@@ -521,10 +597,11 @@ private[spark] object CdfCreateSnapshots {
       // A refresh may already hold the upstream MV lock and the exact
       // physical log. Check its current version before binding the read.
       val held = locked.get(name)
-      val log = held.map(_.log).orElse(DeltaTableVersion.deltaLogOption(spark, name)).getOrElse {
+      // A source read at a recorded path keeps that table even if its name now resolves to another one.
+      val log = held.map(_.log).orElse(DeltaTableVersion.deltaLogOption(spark, paths.getOrElse(name, name))).getOrElse {
         throw new IllegalStateException(s"CREATE source '$name' has no readable Delta log")
       }
-      val head = log.update()
+      val head = StatementSnapshots.latest(log)
       require(head.version >= 0L, s"CREATE source '$name' has no committed Delta snapshot")
       require(held.forall(_.version == head.version), s"Locked source '$name' advanced during capture")
       // A commit after change collection belongs to the next refresh. Bind the read to the
@@ -569,7 +646,7 @@ private[spark] object CdfCreateSnapshots {
       .toSeq
       .map { case (_, entries) =>
         val (logical, index) = entries.head
-        val snapshot         = index.deltaLog.update()
+        val snapshot         = StatementSnapshots.latest(index.deltaLog)
         val versions = entries.map { case (_, scan) =>
           require(scan.metadata.id == snapshot.metadata.id, "CREATE untracked source changed physical Delta identity")
           scan match {
@@ -581,7 +658,7 @@ private[spark] object CdfCreateSnapshots {
         val dataPath = index.deltaLog.dataPath.toString
         Source(dataPath, dataPath, snapshot.metadata.id, versions.head, logical.schema, tracked = false)
       }
-    new Captured(trackedSources ++ untracked, locked, empty.result())
+    new Captured(trackedSources ++ untracked, locked, empty.result(), paths = paths)
   }
 
   /** The recorded data path and table ID of each tracked source, by lower-case name. */
@@ -627,7 +704,7 @@ private[spark] object CdfCreateSnapshots {
               .map(_.log)
               .orElse(logs.get(source))
               .orElse(DeltaTableVersion.deltaLogOption(spark, source))
-              .map(_.update())
+              .map(StatementSnapshots.latest)
           )
           .flatMap { snapshot =>
             val replaced =
@@ -763,7 +840,7 @@ private[spark] object CdfCreateSnapshots {
       val log = logs.get(name).orElse(DeltaTableVersion.deltaLogOption(spark, name)).getOrElse {
         throw new IllegalStateException(s"CDF input '$name' is no longer a Delta table")
       }
-      val head = log.update()
+      val head = StatementSnapshots.latest(log)
       require(
         path(log.dataPath.toString) == path(end.deltaLog.dataPath.toString) &&
           head.metadata.id == end.metadata.id && head.version >= end.version,

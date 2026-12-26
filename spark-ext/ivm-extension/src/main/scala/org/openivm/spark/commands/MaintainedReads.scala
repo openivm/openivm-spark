@@ -1,0 +1,728 @@
+package org.openivm.spark.commands
+
+import com.fasterxml.jackson.databind.node.ArrayNode
+import org.apache.hadoop.fs.{FileSystem, Path}
+import org.apache.spark.internal.Logging
+import org.apache.spark.sql.{Column, DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.expressions.{Left => _, Right => _, _}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{
+  AggregateExpression,
+  AggregateFunction,
+  Complete,
+  Count,
+  Max,
+  Min,
+  Sum
+}
+import org.apache.spark.sql.catalyst.plans.logical.{
+  Aggregate,
+  Filter,
+  LogicalPlan,
+  Project,
+  SubqueryAlias,
+  View,
+  Window
+}
+import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.actions.{AddFile, CommitInfo, RemoveFile}
+import org.apache.spark.sql.functions.{coalesce, col, greatest, least, lit, max, when}
+import org.apache.spark.sql.openivm.StreamingDatasetAccess
+import org.apache.spark.sql.types.{ByteType, IntegerType, LongType, ShortType}
+import org.apache.spark.storage.StorageLevel
+import org.openivm.spark.common.{
+  CdfChangeAvailability,
+  DeltaSourceChanges,
+  LakehouseRoots,
+  MvMetadata,
+  MvProjectionSource,
+  SourceColumns,
+  StatementSnapshots
+}
+
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.UUID
+import scala.collection.mutable
+import scala.util.Try
+import scala.util.control.NonFatal
+
+/** Keeps an input that a CLOCK_WINDOW_RECOMPUTE view reads whole only to aggregate it as state next to the view.
+  *
+  * A summary is a clock-free aggregate of MIN, MAX, COUNT and integral SUM, grouped or global, over projections and
+  * filters of one read of a lookup, a probe or a windowed view. Its state at an input version holds that aggregate over
+  * the rows the view reads from the input at that version, so it is a pure function of the version, the definition and
+  * the view's target table. A refresh takes the state at the version it pins: the generation written for that version,
+  * or the newest earlier one with the input's accepted changes since then applied, or a rebuild from the pinned read when
+  * there is no such generation, a commit replaces the table, or a delete removes an extremum no inserted row restores.
+  * The recompute then reads the state instead of the input. [[SlicedReads]] keeps an aggregate's groups one slice at a
+  * time, and [[RankedReads]] keeps the first rows of a read the view only ranks to keep each partition's first row.
+  */
+private[commands] object MaintainedReads extends Logging {
+
+  /** How a view replays an input's changes: its change-feed mode, whether it skips change commits, the columns it
+    * reads, and whether OpenIVM maintains the input. Only a replay asks the last, so only a replay looks it up.
+    */
+  final class Policy(val mode: String, val skip: Boolean, val read: Option[Set[String]], isManaged: () => Boolean) {
+    lazy val managed: Boolean = isManaged()
+  }
+
+  /** A summarized read of `input`: `node` is the aggregate whose output the state replaces, or the window of a `ranked`
+    * read, and `leaf` the read of the input below it. A sliced summary also reads the other inputs of its `slice`.
+    */
+  final case class Summary(
+      input: String,
+      node: LogicalPlan,
+      leaf: LogicalPlan,
+      keys: Seq[String],
+      slice: Option[SlicedReads.Slice] = None,
+      ranked: Option[RankedReads.Ranked] = None
+  ) {
+    private val output = node.output.map(_.exprId)
+
+    def matches(plan: LogicalPlan): Boolean = (plan, node) match {
+      case (a: Aggregate, _: Aggregate) => a.output.map(_.exprId) == output
+      case (w: Window, _: Window)       => w.output.map(_.exprId) == output
+      case _                            => false
+    }
+
+    def shape: String = if (ranked.isDefined) "ranked" else if (slice.isDefined) "sliced" else "aggregate"
+
+    def inputs: Seq[String] = slice.fold(Seq(input))(_.reads.map(_.input).distinct)
+
+    def leaves: Seq[LogicalPlan] = slice.fold(Seq(leaf))(_.reads.map(_.leaf))
+  }
+
+  /** What a view keeps as state: its summaries, the reads they cover, and the inputs whose every whole read they cover.
+    */
+  final case class Detection(summaries: Seq[Summary], covered: java.util.Set[LogicalPlan], inputs: Set[String])
+
+  object Detection {
+    val Empty: Detection = Detection(Nil, identities(Nil), Set.empty)
+  }
+
+  /** Where an output of a summarized aggregate comes from in its state: a grouping key or an aggregate value. */
+  private sealed trait Slot
+  private final case class Key(index: Int)   extends Slot
+  private final case class Value(index: Int) extends Slot
+
+  /** The refresh profile step, and the refresh evidence entry, that records how a refresh brought one summary's state
+    * to the version it pinned: `reused`, `updated` from the generation of an earlier version, `rebuilt` from the input
+    * for a typed `reason`, or `unavailable` when the refresh read the input whole instead.
+    */
+  val Step = "maintained_read"
+
+  private[commands] final case class Outcome(
+      input: String,
+      outcome: String,
+      reason: Option[String],
+      version: Long,
+      from: Option[Long],
+      details: Seq[(String, Long)] = Nil,
+      shape: Option[String] = None
+  ) {
+    def json: String = {
+      val node = mapper.createObjectNode().put("input", input).put("outcome", outcome).put("version", version)
+      reason.fold(node.putNull("reason"))(node.put("reason", _))
+      from.fold(node.putNull("from_version"))(node.put("from_version", _))
+      shape.foreach(node.put("shape", _))
+      details.foreach { case (key, value) => node.put(key, value) }
+      mapper.writeValueAsString(node)
+    }
+  }
+
+  private val mapper     = new com.fasterxml.jackson.databind.ObjectMapper()
+  private val ChangeType = "_change_type"
+  private val Rows       = "_ivm_rows"
+
+  private[commands] def clocked(e: Expression): Boolean =
+    e.exists(MvDeterminism.isTimeDependent) || e.exists {
+      case _: CurrentTimestamp | _: Now | _: CurrentDate | _: LocalTimestamp => true
+      case _                                                                 => false
+    }
+
+  private[commands] def plain(e: Expression): Boolean =
+    e.deterministic && !SubqueryExpression.hasSubquery(e) && !clocked(e)
+
+  private def supported(ae: AggregateExpression): Boolean =
+    ae.mode == Complete && !ae.isDistinct && ae.filter.isEmpty && (ae.aggregateFunction match {
+      case m: Max   => plain(m.child)
+      case m: Min   => plain(m.child)
+      case c: Count => c.children.size == 1 && plain(c.children.head)
+      case s: Sum =>
+        plain(s.child) && s.dataType == LongType && (s.child.dataType match {
+          case ByteType | ShortType | IntegerType | LongType => true
+          case _                                             => false
+        })
+      case _ => false
+    })
+
+  private def argument(f: AggregateFunction): Expression = f match {
+    case m: Max   => m.child
+    case m: Min   => m.child
+    case s: Sum   => s.child
+    case c: Count => c.children.head
+    case other    => throw new IllegalArgumentException(s"Unsupported maintained aggregate ${other.prettyName}")
+  }
+
+  /** Where each output of `a` comes from in its state, and its aggregate values, when every output is a grouping key or
+    * a supported aggregate.
+    */
+  private def slots(a: Aggregate): Option[(Seq[Slot], Seq[AggregateExpression])] = {
+    val values = mutable.ArrayBuffer.empty[AggregateExpression]
+    def key(e: Expression): Option[Slot] = a.groupingExpressions.indexWhere(_.semanticEquals(e)) match {
+      case -1 => None
+      case j  => Some(Key(j))
+    }
+    val mapped = a.aggregateExpressions.map {
+      case Alias(ae: AggregateExpression, _) if supported(ae) =>
+        values += ae
+        Some(Value(values.size - 1))
+      case Alias(child, _) => key(child)
+      case other           => key(other)
+    }
+    if (mapped.forall(_.isDefined) && a.groupingExpressions.forall(plain)) Some(mapped.flatten -> values.toSeq)
+    else None
+  }
+
+  /** The whole read that `plan` passes on row by row, through projections and filters of plain expressions. */
+  private def chain(
+      plan: LogicalPlan,
+      sourceOf: LogicalPlan => Option[String],
+      whole: java.util.Set[LogicalPlan]
+  ): Option[(String, LogicalPlan)] =
+    sourceOf(plan) match {
+      case Some(input) => if (whole.contains(plan)) Some(input -> plan) else None
+      case None =>
+        plan match {
+          case p: Project if p.projectList.forall(plain) => chain(p.child, sourceOf, whole)
+          case f: Filter if plain(f.condition)           => chain(f.child, sourceOf, whole)
+          case s: SubqueryAlias                          => chain(s.child, sourceOf, whole)
+          case v: View                                   => chain(v.child, sourceOf, whole)
+          case _                                         => None
+        }
+    }
+
+  private[commands] def identities(plans: Seq[LogicalPlan]): java.util.Set[LogicalPlan] = {
+    val set = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean])
+    plans.foreach(set.add)
+    set
+  }
+
+  private def render(e: Expression): String =
+    Try(e.transform { case a: AttributeReference => a.withQualifier(Nil) }.sql).getOrElse(e.toString)
+
+  /** The summaries in `plan` of the inputs whose every whole read, among `whole`, a summary covers, with the reads among
+    * `whole` and `keyed` that those summaries cover. A summary may also cover a read that keys restrict.
+    */
+  def detect(
+      plan: LogicalPlan,
+      sourceOf: LogicalPlan => Option[String],
+      whole: Seq[(String, LogicalPlan)],
+      keyed: Seq[(String, LogicalPlan)]
+  ): Detection =
+    if (whole.isEmpty && keyed.isEmpty) Detection.Empty
+    else {
+      val candidates = identities((whole ++ keyed).map(_._2))
+      val found      = mutable.ArrayBuffer.empty[Summary]
+      def visit(p: LogicalPlan): Unit = {
+        val summary = p match {
+          case a: Aggregate =>
+            slots(a)
+              .flatMap(_ => chain(a.child, sourceOf, candidates))
+              .map { case (input, leaf) => Summary(input, a, leaf, a.groupingExpressions.map(render)) }
+              .orElse(SlicedReads.detect(a, sourceOf, candidates).map { slice =>
+                val first = slice.reads.find(r => candidates.contains(r.leaf)).get
+                Summary(first.input, a, first.leaf, a.groupingExpressions.map(render), Some(slice))
+              })
+          case f: Filter =>
+            RankedReads
+              .detect(f, sourceOf, candidates)
+              .map(r => Summary(r.input, r.window, r.leaf, r.keys.map(render), ranked = Some(r)))
+          case _ => None
+        }
+        def below(): Unit = {
+          p.children.foreach(visit)
+          p.expressions.foreach(_.foreach {
+            case s: SubqueryExpression => visit(s.plan)
+            case _                     => ()
+          })
+        }
+        summary match {
+          case Some(s) =>
+            found += s
+            // The other sides of a ranked read's joins may hold summaries of their own.
+            if (s.ranked.isDefined) below()
+          case None => below()
+        }
+      }
+      visit(plan)
+      // The candidate reads each summary covers. A sliced summary also reads bounded inputs, which stay bounds.
+      def reads(s: Summary): Seq[(String, LogicalPlan)] =
+        s.slice.fold(Seq(s.input -> s.leaf))(_.reads.collect {
+          case r if candidates.contains(r.leaf) => r.input -> r.leaf
+        })
+      val covered = identities(found.flatMap(reads).map(_._2).toSeq)
+      def whollyCovered(input: String): Boolean = whole.forall { case (read, leaf) =>
+        read != input || covered.contains(leaf)
+      }
+      val kept = found.filter(s => reads(s).forall { case (input, _) => whollyCovered(input) })
+      // Inlining a CTE read twice copies its aggregate, output IDs and all; one state serves every copy.
+      val distinct = mutable.LinkedHashMap.empty[Seq[ExprId], Summary]
+      kept.foreach(s => distinct.getOrElseUpdate(s.node.output.map(_.exprId), s))
+      val keptReads = kept.flatMap(reads).toVector
+      Detection(distinct.values.toVector, identities(keptReads.map(_._2)), keptReads.map(_._1).toSet)
+    }
+
+  def report(summaries: Seq[Summary], array: ArrayNode): Unit =
+    summaries.foreach { s =>
+      val node = array.addObject().put("input", s.input).put("shape", s.shape)
+      val keys = node.putArray("keys")
+      s.keys.foreach(key => keys.add(key))
+      s.ranked.flatMap(_.slice).foreach(slice => node.put("slice", slice.name))
+      s.slice.foreach { slice =>
+        node.put("slice", slice.column.name)
+        val inputs = node.putArray("inputs")
+        s.inputs.foreach(input => inputs.add(input))
+      }
+    }
+
+  private def sha(parts: Seq[String]): String = {
+    val digest = MessageDigest.getInstance("SHA-256")
+    parts.foreach { part =>
+      digest.update(part.getBytes(StandardCharsets.UTF_8))
+      digest.update(0.toByte)
+    }
+    digest.digest().map(b => f"$b%02x").mkString
+  }
+
+  private[commands] def rootOf(spark: SparkSession, location: String): Path =
+    new Path(s"${LakehouseRoots.workRoot(spark).stripSuffix("/")}/_ivm/whole_reads/${sha(Seq(location))}")
+
+  // The generation of one summary is a function of everything this signs. A new target table, after DROP and CREATE or
+  // a replacement, signs another folder, so no view adopts the state of an earlier one.
+  private def signature(
+      spark: SparkSession,
+      meta: MvMetadata,
+      index: Int,
+      summary: Summary,
+      inputs: Seq[(CdfCreateSnapshots.Source, Policy)]
+  ): String = {
+    val conf = spark.sessionState.conf
+    def signed(source: CdfCreateSnapshots.Source, policy: Policy): Seq[String] =
+      Seq(
+        source.dataPath,
+        source.tableId,
+        SourceColumns.withoutComments(SourceColumns.readOnly(source.schema, policy.read)).json,
+        policy.mode,
+        policy.skip.toString
+      )
+    val read = (summary.slice, summary.ranked) match {
+      case (Some(slice), _) =>
+        slice.column.name +: inputs.sortBy(_._1.name).flatMap { case (source, policy) =>
+          source.name +: signed(source, policy)
+        }
+      // The rows a ranked state keeps follow from how the read was classified, which the definition alone does not fix.
+      case (None, Some(ranked)) =>
+        (ranked.keys ++ ranked.terms ++ ranked.filters).map(render) ++ ranked.slice.map(_.name).toSeq ++
+          signed(inputs.head._1, inputs.head._2)
+      case (None, None) => signed(inputs.head._1, inputs.head._2)
+    }
+    sha(
+      Seq(
+        summary.shape match {
+          case "ranked" => "openivm-maintained-read-ranked-v1"
+          case "sliced" => "openivm-maintained-read-sliced-v1"
+          case _        => "openivm-maintained-read-v1"
+        },
+        meta.properties.getOrElse(MvMetadata.TargetDeltaTableIdKey, ""),
+        meta.querySql,
+        index.toString,
+        summary.input
+      ) ++ read ++ Seq(
+        spark.version,
+        conf.ansiEnabled.toString,
+        conf.caseSensitiveAnalysis.toString,
+        conf.sessionLocalTimeZone,
+        spark.conf.get("spark.sql.storeAssignmentPolicy")
+      )
+    )
+  }
+
+  private[commands] final case class Generation(version: Long, path: Path)
+
+  private val GenerationName = """v(\d{20})-[0-9a-f-]{36}""".r
+
+  private[commands] def list(fs: FileSystem, dir: Path): Seq[Generation] =
+    Try(fs.listStatus(dir).toSeq)
+      .getOrElse(Nil)
+      .filter(_.isDirectory)
+      .flatMap { status =>
+        status.getPath.getName match {
+          case GenerationName(version) => Some(Generation(version.toLong, status.getPath))
+          case _                       => None
+        }
+      }
+      .sortBy(g => -g.version)
+
+  // A generation is written once. Data-preserving maintenance such as OPTIMIZE may rewrite its files afterwards.
+  private[commands] def read(spark: SparkSession, generation: Generation): Option[DataFrame] =
+    Try {
+      val log      = DeltaLog.forTable(spark, generation.path)
+      val snapshot = StatementSnapshots.latest(log)
+      require(snapshot.version >= 0L, s"No state at ${generation.path}")
+      val preserved = snapshot.version == 0L || log
+        .getChanges(1L, failOnDataLoss = true)
+        .take(snapshot.version.toInt)
+        .forall(_._2.forall {
+          case add: AddFile       => !add.dataChange
+          case remove: RemoveFile => !remove.dataChange
+          case _: CommitInfo      => true
+          case _                  => false
+        })
+      require(preserved, s"The rows of the state at ${generation.path} changed after it was written")
+      spark.read
+        .format("delta")
+        .option("ignoreMissingFiles", "false")
+        .option("ignoreCorruptFiles", "false")
+        .option("versionAsOf", snapshot.version)
+        .load(generation.path.toString)
+    }.toOption
+
+  private[commands] def delete(spark: SparkSession, fs: FileSystem, path: Path): Unit =
+    try {
+      fs.delete(path, true)
+      DeltaLog.invalidateCache(spark, path)
+    } catch { case NonFatal(e) => logWarning(s"[openivm-mv] Could not remove maintained state at $path: $e") }
+
+  /** Removes the state a view at `location` kept, as DROP MATERIALIZED VIEW does with the view. */
+  def retire(spark: SparkSession, location: String): Unit =
+    try {
+      val root = rootOf(spark, location)
+      val fs   = root.getFileSystem(spark.sessionState.newHadoopConf())
+      if (fs.exists(root)) {
+        fs.listStatus(root)
+          .foreach(folder => list(fs, folder.getPath).foreach(g => DeltaLog.invalidateCache(spark, g.path)))
+        delete(spark, fs, root)
+      }
+    } catch { case NonFatal(e) => logWarning(s"[openivm-mv] Could not remove the maintained state of $location: $e") }
+
+  private[commands] def rowsOf(spark: SparkSession, plan: LogicalPlan): DataFrame =
+    StreamingDatasetAccess.ofRows(spark, plan)
+
+  private[commands] def locate(plan: LogicalPlan, summary: Summary): Option[Aggregate] =
+    plan.collectWithSubqueries { case a: Aggregate if summary.matches(a) => a }.headOption
+
+  /** The aggregate `a` keeps as state over `child`: its keys, each value with the count of its non-null arguments, and
+    * the count of rows.
+    */
+  private def partial(a: Aggregate, values: Seq[AggregateExpression], child: LogicalPlan): LogicalPlan = {
+    val keys = a.groupingExpressions.zipWithIndex.map { case (g, j) => Alias(g, s"k$j")() }
+    val measured = values.zipWithIndex.flatMap { case (ae, i) =>
+      Seq(
+        Alias(ae.aggregateFunction.toAggregateExpression(), s"v$i")(),
+        Alias(Count(argument(ae.aggregateFunction)).toAggregateExpression(), s"c$i")()
+      )
+    }
+    a.copy(
+      aggregateExpressions = keys ++ measured :+ Alias(Count(Literal(1)).toAggregateExpression(), Rows)(),
+      child = child
+    )
+  }
+
+  /** `chain`, which reads `leaf`, reading `rows` in its place, aligned to the leaf's columns by name. */
+  private def over(chain: LogicalPlan, leaf: LogicalPlan, rows: DataFrame): Option[LogicalPlan] = {
+    val plan = rows.queryExecution.analyzed
+    val columns = leaf.output.map { expected =>
+      plan.output.filter(_.name.equalsIgnoreCase(expected.name)) match {
+        case Seq(found) if found.dataType == expected.dataType =>
+          Some(
+            Alias(found, expected.name)(
+              exprId = expected.exprId,
+              qualifier = expected.qualifier,
+              explicitMetadata = Some(expected.metadata)
+            )
+          )
+        case _ => None
+      }
+    }
+    if (columns.exists(_.isEmpty)) None
+    else {
+      val replacement = Project(columns.flatten, plan)
+      val ids         = leaf.output.map(_.exprId)
+      var replaced    = false
+      val result = chain.transformDown {
+        case node if !replaced && node.getClass == leaf.getClass && node.output.map(_.exprId) == ids =>
+          replaced = true
+          replacement
+      }
+      if (replaced) Some(result) else None
+    }
+  }
+
+  /** The state after applying `inserts` and `deletes`, the summarized rows a change added and removed, to `state`,
+    * written by `save`. None when a delete removed an extremum no inserted value restores, or the state disagrees with
+    * the changes.
+    */
+  private def merge(
+      spark: SparkSession,
+      a: Aggregate,
+      values: Seq[AggregateExpression],
+      state: DataFrame,
+      inserts: LogicalPlan,
+      deletes: LogicalPlan,
+      save: DataFrame => DataFrame
+  ): Option[DataFrame] = {
+    val keys    = a.groupingExpressions.indices.map(j => s"k$j")
+    val metrics = Rows +: values.indices.flatMap(i => Seq(s"v$i", s"c$i"))
+    val tagged =
+      Seq(state, rowsOf(spark, partial(a, values, inserts)), rowsOf(spark, partial(a, values, deletes))).zipWithIndex
+        .map { case (rows, tag) => rows.select((keys ++ metrics).map(col) :+ lit(tag).as("_ivm_t"): _*) }
+    val all = tagged.reduce(_.union(_))
+    // Each of the three holds at most one row per group, so its value is the maximum over that tag's rows.
+    val gathered = {
+      val columns =
+        for (tag <- 0 to 2; metric <- metrics) yield max(when(col("_ivm_t") === tag, col(metric))).as(s"${metric}_$tag")
+      all.groupBy(keys.map(col): _*).agg(columns.head, columns.tail: _*)
+    }
+    def z(c: String): Column = coalesce(col(c), lit(0L))
+    val rows                 = z(s"${Rows}_0") + z(s"${Rows}_1") - z(s"${Rows}_2")
+    var invalid              = rows < 0
+    val measured             = mutable.ArrayBuffer.empty[Column]
+    values.zipWithIndex.foreach { case (ae, i) =>
+      val (old, added, removed) = (col(s"v${i}_0"), col(s"v${i}_1"), col(s"v${i}_2"))
+      val count                 = z(s"c${i}_0") + z(s"c${i}_1") - z(s"c${i}_2")
+      val deleted               = z(s"c${i}_2") > 0
+      invalid = invalid || count < 0 || count > rows
+      val value = ae.aggregateFunction match {
+        case _: Count => count
+        case _: Sum =>
+          when(count === 0, lit(null).cast(LongType)).otherwise(z(s"v${i}_0") + z(s"v${i}_1") - z(s"v${i}_2"))
+        case _: Max =>
+          // A delete at or above the old maximum loses it, unless an inserted value reaches it too.
+          invalid = invalid || (deleted && old.isNotNull && removed >= old && (added.isNull || added < old))
+          when(count === 0, lit(null).cast(ae.dataType)).otherwise(greatest(old, added))
+        case _: Min =>
+          invalid = invalid || (deleted && old.isNotNull && removed <= old && (added.isNull || added > old))
+          when(count === 0, lit(null).cast(ae.dataType)).otherwise(least(old, added))
+        case other => throw new IllegalArgumentException(s"Unsupported maintained aggregate ${other.prettyName}")
+      }
+      measured += value.as(s"v$i")
+      measured += count.as(s"c$i")
+    }
+    val merged = gathered.select(
+      keys.map(col) ++ measured :+ rows.as(Rows) :+ coalesce(invalid, lit(true)).as("_ivm_invalid"): _*
+    )
+    // One pass over the state and the changes both checks the merge and writes it.
+    val kept =
+      (if (keys.isEmpty) merged else merged.where(col(Rows) > 0 || col("_ivm_invalid")))
+        .persist(StorageLevel.MEMORY_AND_DISK)
+    try if (kept.where(col("_ivm_invalid")).count() > 0) None else Some(save(kept.drop("_ivm_invalid")))
+    finally kept.unpersist()
+  }
+
+  /** The state of `summary`, aggregate `frozen` over the input relation, at the version the cut pins, written by `save`,
+    * or the reason a rebuild is needed.
+    */
+  private def bridge(
+      input: ClockedCdf.Inputs,
+      summary: Summary,
+      frozen: Aggregate,
+      values: Seq[AggregateExpression],
+      source: CdfCreateSnapshots.Source,
+      policy: Policy,
+      from: Long,
+      state: DataFrame,
+      save: DataFrame => DataFrame
+  ): Either[String, DataFrame] = {
+    val spark = input.spark
+    val changes = DeltaSourceChanges.plan(
+      input.pinned.verifiedLog(spark, source),
+      source.tableId,
+      from,
+      source.version,
+      policy.mode,
+      policy.skip,
+      policy.managed,
+      policy.read
+    )
+    if (changes.overwrites.nonEmpty) Left("input_replaced")
+    else if (changes.accepted.isEmpty) Right(save(state))
+    else {
+      val raw = changes.read(spark)
+      // Both sides of the changes come from one read of them.
+      val projected = MvProjectionSource
+        .project(raw, source.schema, Seq(ChangeType), MvProjectionSource.outputNames(spark, source.name))
+        .persist(StorageLevel.MEMORY_AND_DISK)
+      try {
+        def signed(images: String*): DataFrame => DataFrame = _.where(col(ChangeType).isin(images: _*))
+        val sides = Seq(Seq("insert", "update_postimage"), Seq("delete", "update_preimage")).map { images =>
+          over(frozen.child, summary.leaf, signed(images: _*)(projected))
+        }
+        if (sides.exists(_.isEmpty)) Left("input_columns_changed")
+        else merge(spark, frozen, values, state, sides.head.get, sides(1).get, save).toRight("extremum_deleted")
+      } finally projected.unpersist()
+    }
+  }
+
+  /** The rows of `frozen`, a recompute plan frozen at `micros` whose `summaries` are aggregates of whole reads, over
+    * `input`'s pinned cut, each summary read from its state. A summary whose state cannot be prepared reads its inputs,
+    * as without state.
+    */
+  def rows(input: ClockedCdf.Inputs, frozen: LogicalPlan, summaries: Seq[Summary], micros: Long): DataFrame = {
+    val spark    = input.spark
+    val bound    = input.pinned.bind(spark, frozen, (_, _) => ())
+    val root     = rootOf(spark, input.meta.location)
+    val fs       = root.getFileSystem(spark.sessionState.newHadoopConf())
+    val recorded = mutable.ArrayBuffer.empty[Outcome]
+    // A summary the refresh cannot keep reads its inputs whole, and the evidence says why.
+    def unavailable(summary: Summary, reason: String, version: Long): None.type = {
+      recorded += Outcome(summary.input, "unavailable", Some(reason), version, None)
+      None
+    }
+    // Spark gives each further copy of an inlined CTE new IDs, so each copy is a summary of its own. Copies keep one
+    // state: the first prepares it, and every other copy reads it under its own IDs.
+    val copies = mutable.LinkedHashMap.empty[LogicalPlan, Vector[Summary]]
+    summaries.foreach { summary =>
+      val content = Try(summary.node.canonicalized).getOrElse(summary.node)
+      copies(content) = copies.getOrElse(content, Vector.empty) :+ summary
+    }
+    // Strict, so every summary records its outcome before the outcomes are reported.
+    val signed = copies.values.toVector.zipWithIndex.flatMap { case (group, index) =>
+      val summary = group.head
+      val inputs = summary.inputs.flatMap { name =>
+        for {
+          source <- input.pinned.sources.find(_.name == name)
+          policy <- input.policies.get(name)
+        } yield (source, policy)
+      }
+      if (inputs.size != summary.inputs.size) unavailable(summary, "no_replay_policy", -1L)
+      else Some((group, inputs, signature(spark, input.meta, index, summary, inputs)))
+    }
+    val ready = signed.flatMap { case (group, inputs, folder) =>
+      val summary = group.head
+      val dir     = new Path(root, folder)
+      val version = inputs.find(_._1.name == summary.input).fold(-1L)(_._1.version)
+      // Each state replaces its node, an aggregate or a ranked read's window.
+      def aggregate(f: Aggregate => LogicalPlan): Summary => LogicalPlan => LogicalPlan = _ => {
+        case a: Aggregate => f(a)
+        case other        => other
+      }
+      try {
+        val state = (summary.slice, summary.ranked) match {
+          case (Some(slice), _) =>
+            SlicedReads
+              .prepare(input, bound, summary, slice, inputs, micros, dir, fs, recorded)
+              .map { case (_, f) => aggregate(f) }
+          case (_, Some(ranked)) =>
+            RankedReads
+              .prepare(input, bound, summary, ranked, inputs.head._1, inputs.head._2, dir, fs, recorded)
+              .map(_._2)
+          case _ =>
+            prepare(input, bound, frozen, summary, inputs.head._1, inputs.head._2, dir, fs, recorded)
+              .map { case (_, f) => aggregate(f) }
+        }
+        state match {
+          case Some(splice) => group.map(copy => copy -> splice(copy))
+          case None         => unavailable(summary, "plan_changed", version).toVector
+        }
+      } catch {
+        case NonFatal(e) =>
+          logWarning(s"[openivm-mv] ${input.meta.name} reads ${summary.inputs.mkString(", ")} whole this refresh: $e")
+          unavailable(summary, e.getClass.getSimpleName, version).toVector
+      }
+    }
+    Try(fs.listStatus(root).toSeq).getOrElse(Nil).foreach { folder =>
+      if (folder.isDirectory && !signed.exists(_._3 == folder.getPath.getName)) delete(spark, fs, folder.getPath)
+    }
+    recorded.foreach(outcome => input.profile.appendStep(Step, outcome.json, 0L))
+    val spliced = bound.transformDownWithSubqueries {
+      case node if ready.exists(_._1.matches(node)) => ready.find(_._1.matches(node)).get._2(node)
+    }
+    rowsOf(spark, spliced)
+  }
+
+  /** The state of `summary`, with how to read it in place of its aggregate. */
+  private def prepare(
+      input: ClockedCdf.Inputs,
+      bound: LogicalPlan,
+      frozen: LogicalPlan,
+      summary: Summary,
+      source: CdfCreateSnapshots.Source,
+      policy: Policy,
+      dir: Path,
+      fs: FileSystem,
+      recorded: mutable.ArrayBuffer[Outcome]
+  ): Option[(Summary, Aggregate => LogicalPlan)] = {
+    val spark = input.spark
+    for {
+      pinned            <- locate(bound, summary)
+      unbound           <- locate(frozen, summary)
+      (slotted, values) <- slots(unbound)
+    } yield {
+      val version = source.version
+      val base = list(fs, dir).view
+        .filter(_.version <= version)
+        .flatMap(g => read(spark, g).map(g -> _))
+        .headOption
+      // The generation this refresh reads, which no cleanup may remove.
+      var current = Option.empty[Path]
+      def save(rows: DataFrame): DataFrame = {
+        val path = new Path(dir, f"v$version%020d-${UUID.randomUUID()}")
+        rows.write.format("delta").save(path.toString)
+        current = Some(path)
+        read(spark, Generation(version, path))
+          .getOrElse(throw new IllegalStateException(s"Cannot read the state written at $path"))
+      }
+      def rebuild(reason: String, from: Option[Long]): DataFrame = {
+        recorded += Outcome(summary.input, "rebuilt", Some(reason), version, from)
+        save(rowsOf(spark, partial(pinned, values, pinned.child)))
+      }
+      val state = base match {
+        case Some((g, old)) if g.version == version =>
+          recorded += Outcome(summary.input, "reused", None, version, Some(g.version))
+          current = Some(g.path)
+          old
+        case Some((g, old)) =>
+          val bridged =
+            try bridge(input, summary, unbound, values, source, policy, g.version, old, save)
+            catch {
+              case NonFatal(e) if CdfChangeAvailability.isChangeDataUnavailable(e) => Left("history_unavailable")
+              case NonFatal(e) =>
+                logWarning(s"[openivm-mv] ${input.meta.name} cannot replay ${summary.input} since ${g.version}: $e")
+                Left("replay_failed")
+            }
+          bridged match {
+            case Right(rows) =>
+              recorded += Outcome(summary.input, "updated", None, version, Some(g.version))
+              rows
+            case Left(reason) => rebuild(reason, Some(g.version))
+          }
+        case None => rebuild("no_state", None)
+      }
+      // The two newest generations up to this version stay, so a reader of the previous one never loses it.
+      val kept = list(fs, dir).filter(_.version <= version).take(2).map(_.path).toSet ++ current
+      list(fs, dir).filter(g => g.version <= version && !kept(g.path)).foreach(g => delete(spark, fs, g.path))
+      // Another copy of the aggregate reads the state again, so no two copies share its columns' IDs.
+      def again(): DataFrame =
+        current
+          .flatMap(path => read(spark, Generation(version, path)))
+          .getOrElse(throw new IllegalStateException(s"Cannot read the state of ${summary.input} again"))
+      (summary, (a: Aggregate) => splice(a, slotted, if (summary.matches(a)) state else again()))
+    }
+  }
+
+  private def splice(a: Aggregate, slotted: Seq[Slot], state: DataFrame): LogicalPlan = {
+    val relation = state.queryExecution.analyzed
+    def column(name: String): Attribute =
+      relation.output.find(_.name == name).getOrElse(throw new IllegalStateException(s"State lacks column $name"))
+    val projected = a.aggregateExpressions.zip(slotted).map { case (out, slot) =>
+      val read = slot match {
+        case Key(j)   => column(s"k$j")
+        case Value(i) => column(s"v$i")
+      }
+      require(read.dataType == out.dataType, s"State column ${read.name} is ${read.dataType}, not ${out.dataType}")
+      Alias(read, out.name)(exprId = out.exprId, qualifier = out.qualifier, explicitMetadata = Some(out.metadata))
+    }
+    Project(projected, relation)
+  }
+}

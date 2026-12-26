@@ -33,6 +33,7 @@ import org.openivm.spark.common.{
   PublicOutputNames,
   RefreshPolicy,
   RefreshTypeCode,
+  SessionCatalogLookup,
   SourceColumnIdentity
 }
 import org.openivm.spark.common.rocksdb.OpenIvmStateBarrier
@@ -118,7 +119,10 @@ private[spark] object MaterializedViewReplacement extends Logging {
         val next = RefreshMutex.withLocks(upstream.getOrElse(Nil), viewKeys) {
           MvCatalog
             .lookupForRelation(spark, cmd.name)
-            .map(meta => RefreshPolicyTransition.releaseJournal(spark, recoverHeld(spark, meta))) match {
+            .map { meta =>
+              val held = MaterializedViewLifecycle.requireAttached(spark, cmd.name, recoverHeld(spark, meta))
+              RefreshPolicyTransition.releaseJournal(spark, held)
+            } match {
             case None => Some(cmd.copy(orReplace = false))
             case Some(live) if cmd.sourceOptions.nonEmpty || live.properties.contains(DeltaSourcePolicy.Property) =>
               if (cmd.refreshPolicy != live.refreshPolicy || !sameDefinition(spark, cmd, live))
@@ -136,41 +140,64 @@ private[spark] object MaterializedViewReplacement extends Logging {
               else {
                 // A key the view relies on can't change or go, so that is refused before the policy or rows change.
                 MvColumnContract.requireKeyKept(spark, live, cmd.properties)
-                // Each refresh of a view whose sources lost change rows it has not consumed, or whose stored rows or
-                // recorded projection an earlier build left apart from its definition, can only recompute it, which
-                // INCREMENTAL STRICT refuses. AUTO recomputes it in place, keeping its table, its names and the views
-                // that read it, before the statement's policy applies again (#363, #413, #419).
-                val recompute = cmd.refreshPolicy != RefreshPolicy.Full && (lostHistory(spark, live).nonEmpty ||
-                  RecordedProjection.rederived(spark, cmd.name, live).nonEmpty ||
-                  ExactTextCdf.storedRowsChanged(spark, live))
-                // So is a key it declares that the rows the view will hold repeat: the definition's when it is
-                // recomputed or recovered, or when its new policy rebuilds it, as a switch to or from FULL does.
-                MvColumnContract.requireDeclarable(
-                  spark,
-                  live,
-                  cmd.properties,
-                  recompute || unacknowledged(spark, live) || RefreshPolicyTransition.rebuilds(live, cmd.refreshPolicy)
-                )
-                if (recompute) {
-                  // A recompute that fails, or a policy the view then refuses, fails the statement and leaves the
-                  // view under the policy it had (#453).
-                  try {
-                    AlterMaterializedViewSetRefreshPolicyCommand(cmd.name, RefreshPolicy.Auto).run(spark)
-                    RefreshMaterializedViewCommand(cmd.name).run(spark)
-                    AlterMaterializedViewSetRefreshPolicyCommand(cmd.name, cmd.refreshPolicy).run(spark)
-                  } catch {
-                    case failure: Throwable if NonFatal(failure) || failure.isInstanceOf[InterruptedException] =>
-                      RefreshPolicyTransition.restorePolicy(spark, cmd.name, live, failure)
-                      throw failure
+                val target = DeltaInputPlan.mvKey(spark, cmd.name)
+                DeltaInputPlan.withApproval(spark, cmd.statementHash, target) { approval =>
+                  // With requireScope, the unchanged definition's scope is this statement's to approve (#429).
+                  DeltaInputPlan.validate(
+                    spark,
+                    approval,
+                    if (!DeltaInputPlan.required(spark)) None
+                    else
+                      DeltaInputPlan.plain(
+                        spark,
+                        cmd.name,
+                        cmd.originalQueryText,
+                        spark.sql(cmd.originalQueryText).queryExecution.analyzed,
+                        cmd.refreshPolicy,
+                        Some(live.properties)
+                      )
+                  )
+                  DeltaInputPlan.within(target) {
+                    // Each refresh of a view whose sources lost change rows it has not consumed, or whose stored rows
+                    // or recorded projection an earlier build left apart from its definition, can only recompute it,
+                    // which INCREMENTAL STRICT refuses. AUTO recomputes it in place, keeping its table, its names and
+                    // the views that read it, before the statement's policy applies again (#363, #413, #419).
+                    val recompute = cmd.refreshPolicy != RefreshPolicy.Full && (lostHistory(spark, live).nonEmpty ||
+                      RecordedProjection.rederived(spark, cmd.name, live).nonEmpty ||
+                      ExactTextCdf.storedRowsChanged(spark, live))
+                    // So is a key it declares that the rows the view will hold repeat: the definition's when it is
+                    // recomputed or recovered, or when its new policy rebuilds it, as a switch to or from FULL does.
+                    MvColumnContract.requireDeclarable(
+                      spark,
+                      live,
+                      cmd.properties,
+                      recompute || unacknowledged(spark, live) || RefreshPolicyTransition.rebuilds(
+                        live,
+                        cmd.refreshPolicy
+                      )
+                    )
+                    if (recompute) {
+                      // A recompute that fails, or a policy the view then refuses, fails the statement and leaves the
+                      // view under the policy it had (#453).
+                      try {
+                        AlterMaterializedViewSetRefreshPolicyCommand(cmd.name, RefreshPolicy.Auto).run(spark)
+                        RefreshMaterializedViewCommand(cmd.name).run(spark)
+                        AlterMaterializedViewSetRefreshPolicyCommand(cmd.name, cmd.refreshPolicy).run(spark)
+                      } catch {
+                        case failure: Throwable if NonFatal(failure) || failure.isInstanceOf[InterruptedException] =>
+                          RefreshPolicyTransition.restorePolicy(spark, cmd.name, live, failure)
+                          throw failure
+                      }
+                    } else AlterMaterializedViewSetRefreshPolicyCommand(cmd.name, cmd.refreshPolicy).run(spark)
+                    // A refresh that stopped after writing leaves the view stale until a refresh recovers it (#348).
+                    if (MvCatalog.lookupForRelation(spark, cmd.name).exists(unacknowledged(spark, _)))
+                      RefreshMaterializedViewCommand(cmd.name).run(spark)
+                    // Declaring a unique key checks the rows the view holds rather than rebuilding it.
+                    MvCatalog
+                      .lookupForRelation(spark, cmd.name)
+                      .foreach(MvColumnContract.redeclare(spark, _, cmd.properties))
                   }
-                } else AlterMaterializedViewSetRefreshPolicyCommand(cmd.name, cmd.refreshPolicy).run(spark)
-                // A refresh that stopped after writing leaves the view stale until a refresh recovers it (#348).
-                if (MvCatalog.lookupForRelation(spark, cmd.name).exists(unacknowledged(spark, _)))
-                  RefreshMaterializedViewCommand(cmd.name).run(spark)
-                // Declaring a unique key checks the rows the view holds rather than rebuilding it.
-                MvCatalog
-                  .lookupForRelation(spark, cmd.name)
-                  .foreach(MvColumnContract.redeclare(spark, _, cmd.properties))
+                }
                 None
               }
             case Some(live) =>
@@ -184,9 +211,10 @@ private[spark] object MaterializedViewReplacement extends Logging {
   /** Declares the unique key that a CREATE IF NOT EXISTS states on the view it names, when the view exists with the
     * same definition, under the locks of a same-definition CREATE OR REPLACE: the view's rows must hold the key, and
     * the view is not rebuilt (see [[MvColumnContract.redeclare]]). A statement that states the view's own key or
-    * another definition leaves the view as it is, as IF NOT EXISTS does.
+    * another definition leaves the view as it is, as IF NOT EXISTS does. With `approval`, or under
+    * `spark.openivm.retention.requireScope`, the statement's scope is validated before it touches the view (#429).
     */
-  def declare(spark: SparkSession, cmd: CreateMaterializedViewCommand): Unit = {
+  def declare(spark: SparkSession, cmd: CreateMaterializedViewCommand, approval: Option[String]): Unit = {
     // An older engine stored a key without checking it, so restating that key checks it too.
     def stated(meta: MvMetadata): Boolean = {
       val key = cmd.properties.get(MvColumnContract.UniqueKeyProperty)
@@ -210,16 +238,22 @@ private[spark] object MaterializedViewReplacement extends Logging {
             ) true
             else {
               MvColumnContract.requireKeyKept(spark, live, cmd.properties)
-              val recovering = unacknowledged(spark, live)
-              MvColumnContract.requireDeclarable(spark, live, cmd.properties, recovering)
-              // A refresh that stopped after writing leaves the view stale until a refresh recovers it (#348).
-              if (recovering) RefreshMaterializedViewCommand(cmd.name).run(spark)
-              MvCatalog.lookupForRelation(spark, cmd.name).foreach(MvColumnContract.redeclare(spark, _, cmd.properties))
+              if (approval.nonEmpty || DeltaInputPlan.required(spark))
+                DeltaInputPlan.validate(spark, approval, DeltaInputPlan.inspect(spark, cmd))
+              DeltaInputPlan.within(DeltaInputPlan.mvKey(spark, cmd.name)) {
+                val recovering = unacknowledged(spark, live)
+                MvColumnContract.requireDeclarable(spark, live, cmd.properties, recovering)
+                // A refresh that stopped after writing leaves the view stale until a refresh recovers it (#348).
+                if (recovering) RefreshMaterializedViewCommand(cmd.name).run(spark)
+                MvCatalog
+                  .lookupForRelation(spark, cmd.name)
+                  .foreach(MvColumnContract.redeclare(spark, _, cmd.properties))
+              }
               false
             }
         }
       }
-      if (changed) declare(spark, cmd)
+      if (changed) declare(spark, cmd, approval)
     }
   }
 
@@ -304,7 +338,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
       .orElse(check(!readBy(spark, meta), "other materialized views or streaming tables read it"))
       .orElse(
         check(
-          spark.sessionState.catalog.getTableMetadata(registered).tableType == CatalogTableType.EXTERNAL &&
+          SessionCatalogLookup.getTableMetadata(spark, registered).tableType == CatalogTableType.EXTERNAL &&
             registrationResolvesTo(spark, registered, meta.location),
           "its catalog registration is not an external table at its data location"
         )
@@ -340,7 +374,6 @@ private[spark] object MaterializedViewReplacement extends Logging {
 
   /** Keep the published name and its backing table intact while the swap is prepared. */
   def prepare(spark: SparkSession, name: TableIdentifier, old: MvMetadata, newPaths: Seq[String]): Journal = {
-    val catalog   = spark.sessionState.catalog
     val qualified = plain(MvCatalog.qualifiedName(spark, name))
     val table     = if (old.usesBackingDataTable) dataTableId(qualified) else qualified
     val oldId = mvBackingIdentity(spark, old)
@@ -351,7 +384,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
     val view =
       if (!old.usesBackingDataTable) None
       else {
-        val desc = catalog.getTableMetadata(name)
+        val desc = SessionCatalogLookup.getTableMetadata(spark, name)
         if (desc.tableType != CatalogTableType.VIEW || desc.viewText.isEmpty)
           throw new IllegalStateException(s"${sqlIdent(name)} is not the public view of its materialized view")
         Some(SavedView(qualified, desc.viewText.get, savedProperties(desc), desc.viewCatalogAndNamespace))
@@ -391,12 +424,12 @@ private[spark] object MaterializedViewReplacement extends Logging {
     validateCatalogRegistration(spark, oldTable, oldPath, requireExists = true, expectedTableId = Some(oldId))
     val table = if (meta.usesBackingDataTable) dataTableId(before.name) else before.name
     require(view.isDefined == meta.usesBackingDataTable, "Incomplete replacement view")
-    if (table != oldTable && table != before.name && spark.sessionState.catalog.tableExists(table))
+    if (table != oldTable && table != before.name && SessionCatalogLookup.tableExists(spark, table))
       reject(before.name, s"${sqlIdent(table)} already exists")
     val after   = Journal(before.name, Nil, Seq(table -> meta.location), view, before.previous)
     val pending = meta.copy(properties = meta.properties.updated(JournalKey, encode(after)))
     before.view.foreach { saved =>
-      val current = spark.sessionState.catalog.getTableMetadata(saved.ident)
+      val current = SessionCatalogLookup.getTableMetadata(spark, saved.ident)
       require(matches(current, saved), s"Public view ${sqlIdent(saved.ident)} changed during replacement")
       spark.sql(s"DROP VIEW ${sqlIdent(saved.ident)}")
     }
@@ -626,7 +659,6 @@ private[spark] object MaterializedViewReplacement extends Logging {
 
   private def restoreJournal(spark: SparkSession, meta: MvMetadata): MvMetadata = {
     val journal   = decode(meta.properties(JournalKey))
-    val catalog   = spark.sessionState.catalog
     val fenced    = journal.previous.nonEmpty
     val committed = fenced && journal.newPaths.isEmpty
     // Before anything else, so a journal whose relation lost its table changes nothing.
@@ -644,8 +676,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
       )
     }
     val newPaths = journal.newPaths.filterNot(samePath(spark, _, meta.location))
-    def describe(id: TableIdentifier): Option[CatalogTable] =
-      if (catalog.tableExists(id)) Some(catalog.getTableMetadata(id)) else None
+    def describe(id: TableIdentifier): Option[CatalogTable] = SessionCatalogLookup.tableMetadata(spark, id)
     CommandLocalState.withDmlBypass {
       val registrations = journal.name +: journal.tables.map(_._1)
       val inspect       = if (fenced) registrations else registrations :+ dataTableId(journal.name)
@@ -671,7 +702,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
       }
       journal.tables.foreach { case (id, path) =>
         CreateCatalogPublicationAdmission.withPermit(spark) {
-          if (!catalog.tableExists(id)) spark.sql(createCatalogRegistrationSql(id, path))
+          if (!SessionCatalogLookup.tableExists(spark, id)) spark.sql(createCatalogRegistrationSql(id, path))
           if (fenced)
             validateCatalogRegistration(spark, id, path, requireExists = true, expectedTableId = expectedId)
           else if (
@@ -680,7 +711,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
             throw new IllegalStateException(s"Cannot re-register ${sqlIdent(id)} at $path")
         }
       }
-      journal.view.filterNot(saved => catalog.tableExists(saved.ident)).foreach { saved =>
+      journal.view.filterNot(saved => SessionCatalogLookup.tableExists(spark, saved.ident)).foreach { saved =>
         org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { isolated =>
           saved.namespace.lastOption.foreach(isolated.catalog.setCurrentDatabase)
           isolated.sql(saved.ddl(saved.ident))

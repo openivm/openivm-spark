@@ -12,6 +12,7 @@ import org.apache.spark.sql.{AnalysisException, Column, DataFrame, Row, SparkSes
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, RowOrdering}
 import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.actions.CommitInfo
 import org.apache.spark.sql.execution.command.LeafRunnableCommand
 import org.apache.spark.sql.functions.{coalesce, col, least, lit, sum, when}
 import org.apache.spark.sql.types._
@@ -53,6 +54,7 @@ private[commands] object VerifyMaterializedView {
   val InputFilesUnavailable        = "INPUT_FILES_UNAVAILABLE"
   val TargetVersionUnavailable     = "TARGET_VERSION_UNAVAILABLE"
   val TargetFilesUnavailable       = "TARGET_FILES_UNAVAILABLE"
+  val TargetAdvanced               = "TARGET_ADVANCED"
   val UncomparableColumnType       = "UNCOMPARABLE_COLUMN_TYPE"
   val TieDependentShapeUnsupported = "TIE_DEPENDENT_SHAPE_UNSUPPORTED"
   val ReplayRefused                = "REPLAY_REFUSED"
@@ -119,7 +121,7 @@ private[commands] object VerifyMaterializedView {
       .getOrElse(throw new AnalysisException("TABLE_OR_VIEW_NOT_FOUND", Map("relationName" -> target)))
     val result = select(spark, meta, target, requested) match {
       case Left((code, why))       => Result(Unavailable, target, refreshId = requested).refused(code, why)
-      case Right((refreshId, row)) => check(spark, meta, target, refreshId, row)
+      case Right((refreshId, row)) => check(spark, meta, target, refreshId, row, current = requested.isEmpty)
     }
     result.row
   }
@@ -175,7 +177,14 @@ private[commands] object VerifyMaterializedView {
       }
   }
 
-  private def check(spark: SparkSession, meta: MvMetadata, target: String, refreshId: String, row: JsonNode): Result = {
+  private def check(
+      spark: SparkSession,
+      meta: MvMetadata,
+      target: String,
+      refreshId: String,
+      row: JsonNode,
+      current: Boolean
+  ): Result = {
     val recorded = Result(
       Unavailable,
       target,
@@ -185,7 +194,9 @@ private[commands] object VerifyMaterializedView {
       sourceVersions =
         Some(sources(row).map(source => text(source, "name").getOrElse("") -> long(source, "version")).toMap)
     )
-    unpinned(spark, row, target, refreshId) match {
+    unpinned(spark, row, target, refreshId).orElse(
+      if (current) advanced(spark, meta, target, refreshId) else None
+    ) match {
       case Some((code, why)) => recorded.refused(code, why)
       case None =>
         replayable(
@@ -197,6 +208,47 @@ private[commands] object VerifyMaterializedView {
         }
     }
   }
+
+  /** Why the view's table may no longer hold the rows refresh `refreshId` committed at the version the catalog
+    * published: a later commit that no recorded refresh made, such as an UPDATE, a RESTORE to another version or a
+    * refresh stopped after its write. Commits that change no rows, and a RESTORE back to that version, keep them, as a
+    * refresh's own check of its target does. A table whose history cannot be read counts as changed.
+    */
+  private def advanced(
+      spark: SparkSession,
+      meta: MvMetadata,
+      target: String,
+      refreshId: String
+  ): Option[(String, String)] = {
+    val committed = s"version ${meta.lastVersion}, which refresh $refreshId committed"
+    Try(MvStateLag.unacknowledged(spark, meta)) match {
+      case Failure(error) =>
+        Some(
+          TargetAdvanced -> s"VERIFY cannot tell whether $target's Delta table moved past $committed: ${describe(error)}"
+        )
+      case Success(None) => None
+      case Success(Some(live)) =>
+        Some(
+          TargetAdvanced -> (s"Version $live of $target's Delta table is not $committed: " +
+            s"${unrecorded(spark, meta, live)} changed it after that refresh, and no recorded refresh made it. Readers " +
+            "may see rows that refresh did not commit, so VERIFY does not check them; AT REFRESH checks the rows a " +
+            "refresh committed at its own version")
+        )
+    }
+  }
+
+  /** The commits after the published version of `meta`'s table through `live`, as `version (operation)`. */
+  private def unrecorded(spark: SparkSession, meta: MvMetadata, live: Long): String =
+    Try {
+      DeltaLog
+        .forTable(spark, new Path(meta.location))
+        .getChanges(meta.lastVersion + 1L, failOnDataLoss = false)
+        .takeWhile(_._1 <= live)
+        .map { case (version, actions) =>
+          s"version $version (${actions.collectFirst { case info: CommitInfo => info.operation }.getOrElse("?")})"
+        }
+        .toVector
+    }.toOption.filter(_.nonEmpty).map(_.mkString(", ")).getOrElse(s"versions ${meta.lastVersion + 1L} to $live")
 
   /** `build`, or the refusal it raised while binding a refresh's evidence into rows to compare: an [[Unreplayable]]
     * keeps its code, and an argument, state or analysis error is [[ReplayRefused]]. Building analyzes plans and binds

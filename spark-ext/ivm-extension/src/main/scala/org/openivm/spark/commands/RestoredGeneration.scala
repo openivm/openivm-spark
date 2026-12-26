@@ -4,7 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.catalog.CatalogTableType
+import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTableType}
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{
   DeltaTableVersion,
@@ -12,6 +12,7 @@ import org.openivm.spark.common.{
   MvMetadata,
   MvProjectionSource,
   RewriteLineage,
+  SessionCatalogLookup,
   StreamingDependencyCatalog
 }
 import org.openivm.spark.common.rocksdb.OpenIvmStateSync
@@ -28,6 +29,15 @@ private[commands] object RestoredGeneration {
   import StreamingTableMetadata.normalizePath
 
   private val json = new ObjectMapper()
+
+  /** The session catalog as reads by a statement's or a row's name use it: a managed lakehouse refuses the schema
+    * such a name spells in a direct lookup (#430).
+    */
+  private final class NamedLookups(spark: SparkSession) {
+    def tableExists(id: TableIdentifier): Boolean           = SessionCatalogLookup.tableExists(spark, id)
+    def getTableMetadata(id: TableIdentifier): CatalogTable = SessionCatalogLookup.getTableMetadata(spark, id)
+    def getTempView(name: String)                           = spark.sessionState.catalog.getTempView(name)
+  }
 
   final case class Registration(
       key: String,
@@ -48,7 +58,7 @@ private[commands] object RestoredGeneration {
       backed: Boolean,
       except: Option[String] = None
   ): Option[Registration] = {
-    val catalog = spark.sessionState.catalog
+    val catalog = new NamedLookups(spark)
     val data    = if (backed) dataTableId(name) else name
     if (!catalog.tableExists(data)) return None
     val desc = catalog.getTableMetadata(data)
@@ -103,7 +113,7 @@ private[commands] object RestoredGeneration {
       registration(spark, name, select.nonEmpty).foreach { live =>
         require(live.path == normalizePath(spark, path) && live.id == id, "Changed CREATE registration")
         select.foreach { sql =>
-          val view = spark.sessionState.catalog.getTableMetadata(name)
+          val view = SessionCatalogLookup.getTableMetadata(spark, name)
           require(
             live.wrapper.isDefined && view.viewText.contains(sql) &&
               readDeltaPaths(spark.table(sqlIdent(name)).queryExecution.analyzed)
@@ -139,7 +149,7 @@ private[commands] object RestoredGeneration {
     else {
       def seal(digest: Array[Byte]) =
         s"${live.binding}:${new String(digest, java.nio.charset.StandardCharsets.US_ASCII)}"
-      val catalog = spark.sessionState.catalog
+      val catalog = new NamedLookups(spark)
       CreateRecoveryProof
         .refreshedWrapperDigest(
           spark,
@@ -179,7 +189,7 @@ private[commands] object RestoredGeneration {
   /** A name can outlive the cold driver and a second DROP. Never reopen either archived physical path. */
   def fresh(spark: SparkSession, name: TableIdentifier): Option[Fresh] = {
     if (!CreateRecoveryProof.supportsWrapper(spark, name)) return None
-    val catalog = spark.sessionState.catalog
+    val catalog = new NamedLookups(spark)
     val public  = catalog.tableExists(name)
     val backed  = !public || catalog.getTableMetadata(name).tableType == CatalogTableType.VIEW
     val data    = if (backed) dataTableId(name) else name
@@ -232,7 +242,7 @@ private[commands] object RestoredGeneration {
 
   def unpublished(spark: SparkSession, name: TableIdentifier): Option[Unpublished] = {
     if (!CreateRecoveryProof.supportsWrapper(spark, name)) return None
-    val catalog   = spark.sessionState.catalog
+    val catalog   = new NamedLookups(spark)
     val qualified = MvCatalog.qualifiedName(spark, name).copy(catalog = None)
     if (name.database.isEmpty && catalog.getTempView(name.table).nonEmpty) return None
     if (!catalog.tableExists(qualified) || catalog.getTableMetadata(qualified).tableType == CatalogTableType.VIEW)
@@ -302,7 +312,7 @@ private[commands] object RestoredGeneration {
       )
     if (!unpublished(spark, name).contains(prior))
       throw new IllegalStateException(s"Changed unpublished registration of ${sqlIdent(name)}")
-    val catalog            = spark.sessionState.catalog
+    val catalog            = new NamedLookups(spark)
     val desc               = catalog.getTableMetadata(name)
     val path               = new Path(desc.location)
     val conf               = spark.sessionState.newHadoopConf()
@@ -353,7 +363,7 @@ private[commands] object RestoredGeneration {
     ) None
     else
       Try {
-        val catalog   = spark.sessionState.catalog
+        val catalog   = new NamedLookups(spark)
         val qualified = MvCatalog.qualifiedName(spark, name).copy(catalog = None)
         if ((name.database.isEmpty && catalog.getTempView(name.table).nonEmpty) || !catalog.tableExists(qualified)) None
         else {

@@ -1,34 +1,56 @@
 package org.openivm.spark.commands
 
+import com.fasterxml.jackson.core.SerializableString
+import com.fasterxml.jackson.core.io.CharacterEscapes
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import com.fasterxml.jackson.databind.node.ObjectNode
 import org.apache.hadoop.fs.Path
+import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
+import org.apache.spark.sql.catalyst.expressions.{Expression, SubqueryExpression}
 import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.delta.{DeltaLog, DeltaTable, Snapshot}
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.files.TahoeLogFileIndex
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
-import org.apache.spark.sql.functions.lit
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.functions.{col, lit}
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StructType}
 import org.openivm.spark.common._
 
 import java.io.FileNotFoundException
+import java.time.Instant
 import scala.jdk.CollectionConverters._
 import scala.util.Try
 import scala.util.control.NonFatal
 
 /** One subscription per physical input and MV, independent of the session's staging ledger. */
-private[commands] object DeltaInputs {
+private[commands] object DeltaInputs extends Logging {
   import CdfCreateSnapshots.{Captured, Source}
   import DeltaSourcePolicy.{Declaration, Property}
   import DistinctPresence.quote
   import RewriteLineage.sha256Utf8
 
   private val json = new ObjectMapper()
+
+  // A cut also travels as a Delta table property in SQL, so its JSON spells a quote as an escape. Signatures hash
+  // the plain encoding they were recorded with.
+  private val cutJson = {
+    val mapper = new ObjectMapper()
+    mapper.getFactory.setCharacterEscapes(new CharacterEscapes {
+      private val ascii = {
+        val codes = CharacterEscapes.standardAsciiEscapesForJSON()
+        codes('\'') = CharacterEscapes.ESCAPE_STANDARD
+        codes
+      }
+      override def getEscapeCodesForAscii: Array[Int]             = ascii
+      override def getEscapeSequence(ch: Int): SerializableString = null
+    })
+    mapper
+  }
 
   private final class MissingDeltaInputHistoryException(message: String, cause: Throwable)
       extends FileNotFoundException(message) {
@@ -112,16 +134,46 @@ private[commands] object DeltaInputs {
     def columns: Seq[String] = projection.toSeq.flatMap(_.columns)
   }
 
+  private val inputOf: LogicalPlan => Option[String] = {
+    case leaf @ (_: LogicalRelation | _: DataSourceV2Relation) =>
+      WindowRefreshSources.identifier(leaf).map(MvCommandHelper.metaName)
+    case v: View if MvProjectionSource.isProjection(v) => Some(MvCommandHelper.metaName(v.desc.identifier))
+    case _                                             => None
+  }
+
   private def projections(query: LogicalPlan): Map[String, RetainedProjection] =
-    RetainedProjection.derive(
-      query,
-      {
-        case leaf @ (_: LogicalRelation | _: DataSourceV2Relation) =>
-          WindowRefreshSources.identifier(leaf).map(MvCommandHelper.metaName)
-        case v: View if MvProjectionSource.isProjection(v) => Some(MvCommandHelper.metaName(v.desc.identifier))
-        case _                                             => None
-      }
-    )
+    RetainedProjection.derive(query, inputOf)
+
+  private def floors(query: LogicalPlan): Map[String, Expression] = RetainedProjection.floors(query, inputOf)
+
+  // A subscription keeps exactly the floor its capture froze, derived then as now or as views created before floors
+  // followed UNION ALL branches did. One recorded without a floor never gains one.
+  private def recordedFloor(projection: RetainedProjection, derived: Seq[Expression], node: JsonNode) = {
+    val saved = node.path("retained_floor")
+    if (saved.isMissingNode) projection
+    else {
+      val floor = derived.find(_.sql == saved.path("predicate").asText())
+      require(floor.nonEmpty && saved.path("micros").isIntegralNumber, "Retained input clock floor changed")
+      projection.copy(floor = floor.map(RetainedFloor(_, Some(saved.get("micros").asLong()))))
+    }
+  }
+
+  private def floorReport(floor: RetainedFloor): ObjectNode = {
+    val node = json.createObjectNode()
+    node.put("predicate", floor.sql)
+    node.put("margin_micros", RetainedFloor.MarginMicros)
+    floor.micros match {
+      case Some(micros) =>
+        node.put("micros", micros)
+        node.put("instant", DateTimeUtils.microsToInstant(micros).toString)
+        floor.bound(SQLConf.get.sessionLocalTimeZone).foreach(bound => node.put("bound", bound.sql))
+      case None => node.put("frozen", "at capture, minus the margin")
+    }
+    node
+  }
+
+  private[commands] def floorReport(projection: Option[RetainedProjection]): Option[ObjectNode] =
+    projection.flatMap(_.floor).map(floorReport)
 
   private def occurrences(query: LogicalPlan): Seq[(String, LogicalPlan)] = {
     def visit(plan: LogicalPlan): Seq[(String, LogicalPlan)] = plan match {
@@ -176,17 +228,33 @@ private[commands] object DeltaInputs {
     val listing = view.map(new Listing(spark, _))
     val leaves  = occurrences(query).groupBy(_._1)
     require(leaves.keySet == sources.toSet, "Every Delta subscription must have a resolved physical input")
+    // A default names the input it was derived from, so resolving its name again would only list that input's log.
+    def derived(declaration: Declaration): Option[String] =
+      if (!declaration.defaulted) None
+      else
+        leaves.keys.filter { name =>
+          WindowRefreshSources
+            .identifier(leaves(name).head._2)
+            .exists(id => (id.catalog.toSeq ++ id.database.toSeq :+ id.table) == declaration.identifier)
+        }.toList match {
+          case only :: Nil => Some(only)
+          case _           => None
+        }
     val declared = declarations
       .flatMap { declaration =>
-        val name  = declaration.identifier.map(quote).mkString(".")
-        val input = occurrences(spark.table(name).queryExecution.analyzed)
+        val name = declaration.identifier.map(quote).mkString(".")
+        val input =
+          derived(declaration).fold(occurrences(spark.table(name).queryExecution.analyzed).map(_._1))(Seq(_))
         require(input.nonEmpty, s"Delta options on $name did not resolve to a table")
-        input.map { case (physical, _) => physical -> declaration.policy }
+        input.map(physical => physical -> declaration.policy)
       }
       .groupBy(_._1)
     require(declared.keySet.subsetOf(leaves.keySet), "Delta options cannot be attached to a CTE or unresolved relation")
     lazy val retained = projections(query)
-    val read          = SourceReadColumns.of(query)
+    lazy val bounded =
+      if (FeatureGate.retainedClockFloorEnabled(spark)) floors(query) else Map.empty[String, Expression]
+    val read            = SourceReadColumns.of(query)
+    lazy val maintained = DeltaSourcePolicy.managedTargets(spark)
     val resolved = sources.map { name =>
       val options = declared.getOrElse(name, Nil).map(_._2)
       require(
@@ -196,9 +264,9 @@ private[commands] object DeltaInputs {
       val log = DeltaTableVersion
         .deltaLogOption(spark, name)
         .getOrElse(throw new IllegalArgumentException(s"Delta source ${PathInputs.display(name)} has no physical log"))
-      val snapshot = log.update()
+      val snapshot = StatementSnapshots.latest(log)
       require(snapshot.version >= 0L, s"Delta source $name has no committed version")
-      val managed = DeltaSourcePolicy.isManaged(spark, log.dataPath.toString, snapshot.metadata.id)
+      val managed = DeltaSourcePolicy.isManaged(snapshot.metadata, snapshot.metadata.id, maintained)
       require(!managed || options.isEmpty, s"Raw Delta options are not allowed on managed input $name")
       val cdf = CdfChangePropagation.logHasCdf(log)
       val policy = options.headOption
@@ -214,10 +282,12 @@ private[commands] object DeltaInputs {
         ),
         s"Source $name conflicts with Delta change metadata"
       )
+      // A new subscription freezes this floor when it captures its input.
+      def projection = retained(name).copy(floor = bounded.get(name).map(RetainedFloor(_, None)))
       (
         name,
         snapshot.metadata.id,
-        Rule(policy, managed, if (policy.skip) Some(retained(name)) else None, read.get(name))
+        Rule(policy, managed, if (policy.skip) Some(projection) else None, read.get(name))
       )
     }
     resolved.groupBy(_._2).values.foreach { same =>
@@ -376,7 +446,14 @@ private[commands] object DeltaInputs {
 
   /** [[implicitDeclarations]] for `create`, keeping the options of the view it [[kept]]. */
   def implicitDeclarations(spark: SparkSession, create: CreateMaterializedViewCommand): Seq[Declaration] =
-    implicitDeclarations(spark, create.name, create.originalQueryText, create.refreshPolicy, kept(spark, create))
+    implicitDeclarations(
+      spark,
+      create.name,
+      create.originalQueryText,
+      create.refreshPolicy,
+      kept(spark, create),
+      create.properties
+    )
 
   /** How CREATE reads each Delta input of `queryText` in this session, as EXPLAIN reports it: whether the inputs are
     * relation-local and, per input, its change-feed mode, whether it skips change commits and what chose that:
@@ -391,14 +468,17 @@ private[commands] object DeltaInputs {
       queryText: String,
       policy: RefreshPolicy,
       declarations: Seq[Declaration] = Nil,
+      properties: Map[String, String] = Map.empty,
+      snapshotInputs: Boolean = false,
       defaults: Boolean = true
   ): String =
     try {
       val sql    = PublicOutputNames.plan(spark, queryText).fold(queryText)(_.physicalSql)
-      val query  = spark.sql(sql).queryExecution.analyzed
+      val query  = StatementSnapshots.analyzed(spark, sql)
       val leaves = occurrences(query).groupBy(_._1).toSeq.sortBy(_._1)
       val implied =
-        if (declarations.nonEmpty || !defaults) Nil else implicitDeclarations(spark, view, queryText, policy, None)
+        if (declarations.nonEmpty || !defaults) Nil
+        else implicitDeclarations(spark, view, queryText, policy, None, properties)
       val written = declarations
         .filterNot(_.defaulted)
         .flatMap { declaration =>
@@ -421,16 +501,30 @@ private[commands] object DeltaInputs {
               else {
                 val log = DeltaTableVersion.deltaLogOption(spark, name).get
                 val cdf = CdfChangePropagation.logHasCdf(log)
-                defaultChoice(rule.managed, cdf, uses.head._2, log, log.update(), listing)._2
+                defaultChoice(rule.managed, cdf, uses.head._2, log, StatementSnapshots.latest(log), listing)._2
               }
             node
               .put("managed", rule.managed)
               .put("change_feed_mode", rule.policy.mode)
               .put("skip_change_commits", rule.policy.skip)
               .put("options", origin)
+            if (snapshotInput(snapshotInputs, rule, uses.head._2.schema)) node.put("accepted_source", "snapshot")
+            else {
+              if (rule.policy.skip) node.put("accepted_source", "retained")
+              floorReport(rule.projection).foreach(node.set[JsonNode]("retained_floor", _))
+            }
+            if (!rule.managed)
+              node.put(
+                "on_replace",
+                onReplace(spark, rule, uses.head._2.schema, snapshotInput(snapshotInputs, rule, uses.head._2.schema))
+              )
           case None =>
             val mode = if (policy == RefreshPolicy.Full) "snapshot" else ChangeFeedMode.fromSession(spark).value
-            node.put("change_feed_mode", mode).put("skip_change_commits", false).put("options", "session")
+            node
+              .put("change_feed_mode", mode)
+              .put("skip_change_commits", false)
+              .put("options", "session")
+              .put("on_replace", "rebaseline")
         }
       }
       putUnresolvedListedDatabases(spark, root)
@@ -453,7 +547,8 @@ private[commands] object DeltaInputs {
       view: TableIdentifier,
       queryText: String,
       policy: RefreshPolicy,
-      existing: Option[MvMetadata]
+      existing: Option[MvMetadata],
+      properties: Map[String, String] = Map.empty
   ): Seq[Declaration] = {
     val recorded = existing.map(recordedPolicies)
     val listing  = FeatureGate.deltaInputsSkipChangeCommitsDatabases(spark).nonEmpty
@@ -462,15 +557,16 @@ private[commands] object DeltaInputs {
     // A definition this path cannot read keeps the usual path, which reports its own errors.
     lazy val analyzed = Try {
       val sql   = PublicOutputNames.plan(spark, queryText).fold(queryText)(_.physicalSql)
-      val query = spark.sql(sql).queryExecution.analyzed
+      val query = StatementSnapshots.analyzed(spark, sql)
       requireLiveInputs(query)
       sql -> query
     }.toOption
     if (recorded.fold(policy == RefreshPolicy.Full || (!listing && !cdfMode && !byPath))(_.isEmpty)) Nil
     else
       analyzed.fold(Seq.empty[Declaration]) { case (sql, query) =>
-        val listed = Some(new Listing(spark, view))
-        val leaves = occurrences(query).groupBy(_._1).toSeq.sortBy(_._1)
+        val listed          = Some(new Listing(spark, view))
+        val leaves          = occurrences(query).groupBy(_._1).toSeq.sortBy(_._1)
+        lazy val maintained = DeltaSourcePolicy.managedTargets(spark)
         val inputs = leaves.flatMap { case (name, uses) =>
           for {
             // The relation analyzed just above names its log; any other input is looked up by name.
@@ -480,8 +576,8 @@ private[commands] object DeltaInputs {
               .orElse(DeltaTableVersion.deltaLogOption(spark, name))
             id <- WindowRefreshSources.identifier(uses.head._2)
           } yield {
-            val snapshot = log.update()
-            val managed  = DeltaSourcePolicy.isManaged(spark, log.dataPath.toString, snapshot.metadata.id)
+            val snapshot = StatementSnapshots.latest(log)
+            val managed  = DeltaSourcePolicy.isManaged(snapshot.metadata, snapshot.metadata.id, maintained)
             val cdf      = CdfChangePropagation.logHasCdf(log)
             val chosen = recorded
               .flatMap(_.get(name))
@@ -494,7 +590,7 @@ private[commands] object DeltaInputs {
           (recorded.nonEmpty || unmanaged.exists { case (name, _, _, cdf, chosen) =>
             chosen.skip || (if (cdfMode) !cdf else PathInputs.isName(name))
           })
-        def servable = signedProgramServes(spark, sql, query, inputs.map(_._1))
+        def servable = signedProgramServes(spark, sql, query, inputs.map(_._1), properties)
         if (!declared || (recorded.isEmpty && !servable)) Nil
         else {
           // Written options annotate each occurrence of an input, so the defaults declare one per occurrence too.
@@ -514,9 +610,17 @@ private[commands] object DeltaInputs {
     }
 
   // Whether relation-local inputs serve `query` over its Delta `inputs`: the signed input program maintains it.
-  private def signedProgramServes(spark: SparkSession, sql: String, query: LogicalPlan, inputs: Seq[String]): Boolean =
+  private def signedProgramServes(
+      spark: SparkSession,
+      sql: String,
+      query: LogicalPlan,
+      inputs: Seq[String],
+      properties: Map[String, String]
+  ): Boolean =
     RefreshEvidence.viewDefinitions(query).nonEmpty &&
-      Try(ClockedCdf.prepare(spark, sql, expanded(query), inputs, sourceLocal = true)).toOption.flatten.nonEmpty
+      Try(
+        ClockedCdf.prepare(spark, sql, expanded(query), inputs, sourceLocal = true, properties = properties)
+      ).toOption.flatten.nonEmpty
 
   /** Whether a definition whose written options only pin reads exact keeps the usual path, as a definition without
     * options does. Each option must be `skipChangeCommits='false'` alone, under any policy except `FULL`;
@@ -529,7 +633,8 @@ private[commands] object DeltaInputs {
       spark: SparkSession,
       queryText: String,
       policy: RefreshPolicy,
-      declarations: Seq[Declaration]
+      declarations: Seq[Declaration],
+      properties: Map[String, String] = Map.empty
   ): Boolean =
     policy != RefreshPolicy.Full && declarations.nonEmpty &&
       declarations.forall(d => !d.defaulted && d.policy.mode == DeltaSourcePolicy.Auto && !d.policy.skip) &&
@@ -548,7 +653,7 @@ private[commands] object DeltaInputs {
             !DeltaSourcePolicy.isManaged(spark, log.dataPath.toString, snapshot.metadata.id) &&
             (if (cdfMode) CdfChangePropagation.logHasCdf(log) else !PathInputs.isName(name))
           }
-        } && !signedProgramServes(spark, sql, query, inputs)
+        } && !signedProgramServes(spark, sql, query, inputs, properties)
       }.getOrElse(false)
 
   /** No signed plan maintains this query over relation-local Delta inputs. */
@@ -560,30 +665,48 @@ private[commands] object DeltaInputs {
       sql: String,
       analyzed: LogicalPlan,
       sources: Seq[String],
-      registered: Option[MvMetadata] = None
+      registered: Option[MvMetadata] = None,
+      properties: Map[String, String] = Map.empty
   ): ClockedCdf.Program =
     ClockedCdf
-      .prepare(spark, sql, expanded(analyzed), sources, sourceLocal = true, registered = registered)
+      .prepare(
+        spark,
+        sql,
+        expanded(analyzed),
+        sources,
+        sourceLocal = true,
+        registered = registered,
+        properties = properties
+      )
       .getOrElse(throw new NoInputPlan)
 
   private val WinnerDecoder = "latest_distinct_cdf_decoder"
   private val RawWinner     = "bytes_v1"
 
   // `legacy` is the source schema a recorded signature hashed whole, comments included, before signatures covered
-  // only the columns a view reads. It keeps a retained chain's identity until the chain restarts.
+  // only the columns a view reads. It keeps a retained chain's identity until the chain restarts. `released` holds
+  // the frozen floor and the refresh clock before it that made this refresh recapture the input without a floor.
+  // A `snapshot` point keeps no chain: its accepted rows are the input's snapshot plus `compensation`, the net of
+  // the change commits it skipped that its view's clock window can still select. `pruned` is the latest floor at
+  // which a refresh dropped such rows from it.
   private final case class Point(
       source: Source,
       rule: Rule,
       baseline: Long,
       head: Option[RetainedDeltaRows.Head],
       rawWinner: Boolean = false,
-      legacy: Option[StructType] = None
+      legacy: Option[StructType] = None,
+      released: Option[(Long, Long)] = None,
+      snapshot: Boolean = false,
+      compensation: Option[SkippedCompensation.Generation] = None,
+      pruned: Option[Long] = None
   ) {
     val name: String = source.name
     require(
-      head.forall(h => baseline <= h.version && h.version <= source.version),
+      head.forall(h => baseline <= h.version && h.version <= source.version) && !(snapshot && head.nonEmpty),
       "Invalid accepted input cut"
     )
+    private def floor: Option[RetainedFloor] = rule.projection.flatMap(_.floor).filter(_.micros.nonEmpty)
     def signature: String = sha256Utf8(
       json.writeValueAsString(
         Array(
@@ -596,12 +719,14 @@ private[commands] object DeltaInputs {
           rule.managed.toString,
           json.writeValueAsString(rule.columns.asJava),
           rule.projection.flatMap(_.filterSql).getOrElse("")
-        )
+        ) ++ floor.toSeq.flatMap(f => Seq(f.sql, f.micros.get.toString))
       )
     )
     def identity: String = sha256Utf8(s"$signature:$baseline")
     def proof(view: String): String =
-      "openivm_accepted_v1:" + sha256Utf8(s"$view:$identity:${source.version}:${head.get.digest}")
+      if (snapshot)
+        "openivm_snapshot_v1:" + sha256Utf8(s"$view:$identity:${source.version}:${compensation.fold("")(_.key)}")
+      else "openivm_accepted_v1:" + sha256Utf8(s"$view:$identity:${source.version}:${head.get.digest}")
 
     // Bind the decoder to this cut, not merely the table. Keep the segment identity so a
     // snapshot-only seed can be reused, but an older reader cannot extend a byte-exact chain.
@@ -611,45 +736,138 @@ private[commands] object DeltaInputs {
     def retain(view: String, rows: DataFrame, version: Long): Point =
       copy(head = Some(RetainedDeltaRows.append(rule.projection.get.select(rows), view, identity, version, head)))
 
+    // The rows accepted since the last reset, projected: the snapshot there and every later append.
+    private def accepted(spark: SparkSession, projection: RetainedProjection): DataFrame = {
+      val raw  = CdfCreateSnapshots.readSnapshot(spark, source.copy(version = baseline))
+      val seed = projection.select(raw)
+      if (baseline == source.version) seed
+      else {
+        val log = DeltaTableVersion.deltaLogOption(spark, name).get
+        val replay = DeltaSourceChanges.plan(
+          log,
+          source.tableId,
+          baseline,
+          source.version,
+          rule.policy.mode,
+          skip = true,
+          managed = rule.managed,
+          readColumns = rule.read
+        )
+        require(replay.overwrites.isEmpty, "Retained input baseline predates the last reset")
+        if (replay.accepted.isEmpty) seed
+        else {
+          val changes = replay.read(spark, byteExact = rawWinner, collected = replay.agedFeed)
+          seed.unionByName(projection.select(acceptedInserts(changes)))
+        }
+      }
+    }
+
     def retained(spark: SparkSession, view: String, prove: Boolean = false): Option[(String, () => DataFrame)] =
-      head.map { state =>
-        RetainedDeltaRows.verify(spark, view, state, identity)
-        val projection = rule.projection.get
-        lazy val rows =
-          RetainedDeltaRows.read(spark, view, state, identity, proof(view), projection.schema(source.schema))
-        if (prove) {
+      if (snapshot)
+        compensation.map { generation =>
+          val projection = rule.projection.get
+          lazy val frame = projection.restore(
+            SkippedCompensation
+              .applyTo(spark, projection.select(CdfCreateSnapshots.readSnapshot(spark, source)), generation),
+            source.schema
+          )
+          name -> (() => frame)
+        }
+      else
+        head.map { state =>
+          RetainedDeltaRows.verify(spark, view, state, identity)
+          val projection = rule.projection.get
+          lazy val rows =
+            RetainedDeltaRows.read(spark, view, state, identity, proof(view), projection.schema(source.schema))
           // Replaying the MV against retained rows alone cannot reveal a skipped input file.
           // Start at the last reset, not today's snapshot, which may have lost skipped deletes.
-          val raw  = CdfCreateSnapshots.readSnapshot(spark, source.copy(version = baseline))
-          val seed = projection.select(raw)
-          val expected =
-            if (baseline == source.version) seed
-            else {
-              val log = DeltaTableVersion.deltaLogOption(spark, name).get
-              val replay = DeltaSourceChanges.plan(
-                log,
-                source.tableId,
-                baseline,
-                source.version,
-                rule.policy.mode,
-                skip = true,
-                managed = rule.managed,
-                readColumns = rule.read
-              )
-              require(replay.overwrites.isEmpty, "Retained input baseline predates the last reset")
-              if (replay.accepted.isEmpty) seed
-              else {
-                val changes = replay.read(spark, byteExact = rawWinner, collected = replay.agedFeed)
-                seed.unionByName(projection.select(acceptedInserts(changes)))
-              }
-            }
-          ClockedCdf.requireComplete(rows, expected)
+          if (prove) ClockedCdf.requireComplete(rows, accepted(spark, projection))
+          lazy val frame = projection.restore(rows, source.schema)
+          name -> (() => frame)
         }
-        lazy val frame = projection.restore(rows, source.schema)
-        name -> (() => frame)
-      }
 
-    def entry(view: String, start: Long, change: Option[DeltaSourceChanges.Plan]): ObjectNode = {
+    /** This snapshot point at its new `source`, with the compensation for the change commits `change` skipped. Each
+      * signed row is kept only while `window`, at `micros`, still admits it: the window only narrows as the clock
+      * advances, and the floor margin covers a later clock that falls back up to a day.
+      */
+    def compensated(
+        spark: SparkSession,
+        view: String,
+        location: String,
+        change: Option[DeltaSourceChanges.Plan],
+        window: Option[Expression],
+        micros: Long,
+        start: Long
+    ): Point = {
+      val reset = change.flatMap(_.overwrites.lastOption).map(_.version)
+      // A reset restarts the accepted rows at its snapshot, so the earlier difference no longer applies.
+      val prior      = if (reset.nonEmpty) None else compensation
+      val files      = change.toVector.flatMap(_.skippedFiles(spark))
+      val projection = rule.projection.get
+      val columns    = projection.columns
+      val restarted  = copy(baseline = reset.getOrElse(baseline), legacy = if (reset.isEmpty) legacy else None)
+      val clock      = micros + RetainedFloor.MarginMicros
+      pruned.filter(floor => window.nonEmpty && clock < floor + RetainedFloor.SettleMicros).foreach { floor =>
+        throw new IllegalStateException(
+          s"The refresh clock ${DateTimeUtils.microsToInstant(clock)} of materialized view '$view' is too far " +
+            s"behind the floor ${DateTimeUtils.microsToInstant(floor)} from which an earlier refresh kept the rows " +
+            s"its input $name's skipped commits changed, so this refresh could select rows that are gone. " +
+            "Correct the driver clock, or DROP and CREATE the view again. No source cursor or target rows were " +
+            "advanced."
+        )
+      }
+      if (prior.isEmpty && files.isEmpty) return restarted.copy(compensation = None)
+      val bound = window.map(EvaluationClock.bind(_, spark.sessionState.conf.sessionLocalTimeZone, micros))
+      def kept(rows: DataFrame): DataFrame      = bound.fold(rows)(SkippedCompensation.where(rows, _))
+      def projected(rows: DataFrame): DataFrame = projection.select(kept(rows))
+      val earlier                               = prior.map(SkippedCompensation.sides(spark, _, columns)).toVector
+      val plus  = (earlier.map(s => kept(s._1)) ++ files.map(f => projected(f._1))).reduce(_.unionByName(_))
+      val minus = (earlier.map(s => kept(s._2)) ++ files.map(f => projected(f._2))).reduce(_.unionByName(_))
+      val rows  = SkippedCompensation.net(plus, minus)
+      val count = rows.count()
+      val next =
+        if (count == 0L) None
+        else if (files.isEmpty && prior.exists(_.rows == count)) prior
+        else {
+          // Name the generation by what decides its rows, so a retried refresh replaces its failed attempt's.
+          val seed = s"$view\n${restarted.identity}\n${prior.fold("")(_.key)}\n$start\n${source.version}\n$micros"
+          val id   = java.util.UUID.nameUUIDFromBytes(seed.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+          Some(SkippedCompensation.write(spark, location, id, rows))
+        }
+      restarted.copy(compensation = next, pruned = window.map(_ => math.max(micros, pruned.getOrElse(micros))))
+    }
+
+    /** Whether evaluating at `clock` can select rows this input's frozen floor left out of its capture. */
+    def floorAfter(clock: Long): Boolean = floor.exists(!_.covers(clock))
+
+    // Recapture every accepted row without the floor, so an evaluation before it sees all of them.
+    def release(spark: SparkSession, view: String, clock: Long): Point = {
+      val projection = rule.projection.get.copy(floor = None)
+      val open       = copy(rule = rule.copy(projection = Some(projection)), head = None, legacy = None)
+      val rows =
+        try open.accepted(spark, projection)
+        catch {
+          case NonFatal(missing) =>
+            throw new IllegalStateException(
+              s"The refresh clock ${DateTimeUtils.microsToInstant(clock)} of materialized view '$view' is too far " +
+                s"behind the floor ${DateTimeUtils.microsToInstant(floor.get.micros.get)} its input $name retains rows " +
+                "from, " +
+                s"and that input's accepted history since version $baseline is unreadable: ${missing.getMessage}. " +
+                "Correct the driver clock, or DROP and CREATE the view again. No source cursor or target rows " +
+                "were advanced.",
+              missing
+            )
+        }
+      val chain = RetainedDeltaRows.append(rows, view, open.identity, source.version, None)
+      open.copy(head = Some(chain), released = Some(floor.get.micros.get -> clock))
+    }
+
+    def entry(
+        view: String,
+        start: Long,
+        change: Option[DeltaSourceChanges.Plan],
+        replacement: Option[Replacement] = None
+    ): ObjectNode = {
       val node = json.createObjectNode()
       node.put("name", name)
       node.put("path", source.dataPath)
@@ -664,6 +882,14 @@ private[commands] object DeltaInputs {
       node.put("baseline_version", baseline)
       if (rawWinner) node.put(WinnerDecoder, RawWinner)
       node.put("source_signature", if (rawWinner) winnerSignature(view) else signature)
+      if (snapshot) {
+        node.put("accepted_source", "snapshot")
+        node.put("retained_scan", proof(view))
+        val names = node.putArray("retained_columns")
+        rule.columns.foreach(names.add(_))
+        compensation.foreach(_.record(node))
+        pruned.foreach(node.put("compensation_floor_micros", _))
+      }
       head.foreach { state =>
         node.put("history_id", state.id)
         node.put("history_version", state.version)
@@ -671,6 +897,12 @@ private[commands] object DeltaInputs {
         node.put("retained_scan", proof(view))
         val names = node.putArray("retained_columns")
         rule.columns.foreach(names.add(_))
+        floor.foreach(f => node.set[JsonNode]("retained_floor", floorReport(f)))
+        released.foreach { case (micros, clock) =>
+          val note = node.putObject("retained_floor_released")
+          note.put("floor_instant", DateTimeUtils.microsToInstant(micros).toString)
+          note.put("clock_instant", DateTimeUtils.microsToInstant(clock).toString)
+        }
       }
       def ranges(key: String, intervals: Seq[(Long, Long)]): Unit = {
         val array = node.putArray(key)
@@ -695,6 +927,7 @@ private[commands] object DeltaInputs {
         proof.put("removed_files", reset.removedFiles)
         proof.put("added_files", reset.addedFiles)
       }
+      replacement.foreach(_.record(node))
       node
     }
   }
@@ -706,13 +939,15 @@ private[commands] object DeltaInputs {
       read: Map[String, Set[String]]
   ): Map[String, Rule] = {
     lazy val retained = projections(query)
+    lazy val bounded  = Seq(true, false).map(current => RetainedProjection.floors(query, inputOf, current))
     entries.map { node =>
       val name = node.get("name").asText()
       require(node.path("skip_change_commits").isBoolean && node.path("managed").isBoolean)
       val policy =
         DeltaSourcePolicy(node.path("change_feed_mode").asText(), node.get("skip_change_commits").asBoolean())
-      val projection = if (policy.skip) Some(retained(name)) else None
-      val rule       = Rule(policy, node.get("managed").asBoolean(), projection, read.get(name))
+      val projection =
+        if (policy.skip) Some(recordedFloor(retained(name), bounded.flatMap(_.get(name)), node)) else None
+      val rule = Rule(policy, node.get("managed").asBoolean(), projection, read.get(name))
       require(
         !policy.skip || (node.path("retained_columns").isArray &&
           node.get("retained_columns").elements().asScala.map(_.asText()).toVector == rule.columns),
@@ -738,10 +973,14 @@ private[commands] object DeltaInputs {
         node.path("managed").isBoolean && node.path("baseline_version").isIntegralNumber,
       s"Delta input ${source.name} changed identity or lost its cursor"
     )
-    val policy = rule.policy
+    val policy   = rule.policy
+    val snapshot = policy.skip && node.path("accepted_source").asText() == "snapshot"
     val state =
       if (!policy.skip) None
-      else {
+      else if (snapshot) {
+        require(!rule.managed && node.path("retained_columns").isArray && !node.has("history_id"))
+        None
+      } else {
         require(!rule.managed && node.path("history_version").isIntegralNumber && node.path("retained_columns").isArray)
         Some(
           RetainedDeltaRows.Head(
@@ -751,8 +990,18 @@ private[commands] object DeltaInputs {
           )
         )
       }
-    val raw    = policy.mode == "cdf" && winner.contains(source.name)
-    val result = Point(source, rule, node.get("baseline_version").asLong(), state, raw)
+    val raw = policy.mode == "cdf" && winner.contains(source.name)
+    val result = Point(
+      source,
+      rule,
+      node.get("baseline_version").asLong(),
+      state,
+      raw,
+      snapshot = snapshot,
+      compensation = if (snapshot) SkippedCompensation.recorded(node) else None,
+      pruned =
+        Some(node.path("compensation_floor_micros")).filter(_ => snapshot).filter(_.isIntegralNumber).map(_.asLong())
+    )
     val marked = node.has(WinnerDecoder)
     if (marked)
       require(raw && node.path(WinnerDecoder).asText() == RawWinner, "Incompatible latest-distinct CDF decoder")
@@ -841,27 +1090,48 @@ private[commands] object DeltaInputs {
     cut.withInputs(points.flatMap(_.retained(spark, view)).toMap)
   }
 
+  // A skipping input of a view that recomputes its clock window at each refresh is read from its snapshot, unless set
+  // operations cannot compare the columns the view reads from it.
+  private def snapshotInput(enabled: Boolean, rule: Rule, schema: StructType): Boolean =
+    enabled && rule.policy.skip && !rule.managed &&
+      rule.projection.exists(p => SkippedCompensation.supports(p.schema(schema)))
+
+  /** Captures each skipping input. `clock` is the instant the view's first evaluation reads: a floor is frozen
+    * `RetainedFloor.MarginMicros` before it. Without a clock the input is captured whole. Under `snapshotInputs`, the
+    * view recomputes a clock window from its inputs at each refresh, so a skipping input it can compare by set
+    * operations keeps no copy: its accepted rows are its snapshot until it skips a change commit.
+    */
   def create(
       spark: SparkSession,
       view: String,
       rules: Map[String, Rule],
       captured: Captured,
-      scope: DeltaInputPlan.Scope
+      scope: DeltaInputPlan.Scope,
+      clock: Option[Instant],
+      snapshotInputs: Boolean = false
   ): Map[String, String] = {
     require(captured.sources.forall(_.tracked) && captured.versions.keySet == rules.keySet, "Untracked Delta input")
     RetainedDeltaRows.reclaim(spark, view, Set.empty)
+    val floorMicros = clock.map(now => DateTimeUtils.instantToMicros(now) - RetainedFloor.MarginMicros)
     val points = captured.sources.sortBy(_.name).map { source =>
       val rule = rules(source.name)
-      val base = Point(source, rule, source.version, None)
-      if (rule.policy.skip) base.retain(view, CdfCreateSnapshots.readSnapshot(spark, source), source.version)
-      else base
+      if (snapshotInput(snapshotInputs, rule, source.schema))
+        Point(source, rule, source.version, None, snapshot = true)
+      else {
+        val frozen = rule.projection.map { projection =>
+          projection.copy(floor = for (floor <- projection.floor; micros <- floorMicros) yield floor.at(micros))
+        }
+        val base = Point(source, rule.copy(projection = frozen), source.version, None)
+        if (rule.policy.skip) base.retain(view, CdfCreateSnapshots.readSnapshot(spark, source), source.version)
+        else base
+      }
     }
     val state = json.createObjectNode()
     state.put("definition", scope.digest)
     state.putNull("previous_clock_micros")
     val entries = state.putArray("sources")
     points.foreach(p => entries.add(p.entry(view, p.source.version, None)))
-    Map(Property -> json.writeValueAsString(state))
+    Map(Property -> cutJson.writeValueAsString(state))
   }
 
   private def readCut(encoded: String): JsonNode = {
@@ -1006,8 +1276,91 @@ private[commands] object DeltaInputs {
       encoded: String,
       originalTables: Set[String],
       reconcileOwners: Boolean,
-      recoveryReason: Option[String] = None
+      recoveryReason: Option[String] = None,
+      replaced: Set[String] = Set.empty,
+      // How the cut replays each input, for state a clock-window view keeps of its whole reads.
+      policies: Map[String, MaintainedReads.Policy] = Map.empty
   )
+
+  /** How a refresh read an input that a table replacement reset: as `feed`, the signed difference between the rows its
+    * view last read, from its `prior` snapshot or the rows it retained, and the rows it reads now, `after`.
+    */
+  private final case class Replacement(
+      from: Source,
+      to: Source,
+      prior: String,
+      after: DataFrame,
+      feed: DataFrame,
+      deleted: Long,
+      inserted: Long
+  ) {
+    def changed: Boolean = deleted > 0L || inserted > 0L
+
+    def record(node: ObjectNode): Unit = {
+      node.put("change_capture", "snapshot_diff")
+      node.put("change_capture_reason", "input_replaced")
+      val diff = node.putObject("snapshot_diff")
+      diff.put("prior", prior)
+      diff.put("from_version", from.version)
+      diff.put("from_table_id", from.tableId)
+      diff.put("to_version", to.version)
+      diff.put("to_table_id", to.tableId)
+      diff.put("deleted_rows", deleted)
+      diff.put("inserted_rows", inserted)
+      ()
+    }
+  }
+
+  /** The columns of an input its view compares rows on: a skipping input's retained columns, or the columns an exact
+    * input's view reads.
+    */
+  private def comparedColumns(p: Point): Seq[String] =
+    if (p.rule.policy.skip) p.rule.columns
+    else SourceColumns.readOnly(p.source.schema, p.rule.read).fieldNames.toSeq
+
+  /** How a refresh reads a table replacement of an unmanaged input with `rule` and `schema`: as the exact difference
+    * of its rows, or by rebuilding the view from its inputs' snapshots.
+    */
+  private def onReplace(spark: SparkSession, rule: Rule, schema: StructType, snapshot: Boolean): String = {
+    val columns =
+      if (rule.policy.skip) rule.columns else SourceColumns.readOnly(schema, rule.read).fieldNames.toSeq
+    val comparable = columns.forall(c => schema.find(_.name == c).forall(f => setComparable(f.dataType)))
+    if (FeatureGate.replacementDiffEnabled(spark) && !snapshot && comparable) "snapshot_diff" else "rebuild"
+  }
+
+  // Spark's set operations reject maps and variants at any depth.
+  private def setComparable(dataType: DataType): Boolean = dataType match {
+    case _: MapType       => false
+    case array: ArrayType => setComparable(array.elementType)
+    case struct: StructType =>
+      struct.fields.forall(field => setComparable(field.dataType))
+    case other => other.typeName != "variant"
+  }
+
+  /** `after` less `before` as change rows in `schema`, with `_change_type` `delete` for each row of `before` that
+    * `after` no longer has and `insert` for each row `after` adds, counting duplicates. Only `columns` are compared,
+    * and floating-point values by their bits; the other columns are NULL in every change row.
+    */
+  private def snapshotDiff(
+      before: DataFrame,
+      after: DataFrame,
+      schema: StructType,
+      columns: Seq[String]
+  ): DataFrame = {
+    def shaped(rows: DataFrame): DataFrame = {
+      val present = rows.schema.fieldNames.map(_.toLowerCase(java.util.Locale.ROOT)).toSet
+      rows.select(schema.fields.toSeq.map { field =>
+        if (columns.contains(field.name) && present(field.name.toLowerCase(java.util.Locale.ROOT)))
+          col(quote(field.name)).cast(field.dataType).as(field.name, field.metadata)
+        else lit(null).cast(field.dataType).as(field.name, field.metadata)
+      }: _*)
+    }
+    val (was, now) = (shaped(before), shaped(after))
+    FloatingPointBits
+      .exceptAll(was, now)
+      .withColumn("_change_type", lit("delete"))
+      .unionByName(FloatingPointBits.exceptAll(now, was).withColumn("_change_type", lit("insert")))
+  }
 
   /** Why rebuilding from the captured input snapshots would not reproduce this subscription, if it would not. */
   private[commands] def rebuildRefusal(
@@ -1112,7 +1465,7 @@ private[commands] object DeltaInputs {
                 insertOnly = false,
                 overwrite = true,
                 skipped = false,
-                encoded = json.writeValueAsString(next),
+                encoded = cutJson.writeValueAsString(next),
                 originalTables = Set.empty,
                 reconcileOwners = false,
                 recoveryReason = Some("delta_input_history_rebuilt")
@@ -1225,15 +1578,28 @@ private[commands] object DeltaInputs {
         throw new DeltaSourceChanges.RecreatedTable(source.dataPath, start, recorded, source.tableId)
           .named(view, source.name)
     }
-    val prior     = captured.before(intervals).withTableIds(ids)
-    val points    = vector(spark, view, analyzed, prior, entries, winner, provenExact, recordedReads(meta, analyzed))
-    val signature = state.get("definition").asText()
-    val old       = points.map(p => p.name -> p).toMap
+    val prior = captured.before(intervals).withTableIds(ids)
+    val clock = DateTimeUtils.instantToMicros(program.now)
+    val points =
+      vector(spark, view, analyzed, prior, entries, winner, provenExact, recordedReads(meta, analyzed)).map { p =>
+        if (!p.floorAfter(clock)) p
+        else {
+          logWarning(
+            s"[openivm-mv] view='$view' input='${p.name}': the refresh clock ${program.now} is too far behind the " +
+              "frozen floor of its retained rows, so this refresh recaptures that input without a floor"
+          )
+          p.release(spark, view, clock)
+        }
+      }
+    val signature       = state.get("definition").asText()
+    val old             = points.map(p => p.name -> p).toMap
+    lazy val maintained = DeltaSourcePolicy.managedTargets(spark)
     val logs = captured.sources.map { s =>
       val log  = captured.verifiedLog(spark, s)
       val rule = old(s.name).rule
+      // `verifiedLog` just read the log, so its snapshot is the current one.
       require(
-        DeltaSourcePolicy.isManaged(spark, s.dataPath, s.tableId) == rule.managed,
+        DeltaSourcePolicy.isManaged(log.unsafeVolatileSnapshot.metadata, s.tableId, maintained) == rule.managed,
         "Delta input ownership changed"
       )
       // A whole-table replacement is read from its snapshot, not the change data feed. One that turned the feed off
@@ -1384,11 +1750,35 @@ private[commands] object DeltaInputs {
         case missing: MissingHistory => return recover(missing)
       }
     CommandConcurrencyInjection.maybePauseAfterRefreshCollect()
-    val overwrite    = changes.values.exists(_.overwrites.nonEmpty)
+    val now                            = captured.sources.map(s => s.name -> s).toMap
+    def location(path: String): String = new Path(path).toUri.normalize().toString.stripSuffix("/")
+    // The snapshot an exact input's view last read, while its log still holds it and every file it reads exists.
+    def priorReadable(name: String, p: Point): Boolean =
+      Try {
+        val snapshot = logs(name).getSnapshotAt(p.source.version)
+        snapshot.version == p.source.version && snapshot.metadata.id == p.source.tableId && {
+          DeltaSourceChanges.verifyFiles(logs(name), snapshot.allFiles.collect().toSeq)
+          true
+        }
+      }.getOrElse(false)
+    def replaceable(name: String, change: DeltaSourceChanges.Plan): Boolean = {
+      val p = old(name)
+      FeatureGate.replacementDiffEnabled(spark) && !p.rule.managed && !p.snapshot && !change.agedFeed &&
+      change.overwrites.forall(_.replacement) &&
+      now.get(name).exists(s => location(s.dataPath) == location(p.source.dataPath)) &&
+      comparedColumns(p).forall(c => p.source.schema.find(_.name == c).forall(f => setComparable(f.dataType))) &&
+      (if (p.rule.policy.skip) p.head.nonEmpty else priorReadable(name, p))
+    }
+    // A table replaced in place, by CREATE OR REPLACE TABLE or REPLACE TABLE, is read as the exact difference between
+    // the rows its view last read and the rows it reads now, so the view stays incremental. Any other reset, or a
+    // replacement whose earlier rows are no longer readable, rebuilds the view from its inputs' snapshots.
+    val resets       = changes.collect { case (name, change) if change.overwrites.nonEmpty => name }.toSet
+    val overwrite    = resets.nonEmpty && !resets.forall(name => replaceable(name, changes(name)))
+    val replaced     = if (overwrite) Set.empty[String] else resets
     lazy val reads   = plan.beforeImagePlans
     lazy val ordered = reads.flatMap(orderedInputs).map(name => old(name).source.tableId).toSet
     val candidates = changes.filter { case (name, change) =>
-      !overwrite && !old(name).rule.policy.skip && change.maintenance.nonEmpty && reads.nonEmpty
+      !overwrite && !replaced(name) && !old(name).rule.policy.skip && change.maintenance.nonEmpty && reads.nonEmpty
     }
     val (original, relocated) = candidates.partition { case (name, _) => ordered(old(name).source.tableId) }
     val originalTables        = original.keySet.map(name => old(name).source.tableId)
@@ -1406,7 +1796,7 @@ private[commands] object DeltaInputs {
         changes.filter { case (name, change) =>
           val p = old(name)
           try {
-            (!overwrite || p.rule.policy.skip) && (change.agedFeed ||
+            !p.snapshot && !replaced(name) && (!overwrite || p.rule.policy.skip) && (change.agedFeed ||
               (needPrior && !p.rule.policy.skip && change.pastRetention(exactBefore.getOrElse(name, p.source.version))))
           } catch {
             case NonFatal(failure) if CdfChangeAvailability.isChangeDataUnavailable(failure) =>
@@ -1420,10 +1810,15 @@ private[commands] object DeltaInputs {
     if (needPrior) aged.filterNot(name => old(name).rule.policy.skip).foreach { name =>
       proof.register(logs(name), old(name).source.tableId, name)
     }
-    // After a proved reset only skipping inputs need their accepted rows.
+    // After a proved reset only skipping inputs need their accepted rows. A snapshot point's view reads its snapshot,
+    // so it needs no feed: a commit that appended to it only marks its interval active. A replaced exact input's
+    // difference already holds the rows accepted after its replacement.
+    def appended(name: String, change: DeltaSourceChanges.Plan): Boolean =
+      change.accepted.nonEmpty && (!overwrite || old(name).rule.policy.skip)
     val feeds = changes.collect {
       case (name, change)
-          if compare(name) || (change.accepted.nonEmpty && (!overwrite || old(name).rule.policy.skip)) =>
+          if compare(name) ||
+            (appended(name, change) && !old(name).snapshot && (old(name).rule.policy.skip || !replaced(name))) =>
         val p = old(name)
         // Owner probes use the raw images transiently; their payloads come from the pinned snapshot.
         val raw = plan.byteExactOwnerProbes && !p.rule.policy.skip && p.rule.policy.mode == "cdf" &&
@@ -1455,20 +1850,67 @@ private[commands] object DeltaInputs {
             ).failure("History disappeared during refresh; retry under AUTO to recover from the current snapshots.")
         }
     }
-    val active     = intervals.filter(b => feeds.contains(b.baseTable))
-    val insertOnly = active.nonEmpty && active.forall(b => changes(b.baseTable).insertOnly)
-    val agedPrior  = staging.filter(_.sources.nonEmpty)
+    // Each replaced input's difference, read once: its rows are the input's feed, counted for its evidence.
+    val replacements = replaced.toSeq.sorted.map { name =>
+      val p     = old(name)
+      val to    = now(name)
+      val reset = changes(name).overwrites.last.version
+      val (prior, before, after, columns) =
+        if (p.rule.policy.skip) {
+          // What a restart at the replacement retains: its snapshot and the appends accepted after it.
+          val projection = p.rule.projection.get
+          val appends    = changes(name).accepted.lastOption.map(_._2).filter(_ > reset)
+          val rows = (projection.select(CdfCreateSnapshots.readSnapshot(spark, to.copy(version = reset))) +:
+            appends.toSeq.map(_ => projection.select(acceptedInserts(feeds(name))))).reduce(_.unionByName(_))
+          ("retained", retained(name)(), projection.restore(rows, p.source.schema), projection.columns)
+        } else
+          (
+            "snapshot",
+            CdfCreateSnapshots.readSnapshot(spark, p.source),
+            CdfCreateSnapshots.readSnapshot(spark, to),
+            comparedColumns(p)
+          )
+      val feed = MvProjectionSource
+        .project(
+          snapshotDiff(before, after, p.source.schema, columns),
+          p.source.schema,
+          Seq("_change_type"),
+          MvProjectionSource.outputNames(spark, name)
+        )
+        .localCheckpoint(eager = true)
+      val counts = feed.groupBy("_change_type").count().collect().map(r => r.getString(0) -> r.getLong(1)).toMap
+      name -> Replacement(
+        p.source,
+        to,
+        prior,
+        after,
+        feed,
+        counts.getOrElse("delete", 0L),
+        counts.getOrElse("insert", 0L)
+      )
+    }.toMap
+    val signed = feeds -- replaced ++ replacements.collect { case (name, r) if r.changed => name -> r.feed }
+    val active = intervals.filter { b =>
+      signed.contains(b.baseTable) || (old(b.baseTable).snapshot && changes
+        .get(b.baseTable)
+        .exists(appended(b.baseTable, _)))
+    }
+    val insertOnly = active.nonEmpty && active.forall { b =>
+      replacements.get(b.baseTable).fold(changes(b.baseTable).insertOnly)(_.deleted == 0L)
+    }
+    val agedPrior = staging.filter(_.sources.nonEmpty)
     val before = prior
       .atVersions(exactBefore)
       .withInputs(retained)
       .withCollectedHistory(spark, agedPrior.fold(Set.empty[String])(_.sources))
     // Mixed cuts must prove prior reads before even staging a retained segment.
     // Preview new projected appends ahead of their parent, just as the retained scan does.
-    if ((originalTables.nonEmpty || agedPrior.nonEmpty) && feeds.keys.exists(retained.contains)) {
+    if ((originalTables.nonEmpty || agedPrior.nonEmpty) && (feeds.keySet ++ replaced).exists(retained.contains)) {
       val preview = retained.map { case (name, previous) =>
         val point = old(name)
         val rows =
-          if (!feeds.contains(name)) previous
+          if (replaced(name)) () => replacements(name).after
+          else if (!feeds.contains(name)) previous
           else
             () => {
               val projection = point.rule.projection.get
@@ -1484,7 +1926,7 @@ private[commands] object DeltaInputs {
         program.previous(meta.properties),
         captured.withInputs(preview, Some(before)),
         active,
-        b => feeds(b.baseTable),
+        b => signed(b.baseTable),
         insertOnly,
         _ => false,
         originalTables = originalTables,
@@ -1511,7 +1953,7 @@ private[commands] object DeltaInputs {
     val additions = captured.sources.flatMap { s =>
       val p = old(s.name).copy(source = s)
       changes.get(s.name) match {
-        case Some(change) if p.rule.policy.skip =>
+        case Some(change) if p.rule.policy.skip && !p.snapshot =>
           val reset    = change.overwrites.lastOption.map(_.version)
           val restart  = reset.fold(p)(v => p.copy(baseline = v, head = None, legacy = None))
           val base     = reset.map(v => CdfCreateSnapshots.readSnapshot(spark, s.copy(version = v)))
@@ -1526,7 +1968,7 @@ private[commands] object DeltaInputs {
     // The check follows the result, not the reader: binary input can still project text.
     for {
       check <- checkWinner
-      name  <- captured.sources.map(_.name) if overwrite || feeds.contains(name)
+      name  <- captured.sources.map(_.name) if overwrite || feeds.contains(name) || replaced(name)
     } {
       val proposed = additions.get(name).fold(captured) { case (restart, rows, _) =>
         val projection = restart.rule.projection.get
@@ -1539,10 +1981,36 @@ private[commands] object DeltaInputs {
       check(proposed)
     }
     RetainedDeltaRows.reclaim(spark, view, points.flatMap(_.head.map(_.id)).toSet)
+    if (points.exists(_.snapshot))
+      SkippedCompensation.reclaim(spark, meta.location, points.flatMap(_.compensation).toSet)
+    lazy val windows = program.plan match {
+      case recompute: ClockWindow.Recompute => recompute.admission.windows
+      case _                                => Map.empty[String, Expression]
+    }
     val current = captured.sources.sortBy(_.name).map { s =>
       val p = old(s.name).copy(source = s)
       additions.get(s.name) match {
         case Some((restart, rows, version)) => restart.retain(view, rows, version)
+        case None if p.snapshot =>
+          val change = changes.get(s.name)
+          try
+            p.compensated(
+              spark,
+              view,
+              meta.location,
+              change,
+              windows.get(s.name),
+              clock - RetainedFloor.MarginMicros,
+              versions(s.name)
+            )
+          catch {
+            // A skipped commit's removed files must outlive the refresh that reads them, as appended files must.
+            case NonFatal(failure) if CdfChangeAvailability.isChangeDataUnavailable(failure) =>
+              throw MissingHistory(view, s.name, p.rule.policy.mode, versions(s.name), s.version, failure).failure(
+                "The view reads the rows its input's skipped commits removed while its clock window can still select " +
+                  "them."
+              )
+          }
         case None =>
           val reset = changes.get(s.name).flatMap(_.overwrites.lastOption)
           // An exact input keeps no chain, so it can sign the columns it reads from now on.
@@ -1557,18 +2025,22 @@ private[commands] object DeltaInputs {
     next.put("definition", signature)
     previousClock.fold(next.putNull("previous_clock_micros"))(next.put("previous_clock_micros", _))
     val array = next.putArray("sources")
-    current.foreach(p => array.add(p.entry(view, versions(p.name), changes.get(p.name))))
+    current.foreach(p => array.add(p.entry(view, versions(p.name), changes.get(p.name), replacements.get(p.name))))
     Cut(
       captured.withInputs(after, Some(before)),
       intervals,
       active,
-      feeds,
+      signed,
       insertOnly,
       overwrite,
       changes.values.exists(_.skipped.nonEmpty),
-      json.writeValueAsString(next),
+      cutJson.writeValueAsString(next),
       originalTables,
-      reconcile
+      reconcile,
+      replaced = replaced,
+      policies = old.map { case (name, p) =>
+        name -> new MaintainedReads.Policy(p.rule.policy.mode, p.rule.policy.skip, p.rule.read, () => p.rule.managed)
+      }
     )
   }
 }

@@ -25,6 +25,14 @@ abstract class OwnLogCleanupHavingScenarios extends OwnLogCleanupScenarios("own-
     mvDataVersion(mv) should be > recorded
   }
 
+  // The operations of the commits to `mv`'s table after `version`.
+  private def operations(mv: String, version: Long): Seq[String] =
+    spark
+      .sql(s"DESCRIBE HISTORY delta.`${meta(mv).location}`")
+      .collect()
+      .collect { case r if r.getAs[Long]("version") > version => r.getAs[String]("operation") }
+      .toSeq
+
   // dbt's --full-refresh: CREATE OR REPLACE with the same definition and policy.
   private def replace(mv: String, query: String, strict: Boolean = false): Unit = {
     val key = MaterializedViewLifecycle.QueryHashKey
@@ -54,7 +62,7 @@ abstract class OwnLogCleanupHavingScenarios extends OwnLogCleanupScenarios("own-
     reads("olhn_read", s"SELECT * FROM ($query) h")
   }
 
-  it("restores HAVING and grouped views a month after their refresh stopped, and the HAVING view's reader follows") {
+  it("recovers HAVING and grouped views a month after their refresh stopped, and the HAVING view's reader follows") {
     val src    = source("olhm")
     val query  = having(src)
     val oracle = s"SELECT * FROM ($query) h"
@@ -65,13 +73,16 @@ abstract class OwnLogCleanupHavingScenarios extends OwnLogCleanupScenarios("own-
     refreshed(views)
     reads("olhm_read", oracle)
     sql(s"UPDATE $src SET v = v + 30 WHERE id = 5")
-    views.foreach { case (mv, _) =>
+    val stopped = views.map { case (mv, _) =>
       stop(mv)
       age(mv, mvDataVersion(mv))
-    }
+      mv -> mvDataVersion(mv)
+    }.toMap
     newProcess()
     sql(s"DELETE FROM $src WHERE id = 3")
     refreshed(views)
+    // Each stopped refresh marked its final commit, so the next refresh publishes it rather than restoring (#389).
+    views.foreach { case (mv, _) => withClue(mv)(operations(mv, stopped(mv)) should not contain "RESTORE") }
     reads("olhm_read", oracle)
     sql(s"UPDATE $src SET v = v + 1 WHERE id = 1")
     sql(s"INSERT INTO $src VALUES (6,'b',60)")
@@ -91,27 +102,25 @@ abstract class OwnLogCleanupHavingScenarios extends OwnLogCleanupScenarios("own-
     refreshed(Seq(auto -> query, strict -> query))
     reads("olhr_read", oracle)
     sql(s"UPDATE $src SET v = v + 30 WHERE id = 5")
-    Seq(auto, strict).foreach { mv =>
+    val stopped = Seq(auto, strict).map { mv =>
       val recorded = meta(mv).lastVersion
       age(mv, recorded)
       newProcess()
       stop(mv)
       withClue(mv)(commits(mv).head should be > recorded)
-    }
+      mv -> mvDataVersion(mv)
+    }.toMap
     sql(s"DELETE FROM $src WHERE id = 3")
 
-    replace(auto, query)
-    assertMvCorrect(auto, query)
-    meta(auto).lastVersion shouldBe mvDataVersion(auto)
+    // Each stopped refresh marked its final commit, so the CREATE OR REPLACE publishes it instead of restoring the
+    // version log cleanup removed, which INCREMENTAL STRICT could only refuse (#389).
+    Seq(auto -> false, strict -> true).foreach { case (mv, isStrict) =>
+      replace(mv, query, isStrict)
+      withClue(mv)(operations(mv, stopped(mv)) should not contain "RESTORE")
+      assertMvCorrect(mv, query)
+      meta(mv).lastVersion shouldBe mvDataVersion(mv)
+    }
     reads("olhr_read", oracle)
-
-    val before = progress(strict)
-    intercept[Exception](replace(strict, query, strict = true)).getMessage should (include("INCREMENTAL STRICT") and
-      include(s"$strict` SET REFRESH POLICY FULL"))
-    progress(strict) shouldBe before
-    sql(s"ALTER MATERIALIZED VIEW $strict SET REFRESH POLICY FULL")
-    sql(s"ALTER MATERIALIZED VIEW $strict SET REFRESH POLICY INCREMENTAL STRICT")
-    assertMvCorrect(strict, query)
 
     sql(s"UPDATE $src SET v = v + 1 WHERE id = 1")
     sql(s"INSERT INTO $src VALUES (6,'b',60)")

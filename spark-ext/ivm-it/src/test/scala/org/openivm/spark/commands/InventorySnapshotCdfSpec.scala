@@ -466,17 +466,21 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
            | ('later',6,TIMESTAMP '$future 12:00:00',false,'gamma')""".stripMargin)
     sql("INSERT INTO inventory_owners VALUES ('alpha','a'),('gamma','unchanged')")
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
-    for (
-      unsupported <- Seq(
-        query.replace("sha2(lower(trim(x.id)),256)", "sha2(x.id,256)"),
-        query.replace("LEFT JOIN inventory_owners", "FULL JOIN inventory_owners"),
-        query.replace("AS k, days.day", "AS k, current_timestamp() AS rendered, days.day")
-      )
-    ) {
-      sql(unsupported).schema.nonEmpty shouldBe true
-      intercept[Exception](sql(s"CREATE MATERIALIZED VIEW unsupported_inventory $policy AS $unsupported"))
-      spark.catalog.tableExists("unsupported_inventory") shouldBe false
-    }
+    // The inventory repair refuses these shapes, and with clock windows off STRICT refuses them as before.
+    spark.conf.set(FeatureGate.ClockWindowEnabledKey, "false")
+    try
+      for (
+        unsupported <- Seq(
+          query.replace("sha2(lower(trim(x.id)),256)", "sha2(x.id,256)"),
+          query.replace("LEFT JOIN inventory_owners", "FULL JOIN inventory_owners"),
+          query.replace("AS k, days.day", "AS k, current_timestamp() AS rendered, days.day")
+        )
+      ) {
+        sql(unsupported).schema.nonEmpty shouldBe true
+        intercept[Exception](sql(s"CREATE MATERIALIZED VIEW unsupported_inventory $policy AS $unsupported"))
+        spark.catalog.tableExists("unsupported_inventory") shouldBe false
+      }
+    finally spark.conf.unset(FeatureGate.ClockWindowEnabledKey)
     sql(s"CREATE MATERIALIZED VIEW inventory_days $policy AS $query")
     val table    = spark.sessionState.sqlParser.parseTableIdentifier("inventory_days")
     def metadata = MvCatalog.lookup(spark, table).get

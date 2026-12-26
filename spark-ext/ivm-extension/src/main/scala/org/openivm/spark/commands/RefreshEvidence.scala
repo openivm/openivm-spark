@@ -535,6 +535,14 @@ object RefreshEvidence extends Logging {
           entry.put("binding", source.binding)
         }
     }
+    // A clock-window recompute records its bounds and each lookup's size, flagging one that outgrew its limit.
+    ClockWindow.recorded(meta.properties).foreach(window => node.set[JsonNode]("clock_window", window))
+    // And how this refresh brought the state of each input it maintains to the version it pinned.
+    val maintained = profile.details(MaintainedReads.Step)
+    if (maintained.nonEmpty) {
+      val reads = node.putArray("maintained_reads")
+      maintained.foreach(detail => reads.add(json.readTree(detail)))
+    }
     profile.recordNow(StepName, json.writeValueAsString(node))
   }
 

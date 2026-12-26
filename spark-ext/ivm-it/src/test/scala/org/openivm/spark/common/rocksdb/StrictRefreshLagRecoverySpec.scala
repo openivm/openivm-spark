@@ -21,10 +21,16 @@ import java.nio.file.Files
 import java.util.UUID
 
 abstract class StrictRefreshLagSpecBase(slug: String) extends IvmParitySpecBase(slug) with CdfMode {
+  // `RefreshCommitEvidence.UnmarkedKey`: these views recover a lost refresh by restoring it, as they do the commits of
+  // a release before #389, which marked no write final. A refresh that marks one is published instead (see `publishes
+  // a STRICT refresh whose ...`).
+  protected val unmarkedRefreshes = "spark.openivm.test.unmarkedRefreshes"
+
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.StateSyncUriKey                   -> new File(warehouseDir, "remote").toURI.toString,
     FeatureGate.StateSyncAsyncEnabledKey          -> "false",
     FeatureGate.StrictRepairEnabledKey            -> "false",
+    unmarkedRefreshes                             -> "true",
     "spark.sql.catalogImplementation"             -> "hive",
     "spark.hadoop.javax.jdo.option.ConnectionURL" -> s"jdbc:derby:;databaseName=$warehouseDir/metastore;create=true"
   )
@@ -236,6 +242,42 @@ class StrictRefreshAliasRecoverySpec extends StrictRefreshLagSpecBase("strict-re
 }
 
 class StrictRefreshLagRecoverySpec extends StrictRefreshLagSpecBase("strict-refresh-lag") {
+  it("publishes a STRICT refresh whose state publication was lost instead of restoring it") {
+    val src  = "default.srp_orders"
+    val view = "srp_totals"
+    val body = s"SELECT id, SUM(v) AS total FROM $src GROUP BY id"
+    sql(s"CREATE TABLE $src(id INT, v INT) USING DELTA")
+    sql(s"INSERT INTO $src VALUES (1, 10)")
+    strict(view, body)
+    val recorded = meta(view).lastVersion
+    sql(s"INSERT INTO $src VALUES (2, 20), (1, 5)")
+    val firstEnd = DeltaTableVersion.latestOption(spark, src).get
+    spark.conf.set(unmarkedRefreshes, "false")
+    losePublication(view)
+    mvDataVersion(view) shouldBe recorded + 1
+
+    coldStart()
+    meta(view).lastVersion shouldBe recorded
+    sql(s"INSERT INTO $src VALUES (2, 3), (3, 30)")
+    refreshMv(view)
+    assertMvCorrect(view, body)
+    meta(view).lastVersion shouldBe mvDataVersion(view)
+    // A reader of the lost commit only moves on to newer rows: the next refresh published that commit as it is,
+    // under a later writer lease than the one its final mark names, then applied the later batch from it.
+    val written = commits(view, recorded)
+    written.map(_._1) shouldBe Seq("MERGE", "MERGE")
+    val lost = evidence(written.head._2)._2
+    lost.get("x") shouldBe Some(firstEnd.toString)
+    lost.contains(DeltaCommitClassifier.FinalCommitField) shouldBe true
+    lost.contains(DeltaCommitClassifier.WriterTokenField) shouldBe true
+    evidence(written(1)._2)._2("b") should not be lost("b")
+
+    coldStart()
+    sql(s"DELETE FROM $src WHERE id = 3")
+    refreshMv(view)
+    assertMvCorrect(view, body)
+  }
+
   it("replays a STRICT refresh whose state publication was lost without recomputing the view") {
     val src  = "default.srl_orders"
     val view = "srl_totals"

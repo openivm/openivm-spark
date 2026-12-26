@@ -25,8 +25,9 @@ import scala.util.Try
   * data, as earlier releases left them by deleting a failed refresh's view delta but keeping its record. A consumer
   * never reads a record without its data and never drops its rows.
   *
-  * @param retry outcome of the parent refresh after the failure; the Delta catalog recovers through the intercept
-  *              witness instead of a restore
+  * @param retry outcome of the parent refresh after the failure; the RocksDB catalog publishes the stopped refresh,
+  *              which marked its final write, without writing again (#389), and the Delta catalog recovers through
+  *              the intercept witness instead of a restore
   */
 abstract class MissingStageBase(prefix: String, catalog: String, retry: String)
     extends AnyFunSpec
@@ -249,5 +250,5 @@ abstract class MissingStageBase(prefix: String, catalog: String, retry: String)
   }
 }
 
-class MissingStageRecoverySpec     extends MissingStageBase("msr", "rocksdb", "incremental_executed")
+class MissingStageRecoverySpec     extends MissingStageBase("msr", "rocksdb", "no_pending_deltas")
 class MissingStageDeltaCatalogSpec extends MissingStageBase("msd", "delta", "full_refresh_executed")

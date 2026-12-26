@@ -290,6 +290,9 @@ object OpenIvmRocksDB {
   private val SnapshotMaxOpenFiles = 64
   private val TouchedFamilyTag     = RocksDBCodec.utf8("openivm-touched-family")
   private val LegacyCommittedTag   = RocksDBCodec.utf8("committed")
+  // The info logs a store keeps, about 50 KiB each: the open being diagnosed, the recovery or failure before it and
+  // the runs that led there.
+  private[rocksdb] val InfoLogFiles = 5L
 
   private def txnPrefix(txnId: String): Array[Byte] =
     RocksDBCodec.compositeKey(Seq(RocksDBCodec.utf8(txnId)))
@@ -1278,10 +1281,15 @@ final class OpenIvmRocksDB(
       new ColumnFamilyDescriptor(RocksDBCodec.utf8(name), new ColumnFamilyOptions())
     }
     val handles = new java.util.ArrayList[ColumnFamilyHandle]()
+    // RocksDB reserves 1.1 times the 64 MiB write buffer for each WAL and 4 MiB for each MANIFEST it writes, and an
+    // open store keeps both, about 74 MiB for a few KiB of state. Writing without the reservation changes no byte and
+    // no sync. Each open also starts a new info log, of which RocksDB keeps 1,000 by default.
     val options = new DBOptions()
       .setCreateIfMissing(true)
       .setCreateMissingColumnFamilies(true)
       .setAtomicFlush(true)
+      .setAllowFAllocate(false)
+      .setKeepLogFileNum(InfoLogFiles)
     var openedDb: RocksDB = null
     try {
       openedDb = openNative(options, descriptors, handles)

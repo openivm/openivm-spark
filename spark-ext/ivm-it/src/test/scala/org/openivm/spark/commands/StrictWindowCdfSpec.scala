@@ -434,8 +434,10 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
         }
         .get
       val refreshId = DeltaCommitClassifier.refreshIdField(receipt.getAs[String]("refresh_id"))
+      // The slice's one write is the refresh's final one, which recovery may publish if the refresh stops (#389).
       commit.userMetadata shouldBe Some(
-        s"${DeltaCommitClassifier.WindowCdfCommit};b=$binding;mv=${head.metadata.id};id=$refreshId;x=${ends.mkString(",")}"
+        s"${DeltaCommitClassifier.WindowCdfCommit};b=$binding;mv=${head.metadata.id};id=$refreshId;x=${ends.mkString(",")}" +
+          s";${DeltaCommitClassifier.FinalCommitField}=1"
       )
       RefreshCommitEvidence.provenBase(spark, prior, binding, cursors, head).map(_.version) shouldBe Some(before)
       assertMvCorrect(parent, query)

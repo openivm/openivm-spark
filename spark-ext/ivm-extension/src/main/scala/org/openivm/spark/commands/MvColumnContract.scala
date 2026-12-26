@@ -9,7 +9,7 @@ import org.apache.spark.sql.catalyst.catalog.CatalogTableType
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.functions.{col, count, lit}
 import org.apache.spark.sql.types.{DataType, StructType}
-import org.openivm.spark.common.{MvCatalog, MvMetadata, PublicOutputNames}
+import org.openivm.spark.common.{MvCatalog, MvMetadata, PublicOutputNames, SessionCatalogLookup}
 
 private[commands] object MvColumnContract {
   val Property     = "openivm.contract.notNullColumns"
@@ -270,7 +270,7 @@ private[commands] object MvColumnContract {
     // records the key of such a view.
     scala.util.Try {
       val catalog = spark.sessionState.catalog
-      val table   = catalog.getTableMetadata(meta.name)
+      val table   = SessionCatalogLookup.getTableMetadata(spark, meta.name)
       if (table.tableType == CatalogTableType.VIEW)
         catalog.alterTable(
           table.copy(properties = table.properties - UniqueKeyProperty ++ wanted.map(UniqueKeyProperty -> _))

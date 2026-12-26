@@ -647,19 +647,19 @@ class MaterializedViewCommandsSpec extends AnyFunSpec with Matchers with BeforeA
 
     describe("CREATE data and catalog SQL shape") {
       it("preserves the logical managed catalog namespace for initial CTAS") {
-        val ident = TableIdentifier("mv_native_shape", Some("dbo"), Some("insights_raw"))
+        val ident = TableIdentifier("mv_native_shape", Some("dbo"), Some("contoso_lakehouse"))
         val sql = MvCommandHelper.createDataWriteSql(
           "abfss://workspace@onelake/lakehouse/Tables/dbo/mv_native_shape",
           "CLUSTER BY (`id`) ",
           "TBLPROPERTIES ('_ivm_create_watermarks_v1' = 'true') ",
-          "SELECT id, MAX(value) AS value FROM insights_raw.dbo.source GROUP BY id",
+          "SELECT id, MAX(value) AS value FROM contoso_lakehouse.dbo.source GROUP BY id",
           Some(ident)
         )
-        sql should startWith("CREATE TABLE `insights_raw`.`dbo`.`mv_native_shape` USING DELTA ")
+        sql should startWith("CREATE TABLE `contoso_lakehouse`.`dbo`.`mv_native_shape` USING DELTA ")
         sql should include("LOCATION 'abfss://workspace@onelake/lakehouse/Tables/dbo/mv_native_shape'")
         sql should not include "CREATE TABLE delta."
         val encoded =
-          "chimcobldhq2akqh9gg58pbcclmmat3if4g2c829dpq6ar3cd5jmarj3ckg2q825ah620b908hinc81d41mm8sjic5k6qobe4lkmssr9ctk78sqve9gne9b4c9ng"
+          "chimcobldhq2agrfdpq6usrf419m2r35ecg2c82dc5p6mpbkd5n6e81d4126ath05kg62rj1dhsn6t15cdnmst3fednlur31ddimgrrlediiap32ds"
         val native = MvCommandHelper.createDataWriteSql(
           "/warehouse/native",
           "",
@@ -3174,10 +3174,11 @@ class MaterializedViewCommandsSpec extends AnyFunSpec with Matchers with BeforeA
       spark.sql("INSERT INTO anti_accounts_t10 VALUES (10, 1), (11, 1), (20, 2)")
       spark.sql("INSERT INTO anti_trades_t10 VALUES (10), (10), (11)")
 
+      // A range keeps the full-recompute anti-join this checks; an equality is maintained as a join instead.
       val query =
         "SELECT b.id, b.name FROM anti_brokers_t10 b WHERE NOT EXISTS (" +
           "SELECT 1 FROM anti_accounts_t10 a JOIN anti_trades_t10 t ON a.id = t.account_id " +
-          "WHERE a.broker_id = b.id)"
+          "WHERE a.broker_id >= b.id AND a.broker_id <= b.id)"
       spark.sql(s"CREATE MATERIALIZED VIEW anti_mv_t10 AS $query")
       val dry = MvDryCompile.dryCompile(spark, TableIdentifier("anti_mv_dry_t10"), query)
       dry.compiled.refreshType shouldBe RefreshTypeCode.SemiAntiRecompute

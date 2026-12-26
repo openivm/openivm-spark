@@ -350,6 +350,7 @@ private[commands] object DeltaInputRefresh {
       if (version != cursor + 1L) return false
       val actions    = entries.toVector
       val operations = actions.collect { case info: CommitInfo => info.operation }
+      val seal       = DeltaCommitClassifier.isRefreshSeal(actions)
       val valid = operations match {
         case Vector("SET TBLPROPERTIES" | "UNSET TBLPROPERTIES") =>
           val metadata = actions.collect { case m: Metadata => m }
@@ -373,6 +374,7 @@ private[commands] object DeltaInputRefresh {
             case _ => false
           }
         case Vector("VACUUM START") | Vector("VACUUM END") => actions.size == 1
+        case _ if seal                                     => true
         case Vector(_) if documentsOnly(previous.getOrElse(log.getSnapshotAt(cursor).metadata), actions) => true
         case _ =>
           val txns = actions.collect { case txn: SetTransaction => TxnMarker(txn.appId, txn.version) }
@@ -657,15 +659,16 @@ private[commands] object DeltaInputRefresh {
     val sameTable = meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(tableId)
     val columns   = snapshot.metadata.schema.fields.map(f => f.name -> f.dataType).toSeq
     val planned   = program.plan.frozen.output.map(a => a.name -> a.dataType)
+    val holds     = ClockedCdf.sameColumns(columns, planned)
     // Columns changed on the view's own table after its last refresh, by ALTER TABLE ... ADD COLUMNS for example.
-    if (sameTable && columns != planned && snapshot.version > meta.lastVersion)
+    if (sameTable && !holds && snapshot.version > meta.lastVersion)
       throw changedTarget(spark, view, meta, snapshot)
     require(
       sameTable &&
         snapshot.metadata.configuration
           .get(Property)
           .exists(saved => DeltaInputs.definition(Map(Property -> saved)) == DeltaInputs.definition(meta.properties)) &&
-        meta.refreshType == program.plan.refreshType && columns == planned,
+        meta.refreshType == program.plan.refreshType && holds,
       "Delta subscription target or maintenance plan changed"
     )
     // Consumers read the view's own change feed: a write without it would hide its rows from them.
@@ -1011,6 +1014,7 @@ private[commands] object DeltaInputRefresh {
     val current = meta.copy(lastVersion = base)
     val clock   = program.state(ClockedCdf.Property)
     def fullRecompute(cut: DeltaInputs.Cut): ClockedCdf.Update = {
+      ClockWindow.requireProbesWithinLimit(meta.name, program.plan)
       val rows = cut.pinned.initialRows(spark, program.plan.frozen)
       ClockedCdf.Update(
         Reset,
@@ -1039,7 +1043,8 @@ private[commands] object DeltaInputRefresh {
           profile = profile,
           originalTables = cut.originalTables,
           reconcileOwners = cut.reconcileOwners,
-          agedPrior = Option(staging).filter(_.sources.nonEmpty)
+          agedPrior = Option(staging).filter(_.sources.nonEmpty),
+          policies = cut.policies
         )
         try
           program
@@ -1095,7 +1100,12 @@ private[commands] object DeltaInputRefresh {
       case ClockedCdf.Unchanged =>
         val (outcome, reason) =
           if (cut.intervals.isEmpty) "no_pending_deltas" -> None
-          else "noop_fast_exit" -> Some(if (cut.skipped) "skip_change_commits" else "maintenance_only")
+          else
+            "noop_fast_exit" -> Some(
+              if (cut.replaced.nonEmpty) "input_replaced"
+              else if (cut.skipped) "skip_change_commits"
+              else "maintenance_only"
+            )
         result(meta, cut.pinned, base, cut.encoded, clock, outcome, reason, scope)
       case update: ClockedCdf.Update =>
         val ready = target.update()

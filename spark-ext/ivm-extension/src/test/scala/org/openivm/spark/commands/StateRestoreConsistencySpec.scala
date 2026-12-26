@@ -132,7 +132,7 @@ class StateRestoreConsistencySpec extends AnyFunSpec with BeforeAndAfterAll with
       assertMvsMatch(source, projection, aggregate)
     }
 
-    it("does not re-apply changes an MV committed after the last published generation") {
+    it("publishes, without re-applying, the refresh an MV committed after the last published generation") {
       val (source, projection, aggregate) = createFixture("replay")
       spark.sql(s"INSERT INTO $source VALUES (3, 'c'), (4, 'a')")
       val generation = publishGeneration()
@@ -145,11 +145,11 @@ class StateRestoreConsistencySpec extends AnyFunSpec with BeforeAndAfterAll with
           .scanAll(spark)
           .filter(row => row.viewName.endsWith(view) && row.stepName == "full_refresh_decision")
         decisions.exists(_.detail.contains("reason_code=state_lag")) shouldBe false
-        val location = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get.location
-        spark
-          .sql(s"DESCRIBE HISTORY delta.`$location`")
-          .collect()
-          .map(_.getAs[String]("operation")) should contain("RESTORE")
+        // The refresh marked its final commit, so recovery publishes it instead of restoring it (#389).
+        val meta    = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+        val history = spark.sql(s"DESCRIBE HISTORY delta.`${meta.location}`").collect()
+        history.map(_.getAs[String]("operation")) should not contain "RESTORE"
+        meta.lastVersion shouldBe history.map(_.getAs[Long]("version")).max
       }
     }
 

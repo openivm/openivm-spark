@@ -313,6 +313,23 @@ private[commands] object RefreshPolicyTransition {
     }
   }
 
+  /** What rebuilds a view whose stopped switch can never finish, as its refused reads and refreshes name it (#379):
+    * CREATE OR REPLACE, which dbt's --full-refresh runs, where a replacement would accept the view once it releases the
+    * stale journal, otherwise [[wedgedRecovery]].
+    */
+  def pinnedRecovery(spark: SparkSession, view: String, meta: MvMetadata): String = {
+    val read = readers(spark, meta)
+    if (read) s"Other views or streaming tables read it, so CREATE OR REPLACE refuses it: ${dropAndCreate(view, read)}"
+    else if (
+      scala.util
+        .Try(MaterializedViewReplacement.refusal(spark, meta.name, withoutStaleJournal(spark, meta)).isEmpty)
+        .getOrElse(false)
+    )
+      s"Run CREATE OR REPLACE MATERIALIZED VIEW $view with its definition, as dbt run --full-refresh does, or " +
+        dropAndCreate(view, read)
+    else dropAndCreate(view, read)
+  }
+
   private def readers(spark: SparkSession, meta: MvMetadata): Boolean =
     scala.util.Try(MaterializedViewReplacement.readBy(spark, meta)).getOrElse(true)
 
@@ -322,21 +339,31 @@ private[commands] object RefreshPolicyTransition {
         "them again"
     else s"DROP MATERIALIZED VIEW $view and CREATE it again"
 
+  private val JournalKeys =
+    Seq(MvMetadata.SourceVersionAdvancePreMvVersionKey, MvMetadata.SourceVersionAdvanceCascadePathKey)
+
+  /** `meta` without the journal of an interrupted apply whose journaled version no RESTORE returns to, as
+    * [[releaseJournal]] leaves it.
+    */
+  def withoutStaleJournal(spark: SparkSession, meta: MvMetadata): MvMetadata = {
+    val journaled = meta.properties.get(JournalKeys.head).flatMap(raw => scala.util.Try(raw.toLong).toOption)
+    if (journaled.forall(restorable(spark, meta.location, _))) meta
+    else meta.copy(properties = meta.properties -- JournalKeys)
+  }
+
   /** Clears the journal of an interrupted apply whose journaled version no RESTORE returns to, as recovery does, so
     * that DROP and CREATE OR REPLACE do not wait on it. A pin stays, as the marker that the public view cannot return
     * to its committed layout. Returns the registration as it is now.
     */
   def releaseJournal(spark: SparkSession, meta: MvMetadata): MvMetadata = {
-    val keys      = Seq(MvMetadata.SourceVersionAdvancePreMvVersionKey, MvMetadata.SourceVersionAdvanceCascadePathKey)
-    val journaled = meta.properties.get(keys.head).flatMap(raw => scala.util.Try(raw.toLong).toOption)
-    if (journaled.forall(restorable(spark, meta.location, _))) return meta
-    meta.properties.get(keys(1)).foreach { path =>
+    val released = withoutStaleJournal(spark, meta)
+    if (released eq meta) return meta
+    meta.properties.get(JournalKeys(1)).foreach { path =>
       StagingCatalog.removeStagingPathEverywhere(spark, path)
       val staged = new Path(path)
       val fs     = staged.getFileSystem(spark.sessionState.newHadoopConf())
       if (fs.exists(staged)) fs.delete(staged, /* recursive = */ true)
     }
-    val released = meta.copy(properties = meta.properties -- keys)
     MvCatalog.upsert(spark, released)
     released
   }
@@ -594,7 +621,7 @@ private[commands] object RefreshPolicyTransition {
       else None
     val clocked =
       if (meta.refreshType == RefreshTypeCode.FullRefresh && needsIncremental)
-        ClockedCdf.admit(spark, policy, meta.querySql, plan, meta.sourceTables)
+        ClockedCdf.admit(spark, policy, meta.querySql, plan, meta.sourceTables, meta.properties)
       else None
     if (policy == RefreshPolicy.IncrementalStrict) {
       // A registered view keeps the clock binding CREATE gave it, so only an unbound clock counts.
@@ -619,6 +646,17 @@ private[commands] object RefreshPolicyTransition {
             ChangePropagationFactory.forSession(spark),
             ordinaryCut = !bound,
             prefix = WindowPartitionKeys.recordedPrefix(meta.properties)
+          ) ++ Incrementalization.untracedLookup(
+            refreshed,
+            policy,
+            meta.refreshType,
+            ChangePropagationFactory.forSession(spark)
+          ) ++ Incrementalization.deduplicatedLookup(
+            spark,
+            refreshed,
+            policy,
+            meta.refreshType,
+            ChangePropagationFactory.forSession(spark)
           )
         }.distinct
       if (findings.nonEmpty) reject(meta, policy, findings.head.code + Incrementalization.lines(findings))
@@ -630,6 +668,8 @@ private[commands] object RefreshPolicyTransition {
         MvMetadata.LastCostModelHintKey,
         CdfCreateSnapshots.Property,
         ClockedCdf.Property,
+        ClockedCdf.UnionPushdownProperty,
+        ClockWindow.Property,
         "_ivm_grouped_window_input_v1",
         "_ivm_group_keys",
         "_ivm_count_col",
@@ -654,8 +694,8 @@ private[commands] object RefreshPolicyTransition {
       meta.copy(
         refreshType = c.refreshType,
         refreshTypeName = c.refreshTypeName,
-        properties = meta.properties ++ requested ++ program.state ++
-          MvMetadata.cascadeViewDeltaProperties(c.emitsCascadeViewDelta) ++
+        properties = meta.properties -- Seq(ClockedCdf.UnionPushdownProperty, ClockWindow.Property) ++ requested ++
+          program.state ++ MvMetadata.cascadeViewDeltaProperties(c.emitsCascadeViewDelta) ++
           MvMetadata.refreshClassificationProperties(c.compileRefreshTypeName, c.reason)
       )
     } else if (sourceFreeClassification.nonEmpty) {
@@ -762,7 +802,8 @@ private[commands] object RefreshPolicyTransition {
         computeAggregateHavingDataColumns(spark, compiled, meta.querySql, sparkInitialLoadSql),
         overrideClass,
         publicationHaving.swap.toOption,
-        bridge.roundedHaving
+        bridge.roundedHaving,
+        unmaintained(plan)
       )
       if (needsIncremental && classification.refreshType == RefreshTypeCode.FullRefresh)
         reject(meta, policy, classificationReason(classification, publicationHaving.swap.toOption))

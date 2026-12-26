@@ -776,6 +776,23 @@ private[streaming] object StreamingDropRecovery {
     }
   }
 
+  /** Whether a DROP archived this exact materialized generation, as the root of its cascade or as a dependent. */
+  def materializedArchived(spark: SparkSession, target: StreamingTableCascadeTarget): Boolean = {
+    val dir = archivePath(spark, target.name, target.identity, materializedArchiveRoot(spark))
+    val fs  = dir.getFileSystem(spark.sessionState.newHadoopConf())
+    fs.exists(dir) && fs.listStatus(dir).exists { status =>
+      val file = new Path(status.getPath, ArchiveEventFile)
+      status.isDirectory && status.getPath.getName.matches(s"$CheckpointDirectory-[0-9]+") && fs.exists(file) && {
+        val event = parse(readText(fs, file), file)
+        val t     = event.path("target")
+        validEvent(event, status.getPath, "openivm-materialized-view-archive") &&
+        t.path("kind").asText() == "materialized" && t.path("identity").asText() == target.identity &&
+        t.path("path").asText() == target.dataPath && t.path("deltaTableId").asText() == target.deltaTableId &&
+        t.path("tableId").asText() == target.tableId
+      }
+    }
+  }
+
   def previousMaterializedProofs(spark: SparkSession, root: StreamingTableCascadeTarget): Seq[String] = {
     if (FeatureGate.streamingCheckpointArchiveUri(spark).nonEmpty) return Nil
     materializedRootArchive(spark, root).toSeq.flatMap { dir =>

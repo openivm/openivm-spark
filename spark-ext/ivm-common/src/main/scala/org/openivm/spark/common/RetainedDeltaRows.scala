@@ -235,37 +235,73 @@ private[spark] object RetainedDeltaRows {
     } finally stream.close()
   }
 
+  // Encoded bytes one job may return to the driver. Only a single oversized block exceeds it.
+  private val PullBytes = 32L << 20
+  private val PageSize  = 4
+
+  // Contiguous runs of `items` whose bytes fit one pull. A heavier item travels alone.
+  private def pulls(items: IndexedSeq[Int])(bytes: Int => Long)(pull: IndexedSeq[Int] => Unit): Unit = {
+    var from = 0
+    while (from < items.length) {
+      var until = from + 1
+      var total = bytes(items(from))
+      while (until < items.length && total + bytes(items(until)) <= PullBytes) {
+        total += bytes(items(until))
+        until += 1
+      }
+      pull(items.slice(from, until))
+      from = until
+    }
+  }
+
   private def transfer(blocks: RDD[Array[Byte]])(write: Iterator[Array[Byte]] => Unit): Unit = {
-    val pageSize    = 4
-    val parallelism = 8
-    val large       = new Array[Int](blocks.getNumPartitions)
-    // A short partition goes straight to the shard. For a longer one, count blocks
-    // while staging it rather than restarting its iterator for every page.
-    blocks.partitions.indices.grouped(parallelism).foreach { group =>
-      val results = blocks.context.runJob(
-        blocks,
-        (it: Iterator[Array[Byte]]) => {
-          val page = it.take(pageSize).toArray
-          if (it.hasNext) Array.empty[Array[Byte]] -> Math.addExact(page.length, it.size)
-          else page                                -> 0
-        },
-        group
-      )
-      group.zip(results).foreach { case (index, (_, size)) => large(index) = size }
-      write(results.iterator.flatMap(_._1.iterator))
+    val sc = blocks.context
+    // One job encodes every partition at the cluster's full width, and only it reads the input. A partition
+    // within its share of one pull returns its blocks at once; the others report sizes and stay persisted.
+    val share = PullBytes / math.max(1, blocks.getNumPartitions)
+    val first = sc.runJob(
+      blocks,
+      (it: Iterator[Array[Byte]]) => {
+        val sizes  = Array.newBuilder[Int]
+        val kept   = Array.newBuilder[Array[Byte]]
+        var total  = 0L
+        var inline = true
+        it.foreach { block =>
+          sizes += block.length
+          total += block.length
+          if (inline && total > share) {
+            inline = false
+            kept.clear()
+          }
+          if (inline) kept += block
+        }
+        sizes.result() -> (if (inline) Some(kept.result()) else None)
+      }
+    )
+    write(first.iterator.flatMap(_._2.iterator.flatMap(_.iterator)))
+
+    val sizes                  = first.map(_._1)
+    def bytes(part: Int): Long = sizes(part).foldLeft(0L)(_ + _)
+    val (whole, paged) = sizes.indices
+      .filter(first(_)._2.isEmpty)
+      .partition(part => sizes(part).length == 1 || bytes(part) <= PullBytes)
+    pulls(whole)(bytes) { group =>
+      write(sc.runJob(blocks, (it: Iterator[Array[Byte]]) => it.toArray, group).iterator.flatMap(_.iterator))
     }
 
-    // Give each page a unique shuffle partition. Only oversized inputs need
-    // a second linear pass, and each job still returns at most 8 x 4 blocks.
-    val starts = large.scanLeft(0)((start, n) => Math.addExact(start, ((n.toLong + pageSize - 1) / pageSize).toInt))
-    if (starts.last > 0) {
+    // Give each page of a partition larger than one pull a unique shuffle partition.
+    if (paged.nonEmpty) {
+      val counts = new Array[Int](sizes.length)
+      paged.foreach(part => counts(part) = sizes(part).length)
+      val starts = counts.scanLeft(0)((start, n) => Math.addExact(start, (n + PageSize - 1) / PageSize))
+      val weight = paged.flatMap(part => sizes(part).grouped(PageSize).map(_.foldLeft(0L)(_ + _))).toArray
       val pages = blocks
         .mapPartitionsWithIndex { (part, it) =>
-          if (large(part) == 0) Iterator.empty
+          if (counts(part) == 0) Iterator.empty
           else
-            it.grouped(pageSize).zipWithIndex.map { case (page, index) =>
+            it.grouped(PageSize).zipWithIndex.map { case (page, index) =>
               require(
-                page.size == math.min(pageSize, large(part) - index * pageSize),
+                page.size == math.min(PageSize, counts(part) - index * PageSize),
                 "Retained partition size changed"
               )
               (starts(part) + index) -> page.toArray
@@ -273,8 +309,8 @@ private[spark] object RetainedDeltaRows {
         }
         .partitionBy(new HashPartitioner(starts.last))
         .values
-      pages.partitions.indices.grouped(parallelism).foreach { group =>
-        val results = pages.context.runJob(
+      pulls(weight.indices)(weight(_)) { group =>
+        val results = sc.runJob(
           pages,
           (it: Iterator[Array[Array[Byte]]]) => {
             require(it.hasNext, "Missing retained page")

@@ -30,7 +30,7 @@ case class ShowMaterializedViewRefreshSqlCommand(
     AttributeReference("refresh_sql", StringType, nullable = false)()
   )
 
-  override def run(spark: SparkSession): Seq[Row] = {
+  override def run(spark: SparkSession): Seq[Row] = DryRunMvRegistry.dryRun {
     org.openivm.spark.common.LakehouseRoots.bind(spark, name, "Materialized view")
     val result = MvDryCompile.dryCompile(spark, name, queryText, clusterColumns)
 

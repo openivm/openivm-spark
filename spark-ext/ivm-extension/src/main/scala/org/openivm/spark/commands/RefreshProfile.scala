@@ -211,6 +211,10 @@ final class RefreshProfile private (
     appendStepInternal(stepName, detail, durationMs, succeeded = true)
   }
 
+  /** The details of the steps named `stepName` this profile has buffered so far, in order. */
+  private[commands] def details(stepName: String): Seq[String] =
+    buffer.filter(_.stepName == stepName).map(_.detail).toSeq
+
   private def appendStepInternal(
       stepName: String,
       detail: String,
