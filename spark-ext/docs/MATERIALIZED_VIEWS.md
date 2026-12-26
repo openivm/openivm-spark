@@ -124,6 +124,19 @@ statement does what it does without the rebuild: the refresh refuses, for
 example with `Cannot verify the committed CDF source`, or completes as usual.
 An explicit `REFRESH ... FULL` is not held to this.
 
+When that restatement finds nothing to rebuild and states the view's own
+unique key, or none when the view declares none, it returns
+`create_already_exists` as soon as it has checked these reasons (#545). It
+doesn't take the view's locks or a driver admission slot, and it doesn't
+analyze or compile the definition again. It checks only that the registration
+is still the one it restated, and it refuses one whose relations are gone, as
+every `IF NOT EXISTS` does. These keep the full existence check:
+
+- a view with a Delta subscription, or a statement that sets Delta input options;
+- a statement under `spark.openivm.retention.requireScope`;
+- an interrupted replacement, or a CREATE publication that a failed attempt
+  left to retry.
+
 The initial load still materializes the view. `ALTER ... SET REFRESH POLICY`
 changes the policy on the existing registration; it is not a one-time override
 for the next refresh. `REFRESH MATERIALIZED VIEW <name> FULL` is one: it

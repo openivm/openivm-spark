@@ -4788,8 +4788,8 @@ case class CreateMaterializedViewCommand(
         if (sourceOptions.nonEmpty) DeltaInputPlan.requireApproval(spark, approval)
         // IF NOT EXISTS that restates an existing view declares the unique key it states on the view as it is, or
         // removes the view's key when it states none, as a run that stops declaring the key restates it (#449).
-        if (ifNotExists) MaterializedViewReplacement.declare(spark, this, approval)
-        runStatement(spark, approval)
+        val restated = if (ifNotExists) MaterializedViewReplacement.declare(spark, this, approval) else None
+        runStatement(spark, approval, restated)
       }
   }
 
@@ -4856,7 +4856,10 @@ case class CreateMaterializedViewCommand(
     else paths
   }
 
-  private def runStatement(spark: SparkSession, approval: Option[String]): Seq[Row] = {
+  /** @param restated the registration [[MaterializedViewReplacement.declare]] found this IF NOT EXISTS restating
+    *                 exactly and left as it was
+    */
+  private def runStatement(spark: SparkSession, approval: Option[String], restated: Option[MvMetadata]): Seq[Row] = {
     import MvCommandHelper._
 
     val createT0    = System.nanoTime()
@@ -4910,14 +4913,8 @@ case class CreateMaterializedViewCommand(
       // Refuse inside the recorded lifecycle so the failed CREATE still exports its original query.
       requireDistinctFeedsBeforeCatalog(spark)
       val createLockKeys = (mvLockKeys(spark, name, MvCatalog.lookup(spark, name)) :+ metaName(name)).distinct
-      CreatePublicationMutex.withLock(metaName(MvCatalog.qualifiedName(spark, name))) { publication =>
-        publication.previousFailure.foreach { previous =>
-          val required = previous.getOrElse {
-            throw new java.io.IOException("CREATE publication has no verified retry binding")
-          }
-          if (OpenIvmStateSync.publicationBinding(spark) != required)
-            throw new java.io.IOException("CREATE publication retry binding does not match the failed publication")
-        }
+      // A CREATE that may write discovers what it reads and runs under its locks and the driver's admission.
+      def locked(publication: CreatePublicationMutex.PublicationAttempt): String = {
         val (createUpstreamReadKeys, createSourceKeys, managedParents) =
           profile.timeObservedStep("create_guard_discovery") {
             org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { isolated =>
@@ -4973,7 +4970,7 @@ case class CreateMaterializedViewCommand(
           else None
         val archivedKeys = archived.toSeq.flatMap(RestoredGeneration.locks(spark, name, _))
         val lockWaitT0   = System.nanoTime()
-        val outcome = RefreshMutex.withLocks(
+        RefreshMutex.withLocks(
           createUpstreamReadKeys ++ createSourceKeys ++ managedParents.map(_.parentIdentity),
           createLockKeys ++ replacedDataPath.map(deltaPathLockKey) ++ archivedKeys,
           createLockKeys,
@@ -5048,7 +5045,20 @@ case class CreateMaterializedViewCommand(
             } finally OpenIvmMetrics.CreateInflight.decrementAndGet()
           }
         }
-        pendingCreateOutcome = Some(outcome)
+      }
+      CreatePublicationMutex.withLock(metaName(MvCatalog.qualifiedName(spark, name))) { publication =>
+        publication.previousFailure.foreach { previous =>
+          val required = previous.getOrElse {
+            throw new java.io.IOException("CREATE publication has no verified retry binding")
+          }
+          if (OpenIvmStateSync.publicationBinding(spark) != required)
+            throw new java.io.IOException("CREATE publication retry binding does not match the failed publication")
+        }
+        // A restatement of the view exactly as it is registered, which IF NOT EXISTS leaves as it is, needs none of the
+        // discovery, locks and analyses a CREATE that writes takes (#545).
+        val unchanged =
+          restated.filter(_ => publication.previousFailure.isEmpty).flatMap(restatedView(spark, profile, _))
+        pendingCreateOutcome = Some(unchanged.fold(locked(publication))(alreadyExists(spark, _, profile)))
         Seq.empty[org.apache.spark.sql.Row]
       } { publication =>
         try {
@@ -5085,6 +5095,46 @@ case class CreateMaterializedViewCommand(
     } finally finishCreate()
   }
 
+  /** The view an IF NOT EXISTS that restates `restated` exactly finds, when nothing but the existence guard would run
+    * on it: the same registration, with no interrupted replacement to recover, no Delta input policy and no scope
+    * approval to validate. A registration whose relations are gone refuses as the guard refuses it.
+    */
+  private def restatedView(spark: SparkSession, profile: RefreshProfile, restated: MvMetadata): Option[MvMetadata] =
+    if (
+      !ifNotExists || orReplace || replacing.nonEmpty || sourceOptions.nonEmpty || DeltaInputPlan.required(spark) ||
+      properties.keys.exists(_.equalsIgnoreCase(DeltaSourcePolicy.Property))
+    ) None
+    else
+      profile.timeObservedStep("create_guard_restated") {
+        ensureSystemTables(spark, ChangePropagationFactory.forSession(spark).requiresDmlInterception)
+        MvCatalog
+          .lookupForRelation(spark, name)
+          .filter { live =>
+            live == restated && !live.properties.contains(MaterializedViewReplacement.JournalKey) &&
+            !live.properties.contains(DeltaSourcePolicy.Property)
+          }
+          .map(MaterializedViewLifecycle.requireAttached(spark, name, _))
+      }
+
+  private def ensureSystemTables(spark: SparkSession, interception: Boolean): Unit = {
+    MvCatalog.ensureTables(spark)
+    if (interception) StagingCatalog.ensureTables(spark)
+  }
+
+  /** Records the view IF NOT EXISTS leaves as it is, as the active export or insights capture reports it. */
+  private def alreadyExists(spark: SparkSession, meta: MvMetadata, profile: RefreshProfile): String = {
+    if (OpenIvmExecutionSpan.hasActiveExport) {
+      profile.timeObservedStep("create_guard_validation") {
+        recordExistingCreateTelemetry(spark, meta, profile.refreshId)
+      }
+      OpenIvmExecutionSpan.allowActiveCompletedExportReuse()
+    } else if (OpenIvmInsightsBroker.hasActiveCapture(spark))
+      profile.timeObservedStep("create_guard_validation") {
+        recordExistingCreateInsights(spark, meta, profile.refreshId)
+      }
+    "create_already_exists"
+  }
+
   private def runCreate(
       spark: SparkSession,
       profile: RefreshProfile,
@@ -5108,8 +5158,7 @@ case class CreateMaterializedViewCommand(
     )
 
     profile.timeStep("create_mv_system_tables", "scope=mv_and_staging") {
-      MvCatalog.ensureTables(spark)
-      if (propagation.requiresDmlInterception) StagingCatalog.ensureTables(spark)
+      ensureSystemTables(spark, propagation.requiresDmlInterception)
     }
 
     // Existence guard
@@ -5184,20 +5233,7 @@ case class CreateMaterializedViewCommand(
               Some(meta.properties)
             )
           )
-        if (OpenIvmExecutionSpan.hasActiveExport) {
-          profile.timeObservedStep("create_guard_validation") {
-            recordExistingCreateTelemetry(spark, meta, profile.refreshId)
-          }
-          OpenIvmExecutionSpan.allowActiveCompletedExportReuse()
-          return "create_already_exists"
-        }
-        if (OpenIvmInsightsBroker.hasActiveCapture(spark)) {
-          profile.timeObservedStep("create_guard_validation") {
-            recordExistingCreateInsights(spark, meta, profile.refreshId)
-          }
-          return "create_already_exists"
-        }
-        return "create_already_exists"
+        return alreadyExists(spark, meta, profile)
       case Some(_) =>
         throw new AnalysisException(
           "TABLE_OR_VIEW_ALREADY_EXISTS",

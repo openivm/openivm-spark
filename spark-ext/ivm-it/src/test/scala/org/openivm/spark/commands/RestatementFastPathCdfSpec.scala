@@ -1,0 +1,144 @@
+package org.openivm.spark.commands
+
+import org.apache.spark.sql.Row
+import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshProfileCatalog}
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+/** A CREATE MATERIALIZED VIEW IF NOT EXISTS that restates a view exactly as it is registered, as each dbt run does
+  * before its REFRESH, returns once its reconciliation leaves the view as it is: without the discovery, locks,
+  * analyses and dry compile of a CREATE that writes (#545). One that states another definition, query hash, policy or
+  * unique key, or whose reconciliation rebuilds the view, takes that path as before.
+  */
+class RestatementFastPathCdfSpec extends IvmParitySpecBase("restatement-fast-path") with CdfMode {
+
+  override protected def extraSparkConf: Map[String, String] = Map(
+    FeatureGate.StateSyncAsyncEnabledKey -> "false",
+    FeatureGate.ProfileRefreshKey        -> "true"
+  )
+
+  private val hash      = "0123456789abcdef0123456789abcdef"
+  private val keyed     = """["k"]"""
+  private val fast      = "create_guard_restated"
+  private val discovery = "create_guard_discovery"
+  private val locks     = "acquire_locks"
+
+  private def summed(source: String) = s"SELECT k, SUM(v) AS s, COUNT(*) AS n FROM $source GROUP BY k"
+
+  private def restate(
+      view: String,
+      query: String,
+      digest: String = hash,
+      unique: String = keyed,
+      policy: String = "INCREMENTAL STRICT"
+  ): Unit =
+    sql(
+      s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}' = " +
+        s"'$digest', '${MvColumnContract.UniqueKeyProperty}' = '$unique') REFRESH POLICY $policy AS $query"
+    ).collect()
+
+  private def registered(view: String) =
+    MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+
+  /** The profile rows that `view`'s statements in `body` recorded. */
+  private def profiled(view: String)(body: => Unit): Seq[Row] = {
+    RefreshProfileCatalog.removeAll(spark)
+    body
+    sql("SHOW OPENIVM REFRESH PROFILE").collect().toSeq.filter(_.getAs[String]("view_name").endsWith(view))
+  }
+
+  /** The steps and the outcome of the one CREATE in `rows`. */
+  private def created(rows: Seq[Row]): (Set[String], String) = {
+    val statement = rows.filter(_.getAs[String]("refresh_id").contains("_create_mv_"))
+    statement.map(_.getAs[String]("refresh_id")).distinct should have size 1
+    val outcome = statement
+      .filter(_.getAs[String]("step_name") == "query_span")
+      .flatMap(_.getAs[String]("detail").split(';').find(_.startsWith("outcome=")))
+      .map(_.stripPrefix("outcome="))
+    (statement.map(_.getAs[String]("step_name")).toSet, outcome.headOption.getOrElse(""))
+  }
+
+  it("returns an unchanged restatement without discovery or locks, and the view keeps refreshing exactly") {
+    sql("CREATE TABLE rfp_v_src (k STRING, v INT) USING DELTA")
+    sql("INSERT INTO rfp_v_src VALUES ('a', 1), ('a', 2), ('b', 3)")
+    val query = summed("rfp_v_src")
+    restate("rfp_v", query)
+    refreshMv("rfp_v")
+    sql("INSERT INTO rfp_v_src VALUES ('b', 4), ('c', 5)")
+    val (steps, outcome) = created(profiled("rfp_v")(restate("rfp_v", query)))
+    outcome shouldBe "create_already_exists"
+    steps should contain(fast)
+    steps should contain noneOf (discovery, locks)
+    refreshMv("rfp_v")
+    assertMvCorrect("rfp_v", query)
+  }
+
+  it("takes the full path for a restatement whose query hash, policy or definition differs, and keeps the view") {
+    sql("CREATE TABLE rfp_d_src (k STRING, v INT) USING DELTA")
+    sql("INSERT INTO rfp_d_src VALUES ('a', 1), ('b', 2)")
+    val query = summed("rfp_d_src")
+    restate("rfp_d", query)
+    val before = registered("rfp_d")
+    Seq[(String, () => Unit)](
+      "query hash" -> (() => restate("rfp_d", query, digest = "fedcba9876543210fedcba9876543210")),
+      "policy"     -> (() => restate("rfp_d", query, policy = "INCREMENTAL")),
+      "definition" -> (() => restate("rfp_d", s"$query HAVING COUNT(*) > 0"))
+    ).foreach { case (difference, statement) =>
+      withClue(s"$difference: ") {
+        val (steps, outcome) = created(profiled("rfp_d")(statement()))
+        outcome shouldBe "create_already_exists"
+        steps should contain allOf (discovery, locks)
+        steps should not contain fast
+      }
+    }
+    registered("rfp_d") shouldBe before
+  }
+
+  it("declares a restated unique key on the full path, and returns the next restatement of that key fast") {
+    sql("CREATE TABLE rfp_k_src (k STRING, v INT) USING DELTA")
+    sql("INSERT INTO rfp_k_src VALUES ('a', 1), ('b', 2)")
+    val query = summed("rfp_k_src")
+    restate("rfp_k", query)
+    val wider            = """["k", "s"]"""
+    val (declaring, was) = created(profiled("rfp_k")(restate("rfp_k", query, unique = wider)))
+    was shouldBe "create_already_exists"
+    declaring should contain allOf (discovery, locks)
+    registered("rfp_k").properties.get(MvColumnContract.UniqueKeyProperty) shouldBe Some(wider)
+    val (steps, outcome) = created(profiled("rfp_k")(restate("rfp_k", query, unique = wider)))
+    outcome shouldBe "create_already_exists"
+    steps should contain(fast)
+  }
+
+  it("still rebuilds at the restatement a STRICT view whose source was overwritten, then returns the next one fast") {
+    sql("CREATE TABLE rfp_o_src (k STRING, v INT) USING DELTA")
+    sql("INSERT INTO rfp_o_src VALUES ('a', 1), ('b', 2)")
+    val query = summed("rfp_o_src")
+    restate("rfp_o", query)
+    refreshMv("rfp_o")
+    sql("INSERT OVERWRITE TABLE rfp_o_src VALUES ('a', 4), ('c', 5)")
+    val rows             = profiled("rfp_o")(restate("rfp_o", query))
+    val (steps, outcome) = created(rows)
+    outcome shouldBe "create_already_exists"
+    steps should not contain fast
+    rows.exists { row =>
+      !row.getAs[String]("refresh_id").contains("_create_mv_") && row.getAs[String]("step_name") == "total_refresh" &&
+      Option(row.getAs[String]("detail")).exists(_.contains("outcome=full_refresh_executed"))
+    } shouldBe true
+    refreshMv("rfp_o")
+    assertMvCorrect("rfp_o", query)
+    val (again, next) = created(profiled("rfp_o")(restate("rfp_o", query)))
+    next shouldBe "create_already_exists"
+    again should contain(fast)
+  }
+
+  it("returns fast a restatement whose text differs only in whitespace and comments, as dbt's query comment") {
+    sql("CREATE TABLE rfp_c_src (k STRING, v INT) USING DELTA")
+    sql("INSERT INTO rfp_c_src VALUES ('a', 1), ('b', 2)")
+    val query = summed("rfp_c_src")
+    restate("rfp_c", query)
+    val commented = query.replace(" FROM ", "\n  FROM ") + "\n/* {\"app\": \"dbt\", \"node_id\": \"model.p.rfp_c\"} */"
+    val (steps, outcome) = created(profiled("rfp_c")(restate("rfp_c", commented)))
+    outcome shouldBe "create_already_exists"
+    steps should contain(fast)
+    steps should not contain discovery
+  }
+}

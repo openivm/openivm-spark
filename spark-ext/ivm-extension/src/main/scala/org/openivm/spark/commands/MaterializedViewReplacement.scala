@@ -230,23 +230,31 @@ private[spark] object MaterializedViewReplacement extends Logging {
     * [[reconciliation]]). An INCREMENTAL STRICT view is rebuilt once, in place, by the REFRESH ... FULL its refusal
     * names, and keeps its policy and the views that read it. A view no refresh can rebuild in place is refused before
     * anything changes, naming the DROP after which the next CREATE creates it.
+    *
+    * @return the registration the statement restates exactly, with the key it declares and nothing to reconcile, when
+    *         this left the view as that registration has it (#545)
     */
-  def declare(spark: SparkSession, cmd: CreateMaterializedViewCommand, approval: Option[String]): Unit = {
+  def declare(
+      spark: SparkSession,
+      cmd: CreateMaterializedViewCommand,
+      approval: Option[String]
+  ): Option[MvMetadata] = {
     // An older engine stored a key without checking it, so restating that key checks it too.
     def stated(meta: MvMetadata): Boolean = {
       val key = cmd.properties.get(MvColumnContract.UniqueKeyProperty)
       key != meta.properties.get(MvColumnContract.UniqueKeyProperty) ||
       key.nonEmpty && !meta.properties.contains(MvColumnContract.VerifiedUniqueKey)
     }
-    Try(MvCatalog.lookupReadOnly(spark, cmd.name)).toOption.flatten
-      .filter(meta => stated(meta) || reconciliation(spark, cmd, meta).nonEmpty)
-      .foreach { meta =>
+    Try(MvCatalog.lookupReadOnly(spark, cmd.name)).toOption.flatten.flatMap { meta =>
+      lazy val restated = restates(spark, cmd, meta)
+      if (!stated(meta) && reconciliation(spark, cmd, meta, restated).isEmpty) Some(meta).filter(_ => restated)
+      else {
         val upstream = Try(resolveUpstreamMvDependencyLockKeys(spark, cmd.name)._1)
         val viewKeys = mvLockKeys(spark, cmd.name, Some(meta))
         val changed = RefreshMutex.withLocks(upstream.getOrElse(Nil), viewKeys) {
           MvCatalog
             .lookupForRelation(spark, cmd.name)
-            .map(live => live -> reconciliation(spark, cmd, live))
+            .map(live => live -> reconciliation(spark, cmd, live, restates(spark, cmd, live)))
             .filter { case (live, found) =>
               found.nonEmpty || stated(live) && sameDefinition(spark, cmd, live, declaring = true)
             } match {
@@ -298,14 +306,15 @@ private[spark] object MaterializedViewReplacement extends Logging {
               }
           }
         }
-        if (changed) declare(spark, cmd, approval)
+        if (changed) declare(spark, cmd, approval) else None
       }
+    }
   }
 
   /** What restating `meta`'s view with `cmd` does about a view that every refresh refuses for a reason only a rebuild
-    * clears, when `cmd` restates it (see [[restates]]): refuse one whose recorded projection no refresh can rebuild in
-    * place (Left), or rebuild an INCREMENTAL STRICT one once with the REFRESH ... FULL that each refusal names (Right),
-    * recording the reason that refusal names. A refresh refuses, as it checks them:
+    * clears, when `cmd` restates it (`restated`, see [[restates]]): refuse one whose recorded projection no refresh can
+    * rebuild in place (Left), or rebuild an INCREMENTAL STRICT one once with the REFRESH ... FULL that each refusal
+    * names (Right), recording the reason that refusal names. A refresh refuses, as it checks them:
     *   - a projection an earlier build recorded (#451, #480), at the version a stopped refresh's journal restores;
     *   - a column the view reads whose type changed while every column it read is still there (#476), and each source
     *     is still the one the view subscribed to;
@@ -316,9 +325,10 @@ private[spark] object MaterializedViewReplacement extends Logging {
   private def reconciliation(
       spark: SparkSession,
       cmd: CreateMaterializedViewCommand,
-      meta: MvMetadata
+      meta: MvMetadata,
+      restated: Boolean
   ): Option[Either[RecordedProjection.Rederived, RefreshMaterializedViewCommand]] =
-    if (!restates(spark, cmd, meta)) resumption(spark, cmd, meta)
+    if (!restated) resumption(spark, cmd, meta)
     else {
       def rebuild(reason: String, sources: Map[String, String] = Map.empty) =
         Some(
