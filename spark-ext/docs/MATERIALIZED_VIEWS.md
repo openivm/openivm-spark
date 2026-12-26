@@ -2641,6 +2641,33 @@ verdict and reports under `clock_window` how `INCREMENTAL` and
 each maintained input, with a warning for an oversized lookup. A view that fails
 the rule keeps its refusal, which now names the first unbounded input.
 
+A refresh rewrites only the rows the clock's move and its inputs' accepted changes can reach,
+when it can bound them. It looks for each clock value that moved since the last refresh in a
+comparison with a column of the row-local part of the plan (projections, filters, `UNION ALL`
+branches, inner joins and the preserved side of outer and semi joins), such as
+`event_time >= DATE_TRUNC('HOUR', now()) - INTERVAL 197 HOURS`, `event_time <= now()` or
+`CASE WHEN arrival_time < now() - INTERVAL 12 HOURS THEN ...`, whose compared value reaches the
+view's output. Only rows whose value lies between the clock value at the last refresh and now can
+change. The rows a rising floor drops are found in the view, the rows a rising ceiling admits are
+read through the windows, and a comparison that not every row passes compares both. Each changed
+input adds the rows whose value of a column it maps to lies between the smallest and largest
+value its changed rows give that column. The changes are read as the view reads them, so a
+skipping input contributes only its accepted appends. The refresh compares the recompute and the
+stored rows in that region alone and writes the difference in one `MERGE` restricted to it, so
+Delta skips the view's other files. It recomputes the whole view instead when:
+
+- a moved clock value sits elsewhere: inside an aggregate, a window or a generator, in an age
+  such as `DATEDIFF(current_date(), d)`, or in a column every row holds;
+- the compared column does not reach the output, such as a month bound on a partition column the
+  view drops, which moves at most twice a month;
+- a lookup or an input read outside the row-local part changed, or two changed inputs are joined;
+- the cut was recovered or an input replaced, or the session time zone is not the view's.
+
+With `spark.openivm.profile.refresh=true` the refresh records `clock_window_region` with the
+values that moved and the ranges it compared, or `clock_window_region_skipped` with the reason.
+Set `spark.openivm.clockWindow.clockDelta.enabled=false` to recompute the whole view at every
+refresh.
+
 A projection over `UNION ALL` branches of one upstream view replaces the rows of
 the keys its input's changes reach. When the changes remove every file the input
 held, each in a commit whose change feed lists all of their rows, as after such an

@@ -1249,7 +1249,9 @@ private[commands] object DeltaInputRefresh {
           originalTables = cut.originalTables,
           reconcileOwners = cut.reconcileOwners,
           agedPrior = Option(staging).filter(_.sources.nonEmpty),
-          policies = cut.policies
+          policies = cut.policies,
+          // A recovered or replaced cut reads its inputs anew, so only a whole recompute proves its rows.
+          regional = cut.recoveryReason.isEmpty && cut.replaced.isEmpty
         )
         try
           program
