@@ -156,6 +156,30 @@ are read per statement and can be changed with `SET`. `spark.openivm.statePath`,
 the Spark application's configuration when it starts. Their derived values are
 computed once per application and do not change afterwards.
 
+## Moving an application to derived locations
+
+An application that drops `spark.openivm.stateSync.uri`, or whose home lakehouse
+changes, starts with whatever its new state-sync location holds, often nothing.
+OpenIVM copies no state between locations.
+
+- A streaming table keeps what it needs to resume in its own table folder: the
+  native checkpoint, the definition manifest and lookup state under
+  `_openivm-checkpoint`. The state tree holds only its dependency record, and
+  `CREATE STREAMING TABLE` writes that record again from the definition manifest
+  when it is missing, then resumes from the checkpoint. Re-issue the CREATE of a
+  stream before the streams that read it, as a dbt run does. Until then, a
+  stream whose source is a streaming table fails with "missing durable
+  dependency metadata" before it changes anything.
+- A materialized view keeps its maintenance state only in the state tree. Keep
+  its application on the location that holds that state.
+- Finish pending streaming DROPs and rebuilds first. Their receipts live in the
+  work area, which moves with the home lakehouse.
+
+The previous location keeps the records it holds. An application that keeps
+using it never acts on records of objects it does not maintain, and publishes
+them unchanged, so an application that returns there resumes, one application
+at a time.
+
 ## Change-feed mode on OneLake
 
 Writers outside a Spark session (pipelines, other engines, other notebooks)
