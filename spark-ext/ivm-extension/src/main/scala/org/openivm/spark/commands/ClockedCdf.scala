@@ -527,9 +527,17 @@ private[commands] object ClockedCdf {
                 spark,
                 LocalRelation(feed.queryExecution.analyzed.output.map(_.newInstance()))
               )
-            else if (cancelling(batch.baseTable))
-              NetProjection.withoutCancelledImages(feed, projected(source).fieldNames.toSeq)
-            else feed
+            else if (cancelling(batch.baseTable)) {
+              val netted = NetProjection.withoutCancelledImages(feed, projected(source).fieldNames.toSeq)
+              // Images that all cancel change no row. Beside other changed inputs, read them as a kept input's empty
+              // relation, so a plan keys its repair on the inputs that changed.
+              if (batches.count(b => !unread.contains(b.baseTable)) > 1 && netted.isEmpty)
+                StreamingDatasetAccess.ofRows(
+                  spark,
+                  LocalRelation(feed.queryExecution.analyzed.output.map(_.newInstance()))
+                )
+              else netted
+            } else feed
           },
           appends.nonEmpty || insertOnly,
           slice => writeSlice(current, slice),
