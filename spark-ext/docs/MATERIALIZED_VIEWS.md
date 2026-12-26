@@ -2461,7 +2461,13 @@ every input is bounded:
 - **As a lookup**: an input that no window bounds, such as a dimension or a
   small state view, is read whole. `CREATE` refuses one whose current Delta
   snapshot is larger than `spark.openivm.clockWindow.maxLookupBytes` (default
-  `16m`) with `CLOCK_WINDOW_LOOKUP_TOO_LARGE`, naming the input and its size. A
+  `16m`) with `CLOCK_WINDOW_LOOKUP_TOO_LARGE`, naming the input and its size.
+  Where a view keeps aggregates of such inputs as state (see below), the error
+  also says why it keeps none of this one, such as `avg(x)`, an expression of
+  aggregates, or a join before the aggregate; `EXPLAIN CREATE` and refresh
+  evidence give that reason as the lookup's `not_maintained_because`. A clock
+  reason beside the error then says the clock can stay where it is, since only
+  the input's size refuses the view. A
   refresh always runs; refresh evidence records each lookup's `lookup_bytes`
   and marks one that has since outgrown the limit `oversized`. A view that
   reads a larger input whole on purpose sets its own limit, such as

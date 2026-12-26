@@ -11,7 +11,8 @@ import scala.jdk.CollectionConverters._
 
 /** A clock-window view keeps an input it reads whole only to count or test its rows per group, with COUNT_IF, BOOL_OR
   * (ANY, SOME) or BOOL_AND (EVERY), as state, the way it keeps MIN, MAX and COUNT: Spark runs them as a COUNT, a MAX and
-  * a MIN. The lookup limit here is one byte, so a view is created only if every input it reads whole is maintained.
+  * a MIN. The lookup limit here is one byte, so a view is created only if every input it reads whole is maintained,
+  * and a refusal or EXPLAIN says why one isn't.
   */
 class ClockWindowMaintainedAggregatesSpec extends IvmParitySpecBase("clock-window-maintained-aggregates") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
@@ -171,21 +172,62 @@ class ClockWindowMaintainedAggregatesSpec extends IvmParitySpecBase("clock-windo
     )
   }
 
-  it("explains the view as it creates it, and reads a COUNT(DISTINCT) input whole") {
+  private def explain(view: String, query: String): JsonNode =
+    json.readTree(EvaluationClock.withFixedClock(T0) {
+      sql(s"EXPLAIN CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query").head().getString(0)
+    })
+
+  /** Why each input `explained` reads whole is not kept as state, by short name. */
+  private def unmaintained(explained: JsonNode): Map[String, String] =
+    explained
+      .path("clock_window")
+      .path("lookups")
+      .elements()
+      .asScala
+      .map(l => short(l.get("input").asText()) -> l.path("not_maintained_because").asText())
+      .toMap
+
+  it("explains the view as it creates it, and names why an AVG input is read whole") {
     val (view, query) = horizon("cwma_plan", tested, "c.any_delayed, c.all_typed, c.last_arrival")
-    val explained = json.readTree(
-      EvaluationClock.withFixedClock(T0) {
-        sql(s"EXPLAIN CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query").head().getString(0)
-      }
-    )
+    val explained     = explain(view, query)
     explained.get("refresh_type_name").asText() shouldBe RefreshTypeCode.ClockWindowRecomputeName
     inputs(explained.get("clock_window"), "maintained") shouldBe Set("cwma_plan_n", "cwma_plan_s")
     explained.get("clock_window").get("lookups").size() shouldBe 0
     created(view, query)
-    // COUNT(DISTINCT) is no aggregate a refresh can update from changes, so the input stays a lookup.
-    val distinct = query.replace("ANY(status = 'delayed') AS any_delayed", "COUNT(DISTINCT status) > 1 AS any_delayed")
-    val refused  = intercept[AnalysisException](create("cwma_plan_d", distinct))
+    // AVG is no aggregate a refresh can update from changes, so the input stays a lookup. The error says so, and that
+    // the clock in the SELECT list, which the strategy handles, may stay.
+    val averaged = query.replace("ANY(status = 'delayed') AS any_delayed", "AVG(n) > 1 AS any_delayed")
+    val refused  = intercept[AnalysisException](create("cwma_plan_d", averaged))
     refused.getMessage should include("CLOCK_WINDOW_LOOKUP_TOO_LARGE")
     refused.getMessage should include("cwma_plan_n")
+    refused.getMessage should include(
+      "isn't kept as aggregate state instead because the aggregate over it computes avg(n), which a refresh can't " +
+        "update from the input's changes"
+    )
+    refused.getMessage should include("the clock can stay where it is")
+    refused.getMessage should not include "Compute it in the query that reads the view instead"
+    val why = unmaintained(explain("cwma_plan_d", averaged))
+    why.keySet shouldBe Set("cwma_plan_n")
+    why("cwma_plan_n") should startWith("the aggregate over it computes avg(n), which a refresh can't update")
+  }
+
+  it("names what keeps each other input it reads whole from being state") {
+    notifications("cwma_why_n")
+    staged("cwma_why_s")
+    sql("CREATE TABLE cwma_why_k (kind STRING, tier STRING) USING DELTA")
+    sql("INSERT INTO cwma_why_k VALUES ('vm', 'compute'), ('disk', 'storage')")
+    val query =
+      """WITH parameters AS (SELECT current_timestamp() AS as_of),
+        |flagged AS (SELECT kind, COUNT(*) > 1 AS many FROM cwma_why_n GROUP BY kind),
+        |tiered AS (
+        |  SELECT k.tier, COUNT(*) AS staged FROM cwma_why_s s JOIN cwma_why_k k ON s.kind = k.kind GROUP BY k.tier
+        |)
+        |SELECT f.kind, f.many, t.tier, t.staged, p.as_of
+        |FROM flagged f CROSS JOIN tiered t CROSS JOIN parameters p""".stripMargin
+    val why = unmaintained(explain("cwma_why_v", query))
+    why.keySet shouldBe Set("cwma_why_n", "cwma_why_s", "cwma_why_k")
+    why("cwma_why_n") should include("outputs (count(1) > 1), which is neither an aggregate nor a GROUP BY key")
+    why("cwma_why_s") should (include("it is joined with") and include("cwma_why_k"))
+    why("cwma_why_k") should (include("it is joined with") and include("cwma_why_s"))
   }
 }

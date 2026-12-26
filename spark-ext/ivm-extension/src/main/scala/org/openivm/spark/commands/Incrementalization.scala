@@ -38,6 +38,10 @@ private[spark] object Incrementalization {
   val OperatorCode   = "OPERATOR_NOT_INCREMENTALIZABLE"
   val InputCode      = "INPUT_NOT_IN_DELTA"
 
+  // What a clock reason says the clock does; [[boundedClock]] keeps a reason up to and including it.
+  private val ClockMoves = " changes the view's rows as time passes"
+  private val ClockReads = " reads the clock"
+
   private val olderEngine = new ThreadLocal[java.lang.Boolean] {
     override def initialValue(): java.lang.Boolean = java.lang.Boolean.FALSE
   }
@@ -108,7 +112,7 @@ private[spark] object Incrementalization {
     if (MvDeterminism.isTimeDependent(e))
       Finding(
         ExpressionCode,
-        s"$described reads the clock, and the engine cannot bind it to one instant for this view, so maintained " +
+        s"$described$ClockReads, and the engine cannot bind it to one instant for this view, so maintained " +
           "rows drift from a recompute. Compare against a timestamp stored in a source column instead.",
         clock = true
       )
@@ -587,11 +591,28 @@ private[spark] object Incrementalization {
   private def placedClock(name: String, place: String): Finding =
     Finding(
       ExpressionCode,
-      s"$name() in $place changes the view's rows as time passes, so every refresh recomputes the whole view. " +
+      s"$name() in $place$ClockMoves, so every refresh recomputes the whole view. " +
         "Compute it in the query that reads the view instead. A clock in WHERE, such as a lookback like " +
         "t >= date_sub(current_date(), 7), is allowed.",
       clock = true
     )
+
+  /** A clock reason for a view that CLOCK_WINDOW_RECOMPUTE would maintain but for the size of the input its reason
+    * `code` names: what the clock does, and that it can stay where it is, instead of where to move it.
+    */
+  def boundedClock(finding: Finding, code: String): Finding =
+    if (!finding.clock || finding.code != ExpressionCode) finding
+    else
+      Seq(ClockMoves, ClockReads)
+        .map(effect => effect -> finding.message.indexOf(effect))
+        .collectFirst { case (effect, at) if at >= 0 => finding.message.take(at) + effect }
+        .fold(finding) { subject =>
+          finding.copy(message =
+            s"$subject. ${RefreshTypeCode.ClockWindowRecomputeName} handles that by recomputing the view at each " +
+              s"refresh's instant; it refuses this view only for the size of the input that $code names, so the " +
+              "clock can stay where it is."
+          )
+        }
 
   /** Why no plan maintains a query over inputs read with change-feed options (`WITH ('changeFeedMode' = ...)`). */
   def noInputPlan(analyzed: LogicalPlan, sources: Seq[String]): Finding = {
