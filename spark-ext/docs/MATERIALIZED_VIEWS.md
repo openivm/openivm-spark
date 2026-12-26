@@ -1815,6 +1815,16 @@ through more than one anti-join or `NOT IN` that the compiler can't maintain
 together, as in a query without `DISTINCT` or `GROUP BY` above them; split it
 into a view per anti-join.
 
+A `DISTINCT` that the query reads below its output, such as
+`JOIN (SELECT DISTINCT k FROM t)` or the distinct keys a semi-join is written as,
+changes the view only when a value gains its first row or loses its last. A
+refresh counts each changed value's rows in that `DISTINCT`'s input at the
+refresh's current state of its source, the same table, snapshot or view the rest
+of the program reads, and applies only those changes in membership
+(`DistinctLookupMembershipSpec`). Deleting one of two duplicates keeps the value,
+and deleting both removes it once. This holds for a `DISTINCT` that reads one
+table or view row by row, through filters and projections.
+
 A row-level (`SIMPLE_PROJECTION`) view also recomputes in full under `AUTO`, and
 `INCREMENTAL STRICT` refuses it, when it tests a `LEFT JOIN`'s right side for
 `NULL` in a way its program misses: a column the join doesn't compare, of a right
@@ -1828,24 +1838,25 @@ them exactly.
 A view that keeps a count for each of its rows, as `SELECT DISTINCT` does
 (`AGGREGATE_GROUP`), over a join to the distinct rows of a lookup (a `DISTINCT`
 subquery, one grouped by its columns alone, or an `IN` or `EXISTS` subquery
-written as one) has a program that takes a change in how many rows of the lookup
-share a key for a change in whether the key is there
-([#444](https://github.com/openivm/openivm-spark/issues/444)). A row-level view
-that keeps the rows a deduplicated lookup doesn't match also misses the rows a
-change to the lookup moves when the join compares a column the lookup computes,
-such as `lower(k)` ([#443](https://github.com/openivm/openivm-spark/issues/443)).
-A refresh recomputes such a view when its lookup changed, with reason
+written as one) that a refresh can't count that way, such as a `DISTINCT` over a
+join, a union, a window or another `DISTINCT`, has a program that takes a change
+in how many rows of the lookup share a key for a change in whether the key is
+there ([#444](https://github.com/openivm/openivm-spark/issues/444)). A row-level
+view that keeps the rows a deduplicated lookup doesn't match also misses the
+rows a change to the lookup moves when the join compares a column the lookup
+computes, such as `lower(k)`
+([#443](https://github.com/openivm/openivm-spark/issues/443)). A refresh
+recomputes such a view when its lookup changed, with reason
 `deduplicated_lookup_count` or `computed_lookup_null_test`, and refreshes it
 incrementally when only its other inputs changed. `ADVANCE SOURCE VERSIONS`
 refuses such a change to a pinned lookup instead of recomputing. CREATE, `ALTER
 ... SET REFRESH POLICY` and `EXPLAIN` refuse it under `INCREMENTAL STRICT`, which
 would refuse each such recompute. In CDF mode, `INCREMENTAL STRICT` accepts the
 anti-join on a computed column, whose refresh keeps it exact, and a count over
-joins of materialized views that compare
-their columns as they are stays incremental, since the refresh recomputes the
-groups the changes reach. Deduplicate the lookup, or compute the compared
-column, in a materialized view of its own and join that view instead
-(`DeduplicatedLookupSpec`).
+joins of materialized views that compare their columns as they are stays
+incremental, since the refresh recomputes the groups the changes reach.
+Deduplicate the lookup, or compute the compared column, in a materialized view of
+its own and join that view instead (`DeduplicatedLookupSpec`).
 
 When an `AGGREGATE_GROUP` or `AGGREGATE_HAVING` refresh recomputes its affected
 groups, it applies them to the view's table in one `MERGE`: a group that no
