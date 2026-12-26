@@ -3,6 +3,7 @@ package org.openivm.spark.parity
 import org.openivm.spark.parity.base.IvmParitySpecBase
 
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.types.StringType
 import org.openivm.spark.common.{MvCatalog, StagingCatalog}
 
 /** Parity port of `openivm/test/sql/schema_evolution.test`.
@@ -18,17 +19,20 @@ import org.openivm.spark.common.{MvCatalog, StagingCatalog}
   * Spark 3.5's openivm extension follows the same policy (#297): every MV
   * records a `sourceSchemaFingerprint` (SHA-256 over the DDL of the source
   * columns its query reads) at CREATE time, and `RefreshMaterializedViewCommand`
-  * recomputes it at refresh time. A change to a column the MV reads raises an
-  * `AnalysisException` with the `INCOMPATIBLE_VIEW_SCHEMA_CHANGE` error class;
-  * adding, dropping or changing a column it does not read does not.
+  * recomputes it at refresh time. Under INCREMENTAL STRICT a change to a column
+  * the MV reads raises an `AnalysisException` with the
+  * `INCOMPATIBLE_VIEW_SCHEMA_CHANGE` error class, while AUTO rebuilds the MV
+  * from the column as it is now; adding, dropping or changing a column it does
+  * not read does neither.
   *
   * The user-facing recovery path is DROP + CREATE: drop the MV, alter the
   * base table, recreate the MV. This spec verifies:
   *
   *   - Adding or dropping an un-referenced column leaves the fingerprint, and
   *     incremental refresh, intact.
-  *   - Fingerprint enforcement fires on a type change of a referenced column,
-  *     with the error class `INCOMPATIBLE_VIEW_SCHEMA_CHANGE`.
+  *   - Fingerprint enforcement fires on a type change of a referenced column
+  *     under INCREMENTAL STRICT, with the error class
+  *     `INCOMPATIBLE_VIEW_SCHEMA_CHANGE`.
   *   - After DROP + ALTER + recreate the MV is fully functional with the
   *     new schema fingerprint.
   */
@@ -129,9 +133,9 @@ abstract class SchemaEvolutionScenarios extends IvmParitySpecBase("schema-evolut
   // ──────────────────────────────────────────────────────────────────────────
   // (3) A type change of a column the MV reads flips the fingerprint.
   // ──────────────────────────────────────────────────────────────────────────
-  describe("(3) Column type change: fingerprint flips → REFRESH raises") {
+  describe("(3) Column type change: fingerprint flips → STRICT REFRESH raises, AUTO rebuilds") {
 
-    it("changing a referenced column's type via DROP+ADD trips the fingerprint guard") {
+    it("changing a referenced column's type via DROP+ADD trips the STRICT guard and rebuilds an AUTO view") {
       sql("CREATE TABLE IF NOT EXISTS t_type(id INT, val INT, extra INT) USING DELTA")
       sql("INSERT INTO t_type VALUES (1, 10, 100)")
       sql(
@@ -141,8 +145,9 @@ abstract class SchemaEvolutionScenarios extends IvmParitySpecBase("schema-evolut
           "'delta.columnMapping.mode' = 'name')"
       )
       sql(
-        "CREATE MATERIALIZED VIEW mv_type AS SELECT id, val FROM t_type"
+        "CREATE MATERIALIZED VIEW mv_type REFRESH POLICY INCREMENTAL STRICT AS SELECT id, val FROM t_type"
       )
+      sql("CREATE MATERIALIZED VIEW mv_type_auto AS SELECT id, val FROM t_type")
       val originalFp = lookup("mv_type").get.sourceSchemaFingerprint
 
       // Change `val`'s type by drop+add (Delta does not support
@@ -155,6 +160,10 @@ abstract class SchemaEvolutionScenarios extends IvmParitySpecBase("schema-evolut
         refreshMv("mv_type")
       }
       causeChain(ex).map(_.getMessage).mkString("\n") should include("INCOMPATIBLE_VIEW_SCHEMA_CHANGE")
+      // AUTO rebuilds the view from the column as it is now, as REFRESH ... FULL would.
+      refreshMv("mv_type_auto")
+      spark.table("mv_type_auto").schema("val").dataType shouldBe StringType
+      assertMvCorrect("mv_type_auto", "SELECT id, val FROM t_type")
 
       sql("DROP MATERIALIZED VIEW mv_type")
       clearStaging(qualName("t_type"))
