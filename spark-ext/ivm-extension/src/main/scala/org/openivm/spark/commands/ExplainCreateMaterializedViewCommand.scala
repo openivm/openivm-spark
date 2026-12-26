@@ -108,6 +108,17 @@ case class ExplainCreateMaterializedViewCommand(
         ChangePropagationFactory.forSession(spark),
         ordinaryCut = !result.clocked && sourceOptions.isEmpty,
         prefix = WindowPartitionKeys.provenPrefix(spark, tieMemo)
+      ) ++ Incrementalization.untracedLookup(
+        result.analyzed,
+        refreshPolicy,
+        classification.refreshType,
+        ChangePropagationFactory.forSession(spark)
+      ) ++ Incrementalization.deduplicatedLookup(
+        spark,
+        result.analyzed,
+        refreshPolicy,
+        classification.refreshType,
+        ChangePropagationFactory.forSession(spark)
       )
       val listed     = Incrementalization.inputs(result.analyzed) ++ refused ++ recompute ++ unscopedWindows
       val maintained = refreshPolicy == RefreshPolicy.Incremental || refreshPolicy == RefreshPolicy.IncrementalStrict

@@ -3932,7 +3932,8 @@ object SparkRefreshRewriter {
 
   /** Replace `memory.main.<identifier>` (bare or backticked) → either
     *   - ``delta.`<verified path>` <clause>`` if `<identifier>` is a
-    *     snapshot-PINNED source (registered in [[activeSnapshotPins]]); OR
+    *     snapshot-PINNED source (registered in [[activeSnapshotPins]]),
+    *     aliased by `<identifier>` when the program gives it no alias; OR
     *   - the collected current relation for a joined CDF input; OR
     *   - a session-local snapshot view for a captured intercept input; OR
     *   - `` `<db>`.`<table>` `` if `<identifier>` is an UNPINNED tracked source
@@ -3981,7 +3982,7 @@ object SparkRefreshRewriter {
           pinnedPathFor(short, pathMap) match {
             case Some(path) =>
               val escaped = path.replace("`", "``")
-              s"delta.`$escaped` $clause"
+              MemoryMainRefs.keepSourceName(sql, end, short, s"delta.`$escaped` $clause")
             case None =>
               throw new PinnedSourcePathMissingException(
                 s"snapshot-pinned source '$short' has no verified Delta path; refusing to emit a " +
@@ -3991,17 +3992,15 @@ object SparkRefreshRewriter {
         case None =>
           currentMap
             .get(short.toLowerCase(java.util.Locale.ROOT))
-            .map { relation =>
-              // The running-window fallback correlates its EXISTS with the unaliased source name.
-              val where = skipWhitespace(sql, end)
-              if (isKeywordAt(sql, where, "WHERE") && isKeywordAt(sql, skipWhitespace(sql, where + 5), "EXISTS"))
-                s"$relation AS `$short`"
-              else relation
-            }
+            .map(MemoryMainRefs.keepSourceName(sql, end, short, _))
             .getOrElse {
               qualifiedMap.get(short) match {
-                case Some(qual) => qual.split("\\.").map(p => s"`$p`").mkString(".")
-                case _          => s"`$short`"
+                case Some(qual) =>
+                  val parts    = qual.split("\\.")
+                  val relation = parts.map(p => s"`$p`").mkString(".")
+                  if (parts.last.equalsIgnoreCase(short)) relation
+                  else MemoryMainRefs.keepSourceName(sql, end, short, relation)
+                case _ => s"`$short`"
               }
             }
       }
@@ -6633,9 +6632,9 @@ object SparkRefreshRewriter {
           val short    = normalizeSqlIdentifier(relation).split("\\.").lastOption.getOrElse(relation)
           var aliasAt  = skipWhitespace(block, refEnd)
           if (isKeywordAt(block, aliasAt, "AS")) aliasAt = skipWhitespace(block, aliasAt + "AS".length)
-          val aliasEnd = scanBareToken(block, aliasAt)
+          val aliasEnd = aliasTokenEnd(block, aliasAt)
           val alias =
-            if (aliasEnd > aliasAt) block.substring(aliasAt, aliasEnd)
+            if (aliasEnd > aliasAt) block.substring(aliasAt, aliasEnd).stripPrefix("`").stripSuffix("`")
             else short
           if (!sqlClauseKeywords.contains(alias.toUpperCase)) refs += SqlRelationRef(relation, alias)
         }
@@ -6699,7 +6698,7 @@ object SparkRefreshRewriter {
           val short    = relation.split("\\.").lastOption.getOrElse(relation)
           var aliasAt  = skipWhitespace(block, refEnd)
           if (isKeywordAt(block, aliasAt, "AS")) aliasAt = skipWhitespace(block, aliasAt + "AS".length)
-          val aliasEnd = scanBareToken(block, aliasAt)
+          val aliasEnd = aliasTokenEnd(block, aliasAt)
           val alias =
             if (aliasEnd > aliasAt) block.substring(aliasAt, aliasEnd)
             else short
@@ -6712,6 +6711,10 @@ object SparkRefreshRewriter {
     }
     aliases.toVector.distinct.sortBy(_.toLowerCase)
   }
+
+  // A quoted alias, such as the one a collected snapshot keeps its source name by, is one token like a bare one.
+  private def aliasTokenEnd(block: String, at: Int): Int =
+    if (at < block.length && block.charAt(at) == '`') skipDelimited(block, at, '`') else scanBareToken(block, at)
 
   private def scanBareToken(text: String, start: Int): Int = {
     var i = start

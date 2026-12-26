@@ -619,6 +619,17 @@ private[commands] object RefreshPolicyTransition {
             ChangePropagationFactory.forSession(spark),
             ordinaryCut = !bound,
             prefix = WindowPartitionKeys.recordedPrefix(meta.properties)
+          ) ++ Incrementalization.untracedLookup(
+            refreshed,
+            policy,
+            meta.refreshType,
+            ChangePropagationFactory.forSession(spark)
+          ) ++ Incrementalization.deduplicatedLookup(
+            spark,
+            refreshed,
+            policy,
+            meta.refreshType,
+            ChangePropagationFactory.forSession(spark)
           )
         }.distinct
       if (findings.nonEmpty) reject(meta, policy, findings.head.code + Incrementalization.lines(findings))
@@ -764,7 +775,8 @@ private[commands] object RefreshPolicyTransition {
         computeAggregateHavingDataColumns(spark, compiled, meta.querySql, sparkInitialLoadSql),
         overrideClass,
         publicationHaving.swap.toOption,
-        bridge.roundedHaving
+        bridge.roundedHaving,
+        unmaintained(plan)
       )
       if (needsIncremental && classification.refreshType == RefreshTypeCode.FullRefresh)
         reject(meta, policy, classificationReason(classification, publicationHaving.swap.toOption))

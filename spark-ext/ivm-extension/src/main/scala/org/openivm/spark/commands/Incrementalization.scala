@@ -147,13 +147,66 @@ private[spark] object Incrementalization {
             "whole view. Compute it in the query that reads the view, or use REFRESH POLICY AUTO or FULL."
         )
       )
-    else
-      clocks :+ Finding(
-        OperatorCode,
-        s"The query compiles only to a full recompute (reason: $reason). Rewrite it into an incrementally " +
-          "maintainable shape, or use REFRESH POLICY AUTO or FULL."
-      )
+    else if (reason == MvCommandHelper.WholeAggregateOperatorReason) clocks :+ wholeAggregateOperator
+    else if (reason == MvCommandHelper.SeveralAntiJoinsReason) clocks :+ severalAntiJoins(SemiJoins.antiJoins(analyzed))
+    else {
+      val specific =
+        if (reason == MvCommandHelper.OuterJoinNullTestReason)
+          SemiJoins.nullTestedOuterColumn(analyzed).map(outerJoinNullTest).toSeq
+        else if (RecomputeReasons(reason) || reason == "compile_failed") SemiJoins.findings(analyzed)
+        else Nil
+      if (specific.nonEmpty) clocks ++ specific
+      else
+        clocks :+ Finding(
+          OperatorCode,
+          s"The query compiles only to a full recompute (reason: $reason). Rewrite it into an incrementally " +
+            "maintainable shape, or use REFRESH POLICY AUTO or FULL."
+        )
+    }
   }
+
+  /** Tracks maintaining the LEFT JOIN NULL tests the row-level program gets wrong. */
+  private[spark] val LeftJoinIssue = "https://github.com/openivm/openivm-spark/issues/383"
+
+  /** Tracks the changes a DML-log refresh misses in an anti-join that compares more than one column. */
+  private[spark] val MultiColumnAntiJoinIssue = "https://github.com/openivm/openivm-spark/issues/392"
+
+  /** Tracks maintaining a NOT IN that compares several columns that can be NULL. */
+  private[spark] val NullableNotInIssue = "https://github.com/openivm/openivm-spark/issues/423"
+
+  /** Tracks maintaining a count over a join to a deduplicated lookup. */
+  private[spark] val DeduplicatedLookupIssue = "https://github.com/openivm/openivm-spark/issues/444"
+
+  /** Tracks maintaining an anti-join in intercept mode that compares a column its lookup computes. */
+  private[spark] val ComputedLookupIssue = "https://github.com/openivm/openivm-spark/issues/443"
+
+  private[commands] def outerJoinNullTest(tested: (String, String)): Finding = {
+    val (column, side) = tested
+    Finding(
+      OperatorCode,
+      s"$side.$column IS NULL tests a column that the LEFT JOIN to $side doesn't compare, over rows that side " +
+        s"deduplicates or groups, and the incremental plan misses how changes to $side change that test " +
+        s"($LeftJoinIssue), so every refresh would recompute the whole view. Test a column the join compares " +
+        "instead, or use REFRESH POLICY AUTO or FULL."
+    )
+  }
+
+  private def severalAntiJoins(count: Int): Finding =
+    Finding(
+      OperatorCode,
+      s"The query tests the right sides of $count LEFT JOINs for NULL without DISTINCT or GROUP BY above them, and " +
+        s"the incremental plan maintains such rows through only one ($LeftJoinIssue), so every refresh would " +
+        "recompute the whole view. Keep one of them in this view and apply the others in a view that reads it, " +
+        "deduplicate the rows with DISTINCT, or use REFRESH POLICY AUTO or FULL."
+    )
+
+  private val wholeAggregateOperator = Finding(
+    OperatorCode,
+    "WHERE, HAVING or UNION ALL over an aggregate without GROUP BY decides whether its one row is output, and the " +
+      "incremental plan maintains only the aggregate's values, so every refresh would recompute the whole view. " +
+      "Output the aggregate as it is, and filter or combine it in the query that reads the view, or use REFRESH " +
+      "POLICY AUTO or FULL."
+  )
 
   private val RecomputeReasons = Set("signed_delta_recompute_verified", "no_real_delta")
 
@@ -273,6 +326,84 @@ private[spark] object Incrementalization {
       )
     }
   }
+
+  /** A query that keeps the rows a grouped lookup ([[LeftJoinAffectedKeys.groupedLookupTest]]) doesn't match where a
+    * refresh can't find the rows a change to that lookup moves: it compares the lookup with an expression, not a
+    * column, or, in intercept mode, the lookup is the left side of a RIGHT JOIN. INCREMENTAL STRICT would refuse every
+    * refresh after the lookup changes, so CREATE, ALTER and EXPLAIN refuse it instead.
+    */
+  def untracedLookup(
+      analyzed: LogicalPlan,
+      policy: RefreshPolicy,
+      refreshType: Int,
+      propagation: ChangePropagation
+  ): Seq[Finding] =
+    if (policy != RefreshPolicy.IncrementalStrict || refreshType != RefreshTypeCode.SimpleProjection) Nil
+    else {
+      val lookups = LeftJoinAffectedKeys.groupedLookups(analyzed)
+      val refused = s"(${MvCommandHelper.GroupedLookupReason}), so INCREMENTAL STRICT would refuse every refresh " +
+        "after the subquery's rows change."
+      val computed = lookups.flatMap(_.keys).find(!_.isInstanceOf[Attribute]).map { key =>
+        Finding(
+          OperatorCode,
+          "The query keeps the rows that a subquery or DISTINCT lookup doesn't match, as NOT EXISTS, LEFT ANTI JOIN " +
+            s"or a LEFT JOIN tested for NULL do, and compares ${key.sql}, which isn't a column, with it. A refresh " +
+            "finds the rows a change to the subquery moves only through compared columns when it compares several, " +
+            s"or one whose value its rows don't keep unique $refused Compare columns, for example by computing the " +
+            "expression as a column of a view that this one reads, or use REFRESH POLICY AUTO or FULL."
+        )
+      }
+      lazy val mirrored = lookups.find(_.mirrored).filter(_ => propagation.requiresDmlInterception).map { _ =>
+        Finding(
+          OperatorCode,
+          "The query keeps the rows that a DISTINCT lookup on the left of a RIGHT JOIN doesn't match. In intercept " +
+            "mode a refresh finds the rows a change to such a lookup moves only when a LEFT JOIN has it on its right " +
+            s"$refused Write it as a LEFT JOIN with the lookup on the right, or use REFRESH POLICY AUTO or FULL."
+        )
+      }
+      computed.orElse(mirrored).toSeq
+    }
+
+  /** A view over a join to a deduplicated lookup whose changes its program applies wrongly ([[DeduplicatedLookups]]).
+    * A refresh recomputes it after the lookup changes, which INCREMENTAL STRICT would refuse, so CREATE, ALTER and
+    * EXPLAIN refuse it instead.
+    */
+  def deduplicatedLookup(
+      spark: SparkSession,
+      analyzed: LogicalPlan,
+      policy: RefreshPolicy,
+      refreshType: Int,
+      propagation: ChangePropagation
+  ): Seq[Finding] =
+    if (policy != RefreshPolicy.IncrementalStrict) Nil
+    else
+      DeduplicatedLookups.refused(spark, analyzed, refreshType, propagation).headOption.toSeq.map { lookup =>
+        val tables = DeduplicatedLookups.tables(lookup)
+        lookup.computed.fold(
+          Finding(
+            OperatorCode,
+            s"The query deduplicates its rows, as SELECT DISTINCT does, over a join to the distinct rows of $tables: " +
+              "a DISTINCT subquery, one grouped by its columns alone, or an IN or EXISTS subquery written as one. " +
+              "Its incremental program keeps a count for each row and takes a change in how many rows of the lookup " +
+              s"share a key for a change in whether the key is there ($DeduplicatedLookupIssue), so INCREMENTAL " +
+              s"STRICT would refuse every refresh after the lookup changes (${MvCommandHelper.DeduplicatedLookupReason})." +
+              " Deduplicate the lookup in a materialized view of its own and join that view, or use REFRESH POLICY " +
+              "AUTO, which recomputes the view after the lookup changes, or FULL."
+          )
+        ) { key =>
+          val column = DeduplicatedLookups.written(key)
+          Finding(
+            OperatorCode,
+            s"The query keeps the rows that the distinct values of $column from $tables don't match, as NOT EXISTS, " +
+              "LEFT ANTI JOIN or a LEFT JOIN tested for NULL do. In intercept mode a refresh misses the rows a " +
+              s"change to the lookup moves when the lookup computes the column it is compared on ($ComputedLookupIssue)" +
+              ", so INCREMENTAL STRICT would refuse every refresh after the lookup changes " +
+              s"(${MvCommandHelper.ComputedLookupReason}). Compute $column as a column of a materialized view that " +
+              "this one reads and compare that column, or use REFRESH POLICY AUTO, which recomputes the view after " +
+              "the lookup changes, or FULL."
+          )
+        }
+      }
 
   /** A window over all rows that CREATE takes out with the unique prefix of its ordering it proves, but that REFRESH
     * can't take out of the plan it runs, `refreshed` (by default the definition), with the columns CREATE records for

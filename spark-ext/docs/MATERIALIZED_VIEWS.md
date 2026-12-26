@@ -16,6 +16,15 @@ does not conflict. `EXPLAIN CREATE` and `SHOW REFRESH SQL` check the same
 rule. An explicit `REFRESH POLICY FULL` uses the defining query, but switching
 to a policy that needs the native plan requires distinct source names.
 
+A CDF refresh reads each source through a relation bound to the version it
+collected. A source the definition names without an alias keeps its own name
+as that relation's alias, so a column qualified by its table name, as in
+`FROM s WHERE s.k IN (SELECT k FROM a)`, resolves as it does in the defining
+query ([#409](https://github.com/openivm/openivm-spark/issues/409)). CREATE
+and every refresh read a `VERSION AS OF` or `TIMESTAMP AS OF` source at its
+verified Delta path, and it keeps its own name there the same way
+([#421](https://github.com/openivm/openivm-spark/issues/421)).
+
 A projection refresh reads a collected CDF range only through a whole Delta
 table or an OpenIVM public projection of its backing columns. Replacing a
 source table with a filtered view over the same log is not equivalent, even
@@ -362,12 +371,18 @@ and the input changes pending for retry. An unsafe lookup preimage or an
 unsupported public comparison (such as a `MAP` in the unstaged result)
 stops the repair before either target write.
 
-Before choosing an intercept writer, Spark checks the SQL settings recorded
-at CREATE and matches the collected stages to the source snapshots, even
-when only the preserved input changed. A write between collection and
-capture requires a `REFRESH` retry. Probes, appends and replacements read
-the same snapshots, so later changes remain pending. Restore incompatible
-settings before retrying; recreate a view that lacks the settings record.
+In intercept mode, a `SIMPLE_PROJECTION` over a join collects its staged
+changes and records the version of each source that they reach, together,
+under the lock that orders intercepted writes. Every read of a source in the
+refresh, including a lookup, uses that version, so a write that commits after
+collection stays pending and the next refresh applies it once. If no staged
+change describes a source's version, or another application keeps staging
+changes while the refresh collects, the refresh fails before writing and asks
+for a `REFRESH` retry. Before choosing a writer for an outer join, Spark
+checks the SQL settings recorded at CREATE, even when only the preserved
+input changed. Probes, appends and replacements read the same snapshots.
+Restore incompatible settings before retrying; recreate a view that lacks the
+settings record.
 
 The default STRICT CDF repair checks the same SQL settings and committed
 cut, then follows both change images to the preserved keys and replaces
@@ -399,6 +414,29 @@ back on, is refused before a cursor or row changes, with `INCREMENTAL STRICT
 refuses a full refresh of <view>: unverified_input_history (...)` and
 `incremental_strict_rejected`. `ALTER MATERIALIZED VIEW ... SET REFRESH POLICY
 AUTO` lets the next refresh apply it; set `INCREMENTAL STRICT` again afterwards.
+
+A filter that tests a `DISTINCT` lookup a `LEFT JOIN` compares on more than one
+column, as in `LEFT JOIN (SELECT DISTINCT k, k2 FROM codes) c ON f.k = c.k AND
+f.k2 = c.k2 WHERE c.k IS NULL`, or on one column whose value the lookup's rows
+don't keep unique, as in `ON f.k = c.k AND c.k2 = 1`
+([#436](https://github.com/openivm/openivm-spark/issues/436)), needs this keyed
+repair under every policy. Its compiled program applies the filter before it
+finds the rows a lookup change moves
+([#392](https://github.com/openivm/openivm-spark/issues/392)). In CDF
+mode, `AUTO` and `INCREMENTAL` use the repair while the SQL settings recorded at
+CREATE still hold. In intercept mode, Spark finds the preserved keys from both
+signs of the staged lookup rows and replaces those keys' rows at the collected
+cut, staging the signed difference for downstream views. A refresh finds the
+filter in the stored definition, so a view created before this repair needs no
+`CREATE OR REPLACE`. When the repair can't prove a change, for example after a
+SQL setting recorded at CREATE changes, `AUTO` recomputes the view with reason
+`grouped_lookup_null_test` and `INCREMENTAL STRICT` refuses. The repair finds
+those rows only through columns of the kept side, so CREATE, `ALTER ... SET
+REFRESH POLICY INCREMENTAL STRICT` and `EXPLAIN` refuse such a filter under
+`INCREMENTAL STRICT` when it compares an expression such as `upper(f.k)`, which
+`NOT EXISTS` and `LEFT ANTI JOIN` over several columns become, and, in intercept
+mode, when the lookup is the left side of a `RIGHT JOIN`. `AUTO` recomputes
+those views after a lookup change.
 
 For row-local `LEFT JOIN` projections, STRICT CDF uses Spark equality to
 find affected `FLOAT` and `DOUBLE` keys. Both signs of zero match, NaN
@@ -1631,13 +1669,75 @@ everything, and the CREATE fails.
 | `GROUP_RECOMPUTE`      | 6    | Affected-keys DELETE+INSERT                      | `GroupRecomputeSpec`   |
 | `TOP_K`                | 7    | Explicit demote to `FULL_REFRESH`                | `TopKSpec`             |
 | `DISTINCT_INCREMENTAL` | 8    | COUNT(\*)-monoid MERGE                           | `DistinctSpec`         |
-| `SEMI_ANTI_RECOMPUTE`  | 9    | Currently fallbacks to FULL_REFRESH (documented) | `SemiAntiSpec`         |
+| `SEMI_ANTI_RECOMPUTE`  | 9    | Rewritten as joins to distinct keys (see below)  | `SemiJoinStrictSpec`   |
 | `CLOCK_WINDOW_RECOMPUTE` | 101 | Recompute at one recorded instant over bounded inputs, write changed rows | `ClockWindowCdfSpec` |
 
 MIN/MAX grouped aggregates use the `AGGREGATE_GROUP` affected-groups path
 (`AggregateMinMaxSpec`). N-way INNER/LEFT/RIGHT/FULL OUTER joins ride on the
 AGGREGATE_GROUP or SIMPLE_PROJECTION path (`JoinsSpec`). MV-over-MV chains are
 supported at depth ≤ 2 (`ChainedSpec`); depth > 2 is out of scope.
+
+`IN (SELECT ...)`, `EXISTS`, `NOT EXISTS`, `NOT IN`, `LEFT SEMI JOIN` and
+`LEFT ANTI JOIN` are maintained as joins (`SemiJoinStrictSpec`,
+`AntiJoinStrictSpec`). CREATE writes each one as a join of the one table it
+filters to the distinct keys of its subquery: an inner join for a semi-join, and
+a left join that keeps the rows without a match for an anti-join. The table keeps
+its alias and columns, so `*` and `struct(*)` read the same columns, and
+duplicate subquery rows never repeat a row. An anti-join may compare several
+columns, and so may a `NOT IN` whose compared columns are kept from being NULL
+on both sides, for example with `IS NOT NULL`. `NOT IN` keeps SQL's NULL rules: a
+NULL in the subquery removes every row, and a NULL value is removed while the
+subquery returns any row. When the query as written would be recomputed in full,
+CREATE keeps this form as the view's query if it is incrementally maintainable. A
+query that already refreshes incrementally, or that reads the clock, keeps its
+own form. `EXPLAIN` reports the same verdict.
+
+A subquery can be correlated only through equalities, which may compare
+expressions such as `b.k = lower(a.k)` or match NULLs with `<=>`. `INCREMENTAL
+STRICT` refuses with `OPERATOR_NOT_INCREMENTALIZABLE`, naming the fix, a semi- or
+anti-join that correlates through anything else, sits under `OR`, `NOT` or
+`CASE` or in `HAVING`, compares columns of more than one table or of a table an
+outer join pads with NULLs, correlates a subquery that aggregates, deduplicates
+or limits rows, compares subquery values as a type that can make two of them
+equal or through an implicit cast, or is a `NOT IN` that compares values that
+can be NULL with a correlated subquery, or several columns that can be NULL
+([#423](https://github.com/openivm/openivm-spark/issues/423)), or matches NULLs
+with `<=>` between two nullable columns. It also refuses a query that keeps rows
+through more than one anti-join or `NOT IN` that the compiler can't maintain
+together, as in a query without `DISTINCT` or `GROUP BY` above them; split it
+into a view per anti-join.
+
+A row-level (`SIMPLE_PROJECTION`) view also recomputes in full under `AUTO`, and
+`INCREMENTAL STRICT` refuses it, when it tests a `LEFT JOIN`'s right side for
+`NULL` in a way its program misses: a column the join doesn't compare, of a right
+side that deduplicates or groups (`outer_join_null_test`), or the right sides of
+more than one `LEFT JOIN` (`several_anti_joins`). Test a column the join compares
+instead, or keep one such join per view; `DISTINCT` or `GROUP BY` above the joins
+keeps the view incremental.
+[#383](https://github.com/openivm/openivm-spark/issues/383) tracks maintaining
+them exactly.
+
+A view that keeps a count for each of its rows, as `SELECT DISTINCT` does
+(`AGGREGATE_GROUP`), over a join to the distinct rows of a lookup (a `DISTINCT`
+subquery, one grouped by its columns alone, or an `IN` or `EXISTS` subquery
+written as one) has a program that takes a change in how many rows of the lookup
+share a key for a change in whether the key is there
+([#444](https://github.com/openivm/openivm-spark/issues/444)). A row-level view
+that keeps the rows a deduplicated lookup doesn't match also misses the rows a
+change to the lookup moves when the join compares a column the lookup computes,
+such as `lower(k)` ([#443](https://github.com/openivm/openivm-spark/issues/443)).
+A refresh recomputes such a view when its lookup changed, with reason
+`deduplicated_lookup_count` or `computed_lookup_null_test`, and refreshes it
+incrementally when only its other inputs changed. `ADVANCE SOURCE VERSIONS`
+refuses such a change to a pinned lookup instead of recomputing. CREATE, `ALTER
+... SET REFRESH POLICY` and `EXPLAIN` refuse it under `INCREMENTAL STRICT`, which
+would refuse each such recompute. In CDF mode, `INCREMENTAL STRICT` accepts the
+anti-join on a computed column, whose refresh keeps it exact, and a count over
+joins of materialized views that compare
+their columns as they are stays incremental, since the refresh recomputes the
+groups the changes reach. Deduplicate the lookup, or compute the compared
+column, in a materialized view of its own and join that view instead
+(`DeduplicatedLookupSpec`).
 
 When an `AGGREGATE_GROUP` or `AGGREGATE_HAVING` refresh recomputes its affected
 groups, it applies them to the view's table in one `MERGE`: a group that no
@@ -1657,6 +1757,14 @@ recomputed groups (`rejected=group_key_not_unique`), or when the recomputed
 groups read the view's own table (`rejected=replacement_reads_target`). The
 snapshot program keeps its separate delete and insert when the inserted rows read
 the view's own table. See `AtomicGroupPublishSpec`.
+
+An aggregate without `GROUP BY` keeps its one row, and any projection of it,
+incrementally. A `WHERE` or `HAVING` that filters that row, or a `UNION ALL` of
+such aggregates, decides whether the row is output at all, which the
+`SIMPLE_AGGREGATE` program can't maintain: `INCREMENTAL STRICT` refuses it, and
+`AUTO` recomputes it in full with reason `whole_aggregate_operator`
+(`SimpleAggregateFilterSpec`). Filter the aggregate in the query that reads the
+view instead.
 
 A `SIMPLE_AGGREGATE` refresh with `MIN` or `MAX` recomputes the view's one row
 from the source, and one with `AVG` derives the average from its running sums
@@ -2308,7 +2416,11 @@ sources. It never resolves "latest": each supplied Delta version is validated,
 the old/new snapshot delta is applied through the existing incremental program,
 and the query pins, pin telemetry, source watermarks, and MV version are
 published together only after the data apply succeeds. Repeating the same map is
-a no-op. Before advancing a pin, refresh any changed unpinned CDF inputs.
+a no-op. A change to a pinned lookup that a refresh would recompute
+(`deduplicated_lookup_count`, `computed_lookup_null_test` or
+`grouped_lookup_null_test`) refuses the advance with
+`ADVANCE_SOURCE_VERSIONS_NOT_INCREMENTALIZABLE` and leaves the view as it was;
+drop the view and create it at the new versions. Before advancing a pin, refresh any changed unpinned CDF inputs.
 Their paths, table IDs and versions must still match the consumed cut, even
 when a replacement table has the same version as its predecessor.
 For views with both pinned and live CDF inputs, a refresh that proves no

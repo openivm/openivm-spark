@@ -363,7 +363,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
   def joinedGroup(query: LogicalPlan): Boolean = {
     val plan = InlineCTE(alwaysInline = true)(query)
-    !plan.exists(n => n.isInstanceOf[Window] || n.isInstanceOf[Union]) && plan.exists {
+    // A subquery predicate is not row-local, so the scoped executor can't replay it.
+    !plan.exists(n =>
+      n.isInstanceOf[Window] || n.isInstanceOf[Union] || n.expressions.exists(SubqueryExpression.hasSubquery)
+    ) && plan.exists {
       case a: Aggregate => a.groupingExpressions.nonEmpty && a.child.exists(_.isInstanceOf[Join])
       case _            => false
     }
