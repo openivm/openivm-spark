@@ -725,7 +725,7 @@ private[commands] object DeltaInputs extends Logging {
   // the frozen floor and the refresh clock before it that made this refresh recapture the input without a floor.
   // A `snapshot` point keeps no chain: its accepted rows are the input's snapshot plus `compensation`, the net of
   // the change commits it skipped that its view's clock window can still select. `pruned` is the latest floor at
-  // which a refresh dropped such rows from it.
+  // which a refresh could drop such rows from it.
   private final case class Point(
       source: Source,
       rule: Rule,
@@ -735,7 +735,7 @@ private[commands] object DeltaInputs extends Logging {
       legacy: Option[StructType] = None,
       released: Option[(Long, Long)] = None,
       snapshot: Boolean = false,
-      compensation: Option[SkippedCompensation.Generation] = None,
+      compensation: Option[SkippedCompensation.Layers] = None,
       pruned: Option[Long] = None
   ) {
     val name: String = source.name
@@ -801,11 +801,11 @@ private[commands] object DeltaInputs extends Logging {
 
     def retained(spark: SparkSession, view: String, prove: Boolean = false): Option[(String, () => DataFrame)] =
       if (snapshot)
-        compensation.map { generation =>
+        compensation.map { layers =>
           val projection = rule.projection.get
           lazy val frame = projection.restore(
             SkippedCompensation
-              .applyTo(spark, projection.select(CdfCreateSnapshots.readSnapshot(spark, source)), generation, view),
+              .applyTo(spark, projection.select(CdfCreateSnapshots.readSnapshot(spark, source)), layers, view),
             source.schema
           )
           name -> (() => frame)
@@ -827,6 +827,12 @@ private[commands] object DeltaInputs extends Logging {
       * signed row is kept only while `window`, at `prune`, still admits it: the window only narrows as the clock
       * advances, and the floor margin covers a later clock that falls back up to a day. Without `prune` this refresh
       * drops no row. `clock` is the instant the refresh evaluates its view at.
+      *
+      * The rows of this refresh's skipped commits become a generation of their own, so a refresh rewrites none of the
+      * earlier ones (#510): rows the floor passed go with a whole generation, oldest first, or with a merge that keeps
+      * the generations within their configured count. Their plus rows sum while none of them holds a minus row; rows a
+      * skipped commit adds can cancel rows an earlier one removed, so such a commit nets the whole compensation again.
+      * A refresh that skipped nothing reads no generation unless its floor rose.
       */
     def compensated(
         spark: SparkSession,
@@ -847,27 +853,59 @@ private[commands] object DeltaInputs extends Logging {
       val restarted  = copy(baseline = reset.getOrElse(baseline), legacy = if (reset.isEmpty) legacy else None)
       pruned.filter(_ => window.nonEmpty).foreach(RetainedFloor.requireCovers(view, name, _, clock))
       if (prior.isEmpty && files.isEmpty) return restarted.copy(compensation = None)
+      // A write OpenIVM did not make refuses the refresh before it advances, even one that reads none of the rows.
+      prior.foreach(SkippedCompensation.verify(spark, _, view))
       val floor = window.flatMap(_ => (pruned.toSeq ++ prune.toSeq).reduceOption(_ max _))
       val zone  = spark.sessionState.conf.sessionLocalTimeZone
       val bound = for (condition <- window; at <- prune) yield EvaluationClock.bind(condition, zone, at)
       def kept(rows: DataFrame): DataFrame      = bound.fold(rows)(SkippedCompensation.where(rows, _))
       def projected(rows: DataFrame): DataFrame = projection.select(kept(rows))
-      val earlier                               = prior.map(SkippedCompensation.sides(spark, _, columns, view)).toVector
-      val plus  = (earlier.map(s => kept(s._1)) ++ files.map(f => projected(f._1))).reduce(_.unionByName(_))
-      val minus = (earlier.map(s => kept(s._2)) ++ files.map(f => projected(f._2))).reduce(_.unionByName(_))
-      val rows  = SkippedCompensation.net(plus, minus)
-      val count = rows.count()
-      val next =
-        if (count == 0L) None
-        else if (files.isEmpty && prior.exists(_.rows == count)) prior
+      // Name each generation by what decides its rows, so a retried refresh replaces its failed attempt's.
+      val seed = s"$view\n${restarted.identity}\n${prior.fold("")(_.key)}\n$start\n${source.version}\n" +
+        prune.fold("")(_.toString)
+      def named(kind: String) =
+        java.util.UUID.nameUUIDFromBytes(s"$seed$kind".getBytes(java.nio.charset.StandardCharsets.UTF_8))
+      val risen = bound.nonEmpty && prune.exists(at => pruned.forall(_ < at))
+      val earlier = prior.fold(Vector.empty[SkippedCompensation.Generation])(_.generations) match {
+        case generations if risen => generations.dropWhile(SkippedCompensation.passed(spark, _, kept, view))
+        case generations          => generations
+      }
+      // The whole compensation, netted again as one generation.
+      def renetted(added: Seq[SkippedCompensation.Generation]): Vector[SkippedCompensation.Generation] = {
+        val (before, after) = SkippedCompensation.sides(spark, earlier ++ added, columns, view)
+        val skipped         = files.filter(_ => added.isEmpty)
+        val plus            = (kept(before) +: skipped.map(f => projected(f._1))).reduce(_.unionByName(_))
+        val minus           = (kept(after) +: skipped.map(f => projected(f._2))).reduce(_.unionByName(_))
+        SkippedCompensation.writeNonEmpty(spark, location, named(""), SkippedCompensation.net(plus, minus)).toVector
+      }
+      val generations =
+        if (files.isEmpty) earlier
+        else if (earlier.nonEmpty && !earlier.forall(_.minus.contains(0L))) renetted(Nil)
         else {
-          // Name the generation by what decides its rows, so a retried refresh replaces its failed attempt's.
-          val seed = s"$view\n${restarted.identity}\n${prior.fold("")(_.key)}\n$start\n${source.version}\n" +
-            prune.fold("")(_.toString)
-          val id = java.util.UUID.nameUUIDFromBytes(seed.getBytes(java.nio.charset.StandardCharsets.UTF_8))
-          Some(SkippedCompensation.write(spark, location, id, rows))
+          val plus  = files.map(f => projected(f._1)).reduce(_.unionByName(_))
+          val minus = files.map(f => projected(f._2)).reduce(_.unionByName(_))
+          val rows  = SkippedCompensation.net(plus, minus)
+          SkippedCompensation.writeNonEmpty(spark, location, named("\nadded"), rows) match {
+            case None => earlier
+            case Some(added) if earlier.isEmpty || added.minus.contains(0L) =>
+              SkippedCompensation.capped(
+                spark,
+                location,
+                earlier :+ added,
+                FeatureGate.compensationGenerations(spark),
+                columns,
+                kept,
+                seed,
+                Set(added.path),
+                view
+              )
+            case Some(added) =>
+              val netted = renetted(Seq(added))
+              SkippedCompensation.discard(spark, added)
+              netted
+          }
         }
-      restarted.copy(compensation = next, pruned = floor)
+      restarted.copy(compensation = SkippedCompensation.Layers.of(generations), pruned = floor)
     }
 
     /** This chain as a snapshot point at its `source`, reading the same rows: its compensation is the net of `accepted`,
@@ -892,12 +930,14 @@ private[commands] object DeltaInputs extends Logging {
       val id   = java.util.UUID.nameUUIDFromBytes(seed.getBytes(java.nio.charset.StandardCharsets.UTF_8))
       val rows = SkippedCompensation.net(accepted, snapshot)
       restarted.copy(
-        compensation = SkippedCompensation.writeNonEmpty(
-          spark,
-          location,
-          id,
-          if (merge) rows.filter(col(SkippedCompensation.Sign) === 1) else rows
-        )
+        compensation = SkippedCompensation
+          .writeNonEmpty(
+            spark,
+            location,
+            id,
+            if (merge) rows.filter(col(SkippedCompensation.Sign) === 1) else rows
+          )
+          .map(g => SkippedCompensation.Layers(Vector(g)))
       )
     }
 
@@ -1529,7 +1569,7 @@ private[commands] object DeltaInputs extends Logging {
             Some(s"input $name lost history after version $version")
           case scala.util.Failure(_) => None
           case scala.util.Success(plan) =>
-            if (SkippedCompensation.recorded(node).exists(g => Try(SkippedCompensation.read(spark, g, view)).isFailure))
+            if (SkippedCompensation.recorded(node).exists(!SkippedCompensation.readable(spark, _, view)))
               Some(s"the compensation of input $name was changed")
             else
               plan
@@ -1611,7 +1651,7 @@ private[commands] object DeltaInputs extends Logging {
             OpenIvmInputRebaselineRequiredException.Explicit
         )
     if (old.snapshot) {
-      val intact = old.compensation.forall(g => Try(SkippedCompensation.read(spark, g, view)).isSuccess)
+      val intact = old.compensation.forall(SkippedCompensation.readable(spark, _, view))
       if (!intact)
         loses(s"the compensation of input $name was modified")(
           carried(old.copy(compensation = None, pruned = None), "compensation_dropped")
@@ -2338,7 +2378,7 @@ private[commands] object DeltaInputs extends Logging {
       SkippedCompensation.reclaim(
         spark,
         meta.location,
-        points.flatMap(_.compensation).toSet,
+        points.flatMap(_.compensation.toSeq.flatMap(_.generations)).toSet,
         FeatureGate.compensationRetentionMs(spark)
       )
     lazy val windows = program.plan match {

@@ -568,6 +568,14 @@ object FeatureGate {
   val CompensationRetentionKey: String = "spark.openivm.deltaInputs.compensationRetention"
   val CompensationRetentionDefault     = "168h"
 
+  /** How many generations a skipping input's compensation keeps (#510). A refresh whose skipped commits change it
+    * writes only their rows, as a new generation; past this many, the two adjacent generations with the fewest rows
+    * merge. So a row is rewritten about log2(rows / generations) times, instead of at each such refresh, and a read
+    * opens at most this many tables. Default 16. 1 rewrites the whole compensation at each such refresh, as before.
+    */
+  val CompensationGenerationsKey: String = "spark.openivm.deltaInputs.compensationGenerations"
+  val CompensationGenerationsDefault     = 16
+
   /** Let one look at a Delta table version settle Delta's deletion-vector check for every scan of that version in a
     * query, instead of a listing of the table's files per scan
     * ([[org.openivm.spark.optimizer.DeletionVectorScans]]). Default ON. Off, Delta's planner lists the files again
@@ -1067,6 +1075,9 @@ object FeatureGate {
           .trim
       )
     )
+
+  def compensationGenerations(spark: SparkSession): Int =
+    math.max(1, sessionConf(spark, CompensationGenerationsKey).fold(CompensationGenerationsDefault)(_.toInt))
 
   def allowNonDeterministic(spark: SparkSession): Boolean =
     spark.conf

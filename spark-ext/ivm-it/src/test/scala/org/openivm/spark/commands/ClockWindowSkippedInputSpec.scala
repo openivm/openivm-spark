@@ -149,6 +149,12 @@ class ClockWindowSkippedInputSpec extends IvmParitySpecBase("clock-window-skippe
 
     def compensated(i: Int): Long = Option(entry(i).get("compensation")).fold(0L)(_.get("rows").asLong())
 
+    /** The tables of input `i`'s compensation generations, oldest first. */
+    def generations(i: Int): Seq[(String, String)] =
+      Option(entry(i).get("compensation")).toSeq
+        .flatMap(c => Option(c.get("generations")).fold(Seq(c))(_.elements().asScala.toSeq))
+        .map(g => g.get("path").asText() -> g.get("table_id").asText())
+
     /** Blocks of copied input rows the view's state holds. */
     def copies: Int = {
       val name = MvCommandHelper.metaName(MvCatalog.lookup(spark, TableIdentifier(view)).get.name)
@@ -198,43 +204,110 @@ class ClockWindowSkippedInputSpec extends IvmParitySpecBase("clock-window-skippe
   }
 
   it("keeps the rows a skipped DELETE removed while the window can select them") {
-    val feeds = new Feeds("cwsk_del", 3)
+    // One generation, which each refresh that skips a commit replaces.
+    spark.conf.set(FeatureGate.CompensationGenerationsKey, "1")
+    try {
+      val feeds = new Feeds("cwsk_del", 3)
+      feeds.seed()
+      feeds.create(T0)
+      feeds.skip(s"DELETE FROM ${feeds.inputs(1)} WHERE id IN ('${feeds.id(1, 4)}', '${feeds.id(1, 5)}')")
+      feeds.refreshAndCheck(hours(1))
+      feeds.compensated(1) shouldBe 2L
+      feeds.compensated(0) shouldBe 0L
+      feeds.copies shouldBe 0
+
+      feeds.append(1, Seq(feeds.row(1, "fresh", hours(3))))
+      feeds.refreshAndCheck(hours(4))
+      feeds.compensated(1) shouldBe 2L
+      val root = new Path(feeds.entry(1).get("compensation").get("path").asText()).getParent
+      val fs   = root.getFileSystem(spark.sessionState.newHadoopConf())
+      def generations: Set[String] =
+        if (fs.exists(root)) fs.listStatus(root).filter(_.isDirectory).map(_.getPath.getName).toSet else Set.empty
+      feeds.skip(s"DELETE FROM ${feeds.inputs(1)} WHERE id = '${feeds.id(1, 6)}'")
+      feeds.refreshAndCheck(hours(6))
+      feeds.compensated(1) shouldBe 3L
+      def named: String = new Path(feeds.entry(1).get("compensation").get("path").asText()).getName
+      val before        = generations
+      (before - named) should not be empty
+      feeds.refreshAndCheck(hours(7))
+      // Generations its cut no longer names stay for the retention: state restored from before that cut reads them.
+      generations should contain allElementsOf before
+      spark.conf.set(FeatureGate.CompensationRetentionKey, "0")
+      try {
+        feeds.refreshAndCheck(hours(8))
+        // A refresh keeps only the generation its recorded cut names, once a publication covered the others.
+        generations shouldBe Set(named)
+        // Once the window, less the floor margin, passes them, no later refresh can select them.
+        feeds.refreshAndCheck(hours(12L * 24L))
+        feeds.compensated(1) shouldBe 0L
+        feeds.refreshAndCheck(hours(12L * 24L + 1L))
+        feeds.refreshAndCheck(hours(12L * 24L + 2L))
+        generations shouldBe empty
+      } finally spark.conf.unset(FeatureGate.CompensationRetentionKey)
+    } finally spark.conf.unset(FeatureGate.CompensationGenerationsKey)
+  }
+
+  it("adds each refresh's skipped rows as a generation and nets them as one once a skipped commit adds rows") {
+    val feeds = new Feeds("cwsk_gen", 2)
     feeds.seed()
     feeds.create(T0)
-    feeds.skip(s"DELETE FROM ${feeds.inputs(1)} WHERE id IN ('${feeds.id(1, 4)}', '${feeds.id(1, 5)}')")
+    feeds.skip(s"DELETE FROM ${feeds.inputs(1)} WHERE id = '${feeds.id(1, 4)}'")
     feeds.refreshAndCheck(hours(1))
+    val first = feeds.generations(1)
+    first.size shouldBe 1
+    feeds.skip(s"DELETE FROM ${feeds.inputs(1)} WHERE id = '${feeds.id(1, 5)}'")
+    feeds.refreshAndCheck(hours(2))
+    feeds.generations(1).size shouldBe 2
+    feeds.generations(1).head shouldBe first.head
     feeds.compensated(1) shouldBe 2L
-    feeds.compensated(0) shouldBe 0L
-    feeds.copies shouldBe 0
-
+    val both = feeds.generations(1)
     feeds.append(1, Seq(feeds.row(1, "fresh", hours(3))))
+    feeds.refreshAndCheck(hours(3))
+    feeds.generations(1) shouldBe both
+
+    // A skipped UPDATE writes rows a later skipped commit can remove again, so the compensation nets as one.
+    feeds.skip(s"UPDATE ${feeds.inputs(1)} SET resource = 'RES/CHANGED' WHERE id = '${feeds.id(1, 6)}'")
     feeds.refreshAndCheck(hours(4))
-    feeds.compensated(1) shouldBe 2L
-    val root = new Path(feeds.entry(1).get("compensation").get("path").asText()).getParent
-    val fs   = root.getFileSystem(spark.sessionState.newHadoopConf())
-    def generations: Set[String] =
-      if (fs.exists(root)) fs.listStatus(root).filter(_.isDirectory).map(_.getPath.getName).toSet else Set.empty
+    feeds.generations(1).size shouldBe 1
     feeds.skip(s"DELETE FROM ${feeds.inputs(1)} WHERE id = '${feeds.id(1, 6)}'")
-    feeds.refreshAndCheck(hours(6))
-    feeds.compensated(1) shouldBe 3L
-    def named: String = new Path(feeds.entry(1).get("compensation").get("path").asText()).getName
-    val before        = generations
-    (before - named) should not be empty
-    feeds.refreshAndCheck(hours(7))
-    // Generations its cut no longer names stay for the retention: state restored from before that cut reads them.
-    generations should contain allElementsOf before
-    spark.conf.set(FeatureGate.CompensationRetentionKey, "0")
+    feeds.refreshAndCheck(hours(5))
+    feeds.generations(1).size shouldBe 1
+  }
+
+  it("merges the two adjacent generations with the fewest rows past the configured count, staying exact") {
+    spark.conf.set(FeatureGate.CompensationGenerationsKey, "2")
     try {
-      feeds.refreshAndCheck(hours(8))
-      // A refresh keeps only the generation its recorded cut names, once a publication covered the others.
-      generations shouldBe Set(named)
-      // Once the window, less the floor margin, passes them, no later refresh can select them.
-      feeds.refreshAndCheck(hours(12L * 24L))
-      feeds.compensated(1) shouldBe 0L
-      feeds.refreshAndCheck(hours(12L * 24L + 1L))
-      feeds.refreshAndCheck(hours(12L * 24L + 2L))
-      generations shouldBe empty
-    } finally spark.conf.unset(FeatureGate.CompensationRetentionKey)
+      val feeds = new Feeds("cwsk_merge", 2)
+      feeds.seed()
+      feeds.create(T0)
+      feeds.skip(s"DELETE FROM ${feeds.inputs(0)} WHERE id IN ('${feeds.id(0, 2)}', '${feeds.id(0, 4)}')")
+      feeds.refreshAndCheck(hours(1))
+      val oldest = feeds.generations(0)
+      Seq(5, 6).zipWithIndex.foreach { case (k, n) =>
+        feeds.skip(s"DELETE FROM ${feeds.inputs(0)} WHERE id = '${feeds.id(0, k)}'")
+        feeds.refreshAndCheck(hours(2L + n))
+      }
+      // Of 2, 1 and 1 rows, the two newer generations merge, and the oldest stays as it was written.
+      feeds.generations(0).size shouldBe 2
+      feeds.generations(0).head shouldBe oldest.head
+      feeds.compensated(0) shouldBe 4L
+    } finally spark.conf.unset(FeatureGate.CompensationGenerationsKey)
+  }
+
+  it("drops a generation whole once the window passed all of its rows, and keeps the others as written") {
+    val feeds = new Feeds("cwsk_pass", 2)
+    feeds.seed()
+    feeds.create(T0)
+    feeds.skip(s"DELETE FROM ${feeds.inputs(0)} WHERE id = '${feeds.id(0, 2)}'")
+    feeds.refreshAndCheck(hours(1))
+    feeds.skip(s"DELETE FROM ${feeds.inputs(0)} WHERE id = '${feeds.id(0, 5)}'")
+    feeds.refreshAndCheck(hours(2))
+    feeds.generations(0).size shouldBe 2
+    val newest = feeds.generations(0).last
+    // The floor has passed the first generation's row, from 150 hours before the view was created.
+    feeds.refreshAndCheck(hours(100))
+    feeds.generations(0) shouldBe Seq(newest)
+    feeds.compensated(0) shouldBe 1L
   }
 
   it("refuses a clock too far behind the floor its compensation was pruned at, before anything advances") {
