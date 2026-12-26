@@ -274,6 +274,11 @@ private[commands] object RefreshPolicyTransition {
   /** Journaled backing version that the public view was pinned to while its filter or limit changes. */
   val ViewPinVersionKey = "_ivm_policy_view_pin_version"
 
+  /** Journaled schema of the public view when it was pinned, which recovery publishes it with again: a rebuild that
+    * retypes the backing table publishes the view with other types only after the write (#476).
+    */
+  val ViewPinSchemaKey = "_ivm_policy_view_pin_schema"
+
   /** Whether a RESTORE of the view's own table at `location` to `version` returns every file that version holds: log
     * cleanup removes the version and VACUUM the files it re-adds (#337).
     */
