@@ -59,9 +59,10 @@ import scala.util.control.NonFatal
   * restricts: through projections, filters, UNION ALL branches, joins, GROUP BY keys, window partition keys, windows
   * that only read later rows of their ordering, and inequality join conditions (`i.t >= L AND i.t <= d.t` bounds `d`),
   * also through a lookback that never decreases (`e.t >= CAST(d.day AS TIMESTAMP) - INTERVAL 28 DAYS` bounds `e`
-  * when a window bounds `d.day`). A window that keeps null rows moves below neither the null-extended side of an outer
-  * join nor a window ordered by its row. A refresh reads each bounded scan through its window, so Delta skips the files
-  * outside it.
+  * when a window bounds `d.day`). An inner join's conditions in a WHERE right above it count too, and so does
+  * `v.end IS NULL OR d.t < v.end`, which bounds `v` and keeps its rows without an end. A window that keeps null rows
+  * moves below neither the null-extended side of an outer join nor a window ordered by its row. A refresh reads each
+  * bounded scan through its window, so Delta skips the files outside it.
   *
   * An input that no window bounds is a lookup, read whole at each refresh. CREATE refuses one larger than the view's
   * [[LookupLimitProperty]] or else [[FeatureGate.ClockWindowMaxLookupBytesKey]]; a refresh always runs and records a
@@ -653,16 +654,24 @@ private[commands] object ClockWindow extends PredicateHelper {
 
     // `x <= y` (or `<`, `=`) with every row of x's side above a floor bounds the rows of y's side that can match. So
     // does `g(x) <= y` for a `g` that never decreases, such as `x - INTERVAL 28 DAYS` or a cast to a wider type: the
-    // floor of y is `g(floor)`, which must again read only the clock and rise with it.
+    // floor of y is `g(floor)`, which must again read only the clock and rise with it. `y IS NULL OR x < y`, such as the
+    // end of an interval that has not ended, bounds y the same way and keeps the rows whose y is null.
     private def transitive(condition: Seq[Expression], from: Seq[Demand], to: LogicalPlan): Seq[Demand] = {
-      def ordered(c: Expression): Seq[(Expression, Expression, Boolean)] = c match {
-        case LessThanOrEqual(a, b)    => Seq((a, b, false))
-        case LessThan(a, b)           => Seq((a, b, true))
-        case GreaterThanOrEqual(a, b) => Seq((b, a, false))
-        case GreaterThan(a, b)        => Seq((b, a, true))
-        case EqualTo(a, b)            => Seq((a, b, false), (b, a, false))
+      def ordered(c: Expression): Seq[(Expression, Expression, Boolean, Boolean)] = c match {
+        case LessThanOrEqual(a, b)    => Seq((a, b, false, false))
+        case LessThan(a, b)           => Seq((a, b, true, false))
+        case GreaterThanOrEqual(a, b) => Seq((b, a, false, false))
+        case GreaterThan(a, b)        => Seq((b, a, true, false))
+        case EqualTo(a, b)            => Seq((a, b, false, false), (b, a, false, false))
+        case Or(IsNull(n), other)     => unended(n, other)
+        case Or(other, IsNull(n))     => unended(n, other)
         case _                        => Nil
       }
+      // Only a bound on the row the disjunction lets be null survives it.
+      def unended(n: Expression, other: Expression): Seq[(Expression, Expression, Boolean, Boolean)] =
+        ordered(other).collect {
+          case (lower, upper, strictly, false) if upper.semanticEquals(n) => (lower, upper, strictly, true)
+        }
       def shifted(lower: Expression, fact: Demand): Option[(Expression, Boolean)] =
         if (fact.row.semanticEquals(lower)) Some(fact.floor -> fact.strict)
         else {
@@ -677,12 +686,12 @@ private[commands] object ClockWindow extends PredicateHelper {
               .map(_ -> false)
         }
       for {
-        c                        <- condition
-        (lower, upper, strictly) <- ordered(c)
+        c                               <- condition
+        (lower, upper, strictly, nulls) <- ordered(c)
         if row(upper) && upper.references.subsetOf(to.outputSet)
         fact            <- from if fact.single
         (floor, strict) <- shifted(lower, fact)
-      } yield Demand(upper, floor, strict || strictly)
+      } yield Demand(upper, floor, strict || strictly, nulls)
     }
 
     private def windowSafe(w: Window)(d: Demand): Boolean =
@@ -714,7 +723,15 @@ private[commands] object ClockWindow extends PredicateHelper {
         }
       })
 
-    def visit(plan: LogicalPlan, wanted: Seq[Demand], probe: Option[Seq[Expression]] = None): LogicalPlan = {
+    /** Visits `plan` with the windows `wanted` of its rows and the `probe` keys that alone let its rows reach the result.
+      * `above` holds the conjuncts of a filter right above `plan`, which an inner join reads as its own conditions.
+      */
+    def visit(
+        plan: LogicalPlan,
+        wanted: Seq[Demand],
+        probe: Option[Seq[Expression]] = None,
+        above: Seq[Expression] = Nil
+    ): LogicalPlan = {
       val visited = sourceOf(plan) match {
         case Some(input) =>
           val usable = wanted.filter(within(_, plan)).distinct
@@ -747,7 +764,9 @@ private[commands] object ClockWindow extends PredicateHelper {
               plan
             case f: Filter =>
               val terms = conjuncts(f.condition)
-              f.copy(child = visit(f.child, wanted ++ terms.flatMap(demands), probe.orElse(pinned(terms, f.child))))
+              f.copy(child =
+                visit(f.child, wanted ++ terms.flatMap(demands), probe.orElse(pinned(terms, f.child)), terms)
+              )
             case p: Project =>
               val mapping = projected(p)
               p.copy(child =
@@ -761,6 +780,17 @@ private[commands] object ClockWindow extends PredicateHelper {
             case j: Join =>
               val condition = j.condition.toSeq.flatMap(conjuncts)
               val local     = condition.flatMap(demands)
+              // A filter right above an inner join keeps only the pairs its conditions across both sides admit, as the
+              // join's own condition would, such as the range of an interval in WHERE: the floors one side's rows give
+              // move through them to the other side too.
+              val across = j.joinType match {
+                case Inner | Cross =>
+                  above.filter { c =>
+                    c.references.subsetOf(j.outputSet) && !c.references.subsetOf(j.left.outputSet) &&
+                    !c.references.subsetOf(j.right.outputSet)
+                  }
+                case _ => Nil
+              }
               val (leftNulls, rightNulls) = j.joinType match {
                 case LeftOuter  => (false, true)
                 case RightOuter => (true, false)
@@ -785,11 +815,11 @@ private[commands] object ClockWindow extends PredicateHelper {
               def side(out: LogicalPlan, nulls: Boolean, on: Boolean): Seq[Demand] =
                 wanted.filter(d => within(d, out) && (!nulls || d.terms.forall(t => !t.nulls && nullsOut(t.row)))) ++
                   (if (on) local.filter(within(_, out)) else Nil)
+              val joined = condition ++ across
               val left =
-                side(j.left, leftNulls, leftOn) ++ (if (fromRight) transitive(condition, facts(j.right), j.left)
-                                                    else Nil)
+                side(j.left, leftNulls, leftOn) ++ (if (fromRight) transitive(joined, facts(j.right), j.left) else Nil)
               val right =
-                side(j.right, rightNulls, rightOn) ++ (if (fromLeft) transitive(condition, facts(j.left), j.right)
+                side(j.right, rightNulls, rightOn) ++ (if (fromLeft) transitive(joined, facts(j.left), j.right)
                                                        else Nil)
               // A side whose rows reach the result only by matching the keys of a side whose keys are bounded is read
               // through those keys.

@@ -2478,7 +2478,12 @@ every input is bounded:
   inequality join conditions (`i.t >= L AND i.t <= d.deleted_at` bounds `d`),
   also through a function of the bounded side that never decreases, such as a
   lookback: `e.t >= CAST(d.day AS TIMESTAMP) - INTERVAL 28 DAYS` bounds `e` by
-  the window of `d.day`, 28 days earlier.
+  the window of `d.day`, 28 days earlier. The conditions of an inner join count
+  in its `WHERE` too, and `v.valid_to IS NULL OR CAST(d.day AS TIMESTAMP) <
+  v.valid_to` bounds the history `v` by the window of `d.day` and keeps its
+  versions that have not ended. So a point-in-time lookup of a slowly changing
+  history, joined by key to a calendar window, reads only the versions that
+  overlap the window.
 - **As a lookup**: an input that no window bounds, such as a dimension or a
   small state view, is read whole. `CREATE` refuses one whose current Delta
   snapshot is larger than `spark.openivm.clockWindow.maxLookupBytes` (default
