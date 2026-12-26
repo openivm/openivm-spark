@@ -483,6 +483,12 @@ private[spark] object RetainedDeltaRows {
     ()
   }
 
+  /** The subscription identity that the newest segment of the chain at `head` records, unless that segment is gone. */
+  def recordedIdentity(spark: SparkSession, view: String, head: Head): Option[String] =
+    if (!OpenIvmStatePaths.isExistingDb(statePath(spark, view))) None
+    else
+      open(spark, view).get(Family, key(head.id, -1L)).map(bytes => RocksDBCodec.fromUtf8(bytes).split("\n", 2).head)
+
   private def verifiedParent(db: OpenIvmRocksDB, head: Head, identity: String)(
       visit: (Array[Byte], Array[Byte]) => Unit
   ): Option[Head] = {
