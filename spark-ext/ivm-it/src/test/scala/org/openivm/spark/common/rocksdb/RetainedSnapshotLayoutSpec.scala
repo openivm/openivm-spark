@@ -1,6 +1,7 @@
 package org.openivm.spark.common.rocksdb
 
 import java.io.File
+import java.util.UUID
 
 import org.openivm.spark.common.{FeatureGate, OpenIvmStatePaths, RetainedDeltaRows}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
@@ -22,6 +23,7 @@ class RetainedSnapshotLayoutSpec extends IvmParitySpecBase("retained-snapshot-la
       RetainedDeltaRows.append(spark.range(n, n + 1).toDF(), view, identity, n, parent)
 
     val first = append(1L, None)
+    UUID.fromString(first.id).version() shouldBe 4
     RetainedDeltaRows.committed(spark, view)
     db.hasColumnFamily("retained_blocks") shouldBe false
     db.get("default", key(first, 0)) should not be empty
@@ -29,6 +31,8 @@ class RetainedSnapshotLayoutSpec extends IvmParitySpecBase("retained-snapshot-la
     OpenIvmStateSync.incrementalSnapshotCommitted(spark) shouldBe true
 
     val second = append(2L, Some(first))
+    UUID.fromString(second.id).version() shouldBe 7
+    UUID.fromString(second.id).variant() shouldBe 2
     RetainedDeltaRows.prepare(spark, view, "intent")
     db.get("default", key(second, 0)) shouldBe None
     db.get("retained_blocks", key(second, 0)) should not be empty

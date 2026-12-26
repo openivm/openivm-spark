@@ -86,6 +86,19 @@ private[spark] object RetainedDeltaRows {
 
   private def key(id: String, index: Long) = RocksDBCodec.utf8(s"accepted_input:v1:$id:$index")
 
+  // Multiple segments can flush together. A UUIDv7 prefix keeps their payload key range
+  // near the end of the new family. Clock skew or ties can cost locality, never correctness.
+  // An accepted segment is still identified by its full UUID and verified parent chain.
+  private def segmentId(payload: String): String = {
+    val id = UUID.randomUUID()
+    if (payload == Family) id.toString
+    else {
+      // RFC 9562 §5.7. Reuse the random low 12 bits, variant and 62-bit random suffix.
+      val high = (System.currentTimeMillis() << 16) | 0x7000L | (id.getMostSignificantBits & 0x0fffL)
+      new UUID(high, id.getLeastSignificantBits).toString
+    }
+  }
+
   def prepare(spark: SparkSession, view: String, intent: String): Unit = {
     val db = open(spark, view)
     db.withBatch(batch => OpenIvmRocksDBBatchOps.put(db, batch, Family, Pending, RocksDBCodec.utf8(intent)))
@@ -334,7 +347,7 @@ private[spark] object RetainedDeltaRows {
     // fences older applications before they can open a root containing the new segment layout.
     val payload = if (OpenIvmStateSync.incrementalSnapshotCommitted(rows.sparkSession)) Blocks else Family
     val blocks  = rows.queryExecution.toRdd.mapPartitions(encode(_, schema)).persist(StorageLevel.DISK_ONLY)
-    val id      = UUID.randomUUID().toString
+    val id      = segmentId(payload)
     val marker  = stage ++ RocksDBCodec.utf8(id)
     val hash    = MessageDigest.getInstance("SHA-256")
     var count   = 0L
