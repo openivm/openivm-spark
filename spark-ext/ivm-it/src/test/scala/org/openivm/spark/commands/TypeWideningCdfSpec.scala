@@ -1,12 +1,18 @@
 package org.openivm.spark.commands
 
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 
+import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.types.IntegerType
+import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.types.{DecimalType, DoubleType, IntegerType}
 import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshPolicy}
+import org.openivm.spark.compiler.SparkExpressionPrepass
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+import scala.util.matching.Regex
 
 /** A Delta source with type widening widens a column in place, by ALTER COLUMN ... TYPE or a schema-evolving write.
   * A view that does not read the column stays incremental across it. One that reads it refuses with
@@ -41,6 +47,39 @@ class TypeWideningCdfSpec extends IvmParitySpecBase("type-widening") with CdfMod
     sql(s"ALTER TABLE $name SET TBLPROPERTIES ('delta.enableTypeWidening' = 'true')")
     sql(s"ALTER TABLE $name ALTER COLUMN a TYPE INT")
     sql(s"INSERT INTO $name VALUES (5, 'a', 50000)")
+  }
+
+  private val ExactAverage = """openivm_decimal_average\((.+?), (.+?), '[^']*'\)""".r
+
+  private def meta(view: String) = MvCatalog.lookup(spark, TableIdentifier(view)).get
+
+  private def stored(view: String, column: String) =
+    spark.read.format("delta").load(meta(view).location).schema(column).dataType
+
+  /** Puts `view` in the state an earlier build left: a recorded projection that derives its DECIMAL AVG in DOUBLE, a
+    * backing table that holds that projection's rows and a public view over it (#343).
+    */
+  private def recordedByEarlierBuild(view: String): Unit = {
+    val current  = meta(view)
+    val recorded = current.properties(SparkExpressionPrepass.RestoredInitialLoadProperty)
+    val earlier = ExactAverage.replaceAllIn(
+      recorded,
+      m =>
+        Regex.quoteReplacement(
+          s"CASE WHEN (${m.group(2)}) > (0) THEN (CAST(${m.group(1)} AS DOUBLE) / CAST(${m.group(2)} AS DOUBLE)) " +
+            "ELSE CAST(NULL AS DOUBLE) END"
+        )
+    )
+    earlier should not be recorded
+    val publicSchema = spark.table(view).schema
+    spark.sql(earlier).write.format("delta").mode("overwrite").option("overwriteSchema", "true").save(current.location)
+    val older = current.copy(
+      lastVersion = DeltaLog.forTable(spark, new Path(current.location)).update().version,
+      properties = current.properties + (SparkExpressionPrepass.RestoredInitialLoadProperty -> earlier)
+    )
+    MvCatalog.upsert(spark, older)
+    RefreshPolicyTransition.publishView(spark, TableIdentifier(view), older, publicSchema)
+    stored(view, "m") shouldBe DoubleType
   }
 
   it("keeps views that do not read a widened column incremental across the widening") {
@@ -174,5 +213,31 @@ class TypeWideningCdfSpec extends IvmParitySpecBase("type-widening") with CdfMod
     sql("INSERT INTO twd_lk.src VALUES (6, 'b', 80000)")
     refresh("twd_lk.tops") shouldBe "incremental_executed"
     assertMvCorrect("twd_lk.tops", query)
+  }
+
+  it("rebuilds once on REFRESH ... FULL a widened view whose projection an earlier build recorded") {
+    sql("CREATE TABLE twd_pj (id INT, g STRING, a SMALLINT, v DECIMAL(18,2)) USING DELTA")
+    sql("INSERT INTO twd_pj VALUES (1, 'a', 10, 1.50), (2, 'b', 20, 2.25), (3, 'a', 30, 4.00)")
+    val view  = "twd_pj_tops"
+    val query = "SELECT g, MAX(a) AS top, AVG(v) AS m FROM twd_pj GROUP BY g"
+    create(view, "AUTO", query)
+    recordedByEarlierBuild(view)
+    sql("ALTER TABLE twd_pj SET TBLPROPERTIES ('delta.enableTypeWidening' = 'true')")
+    sql("ALTER TABLE twd_pj ALTER COLUMN a TYPE INT")
+    sql("INSERT INTO twd_pj VALUES (4, 'b', 50000, 1.25)")
+    // One recompute rebuilds both the projection and the widened column.
+    val recomputes = new AtomicInteger
+    CommandConcurrencyInjection.withBeforeRefreshCapture { recomputes.incrementAndGet(); () }(
+      sql(s"REFRESH MATERIALIZED VIEW $view FULL").collect()
+    )
+    recomputes.get shouldBe 1
+    types(spark.table(view)) shouldBe types(spark.sql(query))
+    stored(view, "m") shouldBe DecimalType(22, 6)
+    meta(view).properties(SparkExpressionPrepass.RestoredInitialLoadProperty) should include("openivm_decimal_average")
+    meta(view).refreshPolicy shouldBe RefreshPolicy.Auto
+    assertMvCorrect(view, query)
+    sql("INSERT INTO twd_pj VALUES (5, 'a', 70000, 3.75)")
+    refresh(view) shouldBe "incremental_executed"
+    assertMvCorrect(view, query)
   }
 }
