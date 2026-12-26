@@ -1380,7 +1380,10 @@ Until its next statement recovers it, a view that reads it refuses with
 rebuild without a `FULL` of its own (#494). With state synchronization, the
 rebuild publishes its journal before it writes, also with asynchronous
 publication, so a driver lost at any later point leaves the next application
-the same recovery. A publication that does not complete within 15 minutes fails
+the same recovery. Until the rebuild completes, a `REFRESH` of the view refuses
+as before, naming `REFRESH ... FULL`, and says its last rebuild stopped before
+it completed and was undone.
+A publication that does not complete within 15 minutes fails
 the rebuild before it writes. A view whose stopped rebuild left no journal, as
 an earlier build could after a lost driver, is restored as after any lost
 refresh, and its refusal names that stopped rebuild, not an earlier build's
