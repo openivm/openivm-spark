@@ -2794,6 +2794,7 @@ object SparkRefreshRewriter {
     s = semiJoinPruneFullSourceCtes(s, deltaShape, semiJoinPruneEnabled)
     s = deduplicateCteColumnAliases(s, caseSensitive)
     s = NestedDistinctMembership.rewrite(s)
+    s = NestedGroupChanges.rewrite(s)
     s = stripTimestampPredicate(s)
     s = rewriteRegularOldStateUnions(s, sourceSnapshotVersions, advancingPinnedSources, sourceSnapshotRelations)
     s = rewriteMemoryMainPrefix(s)
@@ -3889,7 +3890,9 @@ object SparkRefreshRewriter {
       viewLogicalName: String,
       viewDeltaPath: String
   ): String = {
-    var s           = rewriteLeftJoinSecondaryLateral(stripTimestampPredicate(NestedDistinctMembership.rewrite(stmt)))
+    var s = rewriteLeftJoinSecondaryLateral(
+      stripTimestampPredicate(NestedGroupChanges.rewrite(NestedDistinctMembership.rewrite(stmt)))
+    )
     val escapedPath = viewDeltaPath.replace("`", "``")
     val insertTargetRe = ("(?i)INSERT\\s+INTO\\s+`?openivm_delta_" +
       java.util.regex.Pattern.quote(viewLogicalName) + "`?").r

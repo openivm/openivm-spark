@@ -3971,8 +3971,16 @@ private[commands] object MvCommandHelper {
   val DeduplicatedLookupReason = "deduplicated_lookup_count"
   val ComputedLookupReason     = "computed_lookup_null_test"
 
-  /** The lookup changes a refresh recomputes but ADVANCE SOURCE VERSIONS refuses. */
-  val LookupRecomputeReasons: Set[String] = Set(GroupedLookupReason, DeduplicatedLookupReason, ComputedLookupReason)
+  /** The reason a refresh recomputes a view that aggregates the groups of another aggregate whose changes its program
+    * adds to it wrongly ([[NestedGroups]]).
+    */
+  val NestedGroupReason = "nested_group_change"
+
+  /** The changes to a lookup, or to the groups a view aggregates again, that a refresh recomputes but ADVANCE SOURCE
+    * VERSIONS refuses.
+    */
+  val LookupRecomputeReasons: Set[String] =
+    Set(GroupedLookupReason, DeduplicatedLookupReason, ComputedLookupReason, NestedGroupReason)
 
   /** The error code of an ADVANCE SOURCE VERSIONS refusal for one of [[LookupRecomputeReasons]]. */
   val AdvanceRecomputeCode = "ADVANCE_SOURCE_VERSIONS_NOT_INCREMENTALIZABLE"
@@ -5638,6 +5646,12 @@ case class CreateMaterializedViewCommand(
         classification.refreshType,
         propagation,
         Some(NestedDistinctMembership.proof(compiled.sql))
+      ) ++
+      Incrementalization.nestedGroups(
+        analyzed,
+        refreshPolicy,
+        classification.refreshType,
+        Some(NestedGroupChanges.proof(compiled.sql))
       )
     if (recompute.nonEmpty || nondeterminism.nonEmpty || unscopedWindows.nonEmpty) {
       val findings = ClockWindow.withFinding(nondeterminism ++ recompute ++ unscopedWindows, clockWindowRefusal)
@@ -11257,7 +11271,7 @@ case class RefreshMaterializedViewCommand(
             "_LEGACY_ERROR_TEMP_2273",
             Map(
               "message" -> (s"${MvCommandHelper.AdvanceRecomputeCode}: Cannot advance source versions for " +
-                s"${sqlIdent(name)}: its program can't apply this change to a lookup ($reason), and ADVANCE SOURCE " +
+                s"${sqlIdent(name)}: its program can't apply this change ($reason), and ADVANCE SOURCE " +
                 "VERSIONS refuses to recompute the materialized-view output. Drop the view and create it at the new " +
                 "versions")
             )
@@ -13391,6 +13405,14 @@ case class RefreshMaterializedViewCommand(
             else MvCommandHelper.ComputedLookupReason
           )
       }
+      // The program adds the change of an aggregate over another aggregate's groups to the view wrongly where the
+      // refresh can't rewrite it into the change in those groups' rows, so recompute such a view after a change.
+      if (
+        changeBatches.nonEmpty &&
+        Try(NestedGroups.unmaintained(scopeQuery, meta.refreshType, NestedGroupChanges.proof(compiled.sql)))
+          .getOrElse(Nil)
+          .nonEmpty
+      ) return executeFull(MvCommandHelper.NestedGroupReason)
       if (compileCacheEnabled && compiled.sql.nonEmpty && (cached.isEmpty || refreshProperties != meta.properties)) {
         val backfilled = refreshProperties ++
           MvMetadata.compiledProperties(

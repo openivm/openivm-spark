@@ -66,7 +66,7 @@ private[spark] object NestedDistinctMembership {
   private val Opaque = ("(?i)(?<![A-Za-z0-9_])(?:select|over|current_date|current_timestamp|current_time|" +
     "localtimestamp|localtime|now|today|rand|random|uuid|gen_random_uuid|unix_timestamp)(?![A-Za-z0-9_])").r
 
-  private final case class Query(
+  private[common] final case class Query(
       items: Seq[String],
       relation: Seq[String],
       alias: Option[String],
@@ -75,9 +75,9 @@ private[spark] object NestedDistinctMembership {
   )
 
   /** One CTE of the chain that feeds a DISTINCT, read from its source's change rows up. */
-  private final case class Link(cte: ParsedCte, query: Query, columns: Seq[String])
+  private[common] final case class Link(cte: ParsedCte, query: Query, columns: Seq[String])
 
-  private final case class Chain(source: String, links: Seq[Link])
+  private[common] final case class Chain(source: String, links: Seq[Link])
 
   private final case class Site(cte: ParsedCte, keys: Seq[String], multiplicity: String, input: ParsedCte, chain: Chain)
 
@@ -159,7 +159,7 @@ private[spark] object NestedDistinctMembership {
       chain <- chain(byName, input)
     } yield Site(cte, columns.init, columns.last, input, chain)
 
-  private def chain(byName: Map[String, ParsedCte], top: ParsedCte): Option[Chain] = {
+  private[common] def chain(byName: Map[String, ParsedCte], top: ParsedCte): Option[Chain] = {
     val links = mutable.ListBuffer.empty[Link]
     var cte   = top
     while (true) {
@@ -213,9 +213,12 @@ private[spark] object NestedDistinctMembership {
     } yield link.copy(cte = link.cte.copy(body = body), query = q)
   }
 
-  /** The CTEs that count each changed value's current rows, and the DISTINCT's body that turns them into membership. */
-  private def membership(site: Site, prefix: String): (Seq[String], String) = {
-    val links  = site.chain.links
+  /** Copies of `chain`'s links, each named after its link with `prefix`, that read its source's current state in the
+    * form the program reads any current input, every current row with multiplicity 1. The name returned is that of the
+    * copy of the chain's last link.
+    */
+  private[common] def currentCopies(chain: Chain, prefix: String): (Seq[String], String) = {
+    val links  = chain.links
     val copies = links.map(link => link.cte.name -> s"${prefix}_${link.cte.name}").toMap
     val current = links.zipWithIndex.map { case (link, i) =>
       val q     = link.query
@@ -223,7 +226,7 @@ private[spark] object NestedDistinctMembership {
       val where = q.where.fold("")(w => s" WHERE $w")
       val body =
         if (i == 0)
-          s"SELECT ${q.items.init.mkString(", ")}, CAST(1 AS INTEGER) FROM `memory`.`main`.`${site.chain.source}`" +
+          s"SELECT ${q.items.init.mkString(", ")}, CAST(1 AS INTEGER) FROM `memory`.`main`.`${chain.source}`" +
             s"$alias$where"
         else {
           val from = copies(links(i - 1).cte.name)
@@ -235,6 +238,12 @@ private[spark] object NestedDistinctMembership {
         }
       s"${copies(link.cte.name)} (${link.cte.columns}) AS ($body)"
     }
+    (current, copies(links.last.cte.name))
+  }
+
+  /** The CTEs that count each changed value's current rows, and the DISTINCT's body that turns them into membership. */
+  private def membership(site: Site, prefix: String): (Seq[String], String) = {
+    val (current, top)                  = currentCopies(site.chain, prefix)
     val keys                            = site.keys.map(quote)
     val change                          = s"${prefix}_change"
     val rows                            = s"${prefix}_rows"
@@ -245,7 +254,7 @@ private[spark] object NestedDistinctMembership {
         s"SUM(CAST(${quote(site.multiplicity)} AS BIGINT)) FROM ${site.input.name} GROUP BY ${keys.mkString(", ")})"
     val counted =
       s"$rows (${keys.mkString(", ")}, openivm_rows) AS (SELECT ${columns("openivm_current")}, COUNT(*) " +
-        s"FROM ${copies(links.last.cte.name)} AS openivm_current LEFT SEMI JOIN $change AS openivm_changed " +
+        s"FROM $top AS openivm_current LEFT SEMI JOIN $change AS openivm_changed " +
         s"ON ${on("openivm_current", "openivm_changed")} GROUP BY ${columns("openivm_current")})"
     // A value had rows before the refresh when it has more rows after it than its net change.
     val after = "COALESCE(openivm_current.openivm_rows, 0)"
@@ -265,7 +274,7 @@ private[spark] object NestedDistinctMembership {
     (current :+ changed :+ counted, body)
   }
 
-  private def query(body: String): Option[Query] = {
+  private[common] def query(body: String): Option[Query] = {
     val text = body.trim
     if (!startsWithSqlKeyword(text, 0, "SELECT")) return None
     def at(keyword: String, from: Int): Option[Int] = findTopLevelSqlKeyword(text, from, text.length, keyword)
@@ -304,14 +313,18 @@ private[spark] object NestedDistinctMembership {
   }).filter(_.matches("[A-Za-z0-9_]+"))
 
   // A CTE defined before `reader`, the only order Spark resolves.
-  private def cteNamed(byName: Map[String, ParsedCte], relation: Seq[String], reader: ParsedCte): Option[ParsedCte] =
+  private[common] def cteNamed(
+      byName: Map[String, ParsedCte],
+      relation: Seq[String],
+      reader: ParsedCte
+  ): Option[ParsedCte] =
     relation match {
       case Seq(name) => byName.get(lower(name)).filter(_.start < reader.start)
       case _         => None
     }
 
   // The inputs a CTE reads, through the CTEs it reads, to name them.
-  private def sources(byName: Map[String, ParsedCte], cte: ParsedCte): Seq[String] = {
+  private[common] def sources(byName: Map[String, ParsedCte], cte: ParsedCte): Seq[String] = {
     val references = s"(?is)\\b(?:FROM|JOIN)\\s+($Ident(?:\\s*\\.\\s*$Ident)*)".r
     val seen       = mutable.Set.empty[String]
     val found      = mutable.LinkedHashSet.empty[String]
@@ -355,20 +368,20 @@ private[spark] object NestedDistinctMembership {
       .findFirstIn(expression)
       .nonEmpty
 
-  private def reads(expression: String, column: String): Boolean =
+  private[common] def reads(expression: String, column: String): Boolean =
     s"(?i)(?<![A-Za-z0-9_])${java.util.regex.Pattern.quote(column)}(?![A-Za-z0-9_])".r
       .findFirstIn(expression.replace("`", ""))
       .nonEmpty
 
-  private def norm(expression: String): String = {
+  private[common] def norm(expression: String): String = {
     var text = expression.trim
     while (text.startsWith("(") && findMatchingCloseParen(text, 0) == text.length - 1)
       text = text.substring(1, text.length - 1).trim
     text.replace("`", "").replaceAll("\\s+", "").toLowerCase(Locale.ROOT)
   }
 
-  private def quote(name: String): String =
+  private[common] def quote(name: String): String =
     if (name.matches("[A-Za-z_][A-Za-z0-9_]*")) name else s"`${name.replace("`", "``")}`"
 
-  private def lower(name: String): String = name.toLowerCase(Locale.ROOT)
+  private[common] def lower(name: String): String = name.toLowerCase(Locale.ROOT)
 }
