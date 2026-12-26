@@ -488,9 +488,20 @@ private[commands] object DeltaInputs extends Logging {
       val rules =
         if (declarations.isEmpty && implied.isEmpty) Map.empty[String, Rule]
         else resolve(spark, query, declarations ++ implied, leaves.map(_._1), Some(view))
-      val listing = Some(new Listing(spark, view))
-      val root    = json.createObjectNode().put("relation_local", rules.nonEmpty)
-      val inputs  = root.putArray("inputs")
+      val listing         = Some(new Listing(spark, view))
+      val root            = json.createObjectNode().put("relation_local", rules.nonEmpty)
+      val inputs          = root.putArray("inputs")
+      lazy val reads      = SourceReadColumns.of(query)
+      lazy val maintained = DeltaSourcePolicy.managedTargets(spark)
+      // A refresh reads an unmanaged input replaced whole as the difference of its rows, in place (#478) or under a new
+      // table ID (#503), whether it reads the input's change data feed or, without one, its Delta log.
+      def usualDiff(name: String, schema: StructType): Boolean =
+        FeatureGate.replacementDiffEnabled(spark) &&
+          DeltaTableVersion.deltaLogOption(spark, name).exists { log =>
+            val metadata = StatementSnapshots.latest(log).metadata
+            !DeltaSourcePolicy.isManaged(metadata, metadata.id, maintained)
+          } &&
+          SourceColumns.readOnly(schema, reads.get(name)).fields.forall(f => setComparable(f.dataType))
       leaves.foreach { case (name, uses) =>
         val node = inputs.addObject().put("name", name)
         PathInputs.pathOf(name).foreach(path => node.put("location", path.toString))
@@ -524,7 +535,11 @@ private[commands] object DeltaInputs extends Logging {
               .put("change_feed_mode", mode)
               .put("skip_change_commits", false)
               .put("options", "session")
-              .put("on_replace", "rebaseline")
+              .put(
+                "on_replace",
+                if (mode == ChangeFeedMode.Cdf.value && usualDiff(name, uses.head._2.schema)) "snapshot_diff"
+                else "rebaseline"
+              )
         }
       }
       putUnresolvedListedDatabases(spark, root)
@@ -1174,7 +1189,8 @@ private[commands] object DeltaInputs extends Logging {
       spark: SparkSession,
       state: JsonNode,
       cut: Captured,
-      rules: Map[String, Rule]
+      rules: Map[String, Rule],
+      view: Option[String] = None
   ): Unit =
     state.get("sources").elements().asScala.foreach { entry =>
       val start    = entry.path("version").asLong(-1L)
@@ -1185,18 +1201,30 @@ private[commands] object DeltaInputs extends Logging {
         // A table dropped and created again has the version the view last read under another table ID.
         if (recorded != s.tableId)
           scala.util.Try(log.getSnapshotAt(start).metadata.id).toOption.filter(_ != recorded).foreach { found =>
-            throw new DeltaSourceChanges.RecreatedTable(s.dataPath, start, recorded, found)
+            val recreated = new DeltaSourceChanges.RecreatedTable(s.dataPath, start, recorded, found)
+            throw view.fold(recreated)(recreated.named(_, name))
           }
         val read = rules.get(name).flatMap(_.read)
         val cdf  = !rules.get(name).exists(_.policy.mode == "log")
         if (start < s.version)
           scala.util.Try(DeltaSourceChanges.requireReadContract(log, start, s.version, read, cdf)) match {
-            case scala.util.Failure(change: DeltaSourceChanges.ReadContractChange)        => throw change
-            case scala.util.Failure(replaced: DeltaSourceChanges.IncompatibleReplacement) => throw replaced
-            case _                                                                        => ()
+            case scala.util.Failure(change: DeltaSourceChanges.ReadContractChange) =>
+              throw view.fold(change)(change.named(_, name))
+            case scala.util.Failure(replaced: DeltaSourceChanges.IncompatibleReplacement) =>
+              throw view.fold(replaced)(replaced.named(_, name))
+            case _ => ()
           }
       }
     }
+
+  /** Raises what a refresh of `meta` would for a commit since its last refresh that changed how one of its inputs is
+    * read, named for the view: `CREATE ... IF NOT EXISTS` refuses such a view as a refresh does (#478).
+    */
+  def requireInputsRead(spark: SparkSession, meta: MvMetadata, query: LogicalPlan, cut: Captured): Unit = {
+    val state = readCut(meta.properties(Property))
+    val rules = rulesFor(query, state.get("sources").elements().asScala.toVector, recordedReads(meta, query))
+    requireReadContracts(spark, state, cut, rules, Some(MvCommandHelper.metaName(meta.name)))
+  }
 
   /** The input columns `meta` recorded its query reads, which its subscription identity covers: those an engine
     * before #319 recorded include every column a `SELECT *` brought in. Else the columns `query` reads.
@@ -1325,7 +1353,7 @@ private[commands] object DeltaInputs extends Logging {
   }
 
   // Spark's set operations reject maps and variants at any depth.
-  private def setComparable(dataType: DataType): Boolean = dataType match {
+  private[commands] def setComparable(dataType: DataType): Boolean = dataType match {
     case _: MapType       => false
     case array: ArrayType => setComparable(array.elementType)
     case struct: StructType =>

@@ -20,7 +20,11 @@ class ColumnMappingReAddInterceptSpec
     val src = "cmri_readd"
     prepare(src)
     reAdd(src)
-    assertRecomputedOrRefused(src, "replacement_or_unavailable_classifier", "SET REFRESH POLICY INCREMENTAL")
+    assertRecomputedOrRefused(
+      src,
+      "replacement_or_unavailable_classifier",
+      "Recompute it in place with REFRESH MATERIALIZED VIEW"
+    )
     assertIncrementalAfterInsert(src, views(src).init)
   }
 }
