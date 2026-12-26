@@ -104,6 +104,36 @@ class SkipPartialOverwriteCdfSpec extends IvmParitySpecBase("skip-partial-overwr
     }
   }
 
+  it("reads a TRUNCATE TABLE and the full reload after it as the reloaded snapshot, without duplicates") {
+    listed {
+      val src = source("spo_f_src")
+      rows("20270101", 1L to 3L).writeTo(src).append()
+      sql(
+        s"CREATE MATERIALIZED VIEW spo_f_mv REFRESH POLICY INCREMENTAL STRICT AS " +
+          s"SELECT dt, COUNT(*) AS n FROM $src GROUP BY dt"
+      )
+      spark.sql(s"TRUNCATE TABLE $src").collect()
+      rows("20270101", 1L to 4L).writeTo(src).append()
+      refreshMv("spo_f_mv")
+      check("spo_f_mv", s"SELECT dt, COUNT(*) AS n FROM $src GROUP BY dt", src)
+    }
+  }
+
+  it("keeps every row a DELETE of the whole table removed beside the full reload after it, as documented") {
+    listed {
+      val src = source("spo_g_src")
+      rows("20270101", 1L to 3L).writeTo(src).append()
+      sql(
+        s"CREATE MATERIALIZED VIEW spo_g_mv REFRESH POLICY INCREMENTAL STRICT AS " +
+          s"SELECT dt, COUNT(*) AS n FROM $src GROUP BY dt"
+      )
+      spark.sql(s"DELETE FROM $src").collect()
+      rows("20270101", 1L to 4L).writeTo(src).append()
+      refreshMv("spo_g_mv")
+      check("spo_g_mv", "SELECT '20270101' AS dt, 7L AS n", src)
+    }
+  }
+
   it("keeps the rows overwritePartitions appends to a new partition of a clock-window view's input") {
     listed {
       val fmt   = DateTimeFormatter.BASIC_ISO_DATE
