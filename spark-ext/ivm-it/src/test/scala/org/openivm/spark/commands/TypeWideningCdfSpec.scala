@@ -169,15 +169,18 @@ class TypeWideningCdfSpec extends IvmParitySpecBase("type-widening") with CdfMod
     }
   }
 
-  it("refreshes a view under REFRESH POLICY FULL that reads a widened column with its new type") {
+  it("refreshes a FULL view that reads a widened column with its new type, and the views that read it follow") {
     source("twd_fl")
     val query = "SELECT g, MIN(a) AS low FROM twd_fl GROUP BY g"
     create("twd_lows", "FULL", query)
+    create("twd_low_gs", "INCREMENTAL STRICT", "SELECT g FROM twd_lows")
     widen("twd_fl")
     sql("INSERT INTO twd_fl VALUES (6, 'c', 40000)")
     refreshMv("twd_lows")
     spark.table("twd_lows").schema("low").dataType shouldBe IntegerType
     assertMvCorrect("twd_lows", query)
+    refresh("twd_low_gs") shouldBe "incremental_executed"
+    assertMvCorrect("twd_low_gs", "SELECT g FROM twd_lows")
   }
 
   it("rebuilds a view that reads a column a whole-table replacement widened, and keeps one that does not incremental") {
