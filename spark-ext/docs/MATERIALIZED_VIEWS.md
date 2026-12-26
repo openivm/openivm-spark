@@ -2544,7 +2544,11 @@ every input is bounded:
   than 10,000 slices. The state at an input version is a function of
   that version and of the view's definition and own table, so a refresh that
   stops after writing it leaves nothing to repair, and a view created again
-  under the same name never reuses an earlier view's state. It is kept as
+  under the same name never reuses an earlier view's state. Each read's state
+  is also signed by what it keeps (its keys, its aggregates or window, and the
+  projections and filters down to the input), so after an engine upgrade or
+  rollback that keeps other reads, or numbers them differently, a read rebuilds
+  its state rather than reading another read's. It is kept as
   immutable Delta tables under the work root (`_ivm/whole_reads`); a refresh
   keeps the newest two per aggregate, data-preserving maintenance such as
   `OPTIMIZE` keeps them valid, and `DROP` removes them. Copies of one read, such
