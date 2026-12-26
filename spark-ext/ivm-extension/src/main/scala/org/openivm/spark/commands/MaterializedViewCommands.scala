@@ -4650,7 +4650,8 @@ case class CreateMaterializedViewCommand(
     inputDefaults: Boolean = true
 ) extends LeafRunnableCommand {
 
-  override def run(spark: SparkSession): Seq[Row] = StatementSnapshots.scanningLatest(statement(spark))
+  override def run(spark: SparkSession): Seq[Row] =
+    StatementSnapshots.scanningLatest(LogInputs.scoped(statement(spark)))
 
   private def statement(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Materialized view")
@@ -7411,7 +7412,7 @@ case class RefreshMaterializedViewCommand(
 
   // The refresh's shuffle files are deleted when it ends instead of when the driver next collects
   // their dependencies; see RefreshShuffleScope.
-  override def run(spark: SparkSession): Seq[Row] = StatementSnapshots(statement(spark))
+  override def run(spark: SparkSession): Seq[Row] = StatementSnapshots(LogInputs.scoped(statement(spark)))
 
   private def statement(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Materialized view")
