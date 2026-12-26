@@ -240,7 +240,8 @@ object FeatureGate {
     * collect telemetry while normal users get the silent-fast-path default.
     *
     * Read via `SHOW OPENIVM REFRESH PROFILE` (mirrors DuckDB-OpenIVM's
-    * `SELECT * FROM openivm_refresh_profile`).
+    * `SELECT * FROM openivm_refresh_profile`). Its `refresh_evidence` rows are
+    * also recorded under [[QueryLogEnabledKey]] alone.
     */
   val ProfileRefreshKey: String = "spark.openivm.profile.refresh"
 
@@ -268,7 +269,8 @@ object FeatureGate {
     * request-scoped export without a global flush barrier. Neither requires
     * refresh profiling. The catalog row's `refresh_id`
     * matches the corresponding `RefreshProfileCatalog` row so the two are
-    * joinable.
+    * joinable. Each CREATE and REFRESH also records its `refresh_evidence`
+    * row in `RefreshProfileCatalog`, as profiling does, and no other profile step.
     */
   val QueryLogEnabledKey: String = "spark.openivm.queryLog.enabled"
 
