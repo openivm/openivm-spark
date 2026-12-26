@@ -2330,17 +2330,27 @@ incrementally when only its other inputs changed. `ADVANCE SOURCE VERSIONS`
 refuses such a change to a pinned lookup instead of recomputing. CREATE, `ALTER
 ... SET REFRESH POLICY` and `EXPLAIN` refuse it under `INCREMENTAL STRICT`, which
 would refuse each such recompute. In CDF mode, `INCREMENTAL STRICT` accepts the
-anti-join on a computed column, whose refresh keeps it exact, and a count over
-joins of materialized views that compare their columns as they are stays
-incremental, since the refresh recomputes the groups the changes reach. In
-intercept mode, a refresh traces a lookup change to the rows it moves, under
-`AUTO` and `INCREMENTAL STRICT`, when the view `LEFT JOIN`s one table or view to
-lookups on the right, each reading one table or view row by row, by equalities
-only, the first comparing a column the view outputs as it is. It evaluates the
-lookup's computed column over both images of the staged lookup rows, then
-replaces the rows of the preserved keys they reach at the collected cut.
-Deduplicate the lookup, or compute the compared column, in a materialized view of
-its own and join that view instead (`DeduplicatedLookupSpec`).
+anti-join on a computed column, whose refresh keeps it exact, and keeps a count
+over materialized views that compare their columns as they are incremental when
+its refresh keys a change to the groups it reaches: the count has one join, no
+window, union or subquery, and a column it groups by either binds through the
+join's equalities or is anchored by the one equality of an inner join. It refuses
+the others, such as a lookup over a join of views, a second join or two
+equalities that no grouped column binds through, whose every refresh after the
+lookup changed would recompute
+([#542](https://github.com/openivm/openivm-spark/issues/542)). On a Fabric
+lakehouse it finds each input view by the published schema too, so `dbo` admits
+what `default` admits
+([#536](https://github.com/openivm/openivm-spark/issues/536)). In intercept
+mode, a refresh traces a lookup change to the rows it moves, under `AUTO` and
+`INCREMENTAL STRICT`, when the view `LEFT JOIN`s one table or view to lookups on
+the right, each reading one table or view row by row, by equalities only, the
+first comparing a column the view outputs as it is. It evaluates the lookup's
+computed column over both images of the staged lookup rows, then replaces the
+rows of the preserved keys they reach at the collected cut. Deduplicate the
+lookup, or compute the compared column, in a materialized view of its own and
+join that view instead (`DeduplicatedLookupSpec`,
+`DeduplicatedLookupKeysCdfSpec`).
 
 When an `AGGREGATE_GROUP` or `AGGREGATE_HAVING` refresh recomputes its affected
 groups, it applies them to the view's table in one `MERGE`: a group that no

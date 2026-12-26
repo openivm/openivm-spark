@@ -621,7 +621,8 @@ private[commands] object RefreshPolicyTransition {
   /** What a refresh of type `refreshType` can't scope in the definition `plan` or in `restored`, the load a backed
     * view's refresh runs: a window over all rows beside a partitioned one, a lookup whose changes it can't trace, or
     * the groups of another aggregate whose changes it can't rewrite. A view whose hidden ordinal keys `carried` takes
-    * the window out of the restored load alone, which carries them.
+    * the window out of the restored load alone, which carries them. A deduplicated lookup is judged in the definition,
+    * as CREATE, EXPLAIN and the refresh judge it.
     */
   private def unscopedFindings(
       spark: SparkSession,
@@ -636,7 +637,7 @@ private[commands] object RefreshPolicyTransition {
       groupProof: => Option[NestedGroupChanges.Proof]
   ): Seq[Finding] = {
     val propagation = ChangePropagationFactory.forSession(spark)
-    ((if (carried) Nil else Seq(plan)) ++ restored.toSeq).flatMap { refreshed =>
+    (((if (carried) Nil else Seq(plan)) ++ restored.toSeq).flatMap { refreshed =>
       Incrementalization.windowOverWindow(
         refreshed,
         policy,
@@ -645,9 +646,8 @@ private[commands] object RefreshPolicyTransition {
         ordinaryCut = !bound,
         prefix = WindowPartitionKeys.recordedPrefix(meta.properties)
       ) ++ Incrementalization.untracedLookup(refreshed, policy, refreshType, propagation) ++
-        Incrementalization.deduplicatedLookup(spark, refreshed, policy, refreshType, propagation, distinctProof) ++
         Incrementalization.nestedGroups(refreshed, policy, refreshType, groupProof)
-    }.distinct
+    } ++ Incrementalization.deduplicatedLookup(spark, plan, policy, refreshType, propagation, distinctProof)).distinct
   }
 
   /** Refuses the switch when a refresh of type `refreshType`, running `program` over `restored` (or the definition

@@ -17,7 +17,7 @@ import org.apache.spark.sql.catalyst.expressions.{
 }
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
-import org.apache.spark.sql.catalyst.plans.{LeftOuter, RightOuter}
+import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
   Distinct,
@@ -27,7 +27,8 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Project,
   SubqueryAlias,
   Union,
-  View
+  View,
+  Window
 }
 import org.openivm.spark.common.{
   ChangeFeedMode,
@@ -78,10 +79,11 @@ private[commands] object DeduplicatedLookups extends PredicateHelper {
     } else Nil
   }
 
-  /** The lookups of [[unmaintained]] that CREATE refuses under INCREMENTAL STRICT. A CDF refresh maintains a count
-    * over joins of materialized views that compare their columns as they are, by the keys the changes reach. An
-    * intercept refresh maintains an anti-join on a column its lookup computes when it can trace a change to the lookup
-    * to the rows it moves ([[NestedLeftJoinAffectedKeys.traces]]).
+  /** The lookups of [[unmaintained]] that CREATE refuses under INCREMENTAL STRICT. In CDF mode a refresh maintains a
+    * count over materialized views whose join compares their columns as they are, when it can key a change to the
+    * groups it reaches ([[keyedByGroups]]). On a lakehouse an input view is found by either name its relation reports
+    * ([[MvCatalog.lookupRelation]]). An intercept refresh maintains an anti-join on a column its lookup computes when
+    * it can trace a change to the lookup to the rows it moves ([[NestedLeftJoinAffectedKeys.traces]]).
     */
   def refused(
       spark: SparkSession,
@@ -94,15 +96,68 @@ private[commands] object DeduplicatedLookups extends PredicateHelper {
     val lookups = unmaintained(plan, refreshType, proof).filter(lookup =>
       lookup.computed.isEmpty || (propagation.requiresDmlInterception && !traced)
     )
+    lazy val published = MvCatalog.listReadOnly(spark)
+    def view(input: LogicalPlan): Boolean =
+      WindowRefreshSources.identifier(input).exists { id =>
+        Try(
+          MvCatalog.lookupRelation(spark, id, MvCatalog.lookupReadOnly(spark, _), published)
+        ).toOption.flatten.nonEmpty
+      }
+    // Read through any WITH clause, as the refresh's repair does.
+    lazy val inlined = Try(InlineCTE(alwaysInline = true)(plan)).getOrElse(plan)
     val keyed = lookups.nonEmpty && refreshType == RefreshTypeCode.AggregateGroup &&
       propagation.mode == ChangeFeedMode.Cdf && !propagation.requiresDmlInterception &&
-      !plan.exists(_.isInstanceOf[Union]) && lookups.forall(l => columnsCompared(l.join)) &&
-      inputs(plan).forall(input =>
-        WindowRefreshSources
-          .identifier(input)
-          .exists(id => Try(MvCatalog.lookupReadOnly(spark, id)).toOption.flatten.nonEmpty)
-      )
+      CalendarKeyed.groupProjectionEnabled(spark) && lookups.forall(l => columnsCompared(l.join)) &&
+      keyedByGroups(inlined) && inputs(inlined).forall(view)
     if (keyed) Nil else lookups
+  }
+
+  /** Whether a refresh keys a change to either side of the count's one join by the groups it reaches, as
+    * `joined_aggregate_keys` does ([[UnionRepairKeys.repair]]): the count has no window, union or expression that
+    * isn't row-local, and a column it groups by is read on one side of the join and either binds through the join's
+    * equalities to the other side or is anchored by the one equality of an inner join. `inlined` has no WITH clause.
+    */
+  private def keyedByGroups(inlined: LogicalPlan): Boolean =
+    inlined.collect { case join: Join => join } match {
+      case Seq(join) =>
+        !inlined.exists(n =>
+          n.isInstanceOf[Window] || n.isInstanceOf[Union] || n.expressions.exists(e =>
+            !AppendOnlyProjection.rowLocal(e) || e.exists(FullSourceSnapshot.changesWithoutCommit)
+          )
+        ) && inlined.output.exists(column =>
+          CdfNetChangeGrouping.lossless(column.dataType) && Try(atJoin(inlined, column)).toOption.flatten.exists(
+            anchored(join, _)
+          )
+        )
+      case _ => false
+    }
+
+  // What `key`, a column of `plan` that it groups by, reads from the output of the join below.
+  private def atJoin(plan: LogicalPlan, key: Expression): Option[Expression] = plan match {
+    case _: Join          => Some(key)
+    case d: Distinct      => atJoin(d.child, key)
+    case s: SubqueryAlias => atJoin(s.child, key)
+    case f: Filter        => atJoin(f.child, key)
+    case p: Project       => atJoin(p.child, UnionRepairKeys.through(key, p.output, p.projectList))
+    case a: Aggregate if a.groupingExpressions.nonEmpty =>
+      val grouped = UnionRepairKeys.through(key, a.output, a.aggregateExpressions)
+      if (UnionRepairKeys.functionOf(grouped, a.groupingExpressions)) atJoin(a.child, grouped) else None
+    case _ => None
+  }
+
+  // `key` is read on one side of `join`, and a change to the other side reaches its groups: the key binds to that side
+  // through the join's equalities, or the inner join compares the sides on one equality, by which the refresh looks
+  // up the groups of the rows a change matches.
+  private def anchored(join: Join, key: Expression): Boolean = {
+    val inner = join.joinType == Inner
+    val (owner, other) =
+      if (inner && key.references.nonEmpty && key.references.subsetOf(join.right.outputSet)) (join.right, join.left)
+      else (join.left, join.right)
+    val bound = UnionRepairKeys.equalities(join, other).collect {
+      case (a: Attribute, _, _) if owner.outputSet.contains(a) => a.exprId
+    }
+    (inner || join.joinType == LeftOuter) && key.references.nonEmpty && key.references.subsetOf(owner.outputSet) &&
+    (key.references.forall(a => bound.contains(a.exprId)) || (inner && bound.size == 1))
   }
 
   /** The sources a refresh reads through `lookups`, out of `sources`; all of them when one can't be told apart. */
