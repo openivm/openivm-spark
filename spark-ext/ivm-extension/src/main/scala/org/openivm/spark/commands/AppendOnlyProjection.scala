@@ -498,12 +498,16 @@ private[commands] object AppendOnlyProjection {
       query: LogicalPlan,
       source: String,
       rows: DataFrame,
-      lockedLookups: Seq[String] = Seq.empty
+      lockedLookups: Seq[String] = Seq.empty,
+      constantLookups: Boolean = false
   ): Option[DataFrame] = {
-    val lookup = fixedLookup(spark, lockedLookups).getOrElse(return None)
-    replaceSource(spark, InlineCTE(alwaysInline = true)(query), source, lookup) { leaf =>
-      val replacement = rows.select(leaf.output.map(a => rows.col(quoteIdent(a.name))): _*).queryExecution.analyzed
-      if (replacement.output.map(_.dataType) == leaf.output.map(_.dataType)) Some(replacement) else None
+    val lookup =
+      (if (constantLookups) constantLookup(spark, lockedLookups) else fixedLookup(spark, lockedLookups))
+        .getOrElse(return None)
+    replaceSource(spark, InlineCTE(alwaysInline = true)(query), source, lookup, allowExplode = constantLookups) {
+      leaf =>
+        val replacement = rows.select(leaf.output.map(a => rows.col(quoteIdent(a.name))): _*).queryExecution.analyzed
+        if (replacement.output.map(_.dataType) == leaf.output.map(_.dataType)) Some(replacement) else None
     }.map(StreamingDatasetAccess.ofRows(spark, _))
   }
 
@@ -614,15 +618,26 @@ private[commands] object AppendOnlyProjection {
       fixed
     }
 
+  /** A lookup that reads only `lookups`, through any deterministic operators, a window or an aggregate included.
+    * The refresh reads each lookup at its collected cut, so a refresh that changes none of them sees it constant.
+    */
+  private def constantLookup(spark: SparkSession, lookups: Seq[String]): Option[LogicalPlan => Boolean] =
+    WindowRefreshSources.resolve(spark, lookups).map { lookupOf =>
+      def constant(plan: LogicalPlan): Boolean = lookupOf(plan).isDefined ||
+        (plan.children.nonEmpty && plan.expressions.forall(rowLocal) && plan.children.forall(constant))
+      constant
+    }
+
   private def replaceSource(
       spark: SparkSession,
       plan: LogicalPlan,
       source: String,
-      fixedLookup: LogicalPlan => Boolean = _ => false
+      fixedLookup: LogicalPlan => Boolean = _ => false,
+      allowExplode: Boolean = false
   )(replacement: LogicalPlan => Option[LogicalPlan]): Option[LogicalPlan] = {
     val sourceId = spark.sessionState.sqlParser.parseTableIdentifier(source)
     val resolve  = spark.sessionState.conf.resolver
-    rewriteInputs(plan, allowUnion = false, fixedLookup = fixedLookup) { leaf =>
+    rewriteInputs(plan, allowUnion = false, allowExplode = allowExplode, fixedLookup = fixedLookup) { leaf =>
       WindowRefreshSources
         .identifier(leaf)
         .filter(id => id.database == sourceId.database && resolve(id.table, sourceId.table))
