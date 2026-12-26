@@ -136,7 +136,7 @@ rcell() { # $1 = cell name, then phase specs
 # Streaming tables across builds in one state tree (see LhStreamProbe): each spec is label:phase[:cycle], one
 # application each. SC_KEEP=1 continues an existing cell's tree, as a later upgrade or rollback does.
 scell() { # $1 = cell name, then phase specs
-  local name="$1" root="$LH/sc-$1" spec label phase cycle; shift
+  local name="$1" root="${SC_ROOT:-$LH/sc-$1}" spec label phase cycle; shift
   [[ "${SC_KEEP:-0}" == 1 ]] || rm -rf "$root"
   mkdir -p "$root"
   for spec in "$@"; do
