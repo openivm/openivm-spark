@@ -21,6 +21,7 @@ import org.openivm.spark.common.{
   DeltaSourcePolicy,
   DeltaTableVersion,
   FeatureGate,
+  LakehouseRoots,
   LogInputs,
   MvCatalog,
   MvMetadata,
@@ -404,6 +405,8 @@ object RefreshEvidence extends Logging {
       case Seq(catalog, database, table) => TableIdentifier(table, Some(database), Some(catalog))
       case _                             => parser.parseTableIdentifier(view)
     }
+    // A later application's first read restores the state the view's lakehouse publishes, as a command on it does.
+    LakehouseRoots.bindForRead(spark, id, "Materialized view")
     MvCatalog
       .lookupReadOnly(spark, id)
       .getOrElse(throw new IllegalArgumentException(s"$view is not a materialized view"))
