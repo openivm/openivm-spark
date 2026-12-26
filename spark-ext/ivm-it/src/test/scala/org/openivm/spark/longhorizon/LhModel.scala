@@ -7,15 +7,25 @@ import java.time.{Instant, LocalDate, ZoneOffset}
   * `sql` is a template: `{B}` is the bronze database (or its shadow in the oracle of a skipping lane), `{P}` the
   * project database, `{CD}` the clock's date and `{CTS}` the clock's timestamp.
   */
-final case class LhView(name: String, sql: String, deps: Seq[String] = Nil, policy: String = "INCREMENTAL STRICT")
+final case class LhView(
+    name: String,
+    sql: String,
+    deps: Seq[String] = Nil,
+    policy: String = "INCREMENTAL STRICT",
+    exactPolicy: Option[String] = None
+)
 
 /** An independent harness lane: its own warehouse, metastore and state-sync root. */
 final case class LhLane(name: String, skip: Boolean, copies: Int, threads: Int) {
+  // A lane whose inputs keep their change commits can declare a view's exact-input policy.
+  private def own: Seq[LhView] =
+    LhModel.views.map(view => if (skip) view else view.copy(policy = view.exactPolicy.getOrElse(view.policy)))
+
   def views: Seq[LhView] =
-    if (copies <= 1) LhModel.views
+    if (copies <= 1) own
     else
       (1 to copies).flatMap { copy =>
-        LhModel.views.map { view =>
+        own.map { view =>
           LhView(
             s"${view.name}_c$copy",
             LhModel.views.foldLeft(view.sql)((text, dep) =>
@@ -68,7 +78,7 @@ object LhModel {
       "v_ado_latest",
       """SELECT id, rev, changed_ts, state, area, priority FROM (
         |  SELECT id, rev, changed_ts, state, area, priority,
-        |         ROW_NUMBER() OVER (PARTITION BY id ORDER BY rev DESC) AS rn
+        |         ROW_NUMBER() OVER (PARTITION BY id ORDER BY rev DESC, changed_ts DESC, state, area, priority) AS rn
         |  FROM {B}.ado_revisions) r
         |WHERE rn = 1""".stripMargin
     ),
@@ -104,15 +114,17 @@ object LhModel {
       """SELECT w.id, w.area FROM {B}.ado_workitems w
         |WHERE NOT EXISTS (SELECT 1 FROM {B}.icm_incidents i WHERE i.related_item = w.id)""".stripMargin
     ),
+    // A whole-table daily snapshot: under kept change commits each overwrite replaces the input, which STRICT refuses.
     LhView(
       "v_fedramp_status",
-      "SELECT status, COUNT(*) AS n, MAX(snapshot_date) AS snap FROM {B}.fedramp_controls GROUP BY status"
+      "SELECT status, COUNT(*) AS n, MAX(snapshot_date) AS snap FROM {B}.fedramp_controls GROUP BY status",
+      exactPolicy = Some("AUTO")
     ),
     LhView(
       "v_ev2_latest",
       """SELECT rollout_id, region, status, updated_ts FROM (
         |  SELECT rollout_id, region, status, updated_ts,
-        |         ROW_NUMBER() OVER (PARTITION BY rollout_id ORDER BY updated_ts DESC, seq DESC) AS rn
+        |         ROW_NUMBER() OVER (PARTITION BY rollout_id ORDER BY updated_ts DESC, seq DESC, region, status) AS rn
         |  FROM {B}.ev2_events) e
         |WHERE rn = 1""".stripMargin
     ),
