@@ -7532,6 +7532,9 @@ case class RefreshMaterializedViewCommand(
   // Set by a refresh that published a stopped refresh from its write's evidence, and read by `statement`.
   @transient private var recoveredPublication = false
 
+  // Range generations the refresh's state stopped naming, deleted once that state is published (#526).
+  @transient private var staleRanges = Vector.empty[org.apache.hadoop.fs.Path]
+
   private def runRefresh(spark: SparkSession, approval: Option[String]): Seq[Row] = {
     import MvCommandHelper._
 
@@ -7789,14 +7792,23 @@ case class RefreshMaterializedViewCommand(
       val garbage = RefreshProfile.timeObservedActiveStep("gc_prepare") {
         OpenIvmGarbageCollector.prepareForRefresh(spark)
       }
+      val ranges = staleRanges
+      staleRanges = Vector.empty
       if (FeatureGate.stateSyncAsyncEnabled(spark)) {
         RefreshProfile.timeActiveStep("state_backup_enqueue") {
-          OpenIvmStateSync.backupForCommand(spark, () => OpenIvmGarbageCollector.collect(spark, garbage))
+          OpenIvmStateSync.backupForCommand(
+            spark,
+            () => {
+              RangeAggregateState.reclaim(spark, ranges)
+              OpenIvmGarbageCollector.collect(spark, garbage)
+            }
+          )
         }
       } else {
         RefreshProfile.timeActiveStep("state_backup") {
           OpenIvmStateSync.backupForCommand(spark)
         }
+        RangeAggregateState.reclaim(spark, ranges)
         RefreshProfile.timeObservedActiveStep("gc_collect") {
           OpenIvmGarbageCollector.collect(spark, garbage)
         }
@@ -12562,7 +12574,7 @@ case class RefreshMaterializedViewCommand(
               finalizeRefresh()
             }
           }
-          rangeRebaseline.foreach(_ => RangeAggregateState.retireStored(spark, meta))
+          rangeRebaseline.foreach(update => staleRanges ++= update.committed())
           rangeRebaseline = None
           // Full success: identity gate passed, cascade + markConsumed + metadata
           // commit all succeeded -> clear the write-ahead guard.
@@ -12654,7 +12666,7 @@ case class RefreshMaterializedViewCommand(
               )
               .save(meta.location)
           }
-          update.committed()
+          staleRanges ++= update.committed()
           result
         } catch {
           case NonFatal(e) =>

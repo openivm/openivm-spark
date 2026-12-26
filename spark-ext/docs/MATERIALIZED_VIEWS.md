@@ -2837,7 +2837,9 @@ local state; see [asynchronous publication](STATE_SYNCHRONIZATION.md#asynchronou
 If the driver is lost before publication, recovery starts from the last
 published generation. Garbage collection still waits for successful
 publication; a failed upload leaves its staging files intact until a later
-pass publishes them.
+pass publishes them. Likewise, a view that keeps range groups deletes the
+generation its published state names only after its refresh publishes a state
+that names another, so a restored state always finds its groups (#526).
 Set `spark.openivm.stateSync.async.enabled=false` to wait for remote publication
 and cleanup before the command returns, with upload failures failing the command.
 Only one application at a time may change the views of a state-sync root; see
