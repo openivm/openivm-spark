@@ -20,7 +20,11 @@ import scala.util.matching.Regex
   * new type (#476).
   */
 class TypeWideningCdfSpec extends IvmParitySpecBase("type-widening") with CdfMode {
-  override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
+  // One state location for the views in a lakehouse and outside it, which #473 otherwise keeps apart.
+  override protected def extraSparkConf: Map[String, String] = Map(
+    FeatureGate.StateSyncAsyncEnabledKey -> "false",
+    FeatureGate.StateSyncUriKey          -> new File(warehouseDir, "remote").toURI.toString
+  )
 
   private val hash = "8c1d4e7f2a5b4c6d9e0f1a2b3c4d5e6f"
 
