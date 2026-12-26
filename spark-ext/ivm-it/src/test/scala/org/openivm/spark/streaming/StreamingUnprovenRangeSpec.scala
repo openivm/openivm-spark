@@ -38,6 +38,21 @@ class StreamingUnprovenRangeSpec extends AnyFunSpec with StreamingRestoreTestSup
     checkpoint
   }
 
+  /** Plans the batch after `batch` now, with its source positions, as a release that stopped before running it. */
+  private def planNext(checkpoint: String, batch: Long): Unit = {
+    val offsets = new Path(checkpoint, "offsets")
+    val fs      = offsets.getFileSystem(spark.sessionState.newHadoopConf())
+    val in      = fs.open(new Path(offsets, batch.toString))
+    val text =
+      try scala.io.Source.fromInputStream(in, "UTF-8").mkString
+      finally in.close()
+    val planned =
+      """"batchTimestampMs":\d+""".r.replaceFirstIn(text, s""""batchTimestampMs":${System.currentTimeMillis()}""")
+    val out = fs.create(new Path(offsets, (batch + 1L).toString), false)
+    try out.write(planned.getBytes("UTF-8"))
+    finally out.close()
+  }
+
   describe("resume of an epoch whose Delta commit carries no range tag") {
     it("refuses commits written before range proofs, even with the removed opt-in set") {
       val source = "stunp_legacy_src"
@@ -181,6 +196,21 @@ class StreamingUnprovenRangeSpec extends AnyFunSpec with StreamingRestoreTestSup
       committed.advance()
       dropCommit(checkpoint, committed.batchId + 1L)
 
+      withConf(Adopt, "true")(createStreamingSqlToCompletion(restoreDdl(source, target)))
+      insertRows(source, "(3)")
+      createStreamingSqlToCompletion(restoreDdl(source, target))
+      assertFramesBagEqual(spark.table(target), spark.table(source))
+    }
+
+    it("adopts the replay copy that an earlier release planned past while the batches it copied remain") {
+      val source     = "stunp_planned_src"
+      val target     = "stunp_planned_dst"
+      val checkpoint = legacyStream(source, target)
+      StreamingReplayCheckpointLog.latestCommitted(spark, checkpoint).get.advance()
+      // That release then planned the next batch, with no new data, and stopped before running it.
+      planNext(checkpoint, 2L)
+
+      refused(source, target, checkpoint, s"set $Adopt=true", "(1), (2)")
       withConf(Adopt, "true")(createStreamingSqlToCompletion(restoreDdl(source, target)))
       insertRows(source, "(3)")
       createStreamingSqlToCompletion(restoreDdl(source, target))

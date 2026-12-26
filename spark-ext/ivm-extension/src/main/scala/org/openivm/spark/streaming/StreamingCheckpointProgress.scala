@@ -358,17 +358,22 @@ private[streaming] object StreamingCheckpointProgress extends Logging {
         val digest     = sha256(s"$generation\n$query\n$epoch\n$metadata\n$positions\n${record.json}")
         val exists     = fs.exists(proof)
         val matches    = exists && StreamingTableMetadata.readText(fs, proof) == digest
+        val saveProof: () => Unit = () =>
+          if (exists) StreamingTableMetadata.writeReplacingAtomically(spark, proof, digest.getBytes(UTF_8))
+          else StreamingTableMetadata.writeNewAtomically(fs, proof, digest.getBytes(UTF_8))
         if (batch > id) {
-          if (!matches) mismatch()
-          // The replay receipt proves the copy, not the sink write. Check its ordered offsets at the writer epoch.
-          if (original.isEmpty) verifyRange(copy.offsets.map(_.map(_.json)))
-          None
+          if (matches) {
+            // The replay receipt proves the copy, not the sink write. Check its ordered offsets at the writer epoch.
+            if (original.isEmpty) verifyRange(copy.offsets.map(_.map(_.json)))
+            None
+          } else if (legacy && original.nonEmpty && originalCommit.nonEmpty) {
+            // A release before replay receipts repaired the replay, then planned the next batch. Spark purges only
+            // batches more than its retained minimum below the one it plans, so the originals still prove the copy, as
+            // before that plan. Only an adoption gets as far as recording the receipt they prove.
+            Some(saveProof)
+          } else mismatch()
         } else if (original.isEmpty || originalCommit.isEmpty) mismatch()
-        else if (!matches)
-          Some { () =>
-            if (exists) StreamingTableMetadata.writeReplacingAtomically(spark, proof, digest.getBytes(UTF_8))
-            else StreamingTableMetadata.writeNewAtomically(fs, proof, digest.getBytes(UTF_8))
-          }
+        else if (!matches) Some(saveProof)
         else None
       }
 
