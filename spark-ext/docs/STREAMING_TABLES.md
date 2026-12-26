@@ -559,9 +559,12 @@ epoch once, only if every other check passes:
 
 - the target's writer transaction is that epoch, and the checkpoint has
   committed that batch, or planned it and has yet to commit it after the
-  sink wrote it;
+  sink wrote it, or has committed the empty copy of it that an
+  [empty replay repair](#expired-committed-batch-replay) writes as the next
+  batch, as for a stream that sat idle past its source's log retention;
 - Spark planned that batch no later than the Delta commit that wrote it, and
-  planned any later batch no earlier;
+  planned any later batch no earlier. A replay repair's copy repeats the
+  batch's own plan time, so this check reads the plan after the copy;
 - every state store in the checkpoint holds the version the next batch loads;
 - the writer commit, if Delta still retains it, carries no OpenIVM tag;
 - every commit after the writer commit is row-neutral. Once Delta log
@@ -569,7 +572,9 @@ epoch once, only if every other check passes:
 
 Adoption records an adopted receipt under
 `_openivm-checkpoint/openivm-sink/<epoch>` with the writer transaction's time,
-the range and the target version it checked, and logs a WARN. Later resumes
+the range and the target version it checked, and logs a WARN. When a replay
+repair runs in the same resume, the check after it adopts the epoch to the
+same receipt and logs nothing more. Later resumes
 prove the epoch from that receipt and need no setting, and the next batch is
 proved normally. The setting changes nothing for an epoch that is already
 proved, so you can remove it once every stream has run, or keep it. If Delta
