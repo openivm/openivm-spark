@@ -233,7 +233,15 @@ object LhProdStreamProbe {
     val lake    = a.root.resolve("lh_raw").toAbsolutePath.toString
     val local   = a.root.resolve("local-state")
     if (openivm) LhSession.wipe(local.toFile)
-    val production = Map(
+    // Production's Delta defaults hold for every phase; its streaming and shuffle settings only for the runs, as the
+    // product's maintenance is a separate job.
+    val delta = Map(
+      "spark.databricks.delta.schema.autoMerge.enabled"                        -> "true",
+      "spark.databricks.delta.properties.defaults.enableDeletionVectors"       -> "false",
+      "spark.databricks.delta.properties.defaults.logRetentionDuration"        -> "interval 30 days",
+      "spark.databricks.delta.properties.defaults.deletedFileRetentionDuration" -> "interval 7 days"
+    )
+    val production = if (!openivm) Map.empty[String, String] else Map(
       "spark.sql.streaming.stateStore.providerClass" ->
         "org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider",
       "spark.sql.streaming.stateStore.rocksdb.compactOnCommit"                 -> "true",
@@ -241,11 +249,7 @@ object LhProdStreamProbe {
       "spark.sql.streaming.stateStore.maintenanceInterval"                     -> "30s",
       "spark.sql.streaming.minBatchesToRetain"                                 -> a.get("retain").getOrElse("25"),
       "spark.sql.streaming.maxBatchesToRetainInMemory"                         -> "0",
-      "spark.sql.shuffle.partitions"                                           -> a.get("partitions").getOrElse("500"),
-      "spark.databricks.delta.schema.autoMerge.enabled"                        -> "true",
-      "spark.databricks.delta.properties.defaults.enableDeletionVectors"       -> "false",
-      "spark.databricks.delta.properties.defaults.logRetentionDuration"        -> "interval 30 days",
-      "spark.databricks.delta.properties.defaults.deletedFileRetentionDuration" -> "interval 7 days"
+      "spark.sql.shuffle.partitions"                                           -> a.get("partitions").getOrElse("500")
     )
     val app  = a.get("app").getOrElse("raw")
     val keys = a.get("keys").getOrElse("explicit")
@@ -272,7 +276,7 @@ object LhProdStreamProbe {
             )
         })
     val root  = a.root.toAbsolutePath.toString
-    val spark = LhSession.build(a.root, s"lh-prodstream-$phase", openivm, production ++ engine)
+    val spark = LhSession.build(a.root, s"lh-prodstream-$phase", openivm, delta ++ production ++ engine)
     var exit  = 0
     try phase match {
       case "seed"   => seed(spark, lake, a.root.resolve("oracle").toAbsolutePath.toString, root)
@@ -556,10 +560,9 @@ object LhProdStreamProbe {
   private def maintain(spark: SparkSession): Unit =
     Seq("raw", "dops", "bronze").foreach { db =>
       spark.catalog.listTables(db).collect().foreach { table =>
-        Seq(s"OPTIMIZE $db.${table.name}", s"VACUUM $db.${table.name} RETAIN 168 HOURS").foreach { statement =>
-          try spark.sql(statement).collect()
-          catch { case NonFatal(_) => () }
-        }
+        def run(statement: String): Boolean = try { spark.sql(statement).collect(); true } catch { case NonFatal(_) => false }
+        run(s"OPTIMIZE $db.${table.name}")
+        if (!run(s"VACUUM $db.${table.name} LITE RETAIN 168 HOURS")) run(s"VACUUM $db.${table.name} RETAIN 168 HOURS")
       }
     }
 }
