@@ -45,6 +45,7 @@ import org.openivm.spark.common.{
 import java.time.Instant
 import scala.collection.mutable
 import scala.util.Try
+import scala.util.control.NonFatal
 
 /** Decides whether a view that reads the clock can be refreshed by recomputing it at one recorded instant without
   * reading the history of its inputs (CLOCK_WINDOW_RECOMPUTE).
@@ -213,7 +214,8 @@ private[commands] object ClockWindow extends PredicateHelper {
       probes: Seq[Probe] = Nil,
       probeLimit: Long = FeatureGate.ClockWindowMaxProbeBytesDefault,
       probeLimitSetting: String = FeatureGate.ClockWindowMaxProbeBytesKey,
-      maintained: Seq[MaintainedReads.Summary] = Nil
+      maintained: Seq[MaintainedReads.Summary] = Nil,
+      delta: Either[String, ClockDelta.Shape] = scala.util.Left("not analyzed")
   ) {
     def oversized: Seq[Lookup]      = lookups.filter(_.bytes > limit)
     def oversizedProbes: Seq[Probe] = probes.filter(_.bytes > probeLimit)
@@ -984,7 +986,8 @@ private[commands] object ClockWindow extends PredicateHelper {
       probes.toSeq,
       keyedLimit,
       keyedSetting,
-      detection.summaries
+      detection.summaries,
+      ClockDelta.analyze(inlined, sourceOf, clockConstants(inlined, nullExtended = false))
     )
     oversizedRefusal(admission).filter(_ => refuseOversized) match {
       case Some(refused) => scala.util.Left(refused)
@@ -1049,16 +1052,50 @@ private[commands] object ClockWindow extends PredicateHelper {
       Some(
         ClockedCdf.Update(
           Reason,
-          () =>
-            write(
-              input.spark,
-              input.meta,
-              rows(input),
-              input.profile,
-              movedColumn(spark, admission.plan, DateTimeUtils.instantToMicros(input.previous), micros)
-            )
+          () => {
+            val from       = DateTimeUtils.instantToMicros(input.previous)
+            val moved      = movedColumn(spark, admission.plan, from, micros)
+            val recomputed = rows(input)
+            // The whole-view write compares with the table's head, so it stays exact after a region attempt that failed
+            // past its commit.
+            val written = region(input, from, moved).flatMap { area =>
+              try
+                if (ClockDelta.write(input.spark, input.meta, recomputed, area, input.profile)) scala.util.Right(())
+                else scala.util.Left("the stored rows cannot be compared exactly")
+              catch {
+                case NonFatal(failure) =>
+                  scala.util.Left(s"the region write failed (${failure.getClass.getSimpleName})")
+              }
+            }
+            written.left.foreach { reason =>
+              input.profile.appendStep("clock_window_region_skipped", s"reason=$reason", 0L)
+              write(input.spark, input.meta, recomputed, input.profile, moved)
+            }
+          }
         )
       )
+    }
+
+    /** The region of the view this refresh can rewrite instead of the whole view (ClockDelta), or why it cannot. */
+    private def region(
+        input: ClockedCdf.Inputs,
+        from: Long,
+        moved: Option[String]
+    ): Either[String, ClockDelta.Region] = {
+      val zone = input.spark.sessionState.conf.sessionLocalTimeZone
+      if (!FeatureGate.clockWindowClockDeltaEnabled(input.spark)) scala.util.Left("disabled")
+      else if (moved.nonEmpty) scala.util.Left(s"every row holds the moved clock value of ${moved.get}")
+      else if (!input.regional || input.originalTables.nonEmpty || input.agedPrior.nonEmpty || input.reconcileOwners)
+        scala.util.Left("the cut is not a replay of the inputs' accepted changes")
+      else if (!recordedZone(input.meta.properties).forall(_ == zone))
+        scala.util.Left("the session time zone is not the view's")
+      else
+        admission.delta.flatMap { shape =>
+          try ClockDelta.region(input.spark, shape, from, micros, input)
+          catch {
+            case NonFatal(failure) => scala.util.Left(s"the region failed (${failure.getClass.getSimpleName})")
+          }
+        }
     }
 
     // Without the replay policy of each maintained input, the recompute reads that input whole, as without state.

@@ -222,14 +222,17 @@ private[commands] object RecomputeDiff {
     * the missing copies: all of them for such a row, the surplus for one that
     * occurs more often. Both go into one MERGE, so the view gets one commit and
     * the counts come from one pass over `changed`. Returns the shrinking tuple count
-    * and the number of rows appended.
+    * and the number of rows appended. `targetScope`, a condition over the target `v`
+    * that every stored copy of a shrinking row satisfies, lets the MERGE skip the
+    * target's other files.
     */
   def write(
       spark: SparkSession,
       location: String,
       changed: DataFrame,
       schema: StructType,
-      output: Option[MvStateLag.ProjectionTarget] = None
+      output: Option[MvStateLag.ProjectionTarget] = None,
+      targetScope: Option[String] = None
   ): (Long, Long) = {
     // Delta plans a MERGE's source again. Read from the rows a caller cached, it plans none of their inputs again,
     // each of which would list that input's files once more (#437).
@@ -288,12 +291,13 @@ private[commands] object RecomputeDiff {
             s"VALUES (${names.map("d." + _).mkString(", ")})"
         else ""
       source.createOrReplaceTempView(view)
+      val scoped = targetScope.fold("")(scope => s"($scope) AND ")
       try
         commit {
           spark
             .sql(
               s"MERGE INTO delta.${quote(location)} AS v USING ${quote(view)} AS d ON d.${quote(Delete)} AND " +
-                schema.fields.map(same(_, "v", "d")).mkString(" AND ") + " WHEN MATCHED THEN DELETE" + insert
+                scoped + schema.fields.map(same(_, "v", "d")).mkString(" AND ") + " WHEN MATCHED THEN DELETE" + insert
             )
             .collect()
           ()

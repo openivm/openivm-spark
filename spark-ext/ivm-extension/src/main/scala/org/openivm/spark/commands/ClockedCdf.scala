@@ -89,7 +89,10 @@ private[commands] object ClockedCdf {
       reconcileOwners: Boolean = false,
       agedPrior: Option[AgedCdf] = None,
       // How the refresh replays each input whose whole read a clock-window view keeps as state, by name.
-      policies: Map[String, MaintainedReads.Policy] = Map.empty
+      policies: Map[String, MaintainedReads.Policy] = Map.empty,
+      // Whether the cut holds each input's accepted rows as the view's last refresh read them plus the changes in
+      // `batches`, so a clock-window refresh may rewrite only the region those changes and the clock reach.
+      regional: Boolean = true
   ) {
     lazy val before: CdfCreateSnapshots.Captured = pinned.before(batches)
 
