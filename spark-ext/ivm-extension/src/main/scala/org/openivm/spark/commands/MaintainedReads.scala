@@ -62,8 +62,9 @@ import scala.util.control.NonFatal
   * and MIN Spark runs them as ([[normalized]]), a COUNT(DISTINCT) once split as Spark splits it, and an output that is
   * an expression of the keys and aggregates once computed above them ([[split]]). GROUPING SETS, ROLLUP and CUBE
   * expand each row into one row per grouping set, which the summary groups by the set's ID too. A summary may also read
-  * several such reads through the branches of a UNION ALL, of one input or several, as one state. Its state at an input
-  * version holds that aggregate over
+  * several such reads through the branches of a UNION ALL, of one input or several, as one state, and through one
+  * filter on each path that compares the rows with the clock, such as `start < CURRENT_TIMESTAMP()` ([[flips]]), whose
+  * state also records the instant it holds at. Its state at an input version holds that aggregate over
   * the rows the view reads from the input at that version, so it is a pure function of the version, the definition and
   * the view's target table. A refresh takes the state at the version it pins: the generation written for that version,
   * or the newest earlier one with the input's accepted changes since then applied, or a rebuild from the pinned read when
@@ -83,6 +84,7 @@ private[commands] object MaintainedReads extends Logging {
   /** A summarized read of `input`: `node` is the aggregate whose output the state replaces, or the window of a `ranked`
     * read, and `leaf` the read of the input below it. A sliced summary also reads the other inputs of its `slice`, and
     * the summary of a UNION ALL the read of each of its branches (`union`), the first of which are `input` and `leaf`.
+    * A `clocked` summary reads its branches, or its one read, through a filter that compares the rows with the clock.
     */
   final case class Summary(
       input: String,
@@ -91,7 +93,8 @@ private[commands] object MaintainedReads extends Logging {
       keys: Seq[String],
       slice: Option[SlicedReads.Slice] = None,
       ranked: Option[RankedReads.Ranked] = None,
-      union: Seq[(String, LogicalPlan)] = Nil
+      union: Seq[(String, LogicalPlan)] = Nil,
+      clocked: Boolean = false
   ) {
     private val output = node.output.map(_.exprId)
 
@@ -104,6 +107,7 @@ private[commands] object MaintainedReads extends Logging {
     def shape: String =
       if (ranked.isDefined) "ranked"
       else if (slice.isDefined) "sliced"
+      else if (clocked) "clocked"
       else if (union.nonEmpty) "union"
       else "aggregate"
 
@@ -256,28 +260,50 @@ private[commands] object MaintainedReads extends Logging {
     branches(plan, sourceOf, whole.contains).collect { case Seq(read) => read }
 
   /** The reads that `plan` passes on row by row as [[chain]] walks it, also through each branch of a UNION ALL, when
-    * every read it reaches is one that `accepts`.
+    * every read it reaches is one that `accepts`. With `clocks`, each path may also pass one filter that [[flips]].
     */
   private def branches(
       plan: LogicalPlan,
       sourceOf: LogicalPlan => Option[String],
-      accepts: LogicalPlan => Boolean
-  ): Option[Seq[(String, LogicalPlan)]] =
-    sourceOf(plan) match {
-      case Some(input) => if (accepts(plan)) Some(Seq(input -> plan)) else None
-      case None =>
-        plan match {
-          case p: Project if p.projectList.forall(plain) => branches(p.child, sourceOf, accepts)
-          case f: Filter if plain(f.condition)           => branches(f.child, sourceOf, accepts)
-          case s: SubqueryAlias                          => branches(s.child, sourceOf, accepts)
-          case v: View                                   => branches(v.child, sourceOf, accepts)
-          case e: Expand if expands(e)                   => branches(e.child, sourceOf, accepts)
-          case u: Union if !u.byName && !u.allowMissingCol =>
-            val reads = u.children.map(branches(_, sourceOf, accepts))
-            if (reads.forall(_.isDefined)) Some(reads.flatMap(_.get)) else None
-          case _ => None
-        }
+      accepts: LogicalPlan => Boolean,
+      clocks: Boolean = false
+  ): Option[Seq[(String, LogicalPlan)]] = {
+    def walk(plan: LogicalPlan, passed: Boolean): Option[Seq[(String, LogicalPlan)]] =
+      sourceOf(plan) match {
+        case Some(input) => if (accepts(plan)) Some(Seq(input -> plan)) else None
+        case None =>
+          plan match {
+            case p: Project if p.projectList.forall(plain)            => walk(p.child, passed)
+            case f: Filter if plain(f.condition)                      => walk(f.child, passed)
+            case f: Filter if clocks && !passed && flips(f.condition) => walk(f.child, passed = true)
+            case s: SubqueryAlias                                     => walk(s.child, passed)
+            case v: View                                              => walk(v.child, passed)
+            case e: Expand if expands(e)                              => walk(e.child, passed)
+            case u: Union if !u.byName && !u.allowMissingCol =>
+              val reads = u.children.map(walk(_, passed))
+              if (reads.forall(_.isDefined)) Some(reads.flatMap(_.get)) else None
+            case _ => None
+          }
+      }
+    walk(plan, passed = false)
+  }
+
+  /** Whether `condition` reads the clock only where a conjunct compares a plain value of the row with a value of the
+    * clock alone, such as `start < CURRENT_TIMESTAMP()`. The rows such a filter admits at one instant and not at
+    * another are then the rows whose compared value lies between the clock's values at the two, a range of that value.
+    */
+  private def flips(condition: Expression): Boolean = {
+    def term(e: Expression): Boolean = e.foldable && clocked(e)
+    def row(e: Expression): Boolean  = plain(e) && !e.foldable
+    val all                          = conjuncts(condition)
+    all.exists(c => !plain(c)) && all.forall {
+      case c if plain(c) => true
+      case c @ (_: LessThan | _: LessThanOrEqual | _: GreaterThan | _: GreaterThanOrEqual | _: EqualTo) =>
+        val b = c.asInstanceOf[BinaryComparison]
+        (row(b.left) && term(b.right)) || (term(b.left) && row(b.right))
+      case _ => false
     }
+  }
 
   private def expands(e: Expand): Boolean = e.projections.forall(_.forall(plain))
 
@@ -319,6 +345,15 @@ private[commands] object MaintainedReads extends Logging {
                   .filter(_.size > 1)
                   .map { reads =>
                     Summary(reads.head._1, a, reads.head._2, a.groupingExpressions.map(render), union = reads)
+                  }
+              )
+              .orElse(
+                slots(a)
+                  .filter(_ => a.child.exists { case f: Filter => !plain(f.condition); case _ => false })
+                  .flatMap(_ => branches(a.child, sourceOf, candidates.contains, clocks = true))
+                  .map { reads =>
+                    val keys = a.groupingExpressions.map(render)
+                    Summary(reads.head._1, a, reads.head._2, keys, union = reads, clocked = true)
                   }
               )
           case f: Filter =>
@@ -379,8 +414,9 @@ private[commands] object MaintainedReads extends Logging {
       summarized: java.util.Set[LogicalPlan]
   ): LogicalPlan =
     plan.transformDownWithSubqueries {
-      case a: Aggregate if branches(a.child, sourceOf, candidates.contains).exists(_.exists { case (_, read) =>
-            !summarized.contains(read)
+      case a: Aggregate if branches(a.child, sourceOf, candidates.contains, clocks = true).exists(_.exists {
+            case (_, read) =>
+              !summarized.contains(read)
           }) =>
         distinctSplit(a).orElse(lifted(a)).getOrElse(a)
     }
@@ -555,9 +591,14 @@ private[commands] object MaintainedReads extends Logging {
   // The first operator above a read that a summary does not read through, as `branches` walks it, and why. A UNION ALL
   // whose every branch it walks is no reason itself: another read of it is, when nothing above is.
   private def why(path: List[Above], sourceOf: LogicalPlan => Option[String], input: String): Option[String] = {
+    // One filter on the path may compare the rows with the clock, as `branches` lets one.
+    var readsClock = false
     val (passed, rest) = path.span {
-      case Parent(p: Project)              => p.projectList.forall(plain)
-      case Parent(f: Filter)               => plain(f.condition)
+      case Parent(p: Project)                      => p.projectList.forall(plain)
+      case Parent(f: Filter) if plain(f.condition) => true
+      case Parent(f: Filter) if !readsClock && flips(f.condition) =>
+        readsClock = true
+        true
       case Parent(_: SubqueryAlias)        => true
       case Parent(_: View)                 => true
       case Parent(e: Expand) if expands(e) => true
@@ -728,10 +769,11 @@ private[commands] object MaintainedReads extends Logging {
     sha(
       Seq(
         summary.shape match {
-          case "ranked" => "openivm-maintained-read-ranked-v2"
-          case "sliced" => "openivm-maintained-read-sliced-v2"
-          case "union"  => "openivm-maintained-read-union-v1"
-          case _        => "openivm-maintained-read-v2"
+          case "ranked"  => "openivm-maintained-read-ranked-v2"
+          case "sliced"  => "openivm-maintained-read-sliced-v2"
+          case "union"   => "openivm-maintained-read-union-v1"
+          case "clocked" => "openivm-maintained-read-clocked-v1"
+          case _         => "openivm-maintained-read-v2"
         },
         meta.properties.getOrElse(MvMetadata.TargetDeltaTableIdKey, ""),
         meta.querySql,
@@ -1013,17 +1055,22 @@ private[commands] object MaintainedReads extends Logging {
     }
   }
 
-  private val Versions = "versions"
+  private val Versions   = "versions"
+  private val InstantKey = "micros"
 
-  private def versionsJson(versions: Map[String, Long]): String = {
-    val node = mapper.createObjectNode()
-    val held = node.putObject(Versions)
-    versions.toSeq.sortBy(_._1).foreach { case (name, version) => held.put(name, version) }
+  /** The input versions a generation holds its aggregate at, and for a summary that reads the clock the instant. */
+  private final case class Held(versions: Map[String, Long], micros: Option[Long])
+
+  private def heldJson(held: Held): String = {
+    val node     = mapper.createObjectNode()
+    val versions = node.putObject(Versions)
+    held.versions.toSeq.sortBy(_._1).foreach { case (name, version) => versions.put(name, version) }
+    held.micros.foreach(micros => node.put(InstantKey, micros))
     mapper.writeValueAsString(node)
   }
 
-  // The input versions the generation at `path` holds its aggregate at, which its first commit records.
-  private def versionsOf(spark: SparkSession, path: Path): Option[Map[String, Long]] =
+  // What the generation at `path` holds its aggregate at, which its first commit records.
+  private def heldOf(spark: SparkSession, path: Path): Option[Held] =
     Try {
       val written = DeltaLog
         .forTable(spark, path)
@@ -1034,19 +1081,85 @@ private[commands] object MaintainedReads extends Logging {
         .collectFirst { case info: CommitInfo => info.userMetadata }
         .flatten
         .get
-      val held  = mapper.readTree(written).get(Versions)
+      val node  = mapper.readTree(written)
+      val held  = node.get(Versions)
       val names = held.fieldNames()
       val read  = mutable.Map.empty[String, Long]
       while (names.hasNext) {
         val name = names.next()
         read(name) = held.get(name).asLong()
       }
-      read.toMap
+      Held(read.toMap, Option(node.get(InstantKey)).map(_.asLong()))
     }.toOption
 
-  /** The state of `summary`, aggregate `frozen` over the branches of a UNION ALL, moved from the input versions `held`
-    * records to the versions the cut pins: each input's accepted changes pass through its own branches, and every
-    * other branch reads no rows. Written by `save`, or the reason a rebuild is needed.
+  /** `node`'s child with each filter that compares the rows with the clock keeping only the rows it decides differently
+    * at `to` than at `from`: those it admits at `to` alone when `entering`, else those it admits at `from` alone. A
+    * row a comparison leaves undecided, such as one with a null value, is admitted at neither instant, as a filter
+    * keeps it.
+    */
+  private def flipped(
+      spark: SparkSession,
+      node: LogicalPlan,
+      from: Long,
+      to: Long,
+      entering: Boolean
+  ): Option[LogicalPlan] =
+    for {
+      before <- ClockWindow.freeze(spark, node, from)
+      after  <- ClockWindow.freeze(spark, node, to)
+    } yield {
+      def zip(open: LogicalPlan, at0: LogicalPlan, at1: LogicalPlan): LogicalPlan = (open, at0, at1) match {
+        case (f: Filter, f0: Filter, f1: Filter) if !plain(f.condition) =>
+          val (admitted, refused) = if (entering) (f1.condition, f0.condition) else (f0.condition, f1.condition)
+          val (all, frozen)       = (conjuncts(f.condition), conjuncts(refused))
+          // Where the condition admits the row now, its other conjuncts admitted it before too.
+          val compared =
+            if (all.size == frozen.size) all.zip(frozen).collect { case (c, at) if !plain(c) => outside(at) }
+            else Seq(Not(Coalesce(Seq(refused, Literal.FalseLiteral))))
+          Filter(And(admitted, compared.reduce(Or)), zip(f.child, f0.child, f1.child))
+        case _ =>
+          at1.withNewChildren(open.children.indices.map(i => zip(open.children(i), at0.children(i), at1.children(i))))
+      }
+      zip(node, before, after).children.head
+    }
+
+  /** Whether a row fails `c`, a conjunct with the clock's value folded in, or `c` leaves it undecided. A comparison of
+    * the row with a value reads as its opposite or a null row, which data skipping bounds as a range.
+    */
+  private def outside(c: Expression): Expression = {
+    def opposite(b: BinaryComparison): Option[Expression] = b match {
+      case LessThan(l, r)           => Some(GreaterThanOrEqual(l, r))
+      case LessThanOrEqual(l, r)    => Some(GreaterThan(l, r))
+      case GreaterThan(l, r)        => Some(LessThanOrEqual(l, r))
+      case GreaterThanOrEqual(l, r) => Some(LessThan(l, r))
+      case EqualTo(l, r)            => Some(Not(EqualTo(l, r)))
+      case _                        => None
+    }
+    val ranged = c match {
+      case b: BinaryComparison =>
+        (b.left, b.right) match {
+          case (row, value: Literal) if value.value != null => opposite(b).map(Or(_, IsNull(row)))
+          case (value: Literal, row) if value.value != null => opposite(b).map(Or(_, IsNull(row)))
+          case _                                            => None
+        }
+      case _ => None
+    }
+    ranged.getOrElse(Not(Coalesce(Seq(c, Literal.FalseLiteral))))
+  }
+
+  // One plan of the rows of `plans`, which share `chain`'s output, or no rows.
+  private def joined(spark: SparkSession, plans: Seq[LogicalPlan], chain: LogicalPlan): LogicalPlan = plans match {
+    case Seq()     => LocalRelation(chain.output)
+    case Seq(only) => only
+    case _         => plans.map(rowsOf(spark, _)).reduce(_.union(_)).queryExecution.analyzed
+  }
+
+  /** The state of `summary`, aggregate `frozen` over the branches of a UNION ALL or through a filter on the clock,
+    * moved from what `held` records to the versions the cut pins and the instant `micros`. Each input's accepted
+    * changes pass through its own branches as the filters admitted rows at the instant the state holds, and every other
+    * branch reads no rows. A `clocked` summary also takes from the pinned inputs the rows its filters decide
+    * differently at `micros`: those they admit now as inserts, and those they no longer admit as deletes. Written by
+    * `save`, None when nothing changed at the same versions, or the reason a rebuild is needed.
     */
   private def bridgeUnion(
       input: ClockedCdf.Inputs,
@@ -1054,60 +1167,88 @@ private[commands] object MaintainedReads extends Logging {
       frozen: Aggregate,
       values: Seq[AggregateExpression],
       inputs: Seq[(CdfCreateSnapshots.Source, Policy)],
-      held: Map[String, Long],
+      held: Held,
+      micros: Long,
       state: DataFrame,
       save: DataFrame => DataFrame
-  ): Either[String, DataFrame] = {
-    val spark = input.spark
-    val planned = inputs.collect {
-      case (source, policy) if held(source.name) < source.version =>
-        source -> DeltaSourceChanges.plan(
-          input.pinned.verifiedLog(spark, source),
-          source.tableId,
-          held(source.name),
-          source.version,
-          policy.mode,
-          policy.skip,
-          policy.managed,
-          policy.read
-        )
-    }
-    val changed = planned.filter(_._2.accepted.nonEmpty)
-    if (planned.exists(_._2.overwrites.nonEmpty)) Left("input_replaced")
-    else if (changed.isEmpty) Right(save(state))
-    else {
-      // Both sides of each input's changes come from one read of them.
-      val projected = changed.map { case (source, changes) =>
-        source.name -> MvProjectionSource
-          .project(
-            changes.read(spark),
-            source.schema,
-            Seq(ChangeType),
-            MvProjectionSource.outputNames(spark, source.name)
-          )
-          .persist(StorageLevel.MEMORY_AND_DISK)
-      }.toMap
-      try {
-        val sides = Seq(Seq("insert", "update_postimage"), Seq("delete", "update_preimage")).map { images =>
-          summary.union.foldLeft(Option(frozen.child)) { case (plan, (name, leaf)) =>
-            plan.flatMap { p =>
-              projected.get(name) match {
-                case Some(rows) => over(p, leaf, rows.where(col(ChangeType).isin(images: _*)))
-                case None       => substituted(p, leaf, LocalRelation(leaf.output))
-              }
-            }
-          }
+  ): Either[String, Option[DataFrame]] = {
+    val spark    = input.spark
+    val versions = inputs.map { case (source, _) => source.name -> source.version }.toMap
+    // The chain a change passes, at the instant the state holds, and the rows the clock moved into and out of it.
+    val clock: Either[String, (LogicalPlan, Seq[LogicalPlan])] =
+      if (!summary.clocked) Right(frozen.child -> Nil)
+      else
+        held.micros.toRight("clock_unrecorded").flatMap { from =>
+          (for {
+            at       <- ClockWindow.freeze(spark, summary.node, from)
+            entering <- flipped(spark, summary.node, from, micros, entering = true)
+            leaving  <- flipped(spark, summary.node, from, micros, entering = false)
+          } yield at.children.head -> Seq(entering, leaving).map(input.pinned.bind(spark, _, (_, _) => ())))
+            .toRight("clock_unbounded")
         }
-        if (sides.exists(_.isEmpty)) Left("input_columns_changed")
-        else merge(spark, frozen, values, state, sides.head.get, sides(1).get, save).toRight("extremum_deleted")
-      } finally projected.values.foreach(_.unpersist())
+    clock.flatMap { case (chain, moved) =>
+      val planned = inputs.collect {
+        case (source, policy) if held.versions(source.name) < source.version =>
+          source -> DeltaSourceChanges.plan(
+            input.pinned.verifiedLog(spark, source),
+            source.tableId,
+            held.versions(source.name),
+            source.version,
+            policy.mode,
+            policy.skip,
+            policy.managed,
+            policy.read
+          )
+      }
+      val changed = planned.filter(_._2.accepted.nonEmpty)
+      if (planned.exists(_._2.overwrites.nonEmpty)) Left("input_replaced")
+      else if (changed.isEmpty && moved.forall(rowsOf(spark, _).isEmpty))
+        Right(if (held.versions == versions) None else Some(save(state)))
+      else {
+        // Both sides of each input's changes come from one read of them.
+        val projected = changed.map { case (source, changes) =>
+          source.name -> MvProjectionSource
+            .project(
+              changes.read(spark),
+              source.schema,
+              Seq(ChangeType),
+              MvProjectionSource.outputNames(spark, source.name)
+            )
+            .persist(StorageLevel.MEMORY_AND_DISK)
+        }.toMap
+        try {
+          val sides = Seq(Seq("insert", "update_postimage"), Seq("delete", "update_preimage")).map { images =>
+            if (changed.isEmpty) Some(Nil)
+            else
+              summary.union
+                .foldLeft(Option(chain)) { case (plan, (name, leaf)) =>
+                  plan.flatMap { p =>
+                    projected.get(name) match {
+                      case Some(rows) => over(p, leaf, rows.where(col(ChangeType).isin(images: _*)))
+                      case None       => substituted(p, leaf, LocalRelation(leaf.output))
+                    }
+                  }
+                }
+                .map(Seq(_))
+          }
+          if (sides.exists(_.isEmpty)) Left("input_columns_changed")
+          else {
+            // Each side holds its changes, then the rows the clock moved to it.
+            val rows = sides.map(_.get).zipWithIndex.map { case (side, i) =>
+              joined(spark, side ++ moved.lift(i).toSeq, chain)
+            }
+            merge(spark, frozen, values, state, rows.head, rows(1), save).map(Some(_)).toRight("extremum_deleted")
+          }
+        } finally projected.values.foreach(_.unpersist())
+      }
     }
   }
 
-  /** The state of `summary`, an aggregate over the branches of a UNION ALL, at the versions the cut pins of its
-    * `inputs`, with how to read it in place of its aggregate. Each generation records every input's version. A refresh
-    * takes the newest one no later than the pinned version of every input and brings it forward ([[bridgeUnion]]); a
-    * replaced input rebuilds it.
+  /** The state of `summary`, an aggregate over the branches of a UNION ALL or through a filter on the clock, at the
+    * versions the cut pins of its `inputs`, and at the instant `micros` when it reads the clock, with how to read it in
+    * place of its aggregate. Each generation records every input's version and that instant. A refresh takes the newest
+    * one no later than the pinned version of every input and brings it forward ([[bridgeUnion]]); a replaced input
+    * rebuilds it.
     */
   private def prepareUnion(
       input: ClockedCdf.Inputs,
@@ -1127,6 +1268,8 @@ private[commands] object MaintainedReads extends Logging {
       (slotted, values) <- slots(unbound)
     } yield {
       val versions = inputs.map { case (source, _) => source.name -> source.version }.toMap
+      // A summary that reads the clock holds its state at an instant too.
+      val at = if (summary.clocked) Some(micros) else None
       def outcome(kind: String, reason: Option[String], from: Option[Map[String, Long]]): Unit =
         recorded += Outcome(
           summary.input,
@@ -1134,13 +1277,13 @@ private[commands] object MaintainedReads extends Logging {
           reason,
           versions(summary.input),
           from.flatMap(_.get(summary.input)),
-          shape = Some("union")
+          shape = Some(summary.shape)
         )
       // The generation this refresh reads, which no cleanup may remove.
       var current = Option.empty[Path]
       def save(rows: DataFrame): DataFrame = {
         val path = new Path(dir, f"v$micros%020d-${UUID.randomUUID()}")
-        rows.write.format("delta").option("userMetadata", versionsJson(versions)).save(path.toString)
+        rows.write.format("delta").option("userMetadata", heldJson(Held(versions, at))).save(path.toString)
         current = Some(path)
         read(spark, Generation(micros, path))
           .getOrElse(throw new IllegalStateException(s"Cannot read the state written at $path"))
@@ -1150,18 +1293,19 @@ private[commands] object MaintainedReads extends Logging {
         save(rowsOf(spark, partial(pinned, values, pinned.child)))
       }
       val base = list(fs, dir).view
-        .flatMap(g => read(spark, g).flatMap(state => versionsOf(spark, g.path).map(held => (g, state, held))))
+        .flatMap(g => read(spark, g).flatMap(state => heldOf(spark, g.path).map(held => (g, state, held))))
         .find { case (_, _, held) =>
-          held.keySet == versions.keySet && held.forall { case (name, version) => version <= versions(name) }
+          held.versions.keySet == versions.keySet &&
+          held.versions.forall { case (name, version) => version <= versions(name) }
         }
       val state = base match {
-        case Some((g, old, held)) if held == versions =>
-          outcome("reused", None, Some(held))
+        case Some((g, old, held)) if held.versions == versions && held.micros == at =>
+          outcome("reused", None, Some(held.versions))
           current = Some(g.path)
           old
-        case Some((_, old, held)) =>
+        case Some((g, old, held)) =>
           val bridged =
-            try bridgeUnion(input, summary, unbound, values, inputs, held, old, save)
+            try bridgeUnion(input, summary, unbound, values, inputs, held, micros, old, save)
             catch {
               case NonFatal(e) if CdfChangeAvailability.isChangeDataUnavailable(e) => Left("history_unavailable")
               case NonFatal(e) =>
@@ -1169,10 +1313,15 @@ private[commands] object MaintainedReads extends Logging {
                 Left("replay_failed")
             }
           bridged match {
-            case Right(rows) =>
-              outcome("updated", None, Some(held))
+            case Right(Some(rows)) =>
+              outcome("updated", None, Some(held.versions))
               rows
-            case Left(reason) => rebuild(reason, Some(held))
+            // Nothing the state holds moved since its instant: the next refresh brings it forward from there.
+            case Right(None) =>
+              outcome("reused", None, Some(held.versions))
+              current = Some(g.path)
+              old
+            case Left(reason) => rebuild(reason, Some(held.versions))
           }
         case None => rebuild("no_state", None)
       }

@@ -2546,6 +2546,14 @@ every input is bounded:
   state records every input's version, a whole-table replacement of any of them
   rebuilds it, and `maintained` lists it with `shape` `union` and its `inputs`.
   A branch that a clock window bounds leaves the union's whole reads lookups.
+  A read through a filter that compares its rows with the clock, such as
+  `start < CURRENT_TIMESTAMP()`, counts too, once on each path, with `shape`
+  `clocked`: the state also records the instant it holds at. A refresh passes
+  the input's changes through the filter as it admitted rows at that instant,
+  then applies the rows the filter decides differently at the refresh's own
+  instant, read from the pinned inputs as a range of the compared value: those
+  it admits now as inserts, and those it no longer admits as deletes. A row
+  whose compared value is null is admitted at neither instant.
   The
   state of a `DISTINCT` read counts the input rows of each of its rows, so a row
   leaves only with the last input row behind it. An
