@@ -227,6 +227,20 @@ class ClockWindowSkippedInputSpec extends IvmParitySpecBase("clock-window-skippe
     generations shouldBe empty
   }
 
+  it("refuses a clock too far behind the floor its compensation was pruned at, before anything advances") {
+    val feeds = new Feeds("cwsk_back", 2)
+    feeds.seed()
+    feeds.create(T0)
+    feeds.skip(s"DELETE FROM ${feeds.inputs(0)} WHERE id = '${feeds.id(0, 5)}'")
+    feeds.refreshAndCheck(hours(48))
+    feeds.entry(0).get("compensation_floor_micros").asLong() shouldBe DateTimeUtils.instantToMicros(hours(0))
+    val before = (feeds.entries.map(_.toString), mvDataVersion(feeds.view))
+    // The rows the compensation dropped below hours(0) are gone, so a clock under a day past it can select them.
+    messages(intercept[Exception](feeds.refresh(hours(23)))) should include(RetainedFloor.ClockRegression)
+    (feeds.entries.map(_.toString), mvDataVersion(feeds.view)) shouldBe before
+    feeds.refreshAndCheck(hours(24))
+  }
+
   it("shows the rows a skipped UPDATE replaced and hides the rows it wrote") {
     val feeds = new Feeds("cwsk_upd", 2)
     feeds.seed()
