@@ -30,7 +30,8 @@ import scala.util.control.NonFatal
   * start left its source's log: `seed f1=<source>` checkpoints that source at every version with a 7-day log
   * retention, `bump=<source>` commits a metadata-only change to it, and `expire=<source> [stream=<table>]` ages its log
   * below the newest version and commits once, so Delta cleans the log up to that version (`past=true` commits first,
-  * so the version a stream last read goes too).
+  * so the version a stream last read goes too). `app=dataops variant=f5` adds `dops.st_u`, a UNION ALL of two text
+  * inboxes whose second is never written.
   */
 object LhProdStreamProbe {
   private val T0          = Instant.parse("2027-01-10T02:00:00Z")
@@ -188,7 +189,25 @@ object LhProdStreamProbe {
       else create("dops.st_event", "event_year_month", change) + s"SELECT $event FROM STREAM dops.st_g AS g"
     val lines = "SELECT line AS body, date_format(to_timestamp(get_json_object(line, '$.eventTime')), 'yyyyMM') AS event_year_month FROM ledger.g"
     val events = s"SELECT ${eventColumns(variant)} FROM ($lines)"
-    Seq(
+    // `variant=f5`: a UNION ALL of two text inboxes, the second never written, so its offset slot stays absent.
+    val union = Seq("inbox_u1", "inbox_u2").map { d =>
+      "SELECT value AS body, date_format(to_timestamp(get_json_object(value, '$.eventTime')), 'yyyyMM') " +
+        s"AS event_year_month FROM STREAM(text.`file:$root/lh_dataops/Files/$d`) WITH ('pathGlobFilter' = '*.json')"
+    }
+    val unionLines =
+      "SELECT line AS body, date_format(to_timestamp(get_json_object(line, '$.eventTime')), 'yyyyMM') " +
+        "AS event_year_month FROM ledger.u"
+    val f5 =
+      if (variant != "f5") Nil
+      else
+        Seq(
+          Stream(
+            "dops.st_u",
+            _ => create("dops.st_u", "event_year_month") + union.mkString(" UNION ALL "),
+            (s, c) => bag(unionLines)(s, c, "dops.st_u")
+          )
+        )
+    f5 ++ Seq(
       Stream(
         "dops.st_g",
         _ =>
@@ -555,7 +574,7 @@ object LhProdStreamProbe {
   private def seed(spark: SparkSession, lake: String, oracle: String, root: String): Unit = {
     def sql(text: String): Unit = { spark.sql(text).collect(); () }
     sql(s"CREATE DATABASE IF NOT EXISTS dops LOCATION 'file:$root/lh_dataops/Tables/dbo'")
-    Seq("inbox", "inbox_archive").foreach(d => new java.io.File(s"$root/lh_dataops/Files/$d").mkdirs())
+    Seq("inbox", "inbox_archive", "inbox_u1", "inbox_u2").foreach(d => new java.io.File(s"$root/lh_dataops/Files/$d").mkdirs())
     sql(s"CREATE DATABASE IF NOT EXISTS bronze LOCATION 'file:$lake/Tables/bronze'")
     sql(s"CREATE DATABASE IF NOT EXISTS raw LOCATION 'file:$lake/Tables/dbo'")
     sql(s"CREATE DATABASE IF NOT EXISTS ledger LOCATION 'file:$oracle'")
@@ -580,6 +599,7 @@ object LhProdStreamProbe {
     sql("CREATE TABLE bronze.feed (id BIGINT, v INT, event_date DATE) USING DELTA PARTITIONED BY (event_date)")
     sql("CREATE TABLE ledger.feed (id BIGINT, v INT, event_date DATE) USING DELTA")
     sql("CREATE TABLE ledger.g (line STRING) USING DELTA")
+    sql("CREATE TABLE ledger.u (line STRING) USING DELTA")
   }
 
   /** Cycle `c`'s appends (every source, so both watermarks advance), the lookup's changes, the ledgers, and every
@@ -629,6 +649,13 @@ object LhProdStreamProbe {
       }
       java.nio.file.Files.write(java.nio.file.Paths.get(s"$root/lh_dataops/Files/inbox/c$c-$k.json"), lines.mkString("\n").getBytes("UTF-8"))
       sql(s"INSERT INTO ledger.g VALUES ${lines.map(l => s"('$l')").mkString(", ")}")
+    }
+    // Trees seeded before `variant=f5` existed have no union inbox.
+    if (new java.io.File(s"$root/lh_dataops/Files/inbox_u1").isDirectory) {
+      val lines = (0 until 3).map(i => s"""{"id":"u${c}_$i","eventTime":"${at.plusSeconds(i * 61L)}"}""")
+      val file  = java.nio.file.Paths.get(s"$root/lh_dataops/Files/inbox_u1/c$c.json")
+      java.nio.file.Files.write(file, lines.mkString("\n").getBytes("UTF-8"))
+      sql(s"INSERT INTO ledger.u VALUES ${lines.map(l => s"('$l')").mkString(", ")}")
     }
     if (c % 7 == 0) {
       val cutoff = s"DATE'${date(c - 6)}'"
