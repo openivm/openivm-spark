@@ -11,6 +11,7 @@ import org.apache.spark.sql.types.{
   DecimalType,
   IntegerType,
   LongType,
+  NumericType,
   ShortType,
   StructField,
   StructType
@@ -92,24 +93,49 @@ private[commands] object RecordedProjection {
         )
       )
 
-  /** Each DECIMAL column of the public view that `stored` holds at another type, as `(column, stored, public)`. */
+  /** Each DECIMAL column of the public view, and each of `ranked`, the columns a ranking function feeds, that `stored`
+    * holds at another type, as `(column, stored, public)`.
+    */
   private def retypedColumns(
       meta: MvMetadata,
       visible: StructType,
-      stored: StructType
-  ): Seq[(String, DataType, DecimalType)] = {
+      stored: StructType,
+      ranked: Set[String]
+  ): Seq[(String, DataType, DataType)] = {
     val names = PublicOutputNames.of(meta.properties)
     val types = stored.fields.map(f => f.name.toLowerCase(Locale.ROOT) -> f.dataType).toMap
     visible.fields.toSeq.flatMap { field =>
+      val retyped = types
+        .get(names.physical(field.name).toLowerCase(Locale.ROOT))
+        .filterNot(DataType.equalsIgnoreNullability(_, field.dataType))
+        .map(storedType => (field.name, storedType, field.dataType))
       field.dataType match {
-        case decimal: DecimalType =>
-          types
-            .get(names.physical(field.name).toLowerCase(Locale.ROOT))
-            .filterNot(DataType.equalsIgnoreNullability(_, decimal))
-            .map(storedType => (field.name, storedType, decimal))
-        case _ => None
+        case _: DecimalType                                            => retyped
+        case _ if ranked.contains(field.name.toLowerCase(Locale.ROOT)) => retyped
+        case _                                                         => None
       }
     }
+  }
+
+  /** The columns a ranking function feeds in `meta`'s definition, with the types it gives them, when `stored` holds a
+    * numeric column of the public view other than a DECIMAL at another type, as a build before #480 stored them.
+    */
+  private def rankedColumns(
+      spark: SparkSession,
+      meta: MvMetadata,
+      visible: StructType,
+      stored: StructType
+  ): Map[String, DataType] = {
+    val names = PublicOutputNames.of(meta.properties)
+    val types = stored.fields.map(f => f.name.toLowerCase(Locale.ROOT) -> f.dataType).toMap
+    val drifts = visible.fields.exists { field =>
+      field.dataType.isInstanceOf[NumericType] && !field.dataType.isInstanceOf[DecimalType] &&
+      types
+        .get(names.physical(field.name).toLowerCase(Locale.ROOT))
+        .exists(!DataType.equalsIgnoreNullability(_, field.dataType))
+    }
+    if (drifts) RankingCasts.definitionColumns(spark.sql(meta.querySql).queryExecution.analyzed)
+    else Map.empty[String, DataType]
   }
 
   private val SumPrefix   = "openivm_sum_"
@@ -139,7 +165,8 @@ private[commands] object RecordedProjection {
       Try {
         val stored  = DeltaLog.forTable(spark, new Path(meta.location)).update().metadata.schema
         val visible = spark.table(MvCommandHelper.sqlIdent(name)).schema
-        val drifted = retypedColumns(meta, visible, stored)
+        val ranked  = rankedColumns(spark, meta, visible, stored)
+        val drifted = retypedColumns(meta, visible, stored, ranked.keySet)
         val summed  = integralSums(stored)
         val key = Seq(
           meta.location,
@@ -152,10 +179,20 @@ private[commands] object RecordedProjection {
           val rebuilt = Try {
             val full = meta.copy(properties = meta.properties ++ MvMetadata.refreshPolicyProperties(RefreshPolicy.Full))
             val recompiled = RefreshPolicyTransition.prepare(spark, full, RefreshPolicy.Incremental)
+            // The recompiled load keeps the type a table stores; the rebuilt table takes the definition's (#480).
+            val retypedRanks = ranked.filter { case (column, _) =>
+              drifted.exists(_._1.toLowerCase(Locale.ROOT) == column)
+            }
             val recording =
               Seq(MvMetadata.CompiledInitialLoadSqlKey, SparkExpressionPrepass.RestoredInitialLoadProperty)
                 .flatMap(property => recompiled.properties.get(property).filter(_.nonEmpty).map(property -> _))
                 .toMap
+                .map {
+                  case (SparkExpressionPrepass.RestoredInitialLoadProperty, load) =>
+                    SparkExpressionPrepass.RestoredInitialLoadProperty ->
+                      RankingCasts.rewriteInitialLoad(CatalystSqlParser, load, retypedRanks)
+                  case other => other
+                }
             recording
               .get(SparkExpressionPrepass.RestoredInitialLoadProperty)
               .flatMap { projection =>
@@ -165,7 +202,8 @@ private[commands] object RecordedProjection {
                 val resummed = summed.filterNot(sum => integral.contains(sum.name.toLowerCase(Locale.ROOT)))
                 if (
                   recompiled.refreshType == meta.refreshType && recording.size == 2 &&
-                  retypedColumns(meta, visible, projected).isEmpty && (drifted.nonEmpty || resummed.nonEmpty)
+                  retypedColumns(meta, visible, projected, ranked.keySet).isEmpty &&
+                  (drifted.nonEmpty || resummed.nonEmpty)
                 ) Some(recording -> resummed)
                 else None
               }
