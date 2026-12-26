@@ -30,7 +30,6 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   View,
   Window
 }
-import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.util.toPrettySQL
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.{AddFile, CommitInfo, RemoveFile}
@@ -60,8 +59,9 @@ import scala.util.control.NonFatal
   * A summary is a clock-free aggregate of MIN, MAX, COUNT and integral SUM, grouped or global, over projections and
   * filters of one read of a lookup, a probe or a windowed view. COUNT_IF, BOOL_OR and BOOL_AND count as the COUNT, MAX
   * and MIN Spark runs them as ([[normalized]]), a COUNT(DISTINCT) once split as Spark splits it, and an output that is
-  * an expression of the keys and aggregates once computed above them ([[split]]). Its state at an input version holds
-  * that aggregate over
+  * an expression of the keys and aggregates once computed above them ([[split]]). GROUPING SETS, ROLLUP and CUBE
+  * expand each row into one row per grouping set, which the summary groups by the set's ID too. Its state at an input
+  * version holds that aggregate over
   * the rows the view reads from the input at that version, so it is a pure function of the version, the definition and
   * the view's target table. A refresh takes the state at the version it pins: the generation written for that version,
   * or the newest earlier one with the input's accepted changes since then applied, or a rebuild from the pinned read when
@@ -235,7 +235,10 @@ private[commands] object MaintainedReads extends Logging {
     else None
   }
 
-  /** The whole read that `plan` passes on row by row, through projections and filters of plain expressions. */
+  /** The whole read that `plan` passes on row by row, through projections and filters of plain expressions and the
+    * Expand of GROUPING SETS, ROLLUP, CUBE or a COUNT(DISTINCT) split, which turns each row into rows of plain
+    * expressions of it.
+    */
   private def chain(
       plan: LogicalPlan,
       sourceOf: LogicalPlan => Option[String],
@@ -245,14 +248,16 @@ private[commands] object MaintainedReads extends Logging {
       case Some(input) => if (whole.contains(plan)) Some(input -> plan) else None
       case None =>
         plan match {
-          case p: Project if p.projectList.forall(plain)   => chain(p.child, sourceOf, whole)
-          case f: Filter if plain(f.condition)             => chain(f.child, sourceOf, whole)
-          case s: SubqueryAlias                            => chain(s.child, sourceOf, whole)
-          case v: View                                     => chain(v.child, sourceOf, whole)
-          case e: Expand if e.getTagValue(Split).isDefined => chain(e.child, sourceOf, whole)
-          case _                                           => None
+          case p: Project if p.projectList.forall(plain) => chain(p.child, sourceOf, whole)
+          case f: Filter if plain(f.condition)           => chain(f.child, sourceOf, whole)
+          case s: SubqueryAlias                          => chain(s.child, sourceOf, whole)
+          case v: View                                   => chain(v.child, sourceOf, whole)
+          case e: Expand if expands(e)                   => chain(e.child, sourceOf, whole)
+          case _                                         => None
         }
     }
+
+  private def expands(e: Expand): Boolean = e.projections.forall(_.forall(plain))
 
   private[commands] def identities(plans: Seq[LogicalPlan]): java.util.Set[LogicalPlan] = {
     val set = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean])
@@ -324,9 +329,6 @@ private[commands] object MaintainedReads extends Logging {
       val keptReads = kept.flatMap(reads).toVector
       Detection(distinct.values.toVector, identities(keptReads.map(_._2)), keptReads.map(_._1).toSet, covered)
     }
-
-  /** Marks an Expand that [[split]] built, which a summary reads through as it reads through a projection. */
-  private val Split = TreeNodeTag[Unit]("openivm.maintainedRead.distinctSplit")
 
   /** A COUNT(DISTINCT) the split keeps as state: no FILTER, and arguments that are plain and not constant. */
   private def separable(ae: AggregateExpression): Boolean =
@@ -400,7 +402,6 @@ private[commands] object MaintainedReads extends Logging {
               inputs.map(nulled)
           }
       val expand = Expand(projections, keys ++ values ++ Seq(set) ++ fed, a.child)
-      expand.setTagValue(Split, ())
       val partials = regular.zipWithIndex.map { case (ae, i) =>
         val f = ae.aggregateFunction.withNewChildren(ae.aggregateFunction.children.map(c => fed(at(inputs, c))))
         Alias(
@@ -524,12 +525,12 @@ private[commands] object MaintainedReads extends Logging {
   // The first operator above a read that a summary does not read through, as `chain` walks it, and why.
   private def why(path: List[Above], sourceOf: LogicalPlan => Option[String], input: String): Option[String] =
     path.dropWhile {
-      case Parent(p: Project)                                  => p.projectList.forall(plain)
-      case Parent(f: Filter)                                   => plain(f.condition)
-      case Parent(_: SubqueryAlias)                            => true
-      case Parent(_: View)                                     => true
-      case Parent(e: Expand) if e.getTagValue(Split).isDefined => true
-      case _                                                   => false
+      case Parent(p: Project)              => p.projectList.forall(plain)
+      case Parent(f: Filter)               => plain(f.condition)
+      case Parent(_: SubqueryAlias)        => true
+      case Parent(_: View)                 => true
+      case Parent(e: Expand) if expands(e) => true
+      case _                               => false
     } match {
       case Nil                   => Some("the view returns its rows rather than aggregating them")
       case Nested(subquery) :: _ => Some(s"${subqueryKind(subquery)} subquery reads it")
@@ -545,8 +546,11 @@ private[commands] object MaintainedReads extends Logging {
               case Nil    => Some(s"a ${j.joinType.sql} JOIN reads it before any aggregate does")
               case others => Some(s"it is joined with ${others.mkString(", ")} before any aggregate reads it")
             }
-          case _: Union    => Some("a UNION combines it with other reads before any aggregate reads it")
-          case _: Expand   => Some("GROUPING SETS, ROLLUP or CUBE reads it before the aggregate does")
+          case _: Union => Some("a UNION combines it with other reads before any aggregate reads it")
+          case e: Expand =>
+            e.projections.flatten
+              .find(x => !plain(x))
+              .map(x => s"the expression ${shown(x)} of GROUPING SETS, ROLLUP or CUBE above it ${impurity(x)}")
           case _: Generate => Some("a generator such as explode() reads it before any aggregate does")
           case _: Window   => Some("a window function reads it before any aggregate does")
           case other       => Some(s"${other.nodeName} reads it before any aggregate does")

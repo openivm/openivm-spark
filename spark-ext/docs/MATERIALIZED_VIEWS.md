@@ -2535,7 +2535,11 @@ every input is bounded:
   row, and each refresh counts those rows. An output computed from the keys and
   aggregates, such as `COUNT(*) > 1`, `COALESCE(SUM(n), 0)` or `UPPER(key)`,
   counts too: the state keeps the keys and aggregates, and each refresh computes
-  the output from them, at its own instant if the output reads the clock. The
+  the output from them, at its own instant if the output reads the clock.
+  `GROUPING SETS`, `ROLLUP` and `CUBE` count too: the state keeps each grouping
+  set's groups, keyed by the set's ID as well, so `GROUPING()` and
+  `GROUPING_ID()` come from the state, and a delete removes a group of one set
+  with its last input row. The
   state of a `DISTINCT` read counts the input rows of each of its rows, so a row
   leaves only with the last input row behind it. An
   input is maintained when every read of it whole is such a read; its other
