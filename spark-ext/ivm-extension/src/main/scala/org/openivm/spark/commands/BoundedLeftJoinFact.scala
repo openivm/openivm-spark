@@ -55,8 +55,7 @@ private[commands] object BoundedLeftJoinFact {
       verdict: Option[BatchVerdict],
       bindSnapshotFiles: Boolean,
       resolved: Option[DataFrame] = None,
-      exactRows: Option[DataFrame] = None,
-      net: DataFrame => DataFrame = rows => rows
+      exactRows: Option[DataFrame] = None
   ): BoundedLeftJoinFact = {
     val log = resolved
       .fold(DeltaTableVersion.registeredDeltaLogOption(spark, source)) { df =>
@@ -88,20 +87,17 @@ private[commands] object BoundedLeftJoinFact {
     CdfCreateSnapshots.verifyRead(rows, source, path, id, end)
     // All images identify affected keys. Only a proven insert-only feed
     // can supply the unmodified append arm of the hybrid repair. A log input is read from its Delta log (LogInputs).
-    // `net` drops the images that cancel on the columns the view reads (#544).
     val changes = batch.map { _ =>
-      net(
-        exactRows.getOrElse(
-          if (LogInputs.isLogInput(log)) LogInputs.changes(spark, log, start, end)
-          else
-            InlineDeletionVectors.read(spark, log, start, end)((first, last) =>
-              reader
-                .option("readChangeFeed", "true")
-                .option("startingVersion", first)
-                .option("endingVersion", last)
-                .load(path)
-            )
-        )
+      exactRows.getOrElse(
+        if (LogInputs.isLogInput(log)) LogInputs.changes(spark, log, start, end)
+        else
+          InlineDeletionVectors.read(spark, log, start, end)((first, last) =>
+            reader
+              .option("readChangeFeed", "true")
+              .option("startingVersion", first)
+              .option("endingVersion", last)
+              .load(path)
+          )
       )
     }
     // Both the reverse lookup and the replacement scan the same end version.

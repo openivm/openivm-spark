@@ -167,8 +167,7 @@ final class CdfChangePropagation extends ChangePropagation {
       batches: Seq[ChangeBatch],
       resolved: Option[DataFrame] = None,
       cdfEnd: Option[Snapshot] = None,
-      exactRows: Option[DataFrame] = None,
-      net: DataFrame => DataFrame = rows => rows
+      exactRows: Option[DataFrame] = None
   ): (String, Option[CdfChangePropagation.RegisteredDeltaView]) = {
     import CdfChangePropagation.RegisteredDeltaView
 
@@ -193,8 +192,7 @@ final class CdfChangePropagation extends ChangePropagation {
 
         val userCols         = sourceSchema.fieldNames.map(n => s"`${n.replace("`", "``")}`").mkString(", ")
         val transformedAlias = s"_openivm_cdf_raw_$short"
-        // `net` may drop change rows that change no column the reading view reads (#544).
-        net(raw).createOrReplaceTempView(transformedAlias)
+        raw.createOrReplaceTempView(transformedAlias)
         val sql = s"""CREATE OR REPLACE TEMP VIEW `$viewName` AS
                      |SELECT $userCols,
                      |       CAST(`_commit_timestamp` AS TIMESTAMP) AS ${CdfChangePropagation.TimestampColumn},

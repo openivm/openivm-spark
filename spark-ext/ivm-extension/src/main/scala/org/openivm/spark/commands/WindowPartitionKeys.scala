@@ -3852,9 +3852,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     val capture = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, query, locked)
     prove(capture.sources.forall(_.tracked) && batches.keySet == feeds.keySet, "Incomplete window input coverage")
     // A change to a column the query does not read, or a comment, keeps every value it reads (#297).
-    lazy val read  = SourceReadColumns.of(analyzed)
-    val offsets    = CdfWatermarkCatalog.getAll(spark, view, meta.sourceTables)
-    val retracting = mutable.Set.empty[String]
+    lazy val read = SourceReadColumns.of(analyzed)
+    val offsets   = CdfWatermarkCatalog.getAll(spark, view, meta.sourceTables)
     val starts = capture.sources.map { s =>
       val saved = meta.changeWatermarks.get(s.name).collect { case ChangeWatermark.DeltaVersion(v) => v }
       val start = saved.getOrElse(throw new Unproven("Missing window input watermark"))
@@ -3885,8 +3884,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             allowMaintenance = true,
             layout = layout,
             read = read.get(s.name),
-            keepContract = true,
-            observe = (_, actions) => if (DeltaSourceChanges.mayRetract(actions)) retracting += s.name
+            keepContract = true
           )
         catch { case history: CdfCreateSnapshots.UnverifiedHistory => throw new UnverifiedInput(s.name, history) }
       s.name -> (prior, end)
@@ -3906,13 +3904,6 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       else None
     val union          = meta.refreshType == RefreshTypeCode.GroupRecompute && query.exists(_.isInstanceOf[Union])
     lazy val projected = ClockedCdf.projectedSchemas(spark, query, meta.sourceTables)
-    // An update of only columns the query does not read leaves images that cancel, yet each would name a key to repair
-    // (#544). The caller nets the feeds it passes; the images read here are netted here.
-    lazy val valueDetermined = CdfNetChangeGrouping.valueDetermined(query)
-    def netted(source: CdfCreateSnapshots.Source, changes: DataFrame): DataFrame =
-      if (retracting(source.name) && valueDetermined)
-        NetProjection.withoutCancelledImages(changes, projected(source).fieldNames.toSeq)
-      else changes
     // A string can determine a partition or a reverse lookup even if the
     // stored owner is numeric. Keep its bytes intact in both change images.
     // Record which feeds are the unmerged Delta change feed read here.
@@ -3931,7 +3922,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           // A registered layout diff already contains only endpoint images.
           if (layouts.contains(source.name)) (feeds(source.name), None)
           else if (multiple) (netUnionImages(changes, source.schema), None)
-          else if (containsText(source.schema)) (netted(source, changes), Some(() => changes))
+          else if (containsText(source.schema)) (changes, Some(() => changes))
           else if (signedLookup) (feeds(source.name), Some(() => changes))
           else (feeds(source.name), None)
         source.name -> rows
