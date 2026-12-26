@@ -4701,11 +4701,21 @@ case class CreateMaterializedViewCommand(
     inputDefaults: Boolean = true
 ) extends LeafRunnableCommand {
 
-  override def run(spark: SparkSession): Seq[Row] = StatementSnapshots.scanningLatest(statement(spark))
+  override def run(spark: SparkSession): Seq[Row] =
+    LakehouseRoots.command(spark)(StatementSnapshots.scanningLatest(statement(spark)))
 
   private def statement(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Materialized view")
     OpenIvmStateSync.checkWriter(spark)
+    // A view whose state an earlier driver kept is refused before anything changes; CREATE OR REPLACE releases it (#486).
+    if (!orReplace && replacing.isEmpty)
+      LostViewState.leftover(spark, name).filter(_.refreshed).foreach { left =>
+        throw LostViewState.refusal(
+          spark,
+          left,
+          if (ifNotExists) "CREATE MATERIALIZED VIEW IF NOT EXISTS" else "CREATE MATERIALIZED VIEW"
+        )
+      }
     // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
     val published = MvCatalog.publishedName(spark, name)
     if (published != name) return copy(name = published).run(spark)
@@ -5069,11 +5079,10 @@ case class CreateMaterializedViewCommand(
           DeltaInputPlan.validate(spark, approval, Some(scope))
           if (meta.querySql == originalQueryText && scope.digest != DeltaInputs.definition(meta.properties))
             DeltaInputs.requireInputsRead(spark, meta, live, cut)
-          require(
-            meta.querySql == originalQueryText && scope.digest == DeltaInputs.definition(meta.properties) &&
-              meta.properties.get(MvMetadata.DefinitionIdentityKey).contains(scope.digest),
-            "Existing Delta input scope changed"
-          )
+          if (
+            meta.querySql != originalQueryText || scope.digest != DeltaInputs.definition(meta.properties) ||
+            !meta.properties.get(MvMetadata.DefinitionIdentityKey).contains(scope.digest)
+          ) throw DeltaInputs.subscriptionChanged(spark, meta)
           val program = DeltaInputs.program(spark, meta.querySql, live, sources, Some(meta))
           program.proofQuery.foreach { original =>
             val previous = program.previous(meta.properties)
@@ -7346,7 +7355,10 @@ case class ShowRefreshEligibilityCommand(name: TableIdentifier, expectedQueryHas
     AttributeReference("refresh_policy", StringType, nullable = true)()
   )
 
-  override def run(spark: SparkSession): Seq[Row] = {
+  // A probe changes nothing, so it decides no application's home (#487).
+  override def run(spark: SparkSession): Seq[Row] = LakehouseRoots.command(spark, dryRun = true)(probe(spark))
+
+  private def probe(spark: SparkSession): Seq[Row] = {
     import MvCommandHelper._
     LakehouseRoots.bind(spark, name, "Materialized view")
     val target = sqlIdent(name)
@@ -7356,7 +7368,12 @@ case class ShowRefreshEligibilityCommand(name: TableIdentifier, expectedQueryHas
     val lockKeys = mvLockKeys(spark, name, MvCatalog.lookupReadOnly(spark, name))
     RefreshMutex.withLocks(lockKeys, Seq.empty) {
       MvCatalog.lookupReadOnly(spark, name) match {
-        case None => decline("registration_missing", null)
+        // A view whose state an earlier driver kept declines too, for its own reason (#486).
+        case None =>
+          decline(
+            if (LostViewState.leftover(spark, name).exists(_.refreshed)) "state_lost" else "registration_missing",
+            null
+          )
         case Some(meta) =>
           if (!lockKeys.contains(metaName(meta.name)))
             throw new IllegalStateException(s"Materialized view $target changed while acquiring locks")
@@ -7481,11 +7498,22 @@ case class RefreshMaterializedViewCommand(
 
   // The refresh's shuffle files are deleted when it ends instead of when the driver next collects
   // their dependencies; see RefreshShuffleScope.
-  override def run(spark: SparkSession): Seq[Row] = StatementSnapshots(statement(spark))
+  override def run(spark: SparkSession): Seq[Row] = LakehouseRoots.command(spark)(StatementSnapshots(statement(spark)))
 
   private def statement(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Materialized view")
     OpenIvmStateSync.checkWriter(spark)
+    // A view whose state an earlier driver kept is refused before anything changes (#486).
+    LostViewState.leftover(spark, name).filter(_.refreshed).foreach { left =>
+      throw LostViewState.refusal(
+        spark,
+        left,
+        if (policyChange.nonEmpty) "ALTER MATERIALIZED VIEW ... SET REFRESH POLICY"
+        else if (sourceVersionAdvance.nonEmpty) "ALTER MATERIALIZED VIEW ... ADVANCE SOURCE VERSIONS"
+        else if (full) "REFRESH MATERIALIZED VIEW ... FULL"
+        else "REFRESH MATERIALIZED VIEW"
+      )
+    }
     // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
     val published = MvCatalog.publishedName(spark, name)
     if (published != name) return copy(name = published).run(spark)
@@ -21587,7 +21615,9 @@ case class DropMaterializedViewCommand(
     AttributeReference("kind", StringType, nullable = false)()
   )
 
-  override def run(spark: SparkSession): Seq[Row] = {
+  override def run(spark: SparkSession): Seq[Row] = LakehouseRoots.command(spark)(dropView(spark))
+
+  private def dropView(spark: SparkSession): Seq[Row] = {
     import MvCommandHelper._
 
     LakehouseRoots.bind(spark, name, "Materialized view")
@@ -21720,11 +21750,18 @@ case class DropMaterializedViewCommand(
           outcome = "drop_retired_registration"
           publishDrop
         }
-        else
+        else {
+          // What an earlier driver left of a view whose state it kept, which this DROP removes (#486).
+          lazy val lost = LostViewState.leftover(spark, name)
           lookupRoot() match {
             case None if preflight.isEmpty && (removedUnpublished || MvCatalog.withLifecycle(spark, name) {
                   CreateRecoveryProof.dropWrapper(spark, name)
                 }) =>
+              OpenIvmStateSync.retryDropBackup(spark)
+            case None if preflight.isEmpty && lost.nonEmpty =>
+              LostViewState.requireUnread(spark, lost.get, "DROP MATERIALIZED VIEW")
+              MvCatalog.withLifecycle(spark, name)(LostViewState.release(spark, lost.get))
+              outcome = "drop_lost_state_released"
               OpenIvmStateSync.retryDropBackup(spark)
             case None if ifExists =>
               outcome = "drop_missing_ignored"
@@ -21832,6 +21869,7 @@ case class DropMaterializedViewCommand(
                 }
               }
           }
+        }
       }
       // A failed state publication does not undo the local DROP.
       val dropped =

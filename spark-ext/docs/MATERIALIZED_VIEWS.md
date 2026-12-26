@@ -2920,6 +2920,26 @@ removes a relation at the view's names that is not its own, such as another
 view or a backing table at another location: with state sync the DROP refuses
 and changes nothing, and without it the DROP keeps that relation.
 
+An application that sets no `spark.openivm.stateSync.uri` keeps the state of a
+view outside every lakehouse only on its driver. A new driver finds such a
+view's relations and Delta table in the catalog, and none of its state. When
+OpenIVM created the view and refreshed it, `CREATE` (with or without
+`IF NOT EXISTS`), `REFRESH` in every form, `ALTER MATERIALIZED VIEW` and
+`VERIFY MATERIALIZED VIEW` refuse with `[OPENIVM_VIEW_STATE_LOST]` before they
+change anything, and `SHOW OPENIVM REFRESH ELIGIBILITY` declines with
+`state_lost`. The refusal names the remedy: `DROP MATERIALIZED VIEW` removes
+what OpenIVM left of the view, its relations and its Delta table's directory,
+also with `IF EXISTS`, and `CREATE` then creates it again from its inputs.
+`CREATE OR REPLACE MATERIALIZED VIEW` does both. Where views registered in this
+application read it, the refusal names them, and the DROP refuses until they
+are dropped first. Only relations OpenIVM provably created count: a Delta table
+with a CREATE's markers at the location a CREATE of that name stores it, behind
+a public view that reads exactly that table when the view has one, at a
+location no registration claims. A view that no refresh has committed to is
+what a first CREATE that stopped before it registered the view leaves; `CREATE
+... IF NOT EXISTS` adopts it as before. Set `spark.openivm.stateSync.uri` when
+applications start to keep the state of their views across drivers.
+
 A cascade of materialized views needs no streaming checkpoint archive.
 If it includes a streaming table, configure
 [`spark.openivm.streaming.checkpointArchive.uri`](STREAMING_TABLES.md) first.

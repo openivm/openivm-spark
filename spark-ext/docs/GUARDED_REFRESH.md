@@ -352,9 +352,12 @@ The single row contains `status`, `query_hash`, `target`, `target_table_id`,
 `AUTO` for older registrations), or null when no registration exists. This is
 not the strategy that a future refresh is guaranteed to execute. `eligible` has a verified physical ID and null reason;
 `lifecycle_required` has a null ID and one of `registration_missing`,
-`legacy_identity_missing`, `query_hash_policy`, `public_relation_missing`,
-`async_unsupported`, or `projection_changed`, for a view whose rows follow a
-projection an earlier build recorded and that every refresh refuses (#451).
+`state_lost`, `legacy_identity_missing`, `query_hash_policy`,
+`public_relation_missing`, `async_unsupported`, or `projection_changed`, for a
+view whose rows follow a projection an earlier build recorded and that every
+refresh refuses (#451). `state_lost` is a view OpenIVM created and refreshed
+whose state an earlier application kept only on its driver (see
+[Materialized views](MATERIALIZED_VIEWS.md)).
 `projection_changed` comes before `async_unsupported`: it holds in every
 session, while asynchronous state synchronization only keeps this session's
 guard from running.
@@ -469,7 +472,10 @@ checkpoint does not retain rows in input state. Only a skipping MV input or
 static lookup has a non-null per-input RocksDB `state_path`. The local
 `state_root` is the canonical `_openivm` tree; the active sync destination is
 `state_sync_uri` or `guarded_state_sync_uri` when configured. Checkpoint archive
-storage is not the live stream `checkpoint_root`.
+storage is not the live stream `checkpoint_root`. A view's `scope_sha256` holds
+its state paths relative to `state_root`, so the same view keeps one digest on a
+driver with another `spark.openivm.statePath`; a streaming table's digest still
+holds the absolute paths.
 
 For a three-part MV, the approved target retains its explicit catalog.
 The `db.table` owner still addresses the same state shard and can be used

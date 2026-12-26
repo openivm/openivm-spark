@@ -90,6 +90,15 @@ application whose first view or streaming table is in that lakehouse, and views
 outside every lakehouse from another application, or set
 `spark.openivm.stateSync.uri` to keep one state location for both.
 
+A command decides the home only if it leaves OpenIVM state on the driver or
+succeeds. A command that fails, or a dry run (`EXPLAIN CREATE MATERIALIZED
+VIEW`, `SHOW REFRESH SQL FOR CREATE`, `SHOW OPENIVM REFRESH ELIGIBILITY` or a
+scope inspection), leaves the home undecided when the driver held no OpenIVM
+state before it and holds none after it, so the next command decides. One that
+opened OpenIVM state, such as one that restored a lakehouse's published state,
+keeps the home it decided, since binding another home over that state would
+restore over it.
+
 One application at a time may maintain views in a home lakehouse. Two
 applications that share a home lakehouse, or the same
 `spark.openivm.stateSync.uri`, must run one after another, or each set its own
