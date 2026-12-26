@@ -84,7 +84,7 @@ status() {
     local pid alive="dead"; pid="$(cat "$d/launcher.pid" 2>/dev/null || true)"
     [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null && alive="alive"
     echo "$(basename "$d") $alive cycles=$(wc -l < "$d/summary.csv") last=$(tail -1 "$d/summary.csv")"
-    grep -h '"oracle":"fail"' "$d"/results/*.jsonl 2>/dev/null | head -3 | cut -c1-300
+    grep -h '"oracle":"fail"' "$d"/results/*.jsonl 2>/dev/null | head -3 | cut -c1-300 || true
   done
 }
 
