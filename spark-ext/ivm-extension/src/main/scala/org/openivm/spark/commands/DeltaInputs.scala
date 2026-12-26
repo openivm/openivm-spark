@@ -493,12 +493,13 @@ private[commands] object DeltaInputs extends Logging {
       val inputs          = root.putArray("inputs")
       lazy val reads      = SourceReadColumns.of(query)
       lazy val maintained = DeltaSourcePolicy.managedTargets(spark)
-      // A refresh reads an unmanaged change-data-feed input replaced in place as the difference of its rows (#478).
+      // A refresh reads an unmanaged input replaced whole as the difference of its rows, in place (#478) or under a new
+      // table ID (#503), whether it reads the input's change data feed or, without one, its Delta log.
       def usualDiff(name: String, schema: StructType): Boolean =
         FeatureGate.replacementDiffEnabled(spark) &&
           DeltaTableVersion.deltaLogOption(spark, name).exists { log =>
             val metadata = StatementSnapshots.latest(log).metadata
-            CdfChangePropagation.logHasCdf(log) && !DeltaSourcePolicy.isManaged(metadata, metadata.id, maintained)
+            !DeltaSourcePolicy.isManaged(metadata, metadata.id, maintained)
           } &&
           SourceColumns.readOnly(schema, reads.get(name)).fields.forall(f => setComparable(f.dataType))
       leaves.foreach { case (name, uses) =>

@@ -210,11 +210,17 @@ class SourceIdentityRepairSpec extends IvmParitySpecBase("source-identity-repair
     }
   }
 
-  it("repairs a source replaced in place with its change feed kept") {
-    repairs("srp_rpl", "source_identity_changed") {
-      sql("CREATE OR REPLACE TABLE srp_rpl_seed (k INT, label STRING) USING DELTA")
-      sql("INSERT INTO srp_rpl_seed VALUES (1, 'a2'), (4, 'd')")
-    }
+  it("keeps a STRICT view incremental across a source CREATE OR REPLACE TABLE gives a new ID in its own log") {
+    val p = "srp_rpl"
+    create(p, "INCREMENTAL STRICT")
+    sql(s"CREATE OR REPLACE TABLE ${p}_seed (k INT, label STRING) USING DELTA")
+    sql(s"INSERT INTO ${p}_seed VALUES (1, 'a2'), (4, 'd')")
+    sql(s"INSERT INTO ${p}_fact VALUES (2, 2)")
+    guarded(p).getAs[String]("outcome") shouldBe "incremental_executed"
+    assertMvCorrect(s"${p}_mv", body(p))
+    sql(s"INSERT INTO ${p}_seed VALUES (2, 'b2')")
+    guarded(p).getAs[String]("outcome") shouldBe "incremental_executed"
+    assertMvCorrect(s"${p}_mv", body(p))
   }
 
   it("repairs a source whose change feed was disabled while it changed") {
@@ -230,7 +236,8 @@ class SourceIdentityRepairSpec extends IvmParitySpecBase("source-identity-repair
     Seq(
       "srp_rfo" -> Seq("INSERT OVERWRITE srp_rfo_seed VALUES (1, 'a2'), (4, 'd')"),
       "srp_rfr" -> Seq(
-        "CREATE OR REPLACE TABLE srp_rfr_seed (k INT, label STRING) USING DELTA",
+        "DROP TABLE srp_rfr_seed",
+        "CREATE TABLE srp_rfr_seed (k INT, label STRING) USING DELTA",
         "INSERT INTO srp_rfr_seed VALUES (1, 'a2'), (4, 'd')"
       ),
       "srp_rfg" -> Seq(

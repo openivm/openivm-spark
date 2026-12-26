@@ -221,8 +221,17 @@ private[commands] object ExactTextCdf {
       MvMetadata.TargetDeltaTableIdKey,
       throw new IllegalStateException("Unverifiable CDF text target identity")
     )
+    // A source read before a replacement gave it its table ID is known by the ID it had there (#503).
     private def key(targetVersion: Long, cut: CdfCreateSnapshots.Captured): Key =
-      Key(meta.location, targetId, targetVersion, cut.sources, meta.querySql)
+      Key(
+        meta.location,
+        targetId,
+        targetVersion,
+        cut.sources.map(s =>
+          ReplacedTableIds.earlier(s.dataPath, s.tableId, s.version).fold(s)(id => s.copy(tableId = id))
+        ),
+        meta.querySql
+      )
 
     def remember(targetVersion: Long): Unit = record(key(targetVersion, captured))
 

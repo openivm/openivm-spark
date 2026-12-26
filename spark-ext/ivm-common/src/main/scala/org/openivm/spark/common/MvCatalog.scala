@@ -1134,11 +1134,12 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
       spark: SparkSession,
       name: TableIdentifier,
       newVersion: Long,
-      watermarks: Map[String, Long]
+      watermarks: Map[String, Long],
+      properties: Map[String, String]
   ): Unit = {
     val serializedName = serializeName(name)
     openExistingPerMvDbAt(spark, perMvDbPath(spark, serializedName)).foreach { perMvDb =>
-      perMvDb.withBatch(batch => stageAdvance(perMvDb, batch, newVersion, watermarks))
+      perMvDb.withBatch(batch => stageAdvance(perMvDb, batch, newVersion, watermarks, properties))
     }
   }
 
@@ -1152,26 +1153,32 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
       consumedViewName: String,
       newVersion: Long,
       watermarks: Map[String, Long],
-      consumed: Map[String, Long]
+      consumed: Map[String, Long],
+      properties: Map[String, String]
   ): Boolean = {
     val path = perMvDbPath(spark, serializeName(name))
     if (canonicalLocalPath(path) != canonicalLocalPath(perMvDbPath(spark, consumedViewName))) false
     else
       openExistingPerMvDbAt(spark, path).exists { perMvDb =>
         perMvDb.withBatch { batch =>
-          stageAdvance(perMvDb, batch, newVersion, watermarks)
+          stageAdvance(perMvDb, batch, newVersion, watermarks, properties)
           RocksDbCdfWatermarkBackend.putAllInBatch(perMvDb, batch, consumed)
         }
         true
       }
   }
 
+  // `properties` are written whether or not the version advances: they belong to the cursors this commit moves.
   private def stageAdvance(
       perMvDb: OpenIvmRocksDB,
       batch: org.rocksdb.WriteBatch,
       newVersion: Long,
-      watermarks: Map[String, Long]
+      watermarks: Map[String, Long],
+      properties: Map[String, String] = Map.empty
   ): Unit = {
+    properties.foreach { case (key, value) =>
+      OpenIvmRocksDBBatchOps.put(perMvDb, batch, PropertiesCf, RocksDBCodec.utf8(key), RocksDBCodec.utf8(value))
+    }
     val latest = getLong(perMvDb, MetaCf, LastVersionMetaKey).getOrElse(-1L)
     if (newVersion > latest) {
       OpenIvmRocksDBBatchOps.put(perMvDb, batch, MetaCf, LastVersionMetaKey, RocksDBCodec.utf8(newVersion.toString))
@@ -1993,16 +2000,20 @@ object MvCatalog {
       spark,
       lookup(spark, name).map(_.name).getOrElse(name),
       newVersion,
-      watermarks
+      watermarks,
+      Map.empty
     )
 
-  /** Advances the catalog row stored under `storedName`, which must come from a catalog read. */
+  /** Advances the catalog row stored under `storedName`, which must come from a catalog read. `properties` are set in
+    * the same commit, whether or not the version advances.
+    */
   private[spark] def advanceStoredWithCdfWatermarks(
       spark: SparkSession,
       storedName: TableIdentifier,
       newVersion: Long,
-      watermarks: Map[String, Long]
-  ): Unit = backend(spark).advanceWithCdfWatermarks(spark, storedName, newVersion, watermarks)
+      watermarks: Map[String, Long],
+      properties: Map[String, String] = Map.empty
+  ): Unit = backend(spark).advanceWithCdfWatermarks(spark, storedName, newVersion, watermarks, properties)
 
   /** One RocksDB commit for a CDF refresh's finalize: [[advanceStoredWithCdfWatermarks]]
     * plus `CdfWatermarkCatalog.putAll(spark, consumedViewName, consumed)`, when both
@@ -2016,7 +2027,8 @@ object MvCatalog {
       consumedViewName: String,
       newVersion: Long,
       watermarks: Map[String, Long],
-      consumed: Map[String, Long]
+      consumed: Map[String, Long],
+      properties: Map[String, String] = Map.empty
   ): Boolean =
     backend(spark) match {
       case RocksDbMvCatalogBackend if CdfWatermarkBackend.forSession(spark) == RocksDbCdfWatermarkBackend =>
@@ -2026,7 +2038,8 @@ object MvCatalog {
           consumedViewName,
           newVersion,
           watermarks,
-          consumed
+          consumed,
+          properties
         )
       case _ => false
     }
