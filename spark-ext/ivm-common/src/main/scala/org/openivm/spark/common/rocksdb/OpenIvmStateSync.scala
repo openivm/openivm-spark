@@ -1165,9 +1165,10 @@ object OpenIvmStateSync {
 
   /** New retained layouts must never become visible to a reader that only understands V2. */
   private[common] def incrementalSnapshotCommitted(spark: SparkSession): Boolean =
-    stateSyncUri(spark).exists { uri =>
-      Option(destinationLineage.get(lineageKey(OpenIvmStateBarrier.root(spark), uri))).exists(_.incremental)
-    }
+    stateSyncUri(spark).exists(uri => incrementalSnapshotCommitted(spark, uri))
+
+  private def incrementalSnapshotCommitted(spark: SparkSession, uri: String): Boolean =
+    Option(destinationLineage.get(lineageKey(OpenIvmStateBarrier.root(spark), uri))).exists(_.incremental)
 
   // A test that replaces the whole publication has no real destination to fence.
   private def writerLeaseApplies(spark: SparkSession): Boolean =
@@ -2034,6 +2035,7 @@ object OpenIvmStateSync {
       checksum: String,
       archiveBytes: Long,
       mutationGeneration: Option[Long],
+      inventory: OpenIvmSnapshotArchive.Inventory,
       objects: Option[OpenIvmSnapshotObjects.Writer]
   )
   private final case class PruneResult(deletedPaths: Long, failure: Option[Throwable])
@@ -2070,7 +2072,7 @@ object OpenIvmStateSync {
     trace.setSnapshotGeneration(generation)
     var publication = Option.empty[SnapshotPublication]
     val objects     = new OpenIvmSnapshotObjects.Writer(fs, controlRoot, state.receipts)
-    val incremental = FeatureGate.stateSyncIncrementalEnabled(spark) || incrementalSnapshotCommitted(spark)
+    val incremental = FeatureGate.stateSyncIncrementalEnabled(spark) || incrementalSnapshotCommitted(spark, uri)
     withPackedSnapshot(spark, local, generation, trace, Some(state), Some(objects), incremental) {
       (archive, packed, onCommitted) =>
         publishSnapshot(
@@ -2219,14 +2221,14 @@ object OpenIvmStateSync {
         }
         def packIncremental(): PackedArchive = {
           val checksum = OpenIvmIncrementalSnapshot.pack(capture, files, archive, objects.get, beforeCopy)
-          PackedArchive(checksum, archive.length(), capturedMutationGeneration, objects)
+          PackedArchive(checksum, archive.length(), capturedMutationGeneration, inventory, objects)
         }
         val result =
           if (requiresV3 || (objects.isDefined && inventory.exceedsV2)) packIncremental()
           else
             try {
               val checksum = OpenIvmSnapshotArchive.pack(capture, files, archive, beforeCopy, Some(inventory))
-              PackedArchive(checksum, archive.length(), capturedMutationGeneration, None)
+              PackedArchive(checksum, archive.length(), capturedMutationGeneration, inventory, None)
             } catch {
               // Even when the expanded inventory fits, incompressible bytes plus ZIP framing can cross the cap.
               case _: OpenIvmSnapshotArchive.ArchiveTooLarge if objects.isDefined =>
@@ -2339,10 +2341,16 @@ object OpenIvmStateSync {
     }
     onCommitted()
     val detail = packed.objects.fold("") { objects =>
-      " uploaded_objects=" + objects.uploadedObjects + " uploaded_object_bytes=" + objects.uploadedBytes +
-        " reused_objects=" + objects.reusedObjects + " reused_bytes=" + objects.reusedBytes + " object_read_back_bytes=" + objects.readBackBytes + " object_io_nanos=" + objects.objectIoNanos
+      s" uploaded_objects=${objects.uploadedObjects} uploaded_object_bytes=${objects.uploadedBytes}" +
+        s" reused_objects=${objects.reusedObjects} reused_bytes=${objects.reusedBytes}" +
+        s" object_read_back_bytes=${objects.readBackBytes} object_io_nanos=${objects.objectIoNanos}"
     }
-    log.info(s"openivm state-sync: published $version snapshot $generation ($archiveBytes bytes)$detail at $uri")
+    log.info(
+      s"openivm state-sync: published $version snapshot $generation at $uri" +
+        s" captured_files=${packed.inventory.files} captured_bytes=${packed.inventory.bytes}" +
+        s" v2_max_files=${OpenIvmSnapshotArchive.MaxEntries} v2_max_bytes=${OpenIvmSnapshotArchive.MaxBytes}" +
+        s" archive_bytes=$archiveBytes$detail"
+    )
     val pruneStarted = trace.beginPhase("spark.backup.prune", "lifecycle")
     val pruned       = pruneGenerations(fs, controlRoot, FeatureGate.stateSyncRetainGenerations(spark))
     trace.markPruned(pruned.deletedPaths)

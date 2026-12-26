@@ -760,6 +760,48 @@ class OpenIvmStateSyncCheckpointCanarySpec extends AnyFunSpec with BeforeAndAfte
       }
     }
 
+    it("binds reused V3 request coverage to the committed manifest and invalidates it on mutation") {
+      val remote = newDir("incremental-coverage-remote")
+      val spark = newSpark(
+        "incremental-coverage",
+        remote,
+        Seq(
+          FeatureGate.StatePathKey                   -> newDir("incremental-coverage-local").getAbsolutePath,
+          FeatureGate.StateSyncIncrementalEnabledKey -> "true"
+        )
+      )
+      val marker = OpenIvmStatePaths.openIvmRoot(spark).resolve("marker")
+      def mutate(value: Byte): Unit = OpenIvmStateBarrier.withMutation(spark) {
+        Files.createDirectories(marker.getParent)
+        Files.write(marker, Array(value))
+        ()
+      }
+      def publish(id: String): Unit = {
+        setRequestId(spark, id)
+        OpenIvmStateSync.backupNow(spark)
+      }
+      mutate(1)
+      publish("initial")
+      publish("covered")
+      val generation = committedGenerations(spark, remote.toURI.toString).last
+      val manifest   = new File(remote, ".openivm-state-sync/snapshots/" + generation + "/manifest.v3")
+      val hash       = OpenIvmSnapshotArchive.sha256(manifest)
+      receipts.get(0).published shouldBe true
+      receipts.get(1).reused shouldBe true
+      receipts.get(1).publicationGeneration shouldBe Some(generation)
+      receipts.get(1).archiveBytes shouldBe Some(manifest.length())
+      receipts.get(1).archiveSha256 shouldBe Some(hash)
+      mutate(2)
+      OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(() => throw new java.io.IOException("interrupted"))
+      try intercept[java.io.IOException](publish("failed"))
+      finally OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(null)
+      receipts.get(2).acknowledged shouldBe false
+      publish("retried")
+      receipts.get(3).published shouldBe true
+      receipts.get(3).archiveSha256 should not be Some(hash)
+      committedGenerations(spark, remote.toURI.toString).size shouldBe 2
+    }
+
     it("reuses committed coverage with a disjoint sink, and reports capture and commit failures honestly") {
       val fixtureRoot  = newDir("telemetry-coverage")
       val remote       = new File(fixtureRoot, "remote")

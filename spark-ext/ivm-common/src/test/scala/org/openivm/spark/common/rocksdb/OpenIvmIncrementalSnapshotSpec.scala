@@ -203,6 +203,29 @@ class OpenIvmIncrementalSnapshotSpec extends AnyFunSpec with Matchers {
     }
   }
 
+  it("does not promote a replacement version observed after upload verification") {
+    fixture { f =>
+      val replaced = new FilterFileSystem(fs) {
+        override def getFileStatus(path: RemotePath): FileStatus =
+          new FileStatus(super.getFileStatus(path)) with EtagSource {
+            override def getEtag: String = if (getPath.getName.endsWith(".pending")) "pending" else "replaced"
+          }
+        override def rename(src: RemotePath, dst: RemotePath): Boolean = {
+          val installed = super.rename(src, dst)
+          if (installed) {
+            val out = super.create(dst, true)
+            try out.write(Array[Byte](9, 9, 9))
+            finally out.close()
+          }
+          installed
+        }
+      }
+      intercept[IOException](
+        new Writer(replaced, f.control, f.receipts).put(Array[Byte](1, 2, 3))
+      ).getMessage should include("checksum")
+    }
+  }
+
   it("represents an empty generation without relying on a previous generation") {
     fixture { f =>
       f.publish("empty")

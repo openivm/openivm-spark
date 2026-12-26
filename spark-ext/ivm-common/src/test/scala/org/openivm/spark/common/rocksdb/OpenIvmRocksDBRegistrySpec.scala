@@ -1488,6 +1488,36 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       }
     }
 
+    it("retries a V3 root write without acknowledging or cleaning up the failed attempt") {
+      val stateRoot = newDir("incremental-async-local")
+      val remote    = newDir("incremental-async-remote")
+      val spark = newSpark(
+        "state-sync-async-incremental",
+        Seq(
+          FeatureGate.StatePathKey                   -> stateRoot.getAbsolutePath,
+          FeatureGate.StateSyncUriKey                -> remote.toURI.toString,
+          FeatureGate.StateSyncIncrementalEnabledKey -> "true",
+          FeatureGate.StateSyncAsyncRetryBackoffKey  -> "10ms"
+        )
+      )
+      val dir = Files.createDirectories(stateRoot.toPath.resolve("_openivm"))
+      Files.write(dir.resolve("stable"), new Array[Byte](16384))
+      val attempts = new AtomicInteger(0)
+      val cleanups = new AtomicInteger(0)
+      OpenIvmStateSync.setCopyLocalFileHookForTesting { (fs, file, path) =>
+        path.getName shouldBe OpenIvmIncrementalSnapshot.ManifestName
+        cleanups.get() shouldBe 0
+        OpenIvmStateSync.incrementalSnapshotCommitted(spark) shouldBe false
+        if (attempts.incrementAndGet() == 1) throw new java.io.IOException("injected first root failure")
+        fs.copyFromLocalFile(false, true, new org.apache.hadoop.fs.Path(file.getAbsolutePath), path)
+      }
+      OpenIvmStateSync.backupForCommand(spark, () => { cleanups.incrementAndGet(); () })
+      waitForStateSyncIdle(spark)
+      attempts.get() shouldBe 2
+      cleanups.get() shouldBe 1
+      OpenIvmStateSync.incrementalSnapshotCommitted(spark) shouldBe true
+    }
+
     it("parks repeatedly failing asynchronous passes without dropping their requests") {
       val spark = newSpark(
         "state-sync-async-park",

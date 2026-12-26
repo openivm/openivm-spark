@@ -27,7 +27,7 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
   import OpenIvmSnapshotObjects._
 
   val ManifestName        = "manifest.v3"
-  val RootBytes           = 4 + 8 + 8 + 4 + 64
+  val RootBytes           = 4 + 8 + 8 + RefBytes
   private val Magic       = 0x49564d33
   private val InlineBytes = 8192
   private val PageBytes   = 256 * 1024
@@ -48,7 +48,7 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
   private final case class Entry(name: String, file: File, length: Long) {
     val route: String = address(name)
     // An upper bound for modified UTF-8, length fields and inline bytes or one object reference.
-    val weight: Long = 2L + 3L * name.length + 8 + (if (length <= InlineBytes) length else 68L)
+    val weight: Long = 2L + 3L * name.length + 8 + (if (length <= InlineBytes) length else RefBytes.toLong)
   }
 
   private def encode(write: DataOutputStream => Unit): Array[Byte] = {
@@ -100,8 +100,13 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
       OpenIvmSnapshotArchive.checkInterrupted()
       val name = root.toPath.relativize(file.toPath).toString.replace(File.separatorChar, '/')
       OpenIvmSnapshotArchive.safeName(name)
-      check(Files.isRegularFile(file.toPath, LinkOption.NOFOLLOW_LINKS), "snapshot file")
-      val size = Files.size(file.toPath)
+      val attrs = Files.readAttributes(
+        file.toPath,
+        classOf[java.nio.file.attribute.BasicFileAttributes],
+        LinkOption.NOFOLLOW_LINKS
+      )
+      check(attrs.isRegularFile, "snapshot file")
+      val size = attrs.size()
       check(size <= Long.MaxValue - bytes, "inventory size")
       bytes += size
       Entry(name, file, size)
@@ -202,7 +207,7 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
         check(block.length == length, "block expansion")
         out.write(block)
       } else {
-        check(ref.length <= Fanout * 68, "file index size")
+        check(ref.length <= Fanout * RefBytes, "file index size")
         val in = new DataInputStream(new ByteArrayInputStream(get(ref)))
         children(length)(n => readFile(readRef(in), n, out))
         check(in.read() == -1, "trailing block references")
@@ -246,7 +251,10 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
         case Branch =>
           val split = in.readUnsignedByte()
           val count = in.readUnsignedByte()
-          check(split < 66 && route.forall(_._1 < split) && count >= 2 && count <= 16 && count <= files, "branch")
+          check(
+            split < DigestChars + 2 && route.forall(_._1 < split) && count >= 2 && count <= 16 && count <= files,
+            "branch"
+          )
           var previous = 0
           (0 until count).foreach { _ =>
             val digit = in.readUnsignedByte()

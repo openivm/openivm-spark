@@ -12,11 +12,13 @@ import scala.util.control.NonFatal
 /** Immutable V3 objects are siblings of snapshots, never owned by any one generation. */
 private[rocksdb] object OpenIvmSnapshotObjects {
   val BlockBytes: Int = 8 * 1024 * 1024
+  val DigestChars     = 64
+  val RefBytes        = 4 + DigestChars
   private val Hex     = "0123456789abcdef"
 
   def sha256(data: Array[Byte]): String = {
     val digest = MessageDigest.getInstance("SHA-256").digest(data)
-    val hex    = new StringBuilder(64)
+    val hex    = new StringBuilder(DigestChars)
     digest.foreach { b =>
       hex.append(Hex.charAt((b & 0xff) >>> 4))
       hex.append(Hex.charAt(b & 0x0f))
@@ -35,8 +37,8 @@ private[rocksdb] object OpenIvmSnapshotObjects {
 
   def readRef(in: DataInputStream): Ref = {
     val length = in.readInt()
-    val digest = new String(in.readNBytes(64), java.nio.charset.StandardCharsets.US_ASCII)
-    if (length <= 0 || length > BlockBytes || digest.length != 64 || !digest.forall(c => Hex.indexOf(c) >= 0))
+    val digest = new String(in.readNBytes(DigestChars), java.nio.charset.StandardCharsets.US_ASCII)
+    if (length <= 0 || length > BlockBytes || digest.length != DigestChars || !digest.forall(c => Hex.indexOf(c) >= 0))
       throw new IOException("openivm state-sync: invalid V3 object reference")
     Ref(length, digest)
   }
@@ -110,10 +112,7 @@ private[rocksdb] object OpenIvmSnapshotObjects {
             // A timestamp cannot prove identity. Re-read unless the backend exposes the same strong ETag
             // as the last confirmed publication. No ETag or an evicted receipt is a safe cache miss.
             val current = version(value)
-            if (!receipts.contains(ref, current)) {
-              verified(fs, path, ref)
-              verifiedBytes += ref.length
-            }
+            if (!receipts.contains(ref, current)) readBack(path, data)
             reused += ref.length
             hits += 1
             current
@@ -127,6 +126,26 @@ private[rocksdb] object OpenIvmSnapshotObjects {
       ref
     }
 
+    // The writer already has the authenticated bytes. Compare them directly in bounded slices
+    // instead of allocating and hashing a second full copy of every block on a cache miss.
+    private lazy val buffer = new Array[Byte](64 * 1024)
+    private def readBack(path: Path, expected: Array[Byte]): Unit = {
+      val in = fs.open(path)
+      try {
+        var offset = 0
+        while (offset < expected.length) {
+          OpenIvmSnapshotArchive.checkInterrupted()
+          val n = math.min(buffer.length, expected.length - offset)
+          in.readFully(buffer, 0, n)
+          if (!java.util.Arrays.equals(buffer, 0, n, expected, offset, offset + n))
+            throw new IOException("openivm state-sync: V3 object checksum mismatch at " + path)
+          offset += n
+        }
+        if (in.read() != -1) throw new IOException("openivm state-sync: V3 object length mismatch at " + path)
+        verifiedBytes += expected.length
+      } finally in.close()
+    }
+
     private def install(path: Path, ref: Ref, data: Array[Byte]): Option[String] = {
       // A short write must not poison an immutable name. Install only a closed, verified object.
       val temp      = new Path(path.getParent, "." + UUID.randomUUID().toString + ".pending")
@@ -135,20 +154,24 @@ private[rocksdb] object OpenIvmSnapshotObjects {
         val output = fs.create(temp, false)
         try output.write(data)
         finally output.close()
-        verified(fs, temp, ref)
-        verifiedBytes += ref.length
+        val pending = fs.getFileStatus(temp)
+        if (!pending.isFile || pending.getLen != ref.length)
+          throw new IOException("openivm state-sync: V3 temporary upload length mismatch at " + temp)
+        // The temporary path is unique. Check it before installation so a bad upload cannot poison a
+        // reusable name. A tag observed only after rename cannot prove the identity of those bytes.
+        readBack(temp, data)
         installed = fs.rename(temp, path)
         val value = fs.getFileStatus(path)
         if (!value.isFile || value.getLen != ref.length)
           throw new IOException("openivm state-sync: V3 upload length mismatch at " + path)
-        if (!installed) {
-          // A concurrent uploader may have won the immutable name.
-          verified(fs, path, ref)
-          verifiedBytes += ref.length
+        val tag = version(value)
+        if (!installed || tag.exists(t => !version(pending).contains(t))) {
+          // A concurrent uploader may have won, or rename may have assigned a different storage version.
+          readBack(path, data)
         }
         uploaded += ref.length
         created += 1
-        version(value)
+        tag
       } finally
         if (!installed) {
           try fs.delete(temp, false)
