@@ -13526,13 +13526,8 @@ case class RefreshMaterializedViewCommand(
         cdfRebaselineReasons.isEmpty && !SparkTimeTravelSql.hasSnapshotPin(meta.querySql) &&
         meta.usesBackingDataTable && meta.properties.contains(SparkExpressionPrepass.RestoredInitialLoadProperty) &&
         spark.read.format("delta").load(meta.location).schema.fieldNames.contains("openivm_left_key")
-      def applyScopedKeys(
-          target: String,
-          feeds: Map[String, DataFrame],
-          strategy: Option[String] = None,
-          joinedOwner: Set[String] = Set.empty
-      ): Seq[Row] = {
-        val kind = WindowPartitionKeys.kind(meta.refreshType)
+      // Whether a keyed write to `target` has the complete signed input cut that INCREMENTAL STRICT requires.
+      def completeScopedCut(target: String, feeds: Map[String, DataFrame]): Boolean = {
         // Top-K limits the public view, not the keyed table the compiler maintains.
         def scopedTargetHasCdf =
           if (filteredBackingCascade)
@@ -13546,13 +13541,20 @@ case class RefreshMaterializedViewCommand(
             cleanCdfCut && ordinaryCdfState && layoutBatches.values.forall(_.projectedVersion.nonEmpty) &&
             scopedTargetHasCdf
           else cdfAppendAllowed && !filteredBackingCascade
-        if (
-          !writable || wrapperResets.nonEmpty || staticSettingsChanged ||
-          spark.sessionState.conf.ignoreMissingFiles || spark.sessionState.conf.ignoreCorruptFiles ||
-          replaceBatch || meta.lastVersion < 0L || changedInputs.isEmpty || changedInputs.size != changeBatches.size ||
-          feeds.keySet != changedInputs.keySet ||
-          !cdfChangeBatches.forall(b => b.hasBaseline && meta.sourceTables.contains(b.baseTable))
-        ) {
+        writable && wrapperResets.isEmpty && !staticSettingsChanged &&
+        !spark.sessionState.conf.ignoreMissingFiles && !spark.sessionState.conf.ignoreCorruptFiles &&
+        !replaceBatch && meta.lastVersion >= 0L && changedInputs.nonEmpty && changedInputs.size == changeBatches.size &&
+        feeds.keySet == changedInputs.keySet &&
+        cdfChangeBatches.forall(b => b.hasBaseline && meta.sourceTables.contains(b.baseTable))
+      }
+      def applyScopedKeys(
+          target: String,
+          feeds: Map[String, DataFrame],
+          strategy: Option[String] = None,
+          joinedOwner: Set[String] = Set.empty
+      ): Seq[Row] = {
+        val kind = WindowPartitionKeys.kind(meta.refreshType)
+        if (!completeScopedCut(target, feeds)) {
           if (groupedLookupRepair) throw new RecomputeInstead(MvCommandHelper.GroupedLookupReason)
           emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
           throw new IllegalStateException(s"INCREMENTAL STRICT requires a complete signed $kind input cut")
@@ -14968,6 +14970,126 @@ case class RefreshMaterializedViewCommand(
           // by the complete preserved tuple before staging a coarser key or a full diff.
           lazy val leftJoinSource =
             SparkRefreshRewriter.leftJoinRepairSource(rewrittenLiteral.statements, viewDeltaPath)
+          // An insert-only batch into a rank-one view's single source can change a key's winner only to one of the
+          // appended rows. Rank those rows alone and compare each with its key's stored winner, reading only the stored
+          // keys when every key is new, instead of replaying the window's whole input (#34). A tie, a retraction or
+          // anything the cut does not prove keeps the scoped recompute.
+          def appendRankWinners(target: String, feeds: Map[String, DataFrame]): Option[Seq[Row]] = {
+            def rejected(reason: String): Option[Seq[Row]] = {
+              profile.appendStep("window_cdf_append_eligibility", s"rejected=$reason", 0L)
+              None
+            }
+            if (!FeatureGate.windowTopOneAppendEnabled(spark)) return None
+            if (meta.usesBackingDataTable) return rejected("backing_table")
+            if (!batchInsertOnly || !sourceDeltaShape.values.forall(_ == DeltaShape.InsertOnly))
+              return rejected("not_insert_only")
+            if (
+              layoutBatches.nonEmpty || preparedSourceAdvance.nonEmpty || stateLag.nonEmpty ||
+              refreshResolvedPins.nonEmpty
+            ) return rejected("nonstandard_batch")
+            val batch = cdfChangeBatches match {
+              case Seq(only)
+                  if meta.sourceTables.size == 1 && changeBatches.size == 1 &&
+                    only.baseTable.equalsIgnoreCase(meta.sourceTables.head) =>
+                only
+              case _ => return rejected("not_single_source_batch")
+            }
+            if (!completeScopedCut(target, feeds)) return rejected("incomplete_cut")
+            if (Try(WindowPartitionKeys.requireSettings(spark, meta, signedPlan)).isFailure)
+              return rejected("settings")
+            val changes = feeds.getOrElse(batch.baseTable, return rejected("no_source_delta_view"))
+            val shape   = WindowRankOne.recognize(spark, meta.querySql).getOrElse(return rejected("not_rank_one"))
+            val schema  = spark.table(target).schema
+            if (!WindowRankOne.mergeableSchema(schema, shape)) return rejected("schema_not_mergeable")
+            val sign = col(CdfChangePropagation.SignColumn)
+            val appended =
+              changes.where(sign > 0).drop(CdfChangePropagation.SignColumn, CdfChangePropagation.TimestampColumn)
+            val input = WindowRankOne.explainAppendedWinners(spark, meta.querySql, shape, appended) match {
+              case Left(reason) => return rejected(reason)
+              case Right(rows) =>
+                windowAppendCandidates(shape, schema, rows, "openivm_append_flag")
+                  .getOrElse(return rejected("winner_schema_mismatch"))
+            }
+            if (!changes.where(sign < 0).isEmpty) return rejected("retraction")
+            profile.appendStep("window_cdf_append_eligibility", "eligible", 0L)
+            val flag     = quoteCol(input.storedFlag)
+            val delta    = quoteCol(input.deltaName)
+            val changed  = quoteCol(input.changedName)
+            val keys     = shape.keys.map(quoteCol)
+            val keysView = s"${input.bestName}_keys"
+            var result   = Option.empty[Seq[Row]]
+            try
+              WindowRankOne.withStagedChanges(input.rows) { winners =>
+                winners.createOrReplaceTempView(input.deltaName)
+                // A false positive only admits another stored row to the exact comparison.
+                def prefiltered(rows: DataFrame): DataFrame =
+                  if (spark.sessionState.conf.runtimeFilterBloomFilterEnabled)
+                    WindowRankOne.filterStored(rows, winners, shape)
+                  else rows
+                prefiltered(spark.table(target).select(keys.map(col): _*)).createOrReplaceTempView(keysView)
+                val on = keys.map(k => s"v.$k <=> d.$k").mkString(" AND ")
+                val storedKeys = profile.timeStep("window_rank_key_probe") {
+                  spark
+                    .sql(s"SELECT count(*) FROM ${quoteCol(keysView)} v LEFT SEMI JOIN $delta d ON $on")
+                    .head()
+                    .getLong(0)
+                }
+                profile.appendStep("window_rank_stored_keys", s"keys=$storedKeys", 0L)
+                // Without a stored row for any key, the comparison would mark every appended winner new.
+                val changedSql =
+                  if (storedKeys == 0L) s"SELECT DISTINCT *, 0 AS $flag FROM $delta"
+                  else {
+                    prefiltered(spark.table(target)).createOrReplaceTempView(input.bestName)
+                    WindowRankOne.changedWinnersSql(
+                      shape,
+                      input.columns,
+                      quoteCol(input.bestName),
+                      input.deltaName,
+                      flag
+                    )
+                  }
+                WindowRankOne.withStagedChanges(spark.sql(changedSql)) { rows =>
+                  rows.createOrReplaceTempView(input.changedName)
+                  val summary = spark
+                    .sql(
+                      s"SELECT MAX(n), MAX(action) FROM (SELECT count(*) n, MAX($flag) action FROM $changed " +
+                        s"GROUP BY ${keys.mkString(", ")}) ranked"
+                    )
+                    .head()
+                  val outcome =
+                    if (summary.isNullAt(0)) "unchanged"
+                    else if (summary.getLong(0) > 1 || summary.getInt(1) == 2) "tie"
+                    else if (summary.getInt(1) == 0) "append"
+                    else "upsert"
+                  profile.appendStep("window_cdf_winners", outcome, 0L)
+                  RefreshPerf.emit(
+                    refreshId,
+                    viewLabel,
+                    "fast_path",
+                    s"outcome='window_cdf_append_winners' action=$outcome"
+                  )
+                  if (outcome != "tie")
+                    result = Some(applyBoundedCdf(cdfChangeBatches, "window_cdf_append_winners") {
+                      if (outcome == "append")
+                        spark
+                          .sql(
+                            s"INSERT INTO $target SELECT ${input.columns.map(quoteCol).mkString(", ")} FROM $changed"
+                          )
+                          .collect()
+                      else if (outcome == "upsert")
+                        withSessionConf(spark, smallTargetWriteConf(spark, meta.location, "merge")) {
+                          spark
+                            .sql(WindowRankOne.appendMergeSql(target, input.columns, shape, input.changedName))
+                            .collect()
+                        }
+                      ()
+                    })
+                }
+              }
+            finally
+              Seq(input.deltaName, input.bestName, keysView, input.changedName).foreach(spark.catalog.dropTempView)
+            result
+          }
           if ((strictWindow || strictGroup || strictLookup) && !rewrittenLiteral.hasRunningWindowProgram) {
             val statements = rewrittenLiteral.statements.map(SparkRefreshRewriter.stripExecutionMarker)
             val target     = sqlIdent(mergeTargetId)
@@ -14980,7 +15102,9 @@ case class RefreshMaterializedViewCommand(
                 (statements.exists(isWholeWindowDeleteSql(_, mergeTargetId)) ||
                   WindowResultDiffProgram.affectedSnapshot(statements, name.table, target).nonEmpty) &&
                 groupedWindowRefresh.isEmpty
-            if (needsScope) return applyScopedKeys(target, registeredFeeds)
+            if (needsScope)
+              return (if (strictLookup || strictGroup) None else appendRankWinners(target, registeredFeeds))
+                .getOrElse(applyScopedKeys(target, registeredFeeds))
           }
           // A grouped lookup's change must not reach the compiled program, which misses the rows it moves (#392).
           if (groupedLookupChange && strictLookup) throw new RecomputeInstead(MvCommandHelper.GroupedLookupReason)

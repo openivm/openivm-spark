@@ -7,6 +7,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   NullsFirst,
   Attribute,
   Cast,
+  CreateNamedStruct,
   DenseRank,
   EqualTo,
   ExprId,
@@ -18,7 +19,16 @@ import org.apache.spark.sql.catalyst.expressions.{
   WindowExpression
 }
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, LeafNode, LogicalPlan, Project, SubqueryAlias, View, Window}
+import org.apache.spark.sql.catalyst.plans.logical.{
+  Filter,
+  Generate,
+  LeafNode,
+  LogicalPlan,
+  Project,
+  SubqueryAlias,
+  View,
+  Window
+}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types._
 import org.openivm.spark.common.StatementSnapshots
@@ -154,10 +164,30 @@ private[commands] object WindowRankOne {
     }
     val outputKeys = partitionKeys.map(key => exposed(key).getOrElse(return None))
     if (outputKeys.map(_.toLowerCase(Locale.ROOT)).distinct.size != outputKeys.size) return None
+    // Spark computes a tiebreak such as `STRUCT(*)` below the window. A struct orders by its fields in turn, each
+    // ascending with NULLs first, so when the query exposes every field, those fields order the rows the same way.
+    def fields(attribute: Attribute): Option[Seq[Attribute]] = window.child match {
+      case project: Project =>
+        project.projectList
+          .collectFirst {
+            case alias @ Alias(struct: CreateNamedStruct, _) if alias.exprId == attribute.exprId => struct.valExprs
+          }
+          .flatMap { values =>
+            val attributes = values.collect { case value: Attribute => value }
+            if (values.nonEmpty && attributes.size == values.size) Some(attributes) else None
+          }
+      case _ => None
+    }
     val orders = window.orderSpec.flatMap { sort =>
+      val ascending = sort.direction == Ascending
       sort.child match {
         case attribute: Attribute =>
-          exposed(attribute).map(column => Order(column, sort.direction == Ascending, sort.nullOrdering == NullsFirst))
+          exposed(attribute)
+            .map(column => Seq(Order(column, ascending, sort.nullOrdering == NullsFirst)))
+            .orElse(fields(attribute).flatMap { parts =>
+              val columns = parts.map(exposed)
+              if (columns.forall(_.isDefined)) Some(columns.flatten.map(Order(_, ascending, ascending))) else None
+            })
         case _ => None
       }
     }
@@ -169,7 +199,7 @@ private[commands] object WindowRankOne {
       )
     )
     if (orders.isEmpty || orders.size != window.orderSpec.size) None
-    else Some(window -> Shape(outputKeys, orders, stableInput))
+    else Some(window -> Shape(outputKeys, orders.flatten, stableInput))
   }
 
   def oneRankAttribute(condition: Expression): Option[Attribute] =
@@ -274,6 +304,10 @@ private[commands] object WindowRankOne {
     case filter: Filter
         if filter.condition.deterministic && !filter.condition.exists(_.isInstanceOf[SubqueryExpression]) =>
       rowLocalSource(filter.child)
+    // Each row a generator such as EXPLODE emits comes from one input row, so it reads the appended rows alone.
+    case generate: Generate
+        if generate.generator.deterministic && !generate.generator.exists(_.isInstanceOf[SubqueryExpression]) =>
+      rowLocalSource(generate.child)
     case alias: SubqueryAlias => rowLocalSource(alias.child)
     case _                    => None
   }
