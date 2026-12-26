@@ -74,7 +74,7 @@ abstract class InterruptedSwitchDbtNamesScenarios extends IvmParitySpecBase("int
   private def definition(view: String, body: String) =
     s"$view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$Hash') REFRESH POLICY FULL AS $body"
 
-  /** CREATE under REFRESH POLICY FULL, as dbt does, with a checkpoint at every commit of the view's table. */
+  /** CREATE under REFRESH POLICY FULL, with a checkpoint at every commit of the view's table. */
   private def create(view: String, body: String): Unit = {
     val interval = "spark.databricks.delta.properties.defaults.checkpointInterval"
     spark.conf.set(interval, "1")
