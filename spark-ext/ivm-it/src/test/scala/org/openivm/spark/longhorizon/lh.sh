@@ -114,6 +114,21 @@ b1() { # $1 = first label, $2 = second label, $3 = variant
   probe "$root" "$second" phase=refresh day=4 "variant=$variant"
 }
 
+# A stopped-refresh cell across builds: each argument is <cp label>:<phase>[:<day>], one fresh application each
+# (see LhRecoveryProbe). Prints only its LH_RECOVERY lines.
+rcell() { # $1 = cell name, then phase specs
+  local name="$1" root="$LH/rc-$1" spec label phase day; shift
+  rm -rf "$root"; mkdir -p "$root"
+  for spec in "$@"; do
+    IFS=: read -r label phase day <<< "$spec"
+    echo "== $name $label $phase ${day:-}"
+    # shellcheck disable=SC2086
+    java $JOPTS -Xmx3g -Dlog4j2.configurationFile="file:$LH/log4j2.properties" -Dderby.stream.error.file="$root/derby.log" \
+      -cp "$(cat "$LH/cp-$label.txt")" org.openivm.spark.longhorizon.LhRecoveryProbe root="$root" "phase=$phase" \
+      ${day:+"day=$day"} 2>>"$root/probe.err" | grep -E '^LH_RECOVERY' || true
+  done
+}
+
 cmd="${1:-}"; shift || true
 case "$cmd" in
   build) build ;;
@@ -123,5 +138,6 @@ case "$cmd" in
   stop) stop "$@" ;;
   probe) probe "$@" ;;
   b1) b1 "$@" ;;
-  *) echo "usage: lh.sh build|cp-for|launch|status|stop|probe|b1" >&2; exit 2 ;;
+  rcell) rcell "$@" ;;
+  *) echo "usage: lh.sh build|cp-for|launch|status|stop|probe|b1|rcell" >&2; exit 2 ;;
 esac
