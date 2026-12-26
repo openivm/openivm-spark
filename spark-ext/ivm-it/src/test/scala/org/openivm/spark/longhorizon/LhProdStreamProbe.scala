@@ -465,7 +465,7 @@ object LhProdStreamProbe {
 
   /** The state tree's published generations: how many, and the newest. */
   private def tree(spark: SparkSession, root: String): String = {
-    val glob  = new HPath(s"file:$root/commits/*.commit")
+    val glob  = new HPath(s"file:$root/.openivm-state-sync/commits/*.commit")
     val fs    = glob.getFileSystem(spark.sessionState.newHadoopConf())
     val names = Option(fs.globStatus(glob)).map(_.toSeq).getOrElse(Seq.empty).map(_.getPath.getName).sorted
     s"generations=${names.size} newest=${names.lastOption.getOrElse("none")}"
