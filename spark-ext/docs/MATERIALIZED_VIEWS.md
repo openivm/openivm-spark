@@ -95,9 +95,23 @@ evidence:
 | `source_schema_changed` | A column the view reads changed type or nullability while every column it read is still there, as after type widening, a source rewritten with `overwriteSchema`, or a column dropped and added back with another type. |
 | `cdf_rebaseline` | In Delta CDF mode, a source lost change rows the view has not read, is no longer the table the view recorded, or was overwritten. The rebuild's refresh profile names each such source with its code in a `cdf_rebaseline` step, as a refresh that finds them does (see [Opt-in STRICT correctness repair](#opt-in-strict-correctness-repair)). |
 
-A view with a Delta subscription is never restated this way, and a statement
-with another definition keeps the view as it is. `AUTO` and `INCREMENTAL` run
-the same rebuild in the `REFRESH` itself, with the same reason.
+A view with a Delta subscription is restated this way only when each refresh
+would refuse until `ALTER MATERIALIZED VIEW ... RESUME INPUTS FROM CURRENT
+SNAPSHOT` re-cuts its inputs: the files an input's accepted commits wrote, or a
+skipped commit's files, are gone, its log was cleaned, or a skipping input's
+compensation changed. It is also restated when it has a skipping input and only
+its own refreshes wrote its table after the version its OpenIVM state records,
+as after a lost state publication, which a refresh may be unable to publish. A
+restating `CREATE MATERIALIZED VIEW IF NOT EXISTS` then runs that statement
+once: it refreshes as `REFRESH` does where that refresh can, and otherwise
+rebuilds with reason `inputs_resumed`, so the `CREATE IF NOT EXISTS` and
+`REFRESH` of a dbt run resume it. It rebuilds only where every input keeps the
+rows it accepted exactly; where only the statement itself would go past a loss
+(see below), it refuses with `[OPENIVM_INPUT_REBASELINE_REQUIRED]` instead and
+changes nothing. A statement with
+another definition keeps the view as it is. For a view without a subscription,
+`AUTO` and `INCREMENTAL` run the same rebuild in the `REFRESH` itself, with the
+same reason.
 
 Neither rebuilds a `source_schema_changed` view from a stand-in. Each source
 must still be the one the view subscribed to: a Delta table its name resolves
@@ -1037,9 +1051,12 @@ If a required change-history file has expired, including a commit that
 Delta's log cleanup removed once it was older than the input's
 `delta.logRetentionDuration` (30 days by default) and the view had not read
 it, `AUTO` may rebaseline from the captured source snapshots only for
-tracked, unmanaged, unskipped inputs with no range state, winner or
+tracked, unmanaged inputs with no range state, winner or
 exact-input proof, or unverified pending
-write. An interrupted clocked lookup can be superseded only if the target
+write. A skipping input qualifies when it reads its snapshot, its compensation
+is intact and the files of every change commit it skipped since its cut remain:
+its compensation then carries forward, so it keeps exactly the rows it accepted.
+An interrupted clocked lookup can be superseded only if the target
 is still at the committed version, the intent matches that table, input
 vector and clock, and the transaction has not been applied. A different
 or unverifiable intent prevents recovery. OpenIVM verifies every file and
@@ -1235,6 +1252,32 @@ moving between drivers. Under the default, the first refresh of a view created
 with a copy reads that input's snapshot instead: its compensation becomes the
 difference between the copy and the snapshot, so the view reads exactly the
 same rows, and the refresh after that removes the copy from the view's state.
+
+`ALTER MATERIALIZED VIEW ... RESUME INPUTS FROM CURRENT SNAPSHOT` brings a view
+of Delta inputs to their current snapshots under any refresh policy, which it
+keeps. Where a refresh can, it refreshes as `REFRESH` does. Where the refresh
+refuses because history it reads is gone, including with
+`[OPENIVM_INPUT_REBASELINE_REQUIRED]`, or because the view's own table holds
+history it cannot prove (`state_lag`), it rebuilds the view once from those
+snapshots instead and reports `outcome=full_refresh_executed` and
+`reason=inputs_resumed`. A skipping input keeps the rows it accepted: its
+current snapshot, compensated as before and for each commit it skipped since
+its cut whose files remain. Appends whose files a `VACUUM` removed after a
+compaction are therefore read, exactly, from the snapshot that still holds
+them. A copy of the input becomes such a compensation exactly, from its rows
+and every append since it, where those appends' files remain. Only this
+statement goes past what no re-cut keeps exactly. Nothing can tell which rows a
+skipped commit whose files are gone removed or wrote, so the input accepts that
+commit's change as the snapshot holds it. A compensation that was changed is
+dropped, and a copy whose later appends are gone keeps every row it accepted
+and gains every snapshot row it lacks. The re-cut entry's
+`resumed` records the version the input resumed from, how it kept its rows
+(`accepted_rows`: `compensated_snapshot`, `migrated_copy`,
+`compensation_dropped`, `merged_copy` or `snapshot`), its `accepted_commits`,
+and its `unread_skipped_commits` with their versions. `REFRESH ... FULL`, by
+contrast, reads every input at its current snapshot as `CREATE` does. A view
+whose inputs cannot be re-cut, such as a managed input or one that needs a
+winner proof, refuses and names `DROP` and `CREATE`.
 
 When every use of a skipping input keeps only rows at or above a bound that
 rises with the clock, as a top-level conjunct filtering that input before any
@@ -1502,8 +1545,9 @@ next refresh rebuilds again. `INCREMENTAL STRICT` and `INCREMENTAL` refuse with
 unproven version and the recovery: `ALTER MATERIALIZED VIEW ... SET REFRESH
 POLICY AUTO`, whose next refresh rebuilds the view and after which `SET REFRESH
 POLICY` restores the earlier policy, or `DROP MATERIALIZED VIEW` and `CREATE`
-when a rebuild cannot reproduce the subscription, for example with
-`skipChangeCommits=true`. While the change feed
+when a rebuild cannot reproduce the subscription, for example with a managed
+input. `ALTER MATERIALIZED VIEW ... RESUME INPUTS FROM CURRENT SNAPSHOT`
+rebuilds it once under its own policy. While the change feed
 of the view's own table is disabled, refresh refuses under every policy because
 consumers read that feed. Enable it again; the next refresh treats the disabled
 range as `state_lag`. A change of the table's columns, such as `ALTER TABLE ...
@@ -1721,9 +1765,13 @@ state holds none of the stopped refresh's intent: a state that still holds it,
 as after a stop in the same application, publishes that refresh from it. Where
 neither works, as when VACUUM removed files of the recorded version, or for such
 a stopped refresh under another policy, the refresh refuses with
-`[OPENIVM_INPUT_REBASELINE_REQUIRED]` before it changes anything, rather than
-naming `DROP` and `CREATE`, which would lose the rows that its inputs' skipped
-commits removed. A foreign commit keeps its `state_lag` refusal.
+`[OPENIVM_INPUT_REBASELINE_REQUIRED]` before it changes anything. The refusal
+names `ALTER MATERIALIZED VIEW <view> RESUME INPUTS FROM CURRENT SNAPSHOT`, which
+keeps the view's rows and resumes each input from its current snapshot, rather
+than `DROP` and `CREATE`, which would lose the rows that its inputs' skipped
+commits removed. A restating `CREATE MATERIALIZED VIEW IF NOT EXISTS` runs that
+statement for such a view where it keeps every row exactly, so dbt's next run
+resumes it. A foreign commit keeps its `state_lag` refusal.
 
 In DML-intercept mode with the RocksDB catalog, or with the Delta catalog and
 state synchronization, the binding of an `INCREMENTAL STRICT` refresh also
@@ -2935,6 +2983,9 @@ REFRESH MATERIALIZED VIEW sales_summary;
 -- Atomically advance every immutable VERSION AS OF source pin
 ALTER MATERIALIZED VIEW historical_sales
   ADVANCE SOURCE VERSIONS (sales = 43, regions = 17);
+
+-- Bring a view to its Delta inputs' current snapshots after a refusal that names it
+ALTER MATERIALIZED VIEW sales_summary RESUME INPUTS FROM CURRENT SNAPSHOT;
 
 -- Drop
 DROP MATERIALIZED VIEW IF EXISTS sales_summary;
