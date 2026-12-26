@@ -38,11 +38,14 @@ private[openivm] object OpenIvmStateBarrier {
     val mutationGeneration: AtomicLong = new AtomicLong(0L)
     // Writes to diagnostic stores. A publication captures them, but no request waits for them.
     val diagnosticGeneration: AtomicLong = new AtomicLong(0L)
-    @volatile var lineage                = Option.empty[Lineage]
-    @volatile var trackingEnabled        = false
-    @volatile var untrackedSinkObserved  = false
-    private val mutationMonitor          = new Object
-    private var activeDurable            = 0
+    // Refresh evidence written to the refresh profile, and how much of it a committed publication captured.
+    val evidenceGeneration: AtomicLong          = new AtomicLong(0L)
+    val publishedEvidenceGeneration: AtomicLong = new AtomicLong(0L)
+    @volatile var lineage                       = Option.empty[Lineage]
+    @volatile var trackingEnabled               = false
+    @volatile var untrackedSinkObserved         = false
+    private val mutationMonitor                 = new Object
+    private var activeDurable                   = 0
 
     def openScope(diagnostic: Boolean, durable: Boolean): MutationScope = {
       val scope = new MutationScope(this, diagnostic)
@@ -208,6 +211,27 @@ private[openivm] object OpenIvmStateBarrier {
   private[rocksdb] def capturedPublication(spark: SparkSession, generation: String): Unit = {
     val state = forRoot(root(spark))
     state.lineage = state.lineage.map(_.copy(captured = Some(generation)))
+  }
+
+  /** Counts a write of refresh evidence to `spark`'s refresh profile. Call it under the root barrier, with the write. */
+  private[common] def evidenceRecorded(spark: SparkSession): Unit = {
+    forRoot(root(spark)).evidenceGeneration.incrementAndGet()
+    ()
+  }
+
+  /** The refresh evidence written to `spark`'s root so far. A capture, which holds the barrier, sees exactly this. */
+  private[rocksdb] def evidenceGeneration(spark: SparkSession): Long = forRoot(root(spark)).evidenceGeneration.get()
+
+  /** Records that a committed publication captured the refresh evidence of `spark`'s root through `generation`. */
+  private[rocksdb] def publishedEvidence(spark: SparkSession, generation: Long): Unit = {
+    forRoot(root(spark)).publishedEvidenceGeneration.accumulateAndGet(generation, (a: Long, b: Long) => math.max(a, b))
+    ()
+  }
+
+  /** Whether `spark`'s root holds refresh evidence that no committed publication captured. */
+  private[rocksdb] def unpublishedEvidence(spark: SparkSession): Boolean = {
+    val state = forRoot(root(spark))
+    state.trackingEnabled && state.evidenceGeneration.get() > state.publishedEvidenceGeneration.get()
   }
 
   private[rocksdb] def publicationLineage(dbPath: String): Option[Seq[String]] =

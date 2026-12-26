@@ -31,8 +31,9 @@ versions. An error while reading the rows it compares fails the statement.
 - With [state synchronization](STATE_SYNCHRONIZATION.md), evidence reaches the
   published state with the next publication. A refresh that changed no other
   state, such as one that reports `no_pending_deltas`, publishes none of its
-  own, so a lost driver loses its evidence. The refresh that committed the
-  view's current version published its evidence with that version.
+  own: the application's end publishes it, unless the driver is lost first. The
+  refresh that committed the view's current version published its evidence
+  with that version.
 - Run VERIFY in a session with that refresh's Spark version, SQL settings and
   `spark.sql.session.timeZone`.
 - Name the view as `REFRESH` would. That includes the internal database a

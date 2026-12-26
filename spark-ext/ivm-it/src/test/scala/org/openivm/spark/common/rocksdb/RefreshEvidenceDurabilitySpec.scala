@@ -6,6 +6,8 @@ import java.util.concurrent.CopyOnWriteArrayList
 import scala.jdk.CollectionConverters._
 
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
+import org.apache.spark.sql.SparkSession
+import org.openivm.spark.commands.RefreshEvidence
 import org.openivm.spark.common.FeatureGate
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -76,5 +78,77 @@ class RefreshEvidenceDurabilitySpec extends IvmParitySpecBase("refresh-evidence-
     newDriver()
     evidence(mv) shouldBe acknowledged
     sql(s"VERIFY MATERIALIZED VIEW $mv").head().getAs[String]("status") shouldBe "PASS"
+  }
+
+  /** An aggregate over `<prefix>_src` whose last refresh, a no-op, the generation of the refresh before it acknowledges.
+    * Returns the view, the commits and its evidence, the no-op's last.
+    */
+  private def acknowledgedNoOp(prefix: String): (String, Seq[String], Seq[JsonNode]) = {
+    val mv = s"${prefix}_mv"
+    sql(s"CREATE TABLE ${prefix}_src (k INT, v BIGINT) USING DELTA")
+    sql(s"INSERT INTO ${prefix}_src VALUES (1, 10), (2, 20)")
+    sql(s"CREATE MATERIALIZED VIEW $mv AS SELECT k, SUM(v) AS total, COUNT(*) AS n FROM ${prefix}_src GROUP BY k")
+    sql(s"INSERT INTO ${prefix}_src VALUES (1, 1), (3, 30)")
+    refreshMv(mv)
+    val published = commits
+    refreshMv(mv)
+    commits shouldBe published
+    (mv, published, evidence(mv))
+  }
+
+  it("publishes a no-op refresh's evidence when the application ends, and nothing when no evidence waits") {
+    val (mv, published, recorded) = acknowledgedNoOp("rqd_end")
+    stopSpark()
+    commits should have size (published.size + 1L)
+
+    newDriver()
+    startSpark(extraSparkConf)
+    evidence(mv) shouldBe recorded
+    // As a later application reads it, by the refresh's id.
+    val noOp = recorded.last.get("refresh_id").asText()
+    json.readTree(RefreshEvidence.evidence(spark, mv, noOp)) shouldBe recorded.last
+    sql(s"VERIFY MATERIALIZED VIEW $mv AT REFRESH '$noOp'").head().getAs[String]("status") shouldBe "PASS"
+
+    // A refresh's own publication carries its evidence, so the query log rows that follow it publish nothing more.
+    sql("INSERT INTO rqd_end_src VALUES (2, 2)")
+    refreshMv(mv)
+    val refreshed = commits
+    restartSpark(extraSparkConf)
+    commits shouldBe refreshed
+  }
+
+  it("publishes it from the JVM shutdown hook too, where no session is active") {
+    val (mv, published, recorded) = acknowledgedNoOp("rqd_hook")
+    val drainMs                   = FeatureGate.stateSyncDrainTimeoutMs(spark)
+    // As the hook runs before Spark stops: on a thread of its own, with no active or default session.
+    SparkSession.clearActiveSession()
+    SparkSession.clearDefaultSession()
+    val hook: Runnable = () => {
+      try OpenIvmStateSync.drainAtSessionEnd(None, drainMs)
+      finally OpenIvmStateSync.releaseWriterLeases(None)
+      ()
+    }
+    val thread = new Thread(hook)
+    thread.start()
+    thread.join()
+    commits should have size (published.size + 1L)
+    stopSpark()
+    commits should have size (published.size + 1L)
+
+    newDriver()
+    startSpark(extraSparkConf)
+    evidence(mv) shouldBe recorded
+  }
+
+  it("leaves it unpublished when the drain has no time left for it") {
+    val (mv, published, recorded) = acknowledgedNoOp("rqd_late")
+    OpenIvmStateSync.drainAtSessionEnd(Some(spark.sparkContext.applicationId), 0L)
+    commits shouldBe published
+    stopSpark()
+    commits shouldBe published
+
+    newDriver()
+    startSpark(extraSparkConf)
+    evidence(mv) shouldBe recorded.init
   }
 }

@@ -219,8 +219,16 @@ of the commands since the last publication. That includes the
 `refresh_evidence` of a command that changed no other state, such as a REFRESH
 that reports `no_pending_deltas`, which `VERIFY MATERIALIZED VIEW ... AT REFRESH`
 reads. The evidence of a command that changed state is published with that
-change. An application that ends without another publication leaves the same
-rows unpublished.
+change. Whenever state sync has a destination, `spark.openivm.stateSync.uri`
+or the home lakehouse's `Files/_openivm-state-sync`, the application's end
+publishes once more if refresh evidence is still unpublished, with the query
+log's pending rows. A query log row alone does not. The root's last
+publication, or else the driver's restore of its archive, estimates how long
+that takes. The publication is skipped with a warning when there is no
+estimate, or when the estimate exceeds what remains of
+`spark.openivm.stateSync.drainTimeout`; raise it for a large state root. Each
+such publication is a generation, so it counts toward
+`spark.openivm.stateSync.retainGenerations`.
 
 The same count spares a REFRESH the garbage-collection plan that reads every
 view's metadata: while no durable change has finished since a plan that left
