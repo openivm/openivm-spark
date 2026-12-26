@@ -631,6 +631,12 @@ object FeatureGate {
     */
   val AppendStateEnabledKey: String = "spark.openivm.refresh.appendState.enabled"
 
+  /** Also keep per-key aggregates a view's rows don't hold, such as MAX_BY of each key, as maintained summaries
+    * under [[AppendStateEnabledKey]]. The first refresh builds them from the inputs' whole accepted history, and each
+    * refresh that changes them writes them whole (#529). Read from the session conf. Default false.
+    */
+  val AppendStateSummariesEnabledKey: String = "spark.openivm.refresh.appendState.summaries.enabled"
+
   /** Optional process-wide admission for driver-heavy CREATE/REFRESH work.
     * Default OFF: normal dbt concurrency should scale like vanilla Spark CTAS.
     * Operators may opt in only for pathological data-volume runs where driver
@@ -1108,6 +1114,12 @@ object FeatureGate {
       .getOption(AppendStateEnabledKey)
       .orElse(spark.sparkContext.getConf.getOption(AppendStateEnabledKey))
       .forall(!_.trim.equalsIgnoreCase("false"))
+
+  def appendStateSummariesEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(AppendStateSummariesEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(AppendStateSummariesEnabledKey))
+      .exists(_.trim.equalsIgnoreCase("true"))
 
   def driverAdmissionEnabled(conf: SparkConf): Boolean =
     boolConf(conf, DriverAdmissionEnabledKey, default = false)

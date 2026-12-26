@@ -1166,24 +1166,41 @@ those inputs:
 - A `GROUP BY` that outputs its grouping keys and `COUNT`, `COUNT_IF`, `SUM`
   of integers, `MIN`, `MAX`, `BOOL_OR` or `BOOL_AND` as is, or no aggregate,
   without `HAVING`.
+- Aggregates over one key that the view's rows don't hold, such as `MAX_BY`
+  or `MIN_BY` of each key, alone or joined on that key with `LEFT JOIN` or
+  `JOIN`, like the latest attributes of each machine from separately filtered
+  rows, when `spark.openivm.refresh.appendState.summaries.enabled` is `true`.
+  It is `false` by default. Each aggregate takes the aggregates above, `MAX_BY`
+  or `MIN_BY` over projections and filters of one input, and is kept as state
+  next to the view, as [clock windows](#clock-windows-clock_window_recompute)
+  keep the whole reads they aggregate (`maintained_reads` in refresh evidence).
+  The first refresh builds that state from the inputs' whole accepted history.
+  Later refreshes add the appended rows to it and replace the rows of the keys
+  they reach, recomputed from it. Each refresh that changes the state writes it
+  whole, so its cost follows the view's keys rather than the inputs' history
+  (#529). The usual maintenance reads no history for a key whose appended rows
+  win over its stored winner, so the state pays off only where appended rows
+  often don't.
 
 The view must not read the clock, and CREATE must have found it tie-free, as
 `INCREMENTAL STRICT` requires (`tie_dependent` is `false` in refresh evidence).
 Its keys must have an exact type: not `FLOAT` or `DOUBLE`, a collated string
-or a nested type. One `MERGE` inserts each new key, replaces a stored winner
-that an appended row ranks before, and adds the appended counts, sums and
-extremes to a stored group. A key whose row the appends don't change keeps it.
-With deletion vectors, which views use by default, it also keeps its file, so
-the view's change feed holds only rows that changed. Without them, or when the
-appended rows hold a key that is `NULL` in every key column, Delta rewrites
-each file holding a key the appends reach, as the usual maintenance does.
+or a nested type. For the first two kinds, one `MERGE` inserts each new key,
+replaces a stored winner that an appended row ranks before, and adds the
+appended counts, sums and extremes to a stored group. A key whose row the
+appends don't change keeps it. With deletion vectors, which views use by
+default, it also keeps its file, so the view's change feed holds only rows that
+changed. Without them, or when the appended rows hold a key that is `NULL` in
+every key column, Delta rewrites each file holding a key the appends reach, as
+the usual maintenance does.
 
 A reset, a whole-table replacement and every rebuild recompute the view as
 before. Any other view or refresh keeps its usual maintenance, which reads the
 inputs' accepted rows. Refresh evidence records `append_state`: `applied`, with
-the `shape` (`ranked` or `grouped`) and its `keys`, or the `reason` the refresh
-kept its usual maintenance. Set `spark.openivm.refresh.appendState.enabled` to
-`false` to keep it for every view.
+the `shape` (`ranked`, `grouped` or `summarized`) and its `keys`, or the
+`reason` the refresh kept its usual maintenance. Set
+`spark.openivm.refresh.appendState.enabled` to `false` to keep it for every
+view.
 
 #### Inputs read by path
 

@@ -14,7 +14,10 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{
   Count,
   CountIf,
   Max,
+  MaxBy,
+  MaxMinBy,
   Min,
+  MinBy,
   Sum
 }
 import org.apache.spark.sql.catalyst.plans.logical.{
@@ -36,11 +39,22 @@ import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.{AddFile, CommitInfo, RemoveFile}
 import org.apache.spark.sql.functions.{coalesce, col, greatest, least, lit, max, min, sum, when}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.apache.spark.sql.types.{ByteType, IntegerType, LongType, ShortType}
+import org.apache.spark.sql.types.{
+  ArrayType,
+  ByteType,
+  DataType,
+  IntegerType,
+  LongType,
+  MapType,
+  ShortType,
+  StructField,
+  StructType
+}
 import org.apache.spark.storage.StorageLevel
 import org.openivm.spark.common.{
   CdfChangeAvailability,
   DeltaSourceChanges,
+  DeltaSourcePolicy,
   LakehouseRoots,
   MvMetadata,
   MvProjectionSource,
@@ -52,6 +66,7 @@ import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.UUID
 import scala.collection.mutable
+import scala.jdk.CollectionConverters._
 import scala.util.Try
 import scala.util.control.NonFatal
 
@@ -60,7 +75,8 @@ import scala.util.control.NonFatal
   * A summary is a clock-free aggregate of MIN, MAX, COUNT and integral SUM, grouped or global, over projections and
   * filters of one read of a lookup, a probe or a windowed view. COUNT_IF, BOOL_OR and BOOL_AND count as the COUNT, MAX
   * and MIN Spark runs them as ([[normalized]]), and a COUNT(DISTINCT) once split as Spark splits it
-  * ([[splitDistinct]]). Its state at an input version holds that aggregate over
+  * ([[splitDistinct]]). Under [[withRankedAggregates]] it may also be a MAX_BY or MIN_BY. Its state at an input version
+  * holds that aggregate over
   * the rows the view reads from the input at that version, so it is a pure function of the version, the definition and
   * the view's target table. A refresh takes the state at the version it pins: the generation written for that version,
   * or the newest earlier one with the input's accepted changes since then applied, or a rebuild from the pinned read when
@@ -185,6 +201,21 @@ private[commands] object MaintainedReads extends Logging {
     finally older.set(java.lang.Boolean.FALSE)
   }
 
+  private val ranking = new ThreadLocal[java.lang.Boolean] {
+    override def initialValue(): java.lang.Boolean = java.lang.Boolean.FALSE
+  }
+
+  /** Runs `body` keeping MAX_BY and MIN_BY as state too, with the extremum of each one's ordering beside its value. Only
+    * a caller that admits views CREATE found tie-free may: an ordering two rows share then orders values alike, so the
+    * merge may keep either one, as [[AppendState]] does (#522).
+    */
+  private[commands] def withRankedAggregates[T](body: => T): T = {
+    val previous = ranking.get
+    ranking.set(java.lang.Boolean.TRUE)
+    try body
+    finally ranking.set(previous)
+  }
+
   private def replacement(f: AggregateFunction): Option[AggregateFunction] =
     (f match {
       case c: CountIf => Some(c.replacement)
@@ -203,15 +234,46 @@ private[commands] object MaintainedReads extends Logging {
           case ByteType | ShortType | IntegerType | LongType => true
           case _                                             => false
         })
+      // The merge reads each tag's value as its maximum, so the value must be orderable, and the state must store it.
+      case m: MaxMinBy =>
+        ranking.get && plain(m.valueExpr) && plain(m.orderingExpr) && RowOrdering.isOrderable(m.valueExpr.dataType) &&
+        storable(m.valueExpr.dataType)
       case _ => false
     })
 
   private def argument(f: AggregateFunction): Expression = f match {
-    case m: Max   => m.child
-    case m: Min   => m.child
-    case s: Sum   => s.child
-    case c: Count => c.children.head
-    case other    => throw new IllegalArgumentException(s"Unsupported maintained aggregate ${other.prettyName}")
+    case m: Max      => m.child
+    case m: Min      => m.child
+    case s: Sum      => s.child
+    case c: Count    => c.children.head
+    case m: MaxMinBy => m.orderingExpr
+    case other       => throw new IllegalArgumentException(s"Unsupported maintained aggregate ${other.prettyName}")
+  }
+
+  // The extremum of a MAX_BY's or MIN_BY's ordering, which its state keeps beside its value.
+  private def ordering(f: AggregateFunction): Option[AggregateFunction] = f match {
+    case m: MaxBy => Some(Max(m.orderingExpr))
+    case m: MinBy => Some(Min(m.orderingExpr))
+    case _        => None
+  }
+
+  // Delta stores no struct that repeats a field name in any case, as an ordering such as STRUCT(rank, *) can.
+  private def storable(t: DataType): Boolean = t match {
+    case s: StructType =>
+      s.fieldNames.map(_.toLowerCase(java.util.Locale.ROOT)).distinct.length == s.fields.length &&
+      s.fields.forall(f => storable(f.dataType))
+    case a: ArrayType => storable(a.elementType)
+    case m: MapType   => storable(m.keyType) && storable(m.valueType)
+    case _            => true
+  }
+
+  // `t` with each struct field named by its position, which Delta stores. Spark orders structs field by field, so an
+  // ordering keeps its order under these names.
+  private def positional(t: DataType): DataType = t match {
+    case s: StructType =>
+      StructType(s.fields.zipWithIndex.map { case (f, i) => StructField(s"_$i", positional(f.dataType), f.nullable) })
+    case a: ArrayType => a.copy(elementType = positional(a.elementType))
+    case other        => other
   }
 
   /** Where each output of `a` comes from in its state, and its aggregate values, when every output is a grouping key or
@@ -645,7 +707,7 @@ private[commands] object MaintainedReads extends Logging {
         meta.querySql,
         index.toString,
         summary.input
-      ) ++ content(summary) ++ read ++ Seq(
+      ) ++ content(summary) ++ read ++ baselines(meta, inputs) ++ Seq(
         spark.version,
         conf.ansiEnabled.toString,
         conf.caseSensitiveAnalysis.toString,
@@ -653,6 +715,22 @@ private[commands] object MaintainedReads extends Logging {
         spark.conf.get("spark.sql.storeAssignmentPolicy")
       )
     )
+  }
+
+  // A skipping input's accepted rows restart at its baseline, which a RESUME or an AUTO rebuild moves without a commit
+  // the input's changes would show, so state kept before such a move signs another folder and is never bridged.
+  private def baselines(meta: MvMetadata, inputs: Seq[(CdfCreateSnapshots.Source, Policy)]): Seq[String] = {
+    val skipping = inputs.collect { case (source, policy) if policy.skip => source.name }.sorted
+    if (skipping.isEmpty) Nil
+    else {
+      val recorded = meta.properties.get(DeltaSourcePolicy.Property).toVector.flatMap { cut =>
+        Try(mapper.readTree(cut).path("sources").elements().asScala.toVector).getOrElse(Vector.empty)
+      }
+      skipping.map { name =>
+        val baseline = recorded.find(_.path("name").asText() == name).fold(-1L)(_.path("baseline_version").asLong(-1L))
+        s"baseline:$name:$baseline"
+      }
+    }
   }
 
   private[commands] final case class Generation(version: Long, path: Path)
@@ -719,8 +797,8 @@ private[commands] object MaintainedReads extends Logging {
   private[commands] def locate(plan: LogicalPlan, summary: Summary): Option[Aggregate] =
     plan.collectWithSubqueries { case a: Aggregate if summary.matches(a) => a }.headOption
 
-  /** The aggregate `a` keeps as state over `child`: its keys, each value with the count of its non-null arguments, and
-    * the count of rows.
+  /** The aggregate `a` keeps as state over `child`: its keys, each value with the count of its non-null arguments (and,
+    * for a MAX_BY or MIN_BY, the extremum of its ordering), and the count of rows.
     */
   private def partial(a: Aggregate, values: Seq[AggregateExpression], child: LogicalPlan): LogicalPlan = {
     val keys = a.groupingExpressions.zipWithIndex.map { case (g, j) => Alias(g, s"k$j")() }
@@ -728,6 +806,8 @@ private[commands] object MaintainedReads extends Logging {
       Seq(
         Alias(ae.aggregateFunction.toAggregateExpression(), s"v$i")(),
         Alias(Count(argument(ae.aggregateFunction)).toAggregateExpression(), s"c$i")()
+      ) ++ ordering(ae.aggregateFunction).map(o =>
+        Alias(Cast(o.toAggregateExpression(), positional(o.dataType)), s"o$i")()
       )
     }
     a.copy(
@@ -779,8 +859,10 @@ private[commands] object MaintainedReads extends Logging {
       deletes: LogicalPlan,
       save: DataFrame => DataFrame
   ): Option[DataFrame] = {
-    val keys    = a.groupingExpressions.indices.map(j => s"k$j")
-    val metrics = Rows +: values.indices.flatMap(i => Seq(s"v$i", s"c$i"))
+    val keys = a.groupingExpressions.indices.map(j => s"k$j")
+    val metrics = Rows +: values.indices.flatMap { i =>
+      Seq(s"v$i", s"c$i") ++ ordering(values(i).aggregateFunction).map(_ => s"o$i")
+    }
     val extrema = values.indices.filter(i => extremum(values(i).aggregateFunction))
     val tagged =
       Seq(state, rowsOf(spark, partial(a, values, inserts)), rowsOf(spark, partial(a, values, deletes))).zipWithIndex
@@ -822,6 +904,18 @@ private[commands] object MaintainedReads extends Logging {
           invalid = invalid ||
             (taken.isNotNull && (old.isNull || taken < old || (taken === old && (put.isNull || put > old))))
           when(count === 0, lit(null).cast(ae.dataType)).otherwise(least(old, put))
+        case f: MaxMinBy =>
+          val (stored, added) = (col(s"o${i}_0"), col(s"o${i}_1"))
+          // The state keeps no other row of a group to take over from a winner a delete takes.
+          invalid = invalid || z(s"c${i}_2") > 0
+          val (extreme, kept) = f match {
+            case _: MaxBy => (greatest(stored, added), stored > added)
+            case _        => (least(stored, added), stored < added)
+          }
+          measured += extreme.as(s"o$i")
+          // Spark's merge of two MAX_BY buffers, which keeps the earlier value only when its ordering is strictly
+          // better. An ordering both share orders the values alike in a view CREATE found tie-free.
+          when(stored.isNull, col(s"v${i}_1")).when(added.isNull, old).when(kept, old).otherwise(col(s"v${i}_1"))
         case other => throw new IllegalArgumentException(s"Unsupported maintained aggregate ${other.prettyName}")
       }
       measured += value.as(s"v$i")
