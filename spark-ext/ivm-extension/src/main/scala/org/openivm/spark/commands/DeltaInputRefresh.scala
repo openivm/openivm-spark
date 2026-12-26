@@ -552,6 +552,47 @@ private[commands] object DeltaInputRefresh {
         .toOption
         .flatten
 
+  // Per session, the views a CREATE IF NOT EXISTS restated while refreshes of them were stopped, by location, with the
+  // version their OpenIVM state recorded and their table's head then.
+  private val restated =
+    new java.util.WeakHashMap[SparkSession, java.util.concurrent.ConcurrentHashMap[String, (Long, Long)]]()
+
+  private def targetHead(spark: SparkSession, meta: MvMetadata): Option[Long] =
+    scala.util.Try(DeltaLog.forTable(spark, new Path(meta.location)).update().version).toOption
+
+  /** Lets the next refresh of `meta`'s view in this session resume the view's inputs where that refresh refuses the
+    * re-baseline, as long as its state and table stay as this CREATE IF NOT EXISTS, which restates the view, found
+    * them (#518). That refresh still publishes, or restores and replays, the stopped refreshes where it can.
+    */
+  private[commands] def restate(spark: SparkSession, meta: MvMetadata): Unit =
+    targetHead(spark, meta).foreach { head =>
+      restated
+        .synchronized {
+          Option(restated.get(spark)).getOrElse {
+            val views = new java.util.concurrent.ConcurrentHashMap[String, (Long, Long)]()
+            restated.put(spark, views)
+            views
+          }
+        }
+        .put(meta.location, meta.lastVersion -> head)
+    }
+
+  /** Whether a refresh of `name` that refuses the re-baseline resumes the view's inputs instead: a CREATE IF NOT EXISTS
+    * restated the view in this session, and its state and table are still as that statement found them. Asking takes
+    * the permission, so it serves one refresh.
+    */
+  private[commands] def resumable(spark: SparkSession, name: TableIdentifier): Option[() => Boolean] =
+    restated
+      .synchronized(Option(restated.get(spark)))
+      .filterNot(_.isEmpty)
+      .flatMap(views => MvCatalog.lookup(spark, name).flatMap(meta => Option(views.remove(meta.location))))
+      .map { case (recorded, head) =>
+        () =>
+          MvCatalog
+            .lookup(spark, name)
+            .exists(meta => meta.lastVersion == recorded && targetHead(spark, meta).contains(head))
+      }
+
   /** The intent of the refresh of `meta` that wrote its table after the recorded version, from that write's commit
     * evidence (see [[RefreshCommitEvidence.withIntent]]): OpenIVM state restored from before that refresh's
     * publication holds none of it. It counts only when the refresh started from `meta`'s cut and clock, nothing but

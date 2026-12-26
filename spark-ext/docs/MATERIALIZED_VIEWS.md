@@ -99,16 +99,18 @@ A view with a Delta subscription is restated this way only when each refresh
 would refuse until `ALTER MATERIALIZED VIEW ... RESUME INPUTS FROM CURRENT
 SNAPSHOT` re-cuts its inputs: the files an input's accepted commits wrote, or a
 skipped commit's files, are gone, its log was cleaned, or a skipping input's
-compensation changed. It is also restated when it has a skipping input and only
-its own refreshes wrote its table after the version its OpenIVM state records,
-as after a lost state publication, which a refresh may be unable to publish. A
-restating `CREATE MATERIALIZED VIEW IF NOT EXISTS` then runs that statement
-once: it refreshes as `REFRESH` does where that refresh can, and otherwise
-rebuilds with reason `inputs_resumed`, so the `CREATE IF NOT EXISTS` and
-`REFRESH` of a dbt run resume it. It rebuilds only where every input keeps the
-rows it accepted exactly; where only the statement itself would go past a loss
-(see below), it refuses with `[OPENIVM_INPUT_REBASELINE_REQUIRED]` instead and
-changes nothing. A statement with
+compensation changed. A restating `CREATE MATERIALIZED VIEW IF NOT EXISTS` then
+runs that statement once: it refreshes as `REFRESH` does where that refresh
+can, and otherwise rebuilds with reason `inputs_resumed`. When the view has a
+skipping input and only its own refreshes wrote its table after the version its
+OpenIVM state records, as after a lost state publication, the restating
+statement changes nothing itself. The next `REFRESH` of the view in the same
+session publishes those refreshes, or restores and replays them, where it can,
+and rebuilds with reason `inputs_resumed` only where it would refuse. Either
+way, the `CREATE IF NOT EXISTS` and `REFRESH` of a dbt run resume it. It
+rebuilds only where every input keeps the rows it accepted exactly; where only
+the statement itself would go past a loss (see below), it refuses with
+`[OPENIVM_INPUT_REBASELINE_REQUIRED]` instead and changes nothing. A statement with
 another definition keeps the view as it is. For a view without a subscription,
 `AUTO` and `INCREMENTAL` run the same rebuild in the `REFRESH` itself, with the
 same reason.
