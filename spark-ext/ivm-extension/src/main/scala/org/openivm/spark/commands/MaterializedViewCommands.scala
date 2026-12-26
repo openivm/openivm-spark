@@ -3802,15 +3802,15 @@ private[commands] object MvCommandHelper {
   }
 
   /** The compiled initial load as Spark SQL. Each column of `averages`, a DECIMAL AVG by name and argument type, takes
-    * Spark's own AVG arithmetic instead of OpenIVM's DOUBLE derivation (#343), and each of `rankingCasts` the BIGINT
-    * its definition casts a ranking function to (see [[RankingCasts]]).
+    * Spark's own AVG arithmetic instead of OpenIVM's DOUBLE derivation (#343), and each column of `rankingCasts`,
+    * which a ranking function feeds, the type its definition gives it (see [[RankingCasts]]).
     */
   def restoreSparkInitialLoad(
       compiled: CompiledRefresh,
       bridge: => SparkExpressionPrepass.Prepared,
       request: => CompileRequest,
       averages: Map[String, DecimalType] = Map.empty,
-      rankingCasts: Set[String] = Set.empty
+      rankingCasts: Map[String, DataType] = Map.empty
   ): String =
     if (compiled.initialLoadSql.isEmpty) ""
     else {
@@ -11393,8 +11393,8 @@ case class RefreshMaterializedViewCommand(
                   publishesHaving(meta.refreshType, meta.properties.contains("_ivm_having_pred"))
               )
               val targetSchema = spark.read.format("delta").load(meta.location).schema
-              // Keep each DECIMAL AVG the view stores exactly in Spark's arithmetic (#343), and each ranking
-              // function its definition casts to BIGINT at that type where its table stores it so.
+              // Keep each DECIMAL AVG the view stores exactly in Spark's arithmetic (#343), and each column a ranking
+              // function feeds at the definition's type where its table stores that type (#468, #480).
               val bound = RankingCasts.rewriteInitialLoad(
                 CatalystSqlParser,
                 ExactDecimalAverage.rewriteInitialLoad(
@@ -11404,9 +11404,9 @@ case class RefreshMaterializedViewCommand(
                   ),
                   ExactDecimalAverage.storedColumns(targetSchema)
                 ),
-                RankingCasts.storedAsBigint(
+                RankingCasts.storedAsDefined(
                   Try(RankingCasts.definitionColumns(spark.sql(meta.querySql).queryExecution.analyzed))
-                    .getOrElse(Set.empty[String]),
+                    .getOrElse(Map.empty[String, DataType]),
                   targetSchema
                 )
               )
