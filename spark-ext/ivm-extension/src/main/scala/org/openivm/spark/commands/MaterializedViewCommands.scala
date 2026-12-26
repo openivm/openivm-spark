@@ -8213,19 +8213,24 @@ case class RefreshMaterializedViewCommand(
         propagation.requiresDmlInterception &&
         (!FeatureGate.deltaCatalogEnabled(spark) || MvCommandHelper.interceptWitnessEnabled(spark))
       else propagation.mode == ChangeFeedMode.Cdf && !propagation.requiresDmlInterception
+    val deltaInputs = meta.properties.contains(DeltaSourcePolicy.Property)
     if (
       meta.refreshPolicy != RefreshPolicy.IncrementalStrict || !supported ||
-      // A view that reads relation-local Delta inputs publishes a stopped refresh from its intent, unless its state
-      // holds none and a skipping input keeps a retained chain that the lost publication held, or the write carries
-      // none (#516).
-      (meta.properties.contains(DeltaSourcePolicy.Property) && !DeltaInputRefresh.restoresStopped(spark, meta)) ||
+      (deltaInputs && !DeltaInputRefresh.mayRestoreStopped(meta)) ||
       meta.lastVersion < 0L ||
       spark.sessionState.conf.ignoreMissingFiles || spark.sessionState.conf.ignoreCorruptFiles
     ) return meta
-    val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
-    val log  = head.deltaLog
-    val id   = meta.properties.get(MvMetadata.TargetDeltaTableIdKey)
+    // A Delta-input refresh lists its table's log itself, so this check reads the statement's look at it.
+    val head =
+      if (deltaInputs) StatementSnapshots.latest(DeltaLog.forTable(spark, new Path(meta.location)))
+      else DeltaTableVersion.requireSnapshot(spark, meta.location)
+    val log = head.deltaLog
+    val id  = meta.properties.get(MvMetadata.TargetDeltaTableIdKey)
     if (head.version <= meta.lastVersion || !id.contains(head.metadata.id)) return meta
+    // A view that reads relation-local Delta inputs publishes a stopped refresh from its intent, unless its state
+    // holds none and a skipping input keeps a retained chain that the lost publication held, or the write carries
+    // none (#516).
+    if (deltaInputs && !DeltaInputRefresh.restoresStopped(spark, meta, head)) return meta
     val view = MvCommandHelper.sqlIdent(name)
     def decline(outcome: String, reason: String = ""): MvMetadata = {
       logWarning(
