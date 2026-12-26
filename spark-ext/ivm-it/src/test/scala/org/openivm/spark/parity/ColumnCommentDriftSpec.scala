@@ -152,14 +152,15 @@ abstract class ColumnCommentDriftScenarios extends IvmParitySpecBase("column-com
     rerecorded(views)
   }
 
-  it("still refuses a change to a column the views read, with or without a fingerprint taken with comments") {
+  it("rebuilds AUTO views on a change to a column they read, and refuses STRICT and legacy-fingerprinted ones") {
     val (source, views) = model("ccd_nullable", documented = true, value = "v INT NOT NULL")
     document(source, "v" -> "amount in cents")
     write(source, 10)
     refresh(views)
     sql(s"ALTER TABLE $source ALTER COLUMN v DROP NOT NULL")
     write(source, 11)
-    refused(views)
+    refused(views.filter(_.strict))
+    refresh(views.filterNot(_.strict), Set("full_refresh_executed"))
 
     val (legacySource, legacy) = model("ccd_legacy_nullable", documented = true, value = "v INT NOT NULL")
     recordWithComments(legacy)

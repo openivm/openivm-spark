@@ -75,6 +75,30 @@ REFRESH MATERIALIZED VIEW sales_summary FULL;
 | `INCREMENTAL` | Require an incrementalizable definition on CREATE or ALTER; allow a safe runtime fallback if incremental maintenance is unavailable for a refresh. |
 | `INCREMENTAL STRICT` | Require an incrementalizable, [deterministic](#deterministic-definitions-under-incremental-strict) definition and fail a refresh rather than silently switching to full recomputation. |
 
+`INCREMENTAL STRICT` is stricter than Databricks' policy of that name, which
+runs a full refresh when the view needs re-initialization, such as after a
+schema change. A `REFRESH` of such a view never recomputes it: a refresh that
+only a rebuild can complete fails before it writes, with a typed reason, and
+names `REFRESH MATERIALIZED VIEW <name> FULL` when that rebuilds it in place.
+The view recomputes only at these points of its lifecycle: its `CREATE`,
+`REFRESH ... FULL`, a switch of its policy that rebuilds it, a same-SQL
+`CREATE OR REPLACE MATERIALIZED VIEW`, and a
+`CREATE MATERIALIZED VIEW IF NOT EXISTS` that restates it with the same text,
+layout, properties and policy. That statement runs the
+`REFRESH ... FULL` once, under the view's locks, when each refresh would refuse
+for one of these reasons, recorded as the rebuild's reason in its refresh
+evidence:
+
+| Reason | Cause |
+| --- | --- |
+| `projection_changed` | An earlier build recorded another projection for the view's rows (see below). |
+| `source_schema_changed` | A column the view reads changed type or nullability while every column it read is still there, as after type widening, a source rewritten with `overwriteSchema`, or a column dropped and added back with another type. |
+| `cdf_rebaseline` | In Delta CDF mode, a source lost change rows the view has not read, is no longer the table the view recorded, or was overwritten. The rebuild's refresh profile names each such source with its code in a `cdf_rebaseline` step, as a refresh that finds them does (see [Opt-in STRICT correctness repair](#opt-in-strict-correctness-repair)). |
+
+A view with a Delta subscription is never restated this way, and a statement
+with another definition keeps the view as it is. `AUTO` and `INCREMENTAL` run
+the same rebuild in the `REFRESH` itself, with the same reason.
+
 The initial load still materializes the view. `ALTER ... SET REFRESH POLICY`
 changes the policy on the existing registration; it is not a one-time override
 for the next refresh. `REFRESH MATERIALIZED VIEW <name> FULL` is one: it
@@ -180,9 +204,19 @@ dbt's `CREATE IF NOT EXISTS` and `REFRESH` recover it (#451). A switch to or
 from `FULL` keeps that layout too. `INCREMENTAL STRICT` refuses with the same
 error and names `REFRESH MATERIALIZED VIEW <name> FULL`, which rebuilds it in
 place and keeps its policy, as a same-SQL `CREATE OR REPLACE MATERIALIZED VIEW`
-does. `SHOW OPENIVM REFRESH
+does. A `CREATE MATERIALIZED VIEW IF NOT EXISTS` that restates such an
+`INCREMENTAL STRICT` view runs that refresh once under
+the view's locks, so the run's `REFRESH` is incremental again and the views
+that read it keep refreshing exactly. After a driver stopped such a rebuild
+before it published, the next one reads the view's table at the version the
+stopped rebuild journaled, which its `REFRESH` restores first, and rebuilds the
+view again. It refuses a view no refresh can rebuild
+in place with the same error, before anything changes, and names
+`DROP MATERIALIZED VIEW`, after which the next `CREATE IF NOT EXISTS` creates
+it with this build's projection. `SHOW OPENIVM REFRESH
 ELIGIBILITY` reports a view that every refresh refuses this way as
-`lifecycle_required` with reason `projection_changed`. Any other recompute
+`lifecycle_required` with reason `projection_changed`, also in a session that
+synchronizes its state asynchronously. Any other recompute
 replays the CREATE projection the view recorded, so rows an earlier build
 derived with other DECIMAL arithmetic at Spark's column types (#353, #375,
 #350, #364, #388, #398, #427) recompute again in each new session until
@@ -202,7 +236,8 @@ OpenIVM's compiler types those functions `BIGINT`: a cast of one to `BIGINT` as
 (#480). A view an earlier build created that stores such a column at another type
 follows a projection this build no longer records: `AUTO` and `INCREMENTAL`
 rebuild it once with reason `projection_changed`, and `INCREMENTAL STRICT`
-refuses and names `REFRESH MATERIALIZED VIEW <name> FULL`.
+refuses and names `REFRESH MATERIALIZED VIEW <name> FULL`, which the
+`CREATE IF NOT EXISTS` that restates the view then runs once.
 
 Delta can skip unreadable files when the session enables
 `spark.sql.files.ignoreCorruptFiles` or `spark.sql.files.ignoreMissingFiles`,
@@ -1288,10 +1323,14 @@ Type widening (`delta.enableTypeWidening`) changes a column's type in place, by
 evolves the schema, whether or not the input maps its columns. Delta's change
 feed reader refuses a range across it, so refresh reads that range the same
 way, each part with its own schema, also across the commit that enables type
-widening: a view that does not read the widened column stays incremental. A
-view that reads it fails with `INCOMPATIBLE_VIEW_SCHEMA_CHANGE` under every
-policy before it writes, keeps its rows, and names
-`REFRESH MATERIALIZED VIEW <name> FULL`. That rebuilds it in place from its
+widening: a view that does not read the widened column stays incremental.
+`AUTO` and `INCREMENTAL` rebuild a view that reads it on its next refresh, as
+`REFRESH ... FULL` does below, with reason `source_schema_changed`. Under
+`INCREMENTAL STRICT` such a view fails with `INCOMPATIBLE_VIEW_SCHEMA_CHANGE`
+before it writes, keeps its rows, and names
+`REFRESH MATERIALIZED VIEW <name> FULL`, which a `CREATE IF NOT EXISTS` that
+restates the view then runs once (see [Per-view refresh policy](#per-view-refresh-policy)).
+That rebuilds it in place from its
 sources' current columns with the types its definition gives now, keeps its
 policy and the views that read it, and records the new types; later refreshes
 are incremental again. Each column takes the type a `CREATE` of the definition
@@ -1300,8 +1339,8 @@ sum and count columns included: the rebuild records the projection that
 `CREATE` would, and stores and publishes what it does. One that can't refuses
 with `MATERIALIZED_VIEW_COLUMN_TYPE_CHANGE_REFUSED` before it writes and names
 `DROP` and `CREATE` (#491). A view that reads it applies the change of its rows on
-its next refresh, or refuses the same way if it reads a column whose type
-changed. The rebuild journals the version of the view's table
+its next refresh, or is rebuilt or refuses the same way if it reads a column
+whose type changed. The rebuild journals the version of the view's table
 before it writes and pins a backing table's public view to that version until it
 publishes the new types, as a policy change does, so a failure or a crash before
 it publishes leaves the view's rows and types as they were once recovered.
@@ -1428,9 +1467,7 @@ version in the pending range, such as a column-mapped column dropped and added
 again with the same name and type, two columns that swap names, or a column
 renamed away and back; the change feed cannot be applied across such versions.
 Columns the view does not read never take part in this check, and a changed type
-still fails with `INCOMPATIBLE_VIEW_SCHEMA_CHANGE`, which
-`REFRESH MATERIALIZED VIEW <name> FULL` repairs in place (see type widening
-above). Delta's change feed reader can
+is handled as for type widening above. Delta's change feed reader can
 still refuse a range in which a column the view does not read was renamed or
 dropped after other pending changes; that refresh fails with Delta's
 `DELTA_CHANGE_DATA_FEED_INCOMPATIBLE_*` error.
@@ -1453,7 +1490,10 @@ view, the replacement takes the paths below, as do `INSERT OVERWRITE` and
 off.
 `INCREMENTAL STRICT` normally rejects that recomputation without writing.
 `REFRESH MATERIALIZED VIEW <name> FULL` recomputes it in place and keeps its
-policy and the views that read it, and the refusal names it. Or recreate
+policy and the views that read it, and the refusal names it. A
+`CREATE IF NOT EXISTS` that restates the view runs it
+once, with reason `cdf_rebaseline` and each source's code below in a
+`cdf_rebaseline` step of its refresh profile. Or recreate
 the view (a `CREATE OR REPLACE` with the same definition rebuilds it), switch it to
 `REFRESH POLICY INCREMENTAL`, or set
 `spark.openivm.refresh.strictRepair.enabled=true` (session or Spark
