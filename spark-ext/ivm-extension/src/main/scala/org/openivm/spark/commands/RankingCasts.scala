@@ -4,7 +4,6 @@ import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
   Attribute,
-  Cast,
   DenseRank,
   ExprId,
   Expression,
@@ -26,22 +25,30 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   UnresolvedWith,
   WithWindowDefinition
 }
-import org.apache.spark.sql.types.{IntegerType, LongType, StructType}
+import org.apache.spark.sql.types.{DataType, NumericType, StructType}
 import org.openivm.spark.common.SparkRefreshRewriter
 
 import java.util.Locale
 import scala.collection.mutable
 import scala.util.Try
 
-/** Spark types ROW_NUMBER, RANK, DENSE_RANK and NTILE as INT, so a definition that casts one to BIGINT, as
-  * `CAST(ROW_NUMBER() OVER (ORDER BY ...) AS BIGINT)` does, outputs BIGINT. OpenIVM's compiler types those functions
-  * BIGINT and drops the cast, so the load it compiles numbers the rows in Spark's INT. The Spark load casts each such
-  * column again, and the view's table stores the definition's type.
+/** Spark types ROW_NUMBER, RANK, DENSE_RANK and NTILE as INT, and a definition outputs each expression over them at the
+  * type Spark gives it: `CAST(ROW_NUMBER() OVER (ORDER BY ...) AS BIGINT)` is BIGINT, and `seq - ROW_NUMBER() OVER
+  * (...)` over an INT `seq` is INT. OpenIVM's compiler types those functions BIGINT, so the load it compiles drops such
+  * a cast (#468) and computes such an expression in BIGINT (#480). The Spark load casts each numeric column a ranking
+  * function feeds to the definition's type, and the view's table stores the definition's types.
   */
 private[commands] object RankingCasts {
 
-  /** Each output column of an analyzed definition that casts a ranking function to BIGINT, by lowercase name. */
-  def definitionColumns(plan: LogicalPlan): Set[String] =
+  private def ranking(e: Expression): Boolean = e match {
+    case WindowExpression(_: RowNumber | _: Rank | _: DenseRank | _: NTile, _) => true
+    case _                                                                     => false
+  }
+
+  /** Each numeric output column of an analyzed definition that a ranking function feeds, other than one that outputs
+    * the function itself, by lowercase name, with the type the definition gives it.
+    */
+  def definitionColumns(plan: LogicalPlan): Map[String, DataType] =
     Try {
       val inlined = InlineCTE(alwaysInline = true)(plan)
       val values  = mutable.HashMap.empty[ExprId, Expression]
@@ -53,27 +60,26 @@ private[commands] object RankingCasts {
         case a: Attribute => if (depth > 64) None else values.get(a.exprId).flatMap(value(_, depth + 1))
         case other        => Some(other)
       }
-      def ranks(e: Expression): Boolean = value(e, 0).exists {
-        case WindowExpression(_: RowNumber | _: Rank | _: DenseRank | _: NTile, _) => true
-        case _                                                                     => false
-      }
+      val fedBy = mutable.HashMap.empty[ExprId, Boolean]
+      def fed(e: Expression, depth: Int): Boolean =
+        depth <= 64 && e.exists {
+          case a: Attribute => fedBy.getOrElseUpdate(a.exprId, values.get(a.exprId).exists(fed(_, depth + 1)))
+          case other        => ranking(other)
+        }
       inlined.output
         .collect {
-          case a if a.dataType == LongType && value(a, 0).exists {
-                case c: Cast => c.dataType == LongType && c.child.dataType == IntegerType && ranks(c.child)
-                case _       => false
-              } =>
-            a.name.toLowerCase(Locale.ROOT)
+          case a if a.dataType.isInstanceOf[NumericType] && !value(a, 0).exists(ranking) && fed(a, 0) =>
+            a.name.toLowerCase(Locale.ROOT) -> a.dataType
         }
-        .toSet[String]
-    }.getOrElse(Set.empty[String])
+        .toMap[String, DataType]
+    }.getOrElse(Map.empty[String, DataType])
 
-  /** The columns of `columns` that a view's table already stores as BIGINT. A table an earlier build created stores
-    * them as INT, and its load keeps that type.
+  /** The columns of `columns` that a view's table already stores at the definition's type. A table an earlier build
+    * created stores the type that build's load gave such a column, and its load keeps that type.
     */
-  def storedAsBigint(columns: Set[String], stored: StructType): Set[String] = {
+  def storedAsDefined(columns: Map[String, DataType], stored: StructType): Map[String, DataType] = {
     val types = stored.fields.map(f => f.name.toLowerCase(Locale.ROOT) -> f.dataType).toMap
-    columns.filter(types.get(_).contains(LongType))
+    columns.filter { case (name, dataType) => types.get(name).contains(dataType) }
   }
 
   @scala.annotation.tailrec
@@ -89,10 +95,10 @@ private[commands] object RankingCasts {
     case _                       => None
   }
 
-  /** `sql`, a view's load, with each of `columns` it outputs cast to BIGINT. A load that does not parse, or that
-    * outputs none of them, is returned unchanged.
+  /** `sql`, a view's load, with each of `columns` it outputs cast to the type `columns` gives it. A load that does not
+    * parse, or that outputs none of them, is returned unchanged.
     */
-  def rewriteInitialLoad(parser: ParserInterface, sql: String, columns: Set[String]): String =
+  def rewriteInitialLoad(parser: ParserInterface, sql: String, columns: Map[String, DataType]): String =
     if (columns.isEmpty) sql
     else
       Try(parser.parsePlan(sql)).toOption.flatMap(outputs).fold(sql) { items =>
@@ -104,11 +110,15 @@ private[commands] object RankingCasts {
             if sql.startsWith(text, begin)
           } yield (begin, begin + text.length, text)
         val edits = items.flatMap {
-          case Alias(child, name) if columns.contains(name.toLowerCase(Locale.ROOT)) =>
-            span(child).map { case (start, end, text) => (start, end, s"CAST(($text) AS BIGINT)") }
-          case a: UnresolvedAttribute if columns.contains(a.nameParts.last.toLowerCase(Locale.ROOT)) =>
-            span(a).map { case (start, end, text) =>
-              (start, end, s"CAST(($text) AS BIGINT) AS `${a.nameParts.last.replace("`", "``")}`")
+          case Alias(child, name) =>
+            columns.get(name.toLowerCase(Locale.ROOT)).flatMap { dataType =>
+              span(child).map { case (start, end, text) => (start, end, s"CAST(($text) AS ${dataType.sql})") }
+            }
+          case a: UnresolvedAttribute =>
+            columns.get(a.nameParts.last.toLowerCase(Locale.ROOT)).flatMap { dataType =>
+              span(a).map { case (start, end, text) =>
+                (start, end, s"CAST(($text) AS ${dataType.sql}) AS `${a.nameParts.last.replace("`", "``")}`")
+              }
             }
           case _ => None
         }
