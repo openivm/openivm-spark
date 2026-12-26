@@ -549,13 +549,15 @@ private[commands] object DeltaInputRefresh {
     */
   private[commands] def restate(spark: SparkSession, meta: MvMetadata): Unit =
     targetHead(spark, meta).foreach { head =>
-      restated.synchronized {
-        Option(restated.get(spark)).getOrElse {
-          val views = new java.util.concurrent.ConcurrentHashMap[String, (Long, Long)]()
-          restated.put(spark, views)
-          views
+      restated
+        .synchronized {
+          Option(restated.get(spark)).getOrElse {
+            val views = new java.util.concurrent.ConcurrentHashMap[String, (Long, Long)]()
+            restated.put(spark, views)
+            views
+          }
         }
-      }.put(meta.location, meta.lastVersion -> head)
+        .put(meta.location, meta.lastVersion -> head)
     }
 
   /** Whether a refresh of `name` that refuses the re-baseline resumes the view's inputs instead: a CREATE IF NOT EXISTS
@@ -569,7 +571,9 @@ private[commands] object DeltaInputRefresh {
       .flatMap(views => MvCatalog.lookup(spark, name).flatMap(meta => Option(views.remove(meta.location))))
       .map { case (recorded, head) =>
         () =>
-          MvCatalog.lookup(spark, name).exists(meta => meta.lastVersion == recorded && targetHead(spark, meta).contains(head))
+          MvCatalog
+            .lookup(spark, name)
+            .exists(meta => meta.lastVersion == recorded && targetHead(spark, meta).contains(head))
       }
 
   /** The intent of the refresh of `meta` that wrote its table after the recorded version, from that write's commit

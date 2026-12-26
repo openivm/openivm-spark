@@ -368,7 +368,11 @@ private[spark] object MaterializedViewReplacement extends Logging {
         case Some(_) =>
           Some(
             Right(
-              RefreshMaterializedViewCommand(cmd.name, reconciled = Some(DeltaInputRefresh.Resumed), resumeInputs = true)
+              RefreshMaterializedViewCommand(
+                cmd.name,
+                reconciled = Some(DeltaInputRefresh.Resumed),
+                resumeInputs = true
+              )
             )
           )
         case None =>
