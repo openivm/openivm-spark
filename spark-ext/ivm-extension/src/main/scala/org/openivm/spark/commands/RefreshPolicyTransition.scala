@@ -5,6 +5,7 @@ import java.util.UUID
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.expressions.Cast
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.types.StructType
@@ -103,13 +104,31 @@ private[commands] object RefreshPolicyTransition {
 
   def signedRows(oldRows: DataFrame, newRows: DataFrame): DataFrame = {
     require(
-      org.apache.spark.sql.types.DataType.equalsIgnoreNullability(oldRows.schema, newRows.schema),
+      oldRows.schema.length == newRows.schema.length &&
+        oldRows.schema.fields.zip(newRows.schema.fields).forall { case (older, newer) => older.name == newer.name },
       "Public materialized-view schema changed across a policy transition"
+    )
+    // A rebuild that adopts its sources' new types changes a column's type, never its name or position. The earlier rows
+    // take the new types: a view that reads such a column refuses before it reads them, and one that reads only the
+    // others reads the change of its rows (#476, #492).
+    val aligned = oldRows.select(
+      oldRows.schema.fields
+        .zip(newRows.schema.fields)
+        .map { case (older, newer) =>
+          val column = s"`${older.name.replace("`", "``")}`"
+          val value =
+            if (org.apache.spark.sql.types.DataType.equalsIgnoreNullability(older.dataType, newer.dataType))
+              oldRows.col(column)
+            else if (Cast.canUpCast(older.dataType, newer.dataType)) oldRows.col(column).cast(newer.dataType)
+            else org.apache.spark.sql.functions.expr(s"try_cast($column AS ${newer.dataType.sql})")
+          value.as(newer.name)
+        }
+        .toSeq: _*
     )
     requireSignedColumns(newRows.schema)
     val exact   = supportsExactDiffCascade(newRows.schema)
-    val removed = if (exact) FloatingPointBits.exceptAll(oldRows, newRows) else oldRows
-    val added   = if (exact) FloatingPointBits.exceptAll(newRows, oldRows) else newRows
+    val removed = if (exact) FloatingPointBits.exceptAll(aligned, newRows) else aligned
+    val added   = if (exact) FloatingPointBits.exceptAll(newRows, aligned) else newRows
     import org.apache.spark.sql.functions.lit
     removed.withColumn("openivm_multiplicity", lit(-1)).unionByName(added.withColumn("openivm_multiplicity", lit(1)))
   }
@@ -278,6 +297,24 @@ private[commands] object RefreshPolicyTransition {
     * retypes the backing table publishes the view with other types only after the write (#476).
     */
   val ViewPinSchemaKey = "_ivm_policy_view_pin_schema"
+
+  /** Marks a restore journal of a rebuild that adopts its sources' new types. Until the view publishes it or the next
+    * refresh restores its table, a view that reads it refuses, naming that rebuild (#494).
+    */
+  val RetypeJournalKey = "_ivm_policy_retype_journal"
+
+  /** The refusal of a refresh of `reader`, which reads `upstream` while a rebuild of `upstream` that adopted its sources'
+    * new types has stopped before it published, so its table can hold rows its view doesn't (#494).
+    */
+  def interruptedRetype(reader: String, upstream: String): AnalysisException =
+    new AnalysisException(
+      "_LEGACY_ERROR_TEMP_2273",
+      Map(
+        "message" -> (s"MATERIALIZED_VIEW_UPSTREAM_REBUILD_INTERRUPTED: $reader reads $upstream, whose rebuild with " +
+          "its sources' current column types stopped before it published. Run REFRESH MATERIALIZED VIEW " +
+          s"$upstream FULL, then refresh $reader. Neither view changed.")
+      )
+    )
 
   /** Whether a RESTORE of the view's own table at `location` to `version` returns every file that version holds: log
     * cleanup removes the version and VACUUM the files it re-adds (#337).

@@ -248,4 +248,26 @@ class TypeWideningCdfSpec extends IvmParitySpecBase("type-widening") with CdfMod
     refresh(view) shouldBe "incremental_executed"
     assertMvCorrect(view, query)
   }
+
+  it("keeps a view that reads only unchanged columns of a projection REFRESH ... FULL retyped following it (#492)") {
+    source("twd_pr")
+    val rows = "SELECT id, g, a FROM twd_pr"
+    val keys = "SELECT id, g FROM twd_pr_rows"
+    create("twd_pr_rows", "INCREMENTAL STRICT", rows)
+    create("twd_pr_keys", "INCREMENTAL STRICT", keys)
+    meta("twd_pr_rows").usesBackingDataTable shouldBe false
+    widen("twd_pr")
+    intercept[AnalysisException](refreshMv("twd_pr_rows")).getMessage should include("INCOMPATIBLE_VIEW_SCHEMA_CHANGE")
+    sql("REFRESH MATERIALIZED VIEW twd_pr_rows FULL").collect()
+    stored("twd_pr_rows", "a") shouldBe IntegerType
+    refresh("twd_pr_keys") shouldBe "incremental_executed"
+    assertMvCorrect("twd_pr_keys", keys)
+    sql("INSERT INTO twd_pr VALUES (6, 'c', 60000)")
+    Seq("twd_pr_rows" -> rows, "twd_pr_keys" -> keys).foreach { case (view, query) =>
+      withClue(s"$view: ") {
+        refresh(view) shouldBe "incremental_executed"
+        assertMvCorrect(view, query)
+      }
+    }
+  }
 }
