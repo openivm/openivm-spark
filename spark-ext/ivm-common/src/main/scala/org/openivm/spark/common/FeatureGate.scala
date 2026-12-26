@@ -216,6 +216,30 @@ object FeatureGate {
   val DeltaOptimizeWriteKey: String         = "spark.openivm.delta.optimizeWrite"
   val DeltaAutoCompactKey: String           = "spark.openivm.delta.autoCompact"
 
+  /** Turns Fabric's extended statistics off on each new view's table, where Delta accepts the properties (see
+    * [[extendedStatsStampable]]): Fabric collects them with extra jobs on every write and, while
+    * [[StatsInjectProperty]] is true, gives them to the optimizer, where the deletion vectors most refreshes write
+    * leave them stale, so Spark can broadcast a large view. A table's properties override Fabric's session settings,
+    * so the view's own properties decide. On by default; false leaves both properties to Fabric. Read per statement.
+    */
+  val DeltaExtendedStatsKey: String = "spark.openivm.delta.disableExtendedStats"
+
+  /** Also turns them off, once, on each view created before [[DeltaExtendedStatsKey]], after its next REFRESH or
+    * CREATE IF NOT EXISTS. Off by default: a release that does not count the properties as read-neutral refuses that
+    * commit on a refresh of a STRICT view, so turn it on once no deployment rolls back to such a release. Read per
+    * statement.
+    */
+  val DeltaExtendedStatsExistingKey: String = "spark.openivm.delta.disableExtendedStats.existingViews"
+
+  /** Fabric's table property that gives the optimizer the extended statistics collected as the table is written. */
+  val StatsInjectProperty: String = "delta.stats.extended.inject"
+
+  /** Fabric's table property that collects extended statistics as the table is written. */
+  val StatsCollectProperty: String = "delta.stats.extended.collect"
+
+  /** The properties [[DeltaExtendedStatsKey]] sets to false. */
+  val ExtendedStatsProperties: Seq[String] = Seq(StatsCollectProperty, StatsInjectProperty)
+
   /** Fuse `view_delta_ctas` + `insert_into` for SIMPLE_PROJECTION MVs.
     *
     * The per-refresh scratch Delta table that openivm emits as stmt[0] is
@@ -814,6 +838,40 @@ object FeatureGate {
 
   def autoCompactEnabled(spark: SparkSession): Boolean =
     boolConf(spark.sparkContext.getConf, DeltaAutoCompactKey, default = true)
+
+  def extendedStatsDisabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(DeltaExtendedStatsKey)
+      .orElse(spark.sparkContext.getConf.getOption(DeltaExtendedStatsKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
+
+  def extendedStatsDisabledOnExistingViews(spark: SparkSession): Boolean =
+    extendedStatsDisabled(spark) && spark.conf
+      .getOption(DeltaExtendedStatsExistingKey)
+      .orElse(spark.sparkContext.getConf.getOption(DeltaExtendedStatsExistingKey))
+      .exists(_.trim.equalsIgnoreCase("true"))
+
+  /** Whether this Delta build accepts [[ExtendedStatsProperties]] on a table. Fabric's does; open-source Delta rejects
+    * an unknown `delta.` property unless `spark.databricks.delta.allowArbitraryProperties.enabled` is true.
+    */
+  def extendedStatsStampable(spark: SparkSession): Boolean = {
+    val previous = SparkSession.getActiveSession
+    try {
+      // Delta reads the arbitrary-property switch from the active session.
+      SparkSession.setActiveSession(spark)
+      org.apache.spark.sql.delta.DeltaConfigs.validateConfigurations(ExtendedStatsProperties.map(_ -> "false").toMap)
+      true
+    } catch {
+      case scala.util.control.NonFatal(_) | _: LinkageError => false
+    } finally previous.fold(SparkSession.clearActiveSession())(SparkSession.setActiveSession)
+  }
+
+  /** The properties a new view's table gets while [[DeltaExtendedStatsKey]] is on: each of [[ExtendedStatsProperties]]
+    * false, where Delta accepts them. A property the view names itself wins.
+    */
+  def mvStatsTblProperties(spark: SparkSession): Map[String, String] =
+    if (extendedStatsDisabled(spark) && extendedStatsStampable(spark)) ExtendedStatsProperties.map(_ -> "false").toMap
+    else Map.empty
 
   def fuseScratchEnabled(spark: SparkSession): Boolean =
     boolConf(spark.sparkContext.getConf, FuseScratchEnabledKey, default = false)

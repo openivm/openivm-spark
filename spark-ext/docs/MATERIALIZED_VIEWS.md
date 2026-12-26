@@ -1326,7 +1326,8 @@ the retention settings (`delta.logRetentionDuration`,
 checkpoint and statistics settings (`delta.checkpointInterval`,
 `delta.checkpoint.writeStatsAsJson`, `delta.checkpoint.writeStatsAsStruct`,
 `delta.dataSkippingNumIndexedCols`, `delta.dataSkippingStatsColumns`,
-`delta.dataSkippingStringPrefixLength`), `delta.autoOptimize`,
+`delta.dataSkippingStringPrefixLength`, Fabric's `delta.stats.extended.collect`
+and `delta.stats.extended.inject`), `delta.autoOptimize`,
 `delta.autoOptimize.autoCompact`, `delta.autoOptimize.optimizeWrite`, and the
 file-size and layout settings `delta.targetFileSize`,
 `delta.tuneFileSizesForRewrites`, Fabric's `delta.targetFileSize.adaptive` and

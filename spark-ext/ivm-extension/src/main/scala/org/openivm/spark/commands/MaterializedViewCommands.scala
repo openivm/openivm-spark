@@ -4963,7 +4963,7 @@ case class CreateMaterializedViewCommand(
                   .fold(named)(definition => named.copy(originalQueryText = definition))
                 // Held from before the first reverse-index write until publication or rollback cleans up.
                 MvCatalog.withLifecycle(isolated, create.name) {
-                  create.runCreate(
+                  val outcome = create.runCreate(
                     isolated,
                     profile,
                     sqlLog,
@@ -4983,6 +4983,11 @@ case class CreateMaterializedViewCommand(
                       publication.metadataPublicationAttempted = attempted
                     }
                   )
+                  // A view created before gets its extended statistics turned off once, when this CREATE restates it.
+                  MvCatalog
+                    .lookupForRelation(isolated, create.name)
+                    .foreach(view => ViewExtendedStats.stamp(isolated, view))
+                  outcome
                 }
               }
             } finally OpenIvmMetrics.CreateInflight.decrementAndGet()
@@ -6404,8 +6409,12 @@ case class CreateMaterializedViewCommand(
           MvCatalog.mvIdentity(meta),
           meta.properties(StreamingDependencyWitness.SourcesKey)
         )
+    val namedProps = userProps.keySet.map(_.toLowerCase(java.util.Locale.ROOT))
     val requiredDataTableProps = wrapperGeneration ++ proofRequired ++
       FeatureGate.mvDataTblProperties(spark, effectiveClusterCols.getOrElse(Nil)) ++
+      FeatureGate.mvStatsTblProperties(spark).filterNot { case (key, _) =>
+        namedProps.contains(key.toLowerCase(java.util.Locale.ROOT))
+      } ++
       (if (sourceRules.nonEmpty) Map("delta.enableChangeDataFeed" -> "true") else Map.empty[String, String]) ++
       (if (
          effectiveRefreshType == RefreshTypeCode.AggregateGroup &&
@@ -7774,6 +7783,10 @@ case class RefreshMaterializedViewCommand(
                     recordedFingerprint.foreach { case (stored, from, to, properties) =>
                       MvCatalog.replaceSchemaFingerprint(cloned, stored, from, to, properties)
                     }
+                    // A view created before gets its extended statistics turned off once, after a refresh completed.
+                    MvCatalog
+                      .lookupForRelation(cloned, name)
+                      .foreach(view => ViewExtendedStats.stamp(cloned, view))
                     refreshed
                   }
                 }
