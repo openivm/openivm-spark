@@ -555,9 +555,9 @@ object FeatureGate {
   /** Largest probe, in bytes of its current Delta snapshot, that a CLOCK_WINDOW_RECOMPUTE view reads at each refresh.
     * A probe is an input no clock window bounds whose rows reach the result only by matching keys: equi-joined to a
     * side whose every read is bounded, or filtered to constant keys. Its scan reads the columns the view uses. CREATE
-    * refuses a larger one; a refresh always runs and records one that has since outgrown it. Accepts byte strings such
-    * as `8g`. Default 8 GiB. A view's TBLPROPERTIES ('openivm.clockWindow.maxProbeBytes' = ...) set its own limit. A
-    * larger lookup limit admits a probe too.
+    * refuses a larger one; a refresh stops with CLOCK_WINDOW_PROBE_TOO_LARGE before it scans one that has since
+    * outgrown it, and the view keeps its rows. Accepts byte strings such as `8g`. Default 8 GiB. A view's TBLPROPERTIES
+    * ('openivm.clockWindow.maxProbeBytes' = ...) set its own limit. A larger lookup limit admits a probe too.
     */
   val ClockWindowMaxProbeBytesKey: String = "spark.openivm.clockWindow.maxProbeBytes"
 
