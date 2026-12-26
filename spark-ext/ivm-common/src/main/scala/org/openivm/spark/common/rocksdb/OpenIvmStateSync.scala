@@ -1506,32 +1506,47 @@ object OpenIvmStateSync {
   /** Publishes, once, the refresh evidence that the commands of `appId`, or of every application, left to a later
     * publication that never came, with the query log's pending rows. The root's last publication, or else this
     * driver's restore of its archive, estimates how long that takes. A root whose estimate exceeds what the drain has
-    * left, or that has none, keeps it unpublished, as a failure does.
+    * left, or that has none, keeps it unpublished, as a failure does. So does one whose query log does not write its
+    * pending rows within what the drain has left beyond the estimate.
     */
   private def publishEvidenceTails(appId: Option[String], deadline: Long): Unit =
     evidenceTails.asScala.toVector.foreach { case (root, tail) =>
       if (appId.forall(_ == tail.appId) && evidenceTails.remove(root, tail))
         try
           if (OpenIvmStateBarrier.unpublishedEvidence(tail.spark)) {
-            val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
             val estimate = Option(lastPublicationNanos.get(root))
               .map(nanos => "last publication" -> nanos)
               .orElse(Option(lastRestoreNanos.get(root)).map(nanos => "restore" -> nanos))
               .map { case (basis, nanos) => basis -> TimeUnit.NANOSECONDS.toMillis(nanos) }
-            if (remainingMs <= 0L || estimate.forall(_._2 > remainingMs))
-              log.warn(
-                s"openivm state-sync: the refresh evidence of the last commands on $root stays unpublished: " +
-                  estimate.fold("no publication or restore of it estimates a publication's duration") {
-                    case (basis, ms) => s"its $basis took $ms ms"
-                  } + s", and $remainingMs ms of ${FeatureGate.StateSyncDrainTimeoutKey} remain"
-              )
-            else {
-              RefreshSqlLogAsyncFlusher.awaitQuiescence(math.min(remainingMs, QueryLogQuiesceMs))
-              // No durable change waits, so a covered acknowledgment would otherwise answer without publishing.
-              stateSyncUri(tail.spark).foreach { uri =>
-                backupStateFor(effectiveStateSyncKey(tail.spark, uri)).invalidatePublishedCoverage()
+            // The time the drain has left beyond the estimate, or why it leaves none.
+            def slack(): Either[String, Long] = {
+              val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
+              estimate match {
+                case Some((_, ms)) if ms < remainingMs => Right(remainingMs - ms)
+                case _ =>
+                  Left(
+                    estimate.fold("no publication or restore of it estimates a publication's duration") {
+                      case (basis, ms) => s"its $basis took $ms ms"
+                    } + s", and $remainingMs ms of ${FeatureGate.StateSyncDrainTimeoutKey} remain"
+                  )
               }
-              backupNow(tail.spark)
+            }
+            val ready = slack().flatMap { slackMs =>
+              val waitMs = math.min(slackMs, QueryLogQuiesceMs)
+              if (RefreshSqlLogAsyncFlusher.awaitQuiescence(waitMs)) slack()
+              else Left(s"the query log did not write its pending rows within $waitMs ms")
+            }
+            ready match {
+              case Left(reason) =>
+                log.warn(
+                  s"openivm state-sync: the refresh evidence of the last commands on $root stays unpublished: $reason"
+                )
+              case Right(_) =>
+                // No durable change waits, so a covered acknowledgment would otherwise answer without publishing.
+                stateSyncUri(tail.spark).foreach { uri =>
+                  backupStateFor(effectiveStateSyncKey(tail.spark, uri)).invalidatePublishedCoverage()
+                }
+                backupNow(tail.spark)
             }
           }
         catch {
