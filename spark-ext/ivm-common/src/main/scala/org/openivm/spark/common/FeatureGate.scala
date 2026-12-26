@@ -280,6 +280,14 @@ object FeatureGate {
   val QueryLogRetentionKey: String     = "spark.openivm.queryLog.retention"
   val QueryLogRetentionDefault: String = "7d"
 
+  /** How long the refresh profile keeps a row, including the `refresh_evidence` rows that [[QueryLogEnabledKey]] also
+    * records. It lives in the synchronized state root, so every publication and restore carries it: rows older than
+    * this go at most hourly, on a later write, except each view's newest refresh evidence. Zero or negative keeps every
+    * row.
+    */
+  val ProfileRetentionKey: String     = "spark.openivm.profile.retention"
+  val ProfileRetentionDefault: String = "7d"
+
   /** Register and update Spark-native OpenIVM Dropwizard metrics.
     * Default ON so benchmark containers only need to add the SparkPlugin and
     * Prometheus sink wiring; flip OFF to remove hot-path metric updates.
@@ -825,6 +833,11 @@ object FeatureGate {
 
   def queryLogRetentionMs(spark: SparkSession): Long = {
     val value = spark.conf.getOption(QueryLogRetentionKey).map(_.trim).getOrElse(QueryLogRetentionDefault)
+    if (value.startsWith("-")) 0L else JavaUtils.timeStringAsMs(value)
+  }
+
+  def profileRetentionMs(spark: SparkSession): Long = {
+    val value = spark.conf.getOption(ProfileRetentionKey).map(_.trim).getOrElse(ProfileRetentionDefault)
     if (value.startsWith("-")) 0L else JavaUtils.timeStringAsMs(value)
   }
 

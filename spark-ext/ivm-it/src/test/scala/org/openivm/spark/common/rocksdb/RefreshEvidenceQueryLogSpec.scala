@@ -12,7 +12,8 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** With the query log enabled and the refresh profile off, as production runs, each CREATE and REFRESH still records
   * the `refresh_evidence` row profiling records, and no other profile row. `SHOW OPENIVM REFRESH PROFILE` lists it as
-  * soon as the statement returns, and state sync restores it in a later application.
+  * soon as the statement returns, and state sync restores it in a later application. The profile keeps each view's
+  * latest evidence past its retention.
   */
 class RefreshEvidenceQueryLogSpec extends IvmParitySpecBase("refresh-evidence-query-log") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
@@ -42,6 +43,11 @@ class RefreshEvidenceQueryLogSpec extends IvmParitySpecBase("refresh-evidence-qu
 
   private def verified(view: String, refreshId: String): String =
     sql(s"VERIFY MATERIALIZED VIEW $view AT REFRESH '$refreshId'").head().getAs[String]("status")
+
+  private def verifiedReason(view: String, refreshId: String): (String, String) = {
+    val row = sql(s"VERIFY MATERIALIZED VIEW $view AT REFRESH '$refreshId'").head()
+    row.getAs[String]("status") -> row.getAs[String]("reason")
+  }
 
   private def usage(table: String): Unit = {
     sql(s"CREATE TABLE $table (event_ts TIMESTAMP, unit_class STRING, units INT) USING DELTA")
@@ -152,5 +158,29 @@ class RefreshEvidenceQueryLogSpec extends IvmParitySpecBase("refresh-evidence-qu
       withProfile should have size 3
       withQueryLog shouldBe withProfile
     } finally restartSpark(extraSparkConf)
+  }
+
+  it("keeps a view's latest evidence past the retention, types an expired refresh, and forgets a dropped view's") {
+    aggregateOperations("rqe_ret")(_ => ())
+    val mv                     = "rqe_ret_mv"
+    val Seq(create, inc, noOp) = evidence(mv)
+    val view                   = noOp.get("view").asText()
+    Thread.sleep(1500L)
+    try {
+      spark.conf.set(FeatureGate.ProfileRetentionKey, "1s")
+      RefreshProfileCatalog.resetExpiryForTesting()
+      // Any later profile write drops what the retention no longer keeps.
+      aggregateOperations("rqe_ret_next")(_ => ())
+
+      evidence(mv) shouldBe Seq(noOp)
+      sql(s"VERIFY MATERIALIZED VIEW $mv").head().getAs[String]("status") shouldBe "PASS"
+      Seq(create, inc).foreach { dropped =>
+        verifiedReason(mv, dropped.get("refresh_id").asText()) shouldBe (("UNAVAILABLE", "REFRESH_EVIDENCE_EXPIRED"))
+      }
+      verified(mv, noOp.get("refresh_id").asText()) shouldBe "PASS"
+
+      sql(s"DROP MATERIALIZED VIEW $mv")
+      RefreshProfileCatalog.latestEvidence(spark, view) shouldBe None
+    } finally spark.conf.unset(FeatureGate.ProfileRetentionKey)
   }
 }
