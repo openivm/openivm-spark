@@ -11,6 +11,7 @@ import org.apache.spark.sql.delta.actions.{
   AddFile,
   CommitInfo,
   DeletionVectorDescriptor,
+  DomainMetadata,
   Metadata,
   Protocol,
   RemoveFile,
@@ -785,6 +786,24 @@ object DeltaSourceChanges {
       case _ => false
     }
   }
+
+  /** Whether a commit after metadata `previous` adds no row to the changes of its table and leaves their reader
+    * nothing to refuse: it adds and removes files only to rewrite them (`dataChange=false`), writes no change
+    * data, keeps the protocol, and keeps the schema up to comments and every property that governs how rows are
+    * read. A reader of the change data feed (`feed`) also needs the feed on. OPTIMIZE, REORG PURGE, VACUUM, a
+    * refresh's seal and a property or comment update are such commits; a RESTORE, a schema change or turning the
+    * feed off is not (#507).
+    */
+  private[spark] def addsNoChangeRows(previous: Metadata, actions: Seq[Action], feed: Boolean): Boolean =
+    (!feed || previous.configuration.exists { case (key, value) =>
+      key.equalsIgnoreCase(ChangeDataFeedProperty) && value.equalsIgnoreCase("true")
+    }) && actions.forall {
+      case _: CommitInfo | _: SetTransaction | _: DomainMetadata => true
+      case file: AddFile                                         => !file.dataChange
+      case file: RemoveFile                                      => !file.dataChange
+      case m: Metadata                                           => readContractChanges(previous, m).isEmpty
+      case _                                                     => false
+    }
 
   private def validateActions(
       log: DeltaLog,

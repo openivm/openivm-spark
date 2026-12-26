@@ -363,6 +363,7 @@ private[spark] object CdfCreateSnapshots {
   // metadata and protocol of `start` from the last version before the first
   // commit that changes them, or from `end` when none does, so the log need
   // not rebuild `start` (#437).
+  // `observe` sees each commit of the range once it is verified, with the metadata in effect before it.
   def verifyChanges(
       log: org.apache.spark.sql.delta.DeltaLog,
       id: String,
@@ -372,7 +373,9 @@ private[spark] object CdfCreateSnapshots {
       layout: Option[ProjectedLayout] = None,
       read: Option[Set[String]] = None,
       keepContract: Boolean = false,
-      startUnread: Boolean = false
+      startUnread: Boolean = false,
+      observe: (org.apache.spark.sql.delta.actions.Metadata, Seq[org.apache.spark.sql.delta.actions.Action]) => Unit =
+        (_, _) => ()
   ): Long = {
     import org.apache.spark.sql.delta.actions.{Action, Metadata, Protocol}
     def verify(condition: Boolean, reason: => String): Unit =
@@ -440,6 +443,7 @@ private[spark] object CdfCreateSnapshots {
           if (keepContract) s"Delta metadata or protocol change at version $v: ${contract.mkString("; ")}"
           else s"Unverified Delta metadata or protocol change at version $v"
         )
+        observe(previous, actions)
         actions.collectFirst { case m: Metadata => m }.foreach(m => previous = m)
         actions.collectFirst { case p: Protocol => p }.foreach(p => protocol = p)
         if (allowMaintenance && maintenance && equivalent == v - 1L) equivalent = v
