@@ -270,7 +270,9 @@ lookup can be shared. A shared grouped `SUM` or `AVG` with a floating-point
 accumulator must have at most one non-null contributor per selected group:
 merging partial sums in another order can change the result. This includes
 `AVG` of integers. The check does not apply to exact sums or to a fact
-aggregate whose entire output group is being repaired.
+aggregate whose entire output group is being repaired. Finding the owners a
+lookup change reaches checks only the aggregate values that its keys read, so a
+floating `SUM` beside the `MIN` a lookup joins on isn't checked.
 
 Only a clock-independent, constant calendar is fixed. A single-row parameter
 or calendar bound must also be stable: Spark checks nested aggregates even
@@ -279,6 +281,24 @@ Spark compares the referenced endpoints or generated dates at both source
 cuts. A projected global `ROW_NUMBER` above scoped groups
 can also shift later rows. Spark numbers that suffix using retained rows and
 the repaired groups, without reevaluating the earlier partitions.
+
+A window can also partition by values from both sides of a cross join, or by
+one value computed from both, such as a key that falls back to a default
+member: `COALESCE(m.member_key, d.member_key)` over
+`... CROSS JOIN (SELECT member_key FROM members WHERE code = -1) d`. An inner
+join whose only condition is a range, such as the readings within 28 days of
+each report date ([#406](https://github.com/openivm/openivm-spark/issues/406)),
+is a filter over the cross join of its sides. Spark replays each side's changed
+rows, in both images, against every row of the other side, and keeps only the
+pairs the filter admits. The other side can't contain a window, so a cross
+join of two ranked subqueries is refused. A `LEFT JOIN` whose condition has no
+equality between its sides, such as `STARTSWITH(s.path, d.location)`, is traced
+the same way: a changed row on either side reaches the rows its condition pairs
+it with, and the left rows that gain or lose their last match. Neither side of
+such a join can contain a window. A `UNION ALL` constant member, such as an
+unknown-member row, or an arm that labels its rows with a literal, such as
+`'TOTAL' AS label`, holds one constant key: a change under it reaches only that
+key, which selects all of the arm's rows or none.
 
 An unprovable scope fails before the target or its consumption cursors change.
 If a snapshot-pinned lookup precludes keyed repair, the rejection does not
@@ -631,6 +651,20 @@ before `struct(*)`. Otherwise split the view: one materialized view computes
 the partitioned window, such as the latest row per key, and a second computes
 the window over all rows from it.
 
+A refresh that repairs a view by its changed window partitions traces each
+change on an input to the partitions it reaches. CREATE and `EXPLAIN` build
+that same trace for a change to each input, over the load that refresh runs
+(the backing table's load for a view that has one), without reading rows, and
+refuse a view whose change the refresh couldn't trace, with
+`OPERATOR_NOT_INCREMENTALIZABLE`, the input and the refresh's reason. One
+example is a window partitioned by a value from each side of a cross join of
+two ranked subqueries. Such a view
+would otherwise be created, and its first refresh after that change would
+refuse it and leave the view stale. A check that depends on the rows, such as
+a tie between shared values, stays with the refresh. `ALTER MATERIALIZED VIEW
+... SET REFRESH POLICY INCREMENTAL STRICT` doesn't build the trace: such a
+view's refresh refuses the change without writing.
+
 The engine proves these keys:
 
 - the `GROUP BY` columns or `DISTINCT` output of a subquery, and fewer of
@@ -656,8 +690,8 @@ The engine proves these keys:
   and all of its columns when no row repeats;
 - a CTE's keys at each of its references, also in a definition too large to
   inline ([#371](https://github.com/openivm/openivm-spark/issues/371));
-- the same keys of an upstream materialized view's definition, including one
-  that `EXPLAIN` only registered;
+- the same keys of an upstream materialized view's definition, through any
+  chain of views, including one that `EXPLAIN` only registered;
 - a unique key that a view declares and the engine verifies (see below).
 
 It claims no key it can't prove. For example, `DATE_FORMAT(d, 'yyyyMMdd')` of
@@ -731,6 +765,13 @@ where it is valid. `MAP`, `VARIANT` and `INTERVAL` columns can't be ordered:
 select only the columns that the view needs before the window, then add the
 tiebreak.
 
+Rows can also tie because a view the query joins matches a row more than once.
+When the columns that would break the tie reach the output only through an
+expression, such as a dimension's surrogate key in `COALESCE(d.key, -1)`, and
+keys on the joined views would make the order total, the fix names each of
+those materialized views with the key to declare on the columns it's joined
+on, for example `'openivm.contract.uniqueKey'='["region","name"]'`.
+
 Each refusal reports one `CODE: message` line per reason, with the shortest
 fix spelled out:
 
@@ -746,7 +787,7 @@ MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE: `latest_orders` cannot use INCREMENTAL 
 | `NONDETERMINISTIC_LIMIT_ORDER` | A `LIMIT`, `OFFSET` or `tail` can cut within ties. |
 | `NONDETERMINISTIC_EXPRESSION` | A random function, or a clock that the engine can't bind. |
 | `NONDETERMINISTIC_SAMPLE` | `TABLESAMPLE` reads a different sample each time. |
-| `OPERATOR_NOT_INCREMENTALIZABLE` | The definition compiles only to a full recompute, for example a datetime function such as `to_timestamp_ntz` that reads its format from each row into a `TIMESTAMP_NTZ` ([#361](https://github.com/openivm/openivm-spark/issues/361)), or has a window over all rows that the refresh can't repair beside a partitioned window. The message names the operator and its rewrite. |
+| `OPERATOR_NOT_INCREMENTALIZABLE` | The definition compiles only to a full recompute, for example a datetime function such as `to_timestamp_ntz` that reads its format from each row into a `TIMESTAMP_NTZ` ([#361](https://github.com/openivm/openivm-spark/issues/361)), has a window over all rows that the refresh can't repair beside a partitioned window, or has a window whose changed partitions the refresh can't trace from a change to an input. The message names the operator and its rewrite. |
 | `INPUT_NOT_IN_DELTA` | A source isn't a Delta table, so its changes can't be read. `INCREMENTAL` also refuses it. |
 
 `spark.openivm.create.allowNonDeterministic` doesn't apply to
@@ -1559,6 +1600,20 @@ refresh, as it is for a Top-K view created incremental. In CDF mode the consumer
 recomputes once for the range that crosses the switch, which an
 `INCREMENTAL STRICT` consumer refuses as it refuses any upstream overwrite, and
 afterwards applies the public diff between the range's two snapshots.
+
+**Output names.** The compiled program owns the `openivm_` prefix and spells
+every output name as letters and digits joined by single underscores, so it
+would store `_rn` as `rn`, `v__next` as `v_next` and `Order-Id` as `Order_Id`.
+A view whose output names take another form stores those columns under
+generated `ivm_alias_` names in its backing table, and its public view gives
+them back the names the definition wrote. That covers aliases, columns read as
+written and the columns of a single `*`, which CREATE writes out as the columns
+it reads. Where no such mapping is proven, as for a name that two stars cover,
+EXPLAIN and CREATE refuse the view with `MATERIALIZED_VIEW_OUTPUT_NAME_UNSUPPORTED`
+before writing it, and name the column to alias. A view can't output
+`_change_type`, `_commit_version` or `_commit_timestamp`, the columns Delta
+adds to a read of a change data feed: EXPLAIN and CREATE refuse it with
+`MATERIALIZED_VIEW_RESERVED_COLUMN_NAME`.
 
 ### CREATE OR REPLACE
 
@@ -2578,7 +2633,9 @@ database, or of the current database when the name has none. Otherwise it is the
 database name, and a name without one has no folder. A Fabric lakehouse keeps schema
 `dbo` in `Tables/dbo` under an internal database, which is also the current database of
 its notebooks. A view named without a schema therefore lives in `Tables/dbo`, like one
-named `dbo.<view>`.
+named `dbo.<view>`. A view that reads another view finds it by either name its relation
+reports: it gets the other view's unique keys, derived or declared, and a same-SQL
+CREATE OR REPLACE rebuilds it when its refresh can't read the other view's history.
 
 ## Native namespace session isolation
 

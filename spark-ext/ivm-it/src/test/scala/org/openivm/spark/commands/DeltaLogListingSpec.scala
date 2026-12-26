@@ -88,6 +88,29 @@ class DeltaLogListingSpec extends IvmParitySpecBase("delta-log-listing") with Cd
     assertMvCorrect("dll_rows", frozen(T0))
   }
 
+  // A view the compiler maintains over an input with a change data feed of its own, so no input options are declared.
+  private val feeds = "SELECT feed_name, COUNT(*) AS feeds FROM dll_dim GROUP BY feed_name"
+
+  it("lists its input's log once when EXPLAIN CREATE classifies a view the compiler maintains") {
+    seeded
+    listings {
+      sql(s"EXPLAIN CREATE MATERIALIZED VIEW dll_feeds_plan REFRESH POLICY INCREMENTAL AS $feeds").collect()
+    } shouldBe Seq.fill(Inputs.size)(0) :+ 1
+  }
+
+  it(
+    "lists its input's log once before CREATE of a view the compiler maintains takes its locks, and after them once " +
+      "for its definition and once for the load it writes"
+  ) {
+    seeded
+    listings {
+      sql(s"CREATE MATERIALIZED VIEW dll_feeds REFRESH POLICY INCREMENTAL AS $feeds").collect()
+    } shouldBe Seq.fill(Inputs.size)(0) :+ 3
+    MvCatalog.lookup(spark, TableIdentifier("dll_feeds")).get.refreshTypeName should not be
+      RefreshTypeCode.FullRefreshName
+    assertMvCorrect("dll_feeds", feeds)
+  }
+
   it("lists each input's log once per refresh, and once more to read its new commits") {
     seeded
     create("dll_refreshed")

@@ -49,6 +49,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Generate,
   GlobalLimit,
   Join,
+  LeafNode,
   LocalLimit,
   LocalRelation,
   LogicalPlan,
@@ -84,7 +85,7 @@ import org.apache.spark.sql.types.{
   YearMonthIntervalType
 }
 import org.apache.spark.unsafe.types.{CalendarInterval, UTF8String}
-import org.openivm.spark.common.MvCatalog
+import org.openivm.spark.common.{MvCatalog, MvMetadata}
 
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
@@ -118,7 +119,7 @@ private[commands] object TieOrder {
   private val OrderInsensitive = Set("ArraySort", "SortArray", "Size", "ArrayMax", "ArrayMin")
 
   def findings(spark: SparkSession, plan: LogicalPlan, memo: UniqueKeys.Memo = new UniqueKeys.Memo): Seq[Finding] = {
-    val keys = new UniqueKeys(spark, 0, memo)
+    val keys = new UniqueKeys(spark, memo)
     // An inlined CTE repeats once per reference: check each distinct operator once.
     val checked                           = mutable.HashSet.empty[LogicalPlan]
     def first(node: LogicalPlan): Boolean = checked.add(Try(node.canonicalized).getOrElse(node))
@@ -144,12 +145,11 @@ private[commands] object TieOrder {
   def outputKeys(
       spark: SparkSession,
       plan: LogicalPlan,
-      depth: Int = 0,
       memo: UniqueKeys.Memo = new UniqueKeys.Memo
   ): Seq[Seq[String]] = {
     val inlined = inline(plan)
     val output  = inlined.output
-    val keys    = new UniqueKeys(spark, depth, memo)
+    val keys    = new UniqueKeys(spark, memo)
     keys.registerCtes(inlined)
     keys.keysOf(inlined).toSeq.flatMap { key =>
       val columns = key.toSeq.flatMap {
@@ -242,8 +242,19 @@ private[commands] object TieOrder {
             s"subquery, then order this window by ${(window.orderSpec.map(text.order) ++ terms).mkString(", ")} " +
             "in the outer query."
         case Some(terms) =>
-          s"Append ${terms.mkString(", ")} to its ORDER BY: " +
-            s"ORDER BY ${(window.orderSpec.map(text.order) ++ terms).mkString(", ")}."
+          keys.declarable(window.child, ordering, star, gap.columns) match {
+            case Some(views) =>
+              val declarations = views.map { case (id, key) =>
+                s"${MvColumnContract.declaration(key)} on ${TableIdentifier(id.table, id.database).quotedString}"
+              }
+              s"Rows tie only where a view this query joins matches a row more than once, and " +
+                s"${terms.mkString(", ")} reach the output only through an expression. Declare the key each of " +
+                "those views is joined on in its TBLPROPERTIES, which its CREATE and every refresh check: " +
+                s"${declarations.mkString("; ")}."
+            case None =>
+              s"Append ${terms.mkString(", ")} to its ORDER BY: " +
+                s"ORDER BY ${(window.orderSpec.map(text.order) ++ terms).mkString(", ")}."
+          }
         case None => gap.unorderableAdvice("this window", "struct(*)")
       }
       Finding(WindowCode, s"$problem $fix")
@@ -424,8 +435,14 @@ private[commands] object TieOrder {
   }
 }
 
-/** What an ordering leaves tied: the shortest terms that make it total, or the columns no ORDER BY can sort. */
-private[commands] final case class OrderGap(terms: Option[Seq[String]], unorderable: Seq[Attribute]) {
+/** What an ordering leaves tied: the shortest terms that make it total, with the columns they name, or the columns no
+  * ORDER BY can sort.
+  */
+private[commands] final case class OrderGap(
+    terms: Option[Seq[String]],
+    unorderable: Seq[Attribute],
+    columns: Seq[Attribute] = Nil
+) {
   def unorderableAdvice(scope: String, tiebreak: String): String = {
     val columns = unorderable.map(a => s"${UniqueKeys.ident(a.name)} ${a.dataType.sql}").mkString(", ")
     s"Its input has columns ORDER BY can't sort ($columns), so no ORDER BY over all of them is total. " +
@@ -436,21 +453,31 @@ private[commands] final case class OrderGap(terms: Option[Seq[String]], unordera
 /** Unique keys of a plan's output that the engine can prove from the plan itself. */
 private[commands] final class UniqueKeys(
     spark: SparkSession,
-    depth: Int = 0,
-    memo: UniqueKeys.Memo = new UniqueKeys.Memo
+    memo: UniqueKeys.Memo = new UniqueKeys.Memo,
+    assumed: Map[TableIdentifier, Seq[Seq[String]]] = Map.empty
 ) {
   import UniqueKeys._
 
   private val markedPlans = new java.util.IdentityHashMap[LogicalPlan, LogicalPlan]()
 
   // Each CTE definition's keys as positions of its output, which mark every reference that stays a reference (#371).
-  private val cteKeys = mutable.HashMap.empty[Long, Seq[Seq[Int]]]
+  private val cteKeys    = mutable.HashMap.empty[Long, Seq[Seq[Int]]]
+  private val registered = mutable.ArrayBuffer.empty[LogicalPlan]
 
   /** Proves the keys of each CTE definition in `plan` once, nested definitions first, so the references a definition
     * too large to inline keeps carry them.
     */
-  def registerCtes(plan: LogicalPlan): Unit =
+  def registerCtes(plan: LogicalPlan): Unit = {
+    registered += plan
     plan.collectWithSubqueries { case cte: WithCTE => cte }.foreach(_.cteDefs.foreach(define))
+  }
+
+  /** These keys, with each view in `keys` also unique on the columns listed for it. */
+  def assuming(keys: Map[TableIdentifier, Seq[Seq[String]]]): UniqueKeys = {
+    val more = new UniqueKeys(spark, memo, assumed ++ keys)
+    registered.toList.foreach(more.registerCtes)
+    more
+  }
 
   private def define(definition: CTERelationDef): Unit =
     if (!cteKeys.contains(definition.id)) {
@@ -515,11 +542,81 @@ private[commands] final class UniqueKeys(
       missing.forall(m => from.exists(_.exprId == m.exprId))
     val names = new Names(input.output ++ missing)
     val candidates =
-      keyTerms.map(_.map(names(_))) ++
-        (if (unorderable.isEmpty && starValid) Seq(Seq("struct(*)")) else Nil) ++
-        (if (unorderable.isEmpty) Seq(missing.map(names(_))) else Nil)
-    Some(OrderGap(candidates.filter(_.nonEmpty).sortBy(_.mkString(", ").length).headOption, unorderable))
+      keyTerms.map(key => key.map(names(_)) -> key) ++
+        (if (unorderable.isEmpty && starValid) Seq(Seq("struct(*)") -> Nil) else Nil) ++
+        (if (unorderable.isEmpty) Seq(missing.map(names(_)) -> missing) else Nil)
+    val chosen = candidates.filter(_._1.nonEmpty).sortBy(_._1.mkString(", ").length).headOption
+    Some(OrderGap(chosen.map(_._1), unorderable, chosen.fold(Seq.empty[Attribute])(_._2)))
   }
+
+  /** The materialized views `columns` are joined from in `input`, each by its published name with the columns it's
+    * joined on, when none of `columns` reaches `input` as written and those views being unique on those columns would
+    * make `ordering` total.
+    */
+  def declarable(
+      input: LogicalPlan,
+      ordering: Seq[Expression],
+      star: Boolean,
+      columns: Seq[Attribute]
+  ): Option[Seq[(TableIdentifier, Seq[String])]] =
+    if (columns.isEmpty || columns.exists(input.outputSet.contains)) None
+    else {
+      val views = joinedViews(input).filter { case (_, _, _, output) => columns.exists(output.contains) }
+      if (views.isEmpty || !columns.forall(column => views.exists(_._4.contains(column)))) None
+      else {
+        val keys = views.groupBy(_._1).map { case (read, found) => read -> found.map(_._3).distinct }
+        Try(assuming(keys).gap(input, ordering, star)).toOption.collect { case None =>
+          views.map { case (_, name, key, _) => name -> key }.distinct
+        }
+      }
+    }
+
+  // Each materialized view a join of `input` reads as one side: the name the plan reads it by and the name it was
+  // published under, the columns of it the join's equalities compare, and that side's output. A side an outer join
+  // keeps whole isn't listed.
+  private def joinedViews(input: LogicalPlan): Seq[(TableIdentifier, TableIdentifier, Seq[String], AttributeSet)] =
+    input.collect { case join: Join => join }.flatMap { join =>
+      val (leftColumns, rightColumns) = joinColumns(join)
+      val sides = join.joinType match {
+        case _: InnerLike => Seq(join.left -> leftColumns, join.right -> rightColumns)
+        case LeftOuter    => Seq(join.right -> rightColumns)
+        case RightOuter   => Seq(join.left -> leftColumns)
+        case _            => Nil
+      }
+      sides.flatMap { case (side, compared) =>
+        val key = side.output.filter(a => compared(a.exprId)).map(_.name)
+        relationName(side)
+          .filter(_ => key.nonEmpty)
+          .flatMap(read =>
+            publishedView(read).map { meta =>
+              // A view published by a bare name is in the database its reader names.
+              val name = if (meta.name.database.isEmpty) meta.name.copy(database = read.database) else meta.name
+              (read, name, key, side.outputSet)
+            }
+          )
+      }
+    }
+
+  private def relationName(side: LogicalPlan): Option[TableIdentifier] = side match {
+    case alias: SubqueryAlias           => relationName(alias.child)
+    case read: View if !read.isTempView => Some(read.desc.identifier)
+    case relation: LogicalRelation      => relation.catalogTable.map(_.identifier)
+    case _                              => None
+  }
+
+  // The view a reader names `identifier`, read without taking its state, once per check. Published views are listed
+  // once per check.
+  private def publishedView(identifier: TableIdentifier): Option[MvMetadata] =
+    memo.views.getOrElseUpdate(
+      identifier, {
+        def views = memo.published.getOrElse {
+          val listed = Try(MvCatalog.listReadOnly(spark)).getOrElse(Nil)
+          memo.published = Some(listed)
+          listed
+        }
+        Try(MvCatalog.lookupPublishedRelation(spark, identifier, views)).toOption.flatten
+      }
+    )
 
   def keysOf(plan: LogicalPlan): Set[ExpressionSet] = Try(marked(plan).distinctKeys).getOrElse(Set.empty)
 
@@ -674,7 +771,23 @@ private[commands] final class UniqueKeys(
   private def attributeKeys(plan: LogicalPlan, limit: Int): Seq[Seq[Attribute]] =
     attributeKeys(plan).sortBy(_.size).take(limit)
 
-  private def single(plan: LogicalPlan): Boolean = Try(plan.maxRows).toOption.flatten.exists(_ <= 1)
+  private def single(plan: LogicalPlan): Boolean = bound(plan).exists(_ <= 1)
+
+  // Spark 3.5's UNION ALL and join read a child's bound twice, to test it and to use it, so over a chain of them with
+  // bounded inputs maxRows takes time exponential in the chain's length. Each node's own rule reads its children's
+  // bounds here once, from stand-ins that carry them.
+  private def bound(plan: LogicalPlan): Option[Long] =
+    if (memo.bounds.containsKey(plan)) memo.bounds.get(plan)
+    else {
+      val rows =
+        if (plan.children.isEmpty) Try(plan.maxRows).toOption.flatten
+        else
+          Try(
+            plan.withNewChildren(plan.children.map(child => Bounded(child.output, bound(child)))).maxRows
+          ).toOption.flatten
+      memo.bounds.put(plan, rows)
+      rows
+    }
 
   /** Keys of a join that Spark's own propagation misses. A join row pairs one row of each side, so a key of each side
     * identifies it together, unless a full join null-extends both. A side that has at most one row, or is unique on
@@ -959,28 +1072,57 @@ private[commands] final class UniqueKeys(
     case _ => false
   }
 
-  // Each upstream view's keys are read once per check, however often its definition and the views above it read it.
-  // A view first met deeper has fewer levels left to prove its keys, so it is read again when met shallower.
-  // Another application may maintain an upstream view, so this reads what it published without claiming its state.
-  private def upstream(identifier: TableIdentifier, output: Seq[Attribute]): Option[Seq[Seq[Attribute]]] =
-    if (depth >= MaxDepth) None
-    else {
-      val keys = memo.upstream.get(identifier) match {
-        case Some((seen, keys)) if seen <= depth => keys
-        case _ =>
-          val keys = Try(MvCatalog.lookupPublished(spark, identifier)).toOption.flatten.flatMap { meta =>
-            val derived = Try(
-              TieOrder.outputKeys(spark, spark.sql(meta.querySql).queryExecution.analyzed, depth + 1, memo)
-            ).toOption
-            // A key the view declared holds on every row it publishes: its CREATE and each refresh check it.
-            val declared = MvColumnContract.verifiedKey(meta.properties).toSeq
-            if (derived.isEmpty && declared.isEmpty) None else Some(derived.getOrElse(Nil) ++ declared)
-          }
-          memo.upstream.update(identifier, depth -> keys)
-          keys
-      }
-      keys.map(resolve(_, output)).filter(_.nonEmpty)
+  // Each upstream view's keys are derived once per check, the same whichever reader asks, however many views above it
+  // read it. Another application may maintain an upstream view, so this reads what it published without claiming its
+  // state.
+  private def upstream(identifier: TableIdentifier, output: Seq[Attribute]): Option[Seq[Seq[Attribute]]] = {
+    val keys = derived(identifier)
+    (keys.toSeq.flatten ++ assumed.getOrElse(identifier, Nil)) match {
+      case Nil => keys.map(resolve(_, output)).filter(_.nonEmpty)
+      case all => Some(resolve(all, output)).filter(_.nonEmpty)
     }
+  }
+
+  // The keys of the view a reader names `identifier`, derived after those of each view its definition reads, so a
+  // chain of views of any depth takes one derivation per view and none waits inside another. A view met again before
+  // its own reads are derived, as in a cycle, has no keys there.
+  private def derived(identifier: TableIdentifier): Option[Seq[Seq[String]]] = {
+    var pending = List(identifier -> false)
+    while (pending.nonEmpty) {
+      val (next, ready) = pending.head
+      pending = pending.tail
+      if (!memo.upstream.contains(next)) {
+        if (ready) memo.upstream(next) = derive(next)
+        else if (memo.visiting.add(next))
+          pending = reads(next).filterNot(memo.upstream.contains).map(_ -> false).toList ++ ((next -> true) :: pending)
+      }
+    }
+    memo.upstream.getOrElse(identifier, None)
+  }
+
+  // A view's keys: those its definition proves, and the one it declares, which its CREATE and each refresh check.
+  private def derive(identifier: TableIdentifier): Option[Seq[Seq[String]]] =
+    publishedView(identifier).flatMap { meta =>
+      val proven   = definition(meta).flatMap(plan => Try(TieOrder.outputKeys(spark, plan, memo)).toOption)
+      val declared = MvColumnContract.verifiedKey(meta.properties).toSeq
+      if (proven.isEmpty && declared.isEmpty) None else Some(proven.getOrElse(Nil) ++ declared)
+    }
+
+  // The relations the definition of the view a reader names `identifier` reads, by the names its plan gives them.
+  private def reads(identifier: TableIdentifier): Seq[TableIdentifier] =
+    publishedView(identifier)
+      .flatMap(definition)
+      .toSeq
+      .flatMap(_.collectWithSubqueries {
+        case view: View if !view.isTempView                               => view.desc.identifier
+        case relation: LogicalRelation if relation.catalogTable.isDefined => relation.catalogTable.get.identifier
+        case relation: DataSourceV2Relation if relation.identifier.isDefined =>
+          TableIdentifier(relation.identifier.get.name(), relation.identifier.get.namespace().lastOption)
+      })
+      .distinct
+
+  private def definition(meta: MvMetadata): Option[LogicalPlan] =
+    memo.analyzed.getOrElseUpdate(meta.querySql, Try(spark.sql(meta.querySql).queryExecution.analyzed).toOption)
 
   private def stub(properties: Map[String, String], output: Seq[Attribute]): Option[Seq[Seq[Attribute]]] =
     DryRunMvRegistry.keys(properties).map(resolve(_, output)).filter(_.nonEmpty)
@@ -995,8 +1137,6 @@ private[commands] final class UniqueKeys(
 }
 
 private[commands] object UniqueKeys {
-  private val MaxDepth = 4
-
   // Combinations of branch keys a UNION ALL is checked for, and how deep a column's constants are traced.
   private val MaxUnionKeys  = 16
   private val MaxValueDepth = 64
@@ -1008,13 +1148,23 @@ private[commands] object UniqueKeys {
   /** Tags the aggregate that only marks a proven key of its input (see `withKeys`). */
   val Marker: TreeNodeTag[Unit] = TreeNodeTag[Unit]("openivm.uniqueKeys.marker")
 
-  /** What one check reads once and reuses: each upstream view's keys by name, with the depth they were read at. One
-    * CREATE or EXPLAIN shares one memo between its checks. `declared` is the unique key the view being checked
-    * declares (see [[MvColumnContract.UniqueKeyProperty]]), by output name, which its CREATE and every refresh verify.
+  /** What one check reads once and reuses: each upstream view's keys and the views whose keys are being derived, the
+    * view each reader's name finds, each definition analyzed, the published views, and how many rows each plan node
+    * can have. One CREATE or EXPLAIN shares one memo between its checks. `declared` is the unique key the view being
+    * checked declares (see [[MvColumnContract.UniqueKeyProperty]]), by output name, which its CREATE and every refresh
+    * verify.
     */
   final class Memo(val declared: Seq[String] = Nil) {
-    val upstream = mutable.HashMap.empty[TableIdentifier, (Int, Option[Seq[Seq[String]]])]
+    val upstream                           = mutable.HashMap.empty[TableIdentifier, Option[Seq[Seq[String]]]]
+    val visiting                           = mutable.HashSet.empty[TableIdentifier]
+    val views                              = mutable.HashMap.empty[TableIdentifier, Option[MvMetadata]]
+    val analyzed                           = mutable.HashMap.empty[String, Option[LogicalPlan]]
+    var published: Option[Seq[MvMetadata]] = None
+    val bounds                             = new java.util.IdentityHashMap[LogicalPlan, Option[Long]]()
   }
+
+  // Stands in for a subtree as only its row bound, so a node's own maxRows rule reads it without the subtree's.
+  private final case class Bounded(output: Seq[Attribute], override val maxRows: Option[Long]) extends LeafNode
 
   /** Types whose values are equal only when their bytes are, so a constant's value is the only equal one. */
   def comparable(dataType: DataType): Boolean = dataType match {
