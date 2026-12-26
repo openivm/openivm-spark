@@ -113,7 +113,8 @@ object LhRecoveryProbe {
               s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view REFRESH POLICY INCREMENTAL STRICT AS " + probe.query(live)
             try {
               spark.sql(create).collect()
-              if (phase.startsWith("lose")) lose(spark, view) else spark.sql(s"REFRESH MATERIALIZED VIEW $view").collect()
+              if (phase.startsWith("lose")) lose(spark, view)
+              else spark.sql(s"REFRESH MATERIALIZED VIEW $view").collect()
               if (phase == "loseretry") {
                 spark.sql(create).collect()
                 spark.sql(s"REFRESH MATERIALIZED VIEW $view").collect()

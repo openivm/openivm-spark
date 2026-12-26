@@ -15,6 +15,7 @@ import scala.util.Random
   */
 class MaintainedReadNettingSpec extends IvmParitySpecBase("maintained-read-netting") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
+    FeatureGate.ProfileRefreshKey            -> "true",
     FeatureGate.StateSyncAsyncEnabledKey     -> "false",
     FeatureGate.ClockWindowMaxLookupBytesKey -> "1",
     "spark.sql.session.timeZone"             -> "UTC"
