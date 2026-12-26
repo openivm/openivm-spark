@@ -697,6 +697,7 @@ final class OpenIvmRocksDB(
         catch { case e: IOException => t.addSuppressed(e) }
         throw t
     }
+    OpenIvmStateBarrier.recordWrite(normalizedDbPath)
   }
 
   private def syncManifestDirectories(): Unit = {
@@ -769,6 +770,8 @@ final class OpenIvmRocksDB(
       failed = false
     } finally {
       writeOptions.close()
+      // A failed write may still have applied, so it counts as one.
+      OpenIvmStateBarrier.recordWrite(normalizedDbPath)
       OpenIvmMetrics.RocksDbCommitBatchLastBytes.set(stats.logicalBytes)
       OpenIvmMetrics.RocksDbCommitBatchActiveBytes.set(0L)
       OpenIvmMetrics.recordRocksDbWrite(
@@ -1276,7 +1279,11 @@ final class OpenIvmRocksDB(
     Files.createDirectories(dbDir)
     Files.createDirectories(manifestsDir)
 
-    val allColumnFamilies = (listExistingColumnFamilies() ++ declaredColumnFamilies).distinct
+    val existingColumnFamilies = listExistingColumnFamilies()
+    // Creating the store or one of its column families changes what a publication must carry.
+    val creates = !Files.exists(dbDir.resolve("CURRENT")) ||
+      declaredColumnFamilies.exists(name => !existingColumnFamilies.contains(name))
+    val allColumnFamilies = (existingColumnFamilies ++ declaredColumnFamilies).distinct
     val descriptors = allColumnFamilies.map { name =>
       new ColumnFamilyDescriptor(RocksDBCodec.utf8(name), new ColumnFamilyOptions())
     }
@@ -1293,6 +1300,7 @@ final class OpenIvmRocksDB(
     var openedDb: RocksDB = null
     try {
       openedDb = openNative(options, descriptors, handles)
+      if (creates) OpenIvmStateBarrier.recordWrite(normalizedDbPath)
       dbHandle = openedDb
       columnFamilyHandles = allColumnFamilies.zip(handles.asScala).toMap
       dirtySinceFlush = false
@@ -1828,7 +1836,8 @@ final class OpenIvmRocksDB(
       def body(): Unit = {
         val threshold = readCurrentVersion() - minVersionsToRetain
         manifestVersions.filter(_ < threshold).foreach { version =>
-          Files.deleteIfExists(manifestsDir.resolve(s"$ManifestPrefix$version"))
+          if (Files.deleteIfExists(manifestsDir.resolve(s"$ManifestPrefix$version")))
+            OpenIvmStateBarrier.recordWrite(normalizedDbPath)
         }
       }
       if (conf.multiProcess) withExternalLock(measureWait = false)(_ => ())(body()) else body()
