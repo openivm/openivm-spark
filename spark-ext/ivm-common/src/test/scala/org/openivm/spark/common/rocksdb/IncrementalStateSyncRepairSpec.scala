@@ -131,7 +131,16 @@ class IncrementalStateSyncRepairSpec extends IncrementalStateSyncFixtures {
       }
       val result = new AtomicReference[OpenIvmStateSync.PruneResult]()
       val pruning = new Thread(() =>
-        result.set(OpenIvmStateSync.pruneGenerations(fs, new HadoopPath(control(remote).toURI), 10, None, 0L))
+        result.set(
+          OpenIvmStateSync.pruneGenerations(
+            fs,
+            new HadoopPath(control(remote).toURI),
+            10,
+            None,
+            0L,
+            deleteObjects = true
+          )
+        )
       )
       pruning.start()
       sent.await(30L, TimeUnit.SECONDS) shouldBe true

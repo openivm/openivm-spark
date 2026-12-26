@@ -74,6 +74,13 @@ object FeatureGate {
     */
   val StateSyncConfirmedReuseEnabledKey: String = "spark.openivm.stateSync.confirmedReuse.enabled"
 
+  /** Delete the V3 objects that no retained generation references (default `false`). A writer that stalls after it
+    * confirms its lease, for longer than the lease TTL, can still delete an object that the writer that took over
+    * references again, so deletion stays off until a fencing protocol prevents that. While it is off, objects stay,
+    * and only stale staged uploads, whose names no writer reuses, are deleted.
+    */
+  val StateSyncObjectDeletionEnabledKey: String = "spark.openivm.stateSync.incremental.objectDeletion.enabled"
+
   /** Opt in to mutation-covered coalescing for synchronous state snapshots. */
   val StateSyncCheckpointEnabledKey: String = "spark.openivm.stateSync.checkpoint.enabled"
 
@@ -682,6 +689,9 @@ object FeatureGate {
 
   def stateSyncConfirmedReuseEnabled(spark: SparkSession): Boolean =
     sessionConf(spark, StateSyncConfirmedReuseEnabledKey).forall(_.toBoolean)
+
+  def stateSyncObjectDeletionEnabled(spark: SparkSession): Boolean =
+    SparkSessionAccess.contextConfBoolean(spark, StateSyncObjectDeletionEnabledKey, default = false)
 
   def stateSyncCheckpointEnabled(spark: SparkSession): Boolean =
     SparkSessionAccess.contextConfBoolean(spark, StateSyncCheckpointEnabledKey, default = false)

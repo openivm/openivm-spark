@@ -67,7 +67,11 @@ class IncrementalStateSyncCostSpec extends IncrementalStateSyncFixtures {
 
     it("deletes what recent commits stopped referencing only on a later pass, and keeps every retained generation") {
       val remote = newDir("remote")
-      val spark  = newSpark(remote, FeatureGate.StateSyncRetainGenerationsKey -> "2")
+      val spark = newSpark(
+        remote,
+        FeatureGate.StateSyncRetainGenerationsKey     -> "2",
+        FeatureGate.StateSyncObjectDeletionEnabledKey -> "true"
+      )
       OpenIvmStateSync.setObjectGraceMsForTesting(Some(0L))
       OpenIvmStateSync.setObjectListingMsForTesting(Some(0L))
       val expected = scala.collection.mutable.LinkedHashMap.empty[String, Map[String, Map[String, String]]]
@@ -97,8 +101,9 @@ class IncrementalStateSyncCostSpec extends IncrementalStateSyncFixtures {
       val remote = newDir("remote")
       val spark = newSpark(
         remote,
-        FeatureGate.StateSyncWriterLeaseTtlKey    -> "2s",
-        FeatureGate.StateSyncRetainGenerationsKey -> "1"
+        FeatureGate.StateSyncWriterLeaseTtlKey        -> "2s",
+        FeatureGate.StateSyncRetainGenerationsKey     -> "1",
+        FeatureGate.StateSyncObjectDeletionEnabledKey -> "true"
       )
       val now = new AtomicLong(System.currentTimeMillis())
       OpenIvmStateSync.setWriterLeaseClockForTesting(() => now.get())

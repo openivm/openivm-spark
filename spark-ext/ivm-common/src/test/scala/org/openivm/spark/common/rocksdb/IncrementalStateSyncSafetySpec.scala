@@ -15,7 +15,8 @@ import scala.jdk.CollectionConverters._
   * keep bytes whose identity is uncertain.
   */
 class IncrementalStateSyncSafetySpec extends IncrementalStateSyncFixtures {
-  private val Grace = 60000L
+  private val Grace    = 60000L
+  private val Deletion = FeatureGate.StateSyncObjectDeletionEnabledKey -> "true"
 
   /** A collection clock that moves only when told to, with every publication listing the objects. */
   private def collectionClock(): AtomicLong = {
@@ -82,7 +83,7 @@ class IncrementalStateSyncSafetySpec extends IncrementalStateSyncFixtures {
   describe("V3 collection") {
     it("keeps a pruned generation readable for a grace period after collection first finds its objects unused") {
       val remote = newDir("remote")
-      val spark  = newSpark(remote, FeatureGate.StateSyncRetainGenerationsKey -> "2")
+      val spark  = newSpark(remote, FeatureGate.StateSyncRetainGenerationsKey -> "2", Deletion)
       val now    = collectionClock()
       write(spark, "a", rows("a", 1))
       OpenIvmStateSync.backupNow(spark)
@@ -106,7 +107,7 @@ class IncrementalStateSyncSafetySpec extends IncrementalStateSyncFixtures {
 
     it("keeps an object that a later publication reuses after collection found it unused") {
       val remote = newDir("remote")
-      val spark  = newSpark(remote, FeatureGate.StateSyncRetainGenerationsKey -> "2")
+      val spark  = newSpark(remote, FeatureGate.StateSyncRetainGenerationsKey -> "2", Deletion)
       val now    = collectionClock()
       val blob   = OpenIvmStatePaths.openIvmRoot(spark).resolve("blobs/shared.bin")
       val bytes  = new Array[Byte](64 * 1024)
@@ -140,7 +141,7 @@ class IncrementalStateSyncSafetySpec extends IncrementalStateSyncFixtures {
 
     it("collects at a new application's first publication what an earlier one replaced long enough ago") {
       val remote = newDir("remote")
-      val spark  = newSpark(remote, FeatureGate.StateSyncRetainGenerationsKey -> "2")
+      val spark  = newSpark(remote, FeatureGate.StateSyncRetainGenerationsKey -> "2", Deletion)
       collectionClock()
       (1 to 3).foreach { round =>
         write(spark, "a", rows("a", round))
@@ -167,6 +168,27 @@ class IncrementalStateSyncSafetySpec extends IncrementalStateSyncFixtures {
       now.addAndGet(Grace + 1L)
       OpenIvmStateSync.backupNow(spark)
       stored(remote) shouldBe live
+    }
+    it("keeps every object while deletion is off, and deletes only stale staged uploads") {
+      val remote = newDir("remote")
+      val spark  = newSpark(remote, FeatureGate.StateSyncRetainGenerationsKey -> "2")
+      val now    = collectionClock()
+      write(spark, "a", rows("a", 1))
+      OpenIvmStateSync.backupNow(spark)
+      val first = stored(remote)
+      (2 to 3).foreach { round =>
+        write(spark, "a", rows("a", round))
+        OpenIvmStateSync.backupNow(spark)
+      }
+      val staged = objectFile(remote, "00/.00000000-0000-0000-0000-000000000000.pending")
+      Files.createDirectories(staged.getParent)
+      Files.write(staged, Array[Byte](1))
+      Files.setLastModifiedTime(staged, FileTime.fromMillis(0L))
+      now.addAndGet(10L * 60L * 1000L)
+      OpenIvmStateSync.backupNow(spark)
+      // The first generation left retention, yet its objects stay.
+      first.diff(stored(remote)) shouldBe empty
+      Files.exists(staged) shouldBe false
     }
   }
 

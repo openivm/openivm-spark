@@ -2711,7 +2711,8 @@ object OpenIvmStateSync {
       FeatureGate.stateSyncRetainGenerations(spark),
       writer,
       collectionGraceMs(spark),
-      Some(lineageKey(OpenIvmStateBarrier.root(spark), uri))
+      Some(lineageKey(OpenIvmStateBarrier.root(spark), uri)),
+      FeatureGate.stateSyncObjectDeletionEnabled(spark)
     )
     trace.markPruned(pruned.deletedPaths)
     trace.endPhase(
@@ -2793,7 +2794,8 @@ object OpenIvmStateSync {
       retain: Int,
       writer: Option[StateSyncWriterLease],
       graceMs: Long,
-      confirmedKey: Option[String] = None
+      confirmedKey: Option[String] = None,
+      deleteObjects: Boolean = false
   ): PruneResult = {
     var deletedPaths = 0L
     try {
@@ -2833,7 +2835,7 @@ object OpenIvmStateSync {
           if (fs.delete(path, true)) deletedPaths += 1
         }
       }
-      deletedPaths += collectObjects(fs, controlRoot, retained, writer, graceMs, confirmedKey)
+      deletedPaths += collectObjects(fs, controlRoot, retained, writer, graceMs, confirmedKey, deleteObjects)
       PruneResult(deletedPaths, None)
     } catch {
       case NonFatal(error) =>
@@ -2889,7 +2891,8 @@ object OpenIvmStateSync {
       retained: Seq[String],
       writer: Option[StateSyncWriterLease],
       graceMs: Long,
-      confirmedKey: Option[String]
+      confirmedKey: Option[String],
+      deleteObjects: Boolean
   ): Long = {
     val objectsRoot = new Path(controlRoot, "objects-v3")
     val destination = controlRoot.toString
@@ -2991,6 +2994,8 @@ object OpenIvmStateSync {
       .iterator
       .filter(entry => entry.getValue < now && now - entry.getValue >= graceMs && !live.contains(entry.getKey))
       .map(_.getKey)
+      // A stale staged upload has a name no writer reuses, so only its deletion is safe without deletion enabled.
+      .filter(name => deleteObjects || StagedObject.pattern.matcher(name).matches())
       .toVector
       .sorted
       .take(maxObjectDeletesForTesting.getOrElse(MaxObjectDeletesPerPublish))

@@ -256,25 +256,33 @@ every object that no retained generation and no newer snapshot references. The
 mark is a time since which no newest generation can have referenced the
 object: the later of the oldest retained generation's commit and the object's
 own write, plus five minutes of clock skew, or the listing time when that is
-earlier. A marked object is deleted when a publication finds it still
-unreferenced at least a grace period after its mark. A new application thus
-collects at its first publication what earlier applications replaced long
-enough ago, while a fresh upload of an unfinished publication waits a whole
-grace period. The grace is 30 minutes, or the writer lease TTL plus the longest
+earlier. With deletion enabled, as below, a marked object is deleted when a
+publication finds it still unreferenced at least a grace period after its mark.
+A new application thus collects at its first publication what earlier
+applications replaced long enough ago, while a fresh upload of an unfinished
+publication waits a whole grace period. The grace is 30 minutes, or the writer lease TTL plus the longest
 publication seen plus five minutes of clock skew when that is longer, so an
 application that began restoring a replaced generation can finish. A
 generation that references an object again, as when the same bytes return,
 clears its mark when it commits, so the object waits a whole grace period
 again once that generation is replaced. A reader slower than the grace period
-finds an object missing and refuses; it never reads other rows. Each
-publication deletes at most 1,024 objects. It confirms the writer lease before
-each batch of deletes and waits for every delete it started before it
-returns, even when one fails. A writer that stalls between that check and its
-deletes for longer than the lease TTL can still delete an object that the
-writer that took over references again; restores of that generation then
-refuse. Staged uploads older than a day are collected the same way. A publication
-with no listing due and no mark old enough reads nothing for collection. Do
-not apply your own time-based deletion policy to this directory.
+finds an object missing and refuses; it never reads other rows. Deletion is off
+by default: objects stay, and the directory grows, until you set
+`spark.openivm.stateSync.incremental.objectDeletion.enabled=true`. That
+includes a root that never opted in to V3: once its capture exceeds a V2
+limit, it publishes V3, and keeps doing so. While deletion is off, each
+listing still walks every object the root ever kept. Without it,
+only staged uploads older than a day, whose names no writer reuses, are
+deleted. With it, each publication deletes at most 1,024 objects. It confirms
+the writer lease before each batch of deletes and waits for every delete it
+started before it returns, even when one fails. A writer that stalls between
+that check and its deletes for longer than the lease TTL can still delete an
+object that the writer that took over references again; restores of that
+generation then refuse until a publication finds the object missing and
+publishes it again. Enable deletion only where no other application takes over
+the root's lease. A publication with no listing due and no mark old enough
+reads nothing for collection. Do not apply your own time-based deletion policy
+to this directory.
 
 **Observability.** The publication span reports `snapshot_version`,
 `captured_files`, `captured_bytes`, `v2_max_files` and `v2_max_bytes`.
@@ -314,8 +322,8 @@ generation is V2. Publish that generation with the build that has V3:
    to that build. On a root whose newest generation is V3 it fails with
    `invalid snapshot commit` and changes nothing.
 6. V3 objects stay under `.openivm-state-sync/objects-v3/` until a build with
-   V3 publishes again and collects the ones no retained generation
-   references. A build without V3 ignores them. If you stay on that build,
+   V3 and object deletion enabled publishes again and deletes the ones no
+   retained generation references. A build without V3 ignores them. If you stay on that build,
    delete the directory once no file under `.openivm-state-sync/commits/`
    starts with `OPENIVM_STATE_SNAPSHOT_V3`, which takes
    `spark.openivm.stateSync.retainGenerations` V2 publications.
