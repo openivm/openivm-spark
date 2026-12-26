@@ -79,10 +79,28 @@ private[commands] object RecordedProjection {
   // and stored columns: recompiling such a definition again changes nothing.
   private val kept = ConcurrentHashMap.newKeySet[Seq[String]]()
 
-  /** This build's recording of the definition of the view `name`, when it differs from the one `meta` recorded. */
-  def rederived(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Option[Rederived] =
+  /** This build's recording of the definition of the view `name`, when it differs from the one `meta` recorded. With
+    * `restoring`, as of that version of the view's table (see [[journaled]]).
+    */
+  def rederived(
+      spark: SparkSession,
+      name: TableIdentifier,
+      meta: MvMetadata,
+      restoring: Option[Long] = None
+  ): Option[Rederived] =
     if (meta.refreshType == RefreshTypeCode.FullRefresh || meta.refreshType == RefreshTypeCode.Static) None
-    else averaged(spark, meta).orElse(retyped(spark, name, meta))
+    else averaged(spark, meta).orElse(retyped(spark, name, meta, restoring))
+
+  /** The version of `meta`'s own table that the journal of an interrupted refresh restores before the next refresh
+    * decides anything, when a RESTORE returns to it. A check made before that refresh reads the table there, as the
+    * refresh will: a rebuild stopped after it retyped the table leaves the journaled version's types.
+    */
+  def journaled(spark: SparkSession, meta: MvMetadata): Option[Long] =
+    meta.properties
+      .get(MvMetadata.SourceVersionAdvancePreMvVersionKey)
+      .filter(_ => meta.properties.contains(MvMetadata.SourceVersionAdvanceCascadePathKey))
+      .flatMap(raw => Try(raw.toLong).toOption)
+      .filter(RefreshPolicyTransition.restorable(spark, meta.location, _))
 
   private def averaged(spark: SparkSession, meta: MvMetadata): Option[Rederived] =
     meta.properties
@@ -173,11 +191,17 @@ private[commands] object RecordedProjection {
     * stores the public view's types. It recompiles the definition as a switch from FULL does, at most once a session
     * for a table it would not change.
     */
-  private def retyped(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Option[Rederived] =
+  private def retyped(
+      spark: SparkSession,
+      name: TableIdentifier,
+      meta: MvMetadata,
+      restoring: Option[Long]
+  ): Option[Rederived] =
     if (!meta.usesBackingDataTable) None
     else
       Try {
-        val stored     = DeltaLog.forTable(spark, new Path(meta.location)).update().metadata.schema
+        val log        = DeltaLog.forTable(spark, new Path(meta.location))
+        val stored     = restoring.fold(log.update())(version => log.getSnapshotAt(version)).metadata.schema
         val visible    = spark.table(MvCommandHelper.sqlIdent(name)).schema
         val ranked     = rankedColumns(spark, meta, visible, stored)
         val drifted    = retypedColumns(meta, visible, stored, ranked.keySet)

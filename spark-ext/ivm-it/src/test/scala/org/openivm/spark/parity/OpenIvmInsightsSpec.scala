@@ -152,7 +152,10 @@ class OpenIvmInsightsSpec extends IvmParitySpecBase("openivm-insights") with Int
     it("classifies schema drift as a terminal refresh failure") {
       sql("CREATE TABLE ins_drift_src(id INT NOT NULL, value INT) USING DELTA")
       sql("INSERT INTO ins_drift_src VALUES (1, 10)")
-      sql("CREATE MATERIALIZED VIEW ins_drift_mv AS SELECT id FROM ins_drift_src").collect()
+      // AUTO would rebuild the view from the changed column; INCREMENTAL STRICT refuses it.
+      sql(
+        "CREATE MATERIALIZED VIEW ins_drift_mv REFRESH POLICY INCREMENTAL STRICT AS SELECT id FROM ins_drift_src"
+      ).collect()
       sql("ALTER TABLE ins_drift_src ALTER COLUMN id DROP NOT NULL")
       sql("INSERT INTO ins_drift_src VALUES (2, 20)")
 

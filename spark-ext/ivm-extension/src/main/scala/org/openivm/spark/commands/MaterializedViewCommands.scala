@@ -7386,15 +7386,18 @@ case class ShowRefreshEligibilityCommand(name: TableIdentifier, expectedQueryHas
           else if (!ownership.publicPresent) decline("public_relation_missing", policy)
           else if (!MaterializedViewLifecycle.liveQueryHash(spark, name, ownership).contains(expectedQueryHash))
             decline("query_hash_policy", policy)
-          else if (FeatureGate.stateSyncAsyncEnabled(spark)) decline("async_unsupported", policy)
           // Every refresh refuses a view whose rows follow a projection an earlier build recorded under INCREMENTAL
-          // STRICT, or when its table cannot be rewritten in place, as the refresh decides (#451).
+          // STRICT, or when its table cannot be rewritten in place, as the refresh decides (#451): after it restores a
+          // journaled version, as the refresh first does. That holds in any session, so it comes before a session's
+          // asynchronous state synchronization, which only keeps its guard off.
           else if (
-            RecordedProjection.rederived(spark, name, meta).exists { rederived =>
-              meta.refreshPolicy == RefreshPolicy.IncrementalStrict ||
-              !RecordedProjection.rebuildsInPlace(spark, meta, rederived)
+            RecordedProjection.rederived(spark, name, meta, RecordedProjection.journaled(spark, meta)).exists {
+              rederived =>
+                meta.refreshPolicy == RefreshPolicy.IncrementalStrict ||
+                !RecordedProjection.rebuildsInPlace(spark, meta, rederived)
             }
           ) decline(RecordedProjection.Reason, policy)
+          else if (FeatureGate.stateSyncAsyncEnabled(spark)) decline("async_unsupported", policy)
           else Seq(Row("eligible", expectedQueryHash, target, tableId, null, policy))
       }
     }
@@ -7429,7 +7432,11 @@ case class RefreshMaterializedViewCommand(
     policyChange: Option[RefreshPolicy] = None,
     statementHash: String = "",
     // REFRESH ... FULL: recompute the view once from this build's projection under its registered policy.
-    full: Boolean = false
+    full: Boolean = false,
+    // The reason a REFRESH ... FULL that a CREATE IF NOT EXISTS runs for the view it restates records instead of
+    // full_refresh_requested, and each source whose change history that rebuild re-baselines, with why.
+    reconciled: Option[String] = None,
+    rebaselined: Map[String, String] = Map.empty
 ) extends LeafRunnableCommand {
 
   require(expectedTableId.isEmpty || expectedQueryHash.isDefined, "A table ID pin requires an expected query hash")
@@ -8578,11 +8585,22 @@ case class RefreshMaterializedViewCommand(
               Some(name)
             )
         )
+      // A column the view reads changed type while every column it read is still there. AUTO and INCREMENTAL rebuild
+      // the view once from its sources' current columns, as REFRESH ... FULL does (#476), with reason
+      // source_schema_changed, rather than refuse it below. INCREMENTAL STRICT refuses it and names REFRESH ... FULL,
+      // which a CREATE IF NOT EXISTS that restates the view then runs. Neither rebuilds from a source that is not the
+      // one the view subscribed to: the refresh then refuses or completes as it would otherwise.
+      val retypedRead =
+        !full && policyChange.isEmpty && sourceVersionAdvance.isEmpty &&
+          (loadedMeta.refreshPolicy == RefreshPolicy.Auto || loadedMeta.refreshPolicy == RefreshPolicy.Incremental) &&
+          !loadedMeta.properties.contains(DeltaSourcePolicy.Property) &&
+          SourceFingerprint.retypedCommitted(spark, loadedMeta)
+      val rebuild = full || retypedRead
       val advanced = {
         val recovered = recoverInterruptedSourceVersionAdvance(spark, loadedMeta)
         // A switch pins and journals the latest version of the view's table, which cleanup must not remove (#344). So
         // does REFRESH ... FULL when it rewrites the table's schema (#476).
-        if (policyChange.nonEmpty || full) RefreshPolicyTransition.anchor(spark, recovered) else recovered
+        if (policyChange.nonEmpty || rebuild) RefreshPolicyTransition.anchor(spark, recovered) else recovered
       }
       // Publishes a stopped intercept refresh as its own finalization would have. The views that read this one read its
       // rows, so they get the change of its public rows from the recorded version to the published one.
@@ -8813,7 +8831,7 @@ case class RefreshMaterializedViewCommand(
         if (policyChange.nonEmpty || sourceVersionAdvance.nonEmpty) None
         else RecordedProjection.rederived(spark, name, previous)
       rederivedProjection.foreach { rederived =>
-        val strict  = previous.refreshPolicy == RefreshPolicy.IncrementalStrict && !full
+        val strict  = previous.refreshPolicy == RefreshPolicy.IncrementalStrict && !rebuild
         val inPlace = RecordedProjection.rebuildsInPlace(spark, previous, rederived)
         if (strict || !inPlace) {
           decisionReason = Some(RecordedProjection.Reason)
@@ -8829,7 +8847,7 @@ case class RefreshMaterializedViewCommand(
       val forcedFull = meta.refreshPolicy == RefreshPolicy.Full
       val clocked    = meta.properties.contains(ClockedCdf.Property)
       // REFRESH ... FULL initializes a view under any other policy. A FULL view recomputes as its policy always does.
-      val initializingPolicy = (full && !forcedFull) || rederivedProjection.nonEmpty || policyChange.nonEmpty &&
+      val initializingPolicy = (rebuild && !forcedFull) || rederivedProjection.nonEmpty || policyChange.nonEmpty &&
         (previous.refreshPolicy == RefreshPolicy.Full || (clocked && !previous.properties.contains(
           ClockedCdf.Property
         )))
@@ -10334,7 +10352,7 @@ case class RefreshMaterializedViewCommand(
       // A FULL recompute of unchanged Delta sources would reproduce the view's rows exactly. REFRESH ... FULL, and a
       // rebuild with this build's projection, recompute them anyway.
       if (
-        forcedFull && !full && !initializingPolicy && policyChange.isEmpty && sourceVersionAdvance.isEmpty &&
+        forcedFull && !rebuild && !initializingPolicy && policyChange.isEmpty && sourceVersionAdvance.isEmpty &&
         preparedSourceAdvance.isEmpty && staleWitness.isEmpty && changeBatches.isEmpty && stateLag.isEmpty &&
         FullSourceSnapshot.unchanged(
           spark,
@@ -11075,10 +11093,10 @@ case class RefreshMaterializedViewCommand(
             (schemas, relations.result(), identityMap)
           }
         }
-      // A recompute reads its sources' current columns. REFRESH ... FULL, a switch to FULL and a refresh under FULL
-      // rebuild a view whose read columns are all still there, as after a type widening, retyping its table, and
-      // record its sources as they are now (#476).
-      val recomputesSources = full || policyChange.contains(RefreshPolicy.Full) ||
+      // A recompute reads its sources' current columns. REFRESH ... FULL, a switch to FULL, a refresh under FULL and an
+      // AUTO or INCREMENTAL refresh after a read column changed type rebuild a view whose read columns are all still
+      // there, as after a type widening, retyping its table, and record its sources as they are now (#476).
+      val recomputesSources = rebuild || policyChange.contains(RefreshPolicy.Full) ||
         policyChange.isEmpty && meta.refreshPolicy == RefreshPolicy.Full
       lazy val readColumnsKept = recordedRead.exists(_.forall { case (source, columns) =>
         freshSchemas.get(source).exists(schema => columns.forall(c => schema.fieldNames.exists(_.equalsIgnoreCase(c))))
@@ -12719,7 +12737,8 @@ case class RefreshMaterializedViewCommand(
         val reason =
           if (forcedFull) "policy_full"
           else if (rederivedProjection.nonEmpty) RecordedProjection.Reason
-          else if (full) "full_refresh_requested"
+          else if (retypedRead) SourceFingerprint.RetypedReason
+          else if (full) reconciled.getOrElse("full_refresh_requested")
           else if (initializingPolicy) "policy_initialization"
           else if (stateLag.nonEmpty) stateLag.get.reason
           else if (staticSettingsChanged) "static_settings_changed"
@@ -12729,6 +12748,13 @@ case class RefreshMaterializedViewCommand(
           else if (missingStages.nonEmpty) "missing_staged_changes"
           else if (cdfRebaselineReasons.nonEmpty) "cdf_rebaseline"
           else "replacement_or_unavailable_classifier"
+        // As a refresh that finds them itself records them.
+        if (full && rebaselined.nonEmpty)
+          profile.appendStep(
+            "cdf_rebaseline",
+            rebaselined.toSeq.sorted.map { case (source, why) => s"$source=$why" }.mkString(";"),
+            0L
+          )
         return executeFull(reason)
       }
       // Decide before any write. An input replaced after the write must not be analyzed again.
