@@ -12,7 +12,8 @@ private[spark] final case class StreamingLifecycleSettings(
     stopTimeout: FiniteDuration,
     firstProgressTimeout: FiniteDuration,
     catalogRetryTimeout: FiniteDuration,
-    repairExpiredCommittedBatchReplay: Boolean
+    repairExpiredCommittedBatchReplay: Boolean,
+    adoptLegacyCheckpoints: Boolean
 )
 
 private[spark] object StreamingLifecycleSettings {
@@ -61,19 +62,21 @@ private[spark] object StreamingLifecycleSettings {
         FeatureGate.StreamingCatalogRetryTimeoutKey,
         read(FeatureGate.StreamingCatalogRetryTimeoutKey).getOrElse(FeatureGate.StreamingCatalogRetryTimeoutDefault)
       ),
-      repairExpiredCommittedBatchReplay = read(FeatureGate.StreamingRepairExpiredCommittedBatchReplayKey)
-        .map { value =>
-          Option(value).map(_.trim.toLowerCase(java.util.Locale.ROOT)) match {
-            case Some("true")  => true
-            case Some("false") => false
-            case _ =>
-              StreamingTableErrors.invalid(
-                s"Configuration '${FeatureGate.StreamingRepairExpiredCommittedBatchReplayKey}' must be true or false."
-              )
-          }
-        }
-        .getOrElse(true)
+      repairExpiredCommittedBatchReplay =
+        flag(FeatureGate.StreamingRepairExpiredCommittedBatchReplayKey, read, default = true),
+      adoptLegacyCheckpoints = flag(FeatureGate.StreamingAdoptLegacyCheckpointsKey, read, default = false)
     )
+
+  private def flag(key: String, read: String => Option[String], default: Boolean): Boolean =
+    read(key)
+      .map { value =>
+        Option(value).map(_.trim.toLowerCase(java.util.Locale.ROOT)) match {
+          case Some("true")  => true
+          case Some("false") => false
+          case _             => StreamingTableErrors.invalid(s"Configuration '$key' must be true or false.")
+        }
+      }
+      .getOrElse(default)
 
   private def duration(key: String, value: String): FiniteDuration = {
     val parsed =

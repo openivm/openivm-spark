@@ -1,6 +1,7 @@
 package org.openivm.spark.streaming
 
 import org.apache.hadoop.fs.{FileSystem, Path}
+import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
@@ -20,7 +21,7 @@ import java.nio.charset.StandardCharsets
 /** A valid archive can predate an entire child, including both sides of its RocksDB edge.
   * Keep an independent set of generation markers with the owned parent, outside that archive.
   */
-private[spark] object StreamingDependencyWitness {
+private[spark] object StreamingDependencyWitness extends Logging {
   import StreamingTableDefinition.sha256
 
   @volatile private var beforeMarkerRetirementForTesting: () => Unit    = () => ()
@@ -54,15 +55,19 @@ private[spark] object StreamingDependencyWitness {
         StreamingTableErrors.invalid(s"Cannot retire streaming dependency for '$identity'")
     }
 
-  // Only materialized views have an offline adoption path; it does not certify streaming tables.
-  private def missingGenerationWitness(identity: String): Nothing =
+  // Only materialized views have an offline adoption path; streaming tables are adopted as a child registers again.
+  private def missingGenerationWitness(identity: String, adoptable: Boolean): Nothing =
     StreamingTableErrors.invalid(
       s"Cannot prove complete streaming dependencies for '$identity': missing generation witness; " +
         "verify legacy dependents before manual cleanup" + (
-          if (!identity.startsWith("materialized:")) ""
-          else
+          if (identity.startsWith("materialized:"))
             ". For completed MVs created before dependency witnesses or before enabling sync, use " +
               "LegacyMvMigration: see \"Offline upgrade for legacy CDF materialized views\" in STREAMING_TABLES.md"
+          else if (adoptable)
+            ". If a release that predates dependency witnesses created that streaming table, or it was created " +
+              s"before state synchronization was enabled, set ${FeatureGate.StreamingAdoptLegacyCheckpointsKey}=true " +
+              "to adopt it once"
+          else ""
         )
     )
 
@@ -71,7 +76,8 @@ private[spark] object StreamingDependencyWitness {
       identity: String,
       path: String,
       deltaId: String,
-      tableId: Option[String] = None
+      tableId: Option[String] = None,
+      adoptable: Boolean = false
   ): Unit = {
     if (!configured(spark)) return
     val dir    = directory(path)
@@ -80,11 +86,52 @@ private[spark] object StreamingDependencyWitness {
     val valid =
       if (fs.exists(marker)) fs.getFileStatus(marker).isFile && fs.getFileStatus(marker).getLen == 0L
       else validUpgrade(spark, identity, path, deltaId, tableId)
-    if (!valid) missingGenerationWitness(identity)
+    if (!valid) missingGenerationWitness(identity, adoptable)
   }
 
-  private def requireParent(spark: SparkSession, source: StreamingDependencySource): Unit =
-    requireOwner(spark, source.parentIdentity, source.parentPath, source.parentDeltaTableId, Some(source.parentTableId))
+  /** A streaming generation without a witness directory, because a release that predates witnesses created it or state
+    * synchronization was off, is adopted under the operator's legacy attestation when it or a reader registers again.
+    * Its owner marker starts the set each reader fills as it registers again.
+    */
+  private def adoptLegacy(spark: SparkSession, source: StreamingDependencySource): Unit =
+    if (
+      configured(spark) && !source.parentIdentity.startsWith("materialized:") &&
+      StreamingLifecycleSettings.fromSpark(spark).adoptLegacyCheckpoints
+    ) {
+      val dir = directory(source.parentPath)
+      if (!dir.getFileSystem(spark.sessionState.newHadoopConf()).exists(dir)) {
+        val snapshot   = DeltaLog.forTable(spark, new Path(source.parentPath)).update()
+        val properties = snapshot.metadata.configuration
+        if (
+          snapshot.version >= 0L && snapshot.metadata.id == source.parentDeltaTableId &&
+          properties.get(StreamingTableMetadata.OwnerMarkerKey).contains(StreamingTableMetadata.OwnerMarkerValue) &&
+          properties.get(StreamingTableMetadata.TargetIdentityMarkerKey).contains(source.parentIdentity) &&
+          properties.get(StreamingTableMetadata.TableIdMarkerKey).contains(source.parentTableId)
+        ) {
+          initialize(spark, source.parentPath, source.parentDeltaTableId)
+          logWarning(
+            s"Adopted the dependency witness of '${source.parentIdentity}', which had none, under " +
+              s"${FeatureGate.StreamingAdoptLegacyCheckpointsKey}."
+          )
+        }
+      }
+    }
+
+  private def requireParent(
+      spark: SparkSession,
+      source: StreamingDependencySource,
+      registering: Boolean = false
+  ): Unit = {
+    if (registering) adoptLegacy(spark, source)
+    requireOwner(
+      spark,
+      source.parentIdentity,
+      source.parentPath,
+      source.parentDeltaTableId,
+      Some(source.parentTableId),
+      registering
+    )
+  }
 
   private[streaming] def hasOwnerWitness(spark: SparkSession, path: String, deltaId: String): Boolean = {
     val dir = directory(path)
@@ -497,7 +544,7 @@ private[spark] object StreamingDependencyWitness {
       val tableId = MvCatalog.mvIdentity(meta)
       requireOwner(spark, identity, path, deltaId, Some(tableId))
       materializedSources(spark, meta).foreach { source =>
-        requireParent(spark, source)
+        requireParent(spark, source, registering = true)
         val dir    = directory(source.parentPath)
         val fs     = dir.getFileSystem(spark.sessionState.newHadoopConf())
         val marker = new Path(dir, child(identity, tableId, deltaId))
@@ -584,11 +631,24 @@ private[spark] object StreamingDependencyWitness {
     target.sources.foreach(edgeMarker(spark, target.identity, _, marker, remove = false))
   }
 
+  /** Requires every parent's generation witness before a child registers with it. */
   def requireParents(spark: SparkSession, sources: Seq[StreamingDependencySource]): Unit =
-    sources.foreach(requireParent(spark, _))
+    sources.foreach(requireParent(spark, _, registering = true))
 
   def record(spark: SparkSession, target: StreamingDependencyTarget): Unit =
     if (configured(spark)) {
+      // A stream without a witness adopts its own generation as it registers again, so that it can later be dropped
+      // or rebuilt even if no child ever registers with it.
+      adoptLegacy(
+        spark,
+        StreamingDependencySource(
+          target.identity,
+          target.dataPath,
+          target.deltaTableId,
+          target.tableId,
+          target.formatVersion
+        )
+      )
       val existing = StreamingDependencyCatalog.lookup(spark, target.identity)
       existing.foreach { previous =>
         if (
@@ -1217,7 +1277,7 @@ private[spark] object StreamingDependencyWitness {
       else Set.empty[String]
     if (markers.isEmpty && !configured(spark)) return
     val generation = if (markers.contains(migrated)) migrated else owner(deltaId)
-    if (!markers.contains(generation)) missingGenerationWitness(identity)
+    if (!markers.contains(generation)) missingGenerationWitness(identity, adoptable = false)
     val recorded = markers - generation
     if (!required.subsetOf(recorded) || (complete && !recorded.subsetOf(expected)))
       StreamingTableErrors.invalid(

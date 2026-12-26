@@ -140,6 +140,14 @@ object FeatureGate {
     "spark.openivm.streaming.lifecycleAdmissionTimeout"
   val StreamingRepairExpiredCommittedBatchReplayKey: String =
     "spark.openivm.streaming.repairExpiredCommittedBatchReplay"
+
+  /** Operator attestation, default `false`: each streaming table that a release before range proofs or dependency
+    * witnesses wrote comes from one copy, and its readers register again. Resume then adopts its latest sink epoch
+    * once, after checking everything it can, and records a sink receipt so later resumes prove it without this
+    * setting. Registration adopts a missing dependency witness the same way.
+    */
+  val StreamingAdoptLegacyCheckpointsKey: String =
+    "spark.openivm.streaming.resume.adoptLegacyCheckpoints"
   val StreamingStopTimeoutKey: String                   = "spark.openivm.streaming.stopTimeout"
   val StreamingFirstProgressTimeoutKey: String          = "spark.openivm.streaming.firstProgressTimeout"
   val StreamingCatalogRetryTimeoutKey: String           = "spark.openivm.streaming.catalogRetryTimeout"

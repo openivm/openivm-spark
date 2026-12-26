@@ -2,17 +2,29 @@ package org.openivm.spark.streaming
 
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations}
 import org.apache.spark.sql.delta.actions.SetTransaction
+import org.openivm.spark.common.FeatureGate
 import org.scalatest.funspec.AnyFunSpec
 
 class StreamingUnprovenRangeSpec extends AnyFunSpec with StreamingRestoreTestSupport {
+
+  private val Adopt = FeatureGate.StreamingAdoptLegacyCheckpointsKey
 
   private def refused(source: String, target: String, checkpoint: String, expected: String, rows: String): Unit = {
     val before = checkpointSnapshot(checkpoint)
     intercept[AnalysisException](createStreamingSql(restoreDdl(source, target))).getMessage should include(expected)
     checkpointSnapshot(checkpoint) shouldBe before
     assertBagEqual(target, s"SELECT * FROM VALUES $rows")
+  }
+
+  /** Delta log cleanup that removes the writer commit and the commit after it. */
+  private def cleanUp(target: String): Unit = {
+    val log     = DeltaLog.forTable(spark, new Path(targetPath(target)))
+    val written = log.update().version
+    (1 to 2).foreach(_ => log.startTransaction(None, None).commit(Nil, DeltaOperations.ManualUpdate))
+    log.checkpoint(log.update())
+    truncateDeltaHistoryBeforeLatestCheckpoint(target, requiredVersion = written + 1L)
   }
 
   describe("resume of an epoch whose Delta commit carries no range tag") {
@@ -36,6 +48,83 @@ class StreamingUnprovenRangeSpec extends AnyFunSpec with StreamingRestoreTestSup
       insertRows(source, "(4)")
       createStreamingSqlToCompletion(restoreDdl(source, target))
       assertFramesBagEqual(spark.table(target), spark.table(source))
+    }
+
+    it("adopts a pair from one copy once under the operator's attestation, never a pair from two runs") {
+      val source = "stunp_adopt_src"
+      val target = "stunp_adopt_dst"
+      val run    = branches(source, target, "adopt")
+      stripProofs(run.short)
+      stripProofs(run.long)
+
+      withConf(Adopt, "true") {
+        restore(run.data, run.checkpoint, run.short, run.long)
+        refused(source, target, run.checkpoint, "planned that batch after the Delta commit that wrote it", "(1), (2)")
+      }
+      restore(run.data, run.checkpoint, run.long, run.long)
+      refused(source, target, run.checkpoint, s"set $Adopt=true", "(1), (2), (3)")
+
+      withConf(Adopt, "true")(createStreamingSqlToCompletion(restoreDdl(source, target))).status.queryId shouldBe
+        run.status.queryId
+      receiptExists(run.checkpoint, 1L) shouldBe true
+      createStreamingSqlToCompletion(restoreDdl(source, target))
+      insertRows(source, "(4)")
+      createStreamingSqlToCompletion(restoreDdl(source, target))
+      assertFramesBagEqual(spark.table(target), spark.table(source))
+    }
+
+    it("adopts an epoch whose writer commit Delta log cleanup removed") {
+      val source = "stunp_cleaned_src"
+      val target = "stunp_cleaned_dst"
+      createDeltaSource(source, "id INT")
+      insertRows(source, "(1)")
+      val checkpoint = createStreamingSqlToCompletion(restoreDdl(source, target)).status.checkpointLocation
+      insertRows(source, "(2)")
+      createStreamingSqlToCompletion(restoreDdl(source, target))
+      stripProofs(new Saved(targetPath(target), checkpoint))
+      cleanUp(target)
+
+      refused(source, target, checkpoint, s"set $Adopt=true", "(1), (2)")
+      withConf(Adopt, "true")(createStreamingSqlToCompletion(restoreDdl(source, target)))
+      insertRows(source, "(3)")
+      createStreamingSqlToCompletion(restoreDdl(source, target))
+      assertFramesBagEqual(spark.table(target), spark.table(source))
+    }
+
+    it("adopts a stateful stream only while every state store can load its next batch") {
+      val source = "stunp_state_src"
+      val target = "stunp_state_dst"
+      val ddl =
+        s"""CREATE STREAMING TABLE $target OPTIONS ('trigger' = 'availableNow', 'outputMode' = 'complete')
+           |AS SELECT id % 2 AS parity, COUNT(*) AS events FROM STREAM $source GROUP BY id % 2""".stripMargin
+      createDeltaSource(source, "id INT")
+      insertRows(source, "(1), (2)")
+      val checkpoint = createStreamingSqlToCompletion(ddl).status.checkpointLocation
+      insertRows(source, "(3)")
+      createStreamingSqlToCompletion(ddl)
+      stripProofs(new Saved(targetPath(target), checkpoint))
+
+      // Committed batch 1 left state version 2 in every store, which the next batch loads.
+      val fs     = new Path(checkpoint).getFileSystem(spark.sessionState.newHadoopConf())
+      val stored = fs.globStatus(new Path(checkpoint, "state/*/*/2.*")).map(_.getPath).toSeq
+      stored should not be empty
+      val store  = stored.filter(_.getParent == stored.head.getParent)
+      val hidden = store.map(path => path -> new Path(path.getParent, s"_${path.getName}"))
+      hidden.foreach { case (path, moved) => assert(fs.rename(path, moved)) }
+      withConf(Adopt, "true") {
+        val before = checkpointSnapshot(checkpoint)
+        intercept[AnalysisException](createStreamingSql(ddl)).getMessage should include("which the next batch loads")
+        checkpointSnapshot(checkpoint) shouldBe before
+      }
+      hidden.foreach { case (path, moved) => assert(fs.rename(moved, path)) }
+
+      withConf(Adopt, "true")(createStreamingSqlToCompletion(ddl))
+      insertRows(source, "(4), (5)")
+      createStreamingSqlToCompletion(ddl)
+      assertFramesBagEqual(
+        spark.table(target),
+        spark.sql(s"SELECT id % 2 AS parity, COUNT(*) AS events FROM $source GROUP BY id % 2")
+      )
     }
   }
 

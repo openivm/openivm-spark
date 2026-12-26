@@ -1,19 +1,21 @@
 package org.openivm.spark.streaming
 
+import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
+import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.connector.read.streaming.Offset
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.sources.DeltaSink
-import org.openivm.spark.common.DeltaCommitClassifier
+import org.openivm.spark.common.{DeltaCommitClassifier, FeatureGate}
 import org.openivm.spark.streaming.StreamingTableDefinition.sha256
 
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
 import scala.util.Try
 
-private[streaming] object StreamingCheckpointProgress {
+private[streaming] object StreamingCheckpointProgress extends Logging {
   val InputBinding = "openivm.inputbinding"
   val InputCount   = "openivm.inputcount"
   val CommittedEnd = "openivm.committedend"
@@ -23,6 +25,35 @@ private[streaming] object StreamingCheckpointProgress {
     "Restore the whole target directory, including its _openivm-checkpoint, from one storage-level copy, or " +
       "DROP STREAMING TABLE and CREATE it again to rebuild it from its sources. RESTORE TABLE does not restore " +
       "the checkpoint or the Delta writer epoch."
+
+  private val AdoptionHint =
+    "If this target and its checkpoint come from one copy, as after an upgrade from a release that predates range " +
+      s"proofs, set ${FeatureGate.StreamingAdoptLegacyCheckpointsKey}=true to adopt that epoch once."
+
+  // A state store's file for one version: HDFS-backed `.delta` or `.snapshot`, RocksDB `.zip` or `.changelog`, the
+  // latter two optionally with a checkpoint ID after the version.
+  private val StateVersion = """([0-9]{1,18})(?:_[^.]+)?\.(?:delta|snapshot|zip|changelog)""".r
+
+  /** The checkpoint's state-store directories, relative to its `state` directory, without a file for `version`. */
+  private def stateGaps(root: Path, conf: Configuration, version: Long): Seq[String] = {
+    val state = new Path(root, "state")
+    val fs    = state.getFileSystem(conf)
+    if (version == 0L || !fs.exists(state)) return Nil
+    val held  = scala.collection.mutable.Map.empty[Path, Set[Long]]
+    val files = fs.listFiles(state, true)
+    while (files.hasNext) {
+      val file = files.next().getPath
+      file.getName match {
+        case StateVersion(number) => held(file.getParent) = held.getOrElse(file.getParent, Set.empty) + number.toLong
+        case _                    =>
+      }
+    }
+    val prefix = state.toUri.getPath.stripSuffix("/") + "/"
+    held
+      .collect { case (store, versions) if !versions.contains(version) => store.toUri.getPath.stripPrefix(prefix) }
+      .toSeq
+      .sorted
+  }
 
   def binding(target: StreamingTableTarget, semanticJson: String): Option[String] =
     StreamingTableDefinition
@@ -267,16 +298,26 @@ private[streaming] object StreamingCheckpointProgress {
         refuse(s"checkpoint source range of batch $epoch differs from the Delta commit that wrote it ($progress)")
     }
     original.foreach(end => verifyRange(end.offsets.map(_.map(_.json))))
+    // A commit written before range proofs carries no OpenIVM tag, and its checkpoint has no receipt, or only the one
+    // an earlier adoption recorded. Only the operator can attest that such a pair comes from one copy.
+    val legacy   = written.forall(value => value.tag.isEmpty && !value.marked) && receipt.forall(_.adopted)
+    val adopting = legacy && StreamingLifecycleSettings.fromSpark(spark).adoptLegacyCheckpoints
     def unproven(reason: String): Nothing =
       StreamingTableErrors.invalid(
         s"Cannot resume ${target.sqlIdentifier}: cannot prove that Delta query epoch $epoch wrote the checkpoint " +
-          s"source range of that batch ($progress). $reason $RecoveryHint"
+          s"source range of that batch ($progress). $reason ${if (legacy) s"$AdoptionHint " else ""}$RecoveryHint"
       )
     val wrongCommit = s"the Delta commit of batch $epoch is not the commit this checkpoint recorded ($progress)"
+    val transaction = sink.setTransactions.find(_.appId == query)
     (written, receipt) match {
+      case (_, Some(value)) if value.adopted =>
+        // Adoption recorded the writer transaction and the target version through which it checked continuity.
+        if (
+          !transaction.exists(_.version == epoch) || !transaction.flatMap(_.lastUpdated).contains(value.updated) ||
+          sink.version < value.version
+        ) refuse(wrongCommit)
       case (Some(commit), Some(value)) if !StreamingSinkProof.recorded(value, commit) => refuse(wrongCommit)
       case (None, Some(value)) =>
-        val transaction = sink.setTransactions.find(_.appId == query)
         if (
           !transaction.exists(_.version == epoch) || !transaction.flatMap(_.lastUpdated).contains(value.updated) ||
           sink.version < value.version || StreamingSinkProof.retained(log, value.version)
@@ -330,12 +371,56 @@ private[streaming] object StreamingCheckpointProgress {
         else None
       }
 
-    val writerVersion = written.filter(_.tag.nonEmpty).map(_.version).orElse(receipt.map(_.version)).getOrElse {
-      unproven(
-        "Its commit predates OpenIVM range proofs or was removed by Delta log cleanup, and the checkpoint has " +
-          "no sink receipt for it."
-      )
+    // The operator attests that the pair comes from one copy. Everything else that can refuse such a pair still does:
+    // the plan times Spark and Delta recorded, unloadable state, and target continuity after the writer commit.
+    def adopt(): (Long, StreamingSinkProof.Receipt) = {
+      def decline(reason: String): Nothing =
+        refuse(s"cannot adopt Delta query epoch $epoch, which predates range proofs ($progress): $reason")
+      val end = original
+        .filter(_ => epoch == batch || commit.contains(epoch))
+        .getOrElse(decline("the checkpoint is not at that writer epoch"))
+      val updated = transaction
+        .filter(_.version == epoch)
+        .flatMap(_.lastUpdated)
+        .getOrElse(decline("the target no longer records the writer transaction"))
+      // Spark plans a batch before the sink commits it, and plans the next batch only after that commit.
+      if (end.metadata.forall(_.batchTimestampMs > updated))
+        decline("the checkpoint planned that batch after the Delta commit that wrote it")
+      if (offsets.get(epoch + 1L).flatMap(_.metadata).exists(_.batchTimestampMs < updated))
+        decline("the checkpoint planned the next batch before the Delta commit of that one")
+      val loads = commit.fold(0L)(_ + 1L)
+      stateGaps(root, conf, loads).headOption.foreach { store =>
+        decline(s"state store $store has no version $loads, which the next batch loads")
+      }
+      // Once Delta log cleanup removed the writer commit, continuity starts at the oldest retained commit, as in the
+      // check a running stream applies around each batch.
+      val from = written.map(_.version).getOrElse {
+        log
+          .getChanges(0L, failOnDataLoss = false)
+          .map(_._1)
+          .take(1)
+          .toList
+          .headOption
+          .filter(_ > 0L)
+          .map(_ - 1L)
+          .getOrElse(decline("no retained Delta commit records the writer transaction"))
+      }
+      val range = StreamingSinkProof.range(query, epoch, end.offsets.map(_.map(_.json)))
+      from -> StreamingSinkProof.Receipt(query, epoch, sink.version, updated, range, Nil, adopted = true)
     }
+    val (writerVersion, adoption) =
+      if (adopting) {
+        val (from, adopted) = adopt()
+        (from, Some(adopted))
+      } else {
+        val proven = written.filter(_.tag.nonEmpty).map(_.version).orElse(receipt.map(_.version)).getOrElse {
+          unproven(
+            "Its commit predates OpenIVM range proofs or was removed by Delta log cleanup, and the checkpoint has " +
+              "no sink receipt for it."
+          )
+        }
+        (proven, None)
+      }
     // RESTORE preserves SetTransaction. Even a RESTORE back to the writer starts a new suffix;
     // require neutral commits all the way from the proven write to the snapshot we checked.
     val continuous = writerVersion >= 0L && Try(
@@ -344,10 +429,20 @@ private[streaming] object StreamingCheckpointProgress {
     if (!continuous)
       refuse(
         s"cannot prove target continuity from Delta version $writerVersion through ${sink.version} ($progress): " +
-          "the history is incomplete or contains changes not owned by this query"
+          "the history is incomplete or contains changes not owned by this query" +
+          // Log cleanup can remove the history an earlier adoption checked continuity from.
+          (if (legacy && !adopting && receipt.nonEmpty) s". ${AdoptionHint.stripSuffix(".")}" else "")
       )
     unsealed.foreach(_.publish())
     replayProof.foreach(_())
+    adoption.foreach { adopted =>
+      StreamingSinkProof.writeReceipt(spark, root, adopted)
+      logWarning(
+        s"Adopted ${target.sqlIdentifier} Delta query epoch $epoch, which predates range proofs, under " +
+          s"${FeatureGate.StreamingAdoptLegacyCheckpointsKey}: checked continuity from Delta version $writerVersion " +
+          s"through ${sink.version} ($progress)."
+      )
+    }
     committedEnd
   }
 }
