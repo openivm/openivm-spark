@@ -92,6 +92,35 @@ class OpenIvmIncrementalSnapshotSpec extends AnyFunSpec with Matchers {
     Inventory(1L, Long.MaxValue).compressionHeadroom shouldBe false
   }
 
+  it("bounds each file index page through the 2 GiB split, the V2 cap and petabyte sizes") {
+    val block = BlockBytes.toLong
+    def parts(size: Long): Vector[Long] = {
+      val result = Vector.newBuilder[Long]
+      fileParts(size)(n => result += n)
+      result.result()
+    }
+    val page = 256 * block
+    parts(page - 1) shouldBe (Vector.fill(255)(block) :+ (block - 1))
+    parts(page) shouldBe Vector.fill(256)(block)
+    parts(page + 1) shouldBe Vector(page, 1L)
+
+    // Count identical subtrees once. Even Long.MaxValue needs only a handful of distinct page shapes.
+    def blocks(size: Long): Long =
+      if (size <= block) 1L
+      else {
+        val children = parts(size)
+        children.size should (be >= 2 and be <= 256)
+        children.forall(n => n > 0 && n < size) shouldBe true
+        children.map(n => BigInt(n)).sum shouldBe BigInt(size)
+        children.groupBy(identity).iterator.map { case (n, group) => blocks(n) * group.size }.sum
+      }
+
+    val cap = OpenIvmSnapshotArchive.MaxBytes
+    Seq(cap - 1, cap, cap + 1, 1L << 50, (1L << 50) + 1, Long.MaxValue).foreach { size =>
+      blocks(size) shouldBe (1L + (size - 1) / block)
+    }
+  }
+
   it("round trips a multi-block file, changes just its tail and reuses an identical capture") {
     fixture { f =>
       val bytes = new Array[Byte](BlockBytes + 100)

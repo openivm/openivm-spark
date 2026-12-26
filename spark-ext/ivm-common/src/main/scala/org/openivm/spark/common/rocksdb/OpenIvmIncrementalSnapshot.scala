@@ -77,7 +77,7 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
   }
 
   // The byte length determines the exact number and depth of blocks, even for files larger than a page of refs.
-  private def children(length: Long)(visit: Long => Unit): Unit = {
+  private[rocksdb] def fileParts(length: Long)(visit: Long => Unit): Unit = {
     var capacity = BlockBytes.toLong
     while ((length - 1) / capacity >= Fanout) capacity *= Fanout
     var remaining = length
@@ -121,7 +121,7 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
         // so already compressed SSTs can use the original bytes with no extra framing.
         val encoded = if (probe.compressible(data, 0, data.length)) compress(data) else data
         objects.put(if (encoded.length < data.length) encoded else data)
-      } else objects.put(encode(out => children(length)(n => writeFile(in, n).write(out))))
+      } else objects.put(encode(out => fileParts(length)(n => writeFile(in, n).write(out))))
     }
 
     def writePage(group: Vector[Entry], depth: Int): Ref = {
@@ -209,7 +209,7 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
       } else {
         check(ref.length <= Fanout * RefBytes, "file index size")
         val in = new DataInputStream(new ByteArrayInputStream(get(ref)))
-        children(length)(n => readFile(readRef(in), n, out))
+        fileParts(length)(n => readFile(readRef(in), n, out))
         check(in.read() == -1, "trailing block references")
       }
     }
