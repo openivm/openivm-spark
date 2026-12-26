@@ -5,6 +5,7 @@ import java.time.{Instant, LocalDate, ZoneOffset}
 
 import org.apache.hadoop.fs.{Path => HPath}
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.TableIdentifier
 
 import scala.util.Random
 import scala.util.control.NonFatal
@@ -206,7 +207,8 @@ object LhProdStreamProbe {
     try phase match {
       case "seed"   => seed(spark, lake, a.root.resolve("oracle").toAbsolutePath.toString)
       case "ingest" => if (cycle > 1) maintain(spark); ingest(spark, cycle)
-      case "run"    => exit = run(spark, lake, cycle, !a.get("views").contains("off"))
+      case "run"    => exit = run(spark, lake, cycle, !a.get("views").contains("off"), pairs(a.get("fault")))
+      case "tamper" => pairs(a.get("tamper")).foreach { case (table, kind) => tamper(spark, table, kind) }
       case other    => throw new IllegalArgumentException(s"unknown phase $other")
     } catch {
       case error: Throwable =>
@@ -216,12 +218,67 @@ object LhProdStreamProbe {
     sys.exit(exit)
   }
 
-  private def run(spark: SparkSession, lake: String, cycle: Int, views: Boolean): Int = {
+  /** `kind@table` pairs joined by `+`, as table -> kind. */
+  private def pairs(spec: Option[String]): Map[String, String] =
+    spec.toSeq.flatMap(_.split('+')).filter(_.contains('@')).map(s => s.substring(s.indexOf('@') + 1) -> s.take(s.indexOf('@'))).toMap
+
+  private def location(spark: SparkSession, table: String): java.io.File = {
+    val parts = table.split('.')
+    val meta  = spark.sessionState.catalog.getTableMetadata(TableIdentifier(parts(1), Some(parts(0))))
+    new java.io.File(meta.location)
+  }
+
+  /** Where a fault stops a batch: `commits` after the sink commit and before the checkpoint records it; `sink` after
+    * the offsets and before the sink commit.
+    */
+  private def faulted(spark: SparkSession, table: String, kind: String): java.io.File = kind match {
+    case "commits" => new java.io.File(location(spark, table), "_openivm-checkpoint/commits")
+    case "sink"    => new java.io.File(location(spark, table), "_delta_log")
+    case other     => throw new IllegalArgumentException(s"unknown fault $other")
+  }
+
+  /** Disagreements a legacy proof must refuse: the target's newest commit removed (`txnlow`), the checkpoint's query
+    * ID replaced (`appid`), or the checkpoint's commit before its newest removed (`nocommit`).
+    */
+  private def tamper(spark: SparkSession, table: String, kind: String): Unit = {
+    val dir        = location(spark, table)
+    val checkpoint = new java.io.File(dir, "_openivm-checkpoint")
+    def numbered(d: java.io.File): Seq[Long] =
+      Option(d.listFiles()).toSeq.flatten.map(_.getName).filter(_.matches("\\d+")).map(_.toLong).sorted
+    val done = kind match {
+      case "txnlow" =>
+        val log    = new java.io.File(dir, "_delta_log")
+        val newest = Option(log.listFiles()).toSeq.flatten.map(_.getName).filter(_.matches("\\d{20}\\.json")).max
+        val v      = newest.take(20).toLong
+        if (v % 10 == 0) s"skipped: version $v has a Delta checkpoint"
+        else {
+          Seq(newest, f"$v%020d.crc").foreach(n => new java.io.File(log, n).delete())
+          s"removed Delta version $v"
+        }
+      case "appid" =>
+        val meta = new java.io.File(checkpoint, "metadata")
+        java.nio.file.Files.write(meta.toPath, s"""{"id":"${java.util.UUID.randomUUID()}"}""".getBytes("UTF-8"))
+        "replaced the checkpoint's query id"
+      case "nocommit" =>
+        val commits = numbered(new java.io.File(checkpoint, "commits"))
+        if (commits.size < 2) "skipped: fewer than two commits"
+        else {
+          new java.io.File(checkpoint, s"commits/${commits.init.last}").delete()
+          s"removed commit ${commits.init.last} of ${commits.last}"
+        }
+      case other => throw new IllegalArgumentException(s"unknown tamper $other")
+    }
+    println(s"LH_STREAM $table TAMPER $kind $done")
+  }
+
+  private def run(spark: SparkSession, lake: String, cycle: Int, views: Boolean, faults: Map[String, String]): Int = {
     var exit     = 0
     val listener = new LhStreamProbe.Terminations
     spark.streams.addListener(listener)
     try Streams.foreach { stream =>
       val started = System.nanoTime()
+      val fault   = faults.get(stream.name).map(kind => kind -> faulted(spark, stream.name, kind))
+      fault.foreach { case (_, dir) => dir.setWritable(false, false) }
       try {
         if (cycle == RedeclareAt && stream.name == "raw.st_feed") {
           spark.sql("DROP STREAMING TABLE IF EXISTS raw.st_feed").collect()
@@ -231,7 +288,12 @@ object LhProdStreamProbe {
         val runId   = row.getAs[String]("run_id")
         val failure = listener.await(row.getAs[String]("query_id"), runId, 30L * 60L * 1000L)
         val state   = LhStreamProbe.shown(spark, stream.name, runId)
-        if (failure.nonEmpty || !state.matches("(stopped|completed)/active=false/failure=none")) {
+        if (fault.nonEmpty)
+          println(
+            s"LH_STREAM ${stream.name} cycle=$cycle FAULTED ${fault.get._1} status=$state " +
+              s"terminated=${failure.map(_.take(300)).getOrElse("ok")}"
+          )
+        else if (failure.nonEmpty || !state.matches("(stopped|completed)/active=false/failure=none")) {
           println(
             s"LH_STREAM ${stream.name} cycle=$cycle UNCLEAN status=$state " +
               s"terminated=${failure.map(_.take(400)).getOrElse("ok")}"
@@ -242,8 +304,8 @@ object LhProdStreamProbe {
         case NonFatal(error) =>
           println(s"LH_STREAM ${stream.name} cycle=$cycle ERROR ${LhSession.describe(error).take(700)}")
           exit = 1
-      }
-      exit = math.max(exit, stream.check(spark, cycle))
+      } finally fault.foreach { case (_, dir) => dir.setWritable(true, false) }
+      if (fault.isEmpty) exit = math.max(exit, stream.check(spark, cycle))
       println(s"LH_STREAM ${stream.name} cycle=$cycle seconds=${(System.nanoTime() - started) / 1000000000L}")
     } finally spark.streams.removeListener(listener)
     if (views) Views.foreach { view =>
