@@ -205,7 +205,7 @@ abstract class StrictRefreshLagSpecBase(slug: String) extends IvmParitySpecBase(
 class StrictRefreshAliasRecoverySpec extends StrictRefreshLagSpecBase("strict-refresh-alias") {
   override protected def extraSparkConf: Map[String, String] = super.extraSparkConf + SourceRebinding.logStore
 
-  it("refuses split clocked aliases before restoring a refresh whose publication was lost") {
+  it("restores a refresh whose publication was lost with clocked aliases read at one version while a commit lands") {
     val shared = new File(warehouseDir, "sra_shared").getAbsolutePath
     val staged = new File(warehouseDir, "sra_staged").getAbsolutePath
     val view   = "sra_clocked"
@@ -222,20 +222,24 @@ class StrictRefreshAliasRecoverySpec extends StrictRefreshLagSpecBase("strict-re
     live should be > recorded
     coldStart()
 
-    val late = DeltaCommitClassifier.latestVersion(spark, shared) + 1L
+    val cut  = DeltaCommitClassifier.latestVersion(spark, shared)
+    val late = cut + 1L
     SourceRebinding.copyTable(shared, staged)
     sql(s"INSERT INTO delta.`$staged` VALUES (2, DATE '2020-01-01')")
-    assertUnchangedAfter(view, recorded, live) {
-      val error = intercept[IllegalStateException] {
-        CommandConcurrencyInjection.withBeforeRefreshApply(
-          SourceRebinding.onNextListing(shared)(SourceRebinding.publishCommit(staged, shared, late))
-        )(refreshMv(view))
-      }
-      SourceRebinding.disarm() shouldBe true
-      error.getMessage should include("Conflicting clocked CDF snapshots")
-    }
-    refreshMv(view)
+    // The refresh looks at the shared log once after its locks, so both aliases read that look's version, the
+    // RESTORE after the cut replays to it, and the commit landing after it waits for the next refresh.
+    CommandConcurrencyInjection.withBeforeRefreshApply(
+      SourceRebinding.onNextListing(shared)(SourceRebinding.publishCommit(staged, shared, late))
+    )(refreshMv(view))
+    SourceRebinding.disarm() shouldBe true
+    DeltaCommitClassifier.latestVersion(spark, shared) shouldBe late
     commits(view, live).head._1 shouldBe "RESTORE"
+    meta(view).lastVersion shouldBe mvDataVersion(view)
+    cursors(view) shouldBe names.map(_ -> cut).toMap
+    val atCut = s"SELECT id FROM delta.`$shared` VERSION AS OF $cut WHERE d <= current_date()"
+    assertMvCorrect(view, s"$atCut UNION ALL $atCut")
+
+    refreshMv(view)
     cursors(view) shouldBe names.map(_ -> late).toMap
     assertMvCorrect(view, query)
   }
