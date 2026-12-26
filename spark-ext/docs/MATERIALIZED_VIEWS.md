@@ -2464,7 +2464,12 @@ row for row. When they do, the view's rows can't change: the
 refresh commits nothing, reports `cdf_net_zero_skip`, and advances its input
 cursors, so the next refresh reports `no_pending_deltas`. That holds for
 inputs read through their change data feed and for those read from their
-Delta log. A view whose query reads the clock still refreshes. The check
+Delta log. When another input changed, the check leaves out an input whose
+new commits change no rows, such as a stream's empty micro-batch, whatever its
+column types. With file statistics, which Delta collects by default, Delta
+commits an empty micro-batch without files. Without them it writes an empty
+file that reads as an insert, and the view refreshes. A view
+whose query reads the clock still refreshes. The check
 costs one aggregate of the change rows. Set
 `spark.openivm.refresh.netZeroReloadSkip.enabled=false` to turn it off.
 Inputs that `UPDATE` or `MERGE` changed are checked only with
