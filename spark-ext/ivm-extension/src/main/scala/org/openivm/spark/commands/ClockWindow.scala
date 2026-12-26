@@ -1023,8 +1023,9 @@ private[commands] object ClockWindow extends PredicateHelper {
   private def windowedView(spark: SparkSession, input: String, seen: Set[String]): Boolean =
     !seen.contains(input) && seen.size < 4 && Try {
       val parts = input.split('.')
+      // A lakehouse reports the view's relation under its internal database, and the view keeps its schema's (#534).
       MvCatalog
-        .lookup(spark, TableIdentifier(parts.last, parts.dropRight(1).lastOption))
+        .lookupRelation(spark, TableIdentifier(parts.last, parts.dropRight(1).lastOption))
         .exists { meta =>
           val inlined  = InlineCTE(alwaysInline = true)(spark.sql(meta.querySql).queryExecution.analyzed)
           val sourceOf = WindowRefreshSources.resolve(spark, meta.sourceTables)
