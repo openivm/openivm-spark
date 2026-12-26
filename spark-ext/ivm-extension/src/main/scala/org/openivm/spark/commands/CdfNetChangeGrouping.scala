@@ -104,6 +104,30 @@ private[spark] object CdfNetChangeGrouping {
     read(plan, plan.outputSet).groupBy(_._1).map { case (source, columns) => source -> columns.map(_._2).toSet }
   }
 
+  /** Whether two rows with the same values always contribute the same rows to `plan`: it reads no file location or
+    * other storage detail and nothing random. A clock is fixed within an evaluation.
+    */
+  def valueDetermined(plan: LogicalPlan): Boolean =
+    MvDeterminism.varyingExpressions(plan).forall(MvDeterminism.isTimeDependent) &&
+      !plan
+        .collectWithSubqueries { case node => node }
+        .exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
+
+  /** Per input, the columns `plans` read from it: change images that agree on them change nothing the plans compute
+    * (#544). An input some plan reads where it cannot be named is left out, and so is every input of a plan whose rows
+    * depend on more than its inputs' values.
+    */
+  def imageColumns(spark: SparkSession, plans: Seq[LogicalPlan], sources: Seq[String]): Map[String, Seq[String]] =
+    if (plans.isEmpty || !plans.forall(valueDetermined)) Map.empty
+    else
+      WindowRefreshSources.resolve(spark, sources).fold(Map.empty[String, Seq[String]]) { identify =>
+        val derived = plans.map(plan => RetainedProjection.derive(plan, identify))
+        sources.distinct.flatMap { source =>
+          val read = derived.map(_.get(source))
+          if (read.forall(_.nonEmpty)) Some(source -> read.flatten.flatMap(_.columns).distinct) else None
+        }.toMap
+      }
+
   def projectionUnchanged(rows: DataFrame, names: Set[String]): Boolean = {
     val fields    = rows.schema.fields.toSeq
     val projected = fields.filter(f => names(f.name))
