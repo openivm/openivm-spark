@@ -33,12 +33,16 @@ import org.openivm.spark.common.{
   * reproduce the view's committed rows: the source snapshot vector and the statement clock.
   *
   * Rows are stored as step `refresh_evidence` of the refresh profile, so state sync mirrors them
-  * with the rest of the view state and `SHOW OPENIVM REFRESH PROFILE` lists them. Like every
-  * profile step, they are recorded only while `spark.openivm.profile.refresh` is enabled.
+  * with the rest of the view state and `SHOW OPENIVM REFRESH PROFILE` lists them. They are recorded
+  * while either `spark.openivm.profile.refresh` or `spark.openivm.queryLog.enabled` is enabled, with
+  * the same detail under both. With the query log alone they are the only profile rows.
   */
 object RefreshEvidence extends Logging {
   val StepName = "refresh_evidence"
   val Format   = 1
+
+  /** The profile steps whose details the evidence carries, which a profile keeps even when it records no others. */
+  private[commands] val CarriedSteps: Set[String] = Set(MaintainedReads.Step)
 
   /** Rows were written from one captured snapshot of every source. */
   val SnapshotBound = "snapshot_bound"
@@ -137,7 +141,7 @@ object RefreshEvidence extends Logging {
       profile: RefreshProfile,
       meta: MvMetadata
   ): Option[LogicalPlan] =
-    if (profile.isActive) Try(spark.sql(meta.querySql).queryExecution.analyzed).toOption else None
+    if (profile.recordsEvidence) Try(spark.sql(meta.querySql).queryExecution.analyzed).toOption else None
 
   /** Whether every view definition `written` reads is one `recorded` also read. */
   private[commands] def readsRecordedViews(recorded: LogicalPlan, written: LogicalPlan): Boolean =
@@ -576,7 +580,7 @@ object RefreshEvidence extends Logging {
     plan.collectWithSubqueries { case sample: Sample => sample }.nonEmpty
 
   private def safely(profile: RefreshProfile)(body: => Unit): Unit =
-    if (profile.isActive)
+    if (profile.recordsEvidence)
       try body
       catch {
         case NonFatal(e) =>
