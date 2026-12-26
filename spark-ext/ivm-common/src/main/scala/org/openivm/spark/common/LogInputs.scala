@@ -63,6 +63,9 @@ object LogInputs {
   /** Whether `log` belongs to a recorded log input. */
   def isLogInput(log: DeltaLog): Boolean = !paths.isEmpty && paths.contains(key(log))
 
+  /** Forgets every marked log input, as a new application starts with none. */
+  private[openivm] def forgetForTesting(): Unit = paths.clear()
+
   /** The Delta log of `source` when it is a recorded log input. */
   def logOf(spark: SparkSession, source: String): Option[DeltaLog] =
     if (paths.isEmpty) None else DeltaTableVersion.deltaLogOption(spark, source).filter(isLogInput)
