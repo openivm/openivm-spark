@@ -122,12 +122,14 @@ rcell() { # $1 = cell name, then phase specs
   local name="$1" root="$LH/rc-$1" spec label phase day; shift
   rm -rf "$root"; mkdir -p "$root"
   for spec in "$@"; do
-    IFS=: read -r label phase day <<< "$spec"
+    IFS=: read -r label phase day extra <<< "$spec"
+    local -a more=()
+    [[ -n "${extra:-}" ]] && IFS=, read -ra more <<< "$extra"
     echo "== $name $label $phase ${day:-}"
     # shellcheck disable=SC2086
     java $JOPTS -Xmx3g -Dlog4j2.configurationFile="file:$LH/log4j2.properties" -Dderby.stream.error.file="$root/derby.log" \
       -cp "$(cat "$LH/cp-$label.txt")" org.openivm.spark.longhorizon.LhRecoveryProbe root="$root" "phase=$phase" \
-      ${day:+"day=$day"} 2>>"$root/probe.err" | grep -E '^LH_RECOVERY' || true
+      ${day:+"day=$day"} "${more[@]}" 2>>"$root/probe.err" | grep -E '^LH_RECOVERY' || true
   done
 }
 

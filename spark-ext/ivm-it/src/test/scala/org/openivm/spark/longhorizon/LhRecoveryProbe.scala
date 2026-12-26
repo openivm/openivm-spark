@@ -96,7 +96,7 @@ object LhRecoveryProbe {
           "spark.openivm.stateSync.async.enabled"                -> "false",
           "spark.openivm.deltaInputs.skipChangeCommits.databases" -> "landing",
           "spark.databricks.delta.vacuum.logging.enabled"        -> "true"
-        )
+        ) ++ a.values.collect { case (k, v) if k.startsWith("conf.") => k.stripPrefix("conf.") -> v }
     val spark = LhSession.build(a.root, s"lh-recovery-$phase", openivm, extra)
     var exit  = 0
     try phase match {
