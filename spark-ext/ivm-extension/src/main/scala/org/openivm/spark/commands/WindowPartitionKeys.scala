@@ -1538,10 +1538,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     // both cuts. Every row left after removing the signed tuples existed at
     // both cuts too, so none of them can sort before it. Keep all ties.
     private def survivingWinners(w: Window, value: Expression, keys: LogicalPlan): Option[LogicalPlan] = {
-      val parts  = w.partitionSpec
-      val fields = (parts ++ w.orderSpec.map(_.child)) :+ value
+      val parts = w.partitionSpec
+      // A struct(...) sort key, such as an appended struct(*), orders rows as its fields do (#362).
+      val ordering = StructSortKeys.fields(w)
+      val fields   = (parts ++ ordering.map(_.child)) :+ value
       if (
-        w.orderSpec.isEmpty || !w.orderSpec
+        ordering.isEmpty || !ordering
           .forall(o => safeProbe(o.child) && CdfNetChangeGrouping.lossless(o.child.dataType))
       ) return None
       val number = w.windowExpressions match {
@@ -1559,7 +1561,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           Join(current, images, LeftAnti, Some(same), JoinHint.NONE)
         }
         val by     = current.output.take(parts.size)
-        val orders = w.orderSpec.zip(current.output.drop(parts.size)).map { case (o, a) => o.copy(child = a) }
+        val orders = ordering.zip(current.output.drop(parts.size)).map { case (o, a) => o.copy(child = a) }
         val rank = Alias(
           number.copy(
             windowFunction = DenseRank(orders.map(_.child)),

@@ -739,7 +739,12 @@ total:
 
 The same tiebreaks work in a named window (`WINDOW w AS (...)`), and a struct
 in a ranking may nest (`struct(struct(updated_at), *)`); structs compare field
-by field.
+by field. A refresh that follows only the old and new first rows of each
+changed partition, as it does for a rank-one lookup behind a semi or anti join,
+reads a `struct(...)` sort key as its fields, each ascending with NULLs first,
+or descending with NULLs last when the struct sorts descending. It does so
+whether Spark keeps the struct in the window or computes it below the window, so
+`struct(*)` keeps that path, as listing its columns does.
 
 A window whose SELECT computes other windows must also order their results
 where they can differ between tied rows. Aggregates over the whole partition
