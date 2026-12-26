@@ -135,6 +135,36 @@ target written before cuts existed, the reset is refused with an error that
 names the table. Run `DROP STREAMING TABLE` and then `CREATE` it again to
 rebuild it from the source.
 
+## Native change data feed inputs
+
+A `STREAM` input can read Delta's change data feed natively: `readChangeFeed`
+or `readChangeData` set to `'true'`, without `changeFeedMode`. The stream then
+gets every change row with `_change_type`, `_commit_version` and
+`_commit_timestamp`, as Delta's streaming source gives them.
+
+From Delta 3.3, that source fails on a commit without change files that
+changes one file's stored deletion vector by more rows than it can pass inline
+(delta-io/delta#5662), and on every restart after. A streaming table reads such
+a commit from its files instead, under the rule batch reads use (see
+[Deletion-vector changes that Delta's change feed cannot pass](MATERIALIZED_VIEWS.md#deletion-vector-changes-that-deltas-change-feed-cannot-pass)):
+
+- For a file the commit removed and added back, the rows only the new vector
+  hides are deletes, and the rows only the old one hides are inserts.
+- The rows of any other file it removed or added are deletes or inserts.
+- Every row carries the commit's `_commit_version` and the `_commit_timestamp`
+  Delta's reader gives it.
+
+The commit is emitted once, in the micro-batch that admits its first file.
+Delta still reads every other commit and keeps the offsets, admission limits
+and checkpoint. This covers raw tables and tables OpenIVM maintains, such as
+views' tables and streaming tables, alike.
+
+It has limits:
+
+- A table with a `MAP` column fails such a commit with a streaming-table error
+  that names the version, because Spark cannot compare its rows.
+- An input with `schemaTrackingLocation` keeps Delta's own reader.
+
 ## TEXT file sources
 
 For a catalog-free TEXT file source, use `STREAM(text.` followed by a

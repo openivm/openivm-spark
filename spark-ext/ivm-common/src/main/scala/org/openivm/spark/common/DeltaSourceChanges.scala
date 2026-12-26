@@ -193,6 +193,29 @@ object DeltaSourceChanges {
     /** The caller supplies the last overwrite snapshot. Replay only the accepted commits following that snapshot. */
     def read(spark: SparkSession): DataFrame = read(spark, byteExact = false)
 
+    /** The change rows Delta's change-feed reader gives each accepted commit: all rows of a file it removed or added
+      * whole, and for a file it removed and added back under another deletion vector, the rows only the new vector
+      * hides as deletes and those only the old one hides as inserts. Unlike [[read]], rows of one file never cancel rows
+      * of another.
+      */
+    private[spark] def changeFeed(spark: SparkSession): DataFrame = {
+      require(overwrites.isEmpty, "A whole-table overwrite has no change rows of its files")
+      checkIdentity(log, snapshot.metadata.id, end)
+      val conf = spark.sessionState.conf
+      require(
+        changes.isEmpty || (!conf.ignoreMissingFiles && !conf.ignoreCorruptFiles),
+        "Delta replay requires strict file reads"
+      )
+      if (changes.isEmpty)
+        stamp(
+          spark.createDataFrame(spark.sparkContext.emptyRDD[Row], snapshot.schema),
+          "insert",
+          new Timestamp(0L),
+          end
+        )
+      else changes.map(readEachFile(log, snapshot, _)).reduce(_.unionByName(_))
+    }
+
     private[spark] def pastRetention(version: Long): Boolean = CollectedChangeFeed.pastRetention(snapshot, version)
 
     // Only the accepted images after the final overwrite can need a change file.
@@ -330,6 +353,12 @@ object DeltaSourceChanges {
   /** Plans the interval for a reader of the columns in `readColumns`, or of every column when it is `None`. A
     * metadata change of another column, or of a comment, leaves that reader's rows unchanged.
     */
+  /** The change rows Delta's change-feed reader gives `version` of the table `tableId` at `log`, read from the commit's
+    * files (see [[Plan.changeFeed]]).
+    */
+  private[spark] def commitChangeFeed(spark: SparkSession, log: DeltaLog, tableId: String, version: Long): DataFrame =
+    plan(log, tableId, version - 1L, version, "log", skip = false, managed = false).changeFeed(spark)
+
   def plan(
       log: DeltaLog,
       tableId: String,
@@ -1005,6 +1034,34 @@ object DeltaSourceChanges {
   }
 
   private def dataColumns(snapshot: Snapshot) = snapshot.schema.fieldNames.toVector.map(dataColumn)
+
+  private val FileColumn = "__openivm_change_file"
+
+  // Delta's change-feed reader compares each file only with itself, so equal rows of two files never cancel.
+  private def readEachFile(log: DeltaLog, snapshot: Snapshot, change: Change): DataFrame = {
+    def scan(files: Seq[AddFile]): DataFrame =
+      log.createDataFrame(snapshot, files.toList, isStreaming = false).select(dataColumns(snapshot): _*)
+    def signed(rows: DataFrame, kind: String): DataFrame = stamp(rows, kind, change.timestamp, change.version)
+    val again                  = change.removed.map(_.path).toSet.intersect(change.added.map(_.path).toSet)
+    val (before, removedWhole) = change.removed.partition(file => again(file.path))
+    val (after, addedWhole)    = change.added.partition(file => again(file.path))
+    val parts                  = Vector.newBuilder[DataFrame]
+    if (removedWhole.nonEmpty) parts += signed(scan(removedWhole), "delete")
+    if (addedWhole.nonEmpty) parts += signed(scan(addedWhole), "insert")
+    if (again.nonEmpty) {
+      require(
+        SourceVersionDelta.supportsBagDiff(snapshot.schema),
+        "Cannot compare rewritten Delta files containing maps"
+      )
+      def tagged(files: Vector[AddFile]): DataFrame =
+        files.map(file => scan(Seq(file)).withColumn(FileColumn, lit(file.path))).reduce(_.unionByName(_))
+      val old = tagged(before)
+      val now = tagged(after)
+      parts += signed(FloatingPointBits.exceptAll(old, now).drop(FileColumn), "delete")
+      parts += signed(FloatingPointBits.exceptAll(now, old).drop(FileColumn), "insert")
+    }
+    parts.result().reduce(_.unionByName(_))
+  }
 
   private def dataColumn(name: String): Column = col(s"`${name.replace("`", "``")}`")
 
