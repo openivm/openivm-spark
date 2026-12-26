@@ -18,10 +18,12 @@ versions. An error while reading the rows it compares fails the statement.
 
 ## Before you verify
 
-- Refresh with `spark.openivm.profile.refresh=true`, set when the session
-  starts. Each successful CREATE and REFRESH then records a `refresh_evidence`
-  row (see [Guarded refresh](GUARDED_REFRESH.md)). A refresh recorded without
-  evidence cannot be verified.
+- Refresh with `spark.openivm.profile.refresh=true` or
+  `spark.openivm.queryLog.enabled=true`, set when the application starts. Each
+  successful CREATE and REFRESH then records a `refresh_evidence` row (see
+  [Guarded refresh](GUARDED_REFRESH.md)). Both settings record the same row; with
+  the query log alone it is the only row `SHOW OPENIVM REFRESH PROFILE` lists for
+  the operation. A refresh recorded without evidence cannot be verified.
 - Run VERIFY in a session with that refresh's Spark version, SQL settings and
   `spark.sql.session.timeZone`.
 - Name the view as `REFRESH` would. That includes the internal database a
