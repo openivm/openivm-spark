@@ -138,8 +138,14 @@ reference carries the encoded length and SHA-256. A new
 inventory omits deleted files. It can restore independently of all earlier
 inventories.
 
+If the final commit rename returns a failure after the storage service
+published the record, the writer checks the exact record at its destination.
+The bytes must match exactly. With writer fencing enabled, the application
+must also pass the usual post-commit lease check.
+
 Publication hashes the captured contents and verifies new objects before
-installing them under `.openivm-state-sync/objects-v3/`. A bounded cache
+installing them under `.openivm-state-sync/objects-v3/`. If rename does not
+preserve a strong ETag, it also verifies the installed bytes. A bounded cache
 can skip read-back when a strong storage ETag matches the previous confirmed
 publication for that destination. An absent, weak, changed or evicted version
 requires verification of the bytes. A filename or timestamp cannot establish
@@ -151,8 +157,20 @@ live state, capture files, recovery work and normal RocksDB compaction.
 After the first V3 commit, new retained-input segments use the
 `retained_blocks` column family. Markers and segment seals remain in the
 default family. Existing segments stay readable without rewriting them.
-RocksDB controls automatic compaction. Publication does not force compaction.
-A compaction can replace multiple immutable files and cause a burst of writes.
+New segments in the separate family use [UUIDv7](https://www.rfc-editor.org/rfc/rfc9562.html#section-5.7)
+to keep the key ranges of grouped appends close together. Clock changes
+can affect compaction locality. Recovery uses the complete segment IDs,
+source versions, parent links and digests, independently of clock order.
+
+Publication takes a RocksDB checkpoint and never requests compaction.
+RocksDB schedules automatic compaction per column family. Separately, the
+OpenIVM maintenance loop checks registered databases every 60 seconds by
+default (`spark.openivm.rocksdb.maintenanceInterval`). It calls
+`compactRange()` when a store's SST count exceeds **both** the configured
+threshold (32 by default, `spark.openivm.rocksdb.compactionThresholdSstCount`)
+and twice the count after the last maintenance compaction for that registration.
+These settings govern the maintenance sweep only. A compaction can replace
+multiple immutable files and cause a burst of writes on the next publication.
 
 **Retention.** Generation pruning removes old commits and their snapshot
 directories. It leaves shared V3 objects in place, including objects from
@@ -210,11 +228,18 @@ only at backfill. These are storage patterns derived from IVM-DS
 [`int_engagement_receipt_latest`](https://github.com/openivm/ivm-bench/blob/87b843b0ef14858c59ead07a9b97d95c56bac803/src/workloads/extended-tpcds/models/int_engagement_receipt_latest.sql)
 and [`int_hist_active_candidates_28d`](https://github.com/openivm/ivm-bench/blob/87b843b0ef14858c59ead07a9b97d95c56bac803/src/workloads/extended-tpcds/models/int_hist_active_candidates_28d.sql).
 The probe uses seeded synthetic bytes. It runs neither SQL nor a cloud
-benchmark. Each row reports the V2 ZIP, V3 newly written bytes including
-the root, object reads during publication, forced compaction time and cold
-restore time. Every cut checks the restored file inventory byte for byte.
-A final fault injection must reject a missing payload. The probe uses a
-temporary local directory and cleans it up on exit.
+benchmark. Each row reports the V2 ZIP, new V3 bytes including the root,
+object reads during publication and timings in microseconds. V2 packing
+writes a local ZIP. V3 packing includes local object I/O and verification.
+Neither timing includes a remote commit. Every cut checks the restored file
+inventory byte for byte.
+
+At the largest no-change step the probe deletes a referenced object during
+restore. It must reject the incomplete snapshot. The probe uses the intact
+checkpoint to republish just that object and reproduce the original manifest.
+`REPAIRED_ONE` means the subsequent cold restore also passed. Timings and
+byte counts exclude the injection and repair. The probe cleans up its
+temporary local directory on exit.
 
 ### Asynchronous publication
 

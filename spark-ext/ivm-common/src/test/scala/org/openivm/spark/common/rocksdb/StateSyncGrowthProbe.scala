@@ -1,10 +1,10 @@
 package org.openivm.spark.common.rocksdb
 
-import java.io.{File, IOException}
+import java.io.{File, FileNotFoundException}
 import java.nio.file.{Files, Path}
 
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.{FileSystem, FileUtil, Path => RemotePath}
+import org.apache.hadoop.fs.{FileSystem, FileUtil, FilterFileSystem, FSDataInputStream, Path => RemotePath}
 
 /** Local storage stress probe. Replays two IVM-DS mutation patterns on synthetic bytes, without executing SQL.
   * Both encoders see the same immutable RocksDB cut. Run manually with ivmCommon / Test / runMain.
@@ -37,7 +37,9 @@ object StateSyncGrowthProbe {
       }
       .toMap
 
-    println("history_KiB,step,logical_B,v2_B,v3_B,v3_writes,reused_B,read_back_B,compact_us,restore_us,verified")
+    println(
+      "history_KiB,step,logical_B,v2_B,v3_B,v3_writes,reused_B,read_back_B,compact_us,checkpoint_us,v2_pack_us,v3_pack_us,restore_us,verified"
+    )
     try {
       var prior = 0
       var size  = 64
@@ -48,27 +50,58 @@ object StateSyncGrowthProbe {
           val restore  = Files.createTempDirectory(work, "restore")
           val manifest = work.resolve(OpenIvmIncrementalSnapshot.ManifestName).toFile
           val zip      = work.resolve("snapshot.zip").toFile
+          val startCut = System.nanoTime()
           stores.indices.foreach { i =>
             Files.createDirectories(path(cut, i).getParent)
             stores(i).checkpointTo(path(cut, i))
           }
-          val files   = OpenIvmStateSync.backupFiles(cut.toFile)
-          val logical = files.iterator.map(_.length()).sum
+          val checkpointUs = (System.nanoTime() - startCut) / 1000
+          val files        = OpenIvmStateSync.backupFiles(cut.toFile)
+          val logical      = files.iterator.map(_.length()).sum
+          val startZip     = System.nanoTime()
           OpenIvmSnapshotArchive.pack(cut.toFile, files, zip, _ => ())
-          val writer  = new Writer(fs, control, receipts)
-          val proof   = OpenIvmIncrementalSnapshot.pack(cut.toFile, files, manifest, writer, _ => ())
+          val zipUs     = (System.nanoTime() - startZip) / 1000
+          val startTree = System.nanoTime()
+          val writer    = new Writer(fs, control, receipts)
+          val proof     = OpenIvmIncrementalSnapshot.pack(cut.toFile, files, manifest, writer, _ => ())
+          val treeUs    = (System.nanoTime() - startTree) / 1000
+          writer.committed()
+          def extract(from: FileSystem, into: Path): Unit =
+            OpenIvmIncrementalSnapshot.extract(
+              from,
+              control,
+              new RemotePath(work.toUri),
+              proof,
+              into.toFile,
+              full = true
+            )(_ => true)
+
+          // Break a real dependency on the last idle cut, then republish the exact same checkpoint.
+          val inject = history == maxKiB && label == "no_change"
+          if (inject) {
+            val fault = new FilterFileSystem(fs) {
+              override def open(path: RemotePath, bufferSize: Int): FSDataInputStream = {
+                if (getFileStatus(path).getLen > 8192) require(delete(path, false))
+                super.open(path, bufferSize)
+              }
+            }
+            try {
+              extract(fault, Files.createTempDirectory(work, "broken"))
+              sys.error("missing block unexpectedly restored")
+            } catch {
+              case _: FileNotFoundException => ()
+            }
+            Files.delete(manifest.toPath)
+            val retry = new Writer(fs, control, receipts)
+            require(OpenIvmIncrementalSnapshot.pack(cut.toFile, files, manifest, retry, _ => ()) == proof)
+            require(retry.uploadedObjects == 1, "expected to repair exactly the missing object")
+            retry.committed()
+          }
+
           val started = System.nanoTime()
-          OpenIvmIncrementalSnapshot.extract(
-            fs,
-            control,
-            new RemotePath(work.toUri),
-            proof,
-            restore.toFile,
-            full = true
-          )(_ => true)
+          extract(fs, restore)
           val restoreUs = (System.nanoTime() - started) / 1000
           require(inventory(cut.toFile) == inventory(restore.toFile), "restored bytes or names differ")
-          writer.committed()
           println(
             Seq(
               history,
@@ -80,8 +113,11 @@ object StateSyncGrowthProbe {
               writer.reusedBytes,
               writer.readBackBytes,
               compactUs,
+              checkpointUs,
+              zipUs,
+              treeUs,
               restoreUs,
-              "OK"
+              if (inject) "REPAIRED_ONE" else "OK"
             ).mkString(",")
           )
           Files.delete(zip.toPath)
@@ -114,28 +150,6 @@ object StateSyncGrowthProbe {
         publish("forced_compaction", (System.nanoTime() - start) / 1000)
         prior = history
         size *= 2
-      }
-
-      // Demonstrate fail-closed recovery on a missing dependency without touching any external namespace.
-      val probe    = new Writer(fs, control, receipts)
-      val payload  = bytes(16384)
-      val source   = Files.createTempDirectory(work, "missing")
-      val file     = Files.write(source.resolve("block"), payload)
-      val manifest = work.resolve(OpenIvmIncrementalSnapshot.ManifestName).toFile
-      val proof    = OpenIvmIncrementalSnapshot.pack(source.toFile, Seq(file.toFile), manifest, probe, _ => ())
-      require(fs.delete(Ref(payload.length, sha256(payload)).path(control), false))
-      try {
-        OpenIvmIncrementalSnapshot.extract(
-          fs,
-          control,
-          new RemotePath(work.toUri),
-          proof,
-          work.resolve("missing-restore").toFile,
-          full = true
-        )(_ => true)
-        sys.error("missing block unexpectedly restored")
-      } catch {
-        case _: IOException => System.err.println("Missing block refused")
       }
     } finally {
       stores.foreach(_.close())
