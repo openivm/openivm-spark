@@ -4,7 +4,7 @@ import java.io.File
 
 import org.apache.spark.sql.{AnalysisException, SparkSession}
 import org.openivm.spark.common.{DeltaSourcePolicy, FeatureGate, LakehouseRoots, MvCatalog, MvMetadata}
-import org.openivm.spark.common.rocksdb.OpenIvmStateSync
+import org.openivm.spark.common.rocksdb.{OpenIvmRocksDBConf, OpenIvmStateSync}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** A single-lakehouse deployment names every OpenIVM location inside its lakehouse. Dropping those settings must
@@ -224,5 +224,33 @@ class LakehouseRootsRestartSpec extends IvmParitySpecBase("lakehouse-roots-resta
     val outside = intercept[IllegalStateException](sql(create)).getMessage
     Seq("lhrs_bpl.lhrs_btotals", "outside every lakehouse", "lhrs_bhouse", "Nothing was changed")
       .foreach(text => outside should include(text))
+  }
+
+  it("acknowledges a no-op refresh with the home lakehouse's covering generation") {
+    val house = s"$warehouseDir/lhrs_ehouse"
+    val view  = "lhrs_elk.lhrs_etotals"
+    // As production runs: the query log on, the refresh profile off, and no state-sync URI or telemetry directory.
+    val conf = shared ++ Map(
+      FeatureGate.QueryLogEnabledKey            -> "true",
+      OpenIvmRocksDBConf.MaintenanceIntervalKey -> "1h"
+    )
+    def commits =
+      Option(new File(s"$house/${LakehouseRoots.StateSyncFolder}/.openivm-state-sync/commits").list()).toSeq.flatten
+        .filter(_.endsWith(".commit"))
+        .sorted
+    restart(conf)
+    sql(s"CREATE DATABASE lhrs_elk LOCATION 'file:$house/Tables/lhrs_elk'")
+    sql("CREATE TABLE lhrs_elk.lhrs_esrc (k INT, v BIGINT) USING DELTA")
+    sql("INSERT INTO lhrs_elk.lhrs_esrc VALUES (1, 10), (2, 20)")
+    sql(
+      s"CREATE MATERIALIZED VIEW $view AS SELECT k, SUM(v) AS total, COUNT(*) AS n FROM lhrs_elk.lhrs_esrc GROUP BY k"
+    )
+    sql("INSERT INTO lhrs_elk.lhrs_esrc VALUES (1, 1), (3, 30)")
+    refreshMv(view)
+    val published = commits
+    refreshMv(view)
+    // The generation the refresh before it published covers it, though the Hive catalog serves `file:` through a
+    // wrapper and the derived telemetry directory is a sink.
+    commits shouldBe published
   }
 }

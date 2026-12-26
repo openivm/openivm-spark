@@ -1050,6 +1050,27 @@ class OpenIvmStateSyncCheckpointCanarySpec extends AnyFunSpec with BeforeAndAfte
       OpenIvmStateBarrier.telemetrySinkDisjoint(state.resolve("queue").toUri.toString, conf, state) shouldBe false
     }
 
+    it("accepts a disjoint telemetry sink whatever filesystem class serves its scheme") {
+      val state = Files.createDirectories(newDir("sink-filesystem-class").toPath.resolve("state")).toRealPath()
+      val conf  = new org.apache.hadoop.conf.Configuration()
+      // As the Hive catalog serves `file:` with a wrapper, and a runtime may serve `abfss:` with its own class.
+      conf.set("fs.file.impl", classOf[org.apache.hadoop.fs.FilterFileSystem].getName)
+      conf.set("fs.abfss.impl", classOf[org.apache.hadoop.fs.FilterFileSystem].getName)
+      val onelake = "abfss://workspace@onelake.dfs.fabric.microsoft.com/lakehouse.Lakehouse/Files/_openivm-telemetry"
+      OpenIvmStateBarrier.telemetrySinkDisjoint(state.resolveSibling("telemetry").toUri.toString, conf, state) shouldBe
+        true
+      OpenIvmStateBarrier.telemetrySinkDisjoint(state.resolve("receipts").toUri.toString, conf, state) shouldBe false
+      OpenIvmStateBarrier.telemetrySinkDisjoint(onelake, conf, state) shouldBe true
+      // Not when its path is the root's own, as a filesystem that writes it to local disk would.
+      OpenIvmStateBarrier.telemetrySinkDisjoint(
+        s"abfss://workspace@onelake.dfs.fabric.microsoft.com${state.resolve("receipts").toUri.getPath}",
+        conf,
+        state
+      ) shouldBe false
+      conf.set("fs.abfss.impl", classOf[org.apache.hadoop.fs.LocalFileSystem].getName)
+      OpenIvmStateBarrier.telemetrySinkDisjoint(onelake, conf, state) shouldBe false
+    }
+
     it("accounts for independent queue writes without a span, profile, or synchronous sink") {
       Seq("disabled", "disjoint", "overlap", "unknown", "missing", "dual-unknown").foreach { arm =>
         val fixture = newDir(s"queue-sink-$arm")
