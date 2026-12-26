@@ -336,6 +336,89 @@ Spark calls in the emitted SQL. `XXHASH64` uses a typed opaque planning marker
 instead of a DuckDB hash; Spark evaluates the original call with all its arguments,
 including nulls, and Spark's seed of 42.
 
+A `DECIMAL` product or quotient, of row values or of aggregates, uses a marker
+typed as Spark's result: DuckDB widens an operand of a product to the other's
+width and divides `DECIMAL` values as `DOUBLE` (#353). The marker restores
+Spark's arithmetic in parentheses, with each `DECIMAL` aggregate it takes cast
+to Spark's type for it and an `AVG` of a `DECIMAL` as `openivm_decimal_average`
+of the sum and count the program keeps.
+
+Such arithmetic over a window aggregate takes the same marker (#398), whose
+native inputs are the window aggregates themselves, spliced in as written. DuckDB
+still computes each window, so the view keeps `WINDOW_PARTITION`, and Spark
+evaluates the arithmetic over the windows' values. A window's span is its own
+origin, which covers its `OVER` clause; its frame bounds carry no source
+position of their own.
+
+A `DECIMAL` sum or difference of aggregates that reads an `AVG` of a `DECIMAL`
+uses the same marker among the view's output rows (#375), so the average is
+Spark's own rather than OpenIVM's `DOUBLE` derivation. Under a `HAVING`,
+`ORDER BY` or `LIMIT` it stays native, so DuckDB still relates the clause to the
+column. Other sums and differences of aggregates stay native unless DuckDB's
+types make Spark compute them at another scale (#388). DuckDB sums a
+`DECIMAL(p, s)` in `DECIMAL(38, s)` and integers in `HUGEINT`, and adds or
+subtracts at a common type of the most integer digits and the larger scale with
+a carry digit, of at most 38 digits, to which it casts an operand of another
+scale or stored in fewer bits. Spark adds its own carry digit to such a cast
+operand, so where the common type has 38 digits it computes the result with a
+fractional digit fewer. The prepass replays both typings for each addition and
+subtraction, over rows anywhere and over aggregates among the output rows or in
+a projection of window or subquery sums, and gives one that Spark would compute
+at another scale the marker, which also covers the arithmetic around it. Below
+38 digits Spark computes such a cast operand's sum or difference at the query's
+scale with an integer digit more, so the prepass gives one it would widen the
+marker too where the view stores it (#427), but not in a filter, a join
+condition or an ordering. A `HAVING` that reads or repeats an output DuckDB's
+types round or widen keeps the native arithmetic for every output of the view,
+which DuckDB relates to the clause: the prepass flags a view with a rounded one
+(`Prepared.roundedHaving`), whose classification recomputes it in full with
+reason `decimal_having_rounded`, which `INCREMENTAL` and `INCREMENTAL STRICT`
+refuse (#411), and a widened one keeps the wider type. A `HAVING` over other
+aggregates leaves every output its marker, and the classification finds the
+backing columns that the `HAVING` reads in the initial load with Spark's
+expressions restored. Refresh derives the others from the aggregates the program keeps,
+and Spark rounds each of their steps.
+
+A negation of a `DECIMAL` wider than 34 digits follows the Spark line (#350):
+Spark 4.1 rounds it to 34 significant digits, while DuckDB negates exactly,
+folds a negated constant and moves a negation compared with a constant onto the
+constant. Spark folds such a constant, or `abs` of one, to a literal of its
+type, and a negation compared with a constant becomes a marker that restores as
+`(-(...))`.
+
+A `COALESCE`, `IFNULL`, `IF`, `CASE`, `GREATEST` or `LEAST` whose Spark type
+rounds the fraction of a `DECIMAL` value uses a marker of that type (#364):
+Spark 4 widens a `DECIMAL` and an integer to keep the integer's digits, while
+DuckDB keeps the `DECIMAL`'s scale. The marker restores the call itself, so
+Spark types it on each line. Such a call whose `DECIMAL` values need more than
+38 digits at one type takes the marker on both lines, because Spark 3.5 keeps
+their larger scale where DuckDB keeps their integer digits. A `DECIMAL`
+addition or subtraction over rows whose operands need more than 38 digits at one
+type also uses a marker of its type: DuckDB casts both operands to `DECIMAL(38)` at
+the larger scale, which has no room for an `INT` beside `DECIMAL(38,30)`.
+
+Spark converts a string that is compared, computed or combined with another
+type, and a value passed where a string is expected, through casts its analysis
+adds. Their types depend on ANSI mode: `k > 0` over a `STRING` `k` casts `k` to
+`INT`, or both sides to `BIGINT` under ANSI mode, and `k IN (1, 2)` compares
+strings unless ANSI mode is on. DuckDB rejects most of these mixes and casts
+the rest its own way, parsing a constant itself. So the prepass writes each cast
+Spark adds to or from a string around the operand it converts, at Spark's type,
+and folds a constant operand to the value Spark computes for it. It finds the
+operand by its place in the expression the analyzer gave the cast's span to,
+because the analyzer gives a resolved column the span where it first resolved
+it. The emitted SQL keeps each cast, so Spark evaluates it in the session's ANSI
+mode. A marker's Spark SQL keeps Spark's own casts.
+
+Spark's `AVG` sums an integral argument in `DOUBLE`, while DuckDB keeps the
+argument's type for the average's sum, which wraps past `BIGINT`'s range
+(#390). So the prepass casts the argument of each aggregate `AVG`, without
+`DISTINCT`, whose analyzed argument is integral to `DOUBLE`, as Spark's `AVG`
+casts each value it adds. It finds the call by the span the analyzer gave the
+average. An average in `HAVING` or `ORDER BY` that the analyzer resolved to one
+the aggregate already computes has no span of its own; it follows the other
+averages of the same written argument when all of them sum integers.
+
 ### 6.1 Rename rules
 
 The scanner stores rename rules by top-level comma count.

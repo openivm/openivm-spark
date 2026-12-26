@@ -17,6 +17,7 @@ import org.openivm.spark.common.{
   DeltaShape,
   MemoryMainRefs,
   MvMetadata,
+  PathInputs,
   PinnedSourcePathMissingException,
   WorkloadFacts
 }
@@ -475,6 +476,17 @@ class OpenIvmCompiler private (
       .toMap
     val byShort = registeredShortNames.iterator.map(short => short.toLowerCase(Locale.ROOT) -> short).toMap
     if (exact.isEmpty && byShort.isEmpty) return sql
+    // A Delta table read by path is registered under its PathInputs name, which the relation spells as its path.
+    val located = registeredShortNames.toVector.flatMap(short => PathInputs.shortLocation(short).map(short -> _))
+    def byPath(text: String): Option[String] =
+      SparkTimeTravelSql.caseSensitiveSegments(text) match {
+        case Seq(format, written) if located.nonEmpty && format.equalsIgnoreCase("delta") =>
+          located.collect { case (short, location) if PathInputs.sameLocation(written, location) => short } match {
+            case Seq(short) => Some(short)
+            case _          => None
+          }
+        case _ => None
+      }
 
     val segment = """(?:"(?:[^"]|"")+"|[A-Za-z0-9_]+)"""
     val chain   = s"$segment(?:\\s*\\.\\s*$segment)+"
@@ -541,7 +553,7 @@ class OpenIvmCompiler private (
               val parts = SparkTimeTravelSql.identifierSegments(text)
               while (tokens.hasNext && isComment(tokens.head.matched)) tokens.next()
               if (parts.size > 1 && (!tokens.hasNext || tokens.head.matched != "(")) {
-                exact.get(parts).orElse(byShort.get(parts.last)).foreach { short =>
+                exact.get(parts).orElse(byShort.get(parts.last)).orElse(byPath(text)).foreach { short =>
                   out ++= sql.substring(copied, token.start)
                   out ++= short
                   copied = token.end

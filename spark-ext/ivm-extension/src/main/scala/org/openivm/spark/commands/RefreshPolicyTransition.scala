@@ -297,7 +297,27 @@ private[commands] object RefreshPolicyTransition {
     * tables that read it, and CREATE.
     */
   def wedgedRecovery(spark: SparkSession, view: String, meta: MvMetadata): String =
-    if (scala.util.Try(MaterializedViewReplacement.readBy(spark, meta)).getOrElse(true))
+    dropAndCreate(view, readers(spark, meta))
+
+  /** What rebuilds a view that no refresh can rebuild in place: CREATE OR REPLACE, where a replacement accepts the
+    * view, otherwise DROP, which also drops the views and streaming tables that read it, and CREATE, naming why the
+    * replacement refuses it (#451).
+    */
+  def redefinitionRecovery(spark: SparkSession, view: String, meta: MvMetadata): String = {
+    val read = readers(spark, meta)
+    scala.util.Try(MaterializedViewReplacement.refusal(spark, meta.name, meta)) match {
+      case scala.util.Success(None) =>
+        s"Restate it with CREATE OR REPLACE MATERIALIZED VIEW, or ${dropAndCreate(view, read)}"
+      case scala.util.Success(Some(reason)) => s"CREATE OR REPLACE refuses it, as $reason: ${dropAndCreate(view, read)}"
+      case _                                => dropAndCreate(view, read)
+    }
+  }
+
+  private def readers(spark: SparkSession, meta: MvMetadata): Boolean =
+    scala.util.Try(MaterializedViewReplacement.readBy(spark, meta)).getOrElse(true)
+
+  private def dropAndCreate(view: String, read: Boolean): String =
+    if (read)
       s"DROP MATERIALIZED VIEW $view, which also drops the views and streaming tables that read it, and CREATE " +
         "them again"
     else s"DROP MATERIALIZED VIEW $view and CREATE it again"
@@ -448,6 +468,79 @@ private[commands] object RefreshPolicyTransition {
       spark.sql(s"ALTER VIEW ${sqlIdent(name)} SET TBLPROPERTIES ('${MvProjectionSource.CatalogProperty}' = 'true')")
   }
 
+  /** The error class of a refresh or ALTER that a Delta subscription refuses. */
+  val SubscriptionErrorClass = "MATERIALIZED_VIEW_SUBSCRIPTION_CHANGE_REFUSED"
+
+  /** The reason and error with which the Delta subscription `meta`, a view that reads relation-local Delta inputs,
+    * refuses this refresh or ALTER, if it does. It isn't repaired from the witness of a refresh its recorded state
+    * doesn't describe, pins no source versions to advance, and has no FULL form. A switch among AUTO, INCREMENTAL and
+    * INCREMENTAL STRICT writes nothing: every refresh proves its inputs and its own table under each of them, and only
+    * AUTO rebuilds the view when that proof fails. So a switch to INCREMENTAL or INCREMENTAL STRICT needs its own
+    * table to hold the rows its last refresh recorded, and a switch to AUTO, the remedy the others name, needs nothing.
+    *
+    * @param view        the view, as its errors name it
+    * @param policy      the policy an ALTER sets
+    * @param advance     whether the ALTER advances source versions
+    * @param unpublished whether the view's recorded state differs from the witness of its last completed refresh
+    */
+  def subscriptionRefusal(
+      spark: SparkSession,
+      view: String,
+      meta: MvMetadata,
+      policy: Option[RefreshPolicy],
+      advance: Boolean,
+      unpublished: Boolean
+  ): Option[(String, AnalysisException)] = {
+    def refusal(reason: String, message: String) =
+      Some(
+        reason -> new AnalysisException(
+          "_LEGACY_ERROR_TEMP_2273",
+          Map("message" -> s"$SubscriptionErrorClass: $message The view keeps its policy, rows and cursors.")
+        )
+      )
+    val rebuild = s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO lets its next refresh rebuild it from its " +
+      "inputs' current snapshots when its own table or an input's history can't be proven"
+    if (unpublished)
+      refusal(
+        "unpublished_refresh",
+        s"$view reads relation-local Delta inputs, and its recorded state differs from the witness of its last " +
+          "completed refresh, as an interrupted refresh leaves them. Such a view isn't repaired from that witness. " +
+          s"DROP MATERIALIZED VIEW $view and CREATE it again."
+      )
+    else if (advance)
+      refusal(
+        "source_version_advance",
+        s"Cannot advance the source versions of $view: it reads relation-local Delta inputs, which pin no VERSION AS " +
+          s"OF snapshot, and its cursors on them advance only through REFRESH MATERIALIZED VIEW $view."
+      )
+    else
+      policy.filter(_ != meta.refreshPolicy).flatMap {
+        case RefreshPolicy.Full =>
+          refusal(
+            "policy_full",
+            s"Cannot set REFRESH POLICY FULL on $view: it reads relation-local Delta inputs, and FULL recomputes a view " +
+              s"from its inputs' snapshots without reading their changes. Keep its policy; $rebuild. Or DROP " +
+              s"MATERIALIZED VIEW $view and CREATE it again with REFRESH POLICY FULL and no WITH options."
+          )
+        case RefreshPolicy.Auto => None
+        case maintained =>
+          val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
+          MvStateLag.detect(spark, meta, head).flatMap { lag =>
+            val auto =
+              if (meta.refreshPolicy == RefreshPolicy.Auto) ""
+              else s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO, then "
+            refusal(
+              lag.reason,
+              s"Cannot set REFRESH POLICY ${maintained.sql} on $view: its own Delta table is at version " +
+                s"${lag.liveVersion}, whose rows aren't proven to be those of version ${meta.lastVersion}, which its " +
+                s"last refresh recorded (${lag.reason}), and ${maintained.sql} never rebuilds a view that reads " +
+                s"relation-local Delta inputs. Run ${auto}REFRESH MATERIALIZED VIEW $view, which rebuilds it under " +
+                s"AUTO, and set ${maintained.sql} again. Or DROP MATERIALIZED VIEW $view and CREATE it again."
+            )
+          }
+      }
+  }
+
   private def reject(meta: MvMetadata, policy: RefreshPolicy, detail: String): Nothing =
     throw new AnalysisException(
       "_LEGACY_ERROR_TEMP_2273",
@@ -456,6 +549,38 @@ private[commands] object RefreshPolicyTransition {
           s"Cannot set REFRESH POLICY ${policy.sql} on ${sqlIdent(meta.name)}: $detail"
       )
     )
+
+  /** Whether switching `meta`'s view to `policy` rebuilds its rows from its definition rather than only recording the
+    * policy. A switch to or from FULL does, and so does one to INCREMENTAL or INCREMENTAL STRICT that first binds a
+    * FULL_REFRESH view to a clock ([[prepare]]). This also counts such a switch that [[prepare]] then refuses, before
+    * any write.
+    */
+  def rebuilds(meta: MvMetadata, policy: RefreshPolicy): Boolean =
+    policy != meta.refreshPolicy && (policy == RefreshPolicy.Full || meta.refreshPolicy == RefreshPolicy.Full ||
+      meta.refreshType == RefreshTypeCode.FullRefresh && !meta.properties.contains(ClockedCdf.Property) &&
+      (policy == RefreshPolicy.Incremental || policy == RefreshPolicy.IncrementalStrict))
+
+  /** Puts back the policy `live` held once a same-definition CREATE OR REPLACE that switched its view to AUTO to
+    * recompute it fails before the statement's policy applies (#453). It writes the view's registration once and
+    * directly, undoing only that switch: an ALTER would check again the ownership and pins the switch checked, wait on
+    * the recovery a failed refresh leaves, and revalidate a policy the view already held, and any of those can refuse
+    * it. A restore that fails is kept on `failure`, the error the statement raises.
+    */
+  def restorePolicy(spark: SparkSession, name: TableIdentifier, live: MvMetadata, failure: Throwable): Unit =
+    if (live.refreshPolicy != RefreshPolicy.Auto)
+      try
+        MvCatalog.lookupForRelation(spark, name).filter(_.refreshPolicy == RefreshPolicy.Auto).foreach { switched =>
+          val restored =
+            if (live.refreshPolicy == RefreshPolicy.Full) prepare(spark, switched, RefreshPolicy.Full)
+            else
+              switched.copy(properties = switched.properties ++ MvMetadata.refreshPolicyProperties(live.refreshPolicy))
+          MvCatalog.upsert(spark, restored)
+        }
+      catch {
+        case restore: Throwable if NonFatal(restore) || restore.isInstanceOf[InterruptedException] =>
+          if (restore.isInstanceOf[InterruptedException]) Thread.currentThread().interrupt()
+          failure.addSuppressed(restore)
+      }
 
   def prepare(spark: SparkSession, meta: MvMetadata, policy: RefreshPolicy): MvMetadata = {
     val requested        = MvMetadata.refreshPolicyProperties(policy)
@@ -634,9 +759,10 @@ private[commands] object RefreshPolicyTransition {
         ),
         computeUpstreamSnapshotTriggerDetail(computeUpstreamMvByQual(spark, sources)),
         having,
-        computeAggregateHavingDataColumns(spark, compiled, meta.querySql),
+        computeAggregateHavingDataColumns(spark, compiled, meta.querySql, sparkInitialLoadSql),
         overrideClass,
-        publicationHaving.swap.toOption
+        publicationHaving.swap.toOption,
+        bridge.roundedHaving
       )
       if (needsIncremental && classification.refreshType == RefreshTypeCode.FullRefresh)
         reject(meta, policy, classificationReason(classification, publicationHaving.swap.toOption))

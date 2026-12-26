@@ -423,8 +423,51 @@ Then `withExternalLock` releases `openivm-jvm.lock`.
 This is required when multiple JVMs share one warehouse.
 The `dbt-spark-livy` `threads=8` deployment is the common motivating example.
 Without this mode, two Livy session drivers can try to open the same catalog RocksDB directory.
-One of them may fail with a native RocksDB resource-unavailable error.
+The one that finds the store open in the other fails with `OpenIvmStateLockedException` (section 10.8.1).
 With this mode, those catalog operations queue on the POSIX file lock instead.
+
+### 10.8.1 Reading other views' state without its lock
+
+Opening a store read-write takes RocksDB's `LOCK`, and in single-process mode the registry keeps it open for
+the life of the application. A command opens its own view's store read-write (through `MvCatalog.lookup`)
+before it writes any data. That first open is the only thing that keeps two applications from changing one
+view at once, so a lookup by name stays read-write, also for an upstream view in a chain.
+
+Every scan of other views and sources goes through `OpenIvmRocksDBRegistry.read` instead: listing every view
+(which CREATE does in CDF mode to decide whether each input is a view's table), a source's dependents, readers'
+cuts and consumed markers, staging references and the publication ledger. A statement that only reads another
+view's definition, as STRICT's check of an upstream view's keys does, reads it the same way through
+`MvCatalog.lookupPublished`.
+
+- A store this JVM keeps open is read through that handle, consistent with its own commits.
+- Any other store is read from a RocksDB read-only instance. It takes no lock, writes no file and is closed
+  before the read returns, so it never blocks the owner or pins a handle.
+- A transaction records which column families it changes, beside its undo rows. A read-only reader retries a
+  snapshot in which a transaction without a published manifest changed a family it reads. Bulk view state
+  in `default` never delays a metadata reader. A transaction whose owner stopped is recovered first, as any
+  open would.
+- A reader also retries when the owner deletes a file it is opening, as a compaction, a log rollover, a reopen
+  or a DROP does. While the RocksDB MANIFEST that `CURRENT` names is being replaced, RocksJava lists no column
+  family instead of failing, and the reader retries that listing too.
+- Results are cached by the store's RocksDB `IDENTITY` and newest manifest version.
+
+Writes outside a command's own view are made only when needed and never keep a store open. Pruning another
+source's staging and deleting tombstoned locations happen only in a JVM that holds that source's store. The
+CREATE publication ledger is opened for each write and closed again. So are the refresh profile and the refresh SQL
+log, which every application on a shared root writes: their writes are best-effort, so one that cannot open the store
+in time logs a warning instead of failing the command, and SHOW, query-log export and VERIFY read them from read-only
+snapshots.
+
+A read-write open of a store another process holds waits up to two seconds, then fails with
+`OpenIvmStateLockedException`. Its message starts with `[OPENIVM_STATE_LOCKED]`, it names the view (or the
+shared store, such as a source's staged changes) and `retryable` is true. Multi-process lock timeouts fail
+the same way. A reader that waits longer than `spark.openivm.rocksdb.lockTimeout` for a commit fails with
+`[OPENIVM_STATE_BUSY]`.
+
+In single-process mode, two applications that share a state root can therefore create, refresh and drop
+different views over different sources at the same time. Refreshing a view the other application holds, or
+writing a source table both applications track, still fails with `[OPENIVM_STATE_LOCKED]`; use
+multi-process mode for that.
 
 ______________________________________________________________________
 

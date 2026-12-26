@@ -115,6 +115,7 @@ before or during that transaction fails the reset without advancing the
 committed checkpoint. Replaying an already committed batch does not write
 its output twice. A lookup-only reset replaces that lookup's retained history
 for new events, not prior output. A predicate-scoped overwrite is not a reset.
+A skipping input also resets at a commit of an operation it cannot classify.
 For [partitioned Delta inputs](MATERIALIZED_VIEWS.md#relation-local-delta-inputs), an unscoped replacement
 of every old file suffices for exact replay. Skipping inputs require proof of
 a static reset; an ambiguous reload stops before checkpoint advancement.

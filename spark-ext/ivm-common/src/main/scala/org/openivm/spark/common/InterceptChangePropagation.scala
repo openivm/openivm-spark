@@ -19,7 +19,20 @@ final class InterceptChangePropagation extends ChangePropagation {
   override val requiresDmlInterception: Boolean = true
   override val requiresMvCdf: Boolean           = false
 
-  override def validateSources(spark: SparkSession, sources: Seq[String]): Unit = ()
+  // DML interception sees the writes a session runs on catalog tables, never the writes to a table read by path.
+  override def validateSources(spark: SparkSession, sources: Seq[String]): Unit = {
+    val byPath = sources.distinct.filter(PathInputs.isName)
+    if (byPath.nonEmpty)
+      throw new AnalysisException(
+        "_LEGACY_ERROR_TEMP_2273",
+        Map(
+          "message" -> (s"openivm-spark: changeFeed.mode = 'intercept' cannot capture the writes to a Delta table " +
+            s"read by path: ${byPath.map(PathInputs.display).mkString(", ")}. Such an input is maintained from its " +
+            "own Delta log, which cannot serve this definition. Declare REFRESH POLICY FULL, or set " +
+            "spark.openivm.changeFeed.mode = 'cdf' and enable the input's change data feed.")
+        )
+      )
+  }
 
   override def currentWatermarks(spark: SparkSession, sources: Seq[String]): Map[String, ChangeWatermark] =
     StagingCatalog.currentWatermarks(spark, sources).map { case (src, ts) =>

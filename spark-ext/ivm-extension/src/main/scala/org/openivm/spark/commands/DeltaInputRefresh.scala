@@ -2,7 +2,7 @@ package org.openivm.spark.commands
 
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import org.apache.hadoop.fs.Path
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{AnalysisException, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
@@ -21,6 +21,9 @@ import org.apache.spark.sql.delta.actions.{
 import org.apache.spark.sql.types.{DataType, StructType}
 import org.openivm.spark.analyzer.SourceChangeLedger
 import org.openivm.spark.common._
+
+import scala.jdk.CollectionConverters._
+import scala.util.control.NonFatal
 
 /** The only path from a source-local subscription to a write. Ordinary CDF repair,
   * staging and the live-snapshot shortcuts must never see this subscription.
@@ -473,7 +476,8 @@ private[commands] object DeltaInputRefresh {
       encoded: String,
       clock: String,
       outcome: String,
-      reason: Option[String]
+      reason: Option[String],
+      scope: DeltaInputPlan.Scope
   ): Result = {
     val intervals = cut.sources.flatMap { s =>
       val start = meta.changeWatermarks(s.name) match {
@@ -486,9 +490,23 @@ private[commands] object DeltaInputRefresh {
     val progress = MvMetadata.changeWatermarkProperties(cut.versions.map { case (name, v) =>
       name -> ChangeWatermark.DeltaVersion(v)
     })
-    val props = meta.properties ++ progress ++ Map(Property -> encoded, ClockedCdf.Property -> clock)
+    // A cut past a whole-table replacement reads the replacing table from now on. The view's scope keeps hashing the
+    // identity the input had when the view subscribed.
+    val adopted = CdfCreateSnapshots.adopt(meta.properties, tableIds(encoded))
+    val props =
+      meta.properties ++ progress ++ Map(Property -> encoded, ClockedCdf.Property -> clock) ++ adopted ++ scope.replaced
     Result(meta.copy(lastVersion = version, properties = props), cut, intervals, outcome, reason)
   }
+
+  // The table ID of each input, as a cut records it.
+  private def tableIds(encoded: String): Map[String, String] =
+    json
+      .readTree(encoded)
+      .get("sources")
+      .elements()
+      .asScala
+      .map(node => node.path("name").asText() -> node.path("table_id").asText())
+      .toMap
 
   // Catalog names of one physical Delta table read it at one captured version.
   private def aligned(captured: CdfCreateSnapshots.Captured): CdfCreateSnapshots.Captured = {
@@ -535,16 +553,75 @@ private[commands] object DeltaInputRefresh {
       )
     catch {
       case change: DeltaSourceChanges.ReadContractChange if change.subscription.isEmpty =>
-        val path = MvCommandHelper.normalizeDeltaPath(new Path(change.path))
-        val input = meta.sourceTables.find { source =>
-          scala.util
-            .Try(DeltaTableVersion.deltaLogOption(spark, source))
-            .toOption
-            .flatten
-            .exists(log => MvCommandHelper.normalizeDeltaPath(log.dataPath) == path)
-        }
-        throw input.fold(change)(change.named(metaName(meta.name), _))
+        throw input(spark, meta, change.path).fold(change)(change.named(metaName(meta.name), _))
+      case replaced: DeltaSourceChanges.IncompatibleReplacement if replaced.subscription.isEmpty =>
+        throw input(spark, meta, replaced.path).fold(replaced)(replaced.named(metaName(meta.name), _))
+      case recreated: DeltaSourceChanges.RecreatedTable if recreated.subscription.isEmpty =>
+        throw input(spark, meta, recreated.path).fold(recreated)(recreated.named(metaName(meta.name), _))
     }
+
+  // The input of `meta` that reads the Delta table at `path`.
+  private def input(spark: SparkSession, meta: MvMetadata, path: String): Option[String] = {
+    val location = MvCommandHelper.normalizeDeltaPath(new Path(path))
+    meta.sourceTables.find { source =>
+      scala.util
+        .Try(DeltaTableVersion.deltaLogOption(spark, source))
+        .toOption
+        .flatten
+        .exists(log => MvCommandHelper.normalizeDeltaPath(log.dataPath) == location)
+    }
+  }
+
+  /** The query of `meta`, a view with a Delta subscription, analyzed now. A query that no longer resolves because a
+    * whole-table replacement of an input dropped a column it reads fails naming that replacement.
+    */
+  def analyzed(spark: SparkSession, meta: MvMetadata): LogicalPlan =
+    try spark.sql(meta.querySql).queryExecution.analyzed
+    catch {
+      case unresolved: AnalysisException => throw replacement(spark, meta, unresolved).getOrElse(unresolved)
+    }
+
+  /** The first whole-table replacement, after the version a refresh of `meta` last read, that changed a column one of
+    * its inputs is read for, with `cause`, the failure it explains.
+    */
+  private def replacement(
+      spark: SparkSession,
+      meta: MvMetadata,
+      cause: Throwable
+  ): Option[DeltaSourceChanges.IncompatibleReplacement] = {
+    val read = SourceReadColumns.recorded(meta).map(_.read).getOrElse(Map.empty)
+    json
+      .readTree(meta.properties(Property))
+      .get("sources")
+      .elements()
+      .asScala
+      .map { node =>
+        val name  = node.path("name").asText()
+        val start = node.path("version").asLong(-1L)
+        scala.util.Try {
+          val log = DeltaLog.forTable(spark, new Path(node.path("path").asText()))
+          val end = log.update().version
+          if (start >= 0L && start < end)
+            DeltaSourceChanges.plan(
+              log,
+              node.path("table_id").asText(),
+              start,
+              end,
+              "log",
+              node.path("skip_change_commits").asBoolean(),
+              node.path("managed").asBoolean(),
+              read.get(name)
+            )
+        } match {
+          case scala.util.Failure(replaced: DeltaSourceChanges.IncompatibleReplacement) =>
+            val named = replaced.named(metaName(meta.name), name)
+            named.initCause(cause)
+            Some(named)
+          case _ => None
+        }
+      }
+      .collectFirst { case Some(replaced) => replaced }
+  }
 
   private def refresh(
       spark: SparkSession,
@@ -569,7 +646,9 @@ private[commands] object DeltaInputRefresh {
       case SourceFingerprint.Current(fingerprint, properties, _) =>
         if (fingerprint != meta.sourceSchemaFingerprint || properties.nonEmpty)
           recordFingerprint(meta.name, meta.sourceSchemaFingerprint, fingerprint, properties)
-      case drift => throw schemaDrift(drift)
+      case drift =>
+        val refused = schemaDrift(drift)
+        throw replacement(spark, meta, refused).getOrElse(refused)
     }
     val program   = DeltaInputs.program(spark, meta.querySql, query, sources, Some(meta))
     val target    = DeltaLog.forTable(spark, new Path(meta.location))
@@ -609,6 +688,11 @@ private[commands] object DeltaInputRefresh {
     )
     CommandConcurrencyInjection.maybePauseBeforeRefreshCapture()
     val pinned = aligned(CdfCreateSnapshots.capture(spark, sources, schemas, Nil, program.plan.frozen))
+    // A whole-table replacement since the last refresh resets its input, so no proof of the rows it replaced applies.
+    val replaced = {
+      val recorded = tableIds(meta.properties(Property))
+      pinned.sources.exists(s => recorded.get(s.name).exists(_ != s.tableId))
+    }
     // Only an idle cut needs no file reads: this refresh's captured versions and every cursor
     // equal the committed vector, and no clock or state recovery can publish.
     if (lag.nonEmpty || EvaluationClock.dependsOn(query) || pinned.versions != positions || consumed != positions)
@@ -625,7 +709,7 @@ private[commands] object DeltaInputRefresh {
       new ExactTextCdf.ClockedWindow(meta, inputs, clock, Some(encoded))
     lazy val priorWindow =
       windowCut(pinned.atVersions(positions), meta.properties(ClockedCdf.Property), meta.properties(Property))
-    val proveWindow = program.proofQuery.isEmpty &&
+    val proveWindow = !replaced && program.proofQuery.isEmpty &&
       DeltaInputs.advancedWindowCdf(meta.properties(Property), windowSources) && !priorWindow.known
     // Only a lenient baseline needs the retained seed files again. The window probe changes
     // non-skipping CDF reads; its proof uses the verified logical bag for any skipping peer.
@@ -639,7 +723,7 @@ private[commands] object DeltaInputRefresh {
         encoded,
         scope.digest,
         winner,
-        program.proofQuery.nonEmpty,
+        program.proofQuery.nonEmpty && !replaced,
         provenExact
       )
     lazy val committed = validate(meta.properties(Property), legacyExact)()
@@ -654,7 +738,7 @@ private[commands] object DeltaInputRefresh {
         priorWindow.remember(meta.lastVersion)
       }
     lazy val proveExact: Unit =
-      if (legacyExact && program.proofQuery.isEmpty) {
+      if (!replaced && legacyExact && program.proofQuery.isEmpty) {
         requireStrictReads()
         ClockedCdf.verifyBaseline(spark, DeltaInputs.expanded(query), previous, committed, snapshot, stored)
       }
@@ -673,18 +757,33 @@ private[commands] object DeltaInputRefresh {
     // Rows of a table this refresh cannot prove are rebuilt, never read as the view's old state.
     val unprovenTarget = if (recovering) staged.isEmpty else !maintained
     lazy val exactText = DeltaInputs.exactCdf(meta) && ExactTextCdf.applies(meta, query)
+    // Rows that are not Spark's result of the definition at the committed cut, such as rows an earlier build wrote,
+    // cannot be proven either (#363).
+    var changedRows = Option.empty[ExactTextCdf.StoredRowsChanged]
+    // Nor can rows at a cut whose files VACUUM removed (#413).
+    var unreadableCut = Option.empty[String]
     val exact =
       if (
-        !unprovenTarget &&
+        !replaced && !unprovenTarget &&
         (lag.nonEmpty || base != meta.lastVersion || pinned.versions != positions || consumed != positions) &&
         exactText
       ) {
         require(committed.versions == positions, "Delta input cursor differs from the committed cut")
         val cut = new ExactTextCdf.Cut(meta, pinned)
-        cut.verify(spark, query, stored, positions)
-        Some(cut)
+        try {
+          cut.verify(spark, query, stored, positions)
+          Some(cut)
+        } catch {
+          case changed: ExactTextCdf.StoredRowsChanged =>
+            changedRows = Some(changed)
+            None
+          case NonFatal(missing) if CdfChangeAvailability.isChangeDataUnavailable(missing) =>
+            unreadableCut = Some(CdfChangeAvailability.unreadableCut(missing))
+            None
+        }
       } else None
-    val exactOutput = exact.nonEmpty || windowSources.nonEmpty || unprovenTarget && exactText
+    val unprovenRows = unprovenTarget || changedRows.nonEmpty || unreadableCut.nonEmpty
+    val exactOutput  = exact.nonEmpty || windowSources.nonEmpty || unprovenRows && exactText
     lazy val checkChild = LatestDistinctSnapshot.textOutput(program.plan) &&
       RefreshPolicyTransition.consumers(spark, meta, inventory).nonEmpty
     lazy val checkWinner: Option[CdfCreateSnapshots.Captured => Unit] =
@@ -752,20 +851,26 @@ private[commands] object DeltaInputRefresh {
             if (pending.path(Recovery).asText() == StateLag) Full -> StateLag
             else if (reason == Reset) Repair -> reason
             else "incremental_executed"      -> reason
-          return result(meta, restored, base, encoded, clock, outcome, Some(decision)).copy(exactText = exactOutput)
+          return result(meta, restored, base, encoded, clock, outcome, Some(decision), scope)
+            .copy(exactText = exactOutput)
         }
         // An unwritten rebuild leaves the history it was to replace.
         if (reset && !maintained) superseded = Some(intent)
         superseded.nonEmpty
-      case _ => unprovenTarget
+      case _ => unprovenRows
     }
     val previousMicros = if (EvaluationClock.dependsOn(query)) Some(DateTimeUtils.instantToMicros(previous)) else None
     // History the view's own table cannot prove leaves no baseline to extend. Only AUTO may rebuild it.
     val rebuild =
       if (!unproven) None
       else {
-        val detail = s"${unprovenCommit(target, meta.lastVersion, snapshot)} is not proven to keep the rows of " +
-          s"version ${meta.lastVersion}"
+        val detail = changedRows
+          .map(_.getMessage)
+          .orElse(unreadableCut)
+          .getOrElse(
+            s"${unprovenCommit(target, meta.lastVersion, snapshot)} is not proven to keep the rows of " +
+              s"version ${meta.lastVersion}"
+          )
         if (meta.refreshPolicy != RefreshPolicy.Auto) {
           val recovery =
             DeltaInputs.rebuildRefusal(
@@ -784,7 +889,9 @@ private[commands] object DeltaInputRefresh {
                 s"AUTO cannot rebuild it because $reason; DROP MATERIALIZED VIEW $view and CREATE it again"
               case None =>
                 s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO lets the next refresh rebuild it once from its " +
-                  "inputs' current snapshots"
+                  s"inputs' current snapshots, and ALTER MATERIALIZED VIEW $view SET REFRESH POLICY " +
+                  s"${meta.refreshPolicy.sql} after that refresh restores its policy; DROP MATERIALIZED VIEW $view and " +
+                  s"CREATE it again also keeps ${meta.refreshPolicy.sql}"
             }
           throw new UnprovenTarget(
             StateLag,
@@ -829,7 +936,8 @@ private[commands] object DeltaInputRefresh {
       val behind = positions.filter { case (s, v) => !consumed.get(s).contains(v) }
       if (behind.nonEmpty || published.nonEmpty) {
         require(committed.versions == positions, "Delta input cursor differs from the committed cut")
-        committed.verify(spark)
+        // A replaced input no longer holds the committed cut's table; its history proves the replacement below.
+        if (!replaced) committed.verify(spark)
         proveExact
         proveWindowBaseline
         val resume = published.flatMap { case (intent, pending) =>
@@ -872,7 +980,8 @@ private[commands] object DeltaInputRefresh {
         meta.properties(Property),
         program.state(ClockedCdf.Property),
         "no_pending_deltas",
-        None
+        None,
+        scope
       )
     }
     if (rebuild.isEmpty) proveExact
@@ -893,7 +1002,7 @@ private[commands] object DeltaInputRefresh {
       )
     })
     // A complete snapshot rebuild replaces the old baseline; other cuts still prove it.
-    if (!cut.recoveryReason.exists(Set("delta_input_history_rebuilt", StateLag))) {
+    if (!replaced && !cut.recoveryReason.exists(Set("delta_input_history_rebuilt", StateLag))) {
       program.proofQuery.foreach { original =>
         ClockedCdf.verifyBaseline(spark, original, previous, committed, snapshot, stored)
       }
@@ -987,7 +1096,7 @@ private[commands] object DeltaInputRefresh {
         val (outcome, reason) =
           if (cut.intervals.isEmpty) "no_pending_deltas" -> None
           else "noop_fast_exit" -> Some(if (cut.skipped) "skip_change_commits" else "maintenance_only")
-        result(meta, cut.pinned, base, cut.encoded, clock, outcome, reason)
+        result(meta, cut.pinned, base, cut.encoded, clock, outcome, reason, scope)
       case update: ClockedCdf.Update =>
         val ready = target.update()
         require(ready.version == base && ready.metadata.id == tableId, "Delta subscription target changed before write")
@@ -1026,7 +1135,7 @@ private[commands] object DeltaInputRefresh {
           else if (after.version == base && cut.active.nonEmpty && program.plan.unchanged(previous))
             "cdf_net_zero_skip"       -> None
           else "incremental_executed" -> Some(update.step)
-        result(meta, cut.pinned, after.version, cut.encoded, clock, outcome, reason)
+        result(meta, cut.pinned, after.version, cut.encoded, clock, outcome, reason, scope)
     }
     exact.foreach(_.remember(completed.meta.lastVersion))
     if (windowSources.nonEmpty)

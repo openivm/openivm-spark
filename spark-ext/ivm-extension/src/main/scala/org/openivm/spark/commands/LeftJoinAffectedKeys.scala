@@ -80,7 +80,7 @@ private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Loggi
       }
     def sourceOf(node: LogicalPlan): Option[String] = node match {
       case view: View if MvProjectionSource.isProjection(view) => known(view.desc.identifier)
-      case relation: LogicalRelation => relation.catalogTable.flatMap(t => known(t.identifier))
+      case relation: LogicalRelation => WindowRefreshSources.identifier(relation).flatMap(known)
       case _                         => None
     }
     def safe(node: LogicalPlan): Boolean = node.expressions.forall { expression =>

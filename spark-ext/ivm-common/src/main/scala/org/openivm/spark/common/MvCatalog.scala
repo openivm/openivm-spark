@@ -660,44 +660,65 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     }.toMap
 
   private def readMetadata(db: OpenIvmRocksDB): Option[MvMetadata] =
-    db.withSession {
-      val keys = Seq(
-        NameMetaKey,
-        QuerySqlMetaKey,
-        RefreshTypeMetaKey,
-        RefreshTypeNameMetaKey,
-        LastVersionMetaKey,
-        SourceTablesMetaKey,
-        SourceSchemaFingerprintMetaKey,
-        LocationMetaKey,
-        CreatedAtMetaKey
-      )
-      val values                           = db.multiGet(MetaCf, keys)
-      def utf8(index: Int): Option[String] = values(index).map(RocksDBCodec.fromUtf8)
+    db.withSession(readMetadataFrom(db.reader))
 
-      for {
-        serializedName          <- utf8(0)
-        querySql                <- utf8(1)
-        refreshType             <- utf8(2).flatMap(value => Try(value.toInt).toOption)
-        refreshTypeName         <- utf8(3)
-        lastVersion             <- utf8(4).flatMap(value => Try(value.toLong).toOption)
-        sourceTablesEncoded     <- values(5)
-        sourceSchemaFingerprint <- utf8(6)
-        location                <- utf8(7)
-        createdAtMillis         <- utf8(8).flatMap(value => Try(value.toLong).toOption)
-      } yield MvMetadata(
-        name = deserializeName(serializedName),
-        querySql = querySql,
-        refreshType = refreshType,
-        refreshTypeName = refreshTypeName,
-        lastVersion = lastVersion,
-        sourceTables = decodeSourceTables(sourceTablesEncoded),
-        sourceSchemaFingerprint = sourceSchemaFingerprint,
-        location = location,
-        createdAt = new Timestamp(createdAtMillis),
-        properties = readProperties(db)
-      ).restoreInputCatalog
-    }
+  private val MetadataFamilies = Set(MetaCf, PropertiesCf)
+
+  private def readMetadataFrom(reader: OpenIvmRocksDB.StateReader): Option[MvMetadata] = {
+    val keys = Seq(
+      NameMetaKey,
+      QuerySqlMetaKey,
+      RefreshTypeMetaKey,
+      RefreshTypeNameMetaKey,
+      LastVersionMetaKey,
+      SourceTablesMetaKey,
+      SourceSchemaFingerprintMetaKey,
+      LocationMetaKey,
+      CreatedAtMetaKey
+    )
+    val values                           = reader.multiGet(MetaCf, keys)
+    def utf8(index: Int): Option[String] = values(index).map(RocksDBCodec.fromUtf8)
+
+    for {
+      serializedName          <- utf8(0)
+      querySql                <- utf8(1)
+      refreshType             <- utf8(2).flatMap(value => Try(value.toInt).toOption)
+      refreshTypeName         <- utf8(3)
+      lastVersion             <- utf8(4).flatMap(value => Try(value.toLong).toOption)
+      sourceTablesEncoded     <- values(5)
+      sourceSchemaFingerprint <- utf8(6)
+      location                <- utf8(7)
+      createdAtMillis         <- utf8(8).flatMap(value => Try(value.toLong).toOption)
+    } yield MvMetadata(
+      name = deserializeName(serializedName),
+      querySql = querySql,
+      refreshType = refreshType,
+      refreshTypeName = refreshTypeName,
+      lastVersion = lastVersion,
+      sourceTables = decodeSourceTables(sourceTablesEncoded),
+      sourceSchemaFingerprint = sourceSchemaFingerprint,
+      location = location,
+      createdAt = new Timestamp(createdAtMillis),
+      properties = reader
+        .scan(PropertiesCf, EmptyBytes)
+        .map { case (key, value) =>
+          RocksDBCodec.fromUtf8(key) -> RocksDBCodec.fromUtf8(value)
+        }
+        .toMap
+    ).restoreInputCatalog
+  }
+
+  /** The metadata last committed to the view store at `path`, read without taking or keeping the store, so reading
+    * another view never blocks or pins it. A command reads and writes its own view through [[readMetadataAtPath]].
+    */
+  private def readPublishedMetadataAtPath(
+      spark: SparkSession,
+      path: String,
+      patienceMs: Option[Long] = None
+  ): Option[MvMetadata] =
+    OpenIvmRocksDBRegistry
+      .read(spark, path, MetadataFamilies, Some("mv-metadata"), patienceMs)(readMetadataFrom)
+      .flatten
 
   private def readMetadataAtPath(spark: SparkSession, path: String): Option[MvMetadata] = {
     def read(attemptsRemaining: Int): Option[MvMetadata] =
@@ -713,16 +734,19 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
 
   /** Includes reverse edges prepared by CREATE before its metadata is visible to viewsForSource. */
   private[common] def indexedDependents(spark: SparkSession, sourceTable: String): Seq[String] =
-    if (!OpenIvmStatePaths.isExistingDb(OpenIvmStatePaths.sourceDependencyDbPath(spark, sourceTable))) Nil
-    else
-      collectPrefix(openSourceDependencyDb(spark, sourceTable), DependentMvsCf, EmptyBytes).map { case (key, _) =>
-        RocksDBCodec.fromUtf8(key)
-      }
+    OpenIvmRocksDBRegistry
+      .read(
+        spark,
+        OpenIvmStatePaths.sourceDependencyDbPath(spark, sourceTable),
+        Set(DependentMvsCf),
+        Some("dependent-mvs")
+      )(_.scan(DependentMvsCf, EmptyBytes).map { case (key, _) => RocksDBCodec.fromUtf8(key) })
+      .getOrElse(Nil)
 
   /** Exact intercept cuts that the published readers indexed under `sourceTable` hold on it. Reads only. */
   private[common] def exactCuts(spark: SparkSession, sourceTable: String): Seq[Long] =
     indexedDependents(spark, sourceTable).flatMap { reader =>
-      readMetadataAtPath(spark, perMvDbPath(spark, reader)).toSeq.flatMap(
+      readPublishedMetadataAtPath(spark, perMvDbPath(spark, reader)).toSeq.flatMap(
         _.changeWatermarks.get(sourceTable).collect { case ChangeWatermark.TxnTs(cut) => cut.getTime }
       )
     }
@@ -902,29 +926,38 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
         val edge   = RocksDBCodec.fromUtf8(value)
         readers.flatMap { found =>
           def classify(load: Option[InterceptLoadEdge.Load]) =
-            Try(readMetadataAtPath(spark, perMvDbPath(spark, reader))).toOption.flatMap { registration =>
-              registration.filter(meta =>
-                meta.sourceTables.contains(source) && meta.refreshPolicy != RefreshPolicy.Full &&
-                  !meta.properties.contains(DeltaSourcePolicy.Property)
-              ) match {
-                case Some(meta) =>
-                  Some(found + (reader -> meta.changeWatermarks.get(source).collect { case cut: ChangeWatermark.TxnTs =>
-                    cut
-                  }))
-                case None =>
-                  load match {
-                    case Some(lost)
-                        if registration.isEmpty && lost.adoptable && recoverable(spark, reader, lost, edge) =>
-                      None
-                    case Some(_) =>
-                      LoadEdgeRetirementInjection.beforeRetire(reader)
-                      if (retire(db, reader, edge, keep = registration.exists(_.sourceTables.contains(source))))
-                        Some(found)
-                      else None
-                    case None => Some(found)
-                  }
+            Try(
+              readPublishedMetadataAtPath(
+                spark,
+                perMvDbPath(spark, reader),
+                Some(OpenIvmRocksDBRegistry.HousekeepingPatienceMs)
+              )
+            ).toOption
+              .flatMap { registration =>
+                registration.filter(meta =>
+                  meta.sourceTables.contains(source) && meta.refreshPolicy != RefreshPolicy.Full &&
+                    !meta.properties.contains(DeltaSourcePolicy.Property)
+                ) match {
+                  case Some(meta) =>
+                    Some(
+                      found + (reader -> meta.changeWatermarks.get(source).collect { case cut: ChangeWatermark.TxnTs =>
+                        cut
+                      })
+                    )
+                  case None =>
+                    load match {
+                      case Some(lost)
+                          if registration.isEmpty && lost.adoptable && recoverable(spark, reader, lost, edge) =>
+                        None
+                      case Some(_) =>
+                        LoadEdgeRetirementInjection.beforeRetire(reader)
+                        if (retire(db, reader, edge, keep = registration.exists(_.sourceTables.contains(source))))
+                          Some(found)
+                        else None
+                      case None => Some(found)
+                    }
+                }
               }
-            }
           InterceptLoadEdge.decode(edge) match {
             // A command registers before it releases its load, so a held lease means a running load.
             case Some(load) =>
@@ -1034,16 +1067,24 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
       })
   }
 
+  override def lookupPublished(spark: SparkSession, name: TableIdentifier): Option[MvMetadata] = {
+    OpenIvmStateSync.maybeRestore(spark)
+    readPublishedMetadataAtPath(spark, perMvDbPath(spark, serializeName(name)))
+  }
+
   def list(spark: SparkSession): Seq[MvMetadata] = {
     OpenIvmStateSync.maybeRestore(spark)
-    OpenIvmStatePaths.existingMvDbPaths(spark).flatMap(readMetadataAtPath(spark, _)).sortBy(m => serializeName(m.name))
+    OpenIvmStatePaths
+      .existingMvDbPaths(spark)
+      .flatMap(readPublishedMetadataAtPath(spark, _))
+      .sortBy(m => serializeName(m.name))
   }
 
   def viewsForSource(spark: SparkSession, table: String): Seq[MvMetadata] = {
     OpenIvmStateSync.maybeRestore(spark)
     dependentViewNames(spark, table)
       .flatMap { serializedName =>
-        readMetadataAtPath(spark, perMvDbPath(spark, serializedName))
+        readPublishedMetadataAtPath(spark, perMvDbPath(spark, serializedName))
       }
       .filter(_.sourceTables.contains(table))
   }
@@ -1841,6 +1882,12 @@ object MvCatalog {
 
   private[spark] def lookupStored(spark: SparkSession, name: TableIdentifier): Option[MvMetadata] =
     storedReader(spark)(name)
+
+  /** Another view's metadata, read without taking or keeping its state store (see [[MvCatalogBackend]]). */
+  private[spark] def lookupPublished(spark: SparkSession, name: TableIdentifier): Option[MvMetadata] = {
+    val selected = backend(spark)
+    resolveLookup(spark, name, selected.lookupPublished(spark, _), allowUnresolvedLegacy = false)
+  }
 
   def lookupReadOnly(spark: SparkSession, name: TableIdentifier): Option[MvMetadata] = {
     val selected = backend(spark)

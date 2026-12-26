@@ -3,9 +3,10 @@ package org.openivm.spark.compiler
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{Row, SparkSession}
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{DecimalType, StructType}
+import org.openivm.spark.common.ExactDecimalAverage
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -113,6 +114,292 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
       restored should include("raise_error('low')")
       restored should include("raise_error('high')")
       spark.sql(restored).collect().toSeq shouldBe spark.sql(query).collect().toSeq
+    } finally spark.stop()
+  }
+
+  it should "hand each DECIMAL product and quotient to the native compiler as Spark types it" in {
+    val spark = SparkSession.builder().master("local[1]").appName("DecimalArithmeticSpec").getOrCreate()
+    try {
+      val query =
+        """SELECT x * -1 AS m, n * x AS p, x / 2 AS q, 7 % (x * 3) AS r, x + 1 AS s
+          |FROM VALUES (2, CAST('1234567890123456789.123456789012345678' AS DECIMAL(38,18))) AS t(n, x)""".stripMargin
+      val plan     = spark.sql(query).queryExecution.analyzed
+      val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false, analyzedPlan = Some(plan))
+      Seq("DECIMAL(38,16)), x) AS m", "DECIMAL(38,7)), n, x) AS p", "DECIMAL(38,18)), x) AS q").foreach { marker =>
+        prepared.sql should include(s"CAST(NULL AS $marker")
+      }
+      prepared.sql should include("x + 1 AS s")
+      // DuckDB prints a marker without the parentheses the definition put around it.
+      val native   = prepared.sql.replace("7 % (", "7 % ").replace(", x)) AS r", ", x) AS r")
+      val restored = prepared.markers.restore(native)
+      prepared.markers.requireAllSeen()
+      spark.sql(restored).schema shouldBe spark.sql(query).schema
+      spark.sql(restored).collect().toSeq shouldBe spark.sql(query).collect().toSeq
+
+      // A grouping key spelled with other spacing, case or qualification takes the marker of the selected product.
+      val grouped =
+        "SELECT t.n*X AS p, COUNT(*) AS c FROM VALUES (2, CAST(1.5 AS DECIMAL(38,18))) AS t(n, x) GROUP BY n * x"
+      val keyed = SparkExpressionPrepass.prepare(
+        grouped,
+        caseSensitive = false,
+        analyzedPlan = Some(spark.sql(grouped).queryExecution.analyzed)
+      )
+      markerId.findAllIn(keyed.sql).toSet.size shouldBe 1
+      spark.sql(keyed.markers.restore(keyed.sql)).collect().toSeq shouldBe spark.sql(grouped).collect().toSeq
+    } finally spark.stop()
+  }
+
+  it should "hand arithmetic over aggregates to the native compiler with an exact DECIMAL average" in {
+    val spark = SparkSession.builder().master("local[1]").appName("DecimalAggregateArithmeticSpec").getOrCreate()
+    try {
+      val (name, info, builder) = ExactDecimalAverage.Function
+      spark.sessionState.functionRegistry.registerFunction(name, info, builder)
+      val query =
+        """SELECT g, AVG(x) * 100 AS a, SUM(x) / COUNT(*) AS r
+          |FROM VALUES ('a', CAST('0.123456789012345678' AS DECIMAL(38,18))), ('a', CAST('2' AS DECIMAL(38,18)))
+          |AS t(g, x) GROUP BY g""".stripMargin
+      val plan     = spark.sql(query).queryExecution.analyzed
+      val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false, analyzedPlan = Some(plan))
+      prepared.sql should include(", AVG(x)) AS a")
+      prepared.sql should not include "__openivm_row_local_expr"
+      // The native compiler derives the average from the sum and count it keeps, in DOUBLE.
+      val derived =
+        "CASE WHEN (COUNT(x)) > (0) THEN (CAST(SUM(x) AS DOUBLE) / CAST(COUNT(x) AS DOUBLE)) ELSE CAST(NULL AS DOUBLE) END"
+      val restored = prepared.markers.restore(prepared.sql.replace(", AVG(x)) AS a", s", $derived) AS a"))
+      prepared.markers.requireAllSeen()
+      restored should include(s"${ExactDecimalAverage.FunctionName}((SUM(x)), (COUNT(x)), 'DECIMAL(38,18)')")
+      spark.sql(restored).schema shouldBe spark.sql(query).schema
+      spark.sql(restored).collect().toSeq shouldBe spark.sql(query).collect().toSeq
+    } finally spark.stop()
+  }
+
+  it should "hand a DECIMAL sum or difference of aggregates with an average to the native compiler as Spark types it" in {
+    val spark = SparkSession.builder().master("local[1]").appName("DecimalAggregateSumSpec").getOrCreate()
+    try {
+      val (name, info, builder) = ExactDecimalAverage.Function
+      spark.sessionState.functionRegistry.registerFunction(name, info, builder)
+      // SUM(a) + SUM(b) ends in 45 at its 17th and 18th digits, which Spark rounds up before it adds SUM(c). Refresh
+      // derives that sum from the aggregates the native compiler keeps, and Spark evaluates it as written.
+      val query =
+        """SELECT a + b AS k, SUM(a) + SUM(b) + SUM(c) AS s, SUM(a) - AVG(b) AS d, SUM(a) + AVG(b) AS m
+          |FROM VALUES (CAST('0.000000000000000025' AS DECIMAL(38,18)), CAST('0.00000000000000002' AS DECIMAL(38,18)),
+          |CAST('0' AS DECIMAL(38,18))) AS t(a, b, c) GROUP BY a + b""".stripMargin
+      val plan     = spark.sql(query).queryExecution.analyzed
+      val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false, analyzedPlan = Some(plan))
+      Seq("d", "m").foreach(c => prepared.sql should include(s"CAST(NULL AS DECIMAL(38,17)), SUM(a), AVG(b)) AS $c"))
+      prepared.sql should include("SUM(a) + SUM(b) + SUM(c) AS s")
+      prepared.sql should include("a + b AS k")
+      // The native compiler derives the average from the sum and count it keeps, in DOUBLE.
+      val derived =
+        "CASE WHEN (COUNT(b)) > (0) THEN (CAST(SUM(b) AS DOUBLE) / CAST(COUNT(b) AS DOUBLE)) ELSE CAST(NULL AS DOUBLE) END"
+      val native =
+        Seq("d", "m").foldLeft(prepared.sql)((text, c) => text.replace(s", AVG(b)) AS $c", s", $derived) AS $c"))
+      val restored = prepared.markers.restore(native)
+      prepared.markers.requireAllSeen()
+      restored should include(s"${ExactDecimalAverage.FunctionName}((SUM(b)), (COUNT(b)), 'DECIMAL(38,18)')")
+      spark.sql(restored).schema shouldBe spark.sql(query).schema
+      spark.sql(restored).collect().toSeq shouldBe spark.sql(query).collect().toSeq
+    } finally spark.stop()
+  }
+
+  it should "hand a sum or difference the native types would retype to the native compiler as Spark types it" in {
+    val spark = SparkSession.builder().master("local[1]").appName("DecimalMixedScaleSpec").getOrCreate()
+    try {
+      // The native compiler sums e in DECIMAL(38,10) and p in DECIMAL(38,8), and casts p's sum to DECIMAL(38,10), at
+      // which Spark subtracts in DECIMAL(38,9). It casts m's sum to DECIMAL(38,4) beside c's, at which Spark adds in
+      // DECIMAL(38,4) where the query keeps DECIMAL(31,4) (#427). The sums of e and f meet uncast at Spark's type.
+      val grouped =
+        """SELECT g, SUM(e) - SUM(p) AS u, SUM(e) - SUM(f) AS s, SUM(m) + SUM(c) AS o
+          |FROM VALUES ('a', CAST('0.0000000004' AS DECIMAL(20,10)), CAST('0.0000000003' AS DECIMAL(20,10)),
+          |CAST('0.00000004' AS DECIMAL(18,8)), CAST('1.25' AS DECIMAL(18,2)), CAST('1.2345' AS DECIMAL(20,4)))
+          |AS t(g, e, f, p, m, c) GROUP BY g""".stripMargin
+      // The native compiler casts y to DECIMAL(38,10) beside x, and p to DECIMAL(21,10) beside e, at which Spark
+      // subtracts in DECIMAL(22,10) where the query keeps DECIMAL(21,10). A filter stores no value, so it keeps the
+      // native arithmetic, as does a HAVING, which the native compiler relates to the output it repeats (#411).
+      val rows =
+        """SELECT x - y AS d, e - p AS r
+          |FROM VALUES (CAST('0.0000000004' AS DECIMAL(37,10)), CAST('0' AS DECIMAL(27,8)),
+          |CAST('0.0000000004' AS DECIMAL(20,10)), CAST('0.00000004' AS DECIMAL(18,8))) AS t(x, y, e, p)
+          |WHERE e - p < 0""".stripMargin
+      val having =
+        """SELECT g, MAX(e) - MIN(p) AS d
+          |FROM VALUES ('a', CAST('0.0000000004' AS DECIMAL(20,10)), CAST('0.00000004' AS DECIMAL(18,8))) AS t(g, e, p)
+          |GROUP BY g HAVING MAX(e) - MIN(p) < 0""".stripMargin
+      // A HAVING over other aggregates is evaluated over theirs, so the output keeps its marker.
+      val other =
+        """SELECT g, MAX(e) - MIN(p) AS d, COUNT(*) AS n
+          |FROM VALUES ('a', CAST('0.0000000004' AS DECIMAL(20,10)), CAST('0.00000004' AS DECIMAL(18,8))) AS t(g, e, p)
+          |GROUP BY g HAVING COUNT(*) >= 1""".stripMargin
+      Seq(
+        (grouped, 2, Seq("SUM(e) - SUM(f) AS s")),
+        (rows, 2, Seq("e - p < 0")),
+        (having, 0, Seq("MAX(e) - MIN(p) AS d")),
+        (other, 1, Seq("HAVING COUNT(*) >= 1"))
+      ).foreach { case (query, markers, kept) =>
+        val prepared =
+          SparkExpressionPrepass.prepare(
+            query,
+            caseSensitive = false,
+            analyzedPlan = Some(spark.sql(query).queryExecution.analyzed)
+          )
+        markerId.findAllIn(prepared.sql).size shouldBe markers
+        kept.foreach(text => prepared.sql should include(text))
+        val restored = prepared.markers.restore(prepared.sql)
+        prepared.markers.requireAllSeen()
+        spark.sql(restored).schema.map(_.dataType) shouldBe spark.sql(query).schema.map(_.dataType)
+        spark.sql(restored).collect().toSeq shouldBe spark.sql(query).collect().toSeq
+      }
+    } finally spark.stop()
+  }
+
+  it should "hand a DECIMAL negation wider than 34 digits to the native compiler as Spark evaluates it" in {
+    val spark = SparkSession.builder().master("local[1]").appName("DecimalNegationSpec").getOrCreate()
+    try {
+      def value(constant: String) = spark.sql(s"SELECT $constant").head().getDecimal(0).toPlainString
+      val query =
+        """SELECT x, -x AS nx, -(1234567890123456789.123456789012345678) AS c,
+          |  abs(-6000000000000000000.000000000000000001) AS a
+          |FROM VALUES (CAST('6000000000000000000.000000000000000001' AS DECIMAL(38,18)), CAST(2 AS DECIMAL(10,2)))
+          |AS t(x, w)
+          |WHERE -x < -6000000000000000000 OR -6000000000000000000 = -x OR -w < -1 OR -x < w""".stripMargin
+      val prepared =
+        SparkExpressionPrepass.prepare(
+          query,
+          caseSensitive = false,
+          analyzedPlan = Some(spark.sql(query).queryExecution.analyzed)
+        )
+      // Spark 4.1 rounds both constants to 34 digits; Spark 3.5 keeps them exact.
+      prepared.sql should include(
+        s"CAST('${value("-(1234567890123456789.123456789012345678)")}' AS DECIMAL(37,18)) AS c"
+      )
+      prepared.sql should include(
+        s"CAST('${value("abs(-6000000000000000000.000000000000000001)")}' AS DECIMAL(37,18)) AS a"
+      )
+      // Only the wide negations compared with a constant become markers the native compiler cannot move.
+      markerId.findAllIn(prepared.sql).size shouldBe 2
+      prepared.sql should include("DECIMAL(38,18)), x) < -6000000000000000000")
+      prepared.sql should include("-6000000000000000000 = __openivm_")
+      Seq("-x AS nx", "-w < -1", "-x < w").foreach(kept => prepared.sql should include(kept))
+      val restored = prepared.markers.restore(prepared.sql)
+      prepared.markers.requireAllSeen()
+      restored should include("(-(x))")
+      // A folded constant reaches Spark as a cast, which Spark types as nullable.
+      spark.sql(restored).schema.map(_.dataType) shouldBe spark.sql(query).schema.map(_.dataType)
+      spark.sql(restored).collect().toSeq shouldBe spark.sql(query).collect().toSeq
+
+      val having =
+        """SELECT g, MIN(x) AS mn FROM VALUES ('a', CAST('-6000000000000000000.000000000000000001' AS DECIMAL(38,18)))
+          |AS t(g, x) GROUP BY g HAVING -MIN(x) > 6000000000000000000""".stripMargin
+      val grouped =
+        SparkExpressionPrepass.prepare(
+          having,
+          caseSensitive = false,
+          analyzedPlan = Some(spark.sql(having).queryExecution.analyzed)
+        )
+      grouped.sql should include("DECIMAL(38,18)), MIN(x)) > 6000000000000000000")
+      val regrouped = grouped.markers.restore(grouped.sql)
+      grouped.markers.requireAllSeen()
+      spark.sql(regrouped).collect().toSeq shouldBe spark.sql(having).collect().toSeq
+    } finally spark.stop()
+  }
+
+  it should "hand a COALESCE, IFNULL, IF or CASE that rounds a DECIMAL value to the native compiler as Spark types it" in {
+    val spark = SparkSession.builder().master("local[1]").appName("DecimalWideningSpec").getOrCreate()
+    try {
+      val query =
+        """SELECT COALESCE(x, 0) AS c, IFNULL(x, 1) AS i, IF(x IS NULL, 0, x) AS f,
+          |  CASE WHEN x IS NULL THEN 0 ELSE x END AS k, COALESCE(y, 0) AS n
+          |FROM VALUES (CAST('0.111234567890123456789012345678' AS DECIMAL(38,30)), CAST(1.5 AS DECIMAL(10,2)))
+          |AS t(x, y)""".stripMargin
+      val expected = spark.sql(query)
+      val prepared =
+        SparkExpressionPrepass.prepare(
+          query,
+          caseSensitive = false,
+          analyzedPlan = Some(expected.queryExecution.analyzed)
+        )
+      // Spark 4 rounds `x` to DECIMAL(38,28) to keep the INT's digits; Spark 3.5 keeps DECIMAL(38,30), as DuckDB does.
+      val rounds = expected.schema("c").dataType == DecimalType(38, 28)
+      markerId.findAllIn(prepared.sql).size shouldBe (if (rounds) 4 else 0)
+      prepared.sql should include("COALESCE(y, 0) AS n")
+      val restored = prepared.markers.restore(prepared.sql)
+      prepared.markers.requireAllSeen()
+      if (rounds)
+        Seq("(IFNULL(x, 1))", "(IF(x IS NULL, 0, x))", "(CASE WHEN x IS NULL THEN 0 ELSE x END)")
+          .foreach(call => restored should include(call))
+      spark.sql(restored).schema.map(_.dataType) shouldBe expected.schema.map(_.dataType)
+      spark.sql(restored).collect().toSeq shouldBe expected.collect().toSeq
+    } finally spark.stop()
+  }
+
+  it should "write out each cast Spark adds to or from a string at Spark's type, and fold a constant one as Spark does" in {
+    val spark = SparkSession.builder().master("local[1]").appName("ImplicitStringCastSpec").getOrCreate()
+    try {
+      def table(name: String, schema: String, rows: Seq[Row]): Unit =
+        spark
+          .createDataFrame(spark.sparkContext.parallelize(rows, 1), StructType.fromDDL(schema))
+          .createOrReplaceTempView(name)
+      val valid = Seq(
+        Row(1, "1", 1, "2024-01-05"),
+        Row(2, " 3 ", 3, "2024-1-7"),
+        Row(3, "04", 4, null),
+        Row(4, "-2", -2, "2024-03-01"),
+        Row(5, null, null, "2023-12-31"),
+        Row(6, "99999999999", 7, "2024-02-01 10:00:00")
+      )
+      val invalid = Seq(Row(7, "1.9", 1, "not a date"), Row(8, "abc", 2, "2024-02-30"))
+      table("ics_dim", "id INT, code STRING", Seq(Row(1, "1"), Row(3, "03"), Row(4, "4"), Row(-2, "-2"), Row(7, "7")))
+      val queries = Seq(
+        "SELECT id, k FROM ics_src WHERE k > 0 OR k IN (4, 7) OR k BETWEEN -3 AND -1 OR n = '7' OR " +
+          "ds > DATE '2024-02-15'",
+        "SELECT s.id, d.code FROM ics_src s JOIN ics_dim d ON s.k = d.id AND s.n = d.code",
+        "SELECT id, k + 1 AS p, k / 2 AS q, COALESCE(k, 0) AS c, CASE WHEN n > 0 THEN k ELSE n END AS w, " +
+          "CONCAT(n, '-', k) AS t, k = n AS e FROM ics_src",
+        "SELECT n, SUM(k) AS s, COUNT(*) AS c FROM ics_src GROUP BY n HAVING n > '0'"
+      )
+      def prepared(query: String): String = {
+        val bridge = SparkExpressionPrepass.prepare(
+          query,
+          caseSensitive = false,
+          analyzedPlan = Some(spark.sql(query).queryExecution.analyzed)
+        )
+        val restored = bridge.markers.restore(bridge.sql)
+        bridge.markers.requireAllSeen()
+        restored
+      }
+      Seq(false, true).foreach { ansi =>
+        spark.conf.set("spark.sql.ansi.enabled", ansi.toString)
+        table("ics_src", "id INT, k STRING, n INT, ds STRING", if (ansi) valid else valid ++ invalid)
+        queries.foreach { query =>
+          withClue(s"ANSI $ansi, $query: ") {
+            val rewritten = prepared(query)
+            val expected  = spark.sql(query)
+            val actual    = spark.sql(rewritten)
+            actual.schema.map(_.dataType) shouldBe expected.schema.map(_.dataType)
+            actual.collect().map(_.toString).sorted shouldBe expected.collect().map(_.toString).sorted
+          }
+        }
+        val integral = if (ansi) "BIGINT" else "INTEGER"
+        prepared(queries.head) should include(s"CAST(k AS $integral) > 0")
+        prepared(queries.head) should include(if (ansi) "CAST(k AS BIGINT) IN (4, 7)" else "k IN ('4', '7')")
+        prepared(queries.head) should include(s"n = CAST(7 AS $integral)")
+        prepared(queries.head) should include("CAST(ds AS DATE) > DATE '2024-02-15'")
+        prepared(queries(1)) should include(s"ON CAST(s.k AS $integral) = d.id AND s.n = CAST(d.code AS $integral)")
+        prepared(queries(2)) should include(
+          if (ansi) "CAST(CAST(k AS BIGINT) AS DOUBLE) / 2" else "CAST(k AS DOUBLE) / 2"
+        )
+        prepared(queries(3)) should include("SUM(CAST(k AS DOUBLE))")
+        if (ansi) {
+          // An invalid string fails the definition and its written-out casts alike.
+          table("ics_src", "id INT, k STRING, n INT, ds STRING", valid ++ invalid)
+          queries.foreach { query =>
+            withClue(s"$query: ") {
+              scala.util.Try(spark.sql(prepared(query)).collect()).isFailure shouldBe
+                scala.util.Try(spark.sql(query).collect()).isFailure
+            }
+          }
+        }
+      }
     } finally spark.stop()
   }
 
@@ -488,5 +775,26 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
       compiler.close()
       Files.deleteIfExists(wrapper)
     }
+  }
+
+  "Spark expression prepass" should "require the markers of each CTE the definition reads, and only those" in {
+    val lowered = "a AS (SELECT k, LOWER(s) AS l FROM t)"
+    def required(sql: String): Boolean = {
+      val prepared = SparkExpressionPrepass.prepare(sql, caseSensitive = false)
+      markerId.findFirstIn(prepared.sql) shouldBe defined
+      scala.util.Try(prepared.markers.requireAllSeen()).isFailure
+    }
+    Seq(
+      s"WITH $lowered SELECT k, l FROM a",
+      s"WITH $lowered, b AS (SELECT k FROM a) SELECT k FROM b",
+      s"WITH $lowered SELECT k FROM t WHERE k IN (SELECT k FROM a)",
+      // An inner CTE of the same name counts as reading the outer one.
+      s"WITH $lowered SELECT k FROM (WITH a AS (SELECT k FROM t) SELECT k FROM a) q"
+    ).foreach(sql => withClue(sql)(required(sql) shouldBe true))
+    Seq(
+      s"WITH $lowered SELECT k FROM t",
+      s"WITH $lowered, b AS (SELECT k FROM a) SELECT k FROM t",
+      s"WITH b AS (SELECT k FROM t), $lowered SELECT k FROM b"
+    ).foreach(sql => withClue(sql)(required(sql) shouldBe false))
   }
 }

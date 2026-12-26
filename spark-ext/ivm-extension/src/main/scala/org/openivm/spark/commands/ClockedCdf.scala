@@ -245,7 +245,10 @@ private[commands] object ClockedCdf {
       actual: DataFrame,
       expected: DataFrame,
       mismatch: String = "The recorded clocked baseline is incomplete under strict file reads"
-  ): Unit = {
+  ): Unit = require(!differs(actual, expected), mismatch)
+
+  /** Whether `actual` and `expected`, two frames of the same columns, hold different bags of rows. */
+  def differs(actual: DataFrame, expected: DataFrame): Boolean = {
     def columns(frame: DataFrame) = frame.schema.fields.map(f => f.name -> f.dataType).toSeq
     require(columns(actual) == columns(expected), "Cannot verify a changed clocked baseline schema")
     val (left, right) = (FloatingPointBits.comparable(actual), FloatingPointBits.comparable(expected))
@@ -254,7 +257,7 @@ private[commands] object ClockedCdf {
       difference.queryExecution.withCachedData.collectWithSubqueries { case _: InMemoryRelation => true }.isEmpty,
       "Cannot prove a clocked baseline from cached rows"
     )
-    require(difference.collect().isEmpty, mismatch)
+    difference.collect().nonEmpty
   }
 
   // A settings match proves which options were used, not whether every file was actually read.
