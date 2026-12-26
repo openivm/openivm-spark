@@ -117,11 +117,12 @@ private final class StreamingChangeFeedSource(reader: DeltaSource with Streaming
     first.filter(_ <= last).filterNot(_ => from.contains(to) || to.isInitialSnapshot) match {
       case None => reader.getBatch(start, end)
       case Some(version) =>
-        val log = reader.deltaLog
+        val log   = reader.deltaLog
+        val limit = InlineDeletionVectors.limit(reader.spark)
         val replayed =
           InlineDeletionVectors
-            .versions(log, version - 1L, last, InlineDeletionVectors.limit(reader.spark), admit)
-            .filter(InlineDeletionVectors.recorded(log, _))
+            .versions(log, version - 1L, last, limit, admit)
+            .filter(InlineDeletionVectors.replays(log, _, limit, admit))
         if (replayed.isEmpty) reader.getBatch(start, end)
         else {
           def before(v: Long): DeltaSourceOffset =

@@ -177,8 +177,10 @@ neither checked nor replayed, as Delta's source reads none of its rows. Delta
 
 It has limits:
 
-- A table with a `MAP` column fails such a commit with a streaming-table error
-  that names the version, because Spark cannot compare its rows.
+- A table with a `MAP` or `VARIANT` column fails such a commit with a
+  streaming-table error that names the version, because Spark cannot compare
+  its rows. Its commits are checked exactly, as batch reads check them, so only
+  a commit whose inline vector exceeds 65,535 bytes fails.
 - An input with `schemaTrackingLocation` keeps Delta's own reader.
 
 ## TEXT file sources

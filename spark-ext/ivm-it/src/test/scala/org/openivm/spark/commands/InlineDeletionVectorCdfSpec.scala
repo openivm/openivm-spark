@@ -4,6 +4,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.{AddFile, RemoveFile}
+import org.apache.spark.sql.delta.openivm.InlineVectorSize
 import org.apache.spark.sql.functions.col
 import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, InlineDeletionVectors, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
@@ -71,6 +72,20 @@ class InlineDeletionVectorCdfSpec extends IvmParitySpecBase("inline-dv") with Cd
           .foldLeft(0L)(math.max)
       }
       .foldLeft(0L)(math.max)
+
+  /** The bytes of the largest inline deletion vector Delta's change-feed reader writes for `version` of `log`. */
+  private def inlineSize(log: DeltaLog, version: Long): Long = {
+    val actions = log.getChanges(version, failOnDataLoss = true).take(1).toList.flatMap(_._2)
+    val removed = actions.collect {
+      case file: RemoveFile if file.deletionVector != null => file.path -> file.deletionVector
+    }.toMap
+    actions
+      .collect {
+        case file: AddFile if file.deletionVector != null && removed.contains(file.path) =>
+          InlineVectorSize.bytes(log, removed(file.path), file.deletionVector)
+      }
+      .foldLeft(0L)(math.max)
+  }
 
   private def assertMvCorrect(view: String, expectedSql: String): Unit = withClue(s"$view: ") {
     val expected = spark.sql(expectedSql)
@@ -176,5 +191,39 @@ class InlineDeletionVectorCdfSpec extends IvmParitySpecBase("inline-dv") with Cd
         .map(cause => Option(cause.getMessage).getOrElse(""))
         .mkString(" ") should include("containing maps")
     }
+  }
+
+  it("refreshes past commits of a MAP-column source that only the estimate puts over the inline limit") {
+    sql(
+      "CREATE TABLE idv_mapfit (id BIGINT, g INT, v BIGINT, m MAP<STRING, BIGINT>) USING DELTA " +
+        "TBLPROPERTIES ('delta.enableDeletionVectors' = 'true')"
+    )
+    spark
+      .range(0L, Rows)
+      .selectExpr("id", "CAST(id % 7 AS INT) AS g", "id * 3 AS v", "map('k', id) AS m")
+      .coalesce(1)
+      .write
+      .format("delta")
+      .mode("append")
+      .saveAsTable("idv_mapfit")
+    val query = "SELECT g, COUNT(*) AS n, SUM(v) AS s FROM idv_mapfit GROUP BY g"
+    cine("idv_mapfit_agg", query)
+    sql("DELETE FROM idv_mapfit WHERE id % 1000 = 7")
+    refresh("idv_mapfit_agg") shouldBe "incremental_executed"
+    val log   = tableLog("idv_mapfit")
+    val small = version(log)
+    // Rows in all sixteen containers: an inline vector over the default limit but under 65,535 bytes.
+    sql("DELETE FROM idv_mapfit WHERE id % 41 = 0")
+    val near = version(log)
+    refresh("idv_mapfit_agg") shouldBe "incremental_executed"
+    // Rows packed into two containers, which the estimate puts over 65,535 bytes and which take about 20,500.
+    sql("DELETE FROM idv_mapfit WHERE id < 131072 AND id % 2 = 0")
+    val dense = version(log)
+    refresh("idv_mapfit_agg") shouldBe "incremental_executed"
+    InlineDeletionVectors.versions(log, small, dense, 62000L) shouldBe Vector(near, dense)
+    InlineDeletionVectors.versions(log, near, dense, 65535L) shouldBe Vector(dense)
+    inlineSize(log, near) should (be > 62000L and be < 65535L)
+    inlineSize(log, dense) should be < 65535L
+    assertMvCorrect("idv_mapfit_agg", query)
   }
 }

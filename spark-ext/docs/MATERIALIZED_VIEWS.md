@@ -3064,6 +3064,14 @@ reads Delta's change feed directly. A streaming table that reads a change feed
 natively replays such commits as well (see
 [Native change data feed inputs](STREAMING_TABLES.md#native-change-data-feed-inputs)).
 
+A table with a `MAP` or `VARIANT` column, which a replay cannot read, is
+checked exactly instead. For each file the estimate flags, the check reads the
+file's two stored vectors and encodes the rows each one marks and the other
+doesn't, as Delta's reader encodes them. Only a commit with an encoding over
+65,535 bytes is replayed, and fails. Delta's reader reads every other flagged
+commit: one within the default's margin, or one whose changed rows fill a few
+containers, which the estimate can overstate several times over.
+
 Delta 3.2 passes such vectors without that limit, so on it no read replays a
 commit and `spark.openivm.cdf.inlineDeletionVectorBytes` has no effect.
 
