@@ -2419,7 +2419,9 @@ every input is bounded:
   with or without `GROUP BY`, or a `SELECT DISTINCT`, of projections and filters
   of the input that do not read the clock, such as
   `SELECT MAX(CAST(event_ts AS DATE)) FROM usage WHERE event_ts IS NOT NULL` or
-  `SELECT DISTINCT subscription_id, tenant_id FROM tenant_map`. The state of a
+  `SELECT DISTINCT subscription_id, tenant_id FROM tenant_map`. `COUNT_IF`,
+  `BOOL_OR` (`ANY`, `SOME`) and `BOOL_AND` (`EVERY`) count as the `COUNT`, `MAX`
+  and `MIN` Spark runs them as. The state of a
   `DISTINCT` read counts the input rows of each of its rows, so a row leaves
   only with the last input row behind it. An
   input is maintained when every read of it whole is such a read; its other
