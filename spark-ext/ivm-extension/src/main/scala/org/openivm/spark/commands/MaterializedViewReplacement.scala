@@ -178,6 +178,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
                         cmd.refreshPolicy
                       )
                     )
+                    // A served table the statement declares is recorded first, so the refreshes below write it.
+                    ServedTable.redeclare(spark, live, cmd.properties)
                     if (recompute) {
                       // A recompute that fails, or a policy the view then refuses, fails the statement and leaves the
                       // view under the policy it had (#453).
@@ -198,6 +200,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
                     MvCatalog
                       .lookupForRelation(spark, cmd.name)
                       .foreach(MvColumnContract.redeclare(spark, _, cmd.properties))
+                    ServedTable.maintain(spark, cmd.name)
                   }
                 }
                 None
@@ -230,7 +233,9 @@ private[spark] object MaterializedViewReplacement extends Logging {
       key.nonEmpty && !meta.properties.contains(MvColumnContract.VerifiedUniqueKey)
     }
     Try(MvCatalog.lookupReadOnly(spark, cmd.name)).toOption.flatten
-      .filter(meta => stated(meta) || reconciliation(spark, cmd, meta).nonEmpty)
+      .filter(meta =>
+        stated(meta) || ServedTable.changed(cmd.properties, meta) || reconciliation(spark, cmd, meta).nonEmpty
+      )
       .foreach { meta =>
         val upstream = Try(resolveUpstreamMvDependencyLockKeys(spark, cmd.name)._1)
         val viewKeys = mvLockKeys(spark, cmd.name, Some(meta))
@@ -239,7 +244,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
             .lookupForRelation(spark, cmd.name)
             .map(live => live -> reconciliation(spark, cmd, live))
             .filter { case (live, found) =>
-              found.nonEmpty || stated(live) && sameDefinition(spark, cmd, live, declaring = true)
+              found.nonEmpty || (stated(live) || ServedTable.changed(cmd.properties, live)) &&
+              sameDefinition(spark, cmd, live, declaring = true)
             } match {
             case None                => false
             case Some((live, found)) =>
@@ -266,6 +272,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
                   }
                   val recovering = unacknowledged(spark, live)
                   MvColumnContract.requireDeclarable(spark, live, cmd.properties, recovering || rebuild.nonEmpty)
+                  // A served table the statement declares is recorded first, so the rebuild below already writes it.
+                  ServedTable.redeclare(spark, live, cmd.properties)
                   // The rebuild journals and publishes as REFRESH ... FULL does, records its reason, and recovers a
                   // refresh that stopped after writing.
                   rebuild match {
@@ -282,6 +290,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
                   MvCatalog
                     .lookupForRelation(spark, cmd.name)
                     .foreach(MvColumnContract.redeclare(spark, _, cmd.properties, restating = true))
+                  // A served table declared without a rebuild is created or adopted here, at the published version.
+                  ServedTable.maintain(spark, cmd.name)
                 }
                 false
               }
@@ -876,7 +886,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
     RecordedProjection.rederived(spark, name, meta).forall(RecordedProjection.rebuildsInPlace(spark, meta, _))
 
   /** Whether `cmd` states `meta`'s definition: the same query tokens, public names, provider, layout and user
-    * properties, among them a recorded query hash. With `declaring`, the unique key it declares may differ.
+    * properties, among them a recorded query hash. With `declaring`, the unique key and the served table it declares
+    * may differ.
     */
   private def sameStatement(
       spark: SparkSession,
@@ -890,7 +901,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
         PublicOutputNames
           .plan(spark, cmd.originalQueryText)
           .fold((cmd.originalQueryText, PublicOutputNames.Empty))(plan => (plan.physicalSql, plan.names))
-    val declared = if (declaring) Set(MvColumnContract.UniqueKeyProperty) else Set.empty[String]
+    val declared =
+      if (declaring) Set(MvColumnContract.UniqueKeyProperty, ServedTable.Property) else Set.empty[String]
     val userProps =
       cmd.properties - MvMetadata.BackingViewSuffixKey - MvMetadata.RefreshPolicyKey -- declared
     val storedUserProps =

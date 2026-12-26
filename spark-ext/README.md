@@ -60,6 +60,11 @@ constraints. A contracted load uses a typed Delta table before inserting data;
 an interrupted, unsealed load is never reused as a completed MV. Without this
 property, ordinary Delta CTAS nullability is unchanged.
 
+The optional `openivm.servedTable` property names a plain Delta table that the
+engine keeps equal to the view's public rows, for readers that can't read a
+Spark view. See
+[Served tables](docs/MATERIALIZED_VIEWS.md#served-tables).
+
 ## License
 
 See [LICENSE](../LICENSE).

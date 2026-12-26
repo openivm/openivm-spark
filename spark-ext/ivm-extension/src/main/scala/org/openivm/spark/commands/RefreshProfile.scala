@@ -411,6 +411,10 @@ object RefreshProfile {
       case None          => body
     }
 
+  /** Appends a finished step and its detail to the active profile, if there is one. */
+  def appendActiveStep(stepName: String, detail: String, durationMs: Long): Unit =
+    Option(current.get()).foreach(_.appendStep(stepName, detail, durationMs))
+
   private[commands] def recordActiveStateBarrier(
       requestedEpochMs: Long,
       requestedNs: Long,

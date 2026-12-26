@@ -1921,6 +1921,104 @@ commit, a checkpoint or a staged commit), a catalog row that uses the location,
 a public relation or another relation registered under the backing name keeps
 everything, and the CREATE fails.
 
+## Served tables
+
+Readers that can't read a Spark view, such as a SQL endpoint, Direct Lake or
+another lakehouse through a shortcut, need a plain Delta table. A view names
+one in `openivm.servedTable`, and the engine keeps that table equal to the
+view's public rows:
+
+```sql
+CREATE MATERIALIZED VIEW sales_by_day_mv
+  TBLPROPERTIES ('openivm.servedTable' = 'sales_by_day',
+                 'openivm.contract.uniqueKey' = '["sale_day"]')
+  AS SELECT sale_day, SUM(amount) AS total FROM sales GROUP BY sale_day;
+```
+
+The served table has the view's public columns, in order and with their types,
+and none of its `openivm_*` columns. A one-part or two-part name is in the
+view's catalog, and a one-part name in its schema too. Each statement that
+publishes a version of the view writes the served table once, under the
+view's locks, before it returns: CREATE, REFRESH (`FULL`, a policy switch's
+rebuild and an automatic rebuild included), and a CREATE IF NOT EXISTS or
+CREATE OR REPLACE that rebuilds the view. A refresh with nothing to apply
+writes nothing.
+
+Each write is one Delta commit that records the version of the view it holds
+as a Delta transaction of the application `openivm.served.<id>`, where `<id>`
+is the Delta table ID of the view's table. Delta applies that commit at most
+once, and the next statement starts from the version it records. The commit
+writes only the rows whose count changed, which it reads from the view's change
+feed after that version:
+
+- With a declared unique key, a `MERGE` on the key deletes, updates or inserts
+  each key whose row changed. A row whose values didn't change isn't written.
+- Without one, the served table holds a bag of rows. A `MERGE` deletes each
+  group of equal rows whose count changed and inserts the view's copies of it.
+- A row the view deleted and wrote again unchanged, as a rebuild or a
+  recomputed window partition does, nets out, so the served table's own change
+  feed holds only real changes. When nothing changed, the commit holds only the
+  transaction (`Manual Update`).
+
+The statement compares the two tables with `EXCEPT ALL` both ways instead, and
+writes their difference the same way, when it can't read those changes as rows:
+
+- the view's table doesn't record its change feed, as in intercept mode
+  without CDF;
+- the view publishes a projection over a backing table that isn't row-local,
+  such as `HAVING` or Top-K;
+- log cleanup or `VACUUM` removed change rows the served table still needed,
+  or Delta can't read them, as for a commit that changed one file's deletion
+  vector by more than 64 KB
+  ([delta-io/delta#5662](https://github.com/delta-io/delta/issues/5662));
+- the served table changed since the version it recorded. Maintenance that
+  keeps its rows, such as `OPTIMIZE`, doesn't count.
+
+A view with a `MAP` or `VARIANT` column, which `EXCEPT ALL` can't compare,
+finds the rows to write by its key, and its `MERGE` updates every key it
+finds. When the view's public columns change name, order or type, the
+statement overwrites the served table in place with the view's rows and
+schema. Every write keeps the served table's Delta table ID, so a reader that
+pins it, such as a view that reads its change feed, follows it.
+
+A new served table gets the session's Delta defaults; one that exists keeps its
+own table properties. OpenIVM doesn't copy the view's clustering, partitioning
+or other table features. Naming an existing Delta table adopts it, such as a
+copy a separate job wrote: the next statement compares it with the view and
+writes only the difference, keeping its table ID and history. A CREATE IF NOT
+EXISTS or a CREATE OR REPLACE with the same definition records a new or changed
+`openivm.servedTable` without rebuilding the view and writes the table at once.
+Either statement without the property stops serving it and leaves the table as
+it is, as `DROP MATERIALIZED VIEW` does.
+
+CREATE and those statements refuse, before anything changes and with
+`MATERIALIZED_VIEW_SERVED_TABLE_REFUSED`, a served table that is:
+
+- the view itself or its backing table;
+- another materialized view, a view, or an existing table that isn't Delta;
+- in another catalog or lakehouse, including a name of four or more parts:
+  a served table lives beside its view;
+- one of the view's sources;
+- already served by another view: a table serves one view, and a view serves
+  one table;
+- for a view without a declared unique key, one that would hold a `MAP` or
+  `VARIANT` column.
+
+When the served table can't take a version the view published, for example
+because a table property refuses the write, the statement fails with
+`MATERIALIZED_VIEW_SERVED_TABLE_LAGGING`. The message names both tables and the
+version the view published: the view, its state and the views that read it
+are as a successful statement leaves them. The next refresh of the view
+brings the served table up to date first, across every version it missed.
+Writes to the served table outside OpenIVM are undone the same way. The
+refresh profile records each write as the step `served_table`, whose detail
+names the path (`create`, `noop`, `incremental`, `repair`, `overwrite` or
+`lagging`), why a repair compared the tables (`why=adopted`, `ahead`,
+`changed`, `no_feed` or `feed_failed`, which the driver log explains), the
+versions it covered, the rows it deleted, updated and inserted, and the
+milliseconds it took to find the changed rows (`changes_ms`) and to merge them
+(`merge_ms`).
+
 ## Supported RefreshTypes
 
 | RefreshType            | Code | Strategy                                         | Reference spec         |

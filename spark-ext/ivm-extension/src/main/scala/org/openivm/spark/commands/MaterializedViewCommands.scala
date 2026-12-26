@@ -4801,6 +4801,7 @@ case class CreateMaterializedViewCommand(
     var createFinalizationAttempted = false
     var createTelemetryFinished     = false
     var pendingCreateOutcome        = Option.empty[String]
+    var servedFailure               = Option.empty[Throwable]
     var createInsightClassification =
       Option.empty[OpenIvmMaterializedViewInsightEvents.Classification]
 
@@ -4838,8 +4839,10 @@ case class CreateMaterializedViewCommand(
       )
       // Refuse inside the recorded lifecycle so the failed CREATE still exports its original query.
       requireDistinctFeedsBeforeCatalog(spark)
+      if (properties.contains(ServedTable.Property))
+        ServedTable.requireDeclarable(spark, name, properties, originalQueryText)
       val createLockKeys = (mvLockKeys(spark, name, MvCatalog.lookup(spark, name)) :+ metaName(name)).distinct
-      CreatePublicationMutex.withLock(metaName(MvCatalog.qualifiedName(spark, name))) { publication =>
+      val rows = CreatePublicationMutex.withLock(metaName(MvCatalog.qualifiedName(spark, name))) { publication =>
         publication.previousFailure.foreach { previous =>
           val required = previous.getOrElse {
             throw new java.io.IOException("CREATE publication has no verified retry binding")
@@ -4911,7 +4914,7 @@ case class CreateMaterializedViewCommand(
           val threadName = Thread.currentThread().getName
           val lockAcqMs  = (System.nanoTime() - lockWaitT0) / 1000000L
           profile.appendStep("acquire_locks", s"thread=$threadName", lockAcqMs)
-          org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { isolated =>
+          val created = org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { isolated =>
             OpenIvmMetrics.CreateInflight.incrementAndGet()
             try {
               CommandConcurrencyInjection.maybePauseBeforeCreate()
@@ -4976,6 +4979,10 @@ case class CreateMaterializedViewCommand(
               }
             } finally OpenIvmMetrics.CreateInflight.decrementAndGet()
           }
+          // The served table takes the view's first version before the view's locks are released.
+          if (created == "create_executed" && properties.contains(ServedTable.Property))
+            servedFailure = ServedTable.afterPublish(spark, name)
+          created
         }
         pendingCreateOutcome = Some(outcome)
         Seq.empty[org.apache.spark.sql.Row]
@@ -5011,6 +5018,9 @@ case class CreateMaterializedViewCommand(
           finishCreate()
         }
       }
+      // The view is published and its state is saved; a served table that could not take it fails the statement.
+      servedFailure.foreach(failure => throw failure)
+      rows
     } finally finishCreate()
   }
 
@@ -7508,6 +7518,7 @@ case class RefreshMaterializedViewCommand(
     var absent             = false
     var targetTableId      = Option.empty[String]
     var completedRefresh   = Option.empty[(String, String, Option[String])]
+    var servedFailure      = Option.empty[Throwable]
     val groupCommitArrival = DeltaGroupCommit.refreshStarted()
     try {
       // Every refresh — ordinary or source-version-advance — deterministically
@@ -7647,7 +7658,7 @@ case class RefreshMaterializedViewCommand(
           }
         }
         val missing = expectedQueryHash.isDefined && currentMeta.isEmpty
-        if (missing) {
+        val published = if (missing) {
           if (expectedTableId.isDefined)
             throw new IllegalStateException(s"Pinned materialized view ${sqlIdent(name)} is absent")
           if (MvCatalog.relationExists(spark, sqlIdent(name)))
@@ -7719,6 +7730,10 @@ case class RefreshMaterializedViewCommand(
               }
             } finally OpenIvmMetrics.RefreshInflight.decrementAndGet()
           }
+        // The served table takes the version the view published before the view's locks are released.
+        if (currentMeta.exists(_.properties.contains(ServedTable.Property)))
+          servedFailure = ServedTable.afterPublish(spark, name)
+        published
       }
       if (absent) {
         commandCompleted = true
@@ -7741,6 +7756,8 @@ case class RefreshMaterializedViewCommand(
         }
       }
       commandCompleted = true
+      // The view published and its state is saved; a served table that could not take the version fails the statement.
+      servedFailure.foreach(failure => throw failure)
       expectedQueryHash match {
         case None => rows
         case Some(hash) =>
