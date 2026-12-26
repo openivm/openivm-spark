@@ -500,10 +500,9 @@ private[commands] object MvColumnContract {
     }
   }
 
-  /** Applies the unique key a same-definition CREATE OR REPLACE declares to `meta`'s view without rebuilding it, as
-    * dbt's --full-refresh restates a view: a new key is checked on the view's current rows, then recorded. A key
-    * that something relies on can't change or go ([[requireKeyKept]]), and with `restating` its refusal names the
-    * CREATE IF NOT EXISTS that restates the view.
+  /** Applies the unique key a same-definition CREATE OR REPLACE declares to `meta`'s view without rebuilding it: a
+    * new key is checked on the view's current rows, then recorded. A key that something relies on can't change or go
+    * ([[requireKeyKept]]), and with `restating` its refusal names the CREATE IF NOT EXISTS that restates the view.
     */
   def redeclare(
       spark: SparkSession,

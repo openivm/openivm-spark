@@ -10,8 +10,8 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 /** A view records each view it reads under the database that view's relation reports, which in a Fabric lakehouse is
   * the schema's internal one, while the read view's catalog row keeps the schema's name. A reader of a view kept in a
   * backing table reads that table's rows at the version it last read. Once log cleanup removed that version, its
-  * INCREMENTAL STRICT refresh refuses, and a same-SQL CREATE OR REPLACE, as dbt's --full-refresh issues, finds the read
-  * view under either name and recomputes the reader in place.
+  * INCREMENTAL STRICT refresh refuses, and a same-SQL CREATE OR REPLACE finds the read view under either name and
+  * recomputes the reader in place.
   */
 class FabricUpstreamLineageCdfSpec extends IvmParitySpecBase("fabric-upstream-lineage") with CdfMode {
 

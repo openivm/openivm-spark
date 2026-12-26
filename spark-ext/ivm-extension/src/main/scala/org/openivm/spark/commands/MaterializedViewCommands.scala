@@ -8152,7 +8152,7 @@ case class RefreshMaterializedViewCommand(
       version,
       s"Materialized view $view cannot finish its interrupted refresh policy change: log cleanup or VACUUM removed " +
         s"version $version of its Delta table, which the change journaled, so neither its committed result nor its " +
-        s"layout can be restored. ${RefreshPolicyTransition.pinnedRecovery(spark, view, meta)}"
+        s"layout can be restored. ${RefreshPolicyTransition.wedgedRecovery(spark, view, meta)}"
     )
   }
 
@@ -11509,19 +11509,9 @@ case class RefreshMaterializedViewCommand(
                 "recomputes the view"
             else if (sources.isEmpty && reason != "replacement_or_unavailable_classifier") ""
             else {
-              // A source of another table or column identity is rebuilt through a redefinition, which refuses a view
-              // other views read, so only the other causes recompute in place with CREATE OR REPLACE. REFRESH ... FULL
-              // recomputes it in place whatever the cause, and keeps its policy and the views that read it.
-              val inPlace =
-                Seq(s"with REFRESH MATERIALIZED VIEW ${sqlIdent(name)} FULL") ++
-                  (if (cdfRebaselineReasons.values.exists(_ == "source_identity_changed")) Nil
-                   else Seq("with a same-definition CREATE OR REPLACE, as dbt's --full-refresh issues")) ++
-                  strictRepairCandidate.map(_ =>
-                    s"with one refresh while ${FeatureGate.StrictRepairEnabledKey} is true"
-                  )
-              s". Recompute it in place ${inPlace.mkString(", or ")}, or run" +
-                s" ALTER MATERIALIZED VIEW ${sqlIdent(name)} SET REFRESH POLICY INCREMENTAL so a refresh can " +
-                "recompute it. DROP MATERIALIZED VIEW and CREATE rebuild it too, but drop the views that read it"
+              // REFRESH ... FULL recomputes the view in place whatever the cause, and keeps its policy and the views
+              // that read it.
+              s". Recompute it in place with REFRESH MATERIALIZED VIEW ${sqlIdent(name)} FULL"
             }
           // Name where the view's own table stopped being provable.
           val lagDetail =

@@ -166,15 +166,16 @@ reason `cdf_rebaseline`. `INCREMENTAL STRICT` refuses before writing with
 `MATERIALIZED_VIEW_REQUIRES_RECOMPUTE`, and `SET REFRESH POLICY AUTO`,
 `SET REFRESH POLICY FULL` followed by `SET REFRESH POLICY INCREMENTAL STRICT`,
 a same-SQL `CREATE OR REPLACE MATERIALIZED VIEW`, or `DROP` and `CREATE`
-recovers it (#363). A same-SQL `CREATE OR REPLACE`, which dbt's
-`--full-refresh` issues, makes the same proof without writing and recomputes a
-view that fails it in place under every policy, keeping its Delta table and the
-views that read it, also in a lakehouse schema. A refresh that already lacks a
-source's pending change rows recomputes without the proof, and a proof that
-cannot read the recorded versions because `VACUUM` removed their files counts
-as such lost history, `cdf_change_data_unavailable`: `AUTO` and `INCREMENTAL`
-recompute, `INCREMENTAL STRICT` refuses, and a same-SQL `CREATE OR REPLACE`
-recomputes the view in place (#413, #419). A view an earlier build created with
+recovers it (#363). A same-SQL `CREATE OR REPLACE` makes the same proof without
+writing and recomputes a view that fails it in place under every policy,
+keeping its Delta table and the views that read it, also in a lakehouse schema.
+A refresh that already lacks a source's pending change rows recomputes without
+the proof, and a proof that cannot read the recorded versions because `VACUUM`
+removed their files counts as such lost history, `cdf_change_data_unavailable`:
+`AUTO` and `INCREMENTAL` recompute, `INCREMENTAL STRICT` refuses and names
+`REFRESH MATERIALIZED VIEW <name> FULL`, and that statement or a same-SQL
+`CREATE OR REPLACE` recomputes the view in place (#413, #419). A view an
+earlier build created with
 a DECIMAL `AVG` derived in DOUBLE (#343) or a further `AVG` of the same
 argument derived in DOUBLE (#496), whose backing table stores a
 DECIMAL column at another type than Spark gives it, as an earlier build's
@@ -1680,11 +1681,9 @@ that version's files, a read refuses with `[OPENIVM_PINNED_VERSION_REMOVED]`
 before it scans a file. Every later refresh of the view, or of a view that reads
 it, refuses with the same condition, since neither its committed result nor its
 layout can be restored. The refusals of the view's own reads and refreshes name
-`CREATE OR REPLACE`, which dbt's `--full-refresh` runs, only where it would
-accept the view. It refuses, for example, a view that another view or streaming
-table reads, or whose table locations a lakehouse manages. Otherwise they name
-`DROP` and `CREATE`, and that `DROP` also drops the views that read it. A refresh
-with `spark.openivm.refresh.strictRepair.enabled` refuses the same way: that
+`DROP` and `CREATE`, and that `DROP` also drops the views and streaming tables
+that read it. A refresh with `spark.openivm.refresh.strictRepair.enabled`
+refuses the same way: that
 setting repairs lost source history, not the view's own table. `VACUUM` at its
 default retention keeps
 the pinned files for seven days, so `OPTIMIZE` and `VACUUM` between refreshes
@@ -1737,7 +1736,7 @@ it, and `INCREMENTAL STRICT` restores it or refuses with that refresh's error.
 When each refresh could only recompute the view or, under `INCREMENTAL STRICT`,
 refuse, the restatement first recomputes it in place under `AUTO`, keeping its
 Delta table, its names and the views that read it, and then applies the
-statement's policy, so dbt's `--full-refresh` recovers it under every policy,
+statement's policy, so the restatement recovers it under every policy,
 also in a lakehouse schema. When that recompute fails, as a cast under ANSI
 mode or a `CHECK` constraint on the view's own Delta table can make it, or the
 view refuses the statement's policy, the statement raises that error and the
