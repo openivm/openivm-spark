@@ -44,6 +44,7 @@ import org.openivm.spark.common.{
 
 import java.time.Instant
 import scala.collection.mutable
+import scala.jdk.CollectionConverters._
 import scala.util.Try
 import scala.util.control.NonFatal
 
@@ -225,7 +226,8 @@ private[commands] object ClockWindow extends PredicateHelper {
       probeLimit: Long = FeatureGate.ClockWindowMaxProbeBytesDefault,
       probeLimitSetting: String = FeatureGate.ClockWindowMaxProbeBytesKey,
       maintained: Seq[MaintainedReads.Summary] = Nil,
-      delta: Either[String, ClockDelta.Shape] = scala.util.Left("not analyzed")
+      delta: Either[String, ClockDelta.Shape] = scala.util.Left("not analyzed"),
+      hidden: Seq[(String, DataType)] = Nil
   ) {
     def oversized: Seq[Lookup]      = lookups.filter(_.bytes > limit)
     def oversizedProbes: Seq[Probe] = probes.filter(_.bytes > probeLimit)
@@ -260,6 +262,11 @@ private[commands] object ClockWindow extends PredicateHelper {
           .put("oversized", probe.bytes > probeLimit)
       }
       if (maintained.nonEmpty) MaintainedReads.report(maintained, node.putArray("maintained"))
+      // Every refresh carries the same hidden columns, so the view's table keeps its columns.
+      if (hidden.nonEmpty) {
+        val carried = node.putArray(HiddenColumnsField)
+        hidden.foreach { case (name, dataType) => carried.addObject().put("name", name).put("type", dataType.json) }
+      }
       node
     }
 
@@ -971,7 +978,15 @@ private[commands] object ClockWindow extends PredicateHelper {
       .getOrElse(return scala.util.Left(Refusal(Unsupported, "two inputs share one table name")))
     // SELECT DISTINCT is a GROUP BY of every column, and COUNT_IF, BOOL_OR and BOOL_AND are a COUNT, a MAX and a MIN,
     // which a maintained read keeps as state like any other.
-    val inlined  = MaintainedReads.normalized(ReplaceDistinctWithAggregate(InlineCTE(alwaysInline = true)(analyzed)))
+    val normalized =
+      MaintainedReads.normalized(ReplaceDistinctWithAggregate(InlineCTE(alwaysInline = true)(analyzed)))
+    // Only CREATE, which refuses an oversized view, chooses hidden columns; a registered view keeps the ones it has.
+    val (inlined, hidden) = carried(
+      spark,
+      normalized,
+      sourceOf,
+      if (refuseOversized) None else Some(recordedHidden(properties).getOrElse(Nil))
+    )
     val windowed = mutable.Map.empty[String, Boolean]
     val proof =
       new Proof(
@@ -1043,11 +1058,52 @@ private[commands] object ClockWindow extends PredicateHelper {
       keyedLimit,
       keyedSetting,
       detection.summaries,
-      ClockDelta.analyze(inlined, sourceOf, clockConstants(inlined, nullExtended = false))
+      ClockDelta
+        .analyze(inlined, sourceOf, clockConstants(inlined, nullExtended = false))
+        .map(_.copy(hidden = hidden.map(_._1))),
+      hidden
     )
     oversizedRefusal(admission).filter(_ => refuseOversized) match {
       case Some(refused) => scala.util.Left(refused)
       case None          => scala.util.Right(admission)
+    }
+  }
+
+  private val HiddenColumnsField = "hidden_lookup_keys"
+
+  /** The hidden columns a registered view recorded, none for a view that recorded its analysis before it kept any. */
+  private def recordedHidden(properties: Map[String, String]): Option[Seq[(String, DataType)]] =
+    recorded(properties).map { node =>
+      node.path(HiddenColumnsField).elements().asScala.toVector.map { column =>
+        column.path("name").asText() -> DataType.fromJson(column.path("type").asText())
+      }
+    }
+
+  /** `plan` with the hidden lookup keys ClockDelta carries to its output, and their names and types: those a registered
+    * view recorded, `recorded`, or at CREATE (None), with region refreshes and relooking on, those its refresh can read
+    * lookups again by. A registered view whose keys the analysis no longer carries keeps its columns as nulls, which
+    * leaves its refreshes to recompute the whole view.
+    */
+  private def carried(
+      spark: SparkSession,
+      plan: LogicalPlan,
+      sourceOf: LogicalPlan => Option[String],
+      recorded: Option[Seq[(String, DataType)]]
+  ): (LogicalPlan, Seq[(String, DataType)]) = {
+    def carry = ClockDelta
+      .analyze(plan, sourceOf, clockConstants(plan, nullExtended = false))
+      .toOption
+      .flatMap(ClockDelta.carried(plan, _))
+    recorded match {
+      case Some(columns) if columns.isEmpty => plan -> Nil
+      case Some(columns) =>
+        carry.filter(_._2 == columns).getOrElse {
+          Project(plan.output ++ columns.map { case (name, t) => Alias(Literal(null, t), name)() }, plan) -> columns
+        }
+      case None =>
+        if (FeatureGate.clockWindowClockDeltaEnabled(spark) && FeatureGate.clockWindowRelookupEnabled(spark))
+          carry.getOrElse(plan -> Nil)
+        else plan -> Nil
     }
   }
 

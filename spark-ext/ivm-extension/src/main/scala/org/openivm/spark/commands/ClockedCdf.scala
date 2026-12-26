@@ -797,10 +797,16 @@ private[commands] object ClockedCdf {
           .orElse(if (sourceLocal) None else ranges(spark, query, sources, now))
           .filter(valid)
     }
-    def valid(p: Plan): Boolean =
-      p.frozen.output.map(a => a.name -> a.dataType) == analyzed.output.map(a => a.name -> a.dataType) &&
-        MvDeterminism.varyingExpressions(p.frozen).isEmpty &&
-        !p.frozen.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
+    def valid(p: Plan): Boolean = {
+      // A recompute keeps the hidden lookup keys it records after the view's own columns.
+      val hidden = p match {
+        case window: ClockWindow.Recompute => window.admission.hidden
+        case _                             => Nil
+      }
+      p.frozen.output.map(a => a.name -> a.dataType) == analyzed.output.map(a => a.name -> a.dataType) ++ hidden &&
+      MvDeterminism.varyingExpressions(p.frozen).isEmpty &&
+      !p.frozen.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
+    }
     // A registered view reads the lookup limit its own properties set; CREATE passes the statement's.
     def windowed: Option[Plan] =
       ClockWindow

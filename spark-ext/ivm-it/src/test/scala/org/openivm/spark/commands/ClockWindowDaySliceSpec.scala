@@ -21,6 +21,13 @@ private[commands] object DailyPresence {
 
   def picked(alias: String): String = columns.map(c => s"$alias.`$c`").mkString(", ")
 
+  /** `query`, a [[daily]] view, also giving out the subscription each row's join to its key matches on. */
+  def keyed(query: String): String =
+    query.replace(
+      "CAST(b.`region` AS STRING) AS region",
+      "CAST(b.`region` AS STRING) AS region,\n  b.`subscription_id` AS subscription_id"
+    )
+
   // Each event's place in the order its resource's events take, by time and then by the rest of the row.
   def order(alias: String, direction: String): String =
     Seq(
@@ -394,7 +401,7 @@ class ClockWindowDaySliceSpec extends IvmParitySpecBase("clock-window-day-slice"
     regional(refreshed("cwds_a_mv", expected, hours(26)))
   }
 
-  it("ignores a change to a lookup that leaves its rows as they were, and recomputes the view when they change") {
+  it("ignores a change to a lookup that leaves its rows as they were, and relooks the rows of the keys that change") {
     tables("cwds_l")
     history("cwds_l")
     val view     = daily("cwds_l", ranked = true)
@@ -406,7 +413,9 @@ class ClockWindowDaySliceSpec extends IvmParitySpecBase("clock-window-day-slice"
     )
     regional(refreshed("cwds_l_mv", expected, hours(2)))
     sql("UPDATE cwds_l_subscriptions SET subscription_key = 'k1-new' WHERE subscription_key = 'k1'")
-    whole(refreshed("cwds_l_mv", expected, hours(3))) should include("lookup")
+    val relooked = refreshed("cwds_l_mv", expected, hours(3))
+    regional(relooked)
+    relooked.keySet should contain("clock_window_region_relookup")
   }
 
   it("recomputes the whole view when no column of it holds a function of the ranked day") {

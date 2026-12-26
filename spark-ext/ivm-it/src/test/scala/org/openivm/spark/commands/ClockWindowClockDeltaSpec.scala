@@ -166,11 +166,13 @@ class ClockWindowClockDeltaSpec extends IvmParitySpecBase("clock-window-clock-de
     regional(refreshed("cwcd_union", query, hours(7)))
     sql("INSERT INTO cwcd_feed VALUES ('cwcd_u1')")
     regional(refreshed("cwcd_union", query, hours(8)))
-    // A lookup the view matches by no column of its own recomputes the whole view when its rows change.
+    // A lookup the view matches by no column of its own keeps that key hidden, and relooks the rows of the changed keys.
     val unkeyed = query.replace("ON r.feed = d.feed", "ON CONCAT(r.feed, '') = d.feed")
     created("cwcd_union_unkeyed", unkeyed)
     sql("DELETE FROM cwcd_feed WHERE feed = 'cwcd_u0'")
-    whole(refreshed("cwcd_union_unkeyed", unkeyed, hours(2))) should include("lookup")
+    val relooked = refreshed("cwcd_union_unkeyed", unkeyed, hours(2))
+    regional(relooked)
+    relooked.keySet should contain("clock_window_region_relookup")
   }
 
   it("rewrites only the rows whose CASE on the clock decides otherwise") {

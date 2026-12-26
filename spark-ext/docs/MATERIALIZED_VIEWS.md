@@ -2681,7 +2681,16 @@ whose days fall in them. A view that derives each event's days from the next eve
 `LEAD` over all of a resource's events does not qualify, because a new event changes the days of
 the one before it. A change to an input that a left join only matches, such as a dimension of
 subscription keys, leaves the region as it is when that side holds the same rows after the change
-as before it.
+as before it. Otherwise, when the join matches it by columns the view outputs, the refresh rewrites
+only the rows of the keys that changed. When, in addition, every view column that reads that side
+reads it alone, no filter or join above reads it, and it holds one row per key at both refreshes,
+those rows are the stored rows with that side's columns read again. Their recompute then reads no
+other input of the view, so a refresh whose only change is to such a lookup reads the view and the
+lookup alone. When the join matches that side by a value the view does not output, such as a
+subscription ID behind the subscription's keys, `CREATE` keeps the value as a hidden column of the
+view's table, `openivm_lookup_key_<n>`, next to `openivm_lookup_keyed`, which every row the view's
+own plan writes sets. Readers see only the view's columns. A refresh that finds a stored row without
+`openivm_lookup_keyed` recomputes the whole view, which writes the hidden columns again.
 
 The refresh recomputes the whole view instead when:
 
@@ -2690,14 +2699,17 @@ The refresh recomputes the whole view instead when:
 - the compared column does not reach the output, such as a month bound on a partition column the
   view drops, which moves at most twice a month;
 - an input read outside the row-local part changed, a lookup a left join matches holds other rows
-  than before, or two changed inputs are joined;
+  than before and the view holds the value the join matches it by neither as a column nor as a
+  hidden one, or two changed inputs are joined;
 - the cut was recovered or an input replaced, or the session time zone is not the view's.
 
 With `spark.openivm.profile.refresh=true` the refresh records `clock_window_region` with the
 values that moved and the ranges it compared, `clock_window_region_generator` with the key range it
-fed a generator of slices, or `clock_window_region_skipped` with the reason.
+fed a generator of slices, `clock_window_region_relookup` with the number of lookups whose columns
+it read again, or `clock_window_region_skipped` with the reason.
 Set `spark.openivm.clockWindow.clockDelta.enabled=false` to recompute the whole view at every
-refresh.
+refresh, or `spark.openivm.clockWindow.relookup.enabled=false` to recompute a changed lookup's rows
+from the view's inputs. A view created with either set to `false` keeps no hidden lookup keys.
 
 A projection over `UNION ALL` branches of one upstream view replaces the rows of
 the keys its input's changes reach. When the changes remove every file the input

@@ -598,6 +598,14 @@ object FeatureGate {
     */
   val ClockWindowClockDeltaEnabledKey: String = "spark.openivm.clockWindow.clockDelta.enabled"
 
+  /** Whether such a region refresh takes a lookup's change to the side of a LEFT JOIN that only extends the view's rows
+    * from the stored rows of the keys that changed, with the lookup's columns read again from its new rows, instead of
+    * recomputing those rows from the view's inputs. It applies where the view's columns take the lookup's values alone
+    * and the lookup holds one row a key. At CREATE it also decides whether the view keeps a join key it does not output
+    * as a hidden column for this. Read from the session conf. Default true.
+    */
+  val ClockWindowRelookupEnabledKey: String = "spark.openivm.clockWindow.relookup.enabled"
+
   /** Compile-time cost model observability. Default OFF: when opted in, REFRESH
     * records the deterministic WorkloadFacts-derived cost hint in MV metadata.
     */
@@ -1049,6 +1057,12 @@ object FeatureGate {
     spark.conf
       .getOption(ClockWindowClockDeltaEnabledKey)
       .orElse(spark.sparkContext.getConf.getOption(ClockWindowClockDeltaEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
+
+  def clockWindowRelookupEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(ClockWindowRelookupEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(ClockWindowRelookupEnabledKey))
       .forall(!_.trim.equalsIgnoreCase("false"))
 
   def clockWindowMaxProbeBytes(spark: SparkSession): Long =

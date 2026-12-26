@@ -10,7 +10,14 @@ import org.apache.spark.sql.functions.{col, count, max, min, when}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.CalendarInterval
-import org.openivm.spark.common.{CdfChangeBatch, DeltaSourceChanges, DeltaTableVersion, MvMetadata, MvProjectionSource}
+import org.openivm.spark.common.{
+  CdfChangeBatch,
+  DeltaSourceChanges,
+  DeltaTableVersion,
+  FeatureGate,
+  MvMetadata,
+  MvProjectionSource
+}
 
 import java.time.{LocalDate, ZoneOffset}
 import java.time.format.DateTimeFormatter
@@ -38,9 +45,11 @@ import scala.util.Try
   * keeps each value's rows apart: rows of its child reach only the output rows of their own values. The rows a clock
   * value or an input change under the window singles out, found by running the window's child on them alone, bound the
   * region by their values, and so does a clock comparison of the column itself. A change to the side of an outer join
-  * that only matches the spine's rows reaches no row when that side holds the same rows before and after it. A clock
-  * value that moves anywhere else, an input change it cannot bound, or two changed inputs joined to each other leave the
-  * refresh to recompute the whole view.
+  * that only matches the spine's rows reaches no row when that side holds the same rows before and after it. When
+  * the view's columns take that side's values alone and it holds one row a key, a row the change reaches is its stored
+  * row with those values read again, so its recompute reads no other input. A clock value that moves anywhere else,
+  * an input change it cannot bound, or two changed inputs joined to each other leave the refresh to recompute the
+  * whole view.
   */
 private[commands] object ClockDelta extends PredicateHelper {
 
@@ -109,11 +118,42 @@ private[commands] object ClockDelta extends PredicateHelper {
   /** A side of a join of the spine whose rows only match the spine's, `plan`, which reads `inputs`. Each of `keys` is
     * an output column and the expression over `plan`'s rows that the join equates with it: a spine row whose column
     * holds a value no changed row of `plan` gives that expression matches the same rows before and after a change.
+    * `relook`, when the side only extends the spine's rows, is how a refresh reads its columns again.
     */
-  private[commands] final case class Lookup(plan: LogicalPlan, inputs: Set[String], keys: Seq[(Attribute, Expression)])
+  private[commands] final case class Lookup(
+      plan: LogicalPlan,
+      inputs: Set[String],
+      keys: Seq[(Attribute, Expression)],
+      relook: Option[Relook] = None,
+      hidden: Option[Hidden] = None
+  )
+
+  /** A side of a LEFT JOIN, `join`, that a refresh could read again but for `keys`, the expressions over the spine's
+    * rows the join matches it by that no output column holds: carried to the output as hidden columns, they let it.
+    */
+  private[commands] final case class Hidden(join: Join, keys: Seq[Expression])
+
+  /** How a side of a LEFT JOIN of the spine that only extends the spine's rows reaches the output: the join matches it
+    * by `keys`, each an output column and the expression over the side's rows that the join equates with it, and by
+    * `filters`, conditions over the side's rows alone. Each of `derived` is an output column and its value, an
+    * expression over the side's columns alone, and no other output column, filter or join condition above the join
+    * reads them. While the side holds at most one row a key, a stored row is thus its spine row with `derived` read
+    * from the side's row of its keys, so after a change to the side it is the same spine row with them read again.
+    */
+  private[commands] final case class Relook(
+      keys: Seq[(Attribute, Expression)],
+      filters: Seq[Expression],
+      derived: Seq[(Attribute, Expression)]
+  )
+
+  /** The stored rows, `piece`, of the keys a change to `lookup` reaches, whose columns a refresh reads again from the
+    * lookup's rows at its instant, `rows`, which spell `lookup.plan`'s output in order.
+    */
+  private[commands] final case class Relooked(piece: Piece, lookup: Lookup, relook: Relook, rows: DataFrame)
 
   /** Where a view's clock values and input rows reach its output. `pairs` holds the inputs on each side of each inner
-    * join of the spine, and `lookups` each other side of a join of the spine.
+    * join of the spine, and `lookups` each other side of a join of the spine. `hidden` names the output columns a
+    * view keeps only for its refresh, the last of them set on every row its refresh writes.
     */
   final case class Shape(
       output: Seq[Attribute],
@@ -121,7 +161,8 @@ private[commands] object ClockDelta extends PredicateHelper {
       reads: Seq[Read],
       pairs: Seq[(Set[String], Set[String])],
       lookups: Seq[Lookup] = Nil,
-      sourceOf: LogicalPlan => Option[String] = _ => None
+      sourceOf: LogicalPlan => Option[String] = _ => None,
+      hidden: Seq[String] = Nil
   )
 
   /** A condition over the view's output columns. `sql` renders it over the MERGE target `v` when it is a range of a
@@ -147,16 +188,24 @@ private[commands] object ClockDelta extends PredicateHelper {
   }
 
   /** The stored rows a refresh compares, and the recomputed rows it compares them with: conditions over `output`, the
-    * view's columns.
+    * view's columns. The stored rows of `relooked` it compares with themselves, each lookup's columns read again.
     */
-  final case class Region(output: Seq[Attribute], stored: Seq[Piece], recomputed: Seq[Piece], detail: String) {
+  final case class Region(
+      output: Seq[Attribute],
+      stored: Seq[Piece],
+      recomputed: Seq[Piece],
+      detail: String,
+      relooked: Seq[Relooked] = Nil
+  ) {
 
     /** A condition on the target's rows that holds for every stored row in the region, so a MERGE that deletes only
       * those rows can skip the target's other files.
       */
-    def scope: Option[String] =
-      if (stored.isEmpty || stored.exists(_.sql.isEmpty)) None
-      else Some(stored.map(piece => s"(${piece.sql.get})").mkString(" OR "))
+    def scope: Option[String] = {
+      val pieces = stored ++ relooked.map(_.piece)
+      if (pieces.isEmpty || pieces.exists(_.sql.isEmpty)) None
+      else Some(pieces.map(piece => s"(${piece.sql.get})").mkString(" OR "))
+    }
   }
 
   private def isValue(e: Expression): Boolean =
@@ -265,6 +314,92 @@ private[commands] object ClockDelta extends PredicateHelper {
           r.references.nonEmpty && r.deterministic && !MaintainedReads.clocked(r) &&
           !SubqueryExpression.hasSubquery(r) && r.references.subsetOf(side)
         }
+
+      def plain(e: Expression): Boolean =
+        e.deterministic && !MaintainedReads.clocked(e) && !SubqueryExpression.hasSubquery(e)
+
+      // Each output column that reads the side `lookup` of the join `j`, with its value over that side's columns alone,
+      // when only projections, filters and joins that keep the rows they extend lie above `j`, and none of them reads
+      // that side. None when an output column reads it with other columns.
+      def extension(j: Join, lookup: LogicalPlan): Option[Seq[(Attribute, Expression)]] = {
+        def path(node: LogicalPlan): Option[List[LogicalPlan]] =
+          if (node eq j) Some(List(node))
+          else node.children.iterator.map(path).collectFirst { case Some(nodes) => node :: nodes }
+        path(plan).flatMap { nodes =>
+          // The current node's columns that read the side: each one's value over its columns, or None with others.
+          var reads: Map[ExprId, Option[Expression]] = lookup.output.map(a => a.exprId -> Some(a: Expression)).toMap
+          def touches(e: Expression): Boolean        = e.references.exists(a => reads.contains(a.exprId))
+          val kept = nodes.reverse.sliding(2).forall {
+            case Seq(child, parent) =>
+              parent match {
+                case p: Project =>
+                  reads = p.projectList.flatMap { item =>
+                    val e = item match {
+                      case a: Alias => a.child
+                      case other    => other
+                    }
+                    if (!touches(e)) None
+                    else if (plain(e) && e.references.forall(a => reads.get(a.exprId).exists(_.nonEmpty)))
+                      Some(item.exprId -> Some(e.transform {
+                        case a: Attribute if reads.contains(a.exprId) => reads(a.exprId).get
+                      }))
+                    else Some(item.exprId -> None)
+                  }.toMap
+                  true
+                case f: Filter => !touches(f.condition)
+                case _: SubqueryAlias | _: View |
+                    _: ResolvedHint | _: Sort | _: RepartitionOperation | _: RebalancePartitions =>
+                  true
+                case o: Join if o.condition.forall(c => !touches(c)) =>
+                  o.joinType match {
+                    case Inner | Cross                                      => true
+                    case LeftOuter | LeftSemi | LeftAnti | ExistenceJoin(_) => o.left eq child
+                    case RightOuter                                         => o.right eq child
+                    case _                                                  => false
+                  }
+                case _ => false
+              }
+            case _ => true
+          }
+          val derived = plan.output.flatMap(o => reads.get(o.exprId).map(o -> _))
+          if (!kept || derived.exists(_._2.isEmpty)) None else Some(derived.map { case (o, e) => o -> e.get })
+        }
+      }
+
+      // How a refresh reads again the side `lookup` of the outer join `j`, which only extends rows of `side`: when the
+      // join matches it by equalities with values the output holds and by conditions over its rows alone (Relook), or
+      // else the values it would need the output to hold as hidden columns (Hidden).
+      def relookOf(
+          j: Join,
+          side: AttributeSet,
+          lookup: LogicalPlan,
+          lineage: Lineage
+      ): (Option[Relook], Option[Hidden]) = {
+        val own       = lookup.outputSet
+        val conjuncts = j.condition.toSeq.flatMap(c => splitConjunctivePredicates(c))
+        def across(a: Expression, b: Expression): Boolean =
+          a.references.nonEmpty && a.references.subsetOf(side) && b.references.nonEmpty && b.references.subsetOf(own)
+        val equal = conjuncts.flatMap {
+          case EqualTo(a, b) if across(a, b) => Seq(a -> b)
+          case EqualTo(b, a) if across(a, b) => Seq(a -> b)
+          case _                             => Nil
+        }
+        val filters = conjuncts.filter(_.references.subsetOf(own))
+        if (
+          equal.isEmpty || equal.size + filters.size != conjuncts.size || !conjuncts.forall(plain) ||
+          !equal.forall(e => orderable(e._1.dataType))
+        ) (None, None)
+        else
+          extension(j, lookup) match {
+            case None => (None, None)
+            case Some(derived) =>
+              val held = equal.map { case (a, b) =>
+                output(a, lineage.up, lineage.ups, side).collect { case column: Attribute => column } -> b
+              }
+              if (held.forall(_._1.nonEmpty)) (Some(Relook(held.map(h => h._1.get -> h._2), filters, derived)), None)
+              else (None, Some(Hidden(j, equal.zip(held).collect { case ((a, _), (None, _)) => a })))
+          }
+      }
 
       // `key` as a slice, when output columns hold rising functions of it.
       def sliceOf(key: Attribute, lineage: Lineage): Option[Slice] =
@@ -475,7 +610,11 @@ private[commands] object ClockDelta extends PredicateHelper {
                         case column: Attribute if orderable(column.dataType) && b.references.nonEmpty => column -> b
                       }
                     }
-                  lookups += Lookup(dropped, inputs(dropped), keys)
+                  val (relook, hidden) = j.joinType match {
+                    case LeftOuter | RightOuter => relookOf(j, side, dropped, lineage)
+                    case _                      => (None, None)
+                  }
+                  lookups += Lookup(dropped, inputs(dropped), keys, relook, hidden)
                 }
               }
               j.joinType match {
@@ -961,7 +1100,8 @@ private[commands] object ClockDelta extends PredicateHelper {
 
   /** The output rows that the changes of the input `name` can reach when only sides of joins of the spine that match
     * the spine's rows read it: none when each such side holds the same rows after the changes as before them, and else
-    * the rows whose join key holds a value a changed row of that side gives it.
+    * the rows whose join key holds a value a changed row of that side gives it. Those of a side that only extends the
+    * spine's rows, one row a key, are relooked: their stored rows read that side's columns again (Relook).
     */
   private def lookupChanges(
       spark: SparkSession,
@@ -970,7 +1110,7 @@ private[commands] object ClockDelta extends PredicateHelper {
       name: String,
       from: Long,
       to: Long
-  ): Either[String, Seq[Piece]] = {
+  ): Either[String, (Seq[Piece], Seq[Relooked])] = {
     def count(p: LogicalPlan): Int = shape.sourceOf(p) match {
       case Some(read) => if (read == name) 1 else 0
       case None =>
@@ -982,7 +1122,9 @@ private[commands] object ClockDelta extends PredicateHelper {
     else if (holding.exists(_.inputs.exists(read => input.policies.get(read).exists(_.skip))))
       scala.util.Left(s"$name changed and a lookup that reads it reads a skipping input")
     else {
-      val pieces = holding.flatMap { lookup =>
+      val pieces   = mutable.ArrayBuffer.empty[Piece]
+      val relooked = mutable.ArrayBuffer.empty[Relooked]
+      holding.foreach { lookup =>
         def at(cut: CdfCreateSnapshots.Captured, micros: Long) =
           cut.initialRows(
             spark,
@@ -993,23 +1135,181 @@ private[commands] object ClockDelta extends PredicateHelper {
         val now     = at(input.pinned, to)
         val prior   = at(input.before, from)
         val changed = now.exceptAll(prior).union(prior.exceptAll(now))
-        if (changed.isEmpty) Nil
-        else
-          lookup.keys.headOption match {
-            case None => return scala.util.Left(s"$name changed rows of a lookup the view matches by no column of it")
-            case Some((column, key)) =>
-              // A null key matches no row of the spine.
-              bounds(spark, changed, Seq(key)) match {
-                case scala.util.Left(reason) => return scala.util.Left(reason)
-                case scala.util.Right(Some((Some((lo, hi)), _))) =>
-                  Seq(range(column, Some(lo -> true), Some(hi -> true)))
-                case scala.util.Right(_) => Nil
+        if (!changed.isEmpty) {
+          val again = for {
+            relook <- lookup.relook if FeatureGate.clockWindowRelookupEnabled(spark)
+            piece  <- relookKeys(spark, lookup, relook, now, prior, changed)
+          } yield piece.map(Relooked(_, lookup, relook, now))
+          again match {
+            case Some(rows) => relooked ++= rows
+            case None =>
+              lookup.keys.headOption match {
+                case None =>
+                  return scala.util.Left(s"$name changed rows of a lookup the view matches by no column of it")
+                case Some((column, key)) =>
+                  // A null key matches no row of the spine.
+                  bounds(spark, changed, Seq(key)) match {
+                    case scala.util.Left(reason) => return scala.util.Left(reason)
+                    case scala.util.Right(Some((Some((lo, hi)), _))) =>
+                      pieces += range(column, Some(lo -> true), Some(hi -> true))
+                    case scala.util.Right(_) => ()
+                  }
               }
           }
+        }
       }
-      scala.util.Right(pieces)
+      scala.util.Right(pieces.toVector -> relooked.toVector)
     }
   }
+
+  private val RelookKeys = 1000
+
+  /** The stored rows of the keys a change to `lookup` reaches, `changed` holding its rows that differ between `prior`
+    * and `now`: by those keys while they are few, else by their range. Some empty piece when no changed row holds a key,
+    * which matches no row. None when the lookup holds two rows of a key at either instant, so its rows don't extend
+    * spine rows one to one, or when its rows cannot be read.
+    */
+  private def relookKeys(
+      spark: SparkSession,
+      lookup: Lookup,
+      relook: Relook,
+      now: DataFrame,
+      prior: DataFrame,
+      changed: DataFrame
+  ): Option[Option[Piece]] =
+    Try {
+      // The keys of the rows of `rows`, which spell the lookup's output in order, that the join can match.
+      def keys(rows: DataFrame): DataFrame = {
+        val plan = rows.queryExecution.analyzed
+        require(plan.output.size == lookup.plan.output.size, "The lookup's columns changed")
+        val of = lookup.plan.output.map(_.exprId).zip(plan.output).toMap
+        val values = relook.keys.map { case (_, key) =>
+          key.transform { case a: Attribute if of.contains(a.exprId) => of(a.exprId) }
+        }
+        val admits = values.map(IsNotNull) ++ relook.filters.map(_.transform {
+          case a: Attribute if of.contains(a.exprId) => of(a.exprId)
+        })
+        StreamingDatasetAccess.ofRows(
+          spark,
+          Project(values.zipWithIndex.map { case (v, i) => Alias(v, s"k$i")() }, Filter(admits.reduce(And), plan))
+        )
+      }
+      def unique(rows: DataFrame): Boolean = {
+        val k = keys(rows)
+        k.groupBy(k.columns.toSeq.map(c => col(quote(c))): _*).count().where(col("count") > 1).limit(1).isEmpty
+      }
+      if (!unique(now) || !unique(prior)) None
+      else {
+        val columns  = relook.keys.map(_._1)
+        val distinct = keys(changed).distinct()
+        val tuples   = distinct.limit(RelookKeys + 1).collect()
+        if (tuples.isEmpty) Some(None)
+        else if (tuples.length <= RelookKeys)
+          Some(
+            Some(
+              keyPiece(
+                columns,
+                tuples.toSeq.map { row =>
+                  columns.indices.map(i => Literal.create(row.get(i), columns(i).dataType))
+                }
+              )
+            )
+          )
+        else
+          Some(Some(all(columns.indices.map { i =>
+            val span     = distinct.agg(min(col(s"k$i")), max(col(s"k$i"))).head()
+            val dataType = columns(i).dataType
+            range(
+              columns(i),
+              Some(Literal.create(span.get(0), dataType) -> true),
+              Some(Literal.create(span.get(1), dataType) -> true)
+            )
+          })))
+      }
+    }.toOption.flatten
+
+  /** The rows whose `columns` hold one of `tuples`. */
+  private def keyPiece(columns: Seq[Attribute], tuples: Seq[Seq[Literal]]): Piece = {
+    val condition = columns match {
+      case Seq(column) => In(column, tuples.map(_.head))
+      case _ =>
+        tuples.map(t => columns.zip(t).map { case (c, v) => EqualTo(c, v): Expression }.reduce(And)).reduce(Or)
+    }
+    val literals = tuples.map(_.map(sqlLiteral))
+    val sql =
+      if (literals.exists(_.exists(_.isEmpty))) None
+      else
+        Some(columns match {
+          case Seq(column) => s"v.${quote(column.name)} IN (${literals.map(_.head.get).mkString(", ")})"
+          case _ =>
+            literals
+              .map(t =>
+                columns.zip(t).map { case (c, v) => s"v.${quote(c.name)} = ${v.get}" }.mkString("(", " AND ", ")")
+              )
+              .mkString(" OR ")
+        })
+    Piece(condition, sql)
+  }
+
+  /** The names of the hidden columns that carry lookup keys, and of the column every row a refresh writes sets. */
+  val HiddenKeyPrefix = "openivm_lookup_key_"
+  val HiddenMarker    = "openivm_lookup_keyed"
+
+  /** `plan`, which `shape` analyzes, with each key of its hidden lookups carried from its join to the output after the
+    * output's own columns, and then a column every row sets, with their names and types. None when no lookup needs one
+    * or a key cannot be carried.
+    */
+  def carried(plan: LogicalPlan, shape: Shape): Option[(LogicalPlan, Seq[(String, DataType)])] = {
+    val hidden = shape.lookups.flatMap(_.hidden)
+    if (hidden.isEmpty) None
+    else
+      Try {
+        val taken = plan.output.map(_.name.toLowerCase(java.util.Locale.ROOT))
+        require(!taken.exists(n => n.startsWith(HiddenKeyPrefix) || n == HiddenMarker), "A hidden name is taken")
+        val named = hidden.foldLeft(Vector.empty[(Join, Seq[(Expression, String)])]) { (all, h) =>
+          val first = all.map(_._2.size).sum
+          all :+ (h.join -> h.keys.zipWithIndex.map { case (key, i) => key -> s"$HiddenKeyPrefix${first + i}" })
+        }
+        def holds(node: LogicalPlan): Boolean = node.exists(n => named.exists(_._1 eq n))
+        // `node` passing on the keys carried below it, each defined just above its join.
+        def rebuild(node: LogicalPlan): (LogicalPlan, Seq[Attribute]) =
+          if (!holds(node)) node -> Nil
+          else {
+            val children = node.children.map(rebuild)
+            val below    = children.flatMap(_._2)
+            val renewed  = if (below.isEmpty) node else node.withNewChildren(children.map(_._1))
+            named.find(_._1 eq node) match {
+              case Some((_, keys)) =>
+                val aliases = keys.map { case (key, name) => Alias(key, name)() }
+                Project(renewed.output ++ aliases, renewed) -> (below ++ aliases.map(_.toAttribute))
+              case None =>
+                renewed match {
+                  case p: Project => p.copy(projectList = p.projectList ++ below) -> below
+                  case other =>
+                    require(below.forall(other.outputSet.contains), s"${other.nodeName} drops a hidden key")
+                    other -> below
+                }
+            }
+          }
+        val (rebuilt, keys) = rebuild(plan)
+        require(keys.size == named.map(_._2.size).sum, "A hidden key was not carried")
+        // Null in no row the view's own plan writes, so a row another writer leaves without it shows.
+        val marker = Alias(If(Literal.TrueLiteral, Literal.TrueLiteral, Literal(null, BooleanType)), HiddenMarker)()
+        Project(plan.output ++ keys :+ marker, rebuilt)         ->
+          (keys.map(k => k.name -> k.dataType) :+ (HiddenMarker -> BooleanType))
+      }.toOption
+  }
+
+  /** Whether every row `meta`'s table holds sets `marker`, as every row the view's own plan writes does. */
+  private def marked(spark: SparkSession, meta: MvMetadata, marker: String): Boolean =
+    Try {
+      val head = DeltaTableVersion.requireLatest(spark, meta.location)
+      StatementClockProjection
+        .previousRows(spark, meta.copy(lastVersion = head))
+        .where(col(quote(marker)).isNull)
+        .limit(1)
+        .isEmpty
+    }.getOrElse(false)
 
   /** The region a refresh of a view with `shape` from the instant `from` to `to` (microseconds) must rewrite, or why it
     * must recompute the whole view.
@@ -1021,9 +1321,12 @@ private[commands] object ClockDelta extends PredicateHelper {
       to: Long,
       input: ClockedCdf.Inputs
   ): Either[String, Region] = {
+    if (shape.hidden.nonEmpty && !marked(spark, input.meta, shape.hidden.last))
+      return scala.util.Left("a stored row lacks the hidden lookup keys")
     val zone       = spark.sessionState.conf.sessionLocalTimeZone
     val stored     = mutable.ArrayBuffer.empty[Piece]
     val recomputed = mutable.ArrayBuffer.empty[Piece]
+    val relooked   = mutable.ArrayBuffer.empty[Relooked]
     var moved      = 0
     val sites      = shape.sites.iterator
     while (sites.hasNext) {
@@ -1088,9 +1391,10 @@ private[commands] object ClockDelta extends PredicateHelper {
       else if (reads.exists(!_.spine))
         lookupChanges(spark, shape, input, name, from, to) match {
           case scala.util.Left(reason) => return scala.util.Left(reason)
-          case scala.util.Right(pieces) =>
+          case scala.util.Right((pieces, again)) =>
             stored ++= pieces
             recomputed ++= pieces
+            relooked ++= again
         }
       else {
         val local = reads.filter(_.sliced.isEmpty)
@@ -1132,13 +1436,18 @@ private[commands] object ClockDelta extends PredicateHelper {
         }
       }
     }
+    // A relooked row keeps its place in the other pieces only while none of them bounds a column a lookup gives it.
+    val relookColumns = relooked.flatMap(_.relook.derived.map(_._1.exprId)).toSet
+    if ((stored ++ recomputed).exists(_.condition.references.exists(a => relookColumns(a.exprId))))
+      return scala.util.Left("a region bounds a column a changed lookup gives the view")
     scala.util.Right(
       Region(
         shape.output,
         stored.toVector,
         recomputed.toVector,
         s"moved_values=$moved;changed_inputs=${changed.size};stored_ranges=${stored.size};" +
-          s"recomputed_ranges=${recomputed.size}"
+          s"recomputed_ranges=${recomputed.size};relooked_lookups=${relooked.size}",
+        relooked.toVector
       )
     )
   }
@@ -1228,6 +1537,50 @@ private[commands] object ClockDelta extends PredicateHelper {
     else StreamingDatasetAccess.ofRows(spark, pushed) -> Some(fed.mkString(";"))
   }
 
+  /** The rows of `stored`, the region's stored rows, that its relooked pieces hold and none of its other pieces does, in
+    * `output`'s order, with the columns each changed lookup gives the view read again from its rows at the refresh's
+    * instant. The recompute gives the rows of the other pieces, whose spine rows a change or the clock can move.
+    */
+  private def relookedRows(
+      spark: SparkSession,
+      stored: DataFrame,
+      output: Seq[Attribute],
+      region: Region
+  ): DataFrame = {
+    val plan = stored.queryExecution.analyzed
+    val held: Map[ExprId, Attribute] =
+      output.map(o => o.exprId -> plan.output.find(_.name.equalsIgnoreCase(o.name)).get).toMap
+    val inside = region.relooked.map(_.piece.condition).reduce(Or)
+    // A row no other piece decides, null included, is relooked.
+    val condition = (region.stored ++ region.recomputed).map(_.condition).reduceOption(Or) match {
+      case Some(other) => And(inside, Not(Coalesce(Seq(other, Literal.FalseLiteral))))
+      case None        => inside
+    }
+    val start: (LogicalPlan, Map[ExprId, Expression]) =
+      Filter(condition.transform { case a: Attribute if held.contains(a.exprId) => held(a.exprId) }, plan) ->
+        output.map(o => o.exprId -> (held(o.exprId): Expression)).toMap
+    val (relooked, columns) = region.relooked.foldLeft(start) { case ((current, at), again) =>
+      val rows = again.rows.queryExecution.analyzed
+      require(rows.output.size == again.lookup.plan.output.size, "The lookup's columns changed")
+      val of                              = again.lookup.plan.output.map(_.exprId).zip(rows.output).toMap
+      def over(e: Expression): Expression = e.transform { case a: Attribute if of.contains(a.exprId) => of(a.exprId) }
+      val matched = (again.relook.keys.map { case (column, key) => EqualTo(at(column.exprId), over(key)) } ++
+        again.relook.filters.map(over)).reduce(And)
+      val joined = Join(current, rows, LeftOuter, Some(matched), JoinHint.NONE)
+      // The lookup's columns as the join gives them, null where no row matches.
+      val extended = joined.output.drop(current.output.size).map(a => a.exprId -> a).toMap
+      val derived = again.relook.derived.map { case (column, value) =>
+        column.exprId -> value.transform { case a: Attribute if of.contains(a.exprId) => extended(of(a.exprId).exprId) }
+      }.toMap
+      val projected = Project(output.map(o => Alias(derived.getOrElse(o.exprId, at(o.exprId)), o.name)()), joined)
+      projected -> output.zip(projected.output).map { case (o, a) => o.exprId -> (a: Expression) }.toMap
+    }
+    StreamingDatasetAccess.ofRows(
+      spark,
+      Project(output.map(o => Alias(columns(o.exprId), held(o.exprId).name)()), relooked)
+    )
+  }
+
   /** `rows` restricted to `pieces`, conditions over `output`, whose columns `rows` holds by position, or by name with
     * `byName`.
     */
@@ -1274,24 +1627,32 @@ private[commands] object ClockDelta extends PredicateHelper {
       !output.forall(o => named.contains(o.name.toLowerCase(java.util.Locale.ROOT)))
     ) false
     else {
-      val stored                 = restrict(spark, prior, output, region.stored, byName = true)
-      val (generated, generator) = generating(spark, rows, region.recomputed)
-      val recomputed             = restrict(spark, generated, output, region.recomputed, byName = false)
-      profile.appendStep("clock_window_region", region.detail, 0L)
-      generator.foreach(detail => profile.appendStep("clock_window_region_generator", detail, 0L))
-      val changed = RecomputeDiff.changes(recomputed, stored, prior.schema).persist()
+      val stored = restrict(spark, prior, output, region.stored ++ region.relooked.map(_.piece), byName = true)
+      // A relooked row is a stored row, so one read of the view serves both sides of the comparison.
+      if (region.relooked.nonEmpty) stored.persist()
       try {
-        if (profile.isActive) {
-          val start = System.nanoTime()
-          val count = changed.count()
-          profile.appendStep("clock_window_diff", s"changed_rows=$count", (System.nanoTime() - start) / 1000000L)
-        }
-        val (removed, appended) = profile.timeStep("clock_window_merge")(
-          RecomputeDiff.write(spark, meta.location, changed, prior.schema, targetScope = region.scope)
-        )
-        profile.appendStep("clock_window_merged", s"removed_rows=$removed;appended_rows=$appended", 0L)
-      } finally changed.unpersist()
-      true
+        val (generated, generator) = generating(spark, rows, region.recomputed)
+        val fromInputs             = restrict(spark, generated, output, region.recomputed, byName = false)
+        val recomputed =
+          if (region.relooked.isEmpty) fromInputs else fromInputs.union(relookedRows(spark, stored, output, region))
+        profile.appendStep("clock_window_region", region.detail, 0L)
+        generator.foreach(detail => profile.appendStep("clock_window_region_generator", detail, 0L))
+        if (region.relooked.nonEmpty)
+          profile.appendStep("clock_window_region_relookup", s"lookups=${region.relooked.size}", 0L)
+        val changed = RecomputeDiff.changes(recomputed, stored, prior.schema).persist()
+        try {
+          if (profile.isActive) {
+            val start = System.nanoTime()
+            val count = changed.count()
+            profile.appendStep("clock_window_diff", s"changed_rows=$count", (System.nanoTime() - start) / 1000000L)
+          }
+          val (removed, appended) = profile.timeStep("clock_window_merge")(
+            RecomputeDiff.write(spark, meta.location, changed, prior.schema, targetScope = region.scope)
+          )
+          profile.appendStep("clock_window_merged", s"removed_rows=$removed;appended_rows=$appended", 0L)
+        } finally changed.unpersist()
+        true
+      } finally if (region.relooked.nonEmpty) stored.unpersist()
     }
   }
 }
