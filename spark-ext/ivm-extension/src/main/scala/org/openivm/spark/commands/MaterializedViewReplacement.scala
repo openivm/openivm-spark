@@ -30,6 +30,7 @@ import org.openivm.spark.common.{
   DeltaTableVersion,
   FeatureGate,
   LakehouseRoots,
+  LogInputs,
   MvCatalog,
   MvMetadata,
   PublicOutputNames,
@@ -981,6 +982,9 @@ private[spark] object MaterializedViewReplacement extends Logging {
     ) Map.empty
     else
       Try {
+        // As a refresh does, it reads each source the view reads from its Delta log from that log (LogInputs). A new
+        // application marks a view's log inputs at its first refresh, which this check can run before.
+        LogInputs.remember(spark, meta.properties)
         val receipts       = CdfWatermarkCatalog.getAll(spark, MvCommandHelper.metaName(meta.name), meta.sourceTables)
         lazy val published = MvCatalog.listReadOnly(spark)
         def upstream(source: String): Option[MvMetadata] =
