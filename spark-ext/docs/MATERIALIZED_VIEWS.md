@@ -514,12 +514,14 @@ commit since the view's cursor. A `RESTORE` of an input, or a change to its
 [read-neutral](#relation-local-delta-inputs) properties, is applied like any
 other commit, as the `INNER JOIN` and `FULL OUTER JOIN` refreshes apply it, when
 it keeps the input's identity, the schema of the columns the view reads, its
-partitioning, its protocol and its other `delta.*` properties. Any other
-metadata or protocol change, such as a `RESTORE` that turns deletion vectors
-back on, is refused before a cursor or row changes, with `INCREMENTAL STRICT
-refuses a full refresh of <view>: unverified_input_history (...)` and
-`incremental_strict_rejected`. `ALTER MATERIALIZED VIEW ... SET REFRESH POLICY
-AUTO` lets the next refresh apply it; set `INCREMENTAL STRICT` again afterwards.
+partitioning, how its protocol reads rows and its other `delta.*` properties
+apart from `CHECK` constraints. Any other
+metadata or protocol change, such as a `RESTORE` that undoes a `delta.*`
+property no classifier knows, is refused before a cursor or row changes, with
+`INCREMENTAL STRICT refuses a full refresh of <view>: unverified_input_history
+(...)` and `incremental_strict_rejected`. `ALTER MATERIALIZED VIEW ... SET
+REFRESH POLICY AUTO` lets the next refresh apply it; set `INCREMENTAL STRICT`
+again afterwards.
 
 A filter that tests a `DISTINCT` lookup a `LEFT JOIN` compares on more than one
 column, as in `LEFT JOIN (SELECT DISTINCT k, k2 FROM codes) c ON f.k = c.k AND
@@ -1319,14 +1321,18 @@ checkpoint and statistics settings (`delta.checkpointInterval`,
 `delta.checkpoint.writeStatsAsJson`, `delta.checkpoint.writeStatsAsStruct`,
 `delta.dataSkippingNumIndexedCols`, `delta.dataSkippingStatsColumns`,
 `delta.dataSkippingStringPrefixLength`), `delta.autoOptimize`,
-`delta.autoOptimize.autoCompact`, `delta.autoOptimize.optimizeWrite`, and the
+`delta.autoOptimize.autoCompact`, `delta.autoOptimize.optimizeWrite`, the
 file-size and layout settings `delta.targetFileSize`,
 `delta.tuneFileSizesForRewrites`, Fabric's `delta.targetFileSize.adaptive` and
-`delta.parquet.vorder.enabled`. A subscription stays incremental across them,
-whether they change alone or in a `dataChange=false` `OPTIMIZE`. Any other
-`delta.*` change, such as column mapping, and any change to
-a column the view reads, to partitioning or to the protocol stops the refresh
-before it writes. A whole-table replacement may change all but the columns the
+`delta.parquet.vorder.enabled`, and `delta.enableDeletionVectors`, which
+decides only whether later deletes and updates write deletion vectors. A
+subscription stays incremental across them, whether they change alone or in a
+`dataChange=false` `OPTIMIZE`. So does a `CHECK` constraint, which binds only
+the rows later writes add, with the protocol upgrade that adds support for it or
+for column defaults. Any other `delta.*` change, such as column mapping, and any
+change to a column the view reads, to partitioning or to the rest of the
+protocol stops the refresh before it writes. A whole-table replacement may
+change all but the columns the
 view reads (see above). Column comments, and columns the view does not read,
 are not part of this contract. The error names the view, the input, the version and
 each change, and leaves the view and its cursors as they were. To read the new

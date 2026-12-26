@@ -103,8 +103,8 @@ object DeltaSourceChanges {
   ): String = {
     val (subject, stop, remedy) = stopping(path, subscription)
     s"Delta metadata changed at version $version of $subject: ${changes.mkString("; ")}. This can change the rows " +
-      s"read, so $stop. Retention, checkpoint, statistics, auto-optimize, file-size and V-Order properties do not " +
-      s"stop a subscription. $remedy to adopt the new table contract."
+      s"read, so $stop. Retention, checkpoint, statistics, auto-optimize, file-size, V-Order and deletion vector " +
+      s"properties, and CHECK constraints, do not stop a subscription. $remedy to adopt the new table contract."
   }
 
   private def replacementMessage(
@@ -614,8 +614,9 @@ object DeltaSourceChanges {
 
   private[spark] val AdaptiveFileSize = "delta.targetFileSize.adaptive"
 
-  // Each only governs how long history is kept, how checkpoints and statistics are written, or how new
-  // files are sized and laid out. None changes the rows of any version or how their files are decoded.
+  // Each only governs how long history is kept, how checkpoints and statistics are written, how new files are sized
+  // and laid out, or whether later DML marks deleted rows with deletion vectors instead of rewriting their files.
+  // None changes the rows of any version or how their files are decoded: a file keeps the vector it was written with.
   private[spark] val ReadNeutralProperties: Set[String] = Set(
     "delta.logRetentionDuration",
     "delta.deletedFileRetentionDuration",
@@ -634,14 +635,15 @@ object DeltaSourceChanges {
     "delta.targetFileSize",
     "delta.tuneFileSizesForRewrites",
     AdaptiveFileSize,
-    "delta.parquet.vorder.enabled"
+    "delta.parquet.vorder.enabled",
+    "delta.enableDeletionVectors"
   ).map(_.toLowerCase(Locale.ROOT))
 
   private def readNeutral(key: String): Boolean = ReadNeutralProperties(key.toLowerCase(Locale.ROOT))
 
   /** Every difference that can change the rows read, in a stable order. Empty when only read-neutral or
-    * non-Delta properties, or column comments, differ. A reader of only the `readColumns` columns compares just
-    * those columns and ignores the column-mapping counter.
+    * non-Delta properties, CHECK constraints, which bind only the rows later writes add, or column comments differ.
+    * A reader of only the `readColumns` columns compares just those columns and ignores the column-mapping counter.
     */
   private[spark] def readContractChanges(
       before: Metadata,
@@ -650,7 +652,8 @@ object DeltaSourceChanges {
   ): Vector[String] = {
     def contract(m: Metadata) = m.configuration.filter { case (key, _) =>
       val lower = key.toLowerCase(Locale.ROOT)
-      lower.startsWith("delta.") && !readNeutral(key) && !(readColumns.nonEmpty && lower == MaxColumnId)
+      lower.startsWith("delta.") && !lower.startsWith("delta.constraints.") && !readNeutral(key) &&
+      !(readColumns.nonEmpty && lower == MaxColumnId)
     }
     def columns(m: Metadata)       = SourceColumns.readOnly(SourceColumns.withoutComments(m.schema), readColumns)
     def quoted(names: Seq[String]) = names.map(name => s"`$name`").mkString(", ")
@@ -684,11 +687,27 @@ object DeltaSourceChanges {
     identity ++ schema ++ partitions ++ properties
   }
 
+  // Support for column defaults and CHECK constraints binds only later writes and changes no existing row. Never infer
+  // safety from an unchanged reader version alone (e.g. row tracking also affects writes).
+  private val WriteOnlyFeatures = Set("allowColumnDefaults", "checkConstraints")
+
+  /** Whether `after` reads every row as `before` does: it keeps the reader version and features and every feature
+    * `before` supports, and adds at most support for later writes.
+    */
+  private[spark] def writeOnlyUpgrade(before: Protocol, after: Protocol): Boolean = {
+    def supported(protocol: Protocol): Set[String] = protocol.implicitlyAndExplicitlySupportedFeatures.map(_.name)
+    val added                                      = supported(after) -- supported(before)
+    before.minReaderVersion == after.minReaderVersion && before.readerFeatures == after.readerFeatures &&
+    before.minWriterVersion <= after.minWriterVersion && supported(before).subsetOf(supported(after)) &&
+    added.subsetOf(WriteOnlyFeatures)
+  }
+
   private def protocolChanges(before: Protocol, after: Protocol): Vector[String] = {
     def show(p: Protocol) =
       (Seq(p.minReaderVersion.toString, p.minWriterVersion.toString) ++
         p.writerFeatures.toSeq.map(_.toVector.sorted.mkString("[", ",", "]"))).mkString("(", ",", ")")
-    if (before == after) Vector.empty else Vector(s"protocol: ${show(before)} -> ${show(after)}")
+    if (before == after || writeOnlyUpgrade(before, after)) Vector.empty
+    else Vector(s"protocol: ${show(before)} -> ${show(after)}")
   }
 
   /** Every difference in one commit's `actions`, against the `protocol` and metadata `previous` in effect before it,

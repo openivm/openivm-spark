@@ -148,20 +148,8 @@ private[commands] object DeltaInputRefresh {
       case _ => false
     }
 
-  // Support for column defaults and CHECK constraints binds only later writes and changes no existing row. Never infer
-  // safety from an unchanged reader version alone (e.g. row tracking also affects writes).
-  private val WriteOnlyFeatures = Set("allowColumnDefaults", "checkConstraints")
-
-  private def compatibleProtocol(before: Protocol, after: Protocol): Boolean = {
-    def supported(protocol: Protocol): Set[String] = protocol.implicitlyAndExplicitlySupportedFeatures.map(_.name)
-    val added                                      = supported(after) -- supported(before)
-    before.minReaderVersion == after.minReaderVersion && before.readerFeatures == after.readerFeatures &&
-    before.minWriterVersion <= after.minWriterVersion && supported(before).subsetOf(supported(after)) &&
-    added.subsetOf(WriteOnlyFeatures)
-  }
-
   def compatibleTarget(before: Snapshot, after: Snapshot): Boolean =
-    sameTarget(before.metadata, after.metadata) && compatibleProtocol(before.protocol, after.protocol)
+    sameTarget(before.metadata, after.metadata) && DeltaSourceChanges.writeOnlyUpgrade(before.protocol, after.protocol)
 
   def provesMaintenance(log: DeltaLog, start: Long, head: Snapshot): Boolean = {
     if (start < 0L || start > head.version) return false
@@ -234,7 +222,7 @@ private[commands] object DeltaInputRefresh {
         .flatten
         .exists { state =>
           holds(state.metadata.schema) && state.metadata.columnMappingMode == head.metadata.columnMappingMode &&
-          compatibleProtocol(state.protocol, head.protocol) &&
+          DeltaSourceChanges.writeOnlyUpgrade(state.protocol, head.protocol) &&
           scala.util.Try(RefreshCommitEvidence.restorable(spark, state, head)).getOrElse(false)
         }
     if (read)
@@ -416,7 +404,7 @@ private[commands] object DeltaInputRefresh {
         val compatible = baseline.exists { base =>
           actions.size == 1 + metadata.size + upgrades.size && actions.size > 1 &&
           metadata.size <= 1 && metadata.forall(m => sameTarget(base.metadata, m)) &&
-          upgrades.size <= 1 && upgrades.forall(p => protocol.exists(compatibleProtocol(_, p)))
+          upgrades.size <= 1 && upgrades.forall(p => protocol.exists(DeltaSourceChanges.writeOnlyUpgrade(_, p)))
         }
         protocol = upgrades.headOption.orElse(protocol)
         compatible

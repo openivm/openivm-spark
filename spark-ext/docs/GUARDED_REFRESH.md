@@ -42,8 +42,9 @@ or `REORG ... APPLY (PURGE)` rewrites (`dataChange=false`), file-free
 protocol alone, such as `SET` / `UNSET TBLPROPERTIES`, `ALTER TABLE ... ADD
 CONSTRAINT` and `DROP CONSTRAINT`. Ordinary labels, the
 [read-neutral](MATERIALIZED_VIEWS.md#relation-local-delta-inputs) retention,
-checkpoint, statistics, auto-optimization, file-size and V-Order settings,
-`CHECK` constraints, which bind only the rows later writes add, and support for
+checkpoint, statistics, auto-optimization, file-size, V-Order and deletion
+vector settings, `CHECK` constraints, which bind only the rows later writes
+add, and support for
 the writer-only `allowColumnDefaults` and `checkConstraints` features are
 permitted. Each commit must preserve schema, partitioning, column
 mapping, change feed, reader features and OpenIVM bindings, even when a later
