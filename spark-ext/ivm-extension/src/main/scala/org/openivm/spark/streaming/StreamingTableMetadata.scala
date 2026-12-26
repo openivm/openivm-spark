@@ -1828,7 +1828,75 @@ object StreamingTableMetadata {
         StreamingTableErrors.invalid(
           s"Checkpoint archive move from '${target.checkpointLocation}' to '$archivedCheckpoint' was incomplete"
         )
+      pruneArchives(spark, target, archivedCheckpoint)
       Some(archivedCheckpoint.toString)
+    }
+  }
+
+  /** What OpenIVM deleted from an archived checkpoint, one entry per pass (see [[pruneArchives]]). */
+  val ArchivePrunedFile: String = "_openivm-archive-pruned-v1.json"
+
+  private lazy val log = org.slf4j.LoggerFactory.getLogger(getClass)
+
+  // An archive keeps OpenIVM's own records, and their checksums, which later operations read.
+  private def archiveRecord(name: String): Boolean = name.startsWith("_openivm") || name.startsWith("._openivm")
+
+  /** Deletes Spark's checkpoint data, its offsets, commits, state store and metadata, from each archived checkpoint of
+    * the table `archived` was archived for, keeping the OpenIVM records later operations read there: the archive
+    * event, the `_openivm` definition and a DROP's retirement proof (#513). A moved checkpoint is evidence for
+    * cleanup, never one a writer starts or resumes from, so nothing reads that data again, while a rebuild of a stateful
+    * stream would otherwise keep a full copy of its state store for good. Each pass records what it deleted, by entry,
+    * in the archive's [[ArchivePrunedFile]]; archives an earlier build kept whole are pruned with the next one. The live
+    * checkpoint is never touched, and a failure leaves what remains for the table's next archive.
+    */
+  private[streaming] def pruneArchives(spark: SparkSession, target: StreamingTableTarget, archived: Path): Unit = {
+    val fs   = archived.getFileSystem(spark.sessionState.newHadoopConf())
+    val live = fs.makeQualified(new Path(target.checkpointLocation))
+    try
+      fs.listStatus(archived.getParent)
+        .iterator
+        .filter(s => s.isDirectory && s.getPath.getName.matches(s"$CheckpointDirectory-[0-9]+"))
+        .map(_.getPath)
+        .filter(dir => fs.makeQualified(dir) != live && fs.exists(new Path(dir, ArchiveEventFile)))
+        .foreach(pruneArchive(spark, fs, _))
+    catch {
+      case NonFatal(error) =>
+        log.warn(s"openivm streaming: could not prune archived checkpoints under ${archived.getParent}: $error")
+    }
+  }
+
+  private def pruneArchive(spark: SparkSession, fs: FileSystem, dir: Path): Unit = {
+    val data = fs.listStatus(dir).filterNot(status => archiveRecord(status.getPath.getName)).sortBy(_.getPath.getName)
+    if (data.nonEmpty) {
+      val pass = Mapper.createObjectNode()
+      pass.put("prunedAt", System.currentTimeMillis())
+      val removed = pass.putArray("removed")
+      var files   = 0L
+      var bytes   = 0L
+      data.foreach { status =>
+        val summary = fs.getContentSummary(status.getPath)
+        if (!fs.delete(status.getPath, true) && fs.exists(status.getPath))
+          throw new java.io.IOException(s"Could not delete '${status.getPath}' from an archived checkpoint")
+        removed
+          .addObject()
+          .put("name", status.getPath.getName)
+          .put("files", summary.getFileCount)
+          .put("bytes", summary.getLength)
+        files += summary.getFileCount
+        bytes += summary.getLength
+      }
+      pass.put("files", files).put("bytes", bytes)
+      val record = new Path(dir, ArchivePrunedFile)
+      val root =
+        if (fs.exists(record)) Mapper.readTree(readText(fs, record)).asInstanceOf[ObjectNode]
+        else Mapper.createObjectNode().put("format", "openivm-streaming-checkpoint-archive-pruned").put("version", 1)
+      Option(root.get("passes"))
+        .collect { case a: com.fasterxml.jackson.databind.node.ArrayNode => a }
+        .getOrElse(root.putArray("passes"))
+        .add(pass)
+      val text = Mapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(root)
+      if (fs.exists(record)) writeReplacingAtomically(spark, record, text) else writeNewAtomically(fs, record, text)
+      log.info(s"openivm streaming: pruned archived checkpoint $dir files=$files bytes=$bytes")
     }
   }
 
