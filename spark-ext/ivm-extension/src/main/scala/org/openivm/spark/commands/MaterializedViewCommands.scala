@@ -1567,6 +1567,42 @@ private[commands] object MvCommandHelper {
     if (rows <= 0 || rows > 32768 || !compactAppendSchema(schema)) None
     else Some(((rows + 4095) / 4096).toInt)
 
+  /** Rows up to which a fused view delta is held by the driver instead of the cache. */
+  val LocalScratchRows = 4096L
+
+  /** Bytes up to which those rows are held by the driver. */
+  val LocalScratchBytes = 4L << 20
+
+  /** Rebind the cached global temp view `view` to its own rows, when they fit in `LocalScratchBytes`.
+    *
+    * The cache keeps one block per partition of the plan that computed the delta, a few hundred for a
+    * union of joins, and keeps that plan too. Every later reader of a delta of a few rows then runs a task
+    * per block and plans around the whole cached plan; a MERGE reads it once per pass. The rows themselves
+    * are read with one job here and by no job afterwards.
+    */
+  def localizeScratch(spark: SparkSession, view: String): Boolean = {
+    import org.apache.spark.sql.catalyst.expressions.{AttributeReference, UnsafeRow}
+    import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
+    val name   = s"global_temp.`${view.replace("`", "``")}`"
+    val cached = spark.table(name)
+    val rows   = cached.queryExecution.toRdd.map(_.copy()).collect()
+    val bytes = rows.iterator.map {
+      case row: UnsafeRow => row.getSizeInBytes.toLong
+      case _              => LocalScratchBytes
+    }.sum
+    if (bytes > LocalScratchBytes) false
+    else {
+      val output = cached.queryExecution.analyzed.output.map { a =>
+        AttributeReference(a.name, a.dataType, a.nullable, a.metadata)()
+      }
+      spark.catalog.uncacheTable(name)
+      org.apache.spark.sql.openivm.StreamingDatasetAccess
+        .ofRows(spark, LocalRelation(output, rows.toIndexedSeq))
+        .createOrReplaceGlobalTempView(view)
+      true
+    }
+  }
+
   /** Rebind a SQL temp view to one analyzed plan before caching it.
     *
     * Spark analyzes a SQL temp view again on every read and gives each WITH clause fresh
@@ -13216,7 +13252,7 @@ case class RefreshMaterializedViewCommand(
       def writeRecomputeDiff(current: DataFrame, target: StructType): Unit = {
         val output  = new MvStateLag.ProjectionTarget(spark, name, meta)
         val prior   = spark.read.format("delta").option("versionAsOf", output.readVersion).load(meta.location)
-        val changed = RecomputeDiff.changes(current, prior, target).persist()
+        val changed = NetProjection.cacheWithAdaptivePartitioning(RecomputeDiff.changes(current, prior, target))
         try {
           val (shrunk, appended) = writeDiffRows(changed, target, output)
           projectionOutput = Some(output)
@@ -15225,7 +15261,7 @@ case class RefreshMaterializedViewCommand(
                             "origin_class=executor_helper;credit_ns=0;credit_reason=cache_registration"
                         ) {
                           d.createOrReplaceGlobalTempView(scratchView)
-                          spark.catalog.cacheTable(s"global_temp.$scratchView")
+                          NetProjection.cacheWithAdaptivePartitioning(spark.table(s"global_temp.$scratchView"))
                         }
                         val weight = col("openivm_multiplicity")
                         val actionLineage = lineageDetail(
@@ -15260,6 +15296,8 @@ case class RefreshMaterializedViewCommand(
                         // Rows the direct append writes: each positive weight expands to that many rows.
                         val appended   = if (stats.isNullAt(3)) 0L else stats.getLong(3)
                         val partitions = if (hasRetracts) None else compactAppendPartitions(d.schema, appended)
+                        if (rows <= LocalScratchRows && localizeScratch(spark, scratchView))
+                          profile.appendStep("fused_scratch_local", s"rows=$rows", 0L)
                         (rows, FusedProjectionScratch(scratchView, hasRetracts, allPositive, partitions))
                       }
                       val elapsedMs = (System.nanoTime() - t0) / 1000000L
@@ -16851,7 +16889,7 @@ case class RefreshMaterializedViewCommand(
                 val prior = spark.read.format("delta").option("versionAsOf", output.readVersion).load(meta.location)
                 // Caching plans the recomputation: the optimizer lists each input's files.
                 val changed = profile.timeStep("recompute_diff_plan") {
-                  RecomputeDiff.changes(current, prior, target).persist()
+                  NetProjection.cacheWithAdaptivePartitioning(RecomputeDiff.changes(current, prior, target))
                 }
                 try {
                   val (shrunk, appended) = profile.timeStep("recompute_diff_write") {
