@@ -2759,7 +2759,9 @@ commits of the range are still read by Delta's reader, and the refresh stays
 incremental. A replay scans the files the commit rewrote and compares their rows,
 so a table with a `MAP` column, whose rows Spark cannot compare as bags, still
 fails. An interval of appends cannot hold such a commit, so the insert-only path
-reads Delta's change feed directly. Streaming reads are not covered.
+reads Delta's change feed directly. A streaming table that reads a change feed
+natively replays such commits as well (see
+[Native change data feed inputs](STREAMING_TABLES.md#native-change-data-feed-inputs)).
 
 ## CDF window net-change detection
 
