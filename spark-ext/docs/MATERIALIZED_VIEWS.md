@@ -1458,7 +1458,9 @@ CREATE, `EXPLAIN` and `ALTER ... SET REFRESH POLICY` refuse under
 `INCREMENTAL STRICT` a grouped join this refresh can't key: one whose groups
 pass through a `HAVING`, which a table behind the view stores before the
 filter, or one where it can't trace a change to the groups it reaches, such as
-a one-row `COUNT(*)` cross joined into every row.
+a one-row `COUNT(*)` cross joined into every row, or a lookup the join compares
+on no equality, such as `LEFT JOIN codes c ON f.code > c.k`
+([#538](https://github.com/openivm/openivm-spark/issues/538)).
 Queries with a separate proof for replacing whole output groups keep that
 plan when the key cannot be pushed through every lookup, the result contains
 nested values that cannot be compared by the scoped writer, or early

@@ -328,15 +328,32 @@ class StrictGroupedCdfSpec extends IvmParitySpecBase("strict-grouped") with CdfM
     state(view) shouldBe before
   }
 
-  it("refuses an unanchored lookup rather than rediscovering groups by a whole-result diff") {
+  it("refuses an unanchored lookup at CREATE, EXPLAIN and ALTER rather than at its first refresh") {
     seed("sg_unbound", "sg_unbound")
     val view = "sg_unanchored"
     val body = query("sg_unbound").replace("f.code=c.k", "f.code>c.k")
+    val traced =
+      "INCREMENTAL STRICT refreshes this view by the groups of its join that a change reaches, and can't trace"
     // CREATE builds the trace each refresh after a change would, and refuses the view with its reason (#498).
-    val refused = intercept[AnalysisException](sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body"))
-    refused.getMessage should include("equality anchor")
-    // A STRICT view of it that an earlier release created refuses its refresh, typed, and writes nothing (#460).
+    val created = intercept[AnalysisException](sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")).getMessage
+    created should include("cannot use INCREMENTAL STRICT: OPERATOR_NOT_INCREMENTALIZABLE")
+    created should include(traced)
+    created should include("equality anchor")
+    spark.catalog.tableExists(view) shouldBe false
+    val explained =
+      sql(s"EXPLAIN CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $body")
+        .head()
+        .getAs[String]("plan")
+    explained should include(traced)
+    explained should include("equality anchor")
     sql(s"CREATE MATERIALIZED VIEW $view $props REFRESH POLICY AUTO AS $body")
+    val altered = intercept[AnalysisException](
+      sql(s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY INCREMENTAL STRICT")
+    ).getMessage
+    altered should include(s"Cannot set REFRESH POLICY INCREMENTAL STRICT on `$view`: OPERATOR_NOT_INCREMENTALIZABLE")
+    altered should include(traced)
+    metadata(view).refreshPolicy shouldBe RefreshPolicy.Auto
+    // A STRICT view of it that an earlier release created refuses its refresh, typed, and writes nothing (#460).
     val meta = metadata(view)
     MvCatalog.upsert(
       spark,
