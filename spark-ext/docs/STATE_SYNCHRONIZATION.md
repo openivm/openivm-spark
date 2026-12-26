@@ -208,6 +208,13 @@ request waits for one. A request acknowledged while such rows are unpublished
 does not wait for them, so a lost driver can lose the profile and query-log rows
 of the commands since the last publication.
 
+The same count spares a REFRESH the garbage-collection plan that reads every
+view's metadata: while no durable change has finished since a plan that left
+nothing to delete, such as one whose consumed staging other views still
+reference, a REFRESH plans nothing. A due orphan sweep still plans, and a
+session without covered acknowledgment, several processes or the Delta catalog
+plans every REFRESH, as before.
+
 Eligibility requires an explicit or default local `spark.openivm.statePath`
 disjoint from the Spark warehouse (a warehouse on OneLake or another remote
 filesystem is disjoint), single-process RocksDB, telemetry file sinks outside

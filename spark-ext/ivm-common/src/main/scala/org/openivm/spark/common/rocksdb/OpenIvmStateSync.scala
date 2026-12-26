@@ -2630,7 +2630,7 @@ object OpenIvmStateSync {
       state.drainRequests()
     }
 
-  private[rocksdb] def resetForTesting(): Unit = {
+  private[openivm] def resetForTesting(): Unit = {
     backupStates.values().asScala.foreach(_.stop())
     releaseWriterLeases(None)
     destinationLineage.clear()
