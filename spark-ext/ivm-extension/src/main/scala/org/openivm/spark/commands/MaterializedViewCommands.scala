@@ -8739,9 +8739,10 @@ case class RefreshMaterializedViewCommand(
             spark,
             viewLabel,
             previous,
-            if (full) Some(RefreshPolicy.Full) else policyChange,
+            policyChange,
             sourceVersionAdvance.nonEmpty,
-            staleWitness.nonEmpty
+            staleWitness.nonEmpty,
+            full
           )
           .foreach { case (reason, refusal) =>
             decisionReason = Some(reason)
