@@ -143,4 +143,38 @@ class InlineDeletionVectorCdfSpec extends IvmParitySpecBase("inline-dv") with Cd
     refresh("idv_mix_agg") shouldBe "incremental_executed"
     assertMvCorrect("idv_mix_agg", query)
   }
+
+  it("refreshes past an oversized commit of a MAP-column source where Delta's reader passes it") {
+    sql(
+      "CREATE TABLE idv_map (id BIGINT, g INT, v BIGINT, m MAP<STRING, BIGINT>) USING DELTA " +
+        "TBLPROPERTIES ('delta.enableDeletionVectors' = 'true')"
+    )
+    spark
+      .range(0L, Rows)
+      .selectExpr("id", "CAST(id % 7 AS INT) AS g", "id * 3 AS v", "map('k', id) AS m")
+      .coalesce(1)
+      .write
+      .format("delta")
+      .mode("append")
+      .saveAsTable("idv_map")
+    val query = "SELECT g, COUNT(*) AS n, SUM(v) AS s FROM idv_map GROUP BY g"
+    cine("idv_map_agg", query)
+    sql("DELETE FROM idv_map WHERE id % 1000 = 7")
+    refresh("idv_map_agg") shouldBe "incremental_executed"
+    val before = version(tableLog("idv_map"))
+    sql("DELETE FROM idv_map WHERE id % 10 = 0")
+    inlineRows(tableLog("idv_map"), before) should be > 100000L
+    if (io.delta.VERSION == "3.2.0") {
+      refresh("idv_map_agg") shouldBe "incremental_executed"
+      assertMvCorrect("idv_map_agg", query)
+    } else {
+      // Later Delta can't pass this commit, and a replay can't compare rows that hold a MAP.
+      val error = intercept[Exception](refresh("idv_map_agg"))
+      Iterator
+        .iterate[Throwable](error)(_.getCause)
+        .takeWhile(_ != null)
+        .map(cause => Option(cause.getMessage).getOrElse(""))
+        .mkString(" ") should include("containing maps")
+    }
+  }
 }

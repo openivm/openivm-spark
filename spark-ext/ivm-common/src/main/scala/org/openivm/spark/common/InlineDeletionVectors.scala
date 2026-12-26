@@ -4,7 +4,7 @@ import java.sql.Timestamp
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{DataFrame, SparkSession}
-import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.{DeltaConfigs, DeltaLog}
 import org.apache.spark.sql.delta.actions.{
   Action,
   AddCDCFile,
@@ -16,6 +16,8 @@ import org.apache.spark.sql.delta.actions.{
 import org.apache.spark.sql.delta.util.FileNames
 import org.apache.spark.sql.functions.{col, lit}
 import org.apache.spark.sql.types.TimestampType
+
+import scala.util.Try
 
 /** Delta's change-feed reader passes the rows by which a commit changed a file's stored deletion vector as an inline
   * deletion vector, encoded with Java's `writeUTF`, which holds at most 65,535 bytes. A commit that changes one file's
@@ -35,8 +37,24 @@ object InlineDeletionVectors extends Logging {
   private val ContainerRows  = 65536L
   private val ContainerBytes = 8192L
 
+  /** Whether Delta's change-feed reader passes an inline deletion vector through `writeUTF`, as Delta 3.3 and later
+    * do. Delta 3.2 reads any such commit itself.
+    */
+  private[spark] val inlineLimited: Boolean = _root_.io.delta.VERSION.split("[.-]") match {
+    case Array(major, minor, _*) => Try(major.toInt * 1000 + minor.toInt).toOption.forall(_ >= 3003)
+    case _                       => true
+  }
+
+  /** The inline limit a read applies: none on a Delta whose reader has none, so no read replays a commit there. */
   def limit(spark: SparkSession): Long =
-    spark.conf.getOption(LimitKey).map(_.trim.toLong).filter(_ > 0L).getOrElse(DefaultLimit)
+    if (!inlineLimited) Long.MaxValue
+    else spark.conf.getOption(LimitKey).map(_.trim.toLong).filter(_ > 0L).getOrElse(DefaultLimit)
+
+  /** Whether `log` records its change data feed at `version`, which Delta's reader requires of a range it reads. A
+    * commit that doesn't is left to Delta's reader, which refuses it.
+    */
+  private[spark] def recorded(log: DeltaLog, version: Long): Boolean =
+    DeltaConfigs.CHANGE_DATA_FEED.fromMetaData(StatementSnapshots.at(log, version).metadata)
 
   /** At most the encoded bytes of the inline deletion vector Delta's change-feed reader writes for a file re-added as
     * `added` after the commit removed it with the vector `removed`. Only a change from one stored vector to another is
@@ -67,20 +85,30 @@ object InlineDeletionVectors extends Logging {
     added.exists(file => before.get(file.path).exists(inlineBytes(_, file) > limit))
   }
 
-  private def atRisk(actions: Seq[Action], limit: Long): Boolean =
+  private def atRisk(actions: Seq[Action], limit: Long, admit: String => Boolean): Boolean =
     !actions.exists(_.isInstanceOf[AddCDCFile]) &&
       atRisk(
-        actions.collect { case file: RemoveFile if file.dataChange => file.path -> file.deletionVector },
-        actions.collect { case file: AddFile if file.dataChange => file },
+        actions.collect {
+          case file: RemoveFile if file.dataChange && admit(file.path) => file.path -> file.deletionVector
+        },
+        actions.collect { case file: AddFile if file.dataChange && admit(file.path) => file },
         limit
       )
 
-  /** The versions in (`startExclusive`, `endInclusive`] of `log` that Delta's change-feed reader can't read. */
-  def versions(log: DeltaLog, startExclusive: Long, endInclusive: Long, limit: Long): Vector[Long] =
-    if (endInclusive <= startExclusive) Vector.empty
+  /** The versions in (`startExclusive`, `endInclusive`] of `log` that Delta's change-feed reader can't read, counting
+    * only the files whose paths `admit` keeps, as a stream's `excludeRegex` keeps them.
+    */
+  def versions(
+      log: DeltaLog,
+      startExclusive: Long,
+      endInclusive: Long,
+      limit: Long,
+      admit: String => Boolean = _ => true
+  ): Vector[Long] =
+    if (endInclusive <= startExclusive || limit == Long.MaxValue) Vector.empty
     else
       commits(log, startExclusive, endInclusive).collect {
-        case (version, actions) if atRisk(actions, limit) => version
+        case (version, actions) if atRisk(actions, limit, admit) => version
       }.toVector
 
   /** The actions of each commit of `log` in (`startExclusive`, `endInclusive`], read from the commit files of the
@@ -117,7 +145,7 @@ object InlineDeletionVectors extends Logging {
   def read(spark: SparkSession, log: DeltaLog, startExclusive: Long, endInclusive: Long)(
       feed: (Long, Long) => DataFrame
   ): DataFrame = {
-    val replayed = versions(log, startExclusive, endInclusive, limit(spark))
+    val replayed = versions(log, startExclusive, endInclusive, limit(spark)).filter(recorded(log, _))
     if (replayed.isEmpty) feed(startExclusive + 1L, endInclusive)
     else {
       logInfo(

@@ -3064,6 +3064,9 @@ reads Delta's change feed directly. A streaming table that reads a change feed
 natively replays such commits as well (see
 [Native change data feed inputs](STREAMING_TABLES.md#native-change-data-feed-inputs)).
 
+Delta 3.2 passes such vectors without that limit, so on it no read replays a
+commit and `spark.openivm.cdf.inlineDeletionVectorBytes` has no effect.
+
 ## CDF window net-change detection
 
 For a downstream-fed window MV that has selected bounded single-pass

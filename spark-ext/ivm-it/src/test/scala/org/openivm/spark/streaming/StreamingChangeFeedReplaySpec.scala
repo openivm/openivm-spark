@@ -9,6 +9,8 @@ import org.apache.spark.sql.functions.{col, max}
 import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog}
 import org.scalatest.funspec.AnyFunSpec
 
+import scala.concurrent.duration._
+
 /** A streaming table that reads a Delta change data feed natively keeps streaming past a commit that changes one file's
   * deletion vector by more rows than Delta's streaming reader can pass inline (delta-io/delta#5662, #525), with the
   * change rows Delta's reader gives that commit.
@@ -134,5 +136,203 @@ class StreamingChangeFeedReplaySpec extends AnyFunSpec with StreamingSqlTestSupp
     val inserted = replayed.where("change_type = 'insert'").drop("change_type")
     assertFramesBagEqual(deleted.exceptAll(inserted), rows.where("id % 20 = 0"))
     inserted.exceptAll(deleted).count() shouldBe 0L
+  }
+
+  it("keeps a source column named like the tag a replay gives each file, in any case") {
+    Seq("scf_tag" -> "__openivm_change_file", "scf_tag_case" -> "__OpenIVM_Change_File").foreach { case (table, name) =>
+      val column = s"`$name`"
+      spark
+        .sql(
+          s"CREATE TABLE $table (id BIGINT, $column STRING) USING DELTA TBLPROPERTIES (" +
+            "'delta.enableDeletionVectors' = 'true', 'delta.enableChangeDataFeed' = 'true')"
+        )
+        .collect()
+      spark
+        .range(0L, Rows)
+        .selectExpr("id", s"CAST(id AS STRING) AS $column")
+        .coalesce(1)
+        .write
+        .format("delta")
+        .mode("append")
+        .saveAsTable(table)
+      spark.sql(s"DELETE FROM $table WHERE id % 1000 = 7").collect()
+      val small = sourceVersion(table)
+      val status = createStreamingSql(
+        s"""CREATE STREAMING TABLE ${table}_out AS
+             |SELECT id, $column AS tag, _change_type AS change_type, _commit_version AS commit_version
+             |FROM STREAM $table WITH ('readChangeFeed' = 'true', 'startingVersion' = '$small') AS s""".stripMargin
+      )
+      process(status)
+      spark.sql(s"DELETE FROM $table WHERE id % 10 = 0").collect()
+      val large = sourceVersion(table)
+      inlineRows(tableLog(table), small) should be > 100000L
+      process(status)
+      def deletes(where: String, version: Long): DataFrame =
+        spark
+          .range(0L, Rows)
+          .where(where)
+          .selectExpr(
+            "id",
+            "CAST(id AS STRING) AS tag",
+            "'delete' AS change_type",
+            s"CAST($version AS BIGINT) AS commit_version"
+          )
+      assertFramesBagEqual(
+        spark.table(s"${table}_out").select("id", "tag", "change_type", "commit_version"),
+        deletes("id % 1000 = 7", small).union(deletes("id % 10 = 0", large))
+      )
+    }
+  }
+
+  it("checks and replays only the files a stream's excludeRegex admits") {
+    // First only the excluded file outgrows what Delta passes inline, then the admitted one does too.
+    Seq("scf_part" -> 1000L, "scf_both" -> Rows).foreach { case (table, kept) =>
+      spark
+        .sql(
+          s"CREATE TABLE $table (id BIGINT, g INT, v BIGINT, p STRING) USING DELTA PARTITIONED BY (p) " +
+            "TBLPROPERTIES ('delta.enableDeletionVectors' = 'true', 'delta.enableChangeDataFeed' = 'true')"
+        )
+        .collect()
+      Seq(("drop", 0L, Rows), ("keep", Rows, Rows + kept)).foreach { case (part, from, until) =>
+        spark
+          .range(from, until)
+          .selectExpr("id", "CAST(id % 7 AS INT) AS g", "id * 3 AS v", s"'$part' AS p")
+          .coalesce(1)
+          .write
+          .format("delta")
+          .mode("append")
+          .saveAsTable(table)
+      }
+      spark.sql(s"DELETE FROM $table WHERE id % 1000 = 7").collect()
+      val small = sourceVersion(table)
+      spark.sql(s"DELETE FROM $table WHERE id % 10 = 0").collect()
+      val large = sourceVersion(table)
+      inlineRows(tableLog(table), small) should be > 100000L
+      process(feed(s"${table}_out", table, large, ", 'excludeRegex' = 'p=drop/'"))
+      assertFeed(
+        s"${table}_out",
+        spark
+          .range(Rows, Rows + kept)
+          .where("id % 10 = 0")
+          .selectExpr(
+            "id",
+            "CAST(id % 7 AS INT) AS g",
+            "id * 3 AS v",
+            "'delete' AS change_type",
+            s"CAST($large AS BIGINT) AS commit_version"
+          )
+      )
+    }
+  }
+
+  it("streams a MAP-column table past an oversized commit where Delta's reader passes it") {
+    spark
+      .sql(
+        "CREATE TABLE scf_map (id BIGINT, m MAP<STRING, BIGINT>) USING DELTA TBLPROPERTIES (" +
+          "'delta.enableDeletionVectors' = 'true', 'delta.enableChangeDataFeed' = 'true')"
+      )
+      .collect()
+    spark
+      .range(0L, Rows)
+      .selectExpr("id", "map('k', id) AS m")
+      .coalesce(1)
+      .write
+      .format("delta")
+      .mode("append")
+      .saveAsTable("scf_map")
+    spark.sql("DELETE FROM scf_map WHERE id % 1000 = 7").collect()
+    val small    = sourceVersion("scf_map")
+    val listener = new SqlCompletionListener
+    spark.streams.addListener(listener)
+    try {
+      val status = createStreamingSql(
+        s"""CREATE STREAMING TABLE scf_map_out AS
+           |SELECT id, m['k'] AS k, _change_type AS change_type, _commit_version AS commit_version
+           |FROM STREAM scf_map WITH ('readChangeFeed' = 'true', 'startingVersion' = '$small') AS s""".stripMargin
+      )
+      process(status)
+      spark.sql("DELETE FROM scf_map WHERE id % 10 = 0").collect()
+      val large = sourceVersion("scf_map")
+      inlineRows(tableLog("scf_map"), small) should be > 100000L
+      if (io.delta.VERSION == "3.2.0") {
+        process(status)
+        def deletes(where: String, version: Long): DataFrame =
+          spark
+            .range(0L, Rows)
+            .where(where)
+            .selectExpr("id", "id AS k", "'delete' AS change_type", s"CAST($version AS BIGINT) AS commit_version")
+        assertFramesBagEqual(
+          spark.table("scf_map_out").select("id", "k", "change_type", "commit_version"),
+          deletes("id % 1000 = 7", small).union(deletes("id % 10 = 0", large))
+        )
+      } else {
+        // Later Delta can't pass this commit, and a replay can't compare rows that hold a MAP.
+        an[Exception] should be thrownBy process(status)
+        listener.await(status, 60.seconds).exception.getOrElse("") should include(s"Version $large of")
+      }
+    } finally spark.streams.removeListener(listener)
+  }
+
+  it("streams a MAP-column table whose excludeRegex excludes the only file that outgrows the inline limit") {
+    spark
+      .sql(
+        "CREATE TABLE scf_map_part (id BIGINT, m MAP<STRING, BIGINT>, p STRING) USING DELTA PARTITIONED BY (p) " +
+          "TBLPROPERTIES ('delta.enableDeletionVectors' = 'true', 'delta.enableChangeDataFeed' = 'true')"
+      )
+      .collect()
+    Seq(("drop", 0L, Rows), ("keep", Rows, Rows + 1000L)).foreach { case (part, from, until) =>
+      spark
+        .range(from, until)
+        .selectExpr("id", "map('k', id) AS m", s"'$part' AS p")
+        .coalesce(1)
+        .write
+        .format("delta")
+        .mode("append")
+        .saveAsTable("scf_map_part")
+    }
+    spark.sql("DELETE FROM scf_map_part WHERE id % 1000 = 7").collect()
+    val small = sourceVersion("scf_map_part")
+    spark.sql("DELETE FROM scf_map_part WHERE id % 10 = 0").collect()
+    val large = sourceVersion("scf_map_part")
+    inlineRows(tableLog("scf_map_part"), small) should be > 100000L
+    process(
+      createStreamingSql(
+        s"""CREATE STREAMING TABLE scf_map_part_out AS
+           |SELECT id, m['k'] AS k, _change_type AS change_type, _commit_version AS commit_version
+           |FROM STREAM scf_map_part WITH ('readChangeFeed' = 'true', 'excludeRegex' = 'p=drop/',
+           |  'startingVersion' = '$large') AS s""".stripMargin
+      )
+    )
+    assertFramesBagEqual(
+      spark.table("scf_map_part_out").select("id", "k", "change_type", "commit_version"),
+      spark
+        .range(Rows, Rows + 1000L)
+        .where("id % 10 = 0")
+        .selectExpr("id", "id AS k", "'delete' AS change_type", s"CAST($large AS BIGINT) AS commit_version")
+    )
+  }
+
+  it("leaves a commit of a table that doesn't record its change data feed to Delta's reader, which refuses it") {
+    spark
+      .sql(
+        "CREATE TABLE scf_nocdf (id BIGINT, g INT, v BIGINT) USING DELTA TBLPROPERTIES (" +
+          "'delta.enableDeletionVectors' = 'true', 'delta.enableChangeDataFeed' = 'false')"
+      )
+      .collect()
+    rows.coalesce(1).write.format("delta").mode("append").saveAsTable("scf_nocdf")
+    spark.sql("DELETE FROM scf_nocdf WHERE id % 1000 = 7").collect()
+    val small = sourceVersion("scf_nocdf")
+    spark.sql("DELETE FROM scf_nocdf WHERE id % 10 = 0").collect()
+    val large = sourceVersion("scf_nocdf")
+    inlineRows(tableLog("scf_nocdf"), small) should be > 100000L
+    val listener = new SqlCompletionListener
+    spark.streams.addListener(listener)
+    try {
+      // The oversized commit is the stream's whole range, so no ordinary commit reaches Delta's reader before it.
+      val status = feed("scf_nocdf_out", "scf_nocdf", large)
+      an[Exception] should be thrownBy process(status)
+      listener.await(status, 60.seconds).exception.getOrElse("") should include("DELTA_MISSING_CHANGE_DATA")
+      spark.table("scf_nocdf_out").count() shouldBe 0L
+    } finally spark.streams.removeListener(listener)
   }
 }

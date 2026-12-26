@@ -99,6 +99,12 @@ private final class StreamingChangeFeedSource(reader: DeltaSource with Streaming
   override def stop(): Unit                                                  = reader.stop()
   override def toString: String                                              = reader.toString
 
+  // Delta's source reads no file whose path its excludeRegex matches, so neither the check nor a replay counts one.
+  private val admit: String => Boolean = {
+    val excluded = reader.options.excludeRegex
+    path => excluded.forall(_.findFirstIn(path).isEmpty)
+  }
+
   override def getBatch(start: Option[Offset], end: Offset): DataFrame = {
     val from = start.map(reader.toDeltaSourceOffset)
     val to   = reader.toDeltaSourceOffset(end)
@@ -113,7 +119,9 @@ private final class StreamingChangeFeedSource(reader: DeltaSource with Streaming
       case Some(version) =>
         val log = reader.deltaLog
         val replayed =
-          InlineDeletionVectors.versions(log, version - 1L, last, InlineDeletionVectors.limit(reader.spark))
+          InlineDeletionVectors
+            .versions(log, version - 1L, last, InlineDeletionVectors.limit(reader.spark), admit)
+            .filter(InlineDeletionVectors.recorded(log, _))
         if (replayed.isEmpty) reader.getBatch(start, end)
         else {
           def before(v: Long): DeltaSourceOffset =
@@ -145,7 +153,12 @@ private final class StreamingChangeFeedSource(reader: DeltaSource with Streaming
     val log   = reader.deltaLog
     val rows =
       try
-        InlineDeletionVectors.stamped(spark, log, version, DeltaSourceChanges.commitChangeFeed(spark, log, id, version))
+        InlineDeletionVectors.stamped(
+          spark,
+          log,
+          version,
+          DeltaSourceChanges.commitChangeFeed(spark, log, id, version, admit)
+        )
       catch {
         case NonFatal(error) =>
           StreamingTableErrors.invalid(
