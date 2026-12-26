@@ -8203,8 +8203,9 @@ case class RefreshMaterializedViewCommand(
       else propagation.mode == ChangeFeedMode.Cdf && !propagation.requiresDmlInterception
     if (
       meta.refreshPolicy != RefreshPolicy.IncrementalStrict || !supported ||
-      // A view that reads relation-local Delta inputs publishes a stopped refresh from its write's evidence, unless a
-      // skipping input keeps a retained chain that the lost publication held, or that write carries no intent (#516).
+      // A view that reads relation-local Delta inputs publishes a stopped refresh from its intent, unless its state
+      // holds none and a skipping input keeps a retained chain that the lost publication held, or the write carries
+      // none (#516).
       (meta.properties.contains(DeltaSourcePolicy.Property) && !DeltaInputRefresh.restoresStopped(spark, meta)) ||
       meta.lastVersion < 0L ||
       spark.sessionState.conf.ignoreMissingFiles || spark.sessionState.conf.ignoreCorruptFiles

@@ -1670,9 +1670,11 @@ so an `INCREMENTAL STRICT` refresh of such a view restores the recorded version
 and replays the stopped refresh as described above, from the chain the restored
 state still holds. A stopped refresh that a release before this one wrote
 carries no intent, so an `INCREMENTAL STRICT` view whose inputs skip change
-commits restores and replays it the same way. Where neither works, as when
-VACUUM removed files of the recorded version, or for such a stopped refresh
-under another policy, the refresh refuses with
+commits restores and replays it the same way. Both apply only while the view's
+state holds none of the stopped refresh's intent: a state that still holds it,
+as after a stop in the same application, publishes that refresh from it. Where
+neither works, as when VACUUM removed files of the recorded version, or for such
+a stopped refresh under another policy, the refresh refuses with
 `[OPENIVM_INPUT_REBASELINE_REQUIRED]` before it changes anything. The refusal
 names `ALTER MATERIALIZED VIEW <view> RESUME INPUTS FROM CURRENT SNAPSHOT`, which
 keeps the view's rows and resumes each input from its current snapshot, rather
