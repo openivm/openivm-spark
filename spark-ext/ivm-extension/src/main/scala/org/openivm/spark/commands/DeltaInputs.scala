@@ -172,7 +172,14 @@ private[commands] object DeltaInputs extends Logging {
       require(floor.nonEmpty && saved.path("micros").isIntegralNumber, "Retained input clock floor changed")
       val raised = saved.path("raised").asBoolean(false)
       val counted = Option(node.get("retained_floor_counted")).map { count =>
-        RetainedFloor.Count(count.get("micros").asLong(), count.get("held").asLong(), count.get("dropped").asLong())
+        val micros = count.get("micros").asLong()
+        // A count recorded without the floor it expected a quarter at is due again at once.
+        RetainedFloor.Count(
+          micros,
+          count.get("held").asLong(),
+          count.get("dropped").asLong(),
+          count.path("due_micros").asLong(micros)
+        )
       }
       projection.copy(floor = floor.map(RetainedFloor(_, Some(saved.get("micros").asLong()), raised, counted)))
     }
@@ -803,14 +810,17 @@ private[commands] object DeltaInputs extends Logging {
       val reuse = floor.exists(_.counted.nonEmpty)
       if (reuse) rows.persist(StorageLevel.DISK_ONLY)
       try {
-        val (held, dropped) = raised.dropped(rows)
-        if (!RetainedFloor.worthRaising(held, dropped)) Left(RetainedFloor.Count(higher.micros.get, held, dropped))
+        // Higher floors too, in the same pass, so the next count waits only as long as the rows held require.
+        val ladder          = RetainedFloor.ladder(higher)
+        val (held, dropped) = projection.dropped(rows, ladder)
+        if (!RetainedFloor.worthRaising(held, dropped.head))
+          Left(RetainedFloor.Count.of(ladder.flatMap(_.micros), held, dropped, floor.flatMap(_.counted)))
         else {
           val open = copy(
             rule = rule.copy(projection = Some(raised)),
             head = None,
             legacy = None,
-            raisedFrom = floor.flatMap(_.micros).map(_ -> dropped)
+            raisedFrom = floor.flatMap(_.micros).map(_ -> dropped.head)
           )
           val kept  = (raised.select(rows) +: appended.toSeq.map(raised.select)).reduce(_.unionByName(_))
           val chain = RetainedDeltaRows.append(kept, view, open.identity, version, None)
@@ -1067,6 +1077,8 @@ private[commands] object DeltaInputs extends Logging {
           note.put("instant", DateTimeUtils.microsToInstant(count.micros).toString)
           note.put("held", count.held)
           note.put("dropped", count.dropped)
+          note.put("due_micros", count.due)
+          note.put("due_instant", DateTimeUtils.microsToInstant(count.due).toString)
         }
         released.foreach { case (micros, clock) =>
           val note = node.putObject("retained_floor_released")
