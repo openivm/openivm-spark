@@ -11,6 +11,7 @@ import org.openivm.spark.common.{
   SourceLedgerEntry,
   StagingCatalog,
   StagingDelta,
+  SessionCatalogLookup,
   StreamingDependencyCatalog
 }
 import org.openivm.spark.compiler.SparkTimeTravelSql
@@ -83,7 +84,7 @@ private[spark] final class MaterializedCascadeSources(spark: SparkSession) {
   private def registrationPredates(parts: Seq[String], created: Long): Boolean =
     parts match {
       case Seq(db, table) if spark.catalog.currentCatalog() == "spark_catalog" =>
-        val registered = spark.sessionState.catalog.getTableMetadata(TableIdentifier(table, Some(db)))
+        val registered = SessionCatalogLookup.getTableMetadata(spark, TableIdentifier(table, Some(db)))
         registered.createTime > 0L && registered.createTime <= created
       case _ => false
     }
@@ -232,6 +233,9 @@ private[spark] final class MaterializedCascadeSources(spark: SparkSession) {
               .corresponds(StreamingTableMetadata.qualifiedNameParts(spark, parts))(matches) &&
             !touches(d.deltaLogDataPath, d.deltaTableMetadataId)
           })
+          lazy val leafDependencies = view.deps.toOption.toSeq.flatten.filter { d =>
+            matches(spark.sessionState.sqlParser.parseMultipartIdentifier(d.key).last, parts.last)
+          }
           // CTAS or a second reader can advance the shared ledger to a different registration,
           // including an older Delta table. Timestamps can veto an edge, never establish one.
           if (
@@ -270,6 +274,15 @@ private[spark] final class MaterializedCascadeSources(spark: SparkSession) {
                 (parts.size == 1 || staged.isEmpty || newer))
             ) view.refuse(s"stale or unverified source generation for '$source'")
             true
+          } else if (
+            isView && leaf && parts.size > 1 && live.isEmpty && saved.isEmpty && pins.isEmpty &&
+            leafDependencies.size == 1
+          ) {
+            // A managed lakehouse records a source under a database name its view's row does not spell, and that name
+            // stops resolving once DDL outside OpenIVM drops the view (#377). The exact dependency map still names the
+            // one managed view of this leaf the child read: this parent, or another registered view.
+            val bound = leafDependencies.head
+            touches(bound.deltaLogDataPath, bound.deltaTableMetadataId)
           } else if (leaf && parts.size > 1 && live.isEmpty && (saved.nonEmpty || pins.nonEmpty)) {
             // No path or ID touches this parent. Only one consistent, immutable generation rules it out.
             val distinct = (saved.map(s => normalizeDeltaPath(new Path(s.dataPath)) -> s.tableId) ++

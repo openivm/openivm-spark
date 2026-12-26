@@ -198,13 +198,14 @@ class FabricAliasedPeerProjectionCdfSpec extends IvmParitySpecBase("fabric-alias
   }
 
   it("refuses a filtered view or a table put at the peer's name before any write") {
-    val db = "fap_sub"
-    published(db, Seq(aggregate), "SELECT k, total FROM {db}.p_agg WHERE total > 5", backed = false)
+    val db            = "fap_sub"
+    val (internal, _) = published(db, Seq(aggregate), "SELECT k, total FROM {db}.p_agg WHERE total > 5", backed = false)
     sql(changes.head.replace("{db}", db))
     guarded(s"$db.p_agg")
     val down   = s"$db.down"
     val before = meta(down)
-    val text   = spark.sessionState.catalog.getTableMetadata(TableIdentifier("p_agg", Some(db))).viewText.get
+    // A direct lookup names the schema's internal database, as in a lakehouse (#430).
+    val text = spark.sessionState.catalog.getTableMetadata(TableIdentifier("p_agg", Some(internal))).viewText.get
     sql(s"ALTER VIEW $db.p_agg AS SELECT * FROM ($text) WHERE k <> 'a'")
     val filtered = intercept[IllegalArgumentException](guarded(down))
     filtered.getMessage should (include("must be a whole Delta relation or a verified public MV projection") or

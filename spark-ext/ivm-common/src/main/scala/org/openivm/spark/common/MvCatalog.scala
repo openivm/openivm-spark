@@ -2,6 +2,7 @@ package org.openivm.spark.common
 
 import org.apache.spark.sql.{AnalysisException, Row, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
 import org.apache.spark.sql.catalyst.catalog.CatalogTableType
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, SubqueryAlias, View}
@@ -283,7 +284,7 @@ object MvMetadata {
   val SourceVersionAdvancePreMvVersionKey: String = "_ivm_source_version_advance_pre_mv_version"
   val SourceVersionAdvanceCascadePathKey: String  = "_ivm_source_version_advance_cascade_path"
 
-  private val CompileCachePrefix: String                = "_ivm_compile_cache"
+  private[spark] val CompileCachePrefix: String         = "_ivm_compile_cache"
   private val CompileCacheGenerationKey: String         = "_ivm_compile_cache_generation"
   private val CompileCacheSqlSuffix: String             = "sql"
   private val CompileCacheInitialLoadSuffix: String     = "initial_load_sql"
@@ -1410,7 +1411,7 @@ object MvCatalog {
             TableIdentifier(table, Some(database))
           case Seq(table) if session && catalog.getTempView(table).isEmpty => TableIdentifier(table)
         }
-        .flatMap(id => Try(catalog.getTableMetadata(id)).toOption)
+        .flatMap(id => Try(SessionCatalogLookup.tableMetadata(spark, id)).toOption.flatten)
         .filter(_.tableType == CatalogTableType.VIEW)
         .map(view => parts(view.identifier))
     }
@@ -1460,7 +1461,7 @@ object MvCatalog {
     */
   private def catalogDatabase(spark: SparkSession, name: TableIdentifier): Option[String] =
     if (!name.catalog.fold(spark.catalog.currentCatalog() == "spark_catalog")(_.equalsIgnoreCase("spark_catalog"))) None
-    else name.database.flatMap(db => Try(spark.sessionState.catalog.getDatabaseMetadata(db).name).toOption)
+    else name.database.flatMap(db => Try(SessionCatalogLookup.databaseName(spark, db)).toOption.flatten)
 
   private def tableSql(name: TableIdentifier): String =
     (name.catalog.toSeq ++ name.database.toSeq :+ name.table)
@@ -1486,6 +1487,53 @@ object MvCatalog {
     !location.getFileSystem(spark.sessionState.newHadoopConf()).exists(location) &&
     registeredAt(spark, relation, location)
   }
+
+  /** True when no data remains at the location of the view `meta` registers as `name`, while the relation at `name` is
+    * still its own: its table registered there, or its public view over its backing table, which is registered there or
+    * gone. DDL outside OpenIVM can delete the storage and keep both, and a lakehouse's DROP TABLE of the managed backing
+    * table takes the storage with it and keeps the public view (#438).
+    */
+  private[spark] def keptOverDeletedStorage(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Boolean =
+    if (!meta.usesBackingDataTable) registeredOverDeletedStorage(spark, name, meta)
+    else {
+      val backing  = TableIdentifier(s"${name.table}__ivm_data", name.database, name.catalog)
+      val location = new org.apache.hadoop.fs.Path(meta.location)
+      def gone: Boolean = !location.getFileSystem(spark.sessionState.newHadoopConf()).exists(location) &&
+        !relationExists(spark, tableSql(backing))
+      (registeredOverDeletedStorage(spark, backing, meta) || gone) && wraps(spark, name, backing)
+    }
+
+  /** Whether `name` registers a view that reads nothing but `backing`, in the view's own database, as the public view
+    * OpenIVM's CREATE writes over its backing table does. Its text is parsed, not analyzed: `backing` can be gone.
+    */
+  private def wraps(spark: SparkSession, name: TableIdentifier, backing: TableIdentifier): Boolean =
+    name.catalog.forall(_.equalsIgnoreCase("spark_catalog")) && Try {
+      val resolver = spark.sessionState.conf.resolver
+      SessionCatalogLookup.tableMetadata(spark, TableIdentifier(name.table, name.database)).exists { view =>
+        def database(qualifier: Seq[String]): Option[String] = {
+          // A name without a database resolves in the namespace the view's CREATE recorded.
+          val namespace = qualifier match {
+            case Seq()   => view.viewCatalogAndNamespace
+            case Seq(db) => Seq("spark_catalog", db)
+            case parts   => parts
+          }
+          namespace match {
+            case Seq(catalog, db) => catalogDatabase(spark, TableIdentifier(backing.table, Some(db), Some(catalog)))
+            case _                => None
+          }
+        }
+        view.tableType == CatalogTableType.VIEW && view.viewText.exists { text =>
+          val reads =
+            spark.sessionState.sqlParser.parsePlan(text).collectWithSubqueries { case relation: UnresolvedRelation =>
+              relation.multipartIdentifier
+            }
+          reads.nonEmpty && reads.forall { parts =>
+            resolver(parts.last, backing.table) &&
+            database(parts.init).exists(db => view.identifier.database.exists(resolver(_, db)))
+          }
+        }
+      }
+    }.getOrElse(false)
 
   /** [[registeredOverDeletedStorage]], also when the delete stopped partway and left files without a Delta table. */
   private[spark] def registeredWithoutDeltaTable(
@@ -1516,18 +1564,26 @@ object MvCatalog {
       path.getFileSystem(hconf).makeQualified(path).toUri.normalize()
     relation.catalog.forall(_.equalsIgnoreCase("spark_catalog")) &&
     Try {
-      val registered = spark.sessionState.catalog.getTableMetadata(TableIdentifier(relation.table, relation.database))
-      qualified(new org.apache.hadoop.fs.Path(registered.location)) == qualified(location)
+      SessionCatalogLookup
+        .tableMetadata(spark, TableIdentifier(relation.table, relation.database))
+        .exists(registered => qualified(new org.apache.hadoop.fs.Path(registered.location)) == qualified(location))
     }.getOrElse(false)
   }
 
   /** `spark.catalog.tableExists`, except that a relation the session catalog still registers exists even when
     * analyzing it fails. Spark 4.1 answers by analyzing the relation, and Delta refuses a registration whose storage
-    * is gone, as a DROP that stopped after deleting it leaves one; Spark 3.5 reports the registration.
+    * is gone, as a DROP that stopped after deleting it leaves one; Spark 3.5 reports the registration. A name in the
+    * session catalog is read through [[SessionCatalogLookup]]: Spark 3.5 looks a one- or two-part name up there
+    * directly, which a managed lakehouse refuses for a schema's own name (#430).
     */
   private[spark] def relationExists(spark: SparkSession, sqlName: String): Boolean =
-    try spark.catalog.tableExists(sqlName)
-    catch { case _: AnalysisException if sessionRegistered(spark, sqlName) => true }
+    Try(spark.sessionState.sqlParser.parseMultipartIdentifier(sqlName)).toOption
+      .flatMap(SessionCatalogLookup.sessionIdentifier(spark, _)) match {
+      case Some(id) => spark.sessionState.catalog.isTempView(id) || SessionCatalogLookup.tableExists(spark, id)
+      case None =>
+        try spark.catalog.tableExists(sqlName)
+        catch { case _: AnalysisException if sessionRegistered(spark, sqlName) => true }
+    }
 
   private def sessionRegistered(spark: SparkSession, sqlName: String): Boolean =
     Try {
@@ -1556,6 +1612,8 @@ object MvCatalog {
       catch {
         // So does one whose DROP stopped partway through deleting the storage and left no Delta table there.
         case _: AnalysisException if registeredWithoutDeltaTable(spark, relation, meta) => return Some(true)
+        // And a public view whose backing table went with the storage (#438).
+        case _: AnalysisException if publicExists && keptOverDeletedStorage(spark, name, meta) => return Some(true)
         // A public view that reads a backing version log cleanup removed resolves nothing; its backing table does.
         case _: AnalysisException if publicExists && meta.usesBackingDataTable =>
           DeltaTableVersion.registeredDeltaLogOption(spark, backing)
@@ -1852,7 +1910,7 @@ object MvCatalog {
     committedCatalog(spark).fold(backend(spark).listReadOnly(spark))(_.views)
 
   def viewsForSource(spark: SparkSession, table: String): Seq[MvMetadata] =
-    OpenIvmStateBarrier.withMutation(spark) { backend(spark).viewsForSource(spark, table) }
+    OpenIvmStateBarrier.withMutation(spark, writer = false) { backend(spark).viewsForSource(spark, table) }
 
   def advance(spark: SparkSession, name: TableIdentifier, newVersion: Long): Unit =
     backend(spark).advance(spark, lookup(spark, name).map(_.name).getOrElse(name), newVersion)

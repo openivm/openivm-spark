@@ -797,12 +797,14 @@ fields), it has these:
 A definition that doesn't compile reports `OPERATOR_NOT_INCREMENTALIZABLE`
 with reason `compile_failed` instead of failing the statement.
 
-`EXPLAIN` writes no data, IVM state or catalog object. In a throwaway session,
-set `spark.openivm.explain.standIns=true` so that a later `EXPLAIN` can read a
-view that was only explained. `EXPLAIN` then registers an empty Delta table
-with the view's schema under the view's name. It never replaces a table that
-already has that name; a later `EXPLAIN` reads that table instead. A CREATE of
-the view replaces its stand-in.
+`EXPLAIN` writes no data, IVM state or catalog object. Set
+`spark.openivm.explain.standIns=true` so that a later `EXPLAIN` can read a
+view that was only explained. `EXPLAIN` then registers a stand-in with the
+view's schema: an empty Delta table at a scratch path of the driver, outside
+every database. Only a later dry run reads the view's name as that stand-in,
+and only while the catalog has nothing by that name, so it never replaces or
+shadows a table that already has the name. A CREATE of the view forgets its
+stand-in.
 
 ### Checking definitions offline
 
@@ -1325,11 +1327,12 @@ table's history log cleanup removed (`target_history_unavailable`; see
 no longer compiles or a pending policy or layout change, is still rejected with
 `incremental_strict_rejected`. Target commits that the view's own refresh wrote
 but never published, because its driver stopped, are not a `state_lag` when
-the next refresh can prove them as described below: it restores the recorded
-version, withdraws the changes it staged for downstream views and applies the
-change again incrementally. Until then, a `REFRESH` or `CREATE` of a view that
-reads it fails with `Upstream materialized view <name> has unpublished
-changes`; refresh the upstream view first.
+the next refresh can prove them as described below: when the stopped refresh
+had written its final rows it publishes them as they are, and otherwise it
+restores the recorded version, withdraws the changes it staged for downstream
+views and applies the change again incrementally. Until then, a `REFRESH` or
+`CREATE` of a view that reads it fails with `Upstream materialized view <name>
+has unpublished changes`; refresh the upstream view first.
 
 A refresh can commit target rows and then lose its state publication, or its
 driver can stop between two target commits. The restored state then records an
@@ -1360,7 +1363,46 @@ meanwhile makes it refuse. This needs no `strictRepair` setting. Any other
 history remains `state_lag`, including a foreign commit, a tag without this
 evidence, and the commits of a later refresh that started from a state its
 predecessor's evidence does not determine, such as one with other property
-changes that were never published.
+changes that were never published. The binding leaves out what a refresh
+records for its own planning while it runs, its compiled program and measured
+costs, so a refresh that stopped after recording them still proves its chain.
+
+Any reader can read those commits before the refresh publishes them, and a
+restore would then show it older rows until the replay committed newer ones
+(#389). So a refresh that publishes only its new target version and the end of
+each interval it consumed marks its last write to the view's table as final
+(`f` in its evidence): the last statement of its program that writes the table,
+or a write that stands in for that statement and every later one, such as one
+MERGE for a delete and its insert, an overwrite or a writer's `replaceWhere`.
+A write that a cleanup of the rows it emptied may follow is not final, and a
+refresh that fails marks nothing, not even the writes that restore the rows it
+had replaced. When such a refresh cannot tell which of its writes is the last,
+it adds a commit that changes nothing (`Manual Update`) to carry the mark
+instead and logs `sealed_unmarked_refresh`. A recompute, a refresh policy
+change, a source-version advance and drifted session settings each publish
+another state, so their writes stay unmarked. Under a state-sync writer lease
+the mark also carries the lease's fencing token (`s`). When the chain above
+ends with a refresh whose last commit that changes rows, metadata or protocol,
+or a later commit of that refresh, carries
+the mark, the next refresh records that refresh's state rather than restoring
+the recorded version: the head version and, in Delta CDF mode, the end of each
+interval it states as that source's cursor and change watermark. Commits after
+that refresh that only maintain the table, such as `OPTIMIZE` or `VACUUM`, keep
+its rows, so they do not stop it. A token in the
+mark must not exceed the one the next refresh's application holds on the same
+root: the stamping application then lost or released the root, or is this one,
+and otherwise the next refresh restores as below. It writes nothing to the
+view's table and logs `unpublished_refresh_adopted`, so a reader
+only ever moves on to newer rows. This needs no file of the recorded version. In
+DML-intercept mode with the RocksDB catalog, the chain must be that one refresh,
+and its evidence also names the staged records it consumed: the digest of their
+staging paths and, for each source, the latest stamp among them. The next
+refresh finds exactly those records among the pending ones, or restores as
+below; it records them as consumed together with the published version and
+replaces whatever the stopped refresh staged for the views that read this one
+with the change of the view's rows from the recorded version to the published
+one, which needs the recorded version's rows. A stop between two writes of one
+refresh is restored as below.
 
 In DML-intercept mode with the RocksDB catalog, or with the Delta catalog and
 state synchronization, the binding of an `INCREMENTAL STRICT` refresh also
@@ -1486,10 +1528,21 @@ cleanup at the checkpoint of the switch's own commit cannot remove the version
 the switch journals and pins. When log cleanup or `VACUUM` removed the journaled
 version anyway, no `RESTORE` can return to it. A switch that changed the public
 view's filter or limit then keeps the public view on the journaled version, so
-readers fail instead of reading rows of another layout, and every later refresh
-of the view, or of a view that reads it, refuses and names `DROP` and `CREATE`,
-since neither its committed result nor its layout can be restored. That
-`DROP` also drops the views that read it. `DROP` and `CREATE` rebuild such a
+readers fail instead of reading rows of another layout: once `VACUUM` removed
+that version's files, a read refuses with `[OPENIVM_PINNED_VERSION_REMOVED]`
+before it scans a file. Every later refresh of the view, or of a view that reads
+it, refuses with the same condition, since neither its committed result nor its
+layout can be restored. The refusals of the view's own reads and refreshes name
+`CREATE OR REPLACE`, which dbt's `--full-refresh` runs, only where it would
+accept the view. It refuses, for example, a view that another view or streaming
+table reads, or whose table locations a lakehouse manages. Otherwise they name
+`DROP` and `CREATE`, and that `DROP` also drops the views that read it. A refresh
+with `spark.openivm.refresh.strictRepair.enabled` refuses the same way: that
+setting repairs lost source history, not the view's own table. `VACUUM` at its
+default retention keeps
+the pinned files for seven days, so `OPTIMIZE` and `VACUUM` between refreshes
+leave a stopped switch readable, and the next refresh recovers it. `DROP` and
+`CREATE` rebuild such a
 view by any name a statement gives it, including dbt's three-part name and the
 internal database a managed lakehouse reports, even though nothing resolves it:
 its catalog entry still reads the backing table as of the version the switch
@@ -2329,6 +2382,8 @@ publication; a failed upload leaves its staging files intact until a later
 pass publishes them.
 Set `spark.openivm.stateSync.async.enabled=false` to wait for remote publication
 and cleanup before the command returns, with upload failures failing the command.
+Only one application at a time may change the views of a state-sync root; see
+[one writer application per state-sync root](STATE_SYNCHRONIZATION.md#one-writer-application-per-state-sync-root).
 
 DROP resolves the state-sync destination before removing the view and its managed
 dependents, then publishes the catalog. A failed upload does not undo the local
@@ -2394,6 +2449,30 @@ When selectively rebuilding an upstream dbt model `p`, use `dbt run --select p+`
 The trailing `+` selects its descendants so dbt re-creates them after `p`.
 `dbt-fabricspark` ignores the DROP result rows, so `dbt run --select p` alone
 can leave the dependent views missing after a rebuild.
+
+Remove a materialized view with `DROP MATERIALIZED VIEW`, not with `DROP VIEW`
+and `DROP TABLE` of its public view and backing table. Those leave its
+registration, so `CREATE`, `CREATE OR REPLACE`, `REFRESH`,
+`ALTER ... SET REFRESH POLICY`, `SHOW OPENIVM REFRESH ELIGIBILITY` and the
+refresh of a view that reads it refuse with `[OPENIVM_ORPHANED_REGISTRATION]`
+before they change anything. The refusal names `DROP MATERIALIZED VIEW`, which
+releases the registration together with the views that read it. A bare-name
+`CREATE` refuses the same way rather than register the view a second time.
+A view created under a bare name records no database, so a view that reads it
+looks for it in the database its own query read it from, and a statement that
+names it from another database refuses as orphaned only once no database holds
+its data.
+That DROP also works once the storage went with them, as it does when a
+lakehouse drops a managed table. The view's own registration and its missing
+storage prove the view, the DROP deletes nothing at that location, and with
+state sync it records the view's retirement, as any DROP does.
+It works too when the storage went and the view's relations stayed: deleting
+the table folder keeps its public view and backing table, and a lakehouse's
+`DROP TABLE` of the managed backing table keeps the public view. The DROP then
+removes those relations from the catalog with the registration. It never
+removes a relation at the view's names that is not its own, such as another
+view or a backing table at another location: with state sync the DROP refuses
+and changes nothing, and without it the DROP keeps that relation.
 
 A cascade of materialized views needs no streaming checkpoint archive.
 If it includes a streaming table, configure

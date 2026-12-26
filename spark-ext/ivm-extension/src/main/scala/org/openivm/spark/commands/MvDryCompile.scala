@@ -1,12 +1,15 @@
 package org.openivm.spark.commands
 
+import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{AnalysisException, SparkSession}
 import org.apache.spark.sql.catalyst.{FunctionIdentifier, TableIdentifier}
-import org.apache.spark.sql.catalyst.analysis.{UnresolvedGenerator, UnresolvedTableValuedFunction}
-import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.catalyst.analysis.{UnresolvedGenerator, UnresolvedRelation, UnresolvedTableValuedFunction}
+import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType}
+import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, SubqueryAlias}
+import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.connector.catalog.{FunctionCatalog, Identifier}
+import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.execution.datasources.LogicalRelation
-import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types.StructType
 import org.openivm.spark.common._
 import org.openivm.spark.compiler.{
@@ -18,25 +21,26 @@ import org.openivm.spark.compiler.{
   SparkTimeTravelSql
 }
 
-import scala.jdk.CollectionConverters._
 import scala.util.Try
 
 /**
- * Session-scoped "cold DAG" registry for dry-run materialized views.
+ * "Cold DAG" registry for dry-run materialized views.
  *
  * `EXPLAIN CREATE MATERIALIZED VIEW` and `SHOW REFRESH SQL FOR ...` compile a
  * view WITHOUT creating it. In a dbt DAG the models fire in dependency order
  * over one session, so a downstream MV's dry compile references upstream MVs
- * that were only explained (never materialized). To let the downstream query
- * resolve, each dry compile registers its user-facing output as an EMPTY,
- * schema-only managed table.
+ * that were only explained (never materialized). With
+ * `spark.openivm.explain.standIns` on, each dry compile registers its
+ * user-facing output as an EMPTY, schema-only stand-in that later dry compiles
+ * resolve the view's name to.
  *
- * A temp view will NOT work here: [[MvCommandHelper.collectSourceSchemas]] only
- * recognises catalog `LogicalRelation`s / `DataSourceV2Relation`s (temp views
- * are inlined during analysis and never surface as a named source), so openivm
- * would not see the upstream MV as a source table. An empty managed table does
- * surface, carries the right schema, and is naturally ephemeral (it lives only
- * in the session's throwaway catalog/warehouse — no data is written).
+ * A dry run never creates or drops anything in a user's catalog (#356). A
+ * stand-in is an empty Delta table at a scratch path of this driver, outside
+ * every database, and only a dry run's analysis reads it: [[ResolveDryRunStandIns]]
+ * resolves a name the catalog does not have to it, under a catalog identity with
+ * that name, so [[MvCommandHelper.collectSourceSchemas]] sees the upstream view as
+ * a named Delta source. A temp view would not do: it is inlined during analysis
+ * and never surfaces as a named source. A name the catalog has is read as it is.
  */
 object DryRunMvRegistry {
   private val StubProperty = "openivm.dryRun.stub"
@@ -44,11 +48,48 @@ object DryRunMvRegistry {
   /** Unique keys EXPLAIN derived for each stub, by the token its table properties carry. */
   private val derivedKeys = new java.util.concurrent.ConcurrentHashMap[String, Seq[Seq[String]]]()
 
-  /** Register `name`'s empty, schema-only output so downstream dry compiles in
-    * the same session can resolve it as a source. Best-effort: a failure to
-    * register just means a later dry compile over this MV reports the usual
-    * "table or view not found" error. `keys` are the unique keys of its output.
-    * A table that is not such a stand-in is left as it is, and downstream dry compiles read it instead.
+  private final case class StandIn(identifier: TableIdentifier, path: String)
+
+  /** Stand-ins by the lower-cased catalog, database and table name they answer to. */
+  private val standIns = new java.util.concurrent.ConcurrentHashMap[String, StandIn]()
+
+  // How many dry runs this thread is inside: only their analysis resolves stand-ins.
+  private val dryRuns = new ThreadLocal[Integer] { override def initialValue(): Integer = 0 }
+
+  private lazy val scratch: java.io.File = {
+    val dir = java.nio.file.Files.createTempDirectory("openivm-dry-run-").toFile
+    sys.addShutdownHook(org.apache.commons.io.FileUtils.deleteQuietly(dir))
+    dir
+  }
+
+  /** Runs `body` as a dry run, whose analysis reads the stand-ins registered so far. */
+  def dryRun[A](body: => A): A = {
+    dryRuns.set(dryRuns.get + 1)
+    try body
+    finally dryRuns.set(dryRuns.get - 1)
+  }
+
+  /** Whether this thread is in a dry run that has stand-ins to read. */
+  private[commands] def active: Boolean = dryRuns.get > 0 && !standIns.isEmpty
+
+  private def key(spark: SparkSession, parts: Seq[String]): Option[(String, TableIdentifier)] = {
+    val identifier = parts match {
+      case Seq(table)                    => Some((spark.catalog.currentCatalog(), spark.catalog.currentDatabase, table))
+      case Seq(database, table)          => Some((spark.catalog.currentCatalog(), database, table))
+      case Seq(catalog, database, table) => Some((catalog, database, table))
+      case _                             => None
+    }
+    identifier.map { case (catalog, database, table) =>
+      Seq(catalog, database, table).map(_.toLowerCase(java.util.Locale.ROOT)).mkString("\u0000") ->
+        TableIdentifier(table, Some(database), Some(catalog))
+    }
+  }
+
+  /** Register `name`'s empty, schema-only output so downstream dry compiles
+    * resolve it as a source. Best-effort: a failure to register just means a
+    * later dry compile over this MV reports the usual "table or view not found"
+    * error. `keys` are the unique keys of its output. A name the catalog has is
+    * left as it is, and downstream dry compiles read that relation instead.
     */
   def register(
       spark: SparkSession,
@@ -57,69 +98,72 @@ object DryRunMvRegistry {
       keys: => Seq[Seq[String]] = Seq.empty
   ): Unit = {
     if (schema.isEmpty || !FeatureGate.explainStandIns(spark)) return
-    val ident = MvCommandHelper.sqlIdent(name)
-    val token = java.util.UUID.randomUUID().toString
-    try {
-      if (existingProperties(spark, ident).exists(!_.contains(StubProperty))) return
-      name.database.foreach(db => spark.sql(s"CREATE DATABASE IF NOT EXISTS `${db.replace("`", "``")}`"))
-      spark.sql(s"DROP TABLE IF EXISTS $ident")
-      derivedKeys.put(token, keys)
-      // A Delta table, like the view it stands in for, so any Delta catalog can scan it.
-      spark.sql(
-        s"CREATE TABLE $ident (${schema.toDDL}) USING DELTA " +
-          s"TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true', '$StubProperty' = '$token')"
-      )
-    } catch {
+    try
+      if (!MvCatalog.relationExists(spark, MvCommandHelper.sqlIdent(name)))
+        key(spark, name.catalog.toSeq ++ name.database.toSeq :+ name.table).foreach { case (standIn, identifier) =>
+          val token = java.util.UUID.randomUUID().toString
+          val path  = new java.io.File(scratch, token).toURI.toString
+          // A Delta table, like the view it stands in for, so any dry run reads it as it reads a view.
+          spark.sql(
+            s"CREATE TABLE delta.`${path.replace("`", "``")}` (${schema.toDDL}) USING DELTA " +
+              s"TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true', '$StubProperty' = '$token')"
+          )
+          derivedKeys.put(token, keys)
+          standIns.put(standIn, StandIn(identifier, path))
+        }
+    catch {
       case _: Throwable => ()
     }
   }
 
-  /** The properties of the table or view named `ident`, empty when they can't be read, or None when none exists. */
-  private def existingProperties(spark: SparkSession, ident: String): Option[Map[String, String]] =
-    if (!spark.catalog.tableExists(ident)) None
+  /** The stand-in a dry run reads for the relation named `parts`, which the catalog does not have. */
+  private[commands] def standIn(spark: SparkSession, parts: Seq[String]): Option[LogicalPlan] =
+    if (!active) None
     else
-      Some(
-        Try(spark.table(ident).queryExecution.analyzed.collectFirst {
-          case relation: LogicalRelation if relation.catalogTable.nonEmpty =>
-            properties(spark, relation.catalogTable.get, always = true)
-          case relation: DataSourceV2Relation => relation.table.properties().asScala.toMap
-        }).toOption.flatten.getOrElse(Map.empty)
-      )
+      key(spark, parts).flatMap { case (name, _) => Option(standIns.get(name)) }.flatMap { standIn =>
+        Try {
+          val log      = DeltaLog.forTable(spark, new Path(standIn.path))
+          val snapshot = log.update()
+          val table = CatalogTable(
+            identifier = standIn.identifier,
+            tableType = CatalogTableType.EXTERNAL,
+            storage = CatalogStorageFormat.empty.copy(locationUri = Some(new java.net.URI(standIn.path))),
+            schema = snapshot.schema,
+            provider = Some("delta"),
+            properties = snapshot.metadata.configuration
+          )
+          LogicalRelation(log.createRelation(Nil, Some(snapshot), Some(table), false)).copy(catalogTable = Some(table))
+        }.toOption
+      }
 
-  /** Drops the stand-in EXPLAIN registered as `name`, if one is there, so CREATE can take the name. */
-  private[commands] def dropStandIn(spark: SparkSession, name: TableIdentifier): Unit = {
-    val ident = MvCommandHelper.sqlIdent(name)
-    if (existingProperties(spark, ident).exists(_.contains(StubProperty))) spark.sql(s"DROP TABLE IF EXISTS $ident")
-  }
-
-  /** A table's properties. Delta keeps TBLPROPERTIES in its log, not in the session catalog's entry, so a stand-in's
-    * are read through the catalog's table, which reads that log. Stand-ins exist only when they're turned on, so
-    * unless `always`, a table is read this way only then.
-    */
-  private[commands] def properties(
-      spark: SparkSession,
-      table: org.apache.spark.sql.catalyst.catalog.CatalogTable,
-      always: Boolean = false
-  ): Map[String, String] =
-    if (table.properties.contains(StubProperty) || !(always || FeatureGate.explainStandIns(spark))) table.properties
-    else
-      table.properties ++ Try {
-        val catalog = spark.sessionState.catalogManager.catalog(table.identifier.catalog.getOrElse("spark_catalog"))
-        catalog
-          .asInstanceOf[org.apache.spark.sql.connector.catalog.TableCatalog]
-          .loadTable(Identifier.of(table.identifier.database.toArray, table.identifier.table))
-          .properties()
-          .asScala
-          .toMap
-      }.getOrElse(Map.empty[String, String])
+  /** Forgets the stand-in registered for `name`, which CREATE is about to give a relation. */
+  private[commands] def forget(spark: SparkSession, name: TableIdentifier): Unit =
+    key(spark, name.catalog.toSeq ++ name.database.toSeq :+ name.table).foreach { case (standIn, _) =>
+      standIns.remove(standIn)
+    }
 
   /** The unique keys EXPLAIN derived for the stub with these table properties. */
   private[commands] def keys(properties: Map[String, String]): Option[Seq[Seq[String]]] =
     properties.get(StubProperty).flatMap(token => Option(derivedKeys.get(token)))
 
   /** Whether `table` is a schema-only stand-in that EXPLAIN registered. */
-  private[commands] def isStub(table: Option[org.apache.spark.sql.catalyst.catalog.CatalogTable]): Boolean =
+  private[commands] def isStub(table: Option[CatalogTable]): Boolean =
     table.exists(_.properties.contains(StubProperty))
+}
+
+/** Resolves, during a dry run only, a relation the catalog does not have to the stand-in a dry run registered for its
+  * name. The catalog's relations resolve first, so one a name already has is read as it is.
+  */
+private[spark] final class ResolveDryRunStandIns(session: SparkSession) extends Rule[LogicalPlan] {
+  override def apply(plan: LogicalPlan): LogicalPlan =
+    if (!DryRunMvRegistry.active) plan
+    else
+      plan.resolveOperatorsDown {
+        case relation: UnresolvedRelation if !relation.isStreaming =>
+          DryRunMvRegistry
+            .standIn(session, relation.multipartIdentifier)
+            .fold[LogicalPlan](relation)(SubqueryAlias(relation.multipartIdentifier, _))
+      }
 }
 
 /**

@@ -2,19 +2,19 @@ package org.openivm.spark.commands
 
 import java.io.File
 
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{AnalysisException, SparkSession}
 import org.openivm.spark.common.{DeltaSourcePolicy, FeatureGate, LakehouseRoots, MvCatalog, MvMetadata}
 import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
-/** An insights_raw-shaped deployment names every OpenIVM location inside its lakehouse. Dropping those settings must
+/** A single-lakehouse deployment names every OpenIVM location inside its lakehouse. Dropping those settings must
   * leave each location, and so each view's relation-local subscription identity, exactly as it was. The SQL
   * settings a view records leave out the warehouse location, so the environment can drop that setting too.
   */
 class LakehouseRootsRestartSpec extends IvmParitySpecBase("lakehouse-roots-restart") with CdfMode {
 
   // As the catalog reports it, like the abfss location of a Fabric schema.
-  private def lakehouse  = s"file:$warehouseDir/insights_raw"
+  private def lakehouse  = s"file:$warehouseDir/lhrs_lakehouse"
   private def driverRoot = s"$warehouseDir/driver-state"
 
   private def common = Map(
@@ -36,6 +36,21 @@ class LakehouseRootsRestartSpec extends IvmParitySpecBase("lakehouse-roots-resta
   private def shared = common + ("spark.sql.warehouse.dir" -> s"$warehouseDir/environment-warehouse")
 
   override protected def extraSparkConf: Map[String, String] = named
+
+  // A new driver: its local state gone, only the lakehouses and the catalog remain.
+  private def restart(conf: Map[String, String]): Unit = {
+    stopSpark()
+    deleteDir(new File(driverRoot))
+    startSpark(conf)
+  }
+
+  // Every file under `dir` with its size, as a lakehouse has published it.
+  private def stateFiles(dir: String): Map[String, Long] = {
+    def walk(file: File): Seq[(String, Long)] =
+      if (file.isDirectory) Option(file.listFiles()).fold(Seq.empty[(String, Long)])(_.toSeq.flatMap(walk))
+      else Seq(file.getPath -> file.length())
+    walk(new File(dir)).toMap
+  }
 
   // Like a Fabric session, open no OpenIVM state before the first view command binds the derived locations.
   override protected def startSpark(extraConf: Map[String, String]): Unit = {
@@ -93,13 +108,121 @@ class LakehouseRootsRestartSpec extends IvmParitySpecBase("lakehouse-roots-resta
     val before = locations
 
     // A new driver on the shared environment: local state gone, only the lakehouse and its catalog remain.
-    stopSpark()
-    deleteDir(new File(driverRoot))
-    startSpark(shared)
+    restart(shared)
     sql("INSERT INTO lhrs_dbo.lhrs_src VALUES (1, 5), (3, 30)")
     views.foreach(refreshMv)
     locations shouldBe before
     assertMvCorrect("lhrs_dbo.lhrs_skip", "SELECT k, SUM(v) AS total FROM lhrs_dbo.lhrs_src GROUP BY k")
     assertMvCorrect("lhrs_dbo.lhrs_count", "SELECT k, COUNT(*) AS n FROM lhrs_dbo.lhrs_src GROUP BY k")
+  }
+
+  it("refuses a state read before a view restores its lakehouse's published state, then shows that state") {
+    val profiles   = s"file:$warehouseDir/lhrs_profiles"
+    val fresh      = s"file:$warehouseDir/lhrs_fresh"
+    val profiled   = shared + (FeatureGate.ProfileRefreshKey -> "true")
+    def refreshIds = sql("SHOW OPENIVM REFRESH PROFILE").collect().map(_.getString(0)).toSet
+    val totals     = "SELECT k, SUM(v) AS total FROM lhrs_pdbo.lhrs_psrc GROUP BY k"
+    restart(profiled)
+    sql(s"CREATE DATABASE lhrs_pdbo LOCATION '$profiles/Tables/lhrs_pdbo'")
+    sql("CREATE TABLE lhrs_pdbo.lhrs_psrc (k INT, v BIGINT) USING DELTA")
+    sql("INSERT INTO lhrs_pdbo.lhrs_psrc VALUES (1, 10)")
+    sql(s"CREATE MATERIALIZED VIEW lhrs_pdbo.lhrs_ptotals AS $totals")
+    sql("INSERT INTO lhrs_pdbo.lhrs_psrc VALUES (2, 20)")
+    refreshMv("lhrs_pdbo.lhrs_ptotals")
+    val published = refreshIds
+    published should not be empty
+
+    // A new driver, whose current database is the lakehouse's as in a notebook, has restored nothing yet.
+    restart(profiled)
+    sql(s"CREATE DATABASE lhrs_pfresh LOCATION '$fresh/Tables/lhrs_pfresh'")
+    sql("USE lhrs_pfresh")
+    refreshIds shouldBe empty
+    sql("USE lhrs_pdbo")
+    Seq("SHOW OPENIVM REFRESH PROFILE", "SHOW OPENIVM QUERY LOG").foreach { command =>
+      val refused = intercept[AnalysisException](sql(command).collect()).getMessage
+      refused should include("OPENIVM_STATE_NOT_RESTORED")
+      refused should include(command)
+      refused should include(s"lhrs_profiles/${LakehouseRoots.StateSyncFolder}")
+      refused should include(FeatureGate.StateSyncUriKey)
+    }
+    refreshMv("lhrs_pdbo.lhrs_ptotals")
+    refreshIds.intersect(published) should not be empty
+    assertMvCorrect("lhrs_pdbo.lhrs_ptotals", totals)
+  }
+
+  it("keeps the state on the driver after a first view outside every lakehouse, and refuses lakehouse views") {
+    val house  = s"$warehouseDir/lhrs_ahouse"
+    val totals = "SELECT k, SUM(v) AS total FROM lhrs_apl.lhrs_asrc GROUP BY k"
+    val create =
+      s"CREATE MATERIALIZED VIEW IF NOT EXISTS lhrs_apl.lhrs_atotals REFRESH POLICY INCREMENTAL STRICT AS $totals"
+    restart(shared)
+    sql("CREATE DATABASE lhrs_apl")
+    sql(s"CREATE DATABASE lhrs_alk LOCATION 'file:$house/Tables/lhrs_alk'")
+    Seq("lhrs_apl", "lhrs_alk").foreach { db =>
+      sql(s"CREATE TABLE $db.lhrs_asrc (k INT, v BIGINT) USING DELTA")
+      sql(s"INSERT INTO $db.lhrs_asrc VALUES (1, 10), (2, 20)")
+    }
+    sql(create)
+    val refused = intercept[IllegalStateException](
+      sql(
+        "CREATE MATERIALIZED VIEW lhrs_alk.lhrs_atotals REFRESH POLICY INCREMENTAL STRICT AS " +
+          "SELECT k, SUM(v) AS total FROM lhrs_alk.lhrs_asrc GROUP BY k"
+      )
+    ).getMessage
+    Seq("lhrs_alk.lhrs_atotals", "lhrs_apl.lhrs_atotals", "only on its driver", FeatureGate.StateSyncUriKey)
+      .foreach(text => refused should include(text))
+    refused should include("Nothing was changed")
+    spark.catalog.tableExists("lhrs_alk.lhrs_atotals") shouldBe false
+    new File(s"$house/Tables/lhrs_alk/lhrs_atotals").exists() shouldBe false
+    new File(s"$house/${LakehouseRoots.StateSyncFolder}").exists() shouldBe false
+    sql("INSERT INTO lhrs_apl.lhrs_asrc VALUES (1, 5), (3, 30)")
+    sql(create)
+    refreshMv("lhrs_apl.lhrs_atotals")
+    assertMvCorrect("lhrs_apl.lhrs_atotals", totals)
+  }
+
+  it("restores a lakehouse's state for an application that starts with its view, and refuses it otherwise") {
+    val house     = s"$warehouseDir/lhrs_bhouse"
+    val stateSync = s"$house/${LakehouseRoots.StateSyncFolder}"
+    val lake      = "SELECT k, SUM(v) AS total FROM lhrs_blk.lhrs_bsrc GROUP BY k"
+    val plain     = "SELECT k, SUM(v) AS total FROM lhrs_bpl.lhrs_bsrc GROUP BY k"
+    val create =
+      s"CREATE MATERIALIZED VIEW IF NOT EXISTS lhrs_bpl.lhrs_btotals REFRESH POLICY INCREMENTAL STRICT AS $plain"
+    restart(shared)
+    sql("CREATE DATABASE lhrs_bpl")
+    sql(s"CREATE DATABASE lhrs_blk LOCATION 'file:$house/Tables/lhrs_blk'")
+    Seq("lhrs_bpl", "lhrs_blk").foreach { db =>
+      sql(s"CREATE TABLE $db.lhrs_bsrc (k INT, v BIGINT) USING DELTA")
+      sql(s"INSERT INTO $db.lhrs_bsrc VALUES (1, 10), (2, 20)")
+    }
+    sql(s"CREATE MATERIALIZED VIEW lhrs_blk.lhrs_btotals REFRESH POLICY INCREMENTAL STRICT AS $lake")
+
+    // A new driver whose first view is outside every lakehouse keeps its state there, and restores nothing.
+    restart(shared)
+    val published = stateFiles(stateSync)
+    published should not be empty
+    sql(create)
+    sql("INSERT INTO lhrs_blk.lhrs_bsrc VALUES (1, 5)")
+    val refused = intercept[IllegalStateException](refreshMv("lhrs_blk.lhrs_btotals")).getMessage
+    Seq("lhrs_blk.lhrs_btotals", "lhrs_bpl.lhrs_btotals", "only on its driver", "Nothing was changed")
+      .foreach(text => refused should include(text))
+    refused should include("first view or streaming table is in a lakehouse")
+    sql("USE lhrs_blk")
+    val read = intercept[AnalysisException](sql("SHOW OPENIVM REFRESH PROFILE").collect()).getMessage
+    Seq("OPENIVM_STATE_NOT_RESTORED", "lhrs_bpl.lhrs_btotals", "first view or streaming table is in that lakehouse")
+      .foreach(text => read should include(text))
+    stateFiles(stateSync) shouldBe published
+    sql("INSERT INTO lhrs_bpl.lhrs_bsrc VALUES (3, 30)")
+    refreshMv("lhrs_bpl.lhrs_btotals")
+    assertMvCorrect("lhrs_bpl.lhrs_btotals", plain)
+
+    // As the refusal says, a new driver that starts with the lakehouse view restores its state.
+    restart(shared)
+    sql("INSERT INTO lhrs_blk.lhrs_bsrc VALUES (3, 30)")
+    refreshMv("lhrs_blk.lhrs_btotals")
+    assertMvCorrect("lhrs_blk.lhrs_btotals", lake)
+    val outside = intercept[IllegalStateException](sql(create)).getMessage
+    Seq("lhrs_bpl.lhrs_btotals", "outside every lakehouse", "lhrs_bhouse", "Nothing was changed")
+      .foreach(text => outside should include(text))
   }
 }

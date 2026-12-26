@@ -4,7 +4,7 @@ import org.apache.spark.sql.{Row, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference}
 import org.apache.spark.sql.execution.command.LeafRunnableCommand
 import org.apache.spark.sql.types._
-import org.openivm.spark.common.{RefreshSqlLogAsyncFlusher, RefreshSqlLogCatalog, RefreshSqlLogRow}
+import org.openivm.spark.common.{LakehouseRoots, RefreshSqlLogAsyncFlusher, RefreshSqlLogCatalog, RefreshSqlLogRow}
 
 /** SQL surface for the per-statement query log produced by
   * [[RefreshSqlLog]] / persisted by [[RefreshSqlLogCatalog]].
@@ -24,6 +24,7 @@ case class ShowQueryLogCommand(override val output: Seq[Attribute] = ShowQueryLo
     extends LeafRunnableCommand {
 
   override def run(spark: SparkSession): Seq[Row] = {
+    LakehouseRoots.requireRestoredState(spark, "SHOW OPENIVM QUERY LOG")
     // Drain the async-flusher queue so the catalog scan reflects everything
     // recorded by every refresh that completed before this SHOW.
     // 60-second budget is generous; in steady-state the queue is empty.

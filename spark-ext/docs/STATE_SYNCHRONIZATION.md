@@ -21,7 +21,8 @@ under `.openivm-state-sync/snapshots/<generation>/`. A local capture barrier
 drains in-flight state mutations and checkpoints each RocksDB shard, including
 its OpenIVM transaction manifests, as one coherent generation. Compression
 and upload run after the barrier is released, so later mutations can proceed.
-Each generation uses one data-object upload regardless of file count.
+Each generation uses one data-object upload regardless of file count, plus a
+small `writer` marker that records the writer lease's token.
 No synchronous request succeeds before upload/close, validation and atomic
 commit publication.
 
@@ -45,6 +46,8 @@ larger, so captures near the size limit retain default compression throughout.
 The capture barrier coordinates threads within one driver JVM. Existing
 per-database multi-process locking remains in force, but the barrier does not
 provide an atomic cross-process cut or order publishers in different processes.
+Across applications, the [writer lease](#one-writer-application-per-state-sync-root)
+admits one publisher per root.
 
 The closed `OPENIVM_STATE_SNAPSHOT_V2` completion record contains generation,
 archive length and SHA256; same-filesystem rename publishes it under
@@ -150,8 +153,9 @@ CREATE, REFRESH and DROP return their existing SQL responses after a covering
 publication has been confirmed. Failed publications do not return
 success. This does not change archive retention or enable pruning. The
 per-generation terminal decision is not a namespace writer fence: independent
-drivers must not write the same namespace concurrently. The qualification-only
-`publish`, `restore`, and `retire` methods remain separate.
+drivers must not write the same namespace concurrently, and the
+[writer lease](#one-writer-application-per-state-sync-root) does not cover it.
+The qualification-only `publish`, `restore`, and `retire` methods remain separate.
 
 ### Synchronous checkpoint canary
 
@@ -167,9 +171,10 @@ reuse, but overlapping or unresolvable telemetry sinks invalidate its coverage
 proof for the live state root. Opt-in receipts bind acknowledgements to the
 committed generation, captured/requested mutation generations, archive SHA256 and
 byte count. Async backups retain their existing behavior and invalidate synchronous
-reuse proof. The URI must still have a single writer
-across JVMs: another process using the same destination cannot be detected by the
-in-process root check. This opt-in changes neither the V2 archive nor restore format.
+reuse proof. The URI must still have a single writer across JVMs: the in-process
+root check cannot see another process, but the
+[writer lease](#one-writer-application-per-state-sync-root) refuses it.
+This opt-in changes neither the V2 archive nor restore format.
 
 ### Parallel shard capture
 
@@ -183,6 +188,89 @@ continues to capture serially. Publication, acknowledgement and restore are unch
 The metrics plugin exposes `openivm.state_sync.capture.serial` and
 `openivm.state_sync.capture.worker_pool` counts, worker-pool width, and
 `openivm.state_sync.capture.databases` timing for the database-capture portion.
+
+## One writer application per state-sync root
+
+A state-sync root holds one application's whole OpenIVM state, and each
+publication replaces it. Two applications writing the same root would roll back
+each other's views, so only one application at a time may write a root. Give
+each writer application that runs at the same time as another its own
+`spark.openivm.stateSync.uri`, or keep their views in different lakehouses.
+
+OpenIVM enforces this with a writer lease on the root. A CREATE, REFRESH, ALTER
+or DROP of a materialized view, or a CREATE, STOP or DROP of a streaming table,
+first checks the root, after restoring it: while another application holds the
+lease, or after one published a generation this application did not restore,
+the command fails without changing anything. The application takes the lease
+before its first change of OpenIVM state, such as that command's, a DML
+statement that OpenIVM stages for a view, or the collector's, and before its
+first publication. A command that changes nothing takes no lease. Restoring and
+reading never take it, so any number of applications can read a root while one
+writes it.
+
+The holder renews its lease in the background every quarter of
+`spark.openivm.stateSync.writerLease.ttl` (default `120s`, read at startup), so
+long commands keep it. It releases the lease when the application ends, after
+its last publication. If its driver is lost, another application can take the
+lease over a quarter TTL after it expires: up to 150 seconds after the crash
+with the default TTL.
+
+A command that finds another application's lease watches it before refusing.
+A holder that renews the lease meanwhile is still running, so the command is
+refused at that renewal, within a quarter TTL; once an application has seen a
+holder renew, its later commands are refused at once. A holder that stops
+renewing has lost its driver, so the command waits for its lease to expire or
+be released, then takes it over. An application rerun right after a crash
+therefore proceeds on its first command. The command waits at most
+`spark.openivm.stateSync.writerLease.wait` (default one and a half times the
+TTL, so `180s`; read per session), and `0` refuses at once. The threads of one
+application share its lease: while several of them wait, the first to change
+OpenIVM state takes the lease over for all of them. A background publication
+does not wait.
+
+Every publication checks the lease just before and just after its commit. The
+lease is a log of small records under `.openivm-state-sync/writer/`, and each
+takeover starts a new tenure whose number is the fencing token. A publication
+records its token beside its archive. A commit that lands after a takeover, for
+example a rename held up in storage retries, is ignored by the new writer and
+sorts below everything the new writer publishes. Restore ignores the folder.
+A refresh also stamps the token on its last write to a view's table, so the
+next refresh publishes that write after a stop only under the same lease or a
+later one (see [Materialized views](MATERIALIZED_VIEWS.md)).
+
+The lease lives in the root's folder, not in the text of its URI. Applications
+that name one folder differently, such as a lakehouse's GUID form and its name
+form or either OneLake host, share one lease. So do applications that set no
+`spark.openivm.stateSync.uri` and keep their views in one lakehouse, in any of
+its schemas: each derives that lakehouse's one state-sync folder.
+
+Each record is created only if its name is still free. OneLake and ADLS Gen2
+(`abfss://`) and HDFS provide that atomically, and so does a local path for
+tests and local development, though a local path only separates applications on
+the same machine. On any other filesystem OpenIVM refuses to write unless
+`spark.openivm.stateSync.writerLease.enabled=false` declares that only one
+application ever writes the root. Drivers' clocks must agree to within a quarter
+of the TTL, as NTP keeps them.
+
+The lease does not cover [guarded SQL checkpoints](#guarded-sql-checkpoints-opt-in),
+whose namespace must already have one externally exclusive writer.
+
+### When a write is refused
+
+Each refusal is a `StateSyncWriterException`, an `IOException` with an
+`errorClass`, a `sqlState`, a `retryable` flag and the `root`. A conflict also
+names the `holder`.
+
+| Error class | SQLSTATE | What happened | What to do |
+| --- | --- | --- | --- |
+| `OPENIVM_STATE_SYNC_WRITER_CONFLICT` | `55P03` | Another application holds the root's lease and is still running, or its lease outlasted `spark.openivm.stateSync.writerLease.wait`. The message names its application ID and name, host, process and local state, when its lease expires, and whether it is running or how long the command waited. Nothing was changed. | Retry after it ends. If its driver is gone, the next command waits for its lease to expire and takes it over; raise the wait if the lease outlasts it. To run both at once, give one its own `spark.openivm.stateSync.uri`. |
+| `OPENIVM_STATE_SYNC_STALE_STATE` | `40001` | Another application published a newer generation after this one restored the root. Writing would roll it back, so OpenIVM refused. | Restart the application so that it restores the newest generation, then rerun the command. |
+| `OPENIVM_STATE_SYNC_STALE_LOCAL_STATE` | `55000` | Restore found this application's local state older than the root's newest generation, as when another application published while this driver kept its `spark.openivm.statePath`, or incomplete. It refused to use it, and nothing was changed. | Delete the local state directory the message names, or set `spark.openivm.statePath` to an empty directory, then restart the application. |
+| `OPENIVM_STATE_SYNC_WRITER_LEASE_LOST` | `40001` | This application lost the lease, for example after a pause longer than the TTL, and another application took it over. Its publication was refused. | Restart the application and rerun the command. A refresh that was not published is recovered as after a lost driver. |
+| `OPENIVM_STATE_SYNC_WRITER_LEASE_UNSUPPORTED` | `0A000` | The root's filesystem cannot create a file only if it is absent. | Use `abfss://`, `hdfs://` or a local path, or disable the lease if only one application ever writes the root. |
+
+With asynchronous publication, a refused background publication is logged and
+stays unpublished. The application's next command reports the refusal.
 
 ## CDF source snapshots and watermarks
 

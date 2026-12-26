@@ -5,7 +5,14 @@ import java.io.File
 import org.apache.hadoop.fs.Path
 import org.apache.spark.SparkContext
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.openivm.spark.common.{FeatureGate, LakehouseHomeUnresolvedException, LakehouseRoots, MvCatalog, MvMetadata}
+import org.openivm.spark.common.{
+  FeatureGate,
+  LakehouseHomeConflictException,
+  LakehouseHomeUnresolvedException,
+  LakehouseRoots,
+  MvCatalog,
+  MvMetadata
+}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** Fabric run 17. A lakehouse session catalog refuses to look a schema up by the schema's own name ("Failed to decode
@@ -17,7 +24,7 @@ class LakehouseRootsFabricCdfSpec extends IvmParitySpecBase("lakehouse-roots-fab
 
   override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
 
-  private def house = s"$warehouseDir/insights"
+  private def house = s"$warehouseDir/lhfab_house"
 
   private def path(location: String): String = new Path(location).toUri.getPath.stripSuffix("/")
 
@@ -40,7 +47,6 @@ class LakehouseRootsFabricCdfSpec extends IvmParitySpecBase("lakehouse-roots-fab
 
   it("keeps a view named by a schema the catalog refuses by name, and the application's state, in its lakehouse") {
     val internal = FabricLakehouseCatalog.schema(spark, "dbo", Some(s"$house/Tables"))
-    FabricLakehouseCatalog.refuseDirectLookup(spark, "dbo")
     intercept[RuntimeException](spark.sessionState.catalog.getDatabaseMetadata("dbo")).getMessage should
       startWith("Failed to decode multipart name: 'dbo'.")
     path(spark.sessionState.catalog.getDatabaseMetadata(internal).locationUri.toString) shouldBe s"$house/Tables/dbo"
@@ -75,8 +81,12 @@ class LakehouseRootsFabricCdfSpec extends IvmParitySpecBase("lakehouse-roots-fab
       .foreach(text => error.getMessage should include(text))
     spark.catalog.tableExists("lhfab_plain.lhfab_out") shouldBe false
     MvCatalog.lookup(spark, TableIdentifier("lhfab_out", Some("lhfab_plain"))) shouldBe None
-    // Off OneLake the view is created as before.
-    sql(create)
-    assertMvCorrect("lhfab_plain.lhfab_out", query)
+    // Off OneLake such a database keeps its views' state on the driver, so an application whose first view is in a
+    // lakehouse refuses it too, before any change; one whose first view is outside every lakehouse keeps it.
+    val conflict = intercept[LakehouseHomeConflictException](sql(create))
+    Seq("lhfab_plain.lhfab_out", path(house), "Nothing was changed").foreach(text =>
+      conflict.getMessage should include(text)
+    )
+    spark.catalog.tableExists("lhfab_plain.lhfab_out") shouldBe false
   }
 }

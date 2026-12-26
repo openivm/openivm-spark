@@ -1693,7 +1693,7 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
         val root     = new org.apache.hadoop.fs.Path(remoteRoot.toURI)
         val fs       = root.getFileSystem(spark.sessionState.newHadoopConf())
         val snapshot = OpenIvmStateSync.latestCommittedSnapshot(fs, root).get
-        fs.listStatus(snapshot).map(_.getPath.getName).toSeq shouldBe Seq("snapshot.zip")
+        fs.listStatus(snapshot).map(_.getPath.getName).toSeq.sorted shouldBe Seq("snapshot.zip", "writer")
         val zip = new java.util.zip.ZipFile(new File(new org.apache.hadoop.fs.Path(snapshot, "snapshot.zip").toUri))
         try zip.entries().asScala.count(_.getName.endsWith("/CURRENT")) shouldBe 100
         finally zip.close()

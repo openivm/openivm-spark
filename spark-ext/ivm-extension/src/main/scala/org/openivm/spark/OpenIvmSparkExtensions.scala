@@ -43,6 +43,8 @@ class OpenIvmSparkExtensions extends (SparkSessionExtensions => Unit) {
     ext.injectFunction(ExactDecimalAverage.Function)
     ext.injectResolutionRule(session => new analyzer.ResolveStreamingWatermark(session))
     ext.injectResolutionRule(_ => analyzer.ResolvePathInputs)
+    // Only a dry run resolves the stand-ins of views it was only asked to explain (#356).
+    ext.injectResolutionRule(session => new commands.ResolveDryRunStandIns(session))
     ext.injectResolutionRule { session =>
       if (ChangePropagationFactory.forSession(session).requiresDmlInterception)
         new analyzer.IvmDmlInterceptorRule(session)
@@ -55,6 +57,8 @@ class OpenIvmSparkExtensions extends (SparkSessionExtensions => Unit) {
     ext.injectOptimizerRule(session => new optimizer.ReuseStreamProjection(session))
     // Delta's planner lists a table's files for every scan of it; settle each table version once instead.
     ext.injectPreCBORule(session => new optimizer.DeletionVectorScans(session))
+    // A view whose stopped refresh policy change pinned files that VACUUM removed refuses typed (#379).
+    ext.injectCheckRule(session => (plan: LogicalPlan) => commands.PinnedViewReads.check(session)(plan))
     ext.injectColumnar(session => new streaming.StreamWinnerOutput(session))
     ext.injectPlannerStrategy { session =>
       if (ChangePropagationFactory.forSession(session).requiresDmlInterception)

@@ -401,7 +401,8 @@ private[spark] object StreamingDependencyWitness {
     val exactRef = StreamingTableMetadata.quoteMultipart(
       spark.sessionState.sqlParser.parseMultipartIdentifier(source)
     )
-    lazy val tryShort = (name.database.isDefined || name.catalog.isDefined) && !spark.catalog.tableExists(exactRef)
+    lazy val tryShort =
+      (name.database.isDefined || name.catalog.isDefined) && !MvCatalog.relationExists(spark, exactRef)
     val materialized = MvCatalog.lookupForRelation(spark, name).orElse {
       if (tryShort) MvCatalog.lookupForRelation(spark, TableIdentifier(name.table))
       else None
@@ -643,8 +644,26 @@ private[spark] object StreamingDependencyWitness {
 
   private def retired(spark: SparkSession, target: StreamingTableCascadeTarget): Boolean =
     configured(spark) && absent(spark, target.dataPath) &&
-      matches(spark, receipt(spark, "retire", target.identity), retirementDigest(target)) &&
-      !StreamingTableMetadata.catalogTableExists(spark, target.name)
+      matches(spark, receipt(spark, "retire", target.identity), retirementDigest(target)) && released(spark, target)
+
+  /** Whether `target`'s name holds no relation, or only what the view it names left over its deleted storage (#438). */
+  private def released(spark: SparkSession, target: StreamingTableCascadeTarget): Boolean =
+    !StreamingTableMetadata.catalogTableExists(spark, target.name) ||
+      ownRow(spark, target).exists(meta => MvCatalog.keptOverDeletedStorage(spark, meta.name, meta))
+
+  /** The row of the view `target` names, while it still names exactly that generation, with no replacement in flight. */
+  private def ownRow(spark: SparkSession, target: StreamingTableCascadeTarget): Option[MvMetadata] =
+    if (target.kind != "materialized") None
+    else
+      target.name.lastOption.flatMap { table =>
+        MvCatalog.lookupStored(spark, TableIdentifier(table, target.name.dropRight(1).lastOption)).filter { meta =>
+          identityOf(meta) == target.identity && nameParts(meta) == target.name &&
+          meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(target.deltaTableId) &&
+          MvCatalog.mvIdentity(meta) == target.tableId &&
+          StreamingTableMetadata.normalizePath(spark, meta.location) == target.dataPath &&
+          !meta.properties.contains(org.openivm.spark.commands.MaterializedViewReplacement.JournalKey)
+        }
+      }
 
   def requireRetired(spark: SparkSession, target: StreamingTableCascadeTarget): Unit = {
     val proven = if (configured(spark)) retired(spark, target) else absent(spark, target.dataPath)
@@ -653,6 +672,62 @@ private[spark] object StreamingDependencyWitness {
         s"Missing registration for '${target.identity}' without proven generation retirement"
       )
   }
+
+  private def identityOf(meta: MvMetadata): String =
+    StreamingDependencyCatalog.materializedIdentity(
+      meta.name.database.fold(meta.name.table)(database => s"$database.${meta.name.table}")
+    )
+
+  private def nameParts(meta: MvMetadata): Seq[String] =
+    meta.name.catalog.toSeq ++ meta.name.database.toSeq :+ meta.name.table
+
+  /** A view whose storage was removed outside OpenIVM, by DDL or with a lakehouse's managed table, with or without its
+    * relations (#433, #438). Its own row still names exactly this generation, with no replacement in flight, its name
+    * holds nothing but what the view left over that storage, and no DROP archived it or recorded deleting it: a DROP
+    * whose publication was lost leaves those, and its receipt must prove it instead. The reverse edges went with the
+    * storage, so only that row proves the generation, and its DROP drops the readers the catalog records.
+    */
+  private[streaming] def orphaned(spark: SparkSession, target: StreamingTableCascadeTarget): Boolean =
+    absent(spark, target.dataPath) && ownRow(spark, target).nonEmpty && released(spark, target) &&
+      !StreamingDropRecovery.materializedArchived(spark, target) &&
+      !org.openivm.spark.commands.MaterializedViewLifecycle
+        .deletionRecorded(spark, target.dataPath, target.deltaTableId, target.tableId)
+
+  /** Whether `source` binds the generation of an [[orphaned]] view, which took this reader's edge with its storage. */
+  private def orphanedParent(spark: SparkSession, source: StreamingDependencySource): Boolean =
+    source.parentIdentity.startsWith("materialized:") && absent(spark, source.parentPath) && {
+      val key = source.parentIdentity.stripPrefix("materialized:")
+      val names =
+        if (!key.contains('.')) Seq(TableIdentifier(key))
+        else
+          Seq(key.indexOf('.'), key.lastIndexOf('.')).distinct.map { dot =>
+            TableIdentifier(key.substring(dot + 1), Some(key.substring(0, dot)))
+          }
+      names.flatMap(MvCatalog.lookupStored(spark, _)).exists { meta =>
+        identityOf(meta) == source.parentIdentity && orphaned(
+          spark,
+          StreamingTableCascadeTarget(
+            "materialized",
+            nameParts(meta),
+            source.parentIdentity,
+            source.parentPath,
+            source.parentDeltaTableId,
+            source.parentTableId,
+            Seq.empty
+          )
+        )
+      }
+    }
+
+  // The receipt that a DROP deleting this storage itself would have written first.
+  private def retireOrphaned(spark: SparkSession, target: StreamingTableCascadeTarget): Unit =
+    if (configured(spark) && orphaned(spark, target) && !retired(spark, target))
+      writeReceipt(spark, receipt(spark, "retire", target.identity), retirementDigest(target))
+
+  /** Records the retirement of the [[orphaned]] generation `meta` registers, before its DROP releases the rest. */
+  def retireOrphaned(spark: SparkSession, meta: MvMetadata): Unit =
+    if (configured(spark) && meta.properties.contains(MvMetadata.TargetDeltaTableIdKey) && absent(spark, meta.location))
+      retireOrphaned(spark, materializedTarget(spark, meta))
 
   /** Whether a DROP retired this view and deleted its data before it stopped, so that only the registration is left. */
   def retiredUnderRegistration(spark: SparkSession, meta: MvMetadata): Boolean =
@@ -703,7 +778,7 @@ private[spark] object StreamingDependencyWitness {
 
   private def verifyIncoming(spark: SparkSession, target: StreamingTableCascadeTarget): Unit = {
     val marker = child(target.identity, target.tableId, target.deltaTableId)
-    target.dependencySources.foreach { source =>
+    target.dependencySources.filterNot(orphanedParent(spark, _)).foreach { source =>
       requireParent(spark, source)
       val snapshot = DeltaLog.forTable(spark, new Path(source.parentPath)).update()
       if (snapshot.version < 0L || snapshot.metadata.id != source.parentDeltaTableId)
@@ -850,12 +925,19 @@ private[spark] object StreamingDependencyWitness {
 
   def dropLookup(spark: SparkSession, name: TableIdentifier): Option[MvMetadata] =
     MvCatalog.lookupForRelation(spark, name).orElse {
-      if (name.database.isDefined || !configured(spark)) None
-      else
-        MvCatalog.lookupStored(spark, name).filter { meta =>
-          MvCatalog.legacyMatches(spark, MvCatalog.qualifiedName(spark, name), meta).isEmpty &&
-          meta.properties.contains(MvMetadata.TargetDeltaTableIdKey) && retired(spark, materializedTarget(spark, meta))
-        }
+      if (name.database.isDefined) None
+      else {
+        val retiredRow =
+          if (!configured(spark)) None
+          else
+            MvCatalog.lookupStored(spark, name).filter { meta =>
+              MvCatalog.legacyMatches(spark, MvCatalog.qualifiedName(spark, name), meta).isEmpty &&
+              meta.properties.contains(MvMetadata.TargetDeltaTableIdKey) &&
+              retired(spark, materializedTarget(spark, meta))
+            }
+        // A bare row whose relations DDL outside OpenIVM dropped (#377).
+        retiredRow.orElse(org.openivm.spark.commands.MaterializedViewLifecycle.detachedBareRow(spark, name))
+      }
     }
 
   private[streaming] def prepareMaterializedDeletion(spark: SparkSession, target: StreamingTableCascadeTarget): Unit =
@@ -866,8 +948,10 @@ private[spark] object StreamingDependencyWitness {
     }
 
   private def beforeMaterializedDeletion(spark: SparkSession, target: StreamingTableCascadeTarget): Unit =
-    if (absent(spark, target.dataPath)) requireRetired(spark, target)
-    else beforeDeletion(spark, target)
+    if (absent(spark, target.dataPath)) {
+      retireOrphaned(spark, target)
+      requireRetired(spark, target)
+    } else beforeDeletion(spark, target)
 
   def beforeMaterializedDeletion(spark: SparkSession, meta: MvMetadata): Unit =
     if (configured(spark)) beforeMaterializedDeletion(spark, materializedTarget(spark, meta))
@@ -970,6 +1054,8 @@ private[spark] object StreamingDependencyWitness {
   ): Unit = {
     val children = streamingChildren.map(fromRecord) ++ materializedChildren
     if (configured(spark) && absent(spark, parent.dataPath)) {
+      // The live readers of a view whose storage was removed outside OpenIVM are dropped next, as in any cascade.
+      if (orphaned(spark, parent)) return
       requireRetired(spark, parent)
       children.foreach(requireRetired(spark, _))
       return

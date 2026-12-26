@@ -87,6 +87,26 @@ object FeatureGate {
   val StateSyncRetainGenerationsKey: String  = "spark.openivm.stateSync.retainGenerations"
   val StateSyncRetainGenerationsDefault: Int = 10
 
+  /** Whether an application must hold the writer lease of its [[StateSyncUriKey]] root before it changes or
+    * publishes OpenIVM state (default `true`), so two applications never overwrite each other's views. Turn it off
+    * only where nothing can take the lease atomically and one application at most ever writes the root.
+    */
+  val StateSyncWriterLeaseEnabledKey: String = "spark.openivm.stateSync.writerLease.enabled"
+
+  /** How long a writer lease stays valid without renewal (default `120s`, at least `1s`, read at startup). The
+    * holder renews it every quarter of this; another application takes over a lost driver's lease a quarter after
+    * it expires.
+    */
+  val StateSyncWriterLeaseTtlKey: String     = "spark.openivm.stateSync.writerLease.ttl"
+  val StateSyncWriterLeaseTtlDefault: String = "120s"
+
+  /** How long a command waits for the writer lease of another application that stopped renewing it, as a lost
+    * driver's does, before it is refused (default one and a half times this application's TTL; `0` refuses at once).
+    * Such a lease expires a TTL and a quarter after its last renewal, and the command then takes it over. A holder that
+    * renews its lease while the command waits is running, and the command is refused then. Read per session.
+    */
+  val StateSyncWriterLeaseWaitKey: String = "spark.openivm.stateSync.writerLease.wait"
+
   /** Whether OpenIVM deletes staging, view-delta and trigger locations that no durable state
     * references any more (default `true`).
     */
@@ -530,9 +550,10 @@ object FeatureGate {
   val AllowNonDeterministicKey: String = "spark.openivm.create.allowNonDeterministic"
 
   /** Let `EXPLAIN CREATE MATERIALIZED VIEW` and `SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW` register an empty
-    * table under the view's name, so a later dry run in the session can read a view that was only explained.
-    * Default OFF: a dry run then leaves no catalog object or file behind. Turn it on only in a throwaway session,
-    * such as an offline check of a whole DAG. Read from the session conf.
+    * stand-in for the view they compile, so a later dry run can read a view that was only explained, as a dbt DAG
+    * checked in dependency order does. A stand-in is an empty Delta table at a scratch path of the driver, outside
+    * every database, and only a dry run resolves the view's name to it, while the catalog has nothing by that name.
+    * A dry run never creates or drops anything in the catalog either way. Default OFF. Read from the session conf.
     */
   val ExplainStandInsKey: String = "spark.openivm.explain.standIns"
 
@@ -665,6 +686,24 @@ object FeatureGate {
 
   def stateSyncRetainGenerations(spark: SparkSession): Int =
     math.max(2, spark.sparkContext.getConf.getInt(StateSyncRetainGenerationsKey, StateSyncRetainGenerationsDefault))
+
+  def stateSyncWriterLeaseEnabled(spark: SparkSession): Boolean =
+    SparkSessionAccess.contextConfBoolean(spark, StateSyncWriterLeaseEnabledKey, default = true)
+
+  def stateSyncWriterLeaseTtlMs(spark: SparkSession): Long =
+    math.max(
+      1000L,
+      JavaUtils.timeStringAsMs(
+        SparkSessionAccess
+          .contextConfOption(spark, StateSyncWriterLeaseTtlKey)
+          .getOrElse(StateSyncWriterLeaseTtlDefault)
+      )
+    )
+
+  def stateSyncWriterLeaseWaitMs(spark: SparkSession): Long =
+    sessionConf(spark, StateSyncWriterLeaseWaitKey)
+      .map(value => math.max(0L, JavaUtils.timeStringAsMs(value)))
+      .getOrElse(stateSyncWriterLeaseTtlMs(spark) * 3L / 2L)
 
   def gcEnabled(spark: SparkSession): Boolean =
     boolConf(spark.sparkContext.getConf, GcEnabledKey, default = true)
