@@ -95,6 +95,14 @@ abstract class StrictRefreshLagSpecBase(slug: String) extends IvmParitySpecBase(
     startSpark(extraSparkConf)
   }
 
+  // As `coldStart`, but every publication fails until the application has stopped, as when its driver dies, so its
+  // end publishes nothing either. The reset in `coldStart` disarms the failure before the next application starts.
+  protected def crashStart(): Unit = {
+    OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(() => throw new IOException("injected driver loss"))
+    try coldStart()
+    finally OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(null)
+  }
+
   // R1 commits and loses its state publication. After a restart, R2 restores the recorded version, replays and loses
   // its publication too, so each view's target holds R1's commits, R2's RESTORE and R2's replay.
   protected def loseTwice(src: String, views: Seq[String]): Unit = {
