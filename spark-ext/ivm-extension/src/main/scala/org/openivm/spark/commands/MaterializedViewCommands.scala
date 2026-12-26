@@ -21440,6 +21440,11 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
         "short_identity"     -> mvShort
       )
     )
+    // The view's latest refresh evidence outlives the refresh profile's retention, so it goes with the view.
+    try RefreshProfileCatalog.forgetView(spark, mvQual)
+    catch {
+      case NonFatal(error) => logWarning(s"[openivm] could not forget the latest refresh evidence of $mvQual: $error")
+    }
 
     val viewDeltaNsPath = viewDeltaDirectory(spark, meta.name)
     try {

@@ -24,6 +24,15 @@ versions. An error while reading the rows it compares fails the statement.
   [Guarded refresh](GUARDED_REFRESH.md)). Both settings record the same row; with
   the query log alone it is the only row `SHOW OPENIVM REFRESH PROFILE` lists for
   the operation. A refresh recorded without evidence cannot be verified.
+- Verify a refresh within `spark.openivm.profile.retention` (default `7d`). The
+  refresh profile drops older rows, but keeps the evidence of each view's latest
+  CREATE or REFRESH until the view is dropped, so VERIFY without `AT REFRESH`
+  keeps working for a view that stopped refreshing.
+- With [state synchronization](STATE_SYNCHRONIZATION.md), evidence reaches the
+  published state with the next publication. A refresh that changed no other
+  state, such as one that reports `no_pending_deltas`, publishes none of its
+  own, so a lost driver loses its evidence. The refresh that committed the
+  view's current version published its evidence with that version.
 - Run VERIFY in a session with that refresh's Spark version, SQL settings and
   `spark.sql.session.timeZone`.
 - Name the view as `REFRESH` would. That includes the internal database a
@@ -123,6 +132,7 @@ depend on how other orderings break ties.
 | `ROWS_DIFFER` | `FAIL` | the counts are not both 0 |
 | `SCHEMA_MISMATCH` | `FAIL` | `schema_equal` is false |
 | `REFRESH_EVIDENCE_NOT_FOUND` | `UNAVAILABLE` | no evidence for that refresh, or the latest refresh recorded none |
+| `REFRESH_EVIDENCE_EXPIRED` | `UNAVAILABLE` | with `AT REFRESH`, the refresh ran before `spark.openivm.profile.retention` and was not the view's latest, so the refresh profile dropped its evidence |
 | `REFRESH_EVIDENCE_UNSUPPORTED` | `UNAVAILABLE` | evidence of an unknown format, or more than one row for the refresh |
 | `REFRESH_EVIDENCE_INCOMPLETE` | `UNAVAILABLE` | the evidence lacks a field the replay needs |
 | `TARGET_REPLACED` | `UNAVAILABLE` | the view was dropped and created again, or its table replaced, after that refresh |
