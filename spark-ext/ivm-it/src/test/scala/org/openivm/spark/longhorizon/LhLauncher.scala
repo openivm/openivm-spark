@@ -61,7 +61,10 @@ object LhLauncher {
       val jar = jarFor(cycle)
       LhSession.appendLine(root.resolve("clock.csv"), s"$cycle,${System.currentTimeMillis()}")
       val common = Seq(s"root=$root", s"lane=${lane.name}", s"cycle=$cycle", s"seed=${a.seed}", s"jar=$jar") ++
-        a.get("pause").map(p => s"pause=$p").toSeq ++ a.get("served").map(s => s"served=$s").toSeq
+        a.get("pause").map(p => s"pause=$p").toSeq ++ a.get("served").map(s => s"served=$s").toSeq ++
+        // Spark settings for the dbt application, from cycle `conffrom` on: `conf.<key>=<value>`.
+        (if (cycle < a.get("conffrom").fold(0)(_.toInt)) Seq.empty
+         else a.values.toSeq.sorted.collect { case (key, value) if key.startsWith("conf.") => s"$key=$value" })
       val ingest = run(root, classpath(jar), xmx, "LhIngest", common, f"cycle-$cycle%04d-ingest", None, rng)
       if (ingest._1 != 0) {
         log(root, s"cycle=$cycle ingest exit=${ingest._1}; retrying once")

@@ -45,7 +45,8 @@ object LhDbt {
       "spark.openivm.stateSync.writerLease.ttl"  -> "8s",
       "spark.openivm.gc.orphanGracePeriod"       -> "5m",
       "spark.openivm.gc.orphanSweepInterval"     -> "1m"
-    ) ++ (if (lane.skip) Map("spark.openivm.deltaInputs.skipChangeCommits.databases" -> LhModel.Bronze) else Map.empty)
+    ) ++ (if (lane.skip) Map("spark.openivm.deltaInputs.skipChangeCommits.databases" -> LhModel.Bronze) else Map.empty) ++
+      a.values.collect { case (key, value) if key.startsWith("conf.") => key.stripPrefix("conf.") -> value }
     val results = a.root.resolve("results").resolve(f"cycle-${a.cycle}%04d.jsonl")
     val markers = a.root.resolve("markers")
     Files.createDirectories(markers)
