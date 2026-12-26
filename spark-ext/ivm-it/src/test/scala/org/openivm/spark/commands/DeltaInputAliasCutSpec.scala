@@ -13,8 +13,6 @@ import org.openivm.spark.common.{
 }
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
-import scala.util.Try
-
 class DeltaInputAliasCutSpec extends IvmParitySpecBase("delta-input-alias-cut") with CdfMode {
   override protected def extraSparkConf: Map[String, String] =
     Map(FeatureGate.StateSyncAsyncEnabledKey -> "false", SourceRebinding.logStore)
@@ -61,7 +59,7 @@ class DeltaInputAliasCutSpec extends IvmParitySpecBase("delta-input-alias-cut") 
     pending <- Seq(false, true)
   } {
     val arms = if (pending) "two active arms" else "one quiet arm"
-    it(s"refuses split clocked aliases with $arms (${order.mkString(", ")}), then retries at one version") {
+    it(s"reads clocked aliases with $arms (${order.mkString(", ")}) at one version while a commit lands") {
       val prefix = s"di_clock_${order.head}_${if (pending) 2 else 1}"
       val shared = new File(warehouseDir, s"${prefix}_shared").getAbsolutePath
       val staged = new File(warehouseDir, s"${prefix}_staged").getAbsolutePath
@@ -81,21 +79,28 @@ class DeltaInputAliasCutSpec extends IvmParitySpecBase("delta-input-alias-cut") 
       val saved   = cursors
       before.sourceTables shouldBe names
       if (pending) sql(s"INSERT INTO ${prefix}_a VALUES (1, DATE '2020-01-01')")
-      val late = DeltaCommitClassifier.latestVersion(spark, shared) + 1
+      val cut  = DeltaCommitClassifier.latestVersion(spark, shared)
+      val late = cut + 1
       SourceRebinding.copyTable(shared, staged)
       sql(s"INSERT INTO delta.`$staged` VALUES (2, DATE '2020-01-01')")
 
-      val attempt = Try(
-        CommandConcurrencyInjection.withBeforeRefreshApply(
-          SourceRebinding.onNextListing(shared)(SourceRebinding.publishCommit(staged, shared, late))
-        )(guarded(mv))
-      )
+      // The refresh looks at the shared log once after its locks, so both aliases read that look's version and the
+      // commit landing after it stays pending.
+      val receipt = CommandConcurrencyInjection.withBeforeRefreshApply(
+        SourceRebinding.onNextListing(shared)(SourceRebinding.publishCommit(staged, shared, late))
+      )(guarded(mv))
       SourceRebinding.disarm() shouldBe true
       DeltaCommitClassifier.latestVersion(spark, shared) shouldBe late
-      cursors shouldBe saved
-      meta shouldBe before
-      mvDataVersion(mv) shouldBe before.lastVersion
-      attempt.failed.get.getMessage should include("Conflicting clocked CDF snapshots")
+      receipt.getAs[String]("outcome") shouldBe (if (pending) "incremental_executed" else "no_pending_deltas")
+      if (pending) {
+        cursors shouldBe names.map(_ -> cut).toMap
+        meta.changeWatermarks shouldBe names.map(_ -> ChangeWatermark.DeltaVersion(cut)).toMap
+      } else {
+        cursors shouldBe saved
+        meta.changeWatermarks shouldBe before.changeWatermarks
+      }
+      val atCut = s"SELECT id FROM delta.`$shared` VERSION AS OF $cut WHERE d <= current_date()"
+      assertMvCorrect(mv, s"$atCut UNION ALL $atCut")
 
       guarded(mv).getAs[String]("outcome") shouldBe "incremental_executed"
       cursors shouldBe names.map(_ -> late).toMap

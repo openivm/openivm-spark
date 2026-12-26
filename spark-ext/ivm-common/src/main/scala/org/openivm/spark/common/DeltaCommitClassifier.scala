@@ -170,7 +170,7 @@ object DeltaCommitClassifier {
     classify(deltaLogFor(spark, tableNameOrPath), lastConsumedVersion)
 
   private[spark] def classify(deltaLog: DeltaLog, lastConsumedVersion: Long): BatchVerdict =
-    classify(deltaLog.update(), lastConsumedVersion)
+    classify(StatementSnapshots.latest(deltaLog), lastConsumedVersion)
 
   private[spark] def classify(snapshot: Snapshot, lastConsumedVersion: Long): BatchVerdict = {
     val latest = snapshot.version

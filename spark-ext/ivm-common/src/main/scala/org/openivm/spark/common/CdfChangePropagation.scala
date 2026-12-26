@@ -89,7 +89,7 @@ final class CdfChangePropagation extends ChangePropagation {
     val logs = DeltaTableVersion.catalogLogs(spark, sources.filterNot(resolved.contains))
     val pending = sources.distinct.flatMap { src =>
       val currentOpt = resolved.get(src).map(_.version).orElse {
-        DeltaTableVersion.currentSnapshotOption(spark, src, logs.get(src)).map { snapshot =>
+        DeltaTableVersion.currentSnapshotOption(spark, src, logs.get(src), statement = true).map { snapshot =>
           // Even a quiet input can supply the current side of another source's signed join term.
           onRead(src, snapshot)
           snapshot.version
@@ -185,7 +185,7 @@ final class CdfChangePropagation extends ChangePropagation {
             spark,
             sourceTable,
             Map("readChangeFeed" -> "true", "startingVersion" -> from.toString, "endingVersion" -> to.toString),
-            resolved.getOrElse(spark.table(sourceTable)),
+            resolved.getOrElse(StatementSnapshots.table(spark, sourceTable)),
             cdfEnd
           )
         )
