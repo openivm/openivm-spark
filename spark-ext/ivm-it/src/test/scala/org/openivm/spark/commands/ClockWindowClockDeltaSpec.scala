@@ -136,7 +136,7 @@ class ClockWindowClockDeltaSpec extends IvmParitySpecBase("clock-window-clock-de
     regional(refreshed("cwcd_dml_v", query, hours(9)))
   }
 
-  it("keeps UNION ALL branches and a lookup join exact, and recomputes the view when the lookup changes") {
+  it("keeps UNION ALL branches and a lookup join exact, and rewrites only the rows of the lookup keys that change") {
     (0 until 3).foreach { i =>
       sql(s"CREATE TABLE cwcd_u$i (id STRING, logged_at TIMESTAMP, region STRING, seq INT) USING DELTA")
       sql(s"""INSERT INTO cwcd_u$i VALUES
@@ -165,7 +165,12 @@ class ClockWindowClockDeltaSpec extends IvmParitySpecBase("clock-window-clock-de
     sql(s"INSERT INTO cwcd_u1 VALUES ('v1', ${ts(hours(1.5))}, 'westus', 1), ('x1', ${ts(hours(-30))}, 'eastus', 3)")
     regional(refreshed("cwcd_union", query, hours(7)))
     sql("INSERT INTO cwcd_feed VALUES ('cwcd_u1')")
-    whole(refreshed("cwcd_union", query, hours(8))) should include("off the row-local spine")
+    regional(refreshed("cwcd_union", query, hours(8)))
+    // A lookup the view matches by no column of its own recomputes the whole view when its rows change.
+    val unkeyed = query.replace("ON r.feed = d.feed", "ON CONCAT(r.feed, '') = d.feed")
+    created("cwcd_union_unkeyed", unkeyed)
+    sql("DELETE FROM cwcd_feed WHERE feed = 'cwcd_u0'")
+    whole(refreshed("cwcd_union_unkeyed", unkeyed, hours(2))) should include("lookup")
   }
 
   it("rewrites only the rows whose CASE on the clock decides otherwise") {
