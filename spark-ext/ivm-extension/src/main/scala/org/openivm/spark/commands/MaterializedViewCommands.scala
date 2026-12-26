@@ -7521,6 +7521,8 @@ case class RefreshMaterializedViewCommand(
         if (!recoveredPublication) rows
         else {
           recoveredPublication = false
+          // That refresh is a new one from the published state, not the adapter's retry of the one it published.
+          DeltaInputPlan.forget(approval)
           runRefresh(spark, approval)
         }
       }
