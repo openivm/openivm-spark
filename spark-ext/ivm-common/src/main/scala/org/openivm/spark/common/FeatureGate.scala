@@ -146,7 +146,7 @@ object FeatureGate {
   val StreamingStopTimeoutKey: String                   = "spark.openivm.streaming.stopTimeout"
   val StreamingFirstProgressTimeoutKey: String          = "spark.openivm.streaming.firstProgressTimeout"
   val StreamingCatalogRetryTimeoutKey: String           = "spark.openivm.streaming.catalogRetryTimeout"
-  val StreamingLifecycleAdmissionTimeoutDefault: String = "60s"
+  val StreamingLifecycleAdmissionTimeoutDefault: String = "5m"
   val StreamingStopTimeoutDefault: String               = "60s"
   val StreamingFirstProgressTimeoutDefault: String      = "5m"
   val StreamingCatalogRetryTimeoutDefault: String       = "5m"

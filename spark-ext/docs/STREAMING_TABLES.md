@@ -335,7 +335,7 @@ deadline begins with the first native cancellation and covers every writer in a
 cascade:
 
 ```sql
-SET spark.openivm.streaming.lifecycleAdmissionTimeout = '60s';
+SET spark.openivm.streaming.lifecycleAdmissionTimeout = '5m';
 SET spark.openivm.streaming.stopTimeout = '60s';
 SET spark.openivm.streaming.firstProgressTimeout = '5m';
 SET spark.openivm.streaming.catalogRetryTimeout = '5m';
@@ -347,7 +347,11 @@ target still cannot be resolved, SHOW reports its live run when available, or
 `metadata_unavailable` if the lookup timed out. A non-transient lookup failure
 still reports `metadata_error`.
 
-These are the defaults. All settings require positive finite durations;
+These are the defaults. Admission waits longer than a stop: the command it
+waits behind can hold its guards through its own admission, its stop and the
+reconciliation after it, so concurrent lifecycle commands, such as a dbt run's
+threads, wait for each other rather than fail. All settings require positive
+finite durations;
 invalid, infinite, or overflowing values fail before lifecycle mutation.
 Cancellation is limited to the native run-ID job group; unrelated jobs and
 Spark's own stop setting are not changed. Admission timeouts report the phase,
