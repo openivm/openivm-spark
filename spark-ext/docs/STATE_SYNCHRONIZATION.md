@@ -16,15 +16,20 @@ before a pass receive its outcome. Later requests require a follow-up pass;
 covered failures propagate and a later explicit request can retry. Fair pass
 admission prevents asynchronous work overtaking waiting synchronous requests.
 
-New generations pack the complete state tree into one immutable `snapshot.zip`
-under `.openivm-state-sync/snapshots/<generation>/`. A local capture barrier
-drains in-flight state mutations and checkpoints each RocksDB shard, including
-its OpenIVM transaction manifests, as one coherent generation. Compression
-and upload run after the barrier is released, so later mutations can proceed.
-Each generation uses one data-object upload regardless of file count, plus a
-small `writer` marker that records the writer lease's token.
-No synchronous request succeeds before upload/close, validation and atomic
-commit publication.
+A local capture barrier drains in-flight state mutations and checkpoints
+each RocksDB shard, including its OpenIVM transaction manifests, as one
+coherent generation. Packing and upload run after the barrier is released,
+so later mutations can proceed. A generation under
+`.openivm-state-sync/snapshots/<generation>/` contains a `writer` marker
+with the writer lease's token and one of two payloads.
+
+- V2 packs the complete state tree into one immutable `snapshot.zip`.
+- V3 publishes a complete `manifest.v3` over immutable files and directory
+  pages shared between generations. See [incremental snapshots](#incremental-snapshots-v3).
+
+No synchronous request succeeds before uploads close, validation succeeds
+and the writer publishes the commit. The format does not change when a
+command waits for publication.
 
 [Streaming table](STREAMING_TABLES.md) dependency reads restore state before
 checking for a local catalog. With `spark.openivm.stateSync.async.enabled=false`
@@ -38,7 +43,7 @@ DROP with the same warehouse and checkpoint archive. OpenIVM reconciles
 already removed children only when their archived generations match the
 restored edges. Asynchronous backups can still lag committed streaming batches.
 
-Packing samples full 64 KiB blocks as it reads them. When a sample saves less
+V2 packing samples full 64 KiB blocks as it reads them. When a sample saves less
 than 2%, the writer uses level-zero DEFLATE for that block. This keeps ZIP CRC
 and SHA256 verification intact without a second read. Archives can be slightly
 larger, so captures near the size limit retain default compression throughout.
@@ -61,7 +66,7 @@ the latest committed snapshot. Without the setting, the first command that names
 a view or streaming table in a lakehouse binds the application to that
 lakehouse's `Files/_openivm-state-sync`; see
 [Lakehouse defaults](LAKEHOUSE_DEFAULTS.md). A nonempty root must cover every committed
-RocksDB store, including source dependencies. OpenIVM verifies the V2 archive
+RocksDB store, including source dependencies. OpenIVM verifies the entire V2 or V3 snapshot
 once per application and state root, extracting only the manifests and
 `CURRENT` files for this check. It opens the required local column families
 read-only. For each versioned store, the transaction ID and version in
@@ -105,24 +110,108 @@ against a publication, preserve the local state for investigation. To restore
 the published cut, restart with a separate empty local root. No files are
 merged into or rolled back over the existing tree.
 
-V1 committed tree snapshots and legacy flat snapshots remain readable. Older
-readers cannot read V2: downgrades must not silently reuse V2 state. Old
-generations are pruned according to the configured retention.
+V1 committed tree snapshots and legacy flat snapshots remain readable.
+A reader that does not understand the latest commit version refuses the
+namespace. Upgrade every application that might access the root before it
+starts writing a newer format.
 
-### When a V2 archive reaches its limit
+### Incremental snapshots (V3)
 
-V2 limits each ZIP to 100,000 entries, 64 GiB of expanded file contents and
-64 GiB of encoded bytes. Packing and extraction enforce all three bounds and
-reject links and unsafe paths. The limits apply to **all stores in the root**
-together. A small view can therefore fail to publish when an unrelated view
-retains a large input history. Compressing the data further cannot fix an
-expanded-size failure.
+Set `spark.openivm.stateSync.incremental.enabled=true` at Spark startup to
+use V3 on the first ordinary backup. With the default `false`, a small root
+stays on V2 until the captured tree exceeds 100,000 files or 64 GiB expanded,
+or its ZIP exceeds 64 GiB encoded. Either overflow selects V3 for **the same
+capture**. Once a V3 generation is committed, restarts keep publishing V3.
+Turning off the flag cannot downgrade a namespace. A local store with V3
+retained blocks also requires V3 if moved to another destination.
 
-With synchronous publication a size failure can surface after the command
-has committed its Delta target. Preserve the driver's local state, the
-last published generation and the target history. Restarting from the old
-generation alone can hit the same limit on replay. Do not remove individual
-SSTs, transaction manifests or source cursors to make an archive fit.
+The `OPENIVM_STATE_SNAPSHOT_V3` completion record proves the length and
+SHA-256 of an 88-byte root manifest. It contains aggregate file and byte
+counts and the reference to a compressed directory page. Stable hash prefixes
+group files by store and then by path within a large store. A leaf holds up
+to 256 files and expands to at most 256 KiB. Files of up to 8 KiB are inline.
+Larger files use blocks of up to 8 MiB and, if needed, a tree of block
+references. Every reference carries the encoded length and SHA-256. A new
+inventory omits deleted files. It can restore independently of all earlier
+inventories.
+
+Publication hashes the captured contents and verifies new objects before
+installing them under `.openivm-state-sync/objects-v3/`. A bounded cache
+can skip read-back when a strong storage ETag matches the previous confirmed
+publication for that destination. An absent, weak, changed or evicted version
+requires verification of the bytes. A filename or timestamp cannot establish
+identity. A cold restore checks available local space, verifies all objects
+and totals, and installs the staged tree only after verification. A warm
+check currently also reads all objects. Provision the driver for the full
+live state, capture files, recovery work and normal RocksDB compaction.
+
+After the first V3 commit, new retained-input segments use the
+`retained_blocks` column family. Markers and segment seals remain in the
+default family. Existing segments stay readable without rewriting them.
+RocksDB controls automatic compaction. Publication does not force compaction.
+A compaction can replace multiple immutable files and cause a burst of writes.
+
+**Retention.** Generation pruning removes old commits and their snapshot
+directories. It leaves shared V3 objects in place, including objects from
+failed attempts. Storage can grow beyond the configured generation count.
+Do not apply a time-based deletion policy to this directory. A block can
+still be referenced by a current root or a writer or reader in progress.
+
+**Observability.** The publication span reports `snapshot_version`,
+`captured_files`, `captured_bytes`, `v2_max_files` and `v2_max_bytes`.
+For V3, `archive_bytes` and the receipt SHA-256 describe the root manifest.
+`uploaded_bytes` includes new objects and the root. `uploaded_objects`,
+`reused_objects`, `reused_bytes`, `object_read_back_bytes` and
+`object_io_nanos` describe object traffic during packing. The separate upload
+phase transfers the root. Lease traffic and the commit marker are excluded.
+
+### Recovering a root that outgrew V2
+
+A V2-only application can reject a publication **after** committing its Delta
+target. The ordinary writer now warns at 80% of either V2 inventory limit,
+including the three largest captured store groups. The exact inventory is
+known after capture. A command does not need to predict its next ZIP size
+to avoid the V2 limits. Storage, lease and other publication failures are
+still possible after a target write.
+
+1. Pause competing writers. Preserve the intact local state, the last remote
+   generation and the Delta history. Do not remove individual SSTs, transaction
+   manifests, source cursors or commit records.
+2. Upgrade the applications and start the writer with the same state root
+   and remote URI. Set `spark.openivm.stateSync.incremental.enabled=true` and
+   `spark.openivm.stateSync.async.enabled=false` for the first recovery pass.
+3. Allow normal startup verification and the failed command's recovery
+   protocol to reconcile the target. Retry the original operation as described
+   in [materialized views](MATERIALIZED_VIEWS.md). Check for a successful V3
+   publication before restarting downstream work.
+4. If the driver was lost or local evidence fails verification, preserve it for
+   investigation. Use a separate empty local root to restore the last published
+   generation and recover using the retained input and target history. An
+   unpublished local change may need replay. Resolve any missing history
+   before continuing.
+
+### Local growth probe
+
+From `spark-ext`, run the following command to exercise the two encoders
+on the same real RocksDB checkpoints.
+
+```sh
+sbt 'ivmCommon/Test/runMain org.openivm.spark.common.rocksdb.StateSyncGrowthProbe 4096'
+```
+
+The optional argument is the largest history in KiB per owner, a power of
+two from 64 through 65536. The probe doubles history each round, appends one
+latest receipt, corrects 28 reporting dates, captures with no application
+write, and forces a compaction on the two active stores. A third store grows
+only at backfill. These are storage patterns derived from IVM-DS
+[`int_engagement_receipt_latest`](https://github.com/openivm/ivm-bench/blob/87b843b0ef14858c59ead07a9b97d95c56bac803/src/workloads/extended-tpcds/models/int_engagement_receipt_latest.sql)
+and [`int_hist_active_candidates_28d`](https://github.com/openivm/ivm-bench/blob/87b843b0ef14858c59ead07a9b97d95c56bac803/src/workloads/extended-tpcds/models/int_hist_active_candidates_28d.sql).
+The probe uses seeded synthetic bytes. It runs neither SQL nor a cloud
+benchmark. Each row reports the V2 ZIP, V3 newly written bytes including
+the root, object reads during publication, forced compaction time and cold
+restore time. Every cut checks the restored file inventory byte for byte.
+A final fault injection must reject a missing payload. The probe uses a
+temporary local directory and cleans it up on exit.
 
 ### Asynchronous publication
 
@@ -159,6 +248,8 @@ namespace and an initially empty local state root. Do not configure
 `spark.openivm.stateSync.uri`; explicitly set
 `spark.openivm.stateSync.async.enabled=false` and `spark.openivm.gc.enabled=false`.
 The route refuses legacy fallback or the legacy collector's unguarded deletes.
+This separate transport requires a sealed V2 ZIP, retains its size limits
+and refuses the incremental startup option and V3-only retained state.
 
 First OpenIVM access restores only the latest verified published archive.
 A failed restore is retried by the next OpenIVM access in the application.
@@ -173,8 +264,8 @@ The qualification-only `publish`, `restore`, and `retire` methods remain separat
 ### Synchronous checkpoint canary
 
 The opt-in synchronous checkpoint canary is disabled by default:
-`spark.openivm.stateSync.checkpoint.enabled=true`. It reuses only a committed V2
-archive whose captured mutation generation covers the new request. Eligibility
+`spark.openivm.stateSync.checkpoint.enabled=true`. It reuses only a committed
+snapshot whose captured mutation generation covers the new request. Eligibility
 requires an explicit local `spark.openivm.statePath` disjoint from the Spark
 warehouse, single-process RocksDB, no telemetry file sinks, and a destination URI
 not observed with a second local state root in this driver. Any unresolved/shared
@@ -182,12 +273,12 @@ configuration takes a fresh synchronous capture on every request; it never reuse
 an in-flight pass or cached archive. Telemetry alone does not disable eligible
 reuse, but overlapping or unresolvable telemetry sinks invalidate its coverage
 proof for the live state root. Opt-in receipts bind acknowledgements to the
-committed generation, captured/requested mutation generations, archive SHA256 and
-byte count. Async backups retain their existing behavior and invalidate synchronous
+committed generation, captured/requested mutation generations, payload SHA-256 and
+byte count (ZIP for V2, root manifest for V3). Async backups retain their existing behavior and invalidate synchronous
 reuse proof. The URI must still have a single writer across JVMs: the in-process
 root check cannot see another process, but the
 [writer lease](#one-writer-application-per-state-sync-root) refuses it.
-This opt-in changes neither the V2 archive nor restore format.
+Snapshot format selection is independent of request coalescing.
 
 ### Parallel shard capture
 
