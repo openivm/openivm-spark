@@ -21,6 +21,7 @@ import org.openivm.spark.common.{
   ChangeWatermark,
   DeltaSourcePolicy,
   DeltaTableVersion,
+  FeatureGate,
   LogInputs,
   MvCatalog,
   MvMetadata,
@@ -38,8 +39,8 @@ import org.openivm.spark.common.{
   * the same detail under both. With the query log alone they are the only profile rows.
   */
 object RefreshEvidence extends Logging {
-  val StepName = "refresh_evidence"
-  val Format   = 1
+  val StepName: String = RefreshProfileCatalog.EvidenceStep
+  val Format           = 1
 
   /** The profile steps whose details the evidence carries, which a profile keeps even when it records no others. */
   private[commands] val CarriedSteps: Set[String] = Set(MaintainedReads.Step)
@@ -192,18 +193,23 @@ object RefreshEvidence extends Logging {
     }
   }
 
-  /** The recorded evidence of `refreshId` for `view`, as JSON. */
+  /** The recorded evidence of `refreshId` for `view`, as JSON: the view's latest, read by itself, or one that the
+    * refresh profile keeps for it.
+    */
   def evidence(spark: SparkSession, view: String, refreshId: String): String = {
-    val meta = lookup(spark, view)
-    val rows = RefreshProfileCatalog
-      .scanAll(spark)
-      .filter(row => row.refreshId == refreshId && row.stepName == StepName)
-      .map(_.detail)
-      .filter(detail => text(json.readTree(detail), "view").contains(MvCommandHelper.metaName(meta.name)))
+    val named  = MvCommandHelper.metaName(lookup(spark, view).name)
+    val latest = RefreshProfileCatalog.latestEvidence(spark, named).filter(_.refreshId == refreshId).toSeq
+    val rows =
+      (if (latest.nonEmpty) latest else RefreshProfileCatalog.evidence(spark, named).filter(_.refreshId == refreshId))
+        .map(_.detail)
     rows match {
       case Seq(row) => row
-      case Seq()    => throw new IllegalStateException(s"No refresh evidence for $view refresh $refreshId")
-      case _        => throw new IllegalStateException(s"Duplicate refresh evidence for $view refresh $refreshId")
+      case Seq() =>
+        throw new IllegalStateException(
+          s"No refresh evidence for $view refresh $refreshId; ${FeatureGate.ProfileRetentionKey} keeps older " +
+            "evidence only for a view's latest refresh"
+        )
+      case _ => throw new IllegalStateException(s"Duplicate refresh evidence for $view refresh $refreshId")
     }
   }
 

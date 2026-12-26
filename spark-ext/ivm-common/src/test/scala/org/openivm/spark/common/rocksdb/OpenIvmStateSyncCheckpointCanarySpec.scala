@@ -151,7 +151,7 @@ class OpenIvmStateSyncCheckpointCanarySpec extends AnyFunSpec with BeforeAndAfte
         RefreshProfileRow(
           refreshId = refreshId,
           viewName = "canary.profile_only",
-          profileTimestamp = Timestamp.valueOf("2025-01-01 00:00:00"),
+          profileTimestamp = new Timestamp(System.currentTimeMillis()),
           stepOrder = 0,
           stepName = "profile_only_fixture",
           durationMs = 7L,

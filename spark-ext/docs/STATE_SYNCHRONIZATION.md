@@ -137,7 +137,11 @@ manifests and, once more than `spark.openivm.rocksdb.compactionThresholdSstCount
 small table files pile up, compacts them. Each write would otherwise leave
 another manifest and more table files in the state root, and in every
 generation, for good. The query log also drops statements older than
-`spark.openivm.queryLog.retention` (default `7d`).
+`spark.openivm.queryLog.retention` (default `7d`). The refresh profile drops
+rows older than `spark.openivm.profile.retention` (default `7d`) the same way,
+except the `refresh_evidence` row of each view's latest command, which it keeps
+until the view is dropped so that `VERIFY MATERIALIZED VIEW` can check its
+current version.
 
 ### Asynchronous publication
 
@@ -211,7 +215,12 @@ Writes to the refresh-profile and query-log stores, which only report on past
 commands, are counted separately: a later publication captures them, but no
 request waits for one. A request acknowledged while such rows are unpublished
 does not wait for them, so a lost driver can lose the profile and query-log rows
-of the commands since the last publication.
+of the commands since the last publication. That includes the
+`refresh_evidence` of a command that changed no other state, such as a REFRESH
+that reports `no_pending_deltas`, which `VERIFY MATERIALIZED VIEW ... AT REFRESH`
+reads. The evidence of a command that changed state is published with that
+change. An application that ends without another publication leaves the same
+rows unpublished.
 
 The same count spares a REFRESH the garbage-collection plan that reads every
 view's metadata: while no durable change has finished since a plan that left
