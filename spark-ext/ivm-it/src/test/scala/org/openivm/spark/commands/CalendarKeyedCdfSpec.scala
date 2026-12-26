@@ -423,13 +423,16 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     check("DELETE FROM blue_events WHERE d = 2")
     check("DELETE FROM red_events")
     check("DELETE FROM blue_events")
+    // The grid repair refuses this grouping; only the exact clock-window recompute takes it.
     val unsafe = q.replace("((k,d),(k))", "((k,d),(d))")
-    ClockedCdf.prepare(
-      spark,
-      unsafe,
-      sql(unsafe).queryExecution.analyzed,
-      MvCatalog.lookup(spark, id).get.sourceTables
-    ) shouldBe None
+    ClockedCdf
+      .prepare(
+        spark,
+        unsafe,
+        sql(unsafe).queryExecution.analyzed,
+        MvCatalog.lookup(spark, id).get.sourceTables
+      )
+      .map(_.plan.reason) shouldBe Some(ClockWindow.Reason)
   }
 
   it("keeps duplicate and missing lookup rows when repairing conditional ages") {

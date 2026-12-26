@@ -240,10 +240,10 @@ object WorkloadFactsRegistry {
             .pathOf(table)
             .fold(DeltaLog.forTable(spark, parseTableIdentifier(spark, table)))(DeltaLog.forTable(spark, _))
       }
-      log.update().metadata.configuration
+      StatementSnapshots.latest(log).metadata.configuration
     } catch {
       case _: Throwable =>
-        try DeltaLog.forTable(spark, new Path(table)).update().metadata.configuration
+        try StatementSnapshots.latest(DeltaLog.forTable(spark, new Path(table))).metadata.configuration
         catch { case _: Throwable => Map.empty[String, String] }
     }
 

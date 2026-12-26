@@ -67,7 +67,7 @@ private[spark] object CollectedChangeFeed {
   // Use Delta's clock and the committed timestamp (not the writer's wall clock).
   // This threshold selects a stronger read proof, not a reason to reject history.
   def pastRetention(snapshot: Snapshot, version: Long): Boolean = {
-    val point    = if (version == snapshot.version) snapshot else snapshot.deltaLog.getSnapshotAt(version)
+    val point    = if (version == snapshot.version) snapshot else StatementSnapshots.at(snapshot.deltaLog, version)
     val duration = DeltaConfigs.TOMBSTONE_RETENTION.fromMetaData(snapshot.metadata)
     point.timestamp < snapshot.deltaLog.clock.getTimeMillis() - DeltaConfigs.getMilliSeconds(duration)
   }
@@ -93,7 +93,7 @@ private[spark] object CollectedChangeFeed {
     // Delta's reader rebuilds the start version to check its change feed. Log cleanup can remove the commits that
     // rebuild it while the range remains; a later snapshot with its metadata then stands in (#313).
     def startState(start: Long): Option[Snapshot] =
-      try Some(snapshot.deltaLog.getSnapshotAt(start))
+      try Some(StatementSnapshots.at(snapshot.deltaLog, start))
       catch {
         case NonFatal(missing) if CdfChangeAvailability.isChangeDataUnavailable(missing) =>
           DeltaCommitClassifier.stateAt(snapshot.deltaLog, start, snapshot)
@@ -167,7 +167,7 @@ private[spark] object CollectedChangeFeed {
       }
     }
     def at(version: Long): Snapshot = {
-      val part = if (version == snapshot.version) snapshot else log.getSnapshotAt(version)
+      val part = if (version == snapshot.version) snapshot else StatementSnapshots.at(log, version)
       if (part.version != version || part.protocol != snapshot.protocol)
         refuse(s"unverified snapshot or protocol at version $version")
       verify(part.metadata, version)

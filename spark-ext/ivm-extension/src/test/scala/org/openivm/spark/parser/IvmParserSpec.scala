@@ -25,7 +25,7 @@ import org.openivm.spark.commands.ShowOpenIvmInsightsCommand
 import org.openivm.spark.commands.ShowRefreshProfileCommand
 import org.openivm.spark.commands.ShowRefreshEligibilityCommand
 import org.openivm.spark.commands.VerifyMaterializedViewCommand
-import org.openivm.spark.common.{FeatureGate, RefreshPolicy}
+import org.openivm.spark.common.{FeatureGate, RefreshPolicy, RewriteLineage}
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
@@ -297,10 +297,11 @@ class IvmParserSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
         cmd.originalQueryText shouldBe body
         cmd.partitionColumns shouldBe Seq("strict")
         cmd.clusterColumns shouldBe Seq("full")
-        val alter = parser.parsePlan(s"ALTER MATERIALIZED VIEW $target SET REFRESH POLICY $sql")
-        alter shouldBe AlterMaterializedViewSetRefreshPolicyCommand(
+        val alter = s"ALTER MATERIALIZED VIEW $target SET REFRESH POLICY $sql"
+        parser.parsePlan(alter) shouldBe AlterMaterializedViewSetRefreshPolicyCommand(
           TableIdentifier("incremental", Some("set"), Some("full")),
-          policy
+          policy,
+          RewriteLineage.sha256Utf8(alter)
         )
       }
       val default = parser.parsePlan(s"$create AS $body").asInstanceOf[CreateMaterializedViewCommand]
@@ -320,8 +321,12 @@ class IvmParserSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
         policy("CREATE MATERIALIZED VIEW v REFRESH POLICY AUTO AS SELECT 1") shouldBe RefreshPolicy.Auto
         explained("EXPLAIN CREATE MATERIALIZED VIEW v AS SELECT 1") shouldBe RefreshPolicy.IncrementalStrict
         explained("EXPLAIN CREATE MATERIALIZED VIEW v REFRESH POLICY AUTO AS SELECT 1") shouldBe RefreshPolicy.Auto
-        parser.parsePlan("ALTER MATERIALIZED VIEW v SET REFRESH POLICY FULL") shouldBe
-          AlterMaterializedViewSetRefreshPolicyCommand(TableIdentifier("v"), RefreshPolicy.Full)
+        val alter = "ALTER MATERIALIZED VIEW v SET REFRESH POLICY FULL"
+        parser.parsePlan(alter) shouldBe AlterMaterializedViewSetRefreshPolicyCommand(
+          TableIdentifier("v"),
+          RefreshPolicy.Full,
+          RewriteLineage.sha256Utf8(alter)
+        )
         spark.conf.set(key, "SOMETIMES")
         intercept[IllegalArgumentException](policy("CREATE MATERIALIZED VIEW v AS SELECT 1")).getMessage should
           include(key)

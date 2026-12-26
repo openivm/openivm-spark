@@ -1402,7 +1402,8 @@ object OpenIvmCompiler {
     * initial-load CTAS must actually read:
     *
     *   - a snapshot-PINNED source becomes a VERIFIED physical Delta read
-    *     ``delta.`<escaped path>` <clause>``, where the path is the resolved
+    *     ``delta.`<escaped path>` <clause>``, aliased by its short name when the
+    *     CTAS gives it no alias (#421), where the path is the resolved
     *     binding's `DeltaLog.dataPath` supplied via
     *     [[CompileRequest.sourceSnapshotPinnedPaths]] and the clause is the
     *     exact `VERSION AS OF` / `TIMESTAMP AS OF` the user wrote — so the CTAS
@@ -1439,14 +1440,14 @@ object OpenIvmCompiler {
     // identifier or rewrites its prefix first, so the longer name's own read is
     // never re-attached and its CTAS silently loads live rows. See
     // `MemoryMainRefs`, which the refresh rewriter shares.
-    MemoryMainRefs.rewrite(extractedSql) { short =>
+    MemoryMainRefs.rewriteAt(extractedSql) { (short, end) =>
       val key = short.toLowerCase(Locale.ROOT)
       pinBySource.get(key) match {
         case Some(clause) =>
           pathByShort.get(key) match {
             case Some(path) =>
               val escaped = path.replace("`", "``")
-              s"delta.`$escaped` $clause"
+              MemoryMainRefs.keepSourceName(extractedSql, end, short, s"delta.`$escaped` $clause")
             case None =>
               throw new PinnedSourcePathMissingException(
                 s"initial-load emission for view '${req.viewName}' has no verified Delta path for " +
@@ -1461,7 +1462,8 @@ object OpenIvmCompiler {
 
   /** Native fallback CTAS bodies can retain bare source names instead of
     * memory.main references. Bind only parsed relation nodes, never aliases,
-    * expressions, literals or CTE references.
+    * expressions, literals or CTE references. A pinned source read at its
+    * verified path keeps its name as its alias when it has none (#421).
     */
   private[spark] def reattachBareInitialLoadSources(sql: String, req: CompileRequest): String = {
     val qualified = req.sourceQualifiedNames.map { case (short, full) => short.toLowerCase(Locale.ROOT) -> full }
@@ -1514,7 +1516,11 @@ object OpenIvmCompiler {
           ) {
             throw new IllegalStateException(s"initial-load source '$name' has an unexpected source span: $original")
           }
-          edits += ((start, stop, bound))
+          edits += ((
+            start,
+            stop,
+            if (pins.contains(key)) MemoryMainRefs.keepSourceName(sql, stop, name, bound) else bound
+          ))
         }
       case other =>
         other.children.foreach(visit(_, visibleCtes))

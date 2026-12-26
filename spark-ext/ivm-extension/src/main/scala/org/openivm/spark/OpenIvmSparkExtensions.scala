@@ -55,6 +55,8 @@ class OpenIvmSparkExtensions extends (SparkSessionExtensions => Unit) {
     ext.injectOptimizerRule(session => new optimizer.ReuseStreamProjection(session))
     ext.injectOptimizerRule(session => new optimizer.BroadcastBoundedSides(session))
     ext.injectPlannerStrategy(session => new optimizer.BroadcastBoundedJoins(session))
+    // Delta's planner lists a table's files for every scan of it; settle each table version once instead.
+    ext.injectPreCBORule(session => new optimizer.DeletionVectorScans(session))
     ext.injectColumnar(session => new streaming.StreamWinnerOutput(session))
     ext.injectColumnar(session => new executor.SourcelessScanConf(session))
     ext.injectPlannerStrategy { session =>

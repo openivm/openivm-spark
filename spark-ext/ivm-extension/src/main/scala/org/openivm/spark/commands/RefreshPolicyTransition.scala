@@ -594,7 +594,7 @@ private[commands] object RefreshPolicyTransition {
       else None
     val clocked =
       if (meta.refreshType == RefreshTypeCode.FullRefresh && needsIncremental)
-        ClockedCdf.admit(spark, policy, meta.querySql, plan, meta.sourceTables)
+        ClockedCdf.admit(spark, policy, meta.querySql, plan, meta.sourceTables, meta.properties)
       else None
     if (policy == RefreshPolicy.IncrementalStrict) {
       // A registered view keeps the clock binding CREATE gave it, so only an unbound clock counts.
@@ -619,6 +619,17 @@ private[commands] object RefreshPolicyTransition {
             ChangePropagationFactory.forSession(spark),
             ordinaryCut = !bound,
             prefix = WindowPartitionKeys.recordedPrefix(meta.properties)
+          ) ++ Incrementalization.untracedLookup(
+            refreshed,
+            policy,
+            meta.refreshType,
+            ChangePropagationFactory.forSession(spark)
+          ) ++ Incrementalization.deduplicatedLookup(
+            spark,
+            refreshed,
+            policy,
+            meta.refreshType,
+            ChangePropagationFactory.forSession(spark)
           )
         }.distinct
       if (findings.nonEmpty) reject(meta, policy, findings.head.code + Incrementalization.lines(findings))
@@ -630,6 +641,8 @@ private[commands] object RefreshPolicyTransition {
         MvMetadata.LastCostModelHintKey,
         CdfCreateSnapshots.Property,
         ClockedCdf.Property,
+        ClockedCdf.UnionPushdownProperty,
+        ClockWindow.Property,
         "_ivm_grouped_window_input_v1",
         "_ivm_group_keys",
         "_ivm_count_col",
@@ -654,8 +667,8 @@ private[commands] object RefreshPolicyTransition {
       meta.copy(
         refreshType = c.refreshType,
         refreshTypeName = c.refreshTypeName,
-        properties = meta.properties ++ requested ++ program.state ++
-          MvMetadata.cascadeViewDeltaProperties(c.emitsCascadeViewDelta) ++
+        properties = meta.properties -- Seq(ClockedCdf.UnionPushdownProperty, ClockWindow.Property) ++ requested ++
+          program.state ++ MvMetadata.cascadeViewDeltaProperties(c.emitsCascadeViewDelta) ++
           MvMetadata.refreshClassificationProperties(c.compileRefreshTypeName, c.reason)
       )
     } else if (sourceFreeClassification.nonEmpty) {
@@ -762,7 +775,8 @@ private[commands] object RefreshPolicyTransition {
         computeAggregateHavingDataColumns(spark, compiled, meta.querySql, sparkInitialLoadSql),
         overrideClass,
         publicationHaving.swap.toOption,
-        bridge.roundedHaving
+        bridge.roundedHaving,
+        unmaintained(plan)
       )
       if (needsIncremental && classification.refreshType == RefreshTypeCode.FullRefresh)
         reject(meta, policy, classificationReason(classification, publicationHaving.swap.toOption))

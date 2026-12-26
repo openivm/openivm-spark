@@ -2,6 +2,7 @@ package org.openivm.spark.common
 
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{AnalysisException, SparkSession}
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTableType}
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, View}
@@ -163,6 +164,30 @@ object DeltaTableVersion {
       val log = DeltaLog.forTable(spark, CatalystSqlParser.parseTableIdentifier(tableRef))
       if (log.tableExists) Some(log) else None
     } catch { case NonFatal(_) => None }
+
+  /** The session catalog's table `name` resolves to, when it is a table and not a view, read without loading its log
+    * as an analysis of `name` would. `None` for a temporary view, a view, a path, a table of another catalog, or a name
+    * the session catalog cannot find.
+    */
+  private[spark] def catalogTable(spark: SparkSession, name: String): Option[CatalogTable] =
+    try {
+      val parts   = spark.sessionState.sqlParser.parseMultipartIdentifier(name)
+      val catalog = spark.sessionState.catalog
+      val current = spark.catalog.currentCatalog() == SessionCatalogName
+      val table = parts match {
+        case Seq(owner, database, table) if owner.equalsIgnoreCase(SessionCatalogName) =>
+          Some(TableIdentifier(table, Some(database)))
+        case Seq(database, table) if current => Some(TableIdentifier(table, Some(database)))
+        case Seq(table) if current           => Some(TableIdentifier(table))
+        case _                               => None
+      }
+      table
+        .filterNot(_ => catalog.isTempView(parts))
+        .map(catalog.getTableMetadata)
+        .filter(_.tableType != CatalogTableType.VIEW)
+    } catch { case NonFatal(_) => None }
+
+  private val SessionCatalogName = "spark_catalog"
 
   /** The `DeltaLog` `tableRef` names, resolved through Spark's own analyzer.
     *
