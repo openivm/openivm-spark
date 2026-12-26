@@ -106,37 +106,62 @@ class StoppedRefreshFreshnessSpec extends IvmParitySpecBase("stopped-refresh-fre
   }
 
   it("applies the rows and skipped DELETEs that came after a clock-window recompute's stopped refresh") {
-    // Two skip-listed feeds under a UNION ALL and a lookup: the view reads them from their snapshots and keeps the
-    // net of their skipped commits. Each feed's ledger holds its accepted rows.
-    val feeds   = Seq(table("srfr_d_f0", skipping = true), table("srfr_d_f1", skipping = true))
-    val ledgers = Seq(table("srfr_d_l0", skipping = false), table("srfr_d_l1", skipping = false))
-    sql("CREATE TABLE default.srfr_d_dim (k INT) USING DELTA")
-    sql("INSERT INTO default.srfr_d_dim VALUES (1), (3)")
-    def body(tables: Seq[String], date: String): String = {
-      val branches = tables.zipWithIndex.map { case (t, i) => s"SELECT $i AS feed, k, v, d FROM $t" }
-      s"""WITH source_rows AS (${branches.mkString(" UNION ALL ")}),
-         |recent AS (SELECT * FROM source_rows WHERE d >= date_sub($date, 7) AND d <= $date)
-         |SELECT r.feed, r.k, r.v, r.d, CASE WHEN m.k IS NULL THEN 'other' ELSE 'known' END AS kind
-         |FROM recent AS r LEFT JOIN default.srfr_d_dim AS m ON r.k = m.k""".stripMargin
+    // Two skip-listed feeds under a UNION ALL and a lookup, as a staging view over feeds: the view reads them from
+    // their snapshots and keeps the net of their skipped commits. Each feed's ledger holds its accepted rows.
+    def feed(name: String, skipping: Boolean): String = {
+      val database = if (skipping) Land else "default"
+      spark.sql(s"CREATE DATABASE IF NOT EXISTS $database").collect()
+      val qualified = s"$database.$name"
+      sql(
+        s"CREATE TABLE $qualified (id STRING, logged_at STRING, region STRING, event_month STRING) USING DELTA " +
+          "PARTITIONED BY (event_month)"
+      )
+      qualified
     }
-    def append(i: Int, values: String): Unit =
-      Seq(feeds(i), ledgers(i)).foreach(t => sql(s"INSERT INTO $t VALUES $values"))
-    append(0, "(1, 10, DATE'2027-01-05'), (2, 20, DATE'2027-01-08')")
-    append(1, "(3, 30, DATE'2027-01-09')")
-    on(0)(run("srfr_d_mv", body(feeds, "current_date()")))
+    val feeds   = Seq(feed("srfr_d_f0", skipping = true), feed("srfr_d_f1", skipping = true))
+    val ledgers = Seq(feed("srfr_d_l0", skipping = false), feed("srfr_d_l1", skipping = false))
+    sql("CREATE TABLE default.srfr_d_dim (feed_name STRING) USING DELTA")
+    sql("INSERT INTO default.srfr_d_dim VALUES ('f0')")
+    def body(tables: Seq[String], clock: String): String = {
+      val months = s"s.event_month BETWEEN date_format(CAST(date_sub(to_date($clock), 9) AS TIMESTAMP), 'yyyyMM') " +
+        s"AND date_format($clock, 'yyyyMM')"
+      val branches = tables.zipWithIndex.map { case (t, i) =>
+        s"""SELECT 'f$i' AS feed_name, CAST(s.id AS STRING) AS message_id,
+           |  TRY_CAST(s.logged_at AS TIMESTAMP) AS event_time, CAST(s.region AS STRING) AS source_region
+           |FROM $t AS s
+           |WHERE $months AND s.region IN ('eastus', 'westus')""".stripMargin
+      }
+      s"""WITH source_rows AS (
+         |${branches.mkString("\nUNION ALL\n")}
+         |), staged AS (
+         |  SELECT r.feed_name, r.message_id, r.event_time, r.source_region
+         |  FROM source_rows AS r
+         |  WHERE r.event_time >= DATE_TRUNC('HOUR', $clock) - INTERVAL 197 HOURS AND r.event_time <= $clock
+         |)
+         |SELECT r.feed_name, r.message_id, r.event_time, r.source_region,
+         |  CASE WHEN d.feed_name IS NULL THEN 'unmatched_feed' ELSE 'staged' END AS outcome
+         |FROM staged AS r
+         |LEFT JOIN default.srfr_d_dim AS d ON r.feed_name = d.feed_name""".stripMargin
+    }
+    def row(id: String, logged: String): String = s"('$id', '$logged', 'eastus', '${logged.take(7).replace("-", "")}')"
+    def append(i: Int, rows: String*): Unit =
+      Seq(feeds(i), ledgers(i)).foreach(t => sql(s"INSERT INTO $t VALUES ${rows.mkString(", ")}"))
+    append(0, row("a1", "2027-01-05 10:00:00"), row("a2", "2027-01-08 10:00:00"))
+    append(1, row("b1", "2027-01-09 10:00:00"))
+    on(0)(run("srfr_d_mv", body(feeds, "current_timestamp()")))
     withClue("the view recomputes its clock window: ") {
       MvCatalog.lookup(spark, TableIdentifier("srfr_d_mv")).get.refreshTypeName shouldBe
         RefreshTypeCode.ClockWindowRecomputeName
     }
     // The stopped refresh writes a compensation for a skipped DELETE.
-    sql(s"DELETE FROM ${feeds(0)} WHERE k = 2")
-    append(1, "(4, 40, DATE'2027-01-09')")
+    sql(s"DELETE FROM ${feeds(0)} WHERE id = 'a2'")
+    append(1, row("b2", "2027-01-09 20:00:00"))
     on(0)(losePublication("srfr_d_mv"))
-    sql(s"DELETE FROM ${feeds(1)} WHERE k = 3")
-    append(0, "(5, 50, DATE'2027-01-10')")
+    sql(s"DELETE FROM ${feeds(1)} WHERE id = 'b1'")
+    append(0, row("a3", "2027-01-10 12:00:00"))
     coldStart()
-    on(1)(run("srfr_d_mv", body(feeds, "current_date()")))
-    assertMvCorrect("srfr_d_mv", body(ledgers, "DATE'2027-01-11'"))
+    on(1)(run("srfr_d_mv", body(feeds, "current_timestamp()")))
+    assertMvCorrect("srfr_d_mv", body(ledgers, "TIMESTAMP'2027-01-11 02:00:00'"))
   }
 
   it("applies the rows that arrived after a STRICT refresh stopped and maintenance ran on the view's table") {

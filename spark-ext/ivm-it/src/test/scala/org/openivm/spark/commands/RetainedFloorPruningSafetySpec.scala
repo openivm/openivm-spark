@@ -21,6 +21,8 @@ import scala.util.Try
   * a skipped commit wrote. A clock too far behind may be refused, but a refusal must leave the view where it was.
   */
 class RetainedFloorPruningSafetySpec extends IvmParitySpecBase("retained-floor-pruning") with CdfMode {
+  import RetainedFloorPruningSafetySpec.{Clock, Tracked}
+
   override protected def sparkMaster: String = "local[4]"
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.DeltaAutoCompactKey                      -> "false",
@@ -44,9 +46,7 @@ class RetainedFloorPruningSafetySpec extends IvmParitySpecBase("retained-floor-p
   private def messages(failure: Throwable): String =
     Iterator.iterate(failure)(_.getCause).takeWhile(_ != null).map(_.getMessage).mkString("\n")
 
-  /** How a body reads the clock: the live functions in a view, or literals at one instant in its oracle. */
-  private final case class Clock(ts: String, date: String)
-  private val Live                         = Clock("current_timestamp()", "current_date()")
+  private val Live                       = Clock("current_timestamp()", "current_date()")
   private def frozen(at: Instant): Clock = Clock(s"TIMESTAMP '${text.format(at)}'", s"DATE '${iso.format(at)}'")
 
   /** Input 0's rows of teams a and b dated at most `lo` days back and, with `hi`, more than `hi` days back. */
@@ -63,9 +63,10 @@ class RetainedFloorPruningSafetySpec extends IvmParitySpecBase("retained-floor-p
       }
       .mkString(" UNION ALL ")
 
-  /** A staging view over feeds: each input under a day floor of 12 days, then under an hour window `lo` hours long,
-    * never ahead of the clock and, with `hi`, at least `hi` hours behind it, then a lookup. `twice` reads input 0 under
-    * day floors of 2 and 9 days instead, below a 240 hour window.
+  /** A staging view over feeds, as a clock-window recompute: each input's text timestamp under day partitions of the
+    * last 12 days through today, then an hour window `lo` hours long, never ahead of the clock and, with `hi`, at
+    * least `hi` hours behind it, then a lookup. `twice` reads input 0 under day partitions of 2 and of 9 days instead,
+    * below a 240 hour window.
     */
   private def recomputing(dim: String, lo: Int, hi: Option[Int] = None, twice: Boolean = false)(
       tables: Seq[String],
@@ -73,9 +74,10 @@ class RetainedFloorPruningSafetySpec extends IvmParitySpecBase("retained-floor-p
   ): String = {
     val reads = if (twice) Seq(tables.head -> 2, tables.head -> 9) else tables.map(_ -> 12)
     val branches = reads.zipWithIndex.map { case ((table, floor), i) =>
-      s"""SELECT 'f$i' AS feed, s.id, s.team, s.v, s.ts FROM $table AS s
-         |WHERE s.ymd >= date_format(CAST(date_sub(to_date(${c.ts}), $floor) AS TIMESTAMP), 'yyyyMMdd')
-         |  AND s.team IN ('a', 'b', 'z')""".stripMargin
+      s"""SELECT 'f$i' AS feed, CAST(s.id AS STRING) AS id, s.team, s.v, TRY_CAST(s.logged AS TIMESTAMP) AS ts
+         |FROM $table AS s
+         |WHERE s.ymd BETWEEN date_format(CAST(date_sub(to_date(${c.ts}), $floor) AS TIMESTAMP), 'yyyyMMdd')
+         |  AND date_format(${c.ts}, 'yyyyMMdd') AND s.team IN ('a', 'b', 'z')""".stripMargin
     }
     val window = if (twice) 240 else lo
     val band   = hi.fold("")(h => s" AND r.ts < ${c.ts} - INTERVAL $h HOURS")
@@ -84,23 +86,13 @@ class RetainedFloorPruningSafetySpec extends IvmParitySpecBase("retained-floor-p
        |), staged AS (
        |  SELECT r.feed, r.id, r.team, r.v, r.ts
        |  FROM source_rows AS r
-       |  WHERE r.ts >= ${c.ts} - INTERVAL $window HOURS AND r.ts <= ${c.ts}$band
+       |  WHERE r.ts >= DATE_TRUNC('HOUR', ${c.ts}) - INTERVAL $window HOURS AND r.ts <= ${c.ts}$band
        |)
        |SELECT r.feed, r.id, r.team, r.v, r.ts,
        |  CASE WHEN d.team IS NULL THEN 'unmatched' ELSE 'known' END AS outcome
        |FROM staged AS r
        |LEFT JOIN $dim AS d ON r.team = d.team""".stripMargin
   }
-
-  /** A view's query hash and body, the lookback in days of the input it copies, and the clock and actual time of each
-    * evaluation it recorded, oldest first.
-    */
-  private final case class Tracked(
-      hash: String,
-      body: (Seq[String], Clock) => String,
-      lookback: Option[Int],
-      clocks: mutable.ArrayBuffer[(Instant, Instant)]
-  )
 
   /** Two skip-listed inputs, a ledger of each one's accepted rows, a lookup, and the views over them. */
   private final class Lane(p: String) {
@@ -116,7 +108,7 @@ class RetainedFloorPruningSafetySpec extends IvmParitySpecBase("retained-floor-p
       sql(s"INSERT INTO $dim VALUES ('a')")
       (inputs ++ ledgers).foreach { table =>
         sql(
-          s"CREATE TABLE $table (id BIGINT, team STRING, v STRING, ts TIMESTAMP, ymd STRING) " +
+          s"CREATE TABLE $table (id BIGINT, team STRING, v STRING, ts TIMESTAMP, logged STRING, ymd STRING) " +
             "USING DELTA PARTITIONED BY (ymd)"
         )
       }
@@ -127,7 +119,8 @@ class RetainedFloorPruningSafetySpec extends IvmParitySpecBase("retained-floor-p
     def append(i: Int, at: Seq[Instant], copies: Int = 1): Seq[Long] = {
       val rows = for (instant <- at; team <- Seq("a", "b", "z")) yield {
         next += 1
-        next -> s"($next, '$team', 'v$next', TIMESTAMP '${text.format(instant)}', '${ymd.format(instant)}')"
+        val stamp = text.format(instant)
+        next -> s"($next, '$team', 'v$next', TIMESTAMP '$stamp', '$stamp', '${ymd.format(instant)}')"
       }
       val values = rows.flatMap { case (_, row) => Seq.fill(copies)(row) }
       Seq(inputs(i), ledgers(i)).foreach(t => sql(s"INSERT INTO $t VALUES ${values.mkString(", ")}").collect())
@@ -349,4 +342,20 @@ class RetainedFloorPruningSafetySpec extends IvmParitySpecBase("retained-floor-p
     Seq(hours(now, 24L), hours(now, 48L)).foreach(at => views.foreach(lane.refresh(_, at, mayRefuse = true)))
     views.foreach(lane.refresh(_, hours(now, 990L)))
   }
+}
+
+object RetainedFloorPruningSafetySpec {
+
+  /** How a body reads the clock: the live functions in a view, or literals at one instant in its oracle. */
+  final case class Clock(ts: String, date: String)
+
+  /** A view's query hash and body, the lookback in days of the input it copies, and the clock and actual time of each
+    * evaluation it recorded, oldest first.
+    */
+  final case class Tracked(
+      hash: String,
+      body: (Seq[String], Clock) => String,
+      lookback: Option[Int],
+      clocks: mutable.ArrayBuffer[(Instant, Instant)]
+  )
 }
