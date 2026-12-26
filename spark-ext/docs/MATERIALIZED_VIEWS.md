@@ -83,7 +83,8 @@ policy, even when none of its inputs changed, and keeps its registered policy.
 It is one refresh, which holds the view's lock and publishes once: it never
 registers `FULL` or drops the incremental columns of the view's table, one that
 fails leaves the view as it was, and an `ALTER` of the view waits until it ends
-(#451). It takes no `EXPECT` clause. To inspect the registered policy with a guarded refresh,
+(#451). If the driver stops during it, the view's next refresh recovers it and
+the views that read it stay incremental (#485). It takes no `EXPECT` clause. To inspect the registered policy with a guarded refresh,
 see [Guarded refresh](GUARDED_REFRESH.md). [`EXPLAIN CREATE MATERIALIZED VIEW`](#explain-create-materialized-view)
 reports eligibility under the policy clause it is given, or without one under
 the same session default that CREATE uses.
