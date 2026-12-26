@@ -235,9 +235,15 @@ private[commands] object RefreshPolicyTransition {
     val propagation = ChangePropagationFactory.forSession(spark)
     val capture     = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, pins, plan)
     val watermarks = if (propagation.requiresDmlInterception) {
-      val pinned          = SparkTimeTravelSql.resolvedVersionPins(pins)
-      val tracked         = meta.sourceTables.filterNot(s => pins.exists(_.emitsResolved == s))
-      val upstreamSources = computeUpstreamMvByQual(spark, tracked).keySet
+      val pinned  = SparkTimeTravelSql.resolvedVersionPins(pins)
+      val tracked = meta.sourceTables.filterNot(s => pins.exists(_.emitsResolved == s))
+      // A managed lakehouse records an upstream view under the internal database it reports, which the view's row does
+      // not spell. The catalog entry both names resolve to binds it, as it does for a refresh (#376).
+      val views =
+        try MvCatalog.list(spark)
+        catch { case NonFatal(_) => Seq.empty[MvMetadata] }
+      val named           = upstreamMvsByQualifiedSource(spark, tracked, views)
+      val upstreamSources = (named ++ entryBoundUpstreams(spark, tracked, views, named)).keySet
       capture.sources.filter(s => tracked.contains(s.name) && !upstreamSources.contains(s.name)).foreach { source =>
         require(
           StagingCatalog.ledger(spark, source.name).contains(SourceLedgerEntry(source.tableId, source.version)),
