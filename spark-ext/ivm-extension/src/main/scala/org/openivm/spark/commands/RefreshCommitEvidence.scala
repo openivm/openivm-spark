@@ -65,7 +65,10 @@ private[commands] object RefreshCommitEvidence extends Logging {
     val sources = meta.sourceTables.sorted
     val bound = meta.properties.filterNot { case (key, _) =>
       key.startsWith(MvMetadata.CompileCachePrefix) || key == MvMetadata.LastCostModelHintKey ||
-      key == RecomputeDiff.ProgramMsProperty || key == RecomputeDiff.RecomputeMsProperty
+      key == RecomputeDiff.ProgramMsProperty || key == RecomputeDiff.RecomputeMsProperty ||
+      // A refused refresh records its refusal before it takes its commits back out, and a published one its key check:
+      // neither changes what a refresh from the state writes.
+      key == MvColumnContract.UniqueKeyRefusedProperty || key == MvColumnContract.UniqueKeyCheckedProperty
     }
     val fields = Array(
       DeltaCommitClassifier.RefreshCommit,

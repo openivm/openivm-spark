@@ -146,12 +146,14 @@ do not depend on the original files.
 
 A view a `STRING` input feeds also proves, on its first refresh in each
 session, that the rows it stores are the rows its definition gives at the
-input versions its last refresh recorded. Rows an earlier build wrote
-differently, such as a DECIMAL `AVG` derived in DOUBLE (#343), a DECIMAL
-`SUM` rounded to 6 places (#345) or DECIMAL products and quotients typed
-differently from Spark (#353), fail that proof. An `AUTO` or `INCREMENTAL`
-view then recomputes, with outcome `full_refresh_executed` and reason
-`cdf_rebaseline`. `INCREMENTAL STRICT` refuses before writing with
+input versions its last refresh recorded. Its later refreshes in the session
+keep that proof, also after maintenance such as `OPTIMIZE` or a refresh that a
+repeated unique key refused, since neither changes the proven rows. Rows an
+earlier build wrote differently, such as a DECIMAL `AVG` derived in DOUBLE
+(#343), a DECIMAL `SUM` rounded to 6 places (#345) or DECIMAL products and
+quotients typed differently from Spark (#353), fail that proof. An `AUTO` or
+`INCREMENTAL` view then recomputes, with outcome `full_refresh_executed` and
+reason `cdf_rebaseline`. `INCREMENTAL STRICT` refuses before writing with
 `MATERIALIZED_VIEW_REQUIRES_RECOMPUTE`, and `SET REFRESH POLICY AUTO`,
 `SET REFRESH POLICY FULL` followed by `SET REFRESH POLICY INCREMENTAL STRICT`,
 a same-SQL `CREATE OR REPLACE MATERIALIZED VIEW`, or `DROP` and `CREATE`
@@ -737,14 +739,31 @@ CREATE MATERIALIZED VIEW dim_owner
 ```
 
 The value is a JSON array of the view's output columns, in the format of
-`openivm.contract.notNullColumns`. CREATE checks the key on the rows it
-loads, and every refresh, under every policy, on the rows it is about to
-publish. Each check is one aggregate over the view's rows, and NULLs compare
-equal. When rows repeat the key, the statement fails with
-`MATERIALIZED_VIEW_UNIQUE_KEY_VIOLATED`, names the repeated value, and
+`openivm.contract.notNullColumns`, by the names the definition gives them: a
+key such as `'["k-id"]'` on ``k AS `k-id` `` names the column the backing
+table stores under a generated name (see **Output names** below). CREATE
+checks the key on the rows it loads, and every refresh, under every policy, on
+the rows it is about to publish. NULLs compare equal. A refresh that starts
+from rows a check last proved unique counts only the keys of the rows it
+wrote: an earlier row can repeat a key only with one of those. Those are the
+rows of the version of the view's table that the check recorded, or of a later
+version that only maintenance such as `OPTIMIZE`, or a `RESTORE` back to those
+rows, follows. It reads the rows that hold those keys, which Delta's file
+statistics usually narrow to a few files, so its cost follows the change
+rather than the view.
+Any other refresh, such as the first one after CREATE, checks every row with
+one aggregate, as does one that rewrote more than a quarter of the table. The
+refresh profile records which it ran as the step `unique_key_check`, with
+`scope=written` or `scope=full`. When rows repeat the key, the statement fails
+with `MATERIALIZED_VIEW_UNIQUE_KEY_VIOLATED`, names the repeated value, and
 publishes nothing: CREATE creates nothing, and a refresh takes its own commits
-back out, so neither readers nor downstream views see them. Each later refresh
-fails the same way until no rows repeat the key.
+back out with a `RESTORE` of the version it started from. Those commits leave
+the view's rows as they were, so the views that read it keep refreshing
+against its published rows. Each later refresh fails the same way until no
+rows repeat the key. A refresh that stops before its `RESTORE` leaves rows no
+check proved: the views that read the view then fail with
+`MATERIALIZED_VIEW_UPSTREAM_REFRESH_REFUSED`, which names the refusal, and the
+view's next refresh restores its published rows instead of publishing them.
 
 Because the key always holds, `INCREMENTAL STRICT` relies on it as on a key it
 proves: the views that read the view are unique where they join it on the
@@ -2428,6 +2447,20 @@ carry month windows stays exact.
 Set `spark.openivm.clockWindow.enabled=false` to stop `CREATE` from choosing
 `CLOCK_WINDOW_RECOMPUTE`: a view then gets the verdict it would have without
 it, and views already created with it keep refreshing.
+
+## Reloads that change nothing
+
+A refresh whose inputs only deleted rows and appended them again, as an
+in-place seed reload does, checks whether those change rows cancel exactly,
+row for row. When they do, the view's rows can't change: the
+refresh commits nothing, reports `cdf_net_zero_skip`, and advances its input
+cursors, so the next refresh reports `no_pending_deltas`. That holds for
+inputs read through their change data feed and for those read from their
+Delta log. A view whose query reads the clock still refreshes. The check
+costs one aggregate of the change rows. Set
+`spark.openivm.refresh.netZeroReloadSkip.enabled=false` to turn it off.
+Inputs that `UPDATE` or `MERGE` changed are checked only with
+`spark.openivm.refresh.runtimeEmptyDeltaSkip.enabled=true`.
 
 ## Opt-in running-window refresh
 

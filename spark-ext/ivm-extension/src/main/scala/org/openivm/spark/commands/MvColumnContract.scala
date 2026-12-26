@@ -1,15 +1,39 @@
 package org.openivm.spark.commands
 
+import scala.collection.mutable
 import scala.jdk.CollectionConverters._
+import scala.util.Try
 
 import com.fasterxml.jackson.core.JsonProcessingException
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.CatalogTableType
-import org.apache.spark.sql.delta.DeltaLog
-import org.apache.spark.sql.functions.{col, count, lit}
-import org.apache.spark.sql.types.{DataType, StructType}
-import org.openivm.spark.common.{MvCatalog, MvMetadata, PublicOutputNames, SessionCatalogLookup}
+import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
+import org.apache.spark.sql.delta.actions.{AddFile, CommitInfo, RemoveFile}
+import org.apache.spark.sql.delta.schema.DeltaInvariantViolationException
+import org.apache.spark.sql.functions.{col, count, lit, max, min}
+import org.apache.spark.sql.types.{
+  ByteType,
+  DataType,
+  DateType,
+  DecimalType,
+  IntegerType,
+  LongType,
+  ShortType,
+  StringType,
+  StructType,
+  TimestampNTZType,
+  TimestampType
+}
+import org.openivm.spark.common.{
+  DeltaCommitClassifier,
+  DeltaTableVersion,
+  MvCatalog,
+  MvMetadata,
+  PublicOutputNames,
+  SessionCatalogLookup
+}
 
 private[commands] object MvColumnContract {
   val Property     = "openivm.contract.notNullColumns"
@@ -74,6 +98,19 @@ private[commands] object MvColumnContract {
     columns.toSet
   }
 
+  /** A NOT NULL violation, such as of a column [[Property]] declares, that a partial overwrite (`replaceWhere`) hit.
+    * Delta 3.2 reports it as `DELTA_REPLACE_WHERE_MISMATCH` on the overwrite's condition, which can be the hidden hash
+    * of the view's group keys, so a refresh fails with the violation itself, which names the column, as it does on a
+    * write without such a condition (#469). Any other error, a row outside the condition included, stays as it is.
+    */
+  def notNullViolation(error: Throwable): Throwable = (error, error.getCause) match {
+    case (mismatch: AnalysisException, violation: DeltaInvariantViolationException)
+        if SparkCommandCompat.errorCondition(mismatch).contains("DELTA_REPLACE_WHERE_MISMATCH") &&
+          SparkCommandCompat.errorCondition(violation).contains("DELTA_NOT_NULL_CONSTRAINT_VIOLATED") =>
+      violation
+    case _ => error
+  }
+
   /** The declared unique key's columns as written, or none. CREATE and EXPLAIN refuse a value that is not a nonempty
     * JSON array of column names before anything else.
     */
@@ -86,12 +123,18 @@ private[commands] object MvColumnContract {
     }
 
   /** The declared unique key as `output`, the view's output names and types, spells it. Each name must identify one
-    * output column of a type a key can compare.
+    * output column of a type a key can compare. `names` maps an output the engine stores under another name, such as
+    * `k-id`, to the name `output` spells it with, as [[resolve]] maps a column contract.
     */
-  def uniqueKey(spark: SparkSession, properties: Map[String, String], output: Seq[(String, DataType)]): Seq[String] = {
+  def uniqueKey(
+      spark: SparkSession,
+      properties: Map[String, String],
+      output: Seq[(String, DataType)],
+      names: PublicOutputNames = PublicOutputNames.Empty
+  ): Seq[String] = {
     val resolver = spark.sessionState.conf.resolver
     val columns = declaredKey(properties).map { column =>
-      val matches = output.filter { case (name, _) => resolver(name, column) }
+      val matches = output.filter { case (name, _) => resolver(name, names.physical(column)) }
       require(
         matches.size == 1,
         s"$UniqueKeyProperty column '$column' must identify a unique materialized-view output"
@@ -144,16 +187,10 @@ private[commands] object MvColumnContract {
       outcome: String
   )(onViolation: AnalysisException => Unit): Unit =
     if (key.nonEmpty) {
-      val rows     = stored
-      val resolver = spark.sessionState.conf.resolver
-      val columns = key.map { column =>
-        val physical = names.physical(column)
-        val matches  = rows.schema.fieldNames.filter(resolver(_, physical))
-        require(matches.length == 1, s"$UniqueKeyProperty column '$column' must identify one stored column of $view")
-        matches.head
-      }
+      val rows    = stored
+      val columns = storedColumns(spark, view, rows.schema, key, names)
       val repeated = rows
-        .groupBy(columns.map(c => col("`" + c.replace("`", "``") + "`")): _*)
+        .groupBy(columns.map(quoted): _*)
         .agg(count(lit(1)).as("openivm_key_rows"))
         .where(col("openivm_key_rows") > 1)
         .limit(1)
@@ -175,6 +212,213 @@ private[commands] object MvColumnContract {
         throw error
       }
     }
+
+  /** Where a check last proved a view's declared key unique, as [[checkedAt]] records it. */
+  val UniqueKeyCheckedProperty = "_ivm_contract_unique_key_checked"
+
+  /** The record of a check that proved `key` unique on the rows of `snapshot`, a version of the view's Delta table. */
+  def checkedAt(key: Seq[String], snapshot: Snapshot): String =
+    s"${snapshot.metadata.id}@${snapshot.version}:${json.writeValueAsString(key.toArray)}"
+
+  private val Checked = """([^@]+)@(\d+):(.*)""".r
+
+  // Whether `checked` proved `key` unique on rows `base` holds: those of `base`'s own version, or of an earlier one that
+  // only maintenance or a RESTORE back to its rows follows, such as OPTIMIZE or a refused refresh, with the same schema.
+  private def proves(checked: Option[String], key: Seq[String], base: Snapshot): Boolean =
+    checked.exists {
+      case Checked(table, version, keyJson)
+          if table == base.metadata.id && keyJson == json.writeValueAsString(key.toArray) =>
+        val at = version.toLong
+        at == base.version || at < base.version && Try {
+          val log = base.deltaLog
+          DeltaCommitClassifier.unchangedSuffixStart(log, at, base.version).isDefined &&
+          DeltaCommitClassifier.stateAt(log, at, base).exists(_.schema == base.schema)
+        }.getOrElse(false)
+      case _ => false
+    }
+
+  /** As [[requireUniqueKey]], over `head`, the view's Delta table after a refresh that started from `base` wrote it.
+    * `checked` records the last check that passed. When that check proved `base`'s rows unique, two rows of `head`
+    * that share a key include one from a file the refresh's commits added, because every other file only loses rows.
+    * So only the keys of the rows in those files are counted, over the rows of `head` that hold them; otherwise every
+    * row is. Returns the record of this check and what it read.
+    */
+  def requireUniqueWrites(
+      spark: SparkSession,
+      view: String,
+      base: Snapshot,
+      head: Snapshot,
+      checked: Option[String],
+      key: Seq[String],
+      names: PublicOutputNames,
+      outcome: String
+  )(onViolation: AnalysisException => Unit): (String, String) = {
+    val stored = spark.read.format("delta").option("versionAsOf", head.version).load(head.deltaLog.dataPath.toString)
+    // Rewriting much of the table makes one aggregate of every row cheaper than counting the written keys.
+    val written =
+      if (!proves(checked, key, base) || head.metadata.id != base.metadata.id || head.schema != base.schema) None
+      else
+        Try(filesWritten(head, base.version)).toOption.filter { files =>
+          files.iterator.map(_.size).sum * 4L <= head.checksumOpt.map(_.tableSizeBytes).getOrElse(head.sizeInBytes)
+        }
+    written match {
+      case None =>
+        requireUniqueRows(spark, view, stored, key, names, outcome)(onViolation)
+        checkedAt(key, head) -> "full"
+      case Some(files) if files.isEmpty => checkedAt(key, head) -> "written;files=0"
+      case Some(files) =>
+        val columns = storedColumns(spark, view, stored.schema, key, names)
+        val rows = head.deltaLog
+          .createDataFrame(head, files, isStreaming = false)
+          .select(columns.map(quoted): _*)
+          .toDF(columns.indices.map(i => s"openivm_written_key_$i"): _*)
+        // Bounds of the written keys let Delta skip the files whose statistics hold none of them.
+        val ranged = columns.zipWithIndex.filter { case (c, _) => rangeable(stored.schema(c).dataType) }
+        val keyed  = columns.indices.map(i => col(s"openivm_written_key_$i"))
+        val summary = rows
+          .agg(
+            count(lit(1)),
+            ranged.flatMap { case (_, i) => Seq(min(keyed(i)), max(keyed(i)), max(keyed(i).isNull)) }: _*
+          )
+          .head()
+        if (summary.getLong(0) == 0L) checkedAt(key, head) -> s"written;files=${files.size};rows=0"
+        else {
+          val bounded = ranged.zipWithIndex
+            .map { case ((c, _), j) =>
+              val (low, high, nulls) = (summary.get(1 + 3 * j), summary.get(2 + 3 * j), summary.getBoolean(3 + 3 * j))
+              val within             = if (low == null) lit(false) else quoted(c) >= lit(low) && quoted(c) <= lit(high)
+              if (nulls) within || quoted(c).isNull else within
+            }
+            .reduceOption(_ && _)
+            .getOrElse(lit(true))
+          val holding = stored.where(bounded).select(columns.map(quoted): _*)
+          val keys    = rows.distinct()
+          val matched = columns.indices.map(i => holding.col(ident(columns(i))) <=> keys.col(s"openivm_written_key_$i"))
+          requireUniqueRows(spark, view, holding.join(keys, matched.reduce(_ && _), "left_semi"), key, names, outcome)(
+            onViolation
+          )
+          checkedAt(key, head) -> s"written;files=${files.size};rows=${summary.getLong(0)}"
+        }
+    }
+  }
+
+  /** Records `checked` on `name`'s view for its next refresh, which has published, so a refusal it recorded no longer
+    * applies. A later check that finds no record checks every row.
+    */
+  def rememberChecked(spark: SparkSession, name: TableIdentifier, checked: String): Unit =
+    MvCatalog.lookupStored(spark, name).foreach { meta =>
+      if (
+        !meta.properties.get(UniqueKeyCheckedProperty).contains(checked) ||
+        meta.properties.contains(UniqueKeyRefusedProperty)
+      )
+        MvCatalog.updateProperties(
+          spark,
+          meta.name,
+          meta.properties + (UniqueKeyCheckedProperty -> checked) - UniqueKeyRefusedProperty
+        )
+    }
+
+  /** A refresh of the view that a repeated key refused, as the Delta table ID and version its commits left the view's
+    * table at, a newline and the refusal's message. It is recorded before the refresh takes those commits back out.
+    */
+  val UniqueKeyRefusedProperty = "_ivm_contract_unique_key_refused"
+
+  /** The class of the error a view raises when it must wait on rows of an upstream view's refresh that a repeated key
+    * refused and that remain in the upstream's table.
+    */
+  val UpstreamRefreshRefused = "MATERIALIZED_VIEW_UPSTREAM_REFRESH_REFUSED"
+
+  /** Records on `name`'s view that a refresh failed with `error` after its commits left the view's table at `head`. */
+  def rememberRefused(spark: SparkSession, name: TableIdentifier, head: Snapshot, error: AnalysisException): Unit =
+    MvCatalog.lookupStored(spark, name).foreach { meta =>
+      val message = Option(error.getMessageParameters.get("message")).getOrElse(error.getMessage)
+      MvCatalog.updateProperties(
+        spark,
+        meta.name,
+        meta.properties + (UniqueKeyRefusedProperty -> s"${head.metadata.id}@${head.version}\n$message")
+      )
+    }
+
+  /** The error for `reader`, which must wait on the commits after `upstream`'s recorded version, when they are still
+    * those of a refresh that a repeated key refused: it stopped before it could take them back out.
+    */
+  def refusedUpstream(spark: SparkSession, reader: String, upstream: MvMetadata): Option[AnalysisException] =
+    upstream.properties.get(UniqueKeyRefusedProperty).flatMap { record =>
+      val (at, message) = record.span(_ != '\n')
+      Try(DeltaTableVersion.requireSnapshot(spark, upstream.location)).toOption
+        .filter(head => head.version > upstream.lastVersion && at == s"${head.metadata.id}@${head.version}")
+        .map { _ =>
+          val view = MvCommandHelper.sqlIdent(upstream.name)
+          new AnalysisException(
+            "_LEGACY_ERROR_TEMP_2273",
+            Map(
+              "message" ->
+                (s"$UpstreamRefreshRefused: $reader cannot read the materialized view $view while its table holds " +
+                  s"the rows of a refresh it refused and has not taken back out. That refresh failed with " +
+                  s"${message.drop(1)} Correct the input rows that repeat the key and REFRESH $view, which takes " +
+                  s"those rows back out, then REFRESH $reader.")
+            )
+          )
+        }
+    }
+
+  /** The files of `head` that the commits after `version` added rows to, with the deletion vectors `head` holds for
+    * them. A file that a commit re-adds under a larger deletion vector only lost rows, so it counts only when an
+    * earlier commit of the range wrote it. A restore can bring rows back, so every file it adds counts.
+    */
+  private def filesWritten(head: Snapshot, version: Long): Seq[AddFile] = {
+    val active   = mutable.LinkedHashMap.empty[String, AddFile]
+    var expected = version + 1L
+    head.deltaLog.getChanges(version + 1L, failOnDataLoss = true).takeWhile(_._1 <= head.version).foreach {
+      case (at, actions) =>
+        require(at == expected, s"Commit $expected of ${head.deltaLog.dataPath} is missing")
+        expected += 1L
+        val files   = actions.toVector
+        val restore = files.exists { case info: CommitInfo => info.operation == "RESTORE"; case _ => false }
+        val removed = files.collect { case r: RemoveFile => r.path -> r }.toMap
+        val written = active.keySet.toSet
+        removed.keys.foreach(active.remove)
+        files.foreach {
+          case f: AddFile =>
+            val narrowed = !restore && removed.get(f.path).exists { r =>
+              f.deletionVector != null &&
+              (r.deletionVector == null || f.deletionVector.cardinality > r.deletionVector.cardinality)
+            }
+            if (!narrowed || written(f.path)) active.put(f.path, f)
+          case _ => ()
+        }
+    }
+    require(expected == head.version + 1L, s"Commits after $version of ${head.deltaLog.dataPath} are missing")
+    active.values.toVector
+  }
+
+  // Statistics bound these types' values in the order Spark compares them.
+  private def rangeable(dataType: DataType): Boolean = dataType match {
+    case ByteType | ShortType | IntegerType | LongType | DateType | TimestampType | TimestampNTZType => true
+    case _: DecimalType                                                                              => true
+    case string: StringType => string == StringType
+    case _                  => false
+  }
+
+  private def ident(column: String): String = "`" + column.replace("`", "``") + "`"
+
+  private def quoted(column: String) = col(ident(column))
+
+  private def storedColumns(
+      spark: SparkSession,
+      view: String,
+      schema: StructType,
+      key: Seq[String],
+      names: PublicOutputNames
+  ): Seq[String] = {
+    val resolver = spark.sessionState.conf.resolver
+    key.map { column =>
+      val physical = names.physical(column)
+      val matches  = schema.fieldNames.filter(resolver(_, physical))
+      require(matches.length == 1, s"$UniqueKeyProperty column '$column' must identify one stored column of $view")
+      matches.head
+    }
+  }
 
   /** Refuses a statement that would change the unique key `meta`'s view declares, or remove it, while something relies
     * on the key: views that read this one, or the start of the view's own ROW_NUMBER() ordering that CREATE proved
@@ -199,6 +443,7 @@ private[commands] object MvColumnContract {
         restating
       )
     val resolver = spark.sessionState.conf.resolver
+    val names    = PublicOutputNames.of(meta.properties)
     val stored =
       verifiedKey(meta.properties).getOrElse(scala.util.Try(declaredKey(meta.properties)).getOrElse(Seq.empty[String]))
     val restated = wanted.isDefined && scala.util
@@ -207,16 +452,18 @@ private[commands] object MvColumnContract {
       .exists(key => key.size == stored.size && stored.forall(column => key.exists(resolver(_, column))))
     val prefix =
       meta.properties.get(OrdinalSuffix.UniquePrefixKey).fold(Seq.empty[String])(OrdinalSuffix.decodePrefix)
-    // A key that is a proper subset of the prefix proved it too, so any of its columns there counts.
-    if (!restated && stored.exists(column => prefix.exists(resolver(_, column))))
+    // A key that is a proper subset of the prefix proved it too, so any of its columns there counts. The prefix names
+    // the columns as the view's program stores them.
+    if (!restated && stored.exists(column => prefix.exists(resolver(_, names.physical(column))))) {
+      val ordering = prefix.map(column => UniqueKeys.ident(names.publicName(column))).mkString(", ")
       MaterializedViewReplacement.reject(
         meta.name,
-        s"$UniqueKeyReliedOn: its refreshes renumber its ROW_NUMBER() from the start of its ordering, " +
-          s"(${prefix.map(UniqueKeys.ident).mkString(", ")}), which CREATE proved unique by the key " +
-          s"(${stored.map(UniqueKeys.ident).mkString(", ")}) it declares in $UniqueKeyProperty. Keep the key, or " +
-          "DROP MATERIALIZED VIEW and CREATE it again",
+        s"$UniqueKeyReliedOn: its refreshes renumber its ROW_NUMBER() from the start of its ordering, ($ordering), " +
+          s"which CREATE proved unique by the key (${stored.map(UniqueKeys.ident).mkString(", ")}) it declares in " +
+          s"$UniqueKeyProperty. Keep the key, or DROP MATERIALIZED VIEW and CREATE it again",
         restating
       )
+    }
   }
 
   /** Refuses, before anything changes, a unique key that a same-definition statement newly declares on `meta`'s view
