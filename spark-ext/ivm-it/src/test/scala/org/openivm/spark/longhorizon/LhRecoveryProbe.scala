@@ -12,11 +12,12 @@ import scala.util.control.NonFatal
 /** Stopped refreshes across builds: each phase is one application, run with the classpath of the build under test,
   * that restores OpenIVM state from state sync into an empty local root, as each product run does.
   *
-  * `root=<dir> phase=seed|mutate|run|lose|maint [day=<n>]`. `run` issues dbt's CREATE IF NOT EXISTS and REFRESH for
-  * every view at day `n` after T0 and prints `LH_RECOVERY <view> run PASS|FAIL|ERROR` against its definition there,
-  * over the accepted rows. `lose` refreshes every view at day `n` and fails each synchronous publication after the
-  * view's write. `maint` runs OPTIMIZE and VACUUM on every table of the views' database, as the product does between
-  * runs.
+  * `root=<dir> phase=seed|mutate|run|lose|loseretry|maint [day=<n>]`. `run` issues dbt's CREATE IF NOT EXISTS and
+  * REFRESH for every view at day `n` after T0 and prints `LH_RECOVERY <view> run PASS|FAIL|ERROR` against its
+  * definition there, over the accepted rows. `lose` refreshes every view at day `n` and fails each synchronous
+  * publication after the view's write. `loseretry` does the same, then retries each view in the same application as
+  * dbt retries a failed model, and checks it there. `maint` runs OPTIMIZE and VACUUM on every table of the views'
+  * database, as the product does between runs.
   */
 object LhRecoveryProbe {
   private val T0 = Instant.parse("2027-01-10T02:00:00Z")
@@ -80,7 +81,7 @@ object LhRecoveryProbe {
     val phase   = a("phase")
     val day     = a.get("day").map(_.toLong).getOrElse(0L)
     val at      = T0.plusSeconds(day * 86400L)
-    val openivm = Set("run", "lose", "maint")(phase)
+    val openivm = Set("run", "lose", "loseretry", "maint")(phase)
     // Each product run's driver uses the same empty local state root; OpenIVM binds a view's scope to that path.
     val local = a.root.resolve("local-state")
     if (openivm) LhSession.wipe(local.toFile)
@@ -108,21 +109,22 @@ object LhRecoveryProbe {
         Probes.foreach { probe =>
           val view = s"proj.${probe.name}"
           LhClock.fixed(at) {
+            val create =
+              s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view REFRESH POLICY INCREMENTAL STRICT AS " + probe.query(live)
             try {
-              spark
-                .sql(
-                  s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view REFRESH POLICY INCREMENTAL STRICT AS " +
-                    probe.query(live)
-                )
-                .collect()
-              if (phase == "lose") lose(spark, view) else spark.sql(s"REFRESH MATERIALIZED VIEW $view").collect()
+              spark.sql(create).collect()
+              if (phase.startsWith("lose")) lose(spark, view) else spark.sql(s"REFRESH MATERIALIZED VIEW $view").collect()
+              if (phase == "loseretry") {
+                spark.sql(create).collect()
+                spark.sql(s"REFRESH MATERIALIZED VIEW $view").collect()
+              }
             } catch {
               case NonFatal(error) =>
                 println(s"LH_RECOVERY ${probe.name} $phase day=$day ERROR ${LhSession.describe(error).take(700)}")
                 exit = 1
             }
           }
-          if (phase == "run") {
+          if (phase == "run" || phase == "loseretry") {
             val expected = spark.sql(probe.oracle(frozen))
             val columns  = expected.columns.map(c => s"`$c`").mkString(", ")
             val actual   = spark.sql(s"SELECT $columns FROM $view")
