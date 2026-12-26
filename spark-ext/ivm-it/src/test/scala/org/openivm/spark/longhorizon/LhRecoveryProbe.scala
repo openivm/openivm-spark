@@ -101,7 +101,10 @@ object LhRecoveryProbe {
     var exit  = 0
     try phase match {
       case "seed"   => seed(spark)
-      case "mutate" => mutate(spark, a.root.resolve("mutations"))
+      case "mutate" => mutate(spark, a.root.resolve("mutations"), a.get("days"))
+      case "vacuum" =>
+        Seq("landing.s1", "landing.s2").foreach(t => spark.sql(s"VACUUM $t RETAIN 0 HOURS").collect())
+        println(s"LH_RECOVERY all vacuum day=$day sources vacuumed")
       case "maint"  => maintain(spark)
       case _ =>
         val live   = Clock("current_timestamp()", "current_date()")
@@ -125,6 +128,7 @@ object LhRecoveryProbe {
                 exit = 1
             }
           }
+          println(s"LH_RECOVERY ${probe.name} $phase day=$day floor=${floorNotes(spark, view)}")
           if (phase == "run" || phase == "loseretry") {
             val expected = spark.sql(probe.oracle(frozen))
             val columns  = expected.columns.map(c => s"`$c`").mkString(", ")
@@ -161,6 +165,14 @@ object LhRecoveryProbe {
     } finally setter.invoke(sync, Array[AnyRef](null): _*)
   }
 
+  /** The retained-floor notes a view's Delta-input record carries, from its `_ivm_delta_inputs_v1` table property. */
+  private def floorNotes(spark: SparkSession, view: String): String =
+    try {
+      val record = spark.sql(s"SHOW TBLPROPERTIES $view ('_ivm_delta_inputs_v1')").collect().headOption.map(_.getString(1)).getOrElse("")
+      val notes  = "\"(retained_floor[a-z_]*)\"".r.findAllMatchIn(record).map(_.group(1)).toSeq.distinct.sorted
+      if (notes.isEmpty) "none" else notes.mkString("+")
+    } catch { case NonFatal(_) => "unreadable" }
+
   // A skipping input's row: its date, the text timestamp and month partition a staging view reads.
   private def row(k: Int, v: Int, day: String): String =
     s"($k, $v, DATE'$day', '$day 12:00:00', '${day.take(7).replace("-", "")}')"
@@ -182,18 +194,28 @@ object LhRecoveryProbe {
   }
 
   /** New rows in every input, a skipped DELETE in each skipping one, and a DELETE in the exact one. */
-  private def mutate(spark: SparkSession, counter: java.nio.file.Path): Unit = {
+  /** New rows in every input, a skipped DELETE in each skipping one, and a DELETE in the exact one: dated by the
+    * mutation count, or on each day of `days` (`lo-hi`, days after T0) so their dates follow a refresh clock.
+    */
+  private def mutate(spark: SparkSession, counter: java.nio.file.Path, days: Option[String]): Unit = {
     def sql(text: String): Unit = { spark.sql(text).collect(); () }
     val n = if (Files.exists(counter)) new String(Files.readAllBytes(counter), UTF_8).trim.toInt + 1 else 1
     Files.createDirectories(counter.getParent)
     Files.write(counter, n.toString.getBytes(UTF_8))
-    val day = At.format(T0.plusSeconds(n * 86400L))
-    val k   = 10 * n
-    Seq("landing.s1", "ledger.s1").foreach(t => sql(s"INSERT INTO $t VALUES ${row(k, k + 1, day)}, ${row(1, n, day)}"))
-    Seq("landing.s2", "ledger.s2").foreach(t => sql(s"INSERT INTO $t VALUES ${row(k + 3, k + 4, day)}"))
-    sql(s"DELETE FROM landing.s1 WHERE k = $k")
-    sql(s"DELETE FROM landing.s2 WHERE k = ${k + 3}")
-    sql(s"INSERT INTO bronze.e1 VALUES ($k, ${k + 5}, DATE'$day'), (1, $n, DATE'$day')")
+    val dated = days match {
+      case Some(range) =>
+        val bounds = range.split('-').map(_.toInt)
+        (bounds(0) to bounds(1)).map(d => (d, 1000 * n + 10 * d))
+      case None => Seq((n, 10 * n))
+    }
+    dated.foreach { case (d, k) =>
+      val day = At.format(T0.plusSeconds(d * 86400L))
+      Seq("landing.s1", "ledger.s1").foreach(t => sql(s"INSERT INTO $t VALUES ${row(k, k + 1, day)}, ${row(1, k, day)}"))
+      Seq("landing.s2", "ledger.s2").foreach(t => sql(s"INSERT INTO $t VALUES ${row(k + 3, k + 4, day)}"))
+      sql(s"DELETE FROM landing.s1 WHERE k = $k")
+      sql(s"DELETE FROM landing.s2 WHERE k = ${k + 3}")
+      sql(s"INSERT INTO bronze.e1 VALUES ($k, ${k + 5}, DATE'$day'), (1, $k, DATE'$day')")
+    }
     sql(s"DELETE FROM bronze.e1 WHERE k = 2 AND v = 20")
   }
 

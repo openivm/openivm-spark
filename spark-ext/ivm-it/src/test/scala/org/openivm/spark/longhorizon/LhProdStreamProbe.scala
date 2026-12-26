@@ -274,7 +274,7 @@ object LhProdStreamProbe {
               "spark.openivm.managedTablesRoot"               -> s"file:$lake/Tables",
               "spark.openivm.telemetry.oneLakeDir"            -> s"file:$lake/Files/_openivm-telemetry"
             )
-        })
+        }) ++ a.values.collect { case (k, v) if k.startsWith("conf.") => k.stripPrefix("conf.") -> v }
     val root  = a.root.toAbsolutePath.toString
     val spark = LhSession.build(a.root, s"lh-prodstream-$phase", openivm, delta ++ production ++ engine)
     var exit  = 0
