@@ -101,7 +101,10 @@ store the release only opened. A published generation captures each store's
 data and commits together, and this build captures no store without its head,
 so only such a release can have deleted it. A store this build still cannot
 prove is refused with `OPENIVM_STATE_SYNC_UNPROVEN_STORE`, and nothing is
-restored.
+restored. During such a run, that release can also refuse to refresh a
+materialized view this build created, with `INCOMPATIBLE_VIEW_SCHEMA_CHANGE`.
+It writes nothing, and the view keeps its rows until the first run after
+upgrading back refreshes it.
 
 If a store still has transaction records awaiting cleanup, startup runs
 normal recovery on a temporary copy, not the live files. A store with no
