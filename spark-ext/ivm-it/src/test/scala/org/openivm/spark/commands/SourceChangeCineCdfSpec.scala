@@ -6,7 +6,15 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.functions.{col, when}
 import org.apache.spark.sql.types.{DataType, DecimalType, LongType}
-import org.openivm.spark.common.{DeltaSourceChanges, DeltaTableVersion, FeatureGate, MvCatalog, RefreshPolicy}
+import org.openivm.spark.common.{
+  DeltaSourceChanges,
+  DeltaSourcePolicy,
+  DeltaTableVersion,
+  FeatureGate,
+  LogInputs,
+  MvCatalog,
+  RefreshPolicy
+}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** Views whose sources changed in ways each refresh of an INCREMENTAL STRICT view refuses, naming REFRESH ... FULL: a
@@ -346,6 +354,38 @@ class SourceChangeCineCdfSpec extends IvmParitySpecBase("source-change-cine") wi
     backingVersion("scc_p") should be > kept
     incrementally(Seq(overwritten), "INSERT INTO scc_o_src VALUES ('b', 6)")
     incrementally(Seq(replaced), "INSERT INTO scc_p_src VALUES ('b', 6)")
+  }
+
+  it("leaves a STRICT view over a seed it reads from its log incremental at a new application's restatement") {
+    // A seed outside OpenIVM has no change data feed. A ranked dimension over it and a view, which relation-local
+    // inputs cannot serve, reads it from its Delta log (LogInputs).
+    spark.sql(
+      "CREATE TABLE scc_l_seed (k STRING, v INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed' = 'false')"
+    )
+    spark.sql("INSERT INTO scc_l_seed VALUES ('a', 1), ('a', 2), ('b', 3)")
+    sql("CREATE TABLE scc_l_events (k STRING, e STRING) USING DELTA")
+    sql("INSERT INTO scc_l_events VALUES ('a', 'x'), ('c', 'y')")
+    cine("scc_l_counts", "SELECT k, COUNT(*) AS n FROM scc_l_events GROUP BY k")
+    val query =
+      "WITH j AS (SELECT s.k, s.v, COALESCE(c.n, 0) AS n FROM scc_l_seed s LEFT JOIN scc_l_counts c ON s.k = c.k) " +
+        "SELECT CAST(ROW_NUMBER() OVER (ORDER BY k, STRUCT(*)) AS INT) AS key, k, v, n FROM j"
+    val views = Seq(("scc_l", query, "scc_l_r", "SELECT key, k FROM scc_l WHERE n >= 0"))
+    restateAndRefresh(views)
+    LogInputs.recorded(meta("scc_l").properties).map(_.split('.').last) shouldBe Seq("scc_l_seed")
+    meta("scc_l").properties.contains(DeltaSourcePolicy.Property) shouldBe false
+    // dbt reloads the seed in place on every run: every row deleted, then the same rows appended.
+    spark.sql("DELETE FROM scc_l_seed")
+    spark.sql("INSERT INTO scc_l_seed VALUES ('a', 1), ('a', 2), ('b', 3)")
+    // A new application has marked none of its views' log inputs when dbt restates the view first.
+    LogInputs.forgetForTesting()
+    val kept = backingVersion("scc_l")
+    cine("scc_l", query)
+    backingVersion("scc_l") shouldBe kept
+    refresh("scc_l")
+    rebuilds("scc_l") shouldBe empty
+    assertMvCorrect("scc_l", query)
+    LogInputs.forgetForTesting()
+    incrementally(views, "INSERT INTO scc_l_seed VALUES ('c', 4)")
   }
 
   it("leaves a changed definition to its normal path, and a STRICT REFRESH never recomputes on its own") {

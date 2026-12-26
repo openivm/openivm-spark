@@ -77,6 +77,9 @@ object LogInputs {
   def isLogInput(log: DeltaLog): Boolean =
     Option(active.get).exists(inputs => inputs.nonEmpty && inputs.contains(key(log)))
 
+  /** Forgets the running statement's log inputs, as a new application starts with none. */
+  private[openivm] def forgetForTesting(): Unit = active.remove()
+
   /** The Delta log of `source` when it is a log input of the view whose statement runs on this thread. */
   def logOf(spark: SparkSession, source: String): Option[DeltaLog] =
     if (Option(active.get).forall(_.isEmpty)) None
