@@ -44,7 +44,7 @@ private[commands] object SourceFingerprint {
     */
   def retyped(spark: SparkSession, meta: MvMetadata): Boolean =
     try {
-      val analyzed               = spark.sql(meta.querySql).queryExecution.analyzed
+      val analyzed               = StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed
       val (names, schemas, _, _) = MvCommandHelper.collectSourceSchemas(analyzed)
       val identities = MvCommandHelper.computeUpstreamMvByQual(spark, names).map { case (source, view) =>
         source -> MvCatalog.mvIdentity(view)
@@ -73,8 +73,9 @@ private[commands] object SourceFingerprint {
   private def committed(spark: SparkSession, meta: MvMetadata): Boolean =
     try {
       def key(name: String) = MvCommandHelper.qualifiedSourceKey(spark, name)
-      val read              = MvCommandHelper.collectSourceSchemas(spark.sql(meta.querySql).queryExecution.analyzed)._1
-      val upstreams         = MvCommandHelper.readMvDependencyMap(meta.properties).toOption
+      val read =
+        MvCommandHelper.collectSourceSchemas(StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed)._1
+      val upstreams = MvCommandHelper.readMvDependencyMap(meta.properties).toOption
       upstreams.nonEmpty && read.map(key).toSet == meta.sourceTables.map(key).toSet && meta.sourceTables.forall {
         source =>
           val rows = spark.table(source)
