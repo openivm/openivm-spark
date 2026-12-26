@@ -732,6 +732,12 @@ object DeltaInputPlan {
       }
     }
 
+  /** Drops the publication the running dispatch remembered when its statement goes on to refresh from that state, so
+    * that a retry republishes the cut of the refresh that followed rather than stopping at the one it continued from.
+    */
+  private[commands] def forget(handle: Option[String]): Unit =
+    sessions.synchronized(handle.foreach(id => running(id).publication = None))
+
   private[spark] def validate(spark: SparkSession, expected: Option[String], actual: Option[Scope]): Unit = {
     if (actual.exists(scope => validated.get.contains(scope.report.get("target").asText()))) return
     if (actual.nonEmpty) requireApproval(spark, expected)
