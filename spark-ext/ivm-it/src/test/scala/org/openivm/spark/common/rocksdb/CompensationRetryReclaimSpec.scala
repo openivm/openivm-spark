@@ -108,10 +108,11 @@ class CompensationRetryReclaimSpec extends IvmParitySpecBase("compensation-retry
     }
   }
 
-  /** Up to a refresh that publishes a compensation generation, then a refresh that changes only the compensation and
-    * loses its publication, so the published cut names the first generation and the local cut a newer one.
+  /** Up to a refresh that publishes a compensation generation for the first feed, then a refresh that replaces that
+    * feed's compensation in its local cut and loses its publication. Returns the generations on disk once the first
+    * one is published.
     */
-  private def stopAfterCompensation(f: Feeds, view: String): Unit = {
+  private def stopAfterCompensation(f: Feeds, view: String): Set[String] = {
     f.append(0, f.row("a1", "2027-01-05 10:00:00"), f.row("a2", "2027-01-08 10:00:00"))
     f.append(1, f.row("b1", "2027-01-09 10:00:00"), f.row("b2", "2027-01-09 12:00:00"))
     at(0)(f.run(view))
@@ -121,29 +122,40 @@ class CompensationRetryReclaimSpec extends IvmParitySpecBase("compensation-retry
     }
     f.skippedDelete(0, "a2")
     at(60)(f.run(view))
-    f.skippedDelete(1, "b1")
+    val published = generations()
+    f.skippedDelete(0, "a1")
     withClue("the refresh after the second skipped DELETE loses its publication: ") {
       at(120)(unpublished(view)) shouldBe true
     }
+    published
   }
 
+  // The compensation generations under the work root, as view/generation name prefixes.
+  private def generations(): Set[String] =
+    Option(new File(warehouseDir, "_ivm/skipped_changes").listFiles()).toSeq.flatten.flatMap { view =>
+      Option(view.listFiles()).toSeq.flatten.map(g => s"${view.getName.take(8)}/${g.getName.take(8)}")
+    }.toSet
+
   it("refreshes the next application exactly after dbt retried a stopped compensation-only refresh") {
-    val f    = new Feeds("crr_a")
-    val view = "crr_a_mv"
-    stopAfterCompensation(f, view)
+    val f         = new Feeds("crr_a")
+    val view      = "crr_a_mv"
+    val published = stopAfterCompensation(f, view)
     // dbt retries the model in the same application after another skipped commit; its publication is lost as well.
-    f.skippedDelete(0, "a1")
+    f.skippedDelete(1, "b1")
     at(600)(unpublished(view))
+    val retried = generations()
     coldStart()
-    at(86400)(f.run(view))
-    assertMvCorrect(view, f.body(f.ledgers, "TIMESTAMP'2027-01-11 02:00:00'"))
+    withClue(s"compensation generations published $published, after the retry $retried: ") {
+      at(86400)(f.run(view))
+      assertMvCorrect(view, f.body(f.ledgers, "TIMESTAMP'2027-01-11 02:00:00'"))
+    }
   }
 
   it("refreshes the next application exactly after a stopped compensation-only refresh that dbt did not retry") {
     val f    = new Feeds("crr_b")
     val view = "crr_b_mv"
     stopAfterCompensation(f, view)
-    f.skippedDelete(0, "a1")
+    f.skippedDelete(1, "b1")
     coldStart()
     at(86400)(f.run(view))
     assertMvCorrect(view, f.body(f.ledgers, "TIMESTAMP'2027-01-11 02:00:00'"))
