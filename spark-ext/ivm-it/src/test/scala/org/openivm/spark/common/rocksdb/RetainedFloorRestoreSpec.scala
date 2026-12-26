@@ -64,13 +64,16 @@ class RetainedFloorRestoreSpec extends IvmParitySpecBase("retained-floor-restore
     saved
   }
 
-  /** Each file of the published state, with its size. */
+  /** Each file of the published generations, with its size: not the writer lease, which renews on its own. */
   private def published: Set[(String, Long)] = {
     idle()
     def walk(file: File, at: String): Seq[(String, Long)] =
       if (file.isDirectory) Option(file.listFiles()).toSeq.flatten.flatMap(f => walk(f, s"$at/${f.getName}"))
       else Seq(at -> file.length())
-    walk(remote, "").toSet
+    val generations = Seq("commits", "snapshots").map(folder => s"/.openivm-state-sync/$folder/")
+    val files       = walk(remote, "").filter { case (at, _) => generations.exists(at.contains) }.toSet
+    files should not be empty
+    files
   }
 
   /** A new driver: no local state, and `published` as the newest generation. */
