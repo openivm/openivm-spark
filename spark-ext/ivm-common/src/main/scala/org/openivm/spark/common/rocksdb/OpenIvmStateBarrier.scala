@@ -701,40 +701,36 @@ private[openivm] object OpenIvmStateBarrier {
       .forall(telemetrySinkDisjoint(_, sc.hadoopConfiguration, stateRoot))
   }
 
+  /** Whether telemetry written to `value` stays outside `stateRoot`. A `file:` URI names a local path whichever
+    * filesystem serves the scheme, as Hive's `ProxyLocalFileSystem` does, so that path must lie outside the root. Any
+    * other URI must name an authority on a filesystem that is not the local one, whatever class implements it, as
+    * OneLake's `abfss:` is, and a path that is not the root's own.
+    */
   private[spark] def telemetrySinkDisjoint(value: String, conf: Configuration, stateRoot: NioPath): Boolean =
     try {
       val path = new Path(value)
       val uri  = path.toUri
-      // Do not guess what a relative/default-FS path or a custom filesystem maps to.
+      // Do not guess what a relative or default-FS path maps to.
       if (!path.isAbsolute || uri.getScheme == null || uri.getFragment != null || uri.getQuery != null) false
-      else {
-        val scheme = uri.getScheme.toLowerCase(java.util.Locale.ROOT)
-        val impl   = FileSystem.getFileSystemClass(scheme, conf)
-        scheme match {
-          case "file" if impl == classOf[LocalFileSystem] || impl == classOf[RawLocalFileSystem] =>
-            if (uri.getAuthority != null) false
-            else {
-              val lexical = Paths.get(uri).toAbsolutePath.normalize()
-              // Resolve existing ancestor symlinks even when the output directory does not yet exist.
-              // Probe each path once: a sink directory that a queue worker creates or removes between
-              // separate existence probes must not read as unresolvable and permanently disable reuse.
-              def resolve(path: NioPath): NioPath =
-                try path.toRealPath()
-                catch {
-                  case _: NoSuchFileException if !Files.isSymbolicLink(path) && path.getParent != null =>
-                    resolve(path.getParent).resolve(path.getFileName)
-                }
-              disjoint(stateRoot, lexical) && disjoint(stateRoot, resolve(lexical))
+      else if (uri.getScheme.equalsIgnoreCase("file")) {
+        if (uri.getAuthority != null) false
+        else {
+          val lexical = Paths.get(uri).toAbsolutePath.normalize()
+          // Resolve existing ancestor symlinks even when the output directory does not yet exist.
+          // Probe each path once: a sink directory that a queue worker creates or removes between
+          // separate existence probes must not read as unresolvable and permanently disable reuse.
+          def resolve(path: NioPath): NioPath =
+            try path.toRealPath()
+            catch {
+              case _: NoSuchFileException if !Files.isSymbolicLink(path) && path.getParent != null =>
+                resolve(path.getParent).resolve(path.getFileName)
             }
-          case "abfs" =>
-            uri.getAuthority != null && impl.getName == "org.apache.hadoop.fs.azurebfs.AzureBlobFileSystem"
-          case "abfss" =>
-            uri.getAuthority != null && impl.getName == "org.apache.hadoop.fs.azurebfs.SecureAzureBlobFileSystem"
-          case "hdfs" =>
-            uri.getAuthority != null && impl.getName == "org.apache.hadoop.hdfs.DistributedFileSystem"
-          case _ => false
+          disjoint(stateRoot, lexical) && disjoint(stateRoot, resolve(lexical))
         }
-      }
+      } else
+        // A filesystem that writes the URI's path to local disk, as a local emulation may, must still miss the root.
+        uri.getAuthority != null && nonLocalFileSystem(value, conf) &&
+        scala.util.Try(Paths.get(uri.getPath).normalize()).toOption.forall(disjoint(stateRoot, _))
     } catch { case NonFatal(_) => false }
 
   /** The local path `value` names: a path without a scheme or a `file:` URI. None for any other scheme. */

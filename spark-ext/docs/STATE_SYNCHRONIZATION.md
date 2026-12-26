@@ -211,7 +211,12 @@ Eligibility requires an explicit or default local `spark.openivm.statePath`
 disjoint from the Spark warehouse (a warehouse on OneLake or another remote
 filesystem is disjoint), single-process RocksDB, telemetry file sinks outside
 the state root, and a destination URI not observed with a second local state
-root in this driver. Any unresolved/shared configuration takes a fresh
+root in this driver. A telemetry sink is outside the state root when its
+`file:` path lies outside it, whichever filesystem serves `file:`, or when its
+URI names an authority on a filesystem that is not the local one, such as
+OneLake's `abfss:`, whichever class implements it. This holds whether the
+OneLake telemetry directory is configured or derived from the home lakehouse.
+Any unresolved/shared configuration takes a fresh
 synchronous capture on every request; it never reuses an in-flight pass or
 cached archive. Overlapping or unresolvable telemetry sinks invalidate the
 coverage proof for the live state root. Receipts bind acknowledgements to the
