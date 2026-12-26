@@ -4,7 +4,7 @@ import org.apache.hadoop.fs.{FileStatus, FileSystem, Path}
 import org.apache.spark.SparkContext
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.openivm.SparkSessionAccess
-import org.openivm.spark.common.{FeatureGate, OpenIvmStatePaths, RocksDbMvCatalogBackend}
+import org.openivm.spark.common.{FeatureGate, OpenIvmStatePaths, RefreshSqlLogAsyncFlusher, RocksDbMvCatalogBackend}
 import org.openivm.spark.telemetry.{BoundedTelemetryRuntime, OpenIvmExecutionSpan}
 import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
 import org.slf4j.LoggerFactory
@@ -1476,11 +1476,70 @@ object OpenIvmStateSync {
     }
 
   /** Select the command's backup policy, then run cleanup only after publication succeeds. */
-  def backupForCommand(spark: SparkSession, afterPublish: () => Unit = () => ()): Unit =
+  def backupForCommand(spark: SparkSession, afterPublish: () => Unit = () => ()): Unit = {
+    publishEvidenceAtSessionEnd(spark)
     if (FeatureGate.stateSyncAsyncEnabled(spark)) backupAsync(spark, afterPublish)
     else {
       backupNow(spark)
       afterPublish()
+    }
+  }
+
+  // The session that publishes each local root's unpublished refresh evidence at session end, by root.
+  private final case class EvidenceTail(appId: String, spark: SparkSession)
+  private val evidenceTails        = new ConcurrentHashMap[String, EvidenceTail]()
+  private val lastPublicationNanos = new ConcurrentHashMap[String, java.lang.Long]()
+  // How long this driver took to download, verify and extract each local root's published archive.
+  private val lastRestoreNanos  = new ConcurrentHashMap[String, java.lang.Long]()
+  private val QueryLogQuiesceMs = 30000L
+
+  // A command whose other writes change nothing publishes none of its own (#502), so the refresh evidence it records
+  // waits for a later publication, which the session end makes if none did.
+  private def publishEvidenceAtSessionEnd(spark: SparkSession): Unit =
+    if (
+      stateSyncUri(spark).nonEmpty && (FeatureGate.queryLogEnabled(spark) || FeatureGate.profileRefreshEnabled(spark))
+    ) {
+      evidenceTails.put(canonicalLocalRoot(spark), EvidenceTail(spark.sparkContext.applicationId, spark))
+      OpenIvmRocksDBRegistry.installSessionEndHooks(spark)
+    }
+
+  /** Publishes, once, the refresh evidence that the commands of `appId`, or of every application, left to a later
+    * publication that never came, with the query log's pending rows. The root's last publication, or else this
+    * driver's restore of its archive, estimates how long that takes. A root whose estimate exceeds what the drain has
+    * left, or that has none, keeps it unpublished, as a failure does.
+    */
+  private def publishEvidenceTails(appId: Option[String], deadline: Long): Unit =
+    evidenceTails.asScala.toVector.foreach { case (root, tail) =>
+      if (appId.forall(_ == tail.appId) && evidenceTails.remove(root, tail))
+        try
+          if (OpenIvmStateBarrier.unpublishedEvidence(tail.spark)) {
+            val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
+            val estimate = Option(lastPublicationNanos.get(root))
+              .map(nanos => "last publication" -> nanos)
+              .orElse(Option(lastRestoreNanos.get(root)).map(nanos => "restore" -> nanos))
+              .map { case (basis, nanos) => basis -> TimeUnit.NANOSECONDS.toMillis(nanos) }
+            if (remainingMs <= 0L || estimate.forall(_._2 > remainingMs))
+              log.warn(
+                s"openivm state-sync: the refresh evidence of the last commands on $root stays unpublished: " +
+                  estimate.fold("no publication or restore of it estimates a publication's duration") {
+                    case (basis, ms) => s"its $basis took $ms ms"
+                  } + s", and $remainingMs ms of ${FeatureGate.StateSyncDrainTimeoutKey} remain"
+              )
+            else {
+              RefreshSqlLogAsyncFlusher.awaitQuiescence(math.min(remainingMs, QueryLogQuiesceMs))
+              // No durable change waits, so a covered acknowledgment would otherwise answer without publishing.
+              stateSyncUri(tail.spark).foreach { uri =>
+                backupStateFor(effectiveStateSyncKey(tail.spark, uri)).invalidatePublishedCoverage()
+              }
+              backupNow(tail.spark)
+            }
+          }
+        catch {
+          case NonFatal(error) =>
+            log.warn(
+              s"openivm state-sync: the refresh evidence of the last commands on $root stays unpublished: $error"
+            )
+        }
     }
 
   private def backupAsync(
@@ -1631,6 +1690,7 @@ object OpenIvmStateSync {
         unfinished = unfinished.filter(state => state.publicationPending && !state.writerRefused)
       }
       unfinished = targets.filter(_.publicationPending)
+      publishEvidenceTails(appId, deadline)
     } finally {
       targets.foreach { state =>
         state.endDrain()
@@ -1854,7 +1914,8 @@ object OpenIvmStateSync {
       if (firstPublication && unpublished.isEmpty) {
         log.warn(s"openivm state-sync: ignoring an incomplete first publication at $uri; starting with empty state")
         Files.createDirectories(local.toPath)
-      } else
+      } else {
+        val started = System.nanoTime()
         try
           installSnapshot(local) { staged =>
             read(staged, full = true, localState = false)
@@ -1868,6 +1929,8 @@ object OpenIvmStateSync {
               if unpublished.isDefined && !error.isInstanceOf[java.io.InterruptedIOException] =>
             throw unverifiablePending(remoteRoot, generation.get, error.getMessage, error)
         }
+        if (restorable.nonEmpty) lastRestoreNanos.put(canonicalLocalRoot(spark), System.nanoTime() - started)
+      }
     } else {
       val live = files.iterator
         .map(f => local.toPath.relativize(f.toPath).toString.replace(File.separatorChar, '/'))
@@ -2052,6 +2115,8 @@ object OpenIvmStateSync {
     var coveredGuardedDrop = Option.empty[(BackupState, Object)]
     var coveredCleanups    = Vector.empty[() => Unit]
     var capturedMutationGeneration = Option.empty[Long]
+    var capturedEvidence           = 0L
+    var publicationStarted         = System.nanoTime()
     try {
       val captureHook = beforeCaptureHookForTesting
       if (captureHook != null) captureHook()
@@ -2061,6 +2126,9 @@ object OpenIvmStateSync {
         OpenIvmStateBarrier.withCapture(spark, publication = true) {
           trace.endPhase(barrierStarted, "success")
           barrierAcquired = true
+          // Its duration estimates a session-end publication's, which no writer delays.
+          publicationStarted = System.nanoTime()
+          capturedEvidence = OpenIvmStateBarrier.evidenceGeneration(spark)
           // Capture tickets with the tree, not at upload time. A newer removal must
           // remain pending even if this archive commits after that removal.
           backup.foreach { state =>
@@ -2139,6 +2207,8 @@ object OpenIvmStateSync {
       }
       val onCommitted = () => {
         published = true
+        OpenIvmStateBarrier.publishedEvidence(spark, capturedEvidence)
+        lastPublicationNanos.put(canonicalLocalRoot(spark), System.nanoTime() - publicationStarted)
         coveredLegacyDrop.foreach { case (state, ticket) => legacyDrops.remove(state, ticket) }
         coveredGuardedDrop.foreach { case (state, ticket) => state.pendingDrop.compareAndSet(ticket, null) }
         backup.foreach { state =>
@@ -2614,6 +2684,9 @@ object OpenIvmStateSync {
     destinationLocks.clear()
     stateSyncRootsByUri.clear()
     sharedStateSyncUris.clear()
+    evidenceTails.clear()
+    lastPublicationNanos.clear()
+    lastRestoreNanos.clear()
   }
 
   private def relativize(root: Path, child: Path): String = {
