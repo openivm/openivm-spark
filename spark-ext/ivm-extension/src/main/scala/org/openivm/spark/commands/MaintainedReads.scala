@@ -19,13 +19,18 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{
 }
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
+  Expand,
   Filter,
+  Generate,
+  Join,
   LogicalPlan,
   Project,
   SubqueryAlias,
+  Union,
   View,
   Window
 }
+import org.apache.spark.sql.catalyst.util.toPrettySQL
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.{AddFile, CommitInfo, RemoveFile}
 import org.apache.spark.sql.functions.{coalesce, col, greatest, least, lit, max, when}
@@ -97,11 +102,17 @@ private[commands] object MaintainedReads extends Logging {
   }
 
   /** What a view keeps as state: its summaries, the reads they cover, and the inputs whose every whole read they cover.
+    * `summarized` holds every read that some summary covers, kept or not: a read outside it is one no summary takes.
     */
-  final case class Detection(summaries: Seq[Summary], covered: java.util.Set[LogicalPlan], inputs: Set[String])
+  final case class Detection(
+      summaries: Seq[Summary],
+      covered: java.util.Set[LogicalPlan],
+      inputs: Set[String],
+      summarized: java.util.Set[LogicalPlan]
+  )
 
   object Detection {
-    val Empty: Detection = Detection(Nil, identities(Nil), Set.empty)
+    val Empty: Detection = Detection(Nil, identities(Nil), Set.empty, identities(Nil))
   }
 
   /** Where an output of a summarized aggregate comes from in its state: a grouping key or an aggregate value. */
@@ -307,8 +318,126 @@ private[commands] object MaintainedReads extends Logging {
       val distinct = mutable.LinkedHashMap.empty[Seq[ExprId], Summary]
       kept.foreach(s => distinct.getOrElseUpdate(s.node.output.map(_.exprId), s))
       val keptReads = kept.flatMap(reads).toVector
-      Detection(distinct.values.toVector, identities(keptReads.map(_._2)), keptReads.map(_._1).toSet)
+      Detection(distinct.values.toVector, identities(keptReads.map(_._2)), keptReads.map(_._1).toSet, covered)
     }
+
+  /** Why no summary keeps `input` as state, from the first of its whole `reads` that no summary takes: what reads it
+    * before, or instead of, an aggregate a refresh can update from the input's changes.
+    */
+  def blocker(
+      plan: LogicalPlan,
+      sourceOf: LogicalPlan => Option[String],
+      input: String,
+      reads: Seq[LogicalPlan],
+      summarized: java.util.Set[LogicalPlan]
+  ): Option[String] =
+    reads.iterator
+      .filterNot(summarized.contains)
+      .map(read => above(plan, read).flatMap(why(_, sourceOf, input)))
+      .collectFirst { case Some(reason) => reason }
+
+  /** A node above a read: an operator, or the subquery expression whose plan holds the read. */
+  private sealed trait Above
+  private final case class Parent(node: LogicalPlan)            extends Above
+  private final case class Nested(subquery: SubqueryExpression) extends Above
+
+  /** The nodes above `read` in `plan`, nearest first, through subqueries. */
+  private def above(plan: LogicalPlan, read: LogicalPlan): Option[List[Above]] =
+    if (plan eq read) Some(Nil)
+    else
+      plan.children.iterator
+        .map(child => above(child, read).map(_ :+ Parent(plan)))
+        .collectFirst { case Some(path) => path }
+        .orElse(
+          plan.expressions.iterator
+            .flatMap(_.collect { case s: SubqueryExpression => s })
+            .map(s => above(s.plan, read).map(_ ++ List(Nested(s), Parent(plan))))
+            .collectFirst { case Some(path) => path }
+        )
+
+  // The first operator above a read that a summary does not read through, as `chain` walks it, and why.
+  private def why(path: List[Above], sourceOf: LogicalPlan => Option[String], input: String): Option[String] =
+    path.dropWhile {
+      case Parent(p: Project)       => p.projectList.forall(plain)
+      case Parent(f: Filter)        => plain(f.condition)
+      case Parent(_: SubqueryAlias) => true
+      case Parent(_: View)          => true
+      case _                        => false
+    } match {
+      case Nil                   => Some("the view returns its rows rather than aggregating them")
+      case Nested(subquery) :: _ => Some(s"${subqueryKind(subquery)} subquery reads it")
+      case Parent(node) :: _ =>
+        node match {
+          case p: Project =>
+            p.projectList.find(e => !plain(e)).map(e => s"the expression ${shown(e)} above it ${impurity(e)}")
+          case f: Filter =>
+            conjuncts(f.condition).find(c => !plain(c)).map(c => s"the condition ${shown(c)} above it ${impurity(c)}")
+          case a: Aggregate => aggregated(a)
+          case j: Join =>
+            j.collect { case read => sourceOf(read) }.flatten.distinct.filterNot(_ == input) match {
+              case Nil    => Some(s"a ${j.joinType.sql} JOIN reads it before any aggregate does")
+              case others => Some(s"it is joined with ${others.mkString(", ")} before any aggregate reads it")
+            }
+          case _: Union    => Some("a UNION combines it with other reads before any aggregate reads it")
+          case _: Expand   => Some("GROUPING SETS, ROLLUP or CUBE reads it before the aggregate does")
+          case _: Generate => Some("a generator such as explode() reads it before any aggregate does")
+          case _: Window   => Some("a window function reads it before any aggregate does")
+          case other       => Some(s"${other.nodeName} reads it before any aggregate does")
+        }
+    }
+
+  // Why `a`, the first operator above a read, is no summary: a GROUP BY key, an aggregate or an output.
+  private def aggregated(a: Aggregate): Option[String] =
+    a.groupingExpressions
+      .find(k => !plain(k))
+      .map(k => s"its GROUP BY key ${shown(k)} ${impurity(k)}")
+      .orElse(
+        a.aggregateExpressions
+          .flatMap(_.collect { case ae: AggregateExpression if !supported(ae) => ae })
+          .headOption
+          .map(ae =>
+            s"the aggregate over it computes ${shown(ae)}, which a refresh can't update from the input's changes " +
+              "(it keeps MIN, MAX, COUNT, integer SUM, COUNT_IF, BOOL_OR and BOOL_AND)"
+          )
+      )
+      .orElse(a.aggregateExpressions.find(e => !slotted(a, e)).map { e =>
+        s"the aggregate over it outputs ${shown(e)}, which is neither an aggregate nor a GROUP BY key; compute it " +
+          "in an outer query instead"
+      })
+
+  // Whether an output of `a` is a supported aggregate or a grouping key, as `slots` maps it.
+  private def slotted(a: Aggregate, e: NamedExpression): Boolean = e match {
+    case Alias(ae: AggregateExpression, _) if supported(ae) => true
+    case Alias(child, _)                                    => a.groupingExpressions.exists(_.semanticEquals(child))
+    case other                                              => a.groupingExpressions.exists(_.semanticEquals(other))
+  }
+
+  private def impurity(e: Expression): String =
+    if (clocked(e)) "reads the clock"
+    else if (SubqueryExpression.hasSubquery(e)) "has a subquery"
+    else "is not deterministic"
+
+  private def conjuncts(e: Expression): Seq[Expression] = e match {
+    case And(left, right) => conjuncts(left) ++ conjuncts(right)
+    case other            => Seq(other)
+  }
+
+  private def subqueryKind(subquery: SubqueryExpression): String = subquery match {
+    case _: Exists         => "an EXISTS"
+    case _: ListQuery      => "an IN"
+    case _: ScalarSubquery => "a scalar"
+    case _                 => "a"
+  }
+
+  // An expression as the error shows it: Spark's SQL for a column name, without an alias, cut short when long.
+  private def shown(e: Expression): String = {
+    val bare = e match {
+      case Alias(child, _) => child
+      case other           => other
+    }
+    val sql = Try(toPrettySQL(bare)).getOrElse(render(bare))
+    if (sql.length <= 120) sql else sql.take(117) + "..."
+  }
 
   def report(summaries: Seq[Summary], array: ArrayNode): Unit =
     summaries.foreach { s =>
