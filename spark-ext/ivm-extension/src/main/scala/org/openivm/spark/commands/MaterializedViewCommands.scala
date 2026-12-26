@@ -5791,7 +5791,11 @@ case class CreateMaterializedViewCommand(
                 "touches, so the view would diverge from a recompute of its query. Remove them, or set " +
                 s"${FeatureGate.AllowNonDeterministicKey}=true to accept that divergence" +
                 clockWindowRefusal.fold("")(r =>
-                  s". It reads the clock, and ${RefreshTypeCode.ClockWindowRecomputeName} cannot bound it: ${r.message}"
+                  if (r.capacity)
+                    s". It reads the clock, which ${RefreshTypeCode.ClockWindowRecomputeName} would handle but for " +
+                      s"the size of an input: ${r.message.stripSuffix(".")}"
+                  else
+                    s". It reads the clock, and ${RefreshTypeCode.ClockWindowRecomputeName} cannot bound it: ${r.message}"
                 ) + ".")
             )
           )

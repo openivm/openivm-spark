@@ -236,7 +236,8 @@ case class ExplainCreateMaterializedViewCommand(
             admission.oversized.foreach { lookup =>
               warnings.add(
                 s"Lookup ${lookup.input} has ${lookup.bytes} bytes, more than " +
-                  s"${admission.limitSetting} (${admission.limit}); CREATE refuses this definition."
+                  s"${admission.limitSetting} (${admission.limit}); CREATE refuses this definition." +
+                  lookup.unmaintained.fold("")(why => s" It isn't kept as aggregate state because $why.")
               )
             }
             admission.oversizedProbes.foreach { probe =>
