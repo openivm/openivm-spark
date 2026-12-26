@@ -1159,7 +1159,9 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       val marker  = remote.resolve("openivm-manifests/MANIFEST-1")
       val invalid = RocksDBCodec.utf8(s"""{"version":1,"txnId":"${UUID.randomUUID()}"}""")
       Files.write(marker, invalid)
-      intercept[java.io.IOException](MvCatalog.list(f.spark)).getMessage should include("incomplete local state")
+      val refused = intercept[StateSyncWriterException](MvCatalog.list(f.spark))
+      refused.errorClass shouldBe StateSyncWriterException.UnprovenStore
+      refused.getMessage should include("incomplete local state")
       f.local.exists() shouldBe false
       f.state.list().exists(_.startsWith(".openivm-state-restore-")) shouldBe false
       Files.readAllBytes(marker) shouldBe invalid

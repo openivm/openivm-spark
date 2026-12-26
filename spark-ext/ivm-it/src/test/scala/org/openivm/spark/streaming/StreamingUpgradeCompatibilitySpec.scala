@@ -12,8 +12,9 @@ import java.util.concurrent.TimeUnit
 import scala.jdk.CollectionConverters._
 
 /** Streaming tables that an earlier OpenIVM assembly created, with every OpenIVM location named in another lakehouse,
-  * resume in this build once those settings are dropped for the derived ones. The earlier assembly predates range
-  * proofs, so the operator adopts each stream's last epoch once. Opt-in: set `OPENIVM_UPGRADE_ASSEMBLY` to the earlier
+  * resume in this build once those settings are dropped for the derived ones, and again after one more run of that
+  * assembly on a state-sync root both share, as after a rollback. The earlier assembly predates range proofs, so the
+  * operator adopts each stream's last epoch once per upgrade. Opt-in: set `OPENIVM_UPGRADE_ASSEMBLY` to the earlier
   * assembly built for this Spark line.
   */
 class StreamingUpgradeCompatibilitySpec extends AnyFunSpec with StreamingSqlTestSupport {
@@ -122,6 +123,23 @@ class StreamingUpgradeCompatibilitySpec extends AnyFunSpec with StreamingSqlTest
       .map("%02x".format(_))
       .mkString
 
+  /** The settings every application of a scenario under `root` shares, whichever assembly it runs. */
+  private def baseSettings(root: Path): Map[String, String] = Map(
+    "spark.ui.enabled"             -> "false",
+    "spark.sql.shuffle.partitions" -> "1",
+    "spark.sql.session.timeZone"   -> "UTC",
+    "spark.sql.extensions" -> "io.delta.sql.DeltaSparkSessionExtension,org.openivm.spark.OpenIvmSparkExtensions",
+    "spark.sql.catalog.spark_catalog"                   -> "org.apache.spark.sql.delta.catalog.DeltaCatalog",
+    "spark.openivm.enabled"                             -> "true",
+    "spark.sql.catalogImplementation"                   -> "hive",
+    "spark.hadoop.javax.jdo.option.ConnectionURL"       -> s"jdbc:derby:;databaseName=$root/metastore;create=true",
+    "spark.sql.warehouse.dir"                           -> s"$root/environment-warehouse",
+    "spark.openivm.stateSync.async.enabled"             -> "false",
+    "spark.sql.streaming.fileSource.cleaner.numThreads" -> "0",
+    "spark.sql.streaming.stateStore.providerClass" ->
+      "org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider"
+  )
+
   describe("an upgrade from an earlier OpenIVM assembly") {
     it("resumes its streams exactly when the named locations give way to derived ones") {
       assume(earlier.nonEmpty, "set OPENIVM_UPGRADE_ASSEMBLY to the earlier assembly of this Spark line")
@@ -139,21 +157,7 @@ class StreamingUpgradeCompatibilitySpec extends AnyFunSpec with StreamingSqlTest
       }
       deliver("01", "START")
 
-      val common = Map(
-        "spark.ui.enabled"             -> "false",
-        "spark.sql.shuffle.partitions" -> "1",
-        "spark.sql.session.timeZone"   -> "UTC",
-        "spark.sql.extensions" -> "io.delta.sql.DeltaSparkSessionExtension,org.openivm.spark.OpenIvmSparkExtensions",
-        "spark.sql.catalog.spark_catalog"                   -> "org.apache.spark.sql.delta.catalog.DeltaCatalog",
-        "spark.openivm.enabled"                             -> "true",
-        "spark.sql.catalogImplementation"                   -> "hive",
-        "spark.hadoop.javax.jdo.option.ConnectionURL"       -> s"jdbc:derby:;databaseName=$root/metastore;create=true",
-        "spark.sql.warehouse.dir"                           -> s"$root/environment-warehouse",
-        "spark.openivm.stateSync.async.enabled"             -> "false",
-        "spark.sql.streaming.fileSource.cleaner.numThreads" -> "0",
-        "spark.sql.streaming.stateStore.providerClass" ->
-          "org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider"
-      )
+      val common = baseSettings(root)
       // The earlier deployment named every OpenIVM location in a lakehouse other than the streams' own.
       val named = common ++ Map(
         "spark.openivm.statePath"                       -> s"$root/driver-earlier",
@@ -274,6 +278,88 @@ class StreamingUpgradeCompatibilitySpec extends AnyFunSpec with StreamingSqlTest
       files(root.resolve("lh_shared/Files/_openivm-state-sync")) shouldBe earlierRoot
       Option(root.resolve("lh_home/Files/_openivm-state-sync/.openivm-state-sync/commits").toFile.list())
         .exists(_.exists(_.endsWith(".commit"))) shouldBe true
+    }
+
+    it("upgrades again after one run of the earlier assembly on the state-sync root both share") {
+      assume(earlier.nonEmpty, "set OPENIVM_UPGRADE_ASSEMBLY to the earlier assembly of this Spark line")
+      val root = Files.createDirectories(Paths.get(scratchPath("rollback")))
+      val home = s"file:$root/lh_home"
+      // The earlier deployment named the location this build derives from the streams' lakehouse, so both releases
+      // write one root, and a rollback to the earlier release commits to the stores this build sealed.
+      def earlierRun(driver: String) = baseSettings(root) ++ Map(
+        "spark.openivm.statePath"     -> s"$root/$driver",
+        "spark.openivm.stateSync.uri" -> s"$home/Files/_openivm-state-sync"
+      )
+      def derived(driver: String) = baseSettings(root) + ("spark.openivm.statePath" -> s"$root/$driver")
+      val adopt                   = "spark.openivm.streaming.resume.adoptLegacyCheckpoints"
+      val classpath               = System.getProperty("java.class.path").split(File.pathSeparator).toSeq
+      val earlierClasspath        = earlier.get.getPath +: classpath.filterNot(ownModule.findFirstIn(_).nonEmpty)
+      val options                 = "TBLPROPERTIES ('outputMode' = 'append', 'trigger' = 'availableNow')"
+      val parent = s"RUN CREATE STREAMING TABLE rb_dbo.rb_parent $options AS SELECT id FROM STREAM(rb_dbo.rb_src)"
+      val child = s"RUN CREATE STREAMING TABLE rb_dbo.rb_child $options " +
+        "AS SELECT id, id * 10 AS tens FROM STREAM(rb_dbo.rb_parent)"
+      // The earlier release created one view and refreshes it in the rollback too; this build created the other.
+      val views                 = Seq("rb_earlier_view", "rb_view")
+      def create(view: String)  = s"CREATE MATERIALIZED VIEW rb_dbo.$view AS SELECT id, tens FROM rb_dbo.rb_child"
+      def refresh(view: String) = s"REFRESH MATERIALIZED VIEW rb_dbo.$view"
+      def insert(id: Int)       = s"INSERT INTO rb_dbo.rb_src VALUES ($id)"
+      def copy(view: String)    = root.resolve(s"$view-copy")
+      def copyOf(view: String) =
+        s"CREATE TABLE ${view}_copy USING DELTA LOCATION '${copy(view)}' AS SELECT * FROM rb_dbo.$view"
+
+      run(root, "rb-earlier", earlierClasspath, earlierRun("driver-1"))(
+        s"CREATE DATABASE rb_dbo LOCATION '$home/Tables/rb_dbo'",
+        "CREATE TABLE rb_dbo.rb_src (id INT) USING DELTA",
+        insert(1),
+        parent,
+        child,
+        create("rb_earlier_view")
+      )
+      run(root, "rb-adopted", classpath, derived("driver-2") + (adopt -> "true"))(
+        insert(2),
+        parent,
+        child,
+        refresh("rb_earlier_view"),
+        create("rb_view")
+      )
+      run(root, "rb-upgraded", classpath, derived("driver-3"))(Seq(insert(3), parent, child) ++ views.map(refresh): _*)
+      val tables = Seq("rb_parent", "rb_child").map(name => name -> tableId(root, name)).toMap
+
+      // One run of the earlier release on the root this build sealed, as a rollback is.
+      run(root, "rb-rolled-back", earlierClasspath, earlierRun("driver-4"))(
+        insert(4),
+        parent,
+        child,
+        refresh("rb_earlier_view")
+      )
+
+      // Restore seals what that release left, so a stream refuses only its unproven epoch and names the setting.
+      val (exit, output) = launch(root, "rb-refused", classpath, derived("driver-5"))(parent)
+      exit should not be 0
+      output should include(s"set $adopt=true")
+      output should not include "incomplete local state"
+      run(root, "rb-upgraded-again", classpath, derived("driver-6") + (adopt -> "true"))(
+        Seq(insert(5), parent, child) ++ views.map(refresh): _*
+      )
+      run(root, "rb-after", classpath, derived("driver-7"))(
+        Seq(insert(6), parent, child) ++ views.map(refresh) ++ views.map(copyOf): _*
+      )
+
+      tables.foreach { case (name, id) => tableId(root, name) shouldBe id }
+      column(root, "rb_parent", "id") shouldBe (1 to 6).map(_.toString)
+      column(root, "rb_child", "id") shouldBe (1 to 6).map(_.toString)
+      views.foreach { view =>
+        withClue(s"$view: ") {
+          spark.read
+            .format("delta")
+            .load(copy(view).toString)
+            .select("id", "tens")
+            .collect()
+            .map(row => row.getInt(0) -> row.getInt(1))
+            .toSeq
+            .sorted shouldBe (1 to 6).map(id => id -> id * 10)
+        }
+      }
     }
   }
 }
