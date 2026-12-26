@@ -281,10 +281,14 @@ object RefreshProfileCatalog {
       .flatten
       .map(decodeLatest)
 
-  /** Forgets the latest evidence of `view`, as `DROP MATERIALIZED VIEW` does. Its profile rows age out as before. */
+  /** Forgets the latest evidence of `view`, as `DROP MATERIALIZED VIEW` does. Its profile rows age out as before. A
+    * store that has not yet kept the newest evidence of each view does so first: that would otherwise find `view`
+    * without latest evidence later and keep its newest row again, past the retention of every profile row.
+    */
   def forgetView(spark: SparkSession, view: String): Unit =
     if (new File(dbPath(spark), "CURRENT").isFile)
       withStore(spark) { db =>
+        if (db.get(LatestEvidenceCfName, IndexedKey).isEmpty) indexEarlierEvidence(db)
         if (db.get(LatestEvidenceCfName, latestKey(view)).nonEmpty) {
           db.withBatch(batch => OpenIvmRocksDBBatchOps.delete(db, batch, LatestEvidenceCfName, latestKey(view)))
           ()
