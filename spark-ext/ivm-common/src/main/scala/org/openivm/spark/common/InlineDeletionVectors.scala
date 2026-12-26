@@ -13,6 +13,7 @@ import org.apache.spark.sql.delta.actions.{
   DeletionVectorDescriptor,
   RemoveFile
 }
+import org.apache.spark.sql.delta.util.FileNames
 import org.apache.spark.sql.functions.{col, lit}
 import org.apache.spark.sql.types.TimestampType
 
@@ -78,15 +79,30 @@ object InlineDeletionVectors extends Logging {
   def versions(log: DeltaLog, startExclusive: Long, endInclusive: Long, limit: Long): Vector[Long] =
     if (endInclusive <= startExclusive) Vector.empty
     else
-      log
-        .getChanges(startExclusive + 1L, failOnDataLoss = false)
-        .takeWhile(_._1 <= endInclusive)
-        .collect { case (version, actions) if atRisk(actions, limit) => version }
-        .toVector
+      commits(log, startExclusive, endInclusive).collect {
+        case (version, actions) if atRisk(actions, limit) => version
+      }.toVector
+
+  /** The actions of each commit of `log` in (`startExclusive`, `endInclusive`], read from the commit files of the
+    * snapshot `log` last loaded when it holds them all, so checking a range neither lists nor updates the log. A range
+    * that snapshot doesn't hold, such as one before its checkpoint, is read from the log.
+    */
+  private def commits(log: DeltaLog, startExclusive: Long, endInclusive: Long): Iterator[(Long, Seq[Action])] = {
+    val files = log.unsafeVolatileSnapshot.logSegment.deltas
+      .map(_.getPath)
+      .filter(FileNames.isDeltaFile)
+      .map(path => FileNames.deltaVersion(path) -> path)
+      .filter { case (version, _) => version > startExclusive && version <= endInclusive }
+      .sortBy(_._1)
+    if (files.map(_._1) == (startExclusive + 1L to endInclusive)) {
+      val conf = log.newDeltaHadoopConf()
+      files.iterator.map { case (version, path) => version -> log.store.read(path, conf).map(Action.fromJson) }
+    } else log.getChanges(startExclusive + 1L, failOnDataLoss = false).takeWhile(_._1 <= endInclusive)
+  }
 
   /** `rows`, the replay of `version` of `log`, stamped with the commit timestamp Delta's change-feed reader gives it. */
   private[spark] def stamped(spark: SparkSession, log: DeltaLog, version: Long, rows: DataFrame): DataFrame = {
-    val inCommit = log.getChanges(version, failOnDataLoss = true).take(1).toList match {
+    val inCommit = commits(log, version - 1L, version).take(1).toList match {
       case (`version`, actions) :: Nil =>
         actions.collectFirst { case info: CommitInfo => info.inCommitTimestamp }.flatten
       case _ => None
