@@ -90,11 +90,11 @@ private[spark] object MaterializedViewReplacement extends Logging {
       properties: Map[String, String],
       namespace: Seq[String]
   ) {
-    def ddl(name: TableIdentifier): String = {
+    def ddl(name: TableIdentifier, replace: Boolean = false): String = {
       val props =
         if (properties.isEmpty) ""
         else s"TBLPROPERTIES (${renderTableProperties(properties).mkString(", ")}) "
-      s"CREATE VIEW ${sqlIdent(name)} ${props}AS $text"
+      s"CREATE ${if (replace) "OR REPLACE " else ""}VIEW ${sqlIdent(name)} ${props}AS $text"
     }
   }
 

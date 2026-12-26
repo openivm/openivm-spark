@@ -73,10 +73,11 @@ private[commands] final class CreateRecoveryProof(
       .getBytes(java.nio.charset.StandardCharsets.US_ASCII)
   }
 
-  // An input view without replayable SQL cannot authorize a future recovery.
-  def record(target: Snapshot): Unit =
+  // An input view without replayable SQL cannot authorize a future recovery. An adopted table replaces the proof of
+  // the load it was created with.
+  def record(target: Snapshot, overwrite: Boolean = false): Unit =
     RefreshEvidence.viewDefinitions(plan).foreach { views =>
-      CreateRecoveryProof.write(spark, path, digest(target, views))
+      CreateRecoveryProof.write(spark, path, digest(target, views), overwrite)
     }
 
   def verify(target: Snapshot, registered: Boolean): Unit = {

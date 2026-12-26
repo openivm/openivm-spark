@@ -4726,7 +4726,8 @@ case class CreateMaterializedViewCommand(
     replacing: Option[MaterializedViewReplacement.Intent] = None,
     sourceOptions: Seq[DeltaSourcePolicy.Declaration] = Nil,
     statementHash: String = "",
-    inputDefaults: Boolean = true
+    inputDefaults: Boolean = true,
+    adopting: Option[String] = None
 ) extends LeafRunnableCommand {
 
   override def run(spark: SparkSession): Seq[Row] =
@@ -4736,16 +4737,22 @@ case class CreateMaterializedViewCommand(
     LakehouseRoots.bind(spark, name, "Materialized view")
     OpenIvmStateSync.checkWriter(spark)
     // A view whose state this application does not have is refused before anything changes; CREATE OR REPLACE releases
-    // it (#486).
-    if (!orReplace && replacing.isEmpty)
-      LostViewState.leftover(spark, name).filter(_.refreshed).foreach { left =>
+    // it (#486). CREATE IF NOT EXISTS adopts the table of such a view whose inputs it reads exactly, and rebuilds its
+    // state there.
+    val lost =
+      if (orReplace || replacing.nonEmpty || adopting.nonEmpty) None
+      else LostViewState.leftover(spark, name).filter(_.refreshed)
+    lost match {
+      case Some(left) if adopts(spark, left) => return copy(adopting = Some(left.tableId)).run(spark)
+      case Some(left) =>
         throw LostViewState.refusal(
           spark,
           left,
           if (ifNotExists) "CREATE MATERIALIZED VIEW IF NOT EXISTS" else "CREATE MATERIALIZED VIEW",
           skipsChangeCommits(spark)
         )
-      }
+      case None => ()
+    }
     // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
     val published = MvCatalog.publishedName(spark, name)
     if (published != name) return copy(name = published).run(spark)
@@ -4794,6 +4801,21 @@ case class CreateMaterializedViewCommand(
         if (sourceOptions.nonEmpty || !inputDefaults) sourceOptions else DeltaInputs.implicitDeclarations(spark, this)
       declared.exists(_.policy.skip)
     }.toOption
+
+  // Whether CREATE IF NOT EXISTS adopts the table of the lost view `left`: under state sync, whose writer lease admits
+  // no other application to the restored root, the view reads every input exactly, through its change data feed, and
+  // its table is one OpenIVM's refreshes changed last that records this statement's query hash.
+  private def adopts(spark: SparkSession, left: LostViewState.Leftover): Boolean =
+    ifNotExists && StreamingDependencyWitness.configured(spark) &&
+      FeatureGate.changeFeedMode(spark) == ChangeFeedMode.Cdf && sourceOptions.isEmpty &&
+      (!inputDefaults || Try(DeltaInputs.implicitDeclarations(spark, this).isEmpty).getOrElse(false)) &&
+      LostViewState.adoptable(
+        spark,
+        left,
+        properties.collectFirst {
+          case (key, hash) if key.equalsIgnoreCase(MaterializedViewLifecycle.QueryHashKey) => hash
+        }
+      )
 
   // On the first Delta-backed CREATE even the existence probe initializes the catalog.
   private def requireDistinctFeedsBeforeCatalog(spark: SparkSession): Unit =
@@ -5966,9 +5988,12 @@ case class CreateMaterializedViewCommand(
         "Recovery needs a fresh Delta location and matching layout"
       )
     }
-    if (replaced.isEmpty && archived.isEmpty && usesBackingDataTable && MvCatalog.relationExists(spark, sqlIdent(name)))
+    if (
+      replaced.isEmpty && archived.isEmpty && adopting.isEmpty && usesBackingDataTable &&
+      MvCatalog.relationExists(spark, sqlIdent(name))
+    )
       throw new AnalysisException("TABLE_OR_VIEW_ALREADY_EXISTS", Map("relationName" -> sqlIdent(name)))
-    if (replaced.isEmpty && archived.isEmpty && recovery.isEmpty)
+    if (replaced.isEmpty && archived.isEmpty && recovery.isEmpty && adopting.isEmpty)
       reclaimUncommittedCreate(spark, name, dataIdent, dataLocation).foreach { reclaimed =>
         logWarning(
           s"[openivm] CREATE of ${sqlIdent(name)} removed $reclaimed, which an interrupted CREATE left at " +
@@ -6087,7 +6112,8 @@ case class CreateMaterializedViewCommand(
         properties.filterNot { case (key, value) =>
           key.startsWith(MvMetadata.WatermarkKeyPrefix) && value.startsWith("t:")
         }
-    if (replaced.isEmpty)
+    // An adopted table holds the rows of the view's refreshes, never an interrupted CREATE's load.
+    if (replaced.isEmpty && adopting.isEmpty)
       discardStaleLoad(spark, name, dataIdent, dataLocation, qualNames, fingerprint).foreach { change =>
         profile.appendStep("create_rebuild_stale_load", change.detail, 0L)
         logWarning(
@@ -6097,7 +6123,7 @@ case class CreateMaterializedViewCommand(
       }
     // The binding this declaration would certify if it reused the load: the same name, query, definition
     // identity and parents that publication binds. Another declaration cannot adopt the load.
-    if (replaced.isEmpty)
+    if (replaced.isEmpty && adopting.isEmpty)
       reclaimInterruptedCreate(
         spark,
         name,
@@ -6127,7 +6153,8 @@ case class CreateMaterializedViewCommand(
         }
       )
     val recoveredLoad =
-      recoverCreateWatermarkProperties(spark, dataLocation, Some(name -> dataIdent)).map(reusableLoad)
+      if (adopting.nonEmpty) None
+      else recoverCreateWatermarkProperties(spark, dataLocation, Some(name -> dataIdent)).map(reusableLoad)
     val watermarkProps = profile.timeStep("create_capture_watermarks", s"sources=${qualNames.size}") {
       val pinnedVersions = SparkTimeTravelSql.resolvedVersionPins(pinBinding.resolvedPins)
       val pinnedWatermarks = MvMetadata.changeWatermarkProperties(
@@ -6433,7 +6460,14 @@ case class CreateMaterializedViewCommand(
     // A retried load keeps its captured CDF snapshot only as recovered properties.
     val cdfCreate = cdfCreateSnapshots.isDefined || watermarkProps.contains(CdfCreateSnapshots.Property)
     val wrapperGeneration =
-      if (
+      if (adopting.nonEmpty)
+        // An adopted table keeps the generation that its public view and its CREATE recorded.
+        Try(
+          SessionCatalogLookup.getTableMetadata(spark, name).properties.get(CreateRecoveryProof.Generation)
+        ).toOption.flatten
+          .filter(_ => usesBackingDataTable)
+          .fold(Map.empty[String, String])(token => Map(CreateRecoveryProof.Generation -> token))
+      else if (
         replaced.isEmpty && usesBackingDataTable && cdfCreate && groupedWindowPlan.isEmpty &&
         sourceOptions.isEmpty && clocked.isEmpty && CreateRecoveryProof.supportsWrapper(spark, name)
       )
@@ -6525,19 +6559,50 @@ case class CreateMaterializedViewCommand(
       replaced.isEmpty && rebind.isEmpty && profile.timeStep("create_validate_catalog_registration") {
         validateCatalogRegistration(spark, dataIdent, dataLocation, requireExists = false)
       }
+    // CREATE adopts a lost view's table only for a load it writes in place: into the same table, with the columns this
+    // definition writes, and with no state besides the rows. Any other view keeps its refusal, before anything changes.
+    adopting.foreach { id =>
+      val existing = DeltaTableVersion.requireSnapshot(spark, dataLocation)
+      def shape(fields: Seq[(String, DataType)]) =
+        fields.map { case (column, kind) => column.toLowerCase(java.util.Locale.ROOT) -> kind.catalogString }.toSet
+      val inPlace =
+        replaced.isEmpty && archived.isEmpty && recovery.isEmpty && !protectBeforeLoad && !forceFull &&
+          clocked.isEmpty && clockWindow.isEmpty && groupedWindowPlan.isEmpty && managedParents.isEmpty &&
+          initialSet.isEmpty && initialClock.isEmpty && calendarCreateWitness.isEmpty &&
+          !Seq(RefreshTypeCode.FullRefresh, RefreshTypeCode.WindowPartition, RefreshTypeCode.ClockWindowRecompute)
+            .contains(effectiveRefreshType) &&
+          existing.metadata.id == id && existing.schema.size == physicalOutput.size &&
+          shape(existing.schema.fields.toSeq.map(f => f.name -> f.dataType)) ==
+          shape(physicalOutput.map(a => a.name -> a.dataType))
+      if (!inPlace)
+        throw LostViewState.refusal(
+          spark,
+          LostViewState
+            .leftover(spark, name)
+            .filter(_.tableId == id)
+            .getOrElse(
+              throw new IllegalStateException(
+                s"Materialized view ${sqlIdent(name)} changed while CREATE adopted its table. Nothing was changed."
+              )
+            ),
+          "CREATE MATERIALIZED VIEW IF NOT EXISTS",
+          Some(false)
+        )
+    }
     // Wipe stray files from a previous aborted CREATE so Delta's
     // "non-empty location, not a Delta table" check does not fail dbt
     // retries after an OOM-aborted initial load (see exp-000 SF=100
     // forensics — trades_history failed 24× over 87 minutes because the
     // location had non-Delta Parquet from a prior partial write).
-    profile.timeStep("create_cleanup_stale_location") {
+    if (adopting.isEmpty) profile.timeStep("create_cleanup_stale_location") {
       cleanupStaleMvLocation(spark, dataLocation)
     }
     val preexistingDeltaPath = profile.timeStep("create_probe_existing_delta_path") {
       DeltaTable.isDeltaTable(spark, dataLocation)
     }
-    // Matching rows, SQL and schema cannot show that no catalog generation published these rows.
-    if (preexistingDeltaPath && replaced.isEmpty)
+    // Matching rows, SQL and schema cannot show that no catalog generation published these rows. An adopted table's
+    // generation was published, and its registration lost.
+    if (preexistingDeltaPath && replaced.isEmpty && adopting.isEmpty)
       CreatePublicationLedger.requireUnpublished(
         spark,
         dataLocation,
@@ -6552,7 +6617,7 @@ case class CreateMaterializedViewCommand(
       if (protectedCreate && cdf)
         Some(new CreateRecoveryProof(spark, this, analyzed, fingerprint, dataLocation, usesBackingDataTable))
       else None
-    val recovering = createProof.filter(_ => preexistingDeltaPath).map { proof =>
+    val recovering = createProof.filter(_ => preexistingDeltaPath && adopting.isEmpty).map { proof =>
       val target = DeltaTableVersion.requireSnapshot(spark, dataLocation)
       proof.verify(target, preexistingCatalogRegistration)
       target.metadata.id -> target.version
@@ -6685,11 +6750,11 @@ case class CreateMaterializedViewCommand(
               "create_mv_initial_load",
               s"refresh_type=${compiled.refreshTypeName};init_sql_bytes=${dataWriteSql.length}"
             ) {
-              reusedDeltaPath = DeltaTable.isDeltaTable(spark, dataLocation)
+              reusedDeltaPath = adopting.isEmpty && DeltaTable.isDeltaTable(spark, dataLocation)
               require(recovery.isEmpty || !reusedDeltaPath, "Recovery location changed before initial load")
               if (protectBeforeLoad && reusedDeltaPath != recoveredLoad.isDefined)
                 throw new IllegalStateException(s"Intercept CREATE data changed before load at $dataLocation")
-              if (createProof.isDefined && reusedDeltaPath != preexistingDeltaPath)
+              if (createProof.isDefined && adopting.isEmpty && reusedDeltaPath != preexistingDeltaPath)
                 throw new IllegalStateException("CREATE target changed during recovery")
               if (reusedDeltaPath) {
                 val recovered = recoverCreateWatermarkProperties(spark, dataLocation).map(reusableLoad).getOrElse {
@@ -6845,9 +6910,33 @@ case class CreateMaterializedViewCommand(
                     // ForwardedClock requires a single version advance. Compact projected clocks
                     // at CREATE so the first tick need not compact the initial files too.
                     val deferCompaction =
-                      !gridInitialLoad && !clocked.exists(p => CalendarKeyed.projectsClock(p.plan)) &&
+                      adopting.isEmpty && !gridInitialLoad &&
+                        !clocked.exists(p => CalendarKeyed.projectsClock(p.plan)) &&
                         CreateLoadCompaction.applies(spark, dataTableProps, layoutClause)
-                    def writeData(): DataFrame = {
+                    // An adopted table takes this load's CREATE properties and rows in place, as commits that a
+                    // refresh tags, so it keeps its identity, its history and its readers. The whole table is
+                    // overwritten, whatever partition overwrite mode the session uses.
+                    def adoptData(): DataFrame = {
+                      val tag     = DeltaCommitClassifier.CommitUserMetadataKey
+                      val mode    = "spark.sql.sources.partitionOverwriteMode"
+                      val saved   = Seq(tag, mode).map(key => key -> spark.conf.getOption(key))
+                      val columns = physicalOutput.map(a => s"`${a.name.replace("`", "``")}`").mkString(", ")
+                      spark.conf.set(tag, DeltaCommitClassifier.RefreshCommit)
+                      spark.conf.set(mode, "static")
+                      try {
+                        val alter =
+                          s"ALTER TABLE $target SET TBLPROPERTIES (${renderTableProperties(dataTableProps).mkString(", ")})"
+                        spark.sql(alter)
+                        sqlLog.recordExecutedStatement(alter)
+                        val overwrite = s"INSERT OVERWRITE $target ($columns) $initialQuery"
+                        val load      = spark.sql(overwrite)
+                        sqlLog.recordExecutedStatement(overwrite)
+                        load
+                      } finally
+                        saved.foreach { case (key, value) => value.fold(spark.conf.unset(key))(spark.conf.set(key, _)) }
+                    }
+                    def writeData(): DataFrame = if (adopting.nonEmpty) adoptData()
+                    else {
                       declareSchema.foreach { ddl =>
                         spark.sql(ddl)
                         sqlLog.recordExecutedStatement(ddl)
@@ -6971,7 +7060,7 @@ case class CreateMaterializedViewCommand(
           if (!reusedDeltaPath) {
             createProof.foreach { proof =>
               val loaded = DeltaTableVersion.requireSnapshot(spark, dataLocation)
-              proof.record(loaded)
+              proof.record(loaded, overwrite = adopting.nonEmpty)
               provenLoad = Some(loaded.metadata.id -> loaded.version)
             }
           }
@@ -7051,16 +7140,18 @@ case class CreateMaterializedViewCommand(
 
         def registerView(): Unit = publicView.foreach { view =>
           profile.timeStep("create_mv_user_view", s"having=$isHavingViewIncremental;top_k=${topKViewSuffix.nonEmpty}") {
-            val select        = view.text
-            val viewSql       = view.ddl(name)
+            val select = view.text
+            // An adopted table's public view is replaced in place: its CREATE made it, and a failed CREATE keeps it.
+            val viewSql       = view.ddl(name, replace = adopting.nonEmpty)
             val t0            = System.nanoTime()
             var viewSucceeded = false
             try {
               spark.sql(viewSql)
               sqlLog.recordExecutedStatement(viewSql)
-              createdPublicView = spark.table(sqlIdent(name)).queryExecution.analyzed.collectFirst { case view: View =>
-                view.desc
-              }
+              if (adopting.isEmpty)
+                createdPublicView = spark.table(sqlIdent(name)).queryExecution.analyzed.collectFirst {
+                  case view: View => view.desc
+                }
               // An unregistered wrapper cannot retire incoming edges without its managed-parent bindings.
               if (managedParents.isEmpty)
                 viewGeneration.get(CreateRecoveryProof.Generation).foreach { token =>

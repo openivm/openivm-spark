@@ -3301,6 +3301,20 @@ state predates, keeps the refusals and recovery of the restored-generation
 checks. So does a table whose CREATE sealed its registration at this location
 but whose publication was lost, except that `CREATE` refuses it as above.
 
+Under state sync, `CREATE ... IF NOT EXISTS` adopts such a view instead when
+it reads every input exactly, through its change data feed: no input skips
+change commits or keeps rows for the view, the view reads no clock, streaming
+table or grouped window, and it is not a `FULL` view. Its table must still be
+the one OpenIVM's refreshes last changed, with no write outside OpenIVM since,
+and it must record the query hash the statement names. CREATE then rebuilds
+the view's state at its inputs' current versions and writes the rows it loads
+into that same Delta table, which keeps its identity, its history and its
+readers. The next `REFRESH` maintains the view incrementally again. The state
+sync writer lease admits no other application to the restored location, so no
+other writer maintains the view meanwhile. Adoption assumes the same of an
+application that used another state-sync location before: stop it first. Any
+other view is refused as above.
+
 A rebuild reads the view's inputs as they are now, so a view whose inputs skip
 change commits drops the rows that the skipped commits deleted or updated.
 `CREATE` names that loss when the view it would rebuild reads such an input.

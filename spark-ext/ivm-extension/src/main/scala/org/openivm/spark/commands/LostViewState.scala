@@ -5,7 +5,7 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.CatalogTableType
 import org.apache.spark.sql.delta.DeltaLog
-import org.apache.spark.sql.delta.actions.CommitInfo
+import org.apache.spark.sql.delta.actions.{Action, AddCDCFile, AddFile, CommitInfo, Metadata, Protocol, RemoveFile}
 import org.openivm.spark.common.{
   DeltaCommitClassifier,
   DeltaTableVersion,
@@ -135,6 +135,49 @@ private[commands] object LostViewState {
           }
         }
     }
+
+  /** Whether CREATE IF NOT EXISTS may adopt the table of `left` and rebuild the view's state there: a refresh tagged the
+    * newest commit that changed its rows, metadata or protocol, so no write outside OpenIVM changed it since, and it
+    * records `queryHash`, the query hash that the statement names.
+    */
+  def adoptable(spark: SparkSession, left: Leftover, queryHash: Option[String]): Boolean =
+    Try {
+      val snapshot = DeltaTableVersion.requireSnapshot(spark, left.location)
+      val recorded = snapshot.metadata.configuration.collectFirst {
+        case (key, hash) if key.equalsIgnoreCase(MaterializedViewLifecycle.QueryHashKey) => hash
+      }
+      snapshot.metadata.id == left.tableId && recorded == queryHash &&
+      refreshedLast(snapshot.deltaLog, snapshot.version)
+    }.getOrElse(false)
+
+  // Whether a refresh tagged the newest commit that changes the table's rows, metadata or protocol.
+  private def refreshedLast(log: DeltaLog, head: Long): Boolean =
+    Iterator
+      .iterate(head)(_ - Window)
+      .takeWhile(_ >= 0L)
+      .map { end =>
+        log
+          .getChanges(math.max(0L, end - Window + 1L), failOnDataLoss = false)
+          .takeWhile(_._1 <= end)
+          .toVector
+          .reverseIterator
+          .collectFirst {
+            case (_, actions) if changes(actions) =>
+              actions.exists {
+                case info: CommitInfo => info.userMetadata.exists(DeltaCommitClassifier.refreshTagged)
+                case _                => false
+              }
+          }
+      }
+      .collectFirst { case Some(tagged) => tagged }
+      .getOrElse(false)
+
+  private def changes(actions: Seq[Action]): Boolean = actions.exists {
+    case add: AddFile                              => add.dataChange
+    case remove: RemoveFile                        => remove.dataChange
+    case _: AddCDCFile | _: Metadata | _: Protocol => true
+    case _                                         => false
+  }
 
   // A DROP under state sync archives the generation it retires, which a later CREATE recovers (RestoredGeneration).
   private def archived(spark: SparkSession, location: String): Boolean =

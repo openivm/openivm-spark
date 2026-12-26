@@ -12,7 +12,8 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 /** With state sync, the state an application restores can lack a view whose relations OpenIVM made and refreshed: its
   * state-sync location was emptied, or the application now uses another one. Every statement that would maintain such
   * a view refuses typed before it changes anything, naming the state-sync location to restore and the rebuild that
-  * recover it. DROP, also after the location moved, and CREATE OR REPLACE then let CREATE maintain the view again.
+  * recover it. CREATE IF NOT EXISTS adopts the table of a view that reads its inputs exactly instead; DROP, also after
+  * the location moved, and CREATE OR REPLACE let CREATE maintain any other view again.
   */
 class LostSyncedStateSpec extends IvmParitySpecBase("lost-synced-state") with CdfMode {
   private val Land = "lss_land"
@@ -101,15 +102,25 @@ class LostSyncedStateSpec extends IvmParitySpecBase("lost-synced-state") with Cd
       }
     }
 
-  it("refuses every statement that would maintain a view whose state-sync location moved, before any change") {
+  /** CREATE IF NOT EXISTS adopts each of `views`: the same Delta table, with its history, holds its rows again. */
+  private def adopted(views: Seq[(String, String, String)]): Unit =
+    views.foreach { case (view, query, location) =>
+      val before = DeltaLog.forTable(spark, new Path(location)).update()
+      sql(s"CREATE MATERIALIZED VIEW IF NOT EXISTS ${definition(view, query)}")
+      MvCatalog.lookup(spark, id(view)) should not be empty
+      val after = DeltaLog.forTable(spark, new Path(location)).update()
+      after.metadata.id shouldBe before.metadata.id
+      after.version should be > before.version
+      assertMvCorrect(view, query)
+    }
+
+  it("refuses every statement that would maintain a view whose state-sync location moved, until CREATE adopts it") {
     nextRun("remote-ref")
     val views = created("ref")
     nextRun("remote-ref-moved")
     sql("INSERT INTO lss.ref_src VALUES (5, 'd', 60)")
     views.foreach { case (view, query, location) =>
       val version = DeltaTableVersion.requireLatest(spark, location)
-      refuses(s"CREATE MATERIALIZED VIEW IF NOT EXISTS ${definition(view, query)}", view) should not include
-        "skip change commits"
       Seq(
         s"CREATE MATERIALIZED VIEW ${definition(view, query)}",
         s"REFRESH MATERIALIZED VIEW $view",
@@ -124,6 +135,31 @@ class LostSyncedStateSpec extends IvmParitySpecBase("lost-synced-state") with Cd
       MvCatalog.lookup(spark, id(view)) shouldBe None
       spark.catalog.tableExists(view) shouldBe true
     }
+    adopted(views)
+    maintained("ref", views)
+  }
+
+  it("adopts at CREATE IF NOT EXISTS the tables of exact views after their state-sync location was emptied") {
+    nextRun("remote-emp")
+    val views = created("emp")
+    nextRun("remote-emp", emptied = true)
+    sql("INSERT INTO lss.emp_src VALUES (5, 'd', 60)")
+    adopted(views)
+    maintained("emp", views)
+  }
+
+  it("keeps refusing a view whose table changed outside OpenIVM, or that another query hash names") {
+    nextRun("remote-fgn")
+    val views = created("fgn")
+    nextRun("remote-fgn", emptied = true)
+    val (direct, directQuery, directLocation) = views.head
+    val (backed, backedQuery, _)              = views(1)
+    spark.sql(s"UPDATE delta.`$directLocation` SET v = v + 1 WHERE id = 2").collect()
+    refuses(s"CREATE MATERIALIZED VIEW IF NOT EXISTS ${definition(direct, directQuery)}", direct)
+    val other =
+      s"$backed TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='fedcba9876543210fedcba9876543210')"
+    refuses(s"CREATE MATERIALIZED VIEW IF NOT EXISTS $other REFRESH POLICY INCREMENTAL STRICT AS $backedQuery", backed)
+    views.foreach { case (view, _, _) => MvCatalog.lookup(spark, id(view)) shouldBe None }
   }
 
   it("drops a view after its state-sync location moved, so that CREATE maintains it again") {
