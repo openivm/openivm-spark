@@ -429,7 +429,7 @@ class OpenIvmStateSyncCheckpointCanarySpec extends AnyFunSpec with BeforeAndAfte
       )
     }
 
-    it("defers a profile-only mutation after capture until its exact follow-up archive commits") {
+    it("defers a mutation after capture until its exact follow-up archive commits") {
       implicit val executionContext: scala.concurrent.ExecutionContext = scala.concurrent.ExecutionContext.global
       val fixtureRoot                                                  = newDir("late-profile")
       val remote                                                       = new File(fixtureRoot, "remote")
@@ -462,6 +462,11 @@ class OpenIvmStateSyncCheckpointCanarySpec extends AnyFunSpec with BeforeAndAfte
       baseline.archiveSha256 should not be empty
 
       recordProfile(spark, s"profile-before-capture-${UUID.randomUUID()}")
+      OpenIvmStateBarrier.withMutation(spark) {
+        val before = new File(ivmRoot, "triggers/late-profile/before/marker")
+        before.getParentFile.mkdirs()
+        Files.write(before.toPath, Array[Byte](1))
+      }
       val captureStarted       = new CountDownLatch(1)
       val releaseFirstPack     = new CountDownLatch(1)
       val secondCaptureStarted = new CountDownLatch(1)
@@ -493,7 +498,14 @@ class OpenIvmStateSyncCheckpointCanarySpec extends AnyFunSpec with BeforeAndAfte
       val capturedGeneration = OpenIvmStateBarrier.currentMutationGeneration(spark)
 
       val lateProfileId = s"profile-late-${UUID.randomUUID()}"
+      // A profile row alone needs no publication; it rides along with the late durable change.
       recordProfile(spark, lateProfileId)
+      OpenIvmStateBarrier.currentMutationGeneration(spark) shouldBe capturedGeneration
+      OpenIvmStateBarrier.withMutation(spark) {
+        val late = new File(ivmRoot, "triggers/late-profile/late/marker")
+        late.getParentFile.mkdirs()
+        Files.write(late.toPath, Array[Byte](3))
+      }
       val lateRequestedGeneration = OpenIvmStateBarrier.currentMutationGeneration(spark)
       lateRequestedGeneration should be > capturedGeneration
       val lateRequest = request("late-profile-during-capture")
@@ -886,16 +898,21 @@ class OpenIvmStateSyncCheckpointCanarySpec extends AnyFunSpec with BeforeAndAfte
         }
         ()
       }
+      def change(name: String): Unit = OpenIvmStateBarrier.withMutation(spark) {
+        val marker = OpenIvmStatePaths.openIvmRoot(spark).resolve(s"triggers/traced/$name")
+        Files.createDirectories(marker.getParent)
+        Files.write(marker, name.getBytes(StandardCharsets.UTF_8))
+      }
       try {
-        recordProfile(spark, "first")
+        change("first")
         val initial = OpenIvmStateSync.synchronousRequestCountForTesting(spark)
         request("initial")
         firstCopy.await(30, TimeUnit.SECONDS) shouldBe true
-        recordProfile(spark, "second")
+        change("second")
         val second = OpenIvmStateBarrier.currentMutationGeneration(spark)
         request("second")
         awaitSynchronousRequestCount(spark, initial + 2)
-        recordProfile(spark, "third")
+        change("third")
         val third = OpenIvmStateBarrier.currentMutationGeneration(spark)
         third should be > second
         request("third")

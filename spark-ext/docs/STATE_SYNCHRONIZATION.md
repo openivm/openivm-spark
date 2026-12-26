@@ -159,24 +159,44 @@ drivers must not write the same namespace concurrently, and the
 [writer lease](#one-writer-application-per-state-sync-root) does not cover it.
 The qualification-only `publish`, `restore`, and `retire` methods remain separate.
 
-### Synchronous checkpoint canary
+### Covered acknowledgment
 
-The opt-in synchronous checkpoint canary is disabled by default:
-`spark.openivm.stateSync.checkpoint.enabled=true`. It reuses only a committed V2
-archive whose captured mutation generation covers the new request. Eligibility
-requires an explicit local `spark.openivm.statePath` disjoint from the Spark
-warehouse, single-process RocksDB, no telemetry file sinks, and a destination URI
-not observed with a second local state root in this driver. Any unresolved/shared
-configuration takes a fresh synchronous capture on every request; it never reuses
-an in-flight pass or cached archive. Telemetry alone does not disable eligible
-reuse, but overlapping or unresolvable telemetry sinks invalidate its coverage
-proof for the live state root. Opt-in receipts bind acknowledgements to the
-committed generation, captured/requested mutation generations, archive SHA256 and
-byte count. Async backups retain their existing behavior and invalidate synchronous
-reuse proof. The URI must still have a single writer across JVMs: the in-process
-root check cannot see another process, but the
+A synchronous request is acknowledged by the newest generation this application
+committed when that generation already covers it, without a new capture or
+upload: no state change that recovery reads happened since its capture. A no-op
+REFRESH therefore returns at once instead of waiting for a publication. A
+request whose change a running publication already captured waits only for that
+publication, and any other request for the next one. Disable this with
+`spark.openivm.stateSync.checkpoint.enabled=false`, which publishes a fresh
+generation for every synchronous request batch.
+
+The driver counts state changes as they happen: a write to a RocksDB store, the
+creation or deletion of a store, and any other change made under the state
+barrier. Writes that change nothing, such as an empty batch, are not counted.
+A view over Delta inputs records its evaluation clock in its catalog row on
+every REFRESH, so even its no-op REFRESH publishes a generation.
+A maintenance pass that retires a store's old commit manifests is counted too,
+so the next request waits for a publication that includes it.
+Writes to the refresh-profile and query-log stores, which only report on past
+commands, are counted separately: a later publication captures them, but no
+request waits for one. A request acknowledged while such rows are unpublished
+does not wait for them, so a lost driver can lose the profile and query-log rows
+of the commands since the last publication.
+
+Eligibility requires an explicit or default local `spark.openivm.statePath`
+disjoint from the Spark warehouse (a warehouse on OneLake or another remote
+filesystem is disjoint), single-process RocksDB, telemetry file sinks outside
+the state root, and a destination URI not observed with a second local state
+root in this driver. Any unresolved/shared configuration takes a fresh
+synchronous capture on every request; it never reuses an in-flight pass or
+cached archive. Overlapping or unresolvable telemetry sinks invalidate the
+coverage proof for the live state root. Receipts bind acknowledgements to the
+committed generation, captured/requested mutation generations, archive SHA256
+and byte count. Async backups retain their existing behavior and invalidate
+synchronous reuse proof. The URI must still have a single writer across JVMs:
+the in-process root check cannot see another process, but the
 [writer lease](#one-writer-application-per-state-sync-root) refuses it.
-This opt-in changes neither the V2 archive nor restore format.
+Covered acknowledgment changes neither the V2 archive nor restore format.
 
 ### Parallel shard capture
 

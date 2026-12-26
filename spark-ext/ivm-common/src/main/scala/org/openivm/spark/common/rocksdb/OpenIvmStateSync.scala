@@ -1806,7 +1806,9 @@ object OpenIvmStateSync {
       val hook = backupPassHookForTesting
       if (hook != null) {
         hook(key, spark, uri)
-        CandidatePassResult(None, noState = !localRoot(spark).exists())
+        // A pass replaced for testing publishes nothing and proves no coverage: it is acknowledged as one with no
+        // state, as an uncovered synchronous pass always was.
+        CandidatePassResult(None, noState = true)
       } else {
         val publication = backupNowInternal(spark, uri, trace, state)
         CandidatePassResult(publication, noState = publication.isEmpty && !localRoot(spark).exists())

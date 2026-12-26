@@ -54,7 +54,10 @@ object FeatureGate {
   val StateSyncUriKey: String        = "spark.openivm.stateSync.uri"
   val GuardedStateSyncUriKey: String = "spark.openivm.stateSync.guarded.uri"
 
-  /** Opt in to mutation-covered coalescing for synchronous state snapshots. */
+  /** Mutation-covered acknowledgment for synchronous state snapshots (default `true`). A request that a committed
+    * generation of this application already covers is acknowledged with it, without a new capture or upload. Set
+    * `false` to publish a fresh generation for every synchronous request batch.
+    */
   val StateSyncCheckpointEnabledKey: String = "spark.openivm.stateSync.checkpoint.enabled"
 
   /** Return from MV commands before remote backup completes (default true).
@@ -658,7 +661,7 @@ object FeatureGate {
       .orElse(LakehouseRoots.stateSyncUri(spark))
 
   def stateSyncCheckpointEnabled(spark: SparkSession): Boolean =
-    SparkSessionAccess.contextConfBoolean(spark, StateSyncCheckpointEnabledKey, default = false)
+    SparkSessionAccess.contextConfBoolean(spark, StateSyncCheckpointEnabledKey, default = true)
 
   def stateSyncAsyncEnabled(spark: SparkSession): Boolean =
     spark.conf
