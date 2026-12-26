@@ -133,12 +133,14 @@ without a subscription, `AUTO` and `INCREMENTAL` run the same rebuild in the
 
 Neither rebuilds a `source_schema_changed` view from a stand-in. Each source
 must still be the one the view subscribed to: a Delta table its name resolves
-to whole, and the table `CREATE` recorded; an upstream view with the backing
-table the view recorded, read through the projection `CREATE` generates. With
-a decoy, a recreated source or a view of the same name in the way, the
-statement does what it does without the rebuild: the refresh refuses, for
-example with `Cannot verify the committed CDF source`, or completes as usual.
-An explicit `REFRESH ... FULL` is not held to this.
+to whole, and the table `CREATE` recorded, or that table after a
+`CREATE OR REPLACE TABLE` that continued its Delta log, as dbt rebuilds a
+`table` model; an upstream view with the backing table the view recorded, read
+through the projection `CREATE` generates. With a decoy, a source dropped and
+created again or a view of the same name in the way, the statement does what
+it does without the rebuild: the refresh refuses, for example with
+`Cannot verify the committed CDF source`, or completes as usual. An explicit
+`REFRESH ... FULL` is not held to this.
 
 When that restatement finds nothing to rebuild and states the view's own
 unique key, or none when the view declares none, it returns
