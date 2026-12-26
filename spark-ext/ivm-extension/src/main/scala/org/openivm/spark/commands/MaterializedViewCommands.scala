@@ -3946,11 +3946,6 @@ private[commands] object MvCommandHelper {
 
   val GroupHavingUnboundReason = "group_having_unbound"
 
-  /** The reason a view with a HAVING recomputes in full: an output the incremental compiler would compute a fractional
-    * digit short, such as a sum or difference of SUMs of different scales (#411).
-    */
-  val DecimalHavingReason = "decimal_having_rounded"
-
   /** Refuses a view whose initial load names one of its outputs otherwise, or more than once: its backing table would
     * store that output under another name, as when the compiled program respells a name no public name maps (#434).
     */
@@ -4552,12 +4547,11 @@ private[commands] object MvCommandHelper {
       aggregateHavingDataColumns: Option[Set[String]],
       authoritativeClassification: Option[EffectiveClassification] = None,
       unboundGroupHaving: Option[String] = None,
-      roundedHaving: Boolean = false,
       unmaintained: Int => Option[String] = _ => None
   ): EffectiveClassification =
     authoritativeClassification.getOrElse {
       lazy val unmaintainedReason = unmaintained(compiled.refreshType)
-      val (classifiedType, classifiedReason) = {
+      val (effectiveRefreshType, baseReason) = {
         if (topKViewSpec.detected && topKViewSpec.suffixSql.isEmpty)
           (RefreshTypeCode.FullRefresh, "top_k_unsupported")
         else if (!simpleProjectionHasDataApply)
@@ -4581,10 +4575,6 @@ private[commands] object MvCommandHelper {
         else if (topKViewSpec.detected) (compiled.refreshType, "top_k_kept")
         else (compiled.refreshType, "kept")
       }
-      val (effectiveRefreshType, baseReason) =
-        if (roundedHaving && classifiedType != RefreshTypeCode.FullRefresh)
-          (RefreshTypeCode.FullRefresh, DecimalHavingReason)
-        else (classifiedType, classifiedReason)
       // Cascade capability is a property of the compiled program, never of the
       // classification. FULL_REFRESH is cascade-capable ONLY when openivm's
       // split-safe signed companion is actually present in the emitted program
@@ -5563,7 +5553,6 @@ case class CreateMaterializedViewCommand(
         rawHavingPred = rawHavingPred,
         aggregateHavingDataColumns = aggregateHavingDataColumns,
         unboundGroupHaving = publicationHaving.swap.toOption,
-        roundedHaving = expressionBridge.roundedHaving,
         unmaintained = MvCommandHelper.unmaintained(analyzed)
       )
     )
@@ -6000,7 +5989,7 @@ case class CreateMaterializedViewCommand(
             SparkExpressionPrepass.RestoredInitialLoadProperty -> carried.sql,
             HiddenOrdinalKeys.Property                         -> HiddenOrdinalKeys.encode(carried.columns)
           )
-        }
+        } ++ ExactDecimalSums.created(analyzed)
     val cacheCompiledProps =
       if (
         !FeatureGate.compileClassificationCacheEnabled(spark) || effectiveRefreshType == RefreshTypeCode.FullRefresh ||
@@ -9472,6 +9461,10 @@ case class RefreshMaterializedViewCommand(
       // A refresh that restores an unpublished commit decides its lag only after the cut.
       lazy val exactText = ordinaryCdfCut && !restoreAfterCut && !forcedFull && lagBeforeCollection.isEmpty &&
         (ExactTextCdf.applies(meta, scopeQuery) || ExactTextCdf.window(meta, scopeQuery))
+      // An earlier build may have rounded the DECIMAL sums a view stores (#345): its first refresh proves them (#370).
+      lazy val exactDecimals = ordinaryCdfCut && !restoreAfterCut && !forcedFull && lagBeforeCollection.isEmpty &&
+        !exactText && ExactDecimalSums.unproven(meta, scopeQuery)
+      var provedDecimals = false
       val requireCommittedCut = ordinaryCdfCut && meta.refreshPolicy == RefreshPolicy.IncrementalStrict &&
         (meta.refreshType == RefreshTypeCode.WindowPartition || joinedGroup || distinctUnion || nullableInputs.nonEmpty)
       // A later STRICT promotion keeps the current rows and source versions.
@@ -9639,8 +9632,8 @@ case class RefreshMaterializedViewCommand(
 
       // Projection and join reads bind their own inputs; a clocked refresh binds only its capture.
       val feedEnds     = inputSnapshots.result()
-      val collectedCut = if (collectCut || exactText) feedEnds else Map.empty[String, Snapshot]
-      val inputCut     = if (collectInputs || exactText) collectedCut else Map.empty[String, Snapshot]
+      val collectedCut = if (collectCut || exactText || exactDecimals) feedEnds else Map.empty[String, Snapshot]
+      val inputCut     = if (collectInputs || exactText || exactDecimals) collectedCut else Map.empty[String, Snapshot]
       val clockedCut   = if (collectClocked) collectedCut else Map.empty[String, Snapshot]
       // Recompute the selected partitions, groups or keys at the same end version as their signed images.
       val bindCurrent = collectJoin || collectRecompute || captureStaged ||
@@ -10108,7 +10101,7 @@ case class RefreshMaterializedViewCommand(
       // there are lost history: AUTO and INCREMENTAL rebuild the view from current snapshots, and INCREMENTAL STRICT
       // refuses that recompute (#413).
       var unreadableCut = Map.empty[String, String]
-      def proveTextCut(batches: Seq[CdfChangeBatch]): Unit =
+      def proveTextCut(batches: Seq[CdfChangeBatch]): Unit = {
         try
           profile.timeObservedStepWith("stored_rows_proof", "") {
             directTextCut.verifyBatches(spark, scopeQuery, viewNameStr, batches, textTargetVersion)
@@ -10127,11 +10120,17 @@ case class RefreshMaterializedViewCommand(
           case NonFatal(missing) if CdfChangeAvailability.isChangeDataUnavailable(missing) =>
             unreadableCut = meta.sourceTables.map(_ -> CdfChangeAvailability.unreadableCut(missing)).toMap
         }
+        // Sums that hold, or that this refresh recomputes, are exact from now on.
+        if (exactDecimals) {
+          meta = ExactDecimalSums.proven(meta)
+          provedDecimals = true
+        }
+      }
 
       // A quiet exit can record target maintenance before it repairs a cursor. Guard both writes up front.
       if (quietCdfRepair.nonEmpty) {
         requireStrictFileReads()
-        if (exactText && cdfChangeBatches.isEmpty) proveTextCut(Nil)
+        if ((exactText || exactDecimals) && cdfChangeBatches.isEmpty) proveTextCut(Nil)
       }
 
       // The receipt uses max(saved, secondary). A higher offset alone isn't proof
@@ -10505,8 +10504,8 @@ case class RefreshMaterializedViewCommand(
           }
       lazy val agedLayouts: Set[String] =
         layoutBatches.collect { case (source, layout) if RefreshPolicyTransition.aged(spark, layout) => source }.toSet
-      val provesTextCut =
-        exactText && cdfChangeBatches.nonEmpty && cdfChangeBatches.forall(_.hasBaseline) && layoutBatches.isEmpty &&
+      val provesCut =
+        cdfChangeBatches.nonEmpty && cdfChangeBatches.forall(_.hasBaseline) && layoutBatches.isEmpty &&
           wrapperResets.isEmpty
       // Why a source with another identity is rebuilt from instead of read as the difference of its rows (#503).
       def identityChange(source: String): String = {
@@ -10538,6 +10537,7 @@ case class RefreshMaterializedViewCommand(
           )
         }
       }
+      val provesTextCut = exactText && provesCut
       val lostHistory: Map[String, String] =
         checkedCdf.reasons.map {
           // A source that a replacement gave a new ID is read only as the difference of its rows: without the rows it
@@ -10553,7 +10553,7 @@ case class RefreshMaterializedViewCommand(
             source -> s"source_identity_changed (${identityChange(source)})"
           }
       // A view that rebuilds from current snapshots needs no proof of its rows at a cut whose history is gone (#413).
-      if (provesTextCut && lostHistory.isEmpty) proveTextCut(cdfChangeBatches)
+      if ((provesTextCut || exactDecimals && provesCut) && lostHistory.isEmpty) proveTextCut(cdfChangeBatches)
       val cdfRebaselineReasons: Map[String, String] = storedRowsChanged ++ unreadableCut ++ lostHistory
       def refuseLostHistory(input: String, error: Throwable): Nothing = {
         decisionReason = Some("cdf_rebaseline")
@@ -11074,6 +11074,8 @@ case class RefreshMaterializedViewCommand(
             if (adoptedCursors.isEmpty) Map.empty
             else adoptedIdentity ++ MvMetadata.changeWatermarkProperties(adoptedCursors)
         )
+        // An incremental refresh publishes the registration it read with new cursors, so a proof is recorded after it.
+        if (provedDecimals) ExactDecimalSums.record(spark, name)
         rememberText(dataVersion)
         clockedTextWindow.foreach(_.remember(dataVersion))
         repairQuietCursors()

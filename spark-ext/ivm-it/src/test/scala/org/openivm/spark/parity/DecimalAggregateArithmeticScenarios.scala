@@ -180,12 +180,12 @@ abstract class DecimalAggregateArithmeticScenarios(name: String) extends IvmPari
         false
       ),
       ("u1", s"WITH $h SELECT g, u FROM h UNION ALL SELECT 'all' AS g, $u AS u FROM $src", "GROUP_RECOMPUTE", false),
-      // A HAVING that repeats such a sum keeps the native arithmetic and recomputes, as without the CTE (#411).
+      // A HAVING that repeats such a sum filters on Spark's value, as without the CTE (#411).
       (
         "r1",
         s"WITH h AS (SELECT g, $u AS u FROM $src GROUP BY g HAVING $u > 0) SELECT g, u FROM h",
-        "FULL_REFRESH",
-        false
+        "AGGREGATE_HAVING",
+        true
       )
     )
     def create(mv: String, policy: String, query: String): Unit =
@@ -223,10 +223,6 @@ abstract class DecimalAggregateArithmeticScenarios(name: String) extends IvmPari
         }
       }
     }
-    val refused = intercept[org.apache.spark.sql.AnalysisException](
-      create("daa_ct_r1_s", "INCREMENTAL STRICT", views.last._2)
-    )
-    refused.getMessage should include("decimal_having_rounded")
   }
 }
 

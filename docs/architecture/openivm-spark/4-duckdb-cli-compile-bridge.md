@@ -383,16 +383,13 @@ at another scale the marker, which also covers the arithmetic around it. Below
 38 digits Spark computes such a cast operand's sum or difference at the query's
 scale with an integer digit more, so the prepass gives one it would widen the
 marker too where the view stores it (#427), but not in a filter, a join
-condition or an ordering. A `HAVING` that reads or repeats an output DuckDB's
-types round or widen keeps the native arithmetic for every output of the view,
-which DuckDB relates to the clause: the prepass flags a view with a rounded one
-(`Prepared.roundedHaving`), whose classification recomputes it in full with
-reason `decimal_having_rounded`, which `INCREMENTAL` and `INCREMENTAL STRICT`
-refuse (#411), and a widened one keeps the wider type. A `HAVING` over other
-aggregates leaves every output its marker, and the classification finds the
-backing columns that the `HAVING` reads in the initial load with Spark's
-expressions restored. Refresh derives the others from the aggregates the program keeps,
-and Spark rounds each of their steps.
+condition or an ordering. An output that a `HAVING` reads or repeats takes its
+marker too: Spark publishes the view's `HAVING` as its own condition over the
+stored outputs, reading such an output by its name, so the clause filters on
+Spark's value and the view keeps its refresh type (#411). The classification
+finds the backing columns that the `HAVING` reads in the initial load with
+Spark's expressions restored. Refresh derives the others from the aggregates the
+program keeps, and Spark rounds each of their steps.
 
 The walk from the query's root to its output rows reads a CTE as the derived
 table it stands for (#489). Every other aggregate, such as one under a join, a

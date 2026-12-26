@@ -1,6 +1,6 @@
 package org.openivm.spark.parity
 
-import org.apache.spark.sql.{AnalysisException, DataFrame}
+import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.functions.col
 import org.openivm.spark.commands.MaterializedViewLifecycle
 import org.openivm.spark.common.{FeatureGate, MvCatalog}
@@ -55,14 +55,8 @@ abstract class DecimalMixedScaleScenarios(name: String) extends IvmParitySpecBas
     * the types Spark gives the query and returns its rows at CREATE and after each round.
     *
     * @param views code, query and refresh type of each view, and whether it also has an INCREMENTAL STRICT twin
-    * @param types whether each view stores the types Spark gives its query
     */
-  private def check(
-      tag: String,
-      ansi: Boolean,
-      views: Seq[(String, String, String, Boolean)],
-      types: Boolean = true
-  ): Unit = {
+  private def check(tag: String, ansi: Boolean, views: Seq[(String, String, String, Boolean)]): Unit = {
     spark.conf.set("spark.sql.ansi.enabled", ansi.toString)
     val src = s"dms_${tag}_src"
     sql(
@@ -87,14 +81,12 @@ abstract class DecimalMixedScaleScenarios(name: String) extends IvmParitySpecBas
       MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get.refreshTypeName shouldBe
         refreshType
       val expected = spark.sql(query)
-      if (types) {
-        val stored = spark.read
-          .format("delta")
-          .load(mvDataLocation(mv))
-          .select(expected.columns.toSeq.map(c => col(s"`$c`")): _*)
-        stored.schema.map(_.dataType) shouldBe expected.schema.map(_.dataType)
-        spark.table(mv).schema.map(_.dataType) shouldBe expected.schema.map(_.dataType)
-      }
+      val stored = spark.read
+        .format("delta")
+        .load(mvDataLocation(mv))
+        .select(expected.columns.toSeq.map(c => col(s"`$c`")): _*)
+      stored.schema.map(_.dataType) shouldBe expected.schema.map(_.dataType)
+      spark.table(mv).schema.map(_.dataType) shouldBe expected.schema.map(_.dataType)
       sameRows(spark.table(mv), expected)
     }
     created.foreach { case (mv, query, refreshType) => withClue(s"$mv at CREATE: ")(exact(mv, query, refreshType)) }
@@ -217,9 +209,6 @@ abstract class DecimalMixedScaleScenarios(name: String) extends IvmParitySpecBas
     )
   }
 
-  // The native compiler relates the HAVING to the output it repeats, so that output keeps the native type.
-  private val widenedHaving = "SELECT g, MAX(e) - MIN(p) AS d FROM SRC GROUP BY g HAVING MAX(e) - MIN(p) > 0"
-
   it("keeps the marker of every output a HAVING over other aggregates neither reads nor repeats") {
     check(
       "ho",
@@ -253,13 +242,44 @@ abstract class DecimalMixedScaleScenarios(name: String) extends IvmParitySpecBas
     )
   }
 
-  it("keeps the refresh type and rows of a HAVING over a difference the native types would widen") {
-    check("hw", ansi = false, Seq(("hw", widenedHaving, recompute, false)), types = false)
+  // Groups y and z pass these HAVINGs only at SUM(e) - SUM(p)'s tenth fractional digit, which the native types drop.
+  it("keeps the refresh type of a view whose HAVING reads or repeats a difference of SUMs of different scales") {
+    check(
+      "hr",
+      ansi = false,
+      Seq(
+        (
+          "rp",
+          "SELECT g, SUM(e) - SUM(p) AS u FROM SRC GROUP BY g HAVING SUM(e) - SUM(p) > 0",
+          "AGGREGATE_HAVING",
+          true
+        ),
+        ("al", "SELECT g, SUM(e) - SUM(p) AS u FROM SRC GROUP BY g HAVING u > 0", "AGGREGATE_HAVING", false),
+        (
+          "ob",
+          "SELECT g, SUM(e) - SUM(p) AS u FROM SRC GROUP BY g HAVING SUM(e) - SUM(p) > 0 ORDER BY u DESC, g LIMIT 2",
+          "AGGREGATE_HAVING",
+          false
+        )
+      )
+    )
   }
 
-  // TODO: #411 -- a marker the native compiler relates to the HAVING would store Spark's type.
-  ignore("keeps an output a HAVING repeats at Spark's type where the native types would widen it") {
-    check("hx", ansi = false, Seq(("hx", widenedHaving, recompute, false)))
+  it("keeps an output a HAVING repeats at Spark's type where the native types would widen it") {
+    check(
+      "hx",
+      ansi = false,
+      Seq(
+        ("hx", "SELECT g, MAX(e) - MIN(p) AS d FROM SRC GROUP BY g HAVING MAX(e) - MIN(p) > 0", recompute, false),
+        ("rw", "SELECT g, SUM(e - p) AS s FROM SRC GROUP BY g HAVING SUM(e - p) > 0", "AGGREGATE_HAVING", false),
+        (
+          "tw",
+          "SELECT g, SUM(e) - SUM(p) AS u, MAX(e) - MIN(p) AS d FROM SRC GROUP BY g HAVING MAX(e) - MIN(p) > 0",
+          recompute,
+          true
+        )
+      )
+    )
   }
 
   it("keeps sums and differences the native types already compute as Spark does") {
@@ -275,56 +295,6 @@ abstract class DecimalMixedScaleScenarios(name: String) extends IvmParitySpecBas
         )
       )
     )
-  }
-
-  it("recomputes in full a view whose HAVING reads or repeats such a difference, which INCREMENTAL STRICT refuses") {
-    spark.conf.set("spark.sql.ansi.enabled", "false")
-    val src = "dms_hv_src"
-    sql(
-      s"CREATE TABLE $src (id INT, g STRING, e DECIMAL(20,10), f DECIMAL(20,10), p DECIMAL(18,8), q DECIMAL(38,18), " +
-        "r DECIMAL(12,10), i INT, n BIGINT, m DECIMAL(18,2), c DECIMAL(20,4), x DECIMAL(37,10), y DECIMAL(27,8)) " +
-        "USING DELTA"
-    )
-    sql(s"INSERT INTO $src VALUES ${initial.mkString(", ")}")
-    // The HAVING repeats the output, which the native compiler would keep a fractional digit short (#411).
-    val query = s"SELECT g, SUM(e) - SUM(p) AS u FROM $src GROUP BY g HAVING SUM(e) - SUM(p) > 0"
-    def create(mv: String, policy: String): Unit =
-      sql(
-        s"CREATE MATERIALIZED VIEW $mv TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
-          s"REFRESH POLICY $policy AS $query"
-      )
-    val refused = intercept[AnalysisException](create("dms_hv_s", "INCREMENTAL STRICT"))
-    refused.getMessage should include("decimal_having_rounded")
-    refused.getMessage should include("#411")
-    // So does one that reads the output by name, or one that repeats an output the native types widen beside it.
-    Seq(
-      "al" -> s"SELECT g, SUM(e) - SUM(p) AS u FROM $src GROUP BY g HAVING u > 0",
-      "tw" -> s"SELECT g, SUM(e) - SUM(p) AS u, MAX(e) - MIN(p) AS d FROM $src GROUP BY g HAVING MAX(e) - MIN(p) > 0"
-    ).foreach { case (code, sibling) =>
-      def sole(mv: String, policy: String): Unit =
-        sql(
-          s"CREATE MATERIALIZED VIEW $mv TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
-            s"REFRESH POLICY $policy AS $sibling"
-        )
-      intercept[AnalysisException](sole(s"dms_hv_${code}_s", "INCREMENTAL STRICT")).getMessage should include(
-        "decimal_having_rounded"
-      )
-      sole(s"dms_hv_${code}_a", "AUTO")
-      MvCatalog
-        .lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(s"dms_hv_${code}_a"))
-        .get
-        .refreshTypeName shouldBe "FULL_REFRESH"
-      sameRows(spark.table(s"dms_hv_${code}_a"), spark.sql(sibling))
-    }
-    create("dms_hv_a", "AUTO")
-    MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier("dms_hv_a")).get.refreshTypeName shouldBe
-      "FULL_REFRESH"
-    sameRows(spark.table("dms_hv_a"), spark.sql(query))
-    rounds.zipWithIndex.foreach { case (statement, round) =>
-      sql(statement.replace("SRC", src))
-      sql(s"REFRESH MATERIALIZED VIEW dms_hv_a EXPECT QUERY HASH '$hash' IF EXISTS").collect()
-      withClue(s"round ${round + 1}: ")(sameRows(spark.table("dms_hv_a"), spark.sql(query)))
-    }
   }
 }
 
