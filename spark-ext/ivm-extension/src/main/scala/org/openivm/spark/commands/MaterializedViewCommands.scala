@@ -6990,7 +6990,9 @@ case class RefreshMaterializedViewCommand(
   override def run(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Materialized view")
     // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
-    val published = MvCatalog.publishedName(spark, name)
+    // That lookup and the one that finds the locks to take verify the view's relation once between them.
+    val discovery = new MvCatalog.LegacyDiscovery
+    val published = discovery.verifyingOnce(MvCatalog.publishedName(spark, name))
     if (published != name) return copy(name = published).run(spark)
     // Delta skips a write whose app ID and version it has already committed. Refuse before
     // recovery writes anything; the isolated refresh session would inherit both settings.
@@ -7002,15 +7004,19 @@ case class RefreshMaterializedViewCommand(
           "Delta can skip writes to the view or its catalog."
       )
     DeltaInputPlan.withApproval(spark, statementHash, DeltaInputPlan.mvKey(spark, name)) { approval =>
-      org.apache.spark.openivm.RefreshShuffleScope(spark.sparkContext)(runRefresh(spark, approval))
+      org.apache.spark.openivm.RefreshShuffleScope(spark.sparkContext)(runRefresh(spark, approval, discovery))
     }
   }
 
-  private def runRefresh(spark: SparkSession, approval: Option[String]): Seq[Row] = {
+  private def runRefresh(
+      spark: SparkSession,
+      approval: Option[String],
+      discovery: MvCatalog.LegacyDiscovery = new MvCatalog.LegacyDiscovery
+  ): Seq[Row] = {
     import MvCommandHelper._
 
     val foundMeta =
-      try MvCatalog.lookupForRelation(spark, name)
+      try discovery.verifyingOnce(MvCatalog.lookupForRelation(spark, name))
       catch { case failure: IllegalStateException => throw RestoredGeneration.releasable(spark, name, failure) }
     val initialMeta = MaterializedViewReplacement.recoverInterrupted(spark, name, foundMeta)
     initialMeta match {

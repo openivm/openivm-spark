@@ -1600,11 +1600,25 @@ object MvCatalog {
     * and Delta table ID it was found with; the row itself is read again on every lookup. A nested call remembers
     * nothing after it returns, since its locks are released then.
     */
-  private[spark] def verifyingLegacyRegistrationsOnce[A](body: => A): A = {
-    val outer = heldLegacyRegistrations.get()
-    heldLegacyRegistrations.set(scala.collection.mutable.Set.empty)
-    try body
-    finally if (outer == null) heldLegacyRegistrations.remove() else heldLegacyRegistrations.set(outer)
+  private[spark] def verifyingLegacyRegistrationsOnce[A](body: => A): A = new LegacyDiscovery().verifyingOnce(body)
+
+  /** The matches a statement's lookups find before it takes its locks, shared by the blocks that make them.
+    *
+    * A refresh looks its view up twice before it holds a lock: for the name the row was published under and for the
+    * locks to take. Nothing keeps the relation in place between the two, or after them; the refresh reads the row
+    * and verifies its relation again under its locks and stops when either changed. One verification before the
+    * locks therefore tells it as much as two. The blocks run [[legacyMatchesHeld]] as
+    * [[verifyingLegacyRegistrationsOnce]] does, and remember nothing for a lookup made outside of them.
+    */
+  private[spark] final class LegacyDiscovery {
+    private val found = scala.collection.mutable.Set.empty[LegacyRegistration]
+
+    def verifyingOnce[A](body: => A): A = {
+      val outer = heldLegacyRegistrations.get()
+      heldLegacyRegistrations.set(found)
+      try body
+      finally if (outer == null) heldLegacyRegistrations.remove() else heldLegacyRegistrations.set(outer)
+    }
   }
 
   /** [[legacyMatches]], answered from the match this thread already found inside
