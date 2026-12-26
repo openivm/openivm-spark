@@ -174,7 +174,8 @@ application's first view may be in another lakehouse.
 `VERIFY MATERIALIZED VIEW` and the `RefreshEvidence` reads name their view, so,
 like a command on it, they bind the home when the view is in a lakehouse. An
 application whose first statement verifies such a view, or reads its evidence
-by refresh ID, restores its lakehouse's published state first.
+by refresh ID, restores its lakehouse's published state first. One that fails
+decides the home only as a failed command does.
 
 ## Runtime and startup settings
 
