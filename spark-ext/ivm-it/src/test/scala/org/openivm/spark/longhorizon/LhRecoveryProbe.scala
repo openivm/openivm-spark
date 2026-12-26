@@ -21,16 +21,33 @@ import scala.util.control.NonFatal
 object LhRecoveryProbe {
   private val T0 = Instant.parse("2027-01-10T02:00:00Z")
   private val At = DateTimeFormatter.ofPattern("yyyy-MM-dd").withZone(java.time.ZoneOffset.UTC)
+  private val Ts = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(java.time.ZoneOffset.UTC)
 
-  /** A view's definition over its inputs and over the rows they accepted, at a date expression. */
-  private final case class Probe(name: String, query: String => String, oracle: String => String)
+  /** How a body reads the clock: the live functions in a view, or literals at one instant in its oracle. */
+  private final case class Clock(ts: String, date: String)
 
-  private def recompute(tables: Seq[String], date: String): String = {
-    val branches = tables.zipWithIndex.map { case (t, i) => s"SELECT $i AS feed, k, v, d FROM $t" }
-    s"""WITH source_rows AS (${branches.mkString(" UNION ALL ")}),
-       |recent AS (SELECT * FROM source_rows WHERE d >= date_sub($date, 7) AND d <= $date)
-       |SELECT r.feed, r.k, r.v, r.d, CASE WHEN m.k IS NULL THEN 'other' ELSE 'known' END AS kind
-       |FROM recent AS r LEFT JOIN bronze.dim AS m ON r.k = m.k""".stripMargin
+  /** A view's definition over its inputs and over the rows they accepted, at a clock. */
+  private final case class Probe(name: String, query: Clock => String, oracle: Clock => String)
+
+  // A staging view over feeds, which reads its skipping inputs from their snapshots plus the net of their skipped
+  // commits, as a clock-window recompute: text timestamps, month partitions and an hour window from DATE_TRUNC.
+  private def recompute(tables: Seq[String], c: Clock): String = {
+    val months = s"s.event_month BETWEEN date_format(CAST(date_sub(to_date(${c.ts}), 9) AS TIMESTAMP), 'yyyyMM') " +
+      s"AND date_format(${c.ts}, 'yyyyMM')"
+    val branches = tables.zipWithIndex.map { case (t, i) =>
+      s"""SELECT 'f$i' AS feed_name, CAST(s.k AS STRING) AS message_id, s.v,
+         |  TRY_CAST(s.logged_at AS TIMESTAMP) AS event_time
+         |FROM $t AS s WHERE $months""".stripMargin
+    }
+    s"""WITH source_rows AS (
+       |${branches.mkString("\nUNION ALL\n")}
+       |), staged AS (
+       |  SELECT r.feed_name, r.message_id, r.v, r.event_time FROM source_rows AS r
+       |  WHERE r.event_time >= DATE_TRUNC('HOUR', ${c.ts}) - INTERVAL 197 HOURS AND r.event_time <= ${c.ts}
+       |)
+       |SELECT r.feed_name, r.message_id, r.v, r.event_time,
+       |  CASE WHEN d.feed_name IS NULL THEN 'unmatched_feed' ELSE 'staged' END AS outcome
+       |FROM staged AS r LEFT JOIN bronze.dim AS d ON r.feed_name = d.feed_name""".stripMargin
   }
 
   // Inputs in `landing` skip change commits; `ledger` holds the rows they accepted; `bronze` is read exactly.
@@ -38,13 +55,13 @@ object LhRecoveryProbe {
     Probe("rp_proj", _ => "SELECT k, v FROM landing.s1", _ => "SELECT k, v FROM ledger.s1"),
     Probe(
       "rp_win",
-      date => s"SELECT k, v, d FROM landing.s1 WHERE d >= date_sub($date, 7)",
-      date => s"SELECT k, v, d FROM ledger.s1 WHERE d >= date_sub($date, 7)"
+      c => s"SELECT k, v, d FROM landing.s1 WHERE d >= date_sub(${c.date}, 7)",
+      c => s"SELECT k, v, d FROM ledger.s1 WHERE d >= date_sub(${c.date}, 7)"
     ),
     Probe(
       "rp_recomp",
-      date => recompute(Seq("landing.s1", "landing.s2"), date),
-      date => recompute(Seq("ledger.s1", "ledger.s2"), date)
+      c => recompute(Seq("landing.s1", "landing.s2"), c),
+      c => recompute(Seq("ledger.s1", "ledger.s2"), c)
     ),
     Probe(
       "rp_exact",
@@ -86,7 +103,8 @@ object LhRecoveryProbe {
       case "mutate" => mutate(spark, a.root.resolve("mutations"))
       case "maint"  => maintain(spark)
       case _ =>
-        val date = s"DATE'${At.format(at)}'"
+        val live   = Clock("current_timestamp()", "current_date()")
+        val frozen = Clock(s"TIMESTAMP'${Ts.format(at)}'", s"DATE'${At.format(at)}'")
         Probes.foreach { probe =>
           val view = s"proj.${probe.name}"
           LhClock.fixed(at) {
@@ -94,7 +112,7 @@ object LhRecoveryProbe {
               spark
                 .sql(
                   s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view REFRESH POLICY INCREMENTAL STRICT AS " +
-                    probe.query("current_date()")
+                    probe.query(live)
                 )
                 .collect()
               if (phase == "lose") lose(spark, view) else spark.sql(s"REFRESH MATERIALIZED VIEW $view").collect()
@@ -105,7 +123,7 @@ object LhRecoveryProbe {
             }
           }
           if (phase == "run") {
-            val expected = spark.sql(probe.oracle(date))
+            val expected = spark.sql(probe.oracle(frozen))
             val columns  = expected.columns.map(c => s"`$c`").mkString(", ")
             val actual   = spark.sql(s"SELECT $columns FROM $view")
             val (m, e)   = (expected.exceptAll(actual).count(), actual.exceptAll(expected).count())
@@ -140,16 +158,23 @@ object LhRecoveryProbe {
     } finally setter.invoke(sync, Array[AnyRef](null): _*)
   }
 
+  // A skipping input's row: its date, the text timestamp and month partition a staging view reads.
+  private def row(k: Int, v: Int, day: String): String =
+    s"($k, $v, DATE'$day', '$day 12:00:00', '${day.take(7).replace("-", "")}')"
+
   private def seed(spark: SparkSession): Unit = {
     def sql(text: String): Unit = { spark.sql(text).collect(); () }
     Seq("landing", "ledger", "bronze", "proj").foreach(db => sql(s"CREATE DATABASE IF NOT EXISTS $db"))
-    Seq("landing.s1", "landing.s2", "ledger.s1", "ledger.s2", "bronze.e1").foreach { t =>
-      sql(s"CREATE TABLE $t (k INT, v INT, d DATE) USING DELTA")
+    Seq("landing.s1", "landing.s2", "ledger.s1", "ledger.s2").foreach { t =>
+      sql(s"CREATE TABLE $t (k INT, v INT, d DATE, logged_at STRING, event_month STRING) USING DELTA")
     }
-    sql("CREATE TABLE bronze.dim (k INT) USING DELTA")
-    sql("INSERT INTO bronze.dim VALUES (1), (3), (5)")
-    Seq("landing.s1", "ledger.s1").foreach(t => sql(s"INSERT INTO $t VALUES (1, 10, DATE'2027-01-04'), (2, 20, DATE'2027-01-08')"))
-    Seq("landing.s2", "ledger.s2").foreach(t => sql(s"INSERT INTO $t VALUES (3, 30, DATE'2027-01-09')"))
+    sql("CREATE TABLE bronze.e1 (k INT, v INT, d DATE) USING DELTA")
+    sql("CREATE TABLE bronze.dim (feed_name STRING) USING DELTA")
+    sql("INSERT INTO bronze.dim VALUES ('f0')")
+    Seq("landing.s1", "ledger.s1").foreach { t =>
+      sql(s"INSERT INTO $t VALUES ${row(1, 10, "2027-01-04")}, ${row(2, 20, "2027-01-08")}")
+    }
+    Seq("landing.s2", "ledger.s2").foreach(t => sql(s"INSERT INTO $t VALUES ${row(3, 30, "2027-01-09")}"))
     sql("INSERT INTO bronze.e1 VALUES (1, 10, DATE'2027-01-08'), (2, 20, DATE'2027-01-09')")
   }
 
@@ -161,8 +186,8 @@ object LhRecoveryProbe {
     Files.write(counter, n.toString.getBytes(UTF_8))
     val day = At.format(T0.plusSeconds(n * 86400L))
     val k   = 10 * n
-    Seq("landing.s1", "ledger.s1").foreach(t => sql(s"INSERT INTO $t VALUES ($k, ${k + 1}, DATE'$day'), (1, $n, DATE'$day')"))
-    Seq("landing.s2", "ledger.s2").foreach(t => sql(s"INSERT INTO $t VALUES (${k + 3}, ${k + 4}, DATE'$day')"))
+    Seq("landing.s1", "ledger.s1").foreach(t => sql(s"INSERT INTO $t VALUES ${row(k, k + 1, day)}, ${row(1, n, day)}"))
+    Seq("landing.s2", "ledger.s2").foreach(t => sql(s"INSERT INTO $t VALUES ${row(k + 3, k + 4, day)}"))
     sql(s"DELETE FROM landing.s1 WHERE k = $k")
     sql(s"DELETE FROM landing.s2 WHERE k = ${k + 3}")
     sql(s"INSERT INTO bronze.e1 VALUES ($k, ${k + 5}, DATE'$day'), (1, $n, DATE'$day')")
