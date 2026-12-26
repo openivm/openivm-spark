@@ -106,11 +106,12 @@ class SkipListedLongHorizonSpec extends IvmParitySpecBase("skip-listed-long-hori
       throw lost
     }(causes(intercept[Exception](cine(view, query))) should contain(lost))
     val (load, aside) = moved.get
+    val storage       = fs
     stopSpark()
     OpenIvmRocksDBRegistry.closeAll()
     OpenIvmStateSync.resetForTesting()
     deleteDir(new File(warehouseDir, "_openivm"))
-    fs.rename(aside, load) shouldBe true
+    storage.rename(aside, load) shouldBe true
     DeltaLog.clearCache()
     startSpark(extraSparkConf)
     cine(view, query)
