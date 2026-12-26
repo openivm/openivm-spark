@@ -817,14 +817,14 @@ private[commands] object RefreshPolicyTransition {
             overrideClass = Some(authoritativeFullRefreshClassification("COMPILE_FAILED", "compile_failed"))
             CompiledRefresh(RefreshTypeCode.FullRefresh, RefreshTypeCode.FullRefreshName, "", "")
         }
-      // A table an earlier build created keeps a ranking function the definition casts to BIGINT at its own type.
+      // A table an earlier build created keeps each column a ranking function feeds at the type it stores.
       lazy val sparkInitialLoadSql =
         restoreSparkInitialLoad(
           compiled,
           bridge,
           request,
           ExactDecimalAverage.definitionColumns(plan),
-          RankingCasts.storedAsBigint(
+          RankingCasts.storedAsDefined(
             RankingCasts.definitionColumns(plan),
             Try(DeltaLog.forTable(spark, new Path(meta.location)).update().metadata.schema).getOrElse(new StructType())
           )

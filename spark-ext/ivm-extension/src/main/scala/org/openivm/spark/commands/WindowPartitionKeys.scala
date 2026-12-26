@@ -425,6 +425,27 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     Project(terms.zipWithIndex.map { case (e, i) => Alias(e, s"openivm_domain_$i")() }, plan)
   }
 
+  /** Why `terms` can't key the rows of `keys`, if they can't: no term reads a column, a term's type differs from the
+    * type of the key column it is compared with, or a type change rows can't compare exactly keys them.
+    */
+  private def unsafeKey(terms: Terms, keys: Seq[Attribute], supported: DataType => Boolean): Option[String] = {
+    def term(e: Expression)  = scala.util.Try(e.sql).getOrElse(e.toString)
+    def column(a: Attribute) = s"`${a.name}`"
+    if (!terms.exists(_.references.nonEmpty)) Some(s"no key term reads a column (${terms.map(term).mkString(", ")})")
+    else if (terms.size != keys.size)
+      Some(
+        s"${terms.size} key terms (${terms.map(term).mkString(", ")}) for ${keys.size} key columns " +
+          s"(${keys.map(column).mkString(", ")})"
+      )
+    else
+      terms.zip(keys).collectFirst {
+        case (t, k) if t.dataType != k.dataType =>
+          s"key term ${term(t)} is ${t.dataType.sql}, but key column ${column(k)} is ${k.dataType.sql}"
+        case (t, k) if !supported(t.dataType) =>
+          s"key term ${term(t)} and key column ${column(k)} are ${t.dataType.sql}, which change rows can't key exactly"
+      }
+  }
+
   private final case class Domain(
       terms: Terms,
       keys: LogicalPlan,
@@ -433,11 +454,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       beforeRank: Boolean = false,
       supported: DataType => Boolean = CdfNetChangeGrouping.lossless
   ) {
-    prove(
-      terms.exists(_.references.nonEmpty) && terms.map(_.dataType) == keys.output.map(_.dataType) &&
-        terms.forall(e => supported(e.dataType)),
-      "Unsafe window key"
-    )
+    unsafeKey(terms, keys.output, supported).foreach { reason =>
+      throw new Unproven(
+        s"Unsafe window key: $reason. Every later change refuses the same way, so REFRESH ... FULL doesn't last: " +
+          "change the definition, or use REFRESH POLICY AUTO, which recomputes what it can't trace"
+      )
+    }
 
     def condition: Expression =
       terms.indices
