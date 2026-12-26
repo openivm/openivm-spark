@@ -133,4 +133,21 @@ class ScopedGroupSliceSpec extends IvmParitySpecBase("scoped-group-slice") with 
       rows.where("k NOT IN ('k3','k4')").count() shouldBe 0L
     }
   }
+
+  it("replaces only the changed fact groups when the batch also relabels other keys") {
+    val q = setup("sgsd")
+    val (total, sameKey, other, predicate) = refreshAndCount("sgsd_v", q) {
+      spark.sql(s"UPDATE sgsd_fact SET v = v + 1 WHERE k IN $touched AND day = $last")
+      spark.sql("UPDATE sgsd_dim SET label = 'z' WHERE k IN ('k3','k4')")
+    }
+    withClue(
+      s"change feed for 2 changed fact groups and 2 relabelled keys: $total rows, $sameKey of other days of the " +
+        s"fact-touched keys, $other of other keys; predicates: $predicate: "
+    ) {
+      // Each rewritten row shows up twice in the feed: the 2 fact groups and every day of the 2 relabelled keys.
+      sameKey shouldBe 0L
+      other shouldBe 2L * days * 2
+      total shouldBe (2L + 2L * days) * 2
+    }
+  }
 }
