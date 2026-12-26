@@ -16711,7 +16711,16 @@ case class RefreshMaterializedViewCommand(
                     val write = if (append) {
                       val cols = input.columns.map(quoteCol).mkString(", ")
                       s"INSERT INTO $target SELECT $cols FROM $changed"
-                    } else WindowRankOne.appendMergeSql(target, input.columns, input.shape, input.changedName)
+                    } else {
+                      val keys = winners.select(input.shape.keys.map(k => col(quoteCol(k))): _*)
+                      WindowRankOne.appendMergeSql(
+                        target,
+                        input.columns,
+                        input.shape,
+                        input.changedName,
+                        hashedKeyPredicate(keys, qualifier = "v.")
+                      )
+                    }
                     val overrides =
                       if (append) Map.empty[String, String] else smallTargetWriteConf(spark, meta.location, "merge")
                     withPlanTimeBroadcastDisabled {
@@ -16720,7 +16729,7 @@ case class RefreshMaterializedViewCommand(
                     result(if (append) "append" else "upsert")
                   }
                 }
-                if (cdfRankedWindowAppend && spark.sessionState.conf.runtimeFilterBloomFilterEnabled) {
+                if (spark.sessionState.conf.runtimeFilterBloomFilterEnabled) {
                   WindowRankOne.withStagedChanges(spark.table(quoteCol(input.deltaName))) { changes =>
                     val filtered = profile.timeStep("window_rank_prefilter") {
                       WindowRankOne.filterStored(spark.table(target), changes, input.shape)
@@ -19281,7 +19290,8 @@ case class RefreshMaterializedViewCommand(
       .table(quoteCol(sourceDeltaView))
       .where(col(CdfChangePropagation.SignColumn) > 0)
       .drop(CdfChangePropagation.SignColumn, CdfChangePropagation.TimestampColumn)
-    val shape = WindowRankOne.recognize(spark, meta.querySql).getOrElse(return Left("not_rank_one"))
+    val shape =
+      WindowRankOne.recognize(spark, meta.querySql, hiddenOrder = true).getOrElse(return Left("not_rank_one"))
     if (!WindowRankOne.mergeableSchema(schema, shape)) return Left("schema_not_mergeable")
     WindowRankOne.explainAppendedWinners(spark, meta.querySql, shape, appended).flatMap { rows =>
       windowAppendCandidates(shape, schema, rows, "openivm_append_flag")
