@@ -567,7 +567,10 @@ epoch once, only if every other check passes:
   committed that batch, or planned it and has yet to commit it after the
   sink wrote it, or has committed the empty copy of it that an
   [empty replay repair](#expired-committed-batch-replay) writes as the next
-  batch, as for a stream that sat idle past its source's log retention;
+  batch, as for a stream that sat idle past its source's log retention. A
+  release before replay receipts may also have planned the batch after that
+  copy; the copy is then adopted while Spark retains both original records,
+  which prove it as the receipt would;
 - Spark planned that batch no later than the Delta commit that wrote it, and
   planned any later batch no earlier. A replay repair's copy repeats the
   batch's own plan time, so this check reads the plan after the copy;
@@ -1094,6 +1097,8 @@ verified copy to the target generation, writer, epoch, offsets and commit.
 OpenIVM can create or replace this receipt only while the copy is the latest
 batch and both original records match it. Once a later batch is pending,
 a retry requires a matching receipt even if Spark retained both originals.
+The one exception is an adoption of an epoch from a release before these
+receipts, which records the receipt from both originals while they remain.
 Contradictory surviving records stop the retry. The copy's ordered offsets
 must also match the range that the original writer epoch recorded in its
 Delta commit or sink receipt; the copy alone never proves that write.
