@@ -226,7 +226,9 @@ class LakehouseRootsRestartSpec extends IvmParitySpecBase("lakehouse-roots-resta
       .foreach(text => outside should include(text))
   }
 
-  it("acknowledges a no-op refresh with the home lakehouse's covering generation") {
+  it(
+    "acknowledges a no-op refresh with the home lakehouse's covering generation, and publishes its evidence at the end"
+  ) {
     val house = s"$warehouseDir/lhrs_ehouse"
     val view  = "lhrs_elk.lhrs_etotals"
     // As production runs: the query log on, the refresh profile off, and no state-sync URI or telemetry directory.
@@ -252,5 +254,7 @@ class LakehouseRootsRestartSpec extends IvmParitySpecBase("lakehouse-roots-resta
     // The generation the refresh before it published covers it, though the Hive catalog serves `file:` through a
     // wrapper and the derived telemetry directory is a sink.
     commits shouldBe published
+    stopSpark()
+    commits should have size (published.size + 1L)
   }
 }

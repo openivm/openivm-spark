@@ -2,7 +2,13 @@ package org.openivm.spark.common
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.SparkSession
-import org.openivm.spark.common.rocksdb.{OpenIvmRocksDB, OpenIvmRocksDBBatchOps, OpenIvmRocksDBRegistry, RocksDBCodec}
+import org.openivm.spark.common.rocksdb.{
+  OpenIvmRocksDB,
+  OpenIvmRocksDBBatchOps,
+  OpenIvmRocksDBRegistry,
+  OpenIvmStateBarrier,
+  RocksDBCodec
+}
 
 import java.io.File
 import java.nio.file.{Path, Paths}
@@ -179,12 +185,12 @@ object RefreshProfileCatalog {
     if (rows.isEmpty) return
     withStore(spark) { db =>
       expire(spark, db)
+      val evidence = rows.flatMap(row => evidenceView(row).map(view => latestKey(view) -> encodeLatest(row)))
       // Ahead of the profile rows, so a write stopped in between still leaves the evidence readable.
-      db.appendUnsynced(
-        LatestEvidenceCfName,
-        rows.flatMap(row => evidenceView(row).map(view => latestKey(view) -> encodeLatest(row)))
-      )
+      db.appendUnsynced(LatestEvidenceCfName, evidence)
       db.appendUnsynced(CfName, rows.map(row => keyOf(row) -> encodeValue(row)))
+      // Under the barrier this write holds, so a publication's capture counts exactly the evidence it holds.
+      if (evidence.nonEmpty) OpenIvmStateBarrier.evidenceRecorded(spark)
     }
   }
 
