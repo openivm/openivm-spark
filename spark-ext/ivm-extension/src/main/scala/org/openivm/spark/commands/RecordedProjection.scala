@@ -188,39 +188,28 @@ private[commands] object RecordedProjection {
         if ((drifted.isEmpty && summed.isEmpty && !wraps) || kept.contains(key)) None
         else {
           val rebuilt = Try {
-            val full = meta.copy(properties = meta.properties ++ MvMetadata.refreshPolicyProperties(RefreshPolicy.Full))
-            val recompiled = RefreshPolicyTransition.prepare(spark, full, RefreshPolicy.Incremental)
             // The recompiled load keeps the type a table stores; the rebuilt table takes the definition's (#480).
             val retypedRanks = ranked.filter { case (column, _) =>
               drifted.exists(_._1.toLowerCase(Locale.ROOT) == column)
             }
-            val recording =
-              Seq(MvMetadata.CompiledInitialLoadSqlKey, SparkExpressionPrepass.RestoredInitialLoadProperty)
-                .flatMap(property => recompiled.properties.get(property).filter(_.nonEmpty).map(property -> _))
-                .toMap
-                .map {
-                  case (SparkExpressionPrepass.RestoredInitialLoadProperty, load) =>
-                    SparkExpressionPrepass.RestoredInitialLoadProperty ->
-                      RankingCasts.rewriteInitialLoad(CatalystSqlParser, load, retypedRanks)
-                  case other => other
+            recompiled(spark, meta, retypedRanks).flatMap { recording =>
+              recording
+                .get(SparkExpressionPrepass.RestoredInitialLoadProperty)
+                .flatMap { projection =>
+                  val projected = spark.sql(SparkRefreshRewriter.nativeStatistics(projection)).schema
+                  // A sum this build casts to DOUBLE can also take the cast's name.
+                  val integral = integralSums(projected).map(_.name.toLowerCase(Locale.ROOT)).toSet
+                  val resummed = summed.filterNot(sum => integral.contains(sum.name.toLowerCase(Locale.ROOT)))
+                  // This build derives exactly an average the recorded projection derives in DOUBLE.
+                  val exacter = wraps &&
+                    ExactAverage.findAllMatchIn(projection).size > ExactAverage.findAllMatchIn(recorded).size
+                  if (
+                    retypedColumns(meta, visible, projected, ranked.keySet).isEmpty &&
+                    (drifted.nonEmpty || resummed.nonEmpty || exacter)
+                  ) Some((recording, resummed, exacter))
+                  else None
                 }
-            recording
-              .get(SparkExpressionPrepass.RestoredInitialLoadProperty)
-              .flatMap { projection =>
-                val projected = spark.sql(SparkRefreshRewriter.nativeStatistics(projection)).schema
-                // A sum this build casts to DOUBLE can also take the cast's name.
-                val integral = integralSums(projected).map(_.name.toLowerCase(Locale.ROOT)).toSet
-                val resummed = summed.filterNot(sum => integral.contains(sum.name.toLowerCase(Locale.ROOT)))
-                // This build derives exactly an average the recorded projection derives in DOUBLE.
-                val exacter = wraps &&
-                  ExactAverage.findAllMatchIn(projection).size > ExactAverage.findAllMatchIn(recorded).size
-                if (
-                  recompiled.refreshType == meta.refreshType && recording.size == 2 &&
-                  retypedColumns(meta, visible, projected, ranked.keySet).isEmpty &&
-                  (drifted.nonEmpty || resummed.nonEmpty || exacter)
-                ) Some((recording, resummed, exacter))
-                else None
-              }
+            }
           }.toOption.flatten
           if (rebuilt.isEmpty) {
             if (kept.size() >= 4096) kept.clear()
@@ -239,6 +228,67 @@ private[commands] object RecordedProjection {
           }
         }
       }.toOption.flatten
+
+  /** `meta`'s CREATE projection as this build records it for the definition over its sources' current columns: the
+    * compiled and Spark initial loads a switch from FULL compiles, with each column of `ranked`, a column a ranking
+    * function feeds, cast to the type the definition gives it. None when the definition no longer compiles to `meta`'s
+    * refresh type.
+    */
+  private def recompiled(
+      spark: SparkSession,
+      meta: MvMetadata,
+      ranked: Map[String, DataType]
+  ): Option[Map[String, String]] = {
+    val full     = meta.copy(properties = meta.properties ++ MvMetadata.refreshPolicyProperties(RefreshPolicy.Full))
+    val prepared = RefreshPolicyTransition.prepare(spark, full, RefreshPolicy.Incremental)
+    val recording =
+      Seq(MvMetadata.CompiledInitialLoadSqlKey, SparkExpressionPrepass.RestoredInitialLoadProperty)
+        .flatMap(property => prepared.properties.get(property).filter(_.nonEmpty).map(property -> _))
+        .toMap
+        .map {
+          case (SparkExpressionPrepass.RestoredInitialLoadProperty, load) =>
+            SparkExpressionPrepass.RestoredInitialLoadProperty ->
+              RankingCasts.rewriteInitialLoad(CatalystSqlParser, load, ranked)
+          case other => other
+        }
+    Some(recording).filter(_ => prepared.refreshType == meta.refreshType && recording.size == 2)
+  }
+
+  /** The CREATE projection a rebuild of `meta` records when it adopts its sources' new types (#476), or why no rebuild in
+    * place can record the one a CREATE would. The projection `meta` recorded computes a column at the type its sources
+    * gave it then, such as an exact DECIMAL `AVG` at the result type of its argument's earlier type or a DECIMAL
+    * quotient rounded to its earlier scale, which turns a wider value into NULL or a wrong one (#491). The rebuild
+    * records its definition compiled over their current columns, as a CREATE of it over them does, with every column a
+    * ranking function feeds at the definition's type. One that carries hidden ordinal keys keeps the projection it
+    * recorded, which only a CREATE derives, where that computes each column as the recompiled one does. Empty when
+    * `meta` records no projection.
+    */
+  def forRetypedSources(spark: SparkSession, meta: MvMetadata): Either[String, Map[String, String]] =
+    meta.properties
+      .get(SparkExpressionPrepass.RestoredInitialLoadProperty)
+      .filter(_ => meta.refreshType != RefreshTypeCode.FullRefresh && meta.refreshType != RefreshTypeCode.Static)
+      .fold[Either[String, Map[String, String]]](Right(Map.empty)) { recordedLoad =>
+        Try {
+          val stored = DeltaLog.forTable(spark, new Path(meta.location)).update().metadata.schema
+          val ranked = RankingCasts.definitionColumns(spark.sql(meta.querySql).queryExecution.analyzed)
+          // The recompiled load casts only the ones the table already stores at the definition's type.
+          recompiled(spark, meta, ranked -- RankingCasts.storedAsDefined(ranked, stored).keySet)
+        }.toOption.flatten match {
+          case None => Left("its definition no longer compiles to its refresh type over their current columns")
+          case Some(recording) if !meta.properties.contains(HiddenOrdinalKeys.Property) => Right(recording)
+          case Some(recording) =>
+            def computed(load: String) = spark.sql(SparkRefreshRewriter.nativeStatistics(load)).schema
+            val now                    = computed(recording(SparkExpressionPrepass.RestoredInitialLoadProperty))
+            val kept                   = computed(recordedLoad)
+            val retyped = now.fields.exists { column =>
+              kept.fields.exists(k =>
+                k.name.equalsIgnoreCase(column.name) && !DataType.equalsIgnoreNullability(k.dataType, column.dataType)
+              )
+            }
+            if (retyped) Left("it carries hidden ordinal keys in a projection only a CREATE derives")
+            else Right(Map.empty)
+        }
+      }
 
   /** Whether a refresh can rewrite `meta`'s backing table with the column types of `rederived`'s projection: Delta's
     * schema overwrite rewrites a table without partition columns, clustering, NOT NULL columns or CHECK constraints,
