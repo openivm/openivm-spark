@@ -927,8 +927,9 @@ private[commands] object ClockWindow extends PredicateHelper {
     val sourceOf = WindowRefreshSources
       .resolve(spark, sources)
       .getOrElse(return scala.util.Left(Refusal(Unsupported, "two inputs share one table name")))
-    // SELECT DISTINCT is a GROUP BY of every column, which a maintained read keeps as state like any other.
-    val inlined  = ReplaceDistinctWithAggregate(InlineCTE(alwaysInline = true)(analyzed))
+    // SELECT DISTINCT is a GROUP BY of every column, and COUNT_IF, BOOL_OR and BOOL_AND are a COUNT, a MAX and a MIN,
+    // which a maintained read keeps as state like any other.
+    val inlined  = MaintainedReads.normalized(ReplaceDistinctWithAggregate(InlineCTE(alwaysInline = true)(analyzed)))
     val windowed = mutable.Map.empty[String, Boolean]
     val proof =
       new Proof(
