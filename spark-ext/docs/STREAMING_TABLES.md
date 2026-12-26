@@ -409,6 +409,17 @@ Its `_openivm-archive-event.json` records the lifecycle action, operation ID,
 root target, old target identity, and—when a semantic change caused a rebuild—a
 redacted field-level definition diff. OpenIVM fails closed before deleting a
 checkpoint when the archive setting is absent or the move cannot complete.
+
+Once the move is verified, OpenIVM deletes Spark's checkpoint data from the
+archive: its offsets, commits, state store and metadata. It keeps only its own
+records, which later operations read: the archive event, the `_openivm`
+definition and a DROP's retirement proof. No operation starts or resumes a
+writer from an archived checkpoint, so a rebuild of a stateful stream no longer
+keeps a full copy of its state store. Each pass records the entries it deleted,
+with their file counts and bytes, in the archive's
+`_openivm-archive-pruned-v1.json`. Archives that an earlier build kept whole are
+pruned at the table's next DROP or rebuild. The live checkpoint is never
+touched, and a pass that fails leaves what remains for the next one.
 Before stopping writers, it checks the normalized archive root against the
 root table and every streaming and materialized target in the cascade. Keep
 the archive and managed data directories disjoint and on the same filesystem
@@ -626,8 +637,9 @@ The checkpoint is bound to the persisted semantic definition. A changed query,
 source identity, source semantic option, watermark, output mode, partitioning,
 or target property fails without stopping or mutating the existing table by
 default. Explicit `OPTIONS ('onQueryChange' = 'rebuild')` opts into destructive
-replacement of the extension-owned target. The previous checkpoint remains in
-the archive for diagnosis and audit.
+replacement of the extension-owned target. The previous checkpoint's OpenIVM
+records remain in the archive for diagnosis and audit; its Spark data is
+deleted once the move is verified.
 
 Operational source options are not part of the semantic definition: the rate
 limits `maxFilesPerTrigger` / `maxBytesPerTrigger` and, **without an explicit
