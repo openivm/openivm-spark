@@ -48,15 +48,12 @@ class ColumnMappingRenameSpec extends ColumnMappingReAddScenarios("column-mappin
   private def roundTrip(src: String): Unit =
     Seq(s"ALTER TABLE $src RENAME COLUMN a TO a_away", s"ALTER TABLE $src RENAME COLUMN a_away TO a").foreach(run)
 
-  // The replacement is a new Delta table with the same schema and other rows. Delta 3.2 refuses REPLACE TABLE on a
-  // column-mapped table with a change data feed, so Spark 3.5 drops and creates that table again; its two inserts
-  // bring the new log back to the version the views consumed, so only the table ID tells the tables apart.
+  // The replacement is a new Delta table with the same schema and other rows, dropped and created again at the same
+  // location: its two inserts bring the new log back to the version the views consumed, so only the table ID tells the
+  // tables apart. A CREATE OR REPLACE TABLE continues the log instead, and is read as the difference of its rows.
   private def replaceSource(mapped: Boolean): String => Unit = src => {
-    if (!mapped || spark.version.startsWith("4.")) source(src, mapped, "CREATE OR REPLACE TABLE")
-    else {
-      run(s"DROP TABLE $src")
-      source(src, mapped)
-    }
+    run(s"DROP TABLE $src")
+    source(src, mapped)
     run(s"INSERT INTO $src VALUES (1, 1, 11, 110), (2, 2, 22, 220)")
     run(s"INSERT INTO $src VALUES (9, 3, 90, 900)")
   }

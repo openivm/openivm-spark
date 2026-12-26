@@ -223,18 +223,30 @@ private[common] object DeltaMvCatalogBackend extends MvCatalogBackend with Delta
       id: TableIdentifier,
       newVersion: Long,
       entries: Seq[(String, Long)],
-      witness: Option[String] = None
+      witness: Option[String] = None,
+      set: Seq[(String, String)] = Seq.empty
   ) {
     val name: String = serializedName(id)
 
+    // Properties set with an advance belong to the cursors it moves, so they apply at the recorded version too.
     def advancing: Column =
       col(Name) === lit(name) &&
-        (if (witness.isDefined) col(LastVersion) <= lit(newVersion) else col(LastVersion) < lit(newVersion))
+        (if (witness.isDefined || set.nonEmpty) col(LastVersion) <= lit(newVersion)
+         else col(LastVersion) < lit(newVersion))
 
     def properties: Column = {
-      val watermarked = if (entries.isEmpty) col(Properties) else withCdfWatermarks(col(Properties), entries)
+      val updated     = if (set.isEmpty) col(Properties) else withProperties(col(Properties), set)
+      val watermarked = if (entries.isEmpty) updated else withCdfWatermarks(updated, entries)
       witness.fold(watermarked)(withWitness(watermarked, _))
     }
+  }
+
+  private def withProperties(properties: Column, set: Seq[(String, String)]): Column = {
+    val keys = array(set.map { case (key, _) => lit(key) }: _*)
+    map_concat(
+      map_filter(properties, (key, _) => not(array_contains(keys, key))),
+      map_from_arrays(keys, array(set.map { case (_, value) => lit(value) }: _*))
+    )
   }
 
   private def withWitness(properties: Column, token: String): Column = {
@@ -261,7 +273,7 @@ private[common] object DeltaMvCatalogBackend extends MvCatalogBackend with Delta
   }
 
   private def advanceOne(spark: SparkSession, request: CatalogAdvance): Unit =
-    if (request.entries.isEmpty && request.witness.isEmpty)
+    if (request.entries.isEmpty && request.witness.isEmpty && request.set.isEmpty)
       advance(spark, request.id, request.newVersion)
     else if (request.witness.isDefined)
       OpenIvmMetrics.time("catalog.mv_catalog.advance")(updateOne(spark, request))
@@ -309,7 +321,8 @@ private[common] object DeltaMvCatalogBackend extends MvCatalogBackend with Delta
       spark: SparkSession,
       name: TableIdentifier,
       newVersion: Long,
-      watermarks: Map[String, Long]
+      watermarks: Map[String, Long],
+      properties: Map[String, String]
   ): Unit = {
     val entries = watermarks.toSeq
       .map { case (source, version) =>
@@ -318,7 +331,9 @@ private[common] object DeltaMvCatalogBackend extends MvCatalogBackend with Delta
       .sortBy(_._1)
     DeltaGroupCommit
       .forPath[CatalogAdvance](path(spark))
-      .submit(CatalogAdvance(name, newVersion, entries))(advanceOne(spark, _))(advanceBatch(spark, _))
+      .submit(CatalogAdvance(name, newVersion, entries, set = properties.toSeq.sortBy(_._1)))(advanceOne(spark, _))(
+        advanceBatch(spark, _)
+      )
   }
 
   override def updateProperties(
