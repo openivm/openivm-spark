@@ -129,6 +129,22 @@ rcell() { # $1 = cell name, then phase specs
   done
 }
 
+# Streaming tables across builds in one state tree (see LhStreamProbe): each spec is label:phase[:cycle], one
+# application each. SC_KEEP=1 continues an existing cell's tree, as a later upgrade or rollback does.
+scell() { # $1 = cell name, then phase specs
+  local name="$1" root="$LH/sc-$1" spec label phase cycle; shift
+  [[ "${SC_KEEP:-0}" == 1 ]] || rm -rf "$root"
+  mkdir -p "$root"
+  for spec in "$@"; do
+    IFS=: read -r label phase cycle <<< "$spec"
+    echo "== $name $label $phase ${cycle:-}"
+    # shellcheck disable=SC2086
+    java $JOPTS -Xmx3g -Dlog4j2.configurationFile="file:$LH/log4j2.properties" -Dderby.stream.error.file="$root/derby.log" \
+      -cp "$(cat "$LH/cp-$label.txt")" org.openivm.spark.longhorizon.LhStreamProbe root="$root" "phase=$phase" \
+      ${cycle:+"cycle=$cycle"} 2>>"$root/probe.err" | grep -E '^LH_STREAM' || true
+  done
+}
+
 # Overlapping runs on one state-sync root (see LhTakeoverProbe). The zombie run is stopped inside its view's final
 # write, as a long driver pause stops it; the successor takes its expired writer lease over and refreshes the same
 # view, waiting at <hold> (apply|finalize|none); the zombie then resumes and its write lands; the next run refreshes
@@ -194,6 +210,7 @@ case "$cmd" in
   probe) probe "$@" ;;
   b1) b1 "$@" ;;
   rcell) rcell "$@" ;;
+  scell) scell "$@" ;;
   takeover) takeover "$@" ;;
-  *) echo "usage: lh.sh build|cp-for|launch|status|stop|probe|b1|rcell|takeover" >&2; exit 2 ;;
+  *) echo "usage: lh.sh build|cp-for|launch|status|stop|probe|b1|rcell|scell|takeover" >&2; exit 2 ;;
 esac
