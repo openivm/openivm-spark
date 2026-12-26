@@ -1684,7 +1684,8 @@ private[commands] object DeltaInputs extends Logging {
     * VIEW ... RESUME INPUTS FROM CURRENT SNAPSHOT re-cuts its inputs, as its refresh checks each input from the version
     * its cut records: files that the interval's accepted commits wrote are gone, as after OPTIMIZE and VACUUM, its log
     * was cleaned, the files of a change commit a skipping input skipped are gone, or a skipping input's compensation
-    * was changed. Anything else is left to the refresh to report.
+    * was changed. Anything else is left to the refresh to report. Each input's latest snapshot is the one the running
+    * statement reads, so a CREATE IF NOT EXISTS that restates the view lists no input's log again before its locks.
     */
   def resumeReason(spark: SparkSession, meta: MvMetadata): Option[String] =
     Try {
@@ -1694,7 +1695,7 @@ private[commands] object DeltaInputs extends Logging {
         val version = node.path("version").asLong(-1L)
         val skip    = node.path("skip_change_commits").asBoolean(false)
         val log     = DeltaLog.forTable(spark, new Path(node.path("path").asText()))
-        val end     = log.update().version
+        val end     = StatementSnapshots.latest(log).version
         val gap =
           if (version < 0L || version >= end) scala.util.Success(None)
           else
