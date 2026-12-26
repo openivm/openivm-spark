@@ -63,13 +63,14 @@ class RefreshFullRetypeRecoveryCdfSpec extends IvmParitySpecBase("refresh-full-r
                else new IllegalStateException(s"injected failure after $step"))
     }(sql(s"REFRESH MATERIALIZED VIEW $view FULL").collect()))
     stopped.isFailure shouldBe true
-    if (crash) {
-      journaled(view) shouldBe true
-      // The next statement recovers the view first, then refuses the widened column as before.
-      intercept[AnalysisException](
-        sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").collect()
-      ).getMessage should include("INCOMPATIBLE_VIEW_SCHEMA_CHANGE")
-    }
+    if (crash) journaled(view) shouldBe true
+    // The next statement recovers the view first, then refuses the widened column as before. Only a stop that left its
+    // journal for that statement, as a crash does, says its last rebuild stopped and was undone (#494).
+    val refused = intercept[AnalysisException](
+      sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").collect()
+    ).getMessage
+    refused should include("INCOMPATIBLE_VIEW_SCHEMA_CHANGE")
+    refused.contains("its last rebuild stopped before it completed and was undone") shouldBe crash
     state(view) shouldBe before
   }
 

@@ -11144,6 +11144,9 @@ case class RefreshMaterializedViewCommand(
           read
         case SourceFingerprint.Changed(freshFingerprint) =>
           emitEnd("schema_drift", meta.refreshTypeName, changeBatches.size)
+          // The entry this refresh loaded still journals a rebuild with the sources' new types, which this refresh
+          // has just undone, as a driver lost during the rebuild leaves it (#494).
+          val interrupted = loadedMeta.properties.contains(RefreshPolicyTransition.RetypeJournalKey)
           throw new AnalysisException(
             "INCOMPATIBLE_VIEW_SCHEMA_CHANGE",
             Map(
@@ -11153,7 +11156,9 @@ case class RefreshMaterializedViewCommand(
               "actualCols"  -> freshFingerprint,
               "suggestion" -> (if (readColumnsKept)
                                  s"REFRESH MATERIALIZED VIEW ${sqlIdent(name)} FULL, which rebuilds it from its " +
-                                   "sources' current columns, or DROP and recreate the materialized view"
+                                   "sources' current columns" +
+                                   (if (interrupted) " (its last rebuild stopped before it completed and was undone)"
+                                    else "") + ", or DROP and recreate the materialized view"
                                else "DROP and recreate the materialized view")
             )
           )
