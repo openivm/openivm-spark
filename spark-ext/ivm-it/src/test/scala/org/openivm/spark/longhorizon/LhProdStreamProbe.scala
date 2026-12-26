@@ -25,8 +25,11 @@ import scala.util.control.NonFatal
   * 1-day windows and MAX_BY over structs (stateful); E a LEFT JOIN to an aggregated static lookup; F UNION ALL over
   * the three managed B streams; and `st_feed`, rebuilt at cycles 5 and 15 and dropped and declared again at cycle 8.
   *
-  * `root=<dir> phase=seed|ingest|run [cycle=<n>] [async=true|false] [keys=explicit|derived] [views=on|off]
-  * [partitions=<n>]`. `run` prints `LH_STREAM <table> cycle=<n> PASS|FAIL|ERROR`.
+  * `root=<dir> phase=seed|ingest|run|tamper|bump|expire [cycle=<n>] [async=true|false] [keys=explicit|derived]
+  * [views=on|off] [partitions=<n>]`. `run` prints `LH_STREAM <table> cycle=<n> PASS|FAIL|ERROR`. A stream whose replay
+  * start left its source's log: `seed f1=<source>` checkpoints that source at every version with a one-hour log
+  * retention, `bump=<source>` commits a metadata-only change to it, and `expire=<source> [stream=<table>]` ages its log
+  * below the newest version and commits once, so Delta cleans the log up to that version.
   */
 object LhProdStreamProbe {
   private val T0          = Instant.parse("2027-01-10T02:00:00Z")
@@ -279,7 +282,9 @@ object LhProdStreamProbe {
     val spark = LhSession.build(a.root, s"lh-prodstream-$phase", openivm, delta ++ production ++ engine)
     var exit  = 0
     try phase match {
-      case "seed"   => seed(spark, lake, a.root.resolve("oracle").toAbsolutePath.toString, root)
+      case "seed" =>
+        seed(spark, lake, a.root.resolve("oracle").toAbsolutePath.toString, root)
+        tables(a.get("f1")).foreach(shortLog(spark, _))
       case "ingest" => if (cycle > 1) maintain(spark); ingest(spark, cycle, root)
       case "run" =>
         val only = a.get("only").map(_.split('+').toSet)
@@ -294,6 +299,8 @@ object LhProdStreamProbe {
           pairs(a.get("fault"))
         )
       case "tamper" => pairs(a.get("tamper")).foreach { case (table, kind) => tamper(spark, table, kind) }
+      case "bump"   => tables(a.get("bump")).foreach(bump(spark, _, cycle))
+      case "expire" => tables(a.get("expire")).foreach(expire(spark, _, cycle, a.get("stream")))
       case other    => throw new IllegalArgumentException(s"unknown phase $other")
     } catch {
       case error: Throwable =>
@@ -353,6 +360,74 @@ object LhProdStreamProbe {
     case "commits" => new java.io.File(location(spark, table), "_openivm-checkpoint/commits")
     case "sink"    => new java.io.File(location(spark, table), "_delta_log")
     case other     => throw new IllegalArgumentException(s"unknown fault $other")
+  }
+
+  private def tables(spec: Option[String]): Seq[String] = spec.toSeq.flatMap(_.split('+')).filter(_.nonEmpty)
+
+  /** A source whose log can expire: a checkpoint at every version and a one-hour log retention. */
+  private def shortLog(spark: SparkSession, table: String): Unit = {
+    spark
+      .sql(
+        s"ALTER TABLE $table SET TBLPROPERTIES ('delta.checkpointInterval' = '1', " +
+          "'delta.logRetentionDuration' = 'interval 1 hours')"
+      )
+      .collect()
+    println(s"LH_STREAM $table SHORTLOG version=${logVersions(spark, table).lastOption.getOrElse(-1L)}")
+  }
+
+  /** A metadata-only commit, so a stream's next batch spans more than one version of `table`. */
+  private def bump(spark: SparkSession, table: String, cycle: Int): Unit = {
+    spark.sql(s"ALTER TABLE $table SET TBLPROPERTIES ('openivm.lh.bump' = '$cycle')").collect()
+    println(s"LH_STREAM $table BUMP version=${logVersions(spark, table).lastOption.getOrElse(-1L)}")
+  }
+
+  /** Ages every log file of `table` below its newest version past the log retention, then commits once: Delta
+    * checkpoints and cleans its log, so the earliest retained version becomes that newest one. With `stream`, prints
+    * that stream's last committed batch's source offsets to compare its replay start with the earliest version.
+    */
+  private def expire(spark: SparkSession, table: String, cycle: Int, stream: Option[String]): Unit = {
+    val log      = new java.io.File(location(spark, table), "_delta_log")
+    val newest   = logVersions(spark, table).last
+    val aged     = System.currentTimeMillis() - 3L * 24L * 3600L * 1000L
+    val Numbered = "^(\\d{20})\\..*".r
+    val touched = Option(log.listFiles()).toSeq.flatten.count { file =>
+      file.getName match {
+        case Numbered(version) if version.toLong < newest => file.setLastModified(aged)
+        case _                                            => false
+      }
+    }
+    spark.sql(s"ALTER TABLE $table SET TBLPROPERTIES ('openivm.lh.expire' = '$cycle')").collect()
+    val left = logVersions(spark, table)
+    println(
+      s"LH_STREAM $table EXPIRE aged=$touched newest=$newest earliest=${left.headOption.getOrElse(-1L)} " +
+        s"latest=${left.lastOption.getOrElse(-1L)}"
+    )
+    stream.foreach(s => println(s"LH_STREAM $s REPLAY ${replayRange(spark, s)}"))
+  }
+
+  private def logVersions(spark: SparkSession, table: String): Seq[Long] =
+    Option(new java.io.File(location(spark, table), "_delta_log").listFiles()).toSeq.flatten
+      .map(_.getName)
+      .filter(_.matches("\\d{20}\\.json"))
+      .map(_.take(20).toLong)
+      .sorted
+
+  /** A stream's last committed batch: the source offsets it started from (the previous batch's) and ended at. */
+  private def replayRange(spark: SparkSession, stream: String): String = {
+    val checkpoint = new java.io.File(location(spark, stream), "_openivm-checkpoint")
+    val commits = Option(new java.io.File(checkpoint, "commits").listFiles()).toSeq.flatten
+      .map(_.getName)
+      .filter(_.matches("\\d+"))
+      .map(_.toLong)
+      .sorted
+    def sources(batch: Long): String = {
+      val file = scala.io.Source.fromFile(new java.io.File(checkpoint, s"offsets/$batch"), "UTF-8")
+      try file.getLines().drop(2).mkString(" ")
+      finally file.close()
+    }
+    commits.lastOption.fold("no committed batch") { n =>
+      s"batch=$n start=${if (n > 0) sources(n - 1) else "snapshot"} end=${sources(n)}"
+    }
   }
 
   /** Disagreements a legacy proof must refuse: the target's newest commit removed (`txnlow`), the checkpoint's query
