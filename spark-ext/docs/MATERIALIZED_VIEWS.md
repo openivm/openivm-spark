@@ -480,6 +480,15 @@ withdraws a NULL-extended row even if the compiler's key probe contains only
 inserts. Spark resolves the optional inputs from the analyzed query, including
 qualified names, aliases and CTEs.
 
+When a refresh changes only inputs that reach the view through deterministic
+projections, filters, `EXPLODE`, `UNION ALL`, inner joins and the preserved side
+of every `LEFT JOIN`, the compiled view delta is each changed row's old and new
+image, joined to lookups that didn't change. Spark applies that delta in one
+MERGE, as it does for a projection without an outer join, instead of replacing
+every stored row of each changed join key. The view's change feed then carries
+only the changed rows. A lookup change, or any other operator over a changed
+input, keeps the keyed replacement.
+
 In intercept mode, a joined lookup can move a row out of one key even if
 its new key has no match. Spark traces both images to find the keys for
 the native replacement, including when the view has no consumer. When
