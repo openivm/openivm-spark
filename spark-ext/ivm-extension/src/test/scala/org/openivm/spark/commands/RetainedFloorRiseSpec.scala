@@ -1,6 +1,8 @@
 package org.openivm.spark.commands
 
-import java.time.Instant
+import java.time.{Instant, LocalDate}
+import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
 
 import org.apache.spark.sql.catalyst.expressions.{
   AttributeReference,
@@ -71,5 +73,73 @@ class RetainedFloorRiseSpec extends AnyFunSpec with Matchers {
     monthly
       .raise(micros("2026-04-05T12:00:00Z"), micros("2026-04-04T12:00:00Z"), wall, "UTC")
       .flatMap(_.micros) shouldBe Some(micros("2026-04-03T12:00:00Z"))
+  }
+
+  it("waits for the floor just below the one the rows held put a quarter of them under, allowing for appended rows") {
+    val floors = RetainedFloor.ladder(RetainedFloor(Literal(true), Some(c0))).flatMap(_.micros)
+    floors.head shouldBe c0
+    floors(1) shouldBe c0 + 12L * Hour
+    floors.last should be > c0 + 4L * 365L * Day
+    // 100 rows, the oldest a while above the candidate: rung 9 is the first to drop a quarter of them.
+    val dropped = floors.indices.map(i => if (i == 0) 0L else math.min(100L, math.max(0L, (i - 6) * 10L)))
+    RetainedFloor.Count.of(floors, 100L, dropped, None).due shouldBe floors(8)
+    // 40 rows appended while the floor moved two days since the previous count: rung 10 allows for the next ones.
+    val previous = RetainedFloor.Count(c0 - 2L * Day, 60L, 0L, c0)
+    val growth   = RetainedFloor.Count.of(floors, 100L, dropped, Some(previous))
+    growth.due shouldBe floors(9)
+    growth.dropped shouldBe 0L
+    // A quarter never drops within the ladder, so the next count waits for its top.
+    RetainedFloor.Count.of(floors, 100L, floors.map(_ => 1L), None).due shouldBe floors.last
+    val counted = RetainedFloor(Literal(true), Some(c0), counted = Some(growth))
+    counted.due(RetainedFloor(Literal(true), Some(floors(9) - 1L))) shouldBe false
+    counted.due(RetainedFloor(Literal(true), Some(floors(9)))) shouldBe true
+  }
+
+  // A copy of `window`-day lookback rows, `perDay` a day, created at `c0` over `history` days of them and refreshed
+  // daily for `days` days: the days a refresh raised its floor, and after each refresh the rows it holds and the rows
+  // its window needs, those from two days before the window on.
+  private def daily(window: Int, history: Int, days: Int, perDay: Long = 1000L) = {
+    val day0 = LocalDate.of(2026, 3, 10)
+    // The first day a floor keeps, as an offset from `day0`.
+    def keeps(floor: RetainedFloor): Int = {
+      val from = floor.bound("UTC").get.asInstanceOf[GreaterThanOrEqual].right.eval().toString
+      ChronoUnit.DAYS.between(day0, LocalDate.parse(from, DateTimeFormatter.BASIC_ISO_DATE)).toInt
+    }
+    var floor  = lookback("ymd", window, "yyyyMMdd")
+    var all    = (1 - history to 0).map(_ -> perDay).toMap
+    var held   = all.filter(_._1 >= keeps(floor))
+    val raised = Vector.newBuilder[Int]
+    val trace = (1 to days).map { d =>
+      val clock = c0 + d * Day
+      floor.raise(clock, clock - Day, clock + 300L * Day, "UTC").filter(floor.due).foreach { higher =>
+        val ladder  = RetainedFloor.ladder(higher)
+        val total   = held.values.sum
+        val dropped = ladder.map(f => held.collect { case (day, n) if day < keeps(f) => n }.sum)
+        if (RetainedFloor.worthRaising(total, dropped.head)) {
+          held = held.filter(_._1 >= keeps(higher))
+          floor = higher
+          raised += d
+        } else {
+          val count = RetainedFloor.Count.of(ladder.flatMap(_.micros), total, dropped, floor.counted)
+          floor = floor.copy(counted = Some(count))
+        }
+      }
+      held += d -> perDay
+      all += d  -> perDay
+      (d, held.values.sum, all.collect { case (day, n) if day >= d - window - 2 => n }.sum)
+    }
+    raised.result() -> trace
+  }
+
+  it("raises a floor on time when the rows a copy holds start far above it, as after a short history") {
+    // Thirty days of rows under a 30- and a 90-day lookback: CREATE's floor lies 2 and 62 days below the oldest.
+    Seq(30 -> 14, 90 -> 94).foreach { case (window, first) =>
+      val (raised, trace) = daily(window, history = 30, days = 3 * window)
+      withClue(s"$window-day window: ") {
+        raised.head shouldBe first
+        raised.size should be > 1
+        trace.foreach { case (day, held, needed) => withClue(s"day $day: ")(held * 3 should be <= needed * 4) }
+      }
+    }
   }
 }
