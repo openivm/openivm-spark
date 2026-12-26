@@ -37,7 +37,8 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 import org.apache.spark.sql.catalyst.util.toPrettySQL
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.{AddFile, CommitInfo, RemoveFile}
-import org.apache.spark.sql.functions.{coalesce, col, greatest, least, lit, max, min, sum, when}
+import org.apache.spark.sql.expressions.{Window => Over}
+import org.apache.spark.sql.functions.{coalesce, col, greatest, least, lit, max, min, row_number, sum, when}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{
   ArrayType,
@@ -55,6 +56,7 @@ import org.openivm.spark.common.{
   CdfChangeAvailability,
   DeltaSourceChanges,
   DeltaSourcePolicy,
+  FeatureGate,
   LakehouseRoots,
   MvMetadata,
   MvProjectionSource,
@@ -883,6 +885,140 @@ private[commands] object MaintainedReads extends Logging {
       }
       .sortBy(g => -g.version)
 
+  private val DeltaName = """d(\d{20})-[0-9a-f-]{36}""".r
+
+  // A chain of deltas grows to at most this many deltas with rows, this many deltas, and this share of its base's rows.
+  // The refresh that would pass a bound writes a new base instead.
+  private val MaxDepth = 8
+  private val MaxHops  = 32
+  private val MaxShare = 0.25
+
+  /** A generation of a grouped aggregate's state under [[FeatureGate.MaintainedDeltasEnabledKey]] (#529): a base holds
+    * every group, and a delta only the groups one refresh changed on top of its `parent`, each row of which replaces
+    * its group's row in the generations below it. A group the changes left without rows keeps a row that counts none.
+    * `depth` counts the deltas with rows from the base up, `hops` every delta, `chain` the rows they hold, and `base`
+    * the base's rows, when known.
+    */
+  private final case class Layer(
+      generation: Generation,
+      parent: Option[String],
+      depth: Int,
+      hops: Int,
+      chain: Long,
+      base: Option[Long]
+  )
+
+  // Every generation in `dir`, bases and deltas, newest first. An engine that lists only the bases never reads a delta
+  // as a whole state: it replays the input's changes since its newest base instead.
+  private def layered(fs: FileSystem, dir: Path): Seq[(Generation, Boolean)] =
+    Try(fs.listStatus(dir).toSeq)
+      .getOrElse(Nil)
+      .filter(_.isDirectory)
+      .flatMap(status => named(dir, status.getPath.getName))
+      .sortBy { case (g, _) => -g.version }
+
+  // The generation of `dir` named `name`, and whether it is a delta.
+  private def named(dir: Path, name: String): Option[(Generation, Boolean)] = name match {
+    case GenerationName(version) => Some(Generation(version.toLong, new Path(dir, name)) -> false)
+    case DeltaName(version)      => Some(Generation(version.toLong, new Path(dir, name)) -> true)
+    case _                       => None
+  }
+
+  // The first commit of the generation at `path`, which records what the generation was written as.
+  private def firstCommit(spark: SparkSession, path: Path): Option[CommitInfo] =
+    Try(
+      DeltaLog
+        .forTable(spark, path)
+        .getChanges(0L, failOnDataLoss = true)
+        .take(1)
+        .toList
+        .flatMap(_._2)
+        .collectFirst { case info: CommitInfo => info }
+    ).toOption.flatten
+
+  private def layerOf(spark: SparkSession, generation: Generation, delta: Boolean): Option[Layer] = {
+    val info = firstCommit(spark, generation.path)
+    if (!delta) {
+      val rows = info.flatMap(_.operationMetrics).flatMap(_.get("numOutputRows")).flatMap(n => Try(n.toLong).toOption)
+      Some(Layer(generation, None, 0, 0, 0L, rows))
+    } else
+      for {
+        written <- info.flatMap(_.userMetadata)
+        node    <- Try(mapper.readTree(written)).toOption
+        parent  <- Option(node.get("parent")).map(_.asText())
+      } yield Layer(
+        generation,
+        Some(parent),
+        node.path("depth").asInt(),
+        node.path("hops").asInt(),
+        node.path("chain").asLong(),
+        Option(node.get("base_rows")).map(_.asLong())
+      )
+  }
+
+  /** The layers the generation `top` reads, its base first, each with its rows, or None when one is missing,
+    * unreadable or newer than the one above it.
+    */
+  private def chainOf(
+      spark: SparkSession,
+      dir: Path,
+      top: Generation,
+      delta: Boolean
+  ): Option[Vector[(Layer, DataFrame)]] = {
+    @scala.annotation.tailrec
+    def walk(g: Generation, isDelta: Boolean, above: List[(Layer, DataFrame)]): Option[Vector[(Layer, DataFrame)]] =
+      (layerOf(spark, g, isDelta), read(spark, g)) match {
+        case (Some(layer), Some(rows))
+            if above.size <= MaxHops && above.headOption.forall(_._1.generation.version >= g.version) =>
+          layer.parent match {
+            case None => Some(((layer, rows) :: above).toVector)
+            case Some(name) =>
+              named(dir, name) match {
+                case Some((parent, parentDelta)) => walk(parent, parentDelta, (layer, rows) :: above)
+                case None                        => None
+              }
+          }
+        case _ => None
+      }
+    walk(top, delta, Nil)
+  }
+
+  /** A grouped state over `layers`, its base first: each group's row in the newest layer that holds one, unless that
+    * row counts no input rows. Each delta holds at most one row per group.
+    */
+  private def composed(layers: Seq[DataFrame], keys: Seq[String]): DataFrame =
+    if (layers.size == 1) layers.head
+    else {
+      val deltas = layers.tail.zipWithIndex
+        .map { case (rows, i) => rows.withColumn("_ivm_layer", lit(i)) }
+        .reduce(_.unionByName(_))
+      val newest = deltas
+        .withColumn("_ivm_rank", row_number().over(Over.partitionBy(keys.map(col): _*).orderBy(col("_ivm_layer").desc)))
+        .where(col("_ivm_rank") === 1)
+        .drop("_ivm_rank", "_ivm_layer")
+      val replaced = newest.select(keys.map(k => col(k).as(s"_ivm_d$k")): _*)
+      layers.head
+        .join(replaced, keys.map(k => col(k) <=> col(s"_ivm_d$k")).reduce(_ && _), "left_anti")
+        .unionByName(newest.where(col(Rows) > 0))
+    }
+
+  // The generations of `dir` that the generations named `roots` read, by name, them included.
+  private def readBy(spark: SparkSession, dir: Path, roots: Seq[String]): Set[String] = {
+    val seen = mutable.Set.empty[String]
+    var todo = roots.toList
+    while (todo.nonEmpty) {
+      val name = todo.head
+      todo = todo.tail
+      if (seen.add(name))
+        named(dir, name)
+          .filter(_._2)
+          .flatMap { case (g, _) => layerOf(spark, g, delta = true) }
+          .flatMap(_.parent)
+          .foreach(parent => todo = parent :: todo)
+    }
+    seen.toSet
+  }
+
   // A generation is written once. Data-preserving maintenance such as OPTIMIZE may rewrite its files afterwards.
   private[commands] def read(spark: SparkSession, generation: Generation): Option[DataFrame] =
     Try {
@@ -992,15 +1128,28 @@ private[commands] object MaintainedReads extends Logging {
       state: DataFrame,
       inserts: LogicalPlan,
       deletes: LogicalPlan,
-      save: DataFrame => DataFrame
+      save: DataFrame => DataFrame,
+      changed: Boolean = false
   ): Option[DataFrame] = {
     val keys = a.groupingExpressions.indices.map(j => s"k$j")
     val metrics = Rows +: values.indices.flatMap { i =>
       Seq(s"v$i", s"c$i") ++ ordering(values(i).aggregateFunction).map(_ => s"o$i")
     }
-    val extrema = values.indices.filter(i => extremum(values(i).aggregateFunction))
+    val extrema          = values.indices.filter(i => extremum(values(i).aggregateFunction))
+    val (added, removed) = (rowsOf(spark, partial(a, values, inserts)), rowsOf(spark, partial(a, values, deletes)))
+    // With `changed`, only the groups the changes reach, each kept even once it counts no rows, as a delta keeps them.
+    val held =
+      if (!changed || keys.isEmpty) state
+      else {
+        val reached = added
+          .select(keys.map(col): _*)
+          .union(removed.select(keys.map(col): _*))
+          .distinct()
+          .select(keys.map(k => col(k).as(s"_ivm_r$k")): _*)
+        state.join(reached, keys.map(k => col(k) <=> col(s"_ivm_r$k")).reduce(_ && _), "left_semi")
+      }
     val tagged =
-      Seq(state, rowsOf(spark, partial(a, values, inserts)), rowsOf(spark, partial(a, values, deletes))).zipWithIndex
+      Seq(held, added, removed).zipWithIndex
         .map { case (rows, tag) => rows.select((keys ++ metrics).map(col) :+ lit(tag).as("_ivm_t"): _*) }
     val all = {
       val summed = tagged.reduce(_.union(_))
@@ -1061,7 +1210,7 @@ private[commands] object MaintainedReads extends Logging {
     )
     // One pass over the state and the changes both checks the merge and writes it.
     val kept =
-      (if (keys.isEmpty) merged else merged.where(col(Rows) > 0 || col("_ivm_invalid")))
+      (if (keys.isEmpty || changed) merged else merged.where(col(Rows) > 0 || col("_ivm_invalid")))
         .persist(StorageLevel.MEMORY_AND_DISK)
     try if (kept.where(col("_ivm_invalid")).count() > 0) None else Some(save(kept.drop("_ivm_invalid")))
     finally kept.unpersist()
@@ -1106,7 +1255,8 @@ private[commands] object MaintainedReads extends Logging {
   }
 
   /** The state of `summary`, aggregate `frozen` over the input relation, at the version the cut pins, written by `save`,
-    * or the reason a rebuild is needed.
+    * or by `delta` as the groups the changes reach, none when no change is accepted, or the reason a rebuild is
+    * needed.
     */
   private def bridge(
       input: ClockedCdf.Inputs,
@@ -1117,7 +1267,8 @@ private[commands] object MaintainedReads extends Logging {
       policy: Policy,
       from: Long,
       state: DataFrame,
-      save: DataFrame => DataFrame
+      save: DataFrame => DataFrame,
+      delta: Option[DataFrame => DataFrame] = None
   ): Either[String, DataFrame] = {
     val spark = input.spark
     val changes = DeltaSourceChanges.plan(
@@ -1131,7 +1282,7 @@ private[commands] object MaintainedReads extends Logging {
       policy.read
     )
     if (changes.overwrites.nonEmpty) Left("input_replaced")
-    else if (changes.accepted.isEmpty) Right(save(state))
+    else if (changes.accepted.isEmpty) Right(delta.fold(save(state))(write => write(state.limit(0))))
     else {
       val raw = changes.read(spark)
       // Both sides of the changes come from one read of them.
@@ -1144,7 +1295,9 @@ private[commands] object MaintainedReads extends Logging {
           over(frozen.child, summary.leaf, signed(images: _*)(projected))
         }
         if (sides.exists(_.isEmpty)) Left("input_columns_changed")
-        else merge(spark, frozen, values, state, sides.head.get, sides(1).get, save).toRight("extremum_deleted")
+        else
+          merge(spark, frozen, values, state, sides.head.get, sides(1).get, delta.getOrElse(save), delta.isDefined)
+            .toRight("extremum_deleted")
       } finally projected.unpersist()
     }
   }
@@ -1531,12 +1684,32 @@ private[commands] object MaintainedReads extends Logging {
       (slotted, values) <- slots(unbound)
     } yield {
       val version = source.version
-      val base = list(fs, dir).view
-        .filter(_.version <= version)
-        .flatMap(g => read(spark, g).map(g -> _))
-        .headOption
+      val keys    = unbound.groupingExpressions.indices.map(j => s"k$j")
+      // A grouped state may keep each refresh's changed groups as a delta on the generations before it (#529).
+      val deltas = keys.nonEmpty && FeatureGate.maintainedDeltasEnabled(spark)
+      val base =
+        if (deltas)
+          layered(fs, dir).view
+            .filter(_._1.version <= version)
+            .flatMap { case (g, delta) =>
+              chainOf(spark, dir, g, delta).map(chain => (g, composed(chain.map(_._2), keys), chain))
+            }
+            .headOption
+        else
+          list(fs, dir).view
+            .filter(_.version <= version)
+            .flatMap(g => read(spark, g).map(rows => (g, rows, Vector.empty[(Layer, DataFrame)])))
+            .headOption
       // The generation this refresh reads, which no cleanup may remove.
       var current = Option.empty[Path]
+      // How this refresh wrote the state, which its outcome records.
+      var wrote = Seq.empty[(String, Long)]
+      // The state the generation at `path` holds.
+      def stateAt(path: Path): Option[DataFrame] =
+        named(dir, path.getName).flatMap {
+          case (g, true)  => chainOf(spark, dir, g, delta = true).map(chain => composed(chain.map(_._2), keys))
+          case (g, false) => read(spark, g)
+        }
       def save(rows: DataFrame): DataFrame = {
         val path = new Path(dir, f"v$version%020d-${UUID.randomUUID()}")
         rows.write.format("delta").save(path.toString)
@@ -1548,14 +1721,41 @@ private[commands] object MaintainedReads extends Logging {
         recorded += Outcome(summary.input, "rebuilt", Some(reason), version, from)
         save(rowsOf(spark, partial(pinned, values, pinned.child)))
       }
+      // The groups a refresh changed on top of `chain`, as a delta, or with every other group as a new base once the
+      // chain would pass a bound.
+      def extend(chain: Vector[(Layer, DataFrame)], rows: DataFrame): DataFrame = {
+        val top          = chain.last._1
+        val changed      = rows.count()
+        val bottom       = chain.head._1.base.getOrElse(chain.head._2.count())
+        val depth        = top.depth + (if (changed > 0) 1 else 0)
+        val (hops, held) = (top.hops + 1, top.chain + changed)
+        if (depth > MaxDepth || hops > MaxHops || held > bottom * MaxShare) {
+          wrote = Seq("compacted" -> 1L)
+          save(composed(chain.map(_._2) :+ rows, keys))
+        } else {
+          val path = new Path(dir, f"d$version%020d-${UUID.randomUUID()}")
+          val node = mapper
+            .createObjectNode()
+            .put("parent", top.generation.path.getName)
+            .put("depth", depth)
+            .put("hops", hops)
+            .put("chain", held)
+            .put("base_rows", bottom)
+          rows.write.format("delta").option("userMetadata", mapper.writeValueAsString(node)).save(path.toString)
+          current = Some(path)
+          wrote = Seq("delta_rows" -> changed, "delta_depth" -> depth.toLong)
+          stateAt(path).getOrElse(throw new IllegalStateException(s"Cannot read the state written at $path"))
+        }
+      }
       val state = base match {
-        case Some((g, old)) if g.version == version =>
+        case Some((g, old, _)) if g.version == version =>
           recorded += Outcome(summary.input, "reused", None, version, Some(g.version))
           current = Some(g.path)
           old
-        case Some((g, old)) =>
+        case Some((g, old, chain)) =>
+          val write = if (deltas) Some((rows: DataFrame) => extend(chain, rows)) else None
           val bridged =
-            try bridge(input, summary, unbound, values, source, policy, g.version, old, save)
+            try bridge(input, summary, unbound, values, source, policy, g.version, old, save, write)
             catch {
               case NonFatal(e) if CdfChangeAvailability.isChangeDataUnavailable(e) => Left("history_unavailable")
               case NonFatal(e) =>
@@ -1564,19 +1764,27 @@ private[commands] object MaintainedReads extends Logging {
             }
           bridged match {
             case Right(rows) =>
-              recorded += Outcome(summary.input, "updated", None, version, Some(g.version))
+              recorded += Outcome(summary.input, "updated", None, version, Some(g.version), wrote)
               rows
             case Left(reason) => rebuild(reason, Some(g.version))
           }
         case None => rebuild("no_state", None)
       }
-      // The two newest generations up to this version stay, so a reader of the previous one never loses it.
-      val kept = list(fs, dir).filter(_.version <= version).take(2).map(_.path).toSet ++ current
-      list(fs, dir).filter(g => g.version <= version && !kept(g.path)).foreach(g => delete(spark, fs, g.path))
+      // The two newest generations up to this version stay, so a reader of the previous one never loses it. With
+      // deltas, so does the one this refresh started from, every later one, and each generation a kept one reads.
+      if (deltas) {
+        val (later, upTo) = layered(fs, dir).partition(_._1.version > version)
+        val roots         = (later ++ upTo.take(2)).map(_._1) ++ base.map(_._1)
+        val kept          = readBy(spark, dir, roots.map(_.path.getName) ++ current.map(_.getName))
+        upTo.filterNot { case (g, _) => kept(g.path.getName) }.foreach { case (g, _) => delete(spark, fs, g.path) }
+      } else {
+        val kept = list(fs, dir).filter(_.version <= version).take(2).map(_.path).toSet ++ current
+        list(fs, dir).filter(g => g.version <= version && !kept(g.path)).foreach(g => delete(spark, fs, g.path))
+      }
       // Another copy of the aggregate reads the state again, so no two copies share its columns' IDs.
       def again(): DataFrame =
         current
-          .flatMap(path => read(spark, Generation(version, path)))
+          .flatMap(stateAt)
           .getOrElse(throw new IllegalStateException(s"Cannot read the state of ${summary.input} again"))
       (summary, (a: Aggregate) => splice(a, slotted, if (summary.matches(a)) state else again()))
     }
