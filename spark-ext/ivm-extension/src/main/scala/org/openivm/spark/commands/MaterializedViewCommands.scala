@@ -779,8 +779,9 @@ private[spark] object CommandConcurrencyInjection {
   @volatile private var afterSchemaRewrite: String => Unit = null
 
   /** Fires at each step of a recompute that rewrites its table's schema, before the view's metadata is published:
-    * `table` after the write, `view` after its public view is published again. A hook that throws [[SimulatedCrash]]
-    * stops the refresh as a crash of its driver would, so the next statement recovers it.
+    * `journal` once its journal is published, before the write, `table` after the write, `view` after its public view
+    * is published again. A hook that throws [[SimulatedCrash]] stops the refresh as a crash of its driver would, so the
+    * next statement recovers it.
     */
   def withAfterSchemaRewrite[A](hook: String => Unit)(body: => A): A = synchronized {
     val previous = afterSchemaRewrite
@@ -7441,6 +7442,10 @@ case class RefreshMaterializedViewCommand(
 
   require(expectedTableId.isEmpty || expectedQueryHash.isDefined, "A table ID pin requires an expected query hash")
 
+  // How long a rebuild waits for its journal to be published, behind other commands' state writes, before it fails
+  // without writing (#494).
+  private val JournalPublicationTimeoutMs = 15L * 60L * 1000L
+
   private case class KeyedMaxByRefresh(
       currentIndex: Int,
       currentName: String,
@@ -8856,7 +8861,13 @@ case class RefreshMaterializedViewCommand(
           emitEnd(if (strict) "incremental_strict_rejected" else "projection_rebuild_rejected", meta.refreshTypeName, 0)
           val redefinition =
             if (inPlace) None else Some(RefreshPolicyTransition.redefinitionRecovery(spark, viewLabel, previous))
-          throw RecordedProjection.refusal(viewLabel, strict, rederived.earlier, redefinition)
+          throw RecordedProjection.refusal(
+            viewLabel,
+            strict,
+            rederived.earlier,
+            redefinition,
+            RecordedProjection.interruptedRebuild(spark, loadedMeta)
+          )
         }
         meta = meta.copy(properties = meta.properties ++ rederived.properties)
       }
@@ -12215,6 +12226,16 @@ case class RefreshMaterializedViewCommand(
             MvCatalog.upsert(spark, previous.copy(properties = journal))
             journalPath = Some(cascadePath)
             if (wrapperChange) RefreshPolicyTransition.pinView(spark, name, previous, publicSchema, pinVersion)
+            // A driver that restores the published state after this one is lost recovers a rebuild that rewrites the
+            // table's schema only from this journal, and its readers only refuse it by it, so the journal is published
+            // before anything it names is written, and again when the refresh completes (#494).
+            if (
+              (policyChange.nonEmpty || rederivedProjection.nonEmpty || sourcesRetyped) &&
+              (meta.usesBackingDataTable || sourcesRetyped)
+            ) {
+              OpenIvmStateSync.publishWithinCommand(spark, JournalPublicationTimeoutMs)
+              CommandConcurrencyInjection.maybeAfterSchemaRewrite("journal")
+            }
           }
           beginPinnedGuardBeforeMutation()
           preparedSourceAdvance.foreach { advance => advance.trackPath(cascadePath); advance.begin(spark, meta) }

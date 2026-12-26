@@ -1368,7 +1368,14 @@ it publishes leaves the view's rows and types as they were once recovered.
 Until its next statement recovers it, a view that reads it refuses with
 `MATERIALIZED_VIEW_UPSTREAM_REBUILD_INTERRUPTED`, naming its
 `REFRESH ... FULL`; it then reads the restored rows, and follows the completed
-rebuild without a `FULL` of its own (#494).
+rebuild without a `FULL` of its own (#494). With state synchronization, the
+rebuild publishes its journal before it writes, also with asynchronous
+publication, so a driver lost at any later point leaves the next application
+the same recovery. A publication that does not complete within 15 minutes fails
+the rebuild before it writes. A view whose stopped rebuild left no journal, as
+an earlier build could after a lost driver, is restored as after any lost
+refresh, and its refusal names that stopped rebuild, not an earlier build's
+projection, and its `REFRESH ... FULL`.
 `ALTER ... SET REFRESH POLICY FULL` rebuilds it the same
 way, and a view under `REFRESH POLICY FULL` on its next refresh (#476).
 
