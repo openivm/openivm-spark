@@ -32,6 +32,10 @@ class DeltaInputPlanSpec extends IvmParitySpecBase("delta-scope") with CdfMode {
 
   private def inspect(statement: String): JsonNode = json.readTree(DeltaInputPlan.explain(spark, statement))
 
+  // Inputs that keep a copy, whose replayed rows a refresh's evidence reads back.
+  private def copied[A](body: => A): A =
+    MvCommandHelper.withSessionConf(spark, Map(FeatureGate.RetainedCopyEnabledKey -> "true"))(body)
+
   private def bind(statement: String, plan: JsonNode): String =
     DeltaInputPlan.approve(spark, statement, plan.get("approval_sha256").asText())
 
@@ -201,7 +205,7 @@ class DeltaInputPlanSpec extends IvmParitySpecBase("delta-scope") with CdfMode {
     assertMvCorrect(target, "SELECT * FROM VALUES (1),(2),(8),(9) AS t(id)")
   }
 
-  it("checks decorated SQL and session at execution, pruning through a star view to a rolling filter's floor") {
+  it("checks decorated SQL and session at execution, pruning through a star view to a rolling filter's floor")(copied {
     val src  = "dip_raw"
     val view = "dip_visible"
     val mv   = "dip_projection"
@@ -260,7 +264,7 @@ class DeltaInputPlanSpec extends IvmParitySpecBase("delta-scope") with CdfMode {
     val expected = spark.sql(s"SELECT id,region,observed FROM $src WHERE region='east' AND $floor")
     stored.exceptAll(expected).count() shouldBe 0L
     expected.exceptAll(stored).count() shouldBe 0L
-  }
+  })
 
   it("rejects a changed view, non-append race and stale approval before any retained state is written") {
     val table = "dip_guard_table"
@@ -290,7 +294,7 @@ class DeltaInputPlanSpec extends IvmParitySpecBase("delta-scope") with CdfMode {
     assertMvCorrect(mv, "SELECT 2 AS id")
   }
 
-  it("substitutes branch literals and NULLIF parameters before clipping a union view to the allowed region") {
+  it("substitutes branch literals and NULLIF parameters before clipping a union view to the allowed region")(copied {
     Seq("dip_east", "dip_west").foreach { table =>
       spark.sql(s"CREATE TABLE $table (id INT, code STRING, unused STRING) USING DELTA")
     }
@@ -320,7 +324,7 @@ class DeltaInputPlanSpec extends IvmParitySpecBase("delta-scope") with CdfMode {
     retained.exceptAll(expected).count() shouldBe 0L
     expected.exceptAll(retained).count() shouldBe 0L
     assertMvCorrect("dip_regions", "SELECT 1 AS id")
-  }
+  })
 
   it("approves a direct view beside an unrelated view named like its backing table") {
     val src = "dip_twin_src"

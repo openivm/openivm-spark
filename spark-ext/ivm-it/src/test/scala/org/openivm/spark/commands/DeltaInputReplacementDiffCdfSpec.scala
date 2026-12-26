@@ -132,18 +132,21 @@ class DeltaInputReplacementDiffCdfSpec extends IvmParitySpecBase("delta-input-re
     spark.sql("CREATE DATABASE IF NOT EXISTS rdf_feeds")
     val (src, mv) = ("rdf_feeds.rdf_skip", "rdf_skip_mv")
     source(src, "(1, 10), (2, 20), (3, 30)")
-    spark.conf.set(FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey, "rdf_feeds")
-    try create(mv, s"SELECT k, v FROM $src")
-    finally spark.conf.unset(FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey)
-    spark.sql(s"DELETE FROM $src WHERE k = 1")
-    outcome(refresh(mv)) shouldBe ("noop_fast_exit" -> "skip_change_commits")
-    replace(src, "(2, 20), (4, 40)")
-    spark.sql(s"DELETE FROM $src WHERE k = 4")
-    spark.sql(s"INSERT INTO $src VALUES (5, 50)")
-    val row = refresh(mv)
-    outcome(row)._1 shouldBe "incremental_executed"
-    difference(mv, row) shouldBe (2L -> 2L)
-    input(mv, row).get("snapshot_diff").get("prior").asText() shouldBe "retained"
+    // A copy of the input holds the rows it retained.
+    MvCommandHelper.withSessionConf(spark, Map(FeatureGate.RetainedCopyEnabledKey -> "true")) {
+      spark.conf.set(FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey, "rdf_feeds")
+      try create(mv, s"SELECT k, v FROM $src")
+      finally spark.conf.unset(FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey)
+      spark.sql(s"DELETE FROM $src WHERE k = 1")
+      outcome(refresh(mv)) shouldBe ("noop_fast_exit" -> "skip_change_commits")
+      replace(src, "(2, 20), (4, 40)")
+      spark.sql(s"DELETE FROM $src WHERE k = 4")
+      spark.sql(s"INSERT INTO $src VALUES (5, 50)")
+      val row = refresh(mv)
+      outcome(row)._1 shouldBe "incremental_executed"
+      difference(mv, row) shouldBe (2L -> 2L)
+      input(mv, row).get("snapshot_diff").get("prior").asText() shouldBe "retained"
+    }
     assertMvCorrect(mv, "SELECT * FROM VALUES (2, 20), (4, 40), (5, 50) AS t(k, v)")
   }
 
@@ -191,17 +194,24 @@ class DeltaInputReplacementDiffCdfSpec extends IvmParitySpecBase("delta-input-re
     assertMvCorrect(mv, query.format(src))
   }
 
-  it("diffs a skipping input whose replaced rows were vacuumed from the rows it retained") {
-    val (src, mv) = ("rdf_vacuumed_skip", "rdf_vacuumed_skip_mv")
-    source(src, "(1, 10), (2, 20)")
-    create(mv, s"SELECT k, v FROM $src $skip")
-    replace(src, "(2, 20), (3, 30)")
-    spark.sql(s"VACUUM $src RETAIN 0 HOURS").collect()
-    val row = refresh(mv)
-    outcome(row)._1 shouldBe "incremental_executed"
-    difference(mv, row) shouldBe (1L -> 1L)
-    assertMvCorrect(mv, s"SELECT k, v FROM $src")
-  }
+  // A snapshot input reads the rows a replacement removed from their files, so without them it rebuilds the view, as
+  // an exact input does; a copy holds them.
+  for (copy <- Seq(true, false))
+    it(s"diffs a skipping input whose replaced rows were vacuumed from the rows it retained (COPY=$copy)") {
+      val (src, mv) = (s"rdf_vacuumed_skip_$copy", s"rdf_vacuumed_skip_mv_$copy")
+      source(src, "(1, 10), (2, 20)")
+      MvCommandHelper.withSessionConf(spark, Map(FeatureGate.RetainedCopyEnabledKey -> copy.toString)) {
+        create(mv, s"SELECT k, v FROM $src $skip")
+        replace(src, "(2, 20), (3, 30)")
+        spark.sql(s"VACUUM $src RETAIN 0 HOURS").collect()
+        val row = refresh(mv)
+        if (copy) {
+          outcome(row)._1 shouldBe "incremental_executed"
+          difference(mv, row) shouldBe (1L -> 1L)
+        } else outcome(row) shouldBe Rebuild
+      }
+      assertMvCorrect(mv, s"SELECT k, v FROM $src")
+    }
 
   it("refuses a replacement that retypes a column the view reads and leaves the view as it was") {
     val (src, mv) = ("rdf_retyped", "rdf_retyped_mv")

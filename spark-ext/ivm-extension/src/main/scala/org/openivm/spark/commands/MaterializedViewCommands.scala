@@ -6200,7 +6200,8 @@ case class CreateMaterializedViewCommand(
                   captured,
                   scope,
                   clocked.map(_.now),
-                  snapshotInputs = clocked.exists(_.plan.isInstanceOf[ClockWindow.Recompute])
+                  snapshotInputs = clocked.exists(_.plan.isInstanceOf[ClockWindow.Recompute]),
+                  decoded = clocked.flatMap(program => LatestDistinctSnapshot.textSource(program.plan))
                 )
               }
             MvMetadata.changeWatermarkProperties(
@@ -7794,6 +7795,11 @@ case class RefreshMaterializedViewCommand(
       }
       val ranges = staleRanges
       staleRanges = Vector.empty
+      // A compensation table the published cut no longer names can go only after that publication (#510, #537).
+      val requested =
+        initialMeta.flatMap(meta => SkippedCompensation.requesting(spark, meta.location).map(meta.location -> _))
+      val covered = () =>
+        requested.foreach { case (location, at) => SkippedCompensation.published(spark, location, at) }
       if (FeatureGate.stateSyncAsyncEnabled(spark)) {
         RefreshProfile.timeActiveStep("state_backup_enqueue") {
           OpenIvmStateSync.backupForCommand(
@@ -7801,6 +7807,7 @@ case class RefreshMaterializedViewCommand(
             () => {
               RangeAggregateState.reclaim(spark, ranges)
               OpenIvmGarbageCollector.collect(spark, garbage)
+              covered()
             }
           )
         }
@@ -7809,6 +7816,7 @@ case class RefreshMaterializedViewCommand(
           OpenIvmStateSync.backupForCommand(spark)
         }
         RangeAggregateState.reclaim(spark, ranges)
+        covered()
         RefreshProfile.timeObservedActiveStep("gc_collect") {
           OpenIvmGarbageCollector.collect(spark, garbage)
         }
