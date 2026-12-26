@@ -73,8 +73,8 @@ class LeftJoinReadColumnsCdfSpec extends IvmParitySpecBase("left-join-read-colum
     // One tier changes among versions that all move on again, with appended facts.
     sql("UPDATE ljr_versions SET units = units + 1, since = 3, tier = CASE WHEN path = 'p7' THEN 'gold' ELSE tier END")
     sql("INSERT INTO ljr_events VALUES (5000, 3), (5001, 49)")
-    // The forty facts of p7 and the appended fact of a live owner.
-    refresh() shouldBe (41L -> 41L)
+    // The forty facts of p7, and the appended fact of a live owner, which replaces no key.
+    refresh() shouldBe (41L -> 40L)
 
     // A version and an account leave, a version arrives, an account's offer changes, and facts and owners move.
     sql("DELETE FROM ljr_versions WHERE path = 'p8'")
