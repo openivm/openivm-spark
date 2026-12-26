@@ -776,6 +776,27 @@ private[spark] object CommandConcurrencyInjection {
 
   @volatile private var beforeRefreshPublication: () => Unit = null
 
+  @volatile private var afterSchemaRewrite: String => Unit = null
+
+  /** Fires at each step of a recompute that rewrites its table's schema, before the view's metadata is published:
+    * `table` after the write, `view` after its public view is published again. A hook that throws [[SimulatedCrash]]
+    * stops the refresh as a crash of its driver would, so the next statement recovers it.
+    */
+  def withAfterSchemaRewrite[A](hook: String => Unit)(body: => A): A = synchronized {
+    val previous = afterSchemaRewrite
+    afterSchemaRewrite = hook
+    try body
+    finally afterSchemaRewrite = previous
+  }
+
+  private[commands] def maybeAfterSchemaRewrite(step: String): Unit = {
+    val hook = afterSchemaRewrite
+    if (hook != null) hook(step)
+  }
+
+  /** Stops a refresh as a crash of its driver would: the refresh skips its own recovery. */
+  final class SimulatedCrash(step: String) extends RuntimeException(s"simulated crash after the $step step")
+
   @volatile private var beforeLaterTargetWrite: () => Unit = null
 
   /** Fires before a REFRESH writes the view's table again after an earlier write of the same refresh, so a test can
@@ -8195,7 +8216,11 @@ case class RefreshMaterializedViewCommand(
       throw unrestorableSwitch(spark, meta, preVersion)
     }
     val viewPin = meta.properties.get(RefreshPolicyTransition.ViewPinVersionKey).map { raw =>
-      val schema = spark.table(MvCommandHelper.sqlIdent(name)).schema
+      // A rebuild that retyped the backing table journaled the view's schema before the view took the new types.
+      val schema = meta.properties
+        .get(RefreshPolicyTransition.ViewPinSchemaKey)
+        .map(DataType.fromJson(_).asInstanceOf[StructType])
+        .getOrElse(spark.table(MvCommandHelper.sqlIdent(name)).schema)
       RefreshPolicyTransition.pinView(spark, name, meta, schema, raw.toLong)
       schema
     }
@@ -8211,7 +8236,8 @@ case class RefreshMaterializedViewCommand(
       properties = meta.properties -- Seq(
         MvMetadata.SourceVersionAdvancePreMvVersionKey,
         MvMetadata.SourceVersionAdvanceCascadePathKey,
-        RefreshPolicyTransition.ViewPinVersionKey
+        RefreshPolicyTransition.ViewPinVersionKey,
+        RefreshPolicyTransition.ViewPinSchemaKey
       )
     )
     MvCatalog.upsert(spark, recovered)
@@ -8543,8 +8569,9 @@ case class RefreshMaterializedViewCommand(
         )
       val advanced = {
         val recovered = recoverInterruptedSourceVersionAdvance(spark, loadedMeta)
-        // A switch pins and journals the latest version of the view's table, which cleanup must not remove (#344).
-        if (policyChange.nonEmpty) RefreshPolicyTransition.anchor(spark, recovered) else recovered
+        // A switch pins and journals the latest version of the view's table, which cleanup must not remove (#344). So
+        // does REFRESH ... FULL when it rewrites the table's schema (#476).
+        if (policyChange.nonEmpty || full) RefreshPolicyTransition.anchor(spark, recovered) else recovered
       }
       // Publishes a stopped intercept refresh as its own finalization would have. The views that read this one read its
       // rows, so they get the change of its public rows from the recorded version to the published one.
@@ -11969,10 +11996,15 @@ case class RefreshMaterializedViewCommand(
           policyBaselineProperties ++= clockWindowAdmission.toSeq.flatMap(ClockWindow.state(spark, _))
           val publicSchema = spark.table(sqlIdent(name)).schema
           val publicNames  = PublicOutputNames.of(meta.properties)
-          // HAVING and Top-K change the public view's filter or limit together with the backing rows.
-          val wrapperChange = policyChange.nonEmpty && preparedSourceAdvance.isEmpty && meta.usesBackingDataTable &&
-            RefreshPolicyTransition.wrapper(previous) != RefreshPolicyTransition.wrapper(meta)
-          if ((policyChange.nonEmpty || forcedFull || rederivedProjection.nonEmpty) && preparedSourceAdvance.isEmpty) {
+          // HAVING and Top-K change the public view's filter or limit together with the backing rows. A rebuild that
+          // adopts its sources' new types rewrites its table's schema, and a backing table's public view takes the new
+          // types once the write is done (#476): both are journaled as a policy change is, under any request.
+          val wrapperChange = preparedSourceAdvance.isEmpty && meta.usesBackingDataTable && (sourcesRetyped ||
+            policyChange.nonEmpty && RefreshPolicyTransition.wrapper(previous) != RefreshPolicyTransition.wrapper(meta))
+          if (
+            (policyChange.nonEmpty || forcedFull || rederivedProjection.nonEmpty || sourcesRetyped) &&
+            preparedSourceAdvance.isEmpty
+          ) {
             // The existing restore journal protects both backing schema and rows. Its presence
             // also prevents a downstream fingerprint from accepting an uncommitted cascade.
             val pinVersion = DeltaTableVersion.requireLatest(spark, previous.location)
@@ -11980,7 +12012,11 @@ case class RefreshMaterializedViewCommand(
             val journal = previous.properties ++ Map(
               MvMetadata.SourceVersionAdvancePreMvVersionKey -> preVersion.toString,
               MvMetadata.SourceVersionAdvanceCascadePathKey  -> cascadePath
-            ) ++ (if (wrapperChange) Map(RefreshPolicyTransition.ViewPinVersionKey -> pinVersion.toString)
+            ) ++ (if (wrapperChange)
+                    Map(
+                      RefreshPolicyTransition.ViewPinVersionKey -> pinVersion.toString,
+                      RefreshPolicyTransition.ViewPinSchemaKey  -> publicSchema.json
+                    )
                   else Map.empty)
             MvCatalog.upsert(spark, previous.copy(properties = journal))
             journalPath = Some(cascadePath)
@@ -12121,9 +12157,11 @@ case class RefreshMaterializedViewCommand(
           // staging row, so its delta is always swept; it is still written
           // because it is the audit record of what this refresh changed.
           // A rebuild after a source retype keeps the public columns' names and order, and takes the types its
-          // definition gives now; a backing table's view publishes them (#476).
+          // definition gives now; a backing table's view, pinned to the journaled version meanwhile, publishes them
+          // below (#476).
           var publishedSchema = publicSchema
           if (policyLayoutChanged) {
+            CommandConcurrencyInjection.maybeAfterSchemaRewrite("table")
             spark.catalog.refreshTable(sqlIdent(fullRefreshTarget))
             if (sourcesRetyped) {
               val written = spark.read.format("delta").load(meta.location).schema
@@ -12132,13 +12170,13 @@ case class RefreshMaterializedViewCommand(
                   .find(_.name.equalsIgnoreCase(publicNames.physical(column.name)))
                   .fold(column)(stored => column.copy(dataType = stored.dataType))
               })
-              // Before Spark reads the view again: it would bind the narrower types the view recorded.
-              if (meta.usesBackingDataTable && publishedSchema != publicSchema)
-                RefreshPolicyTransition.publishView(spark, name, meta, publishedSchema)
             }
             spark.catalog.refreshTable(sqlIdent(name))
             require(
-              DataType.equalsIgnoreNullability(publishedSchema, spark.table(sqlIdent(name)).schema),
+              DataType.equalsIgnoreNullability(
+                if (wrapperChange) publicSchema else publishedSchema,
+                spark.table(sqlIdent(name)).schema
+              ),
               s"Policy transition changed the public schema of $viewLabel"
             )
           }
@@ -12149,6 +12187,7 @@ case class RefreshMaterializedViewCommand(
               DataType.equalsIgnoreNullability(publishedSchema, spark.table(sqlIdent(name)).schema),
               s"Policy transition changed the public schema of $viewLabel"
             )
+            if (policyLayoutChanged) CommandConcurrencyInjection.maybeAfterSchemaRewrite("view")
           }
           if (preparedSourceAdvance.nonEmpty) RefreshFailureInjection.maybeFailSourceVersionAdvanceBeforeCommit(spark)
           cascadePreRefreshVersion.foreach { preVersion =>
@@ -12275,6 +12314,8 @@ case class RefreshMaterializedViewCommand(
           case r: SourceIdentityRebindingException =>
             emitEnd("full_refresh_failed", meta.refreshTypeName, changeBatches.size)
             throw r
+          // A test that stops the refresh as a crash would leaves its journal to the next statement's recovery.
+          case crash: CommandConcurrencyInjection.SimulatedCrash => throw crash
           case t: Throwable =>
             journalPath.foreach { path =>
               try
