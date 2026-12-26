@@ -248,13 +248,12 @@ object DeltaSourceChanges {
           protocolChanges(snapshot.protocol, live.protocol)
         if (drift.nonEmpty) throw new ReadContractChange(log.dataPath.toString, live.version, drift)
         // A commit whose deletion vectors outgrow what Delta's reader passes inline is replayed from its files.
-        val limit = InlineDeletionVectors.limit(spark)
+        val limit      = InlineDeletionVectors.limit(spark)
+        val comparable = InlineDeletionVectors.comparable(snapshot.schema)
         val (replayed, fed) = changes.partition { change =>
-          change.cdc.isEmpty && InlineDeletionVectors.atRisk(
-            change.removed.map(file => file.path -> file.deletionVector),
-            change.added,
-            limit
-          )
+          val removed = change.removed.map(file => file.path -> file.deletionVector)
+          change.cdc.isEmpty && InlineDeletionVectors.atRisk(removed, change.added, limit) &&
+          (comparable || InlineDeletionVectors.overflows(log, removed, change.added, limit))
         }
         val replays = replayed.map { change =>
           InlineDeletionVectors.stamped(spark, log, change.version, readFiles(log, snapshot, change))

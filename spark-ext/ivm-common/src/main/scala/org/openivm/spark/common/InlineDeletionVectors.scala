@@ -13,9 +13,10 @@ import org.apache.spark.sql.delta.actions.{
   DeletionVectorDescriptor,
   RemoveFile
 }
+import org.apache.spark.sql.delta.openivm.InlineVectorSize
 import org.apache.spark.sql.delta.util.FileNames
 import org.apache.spark.sql.functions.{col, lit}
-import org.apache.spark.sql.types.TimestampType
+import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StructType, TimestampType}
 
 import scala.util.Try
 
@@ -37,6 +38,9 @@ object InlineDeletionVectors extends Logging {
   private val ContainerRows  = 65536L
   private val ContainerBytes = 8192L
 
+  // The most bytes `writeUTF` encodes.
+  private val UtfLimit = 65535L
+
   /** Whether Delta's change-feed reader passes an inline deletion vector through `writeUTF`, as Delta 3.3 and later
     * do. Delta 3.2 reads any such commit itself.
     */
@@ -49,12 +53,6 @@ object InlineDeletionVectors extends Logging {
   def limit(spark: SparkSession): Long =
     if (!inlineLimited) Long.MaxValue
     else spark.conf.getOption(LimitKey).map(_.trim.toLong).filter(_ > 0L).getOrElse(DefaultLimit)
-
-  /** Whether `log` records its change data feed at `version`, which Delta's reader requires of a range it reads. A
-    * commit that doesn't is left to Delta's reader, which refuses it.
-    */
-  private[spark] def recorded(log: DeltaLog, version: Long): Boolean =
-    DeltaConfigs.CHANGE_DATA_FEED.fromMetaData(StatementSnapshots.at(log, version).metadata)
 
   /** At most the encoded bytes of the inline deletion vector Delta's change-feed reader writes for a file re-added as
     * `added` after the commit removed it with the vector `removed`. Only a change from one stored vector to another is
@@ -85,14 +83,50 @@ object InlineDeletionVectors extends Logging {
     added.exists(file => before.get(file.path).exists(inlineBytes(_, file) > limit))
   }
 
-  private def atRisk(actions: Seq[Action], limit: Long, admit: String => Boolean): Boolean =
+  /** Whether, of the files [[atRisk]] flags under `limit`, Delta's change-feed reader would write an inline deletion
+    * vector over the 65,535 bytes `writeUTF` encodes for some file, measured from its two stored vectors. A replay
+    * can't compare the rows of a table that isn't [[comparable]], so a commit of such a table is replayed, and refused,
+    * only when this holds: Delta's reader reads any other commit the estimate flags.
+    */
+  private[spark] def overflows(
+      log: DeltaLog,
+      removed: Seq[(String, DeletionVectorDescriptor)],
+      added: Seq[AddFile],
+      limit: Long
+  ): Boolean = {
+    val before = removed.toMap
+    added.exists { file =>
+      before.get(file.path).exists { old =>
+        inlineBytes(old, file) > limit && InlineVectorSize.bytes(log, old, file.deletionVector) > UtfLimit
+      }
+    }
+  }
+
+  /** Whether a replay can compare rows of `schema` as bags. Spark's set operations reject maps and variants at any
+    * depth.
+    */
+  private[spark] def comparable(schema: StructType): Boolean = {
+    def comparable(dataType: DataType): Boolean = dataType match {
+      case _: MapType         => false
+      case array: ArrayType   => comparable(array.elementType)
+      case struct: StructType => struct.fields.forall(field => comparable(field.dataType))
+      case other              => other.typeName != "variant"
+    }
+    schema.fields.forall(field => comparable(field.dataType))
+  }
+
+  /** Whether `check` holds for the files Delta's change-feed reader reads of a commit without change files: those it
+    * removed, with their deletion vectors, and those it added, whose paths `admit` keeps.
+    */
+  private def changedFiles(actions: Seq[Action], admit: String => Boolean)(
+      check: (Seq[(String, DeletionVectorDescriptor)], Seq[AddFile]) => Boolean
+  ): Boolean =
     !actions.exists(_.isInstanceOf[AddCDCFile]) &&
-      atRisk(
+      check(
         actions.collect {
           case file: RemoveFile if file.dataChange && admit(file.path) => file.path -> file.deletionVector
         },
-        actions.collect { case file: AddFile if file.dataChange && admit(file.path) => file },
-        limit
+        actions.collect { case file: AddFile if file.dataChange && admit(file.path) => file }
       )
 
   /** The versions in (`startExclusive`, `endInclusive`] of `log` that Delta's change-feed reader can't read, counting
@@ -108,8 +142,27 @@ object InlineDeletionVectors extends Logging {
     if (endInclusive <= startExclusive || limit == Long.MaxValue) Vector.empty
     else
       commits(log, startExclusive, endInclusive).collect {
-        case (version, actions) if atRisk(actions, limit, admit) => version
+        case (version, actions) if changedFiles(actions, admit)(atRisk(_, _, limit)) => version
       }.toVector
+
+  /** Whether a read replays `version` of `log`, which [[versions]] flags under `limit`, counting only the files whose
+    * paths `admit` keeps. Delta's reader requires the change data feed recorded at a version it reads and refuses one
+    * that doesn't, so such a version is left to it. A version of a table whose rows a replay can't compare, one with a
+    * map or variant column, is replayed only when it [[overflows]].
+    */
+  private[spark] def replays(
+      log: DeltaLog,
+      version: Long,
+      limit: Long,
+      admit: String => Boolean = _ => true
+  ): Boolean = {
+    val snapshot = StatementSnapshots.at(log, version)
+    DeltaConfigs.CHANGE_DATA_FEED.fromMetaData(snapshot.metadata) &&
+    (comparable(snapshot.schema) ||
+      commits(log, version - 1L, version).exists { case (_, actions) =>
+        changedFiles(actions, admit)(overflows(log, _, _, limit))
+      })
+  }
 
   /** The actions of each commit of `log` in (`startExclusive`, `endInclusive`], read from the commit files of the
     * snapshot `log` last loaded when it holds them all, so checking a range neither lists nor updates the log. A range
@@ -155,7 +208,8 @@ object InlineDeletionVectors extends Logging {
   def read(spark: SparkSession, log: DeltaLog, startExclusive: Long, endInclusive: Long)(
       feed: (Long, Long) => DataFrame
   ): DataFrame = {
-    val replayed = versions(log, startExclusive, endInclusive, limit(spark)).filter(recorded(log, _))
+    val bytes    = limit(spark)
+    val replayed = versions(log, startExclusive, endInclusive, bytes).filter(replays(log, _, bytes))
     if (replayed.isEmpty) feed(startExclusive + 1L, endInclusive)
     else {
       logInfo(

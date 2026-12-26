@@ -5,8 +5,9 @@ import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.{AddCDCFile, AddFile, RemoveFile}
+import org.apache.spark.sql.delta.openivm.InlineVectorSize
 import org.apache.spark.sql.functions.{col, max}
-import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog}
+import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, InlineDeletionVectors, MvCatalog}
 import org.scalatest.funspec.AnyFunSpec
 
 import scala.concurrent.duration._
@@ -56,6 +57,64 @@ class StreamingChangeFeedReplaySpec extends AnyFunSpec with StreamingSqlTestSupp
           .foldLeft(0L)(math.max)
       }
       .foldLeft(0L)(math.max)
+
+  /** The bytes of the largest inline deletion vector Delta's change-feed reader writes for `version` of `log`. */
+  private def inlineSize(log: DeltaLog, version: Long): Long = {
+    val actions = log.getChanges(version, failOnDataLoss = true).take(1).toList.flatMap(_._2)
+    val removed = actions.collect {
+      case file: RemoveFile if file.deletionVector != null => file.path -> file.deletionVector
+    }.toMap
+    actions
+      .collect {
+        case file: AddFile if file.deletionVector != null && removed.contains(file.path) =>
+          InlineVectorSize.bytes(log, removed(file.path), file.deletionVector)
+      }
+      .foldLeft(0L)(math.max)
+  }
+
+  /** Streams the ids of `table`, whose payload holds a VARIANT, past a commit whose inline vector Delta's reader passes
+    * though the estimate puts it over the default limit.
+    */
+  private def streamVariantPastNearLimit(table: String, payloadType: String, payload: String): Unit = {
+    assume(!org.apache.spark.SPARK_VERSION.startsWith("3."), "Spark 3.5 has no VARIANT type")
+    spark
+      .sql(
+        s"CREATE TABLE $table (id BIGINT, p $payloadType) USING DELTA TBLPROPERTIES (" +
+          "'delta.enableDeletionVectors' = 'true', 'delta.enableChangeDataFeed' = 'true')"
+      )
+      .collect()
+    spark
+      .range(0L, Rows)
+      .selectExpr("id", s"$payload AS p")
+      .coalesce(1)
+      .write
+      .format("delta")
+      .mode("append")
+      .saveAsTable(table)
+    spark.sql(s"DELETE FROM $table WHERE id % 1000 = 7").collect()
+    val small = sourceVersion(table)
+    val status = createStreamingSql(
+      s"""CREATE STREAMING TABLE ${table}_out AS
+         |SELECT id, _change_type AS change_type, _commit_version AS commit_version
+         |FROM STREAM $table WITH ('readChangeFeed' = 'true', 'startingVersion' = '$small') AS s""".stripMargin
+    )
+    process(status)
+    spark.sql(s"DELETE FROM $table WHERE id % 41 = 0").collect()
+    val near = sourceVersion(table)
+    process(status)
+    val log = tableLog(table)
+    InlineDeletionVectors.versions(log, small, near, 62000L) shouldBe Vector(near)
+    inlineSize(log, near) should (be > 62000L and be < 65535L)
+    def deletes(where: String, version: Long): DataFrame =
+      spark
+        .range(0L, Rows)
+        .where(where)
+        .selectExpr("id", "'delete' AS change_type", s"CAST($version AS BIGINT) AS commit_version")
+    assertFramesBagEqual(
+      spark.table(s"${table}_out").select("id", "change_type", "commit_version"),
+      deletes("id % 1000 = 7", small).union(deletes("id % 41 = 0 AND id % 1000 != 7", near))
+    )
+  }
 
   private def feed(target: String, source: String, from: Long, options: String = ""): SqlStreamingStatus =
     createStreamingSql(
@@ -334,5 +393,66 @@ class StreamingChangeFeedReplaySpec extends AnyFunSpec with StreamingSqlTestSupp
       listener.await(status, 60.seconds).exception.getOrElse("") should include("DELTA_MISSING_CHANGE_DATA")
       spark.table("scf_nocdf_out").count() shouldBe 0L
     } finally spark.streams.removeListener(listener)
+  }
+
+  it("streams a MAP-column table natively past commits that only the estimate puts over the inline limit") {
+    spark
+      .sql(
+        "CREATE TABLE scf_mapfit (id BIGINT, m MAP<STRING, BIGINT>) USING DELTA TBLPROPERTIES (" +
+          "'delta.enableDeletionVectors' = 'true', 'delta.enableChangeDataFeed' = 'true')"
+      )
+      .collect()
+    spark
+      .range(0L, Rows)
+      .selectExpr("id", "map('k', id) AS m")
+      .coalesce(1)
+      .write
+      .format("delta")
+      .mode("append")
+      .saveAsTable("scf_mapfit")
+    spark.sql("DELETE FROM scf_mapfit WHERE id % 1000 = 7").collect()
+    val small = sourceVersion("scf_mapfit")
+    val status = createStreamingSql(
+      s"""CREATE STREAMING TABLE scf_mapfit_out AS
+         |SELECT id, m['k'] AS k, _change_type AS change_type, _commit_version AS commit_version
+         |FROM STREAM scf_mapfit WITH ('readChangeFeed' = 'true', 'startingVersion' = '$small') AS s""".stripMargin
+    )
+    process(status)
+    // Rows in all sixteen containers: an inline vector over the default limit but under 65,535 bytes.
+    spark.sql("DELETE FROM scf_mapfit WHERE id % 41 = 0").collect()
+    val near = sourceVersion("scf_mapfit")
+    process(status)
+    // Rows packed into two containers, which the estimate puts over 65,535 bytes and which take about 20,500.
+    spark.sql("DELETE FROM scf_mapfit WHERE id < 131072 AND id % 2 = 0").collect()
+    val dense = sourceVersion("scf_mapfit")
+    process(status)
+    val log = tableLog("scf_mapfit")
+    InlineDeletionVectors.versions(log, small, dense, 62000L) shouldBe Vector(near, dense)
+    InlineDeletionVectors.versions(log, near, dense, 65535L) shouldBe Vector(dense)
+    inlineSize(log, near) should (be > 62000L and be < 65535L)
+    inlineSize(log, dense) should be < 65535L
+    def deletes(where: String, version: Long): DataFrame =
+      spark
+        .range(0L, Rows)
+        .where(where)
+        .selectExpr("id", "id AS k", "'delete' AS change_type", s"CAST($version AS BIGINT) AS commit_version")
+    assertFramesBagEqual(
+      spark.table("scf_mapfit_out").select("id", "k", "change_type", "commit_version"),
+      deletes("id % 1000 = 7", small)
+        .union(deletes("id % 41 = 0 AND id % 1000 != 7", near))
+        .union(deletes("id < 131072 AND id % 2 = 0 AND id % 41 != 0", dense))
+    )
+  }
+
+  it("streams a VARIANT-column table natively past a commit that only the estimate puts over the inline limit") {
+    streamVariantPastNearLimit("scf_variant", "VARIANT", "parse_json(CAST(id AS STRING))")
+  }
+
+  it("streams a table with a VARIANT nested in a struct natively past such a commit") {
+    streamVariantPastNearLimit(
+      "scf_variant_nested",
+      "STRUCT<j: VARIANT>",
+      "named_struct('j', parse_json(CAST(id AS STRING)))"
+    )
   }
 }
