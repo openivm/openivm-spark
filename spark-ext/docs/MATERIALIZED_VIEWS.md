@@ -2727,6 +2727,31 @@ that Delta pinned to a version, except change-data reads, and only while
 default. Set `spark.openivm.optimizer.deletionVectorScans.enabled=false` to let
 Delta list the files for every scan again.
 
+## Deletion-vector changes that Delta's change feed cannot pass
+
+From Delta 3.3, Delta's change-feed reader passes the rows by which a commit
+changed a file's stored deletion vector as an inline deletion vector, encoded in
+at most 65,535 bytes (delta-io/delta#5662). It fails on a commit without change
+files that changes one file's vector by more: in a file of more than 393,216
+rows, one commit that deletes about 26,000 scattered rows is enough. View tables
+have deletion vectors on, so a view that reads another view's change feed meets
+such commits as well as a view over a large table.
+
+Every batch change-feed read of a refresh checks the commits of its range in the
+Delta log first. A commit is replayed from its files when it re-adds a file
+whose old and new stored vectors differ by enough rows that the inline vector
+could exceed `spark.openivm.cdf.inlineDeletionVectorBytes` encoded bytes
+(default 62,000), counting at most one 65,536-row container for each the file
+holds when its statistics record its rows. A replay reads the rows of each file
+the commit removed, under its old vector, against those of each file it added,
+under its new one, as a [log input](#inputs-without-annotations) is read, and stamps
+them with the commit timestamp Delta's reader gives that commit. The other
+commits of the range are still read by Delta's reader, and the refresh stays
+incremental. A replay scans the files the commit rewrote and compares their rows,
+so a table with a `MAP` column, whose rows Spark cannot compare as bags, still
+fails. An interval of appends cannot hold such a commit, so the insert-only path
+reads Delta's change feed directly. Streaming reads are not covered.
+
 ## CDF window net-change detection
 
 For a downstream-fed window MV that has selected bounded single-pass

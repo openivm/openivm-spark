@@ -218,7 +218,19 @@ object DeltaSourceChanges {
         val drift = readContractChanges(snapshot.metadata, live.metadata, readColumns) ++
           protocolChanges(snapshot.protocol, live.protocol)
         if (drift.nonEmpty) throw new ReadContractChange(log.dataPath.toString, live.version, drift)
-        val rows = ranges(changes.map(_.version))
+        // A commit whose deletion vectors outgrow what Delta's reader passes inline is replayed from its files.
+        val limit = InlineDeletionVectors.limit(spark)
+        val (replayed, fed) = changes.partition { change =>
+          change.cdc.isEmpty && InlineDeletionVectors.atRisk(
+            change.removed.map(file => file.path -> file.deletionVector),
+            change.added,
+            limit
+          )
+        }
+        val replays = replayed.map { change =>
+          InlineDeletionVectors.stamped(spark, log, change.version, readFiles(log, snapshot, change))
+        }
+        val rows = (ranges(fed.map(_.version))
           .map { case (first, last) =>
             // Under column mapping Delta reads a range with the schema it ends at, which an unread column added,
             // renamed or dropped later in the interval no longer matches (#320). Read such a range with that schema.
@@ -249,8 +261,8 @@ object DeltaSourceChanges {
             frame
               .filter(when(valid, lit(true)).otherwise(raise_error(lit(s"Invalid Delta CDF row in [$first,$last]"))))
               .select((projected(frame, own, first, last) ++ FeedColumns.map(col)): _*)
-          }
-          .reduce(_.union(_))
+          } ++ replays)
+          .reduce(_.unionByName(_))
         // Without explicit CDC files, CDF can report copied target rows on both sides of an insert-only MERGE.
         val rewrites = changes.filter(c => c.insertOnly && c.removed.nonEmpty && c.cdc.isEmpty).map(_.version)
         if (rewrites.isEmpty) rows

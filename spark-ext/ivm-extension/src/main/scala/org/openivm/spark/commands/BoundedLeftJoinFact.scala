@@ -10,6 +10,7 @@ import org.openivm.spark.common.{
   CdfWatermarkCatalog,
   ChangeWatermark,
   DeltaTableVersion,
+  InlineDeletionVectors,
   LogInputs,
   MvMetadata
 }
@@ -90,11 +91,13 @@ private[commands] object BoundedLeftJoinFact {
       exactRows.getOrElse(
         if (LogInputs.isLogInput(log)) LogInputs.changes(spark, log, start, end)
         else
-          reader
-            .option("readChangeFeed", "true")
-            .option("startingVersion", start + 1L)
-            .option("endingVersion", end)
-            .load(path)
+          InlineDeletionVectors.read(spark, log, start, end)((first, last) =>
+            reader
+              .option("readChangeFeed", "true")
+              .option("startingVersion", first)
+              .option("endingVersion", last)
+              .load(path)
+          )
       )
     }
     // Both the reverse lookup and the replacement scan the same end version.

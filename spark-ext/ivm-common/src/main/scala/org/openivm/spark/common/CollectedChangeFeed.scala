@@ -81,7 +81,10 @@ private[spark] object CollectedChangeFeed {
     error.getErrorClass == "DELTA_CHANGE_DATA_FEED_INCOMPATIBLE_SCHEMA_CHANGE" ||
       error.getErrorClass == "DELTA_CHANGE_DATA_FEED_INCOMPATIBLE_DATA_SCHEMA"
 
-  /** Keep the Catalyst rows intact for byte-exact callers. Only the collected relation converts them to JVM rows. */
+  /** Keep the Catalyst rows intact for byte-exact callers. Only the collected relation converts them to JVM rows. A
+    * commit whose deletion vectors outgrow what Delta's reader passes inline is replayed from its files (see
+    * [[InlineDeletionVectors]]).
+    */
   def changes(
       spark: SparkSession,
       snapshot: Snapshot,
@@ -93,6 +96,21 @@ private[spark] object CollectedChangeFeed {
     // A source without a change data feed is read from its Delta log (LogInputs).
     if (LogInputs.isLogInput(snapshot.deltaLog))
       return LogInputs.changes(spark, snapshot.deltaLog, first - 1L, last).select(selected: _*)
+    val log = snapshot.deltaLog
+    // Every fed range reads with the end version's schema, as the single read it replaces did.
+    InlineDeletionVectors
+      .read(spark, log, first - 1L, last)((from, to) => fed(spark, snapshot, from, to, columns))
+      .select(selected: _*)
+  }
+
+  private def fed(
+      spark: SparkSession,
+      snapshot: Snapshot,
+      first: Long,
+      last: Long,
+      columns: Seq[String]
+  ): DataFrame = {
+    val selected = columns.map(name => col(s"`${name.replace("`", "``")}`"))
     // Delta's reader rebuilds the start version to check its change feed. Log cleanup can remove the commits that
     // rebuild it while the range remains; a later snapshot with its metadata then stands in (#313).
     def startState(start: Long): Option[Snapshot] =

@@ -1,0 +1,128 @@
+package org.openivm.spark.commands
+
+import org.apache.hadoop.fs.Path
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.actions.{AddFile, RemoveFile}
+import org.apache.spark.sql.functions.col
+import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog}
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+/** Delta's change-feed reader passes the rows by which a commit changed a file's stored deletion vector inline, in at
+  * most 65,535 encoded bytes, and can't read a commit that changes one file's vector by more (delta-io/delta#5662). A
+  * refresh replays such a commit from its files and stays incremental and exact.
+  */
+class InlineDeletionVectorCdfSpec extends IvmParitySpecBase("inline-dv") with CdfMode {
+
+  override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
+
+  private val hash = "6f1d3b5a7c9e0f2a4b6c8d0e1f3a5b7c"
+
+  // Sixteen 65,536-row containers in one file.
+  private val Rows = 1L << 20
+
+  private def cine(view: String, query: String): Unit =
+    sql(
+      s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view " +
+        s"TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}' = '$hash') AS $query"
+    )
+
+  private def refresh(view: String): String =
+    sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head().getAs[String]("outcome")
+
+  private def load(table: String, deletionVectors: Boolean): Unit = {
+    sql(
+      s"CREATE TABLE $table (id BIGINT, g INT, v BIGINT) USING DELTA " +
+        s"TBLPROPERTIES ('delta.enableDeletionVectors' = '$deletionVectors')"
+    )
+    spark
+      .range(0L, Rows)
+      .selectExpr("id", "CAST(id % 7 AS INT) AS g", "id * 3 AS v")
+      .coalesce(1)
+      .write
+      .format("delta")
+      .mode("append")
+      .saveAsTable(table)
+  }
+
+  private def tableLog(table: String): DeltaLog = DeltaTableVersion.requireSnapshot(spark, table).deltaLog
+
+  private def viewLog(view: String): DeltaLog =
+    DeltaLog.forTable(spark, new Path(MvCatalog.lookup(spark, TableIdentifier(view)).get.location))
+
+  private def version(log: DeltaLog): Long = log.update().version
+
+  /** The most rows a commit of `log` after `since` changed in one file's stored deletion vector, which Delta's reader
+    * passes inline.
+    */
+  private def inlineRows(log: DeltaLog, since: Long): Long =
+    log
+      .getChanges(since + 1L, failOnDataLoss = true)
+      .map { case (_, actions) =>
+        val removed = actions.collect {
+          case file: RemoveFile if file.deletionVector != null => file.path -> file.deletionVector.cardinality
+        }.toMap
+        actions
+          .collect {
+            case file: AddFile if file.deletionVector != null =>
+              removed.get(file.path).fold(0L)(file.deletionVector.cardinality - _)
+          }
+          .foldLeft(0L)(math.max)
+      }
+      .foldLeft(0L)(math.max)
+
+  private def assertMvCorrect(view: String, expectedSql: String): Unit = withClue(s"$view: ") {
+    val expected = spark.sql(expectedSql)
+    val actual   = spark.table(view).select(expected.columns.toSeq.map(name => col(s"`$name`")): _*)
+    actual.exceptAll(expected).count() shouldBe 0L
+    expected.exceptAll(actual).count() shouldBe 0L
+  }
+
+  it("replays a source commit that grows a file's deletion vector past what Delta's change feed passes inline") {
+    load("idv_src", deletionVectors = true)
+    val query = "SELECT g, COUNT(*) AS n, SUM(v) AS s FROM idv_src GROUP BY g"
+    cine("idv_agg", query)
+    sql("DELETE FROM idv_src WHERE id % 1000 = 7")
+    refresh("idv_agg") shouldBe "incremental_executed"
+    val before = version(tableLog("idv_src"))
+    sql("DELETE FROM idv_src WHERE id % 10 = 0")
+    inlineRows(tableLog("idv_src"), before) should be > 100000L
+    refresh("idv_agg") shouldBe "incremental_executed"
+    assertMvCorrect("idv_agg", query)
+  }
+
+  it("replays a view's commit that grows its file's deletion vector for a view that reads its change feed") {
+    load("idv_base", deletionVectors = false)
+    val up = "SELECT id, g, v FROM idv_base WHERE v >= 0"
+    cine("idv_up", up)
+    val down = "SELECT g, COUNT(*) AS n, SUM(v) AS s FROM idv_up GROUP BY g"
+    cine("idv_down", down)
+    // The view deletes these rows from its one file under its deletion vector, without writing change files.
+    sql("DELETE FROM idv_base WHERE id % 1000 = 7")
+    refresh("idv_up") shouldBe "incremental_executed"
+    refresh("idv_down") shouldBe "incremental_executed"
+    val before = version(viewLog("idv_up"))
+    sql("DELETE FROM idv_base WHERE id % 20 = 0")
+    refresh("idv_up") shouldBe "incremental_executed"
+    inlineRows(viewLog("idv_up"), before) should be > 50000L
+    refresh("idv_down") shouldBe "incremental_executed"
+    assertMvCorrect("idv_up", up)
+    assertMvCorrect("idv_down", s"SELECT g, COUNT(*) AS n, SUM(v) AS s FROM ($up) GROUP BY g")
+  }
+
+  it("reads the commits around a replayed one from Delta's change feed in the same refresh") {
+    load("idv_mix", deletionVectors = true)
+    val query = "SELECT g, COUNT(*) AS n, SUM(v) AS s, MIN(id) AS lo, MAX(id) AS hi FROM idv_mix GROUP BY g"
+    cine("idv_mix_agg", query)
+    sql("DELETE FROM idv_mix WHERE id % 1000 = 7")
+    refresh("idv_mix_agg") shouldBe "incremental_executed"
+    val before = version(tableLog("idv_mix"))
+    sql(s"INSERT INTO idv_mix VALUES ($Rows, 1, 5), (${Rows + 1L}, 8, 6)")
+    sql("DELETE FROM idv_mix WHERE id % 10 = 0")
+    sql("UPDATE idv_mix SET v = v + 1 WHERE id % 100000 = 3")
+    sql(s"INSERT INTO idv_mix VALUES (${Rows + 2L}, 2, 7)")
+    inlineRows(tableLog("idv_mix"), before) should be > 100000L
+    refresh("idv_mix_agg") shouldBe "incremental_executed"
+    assertMvCorrect("idv_mix_agg", query)
+  }
+}
