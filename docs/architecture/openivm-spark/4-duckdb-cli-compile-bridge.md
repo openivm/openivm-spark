@@ -386,6 +386,14 @@ backing columns that the `HAVING` reads in the initial load with Spark's
 expressions restored. Refresh derives the others from the aggregates the program keeps,
 and Spark rounds each of their steps.
 
+The walk from the query's root to its output rows reads a CTE as the derived
+table it stands for (#489). Every other aggregate, such as one under a join, a
+union or a window, inside another aggregate or in a subquery, takes the same
+marker for such a sum or difference, or for one that reads an `AVG` of a
+`DECIMAL`, which refresh then evaluates as Spark does. A `HAVING` of such an
+aggregate that repeats one of its outputs takes that output's marker, because
+DuckDB evaluates the clause as written where Spark reads the output.
+
 A negation of a `DECIMAL` wider than 34 digits follows the Spark line (#350):
 Spark 4.1 rounds it to 34 significant digits, while DuckDB negates exactly,
 folds a negated constant and moves a negation compared with a constant onto the

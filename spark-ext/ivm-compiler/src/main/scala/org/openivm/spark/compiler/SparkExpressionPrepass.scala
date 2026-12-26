@@ -79,6 +79,7 @@ import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.{NaturalJoin, UsingJoin}
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
+  CTERelationRef,
   Distinct,
   Filter,
   Generate,
@@ -94,6 +95,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Union,
   UnresolvedWith,
   Window,
+  WithCTE,
   WithWindowDefinition
 }
 import org.apache.spark.sql.catalyst.analysis.{UnresolvedHaving, UnresolvedRelation}
@@ -574,6 +576,11 @@ private[spark] object SparkExpressionPrepass {
       // DECIMAL(31,10) (#388). Where the common type has fewer digits, Spark computes the same value with more integer
       // digits than the query's type: MAX(e) - MIN(p) as DECIMAL(22,10) where the query keeps DECIMAL(21,10) (#427).
       val analyzed = analyzedPlan
+      // Spark's analysis keeps a CTE as one definition that each reference reads, as a derived table's own plan (#489).
+      val cteDefinitions: Map[Long, LogicalPlan] = analyzed.toSeq
+        .flatMap(_.collectWithSubqueries { case cte: WithCTE => cte.cteDefs.map(d => d.id -> d.child) })
+        .flatten
+        .toMap
       val computed = mutable.Map.empty[ExprId, Expression]
       val recorded = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
       def record(plan: LogicalPlan): Unit =
@@ -704,6 +711,8 @@ private[spark] object SparkExpressionPrepass {
         case aggregate: Aggregate => Some(aggregate -> Nil)
         case project: Project     => havingConditions(project.child)
         case alias: SubqueryAlias => havingConditions(alias.child)
+        case cte: WithCTE         => havingConditions(cte.plan)
+        case ref: CTERelationRef  => cteDefinitions.get(ref.cteId).flatMap(havingConditions)
         case filter: Filter =>
           havingConditions(filter.child).map { case (output, conditions) => output -> (filter.condition +: conditions) }
         case sort: Sort         => havingConditions(sort.child)
@@ -832,15 +841,17 @@ private[spark] object SparkExpressionPrepass {
       // Spark rounds or widens the result. So such a sum or difference among the view's own output rows reaches the
       // native compiler as a marker of Spark's type, like a product, which restores Spark's average and each sum's
       // type.
-      // Under another operator, such as a join, it keeps the native arithmetic. The view applies an ORDER BY and LIMIT
-      // above them to its stored rows, which hold such a value as computed. A HAVING that reads or repeats such a value
-      // keeps the native arithmetic, which the native compiler relates to the same arithmetic in the clause, and one
-      // over other aggregates leaves the outputs the markers of a sum or difference the native types round or widen.
+      // The view applies an ORDER BY and LIMIT above them to its stored rows, which hold such a value as computed. A
+      // HAVING that reads or repeats such a value keeps the native arithmetic, which the native compiler relates to
+      // the same arithmetic in the clause, and one over other aggregates leaves the outputs the markers of a sum or
+      // difference the native types round or widen.
       def outputAggregate(plan: LogicalPlan, applied: Boolean): Option[(Aggregate, Boolean)] = plan match {
         case aggregate: Aggregate           => Some(aggregate -> applied)
         case project: Project               => outputAggregate(project.child, applied)
         case filter: Filter if markedHaving => outputAggregate(filter.child, applied = true)
         case alias: SubqueryAlias           => outputAggregate(alias.child, applied)
+        case cte: WithCTE                   => outputAggregate(cte.plan, applied)
+        case ref: CTERelationRef            => cteDefinitions.get(ref.cteId).flatMap(outputAggregate(_, applied))
         case sort: Sort                     => outputAggregate(sort.child, applied = true)
         case limit: GlobalLimit             => outputAggregate(limit.child, applied = true)
         case limit: LocalLimit              => outputAggregate(limit.child, applied = true)
@@ -862,6 +873,63 @@ private[spark] object SparkExpressionPrepass {
             case _ =>
           })
         }
+      // Refresh evaluates an aggregate under another operator, such as a join, a union or a window, or in a subquery,
+      // in Spark from its rows. So a sum or difference of its aggregates that the native types round or widen, or one
+      // of a DECIMAL AVG, reaches the native compiler as a marker of Spark's type too (#489). The aggregate the view
+      // outputs keeps the markers above, through any HAVING, whichever its arithmetic takes.
+      def rootAggregate(plan: LogicalPlan): Option[Aggregate] = plan match {
+        case aggregate: Aggregate => Some(aggregate)
+        case project: Project     => rootAggregate(project.child)
+        case filter: Filter       => rootAggregate(filter.child)
+        case alias: SubqueryAlias => rootAggregate(alias.child)
+        case cte: WithCTE         => rootAggregate(cte.plan)
+        case ref: CTERelationRef  => cteDefinitions.get(ref.cteId).flatMap(rootAggregate)
+        case sort: Sort           => rootAggregate(sort.child)
+        case limit: GlobalLimit   => rootAggregate(limit.child)
+        case limit: LocalLimit    => rootAggregate(limit.child)
+        case _                    => None
+      }
+      val outputs    = analyzed.flatMap(rootAggregate).toSeq
+      val recomputed = mutable.Map.empty[(Int, Int), DecimalArithmetic]
+      analyzed.toSeq
+        .flatMap(_.collectWithSubqueries { case aggregate: Aggregate => aggregate })
+        .filterNot(aggregate => outputs.exists(_ eq aggregate))
+        .foreach(_.aggregateExpressions.foreach(_.foreach {
+          case expr @ (_: Add | _: Subtract)
+              if expr.resolved && !opaque(expr) && expr.exists(_.isInstanceOf[AggregateExpression]) &&
+                (averagesDecimal(expr) || nativelyRounded(expr) || nativelyWidened(expr)) =>
+            (expr.dataType, span(expr)) match {
+              case (decimal: DecimalType, Some(location)) if !arithmetic.contains(location) =>
+                recomputed.update(location, DecimalArithmetic(decimal, overAggregates = true, expr.canonicalized))
+              case _ =>
+            }
+          case _ =>
+        }))
+      arithmetic ++= recomputed
+      // Spark reads a HAVING of such an aggregate that repeats one of its outputs as that output, but the native
+      // compiler evaluates the clause as written, so the repeat takes the output's marker and filters Spark's value.
+      def spelled(location: (Int, Int)): String =
+        sql.substring(location._1, location._2 + 1).filterNot(_.isWhitespace).toLowerCase(Locale.ROOT)
+      def within(location: (Int, Int), outer: (Int, Int)): Boolean =
+        location._1 >= outer._1 && location._2 <= outer._2
+      def written(plan: LogicalPlan): Seq[LogicalPlan] =
+        plan +: (plan.children ++ plan.innerChildren.collect { case child: LogicalPlan => child } ++
+          plan.expressions.flatMap(_.collect { case subquery: SubqueryExpression => subquery.plan })).flatMap(written)
+      written(parsed).foreach {
+        case having: UnresolvedHaving =>
+          val block    = having.child.expressions.flatMap(span)
+          val repeated = recomputed.filter { case (location, _) => block.exists(within(location, _)) }
+          having.havingCondition.foreach {
+            case repeat @ (_: Add | _: Subtract) =>
+              span(repeat).filterNot(arithmetic.contains).foreach { location =>
+                repeated
+                  .collectFirst { case (marked, found) if spelled(marked) == spelled(location) => found }
+                  .foreach(found => arithmetic.update(location, found))
+              }
+            case _ =>
+          }
+        case _ =>
+      }
       val roundedHaving = having && !markedHaving && analyzed.flatMap(havingConditions).exists { case (output, _) =>
         output.aggregateExpressions.exists(_.exists {
           case expr @ (_: Add | _: Subtract) =>
