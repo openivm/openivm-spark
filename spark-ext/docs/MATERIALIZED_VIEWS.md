@@ -2123,6 +2123,25 @@ arithmetic. A view whose `HAVING` reads or repeats such an output keeps the
 compiler's arithmetic, and with it the wider type, until the compiler can relate
 a marker to the clause (#411). See `DecimalMixedScaleSpec`.
 
+Such a sum or difference of aggregates was stored at the compiler's type, and
+so rounded, wherever it sat outside the aggregate whose rows the view outputs
+(#489). The prepass finds that aggregate from the query's root through
+projections, filters, derived tables, ordering and limits, and stopped at a
+CTE, so `WITH h AS (SELECT g, SUM(e) - SUM(p) AS u FROM t GROUP BY g) SELECT
+g, u FROM h` stored `DECIMAL(38,9)` where the query returns `DECIMAL(31,10)`,
+and a `HAVING` over such a value dropped rows. Only that aggregate took
+markers, so the same sum in any other aggregate was rounded too: under a join
+or a union, such as a CTE read twice in a self-join, under a window, inside
+another aggregate, or in a subquery. Every refresh of such a view stayed
+incremental. The prepass now reads a CTE as the derived table it stands for,
+and every other aggregate takes the same markers, which refresh evaluates as
+Spark does, as does a `HAVING` of such an aggregate that repeats one of its
+outputs. A CTE whose `HAVING` repeats a sum the native types round, which
+refreshed incrementally and dropped rows, is now handled as the same query
+without the CTE: it recomputes in full as `decimal_having_rounded`, which
+`INCREMENTAL` and `INCREMENTAL STRICT` refuse (#411). See
+`DecimalAggregateArithmeticSpec`.
+
 On Spark 4.1 a negated `DECIMAL` wider than 34 digits holds the value Spark
 4.1 computes (#350). Spark 4.1 rounds `-x` and `abs(x)` of such a value to 34
 significant digits (SPARK-45438), while Spark 3.5 and the compiler negate
