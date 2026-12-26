@@ -3,13 +3,21 @@ package org.openivm.spark.commands
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{AnalysisException, SparkSession}
 import org.apache.spark.sql.catalyst.{FunctionIdentifier, TableIdentifier}
-import org.apache.spark.sql.catalyst.analysis.{UnresolvedGenerator, UnresolvedRelation, UnresolvedTableValuedFunction}
-import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType}
-import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, SubqueryAlias}
+import org.apache.spark.sql.catalyst.analysis.{
+  CTESubstitution,
+  RelationTimeTravel,
+  UnresolvedGenerator,
+  UnresolvedRelation,
+  UnresolvedTableValuedFunction
+}
+import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType, HiveTableRelation}
+import org.apache.spark.sql.catalyst.expressions.Attribute
+import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan, SubqueryAlias, View}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.connector.catalog.{FunctionCatalog, Identifier}
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.execution.datasources.LogicalRelation
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types.StructType
 import org.openivm.spark.common._
 import org.openivm.spark.compiler.{
@@ -196,7 +204,10 @@ object MvDryCompile {
       analyzed: LogicalPlan,
       frozen: LogicalPlan,
       clocked: Boolean = false,
-      clockWindow: Option[Either[ClockWindow.Refusal, ClockWindow.Admission]] = None
+      clockWindow: Option[Either[ClockWindow.Refusal, ClockWindow.Admission]] = None,
+      sourceSchemas: Map[String, StructType] = Map.empty,
+      physicalLoad: () => String = () => "",
+      definitionLoad: () => String = () => ""
   )
 
   /** The reason recorded when relation-local Delta inputs admit no signed incremental plan. */
@@ -368,10 +379,18 @@ object MvDryCompile {
 
     // Best-effort workload facts. Cold-DAG stub tables are plain parquet (not
     // Delta), so stats/constraint discovery may throw — fall back to defaults.
+    // As CREATE does, reuse the schemas this analysis resolved, except a pinned relation's, which may be historical:
+    // resolving each input again would list its log.
     val workloadFacts: WorkloadFacts =
       try {
-        val constraintFacts = WorkloadFactsRegistry.forRefresh().discover(spark, qualNames)
-        val statsFacts      = SparkDeltaStatsService.forRefresh().workloadFactsFor(spark, qualNames)
+        val constraintFacts = WorkloadFactsRegistry
+          .forRefresh()
+          .discover(
+            spark,
+            qualNames,
+            resolvedSourceSchemas = qualSchemas -- pinBinding.resolvedPins.map(_.operationalSource.alias)
+          )
+        val statsFacts = SparkDeltaStatsService.forRefresh().workloadFactsFor(spark, qualNames)
         statsFacts.copy(
           fkRelations = constraintFacts.fkRelations,
           uniqueKeys = constraintFacts.uniqueKeys
@@ -458,6 +477,12 @@ object MvDryCompile {
           unmaintained = MvCommandHelper.unmaintained(analyzed)
         )
 
+    // As CREATE does, refuse an output the backing table would store under another name.
+    if (classification.refreshType != RefreshTypeCode.FullRefresh && compiled.initialLoadSql.nonEmpty)
+      Try(loadOutput(spark, sparkInitialLoadSql, analyzed)).foreach { physical =>
+        requireStoredOutputs(name, analyzed.output, physical, PublicOutputNames.Empty)
+      }
+
     val (verdict, rewrittenStatements, _) = validatedProgram(
       spark,
       name,
@@ -511,6 +536,11 @@ object MvDryCompile {
           )
         }
       }
+    // The physical load CREATE would store: the compiled initial load, or the definition when there is none.
+    val definitionLoad = () => pathBindUserFullQuery(name, queryText, pinBinding, qualNames, pinBinding.resolvedPins)
+    val physicalLoad = () =>
+      if (verdict.refreshType == RefreshTypeCode.FullRefresh || compiled.initialLoadSql.isEmpty) definitionLoad()
+      else sparkInitialLoadSql
     DryCompileResult(
       name,
       verdict,
@@ -520,8 +550,46 @@ object MvDryCompile {
       outputSchema,
       analyzed,
       analyzed,
-      clockWindow = clockWindow
+      clockWindow = clockWindow,
+      sourceSchemas = qualSchemas,
+      physicalLoad = physicalLoad,
+      definitionLoad = definitionLoad
     )
+  }
+
+  /** The output of the initial load `sql`, analyzed over the relations `analyzed` already resolved, each read as an
+    * empty relation of the same columns. Only the load's names and types matter here, so it lists no input's log again.
+    * A load that reads another relation, a time-travel read or a relation with options is analyzed in full.
+    */
+  private def loadOutput(spark: SparkSession, sql: String, analyzed: LogicalPlan): Seq[Attribute] = {
+    def key(parts: Seq[String]) = parts.map(_.toLowerCase(java.util.Locale.ROOT))
+    val read = analyzed.collectWithSubqueries {
+      case SubqueryAlias(
+            id,
+            relation @ (_: LogicalRelation | _: DataSourceV2Relation | _: HiveTableRelation | _: View)
+          ) =>
+        key(id.qualifier :+ id.name) -> (id -> relation.output)
+    }
+    def local(relation: UnresolvedRelation): Option[LogicalPlan] = {
+      val matches = read.filter(_._1.endsWith(key(relation.multipartIdentifier)))
+      if (!relation.options.isEmpty || relation.isStreaming || matches.map(_._1).distinct.size != 1) None
+      else {
+        val (id, output) = matches.head._2
+        Some(SubqueryAlias(id, LocalRelation(output.map(_.newInstance()))))
+      }
+    }
+    // With its CTE references resolved, every relation the load still names is a table.
+    val plan   = CTESubstitution(spark.sessionState.sqlParser.parsePlan(sql))
+    val tables = plan.collectWithSubqueries { case relation: UnresolvedRelation => relation }
+    val travel = plan.collectWithSubqueries { case travelled: RelationTimeTravel => travelled }.nonEmpty
+    val bound =
+      if (travel || tables.exists(local(_).isEmpty)) None
+      else
+        Try {
+          val over = plan.transformUpWithSubqueries { case relation: UnresolvedRelation => local(relation).get }
+          spark.sessionState.executePlan(over).analyzed.output
+        }.toOption
+    bound.getOrElse(StatementSnapshots.analyzed(spark, sql).output)
   }
 
   /** A refresh statement that Spark cannot run: it does not parse, or it calls a table function or generator that does

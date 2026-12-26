@@ -1,13 +1,14 @@
 package org.openivm.spark.commands
 
-import org.apache.spark.sql.Row
+import org.apache.spark.sql.{AnalysisException, Row}
 import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** A dimension can add a constant default member only while no row has its key: a constant row filtered on a COUNT(*)
   * over all rows that reads the latest row per key. That row only ever holds its constant key, so a refresh repairs
   * the key whenever an input under it changes, counting only the rows with that key, as they enter and leave. A
-  * constant row repeated per input row, or a member that takes its key from an aggregate, still fails closed.
+  * constant row repeated per input row still fails closed, and CREATE refuses a member that takes its key from an
+  * aggregate.
   */
 class DefaultMemberWindowCdfSpec extends IvmParitySpecBase("default-member-window") with CdfMode {
   override protected def extraSparkConf: Map[String, String] =
@@ -116,36 +117,38 @@ class DefaultMemberWindowCdfSpec extends IvmParitySpecBase("default-member-windo
     )
   }
 
-  it("fails closed when the member repeats per input row or takes its key from an aggregate") {
+  it("fails closed when the member repeats per input row, and refuses one keyed by an aggregate at CREATE") {
     tables("dmw_c")
-    val views = Seq(
-      ("dmw_c_copies", "No stored window owner") ->
-        s"""WITH ${latest("dmw_c")}, fallback AS (
-           | SELECT '0000' AS id, CAST(NULL AS STRING) AS tier, CAST(NULL AS STRING) AS label
-           | FROM dmw_c_listed WHERE id > 'b'
-           |)
-           |SELECT * FROM latest_rows UNION ALL SELECT * FROM fallback""".stripMargin,
-      ("dmw_c_keyed", "Unsupported window input: Aggregate") ->
-        s"""WITH ${latest("dmw_c")}, fallback AS (
-           | SELECT COALESCE(MAX(id), '0000') AS id, CAST(NULL AS STRING) AS tier, CAST(NULL AS STRING) AS label
-           | FROM latest_rows WHERE id > 'a'
-           |)
-           |SELECT * FROM latest_rows UNION DISTINCT SELECT * FROM fallback""".stripMargin
+    val keyed =
+      s"""WITH ${latest("dmw_c")}, fallback AS (
+         | SELECT COALESCE(MAX(id), '0000') AS id, CAST(NULL AS STRING) AS tier, CAST(NULL AS STRING) AS label
+         | FROM latest_rows WHERE id > 'a'
+         |)
+         |SELECT * FROM latest_rows UNION DISTINCT SELECT * FROM fallback""".stripMargin
+    // The refresh can't trace a key an aggregate computes, so CREATE refuses the view with the refresh's reason.
+    intercept[AnalysisException](
+      sql(s"CREATE MATERIALIZED VIEW dmw_c_keyed REFRESH POLICY INCREMENTAL STRICT AS $keyed")
+    ).getMessage should (include("OPERATOR_NOT_INCREMENTALIZABLE") and include("Unsupported window input: Aggregate"))
+    spark.catalog.tableExists("dmw_c_keyed") shouldBe false
+    val view = "dmw_c_copies"
+    create(
+      view,
+      s"""WITH ${latest("dmw_c")}, fallback AS (
+         | SELECT '0000' AS id, CAST(NULL AS STRING) AS tier, CAST(NULL AS STRING) AS label
+         | FROM dmw_c_listed WHERE id > 'b'
+         |)
+         |SELECT * FROM latest_rows UNION ALL SELECT * FROM fallback""".stripMargin
     )
-    views.foreach { case ((view, _), query) => create(view, query) }
     sql("INSERT INTO dmw_c_rows VALUES ('c', 'gold', 'red', DATE'2026-12-10')")
     sql("INSERT INTO dmw_c_listed VALUES ('d')")
-    views.foreach { case ((view, reason), _) =>
-      withClue(s"$view: ") {
-        def meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
-        def state =
-          (mvDataVersion(view), meta.changeWatermarks, CdfWatermarkCatalog.getAll(spark, view, meta.sourceTables))
-        val before = state
-        val rows   = spark.table(view).collect().toSeq
-        intercept[WindowPartitionKeys.Unproven](refresh(view)).getMessage shouldBe s"INCREMENTAL STRICT: $reason"
-        state shouldBe before
-        spark.table(view).collect().toSeq should contain theSameElementsAs rows
-      }
-    }
+    def meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+    def state =
+      (mvDataVersion(view), meta.changeWatermarks, CdfWatermarkCatalog.getAll(spark, view, meta.sourceTables))
+    val before = state
+    val rows   = spark.table(view).collect().toSeq
+    intercept[WindowPartitionKeys.Unproven](refresh(view)).getMessage shouldBe
+      "INCREMENTAL STRICT: No stored window owner"
+    state shouldBe before
+    spark.table(view).collect().toSeq should contain theSameElementsAs rows
   }
 }

@@ -5,19 +5,22 @@ import java.util.Locale
 import scala.util.Try
 
 import com.fasterxml.jackson.databind.ObjectMapper
-import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.analysis.{UnresolvedAttribute, UnresolvedHaving}
-import org.apache.spark.sql.catalyst.expressions.{Alias, Expression, NamedExpression}
+import org.apache.spark.sql.{AnalysisException, SparkSession}
+import org.apache.spark.sql.catalyst.analysis.{UnresolvedAttribute, UnresolvedHaving, UnresolvedStar}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Expression, NamedExpression}
+import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical._
 
 /** Public output names of an MV whose user aliases fall in native OpenIVM's reserved `openivm_` namespace, or whose
-  * outputs are not plain identifiers.
+  * outputs native OpenIVM would spell differently.
   *
   * Native OpenIVM rejects explicit output aliases starting with `openivm_` (openivm/openivm#193) because its
-  * column hider owns that namespace, and its compiled program renames an output such as `Order-Id` to `Order_Id`.
-  * Spark MVs keep accepting such user names: the compiled query and backing table use distinct physical names, and
-  * the public view projects every physical column back to its user name. Pairs are `(public, physical)`.
+  * column hider owns that namespace, and its compiled program spells every output name as letters and digits joined
+  * by single underscores, so it renames `Order-Id` to `Order_Id` and `_rn` to `rn`. Spark MVs keep accepting such
+  * user names: the compiled query and backing table use distinct physical names, and the public view projects every
+  * physical column back to its user name. A single star whose columns include such a name is written out as the list
+  * of columns it reads. Pairs are `(public, physical)`.
   */
 final case class PublicOutputNames(pairs: Seq[(String, String)]) {
   def isEmpty: Boolean  = pairs.isEmpty
@@ -47,9 +50,36 @@ object PublicOutputNames {
   private val Json            = new ObjectMapper()
   private val VerifyAttempts  = 3
   private val IdentifierToken = "[A-Za-z0-9_]+".r
-  private val PlainIdentifier = "[A-Za-z_][A-Za-z0-9_]*"
+  // A name the compiled program spells as written: no leading, trailing or repeated underscore.
+  private val NativeIdentifier = "[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*"
 
   final case class Plan(physicalSql: String, names: PublicOutputNames)
+
+  /** The columns Delta adds to every read of a table's change data feed. */
+  val ChangeFeedNames: Seq[String] = Seq("_change_type", "_commit_version", "_commit_timestamp")
+
+  /** Refuses a definition with an output named as one of [[ChangeFeedNames]]: Delta refuses to write such a column to a
+    * table whose change data feed is on, and a read of such a feed would carry two columns of that name (#434). It reads
+    * the statement's one analysis of `sql`, which classifying the definition reuses, so it lists no input's log again.
+    */
+  def requireNoChangeFeedOutputs(spark: SparkSession, view: String, sql: String): Unit = {
+    val clashes = Try(StatementSnapshots.analyzed(spark, sql).output.map(_.name)).getOrElse(Nil).filter { name =>
+      ChangeFeedNames.exists(_.equalsIgnoreCase(name))
+    }
+    if (clashes.nonEmpty) {
+      val names = clashes.map(name => s"`${name.replace("`", "``")}`").mkString(", ")
+      val it    = if (clashes.size == 1) "it" else "them"
+      throw new AnalysisException(
+        "_LEGACY_ERROR_TEMP_2273",
+        Map(
+          "message" ->
+            (s"MATERIALIZED_VIEW_RESERVED_COLUMN_NAME: $view outputs $names, which Delta reserves for the columns " +
+              s"it adds to a read of a change data feed. Rename $it in the definition, for example " +
+              "`_change_type AS change_type`.")
+        )
+      )
+    }
+  }
 
   def of(properties: Map[String, String]): PublicOutputNames =
     properties.get(CatalogProperty).fold(Empty)(decode)
@@ -76,7 +106,7 @@ object PublicOutputNames {
   }
 
   /** An output name the compiled program and backing table cannot carry as written. */
-  private def mapped(name: String): Boolean = reserved(name) || !name.matches(PlainIdentifier)
+  private def mapped(name: String): Boolean = reserved(name) || !name.matches(NativeIdentifier)
 
   /** The name an output of the parsed plan gets: an alias's, or the last part of a column read as written. */
   private def outputName(output: NamedExpression): String = output match {
@@ -147,7 +177,9 @@ object PublicOutputNames {
   private def physicalName(ordinal: Int, public: String, taken: String => Boolean): String = {
     val rest = (if (reserved(public)) public.drop(ReservedPrefix.length) else public)
       .toLowerCase(Locale.ROOT)
-      .replaceAll("[^a-z0-9_]", "_")
+      .replaceAll("[^a-z0-9]+", "_")
+      .stripPrefix("_")
+      .stripSuffix("_")
     val base =
       if (rest.isEmpty || rest.contains("openivm")) s"$PhysicalPrefix$ordinal" else s"$PhysicalPrefix${ordinal}_$rest"
     Iterator.from(1).map(n => if (n == 1) base else s"${base}_$n").find(candidate => !taken(candidate)).get
@@ -159,28 +191,74 @@ object PublicOutputNames {
   def plan(spark: SparkSession, sql: String): Option[Plan] = {
     val parsed = Try(CatalystSqlParser.parsePlan(sql)).toOption
     parsed.flatMap { tree =>
-      val named = outputs(tree).collect {
+      val listed = outputs(tree)
+      val named = listed.collect {
         case alias: Alias if mapped(alias.name)                                 => alias
         case attribute: UnresolvedAttribute if mapped(attribute.nameParts.last) => attribute
       }
-      if (named.isEmpty) None
-      else Try(build(spark, sql, tree, named)).toOption.flatten
+      if (named.isEmpty && !listed.exists(_.isInstanceOf[UnresolvedStar])) None
+      else Try(build(spark, sql, tree, listed, named)).toOption.flatten
     }
   }
 
-  private def build(spark: SparkSession, sql: String, tree: LogicalPlan, named: Seq[NamedExpression]): Option[Plan] = {
+  private def quoted(part: String): String = "`" + part.replace("`", "``") + "`"
+
+  /** The span of the output list's only star and the columns of `original` it covers. */
+  private def star(
+      sql: String,
+      listed: Seq[NamedExpression],
+      original: LogicalPlan
+  ): Option[((Int, Int), Seq[Attribute])] = {
+    val at    = listed.indexWhere(_.isInstanceOf[UnresolvedStar])
+    val count = original.output.size - (listed.size - 1)
+    if (at < 0 || listed.count(_.isInstanceOf[UnresolvedStar]) > 1 || count < 1) None
+    else
+      (listed(at).origin.startIndex, listed(at).origin.stopIndex) match {
+        case (Some(s), Some(e)) if s >= 0 && s <= e && e < sql.length && sql.charAt(e) == '*' =>
+          Some((s, e + 1) -> original.output.slice(at, at + count))
+        case _ => None
+      }
+  }
+
+  private def build(
+      spark: SparkSession,
+      sql: String,
+      tree: LogicalPlan,
+      listed: Seq[NamedExpression],
+      named: Seq[NamedExpression]
+  ): Option[Plan] = {
     val original    = spark.sql(sql).queryExecution.analyzed
     val outputNames = original.output.map(_.name)
     val duplicateOutputs =
       outputNames.groupBy(_.toLowerCase(Locale.ROOT)).exists(_._2.size > 1)
     if (duplicateOutputs) return None
+    // A star's columns, listed by the relation names they're read from and renamed by `as`.
+    def listing(span: (Int, Int), columns: Seq[Attribute], as: Attribute => Option[String]) =
+      span -> columns
+        .map { column =>
+          val reference = (column.qualifier.lastOption.toSeq :+ column.name).map(quoted).mkString(".")
+          as(column).fold(reference)(name => s"$reference AS $name")
+        }
+        .mkString(", ")
+    // A star covering a name to map is written out only if the list reads exactly the columns the star read.
+    val starred = star(sql, listed, original).filter { case (span, columns) =>
+      columns.exists(column => mapped(column.name)) &&
+      rewrite(sql, Seq(listing(span, columns, _ => None))).exists { text =>
+        Try {
+          val written = spark.sql(text).queryExecution.analyzed
+          written.output.map(_.name) == outputNames && sameResult(written, original)
+        }.getOrElse(false)
+      }
+    }
+    val starNames = starred.toSeq.flatMap(_._2.map(_.name)).filter(mapped)
+    if (named.isEmpty && starNames.isEmpty) return None
     val knownNames: Set[String] =
       (IdentifierToken.findAllIn(sql).toSeq ++
         original.collectWithSubqueries { case node => node.output.map(_.name) }.flatten)
         .map(_.toLowerCase(Locale.ROOT))
         .toSet
     val assigned = scala.collection.mutable.LinkedHashMap.empty[String, (String, String)]
-    named.map(outputName).foreach { name =>
+    (named.map(outputName) ++ starNames).foreach { name =>
       val key = name.toLowerCase(Locale.ROOT)
       if (!assigned.contains(key)) {
         val ordinal = outputNames.indexWhere(_.equalsIgnoreCase(name)) + 1
@@ -191,6 +269,9 @@ object PublicOutputNames {
     }
     val physicalOf                           = assigned.map { case (key, (_, physical)) => key -> physical }.toMap
     def physicalFor(output: NamedExpression) = physicalOf(outputName(output).toLowerCase(Locale.ROOT))
+    def starAs(as: String => String) = starred.toSeq.map { case (span, columns) =>
+      listing(span, columns, column => Some(column.name).filter(mapped).map(as))
+    }
     // A column read as written gains an alias after it. The baseline gives it its own name, which changes nothing,
     // so its plan differs from the rewrite only in names.
     def appended(output: NamedExpression, alias: String) =
@@ -207,10 +288,11 @@ object PublicOutputNames {
       appended(column, s" AS `${outputName(column).replace("`", "``")}`")
     }
     if (selfAliases.exists(_.isEmpty)) return None
+    val selfEdits = selfAliases.flatten ++ starAs(quoted)
     val baseline =
-      if (selfAliases.isEmpty) Some(sql)
+      if (selfEdits.isEmpty) Some(sql)
       else
-        rewrite(sql, selfAliases.flatten).filter { self =>
+        rewrite(sql, selfEdits).filter { self =>
           Try(spark.sql(self).queryExecution.analyzed.output.map(_.name) == outputNames).getOrElse(false)
         }
     if (baseline.isEmpty) return None
@@ -229,7 +311,8 @@ object PublicOutputNames {
     if (referenceEdits.exists(_.isEmpty)) return None
     val expected = outputNames.map(name => physicalOf.getOrElse(name.toLowerCase(Locale.ROOT), name))
     val names    = PublicOutputNames(assigned.values.toSeq)
-    Seq(aliasEdits.flatten ++ referenceEdits.flatten, aliasEdits.flatten).distinct.iterator
+    val renamed  = aliasEdits.flatten ++ starAs(name => physicalOf(name.toLowerCase(Locale.ROOT)))
+    Seq(renamed ++ referenceEdits.flatten, renamed).distinct.iterator
       .map(edits => rewrite(sql, edits))
       .collectFirst {
         case Some(rewritten) if verified(spark, baseline.get, rewritten, expected) => Plan(rewritten, names)
@@ -247,7 +330,9 @@ object PublicOutputNames {
     }
   }
 
-  /** Canonicalized plans erase alias and attribute names, so equality proves only names changed. */
+  /** Canonicalized plans erase alias and attribute names, so equality proves only names changed. Each analysis numbers
+    * its CTEs apart, so plans compare with their CTEs inlined.
+    */
   private def verified(spark: SparkSession, sql: String, rewritten: String, expected: Seq[String]): Boolean =
     (1 to VerifyAttempts).exists { _ =>
       Try {
@@ -255,7 +340,10 @@ object PublicOutputNames {
         val after  = spark.sql(rewritten).queryExecution.analyzed
         after.output.map(_.name) == expected &&
         after.output.map(_.dataType) == before.output.map(_.dataType) &&
-        after.sameResult(before)
+        sameResult(after, before)
       }.getOrElse(false)
     }
+
+  private def sameResult(a: LogicalPlan, b: LogicalPlan): Boolean =
+    InlineCTE(alwaysInline = true)(a).sameResult(InlineCTE(alwaysInline = true)(b))
 }

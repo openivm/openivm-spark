@@ -1,5 +1,9 @@
 package org.openivm.spark.commands
 
+import scala.concurrent.{Await, ExecutionContext, Future}
+import scala.concurrent.duration._
+
+import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.openivm.spark.common.FeatureGate
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
@@ -7,7 +11,9 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 /** Each dimension shape below is unique on its join key in a way the engine now proves: a UNION ALL whose Unknown
   * member a filter keeps apart, a date spine exploded from one row of bounds, a DISTINCT over a keyed view and a GROUP
   * BY whose columns a keyed join fixes. A fact that numbers its latest rows over a join to it is then accepted under
-  * INCREMENTAL STRICT and refreshes incrementally to its query; the same fact over the unproven shape is refused.
+  * INCREMENTAL STRICT and refreshes incrementally to its query. Over the unproven shape, the same fact keeps the fields
+  * of its STRUCT(*) tiebreak as hidden sort keys and refreshes the same way (#374), unless a join below its ordinal has
+  * no equality to trace it by. A key proof reads through upstream views of any depth, and stays fast over wide unions.
   */
 class StrictKeyProofsCdfSpec extends IvmParitySpecBase("strict-key-proofs") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
@@ -55,7 +61,7 @@ class StrictKeyProofsCdfSpec extends IvmParitySpecBase("strict-key-proofs") with
        |SELECT CAST(ROW_NUMBER() OVER (ORDER BY l.k, STRUCT(*)) AS INT) AS fk, l.k, l.d, l.v, x.attr
        |FROM latest l LEFT JOIN $dim x ON l.d = x.d""".stripMargin
 
-  it("numbers a fact over a dimension whose Unknown member a filter keeps apart, and refuses one it doesn't") {
+  it("numbers a fact over a dimension whose Unknown member a filter keeps apart, and by hidden keys one it doesn't") {
     sql("CREATE TABLE skp_u_fact (k INT, d STRING, v INT) USING DELTA")
     sql("CREATE TABLE skp_u_dim (d STRING, attr STRING) USING DELTA")
     sql("INSERT INTO skp_u_fact VALUES (1, 'a', 1), (1, 'b', 2), (2, 'b', 5), (3, 'zz', 1)")
@@ -65,20 +71,22 @@ class StrictKeyProofsCdfSpec extends IvmParitySpecBase("strict-key-proofs") with
         "UNION ALL SELECT 'Unknown' AS d, 'Unknown' AS attr"
     create("skp_u_apart", member("WHERE d <> 'Unknown'"))
     create("skp_u_shared", member(""), policy = "AUTO")
-    refused("skp_u_fact_shared", numbered("skp_u_fact", "skp_u_shared"))
     maintains(
-      Seq("skp_u_numbered" -> numbered("skp_u_fact", "skp_u_apart")),
+      Seq(
+        "skp_u_numbered"    -> numbered("skp_u_fact", "skp_u_apart"),
+        "skp_u_fact_shared" -> numbered("skp_u_fact", "skp_u_shared")
+      ),
       Seq(
         "INSERT INTO skp_u_fact VALUES (4, 'Unknown', 1), (2, 'a', 9)",
         "INSERT INTO skp_u_dim VALUES ('zz', 'w'), ('Unknown', 'u')",
         "UPDATE skp_u_dim SET attr = 'q' WHERE d = 'a'",
         "DELETE FROM skp_u_fact WHERE k = 1"
       ),
-      upstream = Seq("skp_u_apart")
+      upstream = Seq("skp_u_apart", "skp_u_shared")
     )
   }
 
-  it("numbers a fact over a date spine exploded from one row of bounds, and refuses a spine over several rows") {
+  it("numbers a fact over a date spine exploded from one row of bounds, and by hidden keys one over several rows") {
     sql("CREATE TABLE skp_s_fact (k INT, d DATE, v INT) USING DELTA")
     sql("CREATE TABLE skp_s_days (k INT, d DATE) USING DELTA")
     sql("INSERT INTO skp_s_fact VALUES (1, DATE'2026-12-01', 1), (1, DATE'2026-12-03', 2), (2, DATE'2026-12-02', 5)")
@@ -88,28 +96,32 @@ class StrictKeyProofsCdfSpec extends IvmParitySpecBase("strict-key-proofs") with
         s"(SELECT EXPLODE(SEQUENCE(lo, hi, INTERVAL 1 DAY)) AS d FROM ($bounds))"
     create("skp_s_spine", spine("SELECT MIN(d) AS lo, MAX(d) AS hi FROM skp_s_days"))
     create("skp_s_spines", spine("SELECT k, MIN(d) AS lo, MAX(d) AS hi FROM skp_s_days GROUP BY k"), policy = "AUTO")
-    refused("skp_s_fact_spines", numbered("skp_s_fact", "skp_s_spines"))
     maintains(
-      Seq("skp_s_numbered" -> numbered("skp_s_fact", "skp_s_spine")),
+      Seq(
+        "skp_s_numbered"    -> numbered("skp_s_fact", "skp_s_spine"),
+        "skp_s_fact_spines" -> numbered("skp_s_fact", "skp_s_spines")
+      ),
       Seq(
         "INSERT INTO skp_s_fact VALUES (3, DATE'2026-12-05', 1), (2, DATE'2026-11-30', 9)",
         "INSERT INTO skp_s_days VALUES (3, DATE'2026-12-06')",
         "UPDATE skp_s_fact SET d = DATE'2026-12-06' WHERE k = 1",
         "DELETE FROM skp_s_days WHERE d = DATE'2026-11-30'"
       ),
-      upstream = Seq("skp_s_spine")
+      upstream = Seq("skp_s_spine", "skp_s_spines")
     )
   }
 
-  it("numbers a fact over a DISTINCT of a keyed view, and refuses a DISTINCT whose input isn't keyed") {
+  it("numbers a fact over a DISTINCT of a keyed view, and by hidden keys one whose input isn't keyed") {
     sql("CREATE TABLE skp_d_fact (k INT, d STRING, v INT) USING DELTA")
     sql("CREATE TABLE skp_d_dim (d STRING, attr STRING) USING DELTA")
     sql("INSERT INTO skp_d_fact VALUES (1, 'a', 1), (1, 'b', 2), (2, 'b', 5)")
     sql("INSERT INTO skp_d_dim VALUES ('a', 'x'), ('b', 'y'), ('b', 'z')")
     create("skp_d_grouped", "SELECT d, MAX(attr) AS attr, COUNT(*) AS n FROM skp_d_dim GROUP BY d")
-    refused("skp_d_fact_raw", numbered("skp_d_fact", "(SELECT DISTINCT d, attr FROM skp_d_dim)"))
     maintains(
-      Seq("skp_d_numbered" -> numbered("skp_d_fact", "(SELECT DISTINCT d, attr, n FROM skp_d_grouped)")),
+      Seq(
+        "skp_d_numbered" -> numbered("skp_d_fact", "(SELECT DISTINCT d, attr, n FROM skp_d_grouped)"),
+        "skp_d_fact_raw" -> numbered("skp_d_fact", "(SELECT DISTINCT d, attr FROM skp_d_dim)")
+      ),
       Seq(
         "INSERT INTO skp_d_fact VALUES (3, 'c', 1), (2, 'a', 9)",
         "INSERT INTO skp_d_dim VALUES ('c', 'w'), ('a', 'v')",
@@ -120,7 +132,7 @@ class StrictKeyProofsCdfSpec extends IvmParitySpecBase("strict-key-proofs") with
     )
   }
 
-  it("numbers test outcomes grouped with columns a keyed join fixes, beside their failure streaks") {
+  it("numbers test outcomes grouped with columns a keyed join fixes, and by hidden keys ones it doesn't") {
     sql("CREATE TABLE skp_t_runs (build INT, pipeline INT, seq INT, finish DATE, fetched INT) USING DELTA")
     sql("CREATE TABLE skp_t_results (build INT, suite STRING, test STRING, outcome STRING) USING DELTA")
     sql(
@@ -158,9 +170,8 @@ class StrictKeyProofsCdfSpec extends IvmParitySpecBase("strict-key-proofs") with
          | tr.build, tr.suite, tr.test, tr.seq, tr.outcome_date, tr.outcome, CAST(COALESCE(fs.streak, 0) AS INT) AS streak
          |FROM test_runs tr LEFT JOIN failure_streaks fs
          | ON tr.pipeline = fs.pipeline AND tr.suite = fs.suite AND tr.test = fs.test AND tr.build = fs.build""".stripMargin
-    refused("skp_t_outcome_raw", outcomes("skp_t_runs"))
     maintains(
-      Seq("skp_t_outcome" -> outcomes("skp_t_builds")),
+      Seq("skp_t_outcome" -> outcomes("skp_t_builds"), "skp_t_outcome_raw" -> outcomes("skp_t_runs")),
       Seq(
         "INSERT INTO skp_t_results VALUES (12, 's', 't2', 'Failed'), (20, 'r', 't2', 'Passed')",
         "INSERT INTO skp_t_runs VALUES (13, 1, 4, DATE'2026-12-04', 1)",
@@ -215,5 +226,114 @@ class StrictKeyProofsCdfSpec extends IvmParitySpecBase("strict-key-proofs") with
         "DELETE FROM skp_v_fact WHERE k = 1"
       )
     )
+  }
+
+  // Whether INCREMENTAL STRICT accepts a view numbering `source`'s rows by their key beside a partitioned window, waited
+  // on from another thread for at most two minutes.
+  private def numberedWithin(view: String, source: String): Boolean = {
+    val query =
+      s"SELECT kind, n, v, ROW_NUMBER() OVER (ORDER BY kind) AS rk, SUM(v) OVER (PARTITION BY n) AS by_n FROM $source"
+    val explained = Await.result(
+      Future(sql(s"EXPLAIN CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query").head())(
+        ExecutionContext.global
+      ),
+      2.minutes
+    )
+    new ObjectMapper().readTree(explained.getAs[String]("explain")).get("eligible").asBoolean()
+  }
+
+  // A UNION ALL of 56 one-row aggregates of `source`, one for each `kind`.
+  private def kinds(source: String): String =
+    (1 to 56).map(kind => s"SELECT $kind AS kind, COUNT(*) AS n, SUM(v) AS v FROM $source").mkString(" UNION ALL ")
+
+  it("proves the key of a view six levels above UNION ALLs of 56 single-row branches each, in bounded time") {
+    sql("CREATE TABLE skp_w_src (g INT, v INT) USING DELTA")
+    sql("INSERT INTO skp_w_src VALUES (1, 10), (2, 20), (2, 5)")
+    // Each view unions one-row aggregates of the view below, so each view a key proof reads is such a union, whose
+    // row bound Spark 3.5 reads in time exponential in its branches.
+    val top = (1 to 6).foldLeft("skp_w_src") { (source, level) =>
+      create(s"skp_w_l$level", kinds(source), policy = "FULL")
+      s"skp_w_l$level"
+    }
+    numberedWithin("skp_w_numbered", top) shouldBe true
+  }
+
+  it("proves a UNION ALL's key through ten views that pass it through, in bounded time") {
+    sql("CREATE TABLE skp_p_src (g INT, v INT) USING DELTA")
+    sql("INSERT INTO skp_p_src VALUES (1, 10), (2, 20), (2, 5)")
+    create("skp_p_l0", kinds("skp_p_src"), policy = "FULL")
+    val top = (1 to 10).foldLeft("skp_p_l0") { (source, level) =>
+      create(s"skp_p_l$level", s"SELECT kind, n, v FROM $source", policy = "FULL")
+      s"skp_p_l$level"
+    }
+    numberedWithin("skp_p_numbered", top) shouldBe true
+  }
+
+  it("proves no key through a view's bare name that resolves to another database's keyed view") {
+    sql("CREATE DATABASE skp_ba")
+    sql("CREATE DATABASE skp_bb")
+    try {
+      sql("USE skp_ba")
+      // `facts` repeats kind 1, and six levels of views pass it through.
+      sql("CREATE TABLE skp_ba.facts (kind INT, n INT, v INT) USING DELTA")
+      sql("INSERT INTO skp_ba.facts VALUES (1, 1, 10), (1, 2, 20), (2, 1, 5)")
+      create("skp_ba.m0", "SELECT kind, n, v FROM facts", policy = "FULL")
+      val top = (1 to 5).foldLeft("skp_ba.m0") { (source, level) =>
+        create(s"skp_ba.m$level", s"SELECT kind, n, v FROM $source", policy = "FULL")
+        s"skp_ba.m$level"
+      }
+      // `skp_bb.facts` has one row per kind, so reading m0's bare `facts` there would prove kind unique.
+      sql("CREATE TABLE skp_bb.seed (kind INT, n INT, v INT) USING DELTA")
+      sql("INSERT INTO skp_bb.seed VALUES (1, 1, 1), (1, 2, 2), (2, 2, 2)")
+      create("skp_bb.facts", "SELECT kind, MAX(n) AS n, SUM(v) AS v FROM skp_bb.seed GROUP BY kind", policy = "FULL")
+      val query =
+        s"SELECT kind, n, v, ROW_NUMBER() OVER (ORDER BY kind) AS rk, SUM(v) OVER (PARTITION BY n) AS by_n FROM $top"
+      Seq("skp_ba", "skp_bb").foreach { db =>
+        withClue(s"USE $db: ") {
+          sql(s"USE $db")
+          numberedWithin(s"skp_ba.tied_$db", top) shouldBe false
+          intercept[AnalysisException](create(s"skp_ba.tied_$db", query)).getMessage should include(
+            "NONDETERMINISTIC_WINDOW_ORDER"
+          )
+        }
+      }
+    } finally sql("USE default")
+  }
+
+  it("proves no key through a bare name that shares its name with another relation the view reads") {
+    sql("CREATE DATABASE skp_ja")
+    sql("CREATE DATABASE skp_jb")
+    try {
+      sql("USE skp_ja")
+      sql("CREATE TABLE skp_ja.facts (kind INT, n INT, v INT) USING DELTA")
+      sql("INSERT INTO skp_ja.facts VALUES (1, 1, 10), (1, 2, 20), (2, 1, 5)")
+      sql("CREATE TABLE skp_jb.seed (kind INT, n INT, v INT) USING DELTA")
+      sql("INSERT INTO skp_jb.seed VALUES (1, 1, 1), (1, 2, 2), (2, 2, 2)")
+      create("skp_jb.facts", "SELECT kind, MAX(n) AS n, SUM(v) AS v FROM skp_jb.seed GROUP BY kind", policy = "FULL")
+      // Each definition reads `skp_jb.facts` by name, so under `USE skp_jb` its bare `facts` resolves to a recorded view.
+      Seq(
+        "joined" -> "SELECT x.kind, x.n, x.v FROM facts x LEFT JOIN skp_jb.facts y ON x.kind = y.kind",
+        "anchored" -> ("SELECT x.kind, x.n, x.v FROM facts x LEFT JOIN skp_jb.facts y ON x.kind = y.kind " +
+          "JOIN (SELECT DISTINCT kind FROM skp_ja.facts) z ON x.kind = z.kind")
+      ).foreach { case (label, definition) =>
+        sql("USE skp_ja")
+        create(s"skp_ja.${label}_m0", definition, policy = "FULL")
+        val top = (1 to 5).foldLeft(s"skp_ja.${label}_m0") { (source, level) =>
+          create(s"skp_ja.${label}_m$level", s"SELECT kind, n, v FROM $source", policy = "FULL")
+          s"skp_ja.${label}_m$level"
+        }
+        val query =
+          s"SELECT kind, n, v, ROW_NUMBER() OVER (ORDER BY kind) AS rk, SUM(v) OVER (PARTITION BY n) AS by_n FROM $top"
+        Seq("skp_ja", "skp_jb").foreach { db =>
+          withClue(s"$label under USE $db: ") {
+            sql(s"USE $db")
+            numberedWithin(s"skp_ja.${label}_tied_$db", top) shouldBe false
+            intercept[AnalysisException](create(s"skp_ja.${label}_tied_$db", query)).getMessage should include(
+              "NONDETERMINISTIC_WINDOW_ORDER"
+            )
+          }
+        }
+      }
+    } finally sql("USE default")
   }
 }

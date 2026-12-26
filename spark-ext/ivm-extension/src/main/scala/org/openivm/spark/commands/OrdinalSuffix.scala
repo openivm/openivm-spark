@@ -24,12 +24,19 @@ import org.apache.spark.sql.expressions.{Window => Ordered}
 import org.apache.spark.sql.functions.{col, lit, row_number}
 import org.apache.spark.sql.types.{
   BinaryType,
+  BooleanType,
+  ByteType,
   DataType,
   DateType,
+  DecimalType,
+  DoubleType,
+  FloatType,
   IntegerType,
   LongType,
   NullType,
+  ShortType,
   StringType,
+  TimestampNTZType,
   TimestampType
 }
 import org.openivm.spark.common.DeltaCommitClassifier
@@ -191,14 +198,27 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
       composite: Boolean = false,
       scopedInputs: Boolean = false,
       prefix: Option[Prefix] = None
-  ): Option[OrdinalSuffix] = scala.util.Try {
+  ): Option[OrdinalSuffix] = inspect(definition, clock, composite, scopedInputs, prefix).flatMap(_.toOption)
+
+  /** The sort keys of the ordering the view doesn't output, when they alone keep [[analyze]] from taking the ordinal
+    * out. The view can keep them as hidden columns of its backing table ([[HiddenOrdinalKeys]], #374).
+    */
+  def hiddenKeys(root: LogicalPlan, composite: Boolean, scopedInputs: Boolean, prefix: Option[Prefix]): Seq[Attribute] =
+    inspect(root, None, composite, scopedInputs, prefix).flatMap(_.left.toOption).getOrElse(Nil)
+
+  private def inspect(
+      definition: LogicalPlan,
+      clock: Option[RetainedClock],
+      composite: Boolean,
+      scopedInputs: Boolean,
+      prefix: Option[Prefix]
+  ): Option[Either[Seq[Attribute], OrdinalSuffix]] = scala.util.Try {
     // A REPARTITION, COALESCE or REBALANCE hint only redistributes the rows below it: number the plan without it, as
     // the refresh reads it.
     val root = definition.transformUp {
       case r: RepartitionOperation => r.child
       case r: RebalancePartitions  => r.child
-    }
-    // A UNION ALL may append a fixed dimension member. Its rank must be
+    } // A UNION ALL may append a fixed dimension member. Its rank must be
     // disjoint from ROW_NUMBER, even if its order key also occurs in the data.
     @scala.annotation.tailrec
     def fixed(e: Expression): Boolean = e match {
@@ -359,7 +379,7 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
         case _       => false
       }))
     }
-    require(visibleKey.forall(_.nonEmpty) && root.output.count(visibleRank.contains) == 1)
+    require(root.output.count(visibleRank.contains) == 1)
     require(root.output.map(_.name.toLowerCase(java.util.Locale.ROOT)).distinct.size == root.output.size)
     // Retain the output schema and Catalyst attribute identities for key tracing.
     // The placeholder is replaced by the suffix rank before anything is written.
@@ -383,17 +403,22 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
         case _ => false
       }
     }))
-    OrdinalSuffix(
-      visibleKey.map(attrs => root.output.find(attrs.contains).get.name),
-      visibleRank.head.name,
-      unnumbered,
-      clock,
-      extra.isDefined || defaultMember.isDefined,
-      if (defaultMember.isDefined) 1L else 0L,
-      ordering.map(_.direction == Descending),
-      ordering.map(_.nullOrdering == NullsLast),
-      unique
-    )
+    val hidden = keys.zip(visibleKey).collect { case (key, shown) if shown.isEmpty => key }
+    if (hidden.nonEmpty) scala.util.Left(hidden)
+    else
+      scala.util.Right(
+        OrdinalSuffix(
+          visibleKey.map(attrs => root.output.find(attrs.contains).get.name),
+          visibleRank.head.name,
+          unnumbered,
+          clock,
+          extra.isDefined || defaultMember.isDefined,
+          if (defaultMember.isDefined) 1L else 0L,
+          ordering.map(_.direction == Descending),
+          ordering.map(_.nullOrdering == NullsLast),
+          unique
+        )
+      )
   }.toOption
 
   /** The output columns of a widened ordering's unique prefix, as a JSON array, that CREATE proved and recorded for
@@ -420,12 +445,22 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
     dataType == StringType || dataType == IntegerType || dataType == LongType || dataType == DateType ||
       (composite && dataType == TimestampType)
 
+  // The suffix compares only the leading key against the earliest changed one. Later keys order rows in Spark's own
+  // sort, as the view's ROW_NUMBER does, so any atomic type works there.
+  private def orderable(dataType: DataType): Boolean = dataType match {
+    case BooleanType | ByteType | ShortType | IntegerType | LongType | FloatType | DoubleType => true
+    case DateType | TimestampType | TimestampNTZType | BinaryType                             => true
+    case _: DecimalType | _: StringType                                                       => true
+    case _                                                                                    => false
+  }
+
   // Plain sort keys are columns of a type the suffix compares exactly. Only a widened ordering may sort
   // descending or put NULLs last.
   private def plain(ordering: Seq[SortOrder], composite: Boolean, widened: Boolean): Boolean =
-    ordering.nonEmpty && ordering.forall {
-      case SortOrder(a: Attribute, direction, nulls, _) =>
-        (widened || (direction == Ascending && nulls == NullsFirst)) && supported(a.dataType, composite)
+    ordering.nonEmpty && ordering.zipWithIndex.forall {
+      case (SortOrder(a: Attribute, direction, nulls, _), i) =>
+        (widened || (direction == Ascending && nulls == NullsFirst)) &&
+        (if (i == 0) supported(a.dataType, composite) else orderable(a.dataType))
       case _ => false
     }
 
