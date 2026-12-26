@@ -10,7 +10,8 @@ import java.security.MessageDigest
 
 /** A view depends only on the source columns it reads (#297). dbt rebuilds an upstream `table` model with
   * `CREATE OR REPLACE TABLE ... AS SELECT`, which can add a column no view reads, and column mapping lets a
-  * source rename or drop one. The views over it must keep refreshing; a change to a column they read must not.
+  * source rename or drop one. The views over it must keep refreshing. A change to a column they read rebuilds an
+  * AUTO view from that column as it is now, and an INCREMENTAL STRICT view refuses it.
   *
   * With `mixedCase` the source declares `Id`, `K`, `V` and `Note`, while the view bodies and writes spell them in
   * lower case, as dbt renders them. The columns a view reads must still match the source's.
@@ -152,12 +153,23 @@ abstract class SourceColumnDriftScenarios(mixedCase: Boolean = false)
     incremental(views)
   }
 
-  it("refuses a type change of a column the views read") {
+  it("rebuilds AUTO views and refuses STRICT ones once a column they read changes type") {
     val (source, views) = model(s"${tag}_widened")
     write(source, 10)
     incremental(views)
     rebuild(source, columns, "(1, 1, CAST(10 AS BIGINT), 'a'), (3, 2, CAST(25 AS BIGINT), 'c')")
-    refused(views)
+    refused(views.filter(_.strict))
+    // AUTO adopts the column's new type in one rebuild, as REFRESH ... FULL would.
+    views.filterNot(_.strict).foreach { view =>
+      val receipt = sql(s"REFRESH MATERIALIZED VIEW ${view.name} EXPECT QUERY HASH '$queryHash' IF EXISTS").head()
+      withClue(s"${view.name}: ") {
+        receipt.getAs[String]("outcome") shouldBe "full_refresh_executed"
+        receipt.getAs[String]("reason") shouldBe "source_schema_changed"
+      }
+      assertMvCorrect(view.name, view.body)
+    }
+    write(source, 11)
+    incremental(views.filterNot(_.strict))
   }
 
   it("refuses a rename or a drop of a column the views read") {
