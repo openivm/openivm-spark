@@ -1739,7 +1739,13 @@ final class OpenIvmRocksDB(
       try {
         val buffer = scala.collection.mutable.ArrayBuffer.empty[(Array[Byte], Array[Byte])]
         while (it.hasNext) buffer += it.next()
-        buffer.iterator
+        val rows = buffer.iterator
+        // Callers close a scan as they closed the live iterator; its rows are already in memory.
+        new Iterator[(Array[Byte], Array[Byte])] with AutoCloseable {
+          def hasNext: Boolean                   = rows.hasNext
+          def next(): (Array[Byte], Array[Byte]) = rows.next()
+          def close(): Unit                      = ()
+        }
       } finally it.close()
     }
 
