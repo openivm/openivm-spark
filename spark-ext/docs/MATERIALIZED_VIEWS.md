@@ -2429,7 +2429,11 @@ every input is bounded:
   `CREATE`), `input_replaced` (a whole-table replacement), `history_unavailable`
   (the changes since the state's version are gone), `extremum_deleted` (a
   delete removed a group's minimum or maximum and no inserted row restores it)
-  or `input_columns_changed`. Two more kinds of read are kept the same way, with
+  or `input_columns_changed`. A republish that gives an input a new table ID,
+  as SQL `CREATE OR REPLACE TABLE` does, is read by recomputing the window at
+  the refresh's clock from the inputs' new snapshots, without the state, under
+  every policy; the next refresh rebuilds the state once (`no_state`) and reads
+  changes again. Two more kinds of read are kept the same way, with
   `shape` `sliced` or `ranked` in `maintained`:
   - A `GROUP BY` over the input's whole history that groups by a date,
     timestamp or integer column, the slice, which its filters may compare with

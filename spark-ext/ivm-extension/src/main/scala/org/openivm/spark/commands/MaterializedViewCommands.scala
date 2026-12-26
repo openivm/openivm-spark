@@ -9631,7 +9631,7 @@ case class RefreshMaterializedViewCommand(
       // change rows relative to the view's rows, and its restarted versions can sit at or below the
       // consumed version. Report its current snapshot as a batch without a baseline so the refresh
       // recomputes the view from captured snapshots instead of applying the new table's changes.
-      val replacedSources: Map[String, Long] =
+      val identityChanged: Map[String, Long] =
         if (
           propagation.mode == ChangeFeedMode.Cdf && !forcedFull && !initializingPolicy &&
           preparedSourceAdvance.isEmpty && meta.refreshType != RefreshTypeCode.FullRefresh &&
@@ -9656,6 +9656,51 @@ case class RefreshMaterializedViewCommand(
             .fold(batch)(start => cdf.copy(startVersionExclusive = start))
         case other => other
       }
+      // A source that a whole-table replacement gave a new table ID while it continued the source's Delta log, as
+      // CREATE OR REPLACE TABLE AS SELECT does, still holds the rows the view last read. Its range is read as the
+      // difference between those rows and the rows it reads now, as a source replaced in place is, and the view adopts
+      // the new ID (#503). Every other source with another identity, or one whose rows cannot be compared, is rebuilt
+      // from as before. By source: the ID the view last read and the version it last read.
+      val connectedReplacements: Map[String, (String, Long)] =
+        if (identityChanged.isEmpty || !ordinaryCdfCut || !FeatureGate.replacementDiffEnabled(spark)) Map.empty
+        else {
+          lazy val maintained = DeltaSourcePolicy.managedTargets(spark)
+          val batches         = collectedChangeBatches.map(afterLogCleanup).collect { case b: CdfChangeBatch => b }
+          identityChanged.keys.toSeq.flatMap { source =>
+            batches.filter(_.baseTable == source) match {
+              case Seq(batch) if batch.hasBaseline =>
+                val start = batch.startVersionExclusive
+                feedEnds.get(source).filter(_.version == batch.endVersionInclusive).flatMap { end =>
+                  CdfCreateSnapshots
+                    .replacedFrom(meta.properties, source, start, end)
+                    .filter(id =>
+                      !DeltaSourcePolicy.isManaged(end.metadata, end.metadata.id, maintained) &&
+                        AgedCdf.comparable(spark, start, id, end, readColumns(source))
+                    )
+                    .map(id => source -> (id -> start))
+                }
+              case _ => None
+            }
+          }.toMap
+        }
+      connectedReplacements.foreach { case (source, (id, start)) =>
+        val end = feedEnds(source)
+        ReplacedTableIds.prove(end.deltaLog.dataPath.toString, end.metadata.id, start, id)
+        logInfo(
+          s"[openivm-mv] refresh view='${sqlIdent(name)}' source='$source' outcome='source_replaced_with_new_id' " +
+            s"from_table_id='$id' to_table_id='${end.metadata.id}' range=($start,${end.version}]"
+        )
+      }
+      // The new IDs, which this refresh publishes with the cursors it moves past them.
+      val adoptedIdentity: Map[String, String] =
+        CdfCreateSnapshots.adopt(
+          meta.properties,
+          connectedReplacements.map { case (source, _) =>
+            source -> feedEnds(source).metadata.id
+          }
+        )
+      if (adoptedIdentity.nonEmpty) meta = meta.copy(properties = meta.properties ++ adoptedIdentity)
+      val replacedSources: Map[String, Long] = identityChanged -- connectedReplacements.keySet
       val identityCheckedBatches =
         if (replacedSources.isEmpty) collectedChangeBatches.map(afterLogCleanup)
         else {
@@ -10371,7 +10416,8 @@ case class RefreshMaterializedViewCommand(
                 resolved = if (collectInputs) inputCut.map { case (s, end) => s -> end.deltaLog }
                 else resolvedCdf.map { case (s, r) => s -> r.log } ++ appendLogs,
                 columns = readColumns,
-                prior = readsPrior
+                prior = readsPrior,
+                diffed = connectedReplacements.contains
               )
             }
           }
@@ -10387,9 +10433,50 @@ case class RefreshMaterializedViewCommand(
       val provesTextCut =
         exactText && cdfChangeBatches.nonEmpty && cdfChangeBatches.forall(_.hasBaseline) && layoutBatches.isEmpty &&
           wrapperResets.isEmpty
+      // Why a source with another identity is rebuilt from instead of read as the difference of its rows (#503).
+      def identityChange(source: String): String = {
+        val start = collectedChangeBatches
+          .map(afterLogCleanup)
+          .collectFirst {
+            case b: CdfChangeBatch if b.baseTable == source && b.hasBaseline => b.startVersionExclusive
+          }
+          .orElse(acknowledgedCursors.get(source))
+        Try(
+          feedEnds
+            .get(source)
+            .orElse(DeltaTableVersion.deltaLogOption(spark, source).map(StatementSnapshots.latest))
+        ).toOption.flatten.fold("its Delta table can no longer be read") { end =>
+          CdfCreateSnapshots.identityChange(
+            meta.properties,
+            source,
+            start,
+            end,
+            if (!FeatureGate.replacementDiffEnabled(spark)) s"${FeatureGate.ReplacementDiffEnabledKey} is false"
+            else if (!ordinaryCdfCut) "this refresh reads its sources at a clock or at pinned versions"
+            else if (
+              DeltaSourcePolicy.isManaged(end.metadata, end.metadata.id, DeltaSourcePolicy.managedTargets(spark))
+            )
+              "it is a view or streaming table that OpenIVM maintains"
+            else
+              "the rows the view reads from it cannot be compared as a set: a column holds a map or a variant or " +
+                "changed its type, or reads ignore missing or corrupt files"
+          )
+        }
+      }
       val lostHistory: Map[String, String] =
-        checkedCdf.reasons ++ layoutReasons ++
-          replacedSources.map { case (source, _) => source -> "source_identity_changed" }
+        checkedCdf.reasons.map {
+          // A source that a replacement gave a new ID is read only as the difference of its rows: without the rows it
+          // last read, it is no longer the table the view read (#503).
+          case (source, why) if connectedReplacements.contains(source) =>
+            val (id, start) = connectedReplacements(source)
+            source -> (s"source_identity_changed (a whole-table replacement after version $start, which the view " +
+              s"last read under table ID $id, gave it table ID ${feedEnds(source).metadata.id}, and the rows the " +
+              s"view last read can no longer be read: $why)")
+          case other => other
+        } ++ layoutReasons ++
+          replacedSources.map { case (source, _) =>
+            source -> s"source_identity_changed (${identityChange(source)})"
+          }
       // A view that rebuilds from current snapshots needs no proof of its rows at a cut whose history is gone (#413).
       if (provesTextCut && lostHistory.isEmpty) proveTextCut(cdfChangeBatches)
       val cdfRebaselineReasons: Map[String, String] = storedRowsChanged ++ unreadableCut ++ lostHistory
@@ -10412,19 +10499,28 @@ case class RefreshMaterializedViewCommand(
       // difference has any row.
       val diffedReplacements = scala.collection.mutable.Map.empty[String, Boolean]
       def replacementDiff(batch: CdfChangeBatch, end: Snapshot): Option[AgedCdf.Feed] = {
-        val source = batch.baseTable
-        val start  = batch.startVersionExclusive
+        val source    = batch.baseTable
+        val start     = batch.startVersionExclusive
+        val connected = connectedReplacements.get(source).filter(_._2 == start).map(_._1)
         val replaced =
           ordinaryCdfCut && batch.hasBaseline && FeatureGate.replacementDiffEnabled(spark) &&
             ordinaryCdf.count(_.baseTable == source) == 1 && !upstreamBySource.contains(source) &&
-            Try(DeltaCommitClassifier.classify(end, start)).toOption.contains(BatchVerdict.Replace) &&
-            DeltaSourceChanges.replacedInPlace(end.deltaLog, end.metadata.id, start, end.version) &&
+            (connected.nonEmpty || Try(DeltaCommitClassifier.classify(end, start)).toOption
+              .contains(BatchVerdict.Replace) &&
+              DeltaSourceChanges.replacedInPlace(end.deltaLog, end.metadata.id, start, end.version)) &&
             !DeltaSourcePolicy.isManaged(end.metadata, end.metadata.id, DeltaSourcePolicy.managedTargets(spark))
         if (!replaced) None
         else
           profile
             .timeObservedStep("replacement_diff", s"source=$source") {
-              staging.replaced(spark, batch, end, projectionRows.getOrElse(source, boundRows(source)), readColumns)
+              staging.replaced(
+                spark,
+                batch,
+                end,
+                projectionRows.getOrElse(source, boundRows(source)),
+                readColumns,
+                connected.getOrElse(end.metadata.id)
+              )
             }
             .map { case (feed, changed) =>
               diffedReplacements.update(source, changed)
@@ -10434,6 +10530,18 @@ case class RefreshMaterializedViewCommand(
               )
               feed
             }
+      }
+      // A source a replacement gave a new table ID is read only as that difference: its change feed is the new table's.
+      def refuseUndiffedReplacement(batch: CdfChangeBatch, end: Snapshot): Nothing = {
+        decisionReason = Some("cdf_rebaseline")
+        if (meta.refreshPolicy == RefreshPolicy.IncrementalStrict)
+          emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
+        throw new IllegalStateException(
+          s"cdf_rebaseline: ${batch.baseTable} was replaced with table ID ${end.metadata.id} in " +
+            s"(${batch.startVersionExclusive},${end.version}], and the rows ${sqlIdent(name)} last read at version " +
+            s"${batch.startVersionExclusive} could not be read as the difference from its rows now. No rows or " +
+            "cursors advanced; retry the refresh, which rebuilds the view under AUTO when those rows are gone."
+        )
       }
       val agedFeeds: AgedCdf.Feeds =
         if (
@@ -10445,7 +10553,9 @@ case class RefreshMaterializedViewCommand(
             val source = batch.baseTable
             val end    = feedEnds(source)
             try {
-              replacementDiff(batch, end)
+              val diffed = replacementDiff(batch, end)
+              if (diffed.isEmpty && connectedReplacements.contains(source)) refuseUndiffedReplacement(batch, end)
+              diffed
                 .orElse(
                   staging.collect(
                     spark,
@@ -10688,8 +10798,10 @@ case class RefreshMaterializedViewCommand(
         } else DeltaTableVersion.requireLatest(spark, meta.location)
       }
 
+      // A view that adopted a source's new table ID publishes it with the cut, before the cursors move past the
+      // replacement (#503).
       def publishSkippedCut(properties: Map[String, String]): Unit =
-        if (recordCommittedCut && consumedCut.nonEmpty)
+        if ((recordCommittedCut || adoptedIdentity.nonEmpty) && consumedCut.nonEmpty)
           MvCatalog.updateProperties(spark, meta.name, properties ++ consumedCut)
 
       if (noWriteOutcome.nonEmpty) {
@@ -10866,6 +10978,11 @@ case class RefreshMaterializedViewCommand(
               identityResetSources(b.baseTable.toLowerCase(java.util.Locale.ROOT))
             )
           )
+        // The new table IDs this refresh read sources at, with their cursors, published in the same commit (#503).
+        val adoptedCursors = consumedBatches.collect {
+          case b: CdfChangeBatch if connectedReplacements.contains(b.baseTable) =>
+            b.baseTable -> ChangeWatermark.DeltaVersion(b.endVersionInclusive)
+        }.toMap
         postRefreshCleanup(
           spark,
           name,
@@ -10877,7 +10994,10 @@ case class RefreshMaterializedViewCommand(
           qlogOrder,
           Some(dataVersion),
           replacementMeta,
-          suppressNonCascadeTrigger = preparedSourceAdvance.nonEmpty
+          suppressNonCascadeTrigger = preparedSourceAdvance.nonEmpty,
+          cursorProperties =
+            if (adoptedCursors.isEmpty) Map.empty
+            else adoptedIdentity ++ MvMetadata.changeWatermarkProperties(adoptedCursors)
         )
         rememberText(dataVersion)
         clockedTextWindow.foreach(_.remember(dataVersion))
@@ -11560,10 +11680,17 @@ case class RefreshMaterializedViewCommand(
               s" (${DeltaInputRefresh.unprovenCommit(head.deltaLog, meta.lastVersion, head)} is not proven to keep " +
                 s"the rows of version ${meta.lastVersion})"
             }
-          throw new IllegalStateException(
+          val refusal =
             s"INCREMENTAL STRICT refuses a full refresh of ${sqlIdent(name)}: $reason$lagDetail$missingDetail" +
               (if (sources.isEmpty) "" else sources.mkString(" (", "; ", ")")) + remedy
-          )
+          // A source that is no longer the table the view read is named, with the version the view last read and why
+          // its change cannot be read, in a typed refusal (#503).
+          if (cdfRebaselineReasons.values.exists(_.startsWith("source_identity_changed")))
+            throw new AnalysisException(
+              "_LEGACY_ERROR_TEMP_2273",
+              Map("message" -> s"${CdfCreateSnapshots.SourceReplacedErrorClass}: $refusal")
+            )
+          throw new IllegalStateException(refusal)
         }
         if (reason == "replacement_or_unavailable_classifier")
           logInfo(
@@ -20327,7 +20454,8 @@ case class RefreshMaterializedViewCommand(
       committedDataVersion: Option[Long] = None,
       replacementMeta: Option[MvMetadata] = None,
       suppressNonCascadeTrigger: Boolean = false,
-      producerRefreshId: Option[String] = None
+      producerRefreshId: Option[String] = None,
+      cursorProperties: Map[String, String] = Map.empty
   ): Unit = {
     import MvCommandHelper._
     val sourceLocal = meta.properties.contains(DeltaSourcePolicy.Property)
@@ -20356,7 +20484,8 @@ case class RefreshMaterializedViewCommand(
             spark,
             updated.copy(
               lastVersion = newVersion,
-              properties = updated.properties ++ witnessToken.map(StagingCatalog.CompletedRefreshTokenKey -> _)
+              properties =
+                updated.properties ++ cursorProperties ++ witnessToken.map(StagingCatalog.CompletedRefreshTokenKey -> _)
             )
           )
           consumedWithAdvance = sourceLocal && !FeatureGate.deltaCatalogEnabled(spark)
@@ -20369,7 +20498,8 @@ case class RefreshMaterializedViewCommand(
             .groupBy(_._1)
             .map { case (baseTable, versions) => baseTable -> versions.map(_._2).max }
           // Record consumption in the same commit when the witness check that
-          // separates the two writes has nothing to verify.
+          // separates the two writes has nothing to verify. Properties that belong to the moved cursors, such as a
+          // source's new table ID, go with them.
           consumedWithAdvance = witnessToken.isEmpty && propagation.isInstanceOf[CdfChangePropagation] &&
             MvCatalog.advanceStoredWithCdfWatermarksAndConsumed(
               spark,
@@ -20377,10 +20507,11 @@ case class RefreshMaterializedViewCommand(
               viewNameStr,
               newVersion,
               cdfWatermarks,
-              CdfChangePropagation.consumedVersions(changeBatches)
+              CdfChangePropagation.consumedVersions(changeBatches),
+              cursorProperties
             )
           if (!consumedWithAdvance)
-            MvCatalog.advanceStoredWithCdfWatermarks(spark, meta.name, newVersion, cdfWatermarks)
+            MvCatalog.advanceStoredWithCdfWatermarks(spark, meta.name, newVersion, cdfWatermarks, cursorProperties)
         case None if witnessToken.isDefined =>
           MvCatalog.advanceWithInterceptWitness(spark, meta.name, newVersion, witnessToken.get)
         case None => MvCatalog.advance(spark, name, newVersion)

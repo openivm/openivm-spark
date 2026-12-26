@@ -844,6 +844,24 @@ object DeltaSourceChanges {
       commits.exists(_._2.exists { case info: CommitInfo => replacesTable(info); case _ => false })
     } catch { case scala.util.control.NonFatal(_) => false })
 
+  /** Whether the log of `end` still holds version `start` under the table ID `tableId`, and every commit after it
+    * through `end`, whose table has another ID: a whole-table replacement that continued the log, as CREATE OR REPLACE
+    * TABLE does when it gives the table a new ID, connects the two tables (#503). `false` when the log no longer
+    * rebuilds `start`, that version belongs to another table, as after the table was dropped and created again, or a
+    * commit in between is gone.
+    */
+  private[spark] def replacedFrom(tableId: String, start: Long, end: Snapshot): Boolean =
+    start >= 0L && end.version > start && end.version - start <= Int.MaxValue && end.metadata.id != tableId && (try {
+      val log   = end.deltaLog
+      val prior = StatementSnapshots.at(log, start)
+      prior.version == start && prior.metadata.id == tableId &&
+      log
+        .getChanges(start + 1L, failOnDataLoss = true)
+        .take((end.version - start).toInt)
+        .map(_._1)
+        .toVector == (start + 1L to end.version)
+    } catch { case scala.util.control.NonFatal(_) => false })
+
   // A replacement is read as the snapshot it leaves, so only the columns a reader reads must keep their names, types
   // and nullability. Its table ID, partitioning, protocol, properties and every other column may change.
   private def requireFits(
