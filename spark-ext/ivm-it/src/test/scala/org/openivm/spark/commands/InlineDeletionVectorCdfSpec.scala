@@ -5,7 +5,7 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.{AddFile, RemoveFile}
 import org.apache.spark.sql.functions.col
-import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog}
+import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, InlineDeletionVectors, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** Delta's change-feed reader passes the rows by which a commit changed a file's stored deletion vector inline, in at
@@ -14,7 +14,8 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
   */
 class InlineDeletionVectorCdfSpec extends IvmParitySpecBase("inline-dv") with CdfMode {
 
-  override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
+  override protected def extraSparkConf: Map[String, String] =
+    Map(FeatureGate.StateSyncAsyncEnabledKey -> "false") ++ DeltaLogListings.SparkConf
 
   private val hash = "6f1d3b5a7c9e0f2a4b6c8d0e1f3a5b7c"
 
@@ -108,6 +109,23 @@ class InlineDeletionVectorCdfSpec extends IvmParitySpecBase("inline-dv") with Cd
     refresh("idv_down") shouldBe "incremental_executed"
     assertMvCorrect("idv_up", up)
     assertMvCorrect("idv_down", s"SELECT g, COUNT(*) AS n, SUM(v) AS s FROM ($up) GROUP BY g")
+  }
+
+  it("checks a range for such commits without listing the log again") {
+    sql(
+      "CREATE TABLE idv_listed (id BIGINT, g INT, v BIGINT) USING DELTA " +
+        "TBLPROPERTIES ('delta.enableDeletionVectors' = 'true')"
+    )
+    sql("INSERT INTO idv_listed VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3)")
+    val log   = tableLog("idv_listed")
+    val start = version(log)
+    // The first DELETE gives the file a vector, passed by path; the second grows it, which a 0-byte limit flags.
+    sql("DELETE FROM idv_listed WHERE id = 1")
+    sql("DELETE FROM idv_listed WHERE id = 2")
+    val end                 = log.update().version
+    val (flagged, listings) = DeltaLogListings.counted(InlineDeletionVectors.versions(log, start, end, 0L))
+    flagged shouldBe Vector(end)
+    listings.getOrElse("idv_listed", 0) shouldBe 0
   }
 
   it("reads the commits around a replayed one from Delta's change feed in the same refresh") {
