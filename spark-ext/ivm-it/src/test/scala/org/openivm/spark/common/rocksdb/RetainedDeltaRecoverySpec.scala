@@ -226,6 +226,13 @@ class RetainedDeltaRecoverySpec extends IvmParitySpecBase("retained-delta-recove
   }
 
   it("replays the projected accepted bag, not the raw table or MV, after vacuum and state restore") {
+    // A copy of the input outlives the VACUUM of the rows it accepted.
+    spark.conf.set(FeatureGate.RetainedCopyEnabledKey, "true")
+    try replayAfterVacuum()
+    finally spark.conf.unset(FeatureGate.RetainedCopyEnabledKey)
+  }
+
+  private def replayAfterVacuum(): Unit = {
     val src = "rdr_history"
     val mv  = "rdr_rollup"
     spark.sql(s"CREATE TABLE $src (k INT, v BIGINT, ignored STRING) USING DELTA")
