@@ -955,6 +955,18 @@ class OpenIvmExecutionSpanSpec extends AnyFunSpec with Matchers with BeforeAndAf
       payloads.head.get("time_travel_pin_reason").asText() shouldBe "no_user_pin"
     }
 
+    it("records how a restatement was checked on the active span") {
+      val payloads = withLogCapture { appender =>
+        OpenIvmExecutionSpan.start("default.restated_mv", "create")
+        OpenIvmExecutionSpan.recordActiveRestatementCheck("full:baseline")
+        OpenIvmExecutionSpan.finishActive("create_already_exists", "driver-active")
+        spanPayloads(appender.messages)
+      }
+
+      payloads should have size 1
+      payloads.head.get("restatement_check").asText() shouldBe "full:baseline"
+    }
+
     it("reuses the same command span and does not re-emit for late async backup timing") {
       val payloads = withLogCapture { appender =>
         val span = OpenIvmExecutionSpan.start(

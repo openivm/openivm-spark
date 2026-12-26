@@ -47,6 +47,12 @@ The legacy `same_mv_lock_wait_ms` equals the sum of all recorded `wait_ms`,
 including CREATE publication waits; `driver_admission_wait_ms` continues to
 report admission separately.
 
+A `CREATE MATERIALIZED VIEW IF NOT EXISTS` that restates a view with Delta
+input options reports `restatement_check`: `light` when the view's existence
+check held without its locks, or `full:` and why the statement took them
+(`registration`, `baseline` or `refused`). See
+[Materialized views](MATERIALIZED_VIEWS.md#per-view-refresh-policy).
+
 ## Optional best-effort mirror
 
 The [bounded telemetry queue](BOUNDED_TELEMETRY_QUEUE.md) can mirror records to local and OneLake destinations without replacing the synchronous export contract above.

@@ -219,6 +219,12 @@ private[commands] object DeltaInputs extends Logging {
     case _                         => None
   }).filter(log => scala.util.Try(log.tableExists).getOrElse(false))
 
+  /** The data path of each Delta input `query` reads, by input name, as its analysis resolved it. */
+  private[commands] def resolvedPaths(query: LogicalPlan): Map[String, String] =
+    occurrences(query).groupBy(_._1).flatMap { case (name, uses) =>
+      relationLog(uses.head._2).map(log => name -> log.dataPath.toString)
+    }
+
   // A maintenance prefix proves bag equality, not scan order. Protect every
   // input below a sensitive operator, including repeated uses through CTEs.
   private def orderedInputs(query: LogicalPlan): Seq[String] = {

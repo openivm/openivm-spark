@@ -132,10 +132,23 @@ analyze or compile the definition again. It checks only that the registration
 is still the one it restated, and it refuses one whose relations are gone, as
 every `IF NOT EXISTS` does. These keep the full existence check:
 
-- a view with a Delta subscription, or a statement that sets Delta input options;
+- a view with a Delta subscription, or a statement that sets Delta input
+  options, except as below;
 - a statement under `spark.openivm.retention.requireScope`;
 - an interrupted replacement, or a CREATE publication that a failed attempt
   left to retry.
+
+A restatement of a view with a Delta subscription returns the same way when
+the view's existence check holds without the view's locks. That check reads
+the analysis and the latest input snapshots the statement already read, and
+requires the statement's input options to resolve to the scope the view
+recorded, as the check under the locks does. A check that would replay a
+clocked baseline, or that refuses, runs again in full under the view's locks,
+which decide the statement as before. The execution span's
+`restatement_check` field reports `light` for a check that held without the
+locks, or `full:` and why the statement took them: `registration` for a view
+without Delta input options of its own or with an interrupted replacement,
+`baseline` or `refused`.
 
 The initial load still materializes the view. `ALTER ... SET REFRESH POLICY`
 changes the policy on the existing registration; it is not a one-time override

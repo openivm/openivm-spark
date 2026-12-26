@@ -5060,9 +5060,11 @@ case class CreateMaterializedViewCommand(
             throw new java.io.IOException("CREATE publication retry binding does not match the failed publication")
         }
         // A restatement of the view exactly as it is registered, which IF NOT EXISTS leaves as it is, needs none of the
-        // discovery, locks and analyses a CREATE that writes takes (#545).
+        // discovery, locks and analyses a CREATE that writes takes, nor does one of a view with Delta input options
+        // whose existence check holds without them (#545).
         val unchanged =
-          restated.filter(_ => publication.previousFailure.isEmpty).flatMap(restatedView(spark, profile, _))
+          if (publication.previousFailure.nonEmpty) None
+          else restated.flatMap(restatedView(spark, profile, _)).orElse(checkedView(spark, profile, approval))
         pendingCreateOutcome = Some(unchanged.fold(locked(publication))(alreadyExists(spark, _, profile)))
         Seq.empty[org.apache.spark.sql.Row]
       } { publication =>
@@ -5120,6 +5122,95 @@ case class CreateMaterializedViewCommand(
           }
           .map(MaterializedViewLifecycle.requireAttached(spark, name, _))
       }
+
+  /** The view an IF NOT EXISTS with Delta input options finds, when its existence check holds without the view's locks:
+    * the registered view, with Delta input options of its own and no interrupted replacement. The check reads only
+    * what this statement already read, as the full check does: its analysis, the latest snapshot of each input and the
+    * registration. A check that would replay a clocked baseline, or that refuses, leaves the statement to the full
+    * check, which takes the locks and raises what it raises there. `restatement_check` reports which.
+    */
+  private def checkedView(spark: SparkSession, profile: RefreshProfile, approval: Option[String]): Option[MvMetadata] =
+    if (
+      !ifNotExists || orReplace || replacing.nonEmpty || sourceOptions.isEmpty || approval.nonEmpty ||
+      DeltaInputPlan.required(spark) || properties.keys.exists(_.equalsIgnoreCase(DeltaSourcePolicy.Property))
+    ) None
+    else
+      MvCatalog.lookupForRelation(spark, name).flatMap { live =>
+        val check = profile.timeObservedStepWith("create_guard_subscription", "") {
+          if (
+            !live.properties.contains(DeltaSourcePolicy.Property) ||
+            live.properties.contains(MaterializedViewReplacement.JournalKey)
+          ) "full:registration"
+          else
+            try if (restatesSubscription(spark, live, approval, locked = false)) "light" else "full:baseline"
+            catch { case NonFatal(_) => "full:refused" }
+        }(check => s"restatement_check=$check")
+        OpenIvmExecutionSpan.recordActiveRestatementCheck(check)
+        if (check != "light") None
+        else {
+          ensureSystemTables(spark, interception = false)
+          Some(MaterializedViewLifecycle.requireAttached(spark, name, live))
+        }
+      }
+
+  /** Checks that this statement restates the Delta input subscription of `meta`'s view: its options resolve to the
+    * scope the view recorded, and a view that replays a clocked baseline still holds the rows of its committed cut.
+    * Without the view's locks it reads no history and returns false where it would replay that baseline.
+    */
+  private def restatesSubscription(
+      spark: SparkSession,
+      meta: MvMetadata,
+      approval: Option[String],
+      locked: Boolean
+  ): Boolean = {
+    import MvCommandHelper._
+
+    val live                     = StatementSnapshots.frame(spark, originalQueryText).queryExecution.analyzed
+    val (sources, schemas, _, _) = collectSourceSchemas(live)
+    val rules =
+      DeltaInputs.resolve(spark, live, sourceOptions, sources, Some(name), DeltaInputs.recordedPolicies(meta))
+    // Each input is captured where the analysis found it, as the rules above read it, not resolved by name again.
+    val cut   = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, live, paths = DeltaInputs.resolvedPaths(live))
+    val scope = DeltaInputPlan.batch(spark, meta.name, originalQueryText, live, cut, rules, Some(meta.properties))
+    DeltaInputPlan.validate(spark, approval, Some(scope))
+    if (meta.querySql == originalQueryText && scope.digest != DeltaInputs.definition(meta.properties))
+      DeltaInputs.requireInputsRead(spark, meta, live, cut)
+    if (
+      meta.querySql != originalQueryText || scope.digest != DeltaInputs.definition(meta.properties) ||
+      !meta.properties.get(MvMetadata.DefinitionIdentityKey).contains(scope.digest)
+    ) throw DeltaInputs.subscriptionChanged(spark, meta)
+    val program = DeltaInputs.program(spark, meta.querySql, live, sources, Some(meta))
+    if (program.proofQuery.nonEmpty && !locked) false
+    else {
+      program.proofQuery.foreach { original =>
+        val previous = program.previous(meta.properties)
+        val target   = DeltaLog.forTable(spark, new Path(meta.location)).update()
+        require(
+          meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(target.metadata.id),
+          "Existing Delta input target changed"
+        )
+        val committed = DeltaInputs.recorded(
+          spark,
+          metaName(name),
+          live,
+          DeltaInputs.recordedReads(meta, live),
+          cut,
+          meta.properties(DeltaSourcePolicy.Property),
+          scope.digest,
+          LatestDistinctSnapshot.textSource(program.plan),
+          proveRetained = true
+        )
+        require(
+          committed.versions == meta.changeWatermarks.collect { case (s, ChangeWatermark.DeltaVersion(v)) =>
+            s -> v
+          },
+          "Delta input cursor differs from the committed cut"
+        )
+        ClockedCdf.verifyBaseline(spark, original, previous, committed, target, meta.lastVersion)
+      }
+      true
+    }
+  }
 
   private def ensureSystemTables(spark: SparkSession, interception: Boolean): Unit = {
     MvCatalog.ensureTables(spark)
@@ -5185,46 +5276,7 @@ case class CreateMaterializedViewCommand(
             sourceOptions.nonEmpty && meta.properties.contains(DeltaSourcePolicy.Property),
             "Existing Delta input policy differs from CREATE IF NOT EXISTS"
           )
-          val live                     = StatementSnapshots.frame(spark, originalQueryText).queryExecution.analyzed
-          val (sources, schemas, _, _) = collectSourceSchemas(live)
-          val rules =
-            DeltaInputs.resolve(spark, live, sourceOptions, sources, Some(name), DeltaInputs.recordedPolicies(meta))
-          val cut   = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, live)
-          val scope = DeltaInputPlan.batch(spark, meta.name, originalQueryText, live, cut, rules, Some(meta.properties))
-          DeltaInputPlan.validate(spark, approval, Some(scope))
-          if (meta.querySql == originalQueryText && scope.digest != DeltaInputs.definition(meta.properties))
-            DeltaInputs.requireInputsRead(spark, meta, live, cut)
-          if (
-            meta.querySql != originalQueryText || scope.digest != DeltaInputs.definition(meta.properties) ||
-            !meta.properties.get(MvMetadata.DefinitionIdentityKey).contains(scope.digest)
-          ) throw DeltaInputs.subscriptionChanged(spark, meta)
-          val program = DeltaInputs.program(spark, meta.querySql, live, sources, Some(meta))
-          program.proofQuery.foreach { original =>
-            val previous = program.previous(meta.properties)
-            val target   = DeltaLog.forTable(spark, new Path(meta.location)).update()
-            require(
-              meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(target.metadata.id),
-              "Existing Delta input target changed"
-            )
-            val committed = DeltaInputs.recorded(
-              spark,
-              metaName(name),
-              live,
-              DeltaInputs.recordedReads(meta, live),
-              cut,
-              meta.properties(DeltaSourcePolicy.Property),
-              scope.digest,
-              LatestDistinctSnapshot.textSource(program.plan),
-              proveRetained = true
-            )
-            require(
-              committed.versions == meta.changeWatermarks.collect { case (s, ChangeWatermark.DeltaVersion(v)) =>
-                s -> v
-              },
-              "Delta input cursor differs from the committed cut"
-            )
-            ClockedCdf.verifyBaseline(spark, original, previous, committed, target, meta.lastVersion)
-          }
+          restatesSubscription(spark, meta, approval, locked = true)
         } else if (DeltaInputPlan.required(spark))
           DeltaInputPlan.validate(
             spark,

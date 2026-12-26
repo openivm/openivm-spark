@@ -62,6 +62,7 @@ final class OpenIvmExecutionSpan private[telemetry] (
   private var refreshClassification            = OpenIvmExecutionSpan.RefreshClassification.empty
   private var timeTravelPinStatus              = Option.empty[String]
   private var timeTravelPinReason              = Option.empty[String]
+  private var restatementCheck                 = Option.empty[String]
   private var sameMvLockWaitMs                 = Option.empty[Long]
   private var lockAcquisitions                 = Vector.empty[LockAcquisitionTelemetry]
   private var driverAdmissionMs                = Option.empty[Long]
@@ -380,6 +381,14 @@ final class OpenIvmExecutionSpan private[telemetry] (
       }
     }
 
+  /** Record how a restating `CREATE ... IF NOT EXISTS` of a view with Delta input options checked the view: `light`
+    * without its locks, or `full:` and why it took them.
+    */
+  def recordRestatementCheck(check: String): Unit =
+    recordBeforeEmit {
+      restatementCheck = Option(check).filter(_.nonEmpty)
+    }
+
   def recordProfileStep(stepName: String, detail: String, durationMs: Long): Unit =
     if (enabled) {
       if (detail eq null) ()
@@ -518,6 +527,7 @@ final class OpenIvmExecutionSpan private[telemetry] (
     refreshClassification.refreshReason.foreach(fields.put("refresh_reason", _))
     timeTravelPinStatus.foreach(fields.put("time_travel_pin_status", _))
     timeTravelPinReason.foreach(fields.put("time_travel_pin_reason", _))
+    restatementCheck.foreach(fields.put("restatement_check", _))
 
     if (exporting) {
       val versions = new java.util.ArrayList[java.util.Map[String, AnyRef]]()
@@ -1241,6 +1251,9 @@ object OpenIvmExecutionSpan extends Logging {
 
   def recordActiveTimeTravelPinStatus(status: String, reason: String = null): Unit =
     Option(current.get()).foreach(_.recordTimeTravelPinStatus(status, reason))
+
+  def recordActiveRestatementCheck(check: String): Unit =
+    Option(current.get()).foreach(_.recordRestatementCheck(check))
 
   def recordActiveSourceVersions(values: => Seq[OpenIvmTelemetryContract.SourceVersion]): Unit =
     Option(current.get()).foreach(_.recordSourceVersions(values))

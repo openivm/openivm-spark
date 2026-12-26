@@ -160,6 +160,10 @@
       "type": "string",
       "minLength": 1
     },
+    "restatement_check": {
+      "type": "string",
+      "pattern": "^(light|full:[a-z_]+)$"
+    },
     "source_versions": {
       "type": "array",
       "items": {

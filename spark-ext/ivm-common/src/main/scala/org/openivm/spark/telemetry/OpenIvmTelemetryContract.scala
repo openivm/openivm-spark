@@ -97,7 +97,8 @@ object OpenIvmTelemetryContract {
     "effective_refresh_type",
     "refresh_reason",
     "time_travel_pin_status",
-    "time_travel_pin_reason"
+    "time_travel_pin_reason",
+    "restatement_check"
   )
 
   private[telemetry] val IntegralFields: Set[String] = Set(
