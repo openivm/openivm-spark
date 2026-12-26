@@ -971,6 +971,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     * The keys travel in separate, source-typed columns so the NULL-safe match is unchanged. A row to insert
     * carries its own key there, or NULL where it does not fit the key's type, though only a delete marker can match,
     * so the MERGE shuffles the inserts by key rather than sending every one to the task of a NULL key.
+    * `targetFilter`, over the target's columns as `v`, holds for every row a marker matches and lets Delta skip files.
     */
   def keyedReplaceMerge(
       targetRef: String,
@@ -978,7 +979,8 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       keySchema: StructType,
       replacementSql: String,
       changedView: String,
-      keys: Seq[String]
+      keys: Seq[String],
+      targetFilter: Option[String] = None
   ): String = {
     val names =
       targetSchema.fieldNames.toSeq ++ keys.indices.map(i => s"openivm_replace_key_$i") :+ "openivm_replace_delete"
@@ -987,6 +989,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     val keyCols   = keys.indices.map(i => quote(s"openivm_replace_key_$i"))
     val keyTypes  = keys.map(k => keySchema(k).dataType.sql)
     val deleteCol = quote("openivm_replace_delete")
+    val narrowed  = targetFilter.fold("")(f => s" AND ($f)")
     s"""|MERGE INTO $targetRef AS v
         |USING (
         |  SELECT ${columns.map(c => s"openivm_new.$c").mkString(", ")},
@@ -1005,7 +1008,10 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
         |         true AS $deleteCol
         |  FROM ${quote(changedView)}
         |) AS d
-        |ON d.$deleteCol AND ${keys.zip(keyCols).map { case (k, c) => s"v.${quote(k)} <=> d.$c" }.mkString(" AND ")}
+        |ON d.$deleteCol AND ${keys
+         .zip(keyCols)
+         .map { case (k, c) => s"v.${quote(k)} <=> d.$c" }
+         .mkString(" AND ")}$narrowed
         |WHEN MATCHED THEN DELETE
         |WHEN NOT MATCHED AND NOT d.$deleteCol THEN
         |  INSERT (${columns.mkString(", ")}) VALUES (${columns.map(c => s"d.$c").mkString(", ")})""".stripMargin
