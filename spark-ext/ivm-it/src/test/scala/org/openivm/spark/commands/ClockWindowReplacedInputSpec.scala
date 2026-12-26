@@ -9,7 +9,8 @@ import java.time.format.DateTimeFormatter
 
 /** A clock-window view stays exact under INCREMENTAL STRICT when a republish gives one of its inputs a new Delta table
   * ID: the refresh that reads the republish recomputes the window at its clock from the inputs' new snapshots, and the
-  * next one rebuilds the replaced input's maintained state once and goes back to reading changes (#503).
+  * next one rebuilds the replaced input's maintained state once and goes back to reading changes (#503). A republish
+  * never reaches the merge of maintained state, so one that removes an input's maximum cannot leave it behind.
   */
 class ClockWindowReplacedInputSpec extends IvmParitySpecBase("clock-window-replaced-input") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
@@ -39,34 +40,51 @@ class ClockWindowReplacedInputSpec extends IvmParitySpecBase("clock-window-repla
   }
 
   // The latest usage day of two facts, capped at yesterday, on each metrics row of the last 30 days.
-  private val query =
-    """WITH coverage_parts AS (
-      |  SELECT MAX(CAST(event_ts AS DATE)) AS latest_date FROM cwri_a WHERE event_ts IS NOT NULL
-      |  UNION ALL
-      |  SELECT MAX(CAST(event_ts AS DATE)) FROM cwri_b
-      |  WHERE event_ts IS NOT NULL AND unit_class IN ('pool', 'pooled_item')
-      |),
-      |usage_coverage AS (SELECT MIN(latest_date) AS latest_date FROM coverage_parts),
-      |coverage AS (
-      |  SELECT CASE WHEN latest_date IS NULL THEN CAST(NULL AS DATE)
-      |              ELSE LEAST(latest_date, DATE_SUB(CURRENT_DATE(), 1)) END AS usage_through_date
-      |  FROM usage_coverage
-      |)
-      |SELECT m.d, m.k, m.total_items, c.usage_through_date
-      |FROM cwri_m m CROSS JOIN coverage c
-      |WHERE m.d >= DATE_SUB(CURRENT_DATE(), 30) AND (m.total_items > 0 OR m.units <> 0)""".stripMargin
+  private def coverage(p: String): String =
+    s"""WITH coverage_parts AS (
+       |  SELECT MAX(CAST(event_ts AS DATE)) AS latest_date FROM ${p}_a WHERE event_ts IS NOT NULL
+       |  UNION ALL
+       |  SELECT MAX(CAST(event_ts AS DATE)) FROM ${p}_b
+       |  WHERE event_ts IS NOT NULL AND unit_class IN ('pool', 'pooled_item')
+       |),
+       |usage_coverage AS (SELECT MIN(latest_date) AS latest_date FROM coverage_parts),
+       |coverage AS (
+       |  SELECT CASE WHEN latest_date IS NULL THEN CAST(NULL AS DATE)
+       |              ELSE LEAST(latest_date, DATE_SUB(CURRENT_DATE(), 1)) END AS usage_through_date
+       |  FROM usage_coverage
+       |)
+       |SELECT m.d, m.k, m.total_items, c.usage_through_date
+       |FROM ${p}_m m CROSS JOIN coverage c
+       |WHERE m.d >= DATE_SUB(CURRENT_DATE(), 30) AND (m.total_items > 0 OR m.units <> 0)""".stripMargin
 
-  /** Refreshes the view at `at`, checks its outcome and that it equals its query there, and returns how it brought
-    * each maintained input's state to the version it read, by input.
+  /** Creates the view `<p>_v` over [[coverage]] and its inputs, at `T0`. */
+  private def create(p: String): Unit = {
+    usage(s"${p}_a")
+    usage(s"${p}_b")
+    sql(s"CREATE TABLE ${p}_m (d DATE, k STRING, total_items INT, units INT) USING DELTA")
+    sql(
+      s"INSERT INTO ${p}_m VALUES (DATE '2026-03-09', 'a', 3, 0), (DATE '2026-03-01', 'b', 0, 2), " +
+        "(DATE '2026-01-01', 'c', 1, 1), (DATE '2026-03-10', 'd', 0, 0)"
+    )
+    EvaluationClock.withFixedClock(T0) {
+      sql(
+        s"CREATE MATERIALIZED VIEW ${p}_v TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+          s"REFRESH POLICY INCREMENTAL STRICT AS ${coverage(p)}"
+      ).collect()
+    }
+  }
+
+  /** Refreshes the view `<p>_v` at `at`, checks its outcome and that it equals its query there, and returns how it
+    * brought each maintained input's state to the version it read, by input.
     */
-  private def refreshed(at: Instant): Map[String, String] = {
+  private def refreshed(p: String, at: Instant): Map[String, String] = {
     val receipt = EvaluationClock.withFixedClock(at) {
-      sql(s"REFRESH MATERIALIZED VIEW cwri_v EXPECT QUERY HASH '$hash' IF EXISTS").head()
+      sql(s"REFRESH MATERIALIZED VIEW ${p}_v EXPECT QUERY HASH '$hash' IF EXISTS").head()
     }
     receipt.getString(5) shouldBe "incremental_executed"
-    assertMvCorrect("cwri_v", frozen(query, at))
+    assertMvCorrect(s"${p}_v", frozen(coverage(p), at))
     val reads: JsonNode =
-      json.readTree(RefreshEvidence.evidence(spark, "cwri_v", receipt.getString(4))).path("maintained_reads")
+      json.readTree(RefreshEvidence.evidence(spark, s"${p}_v", receipt.getString(4))).path("maintained_reads")
     (0 until reads.size())
       .map(reads.get)
       .map { read =>
@@ -78,34 +96,47 @@ class ClockWindowReplacedInputSpec extends IvmParitySpecBase("clock-window-repla
   }
 
   it("stays exact across republishes of a maintained input and of its main input, rebuilding that state once") {
-    usage("cwri_a")
-    usage("cwri_b")
-    sql("CREATE TABLE cwri_m (d DATE, k STRING, total_items INT, units INT) USING DELTA")
-    sql(
-      "INSERT INTO cwri_m VALUES (DATE '2026-03-09', 'a', 3, 0), (DATE '2026-03-01', 'b', 0, 2), " +
-        "(DATE '2026-01-01', 'c', 1, 1), (DATE '2026-03-10', 'd', 0, 0)"
-    )
-    EvaluationClock.withFixedClock(T0) {
-      sql(
-        s"CREATE MATERIALIZED VIEW cwri_v TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
-          s"REFRESH POLICY INCREMENTAL STRICT AS $query"
-      ).collect()
-    }
-    refreshed(days(1)) shouldBe Map("cwri_a" -> "rebuilt:no_state", "cwri_b" -> "rebuilt:no_state")
+    create("cwri")
+    refreshed("cwri", days(1)) shouldBe Map("cwri_a" -> "rebuilt:no_state", "cwri_b" -> "rebuilt:no_state")
     sql(
       "CREATE OR REPLACE TABLE cwri_a USING DELTA AS SELECT * FROM VALUES " +
         "(TIMESTAMP '2026-03-08 21:00:00', 'pooled_item', 5), (TIMESTAMP '2026-03-10 06:00:00', 'single', 7) " +
         "AS t(event_ts, unit_class, units)"
     )
-    refreshed(days(2))
+    refreshed("cwri", days(2))
     sql("INSERT INTO cwri_a VALUES (TIMESTAMP '2026-03-11 01:00:00', 'single', 1)")
-    refreshed(days(3)) shouldBe Map("cwri_a" -> "rebuilt:no_state", "cwri_b" -> "reused")
+    refreshed("cwri", days(3)) shouldBe Map("cwri_a" -> "rebuilt:no_state", "cwri_b" -> "reused")
     sql(
       "CREATE OR REPLACE TABLE cwri_m USING DELTA AS SELECT * FROM VALUES " +
         "(DATE '2026-03-09', 'a', 4, 0), (DATE '2026-03-12', 'e', 2, 0) AS t(d, k, total_items, units)"
     )
-    refreshed(days(4))
+    refreshed("cwri", days(4))
     sql("INSERT INTO cwri_b VALUES (TIMESTAMP '2026-03-13 02:00:00', 'pool', 4)")
-    refreshed(days(5)) shouldBe Map("cwri_a" -> "reused", "cwri_b" -> "updated")
+    refreshed("cwri", days(5)) shouldBe Map("cwri_a" -> "reused", "cwri_b" -> "updated")
+  }
+
+  it("recomputes, never merges, a republish that removes a maintained maximum, after a plain view read it") {
+    create("cwrg")
+    val plain = "SELECT event_ts, unit_class, units FROM cwrg_a"
+    sql(
+      s"CREATE MATERIALIZED VIEW cwrg_p TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+        s"REFRESH POLICY INCREMENTAL STRICT AS $plain"
+    ).collect()
+    refreshed("cwrg", days(1)) shouldBe Map("cwrg_a" -> "rebuilt:no_state", "cwrg_b" -> "rebuilt:no_state")
+    // The republish and the append after it leave the input's latest day at 2026-03-06, below the 2026-03-09 it
+    // removed and the other fact's 2026-03-08: state that kept the removed maximum would still give 2026-03-08.
+    sql(
+      "CREATE OR REPLACE TABLE cwrg_a USING DELTA AS SELECT * FROM VALUES " +
+        "(TIMESTAMP '2026-03-01 08:00:00', 'pool', 3), (TIMESTAMP '2026-03-05 06:00:00', 'single', 2) " +
+        "AS t(event_ts, unit_class, units)"
+    )
+    sql("INSERT INTO cwrg_a VALUES (TIMESTAMP '2026-03-06 01:00:00', 'single', 1)")
+    // A view that reads the input the usual way reads the republish first, as the difference of its rows.
+    sql(s"REFRESH MATERIALIZED VIEW cwrg_p EXPECT QUERY HASH '$hash' IF EXISTS").head().getString(5) shouldBe
+      "incremental_executed"
+    assertMvCorrect("cwrg_p", plain)
+    refreshed("cwrg", days(2)).get("cwrg_a") should not be Some("updated")
+    sql("INSERT INTO cwrg_a VALUES (TIMESTAMP '2026-03-07 01:00:00', 'single', 1)")
+    refreshed("cwrg", days(3)) shouldBe Map("cwrg_a" -> "rebuilt:no_state", "cwrg_b" -> "reused")
   }
 }
