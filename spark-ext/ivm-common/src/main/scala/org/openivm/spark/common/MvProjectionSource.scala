@@ -66,7 +66,7 @@ object MvProjectionSource {
     * A change-feed read carries a size estimate (see [[ChangeFeedStatistics]]).
     */
   def read(spark: SparkSession, source: String, options: Map[String, String]): DataFrame =
-    read(spark, source, options, spark.table(source))
+    read(spark, source, options, StatementSnapshots.table(spark, source))
 
   private[spark] def read(
       spark: SparkSession,
