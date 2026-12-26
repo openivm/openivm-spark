@@ -13518,6 +13518,13 @@ case class RefreshMaterializedViewCommand(
       lazy val batchTouchesOuterNullableSource = nullableInputs.nonEmpty && changeBatches.exists { batch =>
         nullableInputs.contains(batch.baseTable) || !meta.sourceTables.contains(batch.baseTable)
       }
+      // Every change reaches the view only through the preserved side of its outer joins. The compiled view delta is
+      // then each changed row's old and new image, joined to lookups this batch leaves unchanged (#549).
+      lazy val preservedChange = nullableInputs.nonEmpty && !batchTouchesOuterNullableSource &&
+        !hasReplacementBatch(changeBatches, cdfBatchVerdicts.values) &&
+        MvDeterminism.varyingExpressions(scopeQuery).isEmpty &&
+        !scopeQuery.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit))) &&
+        LeftJoinAffectedKeys.preservedChange(spark, scopeQuery, meta.sourceTables, changeBatches.map(_.baseTable).toSet)
       // A single equality can still read a joined lookup whose old key
       // cannot be found by probing its current matches.
       lazy val hasJoinedLookup = LeftJoinAffectedKeys.joinedLookup(originalAnalyzed)
@@ -13929,7 +13936,7 @@ case class RefreshMaterializedViewCommand(
       // in the public output. Prove its lineage before the one-commit repair.
       if (
         meta.refreshType == RefreshTypeCode.SimpleProjection && meta.queryHasJoin && !filteredBackingCascade &&
-        leftJoinKeysEnabled &&
+        leftJoinKeysEnabled && !preservedChange &&
         spark.conf
           .getOption(NestedLeftJoinAffectedKeys.PhysicalKeysEnabled)
           .fold(spark.sparkContext.getConf.getBoolean(NestedLeftJoinAffectedKeys.PhysicalKeysEnabled, false))(
@@ -15702,7 +15709,7 @@ case class RefreshMaterializedViewCommand(
               if (
                 appendOnlyProjection.isEmpty &&
                 meta.refreshType == RefreshTypeCode.SimpleProjection &&
-                (leftJoinKeysEnabled || signedLookupCascade || groupedLookup || computedLookup) &&
+                (leftJoinKeysEnabled || signedLookupCascade || groupedLookup || computedLookup) && !preservedChange &&
                 (propagation.requiresDmlInterception ||
                   (propagation.requiresMvCdf && cdfChangeBatches.size == changeBatches.size)) &&
                 preparedSourceAdvance.isEmpty && stateLag.isEmpty && layoutBatches.isEmpty &&
@@ -16341,6 +16348,63 @@ case class RefreshMaterializedViewCommand(
                   executeSqlAt(insertOnlyInsertSql.get, 1, covers = rewritten.statements.size - 1)
                 }
               } else {
+                // When only preserved inputs changed, the view delta holds each changed row's old and new image,
+                // joined to lookups that did not change. Apply it as a bag, as a plain projection's program does,
+                // rather than replace every stored row of each changed join key. Any other delta keeps the keys.
+                def preservedBagApply(delete: String, insert: String, scratch: String => String): Option[String] =
+                  Try {
+                    val resolver = spark.sessionState.conf.resolver
+                    val schema   = spark.table(sqlIdent(mergeTargetId)).schema
+                    val columns  = schema.fieldNames.toSeq
+                    val targets  = Seq(sqlIdent(mergeTargetId), s"delta.${quoteCol(meta.location)}")
+                    val delta =
+                      fusedView.fold(spark.read.format("delta").load(viewDeltaPath))(v =>
+                        spark.table(s"global_temp.$v")
+                      )
+                    // A NULL weight marks a key to recompute, not a row (hasNonAppendSimpleProjectionRows).
+                    if (
+                      SparkRefreshRewriter.fuseKeyedReplacement(delete, insert, targets, columns, resolver).isEmpty ||
+                      !(columns :+ "openivm_multiplicity").forall(c => delta.columns.exists(resolver(_, c))) ||
+                      !RowOrdering.isOrderable(schema) ||
+                      delta.where(col("openivm_multiplicity").isNull).head(1).nonEmpty
+                    ) None
+                    else {
+                      val net      = s"openivm_preserved_net_${UUID.randomUUID().toString.replace("-", "")}"
+                      val floating = SparkRefreshRewriter.floatingColumns(schema)
+                      SparkRefreshRewriter.simpleProjectionBagApply(
+                        columns.map(quoteCol),
+                        net,
+                        mergeTargetId,
+                        meta.location,
+                        viewDeltaPath,
+                        Some(preApplyVersion),
+                        floating,
+                        SparkRefreshRewriter.storedNumericTypes(schema)
+                      ) match {
+                        case Seq(create, bagDelete, bagInsert) =>
+                          spark.sql(scratch(create))
+                          sourceSnapshotTempViews += net
+                          val predicate =
+                            profile.timeStep("simple_projection_target_keys", "source=preserved_retractions") {
+                              collectSimpleProjectionTargetPredicate(spark, mergeTargetId, net)
+                            }
+                          SparkRefreshRewriter
+                            .fuseSimpleProjectionApply(
+                              bagDelete,
+                              bagInsert,
+                              mergeTargetId,
+                              columns,
+                              predicate,
+                              resolver,
+                              floating
+                            )
+                        case _ => None
+                      }
+                    }
+                  }.recover { case NonFatal(error) =>
+                    logDebug("Replacing keys after the preserved-side apply could not be planned", error)
+                    None
+                  }.get
                 var atomicApplyInsertIdx = Option.empty[Int]
                 rewritten.statements.tail.zipWithIndex.foreach { case (stmt, idx) =>
                   val stmtIdx = 1 + idx
@@ -16387,11 +16451,15 @@ case class RefreshMaterializedViewCommand(
                             }
                         }
                       } else None
+                    val preservedApply =
+                      if (bagApply.isEmpty && stmtIdx == 1 && rewritten.statements.size == 3 && preservedChange)
+                        preservedBagApply(stmt, rewritten.statements(2), scratch)
+                      else None
                     // Every other delete followed by its insert, including the outer-join key replacement.
                     val keyed =
-                      if (bagApply.isDefined) None
+                      if (bagApply.isDefined || preservedApply.isDefined) None
                       else rewritten.statements.lift(stmtIdx + 1).flatMap(keyedReplacement(stmt, _, scratch))
-                    val atomicApply = bagApply.nonEmpty || keyed.nonEmpty
+                    val atomicApply = bagApply.nonEmpty || preservedApply.nonEmpty || keyed.nonEmpty
                     if (atomicApply && stmtIdx + 2 == rewritten.statements.size && recomputeDiffEligible)
                       beforeMergeMs = Some((System.nanoTime() - programStartNs) / 1000000L)
                     // Wrap EVERY openivm-emitted MERGE in the SIMPLE_PROJECTION
@@ -16444,14 +16512,17 @@ case class RefreshMaterializedViewCommand(
                         )
                       }
                     }
-                    val applied = bagApply.fold(
-                      keyed.exists { case (merge, conf) =>
-                        appliedKeyedReplacement(stmtIdx)(execute(merge, atomic = true, conf))
+                    val applied = bagApply
+                      .orElse(preservedApply)
+                      .fold(
+                        keyed.exists { case (merge, conf) =>
+                          appliedKeyedReplacement(stmtIdx)(execute(merge, atomic = true, conf))
+                        }
+                      ) { bag =>
+                        execute(bag, atomic = true, Map.empty)
+                        true
                       }
-                    ) { bag =>
-                      execute(bag, atomic = true, Map.empty)
-                      true
-                    }
+                    if (preservedApply.isDefined) profile.appendStep("left_join_preserved_bag_apply", "", 0L)
                     if (applied) atomicApplyInsertIdx = Some(stmtIdx + 1)
                     else execute(sql, atomic = false, Map.empty)
                   }
@@ -19189,7 +19260,8 @@ case class RefreshMaterializedViewCommand(
 
   private def collectSimpleProjectionTargetPredicate(
       spark: SparkSession,
-      targetId: TableIdentifier
+      targetId: TableIdentifier,
+      netView: String = s"openivm_sp_net_${name.table}"
   ): Option[String] = {
     val fields = spark
       .table(MvCommandHelper.sqlIdent(targetId))
@@ -19207,7 +19279,7 @@ case class RefreshMaterializedViewCommand(
         }
       }
       .take(4)
-    val net = quoteCol(s"openivm_sp_net_${name.table}")
+    val net = quoteCol(netView)
     boundedKeyPredicate(spark.table(net).where("__openivm_net < 0"), fields, "v.")
   }
 

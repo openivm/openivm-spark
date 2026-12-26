@@ -4420,10 +4420,6 @@ object SparkRefreshRewriter {
       floatingColumns: Set[String] = Set.empty,
       storedTypes: Map[String, DataType] = Map.empty
   ): Seq[String] = {
-    val mv          = backtickMvName(mvName)
-    val escapedPath = viewDeltaPath.replace("`", "``")
-    val deltaRef    = s"delta.`$escapedPath`"
-
     // Extract user columns from the SIMPLE_PROJECTION apply statement. Older
     // openivm emitted FROM openivm_delta_<view> directly; current openivm first
     // materialises an openivm_net CTE and inserts from that net relation.
@@ -4442,11 +4438,37 @@ object SparkRefreshRewriter {
 
     if (userCols.isEmpty) return Nil
 
-    val colList = userCols.mkString(", ")
     // Unique-per-MV temp view name. `viewLogicalName` is the short MV name
     // (`TableIdentifier.table`), normally a bare ident; backtick-escaped at
     // the use site to be safe.
-    val netView           = s"openivm_sp_net_$viewLogicalName"
+    simpleProjectionBagApply(
+      userCols,
+      s"openivm_sp_net_$viewLogicalName",
+      mvName,
+      mvLocation,
+      viewDeltaPath,
+      mvVersionBeforeRefresh,
+      floatingColumns,
+      storedTypes
+    )
+  }
+
+  /** Statements A, B and C of [[rewriteSimpleProjectionDataInsert]] for a view delta whose rows hold `userCols`
+    * and their multiplicity, with the net view named `netView`.
+    */
+  private[spark] def simpleProjectionBagApply(
+      userCols: Seq[String],
+      netView: String,
+      mvName: TableIdentifier,
+      mvLocation: String,
+      viewDeltaPath: String,
+      mvVersionBeforeRefresh: Option[Long],
+      floatingColumns: Set[String],
+      storedTypes: Map[String, DataType]
+  ): Seq[String] = {
+    val mv                = backtickMvName(mvName)
+    val deltaRef          = s"delta.`${viewDeltaPath.replace("`", "``")}`"
+    val colList           = userCols.mkString(", ")
     val netViewBackticked = s"`${netView.replace("`", "``")}`"
 
     // NULL-safe value-equality (mirrors DuckDB's `IS NOT DISTINCT FROM`)
