@@ -2884,7 +2884,11 @@ object StreamingTableManager {
     val parent = StreamingDependencyCatalog
       .lookup(spark, identity)
       .getOrElse(
-        StreamingTableErrors.invalid(s"Owned streaming source '$path' is missing durable dependency metadata")
+        StreamingTableErrors.invalid(
+          s"Owned streaming source '$path' is missing durable dependency metadata. After this application's " +
+            "state-sync location changed or was emptied, run CREATE STREAMING TABLE for that source first: it " +
+            "registers the source again from its own checkpoint"
+        )
       )
     if (
       parent.dataPath != normalized || parent.deltaTableId != deltaTableId ||
