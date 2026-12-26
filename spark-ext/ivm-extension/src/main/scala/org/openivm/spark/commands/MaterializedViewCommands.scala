@@ -11377,6 +11377,13 @@ case class RefreshMaterializedViewCommand(
                 )
               }
           }
+      // Beside an input that changed, an input whose commits change no rows, such as a stream's empty micro-batch, has
+      // nothing to net. A cut where no input changed keeps its own exits.
+      lazy val netChangeBatches = {
+        val changed =
+          cdfChangeBatches.filterNot(batch => cdfBatchVerdicts.get(batch.baseTable).contains(BatchVerdict.Noop))
+        if (changed.nonEmpty) changed else cdfChangeBatches
+      }
       val noWriteOutcome =
         if (checkedUnionAppends.nonEmpty) None // These bounded CDF ranges contain inserts.
         else if (
@@ -11414,7 +11421,7 @@ case class RefreshMaterializedViewCommand(
                   else Map.empty[String, Set[String]]
                 cdfSourceBatchesHaveNetChanges(
                   spark,
-                  cdfChangeBatches,
+                  netChangeBatches,
                   inputCut,
                   observed,
                   byteExactText = recordCommittedCut || textCut.nonEmpty,
