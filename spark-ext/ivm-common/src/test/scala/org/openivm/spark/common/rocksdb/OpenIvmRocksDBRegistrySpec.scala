@@ -2369,7 +2369,8 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       second("reused_bytes") shouldBe Some(payload.length.toLong)
       second("uploaded_objects") shouldBe Some(1L)
       second("uploaded_bytes").get should be < payload.length.toLong
-      second("object_read_back_bytes").get should be >= payload.length.toLong
+      // The first publication's generation names the unchanged object, so it is reused without a read-back.
+      second("object_read_back_bytes").get should be < payload.length.toLong
     }
 
     it("ignores unpublished generations and restores the newest committed snapshot") {
