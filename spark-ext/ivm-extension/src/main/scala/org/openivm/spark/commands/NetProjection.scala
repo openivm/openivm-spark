@@ -108,7 +108,7 @@ private[commands] object NetProjection {
   // Spark 4.1 caches without AQE final-stage coalescing unless the persisting session allows it.
   // Persist the same analyzed plan through a clone that allows it; the shared cache entry still
   // serves `rows`, and the caller's session (including an explicit setting) is left untouched.
-  private def cacheWithAdaptivePartitioning(rows: DataFrame): DataFrame = {
+  private[commands] def cacheWithAdaptivePartitioning(rows: DataFrame): DataFrame = {
     val spark = rows.sparkSession
     val conf  = spark.sessionState.conf
     if (conf.contains(CachedPlanPartitioningKey) || conf.getConfString(CachedPlanPartitioningKey) == "true")
