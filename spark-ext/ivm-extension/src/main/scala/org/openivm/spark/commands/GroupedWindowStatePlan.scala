@@ -368,6 +368,10 @@ private[commands] object GroupedWindowStatePlan extends Logging {
     require(compiled.refreshType == RefreshTypeCode.SimpleProjection, "signed grouped input required")
     new Plan(spark, view, sources, schemas, compiled.sql, contract)
   }
+
+  /** Whether the view keeps grouped window state, which only its own refresh maintains. */
+  def stateful(properties: Map[String, String]): Boolean = properties.contains(ProgramKey)
+
   def load(spark: SparkSession, view: String, meta: MvMetadata, schemas: Map[String, StructType]): Option[Plan] =
     meta.properties.get(ProgramKey) match {
       case None =>

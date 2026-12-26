@@ -554,6 +554,12 @@ object FeatureGate {
     */
   val StrictRepairEnabledKey: String = "spark.openivm.refresh.strictRepair.enabled"
 
+  /** Let an INCREMENTAL STRICT window view recompute itself at the refresh's cut and write only the rows that differ
+    * once a lookup change reaches most of a window's partitions, instead of replacing every partition it reaches.
+    * Default ON. Off, such a refresh always replaces the partitions.
+    */
+  val StrictRecomputeDiffEnabledKey: String = "spark.openivm.refresh.strictRecomputeDiff.enabled"
+
   /** Let CREATE freeze a skipping Delta input's lower clock bound, such as
     * `ymd >= date_format(date_sub(current_date(), 7), 'yyyyMMdd')`, so its retained-row capture reads only rows a
     * later evaluation can select. Default ON. Off, a new view retains its whole input as before. Views keep what
@@ -1100,6 +1106,12 @@ object FeatureGate {
       .getOption(StrictRepairEnabledKey)
       .orElse(spark.sparkContext.getConf.getOption(StrictRepairEnabledKey))
       .exists(_.trim.equalsIgnoreCase("true"))
+
+  def strictRecomputeDiffEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(StrictRecomputeDiffEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(StrictRecomputeDiffEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
 
   def retainedClockFloorEnabled(spark: SparkSession): Boolean =
     spark.conf

@@ -1,8 +1,11 @@
 package org.openivm.spark.commands
 
-import org.apache.spark.sql.{Column, DataFrame, SparkSession}
+import org.apache.spark.sql.{Column, DataFrame, SaveMode, SparkSession}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.delta.{DeltaConfigs, DeltaLog, DeltaOperations, Snapshot}
+import org.apache.spark.sql.delta.actions.{AddCDCFile, SetTransaction}
 import org.apache.spark.sql.delta.commands.DeletionVectorUtils
+import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.functions.{
@@ -19,14 +22,18 @@ import org.apache.spark.sql.functions.{
   when
 }
 import org.apache.spark.sql.types.{DoubleType, FloatType, StringType, StructType}
+import org.apache.spark.storage.StorageLevel
 import org.openivm.spark.common.{
   CdfChangeBatch,
   CdfChangePropagation,
   CdfWatermarkCatalog,
   ChangeWatermark,
+  DeltaCommitClassifier,
   DeltaTableVersion,
   MvMetadata
 }
+
+import scala.util.control.NonFatal
 
 /** Refreshes a projection by recomputing it and writing only the rows that differ.
   *
@@ -305,5 +312,112 @@ private[commands] object RecomputeDiff {
       finally spark.catalog.dropTempView(view)
     } else if (count > 0L) commit { compact(appended).write.format("delta").mode("append").save(location) }
     (deleted, count)
+  }
+
+  private val ReplacedFeatures = Set("appendOnly", "invariants", "changeDataFeed", "deletionVectors")
+
+  private def replaceable(spark: SparkSession, head: Snapshot): Boolean =
+    head.protocol.writerFeatures.forall(_.subsetOf(ReplacedFeatures)) &&
+      CDCReader.isCDCEnabledOnTable(head.metadata, spark) && !DeltaConfigs.IS_APPEND_ONLY.fromMetaData(head.metadata)
+
+  /** Whether [[replacement]] can write the table at `location`, from its last known snapshot. */
+  def replaceable(spark: SparkSession, location: String): Boolean =
+    DeltaTableVersion.deltaLogOption(spark, location).exists(log => replaceable(spark, log.unsafeVolatileSnapshot))
+
+  /** A view's recomputed rows, ready to replace every stored file in one commit whose change data is exactly the
+    * difference from the stored rows: each copy a row lost is a delete, and each copy it gained an insert. A MERGE
+    * reads every file it changes twice; this read the stored rows once, to find the difference.
+    */
+  final class Replacement private[RecomputeDiff] (
+      spark: SparkSession,
+      log: DeltaLog,
+      head: Long,
+      rows: DataFrame,
+      changed: DataFrame,
+      schema: StructType,
+      val deleted: Long,
+      val inserted: Long
+  ) {
+    def commit(): Unit = {
+      val kind    = CDCReader.CDC_TYPE_COLUMN_NAME
+      val columns = schema.fieldNames.toSeq.map(name => col(quote(name)))
+      def copies(change: String, more: String, fewer: String): DataFrame =
+        changed
+          .where(col(more) > col(fewer))
+          .withColumn("openivm_diff_copy", explode(sequence(lit(1L), col(more) - col(fewer))))
+          .select(columns :+ lit(change).as(kind): _*)
+      // Delta writes rows with a change type to change files, and the others to the new snapshot.
+      val tagged = rows
+        .select(columns :+ lit(null).cast(StringType).as(kind): _*)
+        .unionByName(copies(CDCReader.CDC_TYPE_DELETE_STRING, OldRows, NewRows))
+        .unionByName(copies(CDCReader.CDC_TYPE_INSERT, NewRows, OldRows))
+      val conf = spark.sessionState.conf
+      // The caller's transaction marker, so the view's publication finds this commit.
+      val marker = for {
+        app     <- conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_APP_ID)
+        version <- conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_VERSION)
+      } yield SetTransaction(app, version, Some(System.currentTimeMillis()))
+      log.withNewTransaction(None) { txn =>
+        require(txn.snapshot.version == head, "The view's table changed after its stored rows were read")
+        DeltaLog.assertRemovable(txn.snapshot)
+        txn.readWholeTable()
+        val stored = txn.snapshot.allFiles.collect().toSeq
+        val files  = txn.writeFiles(tagged)
+        require(files.exists(_.isInstanceOf[AddCDCFile]), "Missing change data for a nonempty difference")
+        txn.commit(
+          files ++ stored.map(_.remove) ++ marker,
+          // Consumers read a tagged overwrite through its change data, not as a replaced table.
+          DeltaOperations.Write(
+            SaveMode.Overwrite,
+            Some(Nil),
+            Some("true"),
+            Some(DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.WindowCdfCommit))
+          )
+        )
+      }
+      // A direct commit bypasses Delta's cache refresh after a write.
+      spark.catalog.refreshByPath(log.dataPath.toString)
+    }
+
+    def release(): Unit = {
+      changed.unpersist()
+      rows.unpersist()
+    }
+  }
+
+  /** The [[Replacement]] of the view's table at `location` by `current`, given the stored rows `prior`. None when the
+    * table has a feature that commit doesn't write.
+    */
+  def replacement(
+      spark: SparkSession,
+      location: String,
+      current: DataFrame,
+      prior: DataFrame,
+      schema: StructType
+  ): Option[Replacement] = {
+    val log  = DeltaTableVersion.deltaLogOption(spark, location).getOrElse(return None)
+    val head = log.update()
+    if (
+      !replaceable(spark, head) || !head.metadata.schema.fields
+        .map(f => f.name -> f.dataType)
+        .sameElements(schema.fields.map(f => f.name -> f.dataType))
+    ) return None
+    val rows    = current.persist(StorageLevel.MEMORY_AND_DISK)
+    val changed = changes(rows, prior, schema).persist(StorageLevel.MEMORY_AND_DISK)
+    try {
+      val counts = changed
+        .agg(
+          sum(when(col(OldRows) > col(NewRows), col(OldRows) - col(NewRows)).otherwise(0L)),
+          sum(when(col(NewRows) > col(OldRows), col(NewRows) - col(OldRows)).otherwise(0L))
+        )
+        .head()
+      def total(i: Int): Long = if (counts.isNullAt(i)) 0L else counts.getLong(i)
+      Some(new Replacement(spark, log, head.version, rows, changed, schema, total(0), total(1)))
+    } catch {
+      case NonFatal(error) =>
+        changed.unpersist()
+        rows.unpersist()
+        throw error
+    }
   }
 }

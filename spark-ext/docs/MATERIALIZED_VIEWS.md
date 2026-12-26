@@ -494,6 +494,24 @@ A `WINDOW_PARTITION` view whose windows read only its lookups, such as a
 its other input directly, as a projection does. It reads the appended rows and
 evaluates the lookups once at the refresh's cut, never the view's own rows.
 
+An `INCREMENTAL STRICT` `WINDOW_PARTITION` view recomputes itself instead of
+replacing window partitions when a change to a lookup, an input on the
+nullable side of an outer join, reaches at least half of the partitions of a
+window over it, and at least 1,000 of them. Spark counts that window's
+partitions over the changed rows and over the whole lookup, and records both
+counts in the refresh profile's `strict_recompute_diff_gate` step. The refresh
+then recomputes the view at its cut and compares the result with the stored
+rows. One commit (`strict_recompute_diff`) writes the recomputed rows in place
+of the stored files, with change data that holds only the rows that differ, so
+the policy stays `INCREMENTAL STRICT` and the view's change feed carries
+exactly the change. A table feature that commit doesn't write, such as row
+tracking or column mapping, MERGEs the difference instead. Only a view whose
+inputs are all read exactly takes this path: a declared Delta input option, a
+clock, a nondeterministic expression or grouped window state keeps the
+partition replacement. Set `spark.openivm.refresh.strictRecomputeDiff.enabled=false`
+(session or Spark configuration, default `true`) to always replace the
+partitions.
+
 In intercept mode, a joined lookup can move a row out of one key even if
 its new key has no match. Spark traces both images to find the keys for
 the native replacement, including when the view has no consumer. When

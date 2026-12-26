@@ -14143,6 +14143,70 @@ case class RefreshMaterializedViewCommand(
           profile.appendStep("recompute_diff", s"shrunk_rows=$shrunk;appended_rows=$appended", 0L)
         } finally changed.unpersist()
       }
+      // INCREMENTAL STRICT recomputes a window view once a lookup change reaches most of the lookup window's
+      // partitions, and writes only the rows that differ. Only a view whose inputs are all read exactly at the cut
+      // does: an input that skips change commits, a clock or kept window state keeps the partition replacement.
+      lazy val strictRecomputeDiffEligible =
+        strictWindow && FeatureGate.strictRecomputeDiffEnabled(spark) && canBindCdf && !filteredBackingCascade &&
+          policyChange.isEmpty && preparedSourceAdvance.isEmpty && executionSnapshotPinsByQualified.isEmpty &&
+          layoutBatches.isEmpty && cdfRebaselineReasons.isEmpty && agedFeeds.isEmpty && wrapperResets.isEmpty &&
+          !staticSettingsChanged && !replaceBatch && cdfAppendAllowed && !clocked &&
+          !meta.properties.contains(ClockWindow.Property) && !meta.properties.contains(DeltaSourcePolicy.Property) &&
+          !GroupedWindowStatePlan.stateful(meta.properties) && !SparkTimeTravelSql.hasSnapshotPin(meta.querySql) &&
+          !spark.sessionState.conf.ignoreMissingFiles && !spark.sessionState.conf.ignoreCorruptFiles &&
+          meta.lastVersion >= 0L && targetHasCdf && changedInputs.nonEmpty && changedInputs.size == changeBatches.size &&
+          cdfChangeBatches.forall(b => b.hasBaseline && meta.sourceTables.contains(b.baseTable)) &&
+          RecomputeDiff.replaceable(spark, meta.location)
+      // The recomputed rows replace every stored file in one commit whose change data is exactly the difference. A
+      // table feature that commit doesn't write MERGEs the difference instead.
+      def writeStrictRecomputeDiff(current: DataFrame, target: StructType): Unit = {
+        val output = new MvStateLag.ProjectionTarget(spark, name, meta)
+        val prior  = spark.read.format("delta").option("versionAsOf", output.readVersion).load(meta.location)
+        RecomputeDiff.replacement(spark, meta.location, current, prior, target) match {
+          case None => writeRecomputeDiff(current, target)
+          case Some(replacement) =>
+            try {
+              if (replacement.deleted > 0L || replacement.inserted > 0L) output.write(replacement.commit())
+              projectionOutput = Some(output)
+              profile.appendStep(
+                "recompute_diff_replace",
+                s"deleted_rows=${replacement.deleted};inserted_rows=${replacement.inserted}",
+                0L
+              )
+            } finally replacement.release()
+        }
+      }
+      def strictRecomputeDiff(): Option[Seq[Row]] =
+        if (!strictRecomputeDiffEligible) None
+        else {
+          val started = System.nanoTime()
+          // A fired recomputation reads each input the gate counted from these rows.
+          val counted = scala.collection.mutable.Map.empty[String, DataFrame]
+          def input(source: String): DataFrame =
+            counted.getOrElseUpdate(
+              source,
+              projectionInputs
+                .getOrElse(source, spark.table(source))
+                .persist(org.apache.spark.storage.StorageLevel.MEMORY_AND_DISK)
+            )
+          try {
+            val reach = Try {
+              val sourceOf = WindowRefreshSources.resolve(spark, meta.sourceTables).get
+              StrictRecomputeDiff.reach(spark, scopeQuery, sourceOf, changedInputs.keySet, changedRows, input)
+            }.getOrElse(Nil)
+            val fired = reach.exists(_.fires)
+            val detail =
+              (s"fired=$fired;share=${StrictRecomputeDiff.Share};min_partitions=${StrictRecomputeDiff.MinPartitions}" +:
+                reach.map(_.detail)).mkString("|")
+            if (reach.nonEmpty)
+              profile.appendStep(StrictRecomputeDiff.GateStep, detail, (System.nanoTime() - started) / 1000000L)
+            if (!fired) None
+            else
+              recomputeDiffPlan(detail).map { case (current, target) =>
+                applyBoundedCdf(cdfChangeBatches, StrictRecomputeDiff.Step)(writeStrictRecomputeDiff(current, target))
+              }
+          } finally counted.values.foreach(_.unpersist())
+        }
       // Each choice records its cost: the program's compile and run (or the estimate
       // that ruled it out), and the recompute's write. With both recorded, the next
       // refresh takes the cheaper one before compiling anything.
@@ -15117,6 +15181,8 @@ case class RefreshMaterializedViewCommand(
                 (statements.exists(isWholeWindowDeleteSql(_, mergeTargetId)) ||
                   WindowResultDiffProgram.affectedSnapshot(statements, name.table, target).nonEmpty) &&
                 groupedWindowRefresh.isEmpty
+            val recomputed = if (needsScope) strictRecomputeDiff() else None
+            if (recomputed.isDefined) return recomputed.get
             if (needsScope)
               return (if (strictLookup || strictGroup) None else appendRankWinners(target, registeredFeeds))
                 .getOrElse(applyScopedKeys(target, registeredFeeds))
