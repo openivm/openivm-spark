@@ -2215,6 +2215,22 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
       "SELECT d.facts.w, facts.v FROM facts JOIN src AS x ON x.v = facts.v"
   }
 
+  it should "write a relation that a CTE of its table's name would shadow by a name no CTE takes" in {
+    stripScoped("WITH facts AS (SELECT v FROM p.src) SELECT v FROM d.facts") shouldBe
+      "WITH facts AS (SELECT v FROM src) SELECT v FROM memory.main.facts"
+    stripScoped("WITH Facts AS (SELECT v FROM p.src) SELECT d.facts.v FROM d.facts") shouldBe
+      "WITH Facts AS (SELECT v FROM src) SELECT facts.v FROM memory.main.facts"
+    // Any CTE of the name counts, wherever the definition declares it.
+    stripScoped("SELECT v FROM d.facts WHERE v IN (WITH facts AS (SELECT v FROM p.src) SELECT v FROM facts)") shouldBe
+      "SELECT v FROM memory.main.facts WHERE v IN (WITH facts AS (SELECT v FROM src) SELECT v FROM facts)"
+    // dbt's import CTE reads the table in its own body in both engines, and Spark reads the qualified name as the table.
+    stripScoped("WITH facts AS (SELECT * FROM d.facts) SELECT v FROM facts") shouldBe
+      "WITH facts AS (SELECT * FROM memory.main.facts) SELECT v FROM facts"
+    // A one-part relation reads a CTE of its name whatever the case, so `d.facts.v` names the CTE's column `d`.
+    stripScoped("WITH Facts AS (SELECT d, v FROM p.src) SELECT d.facts.v FROM facts") shouldBe
+      "WITH Facts AS (SELECT d, v FROM src) SELECT d.facts.v FROM facts"
+  }
+
   // ── Test 12: stripSparkBacktickIdentifiers (dbt backtick-quoted sources) ──
 
   "stripSparkBacktickIdentifiers" should "unquote a simple backtick-quoted db qualifier" in {

@@ -169,7 +169,11 @@ names, and one beside a CTE that has the source's name. Two inputs that share a
 table name across databases can't be told apart under that name, with or
 without aliases, so neither is registered. The compile then fails: in intercept
 mode `AUTO` refreshes the view in full and `INCREMENTAL STRICT` refuses it with
-that reason, and CDF mode already refuses such sources at CREATE.
+that reason, and CDF mode already refuses such sources at CREATE. A relation
+qualified with its database that a CTE of its table's name would shadow, as
+`d.facts` beside `WITH facts AS (...)`, is written `memory.main.facts`: DuckDB,
+like Spark, reads a bare name as the CTE first, while Spark reads the qualified
+relation as the table (#521).
 After compile it rewrites `memory.main.<short>` references from the OpenIVM
 sidecar initial-load SQL back to the Spark qualified name.
 
