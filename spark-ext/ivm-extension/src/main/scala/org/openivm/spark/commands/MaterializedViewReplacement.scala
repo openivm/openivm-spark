@@ -340,8 +340,9 @@ private[spark] object MaterializedViewReplacement extends Logging {
 
   /** A view with a Delta subscription that `cmd` restates with the same statement and policy, whose every refresh
     * refuses until ALTER MATERIALIZED VIEW ... RESUME INPUTS FROM CURRENT SNAPSHOT re-cuts its inputs (see
-    * [[DeltaInputs.resumeReason]]), or whose own refreshes wrote its table past what its OpenIVM state can publish
-    * (see [[DeltaInputRefresh.stopped]]): resumed once, as that statement does (#518).
+    * [[DeltaInputs.resumeReason]]): resumed once, as that statement does (#518). Where only its own refreshes wrote its
+    * table past what its OpenIVM state can publish (see [[DeltaInputRefresh.stopped]]), the run's REFRESH publishes,
+    * or restores and replays, them where it can, and resumes the view's inputs only where it refuses.
     */
   private def resumption(
       spark: SparkSession,
@@ -355,10 +356,20 @@ private[spark] object MaterializedViewReplacement extends Logging {
       ).getOrElse(false)
     ) None
     else
-      DeltaInputRefresh.stopped(spark, meta).orElse(DeltaInputs.resumeReason(spark, meta)).map { _ =>
-        Right(
-          RefreshMaterializedViewCommand(cmd.name, reconciled = Some(DeltaInputRefresh.Resumed), resumeInputs = true)
-        )
+      DeltaInputs.resumeReason(spark, meta) match {
+        case Some(_) =>
+          Some(
+            Right(
+              RefreshMaterializedViewCommand(
+                cmd.name,
+                reconciled = Some(DeltaInputRefresh.Resumed),
+                resumeInputs = true
+              )
+            )
+          )
+        case None =>
+          if (DeltaInputRefresh.stopped(spark, meta).nonEmpty) DeltaInputRefresh.restate(spark, meta)
+          None
       }
 
   /** Each tracked source of `meta`'s view that is no longer the Delta table the view recorded, as a refresh in Delta
