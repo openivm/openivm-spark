@@ -127,10 +127,10 @@ class LeftJoinStagedKeysCdfSpec extends IvmParitySpecBase("left-join-staged-keys
     // The republished lookup nets to nothing, so no domain joins the registry to the lookup that leads to it.
     appended.domains should not be empty
     appended.domains.flatMap(lookups(_, "ljk_matches")) shouldBe empty
-    // The nets of the appended registry row and facts hold rows.
+    // The net of the appended registry row holds a row. The appended facts select no owner.
     appended.steps.get("left_join_lookup_net") shouldBe
       Some("ranked=;netted=default.ljk_events,default.ljk_households,default.ljk_registry")
-    appended.nets shouldBe Seq("nets=2;empty=1", "nets=1;empty=0")
+    appended.nets shouldBe Seq("nets=2;empty=1")
     // Each large lookup is probed with the keys of the selected rows before it is joined to them.
     appended.selected.map(lookups(_, "ljk_matches")) shouldBe Seq(Seq(true))
     appended.selected.map(lookups(_, "ljk_households")) shouldBe Seq(Seq(true))

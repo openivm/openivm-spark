@@ -12705,13 +12705,14 @@ case class RefreshMaterializedViewCommand(
               profile,
               joinedOwner,
               aged = agedFeeds
-            ) { (keys, rows, singleWriter) =>
+            ) { (keys, rows, singleWriter, appended) =>
               // A tuple of independent IN lists is a Cartesian superset, not the exact
               // keys used to select these rows. Keep composite or wide sets relational.
               val fields = keys.schema.fields
+              // Rows appended beside the replaced keys lie outside any test of those keys. One MERGE writes both.
               val predicate =
                 if (
-                  fields.length == 1 && (fields.head.dataType == StringType || fields.head.dataType == DateType ||
+                  !appended && fields.length == 1 && (fields.head.dataType == StringType || fields.head.dataType == DateType ||
                     fields.head.dataType == IntegerType || fields.head.dataType == LongType)
                 )
                   boundedKeyPredicate(keys, fields, "")

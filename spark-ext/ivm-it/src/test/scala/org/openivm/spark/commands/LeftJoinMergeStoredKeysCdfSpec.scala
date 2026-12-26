@@ -112,11 +112,11 @@ class LeftJoinMergeStoredKeysCdfSpec extends IvmParitySpecBase("left-join-merge-
     sql("INSERT INTO ljm_events VALUES (300000, 1), (300001, 7), (300002, 6)")
     val few = refresh()
     few.steps should contain key "left_join_slice_merge"
-    few.steps("left_join_execution_scope") shouldBe "scope=affected_keys;changed_keys=12;selected_rows=12"
+    few.steps("left_join_execution_scope") shouldBe "scope=affected_keys;changed_keys=10;selected_rows=12"
     // Each pass of the MERGE over the stored rows keeps those whose key hashes like a changed one.
     few.joins should not be empty
     few.joins.forall(identity) shouldBe true
-    // So nothing the refresh runs sorts the 109990 stored rows against the 12 keys.
+    // So nothing the refresh runs sorts the 109990 stored rows against the 10 keys.
     few.shuffled should be < 50000L
 
     // A match moves and one is withdrawn, facts leave, and an owner moves to another account.
