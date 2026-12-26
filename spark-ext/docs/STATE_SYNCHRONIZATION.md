@@ -231,18 +231,23 @@ in `retained_blocks` can therefore leave dead bytes until RocksDB reclaims
 them during automatic compaction.
 
 **Retention.** Generation pruning removes old commits and their snapshot
-directories, then collects objects. At most once an hour, it lists the
-destination's objects and marks every object that no retained generation and
-no newer snapshot references. A marked object is deleted when a later
-publication finds it still unreferenced at least a grace period after the
-mark. The grace is 30 minutes, or the writer lease TTL plus the longest
+directories, then collects objects. At most once an hour, and at an
+application's first publication, it lists the destination's objects and marks
+every object that no retained generation and no newer snapshot references. The
+mark is a time since which no newest generation can have referenced the
+object: the later of the oldest retained generation's commit and the object's
+own write, plus five minutes of clock skew, or the listing time when that is
+earlier. A marked object is deleted when a publication finds it still
+unreferenced at least a grace period after its mark. A new application thus
+collects at its first publication what earlier applications replaced long
+enough ago, while a fresh upload of an unfinished publication waits a whole
+grace period. The grace is 30 minutes, or the writer lease TTL plus the longest
 publication seen plus five minutes of clock skew when that is longer, so an
 application that began restoring a replaced generation can finish. A
 generation that references an object again, as when the same bytes return,
-clears its mark when it commits, so the object is deleted only a whole grace
-period after a later listing finds it unreferenced again. Object age plays no
-part. A reader slower than the grace period finds an object missing and
-refuses; it never reads other rows. Each
+clears its mark when it commits, so the object waits a whole grace period
+again once that generation is replaced. A reader slower than the grace period
+finds an object missing and refuses; it never reads other rows. Each
 publication deletes at most 1,024 objects and confirms the writer lease
 before each batch of deletes, so a writer whose lease ended deletes nothing.
 Staged uploads older than a day are collected the same way. A publication

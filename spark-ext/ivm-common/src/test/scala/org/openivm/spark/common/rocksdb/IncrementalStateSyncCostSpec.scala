@@ -65,7 +65,7 @@ class IncrementalStateSyncCostSpec extends IncrementalStateSyncFixtures {
       read(spark, restored, "b") shouldBe rows("b", 1)
     }
 
-    it("deletes objects only after two passes find them unreferenced, and keeps every retained generation") {
+    it("deletes what recent commits stopped referencing only on a later pass, and keeps every retained generation") {
       val remote = newDir("remote")
       val spark  = newSpark(remote, FeatureGate.StateSyncRetainGenerationsKey -> "2")
       OpenIvmStateSync.setObjectGraceMsForTesting(Some(0L))

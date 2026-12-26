@@ -2814,11 +2814,12 @@ object OpenIvmStateSync {
   private def objectName(ref: OpenIvmSnapshotObjects.Ref): String = ref.digest.take(2) + "/" + ref.digest
 
   /** Deletes the V3 objects that no retained generation and no newer snapshot references. Objects are found by
-    * listing the destination at most once per [[ObjectListingMs]], and marked. A marked object is deleted only once
-    * it has stayed unreferenced for `graceMs` and still is, at most [[MaxObjectDeletesPerPublish]] per publish: a
-    * reader of a recently replaced generation can finish, and with the writer lease confirmed before each batch of
-    * deletes, nothing a newer writer references is deleted. A publish with no listing due and no mark old enough
-    * reads nothing. Returns the deleted objects.
+    * listing the destination at most once per [[ObjectListingMs]], and marked with a time since which no newest
+    * generation can have referenced them. A marked object is deleted only once that time is `graceMs` past and it is
+    * still unreferenced, at most [[MaxObjectDeletesPerPublish]] per publish: a reader of a recently replaced
+    * generation can finish, and with the writer lease confirmed before each batch of deletes, nothing a newer writer
+    * references is deleted. A publish with no listing due and no mark old enough reads nothing. Returns the deleted
+    * objects.
     */
   private def collectObjects(
       fs: FileSystem,
@@ -2840,12 +2841,20 @@ object OpenIvmStateSync {
     val live          = scala.collection.mutable.HashSet.empty[String]
     def keep(snapshot: Path, digest: String): Unit =
       OpenIvmIncrementalSnapshot.references(fs, controlRoot, snapshot, digest)(ref => live += objectName(ref))
-    retained.foreach { generation =>
+    val commitTimes = retained.map { generation =>
       val commit = fs.getFileStatus(new Path(new Path(controlRoot, "commits"), s"$generation.commit"))
       readCommitRecord(fs, commit, generation)
         .filter(_.incremental)
         .foreach(proof => keep(new Path(snapshotsRoot, generation), proof.digest))
+      commit.getModificationTime
     }
+    // No generation committed since the oldest retained one references an unreferenced object, so no newest
+    // generation has referenced it since that commit, give or take clock skew. A commit record is renamed into place
+    // just after it is written. The later of that and the object's own write also keeps a fresh upload of an
+    // unfinished publication for a whole grace period. A new application thus collects at once what an earlier one
+    // replaced long enough ago.
+    def unusedSince(written: Long): java.lang.Long =
+      math.min(now, math.max(commitTimes.headOption.getOrElse(now), written) + ClockSkewMs)
     // A newer snapshot, committed or not, may be a writer's publication in progress or a recorded first upload.
     fs.listStatus(snapshotsRoot)
       .iterator
@@ -2875,7 +2884,7 @@ object OpenIvmStateSync {
           (StagedObject.pattern.matcher(name).matches() && now - status.getModificationTime >= StaleUploadMs)
         ) {
           unreferenced += name
-          marks.putIfAbsent(name, now)
+          marks.putIfAbsent(name, unusedSince(status.getModificationTime))
         }
       }
       marks.keySet().retainAll(unreferenced.asJava)
@@ -2891,7 +2900,6 @@ object OpenIvmStateSync {
         log.warn(s"openivm state-sync: objects of generation ${confirmed.generation} are missing at $controlRoot")
       }
     } else marks.keySet().removeIf(name => live.contains(name))
-    // Only an object a previous pass marked can be due, so every deletion needs two passes.
     val due = marks
       .entrySet()
       .asScala

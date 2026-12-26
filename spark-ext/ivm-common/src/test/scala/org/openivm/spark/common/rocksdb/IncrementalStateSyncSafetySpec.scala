@@ -88,7 +88,7 @@ class IncrementalStateSyncSafetySpec extends IncrementalStateSyncFixtures {
       OpenIvmStateSync.backupNow(spark)
       val first = commits(remote).last
       val held  = holdRoot(remote, first)
-      // Objects as old as can be: age plays no part in collection.
+      // Objects as old as can be: their age alone never makes them due.
       stored(remote).foreach(name => Files.setLastModifiedTime(objectFile(remote, name), FileTime.fromMillis(0L)))
       (2 to 3).foreach { round =>
         write(spark, "a", rows("a", round))
@@ -136,6 +136,37 @@ class IncrementalStateSyncSafetySpec extends IncrementalStateSyncFixtures {
       now.addAndGet(Grace + 1L)
       OpenIvmStateSync.backupNow(spark)
       stored(remote) should not contain name
+    }
+
+    it("collects at a new application's first publication what an earlier one replaced long enough ago") {
+      val remote = newDir("remote")
+      val spark  = newSpark(remote, FeatureGate.StateSyncRetainGenerationsKey -> "2")
+      collectionClock()
+      (1 to 3).foreach { round =>
+        write(spark, "a", rows("a", round))
+        OpenIvmStateSync.backupNow(spark)
+      }
+      def live: Set[String] = commits(remote).flatMap(referenced(remote, _)).toSet
+      stored(remote).diff(live) should not be empty
+      // The next application starts a grace period, and the clock-skew margin, after the last commit.
+      newApplication(spark)
+      val now = collectionClock()
+      now.addAndGet(Grace + 6L * 60L * 1000L)
+      // An unfinished publication's upload, written just now and not referenced yet.
+      val bytes = new Array[Byte](4096)
+      new java.util.Random(17L).nextBytes(bytes)
+      val digest = OpenIvmSnapshotObjects.sha256(bytes)
+      val upload = digest.take(2) + "/" + digest
+      Files.createDirectories(objectFile(remote, upload).getParent)
+      Files.write(objectFile(remote, upload), bytes)
+      Files.setLastModifiedTime(objectFile(remote, upload), FileTime.fromMillis(now.get()))
+      write(spark, "a", rows("a", 4))
+      OpenIvmStateSync.backupNow(spark)
+      stored(remote) shouldBe live + upload
+      read(spark, restoreInto(spark), "a") shouldBe rows("a", 4)
+      now.addAndGet(Grace + 1L)
+      OpenIvmStateSync.backupNow(spark)
+      stored(remote) shouldBe live
     }
   }
 
