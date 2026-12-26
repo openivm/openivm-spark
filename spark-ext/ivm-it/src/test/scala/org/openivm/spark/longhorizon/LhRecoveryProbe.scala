@@ -64,7 +64,9 @@ object LhRecoveryProbe {
     val day     = a.get("day").map(_.toLong).getOrElse(0L)
     val at      = T0.plusSeconds(day * 86400L)
     val openivm = Set("run", "lose", "maint")(phase)
-    val local   = a.root.resolve(s"state-$phase-$day-${System.nanoTime()}")
+    // Each product run's driver uses the same empty local state root; OpenIVM binds a view's scope to that path.
+    val local = a.root.resolve("local-state")
+    if (openivm) LhSession.wipe(local.toFile)
     val extra =
       if (!openivm) Map.empty[String, String]
       else

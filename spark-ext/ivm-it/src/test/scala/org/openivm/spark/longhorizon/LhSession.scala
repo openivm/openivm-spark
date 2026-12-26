@@ -113,6 +113,13 @@ object LhSession {
   def chain(error: Throwable): Seq[Throwable] =
     Iterator.iterate(error)(_.getCause).takeWhile(_ != null).take(12).toVector
 
+  /** Removes `file` and everything under it, as a fresh VM starts without the last run's local files. */
+  def wipe(file: java.io.File): Unit = {
+    if (file.isDirectory) Option(file.listFiles()).toVector.flatten.foreach(wipe)
+    file.delete()
+    ()
+  }
+
   def describe(error: Throwable): String =
     chain(error).map(e => s"${e.getClass.getName}: ${String.valueOf(e.getMessage).take(600)}").mkString(" <- ")
 }

@@ -4,7 +4,6 @@ import java.io.File
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
 import java.time.Instant
-import java.util.UUID
 import java.util.concurrent.{ConcurrentHashMap, ExecutorCompletionService, Executors}
 import java.util.concurrent.atomic.AtomicLong
 
@@ -33,7 +32,9 @@ object LhDbt {
   def main(args: Array[String]): Unit = {
     val a     = LhArgs.parse(args)
     val lane  = a.lane
-    val local = a.root.resolve("state").resolve(f"cycle-${a.cycle}%04d-${UUID.randomUUID().toString.take(8)}")
+    // Every product run's driver uses the same empty local state root; OpenIVM binds a view's scope to that path.
+    val local = a.root.resolve("local-state")
+    LhSession.wipe(local.toFile)
     val extra = Map(
       "spark.openivm.enabled"                    -> "true",
       "spark.openivm.changeFeed.mode"            -> "cdf",

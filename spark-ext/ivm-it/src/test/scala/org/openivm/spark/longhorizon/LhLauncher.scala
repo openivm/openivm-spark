@@ -184,6 +184,7 @@ object LhLauncher {
   }
 
   private def deleteStates(root: Path, cycle: Int): Unit = {
+    LhSession.wipe(root.resolve("local-state").toFile)
     val states = root.resolve("state").toFile
     Option(states.listFiles()).toVector.flatten.filter(_.getName.startsWith(f"cycle-$cycle%04d-")).foreach(delete)
   }
