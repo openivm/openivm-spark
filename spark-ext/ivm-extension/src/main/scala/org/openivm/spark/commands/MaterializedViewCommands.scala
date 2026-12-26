@@ -3871,7 +3871,10 @@ private[commands] object MvCommandHelper {
         if (inner.isEmpty) return spec.copy(suffixSql = None)
         val cols = userOutputColumns.map(c => s"`${c.replace("`", "``")}`").mkString(", ")
         try {
-          spark.sql(s"SELECT $cols FROM ($inner) __openivm_topk_preview $suffix").queryExecution.analyzed
+          StatementSnapshots
+            .frame(spark, s"SELECT $cols FROM ($inner) __openivm_topk_preview $suffix")
+            .queryExecution
+            .analyzed
           spec
         } catch { case NonFatal(_) => spec.copy(suffixSql = None) }
     }
@@ -4056,7 +4059,11 @@ private[commands] object MvCommandHelper {
             case a: Attribute                              => a.withQualifier(Nil)
           }.sql
           // Resolve the rendered filter against the actual backing schema before any write.
-          val preview = spark.sql(s"SELECT * FROM ($sparkInitialLoadSql) __openivm_having_preview WHERE ($predicate)")
+          val preview =
+            StatementSnapshots.frame(
+              spark,
+              s"SELECT * FROM ($sparkInitialLoadSql) __openivm_having_preview WHERE ($predicate)"
+            )
           require(havingPredicateIsSafe(predicate, preview.schema.fieldNames.toSet), "Unsafe GROUP_RECOMPUTE HAVING")
           Right(Some(predicate))
         } else {
@@ -4128,7 +4135,7 @@ private[commands] object MvCommandHelper {
         .flatMap(substitute(_, sources))
         .map(reference.exprId -> _.canonicalized)
     }
-    val analyzed = spark.sql(sparkInitialLoadSql).queryExecution.analyzed
+    val analyzed = StatementSnapshots.frame(spark, sparkInitialLoadSql).queryExecution.analyzed
     val physical = Try(InlineCTE(alwaysInline = true)(analyzed)).getOrElse(analyzed)
     val columns  = lineage(physical, scala.collection.mutable.Set.empty[String])
     if (ambiguous) Map.empty
@@ -4299,8 +4306,8 @@ private[commands] object MvCommandHelper {
       def columns(viewBodySql: => String): Option[Set[String]] =
         try
           Some(
-            spark
-              .sql(s"SELECT * FROM ($viewBodySql) __openivm_having_preview LIMIT 0")
+            StatementSnapshots
+              .frame(spark, s"SELECT * FROM ($viewBodySql) __openivm_having_preview LIMIT 0")
               .schema
               .fieldNames
               .toSet
@@ -5029,7 +5036,7 @@ case class CreateMaterializedViewCommand(
             sourceOptions.nonEmpty && meta.properties.contains(DeltaSourcePolicy.Property),
             "Existing Delta input policy differs from CREATE IF NOT EXISTS"
           )
-          val live                     = spark.sql(originalQueryText).queryExecution.analyzed
+          val live                     = StatementSnapshots.frame(spark, originalQueryText).queryExecution.analyzed
           val (sources, schemas, _, _) = collectSourceSchemas(live)
           val rules =
             DeltaInputs.resolve(spark, live, sourceOptions, sources, Some(name), DeltaInputs.recordedPolicies(meta))
@@ -5076,7 +5083,7 @@ case class CreateMaterializedViewCommand(
               spark,
               name,
               originalQueryText,
-              spark.sql(originalQueryText).queryExecution.analyzed,
+              StatementSnapshots.frame(spark, originalQueryText).queryExecution.analyzed,
               refreshPolicy,
               Some(meta.properties)
             )
@@ -5758,7 +5765,7 @@ case class CreateMaterializedViewCommand(
       else sparkInitialLoadSql
     )(_.sql)
     val physicalInitialPlan = profile.timeStep("create_analyze_physical_schema") {
-      clocked.fold(spark.sql(viewBodySql).queryExecution.analyzed)(_.plan.frozen)
+      clocked.fold(StatementSnapshots.frame(spark, viewBodySql).queryExecution.analyzed)(_.plan.frozen)
     }
     val initialCountPlan = DistinctCountPredicates.initial(spark, physicalInitialPlan, effectiveRefreshType)
     val calendarCreateWitness =
@@ -9219,7 +9226,10 @@ case class RefreshMaterializedViewCommand(
         !changeFeedSources.forall(source => lockedKeys.contains(qualifiedSourceKey(spark, source))) &&
         meta.sourceTables.map(_.split("\\.").last.toLowerCase(java.util.Locale.ROOT)).distinct.size ==
         meta.sourceTables.distinct.size &&
-        JoinedCdfCut.rereadsInputs(meta.refreshType, Try(spark.sql(meta.querySql).queryExecution.analyzed).toOption)
+        JoinedCdfCut.rereadsInputs(
+          meta.refreshType,
+          Try(StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed).toOption
+        )
       // Retain the snapshots that determined the change ranges, including quiet
       // inputs. A later lookup can observe a commit outside this refresh, or a
       // name that now resolves to another physical table.
@@ -9246,7 +9256,7 @@ case class RefreshMaterializedViewCommand(
         changeFeedSources.distinct.flatMap { source =>
           locked.get(qualifiedSourceKey(spark, source)).flatMap { dep =>
             Try {
-              val rows = spark.table(source)
+              val rows = StatementSnapshots.table(spark, source)
               val plan = rows.queryExecution.analyzed
               for {
                 _   <- WindowRefreshSources.identifier(plan)
@@ -9309,7 +9319,9 @@ case class RefreshMaterializedViewCommand(
         AppendOnlyProjection.hasUnionAll(meta.querySql) && !SparkTimeTravelSql.hasSnapshotPin(meta.querySql)
       lazy val collectUnion = canBindCdf && !forcedFull && changeFeedSources.size > 1 && appendUnion
       lazy val scopeQuery =
-        evidenceQuery.orElse(lockedDefinition).getOrElse(spark.sql(meta.querySql).queryExecution.analyzed)
+        evidenceQuery
+          .orElse(lockedDefinition)
+          .getOrElse(StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed)
       // The columns of a source the view reads: only their physical identity decides whether its change feed applies.
       def readColumns(source: String): Option[Set[String]] =
         Try(scopeQuery).toOption.flatMap(SourceColumnIdentity.referenced(_, source))
@@ -9861,7 +9873,8 @@ case class RefreshMaterializedViewCommand(
             quietWrappers.contains(source)
           }
         } else Map.empty[String, Snapshot]
-      // A substitute whose inputs changed under it can fail analysis in any way, none of which proves it.
+      // A substitute whose inputs changed under it can fail analysis in any way, none of which proves it. The name
+      // is resolved again, not read as the statement resolved it: it can name another table or view by now.
       def boundRows(source: String): DataFrame =
         try {
           val rows = spark.table(source)
@@ -10451,11 +10464,11 @@ case class RefreshMaterializedViewCommand(
         else Map.empty[String, DataFrame]
       lazy val originalAnalyzed = joinedCut.bind(
         if (lockedInputs.isEmpty || pinnedQuery)
-          spark.sql(meta.querySql).queryExecution.analyzed
+          StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed
         else
           (if (bindSnapshotFiles) None else lockedDefinition)
             .orElse(AppendOnlyProjection.analyzeWithResolvedSources(spark, meta.querySql, lockedInputs))
-            .getOrElse(spark.sql(meta.querySql).queryExecution.analyzed)
+            .getOrElse(StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed)
       )
       // Proven before the rebaseline decision, above.
       val textCut          = if (provesTextCut && cdfRebaselineReasons.isEmpty) Some(directTextCut) else None
@@ -10493,7 +10506,9 @@ case class RefreshMaterializedViewCommand(
       val canConsumeCdfWithoutWrite = sourcesOnlyConsume && !clocked
       // A clocked program without a clock in its query changes only through its sources.
       lazy val canConsumeNetZeroCdf =
-        sourcesOnlyConsume && (!clocked || !ClockedCdf.timed(spark.sql(meta.querySql).queryExecution.analyzed))
+        sourcesOnlyConsume && (!clocked || !ClockedCdf.timed(
+          StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed
+        ))
       // Inputs that only deleted rows and appended them again, as an in-place seed reload does, usually net to no
       // change, so probing their change rows pays for itself (#459). Other mutations are probed only on request.
       lazy val reloadOnly =
@@ -10544,7 +10559,7 @@ case class RefreshMaterializedViewCommand(
                     Try(
                       CdfNetChangeGrouping.windowColumns(
                         spark,
-                        spark.sql(meta.querySql).queryExecution.analyzed,
+                        StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed,
                         meta.sourceTables.head
                       )
                     ).getOrElse(Map.empty[String, Set[String]])
@@ -10834,7 +10849,7 @@ case class RefreshMaterializedViewCommand(
                   val relation = projectionRows
                     .get(source)
                     .orElse(resolvedCdf.get(source).map(_.rows))
-                    .getOrElse(spark.table(source))
+                    .getOrElse(StatementSnapshots.table(spark, source))
                   relations += source -> joinedCut.rows(source, relation)
                   relation.schema
                 }
@@ -10851,7 +10866,7 @@ case class RefreshMaterializedViewCommand(
         meta,
         freshSchemas,
         freshIdentities,
-        () => spark.sql(meta.querySql).queryExecution.analyzed
+        () => StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed
       ) match {
         case SourceFingerprint.Changed(freshFingerprint) =>
           emitEnd("schema_drift", meta.refreshTypeName, changeBatches.size)
@@ -11490,7 +11505,11 @@ case class RefreshMaterializedViewCommand(
                   ExactDecimalAverage.storedAverages(targetSchema)
                 ),
                 RankingCasts.storedAsDefined(
-                  Try(RankingCasts.definitionColumns(spark.sql(meta.querySql).queryExecution.analyzed))
+                  Try(
+                    RankingCasts.definitionColumns(
+                      StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed
+                    )
+                  )
                     .getOrElse(Map.empty[String, DataType]),
                   targetSchema
                 )
@@ -11521,7 +11540,7 @@ case class RefreshMaterializedViewCommand(
               )
           }
         }
-        lazy val fullRefreshRows = spark.sql(fullRefreshSql)
+        lazy val fullRefreshRows = StatementSnapshots.frame(spark, fullRefreshSql)
         // Bind qualified input names from this command's schema check. The policy
         // baseline still pins each read and verifies the live identities after writing.
         lazy val policyInputs =
@@ -12341,7 +12360,7 @@ case class RefreshMaterializedViewCommand(
         cdfChangeBatches.forall(b => cdfBatchVerdicts.get(b.baseTable).contains(BatchVerdict.InsertOnly))
       ) {
         val result = Try {
-          val query  = spark.sql(meta.querySql).queryExecution.analyzed
+          val query  = StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed
           val pinned = CdfCreateSnapshots.capture(spark, meta.sourceTables, freshSchemas, Nil, query)
           val locks  = lockedUpstreams.map(dep => dep.deltaLogDataPath -> dep.deltaTableMetadataId).toSet
           for {
@@ -12372,7 +12391,7 @@ case class RefreshMaterializedViewCommand(
         !staticSettingsChanged && wrapperResets.isEmpty &&
         cdfChangeBatches.size == changeBatches.size && !replaceBatch
       ) {
-        val query  = spark.sql(meta.querySql).queryExecution.analyzed
+        val query  = StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed
         val pinned = CdfCreateSnapshots.capture(spark, meta.sourceTables, freshSchemas, Nil, query)
         val pending = profile.timeStep("range_input_groups_delta") {
           RangeAggregateState.attempt(
@@ -12463,7 +12482,7 @@ case class RefreshMaterializedViewCommand(
               // key. CREATE already checked this restored projection.
               val physicalSql =
                 meta.properties.getOrElse(SparkExpressionPrepass.RestoredInitialLoadProperty, meta.querySql)
-              val query   = joinedCut.bind(spark.sql(physicalSql).queryExecution.analyzed)
+              val query   = joinedCut.bind(StatementSnapshots.frame(spark, physicalSql).queryExecution.analyzed)
               val lookups = meta.sourceTables.filterNot(_ == batch.baseTable)
               for {
                 log <- DeltaTableVersion.deltaLogOption(spark, batch.baseTable)
@@ -12514,7 +12533,7 @@ case class RefreshMaterializedViewCommand(
           if (canBindCdf && projectionInputs.nonEmpty && !SparkTimeTravelSql.hasSnapshotPin(sql))
             AppendOnlyProjection.analyzeWithResolvedSources(spark, sql, projectionInputs)
           else None
-        joinedCut.bind(known.getOrElse(spark.sql(sql).queryExecution.analyzed))
+        joinedCut.bind(known.getOrElse(StatementSnapshots.frame(spark, sql).queryExecution.analyzed))
       }
       lazy val signedPlan =
         if (canBindCdf && projectionInputs.size > lockedInputs.size) analyzeForRepair(meta.querySql)
@@ -14016,7 +14035,7 @@ case class RefreshMaterializedViewCommand(
                     Some(source -> currentRelations(source))
                   else {
                     val relation = currentSourceRelations.get(source).orElse {
-                      try Some(spark.table(source))
+                      try Some(StatementSnapshots.table(spark, source))
                       catch { case _: AnalysisException => None }
                     }
                     relation
@@ -14024,7 +14043,13 @@ case class RefreshMaterializedViewCommand(
                       .orElse(layoutBatches.get(source).flatMap(_.wrapped).map { upstream =>
                         val names = PublicOutputNames.of(upstream.properties)
                         RefreshPolicyTransition
-                          .publicSnapshot(spark, upstream, spark.table(source).schema, names, version)
+                          .publicSnapshot(
+                            spark,
+                            upstream,
+                            StatementSnapshots.table(spark, source).schema,
+                            names,
+                            version
+                          )
                       })
                       .map { snapshot =>
                         val prefix   = if (bindCurrent) "openivm_source_before" else "openivm_source_snapshot"
@@ -16015,7 +16040,7 @@ case class RefreshMaterializedViewCommand(
                             .keyedRecompute(
                               spark,
                               snapshot.body,
-                              spark.table(source),
+                              StatementSnapshots.table(spark, source),
                               grouped,
                               report,
                               saved,
@@ -18475,7 +18500,7 @@ case class RefreshMaterializedViewCommand(
         "startingVersion" -> (batches.map(_.startVersionExclusive).min + 1L).toString,
         "endingVersion"   -> batches.map(_.endVersionInclusive).max.toString
       ),
-      resolved.getOrElse(spark.table(source)),
+      resolved.getOrElse(StatementSnapshots.table(spark, source)),
       cdfEnd
     )
 
@@ -18573,7 +18598,7 @@ case class RefreshMaterializedViewCommand(
       batches
         .groupBy(_.baseTable)
         .exists { case (source, sourceBatches) =>
-          val rows   = resolved.getOrElse(source, spark.table(source))
+          val rows   = resolved.getOrElse(source, StatementSnapshots.table(spark, source))
           val schema = rows.schema
           // The projected schema is also part of the memo key. Sibling views
           // reading different columns must never share a net-zero verdict.
@@ -19647,13 +19672,13 @@ case class RefreshMaterializedViewCommand(
     windowSuffixShape(meta).flatMap { shape =>
       try {
         val mvCols     = spark.table(MvCommandHelper.sqlIdent(targetId)).columns.toSeq
-        val sourceCols = spark.table(meta.sourceTables.head).columns.toSeq
+        val sourceCols = StatementSnapshots.table(spark, meta.sourceTables.head).columns.toSeq
         // This shortcut evaluates the user query, which cannot synthesize
         // native hidden ROWS positions. Keep the native refresh program when
         // the backing table has columns absent from the public result.
         val publicCols = spark.table(MvCommandHelper.sqlIdent(name)).columns.toSeq
         if (
-          windowSuffixProvable(spark.sql(meta.querySql).queryExecution.analyzed, shape) &&
+          windowSuffixProvable(StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed, shape) &&
           mvCols.nonEmpty &&
           mvCols.forall(c => publicCols.exists(_.equalsIgnoreCase(c))) &&
           sourceCols.nonEmpty &&
@@ -19843,7 +19868,7 @@ case class RefreshMaterializedViewCommand(
     boundedRankShape(meta).flatMap { shape =>
       try {
         val mvCols     = spark.table(MvCommandHelper.sqlIdent(targetId)).columns.toSeq
-        val sourceCols = spark.table(meta.sourceTables.head).columns.toSeq
+        val sourceCols = StatementSnapshots.table(spark, meta.sourceTables.head).columns.toSeq
         if (
           mvCols.nonEmpty &&
           sourceCols.nonEmpty &&
