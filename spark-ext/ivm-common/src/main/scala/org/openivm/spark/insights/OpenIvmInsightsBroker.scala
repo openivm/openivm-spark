@@ -429,6 +429,40 @@ object OpenIvmInsightsBroker {
   def currentModelContext(spark: SparkSession): Option[ModelContext] =
     currentCapture(spark).flatMap { case (_, capture) => capture.modelContext }
 
+  /** The request and dbt node of the running request a dbt node began for `relation`, when the calling thread's own
+    * request names another relation or there is none. dbt begins a request with one statement and runs its model's
+    * statements with others, and a shared driver can run those on another thread, whose request then names another
+    * node (#531). None unless exactly one running request targets the relation.
+    */
+  private[spark] def requestFor(spark: SparkSession, relation: String): Option[(String, String)] =
+    if (spark == null || relation == null) None
+    else if (currentCapture(spark).exists(_._2.modelContext.forall(c => sameRelation(c.targetRelation, relation))))
+      None
+    else
+      Option(Applications.get(spark.sparkContext.applicationId)).flatMap { app =>
+        app.synchronized {
+          app.captures.values.filter { capture =>
+            capture.requestStatus.isEmpty && capture.modelContext.exists(c => sameRelation(c.targetRelation, relation))
+          }.toList match {
+            case only :: Nil => Some(only.requestId -> only.dbtNodeId)
+            case _           => None
+          }
+        }
+      }
+
+  // Whether two spellings name one relation: they agree on every part both spell, ignoring quotes and case.
+  private def sameRelation(left: String, right: String): Boolean = {
+    def parts(name: String) =
+      name
+        .split('.')
+        .toSeq
+        .map(_.trim.stripPrefix("`").stripSuffix("`").toLowerCase(java.util.Locale.ROOT))
+        .filter(_.nonEmpty)
+    val (a, b) = (parts(left), parts(right))
+    val shared = math.min(a.size, b.size)
+    shared > 0 && a.takeRight(shared) == b.takeRight(shared)
+  }
+
   def currentMvQueryHashDecision(spark: SparkSession): Option[MvQueryHashDecision] =
     currentCapture(spark).flatMap { case (_, capture) => capture.mvQueryHashDecision }
 

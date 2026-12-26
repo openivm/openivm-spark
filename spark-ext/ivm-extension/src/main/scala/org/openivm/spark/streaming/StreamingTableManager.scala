@@ -24,6 +24,7 @@ import org.openivm.spark.common.rocksdb.{OpenIvmStateBarrier, OpenIvmStateSync}
 import org.openivm.spark.common.{
   LifecycleDeadline,
   LifecycleDeadlineContext,
+  LifecycleReadWriteLock,
   RetainedDeltaRows,
   LifecycleLockTimeoutException,
   MvCatalog,
@@ -37,7 +38,6 @@ import org.slf4j.LoggerFactory
 
 import java.util.concurrent.{ConcurrentHashMap, ScheduledFuture}
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.locks.ReentrantLock
 import java.util.{Collections, UUID, WeakHashMap}
 import scala.concurrent.duration.FiniteDuration
 import scala.jdk.CollectionConverters._
@@ -251,16 +251,18 @@ object StreamingTableManager {
     ).orElse(StreamingTableMetadata.pendingResetIntent(spark, identity, plannedPath).map(_.descendants))
     val descendants = rebuildAdmission.getOrElse(Seq.empty)
     val lockKeys = StreamingTableRegistry.provisionalKey(identity, plannedPath) +:
-      (dependencySources.map(source => StreamingTableRegistry.lifecycleLockKey(source.parentIdentity)) ++
-        descendants
-          .filter(_.kind == "streaming")
-          .map(target => StreamingTableRegistry.lifecycleLockKey(target.identity)))
-    val readLockKeys      = dependencySources.map(_.parentIdentity)
-    val writeLockKeys     = identity +: descendants.map(_.identity)
+      descendants
+        .filter(_.kind == "streaming")
+        .map(target => StreamingTableRegistry.lifecycleLockKey(target.identity))
+    // A stream only reads its managed upstreams, so streams over one upstream share its guard while each waits for
+    // its own synchronous publication; the upstream's own CREATE, rebuild or DROP still excludes them (#531).
+    val sourceLockKeys = dependencySources.map(source => StreamingTableRegistry.lifecycleLockKey(source.parentIdentity))
+    val readLockKeys   = dependencySources.map(_.parentIdentity)
+    val writeLockKeys  = identity +: descendants.map(_.identity)
     val admissionDeadline = insight.startAdmission()
 
     RefreshMutex.withLocks(readLockKeys, writeLockKeys, admissionDeadline) {
-      StreamingTableRegistry.withTargetLocks(spark, lockKeys, admissionDeadline) {
+      StreamingTableRegistry.withTargetLocks(spark, lockKeys, sourceLockKeys, admissionDeadline) {
         val verifiedDependencySources = resolveManagedDependencySources(spark, definition)
         if (verifiedDependencySources != dependencySources)
           StreamingTableErrors.invalid(
@@ -3603,7 +3605,7 @@ private[streaming] object StreamingTableRegistry {
   )
 
   private[streaming] final class ContextRegistry(workActive: String => Option[Boolean]) {
-    val locks            = new ConcurrentHashMap[String, ReentrantLock]()
+    val locks            = new ConcurrentHashMap[String, LifecycleReadWriteLock]()
     val entries          = new ConcurrentHashMap[String, Entry]()
     val queryToTarget    = new ConcurrentHashMap[String, String]()
     val preparedNames    = new ConcurrentHashMap[String, String]()
@@ -3671,17 +3673,17 @@ private[streaming] object StreamingTableRegistry {
   def lifecycleLockKey(identity: String): String = s"identity:$identity"
 
   def withTargetLock[A](spark: SparkSession, key: String)(body: => A): A = {
-    val lock = targetLock(context(spark), key)
+    val lock = targetLock(context(spark), key).writeLock()
     lock.lock()
     try body
     finally lock.unlock()
   }
 
   def withTargetLock[A](spark: SparkSession, key: String, deadline: LifecycleDeadline)(body: => A): A =
-    deadline.withLock(targetLock(context(spark), key), key)(body)
+    deadline.withWriteLock(targetLock(context(spark), key), key)(body)
 
-  private[streaming] def targetLock(registry: ContextRegistry, key: String): ReentrantLock = {
-    val proposed = new ReentrantLock()
+  private[streaming] def targetLock(registry: ContextRegistry, key: String): LifecycleReadWriteLock = {
+    val proposed = new LifecycleReadWriteLock()
     val existing = registry.locks.putIfAbsent(key, proposed)
     if (existing == null) proposed else existing
   }
@@ -3694,11 +3696,25 @@ private[streaming] object StreamingTableRegistry {
     acquire(0)
   }
 
-  def withTargetLocks[A](spark: SparkSession, keys: Seq[String], deadline: LifecycleDeadline)(body: => A): A = {
-    val ordered = keys.distinct.sorted
+  def withTargetLocks[A](spark: SparkSession, keys: Seq[String], deadline: LifecycleDeadline)(body: => A): A =
+    withTargetLocks(spark, keys, Seq.empty, deadline)(body)
+
+  /** Takes the guards of `keys` exclusively and those of `shared`, which the command only reads, shared with other
+    * readers, in one canonical order under `deadline`.
+    */
+  def withTargetLocks[A](spark: SparkSession, keys: Seq[String], shared: Seq[String], deadline: LifecycleDeadline)(
+      body: => A
+  ): A = {
+    val exclusive = keys.toSet
+    val ordered   = (keys ++ shared).distinct.sorted
     def acquire(index: Int): A =
       if (index == ordered.size) body
-      else withTargetLock(spark, ordered(index), deadline)(acquire(index + 1))
+      else {
+        val key  = ordered(index)
+        val lock = targetLock(context(spark), key)
+        if (exclusive(key)) deadline.withWriteLock(lock, key)(acquire(index + 1))
+        else deadline.withReadLock(lock, key)(acquire(index + 1))
+      }
     acquire(0)
   }
 
