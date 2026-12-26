@@ -14360,10 +14360,18 @@ case class RefreshMaterializedViewCommand(
                       val result = profile.timeObservedStep("spark_sql", s"query_log_order=$qOrder;attempt=0") {
                         GeneratedActionOwnership.withTrace(spark, traceAction, "sql") {
                           val bound = refreshStartHeads.bind(sql)
+                          // A compiled MERGE into a small view rewrites the files it touches. With deletion
+                          // vectors Delta plans and runs the MERGE source one more time to mark the old rows.
+                          val targetMerge =
+                            if (SparkRefreshRewriter.isMergeStatement(sql) && writesTarget(sql))
+                              smallTargetWriteConf(spark, meta.location, "merge")
+                            else Map.empty[String, String]
                           def execute() =
-                            ClusteredReplaceAll
-                              .parse(spark, bound)
-                              .fold(TempViewSql.execute(spark, bound))(_.run(spark))
+                            withSessionConf(spark, targetMerge) {
+                              ClusteredReplaceAll
+                                .parse(spark, bound)
+                                .fold(TempViewSql.execute(spark, bound))(_.run(spark))
+                            }
                           val counted = CommandConcurrencyInjection.watchesLaterTargetWrites && writesTarget(sql)
                           if (counted && targetWritesExecuted > 0)
                             CommandConcurrencyInjection.maybePauseBeforeLaterTargetWrite()
@@ -18697,7 +18705,9 @@ case class RefreshMaterializedViewCommand(
     val smallTarget =
       try {
         val snapshot = DeltaLog.forTable(spark, new Path(targetLocation)).unsafeVolatileSnapshot
-        snapshot.version >= 0 && snapshot.sizeInBytes <= CopyOnWriteMaxBytes
+        // The commit's checksum file records the size. Without one Delta runs a job over the whole log for it.
+        snapshot.version >= 0 &&
+        snapshot.checksumOpt.fold(snapshot.sizeInBytes)(_.tableSizeBytes) <= CopyOnWriteMaxBytes
       } catch { case NonFatal(_) => false }
     if (smallTarget) Map(s"spark.databricks.delta.$operation.deletionVectors.persistent" -> "false")
     else Map.empty

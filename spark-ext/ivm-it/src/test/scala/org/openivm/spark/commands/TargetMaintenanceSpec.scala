@@ -59,15 +59,15 @@ abstract class TargetMaintenanceScenarios extends IvmParitySpecBase("target-main
       ).foreach { statement =>
         val before = meta
         val purge  = statement.startsWith("REORG")
-        // Every variant's target holds deletion vectors here, which REORG PURGE rewrites in a commit of its own. The
-        // count MERGE runs copy-on-write only for a batch that touches an all-NULL key group or stale rows (#336).
-        if (purge) withClue("deletion vectors before REORG PURGE: ") {
-          val files = DeltaLog.forTable(spark, before.location).update().allFiles
-          files.where("deletionVector IS NOT NULL").isEmpty shouldBe false
-        }
-        spark.sql(statement).collect()
+        // A compiled MERGE into a target this small runs copy-on-write, so only the window variant, whose
+        // replaceWhere deletes rows, holds deletion vectors here. REORG PURGE rewrites them in a commit of its own
+        // and commits nothing where there are none.
+        val vectors =
+          !DeltaLog.forTable(spark, before.location).update().allFiles.where("deletionVector IS NOT NULL").isEmpty
+        if (purge) withClue("deletion vectors before REORG PURGE: ")(vectors shouldBe (kind == "window"))
+        if (!purge || vectors) spark.sql(statement).collect()
         val end = mvDataVersion(mv)
-        withClue(statement) {
+        if (!purge || vectors) withClue(statement) {
           end should be > before.lastVersion
           guarded(mv) shouldBe "no_pending_deltas"
           refreshMv(mv)
