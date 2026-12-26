@@ -76,7 +76,7 @@ private[rocksdb] object OpenIvmSnapshotArchive {
 
   /** Probe an evenly distributed 4 KiB sample before spending CPU compressing a whole block. */
   final class CompressionProbe(
-      probe: Deflater = new Deflater(Deflater.BEST_SPEED, true),
+      probe: Deflater,
       sample: Array[Byte] = new Array[Byte](4096)
   ) extends AutoCloseable {
     private val compressed = new Array[Byte](sample.length * 98 / 100)

@@ -11,9 +11,10 @@ import java.io.{
 }
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, LinkOption, StandardOpenOption}
-import java.util.zip.{DeflaterOutputStream, Inflater, InflaterInputStream}
+import java.util.zip.{Deflater, DeflaterOutputStream, InflaterInputStream}
 
 import org.apache.hadoop.fs.{FileSystem, Path}
+import org.openivm.spark.common.DirectZlib
 
 /** A complete V3 file inventory. The commit proves a fixed-size root, and each edge proves the
   * encoded length and SHA-256 of its child. No generation needs an earlier generation to restore.
@@ -58,23 +59,23 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
     buffer.toByteArray
   }
 
-  private def compress(raw: Array[Byte]): Array[Byte] = {
-    val buffer = new ByteArrayOutputStream()
-    val out    = new DeflaterOutputStream(buffer)
-    try out.write(raw)
-    finally out.close()
-    buffer.toByteArray
-  }
+  private def compress(raw: Array[Byte]): Array[Byte] =
+    DirectZlib.compressing { deflater =>
+      val buffer = new ByteArrayOutputStream()
+      val out    = new DeflaterOutputStream(buffer, deflater, math.min(DirectZlib.SliceBytes, raw.length))
+      try out.write(raw)
+      finally out.close()
+      buffer.toByteArray
+    }
 
-  private def inflate(data: Array[Byte], limit: Int): Array[Byte] = {
-    val inflater = new Inflater()
-    try {
-      val in      = new InflaterInputStream(new ByteArrayInputStream(data), inflater)
+  private def inflate(data: Array[Byte], limit: Int): Array[Byte] =
+    DirectZlib.decompressing { inflater =>
+      val in =
+        new InflaterInputStream(new ByteArrayInputStream(data), inflater, math.min(DirectZlib.SliceBytes, data.length))
       val decoded = in.readNBytes(limit + 1)
       check(decoded.length <= limit && inflater.finished() && inflater.getBytesRead == data.length, "page encoding")
       decoded
-    } finally inflater.end()
-  }
+    }
 
   // The byte length determines the exact number and depth of blocks, even for files larger than a page of refs.
   private[rocksdb] def fileParts(length: Long)(visit: Long => Unit): Unit = {
@@ -112,7 +113,7 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
       Entry(name, file, size)
     }.toVector
 
-    val probe = new OpenIvmSnapshotArchive.CompressionProbe
+    val probe = new OpenIvmSnapshotArchive.CompressionProbe(new DirectZlib.Compressor(Deflater.BEST_SPEED, true))
     def writeFile(in: DataInputStream, length: Long): Ref = {
       if (length <= BlockBytes) {
         val data = new Array[Byte](length.toInt)

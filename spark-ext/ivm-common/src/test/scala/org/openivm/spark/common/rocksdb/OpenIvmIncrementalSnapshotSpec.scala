@@ -173,6 +173,37 @@ class OpenIvmIncrementalSnapshotSpec extends AnyFunSpec with Matchers {
     }
   }
 
+  it("reads legacy DEFLATE blocks across slices and resets the decoder after trailing bytes") {
+    fixture { f =>
+      val raw = new Array[Byte](1024 * 1024 + 1)
+      new java.util.Random(510L).nextBytes(raw)
+      raw.indices.foreach(i => raw(i) = (raw(i) & 15).toByte)
+      f.write("data", raw)
+      val compressed = new ByteArrayOutputStream()
+      val stream     = new DeflaterOutputStream(compressed)
+      try stream.write(raw)
+      finally stream.close()
+      compressed.size() should be > (64 * 1024)
+
+      def publish(name: String, data: Array[Byte]): Unit = {
+        f.publish(name)
+        val ref = new Writer(fs, f.control, f.receipts).put(data)
+        f.replaceLeaf(name) { out =>
+          out.writeByte(0)
+          out.writeInt(1)
+          out.writeUTF("data")
+          out.writeLong(raw.length.toLong)
+          ref.write(out)
+        }
+      }
+
+      publish("legacy", compressed.toByteArray)
+      publish("trailing", compressed.toByteArray :+ 0.toByte)
+      intercept[IOException](f.restore("trailing")).getMessage should include("page encoding")
+      Files.readAllBytes(f.restore("legacy").toPath.resolve("data")) shouldBe raw
+    }
+  }
+
   it("partitions a single large owner and bounds a sparse edit by the changed directory path") {
     fixture { f =>
       val prefix = "mvs/a/rocksdb/openivm-manifests/"
