@@ -3,7 +3,7 @@ package org.openivm.spark.commands
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations}
-import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshTypeCode, StatementSnapshots}
+import org.openivm.spark.common.{DeltaSourcePolicy, FeatureGate, MvCatalog, RefreshTypeCode, StatementSnapshots}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import java.time.{Instant, ZoneOffset}
@@ -144,6 +144,27 @@ class DeltaLogListingSpec extends IvmParitySpecBase("delta-log-listing") with Cd
       sql(s"CREATE MATERIALIZED VIEW dll_paired REFRESH POLICY INCREMENTAL AS $paired").collect()
     } shouldBe 2
     assertMvCorrect("dll_paired", paired)
+  }
+
+  it("lists its input's log once when IF NOT EXISTS restates a view with Delta input options") {
+    seeded
+    sql("CREATE TABLE dll_written (id STRING, v INT) USING DELTA")
+    sql("INSERT INTO dll_written VALUES ('a', 1)")
+    // Options the session's listed databases imply, options written on the input, and an exact pin.
+    Seq(
+      ("dll_listed_mv", "dll_t0", "SELECT id, logged_at FROM dll_landing.dll_t0"),
+      (
+        "dll_written_mv",
+        "dll_written",
+        "SELECT id, v FROM dll_written WITH ('changeFeedMode'='cdf', 'skipChangeCommits'='true')"
+      ),
+      ("dll_pinned_mv", "dll_written", "SELECT id, v FROM dll_written WITH ('skipChangeCommits'='false')")
+    ).foreach { case (view, input, query) =>
+      val statement = s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view REFRESH POLICY INCREMENTAL STRICT AS $query"
+      sql(statement).collect()
+      MvCatalog.lookup(spark, TableIdentifier(view)).get.properties should contain key DeltaSourcePolicy.Property
+      withClue(view)(listed(input)(sql(statement).collect()) shouldBe 1)
+    }
   }
 
   it("lists each input's log once per refresh, and once more to read its new commits") {

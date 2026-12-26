@@ -278,11 +278,13 @@ private[commands] object DeltaInputs extends Logging {
           case only :: Nil => Some(only)
           case _           => None
         }
+    // A written option names the relation it was written on, which the statement's analysis has already resolved.
     val declared = declarations
       .flatMap { declaration =>
         val name = declaration.identifier.map(quote).mkString(".")
-        val input =
-          derived(declaration).fold(occurrences(spark.table(name).queryExecution.analyzed).map(_._1))(Seq(_))
+        val input = derived(declaration).fold(
+          occurrences(StatementSnapshots.table(spark, name).queryExecution.analyzed).map(_._1)
+        )(Seq(_))
         require(input.nonEmpty, s"Delta options on $name did not resolve to a table")
         input.map(physical => physical -> declaration.policy)
       }
@@ -705,15 +707,16 @@ private[commands] object DeltaInputs extends Logging {
           val table = StatementSnapshots.table(spark, declaration.identifier.map(quote).mkString("."))
           occurrences(table.queryExecution.analyzed).map(_._1)
         }.distinct
-        val cdfMode = ChangeFeedMode.fromSession(spark) == ChangeFeedMode.Cdf
+        val cdfMode         = ChangeFeedMode.fromSession(spark) == ChangeFeedMode.Cdf
+        lazy val maintained = DeltaSourcePolicy.managedTargets(spark)
         pinned.nonEmpty && pinned.forall(inputs.contains) && pinned.forall { name =>
           leaves
             .collectFirst { case (`name`, leaf) => leaf }
             .flatMap(relationLog)
             .orElse(DeltaTableVersion.deltaLogOption(spark, name))
             .exists { log =>
-              val snapshot = StatementSnapshots.latest(log)
-              !DeltaSourcePolicy.isManaged(spark, log.dataPath.toString, snapshot.metadata.id) &&
+              val metadata = StatementSnapshots.latest(log).metadata
+              !DeltaSourcePolicy.isManaged(metadata, metadata.id, maintained) &&
               (if (cdfMode) CdfChangePropagation.logHasCdf(log) else !PathInputs.isName(name))
             }
         } && !signedProgramServes(spark, sql, query, inputs, properties)
