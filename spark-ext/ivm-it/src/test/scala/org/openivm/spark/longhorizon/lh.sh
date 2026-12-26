@@ -69,8 +69,9 @@ EOF
 launch() {
   local lane="$1" profile="$2" from="$3" to="$4" seed="${5:-1}"; shift 5 || shift $#
   local root="$LH/$lane"; mkdir -p "$root"
+  # Its own session, so the lane outlives the shell or remote job that launched it.
   # shellcheck disable=SC2086
-  nohup java $JOPTS -Xmx768m -cp "$(cat "$LH/cp-current.txt")" org.openivm.spark.longhorizon.LhLauncher \
+  setsid nohup java $JOPTS -Xmx768m -cp "$(cat "$LH/cp-current.txt")" org.openivm.spark.longhorizon.LhLauncher \
     root="$root" lane="$lane" from="$from" to="$to" seed="$seed" profile="$profile" "$@" \
     >> "$root/launcher.out" 2>&1 < /dev/null &
   echo $! > "$root/launcher.pid"
