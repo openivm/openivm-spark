@@ -127,7 +127,7 @@ class SkipPartialOverwriteCdfSpec extends IvmParitySpecBase("skip-partial-overwr
         s"CREATE MATERIALIZED VIEW spo_g_mv REFRESH POLICY INCREMENTAL STRICT AS " +
           s"SELECT dt, COUNT(*) AS n FROM $src GROUP BY dt"
       )
-      spark.sql(s"DELETE FROM $src").collect()
+      spark.sql(s"DELETE FROM $src WHERE 1=1").collect()
       rows("20270101", 1L to 4L).writeTo(src).append()
       refreshMv("spo_g_mv")
       check("spo_g_mv", "SELECT '20270101' AS dt, 7L AS n", src)
