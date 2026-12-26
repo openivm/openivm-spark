@@ -407,7 +407,7 @@ private[spark] object RetainedDeltaRows {
 
   private def hex(bytes: Array[Byte]): String = bytes.map(b => f"${b & 255}%02x").mkString
 
-  private def stamp(db: OpenIvmRocksDB, head: Head, identity: String): (Array[Byte], String, Long, Option[Head]) = {
+  private def stamp(db: OpenIvmRocksDB, head: Head, identity: String): (Array[Byte], Long, Option[Head], String) = {
     val bytes =
       db.get(Family, key(head.id, -1)).getOrElse(throw new IllegalStateException("Missing accepted input state"))
     val encoded  = RocksDBCodec.fromUtf8(bytes).split("\n", -1)
@@ -421,7 +421,7 @@ private[spark] object RetainedDeltaRows {
     require(count >= 0, "Invalid accepted input block count")
     val parent = if (fields.length == 6) Some(Head(fields(3), fields(4).toLong, fields(5))) else None
     require(parent.forall(p => p.version >= 0 && p.version < head.version), "Invalid accepted input version chain")
-    (bytes, if (separate) Blocks else Family, count, parent)
+    (bytes, count, parent, if (separate) Blocks else Family)
   }
 
   def verify(spark: SparkSession, view: String, head: Head, identity: String): Unit = {
@@ -432,7 +432,7 @@ private[spark] object RetainedDeltaRows {
   private def verifiedParent(db: OpenIvmRocksDB, head: Head, identity: String)(
       visit: (String, Array[Byte], Array[Byte]) => Unit
   ): Option[Head] = {
-    val (bytes, payload, count, parent) = stamp(db, head, identity)
+    val (bytes, count, parent, payload) = stamp(db, head, identity)
     val hash                            = MessageDigest.getInstance("SHA-256")
     var index                           = 0L
     while (index < count) {
