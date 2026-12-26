@@ -861,7 +861,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       if (plan.maxRows.contains(0L)) return LocalRelation(plan.output)
       val reused = shared.getOrElseUpdate(
         plan.canonicalized, {
-          val Staged(frame, size, _) = stage(rows(plan), s"${kind}_domain")
+          val Staged(frame, size, _) = stage(rows(withoutEmptyNets(plan)), s"${kind}_domain")
           if (size == 0L) LocalRelation(plan.output) else frame.queryExecution.analyzed
         }
       )
@@ -878,6 +878,32 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         },
         reused
       )
+    }
+
+    // A republished lookup nets to no image, which only its shuffle can tell, and AQE submits the scans of
+    // an owner arm together with the keys that would have emptied it. One job finds the nets of a domain that
+    // hold a row, so that Catalyst drops an empty one with every read that depends on it before any is submitted.
+    private val netImages = mutable.Map.empty[Int, Option[Boolean]]
+    private def withoutEmptyNets(plan: LogicalPlan): LogicalPlan = {
+      val read    = plan.collect { case leaf: LogicalRDD if netImages.contains(leaf.rdd.id) => leaf.rdd }
+      val pending = read.filter(rdd => netImages(rdd.id).isEmpty).map(rdd => rdd.id -> rdd).toMap.values.toSeq
+      if (pending.nonEmpty) {
+        val start = System.nanoTime()
+        val marks = pending.map { rdd =>
+          val id = rdd.id
+          rdd.mapPartitions(rows => if (rows.hasNext) Iterator.single(id) else Iterator.empty)
+        }
+        val filled = spark.sparkContext.union(marks).collect().toSet
+        pending.foreach(rdd => netImages(rdd.id) = Some(filled(rdd.id)))
+        profile.appendStep(
+          s"${kind}_lookup_net_count",
+          s"nets=${pending.size};empty=${pending.count(rdd => !filled(rdd.id))}",
+          (System.nanoTime() - start) / 1000000L
+        )
+      }
+      plan.transformDown {
+        case leaf: LogicalRDD if netImages.get(leaf.rdd.id).exists(_.contains(false)) => LocalRelation(leaf.output)
+      }
     }
 
     // Keys that are themselves joined have no size until they run. Count them
@@ -1225,7 +1251,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               schema.fieldNames.forall(changes.columns.contains)
             ) {
               netted += name
-              netUnionImages(changes, schema)
+              val images = netUnionImages(changes, schema)
+              images.queryExecution.analyzed match {
+                case leaf: LogicalRDD => netImages(leaf.rdd.id) = None
+                case _                => ()
+              }
+              images
             } else feed
           case _ => feed
         }
