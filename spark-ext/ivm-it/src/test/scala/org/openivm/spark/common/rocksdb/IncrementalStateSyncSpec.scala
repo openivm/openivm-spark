@@ -178,6 +178,39 @@ class IncrementalStateSyncSpec extends IvmParitySpecBase("incremental-state-sync
     Files.exists(local.resolve("late")) shouldBe false
   }
 
+  it("retries a retained refresh after its Delta write, then continues from a cold V3 restore") {
+    freshRoot()
+    val source  = "v3_retained_source"
+    val mv      = "v3_retained_mv"
+    val refresh = s"REFRESH MATERIALIZED VIEW $mv"
+    sql(s"CREATE TABLE $source (k INT) USING DELTA")
+    sql(s"INSERT INTO $source VALUES (1), (1)")
+    sql(
+      s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS " +
+        s"SELECT k FROM $source WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
+    ).collect()
+    val initial = mvDataVersion(mv)
+    val prior   = records(".commit")
+    sql(s"INSERT INTO $source VALUES (2)")
+    val failure = new IOException("lost refresh publication")
+    OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(() => throw failure)
+    try {
+      val error = intercept[Exception](sql(refresh).collect())
+      Iterator.iterate[Throwable](error)(_.getCause).takeWhile(_ != null).toList should contain(failure)
+    } finally OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(null)
+    val written = mvDataVersion(mv)
+    written should be > initial
+    records(".commit") shouldBe prior
+    sql(refresh).collect()
+    mvDataVersion(mv) shouldBe written
+    snapshot(records(".commit").last)
+    reset()
+    OpenIvmStateSync.maybeRestore(spark)
+    sql(s"INSERT INTO $source VALUES (3)")
+    sql(refresh).collect()
+    assertMvCorrect(mv, "SELECT * FROM VALUES (1), (1), (2), (3) AS t(k)")
+  }
+
   it("reads a V2 archive before publishing the next generation as V3") {
     freshRoot()
     val generation = "0000000000000000001-11111111-1111-1111-1111-111111111111"

@@ -203,26 +203,58 @@ class OpenIvmIncrementalSnapshotSpec extends AnyFunSpec with Matchers {
     }
   }
 
-  it("does not promote a replacement version observed after upload verification") {
-    fixture { f =>
-      val replaced = new FilterFileSystem(fs) {
-        override def getFileStatus(path: RemotePath): FileStatus =
-          new FileStatus(super.getFileStatus(path)) with EtagSource {
-            override def getEtag: String = if (getPath.getName.endsWith(".pending")) "pending" else "replaced"
+  it("rejects replaced bytes after rename with changed, absent or weak storage versions") {
+    Seq("replaced", "", "W/weak").foreach { tag =>
+      fixture { f =>
+        val replaced = new FilterFileSystem(fs) {
+          override def getFileStatus(path: RemotePath): FileStatus =
+            new FileStatus(super.getFileStatus(path)) with EtagSource {
+              override def getEtag: String =
+                if (tag == "replaced" && getPath.getName.endsWith(".pending")) "pending" else tag
+            }
+          override def rename(src: RemotePath, dst: RemotePath): Boolean = {
+            val installed = super.rename(src, dst)
+            if (installed) {
+              val out = super.create(dst, true)
+              try out.write(Array[Byte](9, 9, 9))
+              finally out.close()
+            }
+            installed
           }
-        override def rename(src: RemotePath, dst: RemotePath): Boolean = {
-          val installed = super.rename(src, dst)
-          if (installed) {
-            val out = super.create(dst, true)
-            try out.write(Array[Byte](9, 9, 9))
-            finally out.close()
-          }
-          installed
         }
+        intercept[IOException](
+          new Writer(replaced, f.control, f.receipts).put(Array[Byte](1, 2, 3))
+        ).getMessage should include("checksum")
       }
-      intercept[IOException](
-        new Writer(replaced, f.control, f.receipts).put(Array[Byte](1, 2, 3))
-      ).getMessage should include("checksum")
+    }
+  }
+
+  it("resolves a lost rename reply only for the exact published commit record") {
+    fixture { f =>
+      val pending   = new RemotePath(f.control, ".generation.pending")
+      val committed = new RemotePath(f.control, "generation.commit")
+      val record    = Array[Byte](1, 2, 3)
+      val lost      = new IOException("lost commit response")
+      Seq(false, true).foreach { throwOnRename =>
+        val remote = new FilterFileSystem(fs) {
+          override def rename(src: RemotePath, dst: RemotePath): Boolean = {
+            if (exists(src)) require(super.rename(src, dst))
+            if (throwOnRename) throw lost
+            false
+          }
+        }
+        def promote(): Unit = OpenIvmStateSync.promoteCommit(remote, pending, committed, record)
+        Files.write(f.dir.resolve(pending.getName), record)
+        promote()
+        Files.readAllBytes(f.dir.resolve(committed.getName)) shouldBe record
+        Seq(Array[Byte](1, 2, 4), record.take(2), record ++ Array[Byte](0)).foreach { different =>
+          Files.write(f.dir.resolve(committed.getName), different)
+          intercept[IOException](promote())
+        }
+        Files.delete(f.dir.resolve(committed.getName))
+        val failure = intercept[IOException](promote())
+        if (throwOnRename) failure shouldBe lost
+      }
     }
   }
 

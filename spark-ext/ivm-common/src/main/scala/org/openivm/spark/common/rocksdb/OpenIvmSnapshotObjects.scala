@@ -165,8 +165,9 @@ private[rocksdb] object OpenIvmSnapshotObjects {
         if (!value.isFile || value.getLen != ref.length)
           throw new IOException("openivm state-sync: V3 upload length mismatch at " + path)
         val tag = version(value)
-        if (!installed || tag.exists(t => !version(pending).contains(t))) {
-          // A concurrent uploader may have won, or rename may have assigned a different storage version.
+        if (!installed || tag.isEmpty || tag != version(pending)) {
+          // A concurrent uploader may have won, or rename may have copied the data. Without
+          // matching strong versions, verify the installed bytes before committing the root.
           readBack(path, data)
         }
         uploaded += ref.length

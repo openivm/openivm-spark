@@ -2273,6 +2273,27 @@ object OpenIvmStateSync {
     }
   }
 
+  // A retried rename can lose the success response. Only the exact generation, length and
+  // digest at the intended destination prove the decision. The post-commit fence still runs.
+  private[rocksdb] def promoteCommit(fs: FileSystem, pending: Path, committed: Path, record: Array[Byte]): Unit =
+    try {
+      if (!fs.rename(pending, committed))
+        throw new java.io.IOException(s"openivm state-sync: cannot publish snapshot commit $committed")
+    } catch {
+      case failure: java.io.IOException if !Thread.currentThread().isInterrupted =>
+        val matches =
+          try {
+            val input = fs.open(committed)
+            try java.util.Arrays.equals(input.readNBytes(record.length + 1), record)
+            finally input.close()
+          } catch {
+            case error: java.io.IOException =>
+              if (error ne failure) failure.addSuppressed(error)
+              false
+          }
+        if (!matches) throw failure
+    }
+
   private def publishSnapshot(
       spark: SparkSession,
       uri: String,
@@ -2310,13 +2331,10 @@ object OpenIvmStateSync {
     val pendingCommit = new Path(commitRoot, s".$generation.pending")
     val committed     = new Path(commitRoot, s"$generation.commit")
     trace.measure("spark.backup.commit", "durability") {
+      val record = s"OPENIVM_STATE_SNAPSHOT_$version\n$generation\n$archiveBytes\n$checksum\n"
+        .getBytes(StandardCharsets.UTF_8)
       val output = fs.create(pendingCommit, false)
-      try
-        output.write(
-          s"OPENIVM_STATE_SNAPSHOT_$version\n$generation\n$archiveBytes\n${checksum}\n".getBytes(
-            StandardCharsets.UTF_8
-          )
-        )
+      try output.write(record)
       finally output.close()
       val commitHook = beforeSnapshotCommitHookForTesting
       if (commitHook != null) commitHook()
@@ -2331,8 +2349,7 @@ object OpenIvmStateSync {
             throw refused
         }
       }
-      if (!fs.rename(pendingCommit, committed))
-        throw new java.io.IOException(s"openivm state-sync: cannot publish snapshot commit $committed")
+      promoteCommit(fs, pendingCommit, committed, record)
       recordLineage(OpenIvmStateBarrier.root(spark), uri, Some(generation), incremental)
       OpenIvmStateBarrier.verifiedPublication(spark, Some(generation))
       trace.markPublished()
