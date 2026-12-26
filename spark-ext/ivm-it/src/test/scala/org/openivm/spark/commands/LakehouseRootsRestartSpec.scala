@@ -225,4 +225,19 @@ class LakehouseRootsRestartSpec extends IvmParitySpecBase("lakehouse-roots-resta
     Seq("lhrs_bpl.lhrs_btotals", "outside every lakehouse", "lhrs_bhouse", "Nothing was changed")
       .foreach(text => outside should include(text))
   }
+
+  it("restores the view's lakehouse when VERIFY is a new driver's first statement") {
+    val house  = s"file:$warehouseDir/lhrs_vhouse"
+    val totals = "SELECT k, SUM(v) AS total FROM lhrs_vdbo.lhrs_vsrc GROUP BY k"
+    restart(shared)
+    sql(s"CREATE DATABASE lhrs_vdbo LOCATION '$house/Tables/lhrs_vdbo'")
+    sql("CREATE TABLE lhrs_vdbo.lhrs_vsrc (k INT, v BIGINT) USING DELTA")
+    sql("INSERT INTO lhrs_vdbo.lhrs_vsrc VALUES (1, 10), (2, 20)")
+    sql(s"CREATE MATERIALIZED VIEW lhrs_vdbo.lhrs_vtotals REFRESH POLICY INCREMENTAL STRICT AS $totals")
+
+    // Without binding the view's lakehouse first, VERIFY would read only this driver's empty state.
+    restart(shared)
+    sql("VERIFY MATERIALIZED VIEW lhrs_vdbo.lhrs_vtotals").collect() should have size 1
+    OpenIvmStateSync.publicationBinding(spark).destination.exists(_.contains("lhrs_vhouse")) shouldBe true
+  }
 }
