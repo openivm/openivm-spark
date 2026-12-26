@@ -1651,6 +1651,44 @@ object OpenIvmStateSync {
   /** Synchronously publish a snapshot covering this request's committed state. */
   def backupNow(spark: SparkSession): Unit = backupNowImpl(spark, None)
 
+  /** Publishes the state the calling command has written so far, before the command writes what a driver that restores
+    * the published state could not undo without it, such as a rebuild whose journal names the version it restores
+    * (#494). The command's writes so far end their barrier epoch, and its later ones start another. A command nested in
+    * a scope that holds the barrier otherwise cannot publish before that scope ends, and returns false, publishing as
+    * before. A publication that does not complete within `timeoutMs` fails the command before that write; it may still
+    * complete later, publishing a state the command's own recovery undoes.
+    */
+  def publishWithinCommand(spark: SparkSession, timeoutMs: Long): Boolean =
+    if (!(guardedSqlEnabled(spark) || stateSyncUri(spark).nonEmpty)) false
+    else if (!OpenIvmStateBarrier.endAdmittedEpoch(spark)) {
+      log.warn("openivm state-sync: a command nested in a state mutation publishes its state when that mutation ends")
+      false
+    } else {
+      val published = new CompletableFuture[Unit]()
+      // Another thread captures the root, so a wait for writers that hold it is bounded.
+      val publisher = new Thread(
+        new Runnable {
+          override def run(): Unit =
+            try {
+              backupNow(spark)
+              published.complete(())
+            } catch { case error: Throwable => published.completeExceptionally(error) }
+        },
+        "openivm-state-publication"
+      )
+      publisher.setDaemon(true)
+      publisher.start()
+      try published.get(timeoutMs, TimeUnit.MILLISECONDS)
+      catch {
+        case _: java.util.concurrent.TimeoutException =>
+          throw new java.io.IOException(
+            s"OpenIVM state was not published within $timeoutMs ms while other writers held it; nothing was written"
+          )
+        case failed: java.util.concurrent.ExecutionException => throw failed.getCause
+      }
+      true
+    }
+
   private[openivm] def backupNowBound(spark: SparkSession, binding: PublicationBinding): Unit =
     backupNowImpl(spark, Some(binding))
 

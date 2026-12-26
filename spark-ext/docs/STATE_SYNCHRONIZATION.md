@@ -123,6 +123,10 @@ doubling up to `spark.openivm.stateSync.async.retry.maxBackoff` (`30s`). After
 logs an error and parks; the requests stay pending until the next asynchronous
 request or the end of the session. A successful pass publishes the then-current
 state, so it covers every earlier request, and only then runs their cleanup.
+A refresh that rewrites a view's table schema, such as a rebuild with new
+column types, publishes its restore journal synchronously before that write, in
+this mode too, so a lost driver never leaves the write without it (see
+[materialized views](MATERIALIZED_VIEWS.md), #494).
 
 Application end (`SparkContext.stop()`) and JVM shutdown wait for pending and
 in-flight passes, retrying failures, before RocksDB closes. The wait is bounded
