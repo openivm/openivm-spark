@@ -159,6 +159,17 @@ Spark names.
 That map is used in two directions.
 Before compile it strips Spark database qualifiers because the ephemeral DuckDB
 session only registers short table names.
+A column qualified with its input's database, as `d.facts.sid` or
+`spark_catalog.d.facts.sid`, is written `facts.sid` when its qualifier names an
+unaliased input of the column's own query block, and that source has the
+column (#435). Any other qualifier keeps its text, for the native compiler to
+bind as Spark does, for example to a struct column, or to fail on. That
+includes a qualifier that only another set-operation arm, subquery or CTE body
+names, and one beside a CTE that has the source's name. Two inputs that share a
+table name across databases can't be told apart under that name, with or
+without aliases, so neither is registered. The compile then fails: in intercept
+mode `AUTO` refreshes the view in full and `INCREMENTAL STRICT` refuses it with
+that reason, and CDF mode already refuses such sources at CREATE.
 After compile it rewrites `memory.main.<short>` references from the OpenIVM
 sidecar initial-load SQL back to the Spark qualified name.
 
@@ -244,7 +255,7 @@ The table below is the center of the compile bridge contract.
 |    3 | `compile_only=true`                                                  | Tells OpenIVM to compile and emit the refresh program without executing refresh DML. The MV body is parsed and bound, but the runtime maintenance operation is not run.                                             | Spark owns all persistent data. Compile-only mode lets DuckDB classify the query and produce SQL while guaranteeing the compile subprocess cannot mutate Spark Delta tables.                                                      |
 |    4 | `force_view_delta_cascade=true`                                      | Forces OpenIVM to emit signed `openivm_delta_<view>` companion rows for aggregate and recompute-style paths, including `AGGREGATE_GROUP`, `AGGREGATE_HAVING`, `WINDOW_PARTITION`, and `GROUP_RECOMPUTE`.            | Spark supports MV-over-MV chains up to depth 2. The upstream refresh must materialize a view delta so the downstream MV can consume it later, even though that downstream view is not present in the compile-only DuckDB process. |
 |    5 | `SET openivm_minmax_incremental=false`                               | Disables OpenIVM's grouped MIN/MAX fast path that assumes the compile-time delta contents are sufficient to decide insert-only maintenance. The compiler instead emits affected-groups delete-and-recompute SQL.    | The compile subprocess registers empty tables and empty deltas. Choosing a fast path from those empty deltas would be wrong for real Spark refreshes where deletes or updates may remove the current minimum or maximum.          |
-|    6 | `SET openivm_files_path='<tmpDir>'`                                  | Directs OpenIVM to write sidecar compiled-query files to the compiler-owned directory. The bridge later reads `openivm_compiled_queries_<viewName>.sql` from that location.                                         | The JSON row contains the refresh program, but the initial-load query is extracted from the sidecar file. The directory is per compile, then deleted in `finally`, so compiles do not share sidecar state.                        |
+|    6 | `SET openivm_files_path='<tmpDir>'`                                  | Directs OpenIVM to write sidecar compiled-query files to the compiler-owned directory. The bridge later reads `openivm_compiled_queries_<key>.sql` from that location, where `<key>` hex-encodes the view's catalog, schema and name. A view named with more than 95 bytes, whose key would overflow the file name's 255 bytes, plans under the fixed-length alias `__openivm_planning_mv_<digest>` (#399). A view whose name DuckDB reads as a keyword, such as `select` or `pivot`, plans under `__openivm_planning_mv_<n>`, because the bridge writes the view's name bare.                                         | The JSON row contains the refresh program, but the initial-load query is extracted from the sidecar file. The directory is per compile, then deleted in `finally`, so compiles do not share sidecar state.                        |
 |    7 | `CREATE TABLE`, shim macros, and `CREATE MATERIALIZED VIEW`          | Gives DuckDB enough schema and function information to parse and bind the Spark MV body before compilation.                                                                                                         | The compiler session is empty and short-lived; all source metadata must be reconstructed from Spark's analyzed plan.                                                                                                              |
 |    8 | `SELECT * FROM openivm_compile_with_facts('<view>', '<facts_json>')` | Invokes the per-call OpenIVM compiler entry point and returns the JSON-lines row containing `refresh_type`, `refresh_type_name`, and `sql`.                                                                         | The CompileFacts JSON is passed as a single argument; no global session state is touched for dialect, compile-only mode, or cascade behavior, so concurrent compiles cannot interfere via leaked flags.                           |
 
@@ -418,6 +429,52 @@ casts each value it adds. It finds the call by the span the analyzer gave the
 average. An average in `HAVING` or `ORDER BY` that the analyzer resolved to one
 the aggregate already computes has no span of its own; it follows the other
 averages of the same written argument when all of them sum integers.
+
+Spark also compares, lists (`IN`) or unions a `DECIMAL` with an integer or
+another `DECIMAL` at one type of its own. Spark 4 keeps the integer digits and
+rounds the fraction past 38 digits, so a `DECIMAL(38,30)` beside an `INT`
+compares at `DECIMAL(38,28)`; Spark 3.5 keeps the fraction, so a large `INT`
+overflows to `NULL`. DuckDB casts the integer to the `DECIMAL`'s own type
+instead (#364). So where Spark's type rounds an operand or can't hold its
+integer digits, the prepass writes out the `DECIMAL` casts Spark adds to each
+operand of the comparison or the list, and to each branch's column of a
+`UNION`, keeping a bare column's name. Spark casts what a branch outputs, so a
+column the branch deduplicates (`DISTINCT`) or groups by (`GROUP BY` by
+position, alias or `ALL`) keeps its written type where Spark's cast would join
+distinct values, as does a column another of its columns reads through a
+lateral alias; the native compiler widens that column itself. A constant keeps
+its written form unless Spark's type changes its value, as a literal with more
+fraction digits than the column it meets; such a constant is written as the
+value Spark compares. One that Spark's type overflows to `NULL` keeps its cast
+instead, which Spark evaluates to that `NULL`: DuckDB would fold a typed `NULL`
+comparison into an empty plan, which the native compiler can't maintain.
+
+A datetime parse that reads its format from each row, `to_timestamp`,
+`try_to_timestamp`, `to_timestamp_ltz` or `to_date` with a format that isn't a
+constant, uses a row-local marker of the type Spark gives it (#361): DuckDB's
+`strptime` takes one constant format. The marker restores the call itself, so
+Spark parses each row in the session's ANSI mode and parser policy.
+`to_unix_timestamp` and `from_unixtime`, which DuckDB doesn't have, use a marker
+for any format, as `unix_timestamp` and `date_format` do. A `TIMESTAMP_NTZ`
+result has no marker type, so its call still fails the compile, and INCREMENTAL
+STRICT refuses it with that reason. A constant format keeps the `__sparkfn_*`
+macros below.
+
+DuckDB reads some words as keywords where Spark reads names (#368): a relation,
+column or CTE named `do`, a CTE named `recursive`, or a column alias such as
+`year` or `filter` written without `AS`. The prepass finds each such name the
+definition spells bare in Spark's parse of it, and back-quotes it wherever it
+emits the definition's text, including a marker's inputs.
+`stripSparkBacktickIdentifiers` keeps a back-quoted keyword double-quoted for
+DuckDB (`OpenIvmCompiler.keepsQuotes`). DuckDB takes any keyword after a dot or
+`AS`, so those names keep their spelling, as do function names and
+`GROUP BY ALL`. A source table named with such a word, as `do`, `qualify` or
+`pivot`, is registered quoted (#397): the bridge writes the name in the source's
+`CREATE TABLE` as `OpenIvmCompiler.duckdbName` spells it, the prepass back-quotes
+a relation that names the table bare, and `stripDbQualifiers` writes the name it
+reduces `db.do` or `db.do.k` to the same way. The native compiler reads the
+source as `memory.main."do"`, which `MemoryMainRefs` binds back to the Spark
+table in the initial load and the refresh program.
 
 ### 6.1 Rename rules
 

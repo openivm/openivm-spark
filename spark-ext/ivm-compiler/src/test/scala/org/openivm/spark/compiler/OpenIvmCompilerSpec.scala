@@ -867,6 +867,58 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
     result.sql should include(s"openivm_delta_${result.maintenanceViewName(req.viewName)}")
   }
 
+  it should "plan a view whose name the native compiler's file name can't hold under an alias of fixed length" in {
+    val name = "sales_by_region_" * 13
+    val req = CompileRequest(
+      viewName = name,
+      viewSql = "SELECT * FROM deployed.sales",
+      sources = Map("sales" -> salesSchema),
+      sourceQualifiedNames = Map("sales" -> "deployed.sales")
+    )
+    req.planningViewAlias.get should fullyMatch regex "__openivm_planning_mv_[0-9a-f]{16}"
+    req.copy(viewName = "v" * 95).planningViewAlias shouldBe None
+    val result = sharedCompiler.compile(req)
+    result.refreshTypeName shouldBe "SIMPLE_PROJECTION"
+    // The initial load comes from the native compiler's file, which a name of this length overflowed.
+    result.initialLoadSql should include("deployed.sales")
+    result.restoreMaintenanceViewName(result.sql, name) should include(s"openivm_delta_$name")
+  }
+
+  it should "plan a view named with a word DuckDB reserves under an alias" in {
+    Seq("select", "order", "ALL", "pivot").foreach { name =>
+      val req = CompileRequest(
+        viewName = name,
+        viewSql = "SELECT * FROM deployed.sales",
+        sources = Map("sales" -> salesSchema),
+        sourceQualifiedNames = Map("sales" -> "deployed.sales")
+      )
+      req.planningViewAlias shouldBe Some("__openivm_planning_mv_0")
+      val result = sharedCompiler.compile(req)
+      result.refreshTypeName shouldBe "SIMPLE_PROJECTION"
+      result.restoreMaintenanceViewName(result.sql, name) should include(s"openivm_delta_$name")
+    }
+    CompileRequest(
+      "orders",
+      "SELECT * FROM deployed.sales",
+      Map("sales" -> salesSchema)
+    ).planningViewAlias shouldBe None
+  }
+
+  it should "register a source named with a word DuckDB reserves and read it back by its Spark name" in {
+    Seq("do", "qualify", "pivot").foreach { name =>
+      val req = CompileRequest(
+        viewName = s"mv_reserved_source_$name",
+        viewSql = s"SELECT deployed.$name.region, amount FROM deployed.$name WHERE amount > 0",
+        sources = Map(name -> salesSchema),
+        sourceQualifiedNames = Map(name -> s"deployed.$name")
+      )
+      val result = sharedCompiler.compile(req)
+      result.refreshTypeName shouldBe "SIMPLE_PROJECTION"
+      result.sql should include(s"openivm_delta_$name")
+      result.initialLoadSql should include(s"deployed.$name")
+    }
+  }
+
   it should "compile a view that joins two sources via qualified <db>.<table> names" in {
     val depts = StructType.fromDDL("dept_id INT, dept_name STRING")
     val emps  = StructType.fromDDL("emp_id INT, dept_id INT, name STRING")
@@ -2077,6 +2129,92 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
     ) shouldBe "SELECT * FROM sales s JOIN audit a ON s.id = a.id"
   }
 
+  it should "reduce a column qualifier that names one input to the input's registered name" in {
+    val sql =
+      "SELECT d.facts.sid, COUNT(*) AS n, SUM(d.facts.v * 2) AS s, d.facts.m['k'] FROM d.facts JOIN e.dims " +
+        "ON d.facts.sid = e.dims.sid WHERE spark_catalog.d.facts.v > 1 GROUP BY d.facts.sid ORDER BY e.dims.label"
+    sharedCompiler.stripDbQualifiers(
+      sql,
+      Map("facts" -> "d.facts", "dims" -> "e.dims"),
+      Set("facts", "dims"),
+      Map("facts" -> Seq("sid", "v", "m"), "dims" -> Seq("sid", "label"))
+    ) shouldBe
+      "SELECT facts.sid, COUNT(*) AS n, SUM(facts.v * 2) AS s, facts.m['k'] FROM facts JOIN dims " +
+      "ON facts.sid = dims.sid WHERE facts.v > 1 GROUP BY facts.sid ORDER BY dims.label"
+  }
+
+  it should "reduce every column qualifier Spark binds to one input, as written in FROM or by its tracked name" in {
+    sharedCompiler.stripDbQualifiers(
+      "SELECT d.facts.*, \"Lh\".dbo.src.k FROM spark_catalog.d.facts JOIN lh.dbo.src ON d.facts.k = lh.dbo.src.k",
+      Map("facts" -> "d.facts", "src" -> "encoded.src"),
+      Set("facts", "src"),
+      Map("facts" -> Seq("k"), "src" -> Seq("k"))
+    ) shouldBe "SELECT facts.*, src.k FROM facts JOIN src ON facts.k = src.k"
+    sharedCompiler.stripDbQualifiers(
+      "SELECT d.facts.k FROM facts",
+      Map("facts" -> "d.facts"),
+      Set("facts"),
+      Map("facts" -> Seq("k"))
+    ) shouldBe "SELECT facts.k FROM facts"
+  }
+
+  it should "keep a column qualifier that doesn't name exactly one unaliased input" in {
+    // Two inputs share the table name `facts` across databases, so neither column can be told apart under `facts`.
+    sharedCompiler.stripDbQualifiers(
+      "SELECT a.facts.id, b.facts.v FROM a.facts JOIN b.facts ON a.facts.id = b.facts.id",
+      Map("facts" -> "b.facts"),
+      Set("facts"),
+      Map("facts" -> Seq("id", "v"))
+    ) shouldBe "SELECT a.facts.id, b.facts.v FROM facts JOIN facts ON a.facts.id = b.facts.id"
+    // A struct field under an alias, an input known only by its alias, a string, a comment and a call keep their text.
+    sharedCompiler.stripDbQualifiers(
+      "SELECT x.s.f, d.facts.v, 'd.facts.v', d.fn(1) /* d.facts.v */ FROM d.facts f JOIN other x ON f.id = x.id",
+      Map("facts" -> "d.facts"),
+      Set("facts", "other"),
+      Map("facts" -> Seq("id", "v"), "other" -> Seq("id", "s"))
+    ) shouldBe "SELECT x.s.f, d.facts.v, 'd.facts.v', d.fn(1) /* d.facts.v */ FROM facts f JOIN other x ON f.id = x.id"
+  }
+
+  // `d` is also a struct column of `p.src`: where `p.src AS facts` is the only input, `d.facts.v` is that struct's
+  // field, not the alias's own column `v`.
+  private def stripScoped(sql: String): String =
+    sharedCompiler.stripDbQualifiers(
+      sql,
+      Map("src" -> "p.src", "facts" -> "d.facts"),
+      Set("src", "facts"),
+      Map("src" -> Seq("d", "v"), "facts" -> Seq("v"))
+    )
+
+  it should "reduce a column qualifier only to an input of its own query block" in {
+    stripScoped("SELECT d.facts.v AS wanted FROM p.src AS facts UNION ALL SELECT v AS wanted FROM d.facts") shouldBe
+      "SELECT d.facts.v AS wanted FROM src AS facts UNION ALL SELECT v AS wanted FROM facts"
+    Seq("UNION", "UNION ALL", "INTERSECT", "EXCEPT", "MINUS").foreach { operation =>
+      stripScoped(s"SELECT d.facts.v FROM p.src AS facts $operation SELECT d.facts.v FROM d.facts") shouldBe
+        s"SELECT d.facts.v FROM src AS facts $operation SELECT facts.v FROM facts"
+    }
+    stripScoped("SELECT d.facts.v FROM p.src AS facts WHERE facts.v IN (SELECT d.facts.v FROM d.facts)") shouldBe
+      "SELECT d.facts.v FROM src AS facts WHERE facts.v IN (SELECT facts.v FROM facts)"
+    stripScoped("SELECT d.facts.v, (SELECT MAX(d.facts.v) FROM d.facts) AS m FROM p.src AS facts") shouldBe
+      "SELECT d.facts.v, (SELECT MAX(facts.v) FROM facts) AS m FROM src AS facts"
+    stripScoped("SELECT d.facts.v FROM p.src AS facts JOIN (SELECT v FROM d.facts) AS x ON facts.v = x.v") shouldBe
+      "SELECT d.facts.v FROM src AS facts JOIN (SELECT v FROM facts) AS x ON facts.v = x.v"
+    // Spark resolves a subquery's column in the subquery first, so an outer input's qualifier keeps its text there too.
+    stripScoped("SELECT v FROM d.facts WHERE EXISTS (SELECT 1 FROM p.src AS s WHERE s.v = d.facts.v)") shouldBe
+      "SELECT v FROM facts WHERE EXISTS (SELECT 1 FROM src AS s WHERE s.v = d.facts.v)"
+  }
+
+  it should "keep a column qualifier that Spark binds through a CTE or a struct column" in {
+    stripScoped(
+      "WITH f AS (SELECT d.facts.v FROM d.facts) SELECT d.facts.v FROM p.src AS facts UNION ALL SELECT v FROM f"
+    ) shouldBe "WITH f AS (SELECT facts.v FROM facts) SELECT d.facts.v FROM src AS facts UNION ALL SELECT v FROM f"
+    // A one-part relation that a CTE names reads the CTE, whose column `d` is what `d.facts.v` names.
+    stripScoped("WITH facts AS (SELECT d, v FROM p.src) SELECT d.facts.v FROM facts") shouldBe
+      "WITH facts AS (SELECT d, v FROM src) SELECT d.facts.v FROM facts"
+    // `d.facts` has no column w, so Spark reads `d.facts.w` through the struct column `d` instead.
+    stripScoped("SELECT d.facts.w, d.facts.v FROM d.facts JOIN p.src AS x ON x.v = d.facts.v") shouldBe
+      "SELECT d.facts.w, facts.v FROM facts JOIN src AS x ON x.v = facts.v"
+  }
+
   // ── Test 12: stripSparkBacktickIdentifiers (dbt backtick-quoted sources) ──
 
   "stripSparkBacktickIdentifiers" should "unquote a simple backtick-quoted db qualifier" in {
@@ -2101,6 +2239,12 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
     val sql = "SELECT `Order`, `group`, `Left`, `Order_Id` FROM `db`.`src` GROUP BY `Order`"
     sharedCompiler.stripSparkBacktickIdentifiers(sql) shouldBe
       "SELECT \"Order\", \"group\", \"Left\", Order_Id FROM db.src GROUP BY \"Order\""
+  }
+
+  it should "keep a back-quoted CTE name or column alias DuckDB reads as a keyword there quoted" in {
+    val sql = "WITH `recursive` AS (SELECT k `year`, v `filter`, `month`, `k` FROM t) SELECT * FROM `recursive`"
+    sharedCompiler.stripSparkBacktickIdentifiers(sql) shouldBe
+      "WITH \"recursive\" AS (SELECT k \"year\", v \"filter\", \"month\", k FROM t) SELECT * FROM \"recursive\""
   }
 
   it should "honor `` as an escaped backtick inside an identifier" in {
