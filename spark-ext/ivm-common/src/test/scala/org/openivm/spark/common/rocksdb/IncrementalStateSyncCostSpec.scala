@@ -1,0 +1,133 @@
+package org.openivm.spark.common.rocksdb
+
+import org.openivm.spark.common.{FeatureGate, OpenIvmStatePaths}
+
+import java.io.File
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicLong
+import scala.jdk.CollectionConverters._
+
+/** What a V3 publication costs: it reads, checks and uploads only what changed, and its objects are collected. */
+class IncrementalStateSyncCostSpec extends IncrementalStateSyncFixtures {
+  describe("V3 publication cost") {
+    it("publishes an unchanged root without a status call, a read-back or an upload") {
+      val remote = newDir("remote")
+      val spark  = newSpark(remote)
+      Seq("a", "b", "c").foreach(store => write(spark, store, rows(store, 1)))
+      OpenIvmStateSync.backupNow(spark)
+      objects.uploadedObjects should be > 0L
+      OpenIvmStateSync.backupNow(spark)
+      objects.objectStatusCalls shouldBe 0L
+      objects.readBackBytes shouldBe 0L
+      objects.uploadedObjects shouldBe 0L
+      read(spark, restoreInto(spark), "b") shouldBe rows("b", 1)
+    }
+
+    it("reads only the changed store, and none of its table files that did not change") {
+      val remote = newDir("remote")
+      val spark  = newSpark(remote)
+      Seq("a", "b", "c").foreach(store => write(spark, store, rows(store, 1)))
+      OpenIvmStateSync.backupNow(spark)
+      val local   = OpenIvmStatePaths.openIvmRoot(spark)
+      val tables  = new File(storePath(local, "b")).listFiles().filter(_.getName.endsWith(".sst")).map(_.getName).toSet
+      val touched = new CopyOnWriteArrayList[String]()
+      write(spark, "b", rows("b", 2).take(20))
+      OpenIvmStateSync.setBeforeLocalFileCopyHookForTesting(file => { touched.add(file.getPath); () })
+      try OpenIvmStateSync.backupNow(spark)
+      finally OpenIvmStateSync.setBeforeLocalFileCopyHookForTesting(null)
+      val names = touched.asScala.map(_.replace(File.separatorChar, '/')).filter(_.contains("/stores/"))
+      names should not be empty
+      names.foreach(_ should include("/stores/b/rocksdb/"))
+      names.map(name => name.substring(name.lastIndexOf('/') + 1)).toSet.intersect(tables) shouldBe empty
+      val restored = restoreInto(spark)
+      read(spark, restored, "a") shouldBe rows("a", 1)
+      read(spark, restored, "b") shouldBe rows("b", 1) ++ rows("b", 2).take(20)
+      read(spark, restored, "c") shouldBe rows("c", 1)
+    }
+
+    it("publishes first after a restore without re-reading, checking or uploading what restore verified") {
+      val remote = newDir("remote")
+      val spark  = newSpark(remote)
+      Seq("a", "b").foreach(store => write(spark, store, rows(store, 1)))
+      OpenIvmStateSync.backupNow(spark)
+      newApplication(spark)
+      OpenIvmStateSync.backupNow(spark)
+      objects.objectStatusCalls shouldBe 0L
+      objects.readBackBytes shouldBe 0L
+      objects.uploadedObjects shouldBe 0L
+      write(spark, "a", rows("a", 2).take(20))
+      OpenIvmStateSync.backupNow(spark)
+      // Only objects this publication wrote cost a status call; restored ones it kept cost none.
+      objects.uploadedObjects should be > 0L
+      objects.objectStatusCalls shouldBe objects.uploadedObjects
+      val restored = restoreInto(spark)
+      read(spark, restored, "a") shouldBe rows("a", 1) ++ rows("a", 2).take(20)
+      read(spark, restored, "b") shouldBe rows("b", 1)
+    }
+
+    it("deletes what recent commits stopped referencing only on a later pass, and keeps every retained generation") {
+      val remote = newDir("remote")
+      val spark  = newSpark(remote, FeatureGate.StateSyncRetainGenerationsKey -> "2")
+      OpenIvmStateSync.setObjectGraceMsForTesting(Some(0L))
+      OpenIvmStateSync.setObjectListingMsForTesting(Some(0L))
+      val expected = scala.collection.mutable.LinkedHashMap.empty[String, Map[String, Map[String, String]]]
+      var state    = Map("a" -> rows("a", 1), "b" -> rows("b", 1))
+      state.foreach { case (store, values) => write(spark, store, values) }
+      OpenIvmStateSync.backupNow(spark)
+      expected(commits(remote).last) = state
+      (2 to 5).foreach { round =>
+        val store = if (round % 2 == 0) "a" else "b"
+        write(spark, store, rows(store, round))
+        state = state.updated(store, rows(store, round))
+        val before = stored(remote)
+        OpenIvmStateSync.backupNow(spark)
+        expected(commits(remote).last) = state
+        // The pass after a commit only marks what that commit stopped referencing.
+        if (round == 2) stored(remote).subsetOf(before ++ referenced(remote, commits(remote).last)) shouldBe true
+      }
+      (1 to 2).foreach(_ => OpenIvmStateSync.backupNow(spark))
+      val retained = commits(remote)
+      retained should have size 2
+      stored(remote) shouldBe retained.flatMap(referenced(remote, _)).toSet
+      read(spark, restoreInto(spark), "a") shouldBe rows("a", 4)
+      read(spark, restoreInto(spark), "b") shouldBe rows("b", 5)
+    }
+
+    it("deletes nothing once another writer holds the lease") {
+      val remote = newDir("remote")
+      val spark = newSpark(
+        remote,
+        FeatureGate.StateSyncWriterLeaseTtlKey    -> "2s",
+        FeatureGate.StateSyncRetainGenerationsKey -> "1"
+      )
+      val now = new AtomicLong(System.currentTimeMillis())
+      OpenIvmStateSync.setWriterLeaseClockForTesting(() => now.get())
+      OpenIvmStateSync.setObjectGraceMsForTesting(Some(0L))
+      OpenIvmStateSync.setObjectListingMsForTesting(Some(0L))
+      write(spark, "a", rows("a", 1))
+      OpenIvmStateSync.backupNow(spark)
+      write(spark, "a", rows("a", 2))
+      // This publication's collection marks the first generation's objects that it replaced.
+      OpenIvmStateSync.backupNow(spark)
+      val before = stored(remote)
+      write(spark, "a", rows("a", 3))
+      val rival = new StateSyncWriterLease(
+        remote.toURI.toString,
+        new StateSyncWriterLease.LocalStore(control(remote).toPath.resolve(StateSyncWriterLease.Folder)),
+        StateSyncWriterLease.owner("rival", "rival", "localhost", newDir("rival").getPath),
+        2000L,
+        () => now.get()
+      )
+      // Between this commit and its collection, the lease expires and another writer takes the root over.
+      OpenIvmStateSync.setAfterSnapshotCommitHookForTesting { () =>
+        now.addAndGet(10000L)
+        rival.acquire(None)
+      }
+      try OpenIvmStateSync.backupNow(spark)
+      finally OpenIvmStateSync.setAfterSnapshotCommitHookForTesting(null)
+      rival.held shouldBe true
+      stored(remote) should contain allElementsOf before
+    }
+
+  }
+}

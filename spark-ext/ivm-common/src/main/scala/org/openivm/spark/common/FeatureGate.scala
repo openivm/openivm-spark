@@ -57,6 +57,13 @@ object FeatureGate {
   /** Use V3 from the first publication. Roots that outgrow V2 or already use V3 always use V3. */
   val StateSyncIncrementalEnabledKey: String = "spark.openivm.stateSync.incremental.enabled"
 
+  /** Reuse what the V3 generation a root descends from holds (default `true`): carry stores unchanged since, keep
+    * table files that are the same files on disk, and keep that generation's objects without a status call or a
+    * read-back. Store reuse needs single-process RocksDB. With `false`, every store is captured and every object is
+    * checked.
+    */
+  val StateSyncConfirmedReuseEnabledKey: String = "spark.openivm.stateSync.confirmedReuse.enabled"
+
   /** Opt in to mutation-covered coalescing for synchronous state snapshots. */
   val StateSyncCheckpointEnabledKey: String = "spark.openivm.stateSync.checkpoint.enabled"
 
@@ -655,6 +662,9 @@ object FeatureGate {
 
   def stateSyncIncrementalEnabled(spark: SparkSession): Boolean =
     SparkSessionAccess.contextConfBoolean(spark, StateSyncIncrementalEnabledKey, default = false)
+
+  def stateSyncConfirmedReuseEnabled(spark: SparkSession): Boolean =
+    sessionConf(spark, StateSyncConfirmedReuseEnabledKey).forall(_.toBoolean)
 
   def stateSyncCheckpointEnabled(spark: SparkSession): Boolean =
     SparkSessionAccess.contextConfBoolean(spark, StateSyncCheckpointEnabledKey, default = false)

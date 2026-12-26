@@ -125,6 +125,16 @@ capture**. Once a V3 generation is committed, restarts keep publishing V3.
 Turning off the flag cannot downgrade a namespace. A local store with V3
 retained blocks also requires V3 if moved to another destination.
 
+The first line of each completion record names the state format of its
+generation, from `OPENIVM_STATE_SNAPSHOT_V1` to `OPENIVM_STATE_SNAPSHOT_V3`.
+Every change to what a generation stores raises that version. A build that
+finds a newer version than it reads refuses with
+`OPENIVM_STATE_SYNC_UNSUPPORTED_FORMAT`. It restores and changes nothing, and
+never falls back to an older generation, which would roll the root back.
+**A root with a committed V3 generation cannot go back to a build without
+V3.** Such builds also fail closed on it, but report `invalid snapshot commit`
+instead of a named error.
+
 The `OPENIVM_STATE_SNAPSHOT_V3` completion record proves the length and
 SHA-256 of an 88-byte root manifest. It contains aggregate file and byte
 counts and the reference to a compressed directory page. Stable hash prefixes
@@ -144,15 +154,52 @@ The bytes must match exactly. With writer fencing enabled, the application
 must also pass the usual post-commit lease check.
 
 Publication hashes the captured contents and verifies new objects before
-installing them under `.openivm-state-sync/objects-v3/`. If rename does not
-preserve a strong ETag, it also verifies the installed bytes. A bounded cache
-can skip read-back when a strong storage ETag matches the previous confirmed
-publication for that destination. An absent, weak, changed or evicted version
-requires verification of the bytes. A filename or timestamp cannot establish
-identity. A cold restore checks available local space, verifies all objects
-and totals, and installs the staged tree only after verification. A warm
-check currently also reads all objects. Provision the driver for the full
-live state, capture files, recovery work and normal RocksDB compaction.
+installing them under `.openivm-state-sync/objects-v3/`. When this application
+committed or restored the generation the root descends from, publication
+reuses what that generation holds:
+
+- A store unchanged since that generation is neither checkpointed nor read,
+  and its files keep their entries. An open store is unchanged while its
+  `IDENTITY`, RocksDB sequence number, column families and transaction
+  manifests (their names, sizes and file identities) are. A store replaced by
+  a copy of itself has other files. A flush or compaction alone changes none
+  of them and keeps
+  the same rows, so the earlier capture still restores them. A closed store is
+  unchanged while its files are. This requires single-process RocksDB and V3
+  selected before the capture.
+- A table file of a changed store, inline or not, keeps its entry without
+  being read when it is the same file on disk, by its file key, modification
+  time and size, as the one whose bytes publication or restore verified. A
+  checkpoint links the live file, and RocksDB never rewrites a table file. A
+  recreated store, or a store replaced by a copy that keeps its `IDENTITY`, has
+  other files. A known `IDENTITY` that differs also refuses reuse. A file
+  without that evidence is read and hashed.
+- An object that generation references is reused without a status call or a
+  read-back. This relies on a storage guarantee, not on storage metadata:
+  objects are written once under their digest and never rewritten, and only
+  OpenIVM's fenced collection deletes them, never one that a retained
+  generation references. Nothing else may delete or rewrite files under
+  `objects-v3`. If something does, restore detects it, since it checks every
+  object's length and SHA-256, and refuses. The next object listing also stops
+  trusting a generation whose objects are missing or resized, so the next
+  publication checks each object and uploads what is missing again. The same
+  holds on storage without ETags. A replaced object is therefore found by the
+  next restore, not by the next publication.
+
+Set `spark.openivm.stateSync.confirmedReuse.enabled=false` to capture every
+store and check every object on each publication, as before.
+
+A restore records what it verified, so a new application's first publication
+reads, checks and uploads only what changed since. For other objects, if
+rename does not preserve a strong ETag, publication also verifies the
+installed bytes. A bounded cache can skip read-back when a strong storage
+ETag matches the previous confirmed publication for that destination. An
+absent, weak, changed or evicted version requires verification of the bytes.
+A filename or timestamp cannot establish identity. A cold restore checks
+available local space, verifies all objects and totals, and installs the
+staged tree only after verification. A warm check currently also reads all
+objects. Provision the driver for the full live state, capture files,
+recovery work and normal RocksDB compaction.
 
 After the first V3 commit, new retained-input segments use the
 `retained_blocks` column family. Markers and segment seals remain in the
@@ -184,17 +231,36 @@ in `retained_blocks` can therefore leave dead bytes until RocksDB reclaims
 them during automatic compaction.
 
 **Retention.** Generation pruning removes old commits and their snapshot
-directories. It leaves shared V3 objects in place, including objects from
-failed attempts. Storage can grow beyond the configured generation count.
-Do not apply a time-based deletion policy to this directory. A block can
-still be referenced by a current root or a writer or reader in progress.
+directories, then collects objects. At most once an hour, and at an
+application's first publication, it lists the destination's objects and marks
+every object that no retained generation and no newer snapshot references. The
+mark is a time since which no newest generation can have referenced the
+object: the later of the oldest retained generation's commit and the object's
+own write, plus five minutes of clock skew, or the listing time when that is
+earlier. A marked object is deleted when a publication finds it still
+unreferenced at least a grace period after its mark. A new application thus
+collects at its first publication what earlier applications replaced long
+enough ago, while a fresh upload of an unfinished publication waits a whole
+grace period. The grace is 30 minutes, or the writer lease TTL plus the longest
+publication seen plus five minutes of clock skew when that is longer, so an
+application that began restoring a replaced generation can finish. A
+generation that references an object again, as when the same bytes return,
+clears its mark when it commits, so the object waits a whole grace period
+again once that generation is replaced. A reader slower than the grace period
+finds an object missing and refuses; it never reads other rows. Each
+publication deletes at most 1,024 objects and confirms the writer lease
+before each batch of deletes, so a writer whose lease ended deletes nothing.
+Staged uploads older than a day are collected the same way. A publication
+with no listing due and no mark old enough reads nothing for collection. Do
+not apply your own time-based deletion policy to this directory.
 
 **Observability.** The publication span reports `snapshot_version`,
 `captured_files`, `captured_bytes`, `v2_max_files` and `v2_max_bytes`.
 For V3, `archive_bytes` and the receipt SHA-256 describe the root manifest.
 `uploaded_bytes` includes new objects and the root. `uploaded_objects`,
-`reused_objects`, `reused_bytes`, `object_read_back_bytes` and
-`object_io_nanos` describe object traffic during packing. The separate upload
+`reused_objects`, `reused_bytes`, `object_read_back_bytes`,
+`object_status_calls` and `object_io_nanos` describe object traffic during
+packing. The separate upload
 phase transfers the root. Lease traffic and the commit marker are excluded.
 
 ### Recovering a root that outgrew V2
@@ -439,6 +505,7 @@ names the `holder`.
 | `OPENIVM_STATE_SYNC_STALE_LOCAL_STATE` | `55000` | Restore found this application's local state older than the root's newest generation, as when another application published while this driver kept its `spark.openivm.statePath`, or incomplete. It refused to use it, and nothing was changed. | Delete the local state directory the message names, or set `spark.openivm.statePath` to an empty directory, then restart the application. |
 | `OPENIVM_STATE_SYNC_WRITER_LEASE_LOST` | `40001` | This application lost the lease, for example after a pause longer than the TTL, and another application took it over. Its publication was refused. | Restart the application and rerun the command. A refresh that was not published is recovered as after a lost driver. |
 | `OPENIVM_STATE_SYNC_WRITER_LEASE_UNSUPPORTED` | `0A000` | The root's filesystem cannot create a file only if it is absent. | Use `abfss://`, `hdfs://` or a local path, or disable the lease if only one application ever writes the root. |
+| `OPENIVM_STATE_SYNC_UNSUPPORTED_FORMAT` | `0A000` | The root's newest generation, or the first upload restore would adopt, is in a newer state format than this build reads. Nothing was restored or changed. | Run a build that reads that format. A root never returns to an older format. |
 
 With asynchronous publication, a refused background publication is logged and
 stays unpublished. The application's next command reports the refusal.

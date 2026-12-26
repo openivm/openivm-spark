@@ -2148,6 +2148,31 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       }.getMessage should include("invalid snapshot commit")
     }
 
+    Seq[(String, FirstPublication => File)](
+      "a published generation" -> { f =>
+        OpenIvmStateSync.backupNow(f.spark)
+        new File(f.control, s"commits/${f.commits.last}")
+      },
+      "an uploaded first generation" -> { f =>
+        f.publishInterruptedBeforeCommit()
+        f.pendingRecord
+      }
+    ).foreach { case (kind, publish) =>
+      it(s"refuses $kind in a newer state format by name and changes nothing") {
+        val f = new FirstPublication("state-sync-newer-format")
+        f.put("value")
+        val record = publish(f)
+        val text   = new String(Files.readAllBytes(record.toPath), StandardCharsets.UTF_8)
+        f.overwrite(record, ("OPENIVM_STATE_SNAPSHOT_V4" + text.dropWhile(_ != '\n')).getBytes(StandardCharsets.UTF_8))
+        f.freshDriver()
+        val remote = f.remoteDigests
+        val error  = intercept[StateSyncWriterException](f.value)
+        error.errorClass shouldBe StateSyncWriterException.UnsupportedFormat
+        error.getMessage should include("state format V4")
+        f.localStateFiles shouldBe empty
+        f.remoteDigests shouldBe remote
+      }
+    }
     it("does not cover mutations requested after a synchronous pass starts") {
       val spark = newSpark(
         "state-sync-barrier-arrival",
@@ -2344,7 +2369,8 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       second("reused_bytes") shouldBe Some(payload.length.toLong)
       second("uploaded_objects") shouldBe Some(1L)
       second("uploaded_bytes").get should be < payload.length.toLong
-      second("object_read_back_bytes").get should be >= payload.length.toLong
+      // The first publication's generation names the unchanged object, so it is reused without a read-back.
+      second("object_read_back_bytes").get should be < payload.length.toLong
     }
 
     it("ignores unpublished generations and restores the newest committed snapshot") {

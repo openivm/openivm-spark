@@ -50,11 +50,12 @@ final class StateSyncWriterException private[rocksdb] (
 ) extends IOException(s"[$errorClass] $detail SQLSTATE: $sqlState")
 
 object StateSyncWriterException {
-  val WriterConflict: String  = "OPENIVM_STATE_SYNC_WRITER_CONFLICT"
-  val LeaseLost: String       = "OPENIVM_STATE_SYNC_WRITER_LEASE_LOST"
-  val StaleState: String      = "OPENIVM_STATE_SYNC_STALE_STATE"
-  val StaleLocalState: String = "OPENIVM_STATE_SYNC_STALE_LOCAL_STATE"
-  val Unsupported: String     = "OPENIVM_STATE_SYNC_WRITER_LEASE_UNSUPPORTED"
+  val WriterConflict: String    = "OPENIVM_STATE_SYNC_WRITER_CONFLICT"
+  val LeaseLost: String         = "OPENIVM_STATE_SYNC_WRITER_LEASE_LOST"
+  val StaleState: String        = "OPENIVM_STATE_SYNC_STALE_STATE"
+  val StaleLocalState: String   = "OPENIVM_STATE_SYNC_STALE_LOCAL_STATE"
+  val Unsupported: String       = "OPENIVM_STATE_SYNC_WRITER_LEASE_UNSUPPORTED"
+  val UnsupportedFormat: String = "OPENIVM_STATE_SYNC_UNSUPPORTED_FORMAT"
 
   private val Restart = "Restart the application to restore the newest published state, then rerun the command."
 
@@ -126,6 +127,26 @@ object StateSyncWriterException {
       s"The OpenIVM state-sync root $root is on a '$scheme' filesystem, where OpenIVM cannot give one application " +
         "exclusive write access. Use OneLake or ADLS Gen2 (abfss://), HDFS or a local path, or set " +
         "spark.openivm.stateSync.writerLease.enabled=false if only one application ever writes this root."
+    )
+
+  /** A generation is in a state format newer than this build reads. Restoring an older generation instead would roll
+    * the root back.
+    */
+  private[rocksdb] def unsupportedFormat(
+      root: String,
+      generation: String,
+      version: Int,
+      newest: Int
+  ): StateSyncWriterException =
+    new StateSyncWriterException(
+      UnsupportedFormat,
+      "0A000",
+      retryable = false,
+      root,
+      None,
+      s"Generation $generation of the OpenIVM state-sync root $root is in state format V$version, and this build " +
+        s"reads formats up to V$newest. Nothing was restored or changed. A root never returns to an older format, " +
+        s"so run a build that reads V$version."
     )
 
   /** Restore found local state it cannot reconcile with the root's newest generation; only a fresh restore can. */
@@ -325,9 +346,15 @@ private[rocksdb] final class StateSyncWriterLease(
   }
 
   /** Just before a commit: the newest record must still be this tenure's, with at least a margin of validity left. */
-  def beforeCommit(): Unit = synchronized {
-    val outcome = "Nothing was published."
-    val mine    = current.getOrElse(throw lost(lostReason.getOrElse("it was released"), outcome))
+  def beforeCommit(): Unit = synchronized(requireHeld("Nothing was published."))
+
+  /** Just before deleting objects that generations share: the same check as [[beforeCommit]], so a writer whose
+    * lease ended deletes nothing a newer writer may reference.
+    */
+  def beforeDelete(): Unit = synchronized(requireHeld("Nothing was deleted."))
+
+  private def requireHeld(outcome: String): Unit = {
+    val mine = current.getOrElse(throw lost(lostReason.getOrElse("it was released"), outcome))
     if (clock() + marginMs >= validUntilMs) extend(outcome)
     else requireNewest(mine, outcome)
     if (clock() + marginMs >= validUntilMs)
