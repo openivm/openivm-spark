@@ -2905,7 +2905,14 @@ state sync it records the view's retirement, as any DROP does.
 It works too when the storage went and the view's relations stayed: deleting
 the table folder keeps its public view and backing table, and a lakehouse's
 `DROP TABLE` of the managed backing table keeps the public view. The DROP then
-removes those relations from the catalog with the registration. It never
+removes those relations from the catalog with the registration. Until then,
+`REFRESH`, guarded or not, `ALTER ... SET REFRESH POLICY` and the refresh of a
+view that reads it refuse before they change anything: the refusal says that no
+Delta table is at the view's location and names that `DROP`, with the views it
+also drops, and `CREATE`. When files remain at the location without a Delta
+table and no DROP recorded deleting them, the DROP refuses while they remain,
+so the refusal names removing that location first. A location that holds
+another Delta table refuses as that other table. The DROP never
 removes a relation at the view's names that is not its own, such as another
 view or a backing table at another location: with state sync the DROP refuses
 and changes nothing, and without it the DROP keeps that relation.
