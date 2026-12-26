@@ -108,13 +108,13 @@ the published cut, move the local root aside and restart with the same
 `spark.openivm.statePath`. No files are merged into or rolled back over the
 existing tree.
 
-A view's Delta input subscription records where the driver keeps its local
-state relative to that root, so a driver with another `spark.openivm.statePath`
-restores and maintains it too. A view subscribed by an earlier build recorded the
-driver's absolute state paths: its first refresh by a driver with the original
-`spark.openivm.statePath` records that directory on the view, after which a
-driver with any `spark.openivm.statePath` maintains it. Streaming tables with raw
-Delta inputs still need the `spark.openivm.statePath` they were created with.
+A view's or stream's Delta input subscription records where the driver keeps
+its local state only relative to that root, and not its state-sync destination,
+so a driver with another `spark.openivm.statePath` or destination restores and
+maintains it too. One subscribed by an earlier build recorded the driver's
+absolute state paths and destination: its first refresh, or a stream's first
+resume, by a driver with the original `spark.openivm.statePath` and destination
+records its location-free equivalent, after which any driver maintains it.
 
 V1 committed tree snapshots and legacy flat snapshots remain readable. Older
 readers cannot read V2: downgrades must not silently reuse V2 state. Old

@@ -8,6 +8,8 @@ import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.openivm.spark.commands.{DeltaInputPlan, RetainedProjection}
 import org.openivm.spark.common.DeltaSourcePolicy
 
+import scala.util.Try
+
 /** A command-local binding. Versions are observations, not permission to change the source,
   * checkpoint, storage roots, or retained shape while a writer is running.
   */
@@ -19,10 +21,25 @@ private[streaming] final class StreamingInputScope private (
     inputs: Seq[DeltaInputPlan.Source],
     generation: Option[String],
     val readDigest: Option[String],
+    // The read scope's location-free digest, when `readDigest` is one an earlier build bound to its location (#511).
+    val readPortable: Option[String] = None,
     guarded: Boolean = false
 ) {
   def forApprovedDispatch: StreamingInputScope =
-    new StreamingInputScope(scope, projections, target, checkpoint, inputs, generation, readDigest, guarded = true)
+    new StreamingInputScope(
+      scope,
+      projections,
+      target,
+      checkpoint,
+      inputs,
+      generation,
+      readDigest,
+      readPortable,
+      guarded = true
+    )
+
+  /** The input scope's location-free digest, when the scope keeps one an earlier build bound to its location (#511). */
+  def portable: Option[String] = Some(scope.portable).filter(_ != scope.digest)
 
   /** Absence is a pinned generation too. Check the target chosen by the locked branch before
     * touching its journal, manifest or checkpoint, not after a new generation has been created.
@@ -72,12 +89,12 @@ private[streaming] object StreamingInputScope {
   private def checkpointPath(spark: SparkSession, path: String): String =
     StreamingTableMetadata.normalizePath(spark, new Path(path, StreamingTableMetadata.CheckpointDirectory))
 
-  // The stream's target path, and its generation when the stream exists.
+  // The stream's target path, its generation when the stream exists, and that target.
   private def target(
       spark: SparkSession,
       spec: StreamingTableSpec,
       plannedPath: Option[String]
-  ): (String, Option[String]) =
+  ): (String, Option[String], Option[StreamingTableTarget]) =
     if (StreamingTableMetadata.catalogTableExists(spark, spec.name)) {
       val existing = StreamingTableMetadata
         .interruptedCreation(spark, spec.name)
@@ -86,11 +103,15 @@ private[streaming] object StreamingInputScope {
         )
       if (spec.location.exists(path => StreamingTableMetadata.normalizePath(spark, path) != existing.dataPath))
         StreamingTableErrors.invalid("The requested LOCATION does not match the owned streaming checkpoint")
-      existing.dataPath -> Some(StreamingDeltaReset.generation(existing))
+      (existing.dataPath, Some(StreamingDeltaReset.generation(existing)), Some(existing))
     } else
-      plannedPath.getOrElse(
-        StreamingTableErrors.invalid("Cannot determine the streaming checkpoint; specify LOCATION")
-      ) -> None
+      (
+        plannedPath.getOrElse(
+          StreamingTableErrors.invalid("Cannot determine the streaming checkpoint; specify LOCATION")
+        ),
+        None,
+        None
+      )
 
   /** Under `spark.openivm.retention.requireScope`, the scope a stream whose Delta sources take no raw Delta options
     * needs approved: each Delta source as the stream reads it natively (#429). None when it reads no Delta source. It
@@ -106,7 +127,7 @@ private[streaming] object StreamingInputScope {
     val deltaSources = definition.sources.filter(_.provider == "delta")
     if (deltaSources.isEmpty) None
     else {
-      val (targetPath, generation) = target(spark, spec, plannedPath)
+      val (targetPath, generation, _) = target(spark, spec, plannedPath)
       val inputs = deltaSources.map { source =>
         val path = source.deltaPath.getOrElse(StreamingTableErrors.invalid("Missing physical Delta source path"))
         val id   = source.deltaTableId.getOrElse(StreamingTableErrors.invalid("Missing physical Delta source identity"))
@@ -152,7 +173,7 @@ private[streaming] object StreamingInputScope {
       definition: StreamingTableDefinition
   ): Option[StreamingInputScope] = {
     if (!definition.sources.exists(_.semanticOptions.contains(StreamingRawDelta.Mode))) return None
-    val (targetPath, generation) = target(spark, spec, plannedPath)
+    val (targetPath, generation, existing) = target(spark, spec, plannedPath)
     StreamingTableMetadata.validateNoSourceTargetOverlap(spark, definition.sourcePaths, Some(targetPath))
     val checkpoint = checkpointPath(spark, targetPath)
     val lookups    = StreamingTableDefinition.lookups(analyzed).filter(_.policy.skip)
@@ -214,15 +235,48 @@ private[streaming] object StreamingInputScope {
         operationalSkip = source.isStreaming && !explicit
       )
     }
-    val scope =
-      DeltaInputPlan.streaming(spark, identity, checkpoint, definition.fingerprint, inputs, generation)
+    // The scopes the stream's checkpoint recorded, which stay its scopes while this driver proves them (#511).
+    val recorded = existing.flatMap(owned => Try(StreamingTableMetadata.readManifest(spark, owned)).toOption)
+    val scope = DeltaInputPlan.streaming(
+      spark,
+      identity,
+      checkpoint,
+      definition.fingerprint,
+      inputs,
+      generation,
+      recorded = recorded.flatMap(_.inputScopeDigest),
+      portable = recorded.flatMap(_.inputScopePortableDigest)
+    )
     // Drift in what a stream does not read leaves its read scope unchanged (#297).
     val reads = deltaSources.zip(inputs).map { case (source, input) =>
       input.copy(read = if (source.isStreaming) definition.sourceReads.get(source.occurrence) else None)
     }
-    val readDigest = StreamingDefinitionDrift
+    val readScope = StreamingDefinitionDrift
       .readIdentity(definition)
-      .map(id => DeltaInputPlan.streaming(spark, identity, checkpoint, id, reads, generation, whole = false).digest)
-    Some(new StreamingInputScope(scope, projections, identity, checkpoint, inputs, generation, readDigest))
+      .map(id =>
+        DeltaInputPlan.streaming(
+          spark,
+          identity,
+          checkpoint,
+          id,
+          reads,
+          generation,
+          whole = false,
+          recorded = recorded.flatMap(_.inputReadScopeDigest),
+          portable = recorded.flatMap(_.inputReadScopePortableDigest)
+        )
+      )
+    Some(
+      new StreamingInputScope(
+        scope,
+        projections,
+        identity,
+        checkpoint,
+        inputs,
+        generation,
+        readScope.map(_.digest),
+        readScope.filter(r => r.portable != r.digest).map(_.portable)
+      )
+    )
   }
 }

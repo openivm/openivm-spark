@@ -81,6 +81,18 @@ to keep, even when restoring a backup taken before the checkpoint changed.
 Vacuuming already retained files cannot bring back a skipped update. Retain
 the RocksDB state, the checkpoint and any not-yet-consumed Delta history.
 
+The checkpoint pins that scope wherever the driver keeps its OpenIVM state, so
+a driver with another `spark.openivm.statePath` or state-sync destination
+resumes the stream from the state it restored. A stream an earlier build
+created pinned where its driver kept that state: the first driver to resume it
+from there records the scope's location-free digest in the checkpoint, after
+which any driver resumes it. Until then, another driver refuses its CREATE with
+`STREAMING_TABLE_SUBSCRIPTION_CHANGE_REFUSED` and changes nothing. Without
+`spark.openivm.stateSync.uri`, the retained rows live only on the driver that
+kept them, so another driver refuses with `STREAMING_TABLE_STATE_LOST`: set the
+URI and resume the stream from the driver that kept them, or drop and create
+the stream again, which replays its sources.
+
 [Read-neutral table properties](MATERIALIZED_VIEWS.md#relation-local-delta-inputs),
 such as `delta.deletedFileRetentionDuration`, `delta.autoOptimize.optimizeWrite`,
 `delta.targetFileSize` and Fabric's `delta.targetFileSize.adaptive`, do not stop

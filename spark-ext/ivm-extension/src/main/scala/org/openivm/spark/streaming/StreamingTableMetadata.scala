@@ -92,7 +92,9 @@ final case class StreamingTableManifest(
     lookupVersions: Map[String, Long] = Map.empty,
     inputScopeDigest: Option[String] = None,
     readSignature: Option[String] = None,
-    inputReadScopeDigest: Option[String] = None
+    inputReadScopeDigest: Option[String] = None,
+    inputScopePortableDigest: Option[String] = None,
+    inputReadScopePortableDigest: Option[String] = None
 )
 
 final case class StreamingTableResetIntent(
@@ -755,10 +757,14 @@ object StreamingTableMetadata {
     val staged   = parseManifest(raw, target.sqlIdentifier)
     val versions = staged.lookupVersions
     val expected = manifestFor(target, definition).copy(lookupVersions = versions)
-    // A definition staged before read signatures (#297) lacks what they derive from it.
+    // A definition staged before read signatures (#297), or before location-free scopes (#511), lacks what they derive.
     val comparable = expected.copy(
       readSignature = expected.readSignature.filter(_ => staged.readSignature.nonEmpty),
-      inputReadScopeDigest = expected.inputReadScopeDigest.filter(_ => staged.inputReadScopeDigest.nonEmpty)
+      inputReadScopeDigest = expected.inputReadScopeDigest.filter(_ => staged.inputReadScopeDigest.nonEmpty),
+      inputScopePortableDigest =
+        expected.inputScopePortableDigest.filter(_ => staged.inputScopePortableDigest.nonEmpty),
+      inputReadScopePortableDigest =
+        expected.inputReadScopePortableDigest.filter(_ => staged.inputReadScopePortableDigest.nonEmpty)
     )
     if (
       versions.keySet != definition.lookupVersions.keySet ||
@@ -832,9 +838,9 @@ object StreamingTableMetadata {
     stagedDefinitionObject.remove("lookupVersionsHash")
     expectedDefinitionObject.remove("lookupVersions")
     expectedDefinitionObject.remove("lookupVersionsHash")
-    Seq("readSignature", "inputReadScopeDigest").filterNot(stagedDefinitionObject.has).foreach { field =>
-      expectedDefinitionObject.remove(field)
-    }
+    Seq("readSignature", "inputReadScopeDigest", "inputScopePortableDigest", "inputReadScopePortableDigest")
+      .filterNot(stagedDefinitionObject.has)
+      .foreach(field => expectedDefinitionObject.remove(field))
     if (stagedNode != expectedNode) refuse("mismatched pending definition")
     val bound = pristineGeneration(spark, target, refuse)
     StreamingDependencyWitness.verifyFirstCreation(spark, target, bound)
@@ -1207,7 +1213,9 @@ object StreamingTableMetadata {
       lookupVersions = definition.lookupVersions,
       inputScopeDigest = definition.inputScopeDigest,
       readSignature = definition.readSignature,
-      inputReadScopeDigest = definition.inputReadScopeDigest
+      inputReadScopeDigest = definition.inputReadScopeDigest,
+      inputScopePortableDigest = definition.inputScopePortableDigest,
+      inputReadScopePortableDigest = definition.inputReadScopePortableDigest
     )
 
   def writeManifest(
@@ -2172,6 +2180,8 @@ object StreamingTableMetadata {
     manifest.sourcePaths.sorted.foreach(path => paths.add(path))
     manifest.inputScopeDigest.foreach(digest => definition.put("inputScopeDigest", digest))
     manifest.inputReadScopeDigest.foreach(digest => definition.put("inputReadScopeDigest", digest))
+    manifest.inputScopePortableDigest.foreach(digest => definition.put("inputScopePortableDigest", digest))
+    manifest.inputReadScopePortableDigest.foreach(digest => definition.put("inputReadScopePortableDigest", digest))
     manifest.readSignature.foreach(signature => definition.set[JsonNode]("readSignature", Mapper.readTree(signature)))
     if (manifest.lookupVersions.nonEmpty) {
       val versions = definition.putObject("lookupVersions")
@@ -2255,7 +2265,9 @@ object StreamingTableMetadata {
         lookupVersions,
         inputScopeDigest,
         Option(definition.get("readSignature")).filter(_.isObject).map(_.toString),
-        scopeDigest("inputReadScopeDigest")
+        scopeDigest("inputReadScopeDigest"),
+        scopeDigest("inputScopePortableDigest"),
+        scopeDigest("inputReadScopePortableDigest")
       )
     } catch {
       case error: org.apache.spark.sql.AnalysisException => throw error
