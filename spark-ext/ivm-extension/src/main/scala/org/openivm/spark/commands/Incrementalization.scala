@@ -22,6 +22,7 @@ import org.openivm.spark.common.{
   ChangePropagation,
   FeatureGate,
   NestedDistinctMembership,
+  NestedGroupChanges,
   RefreshPolicy,
   RefreshTypeCode,
   SparkRefreshRewriter
@@ -208,6 +209,7 @@ private[spark] object Incrementalization {
 
   /** Tracks maintaining a count over a join to a deduplicated lookup. */
   private[spark] val DeduplicatedLookupIssue = "https://github.com/openivm/openivm-spark/issues/444"
+  private[spark] val NestedGroupIssue        = "https://github.com/openivm/openivm-spark/issues/495"
 
   /** Tracks maintaining an anti-join in intercept mode that compares a column its lookup computes. */
   private[spark] val ComputedLookupIssue = "https://github.com/openivm/openivm-spark/issues/443"
@@ -449,6 +451,33 @@ private[spark] object Incrementalization {
         }
       }
 
+  /** A view that aggregates the groups of another aggregate, whose changes its program adds to it wrongly
+    * ([[NestedGroups]]). A refresh recomputes it after a change, which INCREMENTAL STRICT would refuse, so CREATE,
+    * ALTER and EXPLAIN refuse it instead. `proof` is that of the program the view refreshes with, when it is known.
+    */
+  def nestedGroups(
+      analyzed: LogicalPlan,
+      policy: RefreshPolicy,
+      refreshType: Int,
+      proof: Option[NestedGroupChanges.Proof]
+  ): Seq[Finding] =
+    if (policy != RefreshPolicy.IncrementalStrict) Nil
+    else
+      proof.toSeq.map(NestedGroups.unmaintained(analyzed, refreshType, _)).filter(_.nonEmpty).map { inputs =>
+        val tables = inputs.mkString(", ")
+        Finding(
+          OperatorCode,
+          s"The query aggregates the groups of another aggregate over $tables, as a COUNT(*) over a grouped subquery " +
+            "does. A refresh rewrites how a change moves those groups only when the inner aggregate reads one table " +
+            "or view row by row, through filters and projections, and the query keeps all of its groups. Through a " +
+            "HAVING or a filter on its groups, or over another aggregate, a join or a union, its incremental program " +
+            s"takes the groups a change touches for the groups it adds or removes ($NestedGroupIssue), so INCREMENTAL " +
+            s"STRICT would refuse every refresh after a change (${MvCommandHelper.NestedGroupReason}). Aggregate the " +
+            "inner groups in a materialized view of its own and aggregate that view, or use REFRESH POLICY AUTO, " +
+            "which recomputes the view after a change, or FULL."
+        )
+      }
+
   /** A window over all rows that CREATE takes out with the unique prefix of its ordering it proves, but that REFRESH
     * can't take out of the plan it runs, `refreshed` (by default the definition), with the columns CREATE records for
     * that prefix. REFRESH never proves the prefix again, so accepting such a view would leave it unable to refresh.
@@ -488,7 +517,8 @@ private[spark] object Incrementalization {
 
   /** A partitioned window that the STRICT refresh of its program repairs through the window partitions a change reaches,
     * but that can't trace a change to one of its inputs there (see [[WindowPartitionKeys.untraced]]). The first refresh
-    * after such a change would refuse and leave the view stale, so CREATE and EXPLAIN refuse it with the same reason.
+    * after such a change would refuse and leave the view stale, so CREATE, EXPLAIN and ALTER to INCREMENTAL STRICT refuse
+    * it with the same reason. `program` is built only for such a window.
     */
   def untracedWindow(
       spark: SparkSession,
@@ -498,7 +528,7 @@ private[spark] object Incrementalization {
       propagation: ChangePropagation,
       ordinaryCut: Boolean,
       view: TableIdentifier,
-      program: Seq[String],
+      program: => Seq[String],
       sources: Seq[String],
       schemas: Map[String, StructType],
       prefix: Seq[String]

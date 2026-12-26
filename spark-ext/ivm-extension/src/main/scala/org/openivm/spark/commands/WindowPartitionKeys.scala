@@ -425,6 +425,27 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     Project(terms.zipWithIndex.map { case (e, i) => Alias(e, s"openivm_domain_$i")() }, plan)
   }
 
+  /** Why `terms` can't key the rows of `keys`, if they can't: no term reads a column, a term's type differs from the
+    * type of the key column it is compared with, or a type change rows can't compare exactly keys them.
+    */
+  private def unsafeKey(terms: Terms, keys: Seq[Attribute], supported: DataType => Boolean): Option[String] = {
+    def term(e: Expression)  = scala.util.Try(e.sql).getOrElse(e.toString)
+    def column(a: Attribute) = s"`${a.name}`"
+    if (!terms.exists(_.references.nonEmpty)) Some(s"no key term reads a column (${terms.map(term).mkString(", ")})")
+    else if (terms.size != keys.size)
+      Some(
+        s"${terms.size} key terms (${terms.map(term).mkString(", ")}) for ${keys.size} key columns " +
+          s"(${keys.map(column).mkString(", ")})"
+      )
+    else
+      terms.zip(keys).collectFirst {
+        case (t, k) if t.dataType != k.dataType =>
+          s"key term ${term(t)} is ${t.dataType.sql}, but key column ${column(k)} is ${k.dataType.sql}"
+        case (t, k) if !supported(t.dataType) =>
+          s"key term ${term(t)} and key column ${column(k)} are ${t.dataType.sql}, which change rows can't key exactly"
+      }
+  }
+
   private final case class Domain(
       terms: Terms,
       keys: LogicalPlan,
@@ -433,11 +454,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       beforeRank: Boolean = false,
       supported: DataType => Boolean = CdfNetChangeGrouping.lossless
   ) {
-    prove(
-      terms.exists(_.references.nonEmpty) && terms.map(_.dataType) == keys.output.map(_.dataType) &&
-        terms.forall(e => supported(e.dataType)),
-      "Unsafe window key"
-    )
+    unsafeKey(terms, keys.output, supported).foreach { reason =>
+      throw new Unproven(
+        s"Unsafe window key: $reason. Every later change refuses the same way, so REFRESH ... FULL doesn't last: " +
+          "change the definition, or use REFRESH POLICY AUTO, which recomputes what it can't trace"
+      )
+    }
 
     def condition: Expression =
       terms.indices
@@ -2489,6 +2511,21 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       case other                 => CdfNetChangeGrouping.supports(other)
     }
 
+    /** Checks that the tied peers of `w`, replayed in every partition, agree on their payload. */
+    private def wholePeers(w: Window, old: Boolean): Unit = {
+      val calls    = w.windowExpressions.flatMap(_.collect { case e: WindowExpression => e })
+      val numbered = calls.exists(_.windowFunction.isInstanceOf[RowNumber])
+      if (numbered || calls.exists(positionSensitive)) {
+        stableLookup(
+          sharedSnapshot(w.child, old),
+          w.partitionSpec ++ w.orderSpec.map(_.child),
+          w.child.output,
+          if (numbered) "ROW_NUMBER" else "window"
+        )
+        ()
+      }
+    }
+
     // An unchanged lookup can feed a retained owner and a newly selected
     // one. Replaying a tie is safe only if the possible payloads agree.
     private def stableLookup(
@@ -2688,11 +2725,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         def bind(e: Expression) = through(e, node.output, expressions)
         val terms               = d.terms.map(bind)
         // A key that is constant below this node, such as a UNION ALL arm's literal label, selects all of the child's
-        // rows or none. Read those rows whole, unless a window inside them would need its ties checked.
-        if (
-          terms.forall(t => t.references.isEmpty && t.deterministic && d.supported(t.dataType)) &&
-          !child.exists(_.isInstanceOf[Window])
-        ) {
+        // rows or none. Read those rows whole. Each window inside them is then replayed in every partition, so its
+        // tied peers must agree on their payload, as they must where a window's key selects no partition (#482).
+        if (terms.forall(t => t.references.isEmpty && t.deterministic && d.supported(t.dataType))) {
+          child.foreach {
+            case w: Window => wholePeers(w, old)
+            case _         =>
+          }
           val matches = terms.indices.map { i =>
             if (d.nonNull(i)) EqualTo(terms(i), d.keys.output(i)): Expression
             else EqualNullSafe(terms(i), d.keys.output(i)): Expression

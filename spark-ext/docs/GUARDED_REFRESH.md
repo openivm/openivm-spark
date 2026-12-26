@@ -38,14 +38,23 @@ When an incremental refresh has no pending deltas, the catalog and new
 `mv_version` evidence can still advance past target-only maintenance. The
 same Delta table must have a continuous log of row-preserving `OPTIMIZE`
 or `REORG ... APPLY (PURGE)` rewrites (`dataChange=false`), file-free
-`VACUUM START` / `VACUUM END` entries, or file-free `SET` / `UNSET
-TBLPROPERTIES` commits. Ordinary labels, the
+`VACUUM START` / `VACUUM END` entries, or file-free commits of metadata and
+protocol alone, such as `SET` / `UNSET TBLPROPERTIES`, `ALTER TABLE ... ADD
+CONSTRAINT` and `DROP CONSTRAINT`. Ordinary labels, the
 [read-neutral](MATERIALIZED_VIEWS.md#relation-local-delta-inputs) retention,
-checkpoint, statistics, auto-optimization, file-size and V-Order settings, and
-the writer-only `allowColumnDefaults`
-feature are permitted. Each commit must preserve schema, partitioning, column
+checkpoint, statistics, auto-optimization, file-size and V-Order settings,
+`CHECK` constraints, which bind only the rows later writes add, and support for
+the writer-only `allowColumnDefaults` and `checkConstraints` features are
+permitted. Each commit must preserve schema, partitioning, column
 mapping, change feed, reader features and OpenIVM bindings, even when a later
-commit reverses the change. This consumes no new input and does not advance the
+commit reverses the change. A refresh that finds any other commit after its
+last refresh, which it cannot prove keeps that refresh's rows, fails with a typed
+error that names the commit and how to recover: `ALTER MATERIALIZED VIEW ...
+SET REFRESH POLICY FULL` lets the next refresh rewrite the view's rows, and a
+`RESTORE` back to the recorded version or `DROP` and `CREATE` also recover it.
+That error, like the `target_contract_changed` refusal below, starts with the
+error class `MATERIALIZED_VIEW_TARGET_UNPROVEN`.
+This consumes no new input and does not advance the
 evaluation clock. Only after source and target verification can a lagging
 secondary cursor catch up to an already committed input version. Older
 receipts keep their original versions and require those files.
@@ -344,7 +353,11 @@ The single row contains `status`, `query_hash`, `target`, `target_table_id`,
 not the strategy that a future refresh is guaranteed to execute. `eligible` has a verified physical ID and null reason;
 `lifecycle_required` has a null ID and one of `registration_missing`,
 `legacy_identity_missing`, `query_hash_policy`, `public_relation_missing`,
-or `async_unsupported`. The command does not refresh or publish state. Unsafe
+`async_unsupported`, or `projection_changed`, for a view whose rows follow a
+projection an earlier build recorded and that every refresh refuses (#451).
+A client handles every `lifecycle_required` reason the same way; the reason
+only explains it.
+The command does not refresh or publish state. Unsafe
 ownership, mismatched physical identity, and validation failures are errors.
 Eligibility is not a refresh result: a later strict guard revalidates and any
 subsequent failure must not trigger fallback.
@@ -389,16 +402,18 @@ See [materialized views](MATERIALIZED_VIEWS.md) for ordinary DDL and
 ## Pre-write approval of Delta input state
 
 Set `spark.openivm.retention.requireScope=true` to require approval of every
-MV CREATE (including `IF NOT EXISTS` and `OR REPLACE`), REFRESH (including the
-one `ALTER MATERIALIZED VIEW ... SET REFRESH POLICY` or `... ADVANCE SOURCE
-VERSIONS` runs), or streaming table declaration that reads a Delta input: with
-or without relation-local options, by a two- or three-part name, through a
-shortcut schema or a view, or by path. An unchanged `CREATE OR REPLACE`
-approves the policy switch it runs, and an `IF NOT EXISTS` that declares a
-unique key approves the recovery refresh it may run. A blank value leaves the
-setting unset; any value other than `true` or `false` fails the statements it
-governs. Use the **same SparkSession and exact SQL**, including comments, that
-the SQL client will dispatch. For example, in a Python client:
+MV CREATE (including `IF NOT EXISTS` and `OR REPLACE`), REFRESH (including
+`REFRESH ... FULL` and the one `ALTER MATERIALIZED VIEW ... SET REFRESH POLICY`
+or `... ADVANCE SOURCE VERSIONS` runs), or streaming table declaration that
+reads a Delta input: with or without relation-local options, by a two- or
+three-part name, through a shortcut schema or a view, or by path. An unchanged
+`CREATE OR REPLACE` approves the policy switch it runs, and an `IF NOT EXISTS`
+that declares or removes a unique key approves the recovery refresh it may run.
+A `REFRESH ... FULL` needs an approval of its own SQL: an approved `REFRESH` of
+the same view doesn't authorize it. A blank value
+leaves the setting unset; any value other than `true` or `false` fails the
+statements it governs. Use the **same SparkSession and exact SQL**, including
+comments, that the SQL client will dispatch. For example, in a Python client:
 
 ```python
 import json

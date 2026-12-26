@@ -41,12 +41,18 @@ private[commands] object DeltaInputRefresh {
   private[commands] val StateLag = "state_lag"
   private val Recovery           = "recovery"
 
+  /** The class of the error a refresh raises when its view's own Delta table holds history it cannot prove. Each such
+    * refusal keeps its decision reason, which tells them apart.
+    */
+  val TargetUnproven = "MATERIALIZED_VIEW_TARGET_UNPROVEN"
+
   /** The view's own Delta table holds history this refresh cannot prove, and the refresh may not rebuild the view.
-    * It fails before writing anything.
+    * It fails before writing anything, with a message that starts with [[TargetUnproven]].
     *
     * @param reason refresh decision reason
     */
-  final class UnprovenTarget(val reason: String, message: String) extends IllegalStateException(message)
+  final class UnprovenTarget(val reason: String, message: String)
+      extends IllegalStateException(s"$TargetUnproven: $message")
 
   final case class Result(
       meta: MvMetadata,
@@ -110,13 +116,15 @@ private[commands] object DeltaInputRefresh {
     if (valid && domains == expected) Some(high) else None
   }
 
+  // A CHECK constraint binds only the rows later writes add, which Delta checks as it writes them.
   private def targetContract(metadata: Metadata): Metadata =
     metadata.copy(
       schemaString = "",
       description = null,
       configuration = metadata.configuration.filter { case (key, _) =>
-        val k = key.toLowerCase(java.util.Locale.ROOT)
-        (k.startsWith("delta.") && !DeltaSourceChanges.ReadNeutralProperties(k)) || k.startsWith("_ivm_") ||
+        val k     = key.toLowerCase(java.util.Locale.ROOT)
+        val delta = k.startsWith("delta.") && !k.startsWith("delta.constraints.")
+        (delta && !DeltaSourceChanges.ReadNeutralProperties(k)) || k.startsWith("_ivm_") ||
         k.startsWith("openivm.") || k.startsWith("spark.") || k == MaterializedViewLifecycle.QueryHashKey
       }
     )
@@ -137,14 +145,16 @@ private[commands] object DeltaInputRefresh {
       case _ => false
     }
 
-  // Writer-only DEFAULT support does not change existing rows. Never infer safety
-  // from an unchanged reader version alone (e.g. row tracking also affects writes).
+  // Support for column defaults and CHECK constraints binds only later writes and changes no existing row. Never infer
+  // safety from an unchanged reader version alone (e.g. row tracking also affects writes).
+  private val WriteOnlyFeatures = Set("allowColumnDefaults", "checkConstraints")
+
   private def compatibleProtocol(before: Protocol, after: Protocol): Boolean = {
-    val oldFeatures = before.writerFeatures.getOrElse(Set.empty[String])
-    val newFeatures = after.writerFeatures.getOrElse(Set.empty[String])
+    def supported(protocol: Protocol): Set[String] = protocol.implicitlyAndExplicitlySupportedFeatures.map(_.name)
+    val added                                      = supported(after) -- supported(before)
     before.minReaderVersion == after.minReaderVersion && before.readerFeatures == after.readerFeatures &&
-    before.minWriterVersion == after.minWriterVersion && oldFeatures.subsetOf(newFeatures) &&
-    (newFeatures -- oldFeatures).subsetOf(Set("allowColumnDefaults"))
+    before.minWriterVersion <= after.minWriterVersion && supported(before).subsetOf(supported(after)) &&
+    added.subsetOf(WriteOnlyFeatures)
   }
 
   def compatibleTarget(before: Snapshot, after: Snapshot): Boolean =
@@ -232,6 +242,50 @@ private[commands] object DeltaInputRefresh {
         s"or DROP MATERIALIZED VIEW $view and CREATE it again"
     else s"DROP MATERIALIZED VIEW $view and CREATE it again"
   }
+
+  /** The refusal of a refresh whose view's own table holds a commit, after the version its last refresh recorded, that
+    * nothing proves keeps that version's rows and table contract: a write outside OpenIVM, or a metadata change that
+    * alters how the table is read. A refresh under REFRESH POLICY FULL rewrites its rows from its query, a RESTORE back
+    * to the recorded version keeps the view incremental where it can, and DROP and CREATE always rebuild it.
+    *
+    * @param view the view, as its errors name it
+    * @param meta the view's recorded state
+    * @param head the latest snapshot of its own table
+    */
+  private[commands] def unprovenMaintenance(
+      spark: SparkSession,
+      view: String,
+      meta: MvMetadata,
+      head: Snapshot
+  ): UnprovenTarget =
+    new UnprovenTarget(
+      "target_maintenance_unproven",
+      s"Unproven target maintenance for $view from ${meta.lastVersion} to ${head.version}: " +
+        s"${unprovenCommit(head.deltaLog, meta.lastVersion, head)} is not proven to keep the rows and table contract " +
+        s"that its last refresh recorded. ${rewrite(spark, view, meta, head)}"
+    )
+
+  /** The refusal of a refresh of `view` whose own table's log cleanup removed the history after the version its last
+    * refresh recorded, so nothing proves its rows did not change since.
+    */
+  private[commands] def unavailableHistory(
+      spark: SparkSession,
+      view: String,
+      meta: MvMetadata,
+      head: Snapshot
+  ): UnprovenTarget =
+    new UnprovenTarget(
+      MvStateLag.HistoryUnavailable,
+      s"Unproven target maintenance for $view from ${meta.lastVersion} to ${head.version}: log cleanup removed the " +
+        s"history after its last refresh, so nothing proves that its rows did not change. " +
+        rewrite(spark, view, meta, head)
+    )
+
+  // A refresh under REFRESH POLICY FULL rewrites the rows of a view whose columns still match from its query.
+  private def rewrite(spark: SparkSession, view: String, meta: MvMetadata, head: Snapshot): String =
+    s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY FULL lets the next refresh rewrite its rows from its query, " +
+      s"and ALTER MATERIALIZED VIEW $view SET REFRESH POLICY ${meta.refreshPolicy.sql} after that refresh restores " +
+      s"its policy. Alternatively, ${recovery(spark, view, meta, head)}. No source cursor or target rows were advanced."
 
   /** The refusal of a refresh whose view's own table changed its columns after the version its last refresh recorded,
     * as ALTER TABLE ... ADD COLUMNS or column mapping does. A refresh writes only the columns its definition produces,
@@ -351,17 +405,21 @@ private[commands] object DeltaInputRefresh {
       val actions    = entries.toVector
       val operations = actions.collect { case info: CommitInfo => info.operation }
       val seal       = DeltaCommitClassifier.isRefreshSeal(actions)
+      // A commit of metadata and protocol alone changes no row while its metadata keeps the target contract and its
+      // protocol only adds support for later writes.
+      def metadataOnly(): Boolean = {
+        val metadata = actions.collect { case m: Metadata => m }
+        val upgrades = actions.collect { case p: Protocol => p }
+        val compatible = baseline.exists { base =>
+          actions.size == 1 + metadata.size + upgrades.size && actions.size > 1 &&
+          metadata.size <= 1 && metadata.forall(m => sameTarget(base.metadata, m)) &&
+          upgrades.size <= 1 && upgrades.forall(p => protocol.exists(compatibleProtocol(_, p)))
+        }
+        protocol = upgrades.headOption.orElse(protocol)
+        compatible
+      }
       val valid = operations match {
-        case Vector("SET TBLPROPERTIES" | "UNSET TBLPROPERTIES") =>
-          val metadata = actions.collect { case m: Metadata => m }
-          val upgrades = actions.collect { case p: Protocol => p }
-          val compatible = baseline.exists { base =>
-            actions.size == 1 + metadata.size + upgrades.size && actions.size > 1 &&
-            metadata.size <= 1 && metadata.forall(m => sameTarget(base.metadata, m)) &&
-            upgrades.size <= 1 && upgrades.forall(p => protocol.exists(compatibleProtocol(_, p)))
-          }
-          protocol = upgrades.headOption.orElse(protocol)
-          compatible
+        case Vector("SET TBLPROPERTIES" | "UNSET TBLPROPERTIES")        => metadataOnly()
         case Vector("REORG") if !DeltaCommitClassifier.isPurge(actions) => false
         case Vector("OPTIMIZE" | "REORG") =>
           actions.count(_.isInstanceOf[Metadata]) <= 1 && actions.forall {
@@ -376,6 +434,12 @@ private[commands] object DeltaInputRefresh {
         case Vector("VACUUM START") | Vector("VACUUM END") => actions.size == 1
         case _ if seal                                     => true
         case Vector(_) if documentsOnly(previous.getOrElse(log.getSnapshotAt(cursor).metadata), actions) => true
+        // ALTER TABLE ... ADD CONSTRAINT, DROP CONSTRAINT and protocol upgrades commit metadata alone too.
+        case Vector(_) if actions.forall {
+              case _: CommitInfo | _: Metadata | _: Protocol => true
+              case _                                         => false
+            } =>
+          metadataOnly()
         case _ =>
           val txns = actions.collect { case txn: SetTransaction => TxnMarker(txn.appId, txn.version) }
           if (operations.size > 1 || txns.size != 1 || !remaining.contains(txns.head))

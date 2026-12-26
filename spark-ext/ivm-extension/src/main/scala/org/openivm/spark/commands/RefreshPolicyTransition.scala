@@ -17,6 +17,7 @@ import org.openivm.spark.compiler.{
   SparkTimeTravelSql
 }
 
+import scala.util.Try
 import scala.util.control.NonFatal
 
 private[commands] object RefreshPolicyTransition {
@@ -638,18 +639,20 @@ private[commands] object RefreshPolicyTransition {
         .filter(_ => meta.usesBackingDataTable)
         .flatMap(sql => scala.util.Try(spark.sql(sql).queryExecution.analyzed).toOption)
       val carried = restored.nonEmpty && HiddenOrdinalKeys.decode(meta.properties).nonEmpty
-      // Which DISTINCT lookups a refresh counts is a property of the program it runs, which ALTER compiles only for a
-      // view that joins one.
+      // Which DISTINCT lookups a refresh counts, and which window changes it traces, are properties of the program it
+      // runs, which ALTER compiles only for a view that needs one of those checks.
+      lazy val dry = scala.util
+        .Try(MvDryCompile.dryCompile(spark, meta.name, meta.querySql, policy = policy, properties = meta.properties))
+        .toOption
       lazy val distinctProof =
         if (DeduplicatedLookups.unmaintained(plan, meta.refreshType).isEmpty)
           None
-        else
-          scala.util
-            .Try(
-              MvDryCompile.dryCompile(spark, meta.name, meta.querySql, policy = policy, properties = meta.properties)
-            )
-            .toOption
-            .map(result => NestedDistinctMembership.proof(result.compiled.sql))
+        else dry.map(result => NestedDistinctMembership.proof(result.compiled.sql))
+      // So is whether it rewrites the change of an aggregate below another, for a view that aggregates another
+      // aggregate's groups.
+      lazy val groupProof =
+        if (!NestedGroups.nested(plan)) None
+        else dry.map(result => NestedGroupChanges.proof(result.compiled.sql))
       val findings = Incrementalization.determinism(spark, plan, varying, memo) ++
         ((if (carried) Nil else Seq(plan)) ++ restored.toSeq).flatMap { refreshed =>
           Incrementalization.windowOverWindow(
@@ -671,9 +674,26 @@ private[commands] object RefreshPolicyTransition {
             meta.refreshType,
             ChangePropagationFactory.forSession(spark),
             distinctProof
-          )
+          ) ++ Incrementalization.nestedGroups(refreshed, policy, meta.refreshType, groupProof)
         }.distinct
       if (findings.nonEmpty) reject(meta, policy, findings.head.code + Incrementalization.lines(findings))
+      // As CREATE and EXPLAIN do, trace a change to each input to the window partitions the refresh repairs, in the plan
+      // it runs, and refuse with the refresh's reason a change it couldn't trace (#458).
+      val (sources, schemas, _, _) = collectSourceSchemas(plan)
+      val untraced = Incrementalization.untracedWindow(
+        spark,
+        restored.getOrElse(plan),
+        policy,
+        meta.refreshType,
+        ChangePropagationFactory.forSession(spark),
+        ordinaryCut = !bound,
+        meta.name,
+        dry.fold(Seq.empty[String])(_.rewrittenStatements),
+        sources,
+        schemas,
+        meta.properties.get(OrdinalSuffix.UniquePrefixKey).fold(Seq.empty[String])(OrdinalSuffix.decodePrefix)
+      )
+      if (untraced.nonEmpty) reject(meta, policy, untraced.head.code + Incrementalization.lines(untraced))
     }
     if (policy == RefreshPolicy.Full) {
       val obsolete = Set(
@@ -704,13 +724,23 @@ private[commands] object RefreshPolicyTransition {
       )
     } else if (clocked.nonEmpty) {
       val program = clocked.get
-      ChangePropagationFactory.forSession(spark).validateSources(spark, meta.sourceTables)
+      ChangePropagationFactory
+        .forSession(spark)
+        .validateSources(spark, meta.sourceTables.filterNot(LogInputs.recorded(meta.properties).contains))
       val c = program.classification
+      // A full refresh never ran the load its compile stored, which can still name the compile bridge's stand-ins for
+      // Spark-only expressions (#447). A clocked program, as CREATE gives one, has no compiled load; a restored load
+      // stays only to carry hidden ordinal keys.
+      val compiledLoad = meta.properties.keySet.filter { key =>
+        key == MvMetadata.CompiledInitialLoadSqlKey || key.startsWith("_ivm_compile_cache") ||
+        key == SparkExpressionPrepass.RestoredInitialLoadProperty &&
+        !meta.properties.contains(HiddenOrdinalKeys.Property)
+      }
       meta.copy(
         refreshType = c.refreshType,
         refreshTypeName = c.refreshTypeName,
-        properties = meta.properties -- Seq(ClockedCdf.UnionPushdownProperty, ClockWindow.Property) ++ requested ++
-          program.state ++ MvMetadata.cascadeViewDeltaProperties(c.emitsCascadeViewDelta) ++
+        properties = meta.properties -- compiledLoad -- Seq(ClockedCdf.UnionPushdownProperty, ClockWindow.Property) ++
+          requested ++ program.state ++ MvMetadata.cascadeViewDeltaProperties(c.emitsCascadeViewDelta) ++
           MvMetadata.refreshClassificationProperties(c.compileRefreshTypeName, c.reason)
       )
     } else if (sourceFreeClassification.nonEmpty) {
@@ -744,7 +774,12 @@ private[commands] object RefreshPolicyTransition {
       val (sources, schemas, compileSchemas, shortToQual) = collectSourceSchemas(plan)
       require(sources.toSet == meta.sourceTables.toSet, "Source bindings changed since CREATE")
       requireDistinctCdfSourceNames(spark, sources)
-      ChangePropagationFactory.forSession(spark).validateSources(spark, sources)
+      // A view switched to an incremental policy reads its sources without a change data feed from their logs.
+      val propagation = ChangePropagationFactory.forSession(spark)
+      val logInputs =
+        (LogInputs.recorded(meta.properties) ++
+          (if (propagation.mode == ChangeFeedMode.Cdf) LogInputs.eligible(spark, sources) else Nil)).distinct
+      propagation.validateSources(spark, sources.filterNot(logInputs.contains))
       val binding = requirePinBinding(
         spark,
         SparkTimeTravelSql.PinIdentityOperation.Refresh,
@@ -787,8 +822,18 @@ private[commands] object RefreshPolicyTransition {
             overrideClass = Some(authoritativeFullRefreshClassification("COMPILE_FAILED", "compile_failed"))
             CompiledRefresh(RefreshTypeCode.FullRefresh, RefreshTypeCode.FullRefreshName, "", "")
         }
+      // A table an earlier build created keeps each column a ranking function feeds at the type it stores.
       lazy val sparkInitialLoadSql =
-        restoreSparkInitialLoad(compiled, bridge, request, ExactDecimalAverage.definitionColumns(plan))
+        restoreSparkInitialLoad(
+          compiled,
+          bridge,
+          request,
+          ExactDecimalAverage.definitionColumns(plan),
+          RankingCasts.storedAsDefined(
+            RankingCasts.definitionColumns(plan),
+            Try(DeltaLog.forTable(spark, new Path(meta.location)).update().metadata.schema).getOrElse(new StructType())
+          )
+        )
       val topK =
         validateTopKViewSpec(
           spark,
@@ -868,7 +913,7 @@ private[commands] object RefreshPolicyTransition {
         MvMetadata.refreshClassificationProperties(verdict.compileRefreshTypeName, verdict.reason) ++
         Map("_ivm_group_keys" -> extractGroupKeys(plan).mkString(",")) ++
         extractCountStarAlias(plan).map("_ivm_count_col" -> _) ++ havingPred.map("_ivm_having_pred" -> _) ++
-        suffix.map(MvMetadata.BackingViewSuffixKey -> _)
+        suffix.map(MvMetadata.BackingViewSuffixKey -> _) ++ LogInputs.record(spark, logInputs)
       meta.copy(
         refreshType = verdict.refreshType,
         refreshTypeName = verdict.refreshTypeName,

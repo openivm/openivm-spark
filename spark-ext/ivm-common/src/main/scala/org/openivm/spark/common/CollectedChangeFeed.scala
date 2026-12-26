@@ -90,6 +90,9 @@ private[spark] object CollectedChangeFeed {
       columns: Seq[String]
   ): DataFrame = {
     val selected = columns.map(name => col(s"`${name.replace("`", "``")}`"))
+    // A source without a change data feed is read from its Delta log (LogInputs).
+    if (LogInputs.isLogInput(snapshot.deltaLog))
+      return LogInputs.changes(spark, snapshot.deltaLog, first - 1L, last).select(selected: _*)
     // Delta's reader rebuilds the start version to check its change feed. Log cleanup can remove the commits that
     // rebuild it while the range remains; a later snapshot with its metadata then stands in (#313).
     def startState(start: Long): Option[Snapshot] =
@@ -232,6 +235,10 @@ private[spark] object CollectedChangeFeed {
       s"Source '$source' did not bind the collected CDF range [$start, ${end.version}] of " +
         s"${end.deltaLog.dataPath}: ${mismatches.mkString("; ")}"
     )
-    StreamingDatasetAccess.ofRows(spark, LogicalRelation(CollectedChangeFeed(end, start, spark.sqlContext, staged)))
+    // A source without a change data feed is read from its Delta log (LogInputs).
+    if (staged.isEmpty && LogInputs.isLogInput(end.deltaLog))
+      LogInputs.changes(spark, end.deltaLog, start - 1L, end.version)
+    else
+      StreamingDatasetAccess.ofRows(spark, LogicalRelation(CollectedChangeFeed(end, start, spark.sqlContext, staged)))
   }
 }

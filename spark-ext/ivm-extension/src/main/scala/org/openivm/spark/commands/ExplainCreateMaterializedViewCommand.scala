@@ -6,11 +6,14 @@ import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference}
 import org.apache.spark.sql.execution.command.LeafRunnableCommand
 import org.apache.spark.sql.types._
 import org.openivm.spark.common.{
+  ChangeFeedMode,
   ChangePropagationFactory,
   DeltaSourcePolicy,
   FeatureGate,
   LakehouseRoots,
+  LogInputs,
   NestedDistinctMembership,
+  NestedGroupChanges,
   PublicOutputNames,
   RefreshPolicy,
   RefreshTypeCode,
@@ -139,6 +142,11 @@ case class ExplainCreateMaterializedViewCommand(
         classification.refreshType,
         ChangePropagationFactory.forSession(spark),
         Some(NestedDistinctMembership.proof(result.compiled.sql))
+      ) ++ Incrementalization.nestedGroups(
+        result.analyzed,
+        refreshPolicy,
+        classification.refreshType,
+        Some(NestedGroupChanges.proof(result.compiled.sql))
       )
       // As CREATE does, the trace follows the plan a refresh runs: the load a backed view stores, which carries any
       // hidden keys, and otherwise the definition. A view is backed when that load outputs other columns than the
@@ -255,6 +263,14 @@ case class ExplainCreateMaterializedViewCommand(
           s""""reason":${ExplainCreateMaterializedViewCommand.jsonStr(classification.reason)},""" +
           clockWindow +
           s""""source_tables":${ExplainCreateMaterializedViewCommand.jsonStrArray(result.sourceTables)},""" +
+          // As CREATE does, CDF mode reads an unmaintained Delta input without a change data feed from its log.
+          s""""log_inputs":${LogInputs.encode(
+              if (
+                refreshPolicy == RefreshPolicy.Full || sourceOptions.nonEmpty ||
+                ChangePropagationFactory.forSession(spark).mode != ChangeFeedMode.Cdf
+              ) Nil
+              else Try(LogInputs.eligible(spark, result.sourceTables)).getOrElse(Nil)
+            )},""" +
           s""""delta_inputs":${DeltaInputs.explain(
               spark,
               name,

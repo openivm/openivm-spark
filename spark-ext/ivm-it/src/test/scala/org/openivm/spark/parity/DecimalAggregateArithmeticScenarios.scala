@@ -11,7 +11,8 @@ import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParityMode, Ivm
   * refresh derived such a column from the stored and changed sums, added all of them exactly and rounded once, so a
   * nested sum, or one inside a product, differed in its last digit, and an AVG inside one was derived in DOUBLE. Each
   * AUTO and INCREMENTAL STRICT view stores Spark's type and rows at CREATE and after every refresh, which stays
-  * incremental.
+  * incremental. So does a difference of sums the native compiler types apart from Spark (#388) in a CTE, or in an
+  * aggregate under a join or a union (#489).
   */
 abstract class DecimalAggregateArithmeticScenarios(name: String) extends IvmParitySpecBase(name) {
   self: IvmParityMode =>
@@ -148,6 +149,84 @@ abstract class DecimalAggregateArithmeticScenarios(name: String) extends IvmPari
         )
       )
     )
+  }
+
+  it("keeps a difference of DECIMAL sums at Spark's type in a CTE, and under a join or a union") {
+    spark.conf.set("spark.sql.ansi.enabled", "false")
+    val src = "daa_ct_src"
+    sql(s"CREATE TABLE $src (id INT, g STRING, e DECIMAL(20,10), p DECIMAL(18,8)) USING DELTA")
+    sql(
+      s"INSERT INTO $src VALUES (1, 'x', 0.0000000004, 0.00000004), (2, 'y', 1.2345678901, 1.23456789), " +
+        "(3, 'z', 0.0000000004, 0.00000000)"
+    )
+    // Spark types SUM(e) - SUM(p) DECIMAL(31,10); the native compiler's common type DECIMAL(38,9) drops a digit.
+    val u = "SUM(e) - SUM(p)"
+    val h = s"h AS (SELECT g, $u AS u FROM $src GROUP BY g)"
+    val views = Seq(
+      ("c1", s"WITH $h SELECT g, u FROM h", grouped, true),
+      ("c2", s"WITH $h, i AS (SELECT * FROM h) SELECT g, u FROM i", grouped, false),
+      (
+        "c3",
+        s"WITH h AS (SELECT g, $u AS u, COUNT(*) AS n FROM $src GROUP BY g HAVING COUNT(*) >= 1) SELECT g, u, n FROM h",
+        "AGGREGATE_HAVING",
+        false
+      ),
+      ("j1", s"WITH $h SELECT h1.g, h1.u, h2.u AS t FROM h h1 JOIN h h2 ON h1.g = h2.g", "GROUP_RECOMPUTE", true),
+      (
+        "j2",
+        s"SELECT x.g, x.u, y.n FROM (SELECT g, $u AS u FROM $src GROUP BY g HAVING $u > 0) x " +
+          s"JOIN (SELECT g, COUNT(*) AS n FROM $src GROUP BY g) y ON x.g = y.g",
+        "GROUP_RECOMPUTE",
+        false
+      ),
+      ("u1", s"WITH $h SELECT g, u FROM h UNION ALL SELECT 'all' AS g, $u AS u FROM $src", "GROUP_RECOMPUTE", false),
+      // A HAVING that repeats such a sum keeps the native arithmetic and recomputes, as without the CTE (#411).
+      (
+        "r1",
+        s"WITH h AS (SELECT g, $u AS u FROM $src GROUP BY g HAVING $u > 0) SELECT g, u FROM h",
+        "FULL_REFRESH",
+        false
+      )
+    )
+    def create(mv: String, policy: String, query: String): Unit =
+      sql(
+        s"CREATE MATERIALIZED VIEW $mv TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+          s"REFRESH POLICY $policy AS $query"
+      )
+    val created = views.flatMap { case (code, query, refreshType, strict) =>
+      create(s"daa_ct_${code}_a", "AUTO", query)
+      if (strict) create(s"daa_ct_${code}_s", "INCREMENTAL STRICT", query)
+      (Seq(s"daa_ct_${code}_a") ++ (if (strict) Seq(s"daa_ct_${code}_s") else Nil)).map(mv => (mv, query, refreshType))
+    }
+    def exact(mv: String, query: String, refreshType: String): Unit = {
+      MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get.refreshTypeName shouldBe
+        refreshType
+      val expected = spark.sql(query)
+      val stored =
+        spark.read.format("delta").load(mvDataLocation(mv)).select(expected.columns.toSeq.map(c => col(s"`$c`")): _*)
+      stored.schema.map(_.dataType) shouldBe expected.schema.map(_.dataType)
+      sameRows(spark.table(mv), expected)
+    }
+    created.foreach { case (mv, query, refreshType) => withClue(s"$mv at CREATE: ")(exact(mv, query, refreshType)) }
+    Seq(
+      s"INSERT INTO $src VALUES (4, 'x', 0.0000000001, 0.00000001)",
+      s"UPDATE $src SET e = e + 0.0000000001, p = p + 0.00000001 WHERE id = 2",
+      s"DELETE FROM $src WHERE id = 4",
+      s"INSERT INTO $src VALUES (5, 'w', 3.0000000005, 0.00000001)"
+    ).zipWithIndex.foreach { case (statement, round) =>
+      sql(statement)
+      created.foreach { case (mv, query, refreshType) =>
+        withClue(s"$mv round ${round + 1}: ") {
+          val result = sql(s"REFRESH MATERIALIZED VIEW $mv EXPECT QUERY HASH '$hash' IF EXISTS").head()
+          if (refreshType != "FULL_REFRESH") result.getAs[String]("outcome") should not be "full_refresh_executed"
+          exact(mv, query, refreshType)
+        }
+      }
+    }
+    val refused = intercept[org.apache.spark.sql.AnalysisException](
+      create("daa_ct_r1_s", "INCREMENTAL STRICT", views.last._2)
+    )
+    refused.getMessage should include("decimal_having_rounded")
   }
 }
 
