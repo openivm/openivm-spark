@@ -10803,7 +10803,9 @@ case class RefreshMaterializedViewCommand(
           (invalidateSettings || (recordCommittedCut && dataVersion == cleanupMeta.lastVersion))
         )
           policyBaselineProperties = consumedCut
-        if (policyChange.nonEmpty || rederivedProjection.nonEmpty)
+        // Readers whose range crosses a rewrite of this view's table read the change of its rows across it. So does a
+        // rebuild that retyped the table under any request, as REFRESH ... FULL makes, not only a switch (#476).
+        if (policyChange.nonEmpty || rederivedProjection.nonEmpty || policyLayoutChanged)
           policyBaselineProperties += RefreshPolicyTransition.LayoutVersionKey -> dataVersion.toString
         if (
           policyChange.nonEmpty &&
