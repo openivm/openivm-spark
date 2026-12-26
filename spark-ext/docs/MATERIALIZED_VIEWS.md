@@ -148,7 +148,9 @@ which decide the statement as before. The execution span's
 `restatement_check` field reports `light` for a check that held without the
 locks, or `full:` and why the statement took them: `registration` for a view
 without Delta input options of its own or with an interrupted replacement,
-`baseline` or `refused`.
+`baseline`, `refused`, or `stamp` for a view whose table still needs Fabric's
+extended statistics turned off (see
+[Extended statistics on Fabric](LAKEHOUSE_DEFAULTS.md#extended-statistics-on-fabric)).
 
 The initial load still materializes the view. `ALTER ... SET REFRESH POLICY`
 changes the policy on the existing registration; it is not a one-time override
@@ -1580,7 +1582,8 @@ the retention settings (`delta.logRetentionDuration`,
 checkpoint and statistics settings (`delta.checkpointInterval`,
 `delta.checkpoint.writeStatsAsJson`, `delta.checkpoint.writeStatsAsStruct`,
 `delta.dataSkippingNumIndexedCols`, `delta.dataSkippingStatsColumns`,
-`delta.dataSkippingStringPrefixLength`), `delta.autoOptimize`,
+`delta.dataSkippingStringPrefixLength`, Fabric's `delta.stats.extended.collect`
+and `delta.stats.extended.inject`), `delta.autoOptimize`,
 `delta.autoOptimize.autoCompact`, `delta.autoOptimize.optimizeWrite`, the
 file-size and layout settings `delta.targetFileSize`,
 `delta.tuneFileSizesForRewrites`, Fabric's `delta.targetFileSize.adaptive` and
