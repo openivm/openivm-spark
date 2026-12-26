@@ -166,9 +166,7 @@ reuses what that generation holds:
   of them and keeps
   the same rows, so the earlier capture still restores them. A closed store is
   unchanged while its files are. This requires single-process RocksDB and V3
-  selected before the capture. Set
-  `spark.openivm.stateSync.changedStoreCapture.enabled=false` to capture
-  every store.
+  selected before the capture.
 - A table file of a changed store, inline or not, keeps its entry without
   being read when it is the same file on disk, by its file key, modification
   time and size, as the one whose bytes publication or restore verified. A
@@ -185,7 +183,11 @@ reuses what that generation holds:
   object's length and SHA-256, and refuses. The next object listing also stops
   trusting a generation whose objects are missing or resized, so the next
   publication checks each object and uploads what is missing again. The same
-  holds on storage without ETags.
+  holds on storage without ETags. A replaced object is therefore found by the
+  next restore, not by the next publication.
+
+Set `spark.openivm.stateSync.confirmedReuse.enabled=false` to capture every
+store and check every object on each publication, as before.
 
 A restore records what it verified, so a new application's first publication
 reads, checks and uploads only what changed since. For other objects, if

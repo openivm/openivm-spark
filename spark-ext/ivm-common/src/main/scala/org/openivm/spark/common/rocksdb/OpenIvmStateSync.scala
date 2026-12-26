@@ -1202,8 +1202,8 @@ object OpenIvmStateSync {
     )
 
   // Another process can change a store without this JVM seeing it.
-  private def changedStoreCaptureEnabled(spark: SparkSession): Boolean =
-    FeatureGate.stateSyncChangedStoreCaptureEnabled(spark) && !OpenIvmRocksDBConf.fromSpark(spark).multiProcess
+  private def storeReuseEnabled(spark: SparkSession): Boolean =
+    FeatureGate.stateSyncConfirmedReuseEnabled(spark) && !OpenIvmRocksDBConf.fromSpark(spark).multiProcess
 
   /** The store among `stores` that the file `name` belongs to, if any. */
   private def ownerOf(name: String, stores: collection.Set[String]): Option[String] = {
@@ -2252,7 +2252,8 @@ object OpenIvmStateSync {
       throw new java.io.IOException(s"openivm state-sync: cannot create snapshot $remoteRoot")
     trace.setSnapshotGeneration(generation)
     var publication = Option.empty[SnapshotPublication]
-    val confirmed   = confirmedGeneration(OpenIvmStateBarrier.root(spark), uri)
+    val confirmed = confirmedGeneration(OpenIvmStateBarrier.root(spark), uri)
+      .filter(_ => FeatureGate.stateSyncConfirmedReuseEnabled(spark))
     // The generation this root descends from is retained, so every object it references exists and stays.
     val objects =
       new OpenIvmSnapshotObjects.Writer(
@@ -2338,7 +2339,7 @@ object OpenIvmStateSync {
             def statePath(db: java.nio.file.Path): String = localBase.relativize(db).iterator().asScala.mkString("/")
             // With V3 certain, a store unchanged since the generation this root descends from keeps that
             // generation's files: it is neither checkpointed nor read.
-            val tracked   = incremental && objects.isDefined && changedStoreCaptureEnabled(spark)
+            val tracked   = incremental && objects.isDefined && storeReuseEnabled(spark)
             val carryFrom = confirmed.filter(_ => tracked)
             val clean = carryFrom.fold(Set.empty[java.nio.file.Path]) { base =>
               databases
@@ -2432,7 +2433,7 @@ object OpenIvmStateSync {
           if (hook != null) hook(file)
         }
         def packIncremental(): PackedArchive = {
-          val base = confirmed.filter(_ => changedStoreCaptureEnabled(spark))
+          val base = confirmed.filter(_ => storeReuseEnabled(spark))
           // A table file of a changed store, inline or stored, keeps its entry when it is the same file on disk, by
           // file key, modification time and size, as the one whose bytes publication or restore verified: a
           // checkpoint links the live file, and RocksDB never rewrites one. A recreated store or a copy has other

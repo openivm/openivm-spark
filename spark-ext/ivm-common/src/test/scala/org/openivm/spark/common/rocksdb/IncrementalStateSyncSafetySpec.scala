@@ -211,7 +211,7 @@ class IncrementalStateSyncSafetySpec extends IncrementalStateSyncFixtures {
       read(spark, restoreInto(spark), "a") shouldBe rows("a", 3)
     }
 
-    it("uploads an object removed after a restore again, once a listing finds it missing") {
+    it("publishes a complete generation again once a listing finds an object removed after a restore") {
       val remote = newDir("remote")
       val spark  = newSpark(remote)
       OpenIvmStateSync.setObjectListingMsForTesting(Some(0L))
@@ -224,8 +224,9 @@ class IncrementalStateSyncSafetySpec extends IncrementalStateSyncFixtures {
       // refuses it. Its collection then lists the objects and stops trusting that generation.
       OpenIvmStateSync.backupNow(spark)
       an[IOException] should be thrownBy restoreInto(spark)
+      // The next publication checks each object it keeps and uploads what is missing.
       OpenIvmStateSync.backupNow(spark)
-      stored(remote) should contain(lost)
+      referenced(remote, commits(remote).last).diff(stored(remote)) shouldBe empty
       val restored = restoreInto(spark)
       read(spark, restored, "a") shouldBe rows("a", 1)
       read(spark, restored, "b") shouldBe rows("b", 1)
