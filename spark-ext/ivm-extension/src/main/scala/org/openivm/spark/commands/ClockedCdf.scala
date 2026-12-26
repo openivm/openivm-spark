@@ -5,13 +5,14 @@ import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
 import org.apache.spark.sql.catalyst.expressions.{CurrentDate, CurrentTimestamp, Literal}
 import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, PushDownPredicates}
-import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.files.TahoeFileIndex
 import org.apache.spark.sql.execution.FileSourceScanExec
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.functions.{col, expr}
+import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{DataType, StructType, TimestampType}
 import org.openivm.spark.common._
 import org.openivm.spark.compiler.{CompiledRefresh, SparkTimeTravelSql}
@@ -396,7 +397,7 @@ private[commands] object ClockedCdf {
           s"Clocked CDF source '$name' does not match the recorded Delta identity at version $start"
         )
       }
-      val before = batches.map { batch =>
+      val verified = batches.map { batch =>
         val name = batch.baseTable
         val s    = inputs(name)
         require(
@@ -406,7 +407,7 @@ private[commands] object ClockedCdf {
         )
         if (appends.nonEmpty) {
           require(appends(name) == CdfChangeAvailability.ProvenAppend(s.dataPath, s.tableId))
-          batch
+          batch -> false
         } else {
           val log = collected
             .get(name)
@@ -414,6 +415,8 @@ private[commands] object ClockedCdf {
             .orElse(locked.get(name).map(_.log))
             .orElse(DeltaTableVersion.deltaLogOption(spark, name))
             .getOrElse(throw new IllegalStateException(s"Clocked CDF source '$name' has no readable Delta log"))
+          val feed      = !LogInputs.isLogInput(log)
+          var keepsRows = !aged.contains(batch)
           // The signed feed carries every row a RESTORE changes, such as one that takes an upstream view's failed
           // refresh back out. Only a commit that changes how rows are read refuses (#441).
           val start = CdfCreateSnapshots.verifyChanges(
@@ -424,11 +427,19 @@ private[commands] object ClockedCdf {
             allowMaintenance = true,
             read = read.get(name),
             keepContract = true,
-            startUnread = !plan.readsPriorInputs
+            startUnread = !plan.readsPriorInputs,
+            observe = (previous, actions) => keepsRows &&= DeltaSourceChanges.addsNoChangeRows(previous, actions, feed)
           )
-          batch.copy(startVersionExclusive = start)
+          batch.copy(startVersionExclusive = start) -> keepsRows
         }
       }
+      val before = verified.map(_._1)
+      // An input whose pending commits only rewrite files, record maintenance or change properties that do not
+      // govern how rows are read, as OPTIMIZE, VACUUM and ALTER TABLE ... SET TBLPROPERTIES do, has no change rows.
+      // Its reader returns them as a scan the optimizer cannot prove empty, so every join the feed reaches would
+      // read its other inputs first (#507).
+      val keptRows = verified.collect { case (batch, true) => batch.baseTable }.toSet
+      if (keptRows.nonEmpty) profile.appendStep("clocked_rows_kept", s"inputs=${keptRows.size}", 0L)
       // Rebind only the before-image files. The signed feed and the published
       // watermark still describe the entire interval collected by the caller.
       val agedNames = aged.keysIterator.map(_.baseTable).toSet
@@ -488,7 +499,7 @@ private[commands] object ClockedCdf {
           batch => {
             val source = inputs(batch.baseTable)
             val exact  = plan.byteExactOrder || plan.textWindow(source)
-            readChanges(
+            val feed = readChanges(
               spark,
               source,
               projected(source),
@@ -498,6 +509,13 @@ private[commands] object ClockedCdf {
               collected = collected.get(batch.baseTable),
               staged = aged.get(batch)
             )
+            // The same columns as an empty relation let the optimizer drop each join the feed reaches.
+            if (keptRows(batch.baseTable))
+              StreamingDatasetAccess.ofRows(
+                spark,
+                LocalRelation(feed.queryExecution.analyzed.output.map(_.newInstance()))
+              )
+            else feed
           },
           appends.nonEmpty || insertOnly,
           slice => writeSlice(current, slice),
