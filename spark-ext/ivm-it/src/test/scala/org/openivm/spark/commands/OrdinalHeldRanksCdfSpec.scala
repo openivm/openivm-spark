@@ -1,5 +1,7 @@
 package org.openivm.spark.commands
 
+import org.apache.spark.OpenIvmCostCountBus
+import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
@@ -100,12 +102,26 @@ class OrdinalHeldRanksCdfSpec extends IvmParitySpecBase("ordinal-held-ranks") wi
       .map { case (id, rows) => id -> rows.map(_.getString(1)).sorted }
   }
 
+  /** The rows the last refresh by `refreshed` shuffled. */
+  private var shuffled = 0L
+
   /** Refreshes `view` and its consumer. `held` says whether every changed key kept its stored ranks. */
   private def refreshed(source: String, view: String, held: Boolean): Map[Option[Int], Seq[String]] = {
     val start   = mvDataVersion(view)
     val repairs = steps(view, "ordinal_suffix_repair")
     val kept    = steps(view, "ordinal_held_ranks")
-    refreshMv(view)
+    val written = new java.util.concurrent.atomic.AtomicLong()
+    val tasks = new SparkListener {
+      override def onTaskEnd(end: SparkListenerTaskEnd): Unit =
+        Option(end.taskMetrics).foreach(m => written.addAndGet(m.shuffleWriteMetrics.recordsWritten))
+    }
+    OpenIvmCostCountBus.drain(spark.sparkContext)
+    spark.sparkContext.addSparkListener(tasks)
+    try {
+      refreshMv(view)
+      OpenIvmCostCountBus.drain(spark.sparkContext)
+    } finally spark.sparkContext.removeSparkListener(tasks)
+    shuffled = written.get()
     steps(view, "ordinal_suffix_repair") shouldBe repairs + 1
     withClue("replaced the changed keys at their stored ranks: ") {
       steps(view, "ordinal_held_ranks") shouldBe kept + (if (held) 1 else 0)
@@ -202,6 +218,39 @@ class OrdinalHeldRanksCdfSpec extends IvmParitySpecBase("ordinal-held-ranks") wi
     } finally initial.fold(spark.conf.unset(cost))(spark.conf.set(cost, _))
   }
 
+  it("removes the stored rows of held keys from a large target without shuffling it") {
+    val cost    = "spark.sql.files.openCostInBytes"
+    val initial = spark.conf.getOption(cost)
+    val members = 600
+    try {
+      spark.conf.set(cost, "1")
+      create("wide_profiles", "wide_members", before = members)
+      sql(s"CREATE MATERIALIZED VIEW wide_members_child AS ${child("wide_members")}")
+      def operation =
+        spark
+          .sql(s"DESCRIBE HISTORY delta.`${mvDataLocation("wide_members")}` LIMIT 1")
+          .head()
+          .getAs[String]("operation")
+      // An append, an update and a delete below the dedupe: no key enters or leaves.
+      sql("INSERT INTO wide_profiles VALUES (3,'cyrus',3.5,2),(-7,'m6',0.5,0)")
+      sql("UPDATE wide_profiles SET name='joan' WHERE id=10")
+      sql("DELETE FROM wide_profiles WHERE id=2 AND seen=1")
+      val held = refreshed("wide_profiles", "wide_members", held = true)
+      held(Some(3)) shouldBe Seq(s"delete:${members + 5}:cy:3.0", s"insert:${members + 5}:cyrus:3.5")
+      held(Some(10)) shouldBe Seq(s"delete:${members + 10}:jo:10.0", s"insert:${members + 10}:joan:10.0")
+      held.keySet shouldBe Set(Some(-7), Some(2), Some(3), Some(10))
+      withClue(s"$operation shuffled $shuffled rows of ${spark.table("wide_members").count()}: ") {
+        operation shouldBe "WRITE"
+        shuffled should be < members.toLong
+      }
+      sql("UPDATE wide_profiles SET weight=7.5 WHERE id=7")
+      refreshed("wide_profiles", "wide_members", held = true) shouldBe Map(
+        Some(7) -> Seq(s"delete:${members + 8}:gus:7.0", s"insert:${members + 8}:gus:7.5")
+      )
+      shuffled should be < members.toLong
+    } finally initial.fold(spark.conf.unset(cost))(spark.conf.set(cost, _))
+  }
+
   it("replaces changed keys by key and rank when no predicate can name them") {
     // More keys changed than a predicate can name, or the session is not local: the plan gets no key predicate.
     def write(view: String, keys: String): Map[Option[Int], Seq[String]] = {
@@ -245,5 +294,20 @@ class OrdinalHeldRanksCdfSpec extends IvmParitySpecBase("ordinal-held-ranks") wi
     // With more than a quarter of the keys changed the suffix is rewritten once, as before.
     write("keyed_rewritten", "(5),(9),(-1),(-2),(-3),(-4),(-5),(-6)").keySet shouldBe
       (-6 to -1).map(Option(_)).toSet ++ Set(1, 2, 3, 5, 6, 7, 8, 9, 10).map(Option(_))
+  }
+
+  // Last: it replaces the session.
+  it("publishes the new rows of held keys when Delta rewrites files and data-column change feeds are off") {
+    restartSpark(extraSparkConf + (FeatureGate.DeltaEnableDeletionVectorsKey -> "false"))
+    spark.conf.set("spark.sql.files.openCostInBytes", "1")
+    spark.conf.set("spark.databricks.delta.replaceWhere.dataColumnsWithCDF.enabled", "false")
+    create("plain_profiles", "plain_members", before = 30)
+    sql(s"CREATE MATERIALIZED VIEW plain_members_child AS ${child("plain_members")}")
+    sql("UPDATE plain_profiles SET weight=7.5 WHERE id=7")
+    sql("INSERT INTO plain_profiles VALUES (3,'cyrus',3.5,2)")
+    refreshed("plain_profiles", "plain_members", held = true) shouldBe Map(
+      Some(3) -> Seq("delete:35:cy:3.0", "insert:35:cyrus:3.5"),
+      Some(7) -> Seq("delete:38:gus:7.0", "insert:38:gus:7.5")
+    )
   }
 }

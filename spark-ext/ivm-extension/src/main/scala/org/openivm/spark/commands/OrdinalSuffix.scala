@@ -32,6 +32,7 @@ import org.apache.spark.sql.types.{
   StringType,
   TimestampType
 }
+import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.openivm.spark.common.DeltaCommitClassifier
 import org.openivm.spark.compiler.RedundantSortKeys
 
@@ -62,13 +63,18 @@ private[commands] final case class OrdinalSuffix(
     case (false, false) => key.desc_nulls_last
   }
 
-  private def publish(rows: DataFrame, input: ClockedCdf.Inputs, filter: String): Unit =
-    rows.write
-      .format("delta")
-      .mode("overwrite")
-      .option("replaceWhere", filter)
-      .option("userMetadata", DeltaCommitClassifier.tagged(rows.sparkSession, DeltaCommitClassifier.WindowCdfCommit))
-      .save(input.meta.location)
+  private def publish(rows: DataFrame, input: ClockedCdf.Inputs, filter: String): Unit = {
+    // Without data-column CDF, Delta can publish only the deletes of a keyed overwrite.
+    val cdf = DeltaSQLConf.REPLACEWHERE_DATACOLUMNS_WITH_CDF_ENABLED.key
+    MvCommandHelper.withSessionConf(rows.sparkSession, if (filter == "true") Map.empty else Map(cdf -> "true")) {
+      rows.write
+        .format("delta")
+        .mode("overwrite")
+        .option("replaceWhere", filter)
+        .option("userMetadata", DeltaCommitClassifier.tagged(rows.sparkSession, DeltaCommitClassifier.WindowCdfCommit))
+        .save(input.meta.location)
+    }
+  }
 
   def tick(input: ClockedCdf.Inputs): Option[ClockedCdf.Update] = clock.map { labels =>
     ClockedCdf.Update(
@@ -241,13 +247,17 @@ private[commands] final case class OrdinalSuffix(
           case None if counted.isEmpty => ()
           case None =>
             val replaced = placed(fresh)
-            val slice    = scope.map(f => s"${quote(rank)} > $fixedRanks AND ($f)")
             RefreshProfile.timeActiveStep("ordinal_held_ranks") {
-              if (!slice.exists(CompactCdfWrite.trySlice(replaced, input.meta, _, singleWriter = true)))
-                WindowRankOne.withStagedChanges(replaced) { staged =>
-                  // A fixed UNION member may share the key, but never the positive rank.
-                  WindowActiveKeys.replaceKeys(input.target, staged.select(cells :+ ordinal: _*), staged)
-                }
+              scope match {
+                // The predicate names every stored row of the changed keys, so one scan removes them. A MERGE
+                // shuffles the whole target to find them.
+                case Some(f) => replaceSlice(input, replaced, s"${quote(rank)} > $fixedRanks AND ($f)")
+                case None =>
+                  WindowRankOne.withStagedChanges(replaced) { staged =>
+                    // A fixed UNION member may share the key, but never the positive rank.
+                    WindowActiveKeys.replaceKeys(input.target, staged.select(cells :+ ordinal: _*), staged)
+                  }
+              }
             }
           case Some(shift) =>
             // One commit cannot both replace rows by key and renumber a suffix

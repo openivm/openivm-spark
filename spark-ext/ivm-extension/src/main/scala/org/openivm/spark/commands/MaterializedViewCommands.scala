@@ -16594,7 +16594,16 @@ case class RefreshMaterializedViewCommand(
                     val write = if (append) {
                       val cols = input.columns.map(quoteCol).mkString(", ")
                       s"INSERT INTO $target SELECT $cols FROM $changed"
-                    } else WindowRankOne.appendMergeSql(target, input.columns, input.shape, input.changedName)
+                    } else {
+                      val keys = winners.select(input.shape.keys.map(k => col(quoteCol(k))): _*)
+                      WindowRankOne.appendMergeSql(
+                        target,
+                        input.columns,
+                        input.shape,
+                        input.changedName,
+                        qualifiedKeyPredicate(keys, keepDistinct = false, qualifier = "v.")
+                      )
+                    }
                     val overrides =
                       if (append) Map.empty[String, String] else smallTargetWriteConf(spark, meta.location, "merge")
                     withPlanTimeBroadcastDisabled {
@@ -16603,7 +16612,7 @@ case class RefreshMaterializedViewCommand(
                     result(if (append) "append" else "upsert")
                   }
                 }
-                if (cdfRankedWindowAppend && spark.sessionState.conf.runtimeFilterBloomFilterEnabled) {
+                if (spark.sessionState.conf.runtimeFilterBloomFilterEnabled) {
                   WindowRankOne.withStagedChanges(spark.table(quoteCol(input.deltaName))) { changes =>
                     val filtered = profile.timeStep("window_rank_prefilter") {
                       WindowRankOne.filterStored(spark.table(target), changes, input.shape)
@@ -18119,8 +18128,13 @@ case class RefreshMaterializedViewCommand(
 
   // Apply the same predicate to both sides of a replacement. A collision
   // only widens the slice. Grouping still uses the original columns.
-  private def hashedKeyPredicate(keys: DataFrame, keepDistinct: Boolean = false): Option[String] = {
-    val bucket = keys.columns.map(quoteCol).mkString("xxhash64(", ",", ")")
+  private def hashedKeyPredicate(keys: DataFrame, keepDistinct: Boolean = false): Option[String] =
+    qualifiedKeyPredicate(keys, keepDistinct, "")
+
+  // `qualifier` names the relation whose columns the predicate reads.
+  private def qualifiedKeyPredicate(keys: DataFrame, keepDistinct: Boolean, qualifier: String): Option[String] = {
+    val hashed = keys.columns.map(quoteCol).mkString("xxhash64(", ",", ")")
+    val bucket = keys.columns.map(qualifier + quoteCol(_)).mkString("xxhash64(", ",", ")")
     val limit  = MaxHashedRepairKeys
     // A duplicate cannot add a bucket. Avoid shuffling wide keys just to
     // eliminate duplicates before the bounded driver collection.
@@ -18129,7 +18143,7 @@ case class RefreshMaterializedViewCommand(
         org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(keys.sparkSession, child)
       case _ => keys
     }
-    val buckets = input.selectExpr(bucket)
+    val buckets = input.selectExpr(hashed)
     val sample  = buckets.limit(limit + 1).collect()
     val seen    = sample.map(_.getLong(0)).distinct
     val hashes =
@@ -19148,7 +19162,8 @@ case class RefreshMaterializedViewCommand(
       .table(quoteCol(sourceDeltaView))
       .where(col(CdfChangePropagation.SignColumn) > 0)
       .drop(CdfChangePropagation.SignColumn, CdfChangePropagation.TimestampColumn)
-    val shape = WindowRankOne.recognize(spark, meta.querySql).getOrElse(return Left("not_rank_one"))
+    val shape =
+      WindowRankOne.recognize(spark, meta.querySql, hiddenOrder = true).getOrElse(return Left("not_rank_one"))
     if (!WindowRankOne.mergeableSchema(schema, shape)) return Left("schema_not_mergeable")
     WindowRankOne.explainAppendedWinners(spark, meta.querySql, shape, appended).flatMap { rows =>
       windowAppendCandidates(shape, schema, rows, "openivm_append_flag")
