@@ -20,6 +20,22 @@ import scala.util.control.NonFatal
 object OpenIvmRocksDBRegistry {
   private val log = LoggerFactory.getLogger(getClass)
 
+  // Table files averaging under this are the flushes of stores opened for one small write at a time.
+  private val SmallTableBytes = 4L * 1024L * 1024L
+
+  /** A store opened for one operation at a time never stays open for [[OpenIvmMaintenanceCoordinator]], so it does
+    * that pass's work itself after each use: it retires old commit manifests and compacts its small table files once
+    * they pile up. Otherwise every write would leave one more manifest and more table files in the state root.
+    */
+  private def maintainTransient(db: OpenIvmRocksDB, conf: OpenIvmRocksDBConf): Unit =
+    try {
+      db.cleanup(conf.minVersionsToRetain)
+      db.compactSmallTables(conf.compactionThresholdSstCount, SmallTableBytes)
+      ()
+    } catch {
+      case NonFatal(error) => log.warn(s"openivm-rocksdb maintenance failed for ${db.path}", error)
+    }
+
   /** Invariant snapshot used by deterministic tests to assert the registry has
     * quiesced: no live native handles, no map-reachable entries, no slots.
     */
@@ -216,7 +232,9 @@ object OpenIvmRocksDBRegistry {
           var failure: Throwable = null
           try {
             db.load()
-            body(db)
+            val result = body(db)
+            maintainTransient(db, conf)
+            result
           } catch {
             case error: Throwable =>
               failure = error
