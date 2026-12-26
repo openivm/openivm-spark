@@ -1,6 +1,7 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.{AnalysisException, SparkSession}
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
 import org.apache.spark.sql.catalyst.expressions.{
   Attribute,
@@ -9,13 +10,17 @@ import org.apache.spark.sql.catalyst.expressions.{
   Expression,
   If,
   RowNumber,
+  SubqueryExpression,
   WindowExpression
 }
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LogicalPlan, Sample, Sort, Window}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LogicalPlan, Sample, Sort, Union, Window}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
-import org.openivm.spark.common.{ChangePropagation, RefreshPolicy, RefreshTypeCode}
+import org.apache.spark.sql.types.{DataType, DateType, LongType, StringType, StructType, TimestampType}
+import org.openivm.spark.common.{ChangePropagation, FeatureGate, RefreshPolicy, RefreshTypeCode, SparkRefreshRewriter}
+
+import scala.util.Try
 
 /** Reasons a definition cannot be refreshed incrementally under a policy, in the form both
   * `EXPLAIN CREATE MATERIALIZED VIEW` and a refused CREATE report them: one `CODE: message` per reason.
@@ -126,6 +131,7 @@ private[spark] object Incrementalization {
     val clocks     = clockPlaces(analyzed).map { case (name, place) => placedClock(name, place) }
     val aggregates = unmaintained(analyzed)
     val formats    = if (reason == "compile_failed") perRowFormats(analyzed) else Nil
+    val shared     = if (reason == "compile_failed") sharedTableNames(sources) else Nil
     if (reason == MvDryCompile.NoSignedInputPlanReason) Seq(noInputPlan(analyzed, sources))
     else if (reason == MvCommandHelper.DecimalHavingReason)
       Seq(
@@ -137,6 +143,7 @@ private[spark] object Incrementalization {
             "over other aggregates."
         )
       )
+    else if (shared.nonEmpty) shared
     else if (formats.nonEmpty) formats
     else if (clocks.nonEmpty && RecomputeReasons(reason)) clocks
     else if (aggregates.nonEmpty && RecomputeReasons(reason))
@@ -164,6 +171,24 @@ private[spark] object Incrementalization {
         )
     }
   }
+
+  /** Inputs that share a table name across databases. The native compiler names each input by its table name, so a
+    * definition over them compiles only to a full recompute.
+    */
+  private def sharedTableNames(sources: Seq[String]): Seq[Finding] =
+    sources.distinct
+      .groupBy(_.split('.').last.toLowerCase(java.util.Locale.ROOT))
+      .toSeq
+      .sortBy(_._1)
+      .collect {
+        case (table, names) if names.size > 1 =>
+          Finding(
+            OperatorCode,
+            s"${names.sorted.mkString(" and ")} share the table name $table, and the incremental compiler names each " +
+              "input by its table name, so it can't tell their columns apart. Rename one of the tables, or use " +
+              "REFRESH POLICY AUTO or FULL."
+          )
+      }
 
   /** Tracks maintaining the LEFT JOIN NULL tests the row-level program gets wrong. */
   private[spark] val LeftJoinIssue = "https://github.com/openivm/openivm-spark/issues/383"
@@ -225,8 +250,8 @@ private[spark] object Incrementalization {
       .flatten
       .distinct
 
-  // Datetime functions whose format the incremental compiler needs as a constant: it parses and formats with DuckDB's
-  // strptime and strftime, which take one format for every row.
+  // Datetime functions that take a format. The incremental compiler parses and formats a constant format natively,
+  // and evaluates a call that reads its format from each row in Spark, at the call's type.
   private val FormattedFunctions = Set(
     "ParseToTimestamp",
     "ParseToDate",
@@ -237,12 +262,19 @@ private[spark] object Incrementalization {
     "FromUnixTime"
   )
 
-  /** Datetime calls that read their format from each row, with the rewrite that gives each call a constant format. */
+  // The types a datetime call that Spark evaluates with each row takes in the compiled program.
+  private val PerRowFormatTypes: Set[DataType] = Set(TimestampType, DateType, StringType, LongType)
+
+  /** Datetime calls that read their format from each row in a form incremental refresh can't evaluate with each row,
+    * with the rewrite that gives each call a constant format.
+    */
   private def perRowFormats(analyzed: LogicalPlan): Seq[Finding] =
     analyzed
       .collectWithSubqueries { case node =>
         node.expressions.flatMap(_.collect {
-          case call if FormattedFunctions(call.getClass.getSimpleName) && call.children.lift(1).exists(!_.foldable) =>
+          case call
+              if FormattedFunctions(call.getClass.getSimpleName) && call.children.lift(1).exists(!_.foldable) &&
+                (!PerRowFormatTypes(call.dataType) || call.exists(_.isInstanceOf[SubqueryExpression])) =>
             call
         })
       }
@@ -280,11 +312,13 @@ private[spark] object Incrementalization {
             s"Give each call a constant format. To choose among known formats, branch on them with CASE, for " +
               s"example CASE ${written(format)} WHEN 'yyyy-MM-dd' THEN $name($input, 'yyyy-MM-dd') ... END."
         }
-        Finding(
-          OperatorCode,
-          s"$name(...) reads its format from each row (${written(format)}), and incremental refresh compiles only a " +
-            s"constant format. $fix"
-        )
+        val reason =
+          if (call.exists(_.isInstanceOf[SubqueryExpression]))
+            "through a subquery, which incremental refresh doesn't evaluate with each row"
+          else
+            s"into ${call.dataType.sql}, which incremental refresh evaluates with each row only as a TIMESTAMP, DATE, " +
+              "STRING or BIGINT"
+        Finding(OperatorCode, s"$name(...) reads its format from each row (${written(format)}) $reason. $fix")
       }
 
   /** A window over all rows in a view that also has a partitioned window. The STRICT refresh of an ordinary change
@@ -433,7 +467,7 @@ private[spark] object Incrementalization {
       )
     }
 
-  private def scopedWindowRefresh(
+  private[commands] def scopedWindowRefresh(
       policy: RefreshPolicy,
       refreshType: Int,
       propagation: ChangePropagation,
@@ -441,6 +475,63 @@ private[spark] object Incrementalization {
   ): Boolean =
     ordinaryCut && policy == RefreshPolicy.IncrementalStrict && refreshType == RefreshTypeCode.WindowPartition &&
       propagation.requiresMvCdf && !propagation.requiresDmlInterception
+
+  /** A partitioned window that the STRICT refresh of its program repairs through the window partitions a change reaches,
+    * but that can't trace a change to one of its inputs there (see [[WindowPartitionKeys.untraced]]). The first refresh
+    * after such a change would refuse and leave the view stale, so CREATE and EXPLAIN refuse it with the same reason.
+    */
+  def untracedWindow(
+      spark: SparkSession,
+      analyzed: LogicalPlan,
+      policy: RefreshPolicy,
+      refreshType: Int,
+      propagation: ChangePropagation,
+      ordinaryCut: Boolean,
+      view: TableIdentifier,
+      program: Seq[String],
+      sources: Seq[String],
+      schemas: Map[String, StructType],
+      prefix: Seq[String]
+  ): Seq[Finding] =
+    if (
+      !scopedWindowRefresh(policy, refreshType, propagation, ordinaryCut) ||
+      !WindowPartitionKeys.partitioned(analyzed) || !scopedProgram(spark, view, program)
+    ) Nil
+    else {
+      // A joined or unioned window can also be repaired from a keyed change feed, which picks its own owners.
+      val fixedOwners = !analyzed.exists(n => n.isInstanceOf[Join] || n.isInstanceOf[Union])
+      Try(
+        WindowPartitionKeys.untraced(spark, analyzed, refreshType, sources, schemas, prefix, fixedOwners)
+      ).toOption.flatten.toSeq
+        .map { case (inputs, reason) =>
+          val change =
+            if (inputs.size == 1) s"a change to ${inputs.head}" else s"changes to ${inputs.mkString(", ")} together"
+          Finding(
+            OperatorCode,
+            s"INCREMENTAL STRICT refreshes this view by the window partitions a change reaches, and can't trace " +
+              s"$change to them: $reason. Its first refresh after such a change would refuse and leave the view " +
+              "stale. Rewrite that part of the query, or use REFRESH POLICY AUTO, which recomputes what it can't trace."
+          )
+        }
+    }
+
+  // The refresh traces a STRICT window's changed partitions when its program would delete the whole window or diff the
+  // whole result, and keeps no running window state of its own, unless grouped window state maintains the view.
+  private def scopedProgram(spark: SparkSession, view: TableIdentifier, program: Seq[String]): Boolean = {
+    // CREATE's dry rewrite materializes the old snapshot that a refresh reads as a view pinned to the target's version.
+    val materialized = """(?is)^\s*CREATE\s+TABLE\s+(`?openivm_old_[A-Za-z0-9_]+`?)\s+USING\s+DELTA\s+AS\s+(.*)$""".r
+    val statements = program.map(SparkRefreshRewriter.stripExecutionMarker).map {
+      case materialized(snapshot, body) => s"CREATE OR REPLACE TEMPORARY VIEW $snapshot AS $body"
+      case other                        => other
+    }
+    val running = """(?is)\s*CREATE\s+OR\s+REPLACE\s+TEMPORARY\s+VIEW\s+`?openivm_run_.*""".r.pattern
+    val targets = Seq(view, MvCommandHelper.dataTableId(view)).map(MvCommandHelper.sqlIdent)
+    !FeatureGate.groupedWindowStateEnabled(spark) && !statements.exists(running.matcher(_).matches()) &&
+    targets.exists { target =>
+      statements.exists(_.trim.stripSuffix(";").trim.equalsIgnoreCase(s"DELETE FROM $target")) ||
+      WindowResultDiffProgram.affectedSnapshot(statements, view.table, target).nonEmpty
+    }
+  }
 
   private def windowCall(w: Window): String = {
     def named(f: Expression): String = f match {

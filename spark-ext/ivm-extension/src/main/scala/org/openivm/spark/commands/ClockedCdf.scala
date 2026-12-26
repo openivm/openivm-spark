@@ -414,6 +414,8 @@ private[commands] object ClockedCdf {
             .orElse(locked.get(name).map(_.log))
             .orElse(DeltaTableVersion.deltaLogOption(spark, name))
             .getOrElse(throw new IllegalStateException(s"Clocked CDF source '$name' has no readable Delta log"))
+          // The signed feed carries every row a RESTORE changes, such as one that takes an upstream view's failed
+          // refresh back out. Only a commit that changes how rows are read refuses (#441).
           val start = CdfCreateSnapshots.verifyChanges(
             log,
             s.tableId,
@@ -421,6 +423,7 @@ private[commands] object ClockedCdf {
             s.version,
             allowMaintenance = true,
             read = read.get(name),
+            keepContract = true,
             startUnread = !plan.readsPriorInputs
           )
           batch.copy(startVersionExclusive = start)

@@ -716,7 +716,13 @@ private[compiler] object SparkFunctionShimSql {
               case "suffix" if call.topLevelCommaCount == 1    => Some((if (quoted) end + 1 else end) -> "endswith")
               case "list_sort" if call.topLevelCommaCount == 0 => Some((if (quoted) end + 1 else end) -> "sort_array")
               case "list" if call.topLevelCommaCount == 0      => Some((if (quoted) end + 1 else end) -> "collect_list")
-              case "row"                                       =>
+              case "row"
+                  if LptsSparkDialect
+                    .membershipAt(sql, skipTriviaForward(sql, call.closeParen + 1, sql.length))
+                    .isDefined =>
+                // The row of a membership, which LptsSparkDialect writes as Spark's `(a, b)`.
+                None
+              case "row" =>
                 // Native tuples have positional fields. Spark's struct(...) would
                 // instead infer names from column references and make CASE types disagree.
                 splitTopLevelArgs(sql, call).map { ranges =>
@@ -1910,6 +1916,10 @@ private[compiler] object SparkFunctionShimSql {
     if (!hasRightIdentifierBoundary(sql, nameEnd)) return None
     parseFunctionCall(sql, nameEnd)
   }
+
+  /** The open and close parentheses of the group that starts at `start` after any whitespace and comments. */
+  private[compiler] def parenthesizedRange(sql: String, start: Int): Option[(Int, Int)] =
+    parseFunctionCall(sql, start).map(call => (call.openParen, call.closeParen))
 
   private[compiler] def hasSingleArgument(sql: String, nameEndExclusive: Int): Boolean =
     parseFunctionCall(sql, nameEndExclusive).exists { call =>

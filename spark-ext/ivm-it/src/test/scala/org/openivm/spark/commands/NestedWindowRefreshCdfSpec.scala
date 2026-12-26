@@ -116,7 +116,7 @@ class NestedWindowRefreshCdfSpec extends IvmParitySpecBase("nested-window-refres
     )
   }
 
-  it("numbers failure episodes by a prefix that includes their GROUP BY key, and refuses one that hides it") {
+  it("numbers failure episodes by a prefix that includes their GROUP BY key, and by a hidden key one that hides it") {
     sql("CREATE TABLE nwr_run_src (pipeline INT, suite STRING, seq INT, outcome STRING) USING DELTA")
     sql(
       "INSERT INTO nwr_run_src VALUES (1, 's', 1, 'FAIL'), (1, 's', 2, 'FAIL'), (1, 's', 3, 'PASS'), " +
@@ -133,13 +133,11 @@ class NestedWindowRefreshCdfSpec extends IvmParitySpecBase("nested-window-refres
          |SELECT CAST(ROW_NUMBER() OVER (ORDER BY $order, STRUCT(*)) AS INT) AS fact_key,
          | e.pipeline, e.suite, $grain e.first_seq, e.last_seq, e.fails
          |FROM episodes e""".stripMargin
-    val hidden = intercept[AnalysisException](
-      create("nwr_episode_hidden", episodes("e.pipeline, e.suite, e.first_seq", ""))
-    ).getMessage
-    hidden should include("OPERATOR_NOT_INCREMENTALIZABLE: row_number() over all rows sits in a view")
-    hidden should include("Sort keys after a key the engine proves unique")
     maintains(
-      Seq("nwr_episode" -> episodes("e.pipeline, e.suite, e.first_seq, e.grp", "e.grp,")),
+      Seq(
+        "nwr_episode"        -> episodes("e.pipeline, e.suite, e.first_seq, e.grp", "e.grp,"),
+        "nwr_episode_hidden" -> episodes("e.pipeline, e.suite, e.first_seq", "")
+      ),
       Seq(
         "INSERT INTO nwr_run_src VALUES (0, 's', 1, 'FAIL'), (0, 's', 2, 'FAIL')",
         "INSERT INTO nwr_run_src VALUES (1, 's', 6, 'FAIL')",
@@ -276,7 +274,7 @@ class NestedWindowRefreshCdfSpec extends IvmParitySpecBase("nested-window-refres
     )
   }
 
-  it("refuses a window over all rows that a STRICT refresh can't renumber, at CREATE, EXPLAIN and ALTER") {
+  it("refuses windows over all rows a refresh can't renumber at CREATE, EXPLAIN and ALTER, and keeps hidden keys") {
     sql("CREATE TABLE nwr_no_src (k INT, t TIMESTAMP, v STRING, n INT) USING DELTA")
     sql(
       "INSERT INTO nwr_no_src VALUES (1, TIMESTAMP'2026-12-20 00:00:00', 'a', 1), " +
@@ -284,10 +282,9 @@ class NestedWindowRefreshCdfSpec extends IvmParitySpecBase("nested-window-refres
     )
     val l      = latest("nwr_no_src")
     val ranked = l + "SELECT RANK() OVER (ORDER BY l.k) AS r, l.* FROM l"
+    val hidden = l + "SELECT ROW_NUMBER() OVER (ORDER BY l.v, struct(*)) AS r, l.k FROM l"
     Seq(
-      "nwr_no_rank"   -> ranked -> "rank() over all rows sits in a view with a partitioned window",
-      "nwr_no_hidden" -> (l + "SELECT ROW_NUMBER() OVER (ORDER BY l.v, struct(*)) AS r, l.k FROM l") ->
-        "or by a struct(...) of such columns",
+      "nwr_no_rank" -> ranked -> "rank() over all rows sits in a view with a partitioned window",
       "nwr_no_avg" -> ("SELECT k, v, AVG(n) OVER () AS mean, " +
         "ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC, struct(*)) AS rn FROM nwr_no_src") ->
         "AVG of a DECIMAL column"
@@ -305,5 +302,15 @@ class NestedWindowRefreshCdfSpec extends IvmParitySpecBase("nested-window-refres
     intercept[AnalysisException](
       sql("ALTER MATERIALIZED VIEW nwr_no_auto SET REFRESH POLICY INCREMENTAL STRICT")
     ).getMessage should include("OPERATOR_NOT_INCREMENTALIZABLE: rank() over all rows")
+    // A ROW_NUMBER ordered by columns the view doesn't output keeps them as hidden sort keys (#374).
+    maintains(
+      Seq("nwr_no_hidden" -> hidden),
+      Seq(
+        "INSERT INTO nwr_no_src VALUES (3, TIMESTAMP'2026-12-22 00:00:00', 'b', 2), " +
+          "(1, TIMESTAMP'2026-12-23 00:00:00', 'z', 4)",
+        "UPDATE nwr_no_src SET v = 'a' WHERE k = 2",
+        "DELETE FROM nwr_no_src WHERE k = 3"
+      )
+    )
   }
 }

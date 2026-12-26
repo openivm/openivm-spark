@@ -403,6 +403,217 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
     } finally spark.stop()
   }
 
+  it should "back-quote each name the native compiler reads as a keyword, and leave every other name as written" in {
+    def prepared(sql: String): String = SparkExpressionPrepass.prepare(sql, caseSensitive = false).sql
+    Seq(
+      "SELECT x.k, do.owner FROM r.base x LEFT JOIN r.own do ON x.k = do.k" ->
+        "SELECT x.k, `do`.owner FROM r.base x LEFT JOIN r.own `do` ON x.k = `do`.k",
+      "SELECT do.*, do, k qualify, k + 1 year, v AS pivot, s.do FROM t do" ->
+        "SELECT `do`.*, `do`, k `qualify`, k + 1 `year`, v AS pivot, s.do FROM t `do`",
+      "WITH do(k, n) AS (SELECT k, v FROM t), x AS (SELECT k FROM do) " +
+        "SELECT y.do FROM x JOIN (SELECT k FROM t) AS y(do) ON x.k = y.do" ->
+        ("WITH `do`(k, n) AS (SELECT k, v FROM t), x AS (SELECT k FROM `do`) " +
+          "SELECT y.do FROM x JOIN (SELECT k FROM t) AS y(`do`) ON x.k = y.do"),
+      "SELECT do.k, p.n FROM do JOIN r.pivot p ON do.k = p.k WHERE do.k IN (SELECT k FROM qualify)" ->
+        "SELECT `do`.k, p.n FROM `do` JOIN r.pivot p ON `do`.k = p.k WHERE `do`.k IN (SELECT k FROM `qualify`)"
+    ).foreach { case (sql, quoted) => withClue(sql)(prepared(sql) shouldBe quoted) }
+    Seq(
+      "SELECT v, COUNT(*) AS c FROM t GROUP BY ALL",
+      "SELECT `do`.k, 'do' AS s /* do */ FROM t `do` -- do",
+      "SELECT k AS do, year(ts) AS year, s.pivot FROM t"
+    ).foreach(sql => withClue(sql)(prepared(sql) shouldBe sql))
+    prepared("SELECT lower(do.owner) AS o FROM own do") should include("`do`.owner) AS o FROM own `do`")
+  }
+
+  it should "hand a datetime call that reads its format from each row to Spark, at the type Spark gives it" in {
+    val spark = SparkSession.builder().master("local[1]").appName("PerRowFormatSpec").getOrCreate()
+    try {
+      spark.conf.set("spark.sql.ansi.enabled", "false")
+      val rows = Seq(
+        Row(1, "2024", "yyyy", 1700000000L),
+        Row(2, "2024-02-03", "yyyy-MM-dd", 1700003600L),
+        Row(3, "20240405", "yyyyMMdd", null),
+        Row(4, null, null, 1L)
+      )
+      spark
+        .createDataFrame(
+          spark.sparkContext.parallelize(rows, 1),
+          StructType.fromDDL("k INT, v STRING, f STRING, n BIGINT")
+        )
+        .createOrReplaceTempView("prf_src")
+      val query =
+        """SELECT k, try_to_timestamp(v, f) AS a, to_timestamp(v, CASE WHEN k = 1 THEN 'yyyy' ELSE f END) AS b,
+          |  to_date(v, f) AS c, to_timestamp_ltz(v, f) AS d, to_unix_timestamp(v, f) AS e, from_unixtime(n, f) AS g,
+          |  from_unixtime(n) AS h, to_timestamp(v, 'yyyy-MM-dd') AS i, to_timestamp_ntz(v, f) AS j
+          |FROM prf_src""".stripMargin
+      val expected = spark.sql(query)
+      val prepared =
+        SparkExpressionPrepass.prepare(
+          query,
+          caseSensitive = false,
+          analyzedPlan = Some(expected.queryExecution.analyzed)
+        )
+      "__openivm_row_local_expr_".r.findAllIn(prepared.sql).size shouldBe 7
+      markerId.findAllIn(prepared.sql).size shouldBe 7
+      prepared.sql should include("to_timestamp(v, 'yyyy-MM-dd') AS i, to_timestamp_ntz(v, f) AS j")
+      val restored = prepared.markers.restore(prepared.sql)
+      prepared.markers.requireAllSeen()
+      spark.sql(restored).schema.map(_.dataType) shouldBe expected.schema.map(_.dataType)
+      spark.sql(restored).collect().toSeq shouldBe expected.collect().toSeq
+    } finally spark.stop()
+  }
+
+  it should "write out the DECIMAL widening Spark adds where its type rounds or can't hold an operand" in {
+    val spark = SparkSession.builder().master("local[1]").appName("DecimalWideningCastSpec").getOrCreate()
+    try {
+      spark.conf.set("spark.sql.ansi.enabled", "false")
+      def decimal(text: String) = new java.math.BigDecimal(text)
+      val rows = Seq(
+        Row(1, decimal("0.000000000000000000000000000001"), decimal("0.5"), 0),
+        Row(2, decimal("1.000000000000000000000000000001"), decimal("0.25"), 1),
+        Row(3, decimal("12345678.999999999999999999999999999999"), null, 12345679),
+        Row(4, null, decimal("0.99"), 2147483647)
+      )
+      spark
+        .createDataFrame(
+          spark.sparkContext.parallelize(rows, 1),
+          StructType.fromDDL("id INT, w DECIMAL(38,30), v DECIMAL(38,38), i INT")
+        )
+        .createOrReplaceTempView("dw_src")
+      val queries = Seq(
+        "SELECT id FROM dw_src WHERE w > i OR w IN (0, 1) OR v < i",
+        "SELECT id, w AS c FROM dw_src UNION ALL SELECT id, i AS c FROM dw_src",
+        "SELECT id FROM dw_src WHERE w > 0"
+      )
+      def prepared(query: String): String = {
+        val bridge = SparkExpressionPrepass.prepare(
+          query,
+          caseSensitive = false,
+          analyzedPlan = Some(spark.sql(query).queryExecution.analyzed)
+        )
+        bridge.markers.restore(bridge.sql)
+      }
+      queries.foreach { query =>
+        withClue(s"$query: ") {
+          val actual   = spark.sql(prepared(query))
+          val expected = spark.sql(query)
+          actual.schema.map(_.dataType) shouldBe expected.schema.map(_.dataType)
+          actual.collect().map(_.toString).sorted shouldBe expected.collect().map(_.toString).sorted
+        }
+      }
+      // Spark 4 rounds `w` to DECIMAL(38,28) to keep the INT's digits; Spark 3.5 keeps DECIMAL(38,30), where the INT
+      // overflows.
+      if (spark.version.startsWith("4.")) {
+        prepared(queries.head) should include(
+          "CAST(w AS DECIMAL(38,28)) > CAST(CAST(i AS DECIMAL(10,0)) AS DECIMAL(38,28))"
+        )
+        prepared(queries(1)) shouldBe
+          "SELECT id, CAST(w AS DECIMAL(38,28)) AS c FROM dw_src UNION ALL SELECT id, CAST(i AS DECIMAL(38,28)) AS c " +
+          "FROM dw_src"
+      } else {
+        prepared(queries.head) should include("w > CAST(CAST(i AS DECIMAL(10,0)) AS DECIMAL(38,30))")
+        prepared(queries(1)) shouldBe
+          "SELECT id, w AS c FROM dw_src UNION ALL SELECT id, CAST(i AS DECIMAL(38,30)) AS c FROM dw_src"
+      }
+      prepared(queries(2)) shouldBe queries(2)
+    } finally spark.stop()
+  }
+
+  it should "keep a union's DECIMAL widening out of a branch that compares or reads the column, where it changes it" in {
+    val spark = SparkSession.builder().master("local[1]").appName("DecimalWideningBranchSpec").getOrCreate()
+    try {
+      spark.conf.set("spark.sql.ansi.enabled", "false")
+      def decimal(text: String) = new java.math.BigDecimal(text)
+      // Spark 4 rounds both fractions to 0 at DECIMAL(38,28); Spark 3.5 nulls both large INTs at DECIMAL(38,30).
+      val rows = Seq(
+        Row(1, decimal("0.000000000000000000000000000001"), 2147483647),
+        Row(2, decimal("0.000000000000000000000000000002"), -2147483647),
+        Row(3, decimal("0.5"), 7)
+      )
+      spark
+        .createDataFrame(spark.sparkContext.parallelize(rows, 1), StructType.fromDDL("id INT, w DECIMAL(38,30), i INT"))
+        .createOrReplaceTempView("dwb_src")
+      def prepared(query: String): String = {
+        val bridge = SparkExpressionPrepass.prepare(
+          query,
+          caseSensitive = false,
+          analyzedPlan = Some(spark.sql(query).queryExecution.analyzed)
+        )
+        bridge.markers.restore(bridge.sql)
+      }
+      val third = "FROM dwb_src WHERE id = 3"
+      // Each query with its prepared text on Spark 4 and on Spark 3.5. A cast that keeps distinct values distinct stays
+      // below a DISTINCT or GROUP BY, and a top-level UNION's casts stay below its own DISTINCT.
+      val cases = Seq(
+        (
+          s"SELECT DISTINCT w AS c FROM dwb_src UNION ALL SELECT i AS c $third",
+          s"SELECT DISTINCT w AS c FROM dwb_src UNION ALL SELECT i AS c $third",
+          s"SELECT DISTINCT w AS c FROM dwb_src UNION ALL SELECT CAST(i AS DECIMAL(38,30)) AS c $third"
+        ),
+        (
+          s"SELECT DISTINCT i AS c FROM dwb_src UNION ALL SELECT w AS c $third",
+          "SELECT DISTINCT CAST(i AS DECIMAL(38,28)) AS c FROM dwb_src UNION ALL " +
+            s"SELECT CAST(w AS DECIMAL(38,28)) AS c $third",
+          s"SELECT DISTINCT i AS c FROM dwb_src UNION ALL SELECT w AS c $third"
+        ),
+        (
+          "(SELECT w AS c FROM dwb_src WHERE id = 1 UNION SELECT w AS c FROM dwb_src WHERE id = 2) " +
+            s"UNION ALL SELECT i AS c $third",
+          "(SELECT w AS c FROM dwb_src WHERE id = 1 UNION SELECT w AS c FROM dwb_src WHERE id = 2) " +
+            s"UNION ALL SELECT i AS c $third",
+          "(SELECT w AS c FROM dwb_src WHERE id = 1 UNION SELECT w AS c FROM dwb_src WHERE id = 2) " +
+            s"UNION ALL SELECT CAST(i AS DECIMAL(38,30)) AS c $third"
+        ),
+        (
+          s"SELECT w AS c FROM dwb_src GROUP BY 1 UNION ALL SELECT i AS c $third",
+          s"SELECT w AS c FROM dwb_src GROUP BY 1 UNION ALL SELECT i AS c $third",
+          s"SELECT w AS c FROM dwb_src GROUP BY 1 UNION ALL SELECT CAST(i AS DECIMAL(38,30)) AS c $third"
+        ),
+        (
+          s"SELECT w AS c FROM dwb_src GROUP BY c UNION ALL SELECT i AS c $third",
+          s"SELECT w AS c FROM dwb_src GROUP BY c UNION ALL SELECT i AS c $third",
+          s"SELECT w AS c FROM dwb_src GROUP BY c UNION ALL SELECT CAST(i AS DECIMAL(38,30)) AS c $third"
+        ),
+        (
+          s"SELECT i AS c FROM dwb_src GROUP BY ALL UNION ALL SELECT w AS c $third",
+          "SELECT CAST(i AS DECIMAL(38,28)) AS c FROM dwb_src GROUP BY ALL UNION ALL " +
+            s"SELECT CAST(w AS DECIMAL(38,28)) AS c $third",
+          s"SELECT i AS c FROM dwb_src GROUP BY ALL UNION ALL SELECT w AS c $third"
+        ),
+        (
+          s"SELECT w AS c FROM dwb_src GROUP BY ALL UNION ALL SELECT i AS c $third",
+          s"SELECT w AS c FROM dwb_src GROUP BY ALL UNION ALL SELECT i AS c $third",
+          s"SELECT w AS c FROM dwb_src GROUP BY ALL UNION ALL SELECT CAST(i AS DECIMAL(38,30)) AS c $third"
+        ),
+        (
+          s"SELECT w AS c, c AS d FROM dwb_src UNION ALL SELECT i AS c, w AS d $third",
+          s"SELECT w AS c, c AS d FROM dwb_src UNION ALL SELECT i AS c, w AS d $third",
+          s"SELECT w AS c, c AS d FROM dwb_src UNION ALL SELECT CAST(i AS DECIMAL(38,30)) AS c, w AS d $third"
+        ),
+        (
+          s"SELECT w AS c FROM dwb_src GROUP BY w UNION ALL SELECT i AS c $third",
+          "SELECT CAST(w AS DECIMAL(38,28)) AS c FROM dwb_src GROUP BY w UNION ALL " +
+            s"SELECT CAST(i AS DECIMAL(38,28)) AS c $third",
+          s"SELECT w AS c FROM dwb_src GROUP BY w UNION ALL SELECT CAST(i AS DECIMAL(38,30)) AS c $third"
+        ),
+        (
+          s"SELECT w AS c FROM dwb_src UNION SELECT i AS c $third",
+          s"SELECT CAST(w AS DECIMAL(38,28)) AS c FROM dwb_src UNION SELECT CAST(i AS DECIMAL(38,28)) AS c $third",
+          s"SELECT w AS c FROM dwb_src UNION SELECT CAST(i AS DECIMAL(38,30)) AS c $third"
+        )
+      )
+      cases.foreach { case (query, spark4, spark35) =>
+        withClue(s"$query: ") {
+          val actual   = spark.sql(prepared(query))
+          val expected = spark.sql(query)
+          actual.schema.map(_.dataType) shouldBe expected.schema.map(_.dataType)
+          actual.collect().map(_.toString).sorted shouldBe expected.collect().map(_.toString).sorted
+          prepared(query) shouldBe (if (spark.version.startsWith("4.")) spark4 else spark35)
+        }
+      }
+    } finally spark.stop()
+  }
+
   "Spark expression prepass" should "produce Spark-parseable SQL with pinned sources" in {
     val query    = "SELECT lower(d.label) FROM dim VERSION AS OF 1 d JOIN fact f ON d.id = f.id"
     val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false)
