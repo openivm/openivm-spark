@@ -54,6 +54,23 @@ object LhIngest {
     )
   )
 
+  private val FeedSchema = StructType(
+    Seq(
+      StructField("k", LongType, nullable = false),
+      StructField("v", LongType, nullable = false),
+      StructField("logged_at", StringType, nullable = false),
+      StructField("event_month", StringType, nullable = false)
+    )
+  )
+
+  private val FeedText = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneOffset.UTC)
+
+  // A staging feed's row as product feeds land it: a text timestamp and its month partition.
+  private def feedRow(k: Long, v: Long, at: Timestamp): Row = {
+    val text = FeedText.format(at.toInstant)
+    Row(k, v, text, text.take(7).replace("-", ""))
+  }
+
   def main(args: Array[String]): Unit = {
     val a = LhArgs.parse(args)
     val spark =
@@ -202,6 +219,18 @@ object LhIngest {
     }
     appendRows(spark, lane, "ev2_events", frame(spark, ev2, Ev2Schema))
 
+    // Staging feeds: text-stamped appends with late rows, a DELETE of one of the last run's rows and a month purge.
+    Seq("feed_a" -> 0L, "feed_b" -> 1L).foreach { case (table, feed) =>
+      val rows = (0 until 20).map { i =>
+        val date = if (i < 17) day else today.minusDays(2L + rng.nextInt(6).toLong)
+        feedRow(feed * 10000000L + 100000L + cycle * 100L + i, rng.nextInt(1000).toLong, ts(date, rng.nextInt(86400)))
+      }
+      appendRows(spark, lane, table, frame(spark, rows, FeedSchema))
+    }
+    sql(s"DELETE FROM $Bronze.feed_a WHERE k = ${100000L + (cycle - 1) * 100L + rng.nextInt(17)}")
+    val purged = today.minusDays(180)
+    sql(f"DELETE FROM $Bronze.feed_b WHERE event_month < '${purged.getYear}%04d${purged.getMonthValue}%02d'")
+
     // FedRAMP: a daily snapshot that overwrites the whole table; a definition change adds a column.
     writeFedramp(spark, lane, rng, day, addOwner = cycle == 100)
 
@@ -278,6 +307,19 @@ object LhIngest {
     sql(s"""CREATE TABLE $Bronze.fedramp_controls (snapshot_date DATE NOT NULL, control_id STRING NOT NULL,
            |status STRING NOT NULL, score DECIMAL(10,2) NOT NULL) USING DELTA $props""".stripMargin)
     sql(s"CREATE TABLE $Project.seed_area_team (area STRING, team STRING) USING DELTA $props")
+    Seq("feed_a", "feed_b").foreach { table =>
+      sql(s"""CREATE TABLE $Bronze.$table (k BIGINT NOT NULL, v BIGINT NOT NULL, logged_at STRING NOT NULL,
+             |event_month STRING NOT NULL) USING DELTA PARTITIONED BY (event_month) $props""".stripMargin)
+    }
+    sql(s"CREATE TABLE $Bronze.feed_dim (feed_name STRING NOT NULL) USING DELTA $props")
+    sql(s"INSERT INTO $Bronze.feed_dim VALUES ('f0')")
+    Seq("feed_a" -> 0L, "feed_b" -> 1L).foreach { case (table, feed) =>
+      val rows = (1 to 12).flatMap { back =>
+        val date = today.minusDays(back.toLong)
+        (0 until 6).map(i => feedRow(feed * 10000000L + back * 100L + i, rng.nextInt(1000).toLong, ts(date, rng.nextInt(86400))))
+      }
+      frame(spark, rows, FeedSchema).write.format("delta").mode("append").insertInto(s"$Bronze.$table")
+    }
 
     val icm = (1 to 200).flatMap { back =>
       val date = today.minusDays(back.toLong)
@@ -328,7 +370,8 @@ object LhIngest {
 
     if (lane.skip) {
       sql(s"CREATE DATABASE IF NOT EXISTS $Shadow")
-      Seq("icm_incidents", "ado_workitems", "ado_revisions", "ev2_events", "fedramp_controls").foreach { table =>
+      Seq("icm_incidents", "ado_workitems", "ado_revisions", "ev2_events", "fedramp_controls", "feed_a", "feed_b",
+        "feed_dim").foreach { table =>
         sql(s"CREATE TABLE $Shadow.$table USING DELTA AS SELECT * FROM $Bronze.$table")
       }
     }

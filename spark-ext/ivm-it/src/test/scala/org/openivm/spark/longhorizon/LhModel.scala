@@ -126,6 +126,30 @@ object LhModel {
         |SELECT r.id, r.rev, r.area, r.changed_ts, p.peak, p.low, p.n
         |FROM {B}.ado_revisions r JOIN p ON p.area = r.area
         |WHERE r.changed_ts >= {CTS} - INTERVAL 7 DAYS""".stripMargin
+    ),
+    // A staging model over two text-stamped feeds: month partitions, an hour window from DATE_TRUNC and a feed
+    // dimension. Over skipping inputs it is a clock-window recompute that keeps a snapshot and its compensation.
+    LhView(
+      "v_feed_staged",
+      """WITH source_rows AS (
+        |  SELECT 'f0' AS feed_name, CAST(s.k AS STRING) AS message_id, s.v,
+        |    TRY_CAST(s.logged_at AS TIMESTAMP) AS event_time
+        |  FROM {B}.feed_a AS s
+        |  WHERE s.event_month BETWEEN date_format(CAST(date_sub(to_date({CTS}), 9) AS TIMESTAMP), 'yyyyMM')
+        |    AND date_format({CTS}, 'yyyyMM')
+        |  UNION ALL
+        |  SELECT 'f1' AS feed_name, CAST(s.k AS STRING) AS message_id, s.v,
+        |    TRY_CAST(s.logged_at AS TIMESTAMP) AS event_time
+        |  FROM {B}.feed_b AS s
+        |  WHERE s.event_month BETWEEN date_format(CAST(date_sub(to_date({CTS}), 9) AS TIMESTAMP), 'yyyyMM')
+        |    AND date_format({CTS}, 'yyyyMM')
+        |), staged AS (
+        |  SELECT r.feed_name, r.message_id, r.v, r.event_time FROM source_rows AS r
+        |  WHERE r.event_time >= DATE_TRUNC('HOUR', {CTS}) - INTERVAL 197 HOURS AND r.event_time <= {CTS}
+        |)
+        |SELECT r.feed_name, r.message_id, r.v, r.event_time,
+        |  CASE WHEN d.feed_name IS NULL THEN 'unmatched_feed' ELSE 'staged' END AS outcome
+        |FROM staged AS r LEFT JOIN {B}.feed_dim AS d ON r.feed_name = d.feed_name""".stripMargin
     )
   )
 
