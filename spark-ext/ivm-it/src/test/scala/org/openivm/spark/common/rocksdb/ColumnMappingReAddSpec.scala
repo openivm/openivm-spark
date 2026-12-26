@@ -10,7 +10,7 @@ class ColumnMappingReAddSpec extends ColumnMappingReAddScenarios("column-mapping
     "cdf_rebaseline",
     "source_column_identity_changed",
     "columns c changed physical identity",
-    "SET REFRESH POLICY INCREMENTAL"
+    "Recompute it in place with REFRESH MATERIALIZED VIEW"
   )
 
   it("R1 recomputes views over a column re-added with its type and refuses it under STRICT") {
