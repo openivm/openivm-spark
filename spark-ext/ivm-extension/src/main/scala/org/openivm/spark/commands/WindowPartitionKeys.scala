@@ -2842,7 +2842,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
                 ) {
                   // Original join predicates already restrict the lookup to the bounded prefix.
                   // Avoid a second semi join and materializing the same prefix twice.
-                  j.copy(left = selected, right = snapshot(j.right, old))
+                  j.copy(left = selected, right = byStagedKeys(j, selected, pair, snapshot(j.right, old)))
                 } else if (indexes.nonEmpty) {
                   val carried = bound.subset(indexes.map(linked))
                   val keys = carried.copy(
@@ -2868,6 +2868,55 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             }
           case _ => throw new Unproven(s"Untracked window input: ${node.nodeName}")
         }
+    }
+
+    // Rows carrying every value `terms` take on the rows of `plan`, and possibly more, read only from
+    // relations this planner staged and from lookups it restricted by them: never from a source scan. TRY
+    // keeps a term from failing on a row that the query filters before it evaluates the term.
+    private val restricted = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
+    private def stagedValues(plan: LogicalPlan, terms: Terms): Option[LogicalPlan] = {
+      def within(side: LogicalPlan) = terms.forall(_.references.subsetOf(side.outputSet))
+      def tolerant(e: Expression)   = if (e.isInstanceOf[Attribute]) e else TryEval(e)
+      if (!terms.forall(e => e.deterministic && e.references.nonEmpty) || !within(plan)) None
+      else
+        plan match {
+          case _: LogicalRDD | _: LocalRelation  => Some(project(plan, terms.map(tolerant)))
+          case _ if restricted.containsKey(plan) => Some(project(plan, terms.map(tolerant)))
+          case p: Project                   => stagedValues(p.child, terms.map(through(_, p.output, p.projectList)))
+          case _: Filter | _: SubqueryAlias => stagedValues(plan.children.head, terms)
+          case Join(l, _, Inner | LeftOuter | LeftSemi | LeftAnti, _, _) if within(l) => stagedValues(l, terms)
+          case Join(_, r, Inner, _, _) if within(r)                                   => stagedValues(r, terms)
+          // A row without a match carries the value the terms take on an absent lookup.
+          case Join(_, r, LeftOuter, _, _) if within(r) =>
+            stagedValues(r, terms).map { matched =>
+              val absent    = terms.map(_.transformUp { case a: Attribute => Literal.create(null, a.dataType) })
+              val unmatched = absent.zipWithIndex.map { case (e, i) => Alias(TryEval(e), s"openivm_domain_$i")() }
+              Union(matched, Project(unmatched, OneRowRelation()))
+            }
+          case _ => None
+        }
+    }
+
+    // The join's own predicate restricts a lookup to the selected rows, but a lookup too large to broadcast
+    // is first sorted whole against them. Where staged relations hold the join keys of those rows, read the
+    // lookup by them: a lookup row whose key none of them has matches no selected row.
+    private def byStagedKeys(j: Join, selected: LogicalPlan, pair: Link, lookup: LogicalPlan): LogicalPlan = {
+      def small(plan: LogicalPlan) = BroadcastBoundedSides.bound(plan).exists(_ <= broadcastBudget)
+      if (!strictLookup || j.joinType != LeftOuter || broadcastBudget <= 0L || small(lookup)) lookup
+      else
+        pair.left.indices.iterator
+          .filter(i => pair.right(i).references.nonEmpty && pair.left(i).dataType == pair.right(i).dataType)
+          .flatMap { i =>
+            stagedValues(selected, Seq(pair.left(i))).map { values =>
+              counted(probe(Seq(pair.right(i)), values, if (pair.ordinary(i)) Set(0) else Set.empty))
+            }
+          }
+          .find(domain => small(domain.keys))
+          .fold(lookup) { domain =>
+            val read = domain.restrict(lookup)
+            restricted.put(read, java.lang.Boolean.TRUE)
+            read
+          }
     }
 
     // COALESCE returns its first non-null operand. If every operand reads one join
