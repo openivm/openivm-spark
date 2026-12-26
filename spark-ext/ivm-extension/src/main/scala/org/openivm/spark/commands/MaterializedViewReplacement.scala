@@ -296,7 +296,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
     * place (Left), or rebuild an INCREMENTAL STRICT one once with the REFRESH ... FULL that each refusal names (Right),
     * recording the reason that refusal names. A refresh refuses, as it checks them:
     *   - a projection an earlier build recorded (#451, #480), at the version a stopped refresh's journal restores;
-    *   - a column the view reads whose type changed while every column it read is still there (#476);
+    *   - a column the view reads whose type changed while every column it read is still there (#476), and each source
+    *     is still the one the view subscribed to;
     *   - in Delta CDF mode, a source that is no longer the table the view recorded, whose change rows the view has not
     *     consumed are gone, or that was overwritten, but not one replaced in place, whose rows a refresh reads as
     *     their difference (#413, #477).
@@ -317,7 +318,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
         case Some(rederived)                                               => Some(Left(rederived))
         case None if meta.refreshPolicy != RefreshPolicy.IncrementalStrict => None
         case None if drift.nonEmpty                                        => rebuild(RecordedProjection.Reason)
-        case None if SourceFingerprint.retyped(spark, meta)                => rebuild(SourceFingerprint.RetypedReason)
+        case None if SourceFingerprint.retypedCommitted(spark, meta)       => rebuild(SourceFingerprint.RetypedReason)
         case None =>
           val lost = lostHistory(spark, meta, refreshReads = true) ++ replacedIdentities(spark, meta)
           if (lost.isEmpty) None else rebuild("cdf_rebaseline", lost)
