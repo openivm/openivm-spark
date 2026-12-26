@@ -144,11 +144,20 @@ the attempt fails without changing the view or consuming the range under
 either policy. Retry under `AUTO` to recover. Once staged, the change rows
 do not depend on the original files.
 
-A view a `STRING` input feeds also proves, on its first refresh in each
-session, that the rows it stores are the rows its definition gives at the
-input versions its last refresh recorded. Its later refreshes in the session
-keep that proof, also after maintenance such as `OPTIMIZE` or a refresh that a
-repeated unique key refused, since neither changes the proven rows. Rows an
+A view a `STRING` input feeds also proves that the rows it stores are the rows
+its definition gives at the input versions its last refresh recorded. A
+refresh that publishes such rows records the proof in the view's state, with
+the version of the view's table it left, the input versions it consumed, the
+definition, and fingerprints of the build and of the session settings that
+derive rows (ANSI mode, case sensitivity, the session time zone, store
+assignment and the default collation). Later refreshes reuse that proof, also
+the first refresh of a new session, as each scheduled dbt run starts, so it
+reads only its changes rather than the view and its definition's rows (#481).
+The proof holds while every commit to the view's table since that version
+keeps its rows, as maintenance such as `OPTIMIZE` and `VACUUM` or a refresh
+that a repeated unique key refused and took back out does. Any other write to
+the table, another build, another definition or other settings make the next
+refresh prove the rows again, as one whose record was lost does. Rows an
 earlier build wrote differently, such as a DECIMAL `AVG` derived in DOUBLE
 (#343), a DECIMAL `SUM` rounded to 6 places (#345) or DECIMAL products and
 quotients typed differently from Spark (#353), fail that proof. An `AUTO` or
@@ -2410,7 +2419,18 @@ at that instant and the recorded source versions. STRICT refuses a refresh in
 another session time zone. The refresh recomputes the view over one captured cut
 of its inputs, with each proven bound applied directly above its scan so Delta
 skips files outside the window, and writes only the rows that changed, so
-downstream views keep consuming its change feed incrementally. In CDF and
+downstream views keep consuming its change feed incrementally. A column whose
+value every row takes from the clock alone, such as the first hour of a window
+that a one-row CTE defines and the view keeps through projections, filters,
+inner joins, `GROUP BY` keys and windows, changes every row when that value
+moves: a CDF or log-mode refresh then writes the recomputed rows in one
+overwrite instead of comparing them with the stored rows, and downstream views
+read it as change rows. A clock value that some rows lack, from the side an
+outer join extends with nulls, or that a `UNION ALL` takes from different
+branches keeps the comparison. With `spark.openivm.profile.refresh=true` the
+refresh records `clock_window_diff` with the rows the comparison found changed
+and `clock_window_merged` with those it removed and appended, or
+`clock_window_overwrite` with the column that moved. In CDF and
 log-mode (`WITH (...)`) views, a refresh without input changes whose clock
 expressions all keep their values (such as `DATE_TRUNC('HOUR', now())` within one
 hour) writes nothing. `EXPLAIN CREATE MATERIALIZED VIEW` keeps its default-policy
@@ -2418,6 +2438,16 @@ verdict and reports under `clock_window` how `INCREMENTAL` and
 `INCREMENTAL STRICT` maintain the view: the strategy, each bound, each lookup and
 each maintained input, with a warning for an oversized lookup. A view that fails
 the rule keeps its refusal, which now names the first unbounded input.
+
+A projection over `UNION ALL` branches of one upstream view replaces the rows of
+the keys its input's changes reach. When the changes remove every file the input
+held, each in a commit whose change feed lists all of their rows, as after such an
+overwrite, those keys reach every row: the refresh then writes the recomputed view
+in one overwrite, which downstream views again read as change rows, and records
+`union_projection_keys_overwrite`. A commit that rewrote files to change only some
+of their rows, such as a `MERGE`, keeps the key replacement. When the keys outgrow
+a predicate, that replacement is one `MERGE` that spreads the rows it inserts over
+the shuffle by their keys.
 
 A `skipChangeCommits` input keeps no copy of its rows. `CREATE` and each refresh
 read its snapshot at the captured version through the view's windows, so both
@@ -2563,6 +2593,17 @@ These are nested intervals: do not add `state_backup`, `after_query_span` and
 through finalization even when profile collection is disabled; a backup failure
 reports a failed command. CREATE retains its existing timing fields and does
 not yet emit `command_span`.
+
+A refresh of a view a `STRING` input feeds records the proof of its stored rows
+as `stored_rows_proof`. Its detail ends with `outcome=skipped` for the input
+versions CREATE loaded, `outcome=reused` with `from=session` or `from=recorded`
+and the `version` of the view's table whose proof it reused, or
+`outcome=proved` when it compared the stored rows with the definition's. An
+`INCREMENTAL STRICT` refresh that finds commits after the version its view
+recorded records its check of them as `unacknowledged_refresh_recovery`, with
+`outcome=proven` or `outcome=unproven`. When they are the commits of refreshes
+that started from that version, such as one that stopped or that a repeated
+unique key refused, the check compares the file lists of the two versions.
 
 Remote backups run asynchronously by default
 (`spark.openivm.stateSync.async.enabled=true`). CREATE, REFRESH and DROP

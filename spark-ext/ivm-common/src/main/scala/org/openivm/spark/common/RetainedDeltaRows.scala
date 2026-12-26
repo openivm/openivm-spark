@@ -1,6 +1,13 @@
 package org.openivm.spark.common
 
-import java.io.{ByteArrayInputStream, ByteArrayOutputStream, DataInputStream, DataOutputStream}
+import java.io.{
+  BufferedInputStream,
+  BufferedOutputStream,
+  ByteArrayInputStream,
+  ByteArrayOutputStream,
+  DataInputStream,
+  DataOutputStream
+}
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.zip.{DeflaterOutputStream, InflaterInputStream}
@@ -197,13 +204,19 @@ private[spark] object RetainedDeltaRows {
     }
   }
 
+  // Rows reach zlib in 64 KB slices through DirectZlib, which never pins them in a JNI critical region.
   private def encode(records: Iterator[InternalRow], schema: StructType): Iterator[Array[Byte]] = {
     val project = UnsafeProjection.create(schema)
     new Iterator[Array[Byte]] {
       override def hasNext: Boolean = records.hasNext
-      override def next(): Array[Byte] = {
+      override def next(): Array[Byte] = DirectZlib.compressing { deflater =>
         val buffer = new ByteArrayOutputStream()
-        val output = new DataOutputStream(new DeflaterOutputStream(buffer))
+        val output = new DataOutputStream(
+          new BufferedOutputStream(
+            new DeflaterOutputStream(buffer, deflater, DirectZlib.SliceBytes),
+            DirectZlib.SliceBytes
+          )
+        )
         try {
           while (records.hasNext && output.size() < 1024 * 1024) {
             val bytes = project(records.next()).getBytes
@@ -217,8 +230,13 @@ private[spark] object RetainedDeltaRows {
     }
   }
 
-  private def decode(block: Array[Byte], width: Int): Iterator[InternalRow] = {
-    val stream = new DataInputStream(new InflaterInputStream(new ByteArrayInputStream(block)))
+  private def decode(block: Array[Byte], width: Int): Iterator[InternalRow] = DirectZlib.decompressing { inflater =>
+    val stream = new DataInputStream(
+      new BufferedInputStream(
+        new InflaterInputStream(new ByteArrayInputStream(block), inflater, DirectZlib.SliceBytes),
+        DirectZlib.SliceBytes
+      )
+    )
     try {
       val rows   = Vector.newBuilder[InternalRow]
       var length = stream.readInt()

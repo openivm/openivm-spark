@@ -99,16 +99,51 @@ class DeltaLogListingSpec extends IvmParitySpecBase("delta-log-listing") with Cd
   }
 
   it(
-    "lists its input's log once before CREATE of a view the compiler maintains takes its locks, and after them once " +
-      "for its definition and once for the load it writes"
+    "lists its input's log once before CREATE of a view the compiler maintains takes its locks, and once after for " +
+      "both its definition and the load it writes"
   ) {
     seeded
     listings {
       sql(s"CREATE MATERIALIZED VIEW dll_feeds REFRESH POLICY INCREMENTAL AS $feeds").collect()
-    } shouldBe Seq.fill(Inputs.size)(0) :+ 3
+    } shouldBe Seq.fill(Inputs.size)(0) :+ 2
     MvCatalog.lookup(spark, TableIdentifier("dll_feeds")).get.refreshTypeName should not be
       RefreshTypeCode.FullRefreshName
     assertMvCorrect("dll_feeds", feeds)
+  }
+
+  private def listed(table: String)(statement: => Unit): Int =
+    DeltaLogListings.counted(statement)._2.getOrElse(table, 0)
+
+  it("lists its input's log once after CREATE takes its locks when it analyzes the load it writes again") {
+    seeded
+    sql("CREATE TABLE dll_amounts (k INT, v INT) USING DELTA")
+    sql("INSERT INTO dll_amounts VALUES (1, 10), (2, 20), (2, 21)")
+    // The CREATE of each keeps a HAVING's columns, checks a Top-K's ordering or records a full recompute's snapshot.
+    Seq(
+      (
+        "dll_having",
+        "REFRESH POLICY INCREMENTAL",
+        "SELECT k, SUM(v) AS s FROM dll_amounts GROUP BY k HAVING SUM(v) > 15"
+      ),
+      ("dll_top", "", "SELECT k, v FROM dll_amounts ORDER BY v DESC LIMIT 2"),
+      ("dll_full", "REFRESH POLICY FULL", "SELECT k, COUNT(*) AS c FROM dll_amounts GROUP BY k")
+    ).foreach { case (view, policy, query) =>
+      withClue(view) {
+        listed("dll_amounts")(sql(s"CREATE MATERIALIZED VIEW $view $policy AS $query").collect()) shouldBe 2
+        assertMvCorrect(view, query)
+      }
+    }
+  }
+
+  it("pads a CHAR input and keeps both sides of a self-join apart in the load CREATE writes") {
+    seeded
+    sql("CREATE TABLE dll_codes (k INT, code CHAR(4)) USING DELTA")
+    sql("INSERT INTO dll_codes VALUES (1, 'ab'), (2, 'cdef'), (2, 'g')")
+    val paired = "SELECT a.k, a.code, b.code AS other FROM dll_codes a JOIN dll_codes b ON a.k = b.k"
+    listed("dll_codes") {
+      sql(s"CREATE MATERIALIZED VIEW dll_paired REFRESH POLICY INCREMENTAL AS $paired").collect()
+    } shouldBe 2
+    assertMvCorrect("dll_paired", paired)
   }
 
   it("lists each input's log once per refresh, and once more to read its new commits") {
@@ -127,6 +162,29 @@ class DeltaLogListingSpec extends IvmParitySpecBase("delta-log-listing") with Cd
     } shouldBe Seq.fill(Tables.size)(1)
   }
 
+  it("lists each input's log once per refresh of a view the compiler maintains, and then reads its new commits") {
+    seeded
+    val feeds = (0 until 4).map(i => s"dll_feed$i")
+    feeds.foreach { feed =>
+      sql(s"CREATE TABLE $feed (g STRING, v INT) USING DELTA")
+      sql(s"INSERT INTO $feed VALUES ('a', 1), ('b', 2)")
+    }
+    val totals = feeds
+      .map(feed => s"SELECT g, v FROM $feed")
+      .mkString("SELECT g, SUM(v) AS s, COUNT(*) AS c FROM (", " UNION ALL ", ") u GROUP BY g")
+    sql(s"CREATE MATERIALIZED VIEW dll_totals REFRESH POLICY INCREMENTAL AS $totals").collect()
+    def refreshed(): Seq[Int] = {
+      val (_, counts) = DeltaLogListings.counted(sql("REFRESH MATERIALIZED VIEW dll_totals").collect())
+      feeds.map(counts.getOrElse(_, 0))
+    }
+    refreshed() shouldBe Seq.fill(feeds.size)(1)
+    feeds.foreach(feed => sql(s"INSERT INTO $feed VALUES ('c', 3)"))
+    // One look, then the change feed: whether log cleanup kept its start, whether it is readable, its reader and its
+    // scan.
+    refreshed() shouldBe Seq.fill(feeds.size)(7)
+    assertMvCorrect("dll_totals", totals)
+  }
+
   it("looks for commits again once a statement takes a lock") {
     seeded
     val path =
@@ -142,6 +200,24 @@ class DeltaLogListingSpec extends IvmParitySpecBase("delta-log-listing") with Cd
       StatementSnapshots.latest(log).version shouldBe start
       StatementSnapshots.locked()
       StatementSnapshots.latest(log).version shouldBe start + 1
+    }
+  }
+
+  it("resolves a table the statement resolved again only once a commit of its own or a lock follows") {
+    seeded
+    sql("CREATE TABLE dll_moving (k INT) USING DELTA")
+    sql("INSERT INTO dll_moving VALUES (1)")
+    val read            = "SELECT k FROM dll_moving"
+    def resolved(): Int = listed("dll_moving")(StatementSnapshots.frame(spark, read).queryExecution.analyzed)
+    StatementSnapshots {
+      resolved() shouldBe 1
+      resolved() shouldBe 0
+      sql("INSERT INTO dll_moving VALUES (2)")
+      resolved() shouldBe 1
+      StatementSnapshots.frame(spark, read).collect().map(_.getInt(0)).sorted shouldBe Seq(1, 2)
+      resolved() shouldBe 0
+      StatementSnapshots.locked()
+      resolved() shouldBe 1
     }
   }
 }
