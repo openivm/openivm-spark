@@ -36,6 +36,7 @@ import org.openivm.spark.common.{
 
 import java.nio.charset.StandardCharsets
 import java.util.UUID
+import scala.jdk.CollectionConverters._
 import scala.util.Try
 import scala.util.control.NonFatal
 
@@ -44,41 +45,88 @@ import scala.util.control.NonFatal
   * (sign -1) is one they added, which it never sees. A skipping input is read from its snapshot plus this difference,
   * instead of a copy of the input; a clock window or floor keeps a row here only while it can still select it. Each
   * generation is an immutable Delta table in the work area beside the view's other state, outside the synchronized
-  * state root, and the view's cut names the one it reads.
+  * state root, and the view's cut names the ones it reads.
   */
 private[commands] object SkippedCompensation {
   val Sign = "_openivm_sign"
 
-  /** A written generation: the Delta table at `path`, which holds `rows` signed rows at version 0, in `bytes` of files
-    * when the cut that names it recorded them.
+  /** A written generation: the Delta table at `path`, which holds `rows` signed rows at version 0, `minus` of them
+    * negative, in `bytes` of files when the cut that names it recorded them.
     */
-  final case class Generation(path: String, tableId: String, rows: Long, bytes: Option[Long] = None) {
+  final case class Generation(
+      path: String,
+      tableId: String,
+      rows: Long,
+      bytes: Option[Long] = None,
+      minus: Option[Long] = None
+  ) {
     def key: String = s"$path:$tableId:$rows"
 
-    def record(node: ObjectNode): Unit = {
-      val saved = node.putObject("compensation").put("path", path).put("table_id", tableId).put("rows", rows)
+    private[SkippedCompensation] def save(saved: ObjectNode): Unit = {
+      saved.put("path", path).put("table_id", tableId).put("rows", rows)
       bytes.foreach(saved.put("bytes", _))
+      minus.foreach(saved.put("minus", _))
     }
   }
 
-  /** The generation a cut entry names, if any. */
-  def recorded(node: JsonNode): Option[Generation] = {
+  /** The compensation a cut names: generations whose signed rows sum to it, oldest first. A refresh whose skipped
+    * commits change it adds only their rows, as a new generation, instead of rewriting the others (#510). More than one
+    * generation holds no minus row, so their plus rows apply without netting them against each other.
+    */
+  final case class Layers(generations: Vector[Generation]) {
+    require(generations.nonEmpty, "A skipped-change compensation names at least one generation")
+    require(generations.size == 1 || minusFree, "Layered skipped-change compensation holds a minus row")
+
+    def key: String = generations.map(_.key).mkString("+")
+
+    def rows: Long = generations.iterator.map(_.rows).sum
+
+    def minusFree: Boolean = generations.forall(_.minus.contains(0L))
+
+    def record(node: ObjectNode): Unit = {
+      val saved = node.putObject("compensation")
+      if (generations.size == 1) generations.head.save(saved)
+      else {
+        // No table at the top: a reader of one generation refuses this entry instead of reading part of it.
+        saved.put("rows", rows)
+        if (generations.forall(_.bytes.nonEmpty)) saved.put("bytes", generations.iterator.flatMap(_.bytes).sum)
+        val listed = saved.putArray("generations")
+        generations.foreach(g => g.save(listed.addObject()))
+      }
+    }
+  }
+
+  object Layers {
+    def of(generations: Seq[Generation]): Option[Layers] =
+      if (generations.isEmpty) None else Some(Layers(generations.toVector))
+  }
+
+  /** The compensation a cut entry names, if any. */
+  def recorded(node: JsonNode): Option[Layers] = {
     val saved = node.path("compensation")
     if (saved.isMissingNode || saved.isNull) None
     else {
-      require(
-        saved.path("path").isTextual && saved.path("table_id").isTextual && saved.path("rows").isIntegralNumber,
-        "Invalid skipped-change compensation"
-      )
-      Some(
-        Generation(
-          saved.get("path").asText(),
-          saved.get("table_id").asText(),
-          saved.get("rows").asLong(),
-          Some(saved.path("bytes")).filter(_.isIntegralNumber).map(_.asLong())
-        )
-      )
+      val listed = saved.path("generations")
+      if (listed.isMissingNode) Some(Layers(Vector(generation(saved))))
+      else {
+        require(listed.isArray && listed.size > 1 && !saved.has("path"), "Invalid skipped-change compensation")
+        Some(Layers(listed.elements().asScala.map(generation).toVector))
+      }
     }
+  }
+
+  private def generation(saved: JsonNode): Generation = {
+    require(
+      saved.path("path").isTextual && saved.path("table_id").isTextual && saved.path("rows").isIntegralNumber,
+      "Invalid skipped-change compensation"
+    )
+    Generation(
+      saved.get("path").asText(),
+      saved.get("table_id").asText(),
+      saved.get("rows").asLong(),
+      Some(saved.path("bytes")).filter(_.isIntegralNumber).map(_.asLong()),
+      Some(saved.path("minus")).filter(_.isIntegralNumber).map(_.asLong())
+    )
   }
 
   /** Whether set operations compare rows of `schema` exactly. They cannot compare maps or variants. */
@@ -165,16 +213,22 @@ private[commands] object SkippedCompensation {
       FloatingPointBits.groupingKey(col(DistinctPresence.quote(f.name)), f.dataType)
     }: _*)
 
-  /** `rows`, an input's projected snapshot, as its reader's accepted rows under `generation`. */
-  def applyTo(spark: SparkSession, rows: DataFrame, generation: Generation, view: String = ""): DataFrame = {
-    val signed  = read(spark, generation, view)
+  /** `rows`, an input's projected snapshot, as its reader's accepted rows under `layers`. */
+  def applyTo(spark: SparkSession, rows: DataFrame, layers: Layers, view: String = ""): DataFrame = {
     val columns = rows.columns.toSeq
-    // Compared and hashed as the snapshot's own types.
-    val minus = side(signed, -1, columns).select(rows.schema.fields.toSeq.map { f =>
-      col(DistinctPresence.quote(f.name)).cast(f.dataType).as(f.name)
-    }: _*)
-    val removed = minus.count()
-    val kept =
+    val (plus, unmatched) =
+      if (layers.generations.size > 1) sides(spark, layers.generations, columns, view)._1 -> None
+      else {
+        val only   = layers.generations.head
+        val signed = read(spark, only, view)
+        side(signed, 1, columns) -> Some(side(signed, -1, columns)).filterNot(_ => only.minus.contains(0L))
+      }
+    val kept = unmatched.fold(rows) { signed =>
+      // Compared and hashed as the snapshot's own types.
+      val minus = signed.select(rows.schema.fields.toSeq.map { f =>
+        col(DistinctPresence.quote(f.name)).cast(f.dataType).as(f.name)
+      }: _*)
+      val removed = minus.count()
       if (removed == 0L) rows
       else if (removed > RoutedMinusRows || !rows.schema.fields.forall(f => hashable(f.dataType)))
         FloatingPointBits.exceptAll(rows, minus)
@@ -187,18 +241,74 @@ private[commands] object SkippedCompensation {
         val untouched  = routed.join(hashes, Seq(hash), "left_anti").drop(hash)
         FloatingPointBits.exceptAll(candidates, minus).unionByName(untouched)
       }
-    kept.unionByName(side(signed, 1, columns))
+    }
+    kept.unionByName(plus)
   }
 
-  /** The plus and minus rows of `generation`. */
+  /** The plus and minus rows of `generations`, summed. */
   def sides(
       spark: SparkSession,
-      generation: Generation,
+      generations: Seq[Generation],
       columns: Seq[String],
-      view: String = ""
+      view: String
   ): (DataFrame, DataFrame) = {
-    val signed = read(spark, generation, view)
-    side(signed, 1, columns) -> side(signed, -1, columns)
+    val signed            = generations.map(read(spark, _, view))
+    def summed(sign: Int) = signed.map(side(_, sign, columns)).reduce(_.unionByName(_))
+    summed(1) -> summed(-1)
+  }
+
+  /** Whether every generation of `layers` is still the table OpenIVM wrote. */
+  def readable(spark: SparkSession, layers: Layers, view: String): Boolean =
+    layers.generations.forall(g => Try(read(spark, g, view)).isSuccess)
+
+  /** Refuses, typed, unless every generation of `layers` is still the table OpenIVM wrote: from their Delta logs, without
+    * reading their rows.
+    */
+  def verify(spark: SparkSession, layers: Layers, view: String): Unit =
+    layers.generations.foreach(read(spark, _, view))
+
+  /** Whether `kept` admits no row of `generation`, so no evaluation its floor allows can select one. */
+  def passed(spark: SparkSession, generation: Generation, kept: DataFrame => DataFrame, view: String): Boolean =
+    kept(read(spark, generation, view)).limit(1).count() == 0L
+
+  /** `generations`, which hold no minus row, merged until at most `limit` remain: each time the adjacent two with the
+    * fewest rows, the newer two on a tie. A row is so rewritten about log2(rows / limit) times, and an older generation
+    * stays whole until the window passes it. A merge keeps only the rows `kept` admits; the generations in `fresh`,
+    * written by this refresh and named by no cut, go as soon as a merge replaces them.
+    */
+  def capped(
+      spark: SparkSession,
+      location: String,
+      generations: Vector[Generation],
+      limit: Int,
+      columns: Seq[String],
+      kept: DataFrame => DataFrame,
+      seed: String,
+      fresh: Set[String],
+      view: String
+  ): Vector[Generation] = {
+    require(generations.size <= 1 || generations.forall(_.minus.contains(0L)), "Only plus rows merge without netting")
+    var current = generations
+    var written = fresh
+    while (current.size > math.max(1, limit)) {
+      val at   = (0 until current.size - 1).maxBy(i => (-(current(i).rows + current(i + 1).rows), i))
+      val pair = current.slice(at, at + 2)
+      val id =
+        UUID.nameUUIDFromBytes(s"$seed\nmerged\n${pair.map(_.key).mkString("+")}".getBytes(StandardCharsets.UTF_8))
+      val rows   = pair.map(g => kept(side(read(spark, g, view), 1, columns))).reduce(_.unionByName(_))
+      val merged = writeNonEmpty(spark, location, id, rows.withColumn(Sign, lit(1)))
+      pair.filter(g => written.contains(g.path)).foreach(discard(spark, _))
+      written ++= merged.map(_.path)
+      current = current.take(at) ++ merged.toVector ++ current.drop(at + 2)
+    }
+    current
+  }
+
+  /** Removes `generation`, which no cut names. */
+  def discard(spark: SparkSession, generation: Generation): Unit = {
+    val path = new Path(generation.path)
+    path.getFileSystem(spark.sessionState.newHadoopConf()).delete(path, true)
+    DeltaLog.invalidateCache(spark, path)
   }
 
   /** `plus` less `minus`, as signed rows: rows on both sides cancel. */
@@ -232,7 +342,13 @@ private[commands] object SkippedCompensation {
     val snapshot = DeltaLog.forTable(spark, path).update()
     require(snapshot.version == 0L, s"Skipped-change compensation at $path has more than one version")
     val written = Generation(path.toString, snapshot.metadata.id, 0L, Some(snapshot.sizeInBytes))
-    written.copy(rows = read(spark, written).count())
+    // One pass over the sign column of this generation alone counts both of its sides.
+    val stored = read(spark, written)
+    if (!stored.columns.contains(Sign)) written.copy(rows = stored.count())
+    else {
+      val signs = stored.groupBy(col(Sign)).count().collect().map(r => r.getInt(0) -> r.getLong(1)).toMap
+      written.copy(rows = signs.values.sum, minus = Some(signs.getOrElse(-1, 0L)))
+    }
   }
 
   /** [[write]], keeping no table for `rows` that are empty. */
@@ -240,9 +356,7 @@ private[commands] object SkippedCompensation {
     val written = write(spark, location, id, rows)
     if (written.rows > 0L) Some(written)
     else {
-      val path = new Path(written.path)
-      path.getFileSystem(spark.sessionState.newHadoopConf()).delete(path, true)
-      DeltaLog.invalidateCache(spark, path)
+      discard(spark, written)
       None
     }
   }
