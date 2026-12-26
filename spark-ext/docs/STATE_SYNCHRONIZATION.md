@@ -38,10 +38,15 @@ DROP with the same warehouse and checkpoint archive. OpenIVM reconciles
 already removed children only when their archived generations match the
 restored edges. Asynchronous backups can still lag committed streaming batches.
 
-Packing samples full 64 KiB blocks as it reads them. When a sample saves less
-than 2%, the writer uses level-zero DEFLATE for that block. This keeps ZIP CRC
-and SHA256 verification intact without a second read. Archives can be slightly
-larger, so captures near the size limit retain default compression throughout.
+Packing stores RocksDB table and blob files (`.sst`, `.blob`) with level-zero
+DEFLATE: RocksDB has already compressed their blocks, and compressing them
+again costs far more time than uploading the few bytes it saves. For other
+files, packing samples full 64 KiB blocks as it reads them. When a sample saves
+less than 2%, the writer uses level-zero DEFLATE for that block. Every entry
+remains a DEFLATE entry, so earlier readers
+restore these archives unchanged. This keeps ZIP CRC and SHA256 verification
+intact without a second read. Archives can be slightly larger, so captures near
+the size limit retain default compression throughout.
 Packing feeds zlib through direct buffers, so it never pins a Java array in a
 JNI critical region, during which every garbage collection would have to wait.
 

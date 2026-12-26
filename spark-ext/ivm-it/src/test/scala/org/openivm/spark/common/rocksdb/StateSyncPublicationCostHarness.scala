@@ -153,9 +153,11 @@ class StateSyncPublicationCostHarness extends IvmParitySpecBase("ss-cost") with 
   private val depth                                     = env("SSCOST_DEPTH", "4").toInt
   private val width                                     = env("SSCOST_WIDTH", "3").toInt
   private val noOps                                     = env("SSCOST_NOOP_CYCLES", "3").toInt
-  private val tag                                       = UUID.randomUUID().toString.take(8)
-  private val state                                     = new File(s"target/ss-cost-state-$tag").getAbsoluteFile
-  private val remote                                    = new File(s"target/ss-cost-remote-$tag").getAbsoluteFile
+  // Random decimal digits: RocksDB's block compression finds no repeats in them, but DEFLATE still shrinks them.
+  private val textBallast = env("SSCOST_BALLAST_TEXT", "0") == "1"
+  private val tag         = UUID.randomUUID().toString.take(8)
+  private val state       = new File(s"target/ss-cost-state-$tag").getAbsoluteFile
+  private val remote      = new File(s"target/ss-cost-remote-$tag").getAbsoluteFile
 
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.StateSyncUriKey                 -> s"sscost:${remote.getPath}",
@@ -222,7 +224,8 @@ class StateSyncPublicationCostHarness extends IvmParitySpecBase("ss-cost") with 
       db.withBatch { batch =>
         (0 until 64).foreach { i =>
           val value = new Array[Byte](256 * 1024)
-          random.nextBytes(value)
+          if (textBallast) value.indices.foreach(index => value(index) = ('0' + random.nextInt(10)).toByte)
+          else random.nextBytes(value)
           OpenIvmRocksDBBatchOps.put(db, batch, "b", s"b-$batchIndex-$i".getBytes(StandardCharsets.UTF_8), value)
         }
       }
@@ -289,7 +292,7 @@ class StateSyncPublicationCostHarness extends IvmParitySpecBase("ss-cost") with 
       s"""{"label":"$label","kind":"restore","wall_ms":${(System.nanoTime() - started) / 1000000L},""" +
         s""""read_bytes":${PublicationCostFileSystem.read.get() - read0}}"""
     val summary =
-      s"""{"label":"$label","ballast_mb":$ballastMb,"depth":$depth,"width":$width,""" +
+      s"""{"label":"$label","ballast_mb":$ballastMb,"text_ballast":$textBallast,"depth":$depth,"width":$width,""" +
         s""""state_root_bytes":${size(new File(state, "_openivm"))},"remote_bytes":${size(remote)},""" +
         s""""op_ms":${PublicationCostFileSystem.opMs},"mbps":${PublicationCostFileSystem.bytesPerSecond / 1000000d}}"""
     Files.write(
