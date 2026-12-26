@@ -303,6 +303,20 @@ object LhProdStreamProbe {
   private def pairs(spec: Option[String]): Map[String, String] =
     spec.toSeq.flatMap(_.split('+')).filter(_.contains('@')).map(s => s.substring(s.indexOf('@') + 1) -> s.take(s.indexOf('@'))).toMap
 
+  /** The stream's live manifest: whether it records a read signature (JAR-29 adds one on its first start), and the
+    * definition fingerprint, which an upgrade must keep.
+    */
+  private def manifest(spark: SparkSession, table: String): String =
+    try {
+      val file = new java.io.File(location(spark, table), "_openivm-checkpoint/_openivm/definition-v1.json")
+      if (!file.exists()) "manifest=none"
+      else {
+        val node      = new com.fasterxml.jackson.databind.ObjectMapper().readTree(file)
+        val signature = !node.path("readSignature").isMissingNode || !node.path("definition").path("readSignature").isMissingNode
+        s"manifest=readSignature:$signature fp=${node.path("definition").path("fingerprint").asText("?").take(12)}"
+      }
+    } catch { case NonFatal(error) => s"manifest=error:${error.getClass.getSimpleName}" }
+
   private def location(spark: SparkSession, table: String): java.io.File = {
     val parts = table.split('.')
     val meta  = spark.sessionState.catalog.getTableMetadata(TableIdentifier(parts(1), Some(parts(0))))
@@ -394,7 +408,10 @@ object LhProdStreamProbe {
           exit = 1
       } finally fault.foreach { case (_, dir) => dir.setWritable(true, false) }
       if (fault.isEmpty) exit = math.max(exit, stream.check(spark, cycle))
-      println(s"LH_STREAM ${stream.name} cycle=$cycle seconds=${(System.nanoTime() - started) / 1000000000L}")
+      println(
+        s"LH_STREAM ${stream.name} cycle=$cycle seconds=${(System.nanoTime() - started) / 1000000000L} " +
+          manifest(spark, stream.name)
+      )
     } finally spark.streams.removeListener(listener)
     views.foreach { view =>
       try {
