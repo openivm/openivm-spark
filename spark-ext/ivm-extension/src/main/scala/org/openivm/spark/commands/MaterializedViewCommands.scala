@@ -13211,6 +13211,26 @@ case class RefreshMaterializedViewCommand(
             inputCut.get(source)
           )
         )
+      // An update of only columns the view and its initial load do not read leaves images that cancel, yet each would
+      // name a key to repair (#544). Only a range that can take a row out holds such images.
+      lazy val imageColumns: Map[String, Seq[String]] =
+        Try(
+          CdfNetChangeGrouping.imageColumns(
+            spark,
+            (meta.querySql +: meta.properties.get(SparkExpressionPrepass.RestoredInitialLoadProperty).toSeq)
+              .map(sql => StatementSnapshots.frame(spark, sql).queryExecution.analyzed),
+            meta.sourceTables
+          )
+        ).getOrElse(Map.empty)
+      val nettedImages = scala.collection.mutable.Set.empty[String]
+      def netImages(source: String)(rows: DataFrame): DataFrame =
+        if (!cdfBatchVerdicts.get(source).exists(v => v == BatchVerdict.InsertOnly || v == BatchVerdict.Noop))
+          imageColumns.get(source).fold(rows) { columns =>
+            if (nettedImages.add(source)) profile.appendStep("change_images_netted", s"source=$source", 0L)
+            NetProjection.withoutCancelledImages(rows, columns)
+          }
+        else rows
+      def keyRows(source: String): DataFrame = netImages(source)(changedRows(source))
 
       val unionCdfAppend =
         if (spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.CdfUnionEnabledKey, true)) {
@@ -13361,7 +13381,8 @@ case class RefreshMaterializedViewCommand(
           cdfBatchVerdicts.get(source),
           bindSnapshotFiles,
           projectionInputs.get(source),
-          changedInputs.get(source).flatMap(preparedChanges)
+          changedInputs.get(source).flatMap(preparedChanges),
+          netImages(source)
         )
         if (fact.filesBound) profile.appendStep("pinned_snapshot_files", "", 0L)
         fact
@@ -13524,7 +13545,7 @@ case class RefreshMaterializedViewCommand(
 
       // A layout boundary needs the registered public snapshot diff, not the physical CDF.
       if (layoutBatches.isEmpty && (strictDistinctUnion || compositeLookup)) {
-        val feeds = changedInputs.keysIterator.map(s => s -> changedRows(s)).toMap
+        val feeds = changedInputs.keysIterator.map(s => s -> keyRows(s)).toMap
         return try applyScopedKeys(sqlIdent(if (meta.usesBackingDataTable) dataTableId(name) else name), feeds)
         catch { case instead: RecomputeInstead => executeFull(instead.reason) }
       }
@@ -13629,7 +13650,7 @@ case class RefreshMaterializedViewCommand(
                 if (keyedFeed && collectJoin) lockedInputs
                 else if (keyedFeed || dateUnion) resolvedCdf.map { case (s, r) => s -> r.rows }
                 else Map.empty,
-                changedRows,
+                keyRows,
                 grid = grid.isDefined
               )
             else
@@ -13639,7 +13660,7 @@ case class RefreshMaterializedViewCommand(
                 meta.sourceTables,
                 changedInputs.keySet,
                 direct(),
-                changedRows,
+                keyRows,
                 () => profile.appendStep("group_projection_lookup_union", "", 0L),
                 joinedCut.bind
               )
@@ -13652,7 +13673,7 @@ case class RefreshMaterializedViewCommand(
           case Left(reason) => profile.appendStep(strategy + "_rejected", reason, 0L)
           // A filter on the result need not constrain the input to a window or aggregate.
           case Right((keys, _)) if (strictWindow && grid.isEmpty) || (groupedLookup && strictGroup) =>
-            val feeds = changedInputs.keysIterator.map(s => s -> changedRows(s)).toMap
+            val feeds = changedInputs.keysIterator.map(s => s -> keyRows(s)).toMap
             val owner = if (strategy == "joined_window_keys") keys.columns.toSet else Set.empty[String]
             return applyScopedKeys(groupTarget, feeds, Some(strategy), owner)
           case Right((keys, candidate)) =>
@@ -13874,7 +13895,8 @@ case class RefreshMaterializedViewCommand(
                               Seq(batch),
                               feedInput(source),
                               joinedCut.snapshots.get(source),
-                              preparedChanges(batch)
+                              preparedChanges(batch),
+                              netImages(source)
                             )
                           case _ =>
                             propagation.registerSourceDeltaView(
@@ -14326,7 +14348,8 @@ case class RefreshMaterializedViewCommand(
                             tableBatches,
                             feedInput(qualTable),
                             inputCut.get(qualTable),
-                            tableBatches.collectFirst { case b: CdfChangeBatch => b }.flatMap(preparedChanges)
+                            tableBatches.collectFirst { case b: CdfChangeBatch => b }.flatMap(preparedChanges),
+                            netImages(qualTable)
                           )
                           if (partitionedWindow || strictGroup || projectedLayoutAllowed)
                             coverage.foreach(view => registeredCdfDeltaViews(view.batch) = view)
@@ -17016,7 +17039,7 @@ case class RefreshMaterializedViewCommand(
                     changedInputs.keySet,
                     unlockedInputs.map { case (s, id) => bindInput(s, id) },
                     lockedInputs,
-                    changedRows
+                    keyRows
                   )
                 }
                 repair match {

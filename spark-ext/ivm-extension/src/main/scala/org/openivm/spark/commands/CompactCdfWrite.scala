@@ -138,8 +138,9 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
           j.expressions.exists(e => !e.deterministic || SubqueryExpression.hasSubquery(e))
         // CDCReader unions an empty schema anchor with its file scans.
         case r: LogicalRDD => r.isStreaming || r.rdd.getNumPartitions != 0
-        case n @ (_: Project | _: Filter | _: SubqueryAlias | _: Union | _: LogicalRelation) => !bounded(n)
-        case _                                                                               => true
+        // A window keeps its input's rows, as the netting of change images does (#544).
+        case n @ (_: Project | _: Filter | _: Window | _: SubqueryAlias | _: Union | _: LogicalRelation) => !bounded(n)
+        case _                                                                                           => true
       }
     ) return None
     def measuredFeed(leaf: LogicalPlan): Option[Long] =
