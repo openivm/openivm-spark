@@ -37,7 +37,8 @@ import org.openivm.spark.common.{
   RefreshPolicy,
   RefreshTypeCode,
   SessionCatalogLookup,
-  SourceColumnIdentity
+  SourceColumnIdentity,
+  StatementSnapshots
 }
 import org.openivm.spark.common.rocksdb.OpenIvmStateBarrier
 import org.openivm.spark.compiler.SparkTimeTravelSql
@@ -958,7 +959,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
     cmd.provider.forall(_.equalsIgnoreCase("delta")) &&
     cmd.clusterColumns.map(names.physical) == meta.clusterColumns &&
     cmd.partitionColumns.map(names.physical) ==
-      DeltaLog.forTable(spark, new Path(meta.location)).update().metadata.partitionColumns &&
+      StatementSnapshots.latest(DeltaLog.forTable(spark, new Path(meta.location))).metadata.partitionColumns &&
       userProps == storedUserProps
   }
 
@@ -1052,8 +1053,9 @@ private[spark] object MaterializedViewReplacement extends Logging {
           ).toOption.flatten
         // A view that reads another view reads the Delta table that view maintains.
         val tables = meta.sourceTables.map(source => source -> upstream(source).fold(source)(_.location)).toMap
+        // Each source as this statement already read it, as the restatement's other checks read it.
         val logs = tables.flatMap { case (source, table) =>
-          Try(DeltaTableVersion.requireSnapshot(spark, table)).toOption.map(source -> _)
+          Try(DeltaTableVersion.requireSnapshot(spark, table, statement = true)).toOption.map(source -> _)
         }
         val pending = meta.sourceTables.flatMap { source =>
           val saved = meta.changeWatermarks.get(source).collect { case ChangeWatermark.DeltaVersion(v) => v }
