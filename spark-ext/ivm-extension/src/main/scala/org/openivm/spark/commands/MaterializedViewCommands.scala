@@ -9398,15 +9398,45 @@ case class RefreshMaterializedViewCommand(
         Seq.empty
       }
 
+      // The locked upstream view a source reads. A managed lakehouse records the source under the internal database
+      // it reports, while the dependency keeps the name the view was published under (see MvCatalog.catalogEntry).
+      // CREATE recorded the dependency by the physical identity of the table the source reads, which pairs a source
+      // of the same table name.
+      val lockedBySource = scala.collection.mutable.Map.empty[String, Option[DirectMvDependency]]
+      def lockedUpstreamOf(source: String): Option[DirectMvDependency] =
+        lockedBySource.getOrElseUpdate(
+          source, {
+            def table(name: String) = Try(spark.sessionState.sqlParser.parseMultipartIdentifier(name).last).toOption
+            val key                 = qualifiedSourceKey(spark, source)
+            val leaf                = table(source)
+            val resolver            = spark.sessionState.conf.resolver
+            lockedUpstreams.find(dep => qualifiedSourceKey(spark, dep.key) == key).orElse {
+              val named = lockedUpstreams.filter(dep => table(dep.key).exists(t => leaf.exists(resolver(t, _))))
+              if (named.isEmpty) None
+              else
+                Try(deltaPhysicalIdentity(spark, source)).toOption.flatten.flatMap { identity =>
+                  named.filter(dep => (dep.deltaLogDataPath, dep.deltaTableMetadataId) == identity) match {
+                    case Seq(dep) => Some(dep)
+                    case _        => None
+                  }
+                }
+            }
+          }
+        )
+      // The catalog row of the locked upstream view `source` reads, by the name its dependency keeps.
+      def lockedUpstreamView(source: String, read: TableIdentifier => Option[MvMetadata]): Option[MvMetadata] =
+        lockedUpstreamOf(source).flatMap(dep => read(spark.sessionState.sqlParser.parseTableIdentifier(dep.key)))
+      // The catalog row of the upstream view `source` reads, by that name or by the one its dependency keeps.
+      def upstreamView(source: String, read: TableIdentifier => Option[MvMetadata]): Option[MvMetadata] =
+        read(spark.sessionState.sqlParser.parseTableIdentifier(source)).orElse(lockedUpstreamView(source, read))
+
       // A strategy that recomputes the rows of affected keys reads its inputs again after collection. It reads them
       // where the changes it applies end, as a join does, so a commit made after collection stays pending. An upstream
       // view read under its lock keeps its version until the refresh ends, so a view that reads only such inputs is
       // left as it is. Each snapshot is read through a temporary view named after its input, so the input names must
       // differ.
-      val lockedKeys = lockedUpstreams.map(dep => qualifiedSourceKey(spark, dep.key)).toSet
       val recomputesKeys = preparedSourceAdvance.isEmpty && !forcedFull && !initializingPolicy && !clocked &&
-        lagBeforeCollection.isEmpty &&
-        !changeFeedSources.forall(source => lockedKeys.contains(qualifiedSourceKey(spark, source))) &&
+        lagBeforeCollection.isEmpty && !changeFeedSources.forall(lockedUpstreamOf(_).nonEmpty) &&
         meta.sourceTables.map(_.split("\\.").last.toLowerCase(java.util.Locale.ROOT)).distinct.size ==
         meta.sourceTables.distinct.size &&
         JoinedCdfCut.rereadsInputs(
@@ -9435,9 +9465,8 @@ case class RefreshMaterializedViewCommand(
       val collectClocked = canBindCdf && !forcedFull && clocked
       val collectCut     = collectInputs || collectClocked
       lazy val resolvedCdf = if (canBindCdf && lockedUpstreams.nonEmpty && (!forcedFull || plainFull)) {
-        val locked = lockedUpstreams.map(dep => qualifiedSourceKey(spark, dep.key) -> dep).toMap
         changeFeedSources.distinct.flatMap { source =>
-          locked.get(qualifiedSourceKey(spark, source)).flatMap { dep =>
+          lockedUpstreamOf(source).flatMap { dep =>
             Try {
               val rows = StatementSnapshots.table(spark, source)
               val plan = rows.queryExecution.analyzed
@@ -12991,11 +13020,7 @@ case class RefreshMaterializedViewCommand(
               val lookups = meta.sourceTables.filterNot(_ == batch.baseTable)
               for {
                 log <- DeltaTableVersion.deltaLogOption(spark, batch.baseTable)
-                if lookups.forall(source =>
-                  MvCatalog
-                    .lookupForRelation(spark, spark.sessionState.sqlParser.parseTableIdentifier(source))
-                    .isDefined
-                )
+                if lookups.forall(upstreamView(_, MvCatalog.lookupForRelation(spark, _)).isDefined)
                 if MvDeterminism.varyingExpressions(query).isEmpty &&
                   !query.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
                 inserts <- projectionAppends(batch)(readCdfAppends(batch, log, log.update().metadata.id))
@@ -13105,11 +13130,7 @@ case class RefreshMaterializedViewCommand(
               val changed = cdfChangeBatches.map(_.baseTable).toSet
               val lookups = meta.sourceTables
                 .filterNot(changed)
-                .filter(source =>
-                  MvCatalog
-                    .lookupForRelation(spark, spark.sessionState.sqlParser.parseTableIdentifier(source))
-                    .isDefined
-                )
+                .filter(upstreamView(_, MvCatalog.lookupForRelation(spark, _)).isDefined)
               if (
                 MvDeterminism.varyingExpressions(query).nonEmpty ||
                 query.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
@@ -13714,6 +13735,7 @@ case class RefreshMaterializedViewCommand(
                   lookupRetractions = sourceDeltaShape.collect { case (s, DeltaShape.General) => s }.toSet,
                   typedReplacement = true,
                   directFact = fact,
+                  lockedView = input => lockedUpstreamView(input, MvCatalog.lookup(spark, _)),
                   prepareChangeViews = () =>
                     profile.timeStep("left_join_typed_register_changes") {
                       for ((source, batch) <- changed if !fact.exists(_.name == source)) {
@@ -15457,7 +15479,8 @@ case class RefreshMaterializedViewCommand(
                             isCdf,
                             retractions,
                             physicalProjection,
-                            lookupCut = lookupCut
+                            lookupCut = lookupCut,
+                            lockedView = input => lockedUpstreamView(input, MvCatalog.lookup(spark, _))
                           )
                           .flatMap(r => source.scopedBy(quoteCol(r.baseKey), quoteCol(r.targetKey)).map(r -> _))
                       repair(publicRepair, physicalProjection = false).orElse {
@@ -16671,11 +16694,10 @@ case class RefreshMaterializedViewCommand(
                           stripSqlIdent(shape.affectedCol),
                           if (propagation.requiresDmlInterception || meta.sourceTables.size != 1) None
                           else
-                            meta.sourceTables.headOption.filter { source =>
-                              MvCatalog
-                                .lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(source))
+                            meta.sourceTables.headOption.filter(
+                              upstreamView(_, MvCatalog.lookup(spark, _))
                                 .exists(_.refreshType == RefreshTypeCode.FullRefresh)
-                            },
+                            ),
                           joinedCut.bind
                         )
                       }
@@ -16703,11 +16725,7 @@ case class RefreshMaterializedViewCommand(
                       val lockedLookups =
                         if (changed.size <= 1) Set.empty[String]
                         else
-                          changed.filter { source =>
-                            MvCatalog
-                              .lookupForRelation(spark, spark.sessionState.sqlParser.parseTableIdentifier(source))
-                              .isDefined
-                          }
+                          changed.filter(upstreamView(_, MvCatalog.lookupForRelation(spark, _)).isDefined)
                       WindowActiveKeys
                         .keysFromChangedWindowInput(
                           spark,

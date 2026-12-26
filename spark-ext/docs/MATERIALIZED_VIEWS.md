@@ -3070,6 +3070,9 @@ reports: it gets the other view's unique keys, derived or declared, and a same-S
 CREATE OR REPLACE rebuilds it when its refresh can't read the other view's history. A
 clock-window view reads a view its own window bounds as a windowed view, not as a
 lookup its lookup limit refuses (#534).
+A refresh pairs each view it reads with the lock it holds on that view by the table the
+view keeps its rows in, so the view takes the same incremental paths as in any other
+database.
 
 ## Native namespace session isolation
 

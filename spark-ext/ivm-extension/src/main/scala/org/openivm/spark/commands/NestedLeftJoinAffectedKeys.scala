@@ -14,6 +14,7 @@ import org.apache.spark.sql.types.{BinaryType, BooleanType, DateType, StringType
 import org.openivm.spark.common.{
   CdfChangePropagation,
   MvCatalog,
+  MvMetadata,
   MvProjectionSource,
   RefreshTypeCode,
   SparkRefreshRewriter,
@@ -263,7 +264,8 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       appendOnlySources: Set[String] = Set.empty,
       directFact: Option[BoundedLeftJoinFact] = None,
       lookupCut: Option[CdfCreateSnapshots.Captured] = None,
-      traceOnly: Boolean = false
+      traceOnly: Boolean = false,
+      lockedView: String => Option[MvMetadata] = _ => None
   ): Option[Repair] = try {
     val parser   = spark.sessionState.sqlParser
     val resolver = spark.sessionState.conf.resolver
@@ -482,6 +484,7 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
                 if active(source) && lookupRetractions(source) &&
                   (uses.size > 1 || MvCatalog
                     .lookup(spark, parser.parseTableIdentifier(source))
+                    .orElse(lockedView(source))
                     .exists(_.refreshType == RefreshTypeCode.FullRefresh)) =>
               source
           }
