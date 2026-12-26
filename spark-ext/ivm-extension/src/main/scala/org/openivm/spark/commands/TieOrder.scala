@@ -2,6 +2,7 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.analysis.{CTESubstitution, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
   And,
@@ -1122,17 +1123,35 @@ private[commands] final class UniqueKeys(
       .distinct
 
   // A view's definition, analyzed in this session. A bare name in it resolves in this session's current database, which
-  // needn't be the one the view was created in, so a definition that reads a relation the view didn't record proves
-  // nothing about the view.
+  // needn't be the one the view was created in. So a definition proves nothing about the view when it reads a relation
+  // the view didn't record, or when a bare name in it is the name of two relations the view recorded, which this
+  // session can resolve to either.
   private def definition(meta: MvMetadata): Option[LogicalPlan] =
     memo.analyzed
       .getOrElseUpdate(meta.querySql, Try(spark.sql(meta.querySql).queryExecution.analyzed).toOption)
       .filter { plan =>
         val recorded = meta.sourceTables.map(_.toLowerCase(java.util.Locale.ROOT)).toSet
-        recorded.isEmpty || Try(MvCommandHelper.collectSourceSchemas(plan)._1).toOption.exists(
+        recorded.isEmpty || !sharedBareName(meta) && Try(MvCommandHelper.collectSourceSchemas(plan)._1).toOption.exists(
           _.forall(source => recorded(source.toLowerCase(java.util.Locale.ROOT)))
         )
       }
+
+  private def sharedBareName(meta: MvMetadata): Boolean = {
+    val parser              = spark.sessionState.sqlParser
+    def lower(name: String) = name.toLowerCase(java.util.Locale.ROOT)
+    val shared = meta.sourceTables
+      .flatMap(source => Try(parser.parseMultipartIdentifier(source).takeRight(2).map(lower)).toOption)
+      .distinct
+      .groupBy(_.last)
+      .collect { case (name, relations) if relations.size > 1 => name }
+      .toSet
+    shared.nonEmpty && Try(CTESubstitution(parser.parsePlan(meta.querySql))).toOption.forall(
+      _.collectWithSubqueries {
+        case relation: UnresolvedRelation if relation.multipartIdentifier.size == 1 =>
+          lower(relation.multipartIdentifier.head)
+      }.exists(shared)
+    )
+  }
 
   private def stub(properties: Map[String, String], output: Seq[Attribute]): Option[Seq[Seq[Attribute]]] =
     DryRunMvRegistry.keys(properties).map(resolve(_, output)).filter(_.nonEmpty)

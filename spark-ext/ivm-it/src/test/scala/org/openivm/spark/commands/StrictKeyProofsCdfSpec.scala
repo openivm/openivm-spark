@@ -299,4 +299,41 @@ class StrictKeyProofsCdfSpec extends IvmParitySpecBase("strict-key-proofs") with
       }
     } finally sql("USE default")
   }
+
+  it("proves no key through a bare name that shares its name with another relation the view reads") {
+    sql("CREATE DATABASE skp_ja")
+    sql("CREATE DATABASE skp_jb")
+    try {
+      sql("USE skp_ja")
+      sql("CREATE TABLE skp_ja.facts (kind INT, n INT, v INT) USING DELTA")
+      sql("INSERT INTO skp_ja.facts VALUES (1, 1, 10), (1, 2, 20), (2, 1, 5)")
+      sql("CREATE TABLE skp_jb.seed (kind INT, n INT, v INT) USING DELTA")
+      sql("INSERT INTO skp_jb.seed VALUES (1, 1, 1), (1, 2, 2), (2, 2, 2)")
+      create("skp_jb.facts", "SELECT kind, MAX(n) AS n, SUM(v) AS v FROM skp_jb.seed GROUP BY kind", policy = "FULL")
+      // Each definition reads `skp_jb.facts` by name, so under `USE skp_jb` its bare `facts` resolves to a recorded view.
+      Seq(
+        "joined" -> "SELECT x.kind, x.n, x.v FROM facts x LEFT JOIN skp_jb.facts y ON x.kind = y.kind",
+        "anchored" -> ("SELECT x.kind, x.n, x.v FROM facts x LEFT JOIN skp_jb.facts y ON x.kind = y.kind " +
+          "JOIN (SELECT DISTINCT kind FROM skp_ja.facts) z ON x.kind = z.kind")
+      ).foreach { case (label, definition) =>
+        sql("USE skp_ja")
+        create(s"skp_ja.${label}_m0", definition, policy = "FULL")
+        val top = (1 to 5).foldLeft(s"skp_ja.${label}_m0") { (source, level) =>
+          create(s"skp_ja.${label}_m$level", s"SELECT kind, n, v FROM $source", policy = "FULL")
+          s"skp_ja.${label}_m$level"
+        }
+        val query =
+          s"SELECT kind, n, v, ROW_NUMBER() OVER (ORDER BY kind) AS rk, SUM(v) OVER (PARTITION BY n) AS by_n FROM $top"
+        Seq("skp_ja", "skp_jb").foreach { db =>
+          withClue(s"$label under USE $db: ") {
+            sql(s"USE $db")
+            numberedWithin(s"skp_ja.${label}_tied_$db", top) shouldBe false
+            intercept[AnalysisException](create(s"skp_ja.${label}_tied_$db", query)).getMessage should include(
+              "NONDETERMINISTIC_WINDOW_ORDER"
+            )
+          }
+        }
+      }
+    } finally sql("USE default")
+  }
 }
