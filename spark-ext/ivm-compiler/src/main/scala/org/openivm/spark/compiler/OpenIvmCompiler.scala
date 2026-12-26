@@ -263,7 +263,8 @@ class OpenIvmCompiler private (
         stripDbQualifiers(
           stripSparkBacktickIdentifiers(depinnedViewSql),
           req.sourceQualifiedNames,
-          req.sources.keySet
+          req.sources.keySet,
+          req.sources.map { case (name, schema) => name -> schema.fieldNames.toSeq }
         )
       )
 
@@ -469,12 +470,14 @@ class OpenIvmCompiler private (
     *
     * Match complete, case-insensitive identifier chains in relation positions,
     * preferring the exact qualified name over a registered short-name match.
-    * A column whose leading parts qualify it with an input, as `d.facts.sid` or
-    * `spark_catalog.d.facts.sid`, keeps only the input's registered name,
-    * `facts.sid`, when those parts name exactly one input, which FROM spells
-    * without an alias somewhere. A qualifier two inputs sharing a table name
-    * could claim stays as written, so the compile fails rather than bind it to
-    * the wrong input.
+    * A column whose leading parts qualify it with an input of its own query
+    * block, as `d.facts.sid` or `spark_catalog.d.facts.sid`, keeps only the
+    * input's registered name, `facts.sid`, when FROM spells that input without
+    * an alias and the source has the column. Any other qualifier stays as
+    * written, for the native compiler to bind as Spark does or to fail on: an
+    * input of another set-operation arm, a subquery or a CTE body never binds
+    * it, a struct column of that name may, and one that two inputs sharing a
+    * table name could claim fails the compile rather than bind the wrong input.
     * The `memory.main.<short>` references that openivm emits in the compiled
     * output are unaffected — they go through the inverse rewrite in
     * `parseInitialLoadSql` and `SparkRefreshRewriter`.
@@ -483,13 +486,16 @@ class OpenIvmCompiler private (
     *
     * @param sql              caller-supplied view SELECT body
     * @param shortToQualified `req.sourceQualifiedNames` (short → qualified)
+    * @param registeredColumns each registered source's columns; without them
+    *                         no column qualifier is reduced
     * @return                 SQL with tracked qualified relations replaced by
     *                         their registered short names.
     */
   private[compiler] def stripDbQualifiers(
       sql: String,
       shortToQualified: Map[String, String],
-      registeredShortNames: Set[String] = Set.empty
+      registeredShortNames: Set[String] = Set.empty,
+      registeredColumns: Map[String, Seq[String]] = Map.empty
   ): String = {
     val exact = shortToQualified.iterator
       .map { case (short, qualified) => SparkTimeTravelSql.identifierSegments(qualified) -> short }
@@ -555,10 +561,16 @@ class OpenIvmCompiler private (
       "VERSION",
       "TIMESTAMP"
     )
+    val setOperations = Set("UNION", "INTERSECT", "EXCEPT", "MINUS")
+    // A parenthesis opens a scope. One whose own SELECT or FROM starts a query is a query block, and each set operation
+    // in it starts the next block. Any other parenthesis, as a call's, belongs to the block around it.
     final class Scope(var expectRelation: Boolean) {
       var inFrom: Boolean = expectRelation
       var seenSelect      = false
       var previous        = ""
+      var query           = false
+      var arm             = 0
+      var inWith          = false
     }
     def isComment(text: String): Boolean = text.startsWith("--") || text.startsWith("/*")
     def peek(): String = {
@@ -566,38 +578,54 @@ class OpenIvmCompiler private (
       if (tokens.hasNext) tokens.head.matched else ""
     }
 
-    // Each input as a relation position spells it, with the name the native compiler registers it under and whether an
-    // alias follows it, and each column chain, with whether it qualifies a star.
-    final case class Input(spelling: Seq[String], short: Option[String], aliased: Boolean)
+    // Each input as a relation position spells it, with the name the native compiler registers it under, whether an
+    // alias follows it and the scopes around it, and each column chain, with whether it qualifies a star and the scopes
+    // around it. Each scope comes with its set-operation arm at that point.
+    final case class Input(spelling: Seq[String], short: Option[String], aliased: Boolean, at: List[(Scope, Int)])
     val inputs  = scala.collection.mutable.ArrayBuffer.empty[Input]
-    val columns = scala.collection.mutable.ArrayBuffer.empty[(Int, Int, Boolean)]
+    val columns = scala.collection.mutable.ArrayBuffer.empty[(Int, Int, Boolean, List[(Scope, Int)])]
     val edits   = scala.collection.mutable.ArrayBuffer.empty[(Int, Int, String)]
+    val ctes    = scala.collection.mutable.Set.empty[String]
     var scopes  = List(new Scope(false))
+    def position(): List[(Scope, Int)] = scopes.map(open => open -> open.arm)
     while (tokens.hasNext) {
       val token = tokens.next()
       val text  = token.matched
       val scope = scopes.head
       if (!isComment(text)) {
         val upper = text.toUpperCase(Locale.ROOT)
+        // A CTE's name, which a one-part relation then reads instead of a source of that name.
+        if (
+          scope.inWith && text.matches(segment) && Set("WITH", "RECURSIVE", ",")(scope.previous) &&
+          Set("AS", "(")(peek().toUpperCase(Locale.ROOT))
+        ) ctes += SparkTimeTravelSql.identifierSegments(text).head
         upper match {
           case "(" =>
             scopes = new Scope(scope.expectRelation) :: scopes
             scope.expectRelation = false
           case ")" if scopes.tail.nonEmpty =>
             scopes = scopes.tail
+          case "WITH" if scope.previous.isEmpty =>
+            scope.inWith = true
+            scope.expectRelation = false
           case "SELECT" =>
             scope.seenSelect = true
             scope.inFrom = false
             scope.expectRelation = false
+            scope.query = true
+            scope.inWith = false
           case "FROM"
               if !scope.inFrom && scope.previous != "DISTINCT" && (scope.seenSelect || scope.previous.isEmpty) =>
             scope.inFrom = true
             scope.expectRelation = true
+            scope.query = true
+            scope.inWith = false
           case "JOIN" | "," if scope.inFrom =>
             scope.expectRelation = true
           case keyword if endFrom.contains(keyword) =>
             scope.inFrom = false
             scope.expectRelation = false
+            if (setOperations(keyword)) scope.arm += 1
           case "LATERAL" if scope.expectRelation =>
           case _ if scope.expectRelation =>
             scope.expectRelation = false
@@ -612,7 +640,8 @@ class OpenIvmCompiler private (
               inputs += Input(
                 parts,
                 short,
-                alias.equalsIgnoreCase("AS") || alias.matches(segment) && !followers(alias.toUpperCase(Locale.ROOT))
+                alias.equalsIgnoreCase("AS") || alias.matches(segment) && !followers(alias.toUpperCase(Locale.ROOT)),
+                position()
               )
             }
           case _ if text.matches(chain) && peek() != "(" =>
@@ -621,7 +650,7 @@ class OpenIvmCompiler private (
               val at = sql.indexWhere(!_.isWhitespace, dot + 1)
               at >= 0 && sql.charAt(at) == '*'
             }
-            columns += ((token.start, token.end, star))
+            columns += ((token.start, token.end, star, position()))
           case _ =>
         }
         scope.previous = upper
@@ -629,7 +658,8 @@ class OpenIvmCompiler private (
     }
 
     // Spark binds a column qualifier to an input it spells in FROM, to the last two parts of a three-part spelling,
-    // and, with the session catalog before it, to a two-part one. An input spelled with one part is its tracked name.
+    // and, with the session catalog before it, to a two-part one. An input spelled with one part is its tracked name,
+    // unless it reads a CTE of that name.
     def binds(qualifier: Seq[String], spelling: Seq[String]): Boolean =
       qualifier == spelling || qualifier.size == 2 && spelling.size == 3 && qualifier == spelling.takeRight(2) ||
         qualifier.size == 3 && spelling.size == 2 && qualifier.head == "spark_catalog" && qualifier.tail == spelling
@@ -637,25 +667,41 @@ class OpenIvmCompiler private (
       shortToQualified.collectFirst {
         case (name, full) if name.equalsIgnoreCase(short) => SparkTimeTravelSql.identifierSegments(full)
       }
+    def registration(input: Input): Option[String] =
+      if (input.spelling.size == 1 && ctes(input.spelling.head)) None else input.short
     def nameOf(input: Input): Seq[String] =
-      if (input.spelling.size > 1) input.spelling else input.short.flatMap(tracked).getOrElse(input.spelling)
-    // The longest qualifier that names an input decides, as Spark resolves it. It keeps its text unless every input it
-    // names is registered under one name no other input shares, and FROM spells one of them without an alias.
-    columns.foreach { case (start, end, star) =>
+      if (input.spelling.size > 1) input.spelling else registration(input).flatMap(tracked).getOrElse(input.spelling)
+    // The innermost query block around a position, with its set-operation arm.
+    def block(at: List[(Scope, Int)]): Option[(Scope, Int)] = at.find(_._1.query)
+    val columnsOf = registeredColumns.map { case (short, names) =>
+      short.toLowerCase(Locale.ROOT) -> names.map(_.toLowerCase(Locale.ROOT)).toSet
+    }
+    // Spark resolves a column in its own query block, where a table's column binds before a struct field. Of that
+    // block's inputs, the longest qualifier that names one decides. It keeps its text unless the inputs it names are
+    // registered under one name that every input of that name answers to, FROM spells one of them without an alias,
+    // and the source has the column. An input of another set-operation arm, a subquery or a CTE body never binds it.
+    columns.foreach { case (start, end, star, at) =>
       val parts   = segment.r.findAllMatchIn(sql.substring(start, end)).toVector
       val names   = parts.map(part => SparkTimeTravelSql.identifierSegments(part.matched).head)
       val lengths = if (star) Seq(names.size) else names.size - 1 to 2 by -1
+      val own     = block(at)
+      val visible = inputs.filter(input => own.nonEmpty && block(input.at) == own)
       lengths.iterator
         .filter(_ >= 2)
-        .map(length => length -> inputs.filter(input => binds(names.take(length), nameOf(input))))
+        .map(length => length -> visible.filter(input => binds(names.take(length), nameOf(input))))
         .find(_._2.nonEmpty)
         .foreach { case (length, bound) =>
-          val registered = bound.flatMap(_.short)
-          val lowered    = registered.map(_.toLowerCase(Locale.ROOT)).distinct
-          if (
-            lowered.size == 1 && bound.exists(!_.aliased) &&
-            !inputs.exists(input => input.short.exists(_.equalsIgnoreCase(lowered.head)) && !bound.contains(input))
-          ) edits += ((start, start + parts(length - 1).end, OpenIvmCompiler.duckdbName(registered.head)))
+          val qualifier = names.take(length)
+          bound.map(input => registration(input).map(_.toLowerCase(Locale.ROOT))).distinct.toList match {
+            case List(Some(short))
+                if bound.exists(!_.aliased) && (star || columnsOf.get(short).exists(_.contains(names(length)))) &&
+                  inputs.forall(input =>
+                    !registration(input).exists(_.equalsIgnoreCase(short)) || binds(qualifier, nameOf(input))
+                  ) =>
+              val name = OpenIvmCompiler.duckdbName(bound.flatMap(registration).head)
+              edits += ((start, start + parts(length - 1).end, name))
+            case _ =>
+          }
         }
     }
     val out    = new StringBuilder(sql.length)

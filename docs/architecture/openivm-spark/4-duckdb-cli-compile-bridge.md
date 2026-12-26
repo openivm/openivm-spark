@@ -160,12 +160,16 @@ That map is used in two directions.
 Before compile it strips Spark database qualifiers because the ephemeral DuckDB
 session only registers short table names.
 A column qualified with its input's database, as `d.facts.sid` or
-`spark_catalog.d.facts.sid`, is written `facts.sid` when its qualifier names
-exactly one input (#435). Two inputs that share a table name across databases
-can't be told apart under that name, with or without aliases, so neither is
-registered. The compile then fails: in intercept mode `AUTO` refreshes the view
-in full and `INCREMENTAL STRICT` refuses it with that reason, and CDF mode
-already refuses such sources at CREATE.
+`spark_catalog.d.facts.sid`, is written `facts.sid` when its qualifier names an
+unaliased input of the column's own query block, and that source has the
+column (#435). Any other qualifier keeps its text, for the native compiler to
+bind as Spark does, for example to a struct column, or to fail on. That
+includes a qualifier that only another set-operation arm, subquery or CTE body
+names, and one beside a CTE that has the source's name. Two inputs that share a
+table name across databases can't be told apart under that name, with or
+without aliases, so neither is registered. The compile then fails: in intercept
+mode `AUTO` refreshes the view in full and `INCREMENTAL STRICT` refuses it with
+that reason, and CDF mode already refuses such sources at CREATE.
 After compile it rewrites `memory.main.<short>` references from the OpenIVM
 sidecar initial-load SQL back to the Spark qualified name.
 

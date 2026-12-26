@@ -8,7 +8,9 @@ import scala.util.Try
 /** A column qualified with its database, as `d.facts.sid`, which is how dbt writes `{{ ref('facts') }}.sid`, kept the
   * database in the text the compile bridge hands the native compiler. The native compiler names each input by its table
   * name, so it couldn't bind the column: AUTO fell back to a full refresh and INCREMENTAL STRICT refused the view (#435).
-  * Each view keeps its incremental refresh and returns Spark's rows at CREATE and after every refresh. Two inputs that
+  * Each view keeps its incremental refresh and returns Spark's rows at CREATE and after every refresh. A qualifier that
+  * only another query block's input names, as another arm of a set operation, a subquery or a CTE body, keeps its text,
+  * as Spark binds it within its own block, here to a struct column. Two inputs that
   * share a table name across databases can't be told apart by that name, so such a view still refreshes only in full,
   * which STRICT refuses with its reason.
   */
@@ -102,6 +104,37 @@ abstract class CompileBridgeDatabaseQualifierScenarios(name: String) extends Com
         )
       ),
       rounds
+    )
+  }
+
+  it("keeps a qualifier that only another query block's input names, which Spark binds to a struct column") {
+    sql("CREATE DATABASE IF NOT EXISTS cdq_q")
+    sql("CREATE DATABASE IF NOT EXISTS cdq_s")
+    // `cdq_s` is also a struct column of `cdq_q.src`. Where `cdq_q.src AS facts` is the only input, `cdq_s.facts.v` is
+    // that struct's field, 7, not the alias's own column `v`, 999.
+    sql("CREATE TABLE cdq_q.src (cdq_s STRUCT<facts: STRUCT<v: INT>>, v INT) USING DELTA")
+    sql("CREATE TABLE cdq_s.facts (v INT) USING DELTA")
+    sql("INSERT INTO cdq_q.src VALUES (named_struct('facts', named_struct('v', 7)), 999)")
+    sql("INSERT INTO cdq_s.facts VALUES (23), (999)")
+    val nested = "SELECT cdq_s.facts.v AS wanted FROM cdq_q.src AS facts"
+    check(
+      "cdq_b",
+      Seq(
+        ("v1", s"$nested UNION ALL SELECT v AS wanted FROM cdq_s.facts", "SIMPLE_PROJECTION"),
+        ("v2", s"$nested WHERE facts.v IN (SELECT v FROM cdq_s.facts)", "SIMPLE_PROJECTION"),
+        (
+          "v3",
+          s"WITH f AS (SELECT cdq_s.facts.v FROM cdq_s.facts) $nested UNION ALL SELECT v FROM f",
+          "SIMPLE_PROJECTION"
+        )
+      ),
+      Seq(
+        Seq(
+          "INSERT INTO cdq_q.src VALUES (named_struct('facts', named_struct('v', 8)), 23)",
+          "INSERT INTO cdq_s.facts VALUES (24)"
+        ),
+        Seq("UPDATE cdq_q.src SET v = 24 WHERE v = 999", "DELETE FROM cdq_s.facts WHERE v = 23")
+      )
     )
   }
 

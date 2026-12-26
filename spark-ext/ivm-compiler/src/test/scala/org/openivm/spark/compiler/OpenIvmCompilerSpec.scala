@@ -2133,7 +2133,12 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
     val sql =
       "SELECT d.facts.sid, COUNT(*) AS n, SUM(d.facts.v * 2) AS s, d.facts.m['k'] FROM d.facts JOIN e.dims " +
         "ON d.facts.sid = e.dims.sid WHERE spark_catalog.d.facts.v > 1 GROUP BY d.facts.sid ORDER BY e.dims.label"
-    sharedCompiler.stripDbQualifiers(sql, Map("facts" -> "d.facts", "dims" -> "e.dims"), Set("facts", "dims")) shouldBe
+    sharedCompiler.stripDbQualifiers(
+      sql,
+      Map("facts" -> "d.facts", "dims" -> "e.dims"),
+      Set("facts", "dims"),
+      Map("facts" -> Seq("sid", "v", "m"), "dims" -> Seq("sid", "label"))
+    ) shouldBe
       "SELECT facts.sid, COUNT(*) AS n, SUM(facts.v * 2) AS s, facts.m['k'] FROM facts JOIN dims " +
       "ON facts.sid = dims.sid WHERE facts.v > 1 GROUP BY facts.sid ORDER BY dims.label"
   }
@@ -2142,10 +2147,15 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
     sharedCompiler.stripDbQualifiers(
       "SELECT d.facts.*, \"Lh\".dbo.src.k FROM spark_catalog.d.facts JOIN lh.dbo.src ON d.facts.k = lh.dbo.src.k",
       Map("facts" -> "d.facts", "src" -> "encoded.src"),
-      Set("facts", "src")
+      Set("facts", "src"),
+      Map("facts" -> Seq("k"), "src" -> Seq("k"))
     ) shouldBe "SELECT facts.*, src.k FROM facts JOIN src ON facts.k = src.k"
-    sharedCompiler.stripDbQualifiers("SELECT d.facts.k FROM facts", Map("facts" -> "d.facts"), Set("facts")) shouldBe
-      "SELECT facts.k FROM facts"
+    sharedCompiler.stripDbQualifiers(
+      "SELECT d.facts.k FROM facts",
+      Map("facts" -> "d.facts"),
+      Set("facts"),
+      Map("facts" -> Seq("k"))
+    ) shouldBe "SELECT facts.k FROM facts"
   }
 
   it should "keep a column qualifier that doesn't name exactly one unaliased input" in {
@@ -2153,14 +2163,56 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
     sharedCompiler.stripDbQualifiers(
       "SELECT a.facts.id, b.facts.v FROM a.facts JOIN b.facts ON a.facts.id = b.facts.id",
       Map("facts" -> "b.facts"),
-      Set("facts")
+      Set("facts"),
+      Map("facts" -> Seq("id", "v"))
     ) shouldBe "SELECT a.facts.id, b.facts.v FROM facts JOIN facts ON a.facts.id = b.facts.id"
     // A struct field under an alias, an input known only by its alias, a string, a comment and a call keep their text.
     sharedCompiler.stripDbQualifiers(
       "SELECT x.s.f, d.facts.v, 'd.facts.v', d.fn(1) /* d.facts.v */ FROM d.facts f JOIN other x ON f.id = x.id",
       Map("facts" -> "d.facts"),
-      Set("facts", "other")
+      Set("facts", "other"),
+      Map("facts" -> Seq("id", "v"), "other" -> Seq("id", "s"))
     ) shouldBe "SELECT x.s.f, d.facts.v, 'd.facts.v', d.fn(1) /* d.facts.v */ FROM facts f JOIN other x ON f.id = x.id"
+  }
+
+  // `d` is also a struct column of `p.src`: where `p.src AS facts` is the only input, `d.facts.v` is that struct's
+  // field, not the alias's own column `v`.
+  private def stripScoped(sql: String): String =
+    sharedCompiler.stripDbQualifiers(
+      sql,
+      Map("src" -> "p.src", "facts" -> "d.facts"),
+      Set("src", "facts"),
+      Map("src" -> Seq("d", "v"), "facts" -> Seq("v"))
+    )
+
+  it should "reduce a column qualifier only to an input of its own query block" in {
+    stripScoped("SELECT d.facts.v AS wanted FROM p.src AS facts UNION ALL SELECT v AS wanted FROM d.facts") shouldBe
+      "SELECT d.facts.v AS wanted FROM src AS facts UNION ALL SELECT v AS wanted FROM facts"
+    Seq("UNION", "UNION ALL", "INTERSECT", "EXCEPT", "MINUS").foreach { operation =>
+      stripScoped(s"SELECT d.facts.v FROM p.src AS facts $operation SELECT d.facts.v FROM d.facts") shouldBe
+        s"SELECT d.facts.v FROM src AS facts $operation SELECT facts.v FROM facts"
+    }
+    stripScoped("SELECT d.facts.v FROM p.src AS facts WHERE facts.v IN (SELECT d.facts.v FROM d.facts)") shouldBe
+      "SELECT d.facts.v FROM src AS facts WHERE facts.v IN (SELECT facts.v FROM facts)"
+    stripScoped("SELECT d.facts.v, (SELECT MAX(d.facts.v) FROM d.facts) AS m FROM p.src AS facts") shouldBe
+      "SELECT d.facts.v, (SELECT MAX(facts.v) FROM facts) AS m FROM src AS facts"
+    stripScoped("SELECT d.facts.v FROM p.src AS facts JOIN (SELECT v FROM d.facts) AS x ON facts.v = x.v") shouldBe
+      "SELECT d.facts.v FROM src AS facts JOIN (SELECT v FROM facts) AS x ON facts.v = x.v"
+    // Spark resolves a subquery's column in the subquery first, so an outer input's qualifier keeps its text there too.
+    stripScoped("SELECT v FROM d.facts WHERE EXISTS (SELECT 1 FROM p.src AS s WHERE s.v = d.facts.v)") shouldBe
+      "SELECT v FROM facts WHERE EXISTS (SELECT 1 FROM src AS s WHERE s.v = d.facts.v)"
+  }
+
+  it should "keep a column qualifier that Spark binds through a CTE or a struct column" in {
+    stripScoped(
+      "WITH f AS (SELECT d.facts.v FROM d.facts) SELECT d.facts.v FROM p.src AS facts UNION ALL SELECT v FROM f"
+    ) shouldBe "WITH f AS (SELECT facts.v FROM facts) SELECT d.facts.v FROM src AS facts UNION ALL SELECT v FROM f"
+    // A one-part relation that a CTE names reads the CTE, whose column `d` is what `d.facts.v` names.
+    stripScoped("WITH facts AS (SELECT d, v FROM p.src) SELECT d.facts.v FROM facts") shouldBe
+      "WITH facts AS (SELECT d, v FROM src) SELECT d.facts.v FROM facts"
+    // `d.facts` has no column w, so Spark reads `d.facts.w` through the struct column `d` instead.
+    stripScoped("SELECT d.facts.w, d.facts.v FROM d.facts JOIN p.src AS x ON x.v = d.facts.v") shouldBe
+      "SELECT d.facts.w, facts.v FROM facts JOIN src AS x ON x.v = facts.v"
   }
 
   // ── Test 12: stripSparkBacktickIdentifiers (dbt backtick-quoted sources) ──
