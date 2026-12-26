@@ -5,7 +5,7 @@ import java.net.URI
 
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
-import org.openivm.spark.common.{CdfWatermarkCatalog, DeltaTableVersion, FeatureGate, MvCatalog}
+import org.openivm.spark.common.{CdfWatermarkCatalog, DeltaTableVersion, FeatureGate, MvCatalog, RefreshPolicy}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** A view goes longer than its table's `delta.logRetentionDuration` (30 days) without a refresh while maintenance
@@ -286,11 +286,11 @@ class OwnLogCleanupRecoverySpec extends OwnLogCleanupScenarios("own-log-cleanup-
     val before  = progress(strict)
     val refused = intercept[Exception](refresh(strict)).getMessage
     refused should (include("INCREMENTAL STRICT refuses a full refresh") and include("cdf_rebaseline") and
-      include(s"version $consumed") and include(s"$strict` SET REFRESH POLICY INCREMENTAL"))
+      include(s"version $consumed") and include(s"REFRESH MATERIALIZED VIEW `$strict` FULL"))
     progress(strict) shouldBe before
-    sql(s"ALTER MATERIALIZED VIEW $strict SET REFRESH POLICY INCREMENTAL")
-    refresh(strict) shouldBe ("full_refresh_executed" -> "cdf_rebaseline")
-    sql(s"ALTER MATERIALIZED VIEW $strict SET REFRESH POLICY INCREMENTAL STRICT")
+    // The remedy the refusal names rebuilds the view in place and keeps its policy.
+    sql(s"REFRESH MATERIALIZED VIEW $strict FULL").collect()
+    meta(strict).refreshPolicy shouldBe RefreshPolicy.IncrementalStrict
     assertMvCorrect(strict, oracle)
     sql(s"UPDATE $src SET v = v + 1 WHERE id = 2")
     refreshed(Seq(parent -> aggregate(src), auto -> oracle, strict -> oracle))
