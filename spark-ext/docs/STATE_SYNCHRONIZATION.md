@@ -211,6 +211,12 @@ still possible after a target write.
    unpublished local change may need replay. Resolve any missing history
    before continuing.
 
+If a strict refresh reports `state_lag` after a restore, keep the target
+and its history intact until the refresh can prove the intervening writes.
+For inputs with `skipChangeCommits`, the view can still contain rows that
+were deleted upstream. Rebuilding from current source snapshots can lose
+those rows. Switching to V3 alone cannot supply missing refresh evidence.
+
 ### Local growth probe
 
 From `spark-ext`, run the following command to exercise the two encoders
