@@ -153,6 +153,8 @@ class StateSyncPublicationCostHarness extends IvmParitySpecBase("ss-cost") with 
   private val depth                                     = env("SSCOST_DEPTH", "4").toInt
   private val width                                     = env("SSCOST_WIDTH", "3").toInt
   private val noOps                                     = env("SSCOST_NOOP_CYCLES", "3").toInt
+  // Random decimal digits: RocksDB's block compression finds no repeats in them, but DEFLATE still shrinks them.
+  private val textBallast                               = env("SSCOST_BALLAST_TEXT", "0") == "1"
   private val tag                                       = UUID.randomUUID().toString.take(8)
   private val state                                     = new File(s"target/ss-cost-state-$tag").getAbsoluteFile
   private val remote                                    = new File(s"target/ss-cost-remote-$tag").getAbsoluteFile
@@ -198,7 +200,8 @@ class StateSyncPublicationCostHarness extends IvmParitySpecBase("ss-cost") with 
       db.withBatch { batch =>
         (0 until 64).foreach { i =>
           val value = new Array[Byte](256 * 1024)
-          random.nextBytes(value)
+          if (textBallast) value.indices.foreach(index => value(index) = ('0' + random.nextInt(10)).toByte)
+          else random.nextBytes(value)
           OpenIvmRocksDBBatchOps.put(db, batch, "b", s"b-$batchIndex-$i".getBytes(StandardCharsets.UTF_8), value)
         }
       }
@@ -225,7 +228,11 @@ class StateSyncPublicationCostHarness extends IvmParitySpecBase("ss-cost") with 
     val pool                          = Executors.newFixedThreadPool(width)
     implicit val ec: ExecutionContext = ExecutionContext.fromExecutor(pool)
     val results                       = scala.collection.mutable.ArrayBuffer.empty[String]
+    // Local bytes publication reads and hashes: every captured file it does not carry or reuse.
+    val hashed = new java.util.concurrent.atomic.AtomicLong()
+    OpenIvmStateSync.setBeforeLocalFileCopyHookForTesting(file => { hashed.addAndGet(file.length()); () })
     def measured(kind: String, number: Int, refreshes: Int)(body: => Unit): Unit = {
+      val hashed0   = hashed.get()
       val bytes0    = PublicationCostFileSystem.written.get()
       val read0     = PublicationCostFileSystem.read.get()
       val creates0  = PublicationCostFileSystem.creates.get()
@@ -239,7 +246,8 @@ class StateSyncPublicationCostHarness extends IvmParitySpecBase("ss-cost") with 
       val wallMs  = (System.nanoTime() - started) / 1000000L
       val objects = new File(remote, ".openivm-state-sync/objects-v3")
       results += s"""{"label":"$label","kind":"$kind","cycle":$number,"refreshes":$refreshes,""" +
-        s""""wall_ms":$wallMs,"uploaded_bytes":${PublicationCostFileSystem.written.get() - bytes0},""" +
+        s""""wall_ms":$wallMs,"hashed_bytes":${hashed.get() - hashed0},""" +
+        s""""uploaded_bytes":${PublicationCostFileSystem.written.get() - bytes0},""" +
         s""""read_bytes":${PublicationCostFileSystem.read.get() - read0},""" +
         s""""remote_creates":${PublicationCostFileSystem.creates.get() - creates0},""" +
         s""""status_calls":${PublicationCostFileSystem.statuses.get() - statuses0},""" +
@@ -265,6 +273,7 @@ class StateSyncPublicationCostHarness extends IvmParitySpecBase("ss-cost") with 
     OpenIvmRocksDBRegistry.closeAll()
     deleteDir(new File(state, "_openivm"))
     OpenIvmStateSync.resetForTesting()
+    OpenIvmStateSync.setBeforeLocalFileCopyHookForTesting(file => { hashed.addAndGet(file.length()); () })
     val read0   = PublicationCostFileSystem.read.get()
     val started = System.nanoTime()
     OpenIvmStateSync.maybeRestore(spark)
@@ -274,13 +283,14 @@ class StateSyncPublicationCostHarness extends IvmParitySpecBase("ss-cost") with 
     // A new application's first publication, after the restore above.
     measured("first_after_restore", 1, 1)(sql(s"REFRESH MATERIALIZED VIEW ${view(1, 0)}"))
     val summary =
-      s"""{"label":"$label","ballast_mb":$ballastMb,"depth":$depth,"width":$width,""" +
+      s"""{"label":"$label","ballast_mb":$ballastMb,"text_ballast":$textBallast,"depth":$depth,"width":$width,""" +
         s""""state_root_bytes":${size(new File(state, "_openivm"))},"remote_bytes":${size(remote)},""" +
         s""""op_ms":${PublicationCostFileSystem.opMs},"mbps":${PublicationCostFileSystem.bytesPerSecond / 1000000d}}"""
     Files.write(
       new File(s"target/ss-cost-$label.json").toPath,
       (summary +: restore +: results).mkString("", "\n", "\n").getBytes(StandardCharsets.UTF_8)
     )
+    OpenIvmStateSync.setBeforeLocalFileCopyHookForTesting(null)
     (0 until width).foreach(index => assertMvCorrect(view(depth, index), s"SELECT * FROM ${view(depth - 1, index)}"))
   }
 }

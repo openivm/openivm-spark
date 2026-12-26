@@ -101,7 +101,8 @@ object OpenIvmRocksDBRegistry {
               val families = entry.db.checkpointTo(destination)
               OpenIvmCheckpointReuse.Capture("fresh", families.contains(OpenIvmRocksDB.RetainedBlocks))
             }
-          if (sequenced) capture.copy(sequence = Some(entry.db.latestSequenceNumber)) else capture
+          if (sequenced) capture.copy(sequence = Some(entry.db.latestSequenceNumber), families = entry.db.familyNames)
+          else capture
         } else {
           val db = new OpenIvmRocksDB(canonicalPath, OpenIvmRocksDBConf.fromSpark(spark), Seq.empty)
           val (families, sequence) =
@@ -112,16 +113,17 @@ object OpenIvmRocksDBRegistry {
           OpenIvmCheckpointReuse.Capture(
             if (reuse) "fallback" else "fresh",
             families.contains(OpenIvmRocksDB.RetainedBlocks),
-            sequence = sequence
+            sequence = sequence,
+            families = families
           )
         }
       } finally lock.unlock()
     }
 
-    /** The open store's sequence number; None when the store is not open. */
-    def openSequence(): Option[Long] = {
+    /** The open store's sequence number and column families; None when the store is not open. */
+    def openState(): Option[(Long, Set[String])] = {
       lock.lock()
-      try Option(entry).map(_.db.latestSequenceNumber)
+      try Option(entry).map(open => (open.db.latestSequenceNumber, open.db.familyNames))
       finally lock.unlock()
     }
 
@@ -669,9 +671,9 @@ object OpenIvmRocksDBRegistry {
     outcome
   }
 
-  /** The sequence number of the store at `dbPath` if it is open in this JVM; None otherwise. */
-  private[rocksdb] def openSequence(dbPath: String): Option[Long] =
-    Option(entries.get(canonicalLocalPath(dbPath))).flatMap(_.openSequence())
+  /** The sequence number and column families of the store at `dbPath` if it is open in this JVM; None otherwise. */
+  private[rocksdb] def openState(dbPath: String): Option[(Long, Set[String])] =
+    Option(entries.get(canonicalLocalPath(dbPath))).flatMap(_.openState())
 
   private def slotFor(canonicalPath: String): Slot = {
     val fresh    = new Slot(canonicalPath)

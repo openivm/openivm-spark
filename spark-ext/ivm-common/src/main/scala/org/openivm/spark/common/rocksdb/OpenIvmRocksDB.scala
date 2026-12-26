@@ -1623,6 +1623,12 @@ final class OpenIvmRocksDB(
   private[rocksdb] def latestSequenceNumber: Long =
     withNativeHandle("latest_sequence")(dbHandle.getLatestSequenceNumber)
 
+  /** The column families open in this store. */
+  private[rocksdb] def familyNames: Set[String] = columnFamilyHandles.keySet
+
+  /** Compacts one column family's whole key range. */
+  private[rocksdb] def compactFamily(name: String): Unit = withNativeHandle("compact_family")(dbHandle.compactRange(cf(name)))
+
   private[rocksdb] def withCheckpointIdentity[A](body: OpenIvmCheckpointReuse.Identity => A): Option[A] =
     withWriteLock {
       if (closed || conf.multiProcess || dbHandle == null) None

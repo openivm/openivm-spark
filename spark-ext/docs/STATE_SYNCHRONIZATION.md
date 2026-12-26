@@ -160,18 +160,32 @@ reuses what that generation holds:
 
 - A store unchanged since that generation is neither checkpointed nor read,
   and its files keep their entries. An open store is unchanged while its
-  RocksDB sequence number and transaction manifests are; a closed store is
+  `IDENTITY`, RocksDB sequence number, column families and transaction
+  manifests (their names, sizes and file identities) are. A store replaced by
+  a copy of itself has other files. A flush or compaction alone changes none
+  of them and keeps
+  the same rows, so the earlier capture still restores them. A closed store is
   unchanged while its files are. This requires single-process RocksDB and V3
   selected before the capture. Set
   `spark.openivm.stateSync.changedStoreCapture.enabled=false` to capture
   every store.
-- A table file of a changed store keeps its entry without being read when the
-  store is the same RocksDB instance, by its `IDENTITY`, and the file has the
-  same number and length. RocksDB never reuses a file number within an
-  instance.
+- A table file of a changed store keeps its entry without being read when it
+  is the same file on disk, by its file key, modification time and size, as
+  the one whose bytes publication or restore verified. A checkpoint links the
+  live file, and RocksDB never rewrites a table file. A recreated store, or a
+  store replaced by a copy that keeps its `IDENTITY`, has other files. A known
+  `IDENTITY` that differs also refuses reuse. A file without that evidence is
+  read and hashed.
 - An object that generation references is reused without a status call or a
-  read-back. Objects are immutable, and collection keeps every object a
-  retained generation references.
+  read-back. This relies on a storage guarantee, not on storage metadata:
+  objects are written once under their digest and never rewritten, and only
+  OpenIVM's fenced collection deletes them, never one that a retained
+  generation references. Nothing else may delete or rewrite files under
+  `objects-v3`. If something does, restore detects it, since it checks every
+  object's length and SHA-256, and refuses. The next object listing also stops
+  trusting a generation whose objects are missing or resized, so the next
+  publication checks each object and uploads what is missing again. The same
+  holds on storage without ETags.
 
 A restore records what it verified, so a new application's first publication
 reads, checks and uploads only what changed since. For other objects, if
@@ -221,7 +235,12 @@ no newer snapshot references. A marked object is deleted when a later
 publication finds it still unreferenced at least a grace period after the
 mark. The grace is 30 minutes, or the writer lease TTL plus the longest
 publication seen plus five minutes of clock skew when that is longer, so an
-application that began restoring a replaced generation can finish. Each
+application that began restoring a replaced generation can finish. A
+generation that references an object again, as when the same bytes return,
+clears its mark when it commits, so the object is deleted only a whole grace
+period after a later listing finds it unreferenced again. Object age plays no
+part. A reader slower than the grace period finds an object missing and
+refuses; it never reads other rows. Each
 publication deletes at most 1,024 objects and confirms the writer lease
 before each batch of deletes, so a writer whose lease ended deletes nothing.
 Staged uploads older than a day are collected the same way. A publication
