@@ -5,6 +5,7 @@ import org.apache.spark.sql.{AnalysisException, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.actions.Metadata
 import org.apache.spark.sql.types.{
   ByteType,
   DataType,
@@ -306,21 +307,54 @@ private[commands] object RecordedProjection {
         }
     }.getOrElse(false)
 
+  /** Whether a commit after the version `meta` records changed its table's schema, and its table is back at that
+    * version's schema: a rebuild that stopped after it wrote leaves it so once a driver that lost its journal restored
+    * the table (#494).
+    */
+  def interruptedRebuild(spark: SparkSession, meta: MvMetadata): Boolean =
+    Try {
+      val log  = DeltaLog.forTable(spark, new Path(meta.location))
+      val head = log.update()
+      head.version > meta.lastVersion && {
+        val recorded = log.getSnapshotAt(meta.lastVersion).metadata.schema
+        head.metadata.schema == recorded &&
+        log
+          .getChanges(meta.lastVersion + 1L, failOnDataLoss = false)
+          .takeWhile(_._1 <= head.version)
+          .exists(_._2.exists {
+            case metadata: Metadata => metadata.schema != recorded
+            case _                  => false
+          })
+      }
+    }.getOrElse(false)
+
   /** The refusal of a refresh of `view` whose rows follow a projection this build no longer records.
     *
     * @param earlier      what that projection does, as [[Rederived.earlier]] names it
     * @param redefinition what rebuilds the view when no refresh can rewrite its table in place
+    * @param interrupted  whether a rebuild of the view stopped after it wrote the view's table and was undone, as
+    *                     [[interruptedRebuild]] finds, rather than an earlier build recording the projection
     */
-  def refusal(view: String, strict: Boolean, earlier: String, redefinition: Option[String]): AnalysisException = {
+  def refusal(
+      view: String,
+      strict: Boolean,
+      earlier: String,
+      redefinition: Option[String],
+      interrupted: Boolean = false
+  ): AnalysisException = {
     val why =
       if (strict) "INCREMENTAL STRICT never recomputes a view"
       else "no refresh can rewrite its Delta table in place with this build's columns"
     val remedy =
       redefinition.getOrElse(s"Rebuild it in place, keeping its policy, with REFRESH MATERIALIZED VIEW $view FULL")
-    error(
-      s"$view was created by an earlier build whose CREATE projection $earlier, and its rows follow that projection, " +
-        s"so no refresh can make them exact, and $why. $remedy. No source cursor or target rows were advanced."
-    )
+    val cause =
+      if (interrupted)
+        s"$view's rebuild stopped before it completed and was undone, so its recorded projection still $earlier, " +
+          "and no refresh can make its rows exact"
+      else
+        s"$view was created by an earlier build whose CREATE projection $earlier, and its rows follow that projection, " +
+          "so no refresh can make them exact"
+    error(s"$cause, and $why. $remedy. No source cursor or target rows were advanced.")
   }
 
   def error(message: String): AnalysisException =
