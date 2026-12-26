@@ -130,10 +130,10 @@ private[commands] object ExactTextCdf {
 
   /** Whether the rows `meta` stores are not the rows its definition gives at the input versions its last refresh
     * recorded (#363). This is the proof the view's next refresh makes first, made without collecting a change or
-    * writing anything, so that a same-SQL CREATE OR REPLACE, as dbt's --full-refresh issues, rebuilds such a view.
-    * A passing proof is remembered for that refresh. True where VACUUM removed the files the proof reads, which only a
-    * rebuild recovers (#413). False wherever the refresh would not make the proof or it cannot be made here: the next
-    * refresh decides those views itself.
+    * writing anything, so that a same-SQL CREATE OR REPLACE rebuilds such a view. A passing proof is remembered for
+    * that refresh. True where VACUUM removed the files the proof reads, which only a rebuild recovers (#413). False
+    * wherever the refresh would not make the proof or it cannot be made here: the next refresh decides those views
+    * itself.
     */
   def storedRowsChanged(spark: SparkSession, meta: MvMetadata): Boolean =
     ChangePropagationFactory.forSession(spark).mode == ChangeFeedMode.Cdf && meta.lastVersion >= 0L &&
@@ -221,8 +221,17 @@ private[commands] object ExactTextCdf {
       MvMetadata.TargetDeltaTableIdKey,
       throw new IllegalStateException("Unverifiable CDF text target identity")
     )
+    // A source read before a replacement gave it its table ID is known by the ID it had there (#503).
     private def key(targetVersion: Long, cut: CdfCreateSnapshots.Captured): Key =
-      Key(meta.location, targetId, targetVersion, cut.sources, meta.querySql)
+      Key(
+        meta.location,
+        targetId,
+        targetVersion,
+        cut.sources.map(s =>
+          ReplacedTableIds.earlier(s.dataPath, s.tableId, s.version).fold(s)(id => s.copy(tableId = id))
+        ),
+        meta.querySql
+      )
 
     def remember(targetVersion: Long): Unit = record(key(targetVersion, captured))
 

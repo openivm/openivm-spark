@@ -829,6 +829,39 @@ object DeltaSourceChanges {
       }
       ._2
 
+  /** Whether a commit of `log` after `start` through `end` replaced the whole table in place, by CREATE OR REPLACE
+    * TABLE or REPLACE TABLE, while each commit kept its ID `tableId`. `false` when the log no longer holds the range.
+    */
+  private[spark] def replacedInPlace(log: DeltaLog, tableId: String, start: Long, end: Long): Boolean =
+    start >= 0L && end > start && end - start <= Int.MaxValue && (try {
+      val commits = log
+        .getChanges(start + 1L, failOnDataLoss = true)
+        .take((end - start).toInt)
+        .map { case (version, actions) => version -> actions.toVector }
+        .toVector
+      commits.map(_._1) == (start + 1L to end) &&
+      commits.forall(_._2.forall { case m: Metadata => m.id == tableId; case _ => true }) &&
+      commits.exists(_._2.exists { case info: CommitInfo => replacesTable(info); case _ => false })
+    } catch { case scala.util.control.NonFatal(_) => false })
+
+  /** Whether the log of `end` still holds version `start` under the table ID `tableId`, and every commit after it
+    * through `end`, whose table has another ID: a whole-table replacement that continued the log, as CREATE OR REPLACE
+    * TABLE does when it gives the table a new ID, connects the two tables (#503). `false` when the log no longer
+    * rebuilds `start`, that version belongs to another table, as after the table was dropped and created again, or a
+    * commit in between is gone.
+    */
+  private[spark] def replacedFrom(tableId: String, start: Long, end: Snapshot): Boolean =
+    start >= 0L && end.version > start && end.version - start <= Int.MaxValue && end.metadata.id != tableId && (try {
+      val log   = end.deltaLog
+      val prior = StatementSnapshots.at(log, start)
+      prior.version == start && prior.metadata.id == tableId &&
+      log
+        .getChanges(start + 1L, failOnDataLoss = true)
+        .take((end.version - start).toInt)
+        .map(_._1)
+        .toVector == (start + 1L to end.version)
+    } catch { case scala.util.control.NonFatal(_) => false })
+
   // A replacement is read as the snapshot it leaves, so only the columns a reader reads must keep their names, types
   // and nullability. Its table ID, partitioning, protocol, properties and every other column may change.
   private def requireFits(
