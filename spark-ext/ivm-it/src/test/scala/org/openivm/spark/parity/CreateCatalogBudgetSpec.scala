@@ -144,11 +144,10 @@ class CreateCatalogBudgetSpec extends IvmParitySpecBase("create-catalog-budget")
     }
 
     it("resolves no source by name for its input defaults or its dependency map") {
-      val perAnalysis = analysisReads(sources)
       def reads(method: String): Map[String, Int] =
         sources.map(source => source -> tableReads(createCalls.filter(_.within(method)), source)).toMap
-      // The input defaults analyze the definition once and take each input's log from the analyzed relation.
-      withClue("reads for the input defaults: ")(reads("implicitDeclarations") shouldBe perAnalysis)
+      // The input defaults take each input's log from the definition the statement already analyzed.
+      withClue("reads for the input defaults: ")(reads("implicitDeclarations") shouldBe sources.map(_ -> 0).toMap)
       // The dependency map matches the Delta identities the CREATE snapshots captured.
       withClue("reads for the dependency map: ") {
         reads("resolveDirectMvDependencies") shouldBe sources.map(_ -> 0).toMap
