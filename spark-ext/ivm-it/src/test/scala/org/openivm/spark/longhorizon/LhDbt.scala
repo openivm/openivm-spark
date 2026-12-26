@@ -124,7 +124,7 @@ object LhDbt {
             pending -= name
             running += 1
             progress = true
-            service.submit(() => runModel(spark, byName(name)))
+            service.submit(() => runModel(spark, byName(name), a.get("served").contains("true")))
           }
         }
         if (running > 0) {
@@ -139,7 +139,7 @@ object LhDbt {
     views.map(v => v.name -> state.get(v.name)).toMap
   }
 
-  private def runModel(spark: SparkSession, view: LhView): Outcome = {
+  private def runModel(spark: SparkSession, view: LhView, served: Boolean): Outcome = {
     val started = System.nanoTime()
     val name    = s"$Project.${view.name}"
     var retries = 0
@@ -157,8 +157,11 @@ object LhDbt {
         }
       result.get
     }
+    // A served table beside the view, as a dbt model config would declare it.
+    val properties = if (served) s" TBLPROPERTIES ('openivm.servedTable'='${view.name}_served')" else ""
     val create =
-      s"CREATE MATERIALIZED VIEW IF NOT EXISTS $name REFRESH POLICY ${view.policy} AS ${LhModel.definitionSql(view)}"
+      s"CREATE MATERIALIZED VIEW IF NOT EXISTS $name$properties REFRESH POLICY ${view.policy} AS " +
+        LhModel.definitionSql(view)
     val failure = attempt("create", create).orElse(attempt("refresh", s"REFRESH MATERIALIZED VIEW $name"))
     val millis  = (System.nanoTime() - started) / 1000000L
     failure match {
@@ -229,6 +232,12 @@ object LhDbt {
           case NonFatal(error) => fields += ("oracle" -> "error") += ("oracle_error" -> LhSession.describe(error))
         }
       } else fields += ("oracle" -> "skipped")
+      if (a.get("served").contains("true")) {
+        val error = outcomes.get(view.name).flatMap(_.error).getOrElse("")
+        if (refreshed) served(spark, a, view, divergence, fields)
+        else if (error.contains("MATERIALIZED_VIEW_SERVED_TABLE_LAGGING")) fields += ("served" -> "lagging")
+        else fields += ("served" -> "skipped")
+      }
       try {
         val row: Row = spark.sql(s"VERIFY MATERIALIZED VIEW $name").head()
         def text(column: String): String =
@@ -249,6 +258,50 @@ object LhDbt {
         fields += ("mv_version" -> history.getLong(0))
       } catch { case NonFatal(_) => fields += ("mv_version" -> null) }
       LhSession.appendLine(results, LhSession.json(fields.toVector))
+    }
+  }
+
+  /** A served table holds exactly its view's public rows once the view's refresh returned, and keeps the Delta table
+    * ID it first had across every later run.
+    */
+  private def served(
+      spark: SparkSession,
+      a: LhArgs,
+      view: LhView,
+      divergence: Path,
+      fields: mutable.ArrayBuffer[(String, Any)]
+  ): Unit = {
+    val table = s"$Project.${view.name}_served"
+    try {
+      if (!spark.catalog.tableExists(table)) fields += ("served" -> "missing")
+      else {
+        val stored  = spark.table(table)
+        val columns = stored.columns.map(c => s"`$c`").mkString(", ")
+        val public  = spark.sql(s"SELECT $columns FROM $Project.${view.name}")
+        val missing = public.exceptAll(stored).cache()
+        val extra   = stored.exceptAll(public).cache()
+        val (m, e)  = (missing.count(), extra.count())
+        val id      = spark.sql(s"DESCRIBE DETAIL $table").select("id").head().getString(0)
+        val first   = a.root.resolve("served-ids").resolve(s"${view.name}.txt")
+        if (!Files.exists(first)) {
+          Files.createDirectories(first.getParent)
+          Files.write(first, id.getBytes(UTF_8))
+        }
+        fields += ("served" -> (if (m == 0L && e == 0L) "pass" else "fail"))
+        fields += ("served_missing" -> m) += ("served_extra" -> e) += ("served_table_id" -> id)
+        fields += ("served_id_changed" -> (new String(Files.readAllBytes(first), UTF_8) != id))
+        if (m != 0L || e != 0L) {
+          Files.createDirectories(divergence)
+          val sample =
+            (missing.limit(25).collect().map(r => s"MISSING $r") ++ extra.limit(25).collect().map(r => s"EXTRA $r"))
+              .mkString("\n")
+          Files.write(divergence.resolve(f"cycle-${a.cycle}%04d-${view.name}-served.txt"), s"$sample\n".getBytes(UTF_8))
+        }
+        missing.unpersist()
+        extra.unpersist()
+      }
+    } catch {
+      case NonFatal(error) => fields += ("served" -> "error") += ("served_error" -> LhSession.describe(error))
     }
   }
 }

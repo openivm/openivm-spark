@@ -162,6 +162,27 @@ object LhIngest {
       if (lane.skip) fresh.write.format("delta").mode("append").insertInto(s"$Shadow.ado_workitems")
       appendRows(spark, lane, "ado_revisions", fresh.drop("created_date"))
     }
+    // C66: before the run's refresh, an open item's priority rises to a new maximum and falls back, and an item with
+    // a new minimum is written and deleted again, two commits each. A skipping input skips the UPDATEs and the
+    // DELETE, so its accepted rows keep the new item.
+    val open = spark.table(s"$Bronze.ado_workitems").where("state <> 'Closed'").select("id", "priority").collect()
+    if (open.nonEmpty) {
+      val peak = open(rng.nextInt(open.length))
+      sql(s"UPDATE $Bronze.ado_workitems SET priority = 9 WHERE id = ${peak.getLong(0)}")
+      sql(s"UPDATE $Bronze.ado_workitems SET priority = ${peak.getInt(1)} WHERE id = ${peak.getLong(0)}")
+    }
+    val low = 300000L + cycle
+    appendRows(
+      spark,
+      lane,
+      "ado_workitems",
+      frame(
+        spark,
+        Seq(Row(low, 1, ts(day, rng.nextInt(86400)), "New", Areas(rng.nextInt(Areas.size)), 0, Date.valueOf(day))),
+        AdoSchema
+      )
+    )
+    sql(s"DELETE FROM $Bronze.ado_workitems WHERE id = $low")
     sql(
       s"DELETE FROM $Bronze.ado_workitems WHERE state = 'Closed' AND created_date < DATE'${today.minusDays(183)}'"
     )

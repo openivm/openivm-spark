@@ -56,7 +56,7 @@ object LhLauncher {
       val jar = jarFor(cycle)
       LhSession.appendLine(root.resolve("clock.csv"), s"$cycle,${System.currentTimeMillis()}")
       val common = Seq(s"root=$root", s"lane=${lane.name}", s"cycle=$cycle", s"seed=${a.seed}", s"jar=$jar") ++
-        a.get("pause").map(p => s"pause=$p").toSeq
+        a.get("pause").map(p => s"pause=$p").toSeq ++ a.get("served").map(s => s"served=$s").toSeq
       val ingest = run(root, classpath(jar), xmx, "LhIngest", common, f"cycle-$cycle%04d-ingest", None, rng)
       if (ingest._1 != 0) {
         log(root, s"cycle=$cycle ingest exit=${ingest._1}; retrying once")
@@ -93,7 +93,10 @@ object LhLauncher {
         count("\"oracle\":\"error\""),
         count("\"verify\":\"PASS\""),
         count("\"verify\":\"FAIL\""),
-        count("\"verify\":\"UNAVAILABLE\"")
+        count("\"verify\":\"UNAVAILABLE\""),
+        count("\"served\":\"pass\""),
+        count("\"served\":\"fail\""),
+        count("\"served_id_changed\":true")
       ).mkString(",")
       LhSession.appendLine(root.resolve("summary.csv"), summary)
       log(root, s"cycle=$cycle summary=$summary")

@@ -115,6 +115,17 @@ object LhModel {
         |         ROW_NUMBER() OVER (PARTITION BY rollout_id ORDER BY updated_ts DESC, seq DESC) AS rn
         |  FROM {B}.ev2_events) e
         |WHERE rn = 1""".stripMargin
+    ),
+    // C66: a week of revisions joined to each area's MAX, MIN and COUNT of work items, which a clock-window view
+    // keeps as state; each run raises and restores a maximum, and writes and deletes a minimum, before the refresh.
+    LhView(
+      "v_c66_area_peak",
+      """WITH p AS (
+        |  SELECT area, MAX(priority) AS peak, MIN(priority) AS low, COUNT(*) AS n
+        |  FROM {B}.ado_workitems GROUP BY area)
+        |SELECT r.id, r.rev, r.area, r.changed_ts, p.peak, p.low, p.n
+        |FROM {B}.ado_revisions r JOIN p ON p.area = r.area
+        |WHERE r.changed_ts >= {CTS} - INTERVAL 7 DAYS""".stripMargin
     )
   )
 
