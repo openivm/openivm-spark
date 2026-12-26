@@ -145,6 +145,8 @@ class SkipListedStoppedRefreshSpec extends StrictRefreshLagSpecBase("skip-listed
     coldStart()
     meta(feeds.view).lastVersion shouldBe recorded
     feeds.create(hours(4))
+    // dbt's CREATE IF NOT EXISTS leaves the stopped refresh to the REFRESH, which can publish it.
+    entries(feeds.view).exists(_.has("resumed")) shouldBe false
     feeds.refresh(hours(4))
     // The refresh published the stopped one as it wrote it, at its clock, rather than restoring its rows.
     feeds.check(hours(3))
@@ -238,6 +240,8 @@ class SkipListedStoppedRefreshSpec extends StrictRefreshLagSpecBase("skip-listed
     sql(create).collect()
     refreshMv(view)
     assertMvCorrect(view, oracle)
+    // The REFRESH refused the re-baseline, so it resumed the inputs the CREATE IF NOT EXISTS before it restated.
+    entries(view).exists(_.has("resumed")) shouldBe true
     meta(view).refreshPolicy shouldBe RefreshPolicy.IncrementalStrict
     meta(view).lastVersion shouldBe mvDataVersion(view)
   }

@@ -7600,7 +7600,19 @@ case class RefreshMaterializedViewCommand(
 
   // The refresh's shuffle files are deleted when it ends instead of when the driver next collects
   // their dependencies; see RefreshShuffleScope.
-  override def run(spark: SparkSession): Seq[Row] = LakehouseRoots.command(spark)(StatementSnapshots(statement(spark)))
+  override def run(spark: SparkSession): Seq[Row] = {
+    // After a CREATE IF NOT EXISTS that restated the view while refreshes of it were stopped, this refresh publishes,
+    // or restores and replays, them where it can, and resumes the view's inputs only where it refuses (#518).
+    val resumable =
+      if (resumeInputs || lossyResume || full || reconciled.nonEmpty || policyChange.nonEmpty) None
+      else if (sourceVersionAdvance.nonEmpty) None
+      else DeltaInputRefresh.resumable(spark, name)
+    try LakehouseRoots.command(spark)(StatementSnapshots(statement(spark)))
+    catch {
+      case NonFatal(refused) if ResumeMaterializedViewInputsCommand.rebaselines(refused) && resumable.exists(_()) =>
+        copy(reconciled = Some(DeltaInputRefresh.Resumed), resumeInputs = true).run(spark)
+    }
+  }
 
   private def statement(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Materialized view")
