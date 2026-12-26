@@ -470,6 +470,11 @@ class OpenIvmCompiler private (
     *
     * Match complete, case-insensitive identifier chains in relation positions,
     * preferring the exact qualified name over a registered short-name match.
+    * A relation that a CTE of its table's name would shadow, as `d.facts`
+    * beside `WITH facts AS (...)`, is written `memory.main.facts` instead:
+    * DuckDB, like Spark, reads a bare name as a CTE of that name first, while
+    * Spark reads the qualified relation as the table, and no CTE takes that
+    * name.
     * A column whose leading parts qualify it with an input of its own query
     * block, as `d.facts.sid` or `spark_catalog.d.facts.sid`, keeps only the
     * input's registered name, `facts.sid`, when FROM spells that input without
@@ -582,11 +587,12 @@ class OpenIvmCompiler private (
     // alias follows it and the scopes around it, and each column chain, with whether it qualifies a star and the scopes
     // around it. Each scope comes with its set-operation arm at that point.
     final case class Input(spelling: Seq[String], short: Option[String], aliased: Boolean, at: List[(Scope, Int)])
-    val inputs  = scala.collection.mutable.ArrayBuffer.empty[Input]
-    val columns = scala.collection.mutable.ArrayBuffer.empty[(Int, Int, Boolean, List[(Scope, Int)])]
-    val edits   = scala.collection.mutable.ArrayBuffer.empty[(Int, Int, String)]
-    val ctes    = scala.collection.mutable.Set.empty[String]
-    var scopes  = List(new Scope(false))
+    val inputs    = scala.collection.mutable.ArrayBuffer.empty[Input]
+    val columns   = scala.collection.mutable.ArrayBuffer.empty[(Int, Int, Boolean, List[(Scope, Int)])]
+    val edits     = scala.collection.mutable.ArrayBuffer.empty[(Int, Int, String)]
+    val relations = scala.collection.mutable.ArrayBuffer.empty[(Int, Int, String)]
+    val ctes      = scala.collection.mutable.Set.empty[String]
+    var scopes    = List(new Scope(false))
     def position(): List[(Scope, Int)] = scopes.map(open => open -> open.arm)
     while (tokens.hasNext) {
       val token = tokens.next()
@@ -634,8 +640,7 @@ class OpenIvmCompiler private (
               val short =
                 if (parts.size > 1) exact.get(parts).orElse(byShort.get(parts.last)).orElse(byPath(text))
                 else byShort.get(parts.head)
-              if (parts.size > 1)
-                short.foreach(name => edits += ((token.start, token.end, OpenIvmCompiler.duckdbName(name))))
+              if (parts.size > 1) short.foreach(name => relations += ((token.start, token.end, name)))
               val alias = peek()
               inputs += Input(
                 parts,
@@ -667,8 +672,10 @@ class OpenIvmCompiler private (
       shortToQualified.collectFirst {
         case (name, full) if name.equalsIgnoreCase(short) => SparkTimeTravelSql.identifierSegments(full)
       }
+    // Spark, like DuckDB, matches a CTE's name regardless of case.
+    def cte(name: String): Boolean = ctes.exists(_.equalsIgnoreCase(name))
     def registration(input: Input): Option[String] =
-      if (input.spelling.size == 1 && ctes(input.spelling.head)) None else input.short
+      if (input.spelling.size == 1 && cte(input.spelling.head)) None else input.short
     def nameOf(input: Input): Seq[String] =
       if (input.spelling.size > 1) input.spelling else registration(input).flatMap(tracked).getOrElse(input.spelling)
     // The innermost query block around a position, with its set-operation arm.
@@ -703,6 +710,11 @@ class OpenIvmCompiler private (
             case _ =>
           }
         }
+    }
+    // A bare name would read a CTE of that name, which the qualified relation doesn't in Spark (#521).
+    relations.foreach { case (start, end, name) =>
+      val bare = OpenIvmCompiler.duckdbName(name)
+      edits += ((start, end, if (cte(name)) s"memory.main.$bare" else bare))
     }
     val out    = new StringBuilder(sql.length)
     var copied = 0

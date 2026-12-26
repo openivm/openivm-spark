@@ -10,7 +10,8 @@ import scala.util.Try
   * name, so it couldn't bind the column: AUTO fell back to a full refresh and INCREMENTAL STRICT refused the view (#435).
   * Each view keeps its incremental refresh and returns Spark's rows at CREATE and after every refresh. A qualifier that
   * only another query block's input names, as another arm of a set operation, a subquery or a CTE body, keeps its text,
-  * as Spark binds it within its own block, here to a struct column. Two inputs that
+  * as Spark binds it within its own block, here to a struct column. A source read by its database stays the source
+  * beside a CTE that has its table's name, which a bare name would read (#521). Two inputs that
   * share a table name across databases can't be told apart by that name, so such a view still refreshes only in full,
   * which STRICT refuses with its reason.
   */
@@ -134,6 +135,42 @@ abstract class CompileBridgeDatabaseQualifierScenarios(name: String) extends Com
           "INSERT INTO cdq_s.facts VALUES (24)"
         ),
         Seq("UPDATE cdq_q.src SET v = 24 WHERE v = 999", "DELETE FROM cdq_s.facts WHERE v = 23")
+      )
+    )
+  }
+
+  it("reads a source a CTE of its table's name would shadow by its database, as Spark does") {
+    sql("CREATE DATABASE IF NOT EXISTS cdq_m")
+    sql("CREATE DATABASE IF NOT EXISTS cdq_n")
+    // Spark reads `cdq_n.facts` as the table beside a CTE named `facts`; a bare `facts` would read the CTE (#521).
+    sql("CREATE TABLE cdq_m.src (cdq_n STRUCT<facts: STRUCT<v: INT>>, v INT) USING DELTA")
+    sql("CREATE TABLE cdq_n.facts (v INT) USING DELTA")
+    sql("INSERT INTO cdq_m.src VALUES (named_struct('facts', named_struct('v', 7)), 999)")
+    sql("INSERT INTO cdq_n.facts VALUES (23), (999)")
+    val imported = "WITH facts AS (SELECT * FROM cdq_n.facts)"
+    check(
+      "cdq_w",
+      Seq(
+        ("v1", "WITH facts AS (SELECT v FROM cdq_m.src) SELECT v FROM cdq_n.facts", "SIMPLE_PROJECTION"),
+        (
+          "v2",
+          "WITH facts AS (SELECT cdq_n, v FROM cdq_m.src) SELECT cdq_n.facts.v AS wanted FROM facts " +
+            "UNION ALL SELECT v FROM cdq_n.facts",
+          "SIMPLE_PROJECTION"
+        ),
+        ("v3", s"$imported SELECT v FROM facts", "SIMPLE_PROJECTION"),
+        (
+          "v4",
+          s"$imported SELECT facts.v, s.v AS w FROM facts JOIN cdq_m.src AS s ON facts.v = s.v",
+          "SIMPLE_PROJECTION"
+        )
+      ),
+      Seq(
+        Seq(
+          "INSERT INTO cdq_m.src VALUES (named_struct('facts', named_struct('v', 8)), 23)",
+          "INSERT INTO cdq_n.facts VALUES (24)"
+        ),
+        Seq("UPDATE cdq_m.src SET v = 24 WHERE v = 999", "DELETE FROM cdq_n.facts WHERE v = 23")
       )
     )
   }
