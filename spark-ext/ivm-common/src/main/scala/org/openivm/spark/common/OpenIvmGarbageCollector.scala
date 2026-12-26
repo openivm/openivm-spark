@@ -9,7 +9,7 @@ import org.openivm.spark.telemetry.{BoundedTelemetryQueue, BoundedTelemetryRunti
 import org.slf4j.LoggerFactory
 
 import java.time.Instant
-import java.util.concurrent.{ExecutorService, Executors}
+import java.util.concurrent.{ConcurrentHashMap, ExecutorService, Executors}
 import java.util.concurrent.atomic.AtomicLong
 import scala.util.control.NonFatal
 
@@ -94,22 +94,47 @@ object OpenIvmGarbageCollector {
   }
 
   /** Read a full plan for explicit collection, even when no work is due. */
-  def prepare(spark: SparkSession): Option[Plan] = prepareCandidates(spark, sweepDue = true)
+  def prepare(spark: SparkSession): Option[Plan] = prepareCandidates(spark, sweepDue = true)._1
+
+  // The tracked state generation at which a refresh's plan last left nothing to delete, by state root.
+  private val idleGenerations = new ConcurrentHashMap[String, java.lang.Long]()
+  private val catalogScans    = new AtomicLong()
+
+  private[openivm] def catalogScanCountForTesting: Long = catalogScans.get()
 
   /** A refresh may omit the entire plan, but must never hand collect incomplete references.
-    * If a sweep becomes due after an idle preflight, a later refresh will plan it instead.
+    * If a sweep becomes due after an idle preflight, a later refresh will plan it instead. While no durable change
+    * has finished since a plan that left nothing to delete, planning again would find nothing either, so a refresh
+    * then plans nothing rather than reading every view's metadata. Omitting a plan only defers deletion.
     */
-  def prepareForRefresh(spark: SparkSession): Option[Plan] =
-    prepareCandidates(spark, isSweepDue(spark, System.currentTimeMillis(), lastSweepMs.get()))
+  def prepareForRefresh(spark: SparkSession): Option[Plan] = prepareForRefresh(spark, System.currentTimeMillis())
 
   private[openivm] def prepareForRefresh(spark: SparkSession, nowMs: Long): Option[Plan] =
-    prepareCandidates(spark, isSweepDue(spark, nowMs, lastSweepMs.get()))
+    if (!FeatureGate.gcEnabled(spark)) None
+    else {
+      val sweepDue = isSweepDue(spark, nowMs, lastSweepMs.get())
+      // Every RocksDB catalog change is a counted store write; the Delta catalog's are not all counted.
+      val generation =
+        if (sweepDue || FeatureGate.deltaCatalogEnabled(spark)) None
+        else OpenIvmStateBarrier.trackedMutationGeneration(spark)
+      val root = OpenIvmStateBarrier.root(spark).toString
+      if (generation.exists(at => Option(idleGenerations.get(root)).exists(_.longValue == at))) None
+      else {
+        val (planned, read) = prepareCandidates(spark, sweepDue)
+        generation.foreach { at =>
+          if (read && planned.forall(plan => plan.tombstoned.subsetOf(plan.referenced))) idleGenerations.put(root, at)
+          else idleGenerations.remove(root)
+        }
+        planned
+      }
+    }
 
   private def isSweepDue(spark: SparkSession, nowMs: Long, lastMs: Long): Boolean =
     nowMs - lastMs >= FeatureGate.gcOrphanSweepIntervalMs(spark)
 
-  private def prepareCandidates(spark: SparkSession, sweepDue: => Boolean): Option[Plan] =
-    if (!FeatureGate.gcEnabled(spark)) None
+  /** The plan, and whether the candidates were read without failure. */
+  private def prepareCandidates(spark: SparkSession, sweepDue: => Boolean): (Option[Plan], Boolean) =
+    if (!FeatureGate.gcEnabled(spark)) (None, true)
     else {
       val telemetry = startTelemetry(spark, "plan")
       var status    = "success"
@@ -117,6 +142,7 @@ object OpenIvmGarbageCollector {
       try {
         val scanStartedMs = System.currentTimeMillis()
         planned = StagingCatalog.garbageCollectionPaths(spark, sweepDue).map { stagingPaths =>
+          catalogScans.incrementAndGet()
           val metadataReferences = MvCatalog
             .list(spark)
             .iterator
@@ -131,12 +157,12 @@ object OpenIvmGarbageCollector {
           )
         }
         if (planned.isEmpty) status = "empty"
-        planned
+        (planned, true)
       } catch {
         case NonFatal(error) =>
           status = "failed"
           log.warn(s"openivm gc: cannot read garbage candidates: $error")
-          None
+          (None, false)
       } finally {
         emitTelemetry(
           telemetry,
@@ -161,7 +187,9 @@ object OpenIvmGarbageCollector {
       val telemetry = startTelemetry(spark, "cleanup")
       var summary   = CleanupSummary("success", 0L, 0L)
       try {
-        OpenIvmStateBarrier.withMutation(spark) {
+        // Collection changes state only through the staging catalog's store writes, so one that deletes nothing
+        // leaves the generation, and the next refresh's idle plan, as they were.
+        OpenIvmStateBarrier.withStoreMutation(spark) {
           summary = collectUnderBarrier(spark, candidates, telemetry.map(_.context))
         }
       } catch {
