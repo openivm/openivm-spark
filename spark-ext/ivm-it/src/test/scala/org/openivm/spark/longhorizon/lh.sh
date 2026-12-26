@@ -136,12 +136,14 @@ scell() { # $1 = cell name, then phase specs
   [[ "${SC_KEEP:-0}" == 1 ]] || rm -rf "$root"
   mkdir -p "$root"
   for spec in "$@"; do
-    IFS=: read -r label phase cycle <<< "$spec"
-    echo "== $name $label $phase ${cycle:-}"
+    IFS=: read -r label phase cycle extra <<< "$spec"
+    local -a more=()
+    [[ -n "${extra:-}" ]] && IFS=, read -ra more <<< "$extra"
+    echo "== $name $label $phase ${cycle:-} ${extra:-}"
     # shellcheck disable=SC2086
     java $JOPTS -Xmx3g -Dlog4j2.configurationFile="file:$LH/log4j2.properties" -Dderby.stream.error.file="$root/derby.log" \
       -cp "$(cat "$LH/cp-$label.txt")" org.openivm.spark.longhorizon.LhStreamProbe root="$root" "phase=$phase" \
-      ${cycle:+"cycle=$cycle"} 2>>"$root/probe.err" | grep -E '^LH_STREAM' || true
+      ${cycle:+"cycle=$cycle"} "${more[@]}" 2>>"$root/probe.err" | grep -E '^LH_STREAM' || true
   done
 }
 

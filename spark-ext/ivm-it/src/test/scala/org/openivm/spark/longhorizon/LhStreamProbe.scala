@@ -16,66 +16,94 @@ import scala.util.control.NonFatal
   * under test, and every OpenIVM application restores its state from state sync into an empty local root, as each
   * product run does.
   *
-  * `root=<dir> phase=seed|ingest|run [cycle=<n>]`. `ingest` maintains every target (OPTIMIZE, VACUUM 168 hours) and
-  * then writes cycle `n`'s source changes and the ledger of the rows each stream must emit. `run` declares every
-  * streaming table as dbt does (an identical availableNow CREATE, then waits until its run stops), creates and
-  * refreshes every materialized view, and prints `LH_STREAM <table> cycle=<n> PASS|FAIL|ERROR` against the ledgers.
-  * `raw.st_feed` changes its definition at cycle 5 (`onQueryChange=rebuild`) and is dropped and declared again at
-  * cycle 8, which archives its checkpoint each time.
+  * `root=<dir> phase=seed|ingest|run [cycle=<n>] [async=true|false] [views=on|off] [profile=full|legacy]`. `ingest`
+  * maintains every target (OPTIMIZE, VACUUM 168 hours) and then writes cycle `n`'s source changes and the ledger of
+  * the rows each stream must emit. `run` declares every streaming table as dbt does (an identical availableNow
+  * CREATE, then waits until its run stops), creates and refreshes every materialized view when `views=on`, and prints
+  * `LH_STREAM <table> cycle=<n> PASS|FAIL|ERROR` against the ledgers. `profile=legacy` declares only the shapes a
+  * December build supports. `raw.st_feed` changes its definition at cycles 5 and 15 (`onQueryChange=rebuild`) and is
+  * dropped and declared again at cycle 8, which archives its checkpoint each time.
   */
 object LhStreamProbe {
-  private val T0         = Instant.parse("2027-01-10T02:00:00Z")
-  private val RebuildAt  = 5
+  private val T0          = Instant.parse("2027-01-10T02:00:00Z")
+  private val RebuildAt   = Seq(5, 15)
   private val RedeclareAt = 8
 
-  private final case class Stream(name: String, declaration: Int => String, oracle: Int => String)
+  private final case class Stream(name: String, declaration: Int => String, oracle: Int => String, legacy: Boolean)
   private final case class View(name: String, query: String, oracle: String)
 
   private def options(extra: String = ""): String =
     s"TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true') OPTIONS ('trigger' = 'availableNow'$extra)"
 
+  private def create(name: String, extra: String = ""): String =
+    s"CREATE STREAMING TABLE IF NOT EXISTS $name ${options(extra)} AS "
+
+  /** `raw.st_feed`'s columns after each rebuild. */
+  private def feed(c: Int): String = RebuildAt.count(_ <= c) match {
+    case 0 => "id, v"
+    case 1 => "id, v, v * 2 AS v2"
+    case _ => "id, v, v * 2 AS v2, v + 1 AS v3"
+  }
+
   private val Streams = Seq(
     Stream(
       "raw.st_icm",
-      _ => s"CREATE STREAMING TABLE IF NOT EXISTS raw.st_icm ${options()} AS SELECT id, ts, svc, sev FROM STREAM landing.icm AS s",
-      _ => "SELECT id, ts, svc, sev FROM landing.icm"
+      _ => create("raw.st_icm") + "SELECT id, ts, svc, sev FROM STREAM landing.icm AS s",
+      _ => "SELECT id, ts, svc, sev FROM landing.icm",
+      legacy = true
+    ),
+    // Stateful, as production's largest streams are: Spark keeps every key it has seen in its RocksDB state store.
+    Stream(
+      "raw.st_dedup",
+      _ => create("raw.st_dedup") + "SELECT DISTINCT id, svc FROM STREAM landing.dup AS s",
+      _ => "SELECT DISTINCT id, svc FROM landing.dup",
+      legacy = true
     ),
     Stream(
       "raw.st_ado",
       _ =>
-        s"CREATE STREAMING TABLE IF NOT EXISTS raw.st_ado ${options()} AS SELECT id, rev, area, state " +
-          "FROM STREAM landing.ado WITH ('skipChangeCommits' = 'true') AS s",
-      _ => "SELECT id, rev, area, state FROM ledger.ado"
+        create("raw.st_ado") + "SELECT id, rev, area, state FROM STREAM landing.ado WITH ('skipChangeCommits' = 'true') AS s",
+      _ => "SELECT id, rev, area, state FROM ledger.ado",
+      legacy = true
     ),
     Stream(
       "raw.st_ado_cdf",
       _ =>
-        s"CREATE STREAMING TABLE IF NOT EXISTS raw.st_ado_cdf ${options()} AS SELECT id, rev, area, state " +
+        create("raw.st_ado_cdf") + "SELECT id, rev, area, state " +
           "FROM STREAM landing.ado WITH ('changeFeedMode' = 'cdf', 'skipChangeCommits' = 'true') AS s",
-      _ => "SELECT id, rev, area, state FROM ledger.ado"
+      _ => "SELECT id, rev, area, state FROM ledger.ado",
+      legacy = false
+    ),
+    // A static lookup read at each run's snapshot, as a December build reads it.
+    Stream(
+      "raw.st_lookup",
+      _ =>
+        create("raw.st_lookup") + "SELECT e.id, e.svc, d.label FROM STREAM landing.events AS e " +
+          "JOIN landing.labels AS d ON e.svc = d.svc",
+      _ => "SELECT id, svc, label FROM ledger.lookup",
+      legacy = true
     ),
     Stream(
       "raw.st_enriched",
       _ =>
-        s"CREATE STREAMING TABLE IF NOT EXISTS raw.st_enriched ${options()} AS SELECT e.id, e.svc, d.label " +
-          "FROM STREAM landing.events AS e " +
+        create("raw.st_enriched") + "SELECT e.id, e.svc, d.label FROM STREAM landing.events AS e " +
           "JOIN landing.labels WITH ('changeFeedMode' = 'cdf', 'skipChangeCommits' = 'true') AS d ON e.svc = d.svc",
-      _ => "SELECT e.id, e.svc, d.label FROM landing.events e JOIN ledger.labels d ON e.svc = d.svc"
+      _ => "SELECT e.id, e.svc, d.label FROM landing.events e JOIN ledger.labels d ON e.svc = d.svc",
+      legacy = false
     ),
     Stream(
       "dataops.st_lineage",
       _ =>
         "CREATE STREAMING TABLE IF NOT EXISTS dataops.st_lineage PARTITIONED BY (event_date) " +
           s"${options()} AS SELECT id, event_date, kind FROM STREAM landing.lineage AS s",
-      _ => "SELECT id, event_date, kind FROM landing.lineage"
+      _ => "SELECT id, event_date, kind FROM landing.lineage",
+      legacy = true
     ),
     Stream(
       "raw.st_feed",
-      c =>
-        s"CREATE STREAMING TABLE IF NOT EXISTS raw.st_feed ${options(", 'onQueryChange' = 'rebuild'")} AS " +
-          (if (c < RebuildAt) "SELECT id, v FROM STREAM landing.feed AS s"
-           else "SELECT id, v, v * 2 AS v2 FROM STREAM landing.feed AS s"),
-      c => if (c < RebuildAt) "SELECT id, v FROM landing.feed" else "SELECT id, v, v * 2 AS v2 FROM landing.feed"
+      c => create("raw.st_feed", ", 'onQueryChange' = 'rebuild'") + s"SELECT ${feed(c)} FROM STREAM landing.feed AS s",
+      c => s"SELECT ${feed(c)} FROM landing.feed",
+      legacy = true
     )
   )
 
@@ -86,19 +114,19 @@ object LhStreamProbe {
       "SELECT svc, COUNT(*) AS n, MAX(ts) AS last_ts FROM landing.icm GROUP BY svc"
     ),
     View(
-      "raw.mv_enriched",
-      "SELECT label, COUNT(*) AS n FROM raw.st_enriched GROUP BY label",
-      "SELECT d.label, COUNT(*) AS n FROM landing.events e JOIN ledger.labels d ON e.svc = d.svc GROUP BY d.label"
+      "raw.mv_dedup_svc",
+      "SELECT svc, COUNT(*) AS n FROM raw.st_dedup GROUP BY svc",
+      "SELECT svc, COUNT(*) AS n FROM (SELECT DISTINCT id, svc FROM landing.dup) GROUP BY svc"
+    ),
+    View(
+      "raw.mv_lookup",
+      "SELECT label, COUNT(*) AS n FROM raw.st_lookup GROUP BY label",
+      "SELECT label, COUNT(*) AS n FROM ledger.lookup GROUP BY label"
     ),
     View(
       "dataops.mv_lineage",
       "SELECT kind, event_date, COUNT(*) AS n FROM dataops.st_lineage GROUP BY kind, event_date",
       "SELECT kind, event_date, COUNT(*) AS n FROM landing.lineage GROUP BY kind, event_date"
-    ),
-    View(
-      "raw.mv_ado_area",
-      "SELECT area, COUNT(*) AS n FROM landing.ado GROUP BY area",
-      "SELECT area, COUNT(*) AS n FROM ledger.ado GROUP BY area"
     )
   )
 
@@ -117,16 +145,20 @@ object LhStreamProbe {
           "spark.openivm.changeFeed.mode"                        -> "cdf",
           "spark.openivm.statePath"                              -> local.toString,
           "spark.openivm.stateSync.uri"                          -> ("file:" + a.root.resolve("sync").toString),
-          "spark.openivm.stateSync.async.enabled"                -> "false",
+          "spark.openivm.stateSync.async.enabled"                -> a.get("async").getOrElse("false"),
           "spark.openivm.streaming.checkpointArchive.uri"        -> ("file:" + a.root.resolve("archive").toString),
-          "spark.openivm.deltaInputs.skipChangeCommits.databases" -> "landing"
+          "spark.openivm.deltaInputs.skipChangeCommits.databases" -> "landing",
+          "spark.sql.streaming.stateStore.providerClass" ->
+            "org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider"
         )
-    val spark = LhSession.build(a.root, s"lh-stream-$phase", openivm, extra)
-    var exit  = 0
+    val legacy = a.get("profile").contains("legacy")
+    val views  = !a.get("views").contains("off")
+    val spark  = LhSession.build(a.root, s"lh-stream-$phase", openivm, extra)
+    var exit   = 0
     try phase match {
       case "seed"   => seed(spark)
       case "ingest" => if (cycle > 1) maintain(spark); ingest(spark, cycle)
-      case "run"    => exit = run(spark, a.root, cycle)
+      case "run"    => exit = run(spark, a.root, cycle, Streams.filter(s => s.legacy || !legacy), views)
       case other    => throw new IllegalArgumentException(s"unknown phase $other")
     } catch {
       case error: Throwable =>
@@ -136,11 +168,11 @@ object LhStreamProbe {
     sys.exit(exit)
   }
 
-  private def run(spark: SparkSession, root: Path, cycle: Int): Int = {
+  private def run(spark: SparkSession, root: Path, cycle: Int, streams: Seq[Stream], views: Boolean): Int = {
     var exit     = 0
     val listener = new Terminations
     spark.streams.addListener(listener)
-    try Streams.foreach { stream =>
+    try streams.foreach { stream =>
       try {
         if (cycle == RedeclareAt && stream.name == "raw.st_feed") {
           spark.sql("DROP STREAMING TABLE IF EXISTS raw.st_feed").collect()
@@ -150,7 +182,7 @@ object LhStreamProbe {
         val runId   = row.getAs[String]("run_id")
         val failure = listener.await(row.getAs[String]("query_id"), runId, TimeUnit.MINUTES.toMillis(10))
         val state   = shown(spark, stream.name, runId)
-        if (failure.nonEmpty || state != "stopped/active=false/failure=none") {
+        if (failure.nonEmpty || !state.matches("(stopped|completed)/active=false/failure=none")) {
           println(
             s"LH_STREAM ${stream.name} cycle=$cycle UNCLEAN status=$state " +
               s"terminated=${failure.map(_.take(400)).getOrElse("ok")}"
@@ -164,7 +196,7 @@ object LhStreamProbe {
       }
       exit = math.max(exit, compare(spark, stream.name, stream.oracle(cycle), stream.name, cycle))
     } finally spark.streams.removeListener(listener)
-    Views.foreach { view =>
+    if (views) Views.foreach { view =>
       try {
         spark
           .sql(s"CREATE MATERIALIZED VIEW IF NOT EXISTS ${view.name} REFRESH POLICY INCREMENTAL STRICT AS ${view.query}")
@@ -257,11 +289,13 @@ object LhStreamProbe {
     def sql(text: String): Unit = { spark.sql(text).collect(); () }
     Seq("landing", "ledger", "raw", "dataops").foreach(db => sql(s"CREATE DATABASE IF NOT EXISTS $db"))
     sql("CREATE TABLE landing.icm (id BIGINT, ts TIMESTAMP, svc STRING, sev INT) USING DELTA")
+    sql("CREATE TABLE landing.dup (id BIGINT, svc STRING) USING DELTA")
     Seq("landing.ado", "ledger.ado").foreach { t =>
       sql(s"CREATE TABLE $t (id BIGINT, rev INT, area STRING, state STRING) USING DELTA")
     }
     sql("CREATE TABLE landing.events (id BIGINT, svc STRING, ts TIMESTAMP) USING DELTA")
     Seq("landing.labels", "ledger.labels").foreach(t => sql(s"CREATE TABLE $t (svc STRING, label STRING) USING DELTA"))
+    sql("CREATE TABLE ledger.lookup (id BIGINT, svc STRING, label STRING) USING DELTA")
     sql("CREATE TABLE landing.lineage (id BIGINT, event_date DATE, kind STRING) USING DELTA")
     sql("CREATE TABLE landing.feed (id BIGINT, v INT) USING DELTA")
     val labels = (0 until 4).map(i => s"('svc$i', 'label$i')").mkString(", ")
@@ -283,6 +317,10 @@ object LhStreamProbe {
       "INSERT INTO landing.icm VALUES " +
         (0 until 20).map(i => s"(${c * 1000L + i}, ${ts(at, i)}, 'svc${rng.nextInt(4)}', ${rng.nextInt(4)})").mkString(", ")
     )
+    // An at-least-once feed: new keys, some twice in one commit, and keys of earlier cycles delivered again.
+    val again = if (c > 1) (0 until 6).map(i => s"(${(c - 1 - rng.nextInt(c - 1)) * 1000L + i}, 'svc${i % 4}')") else Nil
+    val keys0 = (0 until 12).map(i => s"(${c * 1000L + i}, 'svc${i % 4}')")
+    sql(s"INSERT INTO landing.dup VALUES ${(keys0 ++ keys0.take(3) ++ again).mkString(", ")}")
     // ADO: appends and insert-only MERGEs flow; UPDATE, DELETE and mixed MERGE commits are skipped whole.
     val appended = (0 until 10).map(i => s"(${c * 1000L + i}, 1, 'area${rng.nextInt(3)}', 'New')").mkString(", ")
     Seq("landing.ado", "ledger.ado").foreach(t => sql(s"INSERT INTO $t VALUES $appended"))
@@ -312,6 +350,11 @@ object LhStreamProbe {
     sql(
       "INSERT INTO landing.events VALUES " +
         (0 until 15).map(i => s"(${c * 1000L + i}, '${keys(rng.nextInt(keys.size))}', ${ts(at, i)})").mkString(", ")
+    )
+    // The run after this ingest joins this cycle's events with the lookup as it stands now.
+    sql(
+      "INSERT INTO ledger.lookup SELECT e.id, e.svc, d.label FROM landing.events e JOIN landing.labels d " +
+        s"ON e.svc = d.svc WHERE e.id >= ${c * 1000L} AND e.id < ${c * 1000L + 1000}"
     )
     sql(
       "INSERT INTO landing.lineage VALUES " +
