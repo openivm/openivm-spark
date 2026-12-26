@@ -1403,6 +1403,9 @@ reports `outcome=subscription_change_rejected` with the reason in parentheses.
   inputs' snapshots without reading their changes. Keep its policy, use `AUTO`,
   or `DROP` the view and `CREATE` it with `REFRESH POLICY FULL` and no `WITH`
   options.
+- `REFRESH ... FULL` (`refresh_full`), which would recompute it from its inputs'
+  snapshots without reading their changes the same way. `DROP` the view and
+  `CREATE` it again, a `DROP` that also drops the views that read it.
 - `SET REFRESH POLICY INCREMENTAL` or `INCREMENTAL STRICT` while its own table
   holds history its last refresh did not record (`state_lag` or
   `target_history_unavailable`).

@@ -3,7 +3,12 @@ package org.openivm.spark.common.rocksdb
 import java.io.File
 
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
-import org.openivm.spark.commands.{CommandConcurrencyInjection, MaterializedViewLifecycle, RefreshEvidence}
+import org.openivm.spark.commands.{
+  CommandConcurrencyInjection,
+  DeltaInputPlan,
+  MaterializedViewLifecycle,
+  RefreshEvidence
+}
 import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshPolicy, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -40,6 +45,13 @@ class SourceIdentityRepairSpec extends IvmParitySpecBase("source-identity-repair
 
   private def guarded(p: String) =
     sql(s"REFRESH MATERIALIZED VIEW ${p}_mv EXPECT QUERY HASH '$hash' IF EXISTS").head()
+
+  /** Reserves a dispatch of `statement` under the scope DeltaInputPlan.explain proposes for its exact SQL. */
+  private def approve(statement: String): String = {
+    val plan = json.readTree(DeltaInputPlan.explain(spark, statement))
+    plan.get("requires_scope").asBoolean() shouldBe true
+    DeltaInputPlan.approve(spark, statement, plan.get("approval_sha256").asText())
+  }
 
   private def withRepair[T](f: => T): T = {
     spark.conf.set(FeatureGate.StrictRepairEnabledKey, "true")
@@ -245,6 +257,38 @@ class SourceIdentityRepairSpec extends IvmParitySpecBase("source-identity-repair
         assertMvCorrect(s"${p}_mv", body(p))
       }
     }
+  }
+
+  it("approves REFRESH ... FULL for its own SQL under requireScope, which an approved REFRESH doesn't authorize") {
+    val p       = "srp_rsc"
+    val refresh = s"REFRESH MATERIALIZED VIEW ${p}_mv"
+    val full    = s"$refresh FULL"
+    create(p, "INCREMENTAL STRICT")
+    sql(s"INSERT OVERWRITE ${p}_seed VALUES (1, 'a2'), (4, 'd')")
+    sql(s"INSERT INTO ${p}_fact VALUES (2, 2)")
+    val before = spark.table(s"${p}_mv").collect().toSet
+    spark.conf.set(DeltaInputPlan.RequireScope, "true")
+    try {
+      val ticket = approve(refresh)
+      try {
+        intercept[Exception](sql(refresh).collect()).getMessage should include(
+          s"Recompute it in place with REFRESH MATERIALIZED VIEW `${p}_mv` FULL"
+        )
+        intercept[IllegalArgumentException](sql(full).collect()).getMessage should include("substituted")
+      } finally DeltaInputPlan.release(spark, ticket)
+      intercept[IllegalArgumentException](sql(full).collect()).getMessage should include(
+        "Missing Delta input scope approval"
+      )
+      spark.table(s"${p}_mv").collect().toSet shouldBe before
+      val approval = approve(full)
+      try sql(full).collect()
+      finally DeltaInputPlan.release(spark, approval)
+      policy(p) shouldBe RefreshPolicy.IncrementalStrict
+      assertMvCorrect(s"${p}_mv", body(p))
+    } finally spark.conf.unset(DeltaInputPlan.RequireScope)
+    sql(s"INSERT INTO ${p}_seed VALUES (2, 'b2')")
+    guarded(p).getAs[String]("outcome") shouldBe "incremental_executed"
+    assertMvCorrect(s"${p}_mv", body(p))
   }
 
   it("keeps rejecting a full refresh that is not a typed source repair") {
