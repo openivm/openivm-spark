@@ -569,8 +569,12 @@ private[commands] object DeltaInputs extends Logging {
         lazy val maintained = DeltaSourcePolicy.managedTargets(spark)
         val inputs = leaves.flatMap { case (name, uses) =>
           for {
-            log <- DeltaTableVersion.deltaLogOption(spark, name)
-            id  <- WindowRefreshSources.identifier(uses.head._2)
+            // The relation analyzed just above names its log; any other input is looked up by name.
+            log <- DeltaTableVersion
+              .deltaLogFromPlan(uses.head._2)
+              .filter(_.tableExists)
+              .orElse(DeltaTableVersion.deltaLogOption(spark, name))
+            id <- WindowRefreshSources.identifier(uses.head._2)
           } yield {
             val snapshot = StatementSnapshots.latest(log)
             val managed  = DeltaSourcePolicy.isManaged(snapshot.metadata, snapshot.metadata.id, maintained)

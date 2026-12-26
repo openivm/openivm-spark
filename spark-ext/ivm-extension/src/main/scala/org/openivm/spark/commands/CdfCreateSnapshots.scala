@@ -85,6 +85,10 @@ private[spark] object CdfCreateSnapshots {
   ) {
     def versions: Map[String, Long] = sources.filter(_.tracked).map(s => s.name -> s.version).toMap
 
+    /** The data path and table ID each tracked source resolved to, as `MvCommandHelper.deltaPhysicalIdentity`. */
+    private[commands] def identities: Map[String, (String, String)] =
+      sources.filter(_.tracked).map(s => s.name -> (path(s.dataPath), s.tableId)).toMap
+
     private[commands] def withInputs(
         rows: Map[String, () => DataFrame],
         prior: Option[Captured] = None

@@ -104,6 +104,7 @@ import org.openivm.spark.compiler.{
 }
 import org.openivm.spark.insights.OpenIvmInsightsBroker
 import org.openivm.spark.optimizer.{
+  BroadcastBoundedSides,
   DistinctCountPredicates,
   FixedDurationAdd,
   GroupedIntegerCount,
@@ -2363,12 +2364,16 @@ private[commands] object MvCommandHelper {
     * Fail-closed: the CREATE aborts if the catalog cannot be enumerated (the map
     * cannot be proven) or if a source's identity matches more than one managed MV.
     * A source that is a base table (or any Delta table that is not a managed MV)
-    * contributes no entry. */
+    * contributes no entry.
+    *
+    * `captured` holds the identities the caller has just resolved for its sources
+    * and verifies again before it publishes; those sources are not resolved here. */
   private[commands] def resolveDirectMvDependencies(
       spark: SparkSession,
       self: TableIdentifier,
       qualNames: Seq[String],
-      analyzed: Option[LogicalPlan] = None
+      analyzed: Option[LogicalPlan] = None,
+      captured: Map[String, (String, String)] = Map.empty
   ): Seq[DirectMvDependency] = {
     val selfMeta = metaName(self)
     val managed: Seq[MvMetadata] =
@@ -2396,9 +2401,10 @@ private[commands] object MvCommandHelper {
         .flatMap(candidate => mvBackingIdentity(spark, candidate).map(identity => identity -> candidate))
         .groupBy(_._1)
         .map { case (identity, entries) => identity -> entries.map(_._2) }
-    def sources        = qualNames.distinct.map(qn => qn -> deltaPhysicalIdentity(spark, qn))
-    val prunedIndex    = index(relevant)
-    val currentSources = sources
+    def sources     = qualNames.distinct.map(qn => qn -> deltaPhysicalIdentity(spark, qn))
+    val prunedIndex = index(relevant)
+    val currentSources =
+      qualNames.distinct.map(qn => qn -> captured.get(qn).orElse(deltaPhysicalIdentity(spark, qn)))
     val (byIdentity, resolvedSources) =
       if (sourcePaths.exists(paths => currentSources.exists(_._2.exists(identity => !paths.contains(identity._1))))) {
         // An alias was rebound, or its relation was not understood by the hint
@@ -4342,7 +4348,7 @@ private[commands] object MvCommandHelper {
           if (legacy.isEmpty) None
           else {
             val id = MvCatalog.qualifiedName(spark, spark.sessionState.sqlParser.parseTableIdentifier(source))
-            legacy.get(nameKey(id.table)).filter(meta => MvCatalog.legacyMatches(spark, id, meta).contains(true))
+            legacy.get(nameKey(id.table)).filter(meta => MvCatalog.legacyMatchesHeld(spark, id, meta).contains(true))
           }
         }
         .map(source -> _)
@@ -4868,27 +4874,33 @@ case class CreateMaterializedViewCommand(
                   )
                   .fold(named)(definition => named.copy(originalQueryText = definition))
                 // Held from before the first reverse-index write until publication or rollback cleans up.
+                // The locks cover the upstream views this CREATE looks up by name. A replacement registers
+                // another table under its own name, so it verifies every lookup.
+                def underLocks[A](body: => A): A =
+                  if (replacing.isEmpty) MvCatalog.verifyingLegacyRegistrationsOnce(body) else body
                 MvCatalog.withLifecycle(isolated, create.name) {
-                  create.runCreate(
-                    isolated,
-                    profile,
-                    sqlLog,
-                    createUpstreamReadKeys.toSet,
-                    createSourceKeys.toSet,
-                    managedParents,
-                    replacedDataPath,
-                    archived,
-                    approval,
-                    classification => createInsightClassification = Some(classification),
-                    attempted => {
-                      // A failure after metadata publication starts must leave a binding its retry can verify.
-                      if (attempted && publication.binding.isEmpty)
-                        publication.binding = Some(
-                          publication.previousFailure.flatten.getOrElse(OpenIvmStateSync.publicationBinding(spark))
-                        )
-                      publication.metadataPublicationAttempted = attempted
-                    }
-                  )
+                  underLocks {
+                    create.runCreate(
+                      isolated,
+                      profile,
+                      sqlLog,
+                      createUpstreamReadKeys.toSet,
+                      createSourceKeys.toSet,
+                      managedParents,
+                      replacedDataPath,
+                      archived,
+                      approval,
+                      classification => createInsightClassification = Some(classification),
+                      attempted => {
+                        // A failure after metadata publication starts must leave a binding its retry can verify.
+                        if (attempted && publication.binding.isEmpty)
+                          publication.binding = Some(
+                            publication.previousFailure.flatten.getOrElse(OpenIvmStateSync.publicationBinding(spark))
+                          )
+                        publication.metadataPublicationAttempted = attempted
+                      }
+                    )
+                  }
                 }
               }
             } finally OpenIvmMetrics.CreateInflight.decrementAndGet()
@@ -6091,7 +6103,8 @@ case class CreateMaterializedViewCommand(
       DistinctPresence.Property,
       ClockedCdf.Property,
       RangeAggregateState.Property,
-      MvColumnContract.VerifiedUniqueKey
+      MvColumnContract.VerifiedUniqueKey,
+      UniqueKeys.RecordedKey
     ) -- WindowPartitionKeys.SettingsKeys
     // Authoritative direct managed-MV dependency map: resolve which sources are
     // managed MVs by PHYSICAL Delta identity (never lexical name matching) and
@@ -6100,7 +6113,9 @@ case class CreateMaterializedViewCommand(
     // empty map is persisted explicitly to positively prove a base-only view.
     val mvDependencyMapProps =
       profile.timeStep("create_resolve_direct_mv_dependency_map", s"sources=${qualNames.size}") {
-        val dependencies = resolveDirectMvDependencies(spark, name, qualNames, Some(analyzed))
+        // The CREATE snapshots resolved each source just above and are verified around the data write.
+        val captured     = cdfCreateSnapshots.fold(Map.empty[String, (String, String)])(_.identities)
+        val dependencies = resolveDirectMvDependencies(spark, name, qualNames, Some(analyzed), captured)
         dependencies.foreach { dep =>
           MvCatalog
             .lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(dep.key))
@@ -6146,7 +6161,7 @@ case class CreateMaterializedViewCommand(
         (MvMetadata.CreateRefreshIdKey -> profile.refreshId) + RecomputeDiff.InternalNames
     val now = new Timestamp(System.currentTimeMillis())
 
-    val meta = MvMetadata(
+    val unrecorded = MvMetadata(
       name = name,
       querySql = originalQueryText,
       refreshType = effectiveRefreshType,
@@ -6158,6 +6173,16 @@ case class CreateMaterializedViewCommand(
       createdAt = now,
       properties = allProps ++ StreamingDependencyWitness.sourceProperties(managedParents)
     )
+    // The keys this definition proves, for the views that will read this one: they read the record instead of
+    // proving the keys again from this definition and from those of the views it reads.
+    val meta =
+      if (!Incrementalization.checksDeterminism) unrecorded
+      else
+        profile.timeStep("create_record_unique_keys") {
+          unrecorded.copy(properties =
+            unrecorded.properties ++ UniqueKeys.recordedProperties(spark, unrecorded, analyzed, tieMemo)
+          )
+        }
 
     val windowClusterCols =
       if (effectiveRefreshType == RefreshTypeCode.WindowPartition && FeatureGate.windowClusterPruneEnabled(spark))
@@ -7357,12 +7382,15 @@ case class RefreshMaterializedViewCommand(
         }
         .getOrElse(Seq.empty)
       val writeKeys = viewLockKeys ++ downstreamWriteKeys
-      val rows = RefreshMutex.withLocks(
-        upstreamMvSourceKeys,
-        writeKeys,
-        viewLockKeys,
-        metaName(MvCatalog.qualifiedName(spark, name))
-      ) {
+      // The locks cover this view and its direct upstreams, the views the refresh looks up by name.
+      def underLocks[A](body: => A): A =
+        RefreshMutex.withLocks(
+          upstreamMvSourceKeys,
+          writeKeys,
+          viewLockKeys,
+          metaName(MvCatalog.qualifiedName(spark, name))
+        )(MvCatalog.verifyingLegacyRegistrationsOnce(body))
+      val rows = underLocks {
         groupCommitArrival.ready()
         val currentMeta = MvCatalog.lookupForRelation(spark, name)
         if (currentMeta.exists(meta => !viewLockKeys.contains(metaName(meta.name))))
@@ -8141,6 +8169,9 @@ case class RefreshMaterializedViewCommand(
       // multiplicity and would auto-broadcast a relation that explodes past the
       // 8 GiB build cap at execution.
       overrides += (key -> "-1")
+      // A side whose size is measured or bounded by its base scans is still safe to broadcast.
+      val threshold = spark.sessionState.conf.autoBroadcastJoinThreshold
+      if (threshold > 0L) overrides += (BroadcastBoundedSides.BudgetKey -> threshold.toString)
       // (2) But let AQE convert the small-side SCD2 dimension sort-merge joins
       // to broadcast-hash joins at RUNTIME, keyed on the ACTUAL materialised
       // shuffle size — safe against the explosion (AQE measures the exploding
@@ -13844,8 +13875,11 @@ case class RefreshMaterializedViewCommand(
             publishesHaving(meta.refreshType, meta.properties.contains("_ivm_having_pred"))
           )
           var literalPruneApplied = false
+          // The key-scoped outer join refresh below plans its own reads and never runs these statements.
+          val scopedLookup = strictLookup && !rewrittenBase.hasRunningWindowProgram &&
+            SparkRefreshRewriter.leftJoinRepairSource(rewrittenBase.statements, viewDeltaPath).isDefined
           val rewrittenPruned =
-            if (FeatureGate.regularNtermLiteralPruneEnabled(spark)) {
+            if (FeatureGate.regularNtermLiteralPruneEnabled(spark) && !scopedLookup) {
               val pruning  = rewrittenBase.statements.map(SparkRefreshRewriter.planRegularNtermPruning)
               val requests = pruning.flatMap(_.requests).distinct
               val literals = collectRegularNtermLiteralKeys(spark, requests, freshSchemas)

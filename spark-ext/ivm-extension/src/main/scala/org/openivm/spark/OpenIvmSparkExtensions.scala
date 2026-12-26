@@ -55,11 +55,14 @@ class OpenIvmSparkExtensions extends (SparkSessionExtensions => Unit) {
     ext.injectOptimizerRule(session => new optimizer.DistinctJoinReductionRule(session))
     ext.injectOptimizerRule(session => new optimizer.DeltaFirstOuterJoinRule(session))
     ext.injectOptimizerRule(session => new optimizer.ReuseStreamProjection(session))
+    ext.injectOptimizerRule(session => new optimizer.BroadcastBoundedSides(session))
+    ext.injectPlannerStrategy(session => new optimizer.BroadcastBoundedJoins(session))
     // Delta's planner lists a table's files for every scan of it; settle each table version once instead.
     ext.injectPreCBORule(session => new optimizer.DeletionVectorScans(session))
     // A view whose stopped refresh policy change pinned files that VACUUM removed refuses typed (#379).
     ext.injectCheckRule(session => (plan: LogicalPlan) => commands.PinnedViewReads.check(session)(plan))
     ext.injectColumnar(session => new streaming.StreamWinnerOutput(session))
+    ext.injectColumnar(session => new executor.SourcelessScanConf(session))
     ext.injectPlannerStrategy { session =>
       if (ChangePropagationFactory.forSession(session).requiresDmlInterception)
         new analyzer.IvmStrategy(session)

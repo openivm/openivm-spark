@@ -954,9 +954,11 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       // With deletion vectors Delta re-tests the null-safe ON condition
       // on null-padded outer rows. An unmatched all-NULL delete marker
       // can then appear matched and fail its insert-clause check.
+      // Rewriting every touched file instead costs as much as a full refresh, so look for such a key.
+      val nullKey = keys.schema.forall(_.nullable) &&
+        !keys.where(keys.columns.map(c => keys.col(quote(c)).isNull).reduce(_ && _)).isEmpty
       val overrides =
-        if (keys.schema.forall(_.nullable))
-          Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
+        if (nullKey) Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
         else Map.empty[String, String]
       MvCommandHelper.withSessionConf(spark, overrides) {
         spark.sql(merge).collect()
