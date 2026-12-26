@@ -32,6 +32,8 @@ import org.slf4j.LoggerFactory
 object OpenIvmRocksDB {
   RocksDB.loadLibrary()
 
+  private[common] val RetainedBlocks = "retained_blocks"
+
   final class PrefixReadLimitExceeded
       extends IllegalStateException("RocksDB prefix read exceeded its row or byte limit")
 
@@ -1594,7 +1596,8 @@ final class OpenIvmRocksDB(
         if (!conf.walEnabled) flushDirtyColumnFamilies(dbHandle)
       }
 
-  private[rocksdb] def checkpointTo(destination: java.nio.file.Path): Unit = withNativeHandle("checkpoint") {
+  /** Return the family names under the same native lock as the checkpoint, including on a cold open. */
+  private[rocksdb] def checkpointTo(destination: java.nio.file.Path): Set[String] = withNativeHandle("checkpoint") {
     sealLegacyCommit(OpenIvmStateBarrier.publicationLineage(normalizedDbPath))
     val checkpoint = Checkpoint.create(dbHandle)
     try checkpoint.createCheckpoint(destination.toString)
@@ -1611,6 +1614,7 @@ final class OpenIvmRocksDB(
       }
 
     finally manifests.close()
+    columnFamilyHandles.keySet
   }
 
   private[rocksdb] def withCheckpointIdentity[A](body: OpenIvmCheckpointReuse.Identity => A): Option[A] =

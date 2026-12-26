@@ -28,7 +28,7 @@ import org.rocksdb.RocksDB
   */
 private[spark] object RetainedDeltaRows {
   private val Family  = RocksDBCodec.fromUtf8(RocksDB.DEFAULT_COLUMN_FAMILY)
-  private val Blocks  = "retained_blocks"
+  private val Blocks  = OpenIvmRocksDB.RetainedBlocks
   private val Pending = RocksDBCodec.utf8("accepted_input:pending")
   private val Staged  = RocksDBCodec.utf8("accepted_input:staged:")
 

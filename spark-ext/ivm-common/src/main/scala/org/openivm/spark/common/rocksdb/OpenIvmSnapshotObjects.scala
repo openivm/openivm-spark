@@ -4,7 +4,7 @@ import java.io.{DataInputStream, DataOutputStream, FileNotFoundException, IOExce
 import java.security.MessageDigest
 import java.util.UUID
 
-import org.apache.hadoop.fs.{FileStatus, FileSystem, Path}
+import org.apache.hadoop.fs.{EtagSource, FileStatus, FileSystem, Path}
 
 import scala.collection.mutable
 import scala.util.control.NonFatal
@@ -56,70 +56,104 @@ private[rocksdb] object OpenIvmSnapshotObjects {
   /** Only the last confirmed publication for this destination may supply trusted object receipts.
     * Loss or eviction costs a read-back. An uncommitted attempt cannot seed the next publication.
     */
-  final class Receipts {
-    private var confirmed = Map.empty[Ref, Long]
-    def contains(ref: Ref, status: FileStatus): Boolean =
-      confirmed.get(ref).contains(status.getModificationTime)
-    def replace(next: Map[Ref, Long]): Unit = confirmed = next
+  final class Receipts(val capacity: Int = 16384) {
+    require(capacity > 0)
+    private var confirmed = mutable.LinkedHashMap.empty[Ref, Option[String]]
+
+    private[OpenIvmSnapshotObjects] def contains(ref: Ref, tag: Option[String]): Boolean =
+      tag.isDefined && confirmed.get(ref).contains(tag)
+
+    private[OpenIvmSnapshotObjects] def replace(next: mutable.LinkedHashMap[Ref, Option[String]]): Unit =
+      confirmed = next
+  }
+
+  private def version(status: FileStatus): Option[String] = status match {
+    case source: EtagSource => Option(source.getEtag).filter(tag => tag.nonEmpty && !tag.startsWith("W/"))
+    case _                  => None
   }
 
   final class Writer(fs: FileSystem, control: Path, receipts: Receipts) {
-    private val seen          = mutable.Map.empty[Ref, Long]
+    private val seen          = mutable.LinkedHashMap.empty[Ref, Option[String]]
     private var uploaded      = 0L
     private var created       = 0L
     private var reused        = 0L
+    private var hits          = 0L
+    private var verifiedBytes = 0L
+    private var nanos         = 0L
+    private var sealedWriter  = false
     def uploadedBytes: Long   = uploaded
     def uploadedObjects: Long = created
     def reusedBytes: Long     = reused
-    def reusedObjects: Long   = seen.size.toLong - created
-    def committed(): Unit     = receipts.replace(seen.toMap)
+    def reusedObjects: Long   = hits
+    def readBackBytes: Long   = verifiedBytes
+    def objectIoNanos: Long   = nanos
+
+    def committed(): Unit = {
+      sealedWriter = true
+      receipts.replace(seen)
+    }
 
     def put(data: Array[Byte]): Ref = {
       OpenIvmSnapshotArchive.checkInterrupted()
-      require(data.nonEmpty && data.length <= BlockBytes)
+      require(!sealedWriter && data.nonEmpty && data.length <= BlockBytes)
       val ref = Ref(data.length, sha256(data))
-      seen.getOrElseUpdate(
-        ref, {
-          val path = ref.path(control)
-          val existing =
-            try Some(fs.getFileStatus(path))
-            catch { case _: FileNotFoundException => None }
-          val status = existing match {
-            case Some(value) =>
-              if (value.getLen != ref.length || !value.isFile)
-                throw new IOException("openivm state-sync: invalid V3 object length at " + path)
-              // Content identity comes from hashing the captured bytes and verifying the original upload,
-              // never from RocksDB filenames, file numbers, or timestamps alone.
-              if (!receipts.contains(ref, value)) verified(fs, path, ref)
-              reused += ref.length
-              value
-            case None =>
-              // A short write must not poison an immutable name. Install only a closed, verified object.
-              val temp      = new Path(path.getParent, "." + UUID.randomUUID().toString + ".pending")
-              var installed = false
-              try {
-                val output = fs.create(temp, false)
-                try output.write(data)
-                finally output.close()
-                verified(fs, temp, ref)
-                installed = fs.rename(temp, path)
-                if (!installed) verified(fs, path, ref) // A concurrent uploader may have won.
-                val value = fs.getFileStatus(path)
-                if (!value.isFile || value.getLen != ref.length)
-                  throw new IOException("openivm state-sync: V3 upload length mismatch at " + path)
-                uploaded += ref.length
-                created += 1
-                value
-              } finally
-                if (!installed) {
-                  try fs.delete(temp, false)
-                  catch { case NonFatal(_) => () }
-                }
-          }
-          status.getModificationTime
+      if (!seen.contains(ref)) {
+        val started = System.nanoTime()
+        val path    = ref.path(control)
+        val existing =
+          try Some(fs.getFileStatus(path))
+          catch { case _: FileNotFoundException => None }
+        val tag = existing match {
+          case Some(value) =>
+            if (value.getLen != ref.length || !value.isFile)
+              throw new IOException("openivm state-sync: invalid V3 object length at " + path)
+            // A timestamp cannot prove identity. Re-read unless the backend exposes the same strong ETag
+            // as the last confirmed publication. No ETag or an evicted receipt is a safe cache miss.
+            val current = version(value)
+            if (!receipts.contains(ref, current)) {
+              verified(fs, path, ref)
+              verifiedBytes += ref.length
+            }
+            reused += ref.length
+            hits += 1
+            current
+          case None =>
+            install(path, ref, data)
         }
-      )
+        if (seen.size >= receipts.capacity) seen.remove(seen.head._1)
+        seen.put(ref, tag)
+        nanos += System.nanoTime() - started
+      }
       ref
+    }
+
+    private def install(path: Path, ref: Ref, data: Array[Byte]): Option[String] = {
+      // A short write must not poison an immutable name. Install only a closed, verified object.
+      val temp      = new Path(path.getParent, "." + UUID.randomUUID().toString + ".pending")
+      var installed = false
+      try {
+        val output = fs.create(temp, false)
+        try output.write(data)
+        finally output.close()
+        verified(fs, temp, ref)
+        verifiedBytes += ref.length
+        installed = fs.rename(temp, path)
+        val value = fs.getFileStatus(path)
+        if (!value.isFile || value.getLen != ref.length)
+          throw new IOException("openivm state-sync: V3 upload length mismatch at " + path)
+        if (!installed) {
+          // A concurrent uploader may have won the immutable name.
+          verified(fs, path, ref)
+          verifiedBytes += ref.length
+        }
+        uploaded += ref.length
+        created += 1
+        version(value)
+      } finally
+        if (!installed) {
+          try fs.delete(temp, false)
+          catch { case NonFatal(_) => () }
+        }
     }
   }
 }

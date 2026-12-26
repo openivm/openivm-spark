@@ -7,7 +7,6 @@ import java.io.{
   DataOutputStream,
   File,
   IOException,
-  InputStream,
   OutputStream
 }
 import java.nio.charset.StandardCharsets
@@ -109,10 +108,10 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
       Entry(name, file, size)
     }.toVector
 
-    def writeFile(in: InputStream, length: Long): Ref = {
+    def writeFile(in: DataInputStream, length: Long): Ref = {
       if (length <= BlockBytes) {
-        val data = in.readNBytes(length.toInt)
-        check(data.length == length, "file length during capture")
+        val data = new Array[Byte](length.toInt)
+        in.readFully(data)
         objects.put(data)
       } else objects.put(encode(out => children(length)(n => writeFile(in, n).write(out))))
     }

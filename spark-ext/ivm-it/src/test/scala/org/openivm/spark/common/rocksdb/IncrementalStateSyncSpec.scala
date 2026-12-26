@@ -141,8 +141,9 @@ class IncrementalStateSyncSpec extends IvmParitySpecBase("incremental-state-sync
       try out.write(bytes)
       finally out.close()
     }
+    val originalTime = Files.getLastModifiedTime(blob)
     flip()
-    Files.setLastModifiedTime(blob, FileTime.fromMillis(1000000000000L))
+    Files.setLastModifiedTime(blob, originalTime)
     intercept[IOException](OpenIvmStateSync.backupNow(spark)).getMessage should include("checksum")
     records(".commit") should have size 1
     reset()
@@ -153,6 +154,28 @@ class IncrementalStateSyncSpec extends IvmParitySpecBase("incremental-state-sync
     OpenIvmStateSync.maybeRestore(spark)
     Files.readAllBytes(early) shouldBe Array[Byte](1)
     OpenIvmSnapshotArchive.sha256(local.resolve("large").toFile) shouldBe OpenIvmSnapshotArchive.sha256(blob.toFile)
+  }
+
+  it("does not commit a new object tree after losing the writer lease") {
+    freshRoot()
+    publishLargeFile()
+    val committed = records(".commit")
+    Files.write(local.resolve("late"), Array[Byte](1))
+    val successor =
+      StateSyncWriterLeaseSpec.lease(remote, "successor", 60000L, () => System.currentTimeMillis() + 3600000L)
+    OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(() => successor.acquire(None))
+    try {
+      intercept[StateSyncWriterException](OpenIvmStateSync.backupNow(spark))
+      records(".commit") shouldBe committed
+      records(".pending") shouldBe empty
+    } finally {
+      OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(null)
+      successor.release()
+    }
+    reset()
+    OpenIvmStateSync.maybeRestore(spark)
+    Files.isRegularFile(local.resolve("large")) shouldBe true
+    Files.exists(local.resolve("late")) shouldBe false
   }
 
   it("reads a V2 archive before publishing the next generation as V3") {
@@ -172,5 +195,47 @@ class IncrementalStateSyncSpec extends IvmParitySpecBase("incremental-state-sync
     reset()
     OpenIvmStateSync.maybeRestore(spark)
     Files.readAllBytes(file) shouldBe Array[Byte](2)
+  }
+}
+
+/** A new destination starts without a V3 lineage or explicit opt-in. The local layout must still fence old readers. */
+class IncrementalStateSyncUpgradeSpec extends IvmParitySpecBase("incremental-state-sync-upgrade") with CdfMode {
+  private val remote = new File(warehouseDir, "new-destination")
+  private val local  = new File(warehouseDir, "_openivm")
+
+  override protected def extraSparkConf: Map[String, String] = Map(
+    FeatureGate.StateSyncUriKey          -> remote.toURI.toString,
+    FeatureGate.StateSyncAsyncEnabledKey -> "false"
+  )
+
+  it("detects the retained layout in a closed database, then keeps V3 after restart and removal") {
+    val db = new OpenIvmRocksDB(
+      new File(local, "test/rocksdb").getPath,
+      OpenIvmRocksDBConf.default,
+      Seq(OpenIvmRocksDB.RetainedBlocks)
+    )
+    try db.withBatch(batch => db.put(batch, OpenIvmRocksDB.RetainedBlocks, Array[Byte](1), Array[Byte](2)))
+    finally db.close()
+    OpenIvmStateSync.maybeRestore(spark)
+    OpenIvmStateSync.incrementalSnapshotCommitted(spark) shouldBe false
+    OpenIvmStateSync.backupNow(spark)
+    OpenIvmStateSync.incrementalSnapshotCommitted(spark) shouldBe true
+    OpenIvmRocksDBRegistry.closeAll()
+    deleteDir(local)
+    OpenIvmStateSync.resetForTesting()
+    OpenIvmStateSync.maybeRestore(spark)
+    OpenIvmStateSync.incrementalSnapshotCommitted(spark) shouldBe true
+    deleteDir(new File(local, "test"))
+    Files.write(local.toPath.resolve("loose"), Array[Byte](3))
+    OpenIvmStateSync.backupNow(spark)
+    val control = remote.toPath.resolve(".openivm-state-sync")
+    val commits = Files.list(control.resolve("commits"))
+    try {
+      val records = commits.iterator().asScala.filter(_.toString.endsWith(".commit")).toVector
+      records.size shouldBe 2
+      records.foreach { record =>
+        Files.readAllLines(record, UTF_8).get(0) shouldBe "OPENIVM_STATE_SNAPSHOT_V3"
+      }
+    } finally commits.close()
   }
 }

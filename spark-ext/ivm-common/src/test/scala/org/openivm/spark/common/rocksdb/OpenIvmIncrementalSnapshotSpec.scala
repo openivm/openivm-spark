@@ -5,7 +5,7 @@ import java.nio.file.{Files, Path}
 import java.util.zip.DeflaterOutputStream
 
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.{FileSystem, Path => RemotePath}
+import org.apache.hadoop.fs.{EtagSource, FileStatus, FileSystem, FilterFileSystem, Path => RemotePath}
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
 import scala.jdk.CollectionConverters._
@@ -133,6 +133,48 @@ class OpenIvmIncrementalSnapshotSpec extends AnyFunSpec with Matchers {
       f.files.foreach { file =>
         Files.readAllBytes(result.toPath.resolve(prefix + file.getName)) shouldBe Files.readAllBytes(file.toPath)
       }
+    }
+  }
+
+  it("trusts only strong versions from a committed publication and reads back evicted objects") {
+    fixture { f =>
+      var etag = "immutable-version-1"
+      val tagged = new FilterFileSystem(fs) {
+        override def getFileStatus(path: RemotePath): FileStatus =
+          new FileStatus(super.getFileStatus(path)) with EtagSource {
+            override def getEtag: String = etag
+          }
+      }
+      val one      = Array[Byte](1, 2, 3)
+      val two      = Array[Byte](4, 5, 6)
+      val receipts = new Receipts(capacity = 1)
+      def writer   = new Writer(tagged, f.control, receipts)
+      val failed   = writer
+      failed.put(one)
+      val first = writer
+      first.put(one)
+      first.readBackBytes shouldBe 3L
+      first.committed()
+      val second = writer
+      second.put(one)
+      second.readBackBytes shouldBe 0L
+      second.put(two)
+      second.committed()
+      val third = writer
+      third.put(one)
+      third.readBackBytes shouldBe 3L
+      third.committed()
+      etag = "immutable-version-2"
+      val changed = writer
+      changed.put(one)
+      changed.readBackBytes shouldBe 3L
+      etag = "W/weak"
+      val weak = writer
+      weak.put(one)
+      weak.committed()
+      val last = writer
+      last.put(one)
+      last.readBackBytes shouldBe 3L
     }
   }
 

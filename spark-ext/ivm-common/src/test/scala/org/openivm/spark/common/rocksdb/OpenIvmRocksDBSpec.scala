@@ -502,11 +502,11 @@ class OpenIvmRocksDBSpec extends AnyFunSpec with Matchers {
 
     it("creates an optional family only in a write batch and discovers it on reopen") {
       Seq(false, true).foreach { multiProcess =>
-        val dir  = newDbDir("optional-family")
-        val conf = OpenIvmRocksDBConf.default.copy(multiProcess = multiProcess)
+        val dir    = newDbDir("optional-family")
+        val conf   = OpenIvmRocksDBConf.default.copy(multiProcess = multiProcess)
         def open() = new OpenIvmRocksDB(dir.getAbsolutePath, conf, Seq.empty)
-        val key = Array[Byte](1)
-        val db  = open()
+        val key    = Array[Byte](1)
+        val db     = open()
         try {
           db.reader.get("blocks", key) shouldBe None
           intercept[IllegalArgumentException](db.ensureColumnFamilyInBatch("blocks"))
