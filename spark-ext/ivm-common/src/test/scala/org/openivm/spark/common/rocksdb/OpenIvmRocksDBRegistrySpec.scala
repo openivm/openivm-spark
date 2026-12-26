@@ -1488,6 +1488,44 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       }
     }
 
+    def guardedSession(incremental: Boolean): (SparkSession, GuardedSnapshotDecisionProbe.LocalStore) = {
+      val remote = newDir("guarded-remote").toPath
+      Files.write(remote.resolve("format"), Seq("guarded-v1").asJava, StandardCharsets.UTF_8)
+      val store = new GuardedSnapshotDecisionProbe.LocalStore(remote)
+      val spark = newSpark(
+        "guarded-incremental",
+        Seq(
+          FeatureGate.StatePathKey                   -> newDir("guarded-local").getAbsolutePath,
+          FeatureGate.GuardedStateSyncUriKey         -> store.canonicalRoot,
+          FeatureGate.GcEnabledKey                   -> "false",
+          FeatureGate.StateSyncAsyncEnabledKey       -> "false",
+          FeatureGate.StateSyncIncrementalEnabledKey -> incremental.toString
+        )
+      )
+      spark -> store
+    }
+
+    it("rejects V3 opt-in before attaching the sealed V2 transport") {
+      val (spark, store) = guardedSession(incremental = true)
+      intercept[java.io.IOException](OpenIvmStateSync.attachGuarded(spark, store)).getMessage should include(
+        "requires V2"
+      )
+    }
+
+    it("does not seal a V3 retained layout inside a guarded V2 archive") {
+      val (spark, store) = guardedSession(incremental = false)
+      OpenIvmStateSync.attachGuarded(spark, store)
+      OpenIvmStateSync.maybeRestore(spark)
+      val path = OpenIvmStatePaths.openIvmRoot(spark).resolve("example/rocksdb")
+      val db   = new OpenIvmRocksDB(path.toString, OpenIvmRocksDBConf.default, Seq(OpenIvmRocksDB.RetainedBlocks))
+      try db.withBatch(batch => db.put(batch, OpenIvmRocksDB.RetainedBlocks, Array[Byte](1), Array[Byte](2)))
+      finally db.close()
+      intercept[java.io.IOException](OpenIvmStateSync.backupNow(spark)).getMessage should include(
+        "cannot publish V3 retained state"
+      )
+      new GuardedSnapshotDecisions(store).latestPublished() shouldBe None
+    }
+
     it("retries a V3 root write without acknowledging or cleaning up the failed attempt") {
       val stateRoot = newDir("incremental-async-local")
       val remote    = newDir("incremental-async-remote")
