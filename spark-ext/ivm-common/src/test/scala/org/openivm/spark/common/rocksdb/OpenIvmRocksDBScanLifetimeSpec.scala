@@ -103,4 +103,13 @@ class OpenIvmRocksDBScanLifetimeSpec extends AnyFunSpec with Matchers {
       }
     }
   }
+
+  it("keeps a prefix scan closeable, as callers closed the live iterator") {
+    withStore("closeable") { db =>
+      val rows = db.prefixScan(Family, RocksDBCodec.utf8("row:"))
+      rows shouldBe an[AutoCloseable]
+      rows.asInstanceOf[AutoCloseable].close()
+      keys(rows) shouldBe expected
+    }
+  }
 }
