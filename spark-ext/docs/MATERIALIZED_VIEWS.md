@@ -2659,17 +2659,43 @@ input adds the rows whose value of a column it maps to lies between the smallest
 value its changed rows give that column. The changes are read as the view reads them, so a
 skipping input contributes only its accepted appends. The refresh compares the recompute and the
 stored rows in that region alone and writes the difference in one `MERGE` restricted to it, so
-Delta skips the view's other files. It recomputes the whole view instead when:
+Delta skips the view's other files.
 
-- a moved clock value sits elsewhere: inside an aggregate, a window or a generator, in an age
-  such as `DATEDIFF(current_date(), d)`, or in a column every row holds;
+A window partitioned by a column that output columns hold functions of, which never decrease as
+it grows, such as a day kept as `DATE_FORMAT(day, 'yyyyMMdd')` and `CAST(day AS TIMESTAMP)`,
+keeps the rows of each value apart, so the refresh can treat each value as a slice of the view:
+
+- a clock comparison with that column, such as `day <= TO_DATE(now())`, changes only the slices
+  between the clock's two values;
+- a clock value under the window, such as `event_time <= now()`, changes only the slices of the
+  rows it decides differently, which the refresh finds by running the window's input on those rows
+  alone, through a range read where the value is compared with a column;
+- a changed input read under the window changes only the slices of the rows its changed rows give
+  the window's input.
+
+So a view that ranks, for each resource and day, the events whose expiry covers the day
+(`ROW_NUMBER() OVER (PARTITION BY resource, day ORDER BY event_time DESC)` over each event's
+`EXPLODE(SEQUENCE(TO_DATE(event_time), TO_DATE(event_time + INTERVAL 60 HOURS)))`) rewrites only
+the days its new events and the clock reach, and its recompute reads and expands only the events
+whose days fall in them. A view that derives each event's days from the next event's time with
+`LEAD` over all of a resource's events does not qualify, because a new event changes the days of
+the one before it. A change to an input that a left join only matches, such as a dimension of
+subscription keys, leaves the region as it is when that side holds the same rows after the change
+as before it.
+
+The refresh recomputes the whole view instead when:
+
+- a moved clock value sits elsewhere: inside an aggregate, a window or a generator that no slice
+  partitions, in an age such as `DATEDIFF(current_date(), d)`, or in a column every row holds;
 - the compared column does not reach the output, such as a month bound on a partition column the
   view drops, which moves at most twice a month;
-- a lookup or an input read outside the row-local part changed, or two changed inputs are joined;
+- an input read outside the row-local part changed, a lookup a left join matches holds other rows
+  than before, or two changed inputs are joined;
 - the cut was recovered or an input replaced, or the session time zone is not the view's.
 
 With `spark.openivm.profile.refresh=true` the refresh records `clock_window_region` with the
-values that moved and the ranges it compared, or `clock_window_region_skipped` with the reason.
+values that moved and the ranges it compared, `clock_window_region_generator` with the key range it
+fed a generator of slices, or `clock_window_region_skipped` with the reason.
 Set `spark.openivm.clockWindow.clockDelta.enabled=false` to recompute the whole view at every
 refresh.
 
