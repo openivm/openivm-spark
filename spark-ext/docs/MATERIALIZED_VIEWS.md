@@ -2524,7 +2524,8 @@ every input is bounded:
   from the input, with the reason: `no_state` (the first refresh after
   `CREATE`), `input_replaced` (a whole-table replacement), `history_unavailable`
   (the changes since the state's version are gone), `extremum_deleted` (a
-  delete removed a group's minimum or maximum and no inserted row restores it)
+  delete removed a group's minimum or maximum and no inserted row restores it,
+  once the changes' inserts and deletes of the same values cancel)
   or `input_columns_changed`. Two more kinds of read are kept the same way, with
   `shape` `sliced` or `ranked` in `maintained`:
   - A `GROUP BY` over the input's whole history that groups by a date,
