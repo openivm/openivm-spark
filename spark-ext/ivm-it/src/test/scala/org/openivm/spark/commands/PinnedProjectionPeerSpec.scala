@@ -150,9 +150,10 @@ class PinnedProjectionPeerSpec extends IvmParitySpecBase("pinned-projection-peer
   }
 
   it("accepts a generated public peer that casts its backing column") {
-    val mv    = "mpp_cast"
-    val peer  = s"${mv}_totals"
-    val query = create(mv, aggregate = "ROUND(AVG(amount), 2)")
+    val mv   = "mpp_cast"
+    val peer = s"${mv}_totals"
+    // A FILTERed AVG of a DECIMAL keeps OpenIVM's DOUBLE derivation, so the public peer casts its stored DOUBLE.
+    val query = create(mv, aggregate = "AVG(amount) FILTER (WHERE amount > 0)")
     spark.table(s"${peer}__ivm_data").schema("total").dataType should not be spark.table(peer).schema("total").dataType
     val before = meta(mv)
     val end    = maintain(mv)

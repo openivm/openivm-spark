@@ -164,8 +164,10 @@ cannot read the recorded versions because `VACUUM` removed their files counts
 as such lost history, `cdf_change_data_unavailable`: `AUTO` and `INCREMENTAL`
 recompute, `INCREMENTAL STRICT` refuses, and a same-SQL `CREATE OR REPLACE`
 recomputes the view in place (#413, #419). A view an earlier build created with
-a DECIMAL `AVG` derived in DOUBLE (#343) or a further `AVG` of the same
-argument derived in DOUBLE (#496), whose backing table stores a
+a DECIMAL `AVG` derived in DOUBLE (#343), a further `AVG` of the same
+argument derived in DOUBLE (#496) or a function of a DECIMAL `AVG`, such as
+`ROUND(AVG(x), 2)`, applied to its DOUBLE derivation at any type (#497),
+whose backing table stores a
 DECIMAL column at another type than Spark gives it, as an earlier build's
 DECIMAL products, quotients and averages inside sums of aggregates (#353,
 #375) and its sums and differences of different scales (#388, #427) can, or that
@@ -2029,10 +2031,25 @@ and is stored and derived the same way, and so is an average that a refresh
 statement computes once and renames into its column, as a view over a common
 table expression does (#496). An earlier build kept such a further average in
 `DOUBLE`; its views are rebuilt once with reason `projection_changed`, as
-described above. An average inside a larger expression, such as
-`ROUND(AVG(x), 2)`, keeps `DOUBLE`. A refresh statement that would still derive a
+described above. A value of the view's rows that computes over such an average
+without being one, such as `ROUND(AVG(x), 2)`, `CAST(AVG(x) AS DECIMAL(18,2))`,
+`COALESCE(AVG(x), 0)` or `CASE WHEN AVG(x) >= 0.025 THEN 1 ELSE 0 END`, applies
+its function to the exact average, at CREATE and after every refresh, and the
+view stores it at the type Spark gives it (#497). A value of another type,
+such as `CAST(AVG(x) AS FLOAT)`, casts the exact average, and arithmetic over
+such a value, such as `ROUND(AVG(x), 2) * 100`, applies its call to the exact
+average too. An
+earlier build applied the function to the `DOUBLE` derivation, which a
+boundary rounds or compares the other way: six values averaging exactly
+0.025 gave `ROUND(AVG(x), 2)` = 0.02 where Spark gives 0.03. Its views are
+rebuilt once with reason `projection_changed`, even where the stored type is
+the same. In a view that filters its groups with `HAVING`, or orders its rows
+by a computed expression, such a value keeps the native evaluation, as a sum
+or difference over an average there does; a view that orders and limits its
+rows by output names or positions, as a top-k view does, keeps it exact. A
+refresh statement that would still derive a
 stored `DECIMAL` average in `DOUBLE` fails before it writes. See
-`DecimalAverageSpec` and `RepeatedAverageCdfSpec`.
+`DecimalAverageSpec`, `RepeatedAverageCdfSpec` and `NestedAverageCdfSpec`.
 
 `AVG` over an integral value, from `TINYINT` to `BIGINT`, sums the values in
 `DOUBLE`, as Spark's `AVG` does (#390). The compiler kept that sum in the
