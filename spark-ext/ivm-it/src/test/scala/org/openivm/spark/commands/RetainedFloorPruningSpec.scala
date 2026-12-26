@@ -183,8 +183,22 @@ class RetainedFloorPruningSpec extends IvmParitySpecBase("retained-floor-pruning
       raised -> input.countedDay
     }
     days.flatMap(_._1) shouldBe Seq(day0.plusDays(4), day0.plusDays(8))
-    // A count that finds too few rows below its candidate floor is the last until they could be a quarter.
+    // A count that finds too few rows below its candidate floor is the last until a quarter could drop.
     days.flatMap(_._2).distinct shouldBe Seq(day0.minusDays(1), day0.plusDays(1), day0.plusDays(3))
+  }
+
+  it("raises the floor on time for a copy created with less history than its window") {
+    val input = new Input("rfpr_short")
+    // Two days of rows under a seven-day window: none lies near the floor CREATE freezes.
+    (0 to 1).foreach(back => input.append(day0.minusDays(back.toLong)))
+    input.create(day0)
+    (1 to 12).map(d => day0.plusDays(d.toLong)).foreach { day =>
+      input.append(day)
+      input.refreshAt(day).getString(5) shouldBe "incremental_executed"
+      input.check(day)
+      input.holdsAtMostAThirdMoreThan(day.minusDays(9))
+    }
+    input.floorDay shouldBe day0.plusDays(9)
   }
 
   it("refuses a clock more than a day behind a raised floor, before anything advances") {
