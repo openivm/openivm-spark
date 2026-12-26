@@ -54,6 +54,9 @@ object FeatureGate {
   val StateSyncUriKey: String        = "spark.openivm.stateSync.uri"
   val GuardedStateSyncUriKey: String = "spark.openivm.stateSync.guarded.uri"
 
+  /** Use V3 from the first publication. Roots that outgrow V2 or already use V3 always use V3. */
+  val StateSyncIncrementalEnabledKey: String = "spark.openivm.stateSync.incremental.enabled"
+
   /** Opt in to mutation-covered coalescing for synchronous state snapshots. */
   val StateSyncCheckpointEnabledKey: String = "spark.openivm.stateSync.checkpoint.enabled"
 
@@ -649,6 +652,9 @@ object FeatureGate {
       .map(_.trim)
       .filter(_.nonEmpty)
       .orElse(LakehouseRoots.stateSyncUri(spark))
+
+  def stateSyncIncrementalEnabled(spark: SparkSession): Boolean =
+    SparkSessionAccess.contextConfBoolean(spark, StateSyncIncrementalEnabledKey, default = false)
 
   def stateSyncCheckpointEnabled(spark: SparkSession): Boolean =
     SparkSessionAccess.contextConfBoolean(spark, StateSyncCheckpointEnabledKey, default = false)

@@ -95,14 +95,18 @@ object OpenIvmRocksDBRegistry {
         if (entry != null) {
           if (reuse) OpenIvmCheckpointReuse.checkpoint(entry.db, destination)
           else {
-            entry.db.checkpointTo(destination)
-            OpenIvmCheckpointReuse.Capture("fresh")
+            val families = entry.db.checkpointTo(destination)
+            OpenIvmCheckpointReuse.Capture("fresh", families.contains(OpenIvmRocksDB.RetainedBlocks))
           }
         } else {
           val db = new OpenIvmRocksDB(canonicalPath, OpenIvmRocksDBConf.fromSpark(spark), Seq.empty)
-          try db.checkpointTo(destination)
-          finally db.close()
-          OpenIvmCheckpointReuse.Capture(if (reuse) "fallback" else "fresh")
+          val families =
+            try db.checkpointTo(destination)
+            finally db.close()
+          OpenIvmCheckpointReuse.Capture(
+            if (reuse) "fallback" else "fresh",
+            families.contains(OpenIvmRocksDB.RetainedBlocks)
+          )
         }
       } finally lock.unlock()
     }

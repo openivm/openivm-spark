@@ -23,7 +23,7 @@ private[rocksdb] object OpenIvmCheckpointReuse {
 
   private final case class FileCopy(name: String, bytes: Array[Byte], digest: Vector[Byte])
   private final case class Entry(identity: Identity, files: Vector[FileCopy], bytes: Long)
-  final case class Capture(outcome: String, retain: Option[() => Unit] = None)
+  final case class Capture(outcome: String, requiresV3: Boolean, retain: Option[() => Unit] = None)
   private val log           = LoggerFactory.getLogger(getClass)
   private val maxBytes      = 128L * 1024L * 1024L
   private val maxEntries    = 256
@@ -137,15 +137,18 @@ private[rocksdb] object OpenIvmCheckpointReuse {
               retainedBytes += entry.bytes
             }
           }
-          Capture("reuse")
+          Capture("reuse", identity.columnFamilies.contains(OpenIvmRocksDB.RetainedBlocks))
         case _ =>
-          val outcome = if (previous.isDefined) "fallback" else "fresh"
-          db.checkpointTo(destination)
-          Capture(outcome, Some(() => retain(db, destination, identity)))
+          val outcome  = if (previous.isDefined) "fallback" else "fresh"
+          val families = db.checkpointTo(destination)
+          Capture(
+            outcome,
+            families.contains(OpenIvmRocksDB.RetainedBlocks),
+            Some(() => retain(db, destination, identity))
+          )
       }
     }.getOrElse {
-      db.checkpointTo(destination)
-      Capture("fallback")
+      Capture("fallback", db.checkpointTo(destination).contains(OpenIvmRocksDB.RetainedBlocks))
     }
 
   def evict(db: OpenIvmRocksDB): Unit = synchronized { remove(db) }

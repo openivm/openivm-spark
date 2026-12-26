@@ -18,22 +18,35 @@ private[rocksdb] object OpenIvmSnapshotArchive {
     if (Thread.currentThread().isInterrupted)
       throw new java.io.InterruptedIOException("openivm state-sync: interrupted archive operation")
 
-  private def safeName(name: String): Unit =
+  private[rocksdb] def safeName(name: String): Unit =
     if (
-      name.isEmpty || name.startsWith("/") || name.contains("\\") ||
+      name.isEmpty || name.indexOf(0) >= 0 || name.startsWith("/") || name.contains("\\") ||
       name.contains(":") || name.split("/", -1).exists(part => part.isEmpty || part == "." || part == "..")
     )
       throw new IOException(s"openivm state-sync: unsafe archive entry '$name'")
 
-  private def hasCompressionHeadroom(files: Seq[File]): Boolean = {
+  final class ArchiveTooLarge extends IOException("openivm state-sync: archive size limit exceeded")
+
+  final case class Inventory(files: Long, bytes: Long) {
+    def exceedsV2: Boolean = files > MaxEntries || bytes > MaxBytes
+    def nearV2: Boolean    = files >= MaxEntries * 4L / 5 || bytes >= MaxBytes * 4L / 5
+
     // Keep the original compressor near the limit. Reserve 1% for DEFLATE framing and
     // two maximum-length ZIP names plus ZIP64 headers per entry, even if nothing shrinks.
-    var remaining = MaxBytes - MaxBytes / 100 - files.size * 132L * 1024
-    files.forall { file =>
+    def compressionHeadroom: Boolean =
+      bytes <= MaxBytes - MaxBytes / 100 - files * 132L * 1024
+  }
+
+  def inventory(files: Seq[File]): Inventory = {
+    val total = files.foldLeft(0L) { (bytes, file) =>
       checkInterrupted()
-      remaining -= Files.readAttributes(file.toPath, classOf[BasicFileAttributes], LinkOption.NOFOLLOW_LINKS).size()
-      remaining >= 0
+      val attrs = Files.readAttributes(file.toPath, classOf[BasicFileAttributes], LinkOption.NOFOLLOW_LINKS)
+      if (attrs.isSymbolicLink) throw new IOException("openivm state-sync: symbolic state file")
+      if (!attrs.isRegularFile || attrs.size() > Long.MaxValue - bytes)
+        throw new IOException("openivm state-sync: invalid snapshot file or aggregate size")
+      bytes + attrs.size()
     }
+    Inventory(files.size.toLong, total)
   }
 
   private final class AdaptiveZip(sink: java.io.OutputStream) extends ZipOutputStream(sink) {
@@ -41,28 +54,12 @@ private[rocksdb] object OpenIvmSnapshotArchive {
     buf = new Array[Byte](2 * BlockBytes)
     private val probe      = new Deflater(Deflater.BEST_SPEED, true)
     private val sample     = new Array[Byte](4096)
-    private val compressed = new Array[Byte](sample.length * 98 / 100)
+    private val compressor = new CompressionProbe(probe, sample)
     private var level      = Deflater.DEFAULT_COMPRESSION
-
-    private def compressible(bytes: Array[Byte], offset: Int): Boolean = {
-      // Sample each quarter so a noisy prefix doesn't decide the whole block.
-      val stride = BlockBytes / 4
-      val part   = sample.length / 4
-      var i      = 0
-      while (i < 4) {
-        System.arraycopy(bytes, offset + (i + 1) * stride - part, sample, i * part, part)
-        i += 1
-      }
-      probe.reset()
-      probe.setInput(sample)
-      probe.finish()
-      probe.deflate(compressed)
-      probe.finished()
-    }
 
     override def write(bytes: Array[Byte], offset: Int, length: Int): Unit = {
       val next =
-        if (length == BlockBytes && !compressible(bytes, offset)) Deflater.NO_COMPRESSION
+        if (length == BlockBytes && !compressor.compressible(bytes, offset, length)) Deflater.NO_COMPRESSION
         else Deflater.DEFAULT_COMPRESSION
       if (next != level) {
         setLevel(next)
@@ -74,12 +71,45 @@ private[rocksdb] object OpenIvmSnapshotArchive {
 
     override def close(): Unit =
       try super.close()
-      finally probe.end()
+      finally compressor.close()
   }
 
-  def pack(root: File, files: Seq[File], archive: File, beforeCopy: File => Unit): String = {
+  /** Probe an evenly distributed 4 KiB sample before spending CPU compressing a whole block. */
+  final class CompressionProbe(
+      probe: Deflater,
+      sample: Array[Byte] = new Array[Byte](4096)
+  ) extends AutoCloseable {
+    private val compressed = new Array[Byte](sample.length * 98 / 100)
+
+    def compressible(bytes: Array[Byte], offset: Int, length: Int): Boolean = {
+      if (length < sample.length) return true
+      val part = sample.length / 4
+      var i    = 0
+      while (i < 4) {
+        System.arraycopy(bytes, offset + (i + 1) * length / 4 - part, sample, i * part, part)
+        i += 1
+      }
+      probe.reset()
+      probe.setInput(sample)
+      probe.finish()
+      probe.deflate(compressed)
+      probe.finished()
+    }
+
+    override def close(): Unit = probe.end()
+  }
+
+  def pack(
+      root: File,
+      files: Seq[File],
+      archive: File,
+      beforeCopy: File => Unit,
+      captured: Option[Inventory] = None
+  ): String = {
     if (files.size > MaxEntries) throw new IOException("openivm state-sync: archive entry limit exceeded")
-    val adaptive = hasCompressionHeadroom(files)
+    val sizes = captured.getOrElse(inventory(files))
+    if (sizes.exceedsV2) throw new ArchiveTooLarge
+    val adaptive = sizes.compressionHeadroom
     val digest   = MessageDigest.getInstance("SHA-256")
     val sink     = new BufferedOutputStream(new DigestOutputStream(new FileOutputStream(archive), digest))
     val output   = if (adaptive) new AdaptiveZip(sink) else new ZipOutputStream(sink)
@@ -99,7 +129,7 @@ private[rocksdb] object OpenIvmSnapshotArchive {
           while (size >= 0) {
             checkInterrupted()
             total += size
-            if (total > MaxBytes) throw new IOException("openivm state-sync: archive size limit exceeded")
+            if (total > MaxBytes) throw new ArchiveTooLarge
             output.write(buffer, 0, size)
             size = input.read(buffer)
           }
@@ -107,7 +137,7 @@ private[rocksdb] object OpenIvmSnapshotArchive {
         output.closeEntry()
       }
     finally output.close()
-    if (archive.length() > MaxBytes) throw new IOException("openivm state-sync: archive size limit exceeded")
+    if (archive.length() > MaxBytes) throw new ArchiveTooLarge
     checkInterrupted()
     digest.digest().map(byte => f"${byte & 0xff}%02x").mkString
   }
