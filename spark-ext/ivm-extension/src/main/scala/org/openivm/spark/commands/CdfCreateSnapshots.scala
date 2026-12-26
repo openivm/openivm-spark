@@ -130,13 +130,20 @@ private[spark] object CdfCreateSnapshots {
       Map(Property -> encoded)
     }
 
-    def verify(spark: SparkSession): Unit = sources.foreach(verifiedLog(spark, _))
+    /** Resolves every source by name again, over one reading of their catalog entries, and checks each in turn. */
+    def verify(spark: SparkSession): Unit = {
+      val logs = DeltaTableVersion.deltaLogOptions(spark, sources.map(_.name))
+      sources.foreach(source => verified(source, logs.get(source.name)))
+    }
 
     /** The log `source`'s name resolves to, provided it is still the captured data path and table ID. A byte
       * copy of the table elsewhere shares the table ID, so the ID alone does not identify it.
       */
-    private[commands] def verifiedLog(spark: SparkSession, source: Source): DeltaLog = {
-      val log = DeltaTableVersion.deltaLogOption(spark, source.name).getOrElse {
+    private[commands] def verifiedLog(spark: SparkSession, source: Source): DeltaLog =
+      verified(source, DeltaTableVersion.deltaLogOption(spark, source.name))
+
+    private def verified(source: Source, resolved: Option[DeltaLog]): DeltaLog = {
+      val log = resolved.getOrElse {
         throw new IllegalStateException(s"CREATE source '${source.name}' no longer resolves to a Delta table")
       }
       val snapshot = log.update()
@@ -758,9 +765,9 @@ private[spark] object CdfCreateSnapshots {
 
   /** Refuses when a name collected at `snapshots` no longer resolves to the same physical Delta table. */
   def verifyCollected(spark: SparkSession, snapshots: Map[String, Snapshot]): Unit = {
-    val logs = DeltaTableVersion.catalogLogs(spark, snapshots.keys.toSeq)
+    val logs = DeltaTableVersion.deltaLogOptions(spark, snapshots.keys.toSeq)
     snapshots.foreach { case (name, end) =>
-      val log = logs.get(name).orElse(DeltaTableVersion.deltaLogOption(spark, name)).getOrElse {
+      val log = logs.get(name).getOrElse {
         throw new IllegalStateException(s"CDF input '$name' is no longer a Delta table")
       }
       val head = log.update()

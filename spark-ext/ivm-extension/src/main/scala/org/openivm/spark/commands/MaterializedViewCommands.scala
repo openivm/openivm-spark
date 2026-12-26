@@ -2674,13 +2674,16 @@ private[commands] object MvCommandHelper {
       spark: SparkSession,
       reader: String,
       sources: Seq[String]
-  ): Unit =
+  ): Unit = {
+    // Every source is resolved by name, over one reading of their catalog entries.
+    val logs = DeltaTableVersion.deltaLogOptions(spark, sources)
     sources.distinct.foreach { source =>
-      DeltaTableVersion
-        .deltaLogOption(spark, source)
+      logs
+        .get(source)
         .filter(log => StreamingTargetContinuity.owned(log.unsafeVolatileSnapshot))
         .foreach(log => StreamingTargetContinuity.requireReadable(spark, log, log.update(), source, reader))
     }
+  }
 
   /** Whether `candidate` authoritatively depends — by its persisted direct
     * managed-MV dependency map — on the upstream MV identified by `upstreamKey`.

@@ -38,7 +38,11 @@ final class WorkloadFactsRegistry {
       configuredUniqueKeys: Seq[UniqueKey] = Seq.empty,
       resolvedSourceSchemas: Map[String, StructType] = Map.empty
   ): WorkloadConstraintFacts = {
-    val perTable = sourceTables.distinct.map(table => tableFacts(spark, table, resolvedSourceSchemas.get(table)))
+    // One reading of the sources' catalog entries; a source it does not answer is looked up by itself.
+    val registered = DeltaTableVersion.catalogTables(spark, sourceTables)
+    val perTable = sourceTables.distinct.map { table =>
+      tableFacts(spark, table, resolvedSourceSchemas.get(table), registered.get(table))
+    }
     WorkloadConstraintFacts(
       fkRelations =
         distinctFk(configuredFkRelations ++ sessionForeignKeys(spark, sourceTables) ++ perTable.flatMap(_.fkRelations)),
@@ -66,9 +70,10 @@ object WorkloadFactsRegistry {
   private[common] def tableFacts(
       spark: SparkSession,
       table: String,
-      resolvedSchema: Option[StructType]
+      resolvedSchema: Option[StructType],
+      registered: Option[CatalogTable] = None
   ): WorkloadConstraintFacts = {
-    val catalogTable = resolveCatalogTable(spark, table)
+    val catalogTable = registered.orElse(resolveCatalogTable(spark, table))
     val properties   = tableProperties(spark, table, catalogTable)
     // Reuse Spark's analyzed public schema, including generated/identity metadata.
     // Properties still come from fresh catalog/Delta reads on every discovery.

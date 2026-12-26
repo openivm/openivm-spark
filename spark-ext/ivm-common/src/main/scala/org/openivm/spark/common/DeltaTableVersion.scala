@@ -2,6 +2,7 @@ package org.openivm.spark.common
 
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{AnalysisException, SparkSession}
+import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTableType}
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, View}
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
@@ -196,8 +197,50 @@ object DeltaTableVersion {
 
   // Resolve ordinary qualified tables together. Never retain this result across
   // a collection or validation boundary, where registrations can have changed.
-  private[spark] def catalogLogs(spark: SparkSession, names: Seq[String]): Map[String, DeltaLog] = {
-    if (names.size < 2) return Map.empty
+  private[spark] def catalogLogs(spark: SparkSession, names: Seq[String]): Map[String, DeltaLog] =
+    if (names.size < 2) Map.empty
+    else
+      catalogEntries(spark, names, atLeast = 2).flatMap { case (name, table) =>
+        registeredLog(spark, table).map(name -> _)
+      }
+
+  /** The catalog entries of the ordinary qualified names among `names`, read with one catalog call for a database
+    * instead of a lookup for every name: each lookup is a metastore read inside Spark's synchronized Hive client.
+    * A name the call does not answer has no entry and is looked up as before. The entries are a reading of the
+    * registrations at this call, never to be retained across a collection or validation boundary.
+    */
+  private[spark] def catalogTables(spark: SparkSession, names: Seq[String]): Map[String, CatalogTable] =
+    catalogEntries(spark, names, atLeast = 1)
+
+  /** [[deltaLogOption]] of each of `names` that has one, over one reading of their catalog entries.
+    *
+    * An entry that is a view without a location goes straight to the analyzer, which is where its lookup by
+    * identifier ends. An entry that does not yield a committed Delta table, and a name without an entry, resolve as
+    * [[deltaLogOption]] does. The same rule as for [[catalogTables]] applies to keeping the result.
+    */
+  private[spark] def deltaLogOptions(spark: SparkSession, names: Seq[String]): Map[String, DeltaLog] = {
+    val entries = catalogTables(spark, names)
+    names.distinct.flatMap { name =>
+      val log = entries.get(name) match {
+        case Some(view) if view.tableType == CatalogTableType.VIEW && view.storage.locationUri.isEmpty =>
+          analyzerDeltaLog(spark, name).filter { candidate =>
+            try candidate.tableExists
+            catch { case NonFatal(_) => false }
+          }
+        case Some(table) => registeredLog(spark, table).orElse(deltaLogOption(spark, name))
+        case None        => deltaLogOption(spark, name)
+      }
+      log.map(name -> _)
+    }.toMap
+  }
+
+  private def registeredLog(spark: SparkSession, table: CatalogTable): Option[DeltaLog] =
+    if (!table.provider.exists(_.equalsIgnoreCase("delta"))) None
+    else
+      try Some(DeltaLog.forTable(spark, table)).filter(_.tableExists)
+      catch { case NonFatal(_) => None }
+
+  private def catalogEntries(spark: SparkSession, names: Seq[String], atLeast: Int): Map[String, CatalogTable] = {
     val tables = names.distinct.flatMap { name =>
       try {
         val id = CatalystSqlParser.parseTableIdentifier(name)
@@ -208,17 +251,14 @@ object DeltaTableVersion {
     }.toMap
     val batches = tables.keys.toSeq.groupBy(_.database).values
     batches
-      .filter(_.size > 1)
+      .filter(_.size >= atLeast)
       .flatMap { ids =>
         try
           spark.sessionState.catalog.getTablesByName(ids).flatMap { table =>
             for {
               name <- tables.get(table.identifier.copy(catalog = None))
-              if table.identifier.catalog.forall(_ == "spark_catalog") && table.provider
-                .exists(_.equalsIgnoreCase("delta"))
-              log = DeltaLog.forTable(spark, table)
-              if log.tableExists
-            } yield name -> log
+              if table.identifier.catalog.forall(_ == "spark_catalog")
+            } yield name -> table
           }
         catch { case NonFatal(_) => Nil }
       }
