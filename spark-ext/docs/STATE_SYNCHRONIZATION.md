@@ -156,11 +156,18 @@ live state, capture files, recovery work and normal RocksDB compaction.
 
 After the first V3 commit, new retained-input segments use the
 `retained_blocks` column family. Markers and segment seals remain in the
-default family. Existing segments stay readable without rewriting them.
-New segments in the separate family use [UUIDv7](https://www.rfc-editor.org/rfc/rfc9562.html#section-5.7)
-to keep the key ranges of grouped appends close together. Clock changes
-can affect compaction locality. Recovery uses the complete segment IDs,
-source versions, parent links and digests, independently of clock order.
+default family. A seal ending in `retained_blocks:2` selects ordered keys.
+Within the segment, a fixed-width big-endian ordinal puts block `i` at
+`2 × i` and its checksum at `2 × i + 1`. Successive flushes of one large
+append can then occupy disjoint key ranges. Older decimal keys in either
+family remain readable without rewriting the segment. The seal digest
+covers the layout marker. An unknown marker stops recovery.
+
+New segment IDs use [UUIDv7](https://www.rfc-editor.org/rfc/rfc9562.html#section-5.7)
+to keep adjacent appends close together. Existing UUIDv4 IDs remain valid.
+Clock changes can affect compaction locality. Recovery uses the complete
+segment IDs, source versions, parent links and digests independently of
+clock order.
 
 Publication takes a RocksDB checkpoint and never requests compaction.
 RocksDB schedules automatic compaction per column family. Separately, the
@@ -171,6 +178,10 @@ threshold (32 by default, `spark.openivm.rocksdb.compactionThresholdSstCount`)
 and twice the count after the last maintenance compaction for that registration.
 These settings govern the maintenance sweep only. A compaction can replace
 multiple immutable files and cause a burst of writes on the next publication.
+The maintenance threshold counts files across families. The current
+no-argument `compactRange()` targets the default family. A range deletion
+in `retained_blocks` can therefore leave dead bytes until RocksDB reclaims
+them during automatic compaction.
 
 **Retention.** Generation pruning removes old commits and their snapshot
 directories. It leaves shared V3 objects in place, including objects from
@@ -246,6 +257,19 @@ checkpoint to republish just that object and reproduce the original manifest.
 `REPAIRED_ONE` means the subsequent cold restore also passed. Timings and
 byte counts exclude the injection and repair. The probe cleans up its
 temporary local directory on exit.
+
+For a grouped retained append, run the companion regression from `spark-ext`.
+
+```sh
+sbt 'ivmIt/testOnly *RetainedSegmentFlushSpec'
+```
+
+It commits a V3 root, then sends 12 single-row partitions through
+`RetainedDeltaRows.append` in three groups. A small test-only pull budget
+and synchronous flushes make the file boundaries repeatable. It checks
+that the three live SST ranges in `retained_blocks` do not overlap and
+that a cold restore returns all 13 rows including the parent. Production
+keeps its 32 MiB pull budget and normal WAL policy.
 
 ### Asynchronous publication
 
@@ -352,6 +376,15 @@ long commands keep it. It releases the lease when the application ends, after
 its last publication. If its driver is lost, another application can take the
 lease over a quarter TTL after it expires: up to 150 seconds after the crash
 with the default TTL.
+
+On large roots, measure gaps between successful renewals during capture,
+upload and driver garbage collection. A long publication can span multiple
+renewals. Immediately before commit the writer needs more than a quarter
+TTL remaining and attempts to extend the lease if necessary. With the
+default TTL, a gap of 90 seconds after a renewal reaches that margin.
+If driver pauses or storage delays routinely approach it, increase
+`spark.openivm.stateSync.writerLease.ttl` at startup and account for the
+longer takeover delay. Keep the fencing checks enabled.
 
 A command that finds another application's lease watches it before refusing.
 A holder that renews the lease meanwhile is still running, so the command is

@@ -86,17 +86,28 @@ private[spark] object RetainedDeltaRows {
 
   private def key(id: String, index: Long) = RocksDBCodec.utf8(s"accepted_input:v1:$id:$index")
 
-  // Multiple segments can flush together. A UUIDv7 prefix keeps their payload key range
-  // near the end of the new family. Clock skew or ties can cost locality, never correctness.
-  // An accepted segment is still identified by its full UUID and verified parent chain.
-  private def segmentId(payload: String): String = {
+  // Keep the segment prefix for range retirement, even before a seal exists. The unsigned
+  // big-endian suffix places each checksum immediately after its block. Every flush of one
+  // append then covers a disjoint interval, including when the index passes 9 or 99.
+  private final class Layout(val family: String, val marker: String, ordered: Boolean = false) {
+    def entry(id: String, index: Long, checksum: Boolean): Array[Byte] =
+      if (ordered) {
+        val ordinal = (index << 1) | (if (checksum) 1L else 0L)
+        RocksDBCodec.utf8(s"accepted_input:v1:$id:b") ++ RocksDBCodec.encodeLongBE(ordinal)
+      } else key(id, if (checksum) -2L - index else index)
+  }
+
+  private val Legacy        = new Layout(Family, "")
+  private val DecimalBlocks = new Layout(Blocks, Blocks)
+  private val OrderedBlocks = new Layout(Blocks, Blocks + ":2", ordered = true)
+
+  // UUIDv7 groups successive segments. Clock skew or ties can cost locality, never correctness.
+  // Recovery verifies the full ID and the parent chain, including legacy v4 IDs.
+  private def segmentId(): String = {
     val id = UUID.randomUUID()
-    if (payload == Family) id.toString
-    else {
-      // RFC 9562 §5.7. Reuse the random low 12 bits, variant and 62-bit random suffix.
-      val high = (System.currentTimeMillis() << 16) | 0x7000L | (id.getMostSignificantBits & 0x0fffL)
-      new UUID(high, id.getLeastSignificantBits).toString
-    }
+    // RFC 9562 §5.7. Reuse the random low 12 bits, variant and 62-bit random suffix.
+    val high = (System.currentTimeMillis() << 16) | 0x7000L | (id.getMostSignificantBits & 0x0fffL)
+    new UUID(high, id.getLeastSignificantBits).toString
   }
 
   def prepare(spark: SparkSession, view: String, intent: String): Unit = {
@@ -247,12 +258,14 @@ private[spark] object RetainedDeltaRows {
   private val PageSize  = 4
 
   // Contiguous runs of `items` whose bytes fit one pull. A heavier item travels alone.
-  private def pulls(items: IndexedSeq[Int])(bytes: Int => Long)(pull: IndexedSeq[Int] => Unit): Unit = {
+  private def pulls(items: IndexedSeq[Int], pullBytes: Long)(
+      bytes: Int => Long
+  )(pull: IndexedSeq[Int] => Unit): Unit = {
     var from = 0
     while (from < items.length) {
       var until = from + 1
       var total = bytes(items(from))
-      while (until < items.length && total + bytes(items(until)) <= PullBytes) {
+      while (until < items.length && total + bytes(items(until)) <= pullBytes) {
         total += bytes(items(until))
         until += 1
       }
@@ -261,11 +274,11 @@ private[spark] object RetainedDeltaRows {
     }
   }
 
-  private def transfer(blocks: RDD[Array[Byte]])(write: Iterator[Array[Byte]] => Unit): Unit = {
+  private def transfer(blocks: RDD[Array[Byte]], pullBytes: Long)(write: Iterator[Array[Byte]] => Unit): Unit = {
     val sc = blocks.context
     // One job encodes every partition at the cluster's full width, and only it reads the input. A partition
     // within its share of one pull returns its blocks at once; the others report sizes and stay persisted.
-    val share = PullBytes / math.max(1, blocks.getNumPartitions)
+    val share = pullBytes / math.max(1, blocks.getNumPartitions)
     val first = sc.runJob(
       blocks,
       (it: Iterator[Array[Byte]]) => {
@@ -291,8 +304,8 @@ private[spark] object RetainedDeltaRows {
     def bytes(part: Int): Long = sizes(part).foldLeft(0L)(_ + _)
     val (whole, paged) = sizes.indices
       .filter(first(_)._2.isEmpty)
-      .partition(part => sizes(part).length == 1 || bytes(part) <= PullBytes)
-    pulls(whole)(bytes) { group =>
+      .partition(part => sizes(part).length == 1 || bytes(part) <= pullBytes)
+    pulls(whole, pullBytes)(bytes) { group =>
       write(sc.runJob(blocks, (it: Iterator[Array[Byte]]) => it.toArray, group).iterator.flatMap(_.iterator))
     }
 
@@ -316,7 +329,7 @@ private[spark] object RetainedDeltaRows {
         }
         .partitionBy(new HashPartitioner(starts.last))
         .values
-      pulls(weight.indices)(weight(_)) { group =>
+      pulls(weight.indices, pullBytes)(weight(_)) { group =>
         val results = sc.runJob(
           pages,
           (it: Iterator[Array[Array[Byte]]]) => {
@@ -338,40 +351,51 @@ private[spark] object RetainedDeltaRows {
       identity: String,
       version: Long,
       parent: Option[Head]
+  ): Head = append(rows, view, identity, version, parent, PullBytes)
+
+  // A smaller pull budget lets the storage regression exercise several real flushes with tiny inputs.
+  private[common] def append(
+      rows: DataFrame,
+      view: String,
+      identity: String,
+      version: Long,
+      parent: Option[Head],
+      pullBytes: Long
   ): Head = {
+    require(pullBytes > 0L && pullBytes <= PullBytes)
     val stream = isStream(view)
     val stage  = if (stream) streamStages(identity) else Staged
     val schema = rows.schema
     val db     = open(rows.sparkSession, view)
     // Keep recovery markers and seals in their original location. Only a committed V3 snapshot
     // fences older applications before they can open a root containing the new segment layout.
-    val payload = if (OpenIvmStateSync.incrementalSnapshotCommitted(rows.sparkSession)) Blocks else Family
-    val blocks  = rows.queryExecution.toRdd.mapPartitions(encode(_, schema)).persist(StorageLevel.DISK_ONLY)
-    val id      = segmentId(payload)
-    val marker  = stage ++ RocksDBCodec.utf8(id)
-    val hash    = MessageDigest.getInstance("SHA-256")
-    var count   = 0L
+    val layout = if (OpenIvmStateSync.incrementalSnapshotCommitted(rows.sparkSession)) OrderedBlocks else Legacy
+    val blocks = rows.queryExecution.toRdd.mapPartitions(encode(_, schema)).persist(StorageLevel.DISK_ONLY)
+    val id     = segmentId()
+    val marker = stage ++ RocksDBCodec.utf8(id)
+    val hash   = MessageDigest.getInstance("SHA-256")
+    var count  = 0L
     try {
       db.withBatch { batch =>
-        if (payload == Blocks) db.ensureColumnFamilyInBatch(Blocks)
+        if (layout.family == Blocks) db.ensureColumnFamilyInBatch(Blocks)
         OpenIvmRocksDBBatchOps.put(db, batch, Family, marker, RocksDBCodec.utf8(id))
       }
       // Run the jobs outside the shard lock. Only the final seal makes these writes addressable.
-      transfer(blocks) { chunk =>
+      transfer(blocks, pullBytes) { chunk =>
         if (chunk.hasNext) db.withBatch { batch =>
           chunk.foreach { block =>
             val checksum = MessageDigest.getInstance("SHA-256").digest(block)
             hash.update(checksum)
-            OpenIvmRocksDBBatchOps.put(db, batch, payload, key(id, count), block)
-            OpenIvmRocksDBBatchOps.put(db, batch, payload, key(id, -2L - count), checksum)
+            OpenIvmRocksDBBatchOps.put(db, batch, layout.family, layout.entry(id, count, checksum = false), block)
+            OpenIvmRocksDBBatchOps.put(db, batch, layout.family, layout.entry(id, count, checksum = true), checksum)
             count += 1L
           }
         }
       }
       val link = parent.fold("")(p => s"${p.id}\n${p.version}\n${p.digest}")
       // The digest covers the layout. Legacy readers only admit four or six fields.
-      val layout     = if (payload == Blocks) "\n" + Blocks else ""
-      val stampBytes = RocksDBCodec.utf8(s"$identity\n$version\n$count\n$link$layout")
+      val suffix     = if (layout == Legacy) "" else "\n" + layout.marker
+      val stampBytes = RocksDBCodec.utf8(s"$identity\n$version\n$count\n$link$suffix")
       db.withBatch(batch => OpenIvmRocksDBBatchOps.put(db, batch, Family, key(id, -1), stampBytes))
       Head(id, version, hex(hash.digest(stampBytes)))
     } catch {
@@ -407,12 +431,17 @@ private[spark] object RetainedDeltaRows {
 
   private def hex(bytes: Array[Byte]): String = bytes.map(b => f"${b & 255}%02x").mkString
 
-  private def stamp(db: OpenIvmRocksDB, head: Head, identity: String): (Array[Byte], Long, Option[Head], String) = {
+  private def stamp(db: OpenIvmRocksDB, head: Head, identity: String): (Array[Byte], Long, Option[Head], Layout) = {
     val bytes =
       db.get(Family, key(head.id, -1)).getOrElse(throw new IllegalStateException("Missing accepted input state"))
-    val encoded  = RocksDBCodec.fromUtf8(bytes).split("\n", -1)
-    val separate = (encoded.length == 5 || encoded.length == 7) && encoded.last == Blocks
-    val fields   = if (separate) encoded.dropRight(1) else encoded
+    val encoded = RocksDBCodec.fromUtf8(bytes).split("\n", -1)
+    val layout =
+      if (encoded.length == 5 || encoded.length == 7) {
+        if (encoded.last == OrderedBlocks.marker) OrderedBlocks
+        else if (encoded.last == DecimalBlocks.marker) DecimalBlocks
+        else throw new IllegalStateException("Unsupported retained input block layout")
+      } else Legacy
+    val fields = if (layout == Legacy) encoded else encoded.dropRight(1)
     require(
       (fields.length == 4 || fields.length == 6) && fields.head == identity && fields(1).toLong == head.version,
       "Accepted input state does not match the subscription"
@@ -421,7 +450,7 @@ private[spark] object RetainedDeltaRows {
     require(count >= 0, "Invalid accepted input block count")
     val parent = if (fields.length == 6) Some(Head(fields(3), fields(4).toLong, fields(5))) else None
     require(parent.forall(p => p.version >= 0 && p.version < head.version), "Invalid accepted input version chain")
-    (bytes, count, parent, if (separate) Blocks else Family)
+    (bytes, count, parent, layout)
   }
 
   def verify(spark: SparkSession, view: String, head: Head, identity: String): Unit = {
@@ -432,15 +461,15 @@ private[spark] object RetainedDeltaRows {
   private def verifiedParent(db: OpenIvmRocksDB, head: Head, identity: String)(
       visit: (String, Array[Byte], Array[Byte]) => Unit
   ): Option[Head] = {
-    val (bytes, count, parent, payload) = stamp(db, head, identity)
-    val hash                            = MessageDigest.getInstance("SHA-256")
-    var index                           = 0L
+    val (bytes, count, parent, layout) = stamp(db, head, identity)
+    val hash                           = MessageDigest.getInstance("SHA-256")
+    var index                          = 0L
     while (index < count) {
       val checksum = db
-        .get(payload, key(head.id, -2L - index))
+        .get(layout.family, layout.entry(head.id, index, checksum = true))
         .getOrElse(throw new IllegalStateException("Missing accepted input checksum"))
       hash.update(checksum)
-      visit(payload, key(head.id, index), checksum)
+      visit(layout.family, layout.entry(head.id, index, checksum = false), checksum)
       index += 1L
     }
     require(hex(hash.digest(bytes)) == head.digest, "Accepted input digest mismatch")
