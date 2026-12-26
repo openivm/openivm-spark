@@ -333,8 +333,9 @@ private[streaming] object StreamingCheckpointProgress extends Logging {
       case _ =>
     }
 
+    val atEpoch = epoch == batch || commit.contains(epoch)
     val replayProof: Option[() => Unit] =
-      if (epoch == batch || commit.contains(epoch)) {
+      if (atEpoch) {
         if (original.isEmpty) refuse(s"missing checkpoint offsets for Delta query epoch $epoch ($progress)")
         None
       } else {
@@ -376,17 +377,20 @@ private[streaming] object StreamingCheckpointProgress extends Logging {
     def adopt(): (Long, StreamingSinkProof.Receipt) = {
       def decline(reason: String): Nothing =
         refuse(s"cannot adopt Delta query epoch $epoch, which predates range proofs ($progress): $reason")
+      // Past the writer epoch, the checkpoint holds the replay copy of that batch verified above, with the same end.
       val end = original
-        .filter(_ => epoch == batch || commit.contains(epoch))
+        .orElse(if (atEpoch) None else offsets.get(epoch + 1L))
         .getOrElse(decline("the checkpoint is not at that writer epoch"))
       val updated = transaction
         .filter(_.version == epoch)
         .flatMap(_.lastUpdated)
         .getOrElse(decline("the target no longer records the writer transaction"))
-      // Spark plans a batch before the sink commits it, and plans the next batch only after that commit.
+      // Spark plans a batch before the sink commits it, and plans the next batch only after that commit. A replay
+      // repair copies the batch with its plan time, so the next plan is the one after that copy.
       if (end.metadata.forall(_.batchTimestampMs > updated))
         decline("the checkpoint planned that batch after the Delta commit that wrote it")
-      if (offsets.get(epoch + 1L).flatMap(_.metadata).exists(_.batchTimestampMs < updated))
+      val next = if (offsets.get(epoch + 1L).contains(end)) epoch + 2L else epoch + 1L
+      if (offsets.get(next).flatMap(_.metadata).exists(_.batchTimestampMs < updated))
         decline("the checkpoint planned the next batch before the Delta commit of that one")
       val loads = commit.fold(0L)(_ + 1L)
       stateGaps(root, conf, loads).headOption.foreach { store =>
@@ -435,7 +439,8 @@ private[streaming] object StreamingCheckpointProgress extends Logging {
       )
     unsealed.foreach(_.publish())
     replayProof.foreach(_())
-    adoption.foreach { adopted =>
+    // The check after a replay repair adopts the epoch again in the same run, to the receipt it already holds.
+    adoption.filterNot(adopted => receipt.contains(adopted)).foreach { adopted =>
       StreamingSinkProof.writeReceipt(spark, root, adopted)
       logWarning(
         s"Adopted ${target.sqlIdentifier} Delta query epoch $epoch, which predates range proofs, under " +
