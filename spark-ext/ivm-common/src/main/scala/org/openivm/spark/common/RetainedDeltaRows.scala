@@ -471,8 +471,10 @@ private[spark] object RetainedDeltaRows {
             blocks.size,
             () =>
               OpenIvmStateBarrier.withInputBlock(path) {
-                val block =
-                  db.get(Family, blockKey).getOrElse(throw new IllegalStateException("Missing accepted input block"))
+                // Read once per refresh, so kept out of the block cache the other stores read through (#530).
+                val block = db
+                  .getUncached(Family, blockKey)
+                  .getOrElse(throw new IllegalStateException("Missing accepted input block"))
                 require(
                   MessageDigest.isEqual(MessageDigest.getInstance("SHA-256").digest(block), checksum),
                   "Accepted input block digest mismatch"
