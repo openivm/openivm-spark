@@ -24,6 +24,33 @@ private[commands] object SourceFingerprint {
   /** The query now reads columns of `source` that the view's fingerprint does not cover, e.g. through `SELECT *`. */
   final case class Widened(source: String, read: Set[String], now: Set[String]) extends Verdict
 
+  /** The reason of a rebuild that adopts the new types of columns a view reads (#476). */
+  val RetypedReason = "source_schema_changed"
+
+  /** Whether a column `meta`'s view reads changed type, or a view it reads was created again, while every column it
+    * read is still there, as Delta's type widening or a source rewritten with `overwriteSchema` leaves it. A refresh
+    * that does not rebuild the view then refuses with INCOMPATIBLE_VIEW_SCHEMA_CHANGE and names REFRESH ... FULL,
+    * which rebuilds it from its sources' current columns. The sources are read as CREATE recorded their fingerprint,
+    * which every refresh of unchanged sources matches, and as the rebuild records it again.
+    */
+  def retyped(spark: SparkSession, meta: MvMetadata): Boolean =
+    try {
+      val analyzed               = spark.sql(meta.querySql).queryExecution.analyzed
+      val (names, schemas, _, _) = MvCommandHelper.collectSourceSchemas(analyzed)
+      val identities = MvCommandHelper.computeUpstreamMvByQual(spark, names).map { case (source, view) =>
+        source -> MvCatalog.mvIdentity(view)
+      }
+      verify(spark, meta, schemas, identities, () => analyzed) match {
+        case Changed(_) =>
+          SourceReadColumns
+            .recorded(meta)
+            .exists(_.read.forall { case (source, columns) =>
+              schemas.get(source).exists(schema => columns.forall(c => schema.fieldNames.exists(_.equalsIgnoreCase(c))))
+            })
+        case _ => false
+      }
+    } catch { case NonFatal(_) => false }
+
   /** Checks the `schemas` and upstream `identities` of `meta`'s sources against its fingerprint. `analyzed` is the
     * view's query analyzed now; it is needed only for a view recorded before its read columns were, when a source
     * gained a column, or to narrow read columns an older engine recorded. With `narrow` unset, a recorded read set
