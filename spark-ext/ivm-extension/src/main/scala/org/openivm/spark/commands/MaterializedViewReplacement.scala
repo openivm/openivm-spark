@@ -868,7 +868,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
     * each source from the version the view last consumed: VACUUM or log cleanup removed change rows the view has not
     * consumed or the change feed was turned off (#413), the view records no watermark for the source, or the source was
     * overwritten since, as a reader sees its upstream view recompute. Restating the same definition then recomputes the
-    * view, as dbt's --full-refresh expects, whatever its shape (#419).
+    * view, whatever its shape (#419).
     */
   private def lostHistory(spark: SparkSession, meta: MvMetadata): Map[String, String] =
     if (

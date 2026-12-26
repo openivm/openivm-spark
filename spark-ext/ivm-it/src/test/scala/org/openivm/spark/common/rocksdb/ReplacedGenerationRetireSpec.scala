@@ -25,7 +25,7 @@ import scala.jdk.CollectionConverters._
 import scala.util.Try
 
 /** Issue #253: a CREATE OR REPLACE whose delete of the replaced data fails records that data on the published view,
-  * and the next CREATE OR REPLACE or DROP deletes it before a dbt full refresh (DROP, then CREATE) needs the path.
+  * and the next CREATE OR REPLACE or DROP deletes it before a rebuild, DROP and then CREATE, needs the path.
   */
 class ReplacedGenerationRetireSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
 
@@ -178,7 +178,7 @@ class ReplacedGenerationRetireSpec extends AnyFunSpec with Matchers with BeforeA
     (src, view, old, oldId)
   }
 
-  private def dbtFullRefresh(src: String, view: String): Unit = {
+  private def dropAndCreate(src: String, view: String): Unit = {
     sql(s"DROP MATERIALIZED VIEW $view").collect()
     mv(view, H2, gen2(src))
     assertMvCorrect(view, gen2(src))
@@ -188,12 +188,12 @@ class ReplacedGenerationRetireSpec extends AnyFunSpec with Matchers with BeforeA
   }
 
   describe("CREATE OR REPLACE whose replaced data cannot be deleted") {
-    it("records the replaced data, and DROP deletes it so a dbt full refresh is exact") {
+    it("records the replaced data, and DROP deletes it so DROP and CREATE rebuild the view exactly") {
       val (src, view, old, oldId) = failedRetire("rgr1")
       sql(s"INSERT INTO $src VALUES (3, 30)")
       sql(s"REFRESH MATERIALIZED VIEW $view").collect()
       assertMvCorrect(view, gen2(src))
-      dbtFullRefresh(src, view)
+      dropAndCreate(src, view)
       deltaId(old) should not be Some(oldId)
       retireRecord("rgr1") shouldBe None
     }
@@ -207,7 +207,7 @@ class ReplacedGenerationRetireSpec extends AnyFunSpec with Matchers with BeforeA
       deltaId(old) shouldBe Some(oldId)
       hasDelta(stored("rgr2").location) shouldBe true
       assertMvCorrect(view, gen2(src))
-      dbtFullRefresh(src, view)
+      dropAndCreate(src, view)
       deltaId(old) should not be Some(oldId)
     }
 
@@ -225,7 +225,7 @@ class ReplacedGenerationRetireSpec extends AnyFunSpec with Matchers with BeforeA
       val (src, view, old, oldId) = failedRetire("rgr4")
       freshDriver()
       retireRecord("rgr4").exists(_.contains(old)) shouldBe true
-      dbtFullRefresh(src, view)
+      dropAndCreate(src, view)
       deltaId(old) should not be Some(oldId)
     }
 
@@ -295,7 +295,7 @@ class ReplacedGenerationRetireSpec extends AnyFunSpec with Matchers with BeforeA
       assertMvCorrect(view, gen2(src))
       fs.delete(broken, false) shouldBe true
       DeltaLog.clearCache()
-      dbtFullRefresh(src, view)
+      dropAndCreate(src, view)
       deltaId(old) should not be Some(oldId)
     }
   }

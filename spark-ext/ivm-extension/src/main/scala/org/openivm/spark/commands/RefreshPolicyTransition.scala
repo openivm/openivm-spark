@@ -299,8 +299,8 @@ private[commands] object RefreshPolicyTransition {
       .flatMap(raw => scala.util.Try(raw.toLong).toOption)
       .filterNot(restorable(spark, meta.location, _))
 
-  /** What rebuilds a view whose interrupted switch can never finish: DROP, which also drops the views and streaming
-    * tables that read it, and CREATE.
+  /** What rebuilds a view whose interrupted switch can never finish, as its refused reads and refreshes name it
+    * (#379): DROP, which also drops the views and streaming tables that read it, and CREATE.
     */
   def wedgedRecovery(spark: SparkSession, view: String, meta: MvMetadata): String =
     dropAndCreate(view, readers(spark, meta))
@@ -317,23 +317,6 @@ private[commands] object RefreshPolicyTransition {
       case scala.util.Success(Some(reason)) => s"CREATE OR REPLACE refuses it, as $reason: ${dropAndCreate(view, read)}"
       case _                                => dropAndCreate(view, read)
     }
-  }
-
-  /** What rebuilds a view whose stopped switch can never finish, as its refused reads and refreshes name it (#379):
-    * CREATE OR REPLACE, which dbt's --full-refresh runs, where a replacement would accept the view once it releases the
-    * stale journal, otherwise [[wedgedRecovery]].
-    */
-  def pinnedRecovery(spark: SparkSession, view: String, meta: MvMetadata): String = {
-    val read = readers(spark, meta)
-    if (read) s"Other views or streaming tables read it, so CREATE OR REPLACE refuses it: ${dropAndCreate(view, read)}"
-    else if (
-      scala.util
-        .Try(MaterializedViewReplacement.refusal(spark, meta.name, withoutStaleJournal(spark, meta)).isEmpty)
-        .getOrElse(false)
-    )
-      s"Run CREATE OR REPLACE MATERIALIZED VIEW $view with its definition, as dbt run --full-refresh does, or " +
-        dropAndCreate(view, read)
-    else dropAndCreate(view, read)
   }
 
   private def readers(spark: SparkSession, meta: MvMetadata): Boolean =

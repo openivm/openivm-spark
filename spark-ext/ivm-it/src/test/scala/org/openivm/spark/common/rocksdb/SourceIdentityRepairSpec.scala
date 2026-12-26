@@ -80,11 +80,10 @@ class SourceIdentityRepairSpec extends IvmParitySpecBase("source-identity-repair
     replace
     sql(s"INSERT INTO ${p}_seed VALUES (3, 'c')")
     sql(s"INSERT INTO ${p}_fact VALUES (2, 2)")
-    // Without the repair the view refuses and names what recovers it. A source of another identity takes a
-    // redefinition, which refuses a view other views read, so its refusal names no CREATE OR REPLACE.
+    // Without the repair the view refuses and names the one statement that recovers it.
     val refused = intercept[Exception](guarded(p)).getMessage
-    refused should include(s"with one refresh while ${FeatureGate.StrictRepairEnabledKey} is true, or run ALTER")
-    refused.contains("same-definition CREATE OR REPLACE") shouldBe (code != "source_identity_changed")
+    refused should include(s"Recompute it in place with REFRESH MATERIALIZED VIEW `${p}_mv` FULL")
+    refused should not include "CREATE OR REPLACE"
     var fired = false
     val receipt = CommandConcurrencyInjection.withAfterRefreshCollect {
       if (!fired) {
@@ -212,6 +211,39 @@ class SourceIdentityRepairSpec extends IvmParitySpecBase("source-identity-repair
       sql("UPDATE srp_gap_seed SET label = 'a2' WHERE k = 1")
       sql("INSERT INTO srp_gap_seed VALUES (4, 'd')")
       sql("ALTER TABLE srp_gap_seed SET TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')")
+    }
+  }
+
+  it("recomputes a STRICT view in place with the REFRESH ... FULL its refusal names, and keeps it incremental") {
+    Seq(
+      "srp_rfo" -> Seq("INSERT OVERWRITE srp_rfo_seed VALUES (1, 'a2'), (4, 'd')"),
+      "srp_rfr" -> Seq(
+        "CREATE OR REPLACE TABLE srp_rfr_seed (k INT, label STRING) USING DELTA",
+        "INSERT INTO srp_rfr_seed VALUES (1, 'a2'), (4, 'd')"
+      ),
+      "srp_rfg" -> Seq(
+        "ALTER TABLE srp_rfg_seed SET TBLPROPERTIES ('delta.enableChangeDataFeed' = 'false')",
+        "UPDATE srp_rfg_seed SET label = 'a2' WHERE k = 1",
+        "INSERT INTO srp_rfg_seed VALUES (4, 'd')",
+        "ALTER TABLE srp_rfg_seed SET TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')"
+      )
+    ).foreach { case (p, replace) =>
+      withClue(s"$p: ") {
+        create(p, "INCREMENTAL STRICT")
+        replace.foreach(statement => sql(statement))
+        sql(s"INSERT INTO ${p}_fact VALUES (2, 2)")
+        val before  = spark.table(s"${p}_mv").collect().toSet
+        val refused = intercept[Exception](guarded(p)).getMessage
+        refused should include(s"in place with REFRESH MATERIALIZED VIEW `${p}_mv` FULL")
+        spark.table(s"${p}_mv").collect().toSet shouldBe before
+        sql(s"REFRESH MATERIALIZED VIEW ${p}_mv FULL").collect()
+        policy(p) shouldBe RefreshPolicy.IncrementalStrict
+        assertMvCorrect(s"${p}_mv", body(p))
+        sql(s"INSERT INTO ${p}_seed VALUES (2, 'b2')")
+        sql(s"INSERT INTO ${p}_fact VALUES (1, 5)")
+        guarded(p).getAs[String]("outcome") shouldBe "incremental_executed"
+        assertMvCorrect(s"${p}_mv", body(p))
+      }
     }
   }
 
