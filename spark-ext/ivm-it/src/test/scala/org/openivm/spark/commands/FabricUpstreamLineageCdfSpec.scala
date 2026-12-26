@@ -21,7 +21,9 @@ class FabricUpstreamLineageCdfSpec extends IvmParitySpecBase("fabric-upstream-li
   override protected def extraSparkConf: Map[String, String] = Map(
     "spark.sql.session.timeZone"         -> "UTC",
     FeatureGate.StateSyncAsyncEnabledKey -> "false",
-    "spark.openivm.managedTablesRoot"    -> tables
+    "spark.openivm.managedTablesRoot"    -> tables,
+    // One state location for the views in the lakehouse and in `default`, which #473 otherwise keeps apart.
+    FeatureGate.StateSyncUriKey -> new File(warehouseDir, "remote").toURI.toString
   )
 
   // Schema `dbo` of a lakehouse, which refuses a direct lookup by its own name, as Fabric does.
