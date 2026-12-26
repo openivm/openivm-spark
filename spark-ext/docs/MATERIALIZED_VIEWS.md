@@ -2635,7 +2635,9 @@ database name, and a name without one has no folder. A Fabric lakehouse keeps sc
 its notebooks. A view named without a schema therefore lives in `Tables/dbo`, like one
 named `dbo.<view>`. A view that reads another view finds it by either name its relation
 reports: it gets the other view's unique keys, derived or declared, and a same-SQL
-CREATE OR REPLACE rebuilds it when its refresh can't read the other view's history.
+CREATE OR REPLACE rebuilds it when its refresh can't read the other view's history. A
+clock-window view reads a view its own window bounds as a windowed view, not as a
+lookup its lookup limit refuses (#534).
 
 ## Native namespace session isolation
 
