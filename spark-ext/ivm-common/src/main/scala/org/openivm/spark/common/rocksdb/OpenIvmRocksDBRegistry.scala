@@ -589,7 +589,7 @@ object OpenIvmRocksDBRegistry {
     * per-slot; other paths are never blocked.
     */
   def closeAndDelete(dbPath: String)(delete: String => Unit): Unit =
-    OpenIvmStateBarrier.withDbMutation(dbPath) {
+    OpenIvmStateBarrier.withDbMutation(dbPath, durable = true) {
       closeAndDeleteUnderBarrier(dbPath)(delete)
     }
 
