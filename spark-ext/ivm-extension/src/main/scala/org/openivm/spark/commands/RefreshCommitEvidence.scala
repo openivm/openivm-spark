@@ -121,6 +121,36 @@ private[commands] object RefreshCommitEvidence extends Logging {
     )
   }
 
+  /** Evidence field of the commits a Delta-input refresh writes its rows in: the intent it prepared, with the cut and
+    * clock it publishes. A driver that restores OpenIVM state from before that refresh's publication reads the intent
+    * there, and publishes the refresh as the driver that wrote it would have.
+    */
+  private[commands] val IntentField = "i"
+
+  /** Runs `write` with `intent` in the refresh evidence of each commit it makes (see [[IntentField]]). Without refresh
+    * evidence on the session, `write` runs as it is.
+    */
+  def withIntent[A](spark: SparkSession, intent: String)(write: => A): A = {
+    val evidence = spark.conf.getOption(DeltaCommitClassifier.RefreshEvidenceKey)
+    val tag      = spark.conf.getOption(DeltaCommitClassifier.CommitUserMetadataKey)
+    evidence.fold(write) { fields =>
+      val stamped = s"$fields;$IntentField=${encode(intent)}"
+      spark.conf.set(DeltaCommitClassifier.RefreshEvidenceKey, stamped)
+      tag.foreach(t =>
+        spark.conf.set(DeltaCommitClassifier.CommitUserMetadataKey, DeltaCommitClassifier.marker(t) + stamped)
+      )
+      try write
+      finally {
+        spark.conf.set(DeltaCommitClassifier.RefreshEvidenceKey, fields)
+        tag.foreach(spark.conf.set(DeltaCommitClassifier.CommitUserMetadataKey, _))
+      }
+    }
+  }
+
+  /** The intent that a commit's refresh evidence `fields` carry (see [[IntentField]]). */
+  private[commands] def intentOf(fields: Map[String, String]): Option[String] =
+    fields.get(IntentField).flatMap(decode)
+
   // The evidence of the staged changes an intercept refresh consumes: the digest of their staging paths, and for each
   // source in sorted order the latest stamp among them, empty for a source it consumes none of.
   private def staged(sources: Seq[String], batches: Seq[ChangeBatch]): Option[String] = {
@@ -261,7 +291,9 @@ private[commands] object RefreshCommitEvidence extends Logging {
     * needs positive evidence for both bounds: it starts no earlier than the cursor of the state the run started from,
     * `cursors` for the first run, and ends no later than the source's current version. A missing cursor or an
     * unreadable source version leaves the interval unproven. No commit may be missing, and every file that a restore
-    * re-adds must still exist. Anything else, unreadable history included, is unproven.
+    * re-adds must still exist. Commits that only maintain the table, keeping its rows, metadata and protocol as
+    * OPTIMIZE and VACUUM do, carry no evidence and may precede, interleave with or follow those refreshes. Anything
+    * else, unreadable history included, is unproven.
     */
   def provenBase(
       spark: SparkSession,
@@ -271,7 +303,7 @@ private[commands] object RefreshCommitEvidence extends Logging {
       head: Snapshot
   ): Option[Snapshot] =
     Try {
-      chain(spark, meta, binding, cursors, head, head.version).flatMap { _ =>
+      chain(spark, meta, binding, cursors, head, head.version).filter(_.runs.nonEmpty).flatMap { _ =>
         val base = head.deltaLog.getSnapshotAt(meta.lastVersion)
         if (base.version == meta.lastVersion && base.metadata.id == head.metadata.id && restorable(spark, base, head))
           Some(base)
@@ -409,6 +441,7 @@ private[commands] object RefreshCommitEvidence extends Logging {
               "w",
               "c",
               "t",
+              IntentField,
               DeltaCommitClassifier.FinalCommitField,
               DeltaCommitClassifier.WriterTokenField
             )
@@ -419,12 +452,22 @@ private[commands] object RefreshCommitEvidence extends Logging {
       if (runs.lastOption.exists(_.head._2("b") == commit._2("b"))) runs.init :+ (runs.last :+ commit)
       else runs :+ Vector(commit)
     }
+    // OPTIMIZE (V-Order included), VACUUM and every other commit that keeps the table's rows, metadata and protocol
+    // carry no refresh evidence. Such maintenance runs between refreshes, so it can precede, interleave with or follow
+    // the commits of a refresh that stopped. Any other commit without evidence breaks the chain.
+    val evidenced = tagged.map(_._1).toSet
+    // The maintenance commits after a run and before the next one, whose versions its refresh can have recorded.
+    def maintainedAfter(index: Int): Seq[Long] = {
+      val until = runs.lift(index + 1).fold(through + 1L)(_.head._1)
+      commits.collect { case (version, _) if version > runs(index).last._1 && version < until => version }
+    }
     // The states a run's successor can have started from: the run's last refresh published one of its own commit
-    // versions together with the end of each interval it consumed.
-    def published(start: Start, run: Seq[(Long, Map[String, String])]): Seq[Start] = {
-      val last = run.filter(_._2.get("id") == run.last._2.get("id"))
+    // versions, or of the maintenance commits after them, together with the end of each interval it consumed.
+    def published(start: Start, run: Seq[(Long, Map[String, String])], maintained: Seq[Long]): Seq[Start] = {
+      val last     = run.filter(_._2.get("id") == run.last._2.get("id"))
+      val versions = last.map(_._1) ++ maintained
       last.flatMap(_._2.get("x")).distinct match {
-        case Seq() => last.map(commit => start.copy(state = start.state.copy(lastVersion = commit._1)))
+        case Seq() => versions.map(version => start.copy(state = start.state.copy(lastVersion = version)))
         case Seq(x) =>
           ends(x).toSeq.flatMap { values =>
             val saved = start.state.changeWatermarks.collect { case (source, ChangeWatermark.DeltaVersion(v)) =>
@@ -436,8 +479,8 @@ private[commands] object RefreshCommitEvidence extends Logging {
             val properties = start.state.properties ++ MvMetadata.changeWatermarkProperties(consumed.map {
               case (source, end) => source -> ChangeWatermark.DeltaVersion(end)
             }.toMap)
-            last.map { commit =>
-              Start(start.state.copy(lastVersion = commit._1, properties = properties), start.from ++ consumed)
+            versions.map { version =>
+              Start(start.state.copy(lastVersion = version, properties = properties), start.from ++ consumed)
             }
           }
         case _ => Seq.empty
@@ -467,10 +510,13 @@ private[commands] object RefreshCommitEvidence extends Logging {
               start
           }
           .filter(start => run.forall(_._2.get("x").forall(interval(start.from, _))))
-          .map(published(_, run))
+          .map(published(_, run, maintainedAfter(index)))
       case (None, _) => None
     }
-    if (commits.map(_._1) != (first to through) || tagged.size != commits.size) None
+    if (
+      commits.map(_._1) != (first to through) ||
+      commits.exists { case (version, actions) => !evidenced(version) && !DeltaCommitClassifier.maintains(actions) }
+    ) None
     else chained.map(Chain(commits, runs, _))
   }
 
