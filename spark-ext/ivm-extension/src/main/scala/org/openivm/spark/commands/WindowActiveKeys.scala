@@ -932,7 +932,14 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     }
   }
 
-  def replaceKeys(target: String, keys: DataFrame, rows: DataFrame, clock: Option[(String, Long)] = None): Unit = {
+  /** `among` is a test of the target's columns, qualified by `v`, that every stored row of a key in `keys` passes. */
+  def replaceKeys(
+      target: String,
+      keys: DataFrame,
+      rows: DataFrame,
+      clock: Option[(String, Long)] = None,
+      among: Option[String] = None
+  ): Unit = {
     val spark    = rows.sparkSession
     val suffix   = java.util.UUID.randomUUID().toString.replace("-", "_")
     val affected = s"openivm_keys_$suffix"
@@ -949,7 +956,8 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
         keys.schema,
         s"SELECT * FROM ${quote(current)}",
         affected,
-        keys.columns.toSeq
+        keys.columns.toSeq,
+        among
       ) + retained
       // With deletion vectors Delta re-tests the null-safe ON condition
       // on null-padded outer rows. An unmatched all-NULL delete marker
@@ -978,7 +986,8 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       keySchema: StructType,
       replacementSql: String,
       changedView: String,
-      keys: Seq[String]
+      keys: Seq[String],
+      among: Option[String] = None
   ): String = {
     val names =
       targetSchema.fieldNames.toSeq ++ keys.indices.map(i => s"openivm_replace_key_$i") :+ "openivm_replace_delete"
@@ -1001,7 +1010,11 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
         |         true AS $deleteCol
         |  FROM ${quote(changedView)}
         |) AS d
-        |ON d.$deleteCol AND ${keys.zip(keyCols).map { case (k, c) => s"v.${quote(k)} <=> d.$c" }.mkString(" AND ")}
+        |ON d.$deleteCol AND ${keys
+         .zip(keyCols)
+         .map { case (k, c) => s"v.${quote(k)} <=> d.$c" }
+         .mkString(" AND ")}${among
+         .fold("")(test => s" AND ($test)")}
         |WHEN MATCHED THEN DELETE
         |WHEN NOT MATCHED AND NOT d.$deleteCol THEN
         |  INSERT (${columns.mkString(", ")}) VALUES (${columns.map(c => s"d.$c").mkString(", ")})""".stripMargin

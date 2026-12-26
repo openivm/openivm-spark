@@ -12024,7 +12024,7 @@ case class RefreshMaterializedViewCommand(
       if (clocked && !initializingPolicy) {
         def writeSlice(current: MvMetadata, slice: ClockedCdf.KeySlice): Boolean =
           profile.timeStep("clocked_slice_keys") {
-            slice.predicate(hashedKeyPredicate).filter(_.length <= WindowReplaceMaxPredicateBytes)
+            slice.predicate(hashedKeyPredicate(_, _)).filter(_.length <= WindowReplaceMaxPredicateBytes)
           } match {
             case Some(filter) if slice.clock.nonEmpty =>
               profile.timeStep("clocked_slice_carry") {
@@ -12606,7 +12606,25 @@ case class RefreshMaterializedViewCommand(
                   }
                 case None =>
                   val step = strategy.fold(s"${kind}_slice_merge")(s => if (s == "union_rank_keys") s + "_merge" else s)
-                  profile.timeStep(step) { WindowActiveKeys.replaceKeys(target, keys, rows) }
+                  profile.timeStep(step) {
+                    // Delta joins the stored rows of every file the MERGE touches to its source once more, and
+                    // an insert clause leaves only the stored side to broadcast or sort. Only a stored row of a
+                    // changed key can match, so test its key first: equal values of these types hash alike.
+                    val stored = spark.table(target).schema
+                    val hashed = fields.filter { f =>
+                      CdfNetChangeGrouping.lossless(f.dataType) && stored.find(_.name == f.name).exists { s =>
+                        s.dataType == f.dataType &&
+                        org.apache.spark.sql.catalyst.util.CharVarcharUtils.getRawType(s.metadata).isEmpty
+                      }
+                    }
+                    val among =
+                      if (hashed.isEmpty) None
+                      else {
+                        val columns = hashed.map(f => keys.col(quoteCol(f.name))).toSeq
+                        hashedKeyPredicate(keys.select(columns: _*), qualifier = "v.", pruning = true)
+                      }
+                    WindowActiveKeys.replaceKeys(target, keys, rows, among = among)
+                  }
               }
             }
           }
@@ -18119,8 +18137,16 @@ case class RefreshMaterializedViewCommand(
 
   // Apply the same predicate to both sides of a replacement. A collision
   // only widens the slice. Grouping still uses the original columns.
-  private def hashedKeyPredicate(keys: DataFrame, keepDistinct: Boolean = false): Option[String] = {
+  // A qualifier names the relation whose columns the returned predicate tests. A caller that only prunes
+  // rows with it takes the widest map the predicate holds over none: more keys share a bit, and none is lost.
+  private def hashedKeyPredicate(
+      keys: DataFrame,
+      keepDistinct: Boolean = false,
+      qualifier: String = "",
+      pruning: Boolean = false
+  ): Option[String] = {
     val bucket = keys.columns.map(quoteCol).mkString("xxhash64(", ",", ")")
+    val tested = keys.columns.map(qualifier + quoteCol(_)).mkString("xxhash64(", ",", ")")
     val limit  = MaxHashedRepairKeys
     // A duplicate cannot add a bucket. Avoid shuffling wide keys just to
     // eliminate duplicates before the bounded driver collection.
@@ -18146,18 +18172,19 @@ case class RefreshMaterializedViewCommand(
       }
     if (hashes.isEmpty) Some("false")
     else if (hashes.length <= CdfWindowReplaceMaxLiteralKeys)
-      Some(s"$bucket IN (${hashes.mkString(",")})")
+      Some(s"$tested IN (${hashes.mkString(",")})")
     else {
       // Use one word per key, seven bits per byte so each byte is valid
       // ASCII. Both sides use a positive modulus even for Long.MinValue.
-      val bytes = new Array[Byte](hashes.length * java.lang.Long.BYTES)
+      val words = hashes.length * java.lang.Long.BYTES
+      val bytes = new Array[Byte](if (pruning) math.min(words, WidestKeyMapBytes) else words)
       val bits  = 7 * bytes.length
       hashes.foreach { h =>
         val i = Math.floorMod(h, bits.toLong).toInt
         bytes(i / 7) = (bytes(i / 7) | (1 << (i % 7))).toByte
       }
       val payload   = java.util.Base64.getEncoder.encodeToString(bytes)
-      val slot      = s"cast(pmod($bucket, $bits) AS INT)"
+      val slot      = s"cast(pmod($tested, $bits) AS INT)"
       val value     = s"ascii(substring(unbase64('$payload'), cast($slot DIV 7 AS INT) + 1, 1))"
       val predicate = s"getbit($value, $slot % 7) = 1"
       Option(predicate).filter(_.length <= WindowReplaceMaxPredicateBytes)
@@ -18599,6 +18626,8 @@ case class RefreshMaterializedViewCommand(
   private val RegularNtermMaxLiteralKeys     = 10000
   private val WindowReplaceMaxPredicateBytes = 1024 * 1024
   private val MaxHashedRepairKeys            = WindowReplaceMaxPredicateBytes / java.lang.Long.BYTES
+  // Base64 writes three bytes as four characters. The rest of the predicate names the key columns.
+  private val WidestKeyMapBytes = (WindowReplaceMaxPredicateBytes - 8192) / 4 * 3
 
   private def buildWindowNetChangeProbeSql(
       spark: SparkSession,
