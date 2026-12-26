@@ -138,6 +138,7 @@ object OpenIvmStateSync {
   private final class LegacyDrop(val localRoot: String)
 
   private final class BackupState(val passLock: ReentrantLock = new ReentrantLock(true)) {
+    val receipts                   = new OpenIvmSnapshotObjects.Receipts
     val requested                  = new AtomicBoolean(false)
     val running                    = new AtomicBoolean(false)
     val pendingDrop                = new AtomicReference[Object]()
@@ -639,6 +640,10 @@ object OpenIvmStateSync {
     private var capturedBytes                    = Option.empty[Long]
     private var archiveBytes                     = Option.empty[Long]
     private var uploadedBytes                    = Option.empty[Long]
+    private var snapshotVersion                  = Option.empty[Long]
+    private var uploadedObjects                  = Option.empty[Long]
+    private var reusedBytes                      = Option.empty[Long]
+    private var reusedObjects                    = Option.empty[Long]
     private var prunedPaths                      = Option.empty[Long]
 
     def markAdmitted(atNanos: Long): Unit = if (enabled) admittedAtNanos = Some(atNanos)
@@ -693,7 +698,13 @@ object OpenIvmStateSync {
       capturedBytes = bytes
     }
 
-    def markArchive(bytes: Long): Unit = if (enabled) archiveBytes = Some(bytes)
+    def markArchive(bytes: Long, objects: Option[OpenIvmSnapshotObjects.Writer]): Unit = if (enabled) {
+      archiveBytes = Some(bytes)
+      snapshotVersion = Some(if (objects.isDefined) 3L else 2L)
+      uploadedObjects = objects.map(_.uploadedObjects)
+      reusedObjects = objects.map(_.reusedObjects)
+      reusedBytes = objects.map(_.reusedBytes)
+    }
 
     def markUploaded(bytes: Long): Unit = if (enabled) uploadedBytes = Some(bytes)
 
@@ -745,6 +756,12 @@ object OpenIvmStateSync {
         "captured_databases" -> capturedDatabaseCount,
         "captured_files"     -> capturedFileCount,
         "captured_bytes"     -> capturedBytes,
+        "snapshot_version"   -> snapshotVersion,
+        "v2_max_bytes"       -> Some(OpenIvmSnapshotArchive.MaxBytes),
+        "v2_max_files"       -> Some(OpenIvmSnapshotArchive.MaxEntries.toLong),
+        "uploaded_objects"   -> uploadedObjects,
+        "reused_objects"     -> reusedObjects,
+        "reused_bytes"       -> reusedBytes,
         "archive_bytes"      -> archiveBytes,
         "uploaded_bytes"     -> uploadedBytes,
         "pruned_paths"       -> prunedPaths
@@ -1012,6 +1029,10 @@ object OpenIvmStateSync {
   private[openivm] def guardedSqlEnabled(spark: SparkSession): Boolean = guardedUri(spark).isDefined
 
   private def checkGuardedSettings(spark: SparkSession): Unit = {
+    if (FeatureGate.stateSyncIncrementalEnabled(spark))
+      throw new java.io.IOException(
+        "guarded SQL state sync requires V2 archives and does not support incremental snapshots"
+      )
     if (
       spark.sparkContext.isStopped || configuredStateSyncUri(spark).nonEmpty ||
       spark.conf.getOption(FeatureGate.StateSyncUriKey).exists(_.trim.nonEmpty) ||
@@ -1110,7 +1131,8 @@ object OpenIvmStateSync {
   // The same bindings keyed by the configured URI, so a held lease is confirmed without resolving the URI.
   private val writerBindingAliases = new ConcurrentHashMap[String, WriterBinding]()
   // The generation each local state root last restored from or published to each qualified state-sync URI.
-  private val destinationLineage                               = new ConcurrentHashMap[String, Option[String]]()
+  private final case class Lineage(generation: Option[String], incremental: Boolean)
+  private val destinationLineage                               = new ConcurrentHashMap[String, Lineage]()
   @volatile private var writerLeaseClockForTesting: () => Long = null
   private val WriterMarker                                     = "writer"
 
@@ -1133,7 +1155,13 @@ object OpenIvmStateSync {
 
   /** The newest generation `root` restored from or published to `uri`; None while unknown. */
   private def lineage(root: java.nio.file.Path, uri: String): Option[Option[String]] =
-    Option(destinationLineage.get(lineageKey(root, uri)))
+    Option(destinationLineage.get(lineageKey(root, uri))).map(_.generation)
+
+  /** New retained layouts must never become visible to a reader that only understands V2. */
+  private[common] def incrementalSnapshotCommitted(spark: SparkSession): Boolean =
+    stateSyncUri(spark).exists { uri =>
+      Option(destinationLineage.get(lineageKey(OpenIvmStateBarrier.root(spark), uri))).exists(_.incremental)
+    }
 
   // A test that replaces the whole publication has no real destination to fence.
   private def writerLeaseApplies(spark: SparkSession): Boolean =
@@ -1336,15 +1364,25 @@ object OpenIvmStateSync {
     finally output.close()
   }
 
-  private def recordLineage(root: java.nio.file.Path, uri: String, generation: Option[String]): Unit = {
-    destinationLineage.put(lineageKey(root, uri), generation)
+  private def recordLineage(
+      root: java.nio.file.Path,
+      uri: String,
+      generation: Option[String],
+      incremental: Boolean = false
+  ): Unit = {
+    destinationLineage.put(lineageKey(root, uri), Lineage(generation, incremental))
     ()
   }
 
   // A test that replaces the whole publication may name a destination that cannot be resolved.
-  private def recordRestoredLineage(spark: SparkSession, uri: String, generation: Option[String]): Unit =
+  private def recordRestoredLineage(
+      spark: SparkSession,
+      uri: String,
+      generation: Option[String],
+      incremental: Boolean = false
+  ): Unit =
     if (backupPassHookForTesting == null)
-      recordLineage(OpenIvmStateBarrier.root(spark), qualifyStateSyncUri(spark, uri), generation)
+      recordLineage(OpenIvmStateBarrier.root(spark), qualifyStateSyncUri(spark, uri), generation, incremental)
 
   /** A state stopped at its application's end is replaced; the replacement keeps its pass lock, its pending DROP
     * and that DROP's cleanups.
@@ -1841,7 +1879,7 @@ object OpenIvmStateSync {
     val generation  = restorable.map(_.root.getName)
     val stores      = scala.collection.mutable.Set.empty[String]
     def read(destination: File, full: Boolean, localState: Boolean): Boolean =
-      readSnapshot(fs, remoteRoot, destination, restorable, localState) {
+      readSnapshot(fs, remoteRoot, destination, restorable, localState, full) {
         case StoreFile(store, name) =>
           stores += store
           full || name == "CURRENT" || name.startsWith("MANIFEST-")
@@ -1915,7 +1953,7 @@ object OpenIvmStateSync {
       } finally deleteStagedTree(proof.toFile)
     }
     OpenIvmStateBarrier.verifiedPublication(spark, generation)
-    recordRestoredLineage(spark, uri, generation)
+    recordRestoredLineage(spark, uri, generation, committed.flatMap(_.archive).exists(_.incremental))
   }
 
   // Reuse normal undo/commit recovery only for dirty stores and only on private bytes.
@@ -1938,16 +1976,28 @@ object OpenIvmStateSync {
       remoteRoot: Path,
       local: File,
       committed: Option[CommittedSnapshot],
-      localState: Boolean
+      localState: Boolean,
+      full: Boolean
   )(include: String => Boolean): Boolean = {
     val snapshotRoot = committed.map(_.root).getOrElse(remoteRoot)
     committed.flatMap(_.archive).foreach { info =>
-      val remote = new Path(snapshotRoot, "snapshot.zip")
-      if (fs.getFileStatus(remote).getLen != info._1)
-        throw new java.io.IOException("openivm state-sync: archive length mismatch")
-      extractPackedArchive(info, local, include)(archive =>
-        fs.copyToLocalFile(false, remote, new Path(archive.getAbsolutePath), true)
-      )
+      if (info.incremental)
+        OpenIvmIncrementalSnapshot.extract(
+          fs,
+          new Path(remoteRoot, ".openivm-state-sync"),
+          snapshotRoot,
+          info.digest,
+          local,
+          full
+        )(include)
+      else {
+        val remote = new Path(snapshotRoot, "snapshot.zip")
+        if (fs.getFileStatus(remote).getLen != info.bytes)
+          throw new java.io.IOException("openivm state-sync: archive length mismatch")
+        extractPackedArchive(info.bytes -> info.digest, local, include)(archive =>
+          fs.copyToLocalFile(false, remote, new Path(archive.getAbsolutePath), true)
+        )
+      }
       return true
     }
     Files.createDirectories(local.toPath)
@@ -1974,7 +2024,12 @@ object OpenIvmStateSync {
   }
 
   private final case class CapturedState(databaseCount: Int, mutationGeneration: Option[Long])
-  private final case class PackedArchive(checksum: String, archiveBytes: Long, mutationGeneration: Option[Long])
+  private final case class PackedArchive(
+      checksum: String,
+      archiveBytes: Long,
+      mutationGeneration: Option[Long],
+      objects: Option[OpenIvmSnapshotObjects.Writer]
+  )
   private final case class PruneResult(deletedPaths: Long, failure: Option[Throwable])
 
   private def backupNowInternal(
@@ -2008,9 +2063,11 @@ object OpenIvmStateSync {
       throw new java.io.IOException(s"openivm state-sync: cannot create snapshot $remoteRoot")
     trace.setSnapshotGeneration(generation)
     var publication = Option.empty[SnapshotPublication]
-    withPackedSnapshot(spark, local, generation, trace, Some(state), allowReuse = true) {
-      (archive, archiveBytes, checksum, captured, onCommitted) =>
-        publishLegacy(
+    val objects     = new OpenIvmSnapshotObjects.Writer(fs, controlRoot, state.receipts)
+    val incremental = FeatureGate.stateSyncIncrementalEnabled(spark) || incrementalSnapshotCommitted(spark)
+    withPackedSnapshot(spark, local, generation, trace, Some(state), Some(objects), incremental) {
+      (archive, packed, onCommitted) =>
+        publishSnapshot(
           spark,
           uri,
           fs,
@@ -2019,13 +2076,13 @@ object OpenIvmStateSync {
           remoteRoot,
           generation,
           archive,
-          archiveBytes,
-          checksum,
+          packed,
           trace,
           onCommitted,
           writer
         )
-        publication = Some(SnapshotPublication(generation, captured, checksum, archiveBytes))
+        publication =
+          Some(SnapshotPublication(generation, packed.mutationGeneration, packed.checksum, packed.archiveBytes))
     }
     publication
   }
@@ -2036,14 +2093,15 @@ object OpenIvmStateSync {
       generation: String,
       trace: BackupPassTrace,
       backup: Option[BackupState],
-      allowReuse: Boolean
+      objects: Option[OpenIvmSnapshotObjects.Writer],
+      incremental: Boolean
   )(
-      consume: (File, Long, String, Option[Long], () => Unit) => Unit
+      consume: (File, PackedArchive, () => Unit) => Unit
   ): Unit = {
     OpenIvmStateBarrier.register(spark)
     val archive            = new File(local.getParentFile, s".openivm-state-snapshot-$generation.zip")
     val capture            = Files.createTempDirectory(local.getParentFile.toPath, ".openivm-state-capture-").toFile
-    val reuse              = allowReuse && FeatureGate.stateSyncCheckpointReuseEnabled(spark)
+    val reuse              = objects.isDefined && FeatureGate.stateSyncCheckpointReuseEnabled(spark)
     var outcomes           = Vector.empty[(String, OpenIvmCheckpointReuse.Capture)]
     var published          = false
     var coveredLegacyDrop  = Option.empty[(BackupState, LegacyDrop)]
@@ -2112,28 +2170,51 @@ object OpenIvmStateSync {
       }
 
       val packed = trace.measure("spark.backup.pack_hash", "durability") {
-        val files = backupFiles(capture)
-        if (trace.enabled) {
-          val capturedBytes = files.foldLeft(Option(0L)) { (total, file) =>
-            total.flatMap { bytes =>
-              try Some(bytes + Files.size(file.toPath))
-              catch { case NonFatal(_) => None }
+        val files     = backupFiles(capture)
+        val inventory = OpenIvmSnapshotArchive.inventory(files)
+        trace.markCapturedInventory(files.size, Some(inventory.bytes))
+        if (inventory.nearV2 && !incremental) {
+          val largest = files
+            .groupBy { file =>
+              capture.toPath.relativize(file.toPath).toString.replace(File.separatorChar, '/') match {
+                case StoreFile(store, _) => store
+                case _                   => "other"
+              }
             }
-          }
-          trace.markCapturedInventory(files.size, capturedBytes)
+            .iterator
+            .map { case (name, group) => name -> group.iterator.map(_.length()).sum }
+            .toVector
+            .sortBy(-_._2)
+            .take(3)
+            .mkString(", ")
+          log.warn(
+            "openivm state-sync: captured " + inventory.bytes + "/" + OpenIvmSnapshotArchive.MaxBytes +
+              " V2 bytes, " + inventory.files + "/" + OpenIvmSnapshotArchive.MaxEntries +
+              " V2 files, largest stores (bytes) " + largest
+          )
         }
-        val checksum = OpenIvmSnapshotArchive.pack(
-          capture,
-          files,
-          archive,
-          file => {
-            val hook = beforeLocalFileCopyHookForTesting
-            if (hook != null) hook(file)
-          }
-        )
-        val archiveBytes = archive.length()
-        trace.markArchive(archiveBytes)
-        PackedArchive(checksum, archiveBytes, capturedMutationGeneration)
+        def beforeCopy(file: File): Unit = {
+          val hook = beforeLocalFileCopyHookForTesting
+          if (hook != null) hook(file)
+        }
+        def packIncremental(): PackedArchive = {
+          val checksum = OpenIvmIncrementalSnapshot.pack(capture, files, archive, objects.get, beforeCopy)
+          PackedArchive(checksum, archive.length(), capturedMutationGeneration, objects)
+        }
+        val result =
+          if (incremental || (objects.isDefined && inventory.exceedsV2)) packIncremental()
+          else
+            try {
+              val checksum = OpenIvmSnapshotArchive.pack(capture, files, archive, beforeCopy, Some(inventory))
+              PackedArchive(checksum, archive.length(), capturedMutationGeneration, None)
+            } catch {
+              // Even when the expanded inventory fits, incompressible bytes plus ZIP framing can cross the cap.
+              case _: OpenIvmSnapshotArchive.ArchiveTooLarge if objects.isDefined =>
+                Files.deleteIfExists(archive.toPath)
+                packIncremental()
+            }
+        trace.markArchive(result.archiveBytes, result.objects)
+        result
       }
       val onCommitted = () => {
         published = true
@@ -2161,7 +2242,7 @@ object OpenIvmStateSync {
         }
         if (reuse) outcomes.foreach(_._2.retain.foreach(_()))
       }
-      consume(archive, packed.archiveBytes, packed.checksum, packed.mutationGeneration, onCommitted)
+      consume(archive, packed, onCommitted)
     } finally {
       if (reuse && !published)
         log.warn(s"openivm state-sync: checkpoint generation=$generation outcome=failed_publication")
@@ -2170,7 +2251,7 @@ object OpenIvmStateSync {
     }
   }
 
-  private def publishLegacy(
+  private def publishSnapshot(
       spark: SparkSession,
       uri: String,
       fs: FileSystem,
@@ -2179,14 +2260,18 @@ object OpenIvmStateSync {
       remoteRoot: Path,
       generation: String,
       archive: File,
-      archiveBytes: Long,
-      checksum: String,
+      packed: PackedArchive,
       trace: BackupPassTrace,
       onCommitted: () => Unit,
       writer: Option[StateSyncWriterLease]
   ): Unit = {
-    val remoteArchive = new Path(remoteRoot, "snapshot.zip")
-    val copyHook      = copyLocalFileHookForTesting
+    val incremental  = packed.objects.isDefined
+    val archiveBytes = packed.archiveBytes
+    val checksum     = packed.checksum
+    val version      = if (incremental) "V3" else "V2"
+    val remoteArchive =
+      new Path(remoteRoot, if (incremental) OpenIvmIncrementalSnapshot.ManifestName else "snapshot.zip")
+    val copyHook = copyLocalFileHookForTesting
     trace.measure("spark.backup.upload", "durability") {
       if (copyHook != null) copyHook(fs, archive, remoteArchive)
       else fs.copyFromLocalFile(false, true, new Path(archive.getAbsolutePath), remoteArchive)
@@ -2194,7 +2279,9 @@ object OpenIvmStateSync {
       val remoteBytes = fs.getFileStatus(remoteArchive).getLen
       if (remoteBytes != archiveBytes)
         throw new java.io.IOException("openivm state-sync: uploaded archive length mismatch")
-      trace.markUploaded(remoteBytes)
+      if (incremental)
+        OpenIvmSnapshotObjects.verified(fs, remoteArchive, OpenIvmSnapshotObjects.Ref(remoteBytes.toInt, checksum))
+      trace.markUploaded(remoteBytes + packed.objects.fold(0L)(_.uploadedBytes))
     }
     // Every publication carries the writer's fencing token beside its archive.
     writer.foreach(lease => writeWriterMarker(fs, remoteRoot, lease))
@@ -2204,7 +2291,7 @@ object OpenIvmStateSync {
       val output = fs.create(pendingCommit, false)
       try
         output.write(
-          s"OPENIVM_STATE_SNAPSHOT_V2\n$generation\n$archiveBytes\n${checksum}\n".getBytes(
+          s"OPENIVM_STATE_SNAPSHOT_$version\n$generation\n$archiveBytes\n${checksum}\n".getBytes(
             StandardCharsets.UTF_8
           )
         )
@@ -2224,15 +2311,18 @@ object OpenIvmStateSync {
       }
       if (!fs.rename(pendingCommit, committed))
         throw new java.io.IOException(s"openivm state-sync: cannot publish snapshot commit $committed")
-      recordLineage(OpenIvmStateBarrier.root(spark), uri, Some(generation))
+      recordLineage(OpenIvmStateBarrier.root(spark), uri, Some(generation), incremental)
+      packed.objects.foreach(_.committed())
       OpenIvmStateBarrier.verifiedPublication(spark, Some(generation))
       trace.markPublished()
       writer.foreach(_.afterCommit(generation))
     }
     onCommitted()
-    log.info(
-      s"openivm state-sync: published packed snapshot $generation ($archiveBytes bytes) at $uri"
-    )
+    val detail = packed.objects.fold("") { objects =>
+      " uploaded_objects=" + objects.uploadedObjects + " uploaded_object_bytes=" + objects.uploadedBytes +
+        " reused_objects=" + objects.reusedObjects + " reused_bytes=" + objects.reusedBytes
+    }
+    log.info(s"openivm state-sync: published $version snapshot $generation ($archiveBytes bytes)$detail at $uri")
     val pruneStarted = trace.beginPhase("spark.backup.prune", "lifecycle")
     val pruned       = pruneGenerations(fs, controlRoot, FeatureGate.stateSyncRetainGenerations(spark))
     trace.markPruned(pruned.deletedPaths)
@@ -2261,8 +2351,10 @@ object OpenIvmStateSync {
   ): Unit = {
     store.verifyNamespace()
     val local = localRoot(spark)
-    withPackedSnapshot(spark, local, generation.value, trace, backup, allowReuse = false) {
-      (archive, length, digest, _, onCommitted) =>
+    withPackedSnapshot(spark, local, generation.value, trace, backup, objects = None, incremental = false) {
+      (archive, packed, onCommitted) =>
+        val length = packed.archiveBytes
+        val digest = packed.checksum
         val receipt = trace.measure("spark.backup.upload", "durability") {
           val uploaded = store.sealUpload(generation, archive, length, digest)
           trace.markUploaded(uploaded.bytes)
@@ -2414,12 +2506,13 @@ object OpenIvmStateSync {
       hook: StateSyncRequestReceipt => Unit
   ): Unit = stateSyncRequestReceiptHookForTesting = hook
 
-  private final case class CommittedSnapshot(root: Path, archive: Option[(Long, String)])
+  private final case class SnapshotProof(bytes: Long, digest: String, incremental: Boolean)
+  private final case class CommittedSnapshot(root: Path, archive: Option[SnapshotProof])
 
   private val PendingRecord = """\.([0-9]{19}-[0-9a-f-]{36})\.pending""".r
 
-  /** Reads a completion record, V1 (no archive proof) or V2 (archive length and SHA-256). */
-  private def readCommitRecord(fs: FileSystem, status: FileStatus, generation: String): Option[(Long, String)] = {
+  /** Reads a completion record, V1 (loose files), V2 (ZIP proof) or V3 (root manifest proof). */
+  private def readCommitRecord(fs: FileSystem, status: FileStatus, generation: String): Option[SnapshotProof] = {
     if (status.getLen > 4096) throw new java.io.IOException("openivm state-sync: oversized snapshot commit")
     val input = fs.open(status.getPath)
     val record =
@@ -2429,9 +2522,10 @@ object OpenIvmStateSync {
       throw new java.io.IOException(s"openivm state-sync: invalid snapshot commit ${status.getPath}")
     if (record == s"OPENIVM_STATE_SNAPSHOT_V1\n$generation\n") None
     else {
-      val lines = record.split("\\n", -1)
+      val lines       = record.split("\\n", -1)
+      val incremental = lines.headOption.contains("OPENIVM_STATE_SNAPSHOT_V3")
       if (
-        lines.length != 5 || lines(0) != "OPENIVM_STATE_SNAPSHOT_V2" ||
+        lines.length != 5 || (!incremental && lines(0) != "OPENIVM_STATE_SNAPSHOT_V2") ||
         lines(1) != generation || !lines(2).matches("[0-9]{1,12}") ||
         !lines(3).matches("[0-9a-f]{64}") || lines(4).nonEmpty
       )
@@ -2439,7 +2533,9 @@ object OpenIvmStateSync {
       val length = lines(2).toLong
       if (length > OpenIvmSnapshotArchive.MaxBytes)
         throw new java.io.IOException("openivm state-sync: archive size limit exceeded")
-      Some(length -> lines(3))
+      if (incremental && length != OpenIvmIncrementalSnapshot.RootBytes)
+        throw new java.io.IOException("openivm state-sync: invalid V3 manifest length")
+      Some(SnapshotProof(length, lines(3), incremental))
     }
   }
 

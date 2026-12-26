@@ -1,0 +1,194 @@
+package org.openivm.spark.common.rocksdb
+
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream, DataInputStream, DataOutputStream, File, IOException}
+import java.nio.file.{Files, Path}
+import java.util.zip.DeflaterOutputStream
+
+import org.apache.hadoop.conf.Configuration
+import org.apache.hadoop.fs.{FileSystem, Path => RemotePath}
+import org.scalatest.funspec.AnyFunSpec
+import org.scalatest.matchers.should.Matchers
+import scala.jdk.CollectionConverters._
+
+class OpenIvmIncrementalSnapshotSpec extends AnyFunSpec with Matchers {
+  import OpenIvmIncrementalSnapshot._
+  import OpenIvmSnapshotObjects._
+
+  private val fs = FileSystem.getLocal(new Configuration()).getRawFileSystem
+
+  private class Fixture(val dir: Path) {
+    val source: File        = Files.createDirectory(dir.resolve("source")).toFile
+    val control: RemotePath = new RemotePath(dir.toUri)
+    val receipts            = new Receipts
+    val files               = scala.collection.mutable.ArrayBuffer.empty[File]
+
+    def write(name: String, data: Array[Byte]): File = {
+      val file = new File(source, name)
+      Files.createDirectories(file.getParentFile.toPath)
+      Files.write(file.toPath, data)
+      files += file
+      file
+    }
+
+    def publish(name: String, input: Seq[File] = files.toVector): Writer = {
+      val manifest = Files.createDirectory(dir.resolve(name)).resolve(ManifestName).toFile
+      val writer   = new Writer(fs, control, receipts)
+      val digest   = pack(source, input, manifest, writer, _ => ())
+      digest shouldBe OpenIvmSnapshotArchive.sha256(manifest)
+      manifest.length() shouldBe RootBytes
+      writer.committed()
+      writer
+    }
+
+    def restore(name: String, include: String => Boolean = _ => true): File = {
+      val manifest = dir.resolve(name).resolve(ManifestName).toFile
+      val local    = new File(dir.toFile, "restore-" + name)
+      extract(
+        fs,
+        control,
+        new RemotePath(dir.resolve(name).toUri),
+        OpenIvmSnapshotArchive.sha256(manifest),
+        local,
+        full = true
+      )(include)
+      local
+    }
+
+    // Re-sign the containing proof to exercise structural checks beyond transport corruption.
+    def replaceLeaf(name: String)(write: DataOutputStream => Unit): Unit = {
+      val buffer = new ByteArrayOutputStream()
+      val out    = new DataOutputStream(new DeflaterOutputStream(buffer))
+      try write(out)
+      finally out.close()
+      val ref      = new Writer(fs, control, receipts).put(buffer.toByteArray)
+      val manifest = dir.resolve(name).resolve(ManifestName)
+      val old      = Files.readAllBytes(manifest)
+      val root     = new DataOutputStream(Files.newOutputStream(manifest))
+      try {
+        root.write(old, 0, 20)
+        ref.write(root)
+      } finally root.close()
+    }
+  }
+
+  private def fixture(test: Fixture => Unit): Unit = {
+    val root = Files.createTempDirectory("ivm-v3-")
+    try test(new Fixture(root))
+    finally {
+      val walk = Files.walk(root)
+      try walk.iterator().asScala.toVector.reverse.foreach(p => Files.deleteIfExists(p))
+      finally walk.close()
+    }
+  }
+
+  it("uses Long totals at both inclusive V2 limits and well beyond a terabyte") {
+    import OpenIvmSnapshotArchive._
+    Inventory(MaxEntries - 1, MaxBytes - 1).exceedsV2 shouldBe false
+    Inventory(MaxEntries, MaxBytes).exceedsV2 shouldBe false
+    Inventory(MaxEntries, MaxBytes + 1).exceedsV2 shouldBe true
+    Inventory(MaxEntries + 1, 0L).exceedsV2 shouldBe true
+    Inventory(3L, Seq(1L << 35, 1L << 35, 1L).sum).exceedsV2 shouldBe true
+    Inventory(1L, 1L << 50).exceedsV2 shouldBe true
+    Inventory(1L, Long.MaxValue).compressionHeadroom shouldBe false
+  }
+
+  it("round trips a multi-block file, changes just its tail and reuses an identical capture") {
+    fixture { f =>
+      val bytes = new Array[Byte](BlockBytes + 100)
+      new java.util.Random(510L).nextBytes(bytes)
+      val file = f.write("mvs/a/rocksdb/000001.sst", bytes)
+      f.write("mvs/a/rocksdb/CURRENT", "MANIFEST-00001\n".getBytes("UTF-8"))
+      f.write("empty", Array.emptyByteArray)
+      val first = f.publish("first")
+      first.uploadedObjects shouldBe 4L
+      val identical = f.publish("same", f.files.reverse.toVector)
+      identical.uploadedBytes shouldBe 0L
+      identical.reusedBytes shouldBe first.uploadedBytes
+      bytes(bytes.length - 1) = 1.toByte
+      Files.write(file.toPath, bytes)
+      val changed = f.publish("changed")
+      changed.reusedBytes shouldBe BlockBytes.toLong
+      changed.uploadedBytes should be < 4096L
+      val restored = f.restore("changed")
+      OpenIvmSnapshotArchive.sha256(new File(restored, "mvs/a/rocksdb/000001.sst")) shouldBe OpenIvmSnapshotArchive
+        .sha256(file)
+      new File(restored, "empty").isFile shouldBe true
+      val proof = f.restore("same", _.endsWith("/CURRENT"))
+      new File(proof, "mvs/a/rocksdb/000001.sst").exists() shouldBe false
+      new File(proof, "mvs/a/rocksdb/CURRENT").isFile shouldBe true
+    }
+  }
+
+  it("partitions a single large owner and bounds a sparse edit by the changed directory path") {
+    fixture { f =>
+      val prefix = "mvs/a/rocksdb/openivm-manifests/"
+      (0 until 600).foreach(i => f.write(prefix + i, Array(i.toByte)))
+      val first = f.publish("first")
+      first.uploadedObjects should be > 10L
+      Files.write(f.files.head.toPath, Array[Byte](42))
+      val second = f.publish("second")
+      second.uploadedObjects shouldBe 2L
+      second.reusedObjects shouldBe first.uploadedObjects - 2
+      val result = f.restore("second")
+      f.files.foreach { file =>
+        Files.readAllBytes(result.toPath.resolve(prefix + file.getName)) shouldBe Files.readAllBytes(file.toPath)
+      }
+    }
+  }
+
+  it("represents an empty generation without relying on a previous generation") {
+    fixture { f =>
+      f.publish("empty")
+      f.restore("empty").listFiles() shouldBe empty
+    }
+  }
+
+  it("rejects unsafe and duplicate names even with matching root and page checksums") {
+    Seq("../escape", "a//b", "a\u0000b", "/tmp/bad", "a").foreach { invalid =>
+      fixture { f =>
+        f.write("a", Array.emptyByteArray)
+        f.write("b", Array.emptyByteArray)
+        f.publish("bad")
+        f.replaceLeaf("bad") { out =>
+          out.writeByte(0)
+          out.writeInt(2)
+          Seq("a", invalid).foreach { path =>
+            out.writeUTF(path)
+            out.writeLong(0L)
+          }
+        }
+        intercept[IOException](f.restore("bad", _ => false))
+        Files.exists(f.dir.resolve("escape")) shouldBe false
+      }
+    }
+  }
+
+  it("rejects unbounded compressed pages and invalid object references") {
+    fixture { f =>
+      f.publish("bomb")
+      f.replaceLeaf("bomb")(_.write(new Array[Byte](256 * 1024 + 1)))
+      intercept[IOException](f.restore("bomb")).getMessage should include("page encoding")
+    }
+    Seq(Ref(0, "0" * 64), Ref(BlockBytes + 1, "0" * 64), Ref(100, "../" + "0" * 61)).foreach { ref =>
+      val data = new ByteArrayOutputStream()
+      ref.write(new DataOutputStream(data))
+      intercept[IOException](readRef(new DataInputStream(new ByteArrayInputStream(data.toByteArray))))
+    }
+  }
+
+  it("rejects a short local capture and interruptions before publishing any root") {
+    fixture { f =>
+      val file     = f.write("file", Array[Byte](1, 2, 3))
+      val manifest = new File(f.dir.toFile, "manifest")
+      val writer   = new Writer(fs, f.control, f.receipts)
+      intercept[IOException](pack(f.source, Seq(file), manifest, writer, p => Files.write(p.toPath, Array[Byte](1))))
+      manifest.exists() shouldBe false
+      Thread.currentThread().interrupt()
+      try {
+        intercept[java.io.InterruptedIOException](pack(f.source, Seq(file), manifest, writer, _ => ()))
+        Thread.currentThread().isInterrupted shouldBe true
+      } finally Thread.interrupted()
+      manifest.exists() shouldBe false
+    }
+  }
+}

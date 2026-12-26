@@ -18,23 +18,36 @@ private[rocksdb] object OpenIvmSnapshotArchive {
     if (Thread.currentThread().isInterrupted)
       throw new java.io.InterruptedIOException("openivm state-sync: interrupted archive operation")
 
-  private def safeName(name: String): Unit =
+  private[rocksdb] def safeName(name: String): Unit =
     if (
-      name.isEmpty || name.startsWith("/") || name.contains("\\") ||
+      name.isEmpty || name.indexOf(0) >= 0 || name.startsWith("/") || name.contains("\\") ||
       name.contains(":") || name.split("/", -1).exists(part => part.isEmpty || part == "." || part == "..")
     )
       throw new IOException(s"openivm state-sync: unsafe archive entry '$name'")
 
-  private def hasCompressionHeadroom(files: Seq[File]): Boolean = {
+  final case class Inventory(files: Long, bytes: Long) {
+    def exceedsV2: Boolean = files > MaxEntries || bytes > MaxBytes
+    def nearV2: Boolean    = files >= MaxEntries * 4L / 5 || bytes >= MaxBytes * 4L / 5
+
     // Keep the original compressor near the limit. Reserve 1% for DEFLATE framing and
     // two maximum-length ZIP names plus ZIP64 headers per entry, even if nothing shrinks.
-    var remaining = MaxBytes - MaxBytes / 100 - files.size * 132L * 1024
-    files.forall { file =>
-      checkInterrupted()
-      remaining -= Files.readAttributes(file.toPath, classOf[BasicFileAttributes], LinkOption.NOFOLLOW_LINKS).size()
-      remaining >= 0
-    }
+    def compressionHeadroom: Boolean =
+      bytes <= MaxBytes - MaxBytes / 100 - files * 132L * 1024
   }
+
+  def inventory(files: Seq[File]): Inventory = {
+    val total = files.foldLeft(0L) { (bytes, file) =>
+      checkInterrupted()
+      val attrs = Files.readAttributes(file.toPath, classOf[BasicFileAttributes], LinkOption.NOFOLLOW_LINKS)
+      if (attrs.isSymbolicLink) throw new IOException("openivm state-sync: symbolic state file")
+      if (!attrs.isRegularFile || attrs.size() > Long.MaxValue - bytes)
+        throw new IOException("openivm state-sync: invalid snapshot file or aggregate size")
+      bytes + attrs.size()
+    }
+    Inventory(files.size.toLong, total)
+  }
+
+  final class ArchiveTooLarge extends IOException("openivm state-sync: archive size limit exceeded")
 
   private final class AdaptiveZip(sink: java.io.OutputStream) extends ZipOutputStream(sink) {
     // Drain a whole block on a level change, rather than feeding zlib in 512-byte slices.
@@ -77,9 +90,17 @@ private[rocksdb] object OpenIvmSnapshotArchive {
       finally probe.end()
   }
 
-  def pack(root: File, files: Seq[File], archive: File, beforeCopy: File => Unit): String = {
+  def pack(
+      root: File,
+      files: Seq[File],
+      archive: File,
+      beforeCopy: File => Unit,
+      captured: Option[Inventory] = None
+  ): String = {
     if (files.size > MaxEntries) throw new IOException("openivm state-sync: archive entry limit exceeded")
-    val adaptive = hasCompressionHeadroom(files)
+    val sizes = captured.getOrElse(inventory(files))
+    if (sizes.exceedsV2) throw new ArchiveTooLarge
+    val adaptive = sizes.compressionHeadroom
     val digest   = MessageDigest.getInstance("SHA-256")
     val sink     = new BufferedOutputStream(new DigestOutputStream(new FileOutputStream(archive), digest))
     val output   = if (adaptive) new AdaptiveZip(sink) else new ZipOutputStream(sink)
@@ -99,7 +120,7 @@ private[rocksdb] object OpenIvmSnapshotArchive {
           while (size >= 0) {
             checkInterrupted()
             total += size
-            if (total > MaxBytes) throw new IOException("openivm state-sync: archive size limit exceeded")
+            if (total > MaxBytes) throw new ArchiveTooLarge
             output.write(buffer, 0, size)
             size = input.read(buffer)
           }
@@ -107,7 +128,7 @@ private[rocksdb] object OpenIvmSnapshotArchive {
         output.closeEntry()
       }
     finally output.close()
-    if (archive.length() > MaxBytes) throw new IOException("openivm state-sync: archive size limit exceeded")
+    if (archive.length() > MaxBytes) throw new ArchiveTooLarge
     checkInterrupted()
     digest.digest().map(byte => f"${byte & 0xff}%02x").mkString
   }

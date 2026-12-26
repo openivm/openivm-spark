@@ -1,0 +1,176 @@
+package org.openivm.spark.common.rocksdb
+
+import org.apache.hadoop.fs.{Path => HadoopPath}
+import org.openivm.spark.common.FeatureGate
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+import java.io.{File, IOException}
+import java.nio.charset.StandardCharsets.UTF_8
+import java.nio.file.attribute.FileTime
+import java.nio.file.{Files, Path}
+import scala.jdk.CollectionConverters._
+
+class IncrementalStateSyncSpec extends IvmParitySpecBase("incremental-state-sync") with CdfMode {
+  private val remote  = new File(warehouseDir, "remote").toPath
+  private val control = remote.resolve(".openivm-state-sync")
+  private val local   = new File(warehouseDir, "_openivm").toPath
+
+  override protected def extraSparkConf: Map[String, String] = Map(
+    FeatureGate.StateSyncUriKey                -> remote.toUri.toString,
+    FeatureGate.StateSyncAsyncEnabledKey       -> "false",
+    FeatureGate.StateSyncIncrementalEnabledKey -> "true",
+    FeatureGate.StateSyncRetainGenerationsKey  -> "2"
+  )
+
+  private def reset(cold: Boolean = true): Unit = {
+    OpenIvmRocksDBRegistry.closeAll()
+    OpenIvmStateSync.resetForTesting()
+    if (cold) deleteDir(local.toFile)
+  }
+
+  private def freshRoot(): Unit = {
+    reset()
+    deleteDir(remote.toFile)
+    OpenIvmStateSync.maybeRestore(spark)
+    Files.createDirectories(local)
+  }
+
+  private def records(suffix: String): Vector[Path] = {
+    val paths = Files.list(control.resolve("commits"))
+    try paths.iterator().asScala.filter(_.getFileName.toString.endsWith(suffix)).toVector.sortBy(_.toString)
+    finally paths.close()
+  }
+
+  private def snapshot(record: Path): Path = {
+    val lines = Files.readAllLines(record, UTF_8)
+    lines.size() shouldBe 4
+    lines.get(0) shouldBe "OPENIVM_STATE_SNAPSHOT_V3"
+    val directory = control.resolve("snapshots").resolve(lines.get(1))
+    Files.isRegularFile(directory.resolve("writer")) shouldBe true
+    Files.isRegularFile(directory.resolve("manifest.v3")) shouldBe true
+    directory
+  }
+
+  private def publishLargeFile(): Path = {
+    val bytes = new Array[Byte](2 * 1024 * 1024)
+    new java.util.Random(510L).nextBytes(bytes)
+    val file = Files.write(local.resolve("large"), bytes)
+    val hash = OpenIvmSnapshotArchive.sha256(file.toFile)
+    OpenIvmStateSync.backupNow(spark)
+    control.resolve("objects-v3").resolve(hash.take(2)).resolve(hash)
+  }
+
+  private def interruptCommit(): Unit = {
+    val error = new IOException("injected before commit")
+    OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(() => throw error)
+    try intercept[IOException](OpenIvmStateSync.backupNow(spark)) shouldBe error
+    finally OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(null)
+  }
+
+  it("reuses unchanged data across pruning and omits deleted files on cold restore") {
+    freshRoot()
+    val removed = Files.write(local.resolve("removed"), Array[Byte](0))
+    val blob    = publishLargeFile()
+    val hash    = OpenIvmSnapshotArchive.sha256(blob.toFile)
+    val first   = snapshot(records(".commit").last)
+    val stamp   = FileTime.fromMillis(1000000000000L)
+    Files.setLastModifiedTime(blob, stamp)
+    Files.delete(removed)
+    val changed = local.resolve("changed")
+    Seq("second", "third").foreach { value =>
+      Files.write(changed, value.getBytes(UTF_8))
+      OpenIvmStateSync.backupNow(spark)
+      Files.getLastModifiedTime(blob) shouldBe stamp
+    }
+    records(".commit") should have size 2
+    Files.exists(first) shouldBe false
+    reset()
+    OpenIvmStateSync.maybeRestore(spark)
+    OpenIvmSnapshotArchive.sha256(local.resolve("large").toFile) shouldBe hash
+    Files.exists(removed) shouldBe false
+    new String(Files.readAllBytes(changed), UTF_8) shouldBe "third"
+  }
+
+  it("checks a warm RocksDB store and restores the previous commit after an interrupted update") {
+    freshRoot()
+    val path = local.resolve("example/rocksdb")
+    def db   = OpenIvmRocksDBRegistry.getOrOpen(spark, path.toString, Seq("meta"))
+    val key  = RocksDBCodec.utf8("key")
+    def put(value: String): Unit = {
+      val store = db
+      store.withBatch(batch => store.put(batch, "meta", key, RocksDBCodec.utf8(value)))
+    }
+    put("published")
+    OpenIvmStateSync.backupNow(spark)
+    reset(cold = false)
+    OpenIvmStateSync.maybeRestore(spark)
+    db.get("meta", key).map(RocksDBCodec.fromUtf8) shouldBe Some("published")
+    put("unpublished")
+    interruptCommit()
+    records(".pending") should have size 1
+    reset()
+    OpenIvmStateSync.maybeRestore(spark)
+    db.get("meta", key).map(RocksDBCodec.fromUtf8) shouldBe Some("published")
+    reset(cold = false)
+    Files.delete(path.resolve("CURRENT"))
+    val stale = intercept[StateSyncWriterException](OpenIvmStateSync.maybeRestore(spark))
+    stale.errorClass shouldBe StateSyncWriterException.StaleLocalState
+  }
+
+  it("recovers a fully recorded first upload without committing it on the reader's behalf") {
+    freshRoot()
+    val file = Files.write(local.resolve("first"), Array[Byte](42))
+    interruptCommit()
+    snapshot(records(".pending").head)
+    reset()
+    OpenIvmStateSync.maybeRestore(spark)
+    Files.readAllBytes(file) shouldBe Array[Byte](42)
+    records(".commit") shouldBe empty
+  }
+
+  it("rejects a corrupt shared object without installing staged files and retries after repair") {
+    freshRoot()
+    val early = Files.write(local.resolve("a"), Array[Byte](1))
+    val blob  = publishLargeFile()
+    val bytes = Files.readAllBytes(blob)
+    // Rewrite through Hadoop so that the local filesystem's checksum remains valid.
+    val path = new HadoopPath(blob.toUri)
+    def flip(): Unit = {
+      bytes(0) = (bytes(0) ^ 1).toByte
+      val out = path.getFileSystem(spark.sessionState.newHadoopConf()).create(path, true)
+      try out.write(bytes)
+      finally out.close()
+    }
+    flip()
+    Files.setLastModifiedTime(blob, FileTime.fromMillis(1000000000000L))
+    intercept[IOException](OpenIvmStateSync.backupNow(spark)).getMessage should include("checksum")
+    records(".commit") should have size 1
+    reset()
+    intercept[IOException](OpenIvmStateSync.maybeRestore(spark)).getMessage should include("checksum")
+    Files.exists(early) shouldBe false
+    Files.exists(local.resolve("large")) shouldBe false
+    flip()
+    OpenIvmStateSync.maybeRestore(spark)
+    Files.readAllBytes(early) shouldBe Array[Byte](1)
+    OpenIvmSnapshotArchive.sha256(local.resolve("large").toFile) shouldBe OpenIvmSnapshotArchive.sha256(blob.toFile)
+  }
+
+  it("reads a V2 archive before publishing the next generation as V3") {
+    freshRoot()
+    val generation = "0000000000000000001-11111111-1111-1111-1111-111111111111"
+    val archive    = Files.createDirectories(control.resolve(s"snapshots/$generation")).resolve("snapshot.zip").toFile
+    val file       = Files.write(local.resolve("legacy"), Array[Byte](2))
+    val hash       = OpenIvmSnapshotArchive.pack(local.toFile, Seq(file.toFile), archive, _ => ())
+    val record     = s"OPENIVM_STATE_SNAPSHOT_V2\n$generation\n${archive.length()}\n$hash\n"
+    val commits    = Files.createDirectories(control.resolve("commits"))
+    Files.write(commits.resolve(s"$generation.commit"), record.getBytes(UTF_8))
+    reset()
+    OpenIvmStateSync.maybeRestore(spark)
+    Files.readAllBytes(file) shouldBe Array[Byte](2)
+    OpenIvmStateSync.backupNow(spark)
+    snapshot(records(".commit").last)
+    reset()
+    OpenIvmStateSync.maybeRestore(spark)
+    Files.readAllBytes(file) shouldBe Array[Byte](2)
+  }
+}
