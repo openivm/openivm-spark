@@ -205,7 +205,11 @@ class DeltaInputWinnersSpec extends IvmParitySpecBase("delta-input-winners") wit
     checkLookup("nested", s"$totals, $positive SELECT a.k,array(a.n,p.n) AS payload $lookup")
   }
 
-  it("retains each repeated input once and bounds every filtered MAX_BY before two left joins") {
+  // Counts the rows each operator of a copy's plan reads.
+  private def copied[A](body: => A): A =
+    MvCommandHelper.withSessionConf(spark, Map(FeatureGate.RetainedCopyEnabledKey -> "true"))(body)
+
+  it("retains each repeated input once and bounds every filtered MAX_BY before two left joins")(copied {
     val raw = "diw_repeated"
     val mv  = "diw_summary"
     sql(
@@ -251,14 +255,15 @@ class DeltaInputWinnersSpec extends IvmParitySpecBase("delta-input-winners") wit
                        | AS t(op,k,v,n,link)""".stripMargin
     )
     work shouldBe ((Seq(2L, 3L, 3L), Seq(1L, 2L, 2L), Seq(2L, 2L)))
-  }
+  })
 
-  for (skip <- Seq(true, false)) it(s"restricts inherited owners before STACK and grouped lookups (skip=$skip)") {
-    val raw = s"diw_stacked_$skip"
-    val mv  = s"diw_peaks_$skip"
-    sql(s"CREATE TABLE $raw (tag STRING, rev INT, x INT, y INT) USING DELTA")
-    sql(s"INSERT INTO $raw SELECT IF(id=0,' A ',concat('idle',id)),1,4,8 FROM range(9)")
-    def query(table: String, owner: String = "k") = s"""WITH obs AS (
+  for (skip <- Seq(true, false))
+    it(s"restricts inherited owners before STACK and grouped lookups (skip=$skip)")(copied {
+      val raw = s"diw_stacked_$skip"
+      val mv  = s"diw_peaks_$skip"
+      sql(s"CREATE TABLE $raw (tag STRING, rev INT, x INT, y INT) USING DELTA")
+      sql(s"INSERT INTO $raw SELECT IF(id=0,' A ',concat('idle',id)),1,4,8 FROM range(9)")
+      def query(table: String, owner: String = "k") = s"""WITH obs AS (
       | SELECT lower(trim(tag)) AS k,rev,x,y FROM $table
       |), current_values AS (SELECT k,max_by(x,struct(rev,x)) AS latest FROM obs GROUP BY k),
       | channels AS (SELECT k,rev,stack(2,k,x,upper(k),y) AS (channel,score) FROM obs),
@@ -267,29 +272,29 @@ class DeltaInputWinnersSpec extends IvmParitySpecBase("delta-input-winners") wit
       | positive AS (SELECT k,max_by(x,struct(rev,x)) AS pos FROM obs WHERE x>0 GROUP BY k)
       | SELECT a.k,a.latest,p.peak,p.n,b.pos FROM current_values a LEFT JOIN peaks p ON a.k=p.id
       | LEFT JOIN positive b ON a.k=b.k""".stripMargin
-    val source = s"$raw WITH ('changeFeedMode'='cdf','skipChangeCommits'='$skip')"
-    intercept[AnalysisException](create(s"${mv}_generated", query(source, "channel"))).getMessage should include(
-      "MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE"
-    )
-    create(mv, query(source))
-    val before = mvDataVersion(mv)
-    sql(s"DELETE FROM $raw WHERE tag=' A '")
-    sql(s"INSERT INTO $raw VALUES ('a',2,-1,NULL),('b',2,5,5)")
-    val work = winnerWork(mv, changed = 2, selected = 2, stackInputs = Seq(if (skip) 3L else 2L))
-    if (skip) work shouldBe ((Seq(2L, 3L, 4L), Seq(2L, 2L, 2L), Seq(2L, 2L)))
-    else work shouldBe ((Seq(1L, 2L, 2L), Seq(1L, 1L, 2L), Seq(2L, 2L)))
-    val visible  = if (skip) s"(SELECT * FROM $raw VERSION AS OF 1 UNION ALL SELECT * FROM $raw WHERE rev=2)" else raw
-    val retained = if (skip) "8,2L,4" else "NULL,NULL,NULL"
-    checkReplacement(
-      mv,
-      before,
-      query(visible),
-      s"""SELECT * FROM VALUES ('delete','a',4,8,2L,4),('insert','a',-1,$retained),
+      val source = s"$raw WITH ('changeFeedMode'='cdf','skipChangeCommits'='$skip')"
+      intercept[AnalysisException](create(s"${mv}_generated", query(source, "channel"))).getMessage should include(
+        "MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE"
+      )
+      create(mv, query(source))
+      val before = mvDataVersion(mv)
+      sql(s"DELETE FROM $raw WHERE tag=' A '")
+      sql(s"INSERT INTO $raw VALUES ('a',2,-1,NULL),('b',2,5,5)")
+      val work = winnerWork(mv, changed = 2, selected = 2, stackInputs = Seq(if (skip) 3L else 2L))
+      if (skip) work shouldBe ((Seq(2L, 3L, 4L), Seq(2L, 2L, 2L), Seq(2L, 2L)))
+      else work shouldBe ((Seq(1L, 2L, 2L), Seq(1L, 1L, 2L), Seq(2L, 2L)))
+      val visible  = if (skip) s"(SELECT * FROM $raw VERSION AS OF 1 UNION ALL SELECT * FROM $raw WHERE rev=2)" else raw
+      val retained = if (skip) "8,2L,4" else "NULL,NULL,NULL"
+      checkReplacement(
+        mv,
+        before,
+        query(visible),
+        s"""SELECT * FROM VALUES ('delete','a',4,8,2L,4),('insert','a',-1,$retained),
          | ('insert','b',5,5,2L,5) AS t(op,k,latest,peak,n,pos)""".stripMargin
-    )
-    guarded(mv).getAs[String]("outcome") shouldBe "no_pending_deltas"
-    mvDataVersion(mv) shouldBe before + 1
-  }
+      )
+      guarded(mv).getAs[String]("outcome") shouldBe "no_pending_deltas"
+      mvDataVersion(mv) shouldBe before + 1
+    })
 
   it("bounds both images of a move, lost matches and nullable groups without broadcast") {
     val raw = "diw_edits"

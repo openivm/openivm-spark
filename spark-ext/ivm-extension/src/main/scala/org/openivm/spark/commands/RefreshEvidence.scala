@@ -526,6 +526,8 @@ object RefreshEvidence extends Logging {
         node.put("source_policy_sha256", cut.get("definition").asText())
         node.set[JsonNode]("previous_clock_micros", cut.get("previous_clock_micros"))
         node.set[JsonNode]("sources", cut.get("sources"))
+        // The compensation tables the view keeps for its skipping inputs, outside the synchronized state root.
+        Option(cut.get("skipped_compensation")).foreach(node.set[JsonNode]("skipped_compensation", _))
       case None =>
         val array = node.putArray("sources")
         sources.sortBy(source => (!source.tracked, source.name)).foreach { source =>

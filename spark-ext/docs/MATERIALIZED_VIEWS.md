@@ -1173,31 +1173,73 @@ relation-local options as above. A definition those options cannot serve, and
 with an error that names the input; declare `REFRESH POLICY FULL` for such a
 view.
 
-For a skipping input, the MV's synchronized RocksDB shard retains projected
-rows from the initial snapshot and accepted appends. Lookup changes, clock
-advances and historical evidence can use those rows after a source delete
-and VACUUM. The published result remains in Delta. Keep state sync enabled
-when moving between drivers. Changing the input policy requires a new
-definition, not an offset edit. A `CLOCK_WINDOW_RECOMPUTE` view keeps no such
-copy; see [Clock windows](#clock-windows-clock_window_recompute).
+A skipping input keeps no copy of its rows in the view's state. CREATE records
+only the version it read, and each refresh reads the input's snapshot at its
+cut, corrected by the net of the change commits the input skipped since its
+last reset: the rows those commits removed, which the view still sees, and the
+rows they wrote, which it never sees. That net, the input's `compensation`, is
+an immutable Delta table under the work root (`_ivm/skipped_changes`), outside
+the synchronized state root, named by the view's recorded cut; there is none
+until a skipped commit changes rows. A refresh reads the files of each commit
+in its interval, so refresh each view within its inputs'
+`delta.deletedFileRetentionDuration` after a change commit, a compaction or a
+`VACUUM`, as exact inputs already require. Otherwise it refuses with
+`[OPENIVM_INPUT_REBASELINE_REQUIRED]` before anything advances, naming
+`ALTER MATERIALIZED VIEW ... RESUME INPUTS FROM CURRENT SNAPSHOT`. `EXPLAIN
+CREATE` reports such an input as `accepted_source: snapshot_feed` when the view
+maintains it from its appends, or `snapshot` when the view recomputes from it
+at each refresh. An engine without snapshot feeds reads `snapshot_feed` as a
+retained copy it lacks and refuses before anything advances, so downgrading
+past this change fails closed rather than dropping appends. Its cut entry
+records the `compensation` it reads with its rows and bytes, and the cut's
+`skipped_compensation`, which refresh evidence repeats, counts the view's
+generations on disk and their bytes.
+A compensation table changed only by a rewrite that keeps its rows, such as
+`OPTIMIZE`, is read as before; any other change to it, or its loss, refuses the
+same way. A generation the cut no longer names stays for
+`spark.openivm.deltaInputs.compensationRetention` (default `168h`) after the
+next refresh finds it so, and until a state publication of the view requested
+after that has succeeded, because OpenIVM state restored from before that cut,
+as after a lost state publication that dbt retried, still reads it. Later
+refreshes then remove it (with `0`, the first refresh after such a publication
+does), and `DROP` removes the rest. Changing the input policy requires a new
+definition, not an offset edit.
+
+An input whose read columns hold a map or a variant, which set operations
+cannot compare, or whose text a latest-distinct subscription decodes from its
+change data, keeps a copy of its projected rows from the initial snapshot and
+accepted appends in the view's synchronized RocksDB shard, as does every new
+skipping input under `spark.openivm.deltaInputs.retainedCopy.enabled=true`.
+Such a copy survives a source delete and `VACUUM`; keep state sync enabled when
+moving between drivers. Under the default, the first refresh of a view created
+with a copy reads that input's snapshot instead: its compensation becomes the
+difference between the copy and the snapshot, so the view reads exactly the
+same rows, and the refresh after that removes the copy from the view's state.
 
 When every use of a skipping input keeps only rows at or above a bound that
 rises with the clock, as a top-level conjunct filtering that input before any
 join, aggregate, window or union (for example
-`WHERE ymd >= date_format(date_sub(current_date(), 7), 'yyyyMMdd')`), CREATE
-freezes that bound 48 hours before its clock and retains only the rows it
-admits, so the capture prunes partitions below it. The bound compares a
-date, timestamp or string column with the clock shifted by constant
-intervals, truncated, cast between dates and timestamps, or rendered with a
-zero-padded format from `yyyy` to `yyyy-MM-dd HH:mm:ss`. An evaluation at
-least a day after the frozen floor never selects a row it rejects, even
+`WHERE ymd >= date_format(date_sub(current_date(), 7), 'yyyyMMdd')`), each
+refresh keeps only the compensation rows that bound admits at the floor its
+clock allows: 48 hours before the earlier of its clock and the actual time,
+and a day before its previous clock. Refresh evidence records that floor as
+`compensation_floor_micros`, and a later refresh whose clock is less than a day
+past it refuses with `RETAINED_FLOOR_CLOCK_REGRESSION` before anything
+advances. For a copy, CREATE freezes that bound 48 hours before its clock and
+retains only the rows it admits, so the capture prunes partitions below it.
+The bound compares a date, timestamp or string column with the clock shifted by
+constant intervals, truncated, cast between dates and timestamps, or rendered
+with a zero-padded format from `yyyy` to `yyyy-MM-dd HH:mm:ss`. An evaluation
+at least a day after the frozen floor never selects a row it rejects, even
 across a daylight-saving change. `EXPLAIN` and refresh evidence report it as
 `retained_floor`. A refresh whose clock is more than a day behind its CREATE
-recaptures the input without the floor from its last reset, reported as
-`retained_floor_released`, or fails if that history is gone. A view keeps
-the floor it recorded at CREATE, and one recorded without a floor never
-gains one. `spark.openivm.deltaInputs.retainedClockFloor.enabled=false` makes
-new views retain their whole input.
+recaptures the copy without the floor from its last reset, reported as
+`retained_floor_released`, or fails if that history is gone; a copy that now
+reads its snapshot keeps its frozen floor and refuses such a clock with
+`RETAINED_FLOOR_CLOCK_REGRESSION` instead. A view keeps the floor it recorded
+at CREATE, and one recorded without a floor never gains one.
+`spark.openivm.deltaInputs.retainedClockFloor.enabled=false` makes new copies
+retain their whole input and keeps every compensation row.
 
 A latest-snapshot read selects the rows of one input's newest pull (its
 maximum sequence) within its newest partition (its maximum partition), both
@@ -1268,16 +1310,19 @@ floating-point values by their bits. It then maintains the view incrementally
 from that difference, under `AUTO` and `INCREMENTAL STRICT` alike, so a
 replacement that writes the same rows again changes nothing. An exact input's
 earlier rows are the snapshot its view last read, which the log and its files
-must still hold. A skipping input's are the rows it retained, which need no
-source history, and the difference ends at what a restart at the replacement
-retains: a skipping input never skips a replacement. The input's evidence
+must still hold. A skipping input's are the rows it accepted: that snapshot
+corrected by its compensation, or the rows a copy retained, which need no
+source history. The difference ends at what a restart at the replacement
+accepts: a skipping input never skips a replacement. The input's evidence
 records `change_capture` `snapshot_diff`, `change_capture_reason`
-`input_replaced` and a `snapshot_diff` object with both versions and table IDs
-and the deleted and inserted row counts. A refresh whose difference is empty
+`input_replaced` and a `snapshot_diff` object with the earlier rows' source
+(`prior`: `snapshot`, `retained`), both versions and table IDs and the deleted
+and inserted row counts. A refresh whose difference is empty
 reports `noop_fast_exit` with reason `input_replaced`. `EXPLAIN CREATE` reports
-each input's `on_replace`: `snapshot_diff`; `rebuild` for an input read as a
-snapshot or whose read columns hold a map or a variant, which set operations
-cannot compare; or, for an input read the usual way, outside a subscription,
+each input's `on_replace`: `snapshot_diff`; `rebuild` for a skipping input of a
+view that recomputes its clock window, or one whose read columns hold a map or
+a variant, which set operations cannot compare; or, for an input read the usual
+way, outside a subscription,
 `snapshot_diff` for an unmanaged change-data-feed input in CDF mode, which a
 refresh reads the same way (see below), and `rebaseline` for any other. An
 earlier snapshot that is gone (VACUUM, log cleanup), an

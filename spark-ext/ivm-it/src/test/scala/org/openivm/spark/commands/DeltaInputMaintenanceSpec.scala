@@ -92,17 +92,20 @@ class DeltaInputMaintenanceSpec extends IvmParitySpecBase("delta-input-maintenan
 
   Seq("cdf", "log").foreach { mode =>
     it(s"retries an unwritten $mode cut after interruption between segment reclaim and intent cleanup") {
-      val input = new Input(s"reclaim_$mode", mode)
-      input.interruptWrite()
-      input.compact()
-      val json   = new ObjectMapper()
-      val intent = RetainedDeltaRows.pending(spark, input.mv).get
-      val cut    = json.readTree(json.readTree(intent).get("cut").asText())
-      val staged = cut.get("sources").get(0).get("history_id").asText()
-      RetainedDeltaRows.discard(spark, input.mv, staged)
-      RetainedDeltaRows.pending(spark, input.mv) shouldBe Some(intent)
-      sql(s"INSERT INTO ${input.src} VALUES (3)")
-      input.retry(4L)
+      // Only a copy of the input has segments to reclaim.
+      MvCommandHelper.withSessionConf(spark, Map(FeatureGate.RetainedCopyEnabledKey -> "true")) {
+        val input = new Input(s"reclaim_$mode", mode)
+        input.interruptWrite()
+        input.compact()
+        val json   = new ObjectMapper()
+        val intent = RetainedDeltaRows.pending(spark, input.mv).get
+        val cut    = json.readTree(json.readTree(intent).get("cut").asText())
+        val staged = cut.get("sources").get(0).get("history_id").asText()
+        RetainedDeltaRows.discard(spark, input.mv, staged)
+        RetainedDeltaRows.pending(spark, input.mv) shouldBe Some(intent)
+        sql(s"INSERT INTO ${input.src} VALUES (3)")
+        input.retry(4L)
+      }
     }
   }
 

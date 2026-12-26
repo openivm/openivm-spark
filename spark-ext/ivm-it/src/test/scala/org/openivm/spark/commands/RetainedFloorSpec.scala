@@ -24,6 +24,8 @@ class RetainedFloorSpec extends IvmParitySpecBase("retained-floor") with CdfMode
     FeatureGate.DeltaAutoCompactKey      -> "false",
     FeatureGate.ProfileRefreshKey        -> "true",
     FeatureGate.StateSyncAsyncEnabledKey -> "false",
+    // These cases capture copies of their inputs, which a frozen floor bounds.
+    FeatureGate.RetainedCopyEnabledKey -> "true",
     // Keep the CREATE clock near local noon, so the floor falls two days before today.
     "spark.sql.session.timeZone" -> ZoneOffset.ofHours(12 - LocalTime.now(ZoneOffset.UTC).getHour).getId
   )

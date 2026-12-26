@@ -1712,6 +1712,20 @@ final class OpenIvmRocksDB(
     value
   }
 
+  /** Whether any key lies in `[from, until)`, read without its value. A family the store lacks holds none. */
+  private[common] def anyKeyInRange(columnFamily: String, from: Array[Byte], until: Array[Byte]): Boolean =
+    withNativeHandle("key_probe") {
+      columnFamilyHandles.get(columnFamily).exists { family =>
+        val iterator = dbHandle.newIterator(family)
+        try {
+          iterator.seek(from)
+          val found = iterator.isValid && java.util.Arrays.compareUnsigned(iterator.key(), until) < 0
+          iterator.status()
+          found
+        } finally iterator.close()
+      }
+    }
+
   /** Fetch several keys from one column family under one native-handle scope.
     * The result preserves input order and represents missing keys as `None`.
     */
@@ -1840,6 +1854,19 @@ final class OpenIvmRocksDB(
     compactCalls.incrementAndGet()
     ()
   }
+
+  /** Drops the SST files that hold only keys of `[from, until)` ranges a delete already covers, and compacts what is
+    * left of those ranges, so their bytes leave the store before its next capture: deletes alone never start the
+    * compaction that would drop them, and keys elsewhere are not rewritten.
+    */
+  private[common] def reclaimRanges(columnFamily: String, ranges: Seq[(Array[Byte], Array[Byte])]): Unit =
+    if (ranges.nonEmpty) withNativeHandle("reclaim_ranges") {
+      val family = cf(columnFamily)
+      dbHandle.deleteFilesInRanges(family, ranges.flatMap { case (from, until) => Seq(from, until) }.asJava, false)
+      ranges.foreach { case (from, until) => dbHandle.compactRange(family, from, until) }
+      compactCalls.incrementAndGet()
+      ()
+    }
 
   def close(): Unit = withWriteLock {
     if (closed) return

@@ -297,8 +297,13 @@ When a skipping input ignored data-changing commits in that interval, its
 entry also gives their count in `skipped_commits` and the version and
 operation of the first one in `first_skipped`.
 `baseline_version` identifies the initial or most recent reset snapshot.
-Use `RefreshEvidence.expected` for comparison: a `logical` input reads the
-recorded retained history, **not** the raw snapshot at the end version.
+Use `RefreshEvidence.expected` for comparison: a `logical` input reads the rows
+it accepted as recorded, its snapshot at the recorded version corrected by its
+recorded compensation or the history its copy retained, **not** the raw
+snapshot at the end version. A snapshot input's replay needs its files at that
+version and the compensation generation the refresh named, which a later
+refresh removes once the view's cut names another; once either is gone, that
+refresh's replay is unavailable.
 `tie_dependent` is `true` when the view's result depends on how rows that tie
 on a window, aggregate or limit ordering are ordered (see
 [deterministic definitions](MATERIALIZED_VIEWS.md#deterministic-definitions-under-incremental-strict)).
@@ -308,8 +313,9 @@ CREATE recorded it. Two correct evaluations of such a
 view can return different rows, so a row-for-row comparison with a recompute
 can fail without a defect. `nondeterministic` doesn't cover ties.
 `RefreshEvidence.verifyRetainedInput(spark, view, refreshId, source, rdd)`
-checks a replay scan against its evidence. A plan that only names an RDD
-like the recorded `retained_scan` does not pass this check. Each of these
+checks a replay scan of an input's retained copy against its evidence. A plan
+that only names an RDD like the recorded `retained_scan` does not pass this
+check. Each of these
 refuses a session whose Spark version or SQL settings differ from the
 refresh's. A fresh session or JVM can replay evidence before running any
 query, including evidence recorded before Spark registered a lazily declared

@@ -451,7 +451,11 @@ class LenientFileReadsCdfSpec extends IvmParitySpecBase("lenient-file-reads") wi
   }
 
   it("rejects incomplete prior cuts before repairing cursors even when DISTINCT masks a missing retained row") {
-    MvCommandHelper.withSessionConf(spark, Map(FeatureGate.CatalogBackendKey -> "delta")) {
+    // A copy of the input retains the rows a lenient read captured, which the next refresh proves.
+    MvCommandHelper.withSessionConf(
+      spark,
+      Map(FeatureGate.CatalogBackendKey -> "delta", FeatureGate.RetainedCopyEnabledKey -> "true")
+    ) {
       val src = "lfr_partial"
       sql(s"CREATE TABLE $src (part INT, stamp INT, id INT) USING DELTA")
       sql(s"INSERT INTO $src VALUES (1,1,1)")

@@ -213,18 +213,28 @@ class ClockWindowSkippedInputSpec extends IvmParitySpecBase("clock-window-skippe
     val root = new Path(feeds.entry(1).get("compensation").get("path").asText()).getParent
     val fs   = root.getFileSystem(spark.sessionState.newHadoopConf())
     def generations: Set[String] =
-      if (fs.exists(root)) fs.listStatus(root).map(_.getPath.getName).toSet else Set.empty
+      if (fs.exists(root)) fs.listStatus(root).filter(_.isDirectory).map(_.getPath.getName).toSet else Set.empty
     feeds.skip(s"DELETE FROM ${feeds.inputs(1)} WHERE id = '${feeds.id(1, 6)}'")
     feeds.refreshAndCheck(hours(6))
     feeds.compensated(1) shouldBe 3L
+    def named: String = new Path(feeds.entry(1).get("compensation").get("path").asText()).getName
+    val before        = generations
+    (before - named) should not be empty
     feeds.refreshAndCheck(hours(7))
-    // A refresh keeps only the generation its recorded cut names.
-    generations shouldBe Set(new Path(feeds.entry(1).get("compensation").get("path").asText()).getName)
-    // Once the window, less the floor margin, passes them, no later refresh can select them.
-    feeds.refreshAndCheck(hours(12L * 24L))
-    feeds.compensated(1) shouldBe 0L
-    feeds.refreshAndCheck(hours(12L * 24L + 1L))
-    generations shouldBe empty
+    // Generations its cut no longer names stay for the retention: state restored from before that cut reads them.
+    generations should contain allElementsOf before
+    spark.conf.set(FeatureGate.CompensationRetentionKey, "0")
+    try {
+      feeds.refreshAndCheck(hours(8))
+      // A refresh keeps only the generation its recorded cut names, once a publication covered the others.
+      generations shouldBe Set(named)
+      // Once the window, less the floor margin, passes them, no later refresh can select them.
+      feeds.refreshAndCheck(hours(12L * 24L))
+      feeds.compensated(1) shouldBe 0L
+      feeds.refreshAndCheck(hours(12L * 24L + 1L))
+      feeds.refreshAndCheck(hours(12L * 24L + 2L))
+      generations shouldBe empty
+    } finally spark.conf.unset(FeatureGate.CompensationRetentionKey)
   }
 
   it("refuses a clock too far behind the floor its compensation was pruned at, before anything advances") {

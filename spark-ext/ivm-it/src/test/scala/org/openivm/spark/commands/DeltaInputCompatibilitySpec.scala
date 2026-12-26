@@ -97,24 +97,27 @@ class DeltaInputCompatibilitySpec extends IvmParitySpecBase("delta-input-compati
     assertMvCorrect(mv, query(raw))
   }
 
-  it("keeps retained CDF appends compatible with previously decoded text") {
-    val raw = "dic_append_bytes"
-    val mv  = "dic_append_counts"
-    sql(s"CREATE TABLE $raw (k INT,s STRING) USING DELTA")
-    create(
-      mv,
-      s"""WITH src AS (SELECT * FROM $raw WITH ('changeFeedMode'='cdf','skipChangeCommits'='true')),
+  // A copy of the input holds the text its change data decoded; a snapshot input reads each append as its file holds it,
+  // as it reads its snapshot.
+  for (copy <- Seq(true, false))
+    it(s"keeps retained CDF appends compatible with previously decoded text (COPY=$copy)") {
+      val raw = s"dic_append_bytes_$copy"
+      val mv  = s"dic_append_counts_$copy"
+      sql(s"CREATE TABLE $raw (k INT,s STRING) USING DELTA")
+      def query(source: String) = s"""WITH src AS (SELECT * FROM $source),
       |a AS (SELECT k,count(*) n FROM src GROUP BY k),
       |p AS (SELECT k,count(DISTINCT hex(s)) n FROM src GROUP BY k)
       |SELECT a.k,a.n,p.n AS variants FROM a LEFT JOIN p ON a.k=p.k""".stripMargin
-    )
-    // A legacy CDF append of X'80' persisted the UTF-8 replacement character.
-    sql(s"INSERT INTO $raw VALUES (7,CAST(X'EFBFBD' AS STRING))")
-    refreshMv(mv)
-    sql(s"INSERT INTO $raw VALUES (7,CAST(X'80' AS STRING))")
-    refreshMv(mv)
-    assertMvCorrect(mv, "SELECT 7 AS k,2L AS n,1L AS variants")
-  }
+      MvCommandHelper.withSessionConf(spark, Map(FeatureGate.RetainedCopyEnabledKey -> copy.toString)) {
+        create(mv, query(s"$raw WITH ('changeFeedMode'='cdf','skipChangeCommits'='true')"))
+        // A legacy CDF append of X'80' persisted the UTF-8 replacement character.
+        sql(s"INSERT INTO $raw VALUES (7,CAST(X'EFBFBD' AS STRING))")
+        refreshMv(mv)
+        sql(s"INSERT INTO $raw VALUES (7,CAST(X'80' AS STRING))")
+        refreshMv(mv)
+      }
+      assertMvCorrect(mv, if (copy) "SELECT 7 AS k,2L AS n,1L AS variants" else query(raw))
+    }
 
   for (op <- Seq("update", "delete")) it(s"retracts standard CDF text on $op but refuses a raw projection cut") {
     val raw   = s"dic_raw_$op"

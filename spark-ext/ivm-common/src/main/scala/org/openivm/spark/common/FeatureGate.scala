@@ -534,6 +534,21 @@ object FeatureGate {
     */
   val ReplacementDiffEnabledKey: String = "spark.openivm.deltaInputs.replacementDiff.enabled"
 
+  /** Let CREATE keep a copy of each skipping Delta input's projected rows in the view's RocksDB shard, as before
+    * #510. Default OFF: a skipping input is read from its snapshot at the view's cut, corrected by the net of the
+    * change commits it skipped, which is kept as a Delta table in the lakehouse work root, and the first refresh of a
+    * view created with a copy replaces that copy the same way. On, a new view keeps a copy and an existing copy stays.
+    */
+  val RetainedCopyEnabledKey: String = "spark.openivm.deltaInputs.retainedCopy.enabled"
+
+  /** How long a skipping input's compensation table stays after its view's cut stops naming it, so that OpenIVM
+    * state restored from before the cut that superseded it, as after a lost state publication, still reads the rows
+    * it names. It also stays until a state publication of the view succeeds after that. Default 168 hours, Delta's
+    * default file retention. 0 removes it at the first refresh after such a publication.
+    */
+  val CompensationRetentionKey: String = "spark.openivm.deltaInputs.compensationRetention"
+  val CompensationRetentionDefault     = "168h"
+
   /** Let one look at a Delta table version settle Delta's deletion-vector check for every scan of that version in a
     * query, instead of a listing of the table's files per scan
     * ([[org.openivm.spark.optimizer.DeletionVectorScans]]). Default ON. Off, Delta's planner lists the files again
@@ -1005,6 +1020,24 @@ object FeatureGate {
       .getOption(ReplacementDiffEnabledKey)
       .orElse(spark.sparkContext.getConf.getOption(ReplacementDiffEnabledKey))
       .forall(!_.trim.equalsIgnoreCase("false"))
+
+  def retainedCopyEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(RetainedCopyEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(RetainedCopyEnabledKey))
+      .exists(_.trim.equalsIgnoreCase("true"))
+
+  def compensationRetentionMs(spark: SparkSession): Long =
+    math.max(
+      0L,
+      JavaUtils.timeStringAsMs(
+        spark.conf
+          .getOption(CompensationRetentionKey)
+          .orElse(spark.sparkContext.getConf.getOption(CompensationRetentionKey))
+          .getOrElse(CompensationRetentionDefault)
+          .trim
+      )
+    )
 
   def allowNonDeterministic(spark: SparkSession): Boolean =
     spark.conf
