@@ -66,6 +66,8 @@ class OpenIvmSparkExtensions extends (SparkSessionExtensions => Unit) {
       else
         NoOpStrategy
     }
+    // A ROW_NUMBER over no PARTITION BY numbers its rows in every partition of a range-partitioned sort (#556).
+    ext.injectPlannerStrategy(session => new optimizer.DistributedRowNumber(session))
   }
 }
 

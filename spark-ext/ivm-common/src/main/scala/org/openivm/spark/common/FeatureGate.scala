@@ -633,6 +633,13 @@ object FeatureGate {
     */
   val DeletionVectorScansEnabledKey: String = "spark.openivm.optimizer.deletionVectorScans.enabled"
 
+  /** Let a ROW_NUMBER over no PARTITION BY whose ORDER BY ties only rows identical in every column number the rows in
+    * every partition of a range-partitioned sort, each from the count of rows before it, instead of sorting all rows
+    * in one task ([[org.openivm.spark.optimizer.DistributedRowNumber]]). Default ON. Off, Spark's window operator
+    * numbers them in one partition, as before.
+    */
+  val DistributedRowNumberEnabledKey: String = "spark.openivm.optimizer.distributedRowNumber.enabled"
+
   /** Let CREATE MATERIALIZED VIEW accept an incrementally maintained query that contains a random or
     * time-dependent expression (`rand()`, `uuid()`, `current_date()`, …). Default OFF: incremental
     * maintenance evaluates such an expression only for changed rows, so the view diverges from a
@@ -1187,6 +1194,12 @@ object FeatureGate {
     spark.conf
       .getOption(DeletionVectorScansEnabledKey)
       .orElse(spark.sparkContext.getConf.getOption(DeletionVectorScansEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
+
+  def distributedRowNumberEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(DistributedRowNumberEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(DistributedRowNumberEnabledKey))
       .forall(!_.trim.equalsIgnoreCase("false"))
 
   def replacementDiffEnabled(spark: SparkSession): Boolean =
