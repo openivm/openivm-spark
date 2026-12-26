@@ -2508,7 +2508,10 @@ every input is bounded:
   `SELECT MAX(CAST(event_ts AS DATE)) FROM usage WHERE event_ts IS NOT NULL` or
   `SELECT DISTINCT subscription_id, tenant_id FROM tenant_map`. `COUNT_IF`,
   `BOOL_OR` (`ANY`, `SOME`) and `BOOL_AND` (`EVERY`) count as the `COUNT`, `MAX`
-  and `MIN` Spark runs them as. The state of a
+  and `MIN` Spark runs them as. So does `COUNT(DISTINCT ...)` without `FILTER`,
+  once split as Spark's optimizer splits it: the state keeps a row per group and
+  distinct argument value, which a delete removes with that value's last input
+  row, and each refresh counts those rows. The state of a
   `DISTINCT` read counts the input rows of each of its rows, so a row leaves
   only with the last input row behind it. An
   input is maintained when every read of it whole is such a read; its other
