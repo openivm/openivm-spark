@@ -205,6 +205,27 @@ object ExactDecimalAverage {
     inlined.output.flatMap(a => argument(a.exprId, 0).map(a.name.toLowerCase(Locale.ROOT) -> _)).toMap
   }
 
+  private def decimalAverage(e: Expression): Boolean = e match {
+    case aggregate: AggregateExpression =>
+      aggregate.aggregateFunction match {
+        case avg: Average => avg.child.dataType.isInstanceOf[DecimalType]
+        case _            => false
+      }
+    case _ => false
+  }
+
+  /** Whether an analyzed definition aggregates a value over an `AVG` of a DECIMAL value without being one, such as
+    * `ROUND(AVG(x), 2)`: a build before #497 applied such a function to its DOUBLE derivation of the average.
+    */
+  def wrapsAverage(plan: LogicalPlan): Boolean = plan.exists {
+    case aggregate: Aggregate =>
+      aggregate.aggregateExpressions.exists {
+        case alias: Alias => !decimalAverage(alias.child) && alias.child.exists(decimalAverage)
+        case _            => false
+      }
+    case _ => false
+  }
+
   /** A DOUBLE derivation of an average: `node` derives it from `sum` and `count`. */
   private final case class Mean(node: Expression, sum: Expression, count: Expression)
 

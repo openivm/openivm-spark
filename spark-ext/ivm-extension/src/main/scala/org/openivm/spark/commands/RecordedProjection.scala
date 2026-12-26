@@ -63,6 +63,18 @@ private[commands] object RecordedProjection {
 
   private val DoubleWord = "(?i)\\bDOUBLE\\b".r
 
+  private val ExactAverage = s"(?i)\\b${ExactDecimalAverage.FunctionName}\\s*\\(".r
+
+  /** Whether `meta`'s definition aggregates a value over a DECIMAL `AVG` without being one, such as `ROUND(AVG(x), 2)`,
+    * and the projection it recorded derives an average in DOUBLE: a build before #497 applied such a function to its
+    * DOUBLE derivation of the average, at whatever type, and so stored a value a boundary rounds the other way.
+    */
+  private def wrapsDoubleAverage(spark: SparkSession, meta: MvMetadata): Boolean =
+    meta.properties
+      .get(SparkExpressionPrepass.RestoredInitialLoadProperty)
+      .exists(DoubleWord.findFirstIn(_).nonEmpty) &&
+      Try(ExactDecimalAverage.wrapsAverage(spark.sql(meta.querySql).queryExecution.analyzed)).getOrElse(false)
+
   // Backing tables whose column types this build's projection keeps, by location, definition, recorded projection
   // and stored columns: recompiling such a definition again changes nothing.
   private val kept = ConcurrentHashMap.newKeySet[Seq[String]]()
@@ -156,25 +168,24 @@ private[commands] object RecordedProjection {
 
   /** This build's projection of a view whose backing table stores a DECIMAL column of its public view at another type
     * (#353, #375, #388, #427), or the sum of an `AVG` of integral values at their type, which this build's projection
-    * sums in DOUBLE (#390), when that projection keeps the view's refresh type and stores the public view's types. It
-    * recompiles the definition as a switch from FULL does, at most once a session for a table it would not change.
+    * sums in DOUBLE (#390), or whose recorded projection applies a function to a DECIMAL `AVG` it derives in DOUBLE,
+    * which this build's projection derives exactly (#497), when that projection keeps the view's refresh type and
+    * stores the public view's types. It recompiles the definition as a switch from FULL does, at most once a session
+    * for a table it would not change.
     */
   private def retyped(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Option[Rederived] =
     if (!meta.usesBackingDataTable) None
     else
       Try {
-        val stored  = DeltaLog.forTable(spark, new Path(meta.location)).update().metadata.schema
-        val visible = spark.table(MvCommandHelper.sqlIdent(name)).schema
-        val ranked  = rankedColumns(spark, meta, visible, stored)
-        val drifted = retypedColumns(meta, visible, stored, ranked.keySet)
-        val summed  = integralSums(stored)
-        val key = Seq(
-          meta.location,
-          meta.querySql,
-          meta.properties.getOrElse(SparkExpressionPrepass.RestoredInitialLoadProperty, ""),
-          stored.json
-        )
-        if ((drifted.isEmpty && summed.isEmpty) || kept.contains(key)) None
+        val stored     = DeltaLog.forTable(spark, new Path(meta.location)).update().metadata.schema
+        val visible    = spark.table(MvCommandHelper.sqlIdent(name)).schema
+        val ranked     = rankedColumns(spark, meta, visible, stored)
+        val drifted    = retypedColumns(meta, visible, stored, ranked.keySet)
+        val summed     = integralSums(stored)
+        val recorded   = meta.properties.getOrElse(SparkExpressionPrepass.RestoredInitialLoadProperty, "")
+        val key        = Seq(meta.location, meta.querySql, recorded, stored.json)
+        lazy val wraps = wrapsDoubleAverage(spark, meta)
+        if ((drifted.isEmpty && summed.isEmpty && !wraps) || kept.contains(key)) None
         else {
           val rebuilt = Try {
             val full = meta.copy(properties = meta.properties ++ MvMetadata.refreshPolicyProperties(RefreshPolicy.Full))
@@ -200,11 +211,14 @@ private[commands] object RecordedProjection {
                 // A sum this build casts to DOUBLE can also take the cast's name.
                 val integral = integralSums(projected).map(_.name.toLowerCase(Locale.ROOT)).toSet
                 val resummed = summed.filterNot(sum => integral.contains(sum.name.toLowerCase(Locale.ROOT)))
+                // This build derives exactly an average the recorded projection derives in DOUBLE.
+                val exacter = wraps &&
+                  ExactAverage.findAllMatchIn(projection).size > ExactAverage.findAllMatchIn(recorded).size
                 if (
                   recompiled.refreshType == meta.refreshType && recording.size == 2 &&
                   retypedColumns(meta, visible, projected, ranked.keySet).isEmpty &&
-                  (drifted.nonEmpty || resummed.nonEmpty)
-                ) Some(recording -> resummed)
+                  (drifted.nonEmpty || resummed.nonEmpty || exacter)
+                ) Some((recording, resummed, exacter))
                 else None
               }
           }.toOption.flatten
@@ -212,14 +226,15 @@ private[commands] object RecordedProjection {
             if (kept.size() >= 4096) kept.clear()
             kept.add(key)
           }
-          rebuilt.map { case (properties, resummed) =>
+          rebuilt.map { case (properties, resummed, exacter) =>
             Rederived(
               properties,
               (drifted.map { case (column, storedType, publicType) =>
                 s"stores `$column` as ${storedType.sql} where Spark gives ${publicType.sql}"
               } ++ resummed.map { sum =>
                 s"keeps the sum `${sum.name}` of an AVG in ${sum.dataType.sql} where Spark sums it in DOUBLE"
-              }).mkString(", ")
+              } ++ (if (exacter) Seq("applies a function to a DECIMAL AVG it derives in DOUBLE") else Nil))
+                .mkString(", ")
             )
           }
         }
