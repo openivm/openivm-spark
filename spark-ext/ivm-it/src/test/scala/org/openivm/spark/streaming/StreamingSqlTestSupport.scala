@@ -3,6 +3,7 @@ package org.openivm.spark.streaming
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.streaming.{StreamingQuery, StreamingQueryListener, StreamingQueryProgress}
+import org.openivm.spark.common.DeltaTableVersion
 import org.scalatest.Suite
 
 import java.io.File
@@ -202,6 +203,19 @@ private[streaming] trait StreamingSqlTestSupport extends StreamingTableTestFixtu
       .select("timestamp")
       .head()
       .getTimestamp(0)
+
+  protected def expireBefore(source: String, version: Long): Unit = {
+    val log      = DeltaTableVersion.deltaLogOption(spark, source).get
+    val snapshot = log.update()
+    // Keep a complete source snapshot but remove the early JSON commits, as real log cleanup does.
+    log.checkpoint(snapshot)
+    val fs = log.logPath.getFileSystem(spark.sessionState.newHadoopConf())
+    fs.listStatus(log.logPath).foreach { file =>
+      val name = file.getPath.getName
+      if (name.matches("[0-9]{20}\\.json") && name.take(20).toLong < version)
+        assert(fs.delete(file.getPath, false))
+    }
+  }
 
   protected def assertFramesBagEqual(actual: DataFrame, expected: DataFrame): Unit = {
     actual.exceptAll(expected).count() shouldBe 0L
