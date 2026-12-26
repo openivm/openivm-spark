@@ -39,6 +39,7 @@ import org.apache.spark.sql.types.{
 import org.openivm.spark.common.{
   CdfChangeBatch,
   DeltaTableVersion,
+  InlineDeletionVectors,
   LakehouseRoots,
   MvCatalog,
   MvMetadata,
@@ -101,11 +102,14 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
         allowMaintenance = true,
         read = read
       )
-      val raw = strictReader(spark)
-        .option("readChangeFeed", "true")
-        .option("startingVersion", batch.startVersionExclusive + 1)
-        .option("endingVersion", batch.endVersionInclusive)
-        .load(source.dataPath)
+      val raw =
+        InlineDeletionVectors.read(spark, log, batch.startVersionExclusive, batch.endVersionInclusive)((first, last) =>
+          strictReader(spark)
+            .option("readChangeFeed", "true")
+            .option("startingVersion", first)
+            .option("endingVersion", last)
+            .load(source.dataPath)
+        )
       MvProjectionSource.project(
         raw,
         source.schema,
