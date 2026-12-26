@@ -122,6 +122,18 @@ generations are pruned according to the configured retention. Archives are bound
 100,000 entries and 64 GiB compressed/expanded bytes; links and unsafe paths are
 rejected.
 
+### Stores opened per operation
+
+A store that OpenIVM opens for one operation at a time, such as the query log or
+the CREATE publication ledger, never stays open for the maintenance pass that
+retires old commit manifests (`spark.openivm.rocksdb.minVersionsToRetain`) and
+compacts, so it does that work itself after each use: it retires its old
+manifests and, once more than `spark.openivm.rocksdb.compactionThresholdSstCount`
+small table files pile up, compacts them. Each write would otherwise leave
+another manifest and more table files in the state root, and in every
+generation, for good. The query log also drops statements older than
+`spark.openivm.queryLog.retention` (default `7d`).
+
 ### Asynchronous publication
 
 With `spark.openivm.stateSync.async.enabled=true` (the default), CREATE, REFRESH

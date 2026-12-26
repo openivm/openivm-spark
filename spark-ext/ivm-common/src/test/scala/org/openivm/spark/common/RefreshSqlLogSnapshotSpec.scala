@@ -19,6 +19,8 @@ class RefreshSqlLogSnapshotSpec extends AnyFunSpec with Matchers {
       .config("spark.sql.warehouse.dir", state.toString)
       .config(FeatureGate.StatePathKey, state.toString)
       .config(FeatureGate.StateSyncUriKey, snapshot.toUri.toString)
+      // The fixture rows carry a fixed past timestamp.
+      .config(FeatureGate.QueryLogRetentionKey, "0")
       .getOrCreate()
     try body(spark)
     finally {
@@ -129,6 +131,25 @@ class RefreshSqlLogSnapshotSpec extends AnyFunSpec with Matchers {
         Vector(RefreshSqlLogCatalog.ExportRow(invocationOrder, recordOrder, legacy))
       RefreshSqlLogCatalog.record(spark, Seq(legacy))
       RefreshSqlLogCatalog.scanAll(spark) should contain theSameElementsAs Seq(legacy, modern)
+    }
+  }
+
+  it("drops statements older than the query-log retention when it records new ones") {
+    val root =
+      Files.createDirectories(Paths.get("target", s"test-sql-log-retention-${UUID.randomUUID()}")).toAbsolutePath
+    try
+      withSpark(root.resolve("state"), root.resolve("snapshot")) { spark =>
+        spark.conf.set(FeatureGate.QueryLogRetentionKey, "1d")
+        val now     = System.currentTimeMillis()
+        val expired = execution.copy(refreshId = "expired", profileTimestamp = new Timestamp(now - 3L * 86400000L))
+        val kept    = execution.copy(refreshId = "kept", profileTimestamp = new Timestamp(now - 3600000L))
+        RefreshSqlLogCatalog.record(spark, Seq(expired, kept))
+        RefreshSqlLogCatalog.scanAll(spark) shouldBe Seq(kept)
+      }
+    finally {
+      val files = Files.walk(root)
+      try files.iterator().asScala.toVector.reverse.foreach(Files.delete)
+      finally files.close()
     }
   }
 }
