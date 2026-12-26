@@ -402,13 +402,15 @@ See [materialized views](MATERIALIZED_VIEWS.md) for ordinary DDL and
 ## Pre-write approval of Delta input state
 
 Set `spark.openivm.retention.requireScope=true` to require approval of every
-MV CREATE (including `IF NOT EXISTS` and `OR REPLACE`), REFRESH (including the
-one `ALTER MATERIALIZED VIEW ... SET REFRESH POLICY` or `... ADVANCE SOURCE
-VERSIONS` runs), or streaming table declaration that reads a Delta input: with
-or without relation-local options, by a two- or three-part name, through a
-shortcut schema or a view, or by path. An unchanged `CREATE OR REPLACE`
-approves the policy switch it runs, and an `IF NOT EXISTS` that declares or
-removes a unique key approves the recovery refresh it may run. A blank value
+MV CREATE (including `IF NOT EXISTS` and `OR REPLACE`), REFRESH (including
+`REFRESH ... FULL` and the one `ALTER MATERIALIZED VIEW ... SET REFRESH POLICY`
+or `... ADVANCE SOURCE VERSIONS` runs), or streaming table declaration that
+reads a Delta input: with or without relation-local options, by a two- or
+three-part name, through a shortcut schema or a view, or by path. An unchanged
+`CREATE OR REPLACE` approves the policy switch it runs, and an `IF NOT EXISTS`
+that declares or removes a unique key approves the recovery refresh it may run.
+A `REFRESH ... FULL` needs an approval of its own SQL: an approved `REFRESH` of
+the same view doesn't authorize it. A blank value
 leaves the setting unset; any value other than `true` or `false` fails the
 statements it governs. Use the **same SparkSession and exact SQL**, including
 comments, that the SQL client will dispatch. For example, in a Python client:
