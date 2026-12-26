@@ -528,6 +528,12 @@ object FeatureGate {
     */
   val RetainedClockFloorEnabledKey: String = "spark.openivm.deltaInputs.retainedClockFloor.enabled"
 
+  /** Let a refresh raise a skipping Delta input's clock floor as the clock advances and drop the retained rows below
+    * it, which no later evaluation can select. Default ON. Off, a view keeps the floor it last recorded and every row
+    * it retained, as before.
+    */
+  val RetainedFloorPruningEnabledKey: String = "spark.openivm.deltaInputs.retainedFloorPruning.enabled"
+
   /** Let a refresh read a Delta input that `CREATE OR REPLACE TABLE` or `REPLACE TABLE` replaced in place as the exact
     * difference between the rows its view last read and the rows it reads now, and maintain the view incrementally.
     * Default ON. Off, such a replacement resets the input and the refresh rebuilds the view, as before.
@@ -1007,6 +1013,12 @@ object FeatureGate {
     spark.conf
       .getOption(RetainedClockFloorEnabledKey)
       .orElse(spark.sparkContext.getConf.getOption(RetainedClockFloorEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
+
+  def retainedFloorPruningEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(RetainedFloorPruningEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(RetainedFloorPruningEnabledKey))
       .forall(!_.trim.equalsIgnoreCase("false"))
 
   def deletionVectorScansEnabled(spark: SparkSession): Boolean =

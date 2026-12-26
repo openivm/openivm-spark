@@ -13,9 +13,9 @@ import java.time.format.DateTimeFormatter
 import scala.jdk.CollectionConverters._
 
 /** A view created with a copy of a skipping input in its state (`retainedCopy`) moves to reading the input's snapshot
-  * at its next refresh, exactly: the rows the copy holds and the snapshot lacks become its compensation, and the
-  * refresh after that removes the copy from the state it synchronizes (#510). A floor drops compensation rows at the
-  * rising floor its clock allows (#509).
+  * at its next refresh, exactly: the rows the copy holds and the snapshot lacks become its compensation, and that
+  * refresh removes the copy from the state it synchronizes once its cut is committed (#510). A floor drops compensation
+  * rows at the rising floor its clock allows (#509).
   */
 class SkippingInputMigrationSpec extends IvmParitySpecBase("skipping-input-migration") with CdfMode {
   override protected def sparkMaster: String = "local[4]"

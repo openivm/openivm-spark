@@ -1214,7 +1214,8 @@ Such a copy survives a source delete and `VACUUM`; keep state sync enabled when
 moving between drivers. Under the default, the first refresh of a view created
 with a copy reads that input's snapshot instead: its compensation becomes the
 difference between the copy and the snapshot, so the view reads exactly the
-same rows, and the refresh after that removes the copy from the view's state.
+same rows, and once its cut is committed the refresh removes the copy from the
+view's state.
 
 When every use of a skipping input keeps only rows at or above a bound that
 rises with the clock, as a top-level conjunct filtering that input before any
@@ -1234,12 +1235,34 @@ at least a day after the frozen floor never selects a row it rejects, even
 across a daylight-saving change. `EXPLAIN` and refresh evidence report it as
 `retained_floor`. A refresh whose clock is more than a day behind its CREATE
 recaptures the copy without the floor from its last reset, reported as
-`retained_floor_released`, or fails if that history is gone; a copy that now
-reads its snapshot keeps its frozen floor and refuses such a clock with
-`RETAINED_FLOOR_CLOCK_REGRESSION` instead. A view keeps the floor it recorded
-at CREATE, and one recorded without a floor never gains one.
+`retained_floor_released`; if that history is gone, or the copy now reads its
+snapshot, it fails with `RETAINED_FLOOR_CLOCK_REGRESSION` before anything
+advances. One recorded without a floor never gains one.
 `spark.openivm.deltaInputs.retainedClockFloor.enabled=false` makes new copies
 retain their whole input and keeps every compensation row.
+
+As the clock advances, a refresh raises a copy's floor and drops the rows below
+it, which no later evaluation can select. It places that floor as it places the
+compensation floor, and raises it only when it rises by at least 12 hours, the
+bound's threshold moves, and at least a quarter of the copy's rows fall below
+it. It then rewrites the rows above it as one segment. Each rewrite so writes at
+most three rows per row it drops, and a copy holds at most a third more rows
+than the raised floor would keep: under a seven-day window refreshed daily,
+about every three days. A count that finds too few is recorded as
+`retained_floor_counted`, and the next count waits until the rows it found,
+grown in proportion to how far the floor moves, would reach a quarter. Refresh
+evidence reports a raise as `retained_floor_raised` (`from_instant`,
+`to_instant`, `pruned_rows`), and `retained_floor` then shows `"raised": true`.
+A clock that went back raises nothing, and a refresh whose clock is more than a
+day behind a raised floor fails with `RETAINED_FLOOR_CLOCK_REGRESSION` before
+anything advances. `spark.openivm.deltaInputs.retainedFloorPruning.enabled=false`
+keeps each copy's floor where it is.
+
+Once a refresh's cut is committed, and before state sync publishes it, the
+refresh deletes every copy that cut no longer reaches: the rows below a raised
+floor, and a copy that a reset, a released floor or a move to the input's
+snapshot replaced. Refresh evidence of an earlier refresh whose copy is gone no
+longer replays, and reports `RETAINED_INPUT_PRUNED`.
 
 A latest-snapshot read selects the rows of one input's newest pull (its
 maximum sequence) within its newest partition (its maximum partition), both

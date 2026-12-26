@@ -83,6 +83,7 @@ object RefreshEvidence extends Logging {
     val SessionDependent      = "SESSION_DEPENDENT_QUERY"
     val TargetReplaced        = "TARGET_REPLACED"
     val PublicWrapperChanged  = "PUBLIC_WRAPPER_CHANGED"
+    val RetainedInputPruned   = "RETAINED_INPUT_PRUNED"
   }
 
   private def refuse(condition: Boolean, code: String, reason: => String): Unit =
