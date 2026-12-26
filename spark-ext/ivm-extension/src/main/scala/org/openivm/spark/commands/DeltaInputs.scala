@@ -19,6 +19,7 @@ import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.functions.{col, lit}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StructType}
+import org.apache.spark.storage.StorageLevel
 import org.openivm.spark.common._
 
 import java.io.FileNotFoundException
@@ -160,15 +161,19 @@ private[commands] object DeltaInputs extends Logging {
 
   private def floors(query: LogicalPlan): Map[String, Expression] = RetainedProjection.floors(query, inputOf)
 
-  // A subscription keeps exactly the floor its capture froze, derived then as now or as views created before floors
-  // followed UNION ALL branches did. One recorded without a floor never gains one.
+  // A subscription keeps exactly the floor its capture froze, or a refresh later raised, derived then as now or as
+  // views created before floors followed UNION ALL branches did. One recorded without a floor never gains one.
   private def recordedFloor(projection: RetainedProjection, derived: Seq[Expression], node: JsonNode) = {
     val saved = node.path("retained_floor")
     if (saved.isMissingNode) projection
     else {
       val floor = derived.find(_.sql == saved.path("predicate").asText())
       require(floor.nonEmpty && saved.path("micros").isIntegralNumber, "Retained input clock floor changed")
-      projection.copy(floor = floor.map(RetainedFloor(_, Some(saved.get("micros").asLong()))))
+      val raised = saved.path("raised").asBoolean(false)
+      val counted = Option(node.get("retained_floor_counted")).map { count =>
+        RetainedFloor.Count(count.get("micros").asLong(), count.get("held").asLong(), count.get("dropped").asLong())
+      }
+      projection.copy(floor = floor.map(RetainedFloor(_, Some(saved.get("micros").asLong()), raised, counted)))
     }
   }
 
@@ -181,6 +186,7 @@ private[commands] object DeltaInputs extends Logging {
         node.put("micros", micros)
         node.put("instant", DateTimeUtils.microsToInstant(micros).toString)
         floor.bound(SQLConf.get.sessionLocalTimeZone).foreach(bound => node.put("bound", bound.sql))
+        if (floor.raised) node.put("raised", true)
       case None => node.put("frozen", "at capture, minus the margin")
     }
     node
@@ -721,6 +727,7 @@ private[commands] object DeltaInputs extends Logging {
   // `legacy` is the source schema a recorded signature hashed whole, comments included, before signatures covered
   // only the columns a view reads. It keeps a retained chain's identity until the chain restarts. `released` holds
   // the frozen floor and the refresh clock before it that made this refresh recapture the input without a floor.
+  // `raisedFrom` holds the floor this refresh raised the input's floor from and the retained rows that dropped.
   // A `snapshot` point keeps no chain: its accepted rows are the input's snapshot plus `compensation`, the net of
   // the change commits it skipped that its view's clock window can still select. `pruned` is the latest floor at
   // which a refresh dropped such rows from it.
@@ -734,7 +741,8 @@ private[commands] object DeltaInputs extends Logging {
       released: Option[(Long, Long)] = None,
       snapshot: Boolean = false,
       compensation: Option[SkippedCompensation.Generation] = None,
-      pruned: Option[Long] = None
+      pruned: Option[Long] = None,
+      raisedFrom: Option[(Long, Long)] = None
   ) {
     val name: String = source.name
     require(
@@ -770,6 +778,50 @@ private[commands] object DeltaInputs extends Logging {
 
     def retain(view: String, rows: DataFrame, version: Long): Point =
       copy(head = Some(RetainedDeltaRows.append(rule.projection.get.select(rows), view, identity, version, head)))
+
+    /** The floor a refresh raised this input's floor to, below which its retained rows are gone. */
+    def raisedFloor: Option[Long] = floor.filter(_.raised).flatMap(_.micros)
+
+    /** This point with its floor raised to `higher` and its retained rows rewritten as one new chain: those the
+      * raised floor still admits, and the rows `appended` accepted through `version`. The count instead when the
+      * raised floor drops less than a quarter of its rows.
+      */
+    def raise(
+        spark: SparkSession,
+        view: String,
+        higher: RetainedFloor,
+        appended: Option[DataFrame],
+        version: Long
+    ): Either[RetainedFloor.Count, Point] = {
+      val projection = rule.projection.get
+      val previous   = head.get
+      val rows = RetainedDeltaRows.read(spark, view, previous, identity, proof(view), projection.schema(source.schema))
+      val raised = projection.copy(floor = Some(higher))
+      // A count an earlier one predicts to pass decodes the rows once for the rewrite as well.
+      val reuse = floor.exists(_.counted.nonEmpty)
+      if (reuse) rows.persist(StorageLevel.DISK_ONLY)
+      try {
+        val (held, dropped) = raised.dropped(rows)
+        if (!RetainedFloor.worthRaising(held, dropped)) Left(RetainedFloor.Count(higher.micros.get, held, dropped))
+        else {
+          val open = copy(
+            rule = rule.copy(projection = Some(raised)),
+            head = None,
+            legacy = None,
+            raisedFrom = floor.flatMap(_.micros).map(_ -> dropped)
+          )
+          val kept  = (raised.select(rows) +: appended.toSeq.map(raised.select)).reduce(_.unionByName(_))
+          val chain = RetainedDeltaRows.append(kept, view, open.identity, version, None)
+          Right(open.copy(head = Some(chain)))
+        }
+      } finally if (reuse) rows.unpersist(blocking = true)
+    }
+
+    /** This point with `count`, the count that keeps its floor where it is. */
+    def withCount(count: Option[RetainedFloor.Count]): Point =
+      copy(rule =
+        rule.copy(projection = rule.projection.map(r => r.copy(floor = r.floor.map(_.copy(counted = count)))))
+      )
 
     // The rows accepted since the last reset, projected: the snapshot there and every later append.
     private def accepted(spark: SparkSession, projection: RetainedProjection): DataFrame = {
@@ -892,21 +944,22 @@ private[commands] object DeltaInputs extends Logging {
     def release(spark: SparkSession, view: String, clock: Long): Point = {
       val projection = rule.projection.get.copy(floor = None)
       val open       = copy(rule = rule.copy(projection = Some(projection)), head = None, legacy = None)
+      def unreadable(missing: Throwable) = new RetainedFloor.Regression(
+        view,
+        name,
+        clock,
+        floor.get.micros.get,
+        s", and its accepted history since version $baseline is unreadable: ${missing.getMessage}",
+        missing
+      )
       val rows =
         try open.accepted(spark, projection)
+        catch { case NonFatal(missing) => throw unreadable(missing) }
+      val chain =
+        try RetainedDeltaRows.append(rows, view, open.identity, source.version, None)
         catch {
-          case NonFatal(missing) =>
-            throw new IllegalStateException(
-              s"The refresh clock ${DateTimeUtils.microsToInstant(clock)} of materialized view '$view' is too far " +
-                s"behind the floor ${DateTimeUtils.microsToInstant(floor.get.micros.get)} its input $name retains rows " +
-                "from, " +
-                s"and that input's accepted history since version $baseline is unreadable: ${missing.getMessage}. " +
-                "Correct the driver clock, or DROP and CREATE the view again. No source cursor or target rows " +
-                "were advanced.",
-              missing
-            )
+          case NonFatal(missing) if CdfChangeAvailability.isChangeDataUnavailable(missing) => throw unreadable(missing)
         }
-      val chain = RetainedDeltaRows.append(rows, view, open.identity, source.version, None)
       open.copy(head = Some(chain), released = Some(floor.get.micros.get -> clock))
     }
 
@@ -952,10 +1005,23 @@ private[commands] object DeltaInputs extends Logging {
         val names = node.putArray("retained_columns")
         rule.columns.foreach(names.add(_))
         floor.foreach(f => node.set[JsonNode]("retained_floor", floorReport(f)))
+        floor.flatMap(_.counted).foreach { count =>
+          val note = node.putObject("retained_floor_counted")
+          note.put("micros", count.micros)
+          note.put("instant", DateTimeUtils.microsToInstant(count.micros).toString)
+          note.put("held", count.held)
+          note.put("dropped", count.dropped)
+        }
         released.foreach { case (micros, clock) =>
           val note = node.putObject("retained_floor_released")
           note.put("floor_instant", DateTimeUtils.microsToInstant(micros).toString)
           note.put("clock_instant", DateTimeUtils.microsToInstant(clock).toString)
+        }
+        raisedFrom.foreach { case (micros, dropped) =>
+          val note = node.putObject("retained_floor_raised")
+          note.put("from_instant", DateTimeUtils.microsToInstant(micros).toString)
+          floor.flatMap(_.micros).foreach(to => note.put("to_instant", DateTimeUtils.microsToInstant(to).toString))
+          note.put("pruned_rows", dropped)
         }
       }
       def ranges(key: String, intervals: Seq[(Long, Long)]): Unit = {
@@ -1142,7 +1208,40 @@ private[commands] object DeltaInputs extends Logging {
     val rules  = points.map(p => p.name -> p.rule).toMap
     val scope  = DeltaInputPlan.batch(spark, meta.name, meta.querySql, query, cut, rules, Some(meta.properties))
     require(meta.properties.get(MvMetadata.DefinitionIdentityKey).contains(scope.digest), "Replay input scope changed")
+    points.find(_.head.exists(RetainedDeltaRows.recordedIdentity(spark, view, _).isEmpty)).foreach { gone =>
+      throw new RefreshEvidence.Unreplayable(
+        RefreshEvidence.Unreplayable.RetainedInputPruned,
+        s"The rows of ${gone.name} that this refresh read are no longer retained: a later refresh dropped them below " +
+          "a raised floor, or replaced or stopped keeping that copy"
+      )
+    }
     cut.withInputs(points.flatMap(_.retained(spark, view)).toMap)
+  }
+
+  /** Deletes every copy of the view `meta` describes that the cut `meta` records no longer reaches: those its refresh
+    * replaced when it raised an input's floor, released it, restarted it at a reset or moved it to its snapshot. Call
+    * once that cut is committed, before state sync publishes it. A head whose newest segment is gone deletes nothing,
+    * and the next refresh deletes whatever this one does not.
+    */
+  def retireReplaced(spark: SparkSession, meta: MvMetadata): Unit = {
+    val view = MvCommandHelper.metaName(meta.name)
+    try
+      meta.properties.get(Property).foreach { encoded =>
+        val heads = readCut(encoded).get("sources").elements().asScala.toVector.collect {
+          case node if node.has("history_id") =>
+            RetainedDeltaRows.Head(
+              node.get("history_id").asText(),
+              node.get("history_version").asLong(),
+              node.get("history_sha256").asText()
+            )
+        }
+        val identities = heads.map(head => RetainedDeltaRows.recordedIdentity(spark, view, head).map(head -> _))
+        if (identities.forall(_.nonEmpty)) RetainedDeltaRows.retireUnreachable(spark, view, identities.flatten)
+      }
+    catch {
+      case NonFatal(error) =>
+        logWarning(s"[openivm-mv] view='$view' kept retained input rows its committed cut no longer reaches", error)
+    }
   }
 
   // A skipping input keeps no copy of its rows: it is read from its snapshot at the view's cut, corrected by the net of
@@ -1668,6 +1767,8 @@ private[commands] object DeltaInputs extends Logging {
       vector(spark, view, analyzed, prior, entries, winner, provenExact, recordedReads(meta, analyzed))
     val points =
       committedPoints.map { p =>
+        // Rows below a raised floor are gone, and only the floor a capture froze can be released.
+        p.raisedFloor.foreach(RetainedFloor.requireCovers(view, p.name, _, clock))
         if (!p.floorAfter(clock)) p
         else if (p.snapshot) {
           // A snapshot input holds no history to recapture: its compensation kept no rows below its frozen floor.
@@ -2122,6 +2223,7 @@ private[commands] object DeltaInputs extends Logging {
     lazy val floorWindows =
       if (FeatureGate.retainedClockFloorEnabled(spark)) floors(analyzed) else Map.empty[String, Expression]
     lazy val wall = DateTimeUtils.instantToMicros(Instant.now())
+    val zone      = spark.sessionState.conf.sessionLocalTimeZone
     def pruning(name: String): (Option[Expression], Option[Long]) =
       if (recomputes) windows.get(name) -> Some(clock - RetainedFloor.MarginMicros)
       else floorWindows.get(name)       -> previousClock.flatMap(RetainedFloor.next(clock, _, wall))
@@ -2129,6 +2231,27 @@ private[commands] object DeltaInputs extends Logging {
     def migrates(p: Point): Boolean =
       !recomputes && !p.snapshot && p.head.nonEmpty &&
         snapshotInput(spark, recomputes = false, p.rule, p.source.schema, p.rawWinner || winner.contains(p.name))
+    // A copy's floor rises only with a clock that keeps moving forward from the view's previous evaluation.
+    def raised(p: Point): Option[RetainedFloor] =
+      if (!FeatureGate.retainedFloorPruningEnabled(spark) || p.snapshot || p.head.isEmpty) None
+      else
+        for {
+          previous <- previousClock
+          floor    <- p.rule.projection.flatMap(_.floor)
+          higher   <- floor.raise(clock, previous, wall, zone)
+          if floor.due(higher)
+        } yield higher
+    // `p` retaining the rows `appended` accepted through their version, with its floor raised once a quarter of its
+    // retained rows fall below it. A restarted chain keeps no count of the rows it replaced.
+    def advanced(p: Point, appended: Option[(DataFrame, Long)]): Point = {
+      def accept(q: Point) = appended.fold(q) { case (rows, version) => q.retain(view, rows, version) }
+      raised(p) match {
+        case None => accept(if (p.head.isEmpty) p.withCount(None) else p)
+        case Some(higher) =>
+          p.raise(spark, view, higher, appended.map(_._1), appended.fold(p.head.get.version)(_._2))
+            .fold(count => accept(p.withCount(Some(count))), identity)
+      }
+    }
     val current = captured.sources.sortBy(_.name).map { s =>
       val p = old(s.name).copy(source = s)
       additions.get(s.name) match {
@@ -2142,7 +2265,7 @@ private[commands] object DeltaInputs extends Logging {
             case None => p -> chain
           }
           base.migrated(spark, view, meta.location, accepted, versions(s.name))
-        case Some((restart, rows, version)) => restart.retain(view, rows, version)
+        case Some((restart, rows, version)) => advanced(restart, Some(rows -> version))
         case None if p.snapshot =>
           val change          = changes.get(s.name)
           val (window, prune) = pruning(s.name)
@@ -2156,10 +2279,11 @@ private[commands] object DeltaInputs extends Logging {
         case None =>
           val reset = changes.get(s.name).flatMap(_.overwrites.lastOption)
           // An exact input keeps no chain, so it can sign the columns it reads from now on.
-          p.copy(
+          val kept = p.copy(
             baseline = reset.fold(p.baseline)(_.version),
             legacy = if (p.rule.policy.skip && reset.isEmpty) p.legacy else None
           )
+          advanced(kept, None)
       }
     }
     val after = current.flatMap(_.retained(spark, view)).toMap

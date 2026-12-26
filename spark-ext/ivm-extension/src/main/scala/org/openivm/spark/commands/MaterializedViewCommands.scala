@@ -689,6 +689,7 @@ private[spark] object CommandConcurrencyInjection {
   @volatile private var afterCreateDataWrite: () => Unit  = null
   @volatile private var beforeRefreshApply: () => Unit    = null
   @volatile private var beforeRefreshFinalize: () => Unit = null
+  @volatile private var afterRetainedRetire: () => Unit   = null
 
   def withBeforeCreateBody[A](hook: => Unit)(body: => A): A = synchronized {
     val previous = beforeCreateBody
@@ -758,6 +759,20 @@ private[spark] object CommandConcurrencyInjection {
   private[commands] def maybePauseBeforeRefreshFinalize(): Unit = {
     val hook = beforeRefreshFinalize
     if (hook != null) asAnotherWriter(hook())
+  }
+
+  /** Fires after a REFRESH committed its Delta input cut and deleted the retained copies that cut no longer reaches,
+    * before state sync publishes. Lets a test stop the refresh there. */
+  def withAfterRetainedRetire[A](hook: => Unit)(body: => A): A = synchronized {
+    val previous = afterRetainedRetire
+    afterRetainedRetire = () => hook
+    try body
+    finally afterRetainedRetire = previous
+  }
+
+  private[commands] def maybeStopAfterRetainedRetire(): Unit = {
+    val hook = afterRetainedRetire
+    if (hook != null) hook()
   }
 
   // Another writer starts none of the refresh's Delta transactions and carries none of its commit tags.
@@ -9266,6 +9281,9 @@ case class RefreshMaterializedViewCommand(
             Some(completed.meta)
           )
           DeltaInputPlan.remember(approval, completed.meta, completed.outcome, completed.reason)
+          // The committed cut no longer reaches a copy this refresh replaced, so the state it publishes omits it.
+          DeltaInputs.retireReplaced(spark, completed.meta)
+          CommandConcurrencyInjection.maybeStopAfterRetainedRetire()
         }
         emitEnd(completed.outcome, meta.refreshTypeName, completed.intervals.size)
         return Seq.empty
