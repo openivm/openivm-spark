@@ -586,7 +586,9 @@ proved normally. The setting changes nothing for an epoch that is already
 proved, so you can remove it once every stream has run, or keep it. If Delta
 log cleanup later removes the history after an adopted receipt's version
 before the stream writes again, resume refuses and names the setting. Set it
-again to adopt the epoch from the retained history.
+again to adopt the epoch from the retained history. A rollback to a release
+before range proofs writes new epochs without them, so set it again for the
+first run after upgrading back.
 
 The same setting adopts a streaming table that has no dependency witness
 (`_openivm-streaming-children-v1` in its directory), because a release before
