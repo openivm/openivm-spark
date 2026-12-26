@@ -129,6 +129,61 @@ rcell() { # $1 = cell name, then phase specs
   done
 }
 
+# Overlapping runs on one state-sync root (see LhTakeoverProbe). The zombie run is stopped inside its view's final
+# write, as a long driver pause stops it; the successor takes its expired writer lease over and refreshes the same
+# view, waiting at <hold> (apply|finalize|none); the zombie then resumes and its write lands; the next run refreshes
+# and checks the view. Prints the cell's TAKEOVER and LH_TAKEOVER lines.
+takeover() { # $1 = cell name, $2 = cp label, $3 = hold, [$4 = source rows]
+  local name="$1" label="$2" hold="$3" rows="${4:-6000000}" root="$LH/tk-$1" cp table log n0 part zpid spid app
+  rm -rf "$root"; mkdir -p "$root/markers"
+  cp="$(cat "$LH/cp-$label.txt")"
+  tk() { # $1 = role, then key=value arguments; replaces the calling subshell with the role's JVM
+    local role="$1"; shift
+    # shellcheck disable=SC2086
+    exec java $JOPTS -Xmx3g -Dlog4j2.configurationFile="file:$LH/log4j2.properties" \
+      -Dderby.stream.error.file="$root/derby-$role.log" -cp "$cp" org.openivm.spark.longhorizon.LhTakeoverProbe \
+      root="$root" role="$role" "$@" > "$root/$role.out" 2> "$root/$role.err"
+  }
+  say() { echo "TAKEOVER $name $*"; }
+  commits() { find "$log" -maxdepth 1 -name '*.json' | wc -l; }
+  ( tk setup "rows=$rows" ) || { say "setup failed"; tail -3 "$root/setup.out"; return 1; }
+  for app in zombie successor next; do
+    cp -a "$root/metastore-setup" "$root/metastore-$app"; rm -f "$root/metastore-$app"/*.lck
+  done
+  ( tk zombie ) & zpid=$!
+  until [[ -s "$root/markers/zombie-apply" ]]; do
+    kill -0 "$zpid" 2>/dev/null || { say "zombie ended before its write"; cat "$root/zombie.out"; return 1; }
+    sleep 0.02
+  done
+  table="$(cat "$root/markers/zombie-apply")"; log="$table/_delta_log"; n0="$(commits)"
+  until part="$(find "$table" -maxdepth 1 -name 'part-*' -newer "$root/markers/zombie-apply" -print -quit)"; [[ -n "$part" ]]; do
+    kill -0 "$zpid" 2>/dev/null || { say "zombie ended before its write was seen"; cat "$root/zombie.out"; return 1; }
+    sleep 0.01
+  done
+  kill -STOP "$zpid"
+  if [[ "$(commits)" != "$n0" ]]; then
+    kill -CONT "$zpid"; wait "$zpid" || true; say "INVALID: the zombie committed before it stopped; raise rows"; return 1
+  fi
+  say "zombie stopped inside its final write: commits=$n0 first new file $(basename "$part")"
+  ( tk successor "hold=$hold" ) & spid=$!
+  if [[ "$hold" == none ]]; then
+    wait "$spid" || true
+  else
+    until [[ -f "$root/markers/successor-$hold" ]]; do
+      kill -0 "$spid" 2>/dev/null || { say "successor ended before $hold"; break; }
+      sleep 0.05
+    done
+  fi
+  say "zombie resumes: commits=$(commits)"
+  kill -CONT "$zpid"; wait "$zpid" || true
+  say "zombie ended: commits=$(commits)"
+  touch "$root/markers/successor-go"
+  wait "$spid" 2>/dev/null || true
+  say "successor ended: commits=$(commits)"
+  ( tk next ) || true
+  grep -h '^LH_TAKEOVER' "$root/zombie.out" "$root/successor.out" "$root/next.out" || true
+}
+
 cmd="${1:-}"; shift || true
 case "$cmd" in
   build) build ;;
@@ -139,5 +194,6 @@ case "$cmd" in
   probe) probe "$@" ;;
   b1) b1 "$@" ;;
   rcell) rcell "$@" ;;
-  *) echo "usage: lh.sh build|cp-for|launch|status|stop|probe|b1|rcell" >&2; exit 2 ;;
+  takeover) takeover "$@" ;;
+  *) echo "usage: lh.sh build|cp-for|launch|status|stop|probe|b1|rcell|takeover" >&2; exit 2 ;;
 esac
