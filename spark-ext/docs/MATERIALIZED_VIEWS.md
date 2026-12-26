@@ -1561,6 +1561,10 @@ binding of the recorded state, and the commits of each later refresh carry
 exactly the binding of the state that the refresh before it published, as that
 refresh's own evidence determines it (the version of one of its commits, and the
 end of each interval it states as that source's cursor and change watermark).
+Commits that only maintain the view's table, keeping its rows, metadata and
+protocol as `OPTIMIZE` (with V-Order) and `VACUUM` do, carry no evidence and may
+come before, between or after those refreshes, as the maintenance between runs
+does; a refresh can also have recorded the version of such a commit after it.
 So two or more refreshes of one application whose publications were all lost
 recover together. With the Delta catalog, whose catalog writes are durable, this
 covers a driver that stopped between a refresh's target commits and its catalog
@@ -1614,6 +1618,31 @@ replaces whatever the stopped refresh staged for the views that read this one
 with the change of the view's rows from the recorded version to the published
 one, which needs the recorded version's rows. A stop between two writes of one
 refresh is restored as below.
+
+A view whose inputs skip change commits (see
+[Inputs without annotations](#inputs-without-annotations)) keeps its inputs' cut
+and clock in its OpenIVM state, which a lost publication loses, and a rebuild
+from its inputs' current snapshots would lose the rows that its skipped commits
+removed. So the commit in which such a refresh writes the view's rows also
+carries the intent it prepared, with its new cut and clock (`i` in its
+evidence). When OpenIVM state restored from before that refresh's publication
+holds no intent, the next refresh reads it there and publishes the stopped
+refresh as its own driver would have, at its clock. It does so only when the
+refresh started from the restored cut and clock, nothing but maintenance comes
+before its write, the Delta transaction marker of that write proves it the
+refresh's own with nothing but maintenance after it, and the cut it recorded
+still proves the rows it wrote. The same statement then refreshes the view again
+from the published cut, so it also applies the source commits after it. A
+skipping input whose read columns the view keeps as a retained
+chain in its OpenIVM state loses that chain's newest rows with the publication,
+so an `INCREMENTAL STRICT` refresh of such a view restores the recorded version
+and replays the stopped refresh as described above, from the chain the restored
+state still holds. Where neither works, as when VACUUM removed files of the
+recorded version, or for history the view's own refreshes wrote without such an
+intent, the refresh refuses with `[OPENIVM_INPUT_REBASELINE_REQUIRED]` before it
+changes anything, rather than naming `DROP` and `CREATE`, which would lose the
+rows that its inputs' skipped commits removed. A foreign commit keeps its
+`state_lag` refusal.
 
 In DML-intercept mode with the RocksDB catalog, or with the Delta catalog and
 state synchronization, the binding of an `INCREMENTAL STRICT` refresh also
