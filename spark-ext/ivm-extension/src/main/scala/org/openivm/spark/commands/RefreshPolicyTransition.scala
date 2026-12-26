@@ -359,7 +359,7 @@ private[commands] object RefreshPolicyTransition {
   private def readers(spark: SparkSession, meta: MvMetadata): Boolean =
     scala.util.Try(MaterializedViewReplacement.readBy(spark, meta)).getOrElse(true)
 
-  private def dropAndCreate(view: String, read: Boolean): String =
+  private[commands] def dropAndCreate(view: String, read: Boolean): String =
     if (read)
       s"DROP MATERIALIZED VIEW $view, which also drops the views and streaming tables that read it, and CREATE " +
         "them again"

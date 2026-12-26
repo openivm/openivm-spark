@@ -2720,6 +2720,7 @@ private[commands] object MvCommandHelper {
                   s"('${dep.deltaLogDataPath}', '${dep.deltaTableMetadataId}'), now ('$path', '$id'))"
               )
             case None =>
+              MaterializedViewLifecycle.requireUpstreamStorage(spark, viewMeta, upstreamKey, meta)
               mvDependencyMapFailClosed(
                 viewMeta,
                 s"upstream managed materialized view '${dep.key}' backing Delta table is no longer readable"
@@ -8533,10 +8534,12 @@ case class RefreshMaterializedViewCommand(
               loadedMeta,
               reuseResolution = FeatureGate.guardResolutionReuseEnabled(spark)
             )
-          if (!ownership.owned)
+          if (!ownership.owned) {
+            if (!ownership.dataPresent) MaterializedViewLifecycle.requireStorage(spark, name, loadedMeta)
             throw new IllegalStateException(
               s"Materialized view ${sqlIdent(name)} is not the registered live target: ${ownership.reason}"
             )
+          }
           val key = MaterializedViewLifecycle.QueryHashKey
           val path =
             if (ownership.resolvedDelta.isDefined) "direct_delta"
@@ -21160,7 +21163,8 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
 
   /** Refuse to maintain a registration whose recorded Delta table ID is not the table at its location. OpenIVM state
     * restored from before a DROP and re-CREATE at the same path names such a generation, and maintaining it would
-    * overwrite the re-created view. A registration without a recorded ID is not checked here.
+    * overwrite the re-created view. A location that holds no Delta table refuses as [[storageGone]]. A registration
+    * without a recorded ID is not checked here.
     *
     * @param spark    active session
     * @param name     requested MV identifier
@@ -21179,6 +21183,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
           .sameBackingPath(spark, meta, snapshot.deltaLog)
       ) {
         val ident = MvCommandHelper.sqlIdent(name)
+        requireStorage(spark, name, meta)
         throw new IllegalStateException(
           s"Materialized view $ident is registered to Delta table ID $registered, but the Delta table at " +
             s"${meta.location} has ID ${snapshot.metadata.id}. Its OpenIVM state predates a DROP and re-CREATE of " +
@@ -21196,6 +21201,49 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
           s"Materialized view ${MvCommandHelper.sqlIdent(name)} no longer resolves to its registered Delta table ID $registered; nothing was modified."
         )
     }
+
+  /** Refuses a registration whose location holds no Delta table (#479): its folder was deleted outside OpenIVM, a
+    * lakehouse's DROP TABLE of its managed backing table took the storage, or a DROP stopped partway. DROP
+    * MATERIALIZED VIEW releases such a view once the location is gone, or once the receipt of the DROP that was
+    * deleting it names the files left there ([[unfinishedDrop]]). Other files left there must go first. The DROP also
+    * drops the readers its cascade finds from the registration. A registration without a recorded ID is not checked.
+    */
+  def requireStorage(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Unit =
+    storageGone(spark, MvCommandHelper.sqlIdent(name), meta).foreach(refusal => throw refusal)
+
+  /** Refuses a refresh of `reader` that reads `upstream`, whose location holds no Delta table ([[requireStorage]]). */
+  def requireUpstreamStorage(spark: SparkSession, reader: String, upstream: TableIdentifier, meta: MvMetadata): Unit =
+    storageGone(spark, MvCommandHelper.sqlIdent(upstream), meta).foreach { refusal =>
+      throw new IllegalStateException(
+        s"Materialized view '$reader' cannot read upstream materialized view ${MvCommandHelper.sqlIdent(upstream)}: " +
+          refusal.getMessage,
+        refusal
+      )
+    }
+
+  private def storageGone(spark: SparkSession, ident: String, meta: MvMetadata): Option[IllegalStateException] =
+    meta.properties
+      .get(MvMetadata.TargetDeltaTableIdKey)
+      .filter(_ => Try(MvCatalog.holdsNoDeltaTable(spark, new Path(meta.location))).getOrElse(false))
+      .map { registered =>
+        val location = new Path(meta.location)
+        val remain = Try(location.getFileSystem(spark.sessionState.newHadoopConf()).exists(location)).getOrElse(true) &&
+          !Try(interruptedDeletion(spark, meta)).getOrElse(false)
+        val read =
+          Try(StreamingTableManager.resolveMaterializedCascadeDescendants(spark, meta).nonEmpty).getOrElse(true)
+        val remedy = RefreshPolicyTransition.dropAndCreate(ident, read)
+        new IllegalStateException(
+          s"Materialized view $ident is registered to Delta table ID $registered, but no Delta table is at " +
+            meta.location + (
+              if (remain)
+                s", and files that OpenIVM did not record deleting remain there. Nothing was modified. Remove " +
+                  s"${meta.location}, then run $remedy"
+              else
+                s": its storage was deleted, outside OpenIVM or by a DROP that stopped partway. Nothing was modified. " +
+                  s"Run $remedy"
+            )
+        )
+      }
 
   val QueryHashKey = "dbt.fabricspark.materialized_view.query_hash"
 
