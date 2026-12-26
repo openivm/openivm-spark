@@ -49,21 +49,18 @@ private[rocksdb] object OpenIvmSnapshotArchive {
 
   final class ArchiveTooLarge extends IOException("openivm state-sync: archive size limit exceeded")
 
-  private final class AdaptiveZip(sink: java.io.OutputStream) extends ZipOutputStream(sink) {
-    // Drain a whole block on a level change, rather than feeding zlib in 512-byte slices.
-    buf = new Array[Byte](2 * BlockBytes)
+  /** Probe an evenly distributed 4 KiB sample before spending CPU compressing a whole block. */
+  final class CompressionProbe extends AutoCloseable {
     private val probe      = new Deflater(Deflater.BEST_SPEED, true)
     private val sample     = new Array[Byte](4096)
     private val compressed = new Array[Byte](sample.length * 98 / 100)
-    private var level      = Deflater.DEFAULT_COMPRESSION
 
-    private def compressible(bytes: Array[Byte], offset: Int): Boolean = {
-      // Sample each quarter so a noisy prefix doesn't decide the whole block.
-      val stride = BlockBytes / 4
-      val part   = sample.length / 4
-      var i      = 0
+    def compressible(bytes: Array[Byte], offset: Int, length: Int): Boolean = {
+      if (length < sample.length) return true
+      val part = sample.length / 4
+      var i    = 0
       while (i < 4) {
-        System.arraycopy(bytes, offset + (i + 1) * stride - part, sample, i * part, part)
+        System.arraycopy(bytes, offset + (i + 1) * length / 4 - part, sample, i * part, part)
         i += 1
       }
       probe.reset()
@@ -73,9 +70,18 @@ private[rocksdb] object OpenIvmSnapshotArchive {
       probe.finished()
     }
 
+    override def close(): Unit = probe.end()
+  }
+
+  private final class AdaptiveZip(sink: java.io.OutputStream) extends ZipOutputStream(sink) {
+    // Drain a whole block on a level change, rather than feeding zlib in 512-byte slices.
+    buf = new Array[Byte](2 * BlockBytes)
+    private val probe = new CompressionProbe
+    private var level = Deflater.DEFAULT_COMPRESSION
+
     override def write(bytes: Array[Byte], offset: Int, length: Int): Unit = {
       val next =
-        if (length == BlockBytes && !compressible(bytes, offset)) Deflater.NO_COMPRESSION
+        if (length == BlockBytes && !probe.compressible(bytes, offset, length)) Deflater.NO_COMPRESSION
         else Deflater.DEFAULT_COMPRESSION
       if (next != level) {
         setLevel(next)
@@ -87,7 +93,7 @@ private[rocksdb] object OpenIvmSnapshotArchive {
 
     override def close(): Unit =
       try super.close()
-      finally probe.end()
+      finally probe.close()
   }
 
   def pack(

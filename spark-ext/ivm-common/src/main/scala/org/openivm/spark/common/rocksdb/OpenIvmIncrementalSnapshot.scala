@@ -59,7 +59,6 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
   }
 
   private def compress(raw: Array[Byte]): Array[Byte] = {
-    check(raw.length <= PageBytes, "page size")
     val buffer = new ByteArrayOutputStream()
     val out    = new DeflaterOutputStream(buffer)
     try out.write(raw)
@@ -67,13 +66,13 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
     buffer.toByteArray
   }
 
-  private def page(data: Array[Byte]): DataInputStream = {
+  private def inflate(data: Array[Byte], limit: Int): Array[Byte] = {
     val inflater = new Inflater()
     try {
       val in      = new InflaterInputStream(new ByteArrayInputStream(data), inflater)
-      val decoded = in.readNBytes(PageBytes + 1)
-      check(decoded.length <= PageBytes && inflater.finished() && inflater.getBytesRead == data.length, "page encoding")
-      new DataInputStream(new ByteArrayInputStream(decoded))
+      val decoded = in.readNBytes(limit + 1)
+      check(decoded.length <= limit && inflater.finished() && inflater.getBytesRead == data.length, "page encoding")
+      decoded
     } finally inflater.end()
   }
 
@@ -108,11 +107,15 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
       Entry(name, file, size)
     }.toVector
 
+    val probe = new OpenIvmSnapshotArchive.CompressionProbe
     def writeFile(in: DataInputStream, length: Long): Ref = {
       if (length <= BlockBytes) {
         val data = new Array[Byte](length.toInt)
         in.readFully(data)
-        objects.put(data)
+        // The parent proves the exact expanded size. A strictly shorter reference is DEFLATE,
+        // so already compressed SSTs can use the original bytes with no extra framing.
+        val encoded = if (probe.compressible(data, 0, data.length)) compress(data) else data
+        objects.put(if (encoded.length < data.length) encoded else data)
       } else objects.put(encode(out => children(length)(n => writeFile(in, n).write(out))))
     }
 
@@ -154,10 +157,13 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
           }
         }
       }
+      check(data.length <= PageBytes, "page size")
       objects.put(compress(data))
     }
 
-    val inventory = writePage(entries, 0)
+    val inventory =
+      try writePage(entries, 0)
+      finally probe.close()
     val raw = encode { out =>
       out.writeInt(Magic)
       out.writeLong(entries.size.toLong)
@@ -190,8 +196,11 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
     def get(ref: Ref): Array[Byte] = verified(fs, ref.path(control), ref)
     def readFile(ref: Ref, length: Long, out: OutputStream): Unit = {
       if (length <= BlockBytes) {
-        check(ref.length == length, "block length")
-        out.write(get(ref))
+        check(ref.length <= length, "block length")
+        val data  = get(ref)
+        val block = if (ref.length == length) data else inflate(data, length.toInt)
+        check(block.length == length, "block expansion")
+        out.write(block)
       } else {
         check(ref.length <= Fanout * 68, "file index size")
         val in = new DataInputStream(new ByteArrayInputStream(get(ref)))
@@ -202,7 +211,7 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
 
     def readPage(ref: Ref, route: List[(Int, Char)]): Unit = {
       check(ref.length <= 2 * PageBytes, "compressed page length")
-      val in = page(get(ref))
+      val in = new DataInputStream(new ByteArrayInputStream(inflate(get(ref), PageBytes)))
       in.readUnsignedByte() match {
         case Leaf =>
           val count = in.readInt()

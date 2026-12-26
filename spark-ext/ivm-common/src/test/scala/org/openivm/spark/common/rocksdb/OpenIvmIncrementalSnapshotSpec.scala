@@ -119,6 +119,31 @@ class OpenIvmIncrementalSnapshotSpec extends AnyFunSpec with Matchers {
     }
   }
 
+  it("compresses redundant payloads and enforces the declared expansion before accepting a block") {
+    fixture { f =>
+      val bytes = Array.fill[Byte](200000)(7)
+      f.write("data", bytes)
+      val first = f.publish("compressed")
+      first.uploadedBytes should be < 1024L
+      Files.readAllBytes(f.restore("compressed").toPath.resolve("data")) shouldBe bytes
+
+      val buffer = new ByteArrayOutputStream()
+      val stream = new DeflaterOutputStream(buffer)
+      try stream.write(bytes ++ Array[Byte](7))
+      finally stream.close()
+      val oversized = new Writer(fs, f.control, f.receipts).put(buffer.toByteArray)
+      f.publish("bad")
+      f.replaceLeaf("bad") { out =>
+        out.writeByte(0)
+        out.writeInt(1)
+        out.writeUTF("data")
+        out.writeLong(bytes.length.toLong)
+        oversized.write(out)
+      }
+      intercept[IOException](f.restore("bad"))
+    }
+  }
+
   it("partitions a single large owner and bounds a sparse edit by the changed directory path") {
     fixture { f =>
       val prefix = "mvs/a/rocksdb/openivm-manifests/"

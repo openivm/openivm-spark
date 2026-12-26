@@ -2245,6 +2245,40 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       } finally release.countDown()
     }
 
+    it("distinguishes captured, transferred, verified and reused bytes on a V3 publication") {
+      val stateRoot = newDir("incremental-local")
+      val spark = newSpark(
+        "state-sync-incremental-counts",
+        Seq(
+          FeatureGate.StatePathKey                   -> stateRoot.getAbsolutePath,
+          FeatureGate.StateSyncUriKey                -> newDir("incremental-remote").toURI.toString,
+          FeatureGate.StateSyncIncrementalEnabledKey -> "true",
+          FeatureGate.OneLakeTelemetryDirKey         -> newDir("incremental-telemetry").toURI.toString
+        )
+      )
+      val evidence = ArrayBuffer.empty[OpenIvmExecutionSpan.StateSyncEvidence]
+      OpenIvmExecutionSpan.setStateSyncEvidenceHookForTesting(value => evidence.synchronized(evidence += value))
+      val dir     = Files.createDirectories(stateRoot.toPath.resolve("_openivm"))
+      val payload = new Array[Byte](32768)
+      new java.util.Random(510L).nextBytes(payload)
+      Files.write(dir.resolve("stable"), payload)
+      OpenIvmStateSync.backupNow(spark)
+      Files.write(dir.resolve("changed"), Array[Byte](1))
+      OpenIvmStateSync.backupNow(spark)
+      val publications = evidence.synchronized(evidence.toVector.flatMap(_.publications))
+      publications should have length 2
+      val first  = publications.head.counts
+      val second = publications.last.counts
+      first("uploaded_bytes").get should be > payload.length.toLong
+      second("snapshot_version") shouldBe Some(3L)
+      second("captured_bytes") shouldBe Some(payload.length + 1L)
+      second("archive_bytes") shouldBe Some(OpenIvmIncrementalSnapshot.RootBytes.toLong)
+      second("reused_bytes") shouldBe Some(payload.length.toLong)
+      second("uploaded_objects") shouldBe Some(1L)
+      second("uploaded_bytes").get should be < payload.length.toLong
+      second("object_read_back_bytes").get should be >= payload.length.toLong
+    }
+
     it("ignores unpublished generations and restores the newest committed snapshot") {
       val stateRoot    = newDir("state-sync-commit-local")
       val remoteRoot   = newDir("state-sync-commit-remote")

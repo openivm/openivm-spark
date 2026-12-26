@@ -131,7 +131,10 @@ counts and the reference to a compressed directory page. Stable hash prefixes
 group files by store and then by path within a large store. A leaf holds up
 to 256 files and expands to at most 256 KiB. Files of up to 8 KiB are inline.
 Larger files use blocks of up to 8 MiB and, if needed, a tree of block
-references. Every reference carries the encoded length and SHA-256. A new
+references. The encoder samples the block and uses DEFLATE only when the
+result is smaller. A reference shorter than the expected block length
+indicates compressed data. Decoding must produce that exact length. Every
+reference carries the encoded length and SHA-256. A new
 inventory omits deleted files. It can restore independently of all earlier
 inventories.
 
