@@ -151,11 +151,26 @@ private[commands] object MaintainedReads extends Logging {
     * and the MIN Spark's optimizer runs it as, so a summary keeps it as state like the aggregates it reads.
     */
   private[commands] def normalized(plan: LogicalPlan): LogicalPlan =
-    plan.transformDownWithSubqueries { case node =>
-      node.transformExpressions { case ae: AggregateExpression =>
-        replacement(ae.aggregateFunction).fold(ae)(f => ae.copy(aggregateFunction = f))
+    if (older.get) plan
+    else
+      plan.transformDownWithSubqueries { case node =>
+        node.transformExpressions { case ae: AggregateExpression =>
+          replacement(ae.aggregateFunction).fold(ae)(f => ae.copy(aggregateFunction = f))
+        }
       }
-    }
+
+  private val older = new ThreadLocal[java.lang.Boolean] {
+    override def initialValue(): java.lang.Boolean = java.lang.Boolean.FALSE
+  }
+
+  /** Runs `body` detecting maintained reads as an engine without [[normalized]] did, which kept no COUNT_IF, BOOL_OR or
+    * BOOL_AND as state, so tests can cover the state such an engine wrote.
+    */
+  private[commands] def asOlderEngine[T](body: => T): T = {
+    older.set(java.lang.Boolean.TRUE)
+    try body
+    finally older.set(java.lang.Boolean.FALSE)
+  }
 
   private def replacement(f: AggregateFunction): Option[AggregateFunction] =
     (f match {
@@ -320,6 +335,20 @@ private[commands] object MaintainedReads extends Logging {
   private[commands] def rootOf(spark: SparkSession, location: String): Path =
     new Path(s"${LakehouseRoots.workRoot(spark).stripSuffix("/")}/_ivm/whole_reads/${sha(Seq(location))}")
 
+  // What the state of `summary` holds: each operator from its aggregate or window down to its reads, with their
+  // expressions and output columns, and the columns of each read. No two summaries that keep different state share it,
+  // whatever their position among the view's summaries, so an engine that keeps other reads never reads their state.
+  private def content(summary: Summary): Seq[String] = {
+    val reads                           = identities(summary.leaves)
+    def columns(p: LogicalPlan): String = p.output.map(a => s"${a.name}:${a.dataType.catalogString}").mkString(", ")
+    def sql(e: Expression): String =
+      Try(e.transform { case a: AttributeReference => a.withQualifier(Nil) }.sql).getOrElse(e.canonicalized.toString)
+    def walk(p: LogicalPlan): Seq[String] =
+      if (reads.contains(p)) Seq(s"read(${columns(p)})")
+      else s"${p.nodeName}(${p.expressions.map(sql).mkString(", ")}) -> (${columns(p)})" +: p.children.flatMap(walk)
+    walk(summary.node)
+  }
+
   // The generation of one summary is a function of everything this signs. A new target table, after DROP and CREATE or
   // a replacement, signs another folder, so no view adopts the state of an earlier one.
   private def signature(
@@ -352,15 +381,15 @@ private[commands] object MaintainedReads extends Logging {
     sha(
       Seq(
         summary.shape match {
-          case "ranked" => "openivm-maintained-read-ranked-v1"
-          case "sliced" => "openivm-maintained-read-sliced-v1"
-          case _        => "openivm-maintained-read-v1"
+          case "ranked" => "openivm-maintained-read-ranked-v2"
+          case "sliced" => "openivm-maintained-read-sliced-v2"
+          case _        => "openivm-maintained-read-v2"
         },
         meta.properties.getOrElse(MvMetadata.TargetDeltaTableIdKey, ""),
         meta.querySql,
         index.toString,
         summary.input
-      ) ++ read ++ Seq(
+      ) ++ content(summary) ++ read ++ Seq(
         spark.version,
         conf.ansiEnabled.toString,
         conf.caseSensitiveAnalysis.toString,
