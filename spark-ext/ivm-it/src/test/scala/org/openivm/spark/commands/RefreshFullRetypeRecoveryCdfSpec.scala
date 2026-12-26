@@ -12,7 +12,8 @@ import scala.util.Try
 /** REFRESH ... FULL of a view that reads a widened column rewrites its table's schema, and a backing table's public
   * view takes the new types after the write (#476). Both are journaled before the write: a failure or a crash after
   * either step leaves, once recovered, the view's rows, types, policy and fingerprint as they were, and the next
-  * REFRESH ... FULL rebuilds it.
+  * REFRESH ... FULL rebuilds it. Until the next statement recovers it, a view that reads it refuses, naming that
+  * rebuild, then reads the restored rows, and follows the completed rebuild without one of its own (#494).
   */
 class RefreshFullRetypeRecoveryCdfSpec extends IvmParitySpecBase("refresh-full-retype") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
@@ -93,6 +94,65 @@ class RefreshFullRetypeRecoveryCdfSpec extends IvmParitySpecBase("refresh-full-r
         "outcome"
       ) shouldBe "incremental_executed"
     assertMvCorrect(view, query)
+  }
+
+  /** A view that reads only `upstream`'s unchanged columns, while a REFRESH ... FULL of `upstream` that retypes its table
+    * stopped after `step` as a crash would, refuses naming that rebuild and keeps its rows. Once the upstream's next
+    * statement restored it, the view reads the restored rows.
+    */
+  private def readerStopped(upstream: String, reader: String, query: String, step: String): Unit =
+    withClue(s"$reader over $upstream stopped after $step: ") {
+      val rows = spark.table(reader).collect().map(_.toString).sorted.toList
+      Try(CommandConcurrencyInjection.withAfterSchemaRewrite { reached =>
+        if (reached == step) throw new CommandConcurrencyInjection.SimulatedCrash(step)
+      }(sql(s"REFRESH MATERIALIZED VIEW $upstream FULL").collect())).isFailure shouldBe true
+      val refused = intercept[AnalysisException](refreshMv(reader)).getMessage
+      refused should include("MATERIALIZED_VIEW_UPSTREAM_REBUILD_INTERRUPTED")
+      refused should include("REFRESH MATERIALIZED VIEW")
+      refused should include(s"`$upstream` FULL")
+      spark.table(reader).collect().map(_.toString).sorted.toList shouldBe rows
+      intercept[AnalysisException](refreshMv(upstream)).getMessage should include("INCOMPATIBLE_VIEW_SCHEMA_CHANGE")
+      journaled(upstream) shouldBe false
+      refreshMv(reader)
+      assertMvCorrect(reader, query)
+    }
+
+  /** Each stop leaves the reader typed and then working; the upstream's completed REFRESH ... FULL then leaves it
+    * following its rows without a FULL of its own (#494).
+    */
+  private def readersFollow(table: String, upstream: String, query: String, reader: String, read: String)(
+      steps: String*
+  ): Unit = {
+    create(upstream, query)
+    create(reader, read)
+    widen(table)
+    steps.foreach(readerStopped(upstream, reader, read, _))
+    rebuilt(upstream, query)
+    incremental(reader, read)
+    sql(s"INSERT INTO $table VALUES (7, 'c', 70000)")
+    incremental(upstream, query)
+    incremental(reader, read)
+  }
+
+  it("keeps the readers of a backing table typed, then following, when its retyping REFRESH ... FULL stops (#494)") {
+    widened("rfr_bk")
+    val query = "SELECT g, MAX(a) AS top, AVG(a) AS m, COUNT(*) AS n FROM rfr_bk GROUP BY g"
+    readersFollow("rfr_bk", "rfr_bk_tops", query, "rfr_bk_reader", "SELECT g, n FROM rfr_bk_tops")("table", "view")
+    meta("rfr_bk_tops").usesBackingDataTable shouldBe true
+  }
+
+  it("keeps the readers of a view's own table typed, then following, when its retyping REFRESH ... FULL stops (#494)") {
+    widened("rfr_ow")
+    readersFollow(
+      "rfr_ow",
+      "rfr_ow_rows",
+      "SELECT id, g, a FROM rfr_ow",
+      "rfr_ow_reader",
+      "SELECT id, g FROM rfr_ow_rows"
+    )(
+      "table"
+    )
+    meta("rfr_ow_rows").usesBackingDataTable shouldBe false
   }
 
   it("restores a backing table and its public view when a retyping REFRESH ... FULL stops after either step") {

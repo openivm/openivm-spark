@@ -1306,12 +1306,21 @@ policy before it writes, keeps its rows, and names
 `REFRESH MATERIALIZED VIEW <name> FULL`. That rebuilds it in place from its
 sources' current columns with the types its definition gives now, keeps its
 policy and the views that read it, and records the new types; later refreshes
-are incremental again. A view that reads it applies the change of its rows on
+are incremental again. Each column takes the type a `CREATE` of the definition
+over the current columns gives it, a DECIMAL `AVG` the view derives from hidden
+sum and count columns included: the rebuild records the projection that
+`CREATE` would, and stores and publishes what it does. One that can't refuses
+with `MATERIALIZED_VIEW_COLUMN_TYPE_CHANGE_REFUSED` before it writes and names
+`DROP` and `CREATE` (#491). A view that reads it applies the change of its rows on
 its next refresh, or refuses the same way if it reads a column whose type
 changed. The rebuild journals the version of the view's table
 before it writes and pins a backing table's public view to that version until it
 publishes the new types, as a policy change does, so a failure or a crash before
 it publishes leaves the view's rows and types as they were once recovered.
+Until its next statement recovers it, a view that reads it refuses with
+`MATERIALIZED_VIEW_UPSTREAM_REBUILD_INTERRUPTED`, naming its
+`REFRESH ... FULL`; it then reads the restored rows, and follows the completed
+rebuild without a `FULL` of its own (#494).
 `ALTER ... SET REFRESH POLICY FULL` rebuilds it the same
 way, and a view under `REFRESH POLICY FULL` on its next refresh (#476).
 
