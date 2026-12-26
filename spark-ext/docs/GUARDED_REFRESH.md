@@ -364,7 +364,8 @@ not the strategy that a future refresh is guaranteed to execute. `eligible` has 
 `public_relation_missing`, `async_unsupported`, or `projection_changed`, for a
 view whose rows follow a projection an earlier build recorded and that every
 refresh refuses (#451). `state_lost` is a view OpenIVM created and refreshed
-whose state an earlier application kept only on its driver (see
+whose state this application does not have: an earlier application kept it only
+on its driver, or the state restored from the state-sync location lacks it (see
 [Materialized views](MATERIALIZED_VIEWS.md)).
 `projection_changed` comes before `async_unsupported`: it holds in every
 session, while asynchronous state synchronization only keeps this session's

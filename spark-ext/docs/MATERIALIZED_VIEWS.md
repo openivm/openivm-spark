@@ -3285,6 +3285,26 @@ what a first CREATE that stopped before it registered the view leaves; `CREATE
 ... IF NOT EXISTS` adopts it as before. Set `spark.openivm.stateSync.uri` when
 applications start to keep the state of their views across drivers.
 
+With state sync, the state an application restores can lack a view too: the
+view's state is at another state-sync location, as after
+`spark.openivm.stateSync.uri` or the home lakehouse that gives the location
+changed, it was removed, or it predates the view's CREATE. The same statements
+then refuse with `[OPENIVM_VIEW_STATE_LOST]` before they change anything, and
+the refusal names the remedies. Set `spark.openivm.stateSync.uri` back to the
+location that holds the view's state, or else rebuild the view with
+`DROP MATERIALIZED VIEW` and `CREATE`. A view's CREATE receipt names the
+state-sync location it was created under, so after that location moved, the
+DROP proves the view by its own relations, as above. A DROP keeps a view whose
+dependency witness records a reader, as it keeps a registered one. A name that a
+restored row still registers, as after a DROP and re-CREATE that the restored
+state predates, keeps the refusals and recovery of the restored-generation
+checks. So does a table whose CREATE sealed its registration at this location
+but whose publication was lost, except that `CREATE` refuses it as above.
+
+A rebuild reads the view's inputs as they are now, so a view whose inputs skip
+change commits drops the rows that the skipped commits deleted or updated.
+`CREATE` names that loss when the view it would rebuild reads such an input.
+
 A cascade of materialized views needs no streaming checkpoint archive.
 If it includes a streaming table, configure
 [`spark.openivm.streaming.checkpointArchive.uri`](STREAMING_TABLES.md) first.

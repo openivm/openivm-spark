@@ -4735,13 +4735,15 @@ case class CreateMaterializedViewCommand(
   private def statement(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Materialized view")
     OpenIvmStateSync.checkWriter(spark)
-    // A view whose state an earlier driver kept is refused before anything changes; CREATE OR REPLACE releases it (#486).
+    // A view whose state this application does not have is refused before anything changes; CREATE OR REPLACE releases
+    // it (#486).
     if (!orReplace && replacing.isEmpty)
       LostViewState.leftover(spark, name).filter(_.refreshed).foreach { left =>
         throw LostViewState.refusal(
           spark,
           left,
-          if (ifNotExists) "CREATE MATERIALIZED VIEW IF NOT EXISTS" else "CREATE MATERIALIZED VIEW"
+          if (ifNotExists) "CREATE MATERIALIZED VIEW IF NOT EXISTS" else "CREATE MATERIALIZED VIEW",
+          skipsChangeCommits(spark)
         )
       }
     // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
@@ -4783,6 +4785,15 @@ case class CreateMaterializedViewCommand(
         runStatement(spark, approval)
       }
   }
+
+  // Whether the view reads an input that skips change commits: the options its definition writes, or those this
+  // session's defaults give it. None when that cannot be told.
+  private def skipsChangeCommits(spark: SparkSession): Option[Boolean] =
+    Try {
+      val declared =
+        if (sourceOptions.nonEmpty || !inputDefaults) sourceOptions else DeltaInputs.implicitDeclarations(spark, this)
+      declared.exists(_.policy.skip)
+    }.toOption
 
   // On the first Delta-backed CREATE even the existence probe initializes the catalog.
   private def requireDistinctFeedsBeforeCatalog(spark: SparkSession): Unit =
@@ -7430,7 +7441,7 @@ case class ShowRefreshEligibilityCommand(name: TableIdentifier, expectedQueryHas
         // A view whose state an earlier driver kept declines too, for its own reason (#486).
         case None =>
           decline(
-            if (LostViewState.leftover(spark, name).exists(_.refreshed)) "state_lost" else "registration_missing",
+            if (LostViewState.unmaintainable(spark, name).nonEmpty) "state_lost" else "registration_missing",
             null
           )
         case Some(meta) =>
@@ -7618,7 +7629,7 @@ case class RefreshMaterializedViewCommand(
     LakehouseRoots.bind(spark, name, "Materialized view")
     OpenIvmStateSync.checkWriter(spark)
     // A view whose state an earlier driver kept is refused before anything changes (#486).
-    LostViewState.leftover(spark, name).filter(_.refreshed).foreach { left =>
+    LostViewState.unmaintainable(spark, name).foreach { left =>
       throw LostViewState.refusal(
         spark,
         left,
@@ -22303,12 +22314,19 @@ case class DropMaterializedViewCommand(
           publishDrop
         }
         else {
-          // What an earlier driver left of a view whose state it kept, which this DROP removes (#486).
+          // What OpenIVM left of a view whose state this application does not have, which this DROP removes (#486).
           lazy val lost = LostViewState.leftover(spark, name)
+          // The receipt of a wrapper's CREATE binds the state-sync location it was created under, so it cannot prove
+          // the wrapper of a lost view after that location moved. The view's own relations, unchanged, still do.
+          def droppedWrapper(): Boolean = MvCatalog.withLifecycle(spark, name) {
+            val found = lost
+            try CreateRecoveryProof.dropWrapper(spark, name)
+            catch {
+              case _: IllegalStateException if found.nonEmpty && LostViewState.leftover(spark, name) == found => false
+            }
+          }
           lookupRoot() match {
-            case None if preflight.isEmpty && (removedUnpublished || MvCatalog.withLifecycle(spark, name) {
-                  CreateRecoveryProof.dropWrapper(spark, name)
-                }) =>
+            case None if preflight.isEmpty && (removedUnpublished || droppedWrapper()) =>
               OpenIvmStateSync.retryDropBackup(spark)
             case None if preflight.isEmpty && lost.nonEmpty =>
               LostViewState.requireUnread(spark, lost.get, "DROP MATERIALIZED VIEW")
