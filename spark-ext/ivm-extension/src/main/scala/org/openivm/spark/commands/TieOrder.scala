@@ -1121,8 +1121,18 @@ private[commands] final class UniqueKeys(
       })
       .distinct
 
+  // A view's definition, analyzed in this session. A bare name in it resolves in this session's current database, which
+  // needn't be the one the view was created in, so a definition that reads a relation the view didn't record proves
+  // nothing about the view.
   private def definition(meta: MvMetadata): Option[LogicalPlan] =
-    memo.analyzed.getOrElseUpdate(meta.querySql, Try(spark.sql(meta.querySql).queryExecution.analyzed).toOption)
+    memo.analyzed
+      .getOrElseUpdate(meta.querySql, Try(spark.sql(meta.querySql).queryExecution.analyzed).toOption)
+      .filter { plan =>
+        val recorded = meta.sourceTables.map(_.toLowerCase(java.util.Locale.ROOT)).toSet
+        recorded.isEmpty || Try(MvCommandHelper.collectSourceSchemas(plan)._1).toOption.exists(
+          _.forall(source => recorded(source.toLowerCase(java.util.Locale.ROOT)))
+        )
+      }
 
   private def stub(properties: Map[String, String], output: Seq[Attribute]): Option[Seq[Seq[Attribute]]] =
     DryRunMvRegistry.keys(properties).map(resolve(_, output)).filter(_.nonEmpty)

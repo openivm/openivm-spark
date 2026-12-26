@@ -268,4 +268,35 @@ class StrictKeyProofsCdfSpec extends IvmParitySpecBase("strict-key-proofs") with
     }
     numberedWithin("skp_p_numbered", top) shouldBe true
   }
+
+  it("proves no key through a view's bare name that resolves to another database's keyed view") {
+    sql("CREATE DATABASE skp_ba")
+    sql("CREATE DATABASE skp_bb")
+    try {
+      sql("USE skp_ba")
+      // `facts` repeats kind 1, and six levels of views pass it through.
+      sql("CREATE TABLE skp_ba.facts (kind INT, n INT, v INT) USING DELTA")
+      sql("INSERT INTO skp_ba.facts VALUES (1, 1, 10), (1, 2, 20), (2, 1, 5)")
+      create("skp_ba.m0", "SELECT kind, n, v FROM facts", policy = "FULL")
+      val top = (1 to 5).foldLeft("skp_ba.m0") { (source, level) =>
+        create(s"skp_ba.m$level", s"SELECT kind, n, v FROM $source", policy = "FULL")
+        s"skp_ba.m$level"
+      }
+      // `skp_bb.facts` has one row per kind, so reading m0's bare `facts` there would prove kind unique.
+      sql("CREATE TABLE skp_bb.seed (kind INT, n INT, v INT) USING DELTA")
+      sql("INSERT INTO skp_bb.seed VALUES (1, 1, 1), (1, 2, 2), (2, 2, 2)")
+      create("skp_bb.facts", "SELECT kind, MAX(n) AS n, SUM(v) AS v FROM skp_bb.seed GROUP BY kind", policy = "FULL")
+      val query =
+        s"SELECT kind, n, v, ROW_NUMBER() OVER (ORDER BY kind) AS rk, SUM(v) OVER (PARTITION BY n) AS by_n FROM $top"
+      Seq("skp_ba", "skp_bb").foreach { db =>
+        withClue(s"USE $db: ") {
+          sql(s"USE $db")
+          numberedWithin(s"skp_ba.tied_$db", top) shouldBe false
+          intercept[AnalysisException](create(s"skp_ba.tied_$db", query)).getMessage should include(
+            "NONDETERMINISTIC_WINDOW_ORDER"
+          )
+        }
+      }
+    } finally sql("USE default")
+  }
 }
