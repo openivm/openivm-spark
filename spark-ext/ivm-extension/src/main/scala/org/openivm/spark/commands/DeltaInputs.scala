@@ -53,7 +53,7 @@ private[commands] object DeltaInputs extends Logging {
     mapper
   }
 
-  private final class MissingDeltaInputHistoryException(message: String, cause: Throwable)
+  private[commands] final class MissingDeltaInputHistoryException(message: String, cause: Throwable)
       extends FileNotFoundException(message) {
     initCause(cause)
   }
@@ -131,7 +131,8 @@ private[commands] object DeltaInputs extends Logging {
         val rebaseline = new OpenIvmInputRebaselineRequiredException(
           view,
           s"${missing.getMessage} Otherwise ${OpenIvmInputRebaselineRequiredException.remedy(view)} keeps the " +
-            "view's rows and resumes its inputs from their current snapshots."
+            "view's rows and resumes its inputs from their current snapshots. " +
+            OpenIvmInputRebaselineRequiredException.Restating
         )
         rebaseline.initCause(missing)
         rebaseline
@@ -923,18 +924,32 @@ private[commands] object DeltaInputs extends Logging {
 
     /** This chain as a snapshot point at its `source`, reading the same rows: its compensation is the net of `accepted`,
       * the projected rows its chain and this refresh's additions hold at the cut, against its projected snapshot there.
-      * A frozen floor stays, so its snapshot is read as its chain was captured.
+      * A frozen floor stays, so its snapshot is read as its chain was captured. A `merge` keeps the snapshot's rows as
+      * well: only the rows `accepted` holds beyond it are compensated.
       */
-    def migrated(spark: SparkSession, view: String, location: String, accepted: DataFrame, start: Long): Point = {
+    def migrated(
+        spark: SparkSession,
+        view: String,
+        location: String,
+        accepted: DataFrame,
+        start: Long,
+        merge: Boolean = false
+    ): Point = {
       val projection = rule.projection.get
       val snapshot   = projection.select(CdfCreateSnapshots.readSnapshot(spark, source))
       val restarted  = copy(head = None, snapshot = true, released = None, compensation = None, pruned = None)
       // Named by the cut it migrates, so a retried refresh replaces its failed attempt's.
-      val seed = s"$view\n${restarted.identity}\nmigrated\n$start\n${source.version}"
+      val seed =
+        s"$view\n${restarted.identity}\n${if (merge) "merged" else "migrated"}\n$start\n${source.version}"
       val id   = java.util.UUID.nameUUIDFromBytes(seed.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+      val rows = SkippedCompensation.net(accepted, snapshot)
       restarted.copy(
-        compensation =
-          SkippedCompensation.writeNonEmpty(spark, location, id, SkippedCompensation.net(accepted, snapshot))
+        compensation = SkippedCompensation.writeNonEmpty(
+          spark,
+          location,
+          id,
+          if (merge) rows.filter(col(SkippedCompensation.Sign) === 1) else rows
+        )
       )
     }
 
@@ -1586,7 +1601,8 @@ private[commands] object DeltaInputs extends Logging {
     else if (winner.nonEmpty || checkWinner.nonEmpty || provenExact)
       Some("the refresh requires winner or exact-input proofs")
     else if (!captured.sources.forall(_.tracked)) Some("an input is not tracked")
-    else if (rules.values.exists(_.policy.skip)) Some("an input uses skipChangeCommits=true")
+    else if (captured.sources.exists(s => rules(s.name).policy.skip && !recuttable(rules(s.name), s.schema)))
+      Some("an input that skips change commits cannot be read from its snapshot")
     else if (rules.values.exists(_.managed)) Some("an input is managed")
     else if (
       RetainedDeltaRows
@@ -1596,6 +1612,170 @@ private[commands] object DeltaInputs extends Logging {
         )
     ) Some("a retained-state write is pending")
     else None
+  }
+
+  /** Why every refresh of `meta`'s view, which reads Delta inputs by subscription, refuses until ALTER MATERIALIZED
+    * VIEW ... RESUME INPUTS FROM CURRENT SNAPSHOT re-cuts its inputs, as its refresh checks each input from the version
+    * its cut records: files that the interval's accepted commits wrote are gone, as after OPTIMIZE and VACUUM, its log
+    * was cleaned, the files of a change commit a skipping input skipped are gone, or a skipping input's compensation
+    * was changed. Anything else is left to the refresh to report.
+    */
+  def resumeReason(spark: SparkSession, meta: MvMetadata): Option[String] =
+    Try {
+      val view = MvCommandHelper.metaName(meta.name)
+      val reasons = readCut(meta.properties(Property)).get("sources").elements().asScala.flatMap { node =>
+        val name    = node.path("name").asText()
+        val version = node.path("version").asLong(-1L)
+        val skip    = node.path("skip_change_commits").asBoolean(false)
+        val log     = DeltaLog.forTable(spark, new Path(node.path("path").asText()))
+        val end     = log.update().version
+        val gap =
+          if (version < 0L || version >= end) scala.util.Success(None)
+          else
+            Try(
+              Some(
+                DeltaSourceChanges.plan(
+                  log,
+                  node.path("table_id").asText(),
+                  version,
+                  end,
+                  node.path("change_feed_mode").asText(),
+                  skip,
+                  node.path("managed").asBoolean(false)
+                )
+              )
+            )
+        gap match {
+          case scala.util.Failure(missing) if CdfChangeAvailability.isChangeDataUnavailable(missing) =>
+            Some(s"input $name lost history after version $version")
+          case scala.util.Failure(_) => None
+          case scala.util.Success(plan) =>
+            if (SkippedCompensation.recorded(node).exists(g => Try(SkippedCompensation.read(spark, g, view)).isFailure))
+              Some(s"the compensation of input $name was changed")
+            else
+              plan
+                .filter(_ => skip)
+                .map(_.readableSkipped._2)
+                .filter(_.nonEmpty)
+                .map(unread => s"input $name skipped change commits whose files are gone: ${unread.mkString(", ")}")
+        }
+      }
+      if (reasons.hasNext) Some(reasons.next()) else None
+    }.toOption.flatten
+
+  /** Whether a skipping input can be read from its snapshot and a compensation for the commits it skipped. */
+  private def recuttable(rule: Rule, schema: StructType): Boolean =
+    !rule.managed && rule.projection.exists(p => SkippedCompensation.supports(p.schema(schema)))
+
+  /** A skipping input re-cut at its current snapshot, and what the re-cut kept of its accepted rows. */
+  private final case class Recut(point: Point, kept: Option[ObjectNode])
+
+  /** The skipping input `old` re-cut at `source`, its current snapshot. Its compensation carries forward, with that of
+    * every change commit it skipped since `old` whose files remain, so it reads the rows it accepted without reading a
+    * file it appended. A copy of the input becomes such a compensation exactly where the files of every append since it
+    * remain. Only a `lossy` resume goes past what cannot carry forward exactly: a skipped commit whose files are gone,
+    * whose change it accepts; a compensation that was modified, which it drops; and a copy whose later appends are gone,
+    * which it merges with the snapshot: every row the copy accepted stays, and every snapshot row it lacks is accepted.
+    * Any other resume refuses those with the re-baseline, before it writes anything.
+    */
+  private def recut(
+      spark: SparkSession,
+      view: String,
+      location: String,
+      old: Point,
+      log: DeltaLog,
+      source: Source,
+      clock: Long,
+      resume: Boolean,
+      lossy: Boolean
+  ): Either[String, Recut] = {
+    val name = source.name
+    val gap =
+      if (old.source.version == source.version) None
+      else
+        Some(
+          DeltaSourceChanges.plan(
+            log,
+            old.source.tableId,
+            old.source.version,
+            source.version,
+            old.rule.policy.mode,
+            skip = true,
+            managed = false,
+            old.rule.read,
+            verify = false
+          )
+        )
+    val (readable, unread) = gap.map(_.readableSkipped) match {
+      case Some((plan, skipped)) => Some(plan) -> skipped
+      case None                  => None       -> Vector.empty[Long]
+    }
+    val kept = json.createObjectNode().put("from_version", old.source.version)
+    kept.put("accepted_commits", gap.fold(0L)(_.accepted.map { case (from, to) => to - from + 1L }.sum))
+    kept.put("unread_skipped_commits", unread.size)
+    val unreadVersions = kept.putArray("unread_skipped_versions")
+    unread.take(100).foreach(v => unreadVersions.add(v))
+    def carried(base: Point, accepted: String): Either[String, Recut] = {
+      kept.put("accepted_rows", accepted)
+      val point =
+        base.copy(source = source).compensated(spark, view, location, readable, None, None, clock, old.source.version)
+      Right(Recut(point, Some(kept)))
+    }
+    def loses(reason: String)(lose: => Either[String, Recut]): Either[String, Recut] =
+      if (lossy) lose
+      else if (!resume) Left(reason)
+      else
+        throw new OpenIvmInputRebaselineRequiredException(
+          view,
+          s"Materialized view $view cannot resume its inputs from their current snapshots exactly: $reason. Nothing " +
+            s"was modified. ${OpenIvmInputRebaselineRequiredException.remedy(view)} resumes them, accepting that loss. " +
+            OpenIvmInputRebaselineRequiredException.Explicit
+        )
+    if (old.snapshot) {
+      val intact = old.compensation.forall(g => Try(SkippedCompensation.read(spark, g, view)).isSuccess)
+      if (!intact)
+        loses(s"the compensation of input $name was modified")(
+          carried(old.copy(compensation = None, pruned = None), "compensation_dropped")
+        )
+      else if (unread.nonEmpty)
+        loses(s"input $name skipped change commits whose files are gone: ${unread.mkString(", ")}")(
+          carried(old, "compensated_snapshot")
+        )
+      else carried(old, "compensated_snapshot")
+    } else {
+      val projection = old.rule.projection.get
+      // What the copy accepted: its rows, or the snapshot of the last reset since it, and every append after them.
+      val exact = Try {
+        readable.foreach(_.verifyFeedFiles())
+        val base = readable.flatMap(_.overwrites.lastOption).map(_.version) match {
+          case Some(version) =>
+            DeltaSourceChanges.verifyFiles(log, log.getSnapshotAt(version).allFiles.collect().toSeq)
+            CdfCreateSnapshots.readSnapshot(spark, source.copy(version = version))
+          case None => old.retained(spark, view).get._2()
+        }
+        readable
+          .filter(_.accepted.nonEmpty)
+          .map(plan => projection.select(acceptedInserts(plan.read(spark, byteExact = true))))
+          .foldLeft(projection.select(base))(_.unionByName(_))
+      }
+      exact match {
+        case scala.util.Success(accepted) =>
+          kept.put("accepted_rows", "migrated_copy")
+          val point = old.copy(source = source).migrated(spark, view, location, accepted, old.source.version)
+          Right(Recut(point, Some(kept)))
+        case scala.util.Failure(cause) =>
+          loses(s"input $name keeps a copy whose appends since version ${old.source.version} are unreadable ($cause)") {
+            val accepted = Try(old.retained(spark, view).get._2()).map(rows => projection.select(rows))
+            kept.put("accepted_rows", if (accepted.isSuccess) "merged_copy" else "snapshot")
+            val point = accepted match {
+              case scala.util.Success(rows) =>
+                old.copy(source = source).migrated(spark, view, location, rows, old.source.version, merge = true)
+              case scala.util.Failure(_) => Point(source, old.rule, source.version, None, snapshot = true)
+            }
+            Right(Recut(point, Some(kept)))
+          }
+      }
+    }
   }
 
   private def rebuildFromCurrentSnapshots(
@@ -1612,7 +1792,9 @@ private[commands] object DeltaInputs extends Logging {
       winner: Option[String],
       checkWinner: Option[Captured => Unit],
       provenExact: Boolean,
-      superseded: Option[String] = None
+      superseded: Option[String] = None,
+      resume: Boolean = false,
+      lossy: Boolean = false
   ): Either[String, Cut] = {
     val view  = MvCommandHelper.metaName(meta.name)
     val rules = rulesFor(query, entries, recordedReads(meta, query))
@@ -1648,30 +1830,71 @@ private[commands] object DeltaInputs extends Logging {
         unavailable match {
           case Some(reason) => Left(reason)
           case None         =>
-            // Recompute the clocked result from one pinned cut, never from an incomplete signed interval.
-            val points = captured.sources.sortBy(_.name).map { source =>
-              Point(source, rules(source.name), source.version, None)
+            // Recompute the clocked result from one pinned cut, never from an incomplete signed interval. A skipping
+            // input keeps the rows it accepted: its snapshot there, compensated for the commits it skipped.
+            lazy val published = vector(
+              spark,
+              view,
+              query,
+              captured
+                .atVersions(entries.map(e => e.get("name").asText() -> e.get("version").asLong()).toMap)
+                .withTableIds(recordedIds(entries)),
+              entries,
+              winner,
+              provenExact,
+              recordedReads(meta, query)
+            ).map(p => p.name -> p).toMap
+            val clock = DateTimeUtils.instantToMicros(program.now)
+            val recuts = captured.sources.sortBy(_.name).map { source =>
+              val rule = rules(source.name)
+              if (!rule.policy.skip) Right(Recut(Point(source, rule, source.version, None), None))
+              else
+                recut(
+                  spark,
+                  view,
+                  meta.location,
+                  published(source.name),
+                  captured.verifiedLog(spark, source),
+                  source,
+                  clock,
+                  resume,
+                  lossy
+                )
             }
-            val next = json.createObjectNode()
-            next.put("definition", state.get("definition").asText())
-            previousClock.fold(next.putNull("previous_clock_micros"))(next.put("previous_clock_micros", _))
-            val array = next.putArray("sources")
-            points.foreach(point => array.add(point.entry(view, point.source.version, None)))
-            Right(
-              Cut(
-                captured.withInputs(Map.empty),
-                intervals,
-                Seq.empty,
-                Map.empty,
-                insertOnly = false,
-                overwrite = true,
-                skipped = false,
-                encoded = cutJson.writeValueAsString(next),
-                originalTables = Set.empty,
-                reconcileOwners = false,
-                recoveryReason = Some("delta_input_history_rebuilt")
-              )
-            )
+            recuts.collectFirst { case Left(reason) => reason } match {
+              case Some(reason) => Left(reason)
+              case None =>
+                val points = recuts.collect { case Right(cut) => cut }
+                val next   = json.createObjectNode()
+                next.put("definition", state.get("definition").asText())
+                previousClock.fold(next.putNull("previous_clock_micros"))(next.put("previous_clock_micros", _))
+                val array = next.putArray("sources")
+                val fed   = !program.plan.isInstanceOf[ClockWindow.Recompute]
+                points.foreach { cut =>
+                  val node = cut.point.entry(view, cut.point.source.version, None, fed = fed)
+                  cut.kept.filter(_ => resume).foreach(node.set[JsonNode]("resumed", _))
+                  array.add(node)
+                }
+                if (points.exists(_.point.snapshot)) {
+                  val (generations, bytes) = SkippedCompensation.live(spark, meta.location)
+                  next.putObject("skipped_compensation").put("generations", generations).put("bytes", bytes)
+                }
+                Right(
+                  Cut(
+                    captured.withInputs(points.flatMap(_.point.retained(spark, view)).toMap),
+                    intervals,
+                    Seq.empty,
+                    Map.empty,
+                    insertOnly = false,
+                    overwrite = true,
+                    skipped = false,
+                    encoded = cutJson.writeValueAsString(next),
+                    originalTables = Set.empty,
+                    reconcileOwners = false,
+                    recoveryReason = Some(if (resume) DeltaInputRefresh.Resumed else "delta_input_history_rebuilt")
+                  )
+                )
+            }
         }
     }
   }
@@ -1722,7 +1945,9 @@ private[commands] object DeltaInputs extends Logging {
       winner: Option[String],
       checkWinner: Option[Captured => Unit],
       provenExact: Boolean,
-      superseded: Option[String] = None
+      superseded: Option[String] = None,
+      resume: Boolean = false,
+      lossy: Boolean = false
   ): Either[String, Cut] = {
     val state   = readCut(meta.properties(Property))
     val entries = state.get("sources").elements().asScala.toVector
@@ -1740,7 +1965,9 @@ private[commands] object DeltaInputs extends Logging {
       winner,
       checkWinner,
       provenExact,
-      superseded
+      superseded,
+      resume,
+      lossy
     )
   }
 

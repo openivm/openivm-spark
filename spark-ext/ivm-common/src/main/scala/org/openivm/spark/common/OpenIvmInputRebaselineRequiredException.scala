@@ -18,4 +18,14 @@ object OpenIvmInputRebaselineRequiredException {
 
   /** The statement that re-baselines the inputs of `view`, as SQL. */
   def remedy(view: String): String = s"ALTER MATERIALIZED VIEW $view RESUME INPUTS FROM CURRENT SNAPSHOT"
+
+  /** What a dbt run already issues that resumes a view's inputs where no row is lost. */
+  val Restating: String =
+    "A CREATE IF NOT EXISTS that restates the view, which a dbt run issues before its refresh, does the same where " +
+      "that loses no row."
+
+  /** Why a loss needs the statement itself. */
+  val Explicit: String =
+    "A CREATE IF NOT EXISTS never accepts a loss, so issue the statement directly, for example through a dbt " +
+      "run-operation."
 }

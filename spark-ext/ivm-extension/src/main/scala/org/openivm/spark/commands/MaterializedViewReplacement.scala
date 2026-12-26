@@ -279,7 +279,9 @@ private[spark] object MaterializedViewReplacement extends Logging {
                   // refresh that stopped after writing.
                   rebuild match {
                     case Some(refresh) =>
-                      refresh.run(spark)
+                      // A resumption refreshes as REFRESH does where that refresh can, as RESUME INPUTS does.
+                      if (refresh.resumeInputs) ResumeMaterializedViewInputsCommand.resuming(spark, refresh)
+                      else refresh.run(spark)
                       val sources = refresh.rebaselined.toSeq.sorted.map { case (source, why) => s"$source=$why" }
                       logWarning(
                         s"[openivm-mv] create_if_not_exists view='$view' outcome='reconciled' " +
@@ -316,7 +318,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
       cmd: CreateMaterializedViewCommand,
       meta: MvMetadata
   ): Option[Either[RecordedProjection.Rederived, RefreshMaterializedViewCommand]] =
-    if (!restates(spark, cmd, meta)) None
+    if (!restates(spark, cmd, meta)) resumption(spark, cmd, meta)
     else {
       def rebuild(reason: String, sources: Map[String, String] = Map.empty) =
         Some(
@@ -343,6 +345,29 @@ private[spark] object MaterializedViewReplacement extends Logging {
       cmd.refreshPolicy == meta.refreshPolicy && cmd.sourceOptions.isEmpty &&
         !meta.properties.contains(DeltaSourcePolicy.Property) && sameStatement(spark, cmd, meta, declaring = true)
     catch { case NonFatal(_) => false }
+
+  /** A view with a Delta subscription that `cmd` restates with the same statement and policy, whose every refresh
+    * refuses until ALTER MATERIALIZED VIEW ... RESUME INPUTS FROM CURRENT SNAPSHOT re-cuts its inputs (see
+    * [[DeltaInputs.resumeReason]]), or whose own refreshes wrote its table past what its OpenIVM state can publish
+    * (see [[DeltaInputRefresh.stopped]]): resumed once, as that statement does (#518).
+    */
+  private def resumption(
+      spark: SparkSession,
+      cmd: CreateMaterializedViewCommand,
+      meta: MvMetadata
+  ): Option[Either[RecordedProjection.Rederived, RefreshMaterializedViewCommand]] =
+    if (
+      !Try(
+        cmd.refreshPolicy == meta.refreshPolicy && meta.properties.contains(DeltaSourcePolicy.Property) &&
+          sameStatement(spark, cmd, meta, declaring = true)
+      ).getOrElse(false)
+    ) None
+    else
+      DeltaInputRefresh.stopped(spark, meta).orElse(DeltaInputs.resumeReason(spark, meta)).map { _ =>
+        Right(
+          RefreshMaterializedViewCommand(cmd.name, reconciled = Some(DeltaInputRefresh.Resumed), resumeInputs = true)
+        )
+      }
 
   /** Each tracked source of `meta`'s view that is no longer the Delta table the view recorded, as a refresh in Delta
     * CDF mode finds it before it recomputes the view (#419).

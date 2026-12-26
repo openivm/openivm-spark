@@ -6,6 +6,7 @@ import org.openivm.spark.common.{
   DeltaSourcePolicy,
   FeatureGate,
   OpenIvmInputRebaselineRequiredException,
+  RefreshPolicy,
   RefreshTypeCode
 }
 
@@ -17,14 +18,17 @@ import scala.jdk.CollectionConverters._
   * state from before it, and dbt's CREATE IF NOT EXISTS and REFRESH run. A view whose inputs keep no copy publishes
   * the stopped refresh from the cut its write recorded, keeping the rows its skipped commits removed. A STRICT view
   * whose retained chain the lost publication held restores and replays it. One it can neither publish nor restore
-  * refuses with the re-baseline, changing nothing, and a foreign write keeps its refusal (#516).
+  * refuses with the re-baseline, changing nothing, and the statement that refusal names resumes it, as dbt's CREATE IF
+  * NOT EXISTS does. A foreign write keeps its refusal (#516, #518).
   */
 class SkipListedStoppedRefreshSpec extends StrictRefreshLagSpecBase("skip-listed-stopped-refresh") {
+  // The lost chains are those of views built before skipping inputs kept no copy.
   override protected def extraSparkConf: Map[String, String] =
     super.extraSparkConf ++ Map(
       unmarkedRefreshes                                    -> "false",
       FeatureGate.DeltaAutoCompactKey                      -> "false",
       FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey -> "slr_landing",
+      FeatureGate.RetainedCopyEnabledKey                   -> "true",
       "spark.sql.session.timeZone"                         -> "UTC"
     )
 
@@ -191,14 +195,17 @@ class SkipListedStoppedRefreshSpec extends StrictRefreshLagSpecBase("skip-listed
     commits(view, recorded).map(_._1) should contain("RESTORE")
   }
 
-  it("refuses with the re-baseline a lost refresh it can neither publish nor restore, changing nothing") {
-    val view                  = "slrv_latest"
-    val (create, _, recorded) = lostChain("slrv", view)
+  it("refuses with the re-baseline a lost refresh it can neither publish nor restore, and resumes with it") {
+    // The lost refresh must retire the files VACUUM removes; appending ranked rows retires none. A cold start restores
+    // the class conf.
+    spark.conf.set(FeatureGate.AppendStateEnabledKey, "false")
+    val view                       = "slrv_latest"
+    val (create, oracle, recorded) = lostChain("slrv", view)
     vacuum(meta(view).location, recorded)
     val live = mvDataVersion(view)
 
     coldStart()
-    sql(create).collect()
+    var refusal = ""
     assertUnchangedAfter(view, recorded, live) {
       val refused = intercept[OpenIvmInputRebaselineRequiredException](refreshMv(view))
       refused.condition shouldBe OpenIvmInputRebaselineRequiredException.Condition
@@ -206,7 +213,33 @@ class SkipListedStoppedRefreshSpec extends StrictRefreshLagSpecBase("skip-listed
       refused.getMessage should include("RESUME INPUTS FROM CURRENT SNAPSHOT")
       refused.getMessage should include("Nothing was modified")
       refused.getMessage should not include "DROP MATERIALIZED VIEW"
+      refusal = refused.getMessage
     }
+    // The statement the refusal names keeps the row the skipped DELETE removed, and the view's policy.
+    val remedy = "ALTER MATERIALIZED VIEW \\S+ RESUME INPUTS FROM CURRENT SNAPSHOT".r.findFirstIn(refusal)
+    remedy.getOrElse(fail(refusal)) should include(view)
+    sql(remedy.get).collect()
+    assertMvCorrect(view, oracle)
+    meta(view).refreshPolicy shouldBe RefreshPolicy.IncrementalStrict
+    meta(view).lastVersion shouldBe mvDataVersion(view)
+
+    sql(create).collect()
+    refreshMv(view)
+    assertMvCorrect(view, oracle)
+  }
+
+  it("resumes at dbt's CREATE IF NOT EXISTS a lost refresh it can neither publish nor restore") {
+    spark.conf.set(FeatureGate.AppendStateEnabledKey, "false")
+    val view                       = "slrd_latest"
+    val (create, oracle, recorded) = lostChain("slrd", view)
+    vacuum(meta(view).location, recorded)
+
+    coldStart()
+    sql(create).collect()
+    refreshMv(view)
+    assertMvCorrect(view, oracle)
+    meta(view).refreshPolicy shouldBe RefreshPolicy.IncrementalStrict
+    meta(view).lastVersion shouldBe mvDataVersion(view)
   }
 
   it("keeps refusing a foreign write after a skip-listed view's lost publication") {
