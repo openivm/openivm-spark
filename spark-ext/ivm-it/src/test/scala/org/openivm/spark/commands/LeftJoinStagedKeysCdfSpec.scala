@@ -99,7 +99,7 @@ class LeftJoinStagedKeysCdfSpec extends IvmParitySpecBase("left-join-staged-keys
     new Refreshed(domains.toSeq, selected.toSeq, steps, shuffled.get())
   }
 
-  it("reads no owner arm of a lookup that was republished unchanged") {
+  it("reads lookups too large to broadcast by staged keys, and no owner arm of a republished lookup") {
     sql("CREATE TABLE ljk_events (ts INT, reg INT) USING DELTA")
     sql("CREATE TABLE ljk_registry (reg INT, path STRING, account INT, live BOOLEAN) USING DELTA")
     sql("CREATE TABLE ljk_matches (account INT, household INT) USING DELTA")
@@ -128,6 +128,11 @@ class LeftJoinStagedKeysCdfSpec extends IvmParitySpecBase("left-join-staged-keys
     appended.domains should not be empty
     appended.domains.flatMap(lookups(_, "ljk_matches")) shouldBe empty
     appended.steps.get("left_join_lookup_net_count") shouldBe Some("nets=1;empty=1")
+    // Each large lookup is probed with the keys of the selected rows before it is joined to them.
+    appended.selected.map(lookups(_, "ljk_matches")) shouldBe Seq(Seq(true))
+    appended.selected.map(lookups(_, "ljk_households")) shouldBe Seq(Seq(true))
+    // Nothing the refresh runs sorts a whole lookup, of 20001 rows, against those few keys.
+    appended.shuffled should be < 20000L
 
     // A changed lookup still reaches its owners: through a moved match, a withdrawn match and a changed member.
     sql("UPDATE ljk_matches SET household = 5 WHERE account = 2 AND household = 60")
@@ -135,6 +140,8 @@ class LeftJoinStagedKeysCdfSpec extends IvmParitySpecBase("left-join-staged-keys
     sql("UPDATE ljk_households SET hkey = 999 WHERE household = 5")
     val changed = refresh()
     changed.steps.get("left_join_lookup_net_count") shouldBe Some("nets=1;empty=0")
+    changed.selected.map(lookups(_, "ljk_matches")) shouldBe Seq(Seq(true))
+    changed.selected.map(lookups(_, "ljk_households")) shouldBe Seq(Seq(true))
 
     // The default member selects every owner without a match. Facts and registry rows move and leave as well.
     sql("UPDATE ljk_households SET hkey = 8 WHERE household = -1")
