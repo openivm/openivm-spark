@@ -27,6 +27,17 @@ class StreamingUnprovenRangeSpec extends AnyFunSpec with StreamingRestoreTestSup
     truncateDeltaHistoryBeforeLatestCheckpoint(target, requiredVersion = written + 1L)
   }
 
+  /** Batch 0 reads (1) and batch 1 reads (2), as a release before range proofs wrote them. */
+  private def legacyStream(source: String, target: String): String = {
+    createDeltaSource(source, "id INT")
+    insertRows(source, "(1)")
+    val checkpoint = createStreamingSqlToCompletion(restoreDdl(source, target)).status.checkpointLocation
+    insertRows(source, "(2)")
+    createStreamingSqlToCompletion(restoreDdl(source, target))
+    stripProofs(new Saved(targetPath(target), checkpoint))
+    checkpoint
+  }
+
   describe("resume of an epoch whose Delta commit carries no range tag") {
     it("refuses commits written before range proofs, even with the removed opt-in set") {
       val source = "stunp_legacy_src"
@@ -125,6 +136,55 @@ class StreamingUnprovenRangeSpec extends AnyFunSpec with StreamingRestoreTestSup
         spark.table(target),
         spark.sql(s"SELECT id % 2 AS parity, COUNT(*) AS events FROM $source GROUP BY id % 2")
       )
+    }
+  }
+
+  describe("adoption of an epoch behind a committed-batch replay repair") {
+    it("adopts and repairs, in one run, a stream that sat idle past its source's log retention") {
+      val source     = "stunp_idle_src"
+      val target     = "stunp_idle_dst"
+      val checkpoint = legacyStream(source, target)
+      insertRows(source, "(3)")
+      expireBefore(source, 3L)
+
+      refused(source, target, checkpoint, s"set $Adopt=true", "(1), (2)")
+      withConf(Adopt, "true")(createStreamingSqlToCompletion(restoreDdl(source, target)))
+      val offsets = new StreamingReplayCheckpointLog.Offsets(spark, new Path(checkpoint, "offsets").toString)
+      offsets.get(2L) shouldBe offsets.get(1L)
+      receiptExists(checkpoint, 1L) shouldBe true
+      assertFramesBagEqual(spark.table(target), spark.table(source))
+      insertRows(source, "(4)")
+      createStreamingSqlToCompletion(restoreDdl(source, target))
+      assertFramesBagEqual(spark.table(target), spark.table(source))
+    }
+
+    it("adopts the empty replay copy that an earlier release committed after the writer epoch") {
+      val source     = "stunp_copy_src"
+      val target     = "stunp_copy_dst"
+      val checkpoint = legacyStream(source, target)
+      StreamingReplayCheckpointLog.latestCommitted(spark, checkpoint).get.advance()
+
+      refused(source, target, checkpoint, s"set $Adopt=true", "(1), (2)")
+      (1 to 2).foreach { _ =>
+        withConf(Adopt, "true")(createStreamingSqlToCompletion(restoreDdl(source, target))).inputRows shouldBe 0L
+      }
+      insertRows(source, "(3)")
+      createStreamingSqlToCompletion(restoreDdl(source, target))
+      assertFramesBagEqual(spark.table(target), spark.table(source))
+    }
+
+    it("adopts an epoch whose earlier release stopped between the two writes of its replay copy") {
+      val source     = "stunp_halfcopy_src"
+      val target     = "stunp_halfcopy_dst"
+      val checkpoint = legacyStream(source, target)
+      val committed  = StreamingReplayCheckpointLog.latestCommitted(spark, checkpoint).get
+      committed.advance()
+      dropCommit(checkpoint, committed.batchId + 1L)
+
+      withConf(Adopt, "true")(createStreamingSqlToCompletion(restoreDdl(source, target)))
+      insertRows(source, "(3)")
+      createStreamingSqlToCompletion(restoreDdl(source, target))
+      assertFramesBagEqual(spark.table(target), spark.table(source))
     }
   }
 

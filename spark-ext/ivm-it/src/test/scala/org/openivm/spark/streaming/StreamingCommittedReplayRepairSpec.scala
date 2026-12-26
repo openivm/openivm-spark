@@ -392,19 +392,6 @@ class StreamingCommittedReplayRepairSpec extends AnyFunSpec with StreamingSqlTes
     (declaration, checkpoint)
   }
 
-  private def expireBefore(source: String, version: Long): Unit = {
-    val log      = DeltaTableVersion.deltaLogOption(spark, source).get
-    val snapshot = log.update()
-    // Keep a complete source snapshot but remove the early JSON commits, as real log cleanup does.
-    log.checkpoint(snapshot)
-    val fs = log.logPath.getFileSystem(spark.sessionState.newHadoopConf())
-    fs.listStatus(log.logPath).foreach { file =>
-      val name = file.getPath.getName
-      if (name.matches("[0-9]{20}\\.json") && name.take(20).toLong < version)
-        assert(fs.delete(file.getPath, false))
-    }
-  }
-
   private def assertNotRepaired(
       suffix: String,
       stateful: Boolean = false,
