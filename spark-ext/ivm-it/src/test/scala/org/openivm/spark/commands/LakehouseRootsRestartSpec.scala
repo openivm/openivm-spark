@@ -255,6 +255,11 @@ class LakehouseRootsRestartSpec extends IvmParitySpecBase("lakehouse-roots-resta
       Option(new File(s"$house/${LakehouseRoots.StateSyncFolder}/.openivm-state-sync/commits").list()).toSeq.flatten
         .filter(_.endsWith(".commit"))
         .sorted
+    def evidence =
+      sql("SHOW OPENIVM REFRESH PROFILE").collect().toSeq.collect {
+        case row if row.getAs[String]("view_name").endsWith("lhrs_etotals") =>
+          row.getAs[String]("refresh_id") -> row.getAs[String]("detail")
+      }
     restart(conf)
     sql(s"CREATE DATABASE lhrs_elk LOCATION 'file:$house/Tables/lhrs_elk'")
     sql("CREATE TABLE lhrs_elk.lhrs_esrc (k INT, v BIGINT) USING DELTA")
@@ -269,7 +274,16 @@ class LakehouseRootsRestartSpec extends IvmParitySpecBase("lakehouse-roots-resta
     // The generation the refresh before it published covers it, though the Hive catalog serves `file:` through a
     // wrapper and the derived telemetry directory is a sink.
     commits shouldBe published
+    val recorded = evidence
     stopSpark()
     commits should have size (published.size + 1L)
+
+    // A later application whose first statement reads the view restores its lakehouse's state, as a command does.
+    restart(conf)
+    val (noOp, detail) = recorded.last
+    RefreshEvidence.evidence(spark, view, noOp) shouldBe detail
+    evidence shouldBe recorded
+    restart(conf)
+    sql(s"VERIFY MATERIALIZED VIEW $view AT REFRESH '$noOp'").head().getAs[String]("status") shouldBe "PASS"
   }
 }

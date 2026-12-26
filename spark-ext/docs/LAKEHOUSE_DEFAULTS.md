@@ -62,9 +62,9 @@ application's **home lakehouse**, before it opens any state. The state-sync,
 archive, telemetry and work-area defaults then follow that lakehouse for the
 rest of the application.
 
-A later CREATE, REFRESH, ALTER, DROP, EXPLAIN or `SHOW REFRESH SQL` of a view,
-or a streaming-table command, for an object in another lakehouse fails with
-`LakehouseHomeConflictException` before it changes anything. Its state would
+A later CREATE, REFRESH, ALTER, DROP, EXPLAIN, `SHOW REFRESH SQL` or VERIFY of
+a view, or a streaming-table command, for an object in another lakehouse fails
+with `LakehouseHomeConflictException` before it changes anything. Its state would
 land in a tree that the object's own lakehouse never restores. Maintain it from
 another Spark application, one per lakehouse, or set
 `spark.openivm.stateSync.uri` to a location outside every lakehouse to keep one
@@ -155,6 +155,11 @@ outside every lakehouse never restores a lakehouse's state, so there they fail
 the same way: run them from an application whose first view or streaming table
 is in that lakehouse. They never bind the home themselves, because the
 application's first view may be in another lakehouse.
+
+`VERIFY MATERIALIZED VIEW` and the `RefreshEvidence` reads name their view, so,
+like a command on it, they bind the home when the view is in a lakehouse. An
+application whose first statement verifies such a view, or reads its evidence
+by refresh ID, restores its lakehouse's published state first.
 
 ## Runtime and startup settings
 

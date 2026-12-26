@@ -36,11 +36,11 @@ import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 case class VerifyMaterializedViewCommand(name: TableIdentifier, refreshId: Option[String]) extends LeafRunnableCommand {
   override val output: Seq[Attribute] = VerifyMaterializedView.schema
 
-  override def run(spark: SparkSession): Seq[Row] = {
-    // A derived state location is known, and restored, only once a command binds its lakehouse.
-    LakehouseRoots.bind(spark, name, "Materialized view")
-    Seq(VerifyMaterializedView.verify(spark, name, refreshId))
-  }
+  override def run(spark: SparkSession): Seq[Row] =
+    LakehouseRoots.command(spark) {
+      LakehouseRoots.bindForRead(spark, name, "Materialized view")
+      Seq(VerifyMaterializedView.verify(spark, name, refreshId))
+    }
 }
 
 private[commands] object VerifyMaterializedView {
