@@ -287,8 +287,11 @@ object LhStreamProbe {
     val appended = (0 until 10).map(i => s"(${c * 1000L + i}, 1, 'area${rng.nextInt(3)}', 'New')").mkString(", ")
     Seq("landing.ado", "ledger.ado").foreach(t => sql(s"INSERT INTO $t VALUES $appended"))
     val ids = spark.sql("SELECT id FROM landing.ado").collect().map(_.getLong(0)).toVector
-    rng.shuffle(ids).take(3).foreach(id => sql(s"UPDATE landing.ado SET state = 'Active', rev = rev + 1 WHERE id = $id"))
-    sql(s"DELETE FROM landing.ado WHERE id IN (${rng.shuffle(ids).take(2).mkString(", ")})")
+    // A stream's first run reads its source's snapshot, so the changes it skips start after cycle 1.
+    if (c > 1) {
+      rng.shuffle(ids).take(3).foreach(id => sql(s"UPDATE landing.ado SET state = 'Active', rev = rev + 1 WHERE id = $id"))
+      sql(s"DELETE FROM landing.ado WHERE id IN (${rng.shuffle(ids).take(2).mkString(", ")})")
+    }
     if (c % 3 == 0) {
       val mixed = (rng.shuffle(ids).take(2).map(id => s"($id, 9, 'area0', 'Closed')") ++
         (0 until 2).map(i => s"(${c * 1000L + 500 + i}, 1, 'area1', 'New')")).mkString(", ")
