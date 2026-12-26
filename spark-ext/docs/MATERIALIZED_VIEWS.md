@@ -1588,7 +1588,11 @@ mode, the next refresh of an `INCREMENTAL STRICT` view
 restores the recorded version and replays the source interval incrementally
 only when the commits after that version form a chain of the view's own
 refreshes from the recorded state: the commits of the first refresh carry the
-binding of the recorded state, and the commits of each later refresh carry
+binding of the recorded state, or of that state with some source cursors past
+commits that keep the source's rows, metadata and protocol (a refresh that
+found only such commits, as after an `OPTIMIZE` of a source, advanced its
+cursors past them without writing, and its publication can be lost too, #527),
+and the commits of each later refresh carry
 exactly the binding of the state that the refresh before it published, as that
 refresh's own evidence determines it (the version of one of its commits, and the
 end of each interval it states as that source's cursor and change watermark).
