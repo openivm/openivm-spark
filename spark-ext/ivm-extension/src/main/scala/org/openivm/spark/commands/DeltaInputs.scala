@@ -208,6 +208,17 @@ private[commands] object DeltaInputs extends Logging {
     visit(query)
   }
 
+  // The Delta log of an input as the statement's analysis resolved it, so the input is not resolved by name again.
+  private def relationLog(leaf: LogicalPlan): Option[DeltaLog] = (leaf match {
+    case relation: DataSourceV2Relation =>
+      relation.table match {
+        case delta: DeltaTableV2 => Some(delta.deltaLog)
+        case _                   => None
+      }
+    case relation: LogicalRelation => DeltaTableVersion.deltaLogFromPlan(relation)
+    case _                         => None
+  }).filter(log => scala.util.Try(log.tableExists).getOrElse(false))
+
   // A maintenance prefix proves bag equality, not scan order. Protect every
   // input below a sensitive operator, including repeated uses through CTEs.
   private def orderedInputs(query: LogicalPlan): Seq[String] = {
@@ -282,8 +293,8 @@ private[commands] object DeltaInputs extends Logging {
         options.isEmpty || (options.distinct.size == 1 && options.size == leaves(name).size),
         s"Every occurrence of $name must declare the same Delta source options"
       )
-      val log = DeltaTableVersion
-        .deltaLogOption(spark, name)
+      val log = relationLog(leaves(name).head._2)
+        .orElse(DeltaTableVersion.deltaLogOption(spark, name))
         .getOrElse(throw new IllegalArgumentException(s"Delta source ${PathInputs.display(name)} has no physical log"))
       val snapshot = StatementSnapshots.latest(log)
       require(snapshot.version >= 0L, s"Delta source $name has no committed version")
@@ -613,7 +624,7 @@ private[commands] object DeltaInputs extends Logging {
         lazy val maintained = DeltaSourcePolicy.managedTargets(spark)
         val inputs = leaves.flatMap { case (name, uses) =>
           for {
-            log <- DeltaTableVersion.deltaLogOption(spark, name)
+            log <- relationLog(uses.head._2).orElse(DeltaTableVersion.deltaLogOption(spark, name))
             id  <- WindowRefreshSources.identifier(uses.head._2)
           } yield {
             val snapshot = StatementSnapshots.latest(log)
@@ -680,19 +691,25 @@ private[commands] object DeltaInputs extends Logging {
       declarations.forall(d => !d.defaulted && d.policy.mode == DeltaSourcePolicy.Auto && !d.policy.skip) &&
       Try {
         val sql   = PublicOutputNames.plan(spark, queryText).fold(queryText)(_.physicalSql)
-        val query = spark.sql(sql).queryExecution.analyzed
+        val query = StatementSnapshots.analyzed(spark, sql)
         requireLiveInputs(query)
-        val inputs = occurrences(query).map(_._1).distinct
+        val leaves = occurrences(query)
+        val inputs = leaves.map(_._1).distinct
         val pinned = declarations.flatMap { declaration =>
-          occurrences(spark.table(declaration.identifier.map(quote).mkString(".")).queryExecution.analyzed).map(_._1)
+          val table = StatementSnapshots.table(spark, declaration.identifier.map(quote).mkString("."))
+          occurrences(table.queryExecution.analyzed).map(_._1)
         }.distinct
         val cdfMode = ChangeFeedMode.fromSession(spark) == ChangeFeedMode.Cdf
         pinned.nonEmpty && pinned.forall(inputs.contains) && pinned.forall { name =>
-          DeltaTableVersion.deltaLogOption(spark, name).exists { log =>
-            val snapshot = log.update()
-            !DeltaSourcePolicy.isManaged(spark, log.dataPath.toString, snapshot.metadata.id) &&
-            (if (cdfMode) CdfChangePropagation.logHasCdf(log) else !PathInputs.isName(name))
-          }
+          leaves
+            .collectFirst { case (`name`, leaf) => leaf }
+            .flatMap(relationLog)
+            .orElse(DeltaTableVersion.deltaLogOption(spark, name))
+            .exists { log =>
+              val snapshot = StatementSnapshots.latest(log)
+              !DeltaSourcePolicy.isManaged(spark, log.dataPath.toString, snapshot.metadata.id) &&
+              (if (cdfMode) CdfChangePropagation.logHasCdf(log) else !PathInputs.isName(name))
+            }
         } && !signedProgramServes(spark, sql, query, inputs, properties)
       }.getOrElse(false)
 

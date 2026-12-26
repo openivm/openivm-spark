@@ -4761,15 +4761,20 @@ case class CreateMaterializedViewCommand(
     // An invalid lookup or probe limit fails CREATE even when no clock window would read it.
     if (properties.contains(ClockWindow.LookupLimitProperty)) ClockWindow.lookupLimit(spark, properties)
     if (properties.contains(ClockWindow.ProbeLimitProperty)) ClockWindow.probeLimit(spark, properties)
+    inputStatement(spark)
+  }
+
+  // The statement after the checks of its name, query and properties, which the inputs it declares leave as they were.
+  private def inputStatement(spark: SparkSession): Seq[Row] = {
     if (sourceOptions.isEmpty && replacing.isEmpty && inputDefaults) {
       val declared = DeltaInputs.implicitDeclarations(spark, this)
-      if (declared.nonEmpty) return copy(sourceOptions = declared).run(spark)
+      if (declared.nonEmpty) return copy(sourceOptions = declared).inputStatement(spark)
     }
     // Exact pins that relation-local inputs cannot serve keep the usual path, which reads every input exactly.
     if (
       replacing.isEmpty &&
       DeltaInputs.pinsKeepUsualPath(spark, originalQueryText, refreshPolicy, sourceOptions, properties)
-    ) return copy(sourceOptions = Nil, inputDefaults = false).run(spark)
+    ) return copy(sourceOptions = Nil, inputDefaults = false).inputStatement(spark)
     require(
       !properties.keys.exists { key =>
         val normalized = key.toLowerCase(java.util.Locale.ROOT)
