@@ -146,7 +146,10 @@ do not depend on the original files.
 
 A view a `STRING` input feeds also proves, on its first refresh in each
 session, that the rows it stores are the rows its definition gives at the
-input versions its last refresh recorded. Rows an earlier build wrote
+input versions its last refresh recorded. So does, once, a view no `STRING`
+input feeds whose `DECIMAL` `SUM` or `AVG` keeps more than 6 fractional digits:
+CREATE records that its sums are exact, and its first refresh records it once
+they hold (#370). Rows an earlier build wrote
 differently, such as a DECIMAL `AVG` derived in DOUBLE (#343), a DECIMAL
 `SUM` rounded to 6 places (#345) or DECIMAL products and quotients typed
 differently from Spark (#353), fail that proof. An `AUTO` or `INCREMENTAL`
@@ -2153,13 +2156,10 @@ as `x - y` of a `DECIMAL(37,10)` and a `DECIMAL(27,8)`, in a projection, a
 filter or the argument of an aggregate. Each such sum or difference now
 reaches the compiler as a value of Spark's type, so the initial load and every
 refresh compute it as the query does, and the view keeps its refresh type.
-Sums of one type keep the compiler's arithmetic. So does every output of a view
-whose `HAVING` reads or repeats such a sum or difference, which the compiler
-relates to the clause: a view with one the native types round recomputes in
-full under `AUTO`, and `INCREMENTAL` and `INCREMENTAL STRICT` refuse it with
-`decimal_having_rounded` (#411). A `HAVING` over other aggregates, such as
-`HAVING COUNT(*) >= 1`, leaves every output Spark's value and type, and the view
-its refresh type.
+Sums of one type keep the compiler's arithmetic. An output that a `HAVING`
+reads or repeats holds Spark's value too: the view evaluates its `HAVING` over
+the stored outputs as Spark does, so the clause filters on that value, and the
+view keeps its refresh type, such as `AGGREGATE_HAVING` (#411).
 
 Below 38 digits Spark keeps the value of such a sum or difference but gives it
 an integer digit more than the query's type, so the view stored the column
@@ -2168,11 +2168,10 @@ wider (#427): `MAX(e) - MIN(p)` as `DECIMAL(22,10)` where the query returns
 `DECIMAL(18,2)` and a `DECIMAL(20,4)` as `DECIMAL(38,4)` where the query
 returns `DECIMAL(31,4)`, as were `e - p` in a projection and a difference of
 window aggregates. Such a sum or difference now takes the same marker where the
-view stores it, and the view keeps its refresh type; in a filter, a join
-condition or an ordering, which store no value, it keeps the compiler's
-arithmetic. A view whose `HAVING` reads or repeats such an output keeps the
-compiler's arithmetic, and with it the wider type, until the compiler can relate
-a marker to the clause (#411). See `DecimalMixedScaleSpec`.
+view stores it, an output that a `HAVING` reads or repeats included (#411), and
+the view keeps its refresh type; in a filter, a join condition or an ordering,
+which store no value, it keeps the compiler's arithmetic. See
+`DecimalMixedScaleSpec`.
 
 Such a sum or difference of aggregates was stored at the compiler's type, and
 so rounded, wherever it sat outside the aggregate whose rows the view outputs
@@ -2189,9 +2188,8 @@ and every other aggregate takes the same markers, which refresh evaluates as
 Spark does, as does a `HAVING` of such an aggregate that repeats one of its
 outputs. A CTE whose `HAVING` repeats a sum the native types round, which
 refreshed incrementally and dropped rows, is now handled as the same query
-without the CTE: it recomputes in full as `decimal_having_rounded`, which
-`INCREMENTAL` and `INCREMENTAL STRICT` refuse (#411). See
-`DecimalAggregateArithmeticSpec`.
+without the CTE: its outputs hold Spark's value, which its `HAVING` filters on
+(#411). See `DecimalAggregateArithmeticSpec`.
 
 On Spark 4.1 a negated `DECIMAL` wider than 34 digits holds the value Spark
 4.1 computes (#350). Spark 4.1 rounds `-x` and `abs(x)` of such a value to 34
