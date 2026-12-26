@@ -1,7 +1,10 @@
 package org.openivm.spark.commands
 
+import java.io.File
+
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.delta.DeltaLog
+import org.openivm.spark.common.FeatureGate
 
 import scala.util.{Failure, Success, Try}
 
@@ -13,6 +16,10 @@ import scala.util.{Failure, Success, Try}
   * recompute exactly or refuses without writing, and its own CREATE OR REPLACE recomputes it in place too.
   */
 class StrandedReplaceInPlaceCdfSpec extends SourceHistoryLossScenarios("stranded-replace-in-place") {
+
+  // One state location for the views in a plain database and in a lakehouse schema, which #473 otherwise keeps apart.
+  override protected def extraSparkConf: Map[String, String] =
+    super.extraSparkConf + (FeatureGate.StateSyncUriKey -> new File(warehouseDir, "remote").toURI.toString)
 
   private def identity(view: String): (String, String) = {
     val location = meta(view).location
