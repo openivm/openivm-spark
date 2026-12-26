@@ -161,6 +161,70 @@ object LhProdStreamProbe {
     View("raw.mv_f", "SELECT src, event_date, COUNT(*) AS n FROM raw.st_f GROUP BY src, event_date")
   )
 
+  // Production's dataops chain (shapes G and H) in lakehouse lh_dataops: a text inbox archived after each batch, the
+  // events parsed from it, their datasets exploded from two reads of the events, and the datasets' columns.
+  private def eventColumns(variant: String): String = {
+    val base =
+      "get_json_object(body, '$.id') AS event_id, to_timestamp(get_json_object(body, '$.eventTime')) AS event_time, " +
+        "from_json(get_json_object(body, '$.inputs'), 'array<string>') AS inputs, " +
+        "from_json(get_json_object(body, '$.outputs'), 'array<string>') AS outputs, event_year_month"
+    if (variant == "semantic" || variant == "rebuild") s"$base, size(from_json(get_json_object(body, '$$.inputs'), 'array<string>')) AS n_inputs"
+    else base
+  }
+
+  private def dataopsStreams(root: String, variant: String): Seq[Stream] = {
+    val inbox   = s"file:$root/lh_dataops/Files/inbox"
+    val archive = s"file:$root/lh_dataops/Files/inbox_archive"
+    val event   = eventColumns(variant)
+    val change  = if (variant == "rebuild") ", 'onQueryChange' = 'rebuild'" else if (variant == "semantic") ", 'onQueryChange' = 'fail'" else ""
+    val eventSql =
+      if (variant == "whitespace")
+        create("dops.st_event", "event_year_month") + "\n  /* parsed events */\n  SELECT  " + event.replace(", ", ",\n    ") +
+          "\n  FROM   STREAM dops.st_g AS g"
+      else create("dops.st_event", "event_year_month", change) + s"SELECT $event FROM STREAM dops.st_g AS g"
+    val lines = "SELECT line AS body, date_format(to_timestamp(get_json_object(line, '$.eventTime')), 'yyyyMM') AS event_year_month FROM ledger.g"
+    val events = s"SELECT ${eventColumns(variant)} FROM ($lines)"
+    Seq(
+      Stream(
+        "dops.st_g",
+        _ =>
+          create("dops.st_g", "event_year_month") +
+            "SELECT value AS body, date_format(to_timestamp(get_json_object(value, '$.eventTime')), 'yyyyMM') AS event_year_month " +
+            s"FROM STREAM(text.`$inbox`) WITH ('pathGlobFilter' = '*.json', 'cleanSource' = 'archive', 'sourceArchiveDir' = '$archive')",
+        (s, c) => bag(lines)(s, c, "dops.st_g")
+      ),
+      Stream("dops.st_event", _ => eventSql, (s, c) => bag(events)(s, c, "dops.st_event")),
+      Stream(
+        "dops.st_dataset",
+        _ =>
+          create("dops.st_dataset", "event_year_month") +
+            "SELECT event_id, explode(inputs) AS dataset, 'input' AS role, event_year_month FROM STREAM dops.st_event AS a " +
+            "UNION ALL SELECT event_id, explode(outputs) AS dataset, 'output' AS role, event_year_month FROM STREAM dops.st_event AS b",
+        (s, c) =>
+          bag(
+            s"SELECT event_id, explode(inputs) AS dataset, 'input' AS role, event_year_month FROM ($events) " +
+              s"UNION ALL SELECT event_id, explode(outputs) AS dataset, 'output' AS role, event_year_month FROM ($events)"
+          )(s, c, "dops.st_dataset")
+      ),
+      Stream(
+        "dops.st_dataset_column",
+        _ =>
+          create("dops.st_dataset_column", "event_year_month") +
+            "SELECT event_id, dataset, concat(dataset, '.', role) AS column_name, event_year_month FROM STREAM dops.st_dataset AS d",
+        (s, c) =>
+          bag(
+            s"SELECT event_id, dataset, concat(dataset, '.', role) AS column_name, event_year_month FROM (" +
+              s"SELECT event_id, explode(inputs) AS dataset, 'input' AS role, event_year_month FROM ($events) " +
+              s"UNION ALL SELECT event_id, explode(outputs) AS dataset, 'output' AS role, event_year_month FROM ($events))"
+          )(s, c, "dops.st_dataset_column")
+      )
+    )
+  }
+
+  private val DataopsViews = Seq(
+    View("dops.mv_dataset", "SELECT dataset, role, COUNT(*) AS n FROM dops.st_dataset GROUP BY dataset, role")
+  )
+
   def main(args: Array[String]): Unit = {
     val a       = LhArgs.parse(args)
     val phase   = a("phase")
@@ -183,6 +247,8 @@ object LhProdStreamProbe {
       "spark.databricks.delta.properties.defaults.logRetentionDuration"        -> "interval 30 days",
       "spark.databricks.delta.properties.defaults.deletedFileRetentionDuration" -> "interval 7 days"
     )
+    val app  = a.get("app").getOrElse("raw")
+    val keys = a.get("keys").getOrElse("explicit")
     val engine =
       if (!openivm) Map.empty[String, String]
       else
@@ -192,22 +258,37 @@ object LhProdStreamProbe {
           "spark.openivm.statePath"                          -> local.toString,
           "spark.openivm.stateSync.async.enabled"            -> a.get("async").getOrElse("false"),
           "spark.openivm.streaming.firstProgressTimeout"     -> "6h",
-          "spark.openivm.streaming.lifecycleAdmissionTimeout" -> "5m",
-          "spark.sql.warehouse.dir"                          -> s"file:$lake/Files/_ivm-warehouse"
-        ) ++ (if (a.get("keys").contains("derived")) Map.empty[String, String]
-              else
-                Map(
-                  "spark.openivm.stateSync.uri"                   -> s"file:$lake/Files/_openivm-state-sync",
-                  "spark.openivm.streaming.checkpointArchive.uri" -> s"file:$lake/Files/_openivm-archive",
-                  "spark.openivm.managedTablesRoot"               -> s"file:$lake/Tables",
-                  "spark.openivm.telemetry.oneLakeDir"            -> s"file:$lake/Files/_openivm-telemetry"
-                ))
+          "spark.openivm.streaming.lifecycleAdmissionTimeout" -> "5m"
+        ) ++ (if (app == "raw" || keys != "derived") Map("spark.sql.warehouse.dir" -> s"file:$lake/Files/_ivm-warehouse")
+              else Map.empty[String, String]) ++ (keys match {
+          case "derived" => Map.empty[String, String]
+          case "stale"   => Map("spark.openivm.stateSync.uri" -> s"file:$lake/Files/_openivm-state-sync")
+          case _ =>
+            Map(
+              "spark.openivm.stateSync.uri"                   -> s"file:$lake/Files/_openivm-state-sync",
+              "spark.openivm.streaming.checkpointArchive.uri" -> s"file:$lake/Files/_openivm-archive",
+              "spark.openivm.managedTablesRoot"               -> s"file:$lake/Tables",
+              "spark.openivm.telemetry.oneLakeDir"            -> s"file:$lake/Files/_openivm-telemetry"
+            )
+        })
+    val root  = a.root.toAbsolutePath.toString
     val spark = LhSession.build(a.root, s"lh-prodstream-$phase", openivm, production ++ engine)
     var exit  = 0
     try phase match {
-      case "seed"   => seed(spark, lake, a.root.resolve("oracle").toAbsolutePath.toString)
-      case "ingest" => if (cycle > 1) maintain(spark); ingest(spark, cycle)
-      case "run"    => exit = run(spark, lake, cycle, !a.get("views").contains("off"), pairs(a.get("fault")))
+      case "seed"   => seed(spark, lake, a.root.resolve("oracle").toAbsolutePath.toString, root)
+      case "ingest" => if (cycle > 1) maintain(spark); ingest(spark, cycle, root)
+      case "run" =>
+        val only = a.get("only").map(_.split('+').toSet)
+        val (streams, views) =
+          if (app == "dataops") (dataopsStreams(root, a.get("variant").getOrElse("")), DataopsViews) else (Streams, Views)
+        exit = run(
+          spark,
+          s"$root/${if (app == "dataops") "lh_dataops" else "lh_raw"}",
+          cycle,
+          streams.filter(s => only.forall(_.contains(s.name))),
+          if (a.get("views").contains("off")) Nil else views,
+          pairs(a.get("fault"))
+        )
       case "tamper" => pairs(a.get("tamper")).foreach { case (table, kind) => tamper(spark, table, kind) }
       case other    => throw new IllegalArgumentException(s"unknown phase $other")
     } catch {
@@ -271,11 +352,18 @@ object LhProdStreamProbe {
     println(s"LH_STREAM $table TAMPER $kind $done")
   }
 
-  private def run(spark: SparkSession, lake: String, cycle: Int, views: Boolean, faults: Map[String, String]): Int = {
+  private def run(
+      spark: SparkSession,
+      lake: String,
+      cycle: Int,
+      streams: Seq[Stream],
+      views: Seq[View],
+      faults: Map[String, String]
+  ): Int = {
     var exit     = 0
     val listener = new LhStreamProbe.Terminations
     spark.streams.addListener(listener)
-    try Streams.foreach { stream =>
+    try streams.foreach { stream =>
       val started = System.nanoTime()
       val fault   = faults.get(stream.name).map(kind => kind -> faulted(spark, stream.name, kind))
       fault.foreach { case (_, dir) => dir.setWritable(false, false) }
@@ -308,7 +396,7 @@ object LhProdStreamProbe {
       if (fault.isEmpty) exit = math.max(exit, stream.check(spark, cycle))
       println(s"LH_STREAM ${stream.name} cycle=$cycle seconds=${(System.nanoTime() - started) / 1000000000L}")
     } finally spark.streams.removeListener(listener)
-    if (views) Views.foreach { view =>
+    views.foreach { view =>
       try {
         spark
           .sql(s"CREATE MATERIALIZED VIEW IF NOT EXISTS ${view.name} REFRESH POLICY INCREMENTAL STRICT AS ${view.query}")
@@ -321,8 +409,11 @@ object LhProdStreamProbe {
       }
       exit = math.max(exit, LhStreamProbe.compare(spark, view.name, view.query, view.name, cycle))
     }
-    println(s"LH_STREAM archive cycle=$cycle checkpoints=${LhStreamProbe.archivesUnder(spark, s"$lake/Files/_openivm-archive").mkString(",")}")
-    println(s"LH_STREAM tree cycle=$cycle ${tree(spark, s"$lake/Files/_openivm-state-sync")}")
+    val home = new java.io.File(lake).getParent
+    Seq("lh_raw", "lh_dataops").foreach { lh =>
+      val archived = LhStreamProbe.archivesUnder(spark, s"$home/$lh/Files/_openivm-archive").mkString(",")
+      println(s"LH_STREAM $lh cycle=$cycle archive=$archived ${tree(spark, s"$home/$lh/Files/_openivm-state-sync")}")
+    }
     exit
   }
 
@@ -334,8 +425,10 @@ object LhProdStreamProbe {
     s"generations=${names.size} newest=${names.lastOption.getOrElse("none")}"
   }
 
-  private def seed(spark: SparkSession, lake: String, oracle: String): Unit = {
+  private def seed(spark: SparkSession, lake: String, oracle: String, root: String): Unit = {
     def sql(text: String): Unit = { spark.sql(text).collect(); () }
+    sql(s"CREATE DATABASE IF NOT EXISTS dops LOCATION 'file:$root/lh_dataops/Tables/dbo'")
+    Seq("inbox", "inbox_archive").foreach(d => new java.io.File(s"$root/lh_dataops/Files/$d").mkdirs())
     sql(s"CREATE DATABASE IF NOT EXISTS bronze LOCATION 'file:$lake/Tables/bronze'")
     sql(s"CREATE DATABASE IF NOT EXISTS raw LOCATION 'file:$lake/Tables/dbo'")
     sql(s"CREATE DATABASE IF NOT EXISTS ledger LOCATION 'file:$oracle'")
@@ -359,12 +452,13 @@ object LhProdStreamProbe {
     sql("CREATE TABLE ledger.e (id BIGINT, k STRING, ts TIMESTAMP, event_date DATE, n BIGINT, v INT) USING DELTA")
     sql("CREATE TABLE bronze.feed (id BIGINT, v INT, event_date DATE) USING DELTA PARTITIONED BY (event_date)")
     sql("CREATE TABLE ledger.feed (id BIGINT, v INT, event_date DATE) USING DELTA")
+    sql("CREATE TABLE ledger.g (line STRING) USING DELTA")
   }
 
   /** Cycle `c`'s appends (every source, so both watermarks advance), the lookup's changes, the ledgers, and every
     * seventh cycle a partition-aligned retention delete the streams ignore.
     */
-  private def ingest(spark: SparkSession, c: Int): Unit = {
+  private def ingest(spark: SparkSession, c: Int, root: String): Unit = {
     def sql(text: String): Unit = { spark.sql(text).collect(); () }
     def both(source: String, ledger: String, rows: Seq[String]): Unit =
       Seq(source, ledger).foreach(t => sql(s"INSERT INTO $t VALUES ${rows.mkString(", ")}"))
@@ -400,6 +494,15 @@ object LhProdStreamProbe {
         s"WHERE s.id >= ${c * 1000L} AND s.id < ${c * 1000L + 1000}"
     )
     both("bronze.feed", "ledger.feed", (0 until 8).map(i => s"(${c * 1000L + i}, ${rng.nextInt(100)}, $dt)"))
+    // The dataops inbox: two files of OpenLineage-like events per cycle, each line once in the ledger.
+    (0 until 2).foreach { k =>
+      val lines = (0 until 5).map { i =>
+        val ins = Seq.fill(2)("\"ds" + rng.nextInt(9) + "\"").mkString(",")
+        s"""{"id":"e${c}_${k}_$i","eventTime":"${at.plusSeconds(i * 61L)}","inputs":[$ins],"outputs":["ds${rng.nextInt(9)}"]}"""
+      }
+      java.nio.file.Files.write(java.nio.file.Paths.get(s"$root/lh_dataops/Files/inbox/c$c-$k.json"), lines.mkString("\n").getBytes("UTF-8"))
+      sql(s"INSERT INTO ledger.g VALUES ${lines.map(l => s"('$l')").mkString(", ")}")
+    }
     if (c % 7 == 0) {
       val cutoff = s"DATE'${date(c - 6)}'"
       (Seq("bronze.a_src", "bronze.e_src", "bronze.feed") ++ (1 to 3).map(i => s"bronze.b${i}_src") ++
@@ -409,7 +512,7 @@ object LhProdStreamProbe {
 
   /** OPTIMIZE and VACUUM every stream, view and source, as the product's maintenance does between runs. */
   private def maintain(spark: SparkSession): Unit =
-    Seq("raw", "bronze").foreach { db =>
+    Seq("raw", "dops", "bronze").foreach { db =>
       spark.catalog.listTables(db).collect().foreach { table =>
         Seq(s"OPTIMIZE $db.${table.name}", s"VACUUM $db.${table.name} RETAIN 168 HOURS").foreach { statement =>
           try spark.sql(statement).collect()
