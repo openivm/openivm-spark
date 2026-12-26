@@ -5,6 +5,7 @@ import org.apache.spark.internal.Logging
 import org.openivm.spark.common.rocksdb.OpenIvmStateBarrier
 import org.apache.spark.sql.SparkSession
 import org.openivm.spark.common.{FeatureGate, MonotonicClockDomain, TimeTravelPinReason, TimeTravelPinStatus}
+import org.openivm.spark.insights.OpenIvmInsightsBroker
 import org.slf4j.{MDC => Slf4jMdc}
 
 import java.nio.file.Path
@@ -1088,7 +1089,7 @@ object OpenIvmExecutionSpan extends Logging {
         val conf = spark.sessionState.newHadoopConf()
         Some((root: Path) => sinkDirs.forall(OpenIvmStateBarrier.telemetrySinkDisjoint(_, conf, root)))
       }
-    correlationIdsFromSpark(spark) match {
+    correlationFor(spark, materializedView) match {
       case (requestId, dbtNodeId) =>
         startInternal(
           materializedView = materializedView,
@@ -1410,6 +1411,18 @@ object OpenIvmExecutionSpan extends Logging {
       confLookup = key => spark.conf.getOption(key),
       sysPropLookup = key => sys.props.get(key)
     )
+
+  /** The request and dbt node of a command on `materializedView`: those of the request a dbt node began for it, when
+    * the calling thread's own request names another relation, else the thread's (#531).
+    */
+  private[telemetry] def correlationFor(
+      spark: SparkSession,
+      materializedView: String
+  ): (Option[String], Option[String]) =
+    OpenIvmInsightsBroker.requestFor(spark, materializedView) match {
+      case Some((requestId, dbtNodeId)) => Some(requestId) -> Some(dbtNodeId)
+      case None                         => correlationIdsFromSpark(spark)
+    }
 
   private def valuesFor(keys: Seq[String], lookup: String => Option[String]): Iterator[String] =
     keys.iterator.flatMap(key => lookup(key).iterator.map(normalizeString).filter(_.nonEmpty))

@@ -326,7 +326,11 @@ order under one shared deadline, rather than acquiring new descendant guards
 after potentially slow manifest reconciliation. The cascade is revalidated
 under those guards before any writer is stopped; if it changed during admission,
 CREATE fails without authorizing cleanup and must be resubmitted.
-One admission deadline covers every guard in the command. A separate stop
+One admission deadline covers every guard in the command. A stream takes the
+guard of each managed upstream it reads shared, so streams that read the same
+upstream admit each other while each waits for its own state-sync publication;
+the upstream's own CREATE, rebuild or DROP still takes it exclusively.
+A separate stop
 deadline begins with the first native cancellation and covers every writer in a
 cascade:
 
