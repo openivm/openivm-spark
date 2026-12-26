@@ -20,7 +20,11 @@ import scala.util.control.NonFatal
   * database, as the product does between runs.
   */
 object LhRecoveryProbe {
-  private val T0 = Instant.parse("2027-01-10T02:00:00Z")
+  // `t0=<instant>` moves day 0; days before the actual time let a refresh raise a retained floor, which a clock
+  // ahead of the actual time never does.
+  @volatile private var T0 = Instant.parse("2027-01-10T02:00:00Z")
+
+  private def ago(days: Int): String = At.format(T0.minusSeconds(days * 86400L))
   private val At = DateTimeFormatter.ofPattern("yyyy-MM-dd").withZone(java.time.ZoneOffset.UTC)
   private val Ts = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(java.time.ZoneOffset.UTC)
 
@@ -80,6 +84,7 @@ object LhRecoveryProbe {
     val a       = LhArgs.parse(args)
     val phase   = a("phase")
     val day     = a.get("day").map(_.toLong).getOrElse(0L)
+    a.get("t0").foreach(v => T0 = Instant.parse(v))
     val at      = T0.plusSeconds(day * 86400L)
     val openivm = Set("run", "lose", "loseretry", "maint")(phase)
     // Each product run's driver uses the same empty local state root; OpenIVM binds a view's scope to that path.
@@ -187,10 +192,10 @@ object LhRecoveryProbe {
     sql("CREATE TABLE bronze.dim (feed_name STRING) USING DELTA")
     sql("INSERT INTO bronze.dim VALUES ('f0')")
     Seq("landing.s1", "ledger.s1").foreach { t =>
-      sql(s"INSERT INTO $t VALUES ${row(1, 10, "2027-01-04")}, ${row(2, 20, "2027-01-08")}")
+      sql(s"INSERT INTO $t VALUES ${row(1, 10, ago(6))}, ${row(2, 20, ago(2))}")
     }
-    Seq("landing.s2", "ledger.s2").foreach(t => sql(s"INSERT INTO $t VALUES ${row(3, 30, "2027-01-09")}"))
-    sql("INSERT INTO bronze.e1 VALUES (1, 10, DATE'2027-01-08'), (2, 20, DATE'2027-01-09')")
+    Seq("landing.s2", "ledger.s2").foreach(t => sql(s"INSERT INTO $t VALUES ${row(3, 30, ago(1))}"))
+    sql(s"INSERT INTO bronze.e1 VALUES (1, 10, DATE'${ago(2)}'), (2, 20, DATE'${ago(1)}')")
   }
 
   /** New rows in every input, a skipped DELETE in each skipping one, and a DELETE in the exact one. */
