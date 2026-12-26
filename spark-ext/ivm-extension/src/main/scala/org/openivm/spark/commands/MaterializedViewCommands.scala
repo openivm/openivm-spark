@@ -11404,7 +11404,7 @@ case class RefreshMaterializedViewCommand(
                   SparkRefreshRewriter.nativeStatistics(
                     OpenIvmCompiler.reattachBareInitialLoadSources(restored, compileRequest)
                   ),
-                  ExactDecimalAverage.storedColumns(targetSchema)
+                  ExactDecimalAverage.storedAverages(targetSchema)
                 ),
                 RankingCasts.storedAsDefined(
                   Try(RankingCasts.definitionColumns(spark.sql(meta.querySql).queryExecution.analyzed))
@@ -14105,13 +14105,16 @@ case class RefreshMaterializedViewCommand(
                 }
                 .getOrElse(rewrittenLiteral)
             else rewrittenLiteral
-          // A DECIMAL AVG that the view stores exactly keeps Spark's own AVG arithmetic (#343). A view created
-          // before stores it as DOUBLE and keeps OpenIVM's DOUBLE derivation until it is rebuilt.
+          // A DECIMAL AVG that the view stores exactly, a further AVG of the same argument included, keeps Spark's own AVG
+          // arithmetic (#343, #496). A view created before stores it as DOUBLE and keeps OpenIVM's DOUBLE derivation
+          // until it is rebuilt.
+          lazy val storedSchema = Try(spark.table(sqlIdent(mergeTargetId)).schema).toOption
           lazy val exactAverages =
-            Try(ExactDecimalAverage.storedColumns(spark.table(sqlIdent(mergeTargetId)).schema))
-              .getOrElse(Map.empty[String, DecimalType])
+            storedSchema.map(ExactDecimalAverage.storedColumns).getOrElse(Map.empty[String, DecimalType])
+          lazy val sharedAverages =
+            storedSchema.map(ExactDecimalAverage.storedSharedColumns).getOrElse(Map.empty[String, DecimalType])
           val exactAverageStatements = rewrittenProgram.statements.map(
-            ExactDecimalAverage.rewrite(spark.sessionState.sqlParser, _, exactAverages)
+            ExactDecimalAverage.rewrite(spark.sessionState.sqlParser, _, exactAverages, sharedAverages)
           )
           val exactAverageApplied = exactAverageStatements.indices
             .filter(i => exactAverageStatements(i) != rewrittenProgram.statements(i))
@@ -15118,7 +15121,7 @@ case class RefreshMaterializedViewCommand(
                     compiled,
                     expressionBridge,
                     compileRequest,
-                    ExactDecimalAverage.storedColumns(spark.table(sqlIdent(mergeTargetId)).schema)
+                    ExactDecimalAverage.storedAverages(spark.table(sqlIdent(mergeTargetId)).schema)
                   )
                 else
                   meta.properties.getOrElse(

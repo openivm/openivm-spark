@@ -164,7 +164,8 @@ cannot read the recorded versions because `VACUUM` removed their files counts
 as such lost history, `cdf_change_data_unavailable`: `AUTO` and `INCREMENTAL`
 recompute, `INCREMENTAL STRICT` refuses, and a same-SQL `CREATE OR REPLACE`
 recomputes the view in place (#413, #419). A view an earlier build created with
-a DECIMAL `AVG` derived in DOUBLE (#343), whose backing table stores a
+a DECIMAL `AVG` derived in DOUBLE (#343) or a further `AVG` of the same
+argument derived in DOUBLE (#496), whose backing table stores a
 DECIMAL column at another type than Spark gives it, as an earlier build's
 DECIMAL products, quotients and averages inside sums of aggregates (#353,
 #375) and its sums and differences of different scales (#388, #427) can, or that
@@ -2022,11 +2023,16 @@ with its rounding and, under ANSI mode, its overflow error. A view created
 before keeps storing the average as `DOUBLE`, and keeps its `DOUBLE`
 arithmetic, until `DROP` and `CREATE`, a `CREATE OR REPLACE` that changes the
 definition, or `SET REFRESH POLICY FULL` and back rebuilds it. Restating the
-same definition keeps the view, and no refresh changes its schema. An average
-inside a larger expression, such as `ROUND(AVG(x), 2)`, and a second `AVG` of
-the same argument keep `DOUBLE`. A refresh statement that would still derive a
+same definition keeps the view, and no refresh changes its schema. A second or
+third `AVG` of the same argument shares the first one's stored sum and count,
+and is stored and derived the same way, and so is an average that a refresh
+statement computes once and renames into its column, as a view over a common
+table expression does (#496). An earlier build kept such a further average in
+`DOUBLE`; its views are rebuilt once with reason `projection_changed`, as
+described above. An average inside a larger expression, such as
+`ROUND(AVG(x), 2)`, keeps `DOUBLE`. A refresh statement that would still derive a
 stored `DECIMAL` average in `DOUBLE` fails before it writes. See
-`DecimalAverageSpec`.
+`DecimalAverageSpec` and `RepeatedAverageCdfSpec`.
 
 `AVG` over an integral value, from `TINYINT` to `BIGINT`, sums the values in
 `DOUBLE`, as Spark's `AVG` does (#390). The compiler kept that sum in the
