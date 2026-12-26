@@ -8625,6 +8625,7 @@ case class RefreshMaterializedViewCommand(
             )
           if (!ownership.owned) {
             if (!ownership.dataPresent) MaterializedViewLifecycle.requireStorage(spark, name, loadedMeta)
+            MaterializedViewLifecycle.requireNotReplaced(spark, name, loadedMeta)
             throw new IllegalStateException(
               s"Materialized view ${sqlIdent(name)} is not the registered live target: ${ownership.reason}"
             )
@@ -21362,6 +21363,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
       ) {
         val ident = MvCommandHelper.sqlIdent(name)
         requireStorage(spark, name, meta)
+        if (replacedOutside(spark, meta, snapshot)) throw replacedTarget(spark, ident, meta, registered, snapshot)
         throw new IllegalStateException(
           s"Materialized view $ident is registered to Delta table ID $registered, but the Delta table at " +
             s"${meta.location} has ID ${snapshot.metadata.id}. Its OpenIVM state predates a DROP and re-CREATE of " +
@@ -21424,6 +21426,51 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
       }
 
   val QueryHashKey = "dbt.fabricspark.materialized_view.query_hash"
+
+  /** Refuses a statement on a view whose own Delta table was [[replacedOutside]] OpenIVM, naming its recovery. */
+  def requireNotReplaced(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Unit =
+    meta.properties.get(MvMetadata.TargetDeltaTableIdKey).foreach { registered =>
+      val snapshot = DeltaLog.forTable(spark, new Path(meta.location)).update()
+      if (replacedOutside(spark, meta, snapshot))
+        throw replacedTarget(spark, MvCommandHelper.sqlIdent(name), meta, registered, snapshot)
+    }
+
+  /** Whether a Delta table that no CREATE wrote replaced the one `meta` registers at its location: it has another ID
+    * and lacks the marker every CREATE writes, so it is no generation of this view or of one re-created in its place.
+    */
+  private def replacedOutside(spark: SparkSession, meta: MvMetadata, snapshot: Snapshot): Boolean =
+    snapshot.version >= 0L && MvCatalog.sameBackingPath(spark, meta, snapshot.deltaLog) &&
+      meta.properties.get(MvMetadata.TargetDeltaTableIdKey).exists(_ != snapshot.metadata.id) &&
+      !snapshot.metadata.configuration
+        .get(MvCommandHelper.CreateRecoveryWatermarksMarker)
+        .exists(_.equalsIgnoreCase("true"))
+
+  /** The refusal of a statement on a view whose own Delta table was [[replacedOutside]] OpenIVM (#547). DROP removes
+    * a view stored behind a backing table together with the table that replaced that backing table, so CREATE
+    * rebuilds it. DROP keeps a view's table that is the view itself, which may now be another model's, as a dbt `table`
+    * materialization leaves it.
+    */
+  private def replacedTarget(
+      spark: SparkSession,
+      view: String,
+      meta: MvMetadata,
+      registered: String,
+      snapshot: Snapshot
+  ): DeltaInputRefresh.UnprovenTarget = {
+    val recovery =
+      if (meta.usesBackingDataTable)
+        s"${RefreshPolicyTransition.wedgedRecovery(spark, view, meta)}. DROP also removes the table that replaced " +
+          "the view's backing table"
+      else
+        s"DROP MATERIALIZED VIEW $view releases the view and keeps that table, which may now be another model's. To " +
+          s"CREATE the view again, drop the table and remove its data at ${meta.location} first"
+    new DeltaInputRefresh.UnprovenTarget(
+      "target_identity_changed",
+      s"Materialized view $view is registered to Delta table ID $registered, but the Delta table at ${meta.location} " +
+        s"has ID ${snapshot.metadata.id} and was not written by OpenIVM: it was replaced outside OpenIVM. Nothing was " +
+        s"modified. $recovery."
+    )
+  }
 
   def liveQueryHash(spark: SparkSession, name: TableIdentifier, ownership: LiveOwnership): Option[String] =
     if (ownership.resolvedDelta.isDefined || ownership.resolvedViewHash.isDefined) {
@@ -21522,7 +21569,16 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
     StreamingDependencyWitness.retireOrphaned(spark, meta)
     releaseRegistrationOverDeletedStorage(spark, name, meta)
     StreamingDependencyWitness.beforeMaterializedDeletion(spark, meta)
-    if (!ownership.owned && !resumed) {
+    val backing = dataTableId(name)
+    // A backing table replaced in place outside OpenIVM (#547): the view's own public view still reads its backing
+    // table, registered at the view's location, but no CREATE wrote the Delta table there. That table only stores the
+    // view, so DROP removes it with the view, and CREATE can rebuild the view.
+    val replacedBacking = meta.usesBackingDataTable && ownership.dataPresent && !ownership.dataOwned &&
+      meta.properties.get(MvMetadata.TargetDeltaTableIdKey).exists(id => !ownership.dataTableId.contains(id)) &&
+      registrationResolvesTo(spark, backing, meta.location) && MvCatalog.wrapsBackingTable(spark, name)
+    if (replacedBacking)
+      logWarning(s"[openivm] removing the table that replaced the backing table of $viewName outside OpenIVM")
+    else if (!ownership.owned && !resumed) {
       logWarning(
         s"[openivm] materialized view $viewName was replaced or dropped outside OpenIVM " +
           s"(${ownership.reason}); removing its OpenIVM state without touching objects OpenIVM no longer owns"
@@ -21546,27 +21602,30 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
     }
     // Whether the backing registration is the view's own, decided while its storage exists: a managed lakehouse
     // answers for a schema's own name only through SQL, which cannot read a Delta table whose storage is gone (#430).
-    val backing = dataTableId(name)
+    val ownedData = ownership.dataOwned || replacedBacking
     val ownedBacking =
-      meta.usesBackingDataTable && ownership.dataOwned && registrationResolvesTo(spark, backing, meta.location)
+      meta.usesBackingDataTable && ownedData && registrationResolvesTo(spark, backing, meta.location)
     val hadoopPath  = new Path(meta.location)
     val fs          = hadoopPath.getFileSystem(spark.sessionState.newHadoopConf())
     val pathExisted = fs.exists(hadoopPath)
     val pathDeleted =
       if (!pathExisted) true
-      else if (!ownership.dataOwned) false
+      else if (!ownedData) false
       else {
-        ownership.dataTableId.foreach(recordDeletion(spark, meta, _))
+        // The receipt names the registered generation, which a stopped DROP of replaced storage resumes and forgets.
+        val generation =
+          if (replacedBacking) meta.properties.get(MvMetadata.TargetDeltaTableIdKey) else ownership.dataTableId
+        generation.foreach(recordDeletion(spark, meta, _))
         fs.delete(hadoopPath, /* recursive = */ true)
         !fs.exists(hadoopPath)
       }
-    if (pathExisted && ownership.dataOwned && !pathDeleted)
+    if (pathExisted && ownedData && !pathDeleted)
       throw new java.io.IOException(
         s"Could not remove owned MV storage at ${meta.location}; registration retained for retry"
       )
 
     if (meta.usesBackingDataTable) {
-      if (ownership.publicOwned) {
+      if (ownership.publicOwned || replacedBacking) {
         spark.sql(s"DROP VIEW IF EXISTS ${sqlIdent(name)}")
         OpenIvmInsightEvents.action(
           spark,

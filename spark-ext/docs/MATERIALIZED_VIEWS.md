@@ -3024,6 +3024,17 @@ another Delta table refuses as that other table. The DROP never
 removes a relation at the view's names that is not its own, such as another
 view or a backing table at another location: with state sync the DROP refuses
 and changes nothing, and without it the DROP keeps that relation.
+A view whose own Delta table was replaced outside OpenIVM, as `CREATE OR
+REPLACE TABLE` on its location does, holds a table that no `CREATE` wrote.
+`REFRESH`, a guarded `REFRESH` and `ALTER ... SET REFRESH POLICY` refuse it with
+`MATERIALIZED_VIEW_TARGET_UNPROVEN` and change nothing. For a view stored
+behind a backing table, the refusal names `DROP MATERIALIZED VIEW` and
+`CREATE`. While its public view still reads that backing table at the view's
+location, the DROP removes the table that replaced it with the view, whether
+the view was created with a database or without one, and `CREATE` rebuilds it.
+A view that is its own table keeps that table on DROP, because it may now be
+another model's, as a dbt `table` materialization leaves it: drop the table and
+remove its data before you `CREATE` the view again.
 
 An application that sets no `spark.openivm.stateSync.uri` keeps the state of a
 view outside every lakehouse only on its driver. A new driver finds such a
