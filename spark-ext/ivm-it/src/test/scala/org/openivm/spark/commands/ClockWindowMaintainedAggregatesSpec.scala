@@ -11,8 +11,8 @@ import scala.jdk.CollectionConverters._
 
 /** A clock-window view keeps an input it reads whole only to count or test its rows per group, with COUNT_IF, BOOL_OR
   * (ANY, SOME) or BOOL_AND (EVERY), as state, the way it keeps MIN, MAX and COUNT: Spark runs them as a COUNT, a MAX and
-  * a MIN. The lookup limit here is one byte, so a view is created only if every input it reads whole is maintained,
-  * and a refusal or EXPLAIN says why one isn't.
+  * a MIN, and COUNT(DISTINCT) as Spark splits it. The lookup limit here is one byte, so a view is created only if every
+  * input it reads whole is maintained, and a refusal or EXPLAIN says why one isn't.
   */
 class ClockWindowMaintainedAggregatesSpec extends IvmParitySpecBase("clock-window-maintained-aggregates") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
@@ -229,5 +229,54 @@ class ClockWindowMaintainedAggregatesSpec extends IvmParitySpecBase("clock-windo
     why("cwma_why_n") should include("outputs (count(1) > 1), which is neither an aggregate nor a GROUP BY key")
     why("cwma_why_s") should (include("it is joined with") and include("cwma_why_k"))
     why("cwma_why_k") should (include("it is joined with") and include("cwma_why_s"))
+  }
+
+  private val distinctCounted =
+    """MAX(arrival_ts) AS last_arrival, COUNT(*) AS rows_seen, COUNT(DISTINCT status) AS statuses,
+      |COUNT(DISTINCT CASE WHEN n > 0 THEN status END) AS notified_statuses, COUNT(DISTINCT status, n) AS pairs,
+      |COUNT(DISTINCT status) > 1 AS mixed""".stripMargin
+
+  it("keeps COUNT(DISTINCT) of each group as state, and drops a value with its last row") {
+    val (view, query) = horizon(
+      "cwma_dist",
+      distinctCounted,
+      "c.rows_seen, c.statuses, c.notified_statuses, c.pairs, c.mixed, c.last_arrival"
+    )
+    created(view, query)
+    val first = refreshed(view, query, days(1))
+    inputs(first.path("clock_window"), "maintained") shouldBe Set("cwma_dist_n", "cwma_dist_s")
+    first.path("clock_window").path("lookups").size() shouldBe 0
+    outcomes(first) shouldBe Map("cwma_dist_n" -> "rebuilt:no_state", "cwma_dist_s" -> "rebuilt:no_state")
+    // A repeated status keeps its count, the last row of a status takes it, and a new status adds one.
+    sql(
+      "INSERT INTO cwma_dist_n VALUES " +
+        "('vm', TIMESTAMP '2026-03-09 08:00:00', TIMESTAMP '2026-03-09 08:10:00', 'typed', 1)"
+    )
+    sql("DELETE FROM cwma_dist_n WHERE status = 'lost_upstream'")
+    sql("UPDATE cwma_dist_n SET status = 'typed' WHERE status = 'delayed'")
+    outcomes(refreshed(view, query, days(2))) shouldBe Map("cwma_dist_n" -> "updated", "cwma_dist_s" -> "reused")
+    sql("INSERT INTO cwma_dist_n VALUES ('disk', TIMESTAMP '2026-03-10 07:00:00', NULL, 'pending', 0)")
+    sql("DELETE FROM cwma_dist_n WHERE kind = 'vm' AND status = 'pending'")
+    outcomes(refreshed(view, query, days(3))) shouldBe Map("cwma_dist_n" -> "updated", "cwma_dist_s" -> "reused")
+  }
+
+  it("keeps a global COUNT(DISTINCT) and COUNT as state down to an empty input") {
+    notifications("cwma_glob_n")
+    val query =
+      """WITH parameters AS (SELECT current_timestamp() AS as_of)
+        |SELECT g.kinds, g.pairs, g.rows_seen, g.notified, p.as_of
+        |FROM (
+        |  SELECT COUNT(DISTINCT kind) AS kinds, COUNT(DISTINCT kind, status) AS pairs, COUNT(*) AS rows_seen,
+        |         COUNT_IF(n > 0) AS notified
+        |  FROM cwma_glob_n
+        |) g CROSS JOIN parameters p""".stripMargin
+    created("cwma_glob_v", query)
+    val first = refreshed("cwma_glob_v", query, days(1))
+    inputs(first.path("clock_window"), "maintained") shouldBe Set("cwma_glob_n")
+    outcomes(first) shouldBe Map("cwma_glob_n" -> "rebuilt:no_state")
+    sql("DELETE FROM cwma_glob_n WHERE kind = 'vm'")
+    outcomes(refreshed("cwma_glob_v", query, days(2))) shouldBe Map("cwma_glob_n" -> "updated")
+    sql("DELETE FROM cwma_glob_n")
+    outcomes(refreshed("cwma_glob_v", query, days(3))) shouldBe Map("cwma_glob_n" -> "updated")
   }
 }

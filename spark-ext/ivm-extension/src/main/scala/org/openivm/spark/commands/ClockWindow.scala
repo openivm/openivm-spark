@@ -947,17 +947,27 @@ private[commands] object ClockWindow extends PredicateHelper {
         clockConstants(inlined),
         input => windowed.getOrElseUpdate(input, windowedView(spark, input, Set.empty))
       )
-    val plan = proof.visit(inlined, Nil)
+    val visited = proof.visit(inlined, Nil)
     if (proof.unhandled.nonEmpty)
       return scala.util.Left(
         Refusal(Unsupported, s"the query reads ${proof.unhandled.distinct.mkString(", ")}, not a Delta table")
       )
     // An input read whole only through aggregates it keeps as state is neither a lookup nor a windowed view, and a probe
-    // read only through one is no probe.
-    val detection =
-      if (maintain)
-        MaintainedReads.detect(plan, sourceOf, proof.whole.toSeq, proof.probes.map(_._1).zip(proof.probed).toSeq)
-      else MaintainedReads.Detection.Empty
+    // read only through one is no probe. An aggregate with a COUNT(DISTINCT) is kept once split as Spark splits it; the
+    // view keeps the split only where it keeps another input as state.
+    val (plan, detection) =
+      if (!maintain) visited -> MaintainedReads.Detection.Empty
+      else {
+        val wholeReads = proof.whole.toSeq
+        val keyedReads = proof.probes.map(_._1).zip(proof.probed).toSeq
+        val unsplit    = MaintainedReads.detect(visited, sourceOf, wholeReads, keyedReads)
+        val candidates = MaintainedReads.identities((wholeReads ++ keyedReads).map(_._2))
+        val split      = MaintainedReads.splitDistinct(visited, sourceOf, candidates, unsplit.summarized)
+        val detected =
+          if (split eq visited) unsplit else MaintainedReads.detect(split, sourceOf, wholeReads, keyedReads)
+        if (unsplit.inputs.subsetOf(detected.inputs) && detected.inputs != unsplit.inputs) split -> detected
+        else visited                                                                             -> unsplit
+      }
     val kept = detection.inputs
     // A read of an input whole makes it a lookup, whatever keys its other reads use.
     val whole = proof.lookups.distinct.filterNot(kept)
