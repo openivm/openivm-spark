@@ -55,6 +55,7 @@ object StateSyncWriterException {
   val StaleState: String      = "OPENIVM_STATE_SYNC_STALE_STATE"
   val StaleLocalState: String = "OPENIVM_STATE_SYNC_STALE_LOCAL_STATE"
   val Unsupported: String     = "OPENIVM_STATE_SYNC_WRITER_LEASE_UNSUPPORTED"
+  val UnsupportedFormat: String = "OPENIVM_STATE_SYNC_UNSUPPORTED_FORMAT"
 
   private val Restart = "Restart the application to restore the newest published state, then rerun the command."
 
@@ -126,6 +127,26 @@ object StateSyncWriterException {
       s"The OpenIVM state-sync root $root is on a '$scheme' filesystem, where OpenIVM cannot give one application " +
         "exclusive write access. Use OneLake or ADLS Gen2 (abfss://), HDFS or a local path, or set " +
         "spark.openivm.stateSync.writerLease.enabled=false if only one application ever writes this root."
+    )
+
+  /** A generation is in a state format newer than this build reads. Restoring an older generation instead would roll
+    * the root back.
+    */
+  private[rocksdb] def unsupportedFormat(
+      root: String,
+      generation: String,
+      version: Int,
+      newest: Int
+  ): StateSyncWriterException =
+    new StateSyncWriterException(
+      UnsupportedFormat,
+      "0A000",
+      retryable = false,
+      root,
+      None,
+      s"Generation $generation of the OpenIVM state-sync root $root is in state format V$version, and this build " +
+        s"reads formats up to V$newest. Nothing was restored or changed. A root never returns to an older format, " +
+        s"so run a build that reads V$version."
     )
 
   /** Restore found local state it cannot reconcile with the root's newest generation; only a fresh restore can. */

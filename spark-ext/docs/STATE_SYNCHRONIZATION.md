@@ -125,6 +125,16 @@ capture**. Once a V3 generation is committed, restarts keep publishing V3.
 Turning off the flag cannot downgrade a namespace. A local store with V3
 retained blocks also requires V3 if moved to another destination.
 
+The first line of each completion record names the state format of its
+generation, from `OPENIVM_STATE_SNAPSHOT_V1` to `OPENIVM_STATE_SNAPSHOT_V3`.
+Every change to what a generation stores raises that version. A build that
+finds a newer version than it reads refuses with
+`OPENIVM_STATE_SYNC_UNSUPPORTED_FORMAT`. It restores and changes nothing, and
+never falls back to an older generation, which would roll the root back.
+**A root with a committed V3 generation cannot go back to a build without
+V3.** Such builds also fail closed on it, but report `invalid snapshot commit`
+instead of a named error.
+
 The `OPENIVM_STATE_SNAPSHOT_V3` completion record proves the length and
 SHA-256 of an 88-byte root manifest. It contains aggregate file and byte
 counts and the reference to a compressed directory page. Stable hash prefixes
@@ -469,6 +479,7 @@ names the `holder`.
 | `OPENIVM_STATE_SYNC_STALE_LOCAL_STATE` | `55000` | Restore found this application's local state older than the root's newest generation, as when another application published while this driver kept its `spark.openivm.statePath`, or incomplete. It refused to use it, and nothing was changed. | Delete the local state directory the message names, or set `spark.openivm.statePath` to an empty directory, then restart the application. |
 | `OPENIVM_STATE_SYNC_WRITER_LEASE_LOST` | `40001` | This application lost the lease, for example after a pause longer than the TTL, and another application took it over. Its publication was refused. | Restart the application and rerun the command. A refresh that was not published is recovered as after a lost driver. |
 | `OPENIVM_STATE_SYNC_WRITER_LEASE_UNSUPPORTED` | `0A000` | The root's filesystem cannot create a file only if it is absent. | Use `abfss://`, `hdfs://` or a local path, or disable the lease if only one application ever writes the root. |
+| `OPENIVM_STATE_SYNC_UNSUPPORTED_FORMAT` | `0A000` | The root's newest generation, or the first upload restore would adopt, is in a newer state format than this build reads. Nothing was restored or changed. | Run a build that reads that format. A root never returns to an older format. |
 
 With asynchronous publication, a refused background publication is logged and
 stays unpublished. The application's next command reports the refusal.

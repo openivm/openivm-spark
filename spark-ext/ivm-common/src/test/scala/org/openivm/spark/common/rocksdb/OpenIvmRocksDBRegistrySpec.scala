@@ -2148,6 +2148,31 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       }.getMessage should include("invalid snapshot commit")
     }
 
+    Seq[(String, FirstPublication => File)](
+      "a published generation" -> { f =>
+        OpenIvmStateSync.backupNow(f.spark)
+        new File(f.control, s"commits/${f.commits.last}")
+      },
+      "an uploaded first generation" -> { f =>
+        f.publishInterruptedBeforeCommit()
+        f.pendingRecord
+      }
+    ).foreach { case (kind, publish) =>
+      it(s"refuses $kind in a newer state format by name and changes nothing") {
+        val f = new FirstPublication("state-sync-newer-format")
+        f.put("value")
+        val record = publish(f)
+        val text   = new String(Files.readAllBytes(record.toPath), StandardCharsets.UTF_8)
+        f.overwrite(record, ("OPENIVM_STATE_SNAPSHOT_V4" + text.dropWhile(_ != '\n')).getBytes(StandardCharsets.UTF_8))
+        f.freshDriver()
+        val remote = f.remoteDigests
+        val error  = intercept[StateSyncWriterException](f.value)
+        error.errorClass shouldBe StateSyncWriterException.UnsupportedFormat
+        error.getMessage should include("state format V4")
+        f.localStateFiles shouldBe empty
+        f.remoteDigests shouldBe remote
+      }
+    }
     it("does not cover mutations requested after a synchronous pass starts") {
       val spark = newSpark(
         "state-sync-barrier-arrival",

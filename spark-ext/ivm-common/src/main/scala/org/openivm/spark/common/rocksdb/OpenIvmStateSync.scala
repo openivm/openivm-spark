@@ -2902,13 +2902,27 @@ object OpenIvmStateSync {
 
   private val PendingRecord = """\.([0-9]{19}-[0-9a-f-]{36})\.pending""".r
 
+  // The first line of a completion record names the state format of its generation. Every change to what a
+  // generation stores raises it, so a build refuses a newer format by name instead of reading it as damage.
+  private val NewestStateFormat = 3
+  private val FormatHeader      = """OPENIVM_STATE_SNAPSHOT_V([1-9][0-9]{0,8})""".r
+
   /** Reads a completion record, V1 (loose files), V2 (ZIP proof) or V3 (root manifest proof). */
   private def readCommitRecord(fs: FileSystem, status: FileStatus, generation: String): Option[SnapshotProof] = {
-    if (status.getLen > 4096) throw new java.io.IOException("openivm state-sync: oversized snapshot commit")
     val input = fs.open(status.getPath)
     val record =
-      try scala.io.Source.fromInputStream(input, "UTF-8").mkString
-      finally input.close()
+      try {
+        val bytes = new Array[Byte](math.min(status.getLen, 4096L).toInt)
+        input.readFully(0L, bytes)
+        new String(bytes, StandardCharsets.UTF_8)
+      } finally input.close()
+    record.takeWhile(_ != '\n') match {
+      case FormatHeader(version) if version.toInt > NewestStateFormat =>
+        val root = status.getPath.getParent.getParent.getParent.toString
+        throw StateSyncWriterException.unsupportedFormat(root, generation, version.toInt, NewestStateFormat)
+      case _ => ()
+    }
+    if (status.getLen > 4096) throw new java.io.IOException("openivm state-sync: oversized snapshot commit")
     if (!generation.matches("[0-9]{19}-[0-9a-f-]{36}"))
       throw new java.io.IOException(s"openivm state-sync: invalid snapshot commit ${status.getPath}")
     if (record == s"OPENIVM_STATE_SNAPSHOT_V1\n$generation\n") None
@@ -2972,7 +2986,9 @@ object OpenIvmStateSync {
             throw new java.io.IOException(s"openivm state-sync: missing snapshot $snapshot")
           CommittedSnapshot(snapshot, Some(archive))
         } catch {
-          case error: java.io.IOException if !error.isInstanceOf[java.io.InterruptedIOException] =>
+          // A newer format is not damage: deleting that upload would discard a newer writer's first publication.
+          case error: java.io.IOException
+              if !error.isInstanceOf[java.io.InterruptedIOException] && !error.isInstanceOf[StateSyncWriterException] =>
             throw unverifiablePending(namespaceRoot, generation, error.getMessage, error)
         }
       }
