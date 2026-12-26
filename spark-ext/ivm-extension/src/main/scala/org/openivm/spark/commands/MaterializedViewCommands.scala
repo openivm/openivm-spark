@@ -4008,7 +4008,7 @@ private[commands] object MvCommandHelper {
 
   /** The reasons a refresh recomputes a view after a change to a deduplicated lookup whose changes the view's program
     * applies wrongly ([[DeduplicatedLookups]]): a count over a join to it, or, in intercept mode, an anti-join that
-    * compares a column it computes.
+    * compares a column it computes and whose changes the refresh can't trace to the rows they move.
     */
   val DeduplicatedLookupReason = "deduplicated_lookup_count"
   val ComputedLookupReason     = "computed_lookup_null_test"
@@ -11776,9 +11776,9 @@ case class RefreshMaterializedViewCommand(
                 "its own and join that view, or use REFRESH POLICY AUTO, which recomputes the view"
             else if (reason == MvCommandHelper.ComputedLookupReason)
               " (it keeps the rows a lookup doesn't match on a column the lookup computes, and in intercept mode this " +
-                s"refresh misses the rows a change to such a lookup moves (${Incrementalization.ComputedLookupIssue}))" +
-                ". Compute that column in a materialized view that this one reads, or use REFRESH POLICY AUTO, which " +
-                "recomputes the view"
+                "refresh couldn't trace a change to that lookup to the rows it moves " +
+                s"(${Incrementalization.ComputedLookupIssue})). Compute that column in a materialized view that this " +
+                "one reads, or use REFRESH POLICY AUTO, which recomputes the view"
             else if (sources.isEmpty && reason != "replacement_or_unavailable_classifier") ""
             else {
               // REFRESH ... FULL recomputes the view in place whatever the cause, and keeps its policy and the views
@@ -13919,11 +13919,16 @@ case class RefreshMaterializedViewCommand(
             // INCREMENTAL STRICT refreshes an anti-join on a computed column exactly from a committed CDF cut, which
             // ADVANCE SOURCE VERSIONS doesn't take.
             .filterNot(lookup => lookup.computed.nonEmpty && requireCommittedCut)
-      if (unmaintainedLookups.nonEmpty) {
-        val read = DeduplicatedLookups.sources(spark, unmaintainedLookups, meta.sourceTables)
+      // An intercept refresh reads its lookups at the collected cut, and the keyed left-join repair below traces a
+      // staged change to a lookup that an anti-join compares on a column it computes to the rows it moves (#443).
+      val (tracedLookups, recomputedLookups) =
+        unmaintainedLookups.partition(lookup => lookup.computed.nonEmpty && pinsLookupCut)
+      lazy val tracedLookupSources = DeduplicatedLookups.sources(spark, tracedLookups, meta.sourceTables)
+      if (recomputedLookups.nonEmpty) {
+        val read = DeduplicatedLookups.sources(spark, recomputedLookups, meta.sourceTables)
         if (changeBatches.exists(batch => read(batch.baseTable) || !meta.sourceTables.contains(batch.baseTable)))
           return executeFull(
-            if (unmaintainedLookups.exists(_.computed.isEmpty)) MvCommandHelper.DeduplicatedLookupReason
+            if (recomputedLookups.exists(_.computed.isEmpty)) MvCommandHelper.DeduplicatedLookupReason
             else MvCommandHelper.ComputedLookupReason
           )
       }
@@ -14710,6 +14715,12 @@ case class RefreshMaterializedViewCommand(
           val groupedLookup = keyedLookup && !joinedLookup && groupedLookupChange
           if (interceptProjection && groupedLookupChange && !joinedLookup && !groupedLookup)
             throw new RecomputeInstead(MvCommandHelper.GroupedLookupReason)
+          // Nor does a staged change to a lookup that an anti-join compares on a column the lookup computes (#443).
+          val computedLookupChange = tracedLookups.nonEmpty && changeBatches.exists { batch =>
+            tracedLookupSources(batch.baseTable) || !meta.sourceTables.contains(batch.baseTable)
+          }
+          val computedLookup = keyedLookup && !joinedLookup && computedLookupChange
+          if (computedLookupChange && !computedLookup) throw new RecomputeInstead(MvCommandHelper.ComputedLookupReason)
           val publicSnapshotCascadeVersion = publicWrapperVersionBeforeRefresh.orElse {
             if (keyedLookupCascade && preRefreshMvVersionForPinGuard >= 0L) Some(preRefreshMvVersionForPinGuard)
             else None
@@ -15329,7 +15340,7 @@ case class RefreshMaterializedViewCommand(
               if (
                 appendOnlyProjection.isEmpty &&
                 meta.refreshType == RefreshTypeCode.SimpleProjection &&
-                (leftJoinKeysEnabled || signedLookupCascade || groupedLookup) &&
+                (leftJoinKeysEnabled || signedLookupCascade || groupedLookup || computedLookup) &&
                 (propagation.requiresDmlInterception ||
                   (propagation.requiresMvCdf && cdfChangeBatches.size == changeBatches.size)) &&
                 preparedSourceAdvance.isEmpty && stateLag.isEmpty && layoutBatches.isEmpty &&
@@ -15656,6 +15667,8 @@ case class RefreshMaterializedViewCommand(
               cascadeProducedChanges = false
             } else if (groupedLookup) {
               throw new RecomputeInstead(MvCommandHelper.GroupedLookupReason)
+            } else if (computedLookup) {
+              throw new RecomputeInstead(MvCommandHelper.ComputedLookupReason)
             } else if (signedLookupCascade || joinedLookup) {
               // A native probe can miss the withdrawn key of a nested lookup.
               // Supply both owner images to its MERGEs, never to the consumer.

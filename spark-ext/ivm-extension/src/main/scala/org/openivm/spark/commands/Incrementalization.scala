@@ -435,12 +435,13 @@ private[spark] object Incrementalization {
           Finding(
             OperatorCode,
             s"The query keeps the rows that the distinct values of $column from $tables don't match, as NOT EXISTS, " +
-              "LEFT ANTI JOIN or a LEFT JOIN tested for NULL do. In intercept mode a refresh misses the rows a " +
-              s"change to the lookup moves when the lookup computes the column it is compared on ($ComputedLookupIssue)" +
-              ", so INCREMENTAL STRICT would refuse every refresh after the lookup changes " +
-              s"(${MvCommandHelper.ComputedLookupReason}). Compute $column as a column of a materialized view that " +
-              "this one reads and compare that column, or use REFRESH POLICY AUTO, which recomputes the view after " +
-              "the lookup changes, or FULL."
+              "LEFT ANTI JOIN or a LEFT JOIN tested for NULL do. In intercept mode a refresh finds the rows a change " +
+              "to a lookup that computes the column it is compared on moves only when the query LEFT JOINs one table " +
+              "or view to lookups on the right, each reading one table or view row by row, by equalities only, the " +
+              s"first comparing a column the query outputs as it is ($ComputedLookupIssue), so INCREMENTAL STRICT " +
+              s"would refuse every refresh after the lookup changes (${MvCommandHelper.ComputedLookupReason}). Write " +
+              s"it that way, compute $column as a column of a materialized view that this one reads and compare " +
+              "that column, or use REFRESH POLICY AUTO, which recomputes the view after the lookup changes, or FULL."
           )
         }
       }

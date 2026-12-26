@@ -2087,7 +2087,8 @@ there ([#444](https://github.com/openivm/openivm-spark/issues/444)). A row-level
 view that keeps the rows a deduplicated lookup doesn't match also misses the
 rows a change to the lookup moves when the join compares a column the lookup
 computes, such as `lower(k)`
-([#443](https://github.com/openivm/openivm-spark/issues/443)). A refresh
+([#443](https://github.com/openivm/openivm-spark/issues/443)), unless the
+refresh traces the change itself. A refresh
 recomputes such a view when its lookup changed, with reason
 `deduplicated_lookup_count` or `computed_lookup_null_test`, and refreshes it
 incrementally when only its other inputs changed. `ADVANCE SOURCE VERSIONS`
@@ -2096,7 +2097,13 @@ refuses such a change to a pinned lookup instead of recomputing. CREATE, `ALTER
 would refuse each such recompute. In CDF mode, `INCREMENTAL STRICT` accepts the
 anti-join on a computed column, whose refresh keeps it exact, and a count over
 joins of materialized views that compare their columns as they are stays
-incremental, since the refresh recomputes the groups the changes reach.
+incremental, since the refresh recomputes the groups the changes reach. In
+intercept mode, a refresh traces a lookup change to the rows it moves, under
+`AUTO` and `INCREMENTAL STRICT`, when the view `LEFT JOIN`s one table or view to
+lookups on the right, each reading one table or view row by row, by equalities
+only, the first comparing a column the view outputs as it is. It evaluates the
+lookup's computed column over both images of the staged lookup rows, then
+replaces the rows of the preserved keys they reach at the collected cut.
 Deduplicate the lookup, or compute the compared column, in a materialized view of
 its own and join that view instead (`DeduplicatedLookupSpec`).
 

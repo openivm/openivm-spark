@@ -46,7 +46,8 @@ import org.openivm.spark.common.{
   *   - a row-level view that keeps the rows a lookup doesn't match misses the rows a change to the lookup moves when
   *     the join compares a column the lookup computes, such as `lower(k)`.
   * A refresh recomputes such a view after its lookup changes, so INCREMENTAL STRICT refuses it at CREATE, except the
-  * latter in CDF mode, where an INCREMENTAL STRICT refresh keeps it exact.
+  * latter where its refresh keeps it exact: in CDF mode, and in intercept mode when the keyed left-join repair traces
+  * a change to the lookup to the rows it moves.
   */
 private[commands] object DeduplicatedLookups extends PredicateHelper {
 
@@ -78,7 +79,9 @@ private[commands] object DeduplicatedLookups extends PredicateHelper {
   }
 
   /** The lookups of [[unmaintained]] that CREATE refuses under INCREMENTAL STRICT. A CDF refresh maintains a count
-    * over joins of materialized views that compare their columns as they are, by the keys the changes reach.
+    * over joins of materialized views that compare their columns as they are, by the keys the changes reach. An
+    * intercept refresh maintains an anti-join on a column its lookup computes when it can trace a change to the lookup
+    * to the rows it moves ([[NestedLeftJoinAffectedKeys.traces]]).
     */
   def refused(
       spark: SparkSession,
@@ -87,8 +90,9 @@ private[commands] object DeduplicatedLookups extends PredicateHelper {
       propagation: ChangePropagation,
       proof: Option[NestedDistinctMembership.Proof] = None
   ): Seq[Lookup] = {
+    lazy val traced = NestedLeftJoinAffectedKeys.traces(spark, plan)
     val lookups = unmaintained(plan, refreshType, proof).filter(lookup =>
-      lookup.computed.isEmpty || propagation.requiresDmlInterception
+      lookup.computed.isEmpty || (propagation.requiresDmlInterception && !traced)
     )
     val keyed = lookups.nonEmpty && refreshType == RefreshTypeCode.AggregateGroup &&
       propagation.mode == ChangeFeedMode.Cdf && !propagation.requiresDmlInterception &&
