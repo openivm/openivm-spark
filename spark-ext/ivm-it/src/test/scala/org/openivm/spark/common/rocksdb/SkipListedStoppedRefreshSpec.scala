@@ -1,7 +1,7 @@
 package org.openivm.spark.common.rocksdb
 
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
-import org.openivm.spark.commands.{EvaluationClock, MaterializedViewLifecycle}
+import org.openivm.spark.commands.{CommandConcurrencyInjection, EvaluationClock, MaterializedViewLifecycle}
 import org.openivm.spark.common.{
   DeltaSourcePolicy,
   FeatureGate,
@@ -225,5 +225,30 @@ class SkipListedStoppedRefreshSpec extends StrictRefreshLagSpecBase("skip-listed
       refused should not be an[OpenIvmInputRebaselineRequiredException]
       refused.getMessage should include("state_lag")
     }
+  }
+
+  it("restores and replays a stopped refresh that an earlier release wrote without its intent") {
+    val feeds = new Feeds("slri")
+    feeds.seed()
+    feeds.create(T0)
+    entries(feeds.view).map(_.get("accepted_source").asText()).toSet shouldBe Set("snapshot")
+    sql(s"DELETE FROM ${feeds.inputs(1)} WHERE id = '${feeds.id(1, 2)}'").collect()
+    feeds.refresh(hours(1))
+    val recorded = meta(feeds.view).lastVersion
+
+    feeds.append(0, Seq(feeds.row(0, "late", hours(2))))
+    sql(s"DELETE FROM ${feeds.inputs(0)} WHERE id = '${feeds.id(0, 3)}'").collect()
+    CommandConcurrencyInjection.withoutRefreshIntent {
+      EvaluationClock.withFixedClock(hours(3))(losePublication(feeds.view))
+    }
+    mvDataVersion(feeds.view) should be > recorded
+
+    coldStart()
+    feeds.append(1, Seq(feeds.row(1, "next", hours(4))))
+    feeds.create(hours(5))
+    feeds.refresh(hours(5))
+    feeds.check(hours(5))
+    commits(feeds.view, recorded).map(_._1) should contain("RESTORE")
+    Seq(0, 1).map(feeds.compensated) shouldBe Seq(1L, 1L)
   }
 }

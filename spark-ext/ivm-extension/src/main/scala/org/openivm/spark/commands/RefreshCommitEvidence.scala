@@ -131,8 +131,10 @@ private[commands] object RefreshCommitEvidence extends Logging {
     * evidence on the session, `write` runs as it is.
     */
   def withIntent[A](spark: SparkSession, intent: String)(write: => A): A = {
-    val evidence = spark.conf.getOption(DeltaCommitClassifier.RefreshEvidenceKey)
-    val tag      = spark.conf.getOption(DeltaCommitClassifier.CommitUserMetadataKey)
+    val evidence = spark.conf
+      .getOption(DeltaCommitClassifier.RefreshEvidenceKey)
+      .filterNot(_ => CommandConcurrencyInjection.refreshIntentOmitted)
+    val tag = spark.conf.getOption(DeltaCommitClassifier.CommitUserMetadataKey)
     evidence.fold(write) { fields =>
       val stamped = s"$fields;$IntentField=${encode(intent)}"
       spark.conf.set(DeltaCommitClassifier.RefreshEvidenceKey, stamped)

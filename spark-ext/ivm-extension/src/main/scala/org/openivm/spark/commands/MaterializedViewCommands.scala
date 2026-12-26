@@ -1002,6 +1002,19 @@ private[spark] object CommandConcurrencyInjection {
 
   @volatile private var forcePinRollbackRestoreFailure: Boolean = false
 
+  @volatile private var omitRefreshIntent: Boolean = false
+
+  /** Writes each refresh's commits without its intent, as a release before #516 did, so a test can stop a refresh the
+    * way such a release leaves it. */
+  def withoutRefreshIntent[A](body: => A): A = synchronized {
+    val previous = omitRefreshIntent
+    omitRefreshIntent = true
+    try body
+    finally omitRefreshIntent = previous
+  }
+
+  private[commands] def refreshIntentOmitted: Boolean = omitRefreshIntent
+
   /** Forces the post-apply pinned-identity gate's rollback RESTORE to fail, so a
     * test can exercise the durable repair-required journal path. */
   def withForcedPinRollbackRestoreFailure[A](body: => A): A = synchronized {
@@ -8115,8 +8128,8 @@ case class RefreshMaterializedViewCommand(
     if (
       meta.refreshPolicy != RefreshPolicy.IncrementalStrict || !supported ||
       // A view that reads relation-local Delta inputs publishes a stopped refresh from its write's evidence, unless a
-      // skipping input keeps a retained chain that the lost publication held (#516).
-      (meta.properties.contains(DeltaSourcePolicy.Property) && !DeltaInputRefresh.retainsChain(meta)) ||
+      // skipping input keeps a retained chain that the lost publication held, or that write carries no intent (#516).
+      (meta.properties.contains(DeltaSourcePolicy.Property) && !DeltaInputRefresh.restoresStopped(spark, meta)) ||
       meta.lastVersion < 0L ||
       spark.sessionState.conf.ignoreMissingFiles || spark.sessionState.conf.ignoreCorruptFiles
     ) return meta

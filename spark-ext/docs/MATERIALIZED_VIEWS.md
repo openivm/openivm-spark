@@ -1637,12 +1637,14 @@ skipping input whose read columns the view keeps as a retained
 chain in its OpenIVM state loses that chain's newest rows with the publication,
 so an `INCREMENTAL STRICT` refresh of such a view restores the recorded version
 and replays the stopped refresh as described above, from the chain the restored
-state still holds. Where neither works, as when VACUUM removed files of the
-recorded version, or for history the view's own refreshes wrote without such an
-intent, the refresh refuses with `[OPENIVM_INPUT_REBASELINE_REQUIRED]` before it
-changes anything, rather than naming `DROP` and `CREATE`, which would lose the
-rows that its inputs' skipped commits removed. A foreign commit keeps its
-`state_lag` refusal.
+state still holds. A stopped refresh that a release before this one wrote
+carries no intent, so an `INCREMENTAL STRICT` view whose inputs skip change
+commits restores and replays it the same way. Where neither works, as when
+VACUUM removed files of the recorded version, or for such a stopped refresh
+under another policy, the refresh refuses with
+`[OPENIVM_INPUT_REBASELINE_REQUIRED]` before it changes anything, rather than
+naming `DROP` and `CREATE`, which would lose the rows that its inputs' skipped
+commits removed. A foreign commit keeps its `state_lag` refusal.
 
 In DML-intercept mode with the RocksDB catalog, or with the Delta catalog and
 state synchronization, the binding of an `INCREMENTAL STRICT` refresh also
