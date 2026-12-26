@@ -54,8 +54,18 @@ object FeatureGate {
   val StateSyncUriKey: String        = "spark.openivm.stateSync.uri"
   val GuardedStateSyncUriKey: String = "spark.openivm.stateSync.guarded.uri"
 
-  /** Use V3 from the first publication. Roots that outgrow V2 or already use V3 always use V3. */
+  /** Use V3 from the first publication. Roots that outgrow V2 always use V3. A root that already uses V3 keeps it,
+    * unless an application starts with this set to `false`: it then publishes V2 again while the root holds no
+    * V3-only state (see [[StateSyncIncrementalOneWayKey]]) and fits V2, so a build without V3 can read it.
+    */
   val StateSyncIncrementalEnabledKey: String = "spark.openivm.stateSync.incremental.enabled"
+
+  /** The operator's commitment to V3 (default `false`). Once a V3 generation is committed, new retained-input
+    * segments use the `retained_blocks` column family, which only V3 publishes and only a build with V3 reads. Until
+    * then they keep the layout every build reads, so the root can go back to V2. An application that starts with
+    * [[StateSyncIncrementalEnabledKey]] set to `false` keeps that layout even when this is set.
+    */
+  val StateSyncIncrementalOneWayKey: String = "spark.openivm.stateSync.incremental.oneWay.enabled"
 
   /** Reuse what the V3 generation a root descends from holds (default `true`): carry stores unchanged since, keep
     * table files that are the same files on disk, and keep that generation's objects without a status call or a
@@ -662,6 +672,13 @@ object FeatureGate {
 
   def stateSyncIncrementalEnabled(spark: SparkSession): Boolean =
     SparkSessionAccess.contextConfBoolean(spark, StateSyncIncrementalEnabledKey, default = false)
+
+  /** Whether the application started with [[StateSyncIncrementalEnabledKey]] set to `false`, not merely unset. */
+  def stateSyncIncrementalDisabled(spark: SparkSession): Boolean =
+    SparkSessionAccess.contextConfOption(spark, StateSyncIncrementalEnabledKey).exists(_.trim.equalsIgnoreCase("false"))
+
+  def stateSyncIncrementalOneWay(spark: SparkSession): Boolean =
+    SparkSessionAccess.contextConfBoolean(spark, StateSyncIncrementalOneWayKey, default = false)
 
   def stateSyncConfirmedReuseEnabled(spark: SparkSession): Boolean =
     sessionConf(spark, StateSyncConfirmedReuseEnabledKey).forall(_.toBoolean)

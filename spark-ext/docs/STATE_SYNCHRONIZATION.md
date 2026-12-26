@@ -121,9 +121,21 @@ Set `spark.openivm.stateSync.incremental.enabled=true` at Spark startup to
 use V3 on the first ordinary backup. With the default `false`, a small root
 stays on V2 until the captured tree exceeds 100,000 files or 64 GiB expanded,
 or its ZIP exceeds 64 GiB encoded. Either overflow selects V3 for **the same
-capture**. Once a V3 generation is committed, restarts keep publishing V3.
-Turning off the flag cannot downgrade a namespace. A local store with V3
-retained blocks also requires V3 if moved to another destination.
+capture**. Once a V3 generation is committed, restarts keep publishing V3
+while the flag is unset. An application started with the flag set to `false`
+publishes V2 again, so that a build without V3 can read the root, unless the
+root holds V3-only state or outgrows V2. Its driver log then says why it still
+publishes V3. See
+[Rolling back to a build without V3](#rolling-back-to-a-build-without-v3).
+
+V3-only state is retained input in the `retained_blocks` column family. A new
+segment goes there only after you commit to V3 with
+`spark.openivm.stateSync.incremental.oneWay.enabled=true` at Spark startup,
+and only once a V3 generation is committed. Until then, and in any application
+started with `spark.openivm.stateSync.incremental.enabled=false`, segments
+keep the layout every build reads. A local store with V3 retained blocks
+requires V3, also if moved to another destination, and so does an empty
+`retained_blocks` family.
 
 The first line of each completion record names the state format of its
 generation, from `OPENIVM_STATE_SNAPSHOT_V1` to `OPENIVM_STATE_SNAPSHOT_V3`.
@@ -131,9 +143,10 @@ Every change to what a generation stores raises that version. A build that
 finds a newer version than it reads refuses with
 `OPENIVM_STATE_SYNC_UNSUPPORTED_FORMAT`. It restores and changes nothing, and
 never falls back to an older generation, which would roll the root back.
-**A root with a committed V3 generation cannot go back to a build without
-V3.** Such builds also fail closed on it, but report `invalid snapshot commit`
-instead of a named error.
+**A build without V3 cannot read a root whose newest generation is V3.** Such
+builds fail closed on it, but report `invalid snapshot commit` instead of a
+named error. They read only the newest generation, so older V3 generations
+behind a newer V2 one do not stop them.
 
 The `OPENIVM_STATE_SNAPSHOT_V3` completion record proves the length and
 SHA-256 of an 88-byte root manifest. It contains aggregate file and byte
@@ -201,7 +214,8 @@ staged tree only after verification. A warm check currently also reads all
 objects. Provision the driver for the full live state, capture files,
 recovery work and normal RocksDB compaction.
 
-After the first V3 commit, new retained-input segments use the
+With `spark.openivm.stateSync.incremental.oneWay.enabled=true`, after the first
+V3 commit, new retained-input segments use the
 `retained_blocks` column family. Markers and segment seals remain in the
 default family. A seal ending in `retained_blocks:2` selects ordered keys.
 Within the segment, a fixed-width big-endian ordinal puts block `i` at
@@ -262,6 +276,40 @@ For V3, `archive_bytes` and the receipt SHA-256 describe the root manifest.
 `object_status_calls` and `object_io_nanos` describe object traffic during
 packing. The separate upload
 phase transfers the root. Lease traffic and the commit marker are excluded.
+
+### Rolling back to a build without V3
+
+A build without V3 can take over a root again once the root's newest
+generation is V2. Publish that generation with the build that has V3:
+
+1. Pause every writer of the root, and note the newest file under
+   `.openivm-state-sync/commits/`. Unless you set
+   `spark.openivm.stateSync.incremental.oneWay.enabled=true`, the root holds no
+   V3-only state.
+2. Start one application with the same state path and remote URI, and with
+   `spark.openivm.stateSync.incremental.enabled=false` and
+   `spark.openivm.stateSync.async.enabled=false` at Spark startup.
+3. Restore, then publish once. On a new driver, a publication without a
+   restore returns without publishing. Run a command that changes state, which
+   does both, or call `maybeRestore(spark)` and then `backupNow(spark)` on
+   `org.openivm.spark.common.rocksdb.OpenIvmStateSync` from Scala, or on
+   `spark._jvm.org.openivm.spark.common.rocksdb.OpenIvmStateSync` with
+   `spark._jsparkSession` from Python.
+4. Check that the newest file under `.openivm-state-sync/commits/` is newer
+   than the one you noted and starts with `OPENIVM_STATE_SNAPSHOT_V2`. If it
+   starts with `OPENIVM_STATE_SNAPSHOT_V3`, the driver log says why: a store
+   holds V3-only retained state, or the root exceeds a V2 limit. That root
+   cannot go back.
+5. Stop that application. Start one application of the build without V3 and
+   run a command on the root, such as a `REFRESH`, before you move every job
+   to that build. On a root whose newest generation is V3 it fails with
+   `invalid snapshot commit` and changes nothing.
+6. V3 objects stay under `.openivm-state-sync/objects-v3/` until a build with
+   V3 publishes again and collects the ones no retained generation
+   references. A build without V3 ignores them. If you stay on that build,
+   delete the directory once no file under `.openivm-state-sync/commits/`
+   starts with `OPENIVM_STATE_SNAPSHOT_V3`, which takes
+   `spark.openivm.stateSync.retainGenerations` V2 publications.
 
 ### Recovering a root that outgrew V2
 
@@ -330,12 +378,17 @@ For a grouped retained append, run the companion regression from `spark-ext`.
 sbt 'ivmIt/testOnly *RetainedSegmentFlushSpec'
 ```
 
-It commits a V3 root, then sends 12 single-row partitions through
+It commits a V3 root with
+`spark.openivm.stateSync.incremental.oneWay.enabled=true`, the setting that
+orders retained segments, then sends 12 single-row partitions through
 `RetainedDeltaRows.append` in three groups. A small test-only pull budget
 and synchronous flushes make the file boundaries repeatable. It checks
 that the three live SST ranges in `retained_blocks` do not overlap and
 that a cold restore returns all 13 rows including the parent. Production
-keeps its 32 MiB pull budget and normal WAL policy.
+keeps its 32 MiB pull budget and normal WAL policy. Without that setting,
+the default that keeps the way back to V2, segments keep the legacy layout,
+whose key ranges can overlap, so a backfill there still pays that compaction
+cost.
 
 ### Asynchronous publication
 

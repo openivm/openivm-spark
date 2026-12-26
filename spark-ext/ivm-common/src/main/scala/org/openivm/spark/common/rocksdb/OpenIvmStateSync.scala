@@ -2262,7 +2262,9 @@ object OpenIvmStateSync {
         state.receipts,
         ref => confirmed.exists(_.inventory.objects(ref))
       )
-    val incremental = FeatureGate.stateSyncIncrementalEnabled(spark) || incrementalSnapshotCommitted(spark, uri)
+    // A root that uses V3 keeps it, unless this application was started to take it back to V2.
+    val incremental = FeatureGate.stateSyncIncrementalEnabled(spark) ||
+      (incrementalSnapshotCommitted(spark, uri) && !FeatureGate.stateSyncIncrementalDisabled(spark))
     withPackedSnapshot(spark, local, generation, trace, Some(state), Some(objects), incremental, confirmed) {
       (archive, packed, onCommitted) =>
         publishSnapshot(
@@ -2373,6 +2375,12 @@ object OpenIvmStateSync {
             if (captures.exists(_.requiresV3)) {
               if (objects.isEmpty)
                 throw new java.io.IOException("guarded SQL state sync cannot publish V3 retained state")
+              if (!requiresV3)
+                log.warn(
+                  "openivm state-sync: publishing V3, since " +
+                    dirty.zip(captures).collect { case (db, c) if c.requiresV3 => statePath(db) }.mkString(", ") +
+                    " holds V3-only retained state that a V2 archive cannot carry"
+                )
               requiresV3 = true
             }
             val roots = databases.toSet
@@ -2479,15 +2487,29 @@ object OpenIvmStateSync {
             tables
           )
         }
+        // An application that started with incremental publication off asked for V2. Say why it still gets V3.
+        def stillV3(reason: String): Unit =
+          if (FeatureGate.stateSyncIncrementalDisabled(spark))
+            log.warn(
+              s"openivm state-sync: publishing V3, not the V2 that ${FeatureGate.StateSyncIncrementalEnabledKey}=false " +
+                s"asks for, since $reason; a build without V3 cannot read this root"
+            )
         val result =
-          if (requiresV3 || (objects.isDefined && inventory.exceedsV2)) packIncremental()
-          else
+          if (requiresV3) packIncremental()
+          else if (objects.isDefined && inventory.exceedsV2) {
+            stillV3(
+              s"its ${inventory.bytes} bytes in ${inventory.files} files exceed the V2 limits of " +
+                s"${OpenIvmSnapshotArchive.MaxBytes} bytes and ${OpenIvmSnapshotArchive.MaxEntries} files"
+            )
+            packIncremental()
+          } else
             try {
               val checksum = OpenIvmSnapshotArchive.pack(capture, files, archive, beforeCopy, Some(inventory))
               PackedArchive(checksum, archive.length(), capturedMutationGeneration, inventory, None)
             } catch {
               // Even when the expanded inventory fits, incompressible bytes plus ZIP framing can cross the cap.
               case _: OpenIvmSnapshotArchive.ArchiveTooLarge if objects.isDefined =>
+                stillV3("its V2 archive would exceed the V2 size limit")
                 Files.deleteIfExists(archive.toPath)
                 packIncremental()
             }
