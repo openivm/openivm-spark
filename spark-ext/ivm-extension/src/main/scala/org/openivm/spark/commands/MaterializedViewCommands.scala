@@ -2706,6 +2706,9 @@ private[commands] object MvCommandHelper {
         case Some(meta) =>
           mvBackingIdentity(spark, meta) match {
             case Some((path, id)) if path == dep.deltaLogDataPath && id == dep.deltaTableMetadataId =>
+              // Before the reader reads anything: the upstream's table can hold rows of a rebuild that stopped (#494).
+              if (meta.properties.contains(RefreshPolicyTransition.RetypeJournalKey))
+                throw RefreshPolicyTransition.interruptedRetype(sqlIdent(view), sqlIdent(upstreamKey))
               requireAcknowledgedUpstream(spark, viewMeta, meta)
               // The published cut, against which the snapshot actually collected is checked again.
               dep -> meta.lastVersion
@@ -8201,14 +8204,22 @@ case class RefreshMaterializedViewCommand(
       }
     }
     viewPin.foreach(RefreshPolicyTransition.publishView(spark, name, meta, _))
+    val restored = if (restorable) DeltaTableVersion.requireLatest(spark, meta.location) else meta.lastVersion
+    // A view that reads one whose rebuild with its sources' new types stopped reads the change of its rows across the
+    // retyped write and the restore, which their change feed can't describe, and finds none (#494).
+    val retypeRestored =
+      if (restorable && current.nonEmpty && meta.properties.contains(RefreshPolicyTransition.RetypeJournalKey))
+        Map(RefreshPolicyTransition.LayoutVersionKey -> restored.toString)
+      else Map.empty[String, String]
     val recovered = meta.copy(
-      lastVersion = if (restorable) DeltaTableVersion.requireLatest(spark, meta.location) else meta.lastVersion,
+      lastVersion = restored,
       properties = meta.properties -- Seq(
         MvMetadata.SourceVersionAdvancePreMvVersionKey,
         MvMetadata.SourceVersionAdvanceCascadePathKey,
         RefreshPolicyTransition.ViewPinVersionKey,
-        RefreshPolicyTransition.ViewPinSchemaKey
-      )
+        RefreshPolicyTransition.ViewPinSchemaKey,
+        RefreshPolicyTransition.RetypeJournalKey
+      ) ++ retypeRestored
     )
     MvCatalog.upsert(spark, recovered)
     logWarning(
@@ -10941,6 +10952,19 @@ case class RefreshMaterializedViewCommand(
             recordFingerprint(meta.name, meta.sourceSchemaFingerprint, freshFingerprint, properties)
           read
       }
+      // A rebuild that adopts its sources' new types computes and records the projection a CREATE of its definition over
+      // them would: the one the view recorded computes a column such as an exact DECIMAL AVG at its sources' earlier
+      // types, which turns a wider value into NULL or a wrong one. One that can't refuses before anything is written
+      // (#491).
+      if (sourcesRetyped)
+        RecordedProjection.forRetypedSources(spark, meta) match {
+          case Right(projection) =>
+            meta = meta.copy(properties = meta.properties ++ projection)
+            refreshProperties = refreshProperties ++ projection
+          case Left(why) =>
+            emitEnd("schema_drift", meta.refreshTypeName, changeBatches.size)
+            throw DefinitionTypes.refusal(viewLabel, why)
+        }
       def verdictForSource(source: String): Option[BatchVerdict] =
         cdfBatchVerdicts
           .get(source)
@@ -11935,6 +11959,12 @@ case class RefreshMaterializedViewCommand(
           policyBaselineProperties ++= clockWindowAdmission.toSeq.flatMap(ClockWindow.state(spark, _))
           val publicSchema = spark.table(sqlIdent(name)).schema
           val publicNames  = PublicOutputNames.of(meta.properties)
+          // After its sources' types change, every public column, a derived one included, takes the type a CREATE of
+          // the definition over them gives it, which the rebuilt table must store. A definition that no longer outputs
+          // the view's columns refuses here, before anything is written (#491).
+          val definitionSchema =
+            if (sourcesRetyped) DefinitionTypes.published(spark, viewLabel, meta.querySql, publicSchema)
+            else publicSchema
           // HAVING and Top-K change the public view's filter or limit together with the backing rows. A rebuild that
           // adopts its sources' new types rewrites its table's schema, and a backing table's public view takes the new
           // types once the write is done (#476): both are journaled as a policy change is, under any request.
@@ -11956,7 +11986,8 @@ case class RefreshMaterializedViewCommand(
                       RefreshPolicyTransition.ViewPinVersionKey -> pinVersion.toString,
                       RefreshPolicyTransition.ViewPinSchemaKey  -> publicSchema.json
                     )
-                  else Map.empty)
+                  else Map.empty) ++
+              (if (sourcesRetyped) Map(RefreshPolicyTransition.RetypeJournalKey -> "true") else Map.empty)
             MvCatalog.upsert(spark, previous.copy(properties = journal))
             journalPath = Some(cascadePath)
             if (wrapperChange) RefreshPolicyTransition.pinView(spark, name, previous, publicSchema, pinVersion)
@@ -12022,6 +12053,10 @@ case class RefreshMaterializedViewCommand(
                             if (grouped ne distinct) profile.appendStep("full_refresh_grouped_integer_count", "", 0L)
                             val df = FixedDurationAdd(grouped)
                             if (df ne grouped) profile.appendStep("full_refresh_fixed_duration", "", 0L)
+                            // Before anything is written: a view's own table, which no public view casts, stores each
+                            // column at the type its definition gives, as a CREATE does (#491).
+                            if (sourcesRetyped && !meta.usesBackingDataTable)
+                              DefinitionTypes.requireStored(viewLabel, df.schema, definitionSchema, publicNames)
                             val writer = df.write.format("delta").mode("overwrite")
                             // Only a backing table changes its columns. A view's own table holds the ones written
                             // here, by name as Spark resolves them, which the check before the journal proved, and
@@ -12096,20 +12131,13 @@ case class RefreshMaterializedViewCommand(
           // staging row, so its delta is always swept; it is still written
           // because it is the audit record of what this refresh changed.
           // A rebuild after a source retype keeps the public columns' names and order, and takes the types its
-          // definition gives now; a backing table's view, pinned to the journaled version meanwhile, publishes them
-          // below (#476).
+          // definition gives now, a column derived from hidden ones included; a backing table's view, pinned to the
+          // journaled version meanwhile, publishes them below (#476, #491).
           var publishedSchema = publicSchema
           if (policyLayoutChanged) {
             CommandConcurrencyInjection.maybeAfterSchemaRewrite("table")
             spark.catalog.refreshTable(sqlIdent(fullRefreshTarget))
-            if (sourcesRetyped) {
-              val written = spark.read.format("delta").load(meta.location).schema
-              publishedSchema = StructType(publicSchema.fields.map { column =>
-                written.fields
-                  .find(_.name.equalsIgnoreCase(publicNames.physical(column.name)))
-                  .fold(column)(stored => column.copy(dataType = stored.dataType))
-              })
-            }
+            if (sourcesRetyped) publishedSchema = definitionSchema
             spark.catalog.refreshTable(sqlIdent(name))
             require(
               DataType.equalsIgnoreNullability(
