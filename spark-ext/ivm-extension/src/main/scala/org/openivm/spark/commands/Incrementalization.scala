@@ -559,6 +559,67 @@ private[spark] object Incrementalization {
         }
     }
 
+  /** A grouped join that the STRICT refresh of its program recomputes by the groups a change reaches (see
+    * [[WindowPartitionKeys.joinedGroup]]), but can't key that recompute for. Either its groups pass through a HAVING,
+    * whose table behind the view that refresh can't replace groups in, or a change to one of its inputs can't be traced
+    * to the groups it reaches (see [[WindowPartitionKeys.untraced]]). The first refresh after such a change would
+    * refuse and leave the view stale, so CREATE, EXPLAIN and ALTER to INCREMENTAL STRICT refuse it with the same reason
+    * (#498). `definition` decides the refresh's path, as the refresh does, and `traced` is the plan the refresh traces.
+    */
+  def untracedGroup(
+      spark: SparkSession,
+      definition: LogicalPlan,
+      traced: => LogicalPlan,
+      policy: RefreshPolicy,
+      refreshType: Int,
+      propagation: ChangePropagation,
+      ordinaryCut: Boolean,
+      having: Boolean,
+      view: TableIdentifier,
+      program: => Seq[String],
+      sources: Seq[String],
+      schemas: Map[String, StructType]
+  ): Seq[Finding] = {
+    val scoped = ordinaryCut && policy == RefreshPolicy.IncrementalStrict &&
+      refreshType == RefreshTypeCode.GroupRecompute && propagation.requiresMvCdf &&
+      !propagation.requiresDmlInterception && definition.exists(_.isInstanceOf[Join]) &&
+      WindowPartitionKeys.joinedGroup(definition) && scopedGroupProgram(view, program)
+    val refusal =
+      "Its first refresh after a change would refuse and leave the view stale. Rewrite that part of the query, or use " +
+        "REFRESH POLICY AUTO, which recomputes those groups."
+    if (!scoped) Nil
+    else if (having)
+      Seq(
+        Finding(
+          OperatorCode,
+          "INCREMENTAL STRICT refreshes this view by the groups of its join that a change reaches, and can't " +
+            s"replace them in the table that stores them before its HAVING filters them. $refusal"
+        )
+      )
+    else
+      Try(
+        WindowPartitionKeys.untraced(spark, traced, refreshType, sources, schemas, Nil, fixedOwners = false)
+      ).toOption.flatten.toSeq
+        .map { case (inputs, reason) =>
+          val change =
+            if (inputs.size == 1) s"a change to ${inputs.head}" else s"changes to ${inputs.mkString(", ")} together"
+          Finding(
+            OperatorCode,
+            s"INCREMENTAL STRICT refreshes this view by the groups of its join that a change reaches, and can't " +
+              s"trace $change to them: $reason. $refusal"
+          )
+        }
+  }
+
+  // The refresh keys a STRICT grouped join's recompute when its program diffs a current snapshot by the groups a change
+  // affects, as MaterializedViewCommands' scoped group refresh checks.
+  private def scopedGroupProgram(view: TableIdentifier, program: Seq[String]): Boolean = {
+    val statements = program.map(SparkRefreshRewriter.stripExecutionMarker)
+    SparkRefreshRewriter
+      .currentDiffStages(statements, view.table, SparkRefreshRewriter.nativeRefreshSnapshots(statements))
+      .nonEmpty
+  }
+
   // The refresh traces a STRICT window's changed partitions when its program would delete the whole window or diff the
   // whole result, and keeps no running window state of its own, unless grouped window state maintains the view.
   private def scopedProgram(spark: SparkSession, view: TableIdentifier, program: Seq[String]): Boolean = {

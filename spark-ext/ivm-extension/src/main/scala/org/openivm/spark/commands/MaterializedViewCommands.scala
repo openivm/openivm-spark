@@ -5886,6 +5886,23 @@ case class CreateMaterializedViewCommand(
     )
     if (untraced.nonEmpty)
       throw Incrementalization.refusal(sqlIdent(name), refreshPolicy, untraced.head.code, untraced)
+    // So does a grouped join whose STRICT refresh can't key the groups it recomputes (#498).
+    val untracedGroups = Incrementalization.untracedGroup(
+      spark,
+      analyzed,
+      if (usesBackingDataTable) physicalInitialPlan else analyzed,
+      refreshPolicy,
+      classification.refreshType,
+      propagation,
+      ordinaryCut = clocked.isEmpty && sourceOptions.isEmpty,
+      having = usesBackingDataTable && (havingPred.nonEmpty || topKViewSuffix.nonEmpty),
+      name,
+      refreshProgram,
+      qualNames,
+      qualSchemas
+    )
+    if (untracedGroups.nonEmpty)
+      throw Incrementalization.refusal(sqlIdent(name), refreshPolicy, untracedGroups.head.code, untracedGroups)
     val dataIdent: TableIdentifier =
       if (usesBackingDataTable) dataTableId(name) else name
     // A managed lakehouse catalog (Fabric) ignores the `LOCATION` clause and
@@ -13192,7 +13209,9 @@ case class RefreshMaterializedViewCommand(
               // keys used to select these rows. Keep composite or wide sets relational.
               val fields = keys.schema.fields
               val predicate =
-                if (
+                // A view of at most one row has no key: its row is replaced whole (#498).
+                if (fields.isEmpty) Some("true")
+                else if (
                   fields.length == 1 && (fields.head.dataType == StringType || fields.head.dataType == DateType ||
                     fields.head.dataType == IntegerType || fields.head.dataType == LongType)
                 )

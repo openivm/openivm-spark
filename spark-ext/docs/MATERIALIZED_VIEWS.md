@@ -1227,6 +1227,15 @@ For a non-outer `STACK`, the owner must come from the input, not a generated
 column. The same restriction then applies before the rows expand.
 One atomic `MERGE` replaces only groups whose output bags changed. This
 bounds aggregation and join work, not the number of source files scanned.
+A view that holds at most one row, such as a `COUNT(*)` or `SUM` over all of
+a grouped join's groups, has no group to key that `MERGE` by. Its refresh
+reads the row whole from the pinned input and replaces it in one commit when
+it changed ([#498](https://github.com/openivm/openivm-spark/issues/498)).
+CREATE, `EXPLAIN` and `ALTER ... SET REFRESH POLICY` refuse under
+`INCREMENTAL STRICT` a grouped join this refresh can't key: one whose groups
+pass through a `HAVING`, which a table behind the view stores before the
+filter, or one where it can't trace a change to the groups it reaches, such as
+a one-row `COUNT(*)` cross joined into every row.
 Queries with a separate proof for replacing whole output groups keep that
 plan when the key cannot be pushed through every lookup, the result contains
 nested values that cannot be compared by the scoped writer, or early

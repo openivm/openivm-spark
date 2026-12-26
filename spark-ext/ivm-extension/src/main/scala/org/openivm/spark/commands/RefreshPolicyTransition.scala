@@ -728,6 +728,24 @@ private[commands] object RefreshPolicyTransition {
         meta.properties.get(OrdinalSuffix.UniquePrefixKey).fold(Seq.empty[String])(OrdinalSuffix.decodePrefix)
       )
       if (untraced.nonEmpty) reject(meta, policy, untraced.head.code + Incrementalization.lines(untraced))
+      // So do they a grouped join whose STRICT refresh can't key the groups it recomputes (#498).
+      val untracedGroups = Incrementalization.untracedGroup(
+        spark,
+        plan,
+        restored.getOrElse(plan),
+        policy,
+        meta.refreshType,
+        ChangePropagationFactory.forSession(spark),
+        ordinaryCut = !bound,
+        having =
+          meta.usesBackingDataTable && !MvProjectionSource.isProjection(spark, MvCommandHelper.sqlIdent(meta.name)),
+        meta.name,
+        dry.fold(Seq.empty[String])(_.rewrittenStatements),
+        sources,
+        schemas
+      )
+      if (untracedGroups.nonEmpty)
+        reject(meta, policy, untracedGroups.head.code + Incrementalization.lines(untracedGroups))
     }
     if (policy == RefreshPolicy.Full) {
       val obsolete = Set(

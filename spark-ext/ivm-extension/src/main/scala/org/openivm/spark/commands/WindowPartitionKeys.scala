@@ -3500,6 +3500,14 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       keys -> rows(scoped)
     }
 
+    /** The rows of a recomputed group that holds at most one row, such as a COUNT(*) over all of a grouped join's
+      * groups, read whole from the pinned input. Such a view keeps no owner to repair it by: any change can move its
+      * row (#498).
+      */
+    def oneRow: Boolean = refreshType == RefreshTypeCode.GroupRecompute && root.maxRows.exists(_ <= 1L)
+
+    def wholeRow: Option[DataFrame] = if (oneRow) Some(rows(root)) else None
+
     def scoped(
         target: StructType,
         leading: Option[String],
@@ -3811,7 +3819,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         try {
           val planner = new Planner(spark, ordinal.fold(query)(_.unnumbered), cut, cut, feeds, refreshType, dry = true)
           try {
-            planner.scoped(query.schema, leadingOwner(ordinal, None))
+            // A view of one row is read whole, so the refresh traces no owner for it.
+            if (!planner.oneRow) planner.scoped(query.schema, leadingOwner(ordinal, None))
             None
           } catch {
             case e: Unproven if fixedOwners || !planner.pickedOwners => Some(changed.map(_.name) -> e.reason)
@@ -4009,6 +4018,27 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         verifyTarget()
         profile.appendStep("window_execution_scope", "scope=stable_membership;changed_keys=0;selected_rows=0", 0L)
         return
+      }
+      planner.wholeRow match {
+        case Some(whole) =>
+          val fresh = planner.stage(whole, s"${kind}_whole_row", forWrite = true)
+          require(
+            UnionRepairKeys.matches(spark.emptyDataFrame, fresh.rows, table.schema),
+            "Window output schema changed"
+          )
+          // A row that compares equal keeps the target as it is. One that can't be compared, such as a map, is replaced.
+          val same = scala.util
+            .Try(fresh.rows.exceptAll(stored).isEmpty && stored.exceptAll(fresh.rows).isEmpty)
+            .getOrElse(false)
+          verifyTarget()
+          if (!same) replace(spark.emptyDataFrame, fresh.rows, fresh.singleWriter)
+          profile.appendStep(
+            s"${kind}_execution_scope",
+            s"scope=whole_row;changed_keys=${if (same) 0 else 1};selected_rows=${fresh.size}",
+            0L
+          )
+          return
+        case None => ()
       }
       val Slice(keys, scoped, writeFields) =
         planner.scoped(table.schema, leadingOwner(ordinal, groupedOwner), emptyOrdinal)
