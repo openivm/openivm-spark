@@ -316,6 +316,18 @@ private[openivm] object OpenIvmStateBarrier {
       withRootMutation(state, diagnostic = false, durable = writer)(body)
     } else body
 
+  /** [[withMutation]] for a body whose every state change is a write to a RocksDB store under the root. Those writes
+    * report themselves, so a body that writes nothing changes no durable generation.
+    */
+  private[openivm] def withStoreMutation[A](spark: SparkSession)(body: => A): A =
+    if (OpenIvmStateSync.guardedSqlEnabled(spark) || stateSyncConfigured(spark)) {
+      OpenIvmStateSync.maybeRestore(spark)
+      val state = forRoot(root(spark))
+      OpenIvmStateSync.requireWriter(spark, state.path)
+      state.trackingEnabled = state.trackingEnabled || trackingEnabled(spark)
+      withRootMutation(state, diagnostic = false, durable = false)(body)
+    } else body
+
   /** Makes the admitted refresh on this thread hold the root barrier before it
     * writes files under the state root outside a barrier-wrapped store call.
     */
@@ -486,6 +498,16 @@ private[openivm] object OpenIvmStateBarrier {
 
   private[rocksdb] def currentMutationGeneration(spark: SparkSession): Long =
     forRoot(root(spark)).mutationGeneration.get()
+
+  /** How many durable changes to the root have finished, when this application counts every one of them (see
+    * [[mutationCoverageEnabled]]); None otherwise. Two equal values mean that no durable change finished in between.
+    */
+  private[spark] def trackedMutationGeneration(spark: SparkSession): Option[Long] =
+    if (!mutationCoverageEnabled(spark)) None
+    else {
+      val state = forRoot(root(spark))
+      if (state.trackingEnabled) Some(state.mutationGeneration.get()) else None
+    }
 
   private[rocksdb] def markRestoredMutationGeneration(spark: SparkSession): Unit =
     forRoot(root(spark)).recordMutation()
