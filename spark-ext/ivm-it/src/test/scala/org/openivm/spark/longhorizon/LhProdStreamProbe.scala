@@ -239,7 +239,7 @@ object LhProdStreamProbe {
       "spark.sql.streaming.stateStore.rocksdb.compactOnCommit"                 -> "true",
       "spark.sql.streaming.stateStore.minDeltasForSnapshot"                    -> "2",
       "spark.sql.streaming.stateStore.maintenanceInterval"                     -> "30s",
-      "spark.sql.streaming.minBatchesToRetain"                                 -> "25",
+      "spark.sql.streaming.minBatchesToRetain"                                 -> a.get("retain").getOrElse("25"),
       "spark.sql.streaming.maxBatchesToRetainInMemory"                         -> "0",
       "spark.sql.shuffle.partitions"                                           -> a.get("partitions").getOrElse("500"),
       "spark.databricks.delta.schema.autoMerge.enabled"                        -> "true",
@@ -317,6 +317,25 @@ object LhProdStreamProbe {
       }
     } catch { case NonFatal(error) => s"manifest=error:${error.getClass.getSimpleName}" }
 
+  /** A stateful stream's Spark state store: partitions, versions kept per partition, newest version and bytes. */
+  private def stateInventory(spark: SparkSession, table: String): Option[String] = {
+    def files(d: java.io.File): Seq[java.io.File] =
+      Option(d.listFiles()).toSeq.flatten.flatMap(f => if (f.isDirectory) files(f) else Seq(f))
+    val parts = Option(new java.io.File(location(spark, table), "_openivm-checkpoint/state/0").listFiles()).toSeq.flatten
+      .filter(_.isDirectory)
+    if (parts.isEmpty) None
+    else {
+      val Zip      = "^(\\d+)(_.*)?\\.zip$".r
+      val versions = parts.map(p => Option(p.listFiles()).toSeq.flatten.map(_.getName).collect { case Zip(v, _) => v.toLong })
+      val counts   = versions.map(_.size)
+      val bytes    = parts.flatMap(files).map(_.length).sum
+      Some(
+        s"state partitions=${parts.size} versions=${counts.min}-${counts.max} " +
+          s"newest=${versions.flatten.foldLeft(0L)(math.max)} bytes=$bytes"
+      )
+    }
+  }
+
   private def location(spark: SparkSession, table: String): java.io.File = {
     val parts = table.split('.')
     val meta  = spark.sessionState.catalog.getTableMetadata(TableIdentifier(parts(1), Some(parts(0))))
@@ -380,6 +399,7 @@ object LhProdStreamProbe {
     try streams.foreach { stream =>
       val started = System.nanoTime()
       val fault   = faults.get(stream.name).map(kind => kind -> faulted(spark, stream.name, kind))
+      var ids     = Option.empty[(String, String)]
       fault.foreach { case (_, dir) => dir.setWritable(false, false) }
       try {
         if (cycle == RedeclareAt && stream.name == "raw.st_feed") {
@@ -389,6 +409,7 @@ object LhProdStreamProbe {
         val row     = spark.sql(stream.declaration(cycle)).collect().head
         val runId   = row.getAs[String]("run_id")
         val failure = listener.await(row.getAs[String]("query_id"), runId, 30L * 60L * 1000L)
+        ids = Some(row.getAs[String]("query_id") -> runId)
         val state   = LhStreamProbe.shown(spark, stream.name, runId)
         if (fault.nonEmpty)
           println(
@@ -412,6 +433,10 @@ object LhProdStreamProbe {
         s"LH_STREAM ${stream.name} cycle=$cycle seconds=${(System.nanoTime() - started) / 1000000000L} " +
           manifest(spark, stream.name)
       )
+      stateInventory(spark, stream.name).foreach { inventory =>
+        val rows = ids.flatMap { case (q, r) => listener.stateRows(q, r) }.map(_.toString).getOrElse("?")
+        println(s"LH_STREAM ${stream.name} cycle=$cycle $inventory rows=$rows")
+      }
     } finally spark.streams.removeListener(listener)
     views.foreach { view =>
       try {

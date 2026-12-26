@@ -271,12 +271,20 @@ object LhStreamProbe {
       done.computeIfAbsent(key, _ => (new CountDownLatch(1), Array[Option[String]](None)))
 
     override def onQueryStarted(event: StreamingQueryListener.QueryStartedEvent): Unit = ()
-    override def onQueryProgress(event: StreamingQueryListener.QueryProgressEvent): Unit = ()
+    private val rows = new ConcurrentHashMap[String, java.lang.Long]()
+
+    override def onQueryProgress(event: StreamingQueryListener.QueryProgressEvent): Unit =
+      event.progress.stateOperators.headOption.foreach { op =>
+        rows.put(s"${event.progress.id}/${event.progress.runId}", java.lang.Long.valueOf(op.numRowsTotal))
+      }
     override def onQueryTerminated(event: StreamingQueryListener.QueryTerminatedEvent): Unit = {
       val (latch, failure) = slot(s"${event.id}/${event.runId}")
       failure(0) = event.exception
       latch.countDown()
     }
+
+    /** The state rows the run's last progress reported for its first stateful operator, if it has one. */
+    def stateRows(queryId: String, runId: String): Option[Long] = Option(rows.get(s"$queryId/$runId")).map(_.longValue)
 
     def await(queryId: String, runId: String, millis: Long): Option[String] = {
       val (latch, failure) = slot(s"$queryId/$runId")
