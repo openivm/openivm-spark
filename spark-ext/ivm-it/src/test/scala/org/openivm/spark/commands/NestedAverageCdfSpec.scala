@@ -98,6 +98,7 @@ class NestedAverageCdfSpec extends IvmParitySpecBase("nested-average") with CdfM
   it("keeps values of every type over a DECIMAL AVG exact, arithmetic over a call included") {
     // `nav_narrow` also averages an integer in DOUBLE, so its recorded projection derives an average in DOUBLE and a
     // refresh recompiles it once a session to check it; this build records that same projection, so none rebuilds it.
+    // LEAST keeps group `b`'s value within SMALLINT: under ANSI mode, Spark refuses a cast that overflows.
     maintains(
       "nav_ty_src",
       Seq(
@@ -109,8 +110,9 @@ class NestedAverageCdfSpec extends IvmParitySpecBase("nested-average") with CdfM
         ),
         (
           "nav_narrow",
-          "SELECT g, CAST(ROUND(AVG(x), 2) * 100 AS SMALLINT) AS s, CAST(ROUND(AVG(x), 2) AS FLOAT) AS r, " +
-            "CAST(AVG(x) AS FLOAT) AS a, ROUND(AVG(x), 2) AS w, AVG(id) AS d FROM nav_ty_src GROUP BY g",
+          "SELECT g, CAST(LEAST(ROUND(AVG(x), 2) * 100, 30000) AS SMALLINT) AS s, " +
+            "CAST(ROUND(AVG(x), 2) AS FLOAT) AS r, CAST(AVG(x) AS FLOAT) AS a, ROUND(AVG(x), 2) AS w, AVG(id) AS d " +
+            "FROM nav_ty_src GROUP BY g",
           Seq("s", "r", "a", "w", "d")
         )
       )
