@@ -15,9 +15,9 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 import scala.util.matching.Regex
 
 /** A Delta source with type widening widens a column in place, by ALTER COLUMN ... TYPE or a schema-evolving write.
-  * A view that does not read the column stays incremental across it. One that reads it refuses with
-  * INCOMPATIBLE_VIEW_SCHEMA_CHANGE and keeps its rows until REFRESH ... FULL rebuilds it in place with the column's
-  * new type (#476).
+  * A view that does not read the column stays incremental across it. Under INCREMENTAL STRICT one that reads it refuses
+  * with INCOMPATIBLE_VIEW_SCHEMA_CHANGE and keeps its rows until REFRESH ... FULL rebuilds it in place with the column's
+  * new type (#476). AUTO and INCREMENTAL rebuild it that way at their next refresh.
   */
 class TypeWideningCdfSpec extends IvmParitySpecBase("type-widening") with CdfMode {
   // One state location for the views in a lakehouse and outside it, which #473 otherwise keeps apart.
@@ -36,6 +36,11 @@ class TypeWideningCdfSpec extends IvmParitySpecBase("type-widening") with CdfMod
 
   private def refresh(view: String): String =
     sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head().getAs[String]("outcome")
+
+  private def refreshed(view: String): (String, String) = {
+    val row = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
+    row.getAs[String]("outcome") -> row.getAs[String]("reason")
+  }
 
   private def types(rows: org.apache.spark.sql.DataFrame) = rows.schema.fields.toSeq.map(f => f.name -> f.dataType)
 
@@ -130,7 +135,7 @@ class TypeWideningCdfSpec extends IvmParitySpecBase("type-widening") with CdfMod
     assertMvCorrect("twd_ms_ids", "SELECT id, g FROM twd_ms")
   }
 
-  it("refuses views that read a widened column until REFRESH ... FULL rebuilds them with its new type") {
+  it("refuses STRICT views that read a widened column until REFRESH ... FULL, and rebuilds AUTO and INCREMENTAL ones") {
     source("twd_rd")
     val readers = Seq(
       ("twd_sums", RefreshPolicy.IncrementalStrict, "SELECT g, SUM(a) AS total FROM twd_rd GROUP BY g"),
@@ -142,18 +147,16 @@ class TypeWideningCdfSpec extends IvmParitySpecBase("type-widening") with CdfMod
     sql("INSERT INTO twd_rd VALUES (7, 'b', 7)")
     readers.foreach { case (view, _, _) => withClue(s"$view: ")(refresh(view) shouldBe "incremental_executed") }
     widen("twd_rd")
-    readers.foreach { case (view, _, _) =>
-      withClue(s"$view: ") {
-        val before  = spark.table(view).collect().toSet
-        val refused = intercept[AnalysisException](refreshMv(view)).getMessage
-        refused should include("INCOMPATIBLE_VIEW_SCHEMA_CHANGE")
-        refused should include(s"REFRESH MATERIALIZED VIEW `$view` FULL")
-        spark.table(view).collect().toSet shouldBe before
-      }
-    }
     readers.foreach { case (view, policy, query) =>
       withClue(s"$view: ") {
-        sql(s"REFRESH MATERIALIZED VIEW $view FULL").collect()
+        if (policy == RefreshPolicy.IncrementalStrict) {
+          val before  = spark.table(view).collect().toSet
+          val refused = intercept[AnalysisException](refreshMv(view)).getMessage
+          refused should include("INCOMPATIBLE_VIEW_SCHEMA_CHANGE")
+          refused should include(s"REFRESH MATERIALIZED VIEW `$view` FULL")
+          spark.table(view).collect().toSet shouldBe before
+          sql(s"REFRESH MATERIALIZED VIEW $view FULL").collect()
+        } else refreshed(view) shouldBe ("full_refresh_executed" -> "source_schema_changed")
         types(spark.table(view)) shouldBe types(spark.sql(query))
         MvCatalog.lookup(spark, TableIdentifier(view)).get.refreshPolicy shouldBe policy
         assertMvCorrect(view, query)
@@ -202,9 +205,8 @@ class TypeWideningCdfSpec extends IvmParitySpecBase("type-widening") with CdfMod
     // A view that doesn't read `a` reads the replacement as the difference of its rows (#478).
     refresh("twd_rp_ids") shouldBe "incremental_executed"
     assertMvCorrect("twd_rp_ids", ids)
-    intercept[AnalysisException](refreshMv("twd_rp_tops")).getMessage should
-      include("REFRESH MATERIALIZED VIEW `twd_rp_tops` FULL")
-    sql("REFRESH MATERIALIZED VIEW twd_rp_tops FULL").collect()
+    // AUTO rebuilds the one that reads it at its next refresh, with the column's new type.
+    refreshed("twd_rp_tops") shouldBe ("full_refresh_executed" -> "source_schema_changed")
     spark.table("twd_rp_tops").schema("top").dataType shouldBe IntegerType
     assertMvCorrect("twd_rp_tops", tops)
   }

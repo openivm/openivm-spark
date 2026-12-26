@@ -38,11 +38,14 @@ class ColumnMappingReAddSpec extends ColumnMappingReAddScenarios("column-mapping
     assertIncrementalAfterInsert(src, views(src))
   }
 
-  it("R3 still refuses every view when the column comes back with another type") {
+  it("R3 recomputes the AUTO views and refuses the STRICT one when the column comes back with another type") {
     val src = "cmra_r3"
     prepare(src)
     reAdd(src, "BIGINT")
-    views(src).foreach { case (mv, _) => assertRefused(mv, "INCOMPATIBLE_VIEW_SCHEMA_CHANGE") }
+    views(src).init.foreach { case (mv, query) =>
+      assertRefresh(mv, query, "full_refresh_executed", Some("source_schema_changed"))
+    }
+    assertRefused(strictView(src)._1, "INCOMPATIBLE_VIEW_SCHEMA_CHANGE")
   }
 
   it("keeps maintenance and the re-add of a column no view reads incremental") {
