@@ -98,6 +98,46 @@ abstract class CompileBridgeDecimalWideningScenarios(name: String) extends Compi
     }
   }
 
+  it("unions a DECIMAL with integers at Spark's type where a branch deduplicates the column") {
+    modes { mode =>
+      val prefix = s"cdw_d$mode"
+      val src    = s"${prefix}_src"
+      sql(s"CREATE TABLE $src (id INT, g STRING, w DECIMAL(38,30), i INT) USING DELTA")
+      sql(
+        s"INSERT INTO $src VALUES (1, 'a', 0.000000000000000000000000000001, 0), (2, 'a', 0.5, 2147483647), " +
+          "(3, 'b', -1.5, 7)"
+      )
+      // Spark casts each branch after its DISTINCT: Spark 3.5 keeps one NULL per distinct INT its DECIMAL(38,30)
+      // overflows, and Spark 4 one row per distinct fraction its DECIMAL(38,28) rounds to 0.
+      check(
+        prefix,
+        Seq(
+          (
+            "v1",
+            s"SELECT DISTINCT i AS c FROM $src UNION ALL SELECT w AS c FROM $src WHERE id = 1",
+            "SIMPLE_PROJECTION"
+          ),
+          (
+            "v2",
+            s"SELECT DISTINCT w AS c FROM $src UNION ALL SELECT i AS c FROM $src WHERE id = 1",
+            "SIMPLE_PROJECTION"
+          ),
+          (
+            "v3",
+            s"(SELECT w AS c FROM $src WHERE g = 'a' UNION SELECT w AS c FROM $src WHERE g = 'b') " +
+              s"UNION ALL SELECT i AS c FROM $src WHERE id = 1",
+            "GROUP_RECOMPUTE"
+          )
+        ),
+        Seq(
+          Seq(s"INSERT INTO $src VALUES (4, 'b', 0.000000000000000000000000000002, -2147483647)"),
+          Seq(s"DELETE FROM $src WHERE id = 1"),
+          Seq(s"UPDATE $src SET w = 0.000000000000000000000000000003, i = 2000000000 WHERE id = 3")
+        )
+      )
+    }
+  }
+
   it("compares, lists and unions a DECIMAL with a constant Spark rounds to the column's scale") {
     modes { mode =>
       val prefix = s"cdw_k$mode"
