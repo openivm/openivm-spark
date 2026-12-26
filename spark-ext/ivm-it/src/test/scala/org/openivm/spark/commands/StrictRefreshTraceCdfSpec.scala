@@ -1,7 +1,7 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.{AnalysisException, Row}
-import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshPolicy}
+import org.openivm.spark.common.{FeatureGate, MvCatalog, MvMetadata, RefreshPolicy}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import scala.util.{Failure, Success, Try}
@@ -229,6 +229,76 @@ class StrictRefreshTraceCdfSpec extends IvmParitySpecBase("strict-refresh-trace"
           val outcome = refresh(view).getAs[String]("outcome")
           if (view == "srt_f_latest" && change.contains("srt_f_s")) outcome shouldBe "incremental_executed"
           assertMvCorrect(view, body)
+        }
+      }
+    }
+  }
+
+  it("refuses a window over a scalar subquery's latest date, names the join it traces, and types its refresh") {
+    sql("CREATE TABLE srt_e_s (id STRING, dt DATE, t TIMESTAMP, a STRING) USING DELTA")
+    sql(
+      """INSERT INTO srt_e_s VALUES
+        | ('i1', DATE'2026-12-20', TIMESTAMP'2026-12-20 08:00:00', 'a1'),
+        | ('i1', DATE'2026-12-20', TIMESTAMP'2026-12-20 09:00:00', 'a1b'),
+        | ('i2', DATE'2026-12-20', TIMESTAMP'2026-12-20 07:00:00', 'a2'),
+        | ('i1', DATE'2026-12-19', TIMESTAMP'2026-12-19 10:00:00', 'a0')""".stripMargin
+    )
+    val scalar =
+      """WITH r AS (SELECT id, dt, t, a, MAX(t) OVER (PARTITION BY id) AS mt FROM srt_e_s
+        |  WHERE dt = (SELECT MAX(dt) FROM srt_e_s))
+        |SELECT id, dt, t, a FROM r WHERE t = mt""".stripMargin
+    val latest = "srt_e_s s JOIN (SELECT MAX(dt) AS max_dt FROM srt_e_s) m ON s.dt = m.max_dt"
+    val joined = Seq(
+      "srt_e_joined" ->
+        s"""WITH r AS (SELECT s.id, s.dt, s.t, s.a, MAX(s.t) OVER (PARTITION BY s.id) AS mt FROM $latest)
+           |SELECT id, dt, t, a FROM r WHERE t = mt""".stripMargin,
+      "srt_e_numbered" ->
+        s"SELECT s.id, s.dt, s.a, ROW_NUMBER() OVER (PARTITION BY s.dt ORDER BY s.id, s.t, s.a) AS rn FROM $latest"
+    )
+    // CREATE and EXPLAIN refuse the scalar spelling (#460), naming the join the refresh traces, which they accept.
+    refusedOrExact("srt_e_scalar", scalar, Nil).getOrElse(fail("srt_e_scalar was created")) should include(
+      "Join its one row instead, such as JOIN (SELECT MAX(dt) AS max_dt FROM s) m ON dt = m.max_dt"
+    )
+    joined.foreach { case (view, query) => refusedOrExact(view, query, Nil) shouldBe None }
+    // A STRICT view of the scalar spelling that an earlier engine created refuses its refresh, typed, before writing.
+    val legacy = "srt_e_legacy"
+    val id     = spark.sessionState.sqlParser.parseTableIdentifier(legacy)
+    sql(
+      s"CREATE MATERIALIZED VIEW $legacy TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash') " +
+        s"REFRESH POLICY AUTO AS $scalar"
+    )
+    val meta = MvCatalog.lookup(spark, id).get
+    MvCatalog.upsert(
+      spark,
+      meta.copy(properties = meta.properties ++ MvMetadata.refreshPolicyProperties(RefreshPolicy.IncrementalStrict))
+    )
+    val changes = Seq(
+      "INSERT INTO srt_e_s VALUES ('i2', DATE'2026-12-20', TIMESTAMP'2026-12-20 11:00:00', 'a2b'), " +
+        "('i3', DATE'2026-12-20', TIMESTAMP'2026-12-20 05:00:00', 'a3')",
+      "INSERT INTO srt_e_s VALUES ('i1', DATE'2026-12-21', TIMESTAMP'2026-12-21 08:00:00', 'a1c')",
+      "INSERT INTO srt_e_s VALUES ('i4', DATE'2026-12-18', TIMESTAMP'2026-12-18 01:00:00', 'a4')",
+      "DELETE FROM srt_e_s WHERE dt = DATE'2026-12-21'"
+    )
+    sql(changes.head)
+    val version = mvDataVersion(legacy)
+    val rows    = spark.table(legacy).collect().toSeq
+    val error   = intercept[AnalysisException](refresh(legacy)).getMessage
+    error should include("MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE")
+    error should include("cannot refresh under INCREMENTAL STRICT: OPERATOR_NOT_INCREMENTALIZABLE")
+    error should include("refused the change to")
+    error should include("Unstable window input: a scalar subquery")
+    error should include("SET REFRESH POLICY AUTO")
+    mvDataVersion(legacy) shouldBe version
+    spark.table(legacy).collect().toSeq should contain theSameElementsAs rows
+    sql(s"ALTER MATERIALIZED VIEW $legacy SET REFRESH POLICY AUTO")
+    refresh(legacy)
+    assertMvCorrect(legacy, scalar)
+    changes.zipWithIndex.foreach { case (change, i) =>
+      if (i > 0) sql(change)
+      joined.foreach { case (view, query) =>
+        withClue(s"$view after $change: ") {
+          refresh(view).getAs[String]("outcome") shouldBe "incremental_executed"
+          assertMvCorrect(view, query)
         }
       }
     }

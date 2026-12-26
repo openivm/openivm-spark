@@ -1,5 +1,6 @@
 package org.openivm.spark.commands
 
+import org.apache.spark.sql.AnalysisException
 import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -85,7 +86,8 @@ class WindowOwnerKeysCdfSpec extends IvmParitySpecBase("window-owner-keys") with
 
   private def rejectWithoutProgress(view: String, operator: String): Unit = {
     val before = cut(view)
-    intercept[WindowPartitionKeys.Unproven](refreshMv(view)).getMessage should include(operator)
+    intercept[AnalysisException](refreshMv(view)).getMessage should
+      (include("MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE") and include(operator))
     cut(view) shouldBe before
   }
 

@@ -13623,10 +13623,17 @@ case class RefreshMaterializedViewCommand(
         catch {
           case _: WindowPartitionKeys.Unproven | _: WindowPartitionKeys.UnverifiedInput if groupedLookupRepair =>
             throw new RecomputeInstead(MvCommandHelper.GroupedLookupReason)
+          // Such as a view an earlier release created before CREATE refused its shape: typed, with the remedy (#460).
           case e: WindowPartitionKeys.Unproven =>
             decisionReason = Some(s"${kind}_scope_unproven")
             emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
-            throw e
+            throw Incrementalization.refusedRefresh(
+              viewLabel,
+              meta.refreshType,
+              changedInputs.keys.toSeq.sorted,
+              e.reason,
+              e
+            )
           // AUTO reads the same commit through the ordinary change feed checks, or recomputes the view.
           case e: WindowPartitionKeys.UnverifiedInput =>
             decisionReason = Some(WindowPartitionKeys.UnverifiedInputReason)

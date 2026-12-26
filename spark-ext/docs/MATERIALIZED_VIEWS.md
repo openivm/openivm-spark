@@ -803,6 +803,16 @@ such a view with the same reason, and the view keeps its policy. A view on
 `FULL` is traced over the program and the load that its switch compiles, before
 anything is written.
 
+An uncorrelated scalar subquery, such as the latest date in
+`WHERE dt = (SELECT MAX(dt) FROM s)`, reads its whole table, so the trace can't
+follow a change to it row by row. Where the refresh would read such a subquery
+under a window, CREATE, `EXPLAIN` and `ALTER` refuse the view and name the
+spelling the refresh traces: a join to the subquery's one row, such as
+`JOIN (SELECT MAX(dt) AS max_dt FROM s) m ON s.dt = m.max_dt`. A STRICT refresh
+that refuses a change, such as one of a view an earlier release created, writes
+nothing and fails with `MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE`, the input, the
+reason and `ALTER MATERIALIZED VIEW ... SET REFRESH POLICY AUTO` as the remedy.
+
 The engine proves these keys:
 
 - the `GROUP BY` columns or `DISTINCT` output of a subquery, and fewer of

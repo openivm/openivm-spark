@@ -611,6 +611,48 @@ private[spark] object Incrementalization {
       .nonEmpty
   }
 
+  /** The error of a STRICT refresh, of type `refreshType`, that refuses the changes to `inputs`, such as a change an
+    * earlier release's CREATE accepted although the refresh can't trace it. `refusal` is the planner's own error, with
+    * `reason`. The refresh writes nothing (#460).
+    */
+  def refusedRefresh(
+      view: String,
+      refreshType: Int,
+      inputs: Seq[String],
+      reason: String,
+      refusal: Throwable
+  ): AnalysisException = {
+    val repaired = refreshType match {
+      case RefreshTypeCode.GroupRecompute   => "groups"
+      case RefreshTypeCode.SimpleProjection => "rows"
+      case _                                => "window partitions"
+    }
+    val changes = inputs match {
+      case Seq()      => "this refresh"
+      case Seq(input) => s"the change to $input"
+      case _          => s"the changes to ${inputs.mkString(", ")}"
+    }
+    new AnalysisException(
+      "_LEGACY_ERROR_TEMP_2273",
+      Map(
+        "message" ->
+          (s"MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE: $view cannot refresh under INCREMENTAL STRICT: $OperatorCode" +
+            lines(
+              Seq(
+                Finding(
+                  OperatorCode,
+                  s"INCREMENTAL STRICT refreshes this view by the $repaired a change reaches, and refused $changes: " +
+                    s"$reason. This refresh wrote nothing, and the view keeps its last refreshed rows. Rewrite that " +
+                    s"part of the query, or run ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO, which " +
+                    "recomputes what it can't trace."
+                )
+              )
+            ))
+      ),
+      Some(refusal)
+    )
+  }
+
   // The refresh traces a STRICT window's changed partitions when its program would delete the whole window or diff the
   // whole result, and keeps no running window state of its own, unless grouped window state maintains the view.
   private def scopedProgram(spark: SparkSession, view: TableIdentifier, program: Seq[String]): Boolean = {

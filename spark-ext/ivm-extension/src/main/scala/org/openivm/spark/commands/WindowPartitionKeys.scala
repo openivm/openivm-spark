@@ -474,8 +474,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   ) {
     unsafeKey(terms, keys.output, supported).foreach { reason =>
       throw new Unproven(
-        s"Unsafe window key: $reason. Every later change refuses the same way, so REFRESH ... FULL doesn't last: " +
-          "change the definition, or use REFRESH POLICY AUTO, which recomputes what it can't trace"
+        s"Unsafe window key: $reason. Every later change refuses the same way, so REFRESH ... FULL doesn't last"
       )
     }
 
@@ -543,6 +542,20 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       AppendOnlyProjection.rowLocal(e) &&
         !e.exists(FullSourceSnapshot.changesWithoutCommit) && !e.exists(MvDeterminism.isTimeDependent)
     )
+
+  // Why a node under a window isn't read row by row. An uncorrelated scalar subquery reads its rows whole, and the trace
+  // follows it only written as a join to its one row, the spelling a latest-date filter is traced through (#410, #460).
+  private def unstable(node: LogicalPlan): String =
+    if (
+      node.expressions.exists(_.exists {
+        case s: ScalarSubquery => s.outerAttrs.isEmpty
+        case _                 => false
+      })
+    )
+      "Unstable window input: a scalar subquery, such as dt = (SELECT MAX(dt) FROM s), reads its whole table, so " +
+        "the trace can't follow a change to it row by row. Join its one row instead, such as JOIN (SELECT MAX(dt) " +
+        "AS max_dt FROM s) m ON dt = m.max_dt, which the refresh traces"
+    else "Unstable window input"
 
   // A fresh LogicalRDD normally loses the statistics of its producer. Give only
   // a fully measured key set back to Catalyst. No hints or session overrides.
@@ -1049,7 +1062,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         first: AttributeSet = AttributeSet.empty,
         observed: Option[AttributeSet] = None
     ): Unit = if (!sources.containsKey(node) && !fixed(node)) {
-      prove(stableInput(node), "Unstable window input")
+      if (!stableInput(node)) throw new Unproven(unstable(node))
       node match {
         case _: Project | _: SubqueryAlias | _: Filter | _: Distinct | _: Sort => ()
         case u: Union if !u.byName && !u.allowMissingCol                       => ()
