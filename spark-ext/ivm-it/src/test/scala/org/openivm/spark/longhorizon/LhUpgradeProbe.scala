@@ -7,28 +7,44 @@ import org.apache.spark.sql.SparkSession
 
 /** A view read across a JAR upgrade: each phase is one application, run with the classpath of the build under test.
   *
-  * `root=<dir> phase=seed|create|mutate|refresh [day=<n>]`. `create` and `refresh` evaluate at day `n` after T0 and
-  * print `LH_PROBE <phase> PASS|FAIL missing=<m> extra=<e>` against the definition at that clock.
+  * `root=<dir> phase=seed|create|mutate|refresh [day=<n>] [variant=<name>]`. `create` and `refresh` evaluate at day `n`
+  * after T0 and print `LH_PROBE <phase> PASS|FAIL missing=<m> extra=<e>` against the definition at that clock.
   */
 object LhUpgradeProbe {
   private val T0 = Instant.parse("2027-01-10T02:00:00Z")
   private val At = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(java.time.ZoneOffset.UTC)
 
-  val View = "proj.mr_shift_v"
+  /** Two aggregate reads of one input under a clock window: a COUNT_IF-style read first, then another aggregate. */
+  private def keyed(first: String, second: String): String =
+    s"""WITH a AS (SELECT team, $first AS f FROM bronze.inc GROUP BY team),
+       |     p AS (SELECT team, $second AS s FROM bronze.inc GROUP BY team)
+       |SELECT e.id, e.team, e.ts, a.f, p.s
+       |FROM bronze.ev e JOIN a ON a.team = e.team JOIN p ON p.team = e.team
+       |WHERE e.ts >= current_timestamp() - INTERVAL 7 DAYS""".stripMargin
 
-  /** Two aggregate reads of one input: the COUNT_IF read first, then a MAX read, under a clock window. */
-  val Query: String =
-    """WITH a AS (SELECT team, COUNT_IF(state = 'Active') AS n_active FROM bronze.inc GROUP BY team),
-      |     p AS (SELECT team, MAX(sev_score) AS peak FROM bronze.inc GROUP BY team)
-      |SELECT e.id, e.team, e.ts, a.n_active, p.peak
-      |FROM bronze.ev e JOIN a ON a.team = e.team JOIN p ON p.team = e.team
-      |WHERE e.ts >= current_timestamp() - INTERVAL 7 DAYS""".stripMargin
+  val Variants: Map[String, String] = Map(
+    "countif_max"  -> keyed("COUNT_IF(state = 'Active')", "MAX(sev_score)"),
+    "countif_min"  -> keyed("COUNT_IF(state = 'Active')", "MIN(sev_score)"),
+    "countif_cnt"  -> keyed("COUNT_IF(state = 'Active')", "COUNT(sev_score)"),
+    "countif_sum"  -> keyed("COUNT_IF(state = 'Active')", "SUM(sev_score)"),
+    "boolor_max"   -> keyed("BOOL_OR(state = 'Active')", "MAX(sev_score)"),
+    "booland_min"  -> keyed("BOOL_AND(state = 'Closed')", "MIN(sev_score)"),
+    "countif_glob" ->
+      """WITH a AS (SELECT team, COUNT_IF(state = 'Active') AS f FROM bronze.inc GROUP BY team),
+        |     g AS (SELECT MAX(sev_score) AS s FROM bronze.inc)
+        |SELECT e.id, e.team, e.ts, a.f, g.s
+        |FROM bronze.ev e JOIN a ON a.team = e.team CROSS JOIN g
+        |WHERE e.ts >= current_timestamp() - INTERVAL 7 DAYS""".stripMargin
+  )
 
   def main(args: Array[String]): Unit = {
-    val a     = LhArgs.parse(args)
-    val phase = a("phase")
-    val day   = a.get("day").map(_.toLong).getOrElse(0L)
-    val at    = T0.plusSeconds(day * 86400L)
+    val a       = LhArgs.parse(args)
+    val phase   = a("phase")
+    val day     = a.get("day").map(_.toLong).getOrElse(0L)
+    val variant = a.get("variant").getOrElse("countif_max")
+    val query   = Variants(variant)
+    val view    = s"proj.mr_$variant"
+    val at      = T0.plusSeconds(day * 86400L)
     val openivm = phase == "create" || phase == "refresh"
     val extra =
       if (!openivm) Map.empty[String, String]
@@ -48,22 +64,33 @@ object LhUpgradeProbe {
       case "mutate" => mutate(spark)
       case _ =>
         LhClock.fixed(at) {
-          spark.sql(s"CREATE MATERIALIZED VIEW IF NOT EXISTS $View REFRESH POLICY INCREMENTAL STRICT AS $Query").collect()
-          spark.sql(s"REFRESH MATERIALIZED VIEW $View").collect()
+          spark
+            .sql(s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+            .collect()
+          spark.sql(s"REFRESH MATERIALIZED VIEW $view").collect()
         }
-        val expected = spark.sql(Query.replace("current_timestamp()", s"TIMESTAMP'${At.format(at)}'"))
-        val columns  = expected.columns.map(c => s"`$c`").mkString(", ")
-        val actual   = spark.sql(s"SELECT $columns FROM $View")
-        val missing  = expected.exceptAll(actual)
+        val expected  = spark.sql(query.replace("current_timestamp()", s"TIMESTAMP'${At.format(at)}'"))
+        val columns   = expected.columns.map(c => s"`$c`").mkString(", ")
+        val actual    = spark.sql(s"SELECT $columns FROM $view")
+        val missing   = expected.exceptAll(actual)
         val extraRows = actual.exceptAll(expected)
-        val (m, e)   = (missing.count(), extraRows.count())
-        println(s"LH_PROBE $phase ${if (m == 0L && e == 0L) "PASS" else "FAIL"} missing=$m extra=$e")
+        val (m, e)    = (missing.count(), extraRows.count())
+        println(s"LH_PROBE $variant $phase ${if (m == 0L && e == 0L) "PASS" else "FAIL"} missing=$m extra=$e")
         missing.collect().foreach(r => println(s"LH_PROBE_MISSING $r"))
         extraRows.collect().foreach(r => println(s"LH_PROBE_EXTRA $r"))
+        scala.util.Try {
+          spark
+            .sql(s"SHOW OPENIVM REFRESH PROFILE $view")
+            .collect()
+            .map(_.mkString(" | "))
+            .filter(_.contains("maintained"))
+            .takeRight(4)
+            .foreach(line => println(s"LH_PROBE_PROFILE ${line.take(600)}"))
+        }
         if (m != 0L || e != 0L) exit = 3
     } catch {
       case error: Throwable =>
-        println(s"LH_PROBE $phase ERROR ${LhSession.describe(error)}")
+        println(s"LH_PROBE $variant $phase ERROR ${LhSession.describe(error)}")
         exit = 1
     } finally spark.stop()
     sys.exit(exit)
