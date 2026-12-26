@@ -1,14 +1,16 @@
 package org.openivm.spark.common.rocksdb
 
 import java.io.File
-import java.util.concurrent.CopyOnWriteArrayList
+import java.sql.Timestamp
+import java.util.concurrent.{CopyOnWriteArrayList, CountDownLatch, TimeUnit}
+import java.util.concurrent.atomic.AtomicInteger
 
 import scala.jdk.CollectionConverters._
 
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import org.apache.spark.sql.SparkSession
 import org.openivm.spark.commands.RefreshEvidence
-import org.openivm.spark.common.FeatureGate
+import org.openivm.spark.common.{FeatureGate, RefreshSqlLogAsyncFlusher, RefreshSqlLogRow}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** As production runs state sync: the query log on, the refresh profile off, and a local state root outside the
@@ -144,6 +146,50 @@ class RefreshEvidenceDurabilitySpec extends IvmParitySpecBase("refresh-evidence-
     val (mv, published, recorded) = acknowledgedNoOp("rqd_late")
     OpenIvmStateSync.drainAtSessionEnd(Some(spark.sparkContext.applicationId), 0L)
     commits shouldBe published
+    stopSpark()
+    commits shouldBe published
+
+    newDriver()
+    startSpark(extraSparkConf)
+    evidence(mv) shouldBe recorded.init
+  }
+
+  it("keeps the last generation when the query log cannot write its pending rows within the drain") {
+    val (mv, published, recorded) = acknowledgedNoOp("rqd_park")
+    val pending = RefreshSqlLogRow(
+      "rqd_park_log",
+      mv,
+      new Timestamp(System.currentTimeMillis()),
+      0,
+      0,
+      "refresh",
+      "rewritten_stmt",
+      "other",
+      0L,
+      "SELECT 1"
+    )
+    val parked   = new CountDownLatch(1)
+    val release  = new CountDownLatch(1)
+    val captures = new AtomicInteger(0)
+    RefreshSqlLogAsyncFlusher.beforeWriteForTesting = rows =>
+      if (rows.contains(pending)) {
+        parked.countDown()
+        release.await(60, TimeUnit.SECONDS)
+        ()
+      }
+    OpenIvmStateSync.setBeforeCaptureHookForTesting(() => { captures.incrementAndGet(); () })
+    try {
+      RefreshSqlLogAsyncFlusher.submit(spark, Seq(pending))
+      parked.await(10, TimeUnit.SECONDS) shouldBe true
+      OpenIvmStateSync.drainAtSessionEnd(Some(spark.sparkContext.applicationId), 5000L)
+      captures.get() shouldBe 0
+      commits shouldBe published
+    } finally {
+      release.countDown()
+      RefreshSqlLogAsyncFlusher.beforeWriteForTesting = _ => ()
+      OpenIvmStateSync.setBeforeCaptureHookForTesting(null)
+    }
+    RefreshSqlLogAsyncFlusher.awaitQuiescence(30000L) shouldBe true
     stopSpark()
     commits shouldBe published
 
