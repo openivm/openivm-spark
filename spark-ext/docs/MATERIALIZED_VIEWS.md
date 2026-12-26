@@ -622,6 +622,12 @@ The engine proves these keys:
   that `EXPLAIN` only registered;
 - a unique key that a view declares and the engine verifies (see below).
 
+CREATE records the keys it proves, and the views that read the view take
+them from that record for as long as the view, and each view the keys were
+proved from, is the one that was created then. The keys of a view created
+before this record are proved from its definition again by each statement,
+through at most four views.
+
 It claims no key it can't prove. For example, `DATE_FORMAT(d, 'yyyyMMdd')` of
 a unique `d` isn't a key, because the session's datetime parser policy can
 format two dates alike. Declare such a key instead.

@@ -5832,7 +5832,8 @@ case class CreateMaterializedViewCommand(
       DistinctPresence.Property,
       ClockedCdf.Property,
       RangeAggregateState.Property,
-      MvColumnContract.VerifiedUniqueKey
+      MvColumnContract.VerifiedUniqueKey,
+      UniqueKeys.RecordedKey
     ) -- WindowPartitionKeys.SettingsKeys
     // Authoritative direct managed-MV dependency map: resolve which sources are
     // managed MVs by PHYSICAL Delta identity (never lexical name matching) and
@@ -5888,7 +5889,7 @@ case class CreateMaterializedViewCommand(
         (MvMetadata.CreateRefreshIdKey -> profile.refreshId) + RecomputeDiff.InternalNames
     val now = new Timestamp(System.currentTimeMillis())
 
-    val meta = MvMetadata(
+    val unrecorded = MvMetadata(
       name = name,
       querySql = originalQueryText,
       refreshType = effectiveRefreshType,
@@ -5900,6 +5901,16 @@ case class CreateMaterializedViewCommand(
       createdAt = now,
       properties = allProps ++ StreamingDependencyWitness.sourceProperties(managedParents)
     )
+    // The keys this definition proves, for the views that will read this one: they read the record instead of
+    // proving the keys again from this definition and from those of the views it reads.
+    val meta =
+      if (!Incrementalization.checksDeterminism) unrecorded
+      else
+        profile.timeStep("create_record_unique_keys") {
+          unrecorded.copy(properties =
+            unrecorded.properties ++ UniqueKeys.recordedProperties(spark, unrecorded, analyzed, tieMemo)
+          )
+        }
 
     val windowClusterCols =
       if (effectiveRefreshType == RefreshTypeCode.WindowPartition && FeatureGate.windowClusterPruneEnabled(spark))

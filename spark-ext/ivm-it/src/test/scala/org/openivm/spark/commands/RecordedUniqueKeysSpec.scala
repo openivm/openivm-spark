@@ -1,0 +1,194 @@
+package org.openivm.spark.commands
+
+import java.util.UUID
+
+import scala.collection.mutable.ArrayBuffer
+import scala.jdk.CollectionConverters._
+
+import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
+import org.apache.logging.log4j.core.appender.AbstractAppender
+import org.apache.logging.log4j.core.config.{Configurator, Property}
+import org.apache.logging.log4j.core.layout.PatternLayout
+import org.apache.logging.log4j.core.{LogEvent, Logger}
+import org.apache.logging.log4j.{Level, LogManager}
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.openivm.spark.common.{MvCatalog, MvMetadata}
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+/** Pins what a statement reads to learn the unique keys of the views its definition reads.
+  *
+  * `INCREMENTAL STRICT` accepts a window whose ordering is total by a key of its input, and an upstream view's keys
+  * are among those. Proving them from the upstream's definition analyzes that definition, and the definitions of
+  * the views it reads, level by level, for every CREATE and EXPLAIN over it: a statement deep in a DAG then reads
+  * the metastore for every view above it, inside Spark's globally synchronized Hive client. CREATE records the keys
+  * it proves, and a statement over the view reads that record while the view and the views it was proved from are
+  * the ones that were created then.
+  *
+  * The reads are counted against a real (Derby-backed) Hive metastore because only the Hive path emits the audit
+  * records that make them observable.
+  */
+class RecordedUniqueKeysSpec extends IvmParitySpecBase("recorded-unique-keys") with CdfMode {
+
+  override protected def extraSparkConf: Map[String, String] = Map(
+    "spark.sql.catalogImplementation" -> "hive",
+    "spark.hadoop.javax.jdo.option.ConnectionURL" ->
+      s"jdbc:derby:memory:recordedkeys${UUID.randomUUID().toString.take(8)};create=true"
+  )
+
+  private val json = new ObjectMapper()
+
+  // One row per k: the latest by t, ties broken by the whole row.
+  private val latest =
+    "WITH ranked AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC, struct(*)) AS rn FROM ruk_src) " +
+      "SELECT k, t, v, w FROM ranked WHERE rn = 1"
+
+  // Total only when k is unique in the upstream.
+  private def byValue(upstream: String): String =
+    "WITH byv AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY v ORDER BY t DESC, k) AS rn " +
+      s"FROM $upstream) SELECT k, t, v, w FROM byv WHERE rn = 1"
+
+  /** Records the table of every `get_table` a thread issues while it proves unique keys. */
+  private final class ProofAppender(name: String)
+      extends AbstractAppender(name, null, PatternLayout.createDefaultLayout(), false, Property.EMPTY_ARRAY) {
+    private val tables = ArrayBuffer.empty[String]
+    override def append(event: LogEvent): Unit = {
+      val message = event.getMessage.getFormattedMessage
+      val table   = message.indexOf("tbl=")
+      // The embedded metastore logs the read on the thread that asked for it.
+      def proving = Thread.currentThread().getStackTrace.exists(_.getClassName.startsWith(classOf[UniqueKeys].getName))
+      if (message.contains("cmd=get_table ") && table >= 0 && proving)
+        tables.synchronized(tables += message.substring(table + 4).split("\\s+").head)
+    }
+    def read: Vector[String] = tables.synchronized(tables.toVector)
+  }
+
+  private def proofReads[A](body: => A): (A, Set[String]) = {
+    val appender = new ProofAppender(s"recorded-keys-${UUID.randomUUID()}")
+    val root     = LogManager.getRootLogger.asInstanceOf[Logger]
+    appender.start()
+    root.addAppender(appender)
+    try {
+      val result = body
+      (result, appender.read.toSet)
+    } finally {
+      root.removeAppender(appender)
+      appender.stop()
+    }
+  }
+
+  private def create(view: String, query: String): Unit =
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+
+  private def explain(view: String, query: String): JsonNode =
+    json.readTree(
+      sql(s"EXPLAIN CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+        .head()
+        .getAs[String]("explain")
+    )
+
+  private def row(view: String): MvMetadata =
+    MvCatalog.lookupReadOnly(spark, TableIdentifier(view)).getOrElse(fail(s"$view has no catalog row"))
+
+  private def record(view: String): JsonNode =
+    json.readTree(row(view).properties.getOrElse(UniqueKeys.RecordedKey, fail(s"$view records no keys")))
+
+  /** Runs `body` with the rows of `views` changed by `change`, and puts the rows back. */
+  private def withRows[A](views: Seq[String])(change: MvMetadata => MvMetadata)(body: => A): A = {
+    val rows = views.map(row)
+    rows.foreach(meta => MvCatalog.upsert(spark, change(meta)))
+    try body
+    finally rows.foreach(MvCatalog.upsert(spark, _))
+  }
+
+  override def beforeAll(): Unit = {
+    Configurator.setLevel("org.apache.hadoop.hive.metastore.HiveMetaStore.audit", Level.INFO)
+    super.beforeAll()
+    sql("CREATE TABLE ruk_src (k INT, t INT, v STRING, w DOUBLE) USING DELTA")
+    sql("INSERT INTO ruk_src VALUES (1, 1, 'a', 1.0), (2, 1, 'a', 2.0), (2, 2, 'b', 3.0)")
+    create("ruk_latest", latest)
+    // dbt names a view it creates without its database; both forms of row are read.
+    create("default.ruk_second", "SELECT k, t, v, w FROM default.ruk_latest")
+    create("ruk_third", "SELECT k, t, v, w FROM default.ruk_second")
+  }
+
+  describe("the unique keys of an upstream view") {
+    it("are recorded by its CREATE with the views they were proved from") {
+      val recorded = record("ruk_third")
+      recorded.get("keys").elements().asScala.toSeq.map(_.elements().asScala.toSeq.map(_.asText())) should contain(
+        Seq("k")
+      )
+      recorded.get("from").elements().asScala.toSeq.map(_.get(1).asText()).toSet shouldBe Set(
+        "ruk_latest",
+        "ruk_second"
+      )
+      record("ruk_latest").get("from").size() shouldBe 0
+    }
+
+    it("are read from the record by an EXPLAIN and a CREATE over the view, which analyze no definition for them") {
+      val (explained, explainReads) = proofReads(explain("ruk_down", byValue("default.ruk_third")))
+      withClue(s"${explained.get("blockers")}: ")(explained.get("eligible").asBoolean() shouldBe true)
+      explained.get("tie_dependent").asBoolean() shouldBe false
+      sql("DROP TABLE IF EXISTS ruk_down")
+      val (_, createReads) = proofReads(create("ruk_down", byValue("default.ruk_third")))
+      info(s"tables read to prove unique keys: EXPLAIN $explainReads, CREATE $createReads")
+      withClue("tables the EXPLAIN read to prove keys: ")(
+        explainReads.filterNot(_.startsWith("ruk_third")) shouldBe empty
+      )
+      // Its locks hold the view it reads, which it verified when it admitted it.
+      withClue("tables the CREATE read to prove keys: ")(createReads shouldBe empty)
+      assertMvCorrect("ruk_down", byValue("default.ruk_third"))
+    }
+
+    it("are proved from the definitions again once a view they were proved from has another definition") {
+      // The first view no longer keeps one row per k, as after a DROP and a CREATE with this definition.
+      withRows(Seq("ruk_latest"))(_.copy(querySql = "SELECT k, t, v, w FROM default.ruk_src")) {
+        val (explained, reads) = proofReads(explain("ruk_other", byValue("default.ruk_third")))
+        explained.get("eligible").asBoolean() shouldBe false
+        explained.get("blockers").get(0).get("code").asText() shouldBe TieOrder.WindowCode
+        reads should contain allOf ("ruk_second", "ruk_latest")
+      }
+      sql("DROP TABLE IF EXISTS ruk_other")
+      explain("ruk_other", byValue("default.ruk_third")).get("eligible").asBoolean() shouldBe true
+      sql("DROP TABLE IF EXISTS ruk_other")
+    }
+
+    it("are proved from the definitions again once a view they were proved from was created again") {
+      withRows(Seq("ruk_second")) { meta =>
+        meta.copy(properties = meta.properties + (MvMetadata.CreateRefreshIdKey -> UUID.randomUUID().toString))
+      } {
+        val (explained, reads) = proofReads(explain("ruk_again", byValue("default.ruk_third")))
+        explained.get("eligible").asBoolean() shouldBe true
+        // The first view's record names no other view, so its definition is not analyzed.
+        reads should contain("ruk_latest")
+        reads should not contain "ruk_src"
+      }
+      sql("DROP TABLE IF EXISTS ruk_again")
+    }
+
+    it("are proved from the definitions of views created before the record") {
+      withRows(Seq("ruk_latest", "ruk_second", "ruk_third")) { meta =>
+        meta.copy(properties = meta.properties - UniqueKeys.RecordedKey)
+      } {
+        val (explained, reads) = proofReads(explain("ruk_older", byValue("default.ruk_third")))
+        explained.get("eligible").asBoolean() shouldBe true
+        reads should contain allOf ("ruk_second", "ruk_latest", "ruk_src")
+      }
+      sql("DROP TABLE IF EXISTS ruk_older")
+    }
+
+    it("hold through more views than a statement analyzes the definitions of") {
+      create("ruk_fourth", "SELECT k, t, v, w FROM default.ruk_third")
+      create("ruk_fifth", "SELECT k, t, v, w FROM default.ruk_fourth")
+      val recorded = explain("ruk_deep", byValue("default.ruk_fifth"))
+      sql("DROP TABLE IF EXISTS ruk_deep")
+      withClue(s"${recorded.get("blockers")}: ")(recorded.get("eligible").asBoolean() shouldBe true)
+      // Without the records the one row per k of the first view is five definitions away, one more than is analyzed.
+      withRows(Seq("ruk_latest", "ruk_second", "ruk_third", "ruk_fourth", "ruk_fifth")) { meta =>
+        meta.copy(properties = meta.properties - UniqueKeys.RecordedKey)
+      } {
+        explain("ruk_deep", byValue("default.ruk_fifth")).get("eligible").asBoolean() shouldBe false
+      }
+      sql("DROP TABLE IF EXISTS ruk_deep")
+    }
+  }
+}

@@ -84,7 +84,7 @@ import org.apache.spark.sql.types.{
   YearMonthIntervalType
 }
 import org.apache.spark.unsafe.types.{CalendarInterval, UTF8String}
-import org.openivm.spark.common.MvCatalog
+import org.openivm.spark.common.{MvCatalog, MvMetadata}
 
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
@@ -965,7 +965,8 @@ private[commands] final class UniqueKeys(
   }
 
   // Each upstream view's keys are read once per check, however often its definition and the views above it read it.
-  // A view first met deeper has fewer levels left to prove its keys, so it is read again when met shallower.
+  // A view first met deeper has fewer levels left to prove its keys, so it is read again when met shallower. The keys
+  // its CREATE recorded were proved with every level, and its definition is not analyzed again for them.
   // Another application may maintain an upstream view, so this reads what it published without claiming its state.
   private def upstream(identifier: TableIdentifier, output: Seq[Attribute]): Option[Seq[Seq[Attribute]]] =
     if (depth >= MaxDepth) None
@@ -973,22 +974,39 @@ private[commands] final class UniqueKeys(
       val keys = memo.upstream.get(identifier) match {
         case Some((seen, keys)) if seen <= depth => keys
         case _ =>
-          val keys = Try(MvCatalog.lookupPublished(spark, identifier)).toOption.flatten.flatMap { meta =>
-            val derived = Try(
-              TieOrder.outputKeys(spark, spark.sql(meta.querySql).queryExecution.analyzed, depth + 1, memo)
-            ).toOption
+          var seen = depth
+          // What could not be read this time is not what a later statement finds, so nothing is recorded from it.
+          def read[A](body: => A): Option[A] = {
+            val result = Try(body).toOption
+            if (result.isEmpty) memo.recordable = false
+            result
+          }
+          val keys = read(MvCatalog.lookupPublished(spark, identifier)).flatten.flatMap { meta =>
+            val recorded = UniqueKeys.recorded(spark, meta, memo)
+            if (recorded.isDefined) seen = 0
+            val derived = recorded.orElse(
+              read(TieOrder.outputKeys(spark, spark.sql(meta.querySql).queryExecution.analyzed, depth + 1, memo))
+            )
+            memo.views.update(meta.name, rowIdentity(meta))
             // A key the view declared holds on every row it publishes: its CREATE and each refresh check it.
             val declared = MvColumnContract.verifiedKey(meta.properties).toSeq
             if (derived.isEmpty && declared.isEmpty) None else Some(derived.getOrElse(Nil) ++ declared)
           }
-          memo.upstream.update(identifier, depth -> keys)
+          memo.upstream.update(identifier, seen -> keys)
           keys
       }
       keys.map(resolve(_, output)).filter(_.nonEmpty)
     }
 
   private def stub(properties: Map[String, String], output: Seq[Attribute]): Option[Seq[Seq[Attribute]]] =
-    DryRunMvRegistry.keys(properties).map(resolve(_, output)).filter(_.nonEmpty)
+    DryRunMvRegistry
+      .keys(properties)
+      .map { keys =>
+        // A stand-in is no view yet: nothing says when the definition EXPLAIN read for it changes.
+        memo.recordable = false
+        resolve(keys, output)
+      }
+      .filter(_.nonEmpty)
 
   private def resolve(keys: Seq[Seq[String]], output: Seq[Attribute]): Seq[Seq[Attribute]] = {
     val resolver = spark.sessionState.conf.resolver
@@ -1021,7 +1039,93 @@ private[commands] object UniqueKeys {
   final class Memo(val declared: Seq[String] = Nil) {
     val upstream   = mutable.HashMap.empty[TableIdentifier, (Int, Option[Seq[Seq[String]]])]
     val properties = mutable.HashMap.empty[TableIdentifier, Map[String, String]]
+
+    // Every view the checks read keys of, by the name its row is stored under, with the identity of that row; and
+    // whether those rows are all the keys were proved from, so that CREATE can record them (see `recordedProperties`).
+    val views          = mutable.HashMap.empty[TableIdentifier, String]
+    var recordable     = true
+    private val stored = mutable.HashMap.empty[TableIdentifier, Option[String]]
+
+    /** The identity of the row stored under `name` now. */
+    def identityOf(spark: SparkSession, name: TableIdentifier): Option[String] =
+      stored.getOrElseUpdate(name, Try(MvCatalog.lookupStoredPublished(spark, name)).toOption.flatten.map(rowIdentity))
   }
+
+  /** Row property: the unique keys CREATE proved for the view's output, by output name, with the views they were
+    * proved from. A view that reads this one takes the keys from here instead of proving them from its definition and
+    * from the definitions of the views that one reads, level by level, for every statement.
+    */
+  val RecordedKey = "_ivm_output_unique_keys"
+
+  private val RecordedVersion  = 1
+  private val MaxRecordedBytes = 65536
+  private val json             = new com.fasterxml.jackson.databind.ObjectMapper()
+
+  private def digest(text: String): String =
+    java.security.MessageDigest
+      .getInstance("SHA-256")
+      .digest(text.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+      .take(16)
+      .map("%02x".format(_))
+      .mkString
+
+  // What the keys of a view's rows follow from, beside the views it reads: the CREATE that built it, with its
+  // definition and the source columns it last saw, and the key it declares, which can be declared later.
+  private def rowIdentity(meta: MvMetadata): String =
+    digest(
+      Seq(
+        meta.properties.getOrElse(MvMetadata.CreateRefreshIdKey, ""),
+        meta.querySql,
+        meta.sourceSchemaFingerprint,
+        meta.properties.getOrElse(MvColumnContract.VerifiedUniqueKey, "")
+      ).mkString("\n")
+    )
+
+  /** The property that records the keys `plan`, the analyzed definition of the view `meta` is about to register,
+    * proves for its output, when `memo` knows every view they were proved from. A view's definition changes only by
+    * a new CREATE, which gives its row another identity, so the record holds for as long as each of those rows, and
+    * the view's own, keeps the identity it had.
+    */
+  def recordedProperties(spark: SparkSession, meta: MvMetadata, plan: LogicalPlan, memo: Memo): Map[String, String] =
+    Try(TieOrder.outputKeys(spark, plan, memo = memo)).toOption
+      .filter(_ => memo.recordable)
+      .fold(Map.empty[String, String]) { keys =>
+        val root = json.createObjectNode()
+        root.put("v", RecordedVersion)
+        root.put("of", rowIdentity(meta))
+        val recorded = root.putArray("keys")
+        keys.map(_.sorted).distinct.sortBy(_.mkString("\n")).foreach { key =>
+          val columns = recorded.addArray()
+          key.foreach(columns.add)
+        }
+        val from = root.putArray("from")
+        memo.views.toSeq.sortBy(_._1.unquotedString).foreach { case (name, id) =>
+          from.addArray().add(name.database.getOrElse("")).add(name.table).add(id)
+        }
+        val encoded = json.writeValueAsString(root)
+        if (encoded.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > MaxRecordedBytes) Map.empty
+        else Map(RecordedKey -> encoded)
+      }
+
+  /** The keys `meta`'s CREATE recorded, while the view and every view they were proved from are the ones the record
+    * names. None for a view created before the record, whose keys are proved from its definition.
+    */
+  private def recorded(spark: SparkSession, meta: MvMetadata, memo: Memo): Option[Seq[Seq[String]]] =
+    meta.properties.get(RecordedKey).flatMap { encoded =>
+      Try {
+        val root = json.readTree(encoded)
+        require(root.get("v").asInt() == RecordedVersion && root.get("of").asText() == rowIdentity(meta))
+        val from = root.get("from").elements().asScala.toSeq.map { entry =>
+          TableIdentifier(entry.get(1).asText(), Some(entry.get(0).asText()).filter(_.nonEmpty)) -> entry
+            .get(2)
+            .asText()
+        }
+        require(from.forall { case (name, id) => memo.identityOf(spark, name).contains(id) })
+        val keys = root.get("keys").elements().asScala.toSeq.map(_.elements().asScala.toSeq.map(_.asText()))
+        memo.views ++= from
+        keys
+      }.toOption
+    }
 
   /** Types whose values are equal only when their bytes are, so a constant's value is the only equal one. */
   def comparable(dataType: DataType): Boolean = dataType match {

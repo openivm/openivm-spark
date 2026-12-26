@@ -1612,9 +1612,10 @@ object MvCatalog {
     */
   private[spark] def legacyMatchesHeld(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Option[Boolean] =
     Option(heldLegacyRegistrations.get()).fold(legacyMatches(spark, name, meta)) { held =>
+      // A plan names a relation with its catalog and a statement mostly without: both are one registration.
       val registration = LegacyRegistration(
         name.catalog.getOrElse(spark.catalog.currentCatalog()),
-        tableSql(name),
+        tableSql(name.copy(catalog = None)),
         meta.location,
         meta.usesBackingDataTable,
         meta.properties.get(MvMetadata.TargetDeltaTableIdKey)
@@ -1898,6 +1899,10 @@ object MvCatalog {
     val selected = backend(spark)
     resolveLookup(spark, name, selected.lookupReadOnly(spark, _), allowUnresolvedLegacy = false)
   }
+
+  /** The row stored under exactly `name`, read as [[lookupPublished]] reads it, whatever relation the name is now. */
+  private[spark] def lookupStoredPublished(spark: SparkSession, name: TableIdentifier): Option[MvMetadata] =
+    backend(spark).lookupPublished(spark, name)
 
   def list(spark: SparkSession): Seq[MvMetadata] =
     committedCatalog(spark).fold(backend(spark).list(spark))(_.views)
