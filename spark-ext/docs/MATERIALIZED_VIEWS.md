@@ -2484,9 +2484,9 @@ every input is bounded:
   snapshot is larger than `spark.openivm.clockWindow.maxLookupBytes` (default
   `16m`) with `CLOCK_WINDOW_LOOKUP_TOO_LARGE`, naming the input and its size.
   Where a view keeps aggregates of such inputs as state (see below), the error
-  also says why it keeps none of this one, such as `avg(x)`, an expression of
-  aggregates, or a join before the aggregate; `EXPLAIN CREATE` and refresh
-  evidence give that reason as the lookup's `not_maintained_because`. A clock
+  also says why it keeps none of this one, such as `avg(x)` or a join before
+  the aggregate; `EXPLAIN CREATE` and refresh evidence give that reason as the
+  lookup's `not_maintained_because`. A clock
   reason beside the error then says the clock can stay where it is, since only
   the input's size refuses the view. A
   refresh always runs; refresh evidence records each lookup's `lookup_bytes`
@@ -2532,9 +2532,12 @@ every input is bounded:
   and `MIN` Spark runs them as. So does `COUNT(DISTINCT ...)` without `FILTER`,
   once split as Spark's optimizer splits it: the state keeps a row per group and
   distinct argument value, which a delete removes with that value's last input
-  row, and each refresh counts those rows. The state of a
-  `DISTINCT` read counts the input rows of each of its rows, so a row leaves
-  only with the last input row behind it. An
+  row, and each refresh counts those rows. An output computed from the keys and
+  aggregates, such as `COUNT(*) > 1`, `COALESCE(SUM(n), 0)` or `UPPER(key)`,
+  counts too: the state keeps the keys and aggregates, and each refresh computes
+  the output from them, at its own instant if the output reads the clock. The
+  state of a `DISTINCT` read counts the input rows of each of its rows, so a row
+  leaves only with the last input row behind it. An
   input is maintained when every read of it whole is such a read; its other
   probes stay probes. No size limit applies, and `EXPLAIN CREATE` and refresh
   evidence list the input under `maintained` with its grouping keys. Each refresh

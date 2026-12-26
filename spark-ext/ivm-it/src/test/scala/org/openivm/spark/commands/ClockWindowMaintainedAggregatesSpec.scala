@@ -213,20 +213,29 @@ class ClockWindowMaintainedAggregatesSpec extends IvmParitySpecBase("clock-windo
 
   it("names what keeps each other input it reads whole from being state") {
     notifications("cwma_why_n")
+    notifications("cwma_why_r")
     staged("cwma_why_s")
     sql("CREATE TABLE cwma_why_k (kind STRING, tier STRING) USING DELTA")
     sql("INSERT INTO cwma_why_k VALUES ('vm', 'compute'), ('disk', 'storage')")
     val query =
       """WITH parameters AS (SELECT current_timestamp() AS as_of),
         |flagged AS (SELECT kind, COUNT(*) > 1 AS many FROM cwma_why_n GROUP BY kind),
+        |ranked AS (
+        |  SELECT kind, MAX(seq) AS arrivals
+        |  FROM (SELECT kind, ROW_NUMBER() OVER (PARTITION BY kind ORDER BY event_ts) AS seq FROM cwma_why_r)
+        |  GROUP BY kind
+        |),
         |tiered AS (
         |  SELECT k.tier, COUNT(*) AS staged FROM cwma_why_s s JOIN cwma_why_k k ON s.kind = k.kind GROUP BY k.tier
         |)
-        |SELECT f.kind, f.many, t.tier, t.staged, p.as_of
-        |FROM flagged f CROSS JOIN tiered t CROSS JOIN parameters p""".stripMargin
-    val why = unmaintained(explain("cwma_why_v", query))
-    why.keySet shouldBe Set("cwma_why_n", "cwma_why_s", "cwma_why_k")
-    why("cwma_why_n") should include("outputs (count(1) > 1), which is neither an aggregate nor a GROUP BY key")
+        |SELECT f.kind, f.many, r.arrivals, t.tier, t.staged, p.as_of
+        |FROM flagged f JOIN ranked r ON f.kind = r.kind CROSS JOIN tiered t CROSS JOIN parameters p""".stripMargin
+    val explained = explain("cwma_why_v", query)
+    // An output computed from the keys and aggregates, such as COUNT(*) > 1, leaves its input state.
+    inputs(explained.path("clock_window"), "maintained") shouldBe Set("cwma_why_n")
+    val why = unmaintained(explained)
+    why.keySet shouldBe Set("cwma_why_r", "cwma_why_s", "cwma_why_k")
+    why("cwma_why_r") should include("a window function reads it before any aggregate does")
     why("cwma_why_s") should (include("it is joined with") and include("cwma_why_k"))
     why("cwma_why_k") should (include("it is joined with") and include("cwma_why_s"))
   }

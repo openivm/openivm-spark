@@ -953,8 +953,9 @@ private[commands] object ClockWindow extends PredicateHelper {
         Refusal(Unsupported, s"the query reads ${proof.unhandled.distinct.mkString(", ")}, not a Delta table")
       )
     // An input read whole only through aggregates it keeps as state is neither a lookup nor a windowed view, and a probe
-    // read only through one is no probe. An aggregate with a COUNT(DISTINCT) is kept once split as Spark splits it; the
-    // view keeps the split only where it keeps another input as state.
+    // read only through one is no probe. An aggregate with a COUNT(DISTINCT) is kept once split as Spark splits it, and
+    // one with an output computed from its keys and aggregates once that output is computed above them; the view keeps
+    // these splits only where they keep another input as state.
     val (plan, detection) =
       if (!maintain) visited -> MaintainedReads.Detection.Empty
       else {
@@ -962,7 +963,7 @@ private[commands] object ClockWindow extends PredicateHelper {
         val keyedReads = proof.probes.map(_._1).zip(proof.probed).toSeq
         val unsplit    = MaintainedReads.detect(visited, sourceOf, wholeReads, keyedReads)
         val candidates = MaintainedReads.identities((wholeReads ++ keyedReads).map(_._2))
-        val split      = MaintainedReads.splitDistinct(visited, sourceOf, candidates, unsplit.summarized)
+        val split      = MaintainedReads.split(visited, sourceOf, candidates, unsplit.summarized)
         val detected =
           if (split eq visited) unsplit else MaintainedReads.detect(split, sourceOf, wholeReads, keyedReads)
         if (unsplit.inputs.subsetOf(detected.inputs) && detected.inputs != unsplit.inputs) split -> detected

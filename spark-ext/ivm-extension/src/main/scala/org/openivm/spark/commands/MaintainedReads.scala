@@ -59,8 +59,9 @@ import scala.util.control.NonFatal
   *
   * A summary is a clock-free aggregate of MIN, MAX, COUNT and integral SUM, grouped or global, over projections and
   * filters of one read of a lookup, a probe or a windowed view. COUNT_IF, BOOL_OR and BOOL_AND count as the COUNT, MAX
-  * and MIN Spark runs them as ([[normalized]]), and a COUNT(DISTINCT) once split as Spark splits it
-  * ([[splitDistinct]]). Its state at an input version holds that aggregate over
+  * and MIN Spark runs them as ([[normalized]]), a COUNT(DISTINCT) once split as Spark splits it, and an output that is
+  * an expression of the keys and aggregates once computed above them ([[split]]). Its state at an input version holds
+  * that aggregate over
   * the rows the view reads from the input at that version, so it is a pure function of the version, the definition and
   * the view's target table. A refresh takes the state at the version it pins: the generation written for that version,
   * or the newest earlier one with the input's accepted changes since then applied, or a rebuild from the pinned read when
@@ -324,7 +325,7 @@ private[commands] object MaintainedReads extends Logging {
       Detection(distinct.values.toVector, identities(keptReads.map(_._2)), keptReads.map(_._1).toSet, covered)
     }
 
-  /** Marks an Expand that [[splitDistinct]] built, which a summary reads through as it reads through a projection. */
+  /** Marks an Expand that [[split]] built, which a summary reads through as it reads through a projection. */
   private val Split = TreeNodeTag[Unit]("openivm.maintainedRead.distinctSplit")
 
   /** A COUNT(DISTINCT) the split keeps as state: no FILTER, and arguments that are plain and not constant. */
@@ -334,14 +335,12 @@ private[commands] object MaintainedReads extends Logging {
       case _        => false
     })
 
-  /** `plan` with each aggregate over a whole read among `candidates` that no summary takes (`summarized`), whose keys
-    * are plain and whose aggregates are supported or a COUNT(DISTINCT) the split keeps, split as Spark's optimizer
-    * splits distinct aggregates: an Expand of each row into one row per argument set of its COUNT(DISTINCT)s and one for
-    * its other aggregates, the aggregate of those rows by its keys, those arguments and the set, which a summary keeps
-    * as state, and the aggregate of that by its keys, which a refresh computes from the state. A delete that removes the
-    * last row of a value removes the value's group, so each count stays exact.
+  /** `plan` with each aggregate over a whole read among `candidates` that no summary takes (`summarized`) split into an
+    * aggregate a summary keeps as state and what a refresh computes from that state: as Spark's optimizer splits
+    * distinct aggregates when it has a COUNT(DISTINCT) ([[distinctSplit]]), or into its keys and aggregates under a
+    * projection when an output is an expression of them ([[lifted]]).
     */
-  def splitDistinct(
+  def split(
       plan: LogicalPlan,
       sourceOf: LogicalPlan => Option[String],
       candidates: java.util.Set[LogicalPlan],
@@ -351,19 +350,28 @@ private[commands] object MaintainedReads extends Logging {
       case a: Aggregate if chain(a.child, sourceOf, candidates).exists { case (_, read) =>
             !summarized.contains(read)
           } =>
-        split(a).getOrElse(a)
+        distinctSplit(a).orElse(lifted(a)).getOrElse(a)
     }
 
-  private def split(a: Aggregate): Option[Aggregate] = {
+  private def unique[E <: Expression](es: Seq[E]): Vector[E] =
+    es.foldLeft(Vector.empty[E])((seen, e) => if (seen.exists(_.semanticEquals(e))) seen else seen :+ e)
+
+  private def at(es: Seq[Expression], e: Expression): Int = es.indexWhere(_.semanticEquals(e))
+
+  private def named(e: Expression): String = e match {
+    case n: NamedExpression => n.name
+    case other              => Try(toPrettySQL(other)).getOrElse("key")
+  }
+
+  /** `a`, whose keys are plain and whose aggregates are supported or a COUNT(DISTINCT) the split keeps, split as
+    * Spark's optimizer splits distinct aggregates: an Expand of each row into one row per argument set of its
+    * COUNT(DISTINCT)s and one for its other aggregates, the aggregate of those rows by its keys, those arguments and the
+    * set, which a summary keeps as state, and the aggregate of that by its keys, which a refresh computes from the
+    * state. A delete that removes the last row of a value removes the value's group, so each count stays exact.
+    */
+  private def distinctSplit(a: Aggregate): Option[Aggregate] = {
     val aggregates = a.aggregateExpressions.flatMap(_.collect { case ae: AggregateExpression => ae })
-    def unique[E <: Expression](es: Seq[E]): Vector[E] =
-      es.foldLeft(Vector.empty[E])((seen, e) => if (seen.exists(_.semanticEquals(e))) seen else seen :+ e)
-    def at(es: Seq[Expression], e: Expression): Int = es.indexWhere(_.semanticEquals(e))
-    def nulled(e: Expression): Expression           = Literal.create(null, e.dataType)
-    def named(e: Expression): String = e match {
-      case n: NamedExpression => n.name
-      case other              => Try(toPrettySQL(other)).getOrElse("key")
-    }
+    def nulled(e: Expression): Expression = Literal.create(null, e.dataType)
     val keyed = a.groupingExpressions.forall(plain) && a.aggregateExpressions.forall {
       case attribute: Attribute => at(a.groupingExpressions, attribute) >= 0
       case _                    => true
@@ -447,6 +455,38 @@ private[commands] object MaintainedReads extends Logging {
     }
   }
 
+  /** `a` as the aggregate of its keys and aggregates alone, which a summary keeps as state, under a projection that
+    * computes each output from them, when its keys are plain, its aggregates supported, and an output is an expression
+    * of them that no slot holds, such as `COUNT(*) > 1`, `COALESCE(SUM(n), 0)` or `UPPER(key)`. Each output keeps its
+    * ID, so the operators above it read it as before. An output may read the clock: a refresh computes the projection
+    * at the instant it freezes, as it computes the rest of the view.
+    */
+  private def lifted(a: Aggregate): Option[LogicalPlan] = {
+    val aggregates = a.aggregateExpressions.flatMap(_.collect { case ae: AggregateExpression => ae })
+    val computable = a.aggregateExpressions.forall(e => e.deterministic && !SubqueryExpression.hasSubquery(e))
+    if (slots(a).isDefined || !computable || !a.groupingExpressions.forall(plain) || !aggregates.forall(supported))
+      None
+    else {
+      val values                        = unique(aggregates)
+      val keys                          = a.groupingExpressions.map(k => Alias(k, named(k))())
+      val held                          = values.map(ae => Alias(ae, named(ae))())
+      def key(e: Expression): Attribute = keys(at(a.groupingExpressions, e)).toAttribute
+      val outputs = a.aggregateExpressions.map {
+        case attribute: Attribute if at(a.groupingExpressions, attribute) >= 0 =>
+          Alias(key(attribute), attribute.name)(exprId = attribute.exprId, qualifier = attribute.qualifier)
+        case output =>
+          output
+            .transformDown {
+              case ae: AggregateExpression                => held(at(values, ae)).toAttribute
+              case e if at(a.groupingExpressions, e) >= 0 => key(e)
+            }
+            .asInstanceOf[NamedExpression]
+      }
+      val inner = Aggregate(a.groupingExpressions, keys ++ held, a.child)
+      if (outputs.forall(_.references.subsetOf(inner.outputSet))) Some(Project(outputs, inner)) else None
+    }
+  }
+
   /** Why no summary keeps `input` as state, from the first of its whole `reads` that no summary takes: what reads it
     * before, or instead of, an aggregate a refresh can update from the input's changes.
     */
@@ -527,10 +567,18 @@ private[commands] object MaintainedReads extends Logging {
               "(it keeps MIN, MAX, COUNT, COUNT(DISTINCT), integer SUM, COUNT_IF, BOOL_OR and BOOL_AND)"
           )
       )
-      .orElse(a.aggregateExpressions.find(e => !slotted(a, e)).map { e =>
-        s"the aggregate over it outputs ${shown(e)}, which is neither an aggregate nor a GROUP BY key; compute it " +
-          "in an outer query instead"
-      })
+      .orElse(
+        // An output computed from the keys and aggregates is no reason: the split computes it above them.
+        if (lifted(a).isDefined) None
+        else
+          a.aggregateExpressions
+            .find(SubqueryExpression.hasSubquery)
+            .map(e => s"the aggregate over it outputs ${shown(e)}, which has a subquery")
+            .orElse(a.aggregateExpressions.find(e => !slotted(a, e)).map { e =>
+              s"the aggregate over it outputs ${shown(e)}, which is neither an aggregate nor a GROUP BY key; " +
+                "compute it in an outer query instead"
+            })
+      )
 
   // Whether an output of `a` is a supported aggregate or a grouping key, as `slots` maps it.
   private def slotted(a: Aggregate, e: NamedExpression): Boolean = e match {
