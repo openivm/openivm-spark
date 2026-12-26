@@ -32,7 +32,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 import org.apache.spark.sql.delta.files.{TahoeFileIndex, TahoeLogFileIndex}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.types.{ArrayType, BinaryType, DataType, MapType, StringType, StructType, UserDefinedType}
-import org.openivm.spark.common.{DeltaTableVersion, MvMetadata, SqlSettingsDigestInput}
+import org.openivm.spark.common.{DeltaTableVersion, MvMetadata, SqlSettingsDigestInput, StatementSnapshots}
 
 import java.security.MessageDigest
 import scala.util.control.NonFatal
@@ -294,7 +294,7 @@ private[commands] object FullSourceSnapshot {
         if (!tracked.keySet.subsetOf(scans.keySet)) None
         else {
           val sources = scans.toSeq.sortBy(_._1).map { case (path, indexes) =>
-            val snapshot = indexes.head.deltaLog.update()
+            val snapshot = StatementSnapshots.latest(indexes.head.deltaLog)
             val versions = indexes.map {
               case pinned: TahoeLogFileIndex => pinned.versionToUse.getOrElse(snapshot.version)
               case _                         => snapshot.version

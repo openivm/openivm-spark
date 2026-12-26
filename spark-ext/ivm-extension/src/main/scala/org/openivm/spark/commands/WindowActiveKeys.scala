@@ -968,7 +968,9 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
   }
 
   /** One MERGE that deletes every stored row of the changed keys and inserts their recomputed rows.
-    * The keys travel in separate, source-typed columns so the NULL-safe match is unchanged.
+    * The keys travel in separate, source-typed columns so the NULL-safe match is unchanged. A row to insert
+    * carries its own key there, or NULL where it does not fit the key's type, though only a delete marker can match,
+    * so the MERGE shuffles the inserts by key rather than sending every one to the task of a NULL key.
     */
   def keyedReplaceMerge(
       targetRef: String,
@@ -988,7 +990,11 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     s"""|MERGE INTO $targetRef AS v
         |USING (
         |  SELECT ${columns.map(c => s"openivm_new.$c").mkString(", ")},
-        |         ${keyTypes.zip(keyCols).map { case (t, c) => s"CAST(NULL AS $t) AS $c" }.mkString(", ")},
+        |         ${keys
+         .zip(keyTypes)
+         .zip(keyCols)
+         .map { case ((k, t), c) => s"TRY_CAST(openivm_new.${quote(k)} AS $t) AS $c" }
+         .mkString(", ")},
         |         false AS $deleteCol
         |  FROM ($replacementSql) openivm_new
         |  UNION ALL

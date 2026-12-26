@@ -18,7 +18,20 @@ import org.apache.spark.sql.catalyst.plans.{
 }
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
-import org.apache.spark.sql.types.{DataType, DateType, IntegerType, LongType, StringType, TimestampType}
+import org.apache.spark.sql.openivm.StreamingDatasetAccess
+import org.apache.spark.sql.types.{
+  BooleanType,
+  ByteType,
+  DataType,
+  DateType,
+  DecimalType,
+  IntegerType,
+  LongType,
+  ShortType,
+  StringType,
+  TimestampNTZType,
+  TimestampType
+}
 import org.openivm.spark.common.{
   DeltaCommitClassifier,
   DeltaTableVersion,
@@ -432,9 +445,10 @@ private[commands] object ClockWindow extends PredicateHelper {
   private val MaxDisjunctions = 8
 
   /** Clock values that one-row projections define and joins bring in, by attribute. A UNION reuses the attribute IDs
-    * of its first branch for values of every branch, so its outputs are never constant.
+    * of its first branch for values of every branch, so its outputs are never constant. Without `nullExtended`, neither
+    * is a value from a side an outer join extends with nulls, nor anything projected from it above that join.
     */
-  private def clockConstants(plan: LogicalPlan): Map[ExprId, Expression] = {
+  private def clockConstants(plan: LogicalPlan, nullExtended: Boolean = true): Map[ExprId, Expression] = {
     val known = mutable.Map.empty[ExprId, Expression]
     def bind(e: Expression): Expression = e.transform {
       case a: Attribute if known.contains(a.exprId) => known(a.exprId)
@@ -454,12 +468,21 @@ private[commands] object ClockWindow extends PredicateHelper {
                 known(a.exprId) = value
             case _ => ()
           }
-        case _: Union | _: Expand => node.output.foreach(a => known.remove(a.exprId))
-        case _                    => ()
+        case _: Union | _: Expand     => node.output.foreach(a => known.remove(a.exprId))
+        case j: Join if !nullExtended => padded(j).foreach(a => known.remove(a.exprId))
+        case _                        => ()
       }
     }
     visit(plan)
     known.toMap
+  }
+
+  /** The outputs of `join` that it extends with nulls for rows without a match. */
+  private def padded(join: Join): Seq[Attribute] = join.joinType match {
+    case LeftOuter  => join.right.output
+    case RightOuter => join.left.output
+    case FullOuter  => join.left.output ++ join.right.output
+    case _          => Nil
   }
 
   private final class Proof(
@@ -1022,7 +1045,19 @@ private[commands] object ClockWindow extends PredicateHelper {
 
     def changes(input: ClockedCdf.Inputs): Option[ClockedCdf.Result] = {
       requireProbesWithinLimit(input.meta.name, this)
-      Some(ClockedCdf.Update(Reason, () => write(input.spark, input.meta, rows(input))))
+      Some(
+        ClockedCdf.Update(
+          Reason,
+          () =>
+            write(
+              input.spark,
+              input.meta,
+              rows(input),
+              input.profile,
+              movedColumn(spark, admission.plan, DateTimeUtils.instantToMicros(input.previous), micros)
+            )
+        )
+      )
     }
 
     // Without the replay policy of each maintained input, the recompute reads that input whole, as without state.
@@ -1051,25 +1086,94 @@ private[commands] object ClockWindow extends PredicateHelper {
       freeze(spark, admission.plan, micros).map(Recompute(spark, admission, _, micros))
     }
 
-  /** Replaces the rows of `meta`'s table by `rows`, writing only those that changed. Each attempt compares with the
-    * table's head, so a retry after a committed attempt writes nothing.
+  /** The output columns of `plan` that hold one clock value in every row, with that value. Each is defined by a
+    * projection of the clock and constants alone, such as a one-row CTE of instants, and reaches the output through
+    * projections, filters, inner joins, GROUP BY keys and windows, never from a side that an outer join extends with
+    * nulls, whether a projection above that join passes it on, renames it or derives another value from it. A UNION or
+    * a grouping set makes such a value one of several, so its output is no such column ([[clockConstants]]).
     */
-  def write(spark: SparkSession, meta: MvMetadata, rows: DataFrame): Unit = {
-    val head  = DeltaTableVersion.requireLatest(spark, meta.location)
-    val prior = StatementClockProjection.previousRows(spark, meta.copy(lastVersion = head))
-    if (RecomputeDiff.supports(prior.schema)) {
-      val changed = RecomputeDiff.changes(rows, prior, prior.schema).persist()
-      try RecomputeDiff.write(spark, meta.location, changed, prior.schema)
-      finally changed.unpersist()
-    } else
-      rows.write
-        .format("delta")
-        .mode("overwrite")
-        .option("replaceWhere", "true")
-        .option("partitionOverwriteMode", "static")
-        .option("userMetadata", DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.FullRecomputeCdfCommit))
-        .save(meta.location)
+  private[commands] def uniformClockColumns(plan: LogicalPlan): Seq[(Attribute, Expression)] = {
+    val constants = clockConstants(plan, nullExtended = false)
+    plan.output.collect {
+      case a
+          if exactlyComparable(a.dataType) && constants
+            .get(a.exprId)
+            .exists(_.exists(e => clock(e) || MvDeterminism.isTimeDependent(e))) =>
+        a -> constants(a.exprId)
+    }
   }
+
+  // Values whose equality as JVM objects is the equality a MERGE compares rows by.
+  private def exactlyComparable(dataType: DataType): Boolean = dataType match {
+    case TimestampType | TimestampNTZType | DateType | StringType | BooleanType => true
+    case ByteType | ShortType | IntegerType | LongType | _: DecimalType         => true
+    case _                                                                      => false
+  }
+
+  /** The first of `plan`'s [[uniformClockColumns]] whose value at `from` differs from its value at `to`: every row
+    * computed at `from` holds the first value and every row computed at `to` the second, so no row of one equals a row
+    * of the other.
+    */
+  private[commands] def movedColumn(spark: SparkSession, plan: LogicalPlan, from: Long, to: Long): Option[String] =
+    Try {
+      val uniform = uniformClockColumns(plan)
+      if (uniform.isEmpty || from == to) None
+      else {
+        val values = Project(uniform.map { case (column, value) => Alias(value, column.name)() }, OneRowRelation())
+        def at(micros: Long): Option[org.apache.spark.sql.Row] =
+          freeze(spark, values, micros).map(StreamingDatasetAccess.ofRows(spark, _).collect().head)
+        for {
+          before <- at(from)
+          after  <- at(to)
+          moved  <- uniform.indices.find(i => before.get(i) != after.get(i))
+        } yield uniform(moved)._1.name
+      }
+    }.toOption.flatten
+
+  /** Replaces the rows of `meta`'s table by `rows`. With `moved`, a column whose one clock value every row holds has
+    * moved since the stored rows were computed, so while the table still holds them no row of `rows` equals a stored
+    * row: one overwrite writes them, a signed refresh write whose consumers read it as change rows. Otherwise only the
+    * rows that changed are written. Each attempt compares with the table's head, so a retry after a committed attempt
+    * writes nothing.
+    */
+  def write(
+      spark: SparkSession,
+      meta: MvMetadata,
+      rows: DataFrame,
+      profile: RefreshProfile = RefreshProfile.NoOp,
+      moved: Option[String] = None
+  ): Unit = {
+    val head = DeltaTableVersion.requireLatest(spark, meta.location)
+    moved.filter(_ => head == meta.lastVersion) match {
+      case Some(column) =>
+        profile.timeStep("clock_window_overwrite", s"moved_column=$column")(replace(spark, meta, rows))
+      case None =>
+        val prior = StatementClockProjection.previousRows(spark, meta.copy(lastVersion = head))
+        if (RecomputeDiff.supports(prior.schema)) {
+          val changed = RecomputeDiff.changes(rows, prior, prior.schema).persist()
+          try {
+            // The count fills the cache the write reads next, so it only splits the time between diff and write.
+            if (profile.isActive) {
+              val start = System.nanoTime()
+              val count = changed.count()
+              profile.appendStep("clock_window_diff", s"changed_rows=$count", (System.nanoTime() - start) / 1000000L)
+            }
+            val (removed, appended) =
+              profile.timeStep("clock_window_merge")(RecomputeDiff.write(spark, meta.location, changed, prior.schema))
+            profile.appendStep("clock_window_merged", s"removed_rows=$removed;appended_rows=$appended", 0L)
+          } finally changed.unpersist()
+        } else profile.timeStep("clock_window_overwrite", "unsupported_columns")(replace(spark, meta, rows))
+    }
+  }
+
+  private def replace(spark: SparkSession, meta: MvMetadata, rows: DataFrame): Unit =
+    rows.write
+      .format("delta")
+      .mode("overwrite")
+      .option("replaceWhere", "true")
+      .option("partitionOverwriteMode", "static")
+      .option("userMetadata", DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.FullRecomputeCdfCommit))
+      .save(meta.location)
 
   /** The analysis an intercept-mode CREATE records, with the session time zone its clock binds in. Base64 keeps the
     * bounds' SQL literals out of the quoted table property.
