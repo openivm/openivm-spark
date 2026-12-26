@@ -9,6 +9,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   Ascending,
   Attribute,
   CreateNamedStruct,
+  EqualNullSafe,
   EqualTo,
   ExprId,
   Expression,
@@ -19,6 +20,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   NullsFirst,
   RowNumber,
   SortOrder,
+  SubqueryExpression,
   WindowExpression
 }
 import org.apache.spark.sql.catalyst.expressions.aggregate.{
@@ -33,9 +35,12 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{
   Sum
 }
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
+import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter}
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
+  Distinct,
   Filter,
+  Join,
   LocalRelation,
   LogicalPlan,
   Project,
@@ -52,16 +57,18 @@ import org.openivm.spark.common.{FeatureGate, RefreshTypeCode}
 import java.util.UUID
 import scala.util.Try
 
-/** Refreshes a view whose every input skips change commits from the view's own rows (#522).
+/** Refreshes a view whose every input skips change commits from the view's own rows or kept state (#522).
   *
   * Between resets such an input only grows: a refresh's accepted rows are those its view last read plus the rows its
   * feed appended. When the view keeps the first row of each partition of a `ROW_NUMBER`, or groups counts, integral
   * sums and extremes, over projections, filters and `UNION ALL` of those inputs, each key the appends reach takes its
   * new row from its stored row and the appended rows alone. One `MERGE` inserts a new key,
   * replaces a stored winner that an appended row now ranks before, or adds an appended count, sum or extreme to a stored
-  * group, so the refresh reads none of the inputs' history. A reset, a replacement, an AUTO rebuild or a resumed input
-  * arrives as an overwrite, which recomputes the view and never reaches this path. Any other view or refresh keeps its
-  * plan, and the refresh profile and evidence say why under `append_state`.
+  * group. A view of per-key aggregates its rows don't hold, such as a `MAX_BY` of each key alone or joined to another
+  * on that key, keeps each aggregate as a maintained summary of its input instead where summaries are enabled, and replaces the reached keys' rows
+  * recomputed from the summaries. Either way the refresh reads none of the inputs' history. A reset, a replacement, an
+  * AUTO rebuild or a resumed input arrives as an overwrite, which recomputes the view and never reaches this path. Any
+  * other view or refresh keeps its plan, and the refresh profile and evidence say why under `append_state`.
   */
 private[commands] object AppendState extends Logging {
   import ClockedCdf.{Inputs, Plan, Update}
@@ -83,14 +90,16 @@ private[commands] object AppendState extends Logging {
   private final case class Stored(column: String)              extends Term
   private final case class Struct(fields: Seq[(String, Term)]) extends Term
 
-  /** A view this path maintains: its query `root`, the row-local `input` its top operator reads, and the stored columns
-    * that identify a key.
-    */
+  /** A view this path maintains, and the stored columns that identify a key. */
   private sealed trait Shape {
     def name: String
+    def keys: Seq[String]
+  }
+
+  /** A view kept as its own rows: its query `root` and the row-local `input` its top operator reads. */
+  private sealed trait Kept extends Shape {
     def root: LogicalPlan
     def input: LogicalPlan
-    def keys: Seq[String]
   }
 
   private final case class Ranked(
@@ -98,7 +107,7 @@ private[commands] object AppendState extends Logging {
       input: LogicalPlan,
       keys: Seq[String],
       order: Seq[(Term, SortOrder)]
-  ) extends Shape {
+  ) extends Kept {
     def name: String = "ranked"
   }
 
@@ -107,8 +116,20 @@ private[commands] object AppendState extends Logging {
       input: LogicalPlan,
       keys: Seq[String],
       measures: Seq[(String, Measure)]
-  ) extends Shape {
+  ) extends Kept {
     def name: String = "grouped"
+  }
+
+  /** A view of `aggregates` that each group by one shared key, alone or joined on it, each kept as a maintained summary
+    * of its input: an output row of a key reads only that key's row of each aggregate.
+    */
+  private final case class Summarized(
+      root: LogicalPlan,
+      keys: Seq[String],
+      aggregates: Seq[Aggregate],
+      summaries: Seq[MaintainedReads.Summary]
+  ) extends Shape {
+    def name: String = "summarized"
   }
 
   /** The update of a refresh whose every input is append-only, from the view's query as written, or None to keep
@@ -137,21 +158,67 @@ private[commands] object AppendState extends Logging {
       _        <- check(!EvaluationClock.dependsOn(query), "clock")
       _        <- check(tieFree(input, query), "tie_dependent")
       sourceOf <- WindowRefreshSources.resolve(spark, sources).toRight("ambiguous_inputs")
-      shape    <- analyze(query, sourceOf)
-      delta    <- appended(input, shape.input, sourceOf)
-    } yield shape -> shape.root.transformDown { case node if node eq shape.input => delta }
+      shape    <- shaped(query, sourceOf, FeatureGate.appendStateSummariesEnabled(spark))
+      write    <- prepared(input, shape, sourceOf)
+    } yield shape -> write
     chosen match {
       case Left(reason) =>
         record(input, mapper.createObjectNode().put("applied", false).put("reason", reason))
         None
-      case Right((shape, rows)) =>
+      case Right((shape, write)) =>
         val node = mapper.createObjectNode().put("applied", true).put("shape", shape.name)
         val keys = node.putArray("keys")
         shape.keys.foreach(keys.add(_))
         record(input, node)
-        logInfo(s"[openivm-mv] ${input.meta.name} refreshes its ${shape.name} rows from its stored rows and appends")
-        Some(Update(plan.reason, () => merge(input, shape, StreamingDatasetAccess.ofRows(spark, rows))))
+        logInfo(s"[openivm-mv] ${input.meta.name} refreshes its ${shape.name} rows from its state and appends")
+        Some(Update(plan.reason, write))
     }
+  }
+
+  // A view kept as its own rows when its top operator allows, else as maintained summaries where those are enabled. A
+  // view that is neither gives the first reason, unless its top is no operator its own rows can keep.
+  private def shaped(
+      query: LogicalPlan,
+      sourceOf: LogicalPlan => Option[String],
+      summaries: Boolean
+  ): Either[String, Shape] =
+    analyze(query, sourceOf) match {
+      case Left(kept) =>
+        summarized(MaintainedReads.normalized(query), sourceOf) match {
+          case Right(_) if !summaries => Left("summaries_disabled")
+          case found                  => found.left.map(other => if (kept == "query_shape") other else kept)
+        }
+      case shape => shape
+    }
+
+  /** The write of `shape`'s update, built from this refresh's appends. */
+  private def prepared(
+      input: Inputs,
+      shape: Shape,
+      sourceOf: LogicalPlan => Option[String]
+  ): Either[String, () => Unit] = shape match {
+    case kept: Kept =>
+      appended(input, kept.input, sourceOf).map { delta =>
+        val rows = kept.root.transformDown { case node if node eq kept.input => delta }
+        () => merge(input, kept, StreamingDatasetAccess.ofRows(input.spark, rows))
+      }
+    case s: Summarized =>
+      val key = s.keys.head
+      all(s.aggregates) { a =>
+        appended(input, a.child, sourceOf).map(delta => Project(Seq(Alias(a.groupingExpressions.head, key)()), delta))
+      }.flatMap { reached =>
+        check(reached.map(_.output.head.dataType).distinct.size == 1, "group_key").map { _ => () =>
+          {
+            val spark = input.spark
+            val keys =
+              StreamingDatasetAccess.ofRows(spark, Distinct(if (reached.size == 1) reached.head else Union(reached)))
+            val rows = MaintainedReads.withRankedAggregates(
+              MaintainedReads.rows(input, s.root, s.summaries, 0L)
+            )
+            WindowActiveKeys.replaceKeys(input.target, keys, UnionRepairKeys.restrict(rows, keys))
+          }
+        }
+      }
   }
 
   private def check(holds: Boolean, reason: String): Either[String, Unit] = if (holds) Right(()) else Left(reason)
@@ -340,6 +407,70 @@ private[commands] object AppendState extends Logging {
       )
     } yield Grouped(root, a.child, columns.collect { case (name, GroupKey) => name }, columns)
 
+  /** The aggregates below `node` that each group by the one expression `key` holds, through projections and filters
+    * that keep `key` and joins on its equality with one more such aggregate: each output row of a key then reads only
+    * that key's row of each aggregate.
+    */
+  private def perKey(node: LogicalPlan, key: Attribute): Option[Seq[Aggregate]] = node match {
+    case p: Project if p.projectList.forall(local) =>
+      p.projectList.find(_.exprId == key.exprId).flatMap {
+        case a: Attribute           => perKey(p.child, a)
+        case Alias(a: Attribute, _) => perKey(p.child, a)
+        case _                      => None
+      }
+    case f: Filter if local(f.condition) => perKey(f.child, key)
+    case s: SubqueryAlias                => perKey(s.child, key)
+    case j: Join if (j.joinType == Inner || j.joinType == LeftOuter) && j.left.outputSet.contains(key) =>
+      val other = j.condition.collect {
+        case EqualTo(l: Attribute, r: Attribute) if l.exprId == key.exprId       => r
+        case EqualTo(r: Attribute, l: Attribute) if l.exprId == key.exprId       => r
+        case EqualNullSafe(l: Attribute, r: Attribute) if l.exprId == key.exprId => r
+        case EqualNullSafe(r: Attribute, l: Attribute) if l.exprId == key.exprId => r
+      }
+      for {
+        r     <- other.filter(a => j.right.outputSet.contains(a))
+        left  <- perKey(j.left, key)
+        right <- perKey(j.right, r)
+      } yield left ++ right
+    case a: Aggregate if a.groupingExpressions.size == 1 =>
+      a.aggregateExpressions
+        .find(_.exprId == key.exprId)
+        .filter {
+          case Alias(child, _) => child.semanticEquals(a.groupingExpressions.head)
+          case other           => other.semanticEquals(a.groupingExpressions.head)
+        }
+        .map(_ => Seq(a))
+    case _ => None
+  }
+
+  // The topmost read of each input, as maintained summaries take their reads.
+  private def reads(plan: LogicalPlan, sourceOf: LogicalPlan => Option[String]): Seq[(String, LogicalPlan)] =
+    sourceOf(plan) match {
+      case Some(name) => Seq(name -> plan)
+      case None =>
+        plan.children.flatMap(reads(_, sourceOf)) ++
+          plan.expressions.flatMap(_.collect { case s: SubqueryExpression => s.plan }).flatMap(reads(_, sourceOf))
+    }
+
+  private def summarized(root: LogicalPlan, sourceOf: LogicalPlan => Option[String]): Either[String, Shape] = {
+    val keyed = root.output.iterator
+      .filter(a => CdfNetChangeGrouping.lossless(a.dataType))
+      .flatMap(a => perKey(root, a).map(a -> _))
+      .toSeq
+      .headOption
+    for {
+      found <- keyed.toRight("query_shape")
+      key        = found._1
+      aggregates = found._2
+      _ <- check(aggregates.forall(a => linear(a.child, sourceOf)), "input_shape")
+      whole     = reads(root, sourceOf)
+      detection = MaintainedReads.withRankedAggregates(MaintainedReads.detect(root, sourceOf, whole, Nil))
+      _ <- check(whole.forall { case (_, read) => detection.covered.contains(read) }, "unsummarized_read")
+      _ <- check(detection.summaries.forall(_.shape == "aggregate"), "summary_shape")
+      _ <- check(aggregates.forall(a => detection.summaries.exists(_.matches(a))), "unsummarized_aggregate")
+    } yield Summarized(root, Seq(key.name), aggregates, detection.summaries)
+  }
+
   /** `input` over the rows this refresh's inputs appended, under `input`'s own output attributes. An input without
     * changes reads no rows; a change row that isn't an append fails the refresh instead of being read as one.
     */
@@ -433,7 +564,7 @@ private[commands] object AppendState extends Logging {
   /** One MERGE of the appended rows' result, `rows`, into the view: a new key is inserted, and a stored key keeps its
     * row unless the appended rows change it.
     */
-  private def merge(input: Inputs, shape: Shape, rows: DataFrame): Unit = {
+  private def merge(input: Inputs, shape: Kept, rows: DataFrame): Unit = {
     val spark   = input.spark
     val source  = s"openivm_append_${UUID.randomUUID().toString.replace("-", "_")}"
     val columns = rows.schema.fieldNames.toSeq
