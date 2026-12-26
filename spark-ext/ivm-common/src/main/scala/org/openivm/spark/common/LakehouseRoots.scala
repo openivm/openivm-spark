@@ -135,7 +135,7 @@ object LakehouseRoots {
 
   /** Binds the home for a read of `id`, as a command on it does, when the application names no state-sync location
     * and `id` is in a lakehouse: an application whose first statement reads such a view restores the state its
-    * lakehouse publishes.
+    * lakehouse publishes. Run it in [[command]].
     */
   def bindForRead(spark: SparkSession, id: TableIdentifier, kind: String): Unit =
     if (!stateSyncNamed(spark) && ofObject(spark, id).nonEmpty) bind(spark, id, kind)
