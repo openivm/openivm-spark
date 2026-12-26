@@ -3,7 +3,13 @@ package org.openivm.spark.parity
 import org.openivm.spark.parity.base.IvmParitySpecBase
 
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.openivm.spark.common.{CdfWatermarkCatalog, MvCatalog, MvMetadata, StagingCatalog}
+import org.openivm.spark.common.{
+  CdfWatermarkCatalog,
+  MvCatalog,
+  MvMetadata,
+  OpenIvmViewStateLostException,
+  StagingCatalog
+}
 import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 
 /** Slice of `ParserSpec` covering REFRESH idempotency, INSERT+DELETE-in-the-
@@ -146,7 +152,9 @@ abstract class ParserRefreshScenarios extends IvmParitySpecBase("parser-refresh"
       row.getString(2) shouldBe target
       row.isNullAt(3) shouldBe true
       row.getString(4) shouldBe reason
-      Option(row.getString(5)) shouldBe (if (reason == "registration_missing") None else Some("AUTO"))
+      // A registration records the refresh policy, so a name without one reports none.
+      val registered = !Seq("registration_missing", "state_lost").contains(reason)
+      Option(row.getString(5)) shouldBe (if (registered) Some("AUTO") else None)
     }
 
     it("reports only truly absent names as absent") {
@@ -416,8 +424,13 @@ abstract class ParserRefreshScenarios extends IvmParitySpecBase("parser-refresh"
         assertMvCorrect("ensure_mv_p15", "SELECT id FROM ensure_src_p15")
         val finalVersion = io.delta.tables.DeltaTable.forPath(spark, meta.location).history(1).head().getLong(0)
         MvCatalog.remove(spark, meta.name)
-        decline(target, "registration_missing")
-        intercept[Exception](guarded(target))
+        // OpenIVM created and refreshed the view, so its relations without a registration are lost state (#486).
+        decline(target, "state_lost")
+        val lost = intercept[Exception](guarded(target))
+        Iterator
+          .iterate[Throwable](lost)(_.getCause)
+          .takeWhile(_ != null)
+          .exists(_.isInstanceOf[OpenIvmViewStateLostException]) shouldBe true
         io.delta.tables.DeltaTable.forPath(spark, meta.location).history(1).head().getLong(0) shouldBe finalVersion
       } finally {
         originalAsync match {
