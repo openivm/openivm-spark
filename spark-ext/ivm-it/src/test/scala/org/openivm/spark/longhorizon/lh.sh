@@ -16,7 +16,8 @@ export OPENIVM_EXTENSION_PATH="${OPENIVM_EXTENSION_PATH:-$OPENIVM_NATIVE_DIR/ope
 JOPTS="$(grep -oE '^-J--add-(opens|exports)=.*' "$REPO/spark-ext/.sbtopts" | sed 's/^-J//' | xargs)"
 
 snapshot_cp() { # $1 = label, $2 = raw classpath
-  local label="$1" raw="$2" out="$LH/cp-$label" entry name parts=()
+  local label="$1" raw="$2"
+  local out="$LH/cp-$label" entry name parts=()
   rm -rf "$out"; mkdir -p "$out"
   IFS=':' read -ra entries <<< "$raw"
   for entry in "${entries[@]}"; do
@@ -97,15 +98,19 @@ probe() { # $1 = root, $2 = cp label, then phase=... day=...
     | grep -E '^LH_PROBE' || true
 }
 
-# One two-build cell: seed, CINE + REFRESH on build $1 at day 1, new rows, REFRESH on build $2 at day 2.
+# One two-build cell: seed; CINE + REFRESH on build $1 at day 1; new rows and REFRESH on $1 at day 2; new rows;
+# REFRESH on build $2 at days 3 and 4. Assemblies: spark-ext/ivm-extension/target/spark-3.5-antlr-4.9.3/scala-2.12/ivmExtension-0.1.0-SNAPSHOT-assembly.jar
 b1() { # $1 = first label, $2 = second label, $3 = variant
   local first="$1" second="$2" variant="$3" root="$LH/b1-$1-to-$2-$3"
   rm -rf "$root"
   probe "$root" "$first" phase=seed "variant=$variant"
   probe "$root" "$first" phase=create day=1 "variant=$variant"
+  # Build A must refresh a pending change once, so it writes the maintained-read state B then finds.
   probe "$root" "$first" phase=mutate "variant=$variant"
-  probe "$root" "$second" phase=refresh day=2 "variant=$variant"
+  probe "$root" "$first" phase=refresh day=2 "variant=$variant"
+  probe "$root" "$first" phase=mutate "variant=$variant"
   probe "$root" "$second" phase=refresh day=3 "variant=$variant"
+  probe "$root" "$second" phase=refresh day=4 "variant=$variant"
 }
 
 cmd="${1:-}"; shift || true
