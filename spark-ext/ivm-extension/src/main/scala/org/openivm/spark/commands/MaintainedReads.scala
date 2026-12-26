@@ -8,8 +8,11 @@ import org.apache.spark.sql.catalyst.expressions.{Left => _, Right => _, _}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{
   AggregateExpression,
   AggregateFunction,
+  BoolAnd,
+  BoolOr,
   Complete,
   Count,
+  CountIf,
   Max,
   Min,
   Sum
@@ -49,7 +52,8 @@ import scala.util.control.NonFatal
 /** Keeps an input that a CLOCK_WINDOW_RECOMPUTE view reads whole only to aggregate it as state next to the view.
   *
   * A summary is a clock-free aggregate of MIN, MAX, COUNT and integral SUM, grouped or global, over projections and
-  * filters of one read of a lookup, a probe or a windowed view. Its state at an input version holds that aggregate over
+  * filters of one read of a lookup, a probe or a windowed view. COUNT_IF, BOOL_OR and BOOL_AND count as the COUNT, MAX
+  * and MIN Spark runs them as ([[normalized]]). Its state at an input version holds that aggregate over
   * the rows the view reads from the input at that version, so it is a pure function of the version, the definition and
   * the view's target table. A refresh takes the state at the version it pins: the generation written for that version,
   * or the newest earlier one with the input's accepted changes since then applied, or a rebuild from the pinned read when
@@ -142,6 +146,24 @@ private[commands] object MaintainedReads extends Logging {
 
   private[commands] def plain(e: Expression): Boolean =
     e.deterministic && !SubqueryExpression.hasSubquery(e) && !clocked(e)
+
+  /** `plan` with each COUNT_IF, BOOL_OR (ANY, SOME) and BOOL_AND (EVERY) as the COUNT of `NULLIF(p, false)`, the MAX
+    * and the MIN Spark's optimizer runs it as, so a summary keeps it as state like the aggregates it reads.
+    */
+  private[commands] def normalized(plan: LogicalPlan): LogicalPlan =
+    plan.transformDownWithSubqueries { case node =>
+      node.transformExpressions { case ae: AggregateExpression =>
+        replacement(ae.aggregateFunction).fold(ae)(f => ae.copy(aggregateFunction = f))
+      }
+    }
+
+  private def replacement(f: AggregateFunction): Option[AggregateFunction] =
+    (f match {
+      case c: CountIf => Some(c.replacement)
+      case o: BoolOr  => Some(o.replacement)
+      case a: BoolAnd => Some(a.replacement)
+      case _          => None
+    }).collect { case replaced: AggregateFunction => replaced }
 
   private def supported(ae: AggregateExpression): Boolean =
     ae.mode == Complete && !ae.isDistinct && ae.filter.isEmpty && (ae.aggregateFunction match {
