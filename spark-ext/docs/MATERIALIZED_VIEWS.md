@@ -3073,6 +3073,13 @@ doesn't, as Delta's reader encodes them. Only a commit with an encoding over
 commit: one within the default's margin, or one whose changed rows fill a few
 containers, which the estimate can overstate several times over.
 
+A `RESTORE` can re-add a file under a vector that marks other rows than the one
+it removes. Delta's reader then passes both differences inline: the rows only
+the new vector marks and those only the old one marks. So for a restore, or for
+any commit that re-adds a file under a vector no larger than its old one, the
+check counts each difference as up to every row of its own vector, rather than
+as the difference of the two counts.
+
 Delta 3.2 passes such vectors without that limit, so on it no read replays a
 commit and `spark.openivm.cdf.inlineDeletionVectorBytes` has no effect.
 

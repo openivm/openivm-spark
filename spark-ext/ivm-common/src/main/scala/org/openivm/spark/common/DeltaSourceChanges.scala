@@ -148,7 +148,8 @@ object DeltaSourceChanges {
       added: Vector[AddFile],
       removed: Vector[AddFile],
       cdc: Vector[AddCDCFile],
-      insertOnly: Boolean
+      insertOnly: Boolean,
+      restores: Boolean = false
   )
 
   /** The three inclusive range lists and the separate overwrite versions partition the requested interval. */
@@ -283,8 +284,8 @@ object DeltaSourceChanges {
         val comparable = InlineDeletionVectors.comparable(snapshot.schema)
         val (replayed, fed) = changes.partition { change =>
           val removed = change.removed.map(file => file.path -> file.deletionVector)
-          change.cdc.isEmpty && InlineDeletionVectors.atRisk(removed, change.added, limit) &&
-          (comparable || InlineDeletionVectors.overflows(log, removed, change.added, limit))
+          change.cdc.isEmpty && InlineDeletionVectors.atRisk(removed, change.added, limit, change.restores) &&
+          (comparable || InlineDeletionVectors.overflows(log, removed, change.added, limit, change.restores))
         }
         val replays = replayed.map { change =>
           InlineDeletionVectors.stamped(spark, log, change.version, readFiles(log, snapshot, change))
@@ -586,7 +587,8 @@ object DeltaSourceChanges {
                   .map(t => new Timestamp(t))
                   .orElse(Option(commit.timestamp))
                   .getOrElse(new Timestamp(log.getSnapshotAt(version).timestamp))
-                val change = Change(version, timestamp, added, removed, cdc, append)
+                val change =
+                  Change(version, timestamp, added, removed, cdc, append, InlineDeletionVectors.isRestore(operation))
                 if (verify && !deferChecks) checks.verify(change)
                 accepted += version
                 changes += change
