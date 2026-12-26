@@ -1627,7 +1627,8 @@ final class OpenIvmRocksDB(
   private[rocksdb] def familyNames: Set[String] = columnFamilyHandles.keySet
 
   /** Compacts one column family's whole key range. */
-  private[rocksdb] def compactFamily(name: String): Unit = withNativeHandle("compact_family")(dbHandle.compactRange(cf(name)))
+  private[rocksdb] def compactFamily(name: String): Unit =
+    withNativeHandle("compact_family")(dbHandle.compactRange(cf(name)))
 
   private[rocksdb] def withCheckpointIdentity[A](body: OpenIvmCheckpointReuse.Identity => A): Option[A] =
     withWriteLock {

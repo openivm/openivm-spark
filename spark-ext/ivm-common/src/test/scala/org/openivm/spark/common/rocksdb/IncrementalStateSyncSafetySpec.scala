@@ -165,7 +165,8 @@ class IncrementalStateSyncSafetySpec extends IncrementalStateSyncFixtures {
       val spark  = newSpark(remote)
       Seq("a", "b").foreach(store => write(spark, store, rows(store, 1)))
       OpenIvmStateSync.backupNow(spark)
-      val db = OpenIvmRocksDBRegistry.getOrOpen(spark, storePath(OpenIvmStatePaths.openIvmRoot(spark), "a"), Seq(Family))
+      val db =
+        OpenIvmRocksDBRegistry.getOrOpen(spark, storePath(OpenIvmStatePaths.openIvmRoot(spark), "a"), Seq(Family))
       db.withBatch(_ => db.ensureColumnFamilyInBatch("extra"))
       reading("a")(OpenIvmStateSync.backupNow(spark)) should not be empty
       val restored = restoreInto(spark)

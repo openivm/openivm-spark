@@ -143,13 +143,13 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
       Entry(name, Some(file), size)
     }.toVector
     val capturedNames = captured.iterator.map(_.name).toSet
-    val entries = captured ++ carried.iterator.filterNot(file => capturedNames.contains(file._1)).map {
-      case (name, listed) =>
+    val entries =
+      captured ++ carried.iterator.filterNot(file => capturedNames.contains(file._1)).map { case (name, listed) =>
         OpenIvmSnapshotArchive.safeName(name)
         check(listed.length >= 0 && listed.length <= Long.MaxValue - bytes, "inventory size")
         bytes += listed.length
         Entry(name, None, listed.length, Some(listed))
-    }
+      }
     val listedFiles = mutable.HashMap.empty[String, Listed]
 
     val probe = new OpenIvmSnapshotArchive.CompressionProbe(new DirectZlib.Compressor(Deflater.BEST_SPEED, true))
@@ -172,9 +172,7 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
     }
 
     def writeEntry(entry: Entry, out: DataOutputStream): Unit = {
-      val known = entry.listed.orElse(
-        if (entry.length > InlineBytes) reuse(entry.name, entry.length).filter(_.length == entry.length) else None
-      )
+      val known = entry.listed.orElse(reuse(entry.name, entry.length).filter(_.length == entry.length))
       known match {
         case Some(listed @ Listed(length, Inline(data))) =>
           check(length == entry.length && data.length.toLong == length && length <= InlineBytes, "carried file")
@@ -397,7 +395,8 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
         val found = Vector.newBuilder[(Ref, Long)]
         if (length < 0) {
           check(ref.length <= 2 * PageBytes, "compressed page length")
-          val in = new DataInputStream(new ByteArrayInputStream(inflate(verified(fs, ref.path(control), ref), PageBytes)))
+          val in =
+            new DataInputStream(new ByteArrayInputStream(inflate(verified(fs, ref.path(control), ref), PageBytes)))
           in.readUnsignedByte() match {
             case Leaf =>
               val count = in.readInt()

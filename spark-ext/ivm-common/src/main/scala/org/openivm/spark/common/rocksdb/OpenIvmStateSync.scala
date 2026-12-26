@@ -1197,7 +1197,9 @@ object OpenIvmStateSync {
 
   /** The confirmed generation `root` descends from at `uri`, if this application committed or restored it. */
   private def confirmedGeneration(root: java.nio.file.Path, uri: String): Option[Confirmed] =
-    Option(confirmedGenerations.get(lineageKey(root, uri))).filter(c => lineage(root, uri).flatten.contains(c.generation))
+    Option(confirmedGenerations.get(lineageKey(root, uri))).filter(c =>
+      lineage(root, uri).flatten.contains(c.generation)
+    )
 
   // Another process can change a store without this JVM seeing it.
   private def changedStoreCaptureEnabled(spark: SparkSession): Boolean =
@@ -2071,9 +2073,12 @@ object OpenIvmStateSync {
             )
           }.toMap
           // Restore wrote each table file from verified bytes; RocksDB never rewrites one in place.
-          val tables = inventory.files.keysIterator.filter(tableOf(_, records.keySet)).flatMap { name =>
-            fileSignature(local.toPath.resolve(name)).map(name -> _)
-          }.toMap
+          val tables = inventory.files.keysIterator
+            .filter(tableOf(_, records.keySet))
+            .flatMap { name =>
+              fileSignature(local.toPath.resolve(name)).map(name -> _)
+            }
+            .toMap
           confirmedGenerations.put(
             lineageKey(OpenIvmStateBarrier.root(spark), qualifyStateSyncUri(spark, uri)),
             Confirmed(restoredGeneration, inventory, records, tables)
@@ -2250,7 +2255,12 @@ object OpenIvmStateSync {
     val confirmed   = confirmedGeneration(OpenIvmStateBarrier.root(spark), uri)
     // The generation this root descends from is retained, so every object it references exists and stays.
     val objects =
-      new OpenIvmSnapshotObjects.Writer(fs, controlRoot, state.receipts, ref => confirmed.exists(_.inventory.objects(ref)))
+      new OpenIvmSnapshotObjects.Writer(
+        fs,
+        controlRoot,
+        state.receipts,
+        ref => confirmed.exists(_.inventory.objects(ref))
+      )
     val incremental = FeatureGate.stateSyncIncrementalEnabled(spark) || incrementalSnapshotCommitted(spark, uri)
     withPackedSnapshot(spark, local, generation, trace, Some(state), Some(objects), incremental, confirmed) {
       (archive, packed, onCommitted) =>
@@ -2331,7 +2341,9 @@ object OpenIvmStateSync {
             val tracked   = incremental && objects.isDefined && changedStoreCaptureEnabled(spark)
             val carryFrom = confirmed.filter(_ => tracked)
             val clean = carryFrom.fold(Set.empty[java.nio.file.Path]) { base =>
-              databases.filter(db => base.stores.get(statePath(db)).flatMap(_.state).exists(storeUnchanged(db, _))).toSet
+              databases
+                .filter(db => base.stores.get(statePath(db)).flatMap(_.state).exists(storeUnchanged(db, _)))
+                .toSet
             }
             val dirty = databases.filterNot(clean)
             val captures = trace.measure("spark.backup.capture.databases", "durability") {
@@ -2421,10 +2433,10 @@ object OpenIvmStateSync {
         }
         def packIncremental(): PackedArchive = {
           val base = confirmed.filter(_ => changedStoreCaptureEnabled(spark))
-          // A table file of a changed store keeps its bytes when it is the same file on disk, by file key,
-          // modification time and size, as the one whose bytes publication or restore verified: a checkpoint links
-          // the live file, and RocksDB never rewrites one. A recreated store or a copy has other files. A known
-          // RocksDB identity that differs also refuses reuse. Without that evidence the file is read.
+          // A table file of a changed store, inline or stored, keeps its entry when it is the same file on disk, by
+          // file key, modification time and size, as the one whose bytes publication or restore verified: a
+          // checkpoint links the live file, and RocksDB never rewrites one. A recreated store or a copy has other
+          // files. A known RocksDB identity that differs also refuses reuse. Without that evidence the file is read.
           def reuseTable(name: String, length: Long): Option[OpenIvmIncrementalSnapshot.Listed] =
             for {
               previous <- base
@@ -2434,7 +2446,7 @@ object OpenIvmStateSync {
               signature <- previous.tables.get(name)
               if fileSignature(capture.toPath.resolve(name)).contains(signature)
               listed <- previous.inventory.files.get(name)
-              if listed.length == length && listed.content.isInstanceOf[OpenIvmIncrementalSnapshot.Stored]
+              if listed.length == length
             } yield listed
           val (checksum, contents) = OpenIvmIncrementalSnapshot.packInventory(
             capture,
@@ -2446,12 +2458,15 @@ object OpenIvmStateSync {
             reuseTable
           )
           val owners = stores.keySet
-          val tables = contents.files.keysIterator.filter(tableOf(_, owners)).flatMap { name =>
-            val signature =
-              if (carriedFiles.contains(name)) confirmed.flatMap(_.tables.get(name))
-              else fileSignature(capture.toPath.resolve(name))
-            signature.map(name -> _)
-          }.toMap
+          val tables = contents.files.keysIterator
+            .filter(tableOf(_, owners))
+            .flatMap { name =>
+              val signature =
+                if (carriedFiles.contains(name)) confirmed.flatMap(_.tables.get(name))
+                else fileSignature(capture.toPath.resolve(name))
+              signature.map(name -> _)
+            }
+            .toMap
           PackedArchive(
             checksum,
             archive.length(),
@@ -2594,8 +2609,9 @@ object OpenIvmStateSync {
       recordLineage(OpenIvmStateBarrier.root(spark), uri, Some(generation), incremental)
       val key = lineageKey(OpenIvmStateBarrier.root(spark), uri)
       packed.contents match {
-        case Some(contents) => confirmedGenerations.put(key, Confirmed(generation, contents, packed.stores, packed.tables))
-        case None            => confirmedGenerations.remove(key)
+        case Some(contents) =>
+          confirmedGenerations.put(key, Confirmed(generation, contents, packed.stores, packed.tables))
+        case None => confirmedGenerations.remove(key)
       }
       // A committed generation references these objects again, so an earlier finding that they were unreferenced no
       // longer counts: collection must see them unreferenced anew, and then wait the whole grace period.
@@ -2770,16 +2786,16 @@ object OpenIvmStateSync {
   // How old a staged upload must be before it is deleted. An upload in flight is younger.
   private val StaleUploadMs = 24L * 60L * 60L * 1000L
   // How often a destination's objects are listed for those no generation references.
-  private val ObjectListingMs                                     = 60L * 60L * 1000L
-  private val MaxObjectDeletesPerPublish                          = 1024
-  private val DeleteBatch                                         = 256
-  private val DeleteParallelism                                   = 8
-  @volatile private var objectGraceMsForTesting: Option[Long]     = None
-  @volatile private var objectListingMsForTesting: Option[Long]   = None
-  @volatile private var maxObjectDeletesForTesting: Option[Int]   = None
-  @volatile private var collectionClockForTesting: () => Long     = null
-  private val longestPublicationMs                                = new java.util.concurrent.atomic.AtomicLong(0L)
-  private val objectListings                                      = new ConcurrentHashMap[String, java.lang.Long]()
+  private val ObjectListingMs                                   = 60L * 60L * 1000L
+  private val MaxObjectDeletesPerPublish                        = 1024
+  private val DeleteBatch                                       = 256
+  private val DeleteParallelism                                 = 8
+  @volatile private var objectGraceMsForTesting: Option[Long]   = None
+  @volatile private var objectListingMsForTesting: Option[Long] = None
+  @volatile private var maxObjectDeletesForTesting: Option[Int] = None
+  @volatile private var collectionClockForTesting: () => Long   = null
+  private val longestPublicationMs                              = new java.util.concurrent.atomic.AtomicLong(0L)
+  private val objectListings                                    = new ConcurrentHashMap[String, java.lang.Long]()
   // Objects found unreferenced, by destination, with when each was first found so.
   private val collectionMarks = new ConcurrentHashMap[String, ConcurrentHashMap[String, java.lang.Long]]()
   private val StoredObject    = """[0-9a-f]{2}/[0-9a-f]{64}""".r
@@ -3198,7 +3214,7 @@ object OpenIvmStateSync {
     OpenIvmIncrementalSnapshot.forgetLinksForTesting()
   }
 
-  @volatile private var lastObjectsForTesting: Option[OpenIvmSnapshotObjects.Writer]   = None
+  @volatile private var lastObjectsForTesting: Option[OpenIvmSnapshotObjects.Writer] = None
 
   private[rocksdb] def setObjectGraceMsForTesting(graceMs: Option[Long]): Unit = objectGraceMsForTesting = graceMs
 

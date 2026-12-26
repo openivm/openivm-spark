@@ -154,10 +154,10 @@ class StateSyncPublicationCostHarness extends IvmParitySpecBase("ss-cost") with 
   private val width                                     = env("SSCOST_WIDTH", "3").toInt
   private val noOps                                     = env("SSCOST_NOOP_CYCLES", "3").toInt
   // Random decimal digits: RocksDB's block compression finds no repeats in them, but DEFLATE still shrinks them.
-  private val textBallast                               = env("SSCOST_BALLAST_TEXT", "0") == "1"
-  private val tag                                       = UUID.randomUUID().toString.take(8)
-  private val state                                     = new File(s"target/ss-cost-state-$tag").getAbsoluteFile
-  private val remote                                    = new File(s"target/ss-cost-remote-$tag").getAbsoluteFile
+  private val textBallast = env("SSCOST_BALLAST_TEXT", "0") == "1"
+  private val tag         = UUID.randomUUID().toString.take(8)
+  private val state       = new File(s"target/ss-cost-state-$tag").getAbsoluteFile
+  private val remote      = new File(s"target/ss-cost-remote-$tag").getAbsoluteFile
 
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.StateSyncUriKey                 -> s"sscost:${remote.getPath}",

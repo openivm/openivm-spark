@@ -80,16 +80,16 @@ private[rocksdb] object OpenIvmSnapshotObjects {
       receipts: Receipts,
       confirmed: Ref => Boolean = _ => false
   ) {
-    private val seen          = mutable.LinkedHashMap.empty[Ref, Option[String]]
-    private val referenced    = mutable.HashSet.empty[Ref]
-    private var uploaded      = 0L
-    private var created       = 0L
-    private var reused        = 0L
-    private var hits          = 0L
-    private var verifiedBytes = 0L
-    private var statusCalls   = 0L
-    private var nanos         = 0L
-    private var sealedWriter  = false
+    private val seen            = mutable.LinkedHashMap.empty[Ref, Option[String]]
+    private val referenced      = mutable.HashSet.empty[Ref]
+    private var uploaded        = 0L
+    private var created         = 0L
+    private var reused          = 0L
+    private var hits            = 0L
+    private var verifiedBytes   = 0L
+    private var statusCalls     = 0L
+    private var nanos           = 0L
+    private var sealedWriter    = false
     def uploadedBytes: Long     = uploaded
     def uploadedObjects: Long   = created
     def reusedBytes: Long       = reused

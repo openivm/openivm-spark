@@ -100,7 +100,7 @@ class IncrementalStateSyncCostSpec extends IncrementalStateSyncFixtures {
         FeatureGate.StateSyncWriterLeaseTtlKey    -> "2s",
         FeatureGate.StateSyncRetainGenerationsKey -> "1"
       )
-      val now    = new AtomicLong(System.currentTimeMillis())
+      val now = new AtomicLong(System.currentTimeMillis())
       OpenIvmStateSync.setWriterLeaseClockForTesting(() => now.get())
       OpenIvmStateSync.setObjectGraceMsForTesting(Some(0L))
       OpenIvmStateSync.setObjectListingMsForTesting(Some(0L))

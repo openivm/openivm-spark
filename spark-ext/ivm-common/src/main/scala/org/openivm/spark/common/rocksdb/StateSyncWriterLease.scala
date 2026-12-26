@@ -50,11 +50,11 @@ final class StateSyncWriterException private[rocksdb] (
 ) extends IOException(s"[$errorClass] $detail SQLSTATE: $sqlState")
 
 object StateSyncWriterException {
-  val WriterConflict: String  = "OPENIVM_STATE_SYNC_WRITER_CONFLICT"
-  val LeaseLost: String       = "OPENIVM_STATE_SYNC_WRITER_LEASE_LOST"
-  val StaleState: String      = "OPENIVM_STATE_SYNC_STALE_STATE"
-  val StaleLocalState: String = "OPENIVM_STATE_SYNC_STALE_LOCAL_STATE"
-  val Unsupported: String     = "OPENIVM_STATE_SYNC_WRITER_LEASE_UNSUPPORTED"
+  val WriterConflict: String    = "OPENIVM_STATE_SYNC_WRITER_CONFLICT"
+  val LeaseLost: String         = "OPENIVM_STATE_SYNC_WRITER_LEASE_LOST"
+  val StaleState: String        = "OPENIVM_STATE_SYNC_STALE_STATE"
+  val StaleLocalState: String   = "OPENIVM_STATE_SYNC_STALE_LOCAL_STATE"
+  val Unsupported: String       = "OPENIVM_STATE_SYNC_WRITER_LEASE_UNSUPPORTED"
   val UnsupportedFormat: String = "OPENIVM_STATE_SYNC_UNSUPPORTED_FORMAT"
 
   private val Restart = "Restart the application to restore the newest published state, then rerun the command."

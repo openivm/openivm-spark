@@ -169,13 +169,13 @@ reuses what that generation holds:
   selected before the capture. Set
   `spark.openivm.stateSync.changedStoreCapture.enabled=false` to capture
   every store.
-- A table file of a changed store keeps its entry without being read when it
-  is the same file on disk, by its file key, modification time and size, as
-  the one whose bytes publication or restore verified. A checkpoint links the
-  live file, and RocksDB never rewrites a table file. A recreated store, or a
-  store replaced by a copy that keeps its `IDENTITY`, has other files. A known
-  `IDENTITY` that differs also refuses reuse. A file without that evidence is
-  read and hashed.
+- A table file of a changed store, inline or not, keeps its entry without
+  being read when it is the same file on disk, by its file key, modification
+  time and size, as the one whose bytes publication or restore verified. A
+  checkpoint links the live file, and RocksDB never rewrites a table file. A
+  recreated store, or a store replaced by a copy that keeps its `IDENTITY`, has
+  other files. A known `IDENTITY` that differs also refuses reuse. A file
+  without that evidence is read and hashed.
 - An object that generation references is reused without a status call or a
   read-back. This relies on a storage guarantee, not on storage metadata:
   objects are written once under their digest and never rewritten, and only

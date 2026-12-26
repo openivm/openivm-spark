@@ -23,6 +23,7 @@ private[rocksdb] object OpenIvmCheckpointReuse {
 
   private final case class FileCopy(name: String, bytes: Array[Byte], digest: Vector[Byte])
   private final case class Entry(identity: Identity, files: Vector[FileCopy], bytes: Long)
+
   /** A store's capture. `sequence` and `families` are the store's sequence number and column families at the
     * capture, when they were read.
     */
