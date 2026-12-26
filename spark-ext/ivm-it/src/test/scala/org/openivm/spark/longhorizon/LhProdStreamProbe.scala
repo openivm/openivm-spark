@@ -29,7 +29,8 @@ import scala.util.control.NonFatal
   * [views=on|off] [partitions=<n>]`. `run` prints `LH_STREAM <table> cycle=<n> PASS|FAIL|ERROR`. A stream whose replay
   * start left its source's log: `seed f1=<source>` checkpoints that source at every version with a 7-day log
   * retention, `bump=<source>` commits a metadata-only change to it, and `expire=<source> [stream=<table>]` ages its log
-  * below the newest version and commits once, so Delta cleans the log up to that version.
+  * below the newest version and commits once, so Delta cleans the log up to that version (`past=true` commits first,
+  * so the version a stream last read goes too).
   */
 object LhProdStreamProbe {
   private val T0          = Instant.parse("2027-01-10T02:00:00Z")
@@ -300,7 +301,8 @@ object LhProdStreamProbe {
         )
       case "tamper" => pairs(a.get("tamper")).foreach { case (table, kind) => tamper(spark, table, kind) }
       case "bump"   => tables(a.get("bump")).foreach(bump(spark, _, cycle))
-      case "expire" => tables(a.get("expire")).foreach(expire(spark, _, cycle, a.get("stream")))
+      case "expire" =>
+        tables(a.get("expire")).foreach(expire(spark, _, cycle, a.get("stream"), a.get("past").contains("true")))
       case other    => throw new IllegalArgumentException(s"unknown phase $other")
     } catch {
       case error: Throwable =>
@@ -387,8 +389,10 @@ object LhProdStreamProbe {
     * checkpoints and cleans its log, so the earliest retained version becomes that newest one. With `stream`, prints
     * that stream's last committed batch's source offsets to compare its replay start with the earliest version.
     */
-  private def expire(spark: SparkSession, table: String, cycle: Int, stream: Option[String]): Unit = {
-    val log      = new java.io.File(location(spark, table), "_delta_log")
+  private def expire(spark: SparkSession, table: String, cycle: Int, stream: Option[String], past: Boolean): Unit = {
+    val log = new java.io.File(location(spark, table), "_delta_log")
+    // `past=true` also ages the version a stream last read, as for a stream still at its snapshot batch.
+    if (past) spark.sql(s"ALTER TABLE $table SET TBLPROPERTIES ('openivm.lh.past' = '$cycle')").collect()
     val newest   = logVersions(spark, table).last
     val aged     = System.currentTimeMillis() - 10L * 24L * 3600L * 1000L
     val Numbered = "^(\\d{20})\\..*".r
