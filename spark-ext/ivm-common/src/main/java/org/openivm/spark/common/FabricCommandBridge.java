@@ -7,6 +7,7 @@ import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.SparkSession;
 import org.openivm.spark.insights.OpenIvmInsightsBroker;
+import org.openivm.spark.insights.OpenIvmInsightsContract;
 import org.openivm.spark.telemetry.OpenIvmTelemetryContract;
 import scala.Option;
 
@@ -58,6 +59,7 @@ public final class FabricCommandBridge {
             context.setLocalProperty(OpenIvmTelemetryContract.CampaignIdProperty(), campaignId);
             context.setLocalProperty(OpenIvmTelemetryContract.PhaseProperty(), phase);
             context.setLocalProperty(OpenIvmTelemetryContract.CorrelationProperty(), requestId);
+            context.setLocalProperty(OpenIvmInsightsContract.BridgeRequestProperty(), requestId);
             // These are the same broker operations used by the INSIGHTS BEGIN/END SQL commands.
             OpenIvmInsightsBroker.begin(spark, requestId, runId, nodeId,
                     Option.apply(materialization), Option.apply(targetRelation));

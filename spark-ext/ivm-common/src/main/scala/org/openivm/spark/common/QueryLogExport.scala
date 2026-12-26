@@ -91,6 +91,14 @@ object QueryLogExport {
 
   def apiVersion(): Int = 1
 
+  /** Whether `requestId` names a capture whose outer action has not ended: its host owns the thread's request. */
+  private[spark] def capturing(spark: SparkSession, requestId: String): Boolean =
+    requestId != null && Option(applications.get(spark.sparkContext.applicationId)).exists { app =>
+      app.synchronized(
+        app.captures.get(requestId).exists(capture => capture.sqlSucceeded.isEmpty && !capture.releasing)
+      )
+    }
+
   /** Reserve a capture before executing the outer SQL action. Duplicate IDs and
     * exhausted slot/configuration limits throw before SQL starts; captures are
     * never evicted to make room. A disabled logger produces a failed capture.

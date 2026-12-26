@@ -7,7 +7,10 @@ must also supply nonsecret `openivm.campaign_id`, `openivm.request_id`,
 properties; the campaign, correlation, and phase values may instead use the
 `spark.openivm.telemetry.campaignId`,
 `spark.openivm.telemetry.correlationId`, and
-`spark.openivm.telemetry.phase` configuration keys.
+`spark.openivm.telemetry.phase` configuration keys. A statement of an insight
+request keyed by its dbt node takes `openivm.request_id` and `openivm.node_id`
+from that request, whichever thread serves it (see
+[dbt nodes on a shared driver](SQL_INSIGHTS.md#dbt-nodes-on-a-shared-driver)).
 
 Version 1 objects are atomically renamed from `_temporary/v1/*.partial` to
 `completed/v1/<sha256-execution-identity>.json`. Consumers ingest only the

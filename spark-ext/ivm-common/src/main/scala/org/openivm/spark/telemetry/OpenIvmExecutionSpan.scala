@@ -1096,13 +1096,17 @@ object OpenIvmExecutionSpan extends Logging {
           operation = operation,
           requestId = requestId,
           dbtNodeId = dbtNodeId,
-          configuredExport = OpenIvmTelemetryExporter.configuredForSpark(
-            spark,
-            materializedView,
-            operation,
-            requestId,
-            dbtNodeId
-          ),
+          configuredExport =
+            // A dbt node's statement that runs as no request has no request to export; it is only logged.
+            if (requestId.isEmpty && OpenIvmInsightsBroker.inDbtNodeStatement) None
+            else
+              OpenIvmTelemetryExporter.configuredForSpark(
+                spark,
+                materializedView,
+                operation,
+                requestId,
+                dbtNodeId
+              ),
           oneLakeSink = oneLakeDir.map(dir => OneLakeSpanSink.forDir(dir, spark.sessionState.newHadoopConf())),
           sinkDisjoint = sinkDisjoint
         )

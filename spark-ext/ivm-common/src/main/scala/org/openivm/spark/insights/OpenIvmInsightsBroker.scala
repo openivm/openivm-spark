@@ -4,7 +4,9 @@ import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import org.apache.spark.SparkConf
 import org.apache.spark.scheduler.{SparkListener, SparkListenerApplicationEnd}
 import org.apache.spark.sql.SparkSession
+import org.openivm.spark.common.QueryLogExport
 import org.openivm.spark.insights.OpenIvmInsightsContract.{
+  Attribution,
   BranchCode,
   CaptureStatus,
   Code,
@@ -78,16 +80,22 @@ object OpenIvmInsightsBroker {
       val requestMetrics: OpenIvmRequestMetricsCollector
   ) {
     val captures: mutable.Map[String, Capture] = mutable.HashMap.empty
-    var retainedEvents: Long                   = 0L
-    var retainedBytes: Long                    = 0L
+    // The running node-keyed request of each dbt node, for the statements that name the node in a query comment.
+    val nodeRequests: mutable.Map[String, NodeRequest] = mutable.HashMap.empty
+    var retainedEvents: Long                           = 0L
+    var retainedBytes: Long                            = 0L
   }
 
+  /** A node-keyed request leaves no request identity on the thread that began it: a statement belongs to it only
+    * when its dbt query comment names the request's node. Every other request is bound to its thread.
+    */
   private final class Capture(
       val requestId: String,
       val runId: String,
       val dbtNodeId: String,
       val modelContext: Option[ModelContext],
-      val previousProperties: Map[String, Option[String]]
+      val previousProperties: Map[String, Option[String]],
+      val nodeKeyed: Boolean = false
   ) {
     val events: mutable.ArrayBuffer[EventRecord]         = mutable.ArrayBuffer.empty
     val operationParents: mutable.Map[String, Long]      = mutable.HashMap.empty
@@ -99,6 +107,27 @@ object OpenIvmInsightsBroker {
     var managedOperationOwned: Boolean                   = false
     var regularSparkChangeCapture: Boolean               = false
   }
+
+  /** Ambiguous once a second request for its node was refused while it ran: its node's statements could then
+    * belong to either, so none of them is attributed to it.
+    */
+  private final class NodeRequest(val capture: Capture) {
+    var ambiguous: Boolean = false
+  }
+
+  /** The dbt node an OpenIVM statement's query comment names, and the request the statement runs as: the node's one
+    * running request, or none when the node has none (`bound` empty) or its requests are ambiguous.
+    */
+  private final case class Statement(dbtNodeId: Option[String], bound: Option[Capture], ambiguous: Boolean)
+
+  // Not inheritable: a thread a statement starts must not attribute later work to that statement's node.
+  private val statements = new ThreadLocal[Statement]
+
+  private val IdentityProperties = Seq(
+    OpenIvmInsightsContract.RequestIdProperty,
+    OpenIvmInsightsContract.RunIdProperty,
+    OpenIvmInsightsContract.DbtNodeIdProperty
+  )
 
   def apiVersion(): Int = OpenIvmInsightsContract.SchemaVersion
 
@@ -117,6 +146,41 @@ object OpenIvmInsightsBroker {
       dbtNodeId: String,
       materialization: Option[String],
       targetRelation: Option[String]
+  ): Unit =
+    beginCapture(spark, requestId, runId, dbtNodeId, materialization, targetRelation, nodeKeyed = false)
+
+  /** `OPENIVM INSIGHTS BEGIN REQUEST`. A request that names one dbt node execution, the node's unique_id within the
+    * UUID of its dbt invocation, is keyed by that node: BEGIN and END leave no request identity on the thread that
+    * ran them, and an OpenIVM statement runs as the request when its dbt query comment names the node. A shared
+    * driver such as Fabric's Py4J JavaGateway can run BEGIN and each of the node's statements on different threads,
+    * so a thread's identity would follow other nodes' statements. Any other request is bound to its thread.
+    */
+  private[spark] def beginStatement(
+      spark: SparkSession,
+      requestId: String,
+      runId: String,
+      dbtNodeId: String,
+      materialization: Option[String],
+      targetRelation: Option[String]
+  ): Unit =
+    beginCapture(
+      spark,
+      requestId,
+      runId,
+      dbtNodeId,
+      materialization,
+      targetRelation,
+      nodeKeyed = DbtQueryComment.isNodeExecution(runId, dbtNodeId)
+    )
+
+  private def beginCapture(
+      spark: SparkSession,
+      requestId: String,
+      runId: String,
+      dbtNodeId: String,
+      materialization: Option[String],
+      targetRelation: Option[String],
+      nodeKeyed: Boolean
   ): Unit = {
     requireIdentity("request-id", requestId)
     requireIdentity("run-id", runId)
@@ -125,48 +189,55 @@ object OpenIvmInsightsBroker {
 
     val context = spark.sparkContext
     val app     = application(spark)
-    val previous = Map(
-      OpenIvmInsightsContract.RequestIdProperty -> Option(
-        context.getLocalProperty(OpenIvmInsightsContract.RequestIdProperty)
-      ),
-      OpenIvmInsightsContract.RunIdProperty -> Option(
-        context.getLocalProperty(OpenIvmInsightsContract.RunIdProperty)
-      ),
-      OpenIvmInsightsContract.DbtNodeIdProperty -> Option(
-        context.getLocalProperty(OpenIvmInsightsContract.DbtNodeIdProperty)
-      )
-    )
+    val previous =
+      if (nodeKeyed) Map.empty[String, Option[String]]
+      else IdentityProperties.map(key => key -> Option(context.getLocalProperty(key))).toMap
     val capture = app.synchronized {
       requireCondition(
         !app.captures.contains(requestId),
         FailureCode.CaptureExists,
         s"request '$requestId' is already reserved"
       )
+      if (nodeKeyed) app.nodeRequests.get(dbtNodeId).foreach { running =>
+        // Neither request can tell its node's statements from the other's, so neither gets them.
+        running.ambiguous = true
+        degrade(
+          running.capture,
+          FailureCode.NodeRequestAmbiguous,
+          s"dbt node '$dbtNodeId' began another request while this one ran; its statements are no longer attributed."
+        )
+        throw explicit(
+          FailureCode.NodeRequestConflict,
+          s"dbt node '$dbtNodeId' already has running request '${running.capture.requestId}'; end it first"
+        )
+      }
       requireCondition(
         app.captures.size < app.limits.captures,
         FailureCode.CaptureLimitExceeded,
         "release terminal insight captures before reserving another request"
       )
-      val created = new Capture(requestId, runId, dbtNodeId, modelContext, previous)
+      val created = new Capture(requestId, runId, dbtNodeId, modelContext, previous, nodeKeyed)
       app.captures.put(requestId, created)
+      if (nodeKeyed) app.nodeRequests.put(dbtNodeId, new NodeRequest(created))
       created
     }
     app.requestMetrics.begin(requestId)
 
-    try {
-      context.setLocalProperty(OpenIvmInsightsContract.RequestIdProperty, requestId)
-      context.setLocalProperty(OpenIvmInsightsContract.RunIdProperty, runId)
-      context.setLocalProperty(OpenIvmInsightsContract.DbtNodeIdProperty, dbtNodeId)
-    } catch {
-      case NonFatal(error) =>
-        app.synchronized {
-          app.captures.remove(requestId)
-          ()
-        }
-        app.requestMetrics.discard(requestId)
-        restoreProperties(context, previous)
-        throw error
-    }
+    if (!nodeKeyed)
+      try {
+        context.setLocalProperty(OpenIvmInsightsContract.RequestIdProperty, requestId)
+        context.setLocalProperty(OpenIvmInsightsContract.RunIdProperty, runId)
+        context.setLocalProperty(OpenIvmInsightsContract.DbtNodeIdProperty, dbtNodeId)
+      } catch {
+        case NonFatal(error) =>
+          app.synchronized {
+            app.captures.remove(requestId)
+            ()
+          }
+          app.requestMetrics.discard(requestId)
+          restoreProperties(context, previous)
+          throw error
+      }
 
     emitForCapture(app, capture) {
       EventDraft(
@@ -185,7 +256,9 @@ object OpenIvmInsightsBroker {
               "request_id"     -> requestId,
               "run_id"         -> runId,
               "dbt_node_id"    -> dbtNodeId
-            ) ++ modelContextDetails(modelContext)): _*
+            ) ++ modelContextDetails(modelContext) ++ Seq(
+              DetailField.Attribution -> (if (nodeKeyed) Attribution.DbtNode else Attribution.Thread)
+            )): _*
           )
         ),
         terminal = Some(false)
@@ -298,7 +371,11 @@ object OpenIvmInsightsBroker {
               terminal = Some(true)
             )
           )
-          context.getLocalProperty(OpenIvmInsightsContract.RequestIdProperty) == requestId
+          if (capture.nodeKeyed) {
+            if (app.nodeRequests.get(capture.dbtNodeId).exists(_.capture eq capture))
+              app.nodeRequests.remove(capture.dbtNodeId)
+            false
+          } else context.getLocalProperty(OpenIvmInsightsContract.RequestIdProperty) == requestId
       }
     }
     if (restoreContext) restoreProperties(context, capture.previousProperties)
@@ -387,33 +464,13 @@ object OpenIvmInsightsBroker {
   }
 
   /** Emit only when the calling thread has an active BEGIN request. */
-  def emit(spark: SparkSession)(event: => EventDraft): Option[Long] = {
-    if (spark == null) return None
-    val context   = spark.sparkContext
-    val requestId = context.getLocalProperty(OpenIvmInsightsContract.RequestIdProperty)
-    if (requestId == null) return None
-    val app = Applications.get(context.applicationId)
-    if (app == null) return None
-    val capture = app.synchronized {
-      app.captures.get(requestId).filter(value => value.requestStatus.isEmpty && value.degradation.isEmpty)
-    }
-    capture.flatMap(value => emitForCapture(app, value)(event))
-  }
+  def emit(spark: SparkSession)(event: => EventDraft): Option[Long] =
+    currentCapture(spark)
+      .filter { case (app, capture) => app.synchronized(capture.degradation.isEmpty) }
+      .flatMap { case (app, capture) => emitForCapture(app, capture)(event) }
 
-  def hasActiveCapture(spark: SparkSession): Boolean = {
-    if (spark == null) false
-    else {
-      val context   = spark.sparkContext
-      val requestId = context.getLocalProperty(OpenIvmInsightsContract.RequestIdProperty)
-      if (requestId == null) false
-      else {
-        val app = Applications.get(context.applicationId)
-        app != null && app.synchronized {
-          app.captures.get(requestId).exists(value => value.requestStatus.isEmpty && value.degradation.isEmpty)
-        }
-      }
-    }
-  }
+  def hasActiveCapture(spark: SparkSession): Boolean =
+    currentCapture(spark).exists { case (app, capture) => app.synchronized(capture.degradation.isEmpty) }
 
   private[spark] def hasActiveRegularSparkCapture(spark: SparkSession): Boolean =
     currentCapture(spark).exists { case (app, capture) =>
@@ -429,26 +486,87 @@ object OpenIvmInsightsBroker {
   def currentModelContext(spark: SparkSession): Option[ModelContext] =
     currentCapture(spark).flatMap { case (_, capture) => capture.modelContext }
 
+  /** Runs `body`, an OpenIVM statement whose dbt query comment names `dbtNodeIds`, as the running node-keyed request
+    * of that node, whatever request the running thread carries, and restores the thread's identity after it. A node
+    * without one leaves the statement to the thread's request, and so does a thread whose request a same-thread bridge
+    * or a query-log capture owns explicitly. A statement run inside another runs as the outer one.
+    */
+  private[spark] def withDbtNodeStatement[A](spark: SparkSession, dbtNodeIds: Set[String])(body: => A): A =
+    if (spark == null || dbtNodeIds.isEmpty || statements.get() != null || explicitlyOwned(spark)) body
+    else {
+      val context   = spark.sparkContext
+      val statement = resolveStatement(spark, dbtNodeIds)
+      val rebound   = statement.bound.filter(_.nodeKeyed)
+      val previous = rebound.map(_ => IdentityProperties.map(key => key -> Option(context.getLocalProperty(key))).toMap)
+      statements.set(statement)
+      try {
+        rebound.foreach { capture =>
+          context.setLocalProperty(OpenIvmInsightsContract.RequestIdProperty, capture.requestId)
+          context.setLocalProperty(OpenIvmInsightsContract.RunIdProperty, capture.runId)
+          context.setLocalProperty(OpenIvmInsightsContract.DbtNodeIdProperty, capture.dbtNodeId)
+        }
+        body
+      } finally
+        try previous.foreach(restoreProperties(context, _))
+        finally statements.remove()
+    }
+
+  private def explicitlyOwned(spark: SparkSession): Boolean = {
+    val context = spark.sparkContext
+    context.getLocalProperty(OpenIvmInsightsContract.BridgeRequestProperty) != null ||
+    QueryLogExport.capturing(spark, context.getLocalProperty(OpenIvmInsightsContract.RequestIdProperty))
+  }
+
+  /** Whether the calling thread runs an OpenIVM statement whose dbt query comment names a dbt node. */
+  private[spark] def inDbtNodeStatement: Boolean = statements.get() != null
+
+  // Comments that name two nodes, a node with a refused second request, or a node whose node-keyed request is not
+  // the thread's own request of that node are ambiguous: the statement is attributed to neither.
+  private def resolveStatement(spark: SparkSession, dbtNodeIds: Set[String]): Statement =
+    if (dbtNodeIds.size != 1) Statement(None, None, ambiguous = true)
+    else {
+      val node   = dbtNodeIds.head
+      val thread = currentCapture(spark).map(_._2).filter(_.dbtNodeId == node)
+      val keyed = Option(Applications.get(spark.sparkContext.applicationId)).flatMap { app =>
+        app.synchronized(app.nodeRequests.get(node).map(running => running.capture -> running.ambiguous))
+      }
+      keyed match {
+        case Some((capture, false)) if thread.forall(_ eq capture) =>
+          Statement(Some(node), Some(capture), ambiguous = false)
+        case Some(_) => Statement(Some(node), None, ambiguous = true)
+        case None    => Statement(Some(node), thread, ambiguous = false)
+      }
+    }
+
   /** The request and dbt node of the running request a dbt node began for `relation`, when the calling thread's own
     * request names another relation or there is none. dbt begins a request with one statement and runs its model's
     * statements with others, and a shared driver can run those on another thread, whose request then names another
-    * node (#531). None unless exactly one running request targets the relation.
+    * node (#531). None unless exactly one running request targets the relation. A statement whose dbt query comment
+    * resolved its request, or found the node's requests ambiguous, keeps that outcome; one whose comment names a node
+    * without a request considers only requests of that node.
     */
-  private[spark] def requestFor(spark: SparkSession, relation: String): Option[(String, String)] =
-    if (spark == null || relation == null) None
+  private[spark] def requestFor(spark: SparkSession, relation: String): Option[(String, String)] = {
+    val statement = Option(statements.get())
+    if (spark == null || relation == null || statement.exists(s => s.bound.nonEmpty || s.ambiguous)) None
     else if (currentCapture(spark).exists(_._2.modelContext.forall(c => sameRelation(c.targetRelation, relation))))
       None
     else
       Option(Applications.get(spark.sparkContext.applicationId)).flatMap { app =>
         app.synchronized {
           app.captures.values.filter { capture =>
-            capture.requestStatus.isEmpty && capture.modelContext.exists(c => sameRelation(c.targetRelation, relation))
+            capture.requestStatus.isEmpty &&
+            capture.modelContext.exists(c => sameRelation(c.targetRelation, relation)) &&
+            statement.forall(_.dbtNodeId.contains(capture.dbtNodeId)) &&
+            !app.nodeRequests
+              .get(capture.dbtNodeId)
+              .exists(running => (running.capture eq capture) && running.ambiguous)
           }.toList match {
             case only :: Nil => Some(only.requestId -> only.dbtNodeId)
             case _           => None
           }
         }
       }
+  }
 
   // Whether two spellings name one relation: they agree on every part both spell, ignoring quotes and case.
   private def sameRelation(left: String, right: String): Boolean = {
@@ -479,6 +597,7 @@ object OpenIvmInsightsBroker {
       requestId: Option[String] = None
   ): Unit = {
     val normalized = validateMvQueryHashDecision(annotation)
+    Option(statements.get()).foreach(requireStatementRequest(spark, _, requestId))
     val resolved = requestId match {
       case None => currentCapture(spark)
       case Some(id) =>
@@ -526,6 +645,7 @@ object OpenIvmInsightsBroker {
     }
     val branchCode = mvQueryHashBranchCode(normalized)
     app.synchronized {
+      Option(statements.get()).flatMap(_.bound).filter(_.nodeKeyed).foreach(requireStillBound(spark, _))
       capture.mvQueryHashDecision = Some(normalized)
     }
 
@@ -575,17 +695,70 @@ object OpenIvmInsightsBroker {
     else (normalized, false)
   }
 
+  // An annotation whose dbt query comment names a node annotates only a running request of that node.
+  private def requireStatementRequest(spark: SparkSession, statement: Statement, requestId: Option[String]): Unit = {
+    requireCondition(
+      !statement.ambiguous,
+      FailureCode.NodeRequestAmbiguous,
+      "the dbt node named by the statement's query comment does not identify one running request"
+    )
+    statement.bound.filter(_.nodeKeyed).foreach(requireStillBound(spark, _))
+    if (statement.bound.isEmpty) statement.dbtNodeId.foreach { node =>
+      val (running, target) = Option(Applications.get(spark.sparkContext.applicationId))
+        .map { app =>
+          app.synchronized {
+            app.captures.values.exists(c => c.requestStatus.isEmpty && c.dbtNodeId == node) ->
+              requestId.fold(currentCapture(spark).map(_._2))(app.captures.get)
+          }
+        }
+        .getOrElse(false -> None)
+      requireCondition(
+        running,
+        FailureCode.NodeRequestMissing,
+        s"dbt node '$node' named by the statement's query comment has no running request"
+      )
+      requireCondition(
+        target.forall(_.dbtNodeId == node),
+        FailureCode.AnnotationContextMismatch,
+        s"the annotated request belongs to another dbt node than '$node', which the statement's query comment names"
+      )
+    }
+  }
+
+  private def requireStillBound(spark: SparkSession, bound: Capture): Unit =
+    Option(Applications.get(spark.sparkContext.applicationId)).foreach { app =>
+      app.synchronized {
+        if (!stillBound(app, bound)) {
+          val ambiguous = app.nodeRequests.get(bound.dbtNodeId).exists(_.ambiguous)
+          throw explicit(
+            if (ambiguous) FailureCode.NodeRequestAmbiguous else FailureCode.NodeRequestMissing,
+            s"request '${bound.requestId}' of dbt node '${bound.dbtNodeId}' is no longer its node's one running request"
+          )
+        }
+      }
+    }
+
+  // Under the application's lock: the node-keyed request a statement was bound to is still its node's one running,
+  // unambiguous request, not a request that ended or a later one that reused its ID.
+  private def stillBound(app: Application, capture: Capture): Boolean =
+    app.captures.get(capture.requestId).exists(_ eq capture) && capture.requestStatus.isEmpty &&
+      app.nodeRequests.get(capture.dbtNodeId).exists(running => (running.capture eq capture) && !running.ambiguous)
+
+  // The request the calling thread runs as: the node-keyed request its statement is bound to while that still holds,
+  // and otherwise the request its local properties name.
   private def currentCapture(spark: SparkSession): Option[(Application, Capture)] =
     if (spark == null) None
     else {
       val context = spark.sparkContext
-      Option(context.getLocalProperty(OpenIvmInsightsContract.RequestIdProperty)).flatMap { requestId =>
-        Option(Applications.get(context.applicationId)).flatMap { app =>
-          app.synchronized {
-            app.captures
-              .get(requestId)
-              .filter(_.requestStatus.isEmpty)
-              .map(capture => app -> capture)
+      Option(Applications.get(context.applicationId)).flatMap { app =>
+        app.synchronized {
+          Option(statements.get()).flatMap(_.bound).filter(_.nodeKeyed) match {
+            case Some(bound) => Some(bound).filter(stillBound(app, _)).map(app -> _)
+            case None =>
+              Option(context.getLocalProperty(OpenIvmInsightsContract.RequestIdProperty))
+                .flatMap(app.captures.get)
+                .filter(_.requestStatus.isEmpty)
+                .map(app -> _)
           }
         }
       }

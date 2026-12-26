@@ -14,11 +14,20 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.parser.ParserInterface
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.execution.command.RunnableCommand
 import org.apache.spark.sql.types.DataType
 import org.apache.spark.sql.types.StructType
+import org.openivm.spark.commands.BeginOpenIvmInsightsRequestCommand
+import org.openivm.spark.commands.DbtNodeStatementCommand
+import org.openivm.spark.commands.EndOpenIvmInsightsRequestCommand
+import org.openivm.spark.commands.ReleaseOpenIvmInsightsRequestCommand
+import org.openivm.spark.commands.ShowOpenIvmInsightsCommand
 import org.openivm.spark.common.FeatureGate
+import org.openivm.spark.insights.DbtQueryComment
 import org.openivm.spark.parser.gen.IvmSqlBaseLexer
 import org.openivm.spark.parser.gen.IvmSqlBaseParser
+
+import scala.jdk.CollectionConverters._
 
 /**
  * Spark [[ParserInterface]] wrapper that handles the OpenIVM materialized-view
@@ -147,12 +156,41 @@ class IvmParser(session: SparkSession, override protected val delegate: ParserIn
       case Some(errorMsg) =>
         throw SparkParserCompat.parseException(sqlText, errorMsg)
       case None =>
-        IvmAstBuilder.buildPlan(session, delegate, sqlText, tree)
+        IvmParser.attributed(
+          IvmAstBuilder.buildPlan(session, delegate, sqlText, tree),
+          IvmParser.edgeComments(tokenStream)
+        )
     }
   }
 }
 
 private object IvmParser {
+
+  /** An OpenIVM statement whose dbt query comment names a dbt node runs as that node's request. BEGIN, END, SHOW and
+    * RELEASE name their request themselves.
+    */
+  def attributed(plan: LogicalPlan, comments: Seq[String]): LogicalPlan = plan match {
+    case _: BeginOpenIvmInsightsRequestCommand | _: EndOpenIvmInsightsRequestCommand | _: ShowOpenIvmInsightsCommand |
+        _: ReleaseOpenIvmInsightsRequestCommand =>
+      plan
+    case command: RunnableCommand =>
+      val nodes = DbtQueryComment.nodeIds(comments)
+      if (nodes.isEmpty) plan else DbtNodeStatementCommand(nodes, command)
+    case _ => plan
+  }
+
+  /** The bodies of the bracketed comments before a statement's first token and after its last one, final semicolons
+    * aside: where dbt places its query comment. The lexer, not a rescan of the text, tells them from line comments and
+    * string literals.
+    */
+  def edgeComments(tokens: CommonTokenStream): Seq[String] = {
+    tokens.fill()
+    val all   = tokens.getTokens.asScala.toSeq.filter(_.getType != Token.EOF)
+    val first = all.indexWhere(_.getChannel == Token.DEFAULT_CHANNEL)
+    val last  = all.lastIndexWhere(t => t.getChannel == Token.DEFAULT_CHANNEL && t.getType != IvmSqlBaseLexer.SEMICOLON)
+    val edges = if (first < 0) all else all.take(first) ++ all.drop(last + 1)
+    edges.filter(_.getType == IvmSqlBaseLexer.BRACKETED_COMMENT).map(_.getText.stripPrefix("/*").stripSuffix("*/"))
+  }
 
   /**
    * Matches the longest run of leading whitespace and SQL comments.

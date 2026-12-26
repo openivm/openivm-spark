@@ -9,7 +9,7 @@ import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
 import org.apache.spark.sql.catalyst.plans.logical.{SubqueryAlias, View}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.openivm.spark.commands.CreateStreamingTableCommand
+import org.openivm.spark.commands.{CreateStreamingTableCommand, DbtNodeStatementCommand}
 
 import scala.collection.mutable.ArrayBuffer
 import scala.jdk.CollectionConverters._
@@ -90,8 +90,9 @@ private[streaming] object StreamingDefinitionDrift {
     val previousQuery = spark.sessionState.sqlParser.parsePlan(
       s"CREATE STREAMING TABLE ${StreamingTableMetadata.quoteMultipart(spec.name)} AS ${query.get}"
     ) match {
-      case command: CreateStreamingTableCommand => command.spec.query
-      case _                                    => return false
+      case command: CreateStreamingTableCommand                             => command.spec.query
+      case DbtNodeStatementCommand(_, command: CreateStreamingTableCommand) => command.spec.query
+      case _                                                                => return false
     }
     val previous = previousQuery.collect { case relation: UnresolvedRelation => relation }
     if (

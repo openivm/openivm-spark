@@ -43,16 +43,20 @@ OPENIVM INSIGHTS END REQUEST 'request-42' STATUS FAILED
 ```
 
 The failure fields accept only short identifier characters, not exception
-messages or SQL. `BEGIN` reserves the capture before model SQL and sets the
-Spark local properties `openivm.request_id`, `openivm.run_id`, and
-`openivm.node_id`; `END` restores their prior values. This relies on BEGIN, the
-wrapped SQL, and END executing on the same driver thread, as they do for a
-synchronous sequence of `SparkSession.sql(...).collect()` calls. Servers that
-dispatch consecutive SQL statements to different driver threads must
-use a same-thread bridge or preserve/propagate these local properties.
+messages or SQL. `BEGIN` reserves the capture before model SQL. A request that
+names a dbt node execution is keyed by that node; see
+[dbt nodes on a shared driver](#dbt-nodes-on-a-shared-driver). Any other
+request is bound to its thread: `BEGIN` sets the Spark local properties
+`openivm.request_id`, `openivm.run_id`, and `openivm.node_id`, and `END`
+restores their prior values. This relies on BEGIN, the wrapped SQL, and END
+executing on the same driver thread, as they do for a synchronous sequence of
+`SparkSession.sql(...).collect()` calls. Servers that dispatch consecutive SQL
+statements to different driver threads must key their requests by dbt node,
+use a same-thread bridge, or preserve/propagate these local properties.
 
-For Py4J `JavaGateway` hosts, including Fabric, execute the entire action in
-one JVM call rather than assuming separate Python calls use the same thread:
+For Py4J `JavaGateway` hosts, including Fabric, a request that is not keyed by
+dbt node must execute the entire action in one JVM call rather than assuming
+separate Python calls use the same thread:
 
 ```python
 bridge = spark._jvm.org.openivm.spark.common.FabricCommandBridge
@@ -204,15 +208,82 @@ SparkContext configuration when the application's first request begins:
 | `maxFieldBytes`       |     4096 | Identity/stage/code/status bytes per field   |
 
 There is no eviction of unreleased captures. Duplicate IDs, invalid
-configuration, or exhausted capture slots fail `BEGIN` explicitly before model
-SQL. Event/byte overflow and emitter defects drop later insight events, mark
-the capture `degraded` with a stable `INSIGHTS_*` code, and never fail the
-wrapped model SQL. `RELEASE` requires a terminal capture; releasing a missing
-request is idempotent.
+configuration, exhausted capture slots, or a second node-keyed request for a
+running dbt node fail `BEGIN` explicitly before model SQL. Event/byte overflow
+and emitter defects drop later insight events, mark the capture `degraded` with
+a stable `INSIGHTS_*` code, and never fail the wrapped model SQL. `RELEASE`
+requires a terminal capture; releasing a missing request is idempotent.
 
 The public constants and row/page types live in
 `org.openivm.spark.insights.OpenIvmInsightsContract`; the broker entry point is
 `OpenIvmInsightsBroker`.
+
+## dbt nodes on a shared driver
+
+A shared driver such as Fabric's Py4J `JavaGateway` serves each call on
+whichever of its threads is free, so a dbt node's `BEGIN` and each of its
+statements can run on different threads, and a thread's request properties
+would follow other nodes' statements. A request is therefore keyed by its dbt
+node when `BEGIN` names one dbt node execution: `NODE` is the node's dbt
+`unique_id` (`model`, `seed`, `snapshot`, `test`, `unit_test`, `analysis`,
+`operation`, `sql_operation`, `source`, or `function` resources) and `RUN` is
+the UUID of its dbt invocation (dbt's `invocation_id`):
+
+```sql
+OPENIVM INSIGHTS BEGIN REQUEST 'request-42'
+  RUN '6f1c8e1e-2a77-4b8e-9d0e-0c8f5f3c1a2b'
+  NODE 'model.analytics.sales_summary'
+  MATERIALIZATION 'materialized_view'
+  TARGET 'analytics.sales_summary';
+```
+
+- dbt's query comment must name the node. dbt's default `query-comment` does:
+  a bracketed JSON object with a string `node_id`, such as
+  `/* {"app": "dbt", "dbt_version": "1.9.4", "node_id": "model.analytics.sales_summary"} */`.
+  dbt places it before each statement, or after it (ahead of a final
+  semicolon) with `query-comment: {append: true}`; the engine reads both
+  places. A custom comment must keep `node_id` in that JSON form.
+- `BEGIN` and `END` of a node-keyed request leave no request properties on
+  the thread that runs them.
+- An OpenIVM statement (`CREATE`, `REFRESH`, `ALTER`, `DROP`, `VERIFY`, or
+  `EXPLAIN` of a materialized view, the streaming-table statements, and
+  `ANNOTATE`) whose comment names the node runs as the node's request,
+  whatever request the serving thread carries: its events, its execution span,
+  and the `openivm.request_id`, `openivm.run_id`, and `openivm.node_id`
+  properties of the jobs it starts belong to that request, and the thread's
+  own properties are restored after it. A statement the engine runs inside
+  another runs as the outer one.
+- A statement without a dbt node comment, and every request that is not keyed
+  by node, keep the thread-bound behavior. A same-thread bridge
+  (`FabricCommandBridge.executeCommand`, `ScopedSqlBridge.execute`), or a host
+  that holds a query-log capture for the thread's request, owns that request for
+  its call, and a dbt query comment does not rebind its statement. The
+  execution span of a statement without a dbt node comment may name the running
+  request whose `TARGET` is its relation when its thread's request names another
+  relation or none; a statement whose comment names a node never takes another
+  node's request that way.
+- Spark's own statements, such as `INSERT`, `MERGE`, or
+  `CREATE TABLE ... AS SELECT`, are not bound to a node-keyed request, so the
+  request's regular-Spark `R1`/`R3` events carry no job `metrics` rather than
+  metrics of other nodes' jobs.
+- A node's statement that runs as no request, because its node has none or is
+  ambiguous, is logged and mirrored to the OneLake telemetry directory but not
+  exported to `spark.openivm.telemetry.uri`, which exports requests' spans.
+- The request-start event's `details_json.attribution` is `dbt_node` for a
+  node-keyed request and `thread` otherwise.
+
+Attribution fails closed and never guesses:
+
+- `BEGIN` for a node with a running node-keyed request fails with
+  `INSIGHTS_NODE_REQUEST_CONFLICT`, naming that request. The running request
+  turns `degraded` with `INSIGHTS_NODE_REQUEST_AMBIGUOUS`, and until it ends no
+  statement of the node is attributed to either request. END the named
+  request to recover.
+- `ANNOTATE` whose comment names a node without a running request fails with
+  `INSIGHTS_NODE_REQUEST_MISSING`. One whose node is ambiguous, or whose
+  comments name two nodes, fails with `INSIGHTS_NODE_REQUEST_AMBIGUOUS`. One
+  whose `FOR REQUEST`, or thread, names another node's request fails with
+  `INSIGHTS_ANNOTATION_CONTEXT_MISMATCH`.
 
 ## Cross-thread query-hash annotations
 
@@ -222,4 +293,6 @@ QUERY HASH ...`. The exact application-scoped request must already be active and
 have matching materialized-view model context. Missing, ended, mismatched, or
 conflicting bound requests fail closed. No new request, global/session binding or
 thread-local rebinding occurs; the lifecycle owner still ENDs, exports and RELEASEs
-the original capture. Omitting FOR REQUEST retains thread-bound behavior.
+the original capture. Omitting FOR REQUEST retains thread-bound behavior. With a
+node-keyed request, the annotation's dbt query comment selects the request, and
+`FOR REQUEST` must name that same request.

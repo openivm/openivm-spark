@@ -362,6 +362,7 @@ object DeltaInputPlan {
   }
 
   private[commands] def inspect(spark: SparkSession, command: LogicalPlan): Option[Scope] = command match {
+    case c: DbtNodeStatementCommand => inspect(spark, c.statement)
     case c: CreateMaterializedViewCommand =>
       LakehouseRoots.bind(spark, c.name, "Materialized view")
       val options =

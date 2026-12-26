@@ -3,6 +3,7 @@ package org.openivm.spark.common;
 import java.util.Properties;
 import org.apache.spark.SparkContext;
 import org.apache.spark.sql.SparkSession;
+import org.openivm.spark.insights.OpenIvmInsightsContract;
 
 /**
  * One JVM invocation owns the complete SQL/capture/local-property lifetime.
@@ -53,6 +54,7 @@ public final class ScopedSqlBridge {
         preservingFailure(() -> preservingFailure(() -> {
             context.setLocalProperties(previous == null ? new Properties() : (Properties) previous.clone());
             context.setLocalProperty(QueryLogExport.RequestIdProperty(), requestId);
+            context.setLocalProperty(OpenIvmInsightsContract.BridgeRequestProperty(), requestId);
             context.setJobGroup(jobGroupId, jobDescription, interruptOnCancel);
             context.setLocalProperty("spark.scheduler.pool", schedulerPool);
             checkInterrupted();

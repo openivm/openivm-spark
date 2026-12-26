@@ -2,7 +2,8 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.{Row, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference}
-import org.apache.spark.sql.execution.command.LeafRunnableCommand
+import org.apache.spark.sql.execution.command.{LeafRunnableCommand, RunnableCommand}
+import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.types.{BooleanType, LongType, StringType, TimestampType}
 import org.openivm.spark.insights.{OpenIvmInsightsBroker, OpenIvmInsightsContract}
 
@@ -15,7 +16,7 @@ case class BeginOpenIvmInsightsRequestCommand(
 ) extends LeafRunnableCommand {
 
   override def run(spark: SparkSession): Seq[Row] = {
-    OpenIvmInsightsBroker.begin(
+    OpenIvmInsightsBroker.beginStatement(
       spark,
       requestId,
       runId,
@@ -25,6 +26,23 @@ case class BeginOpenIvmInsightsRequestCommand(
     )
     Seq.empty
   }
+}
+
+/** An OpenIVM statement whose dbt query comment names the dbt node that ran it. It runs as that node's node-keyed
+  * insight request, not as whatever request the driver thread serving it carries.
+  */
+case class DbtNodeStatementCommand(dbtNodeIds: Set[String], statement: RunnableCommand) extends LeafRunnableCommand {
+
+  override def output: Seq[Attribute] = statement.output
+
+  override lazy val metrics: Map[String, SQLMetric] = statement.metrics
+
+  override def nodeName: String = statement.nodeName
+
+  override def simpleString(maxFields: Int): String = statement.simpleString(maxFields)
+
+  override def run(spark: SparkSession): Seq[Row] =
+    OpenIvmInsightsBroker.withDbtNodeStatement(spark, dbtNodeIds)(statement.run(spark))
 }
 
 case class EndOpenIvmInsightsRequestCommand(

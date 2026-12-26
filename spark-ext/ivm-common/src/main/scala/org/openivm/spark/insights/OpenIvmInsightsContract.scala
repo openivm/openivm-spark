@@ -13,6 +13,9 @@ object OpenIvmInsightsContract {
   val RunIdProperty: String     = "openivm.run_id"
   val DbtNodeIdProperty: String = "openivm.node_id"
 
+  /** Set by a same-thread bridge for the request it owns for the length of its call. */
+  val BridgeRequestProperty: String = "openivm.bridge_request_id"
+
   val MaxCapturesKey: String         = ConfigPrefix + "maxCaptures"
   val MaxEventsPerCaptureKey: String = ConfigPrefix + "maxEventsPerCapture"
   val MaxBytesPerCaptureKey: String  = ConfigPrefix + "maxBytesPerCapture"
@@ -51,6 +54,7 @@ object OpenIvmInsightsContract {
     val Policy: String                         = "policy"
     val Decision: String                       = "decision"
     val Reason: String                         = "reason"
+    val Attribution: String                    = "attribution"
   }
 
   object MetricField {
@@ -319,6 +323,15 @@ object OpenIvmInsightsContract {
     val ActiveCaptureRequired: String = "INSIGHTS_ACTIVE_CAPTURE_REQUIRED"
     val AnnotationContextMismatch: String =
       "INSIGHTS_ANNOTATION_CONTEXT_MISMATCH"
+    val NodeRequestConflict: String  = "INSIGHTS_NODE_REQUEST_CONFLICT"
+    val NodeRequestAmbiguous: String = "INSIGHTS_NODE_REQUEST_AMBIGUOUS"
+    val NodeRequestMissing: String   = "INSIGHTS_NODE_REQUEST_MISSING"
+  }
+
+  /** How a request's statements reach it: by the thread that began it, or by the dbt node their query comment names. */
+  object Attribution {
+    val Thread: String  = "thread"
+    val DbtNode: String = "dbt_node"
   }
 
   val QueryLogCategoryCodes: Map[String, String] = Map(
