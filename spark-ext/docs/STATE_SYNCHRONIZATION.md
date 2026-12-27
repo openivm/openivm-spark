@@ -329,7 +329,14 @@ lease is a log of small records under `.openivm-state-sync/writer/`, and each
 takeover starts a new tenure whose number is the fencing token. A publication
 records its token beside its archive. A commit that lands after a takeover, for
 example a rename held up in storage retries, is ignored by the new writer and
-sorts below everything the new writer publishes. Restore ignores the folder.
+sorts below everything the new writer publishes: a generation's name sorts
+above every generation whose publication had begun, committed or not. An
+application checks the root's newest generation again once it has taken the
+lease, so a generation committed before its tenure began is never taken for
+a late one. Only the tenure that named a generation commits it. An application
+that restored an interrupted first publication, which was never committed,
+refuses to write once any other generation is committed. Restore ignores the
+folder.
 A refresh also stamps the token on its last write to a view's table, so the
 next refresh publishes that write after a stop only under the same lease or a
 later one (see [Materialized views](MATERIALIZED_VIEWS.md)).
