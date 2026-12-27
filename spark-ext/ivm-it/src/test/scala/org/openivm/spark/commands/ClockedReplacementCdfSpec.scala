@@ -207,6 +207,25 @@ class ClockedReplacementCdfSpec extends IvmParitySpecBase("clocked-replacement")
     steps("crc_union_k").count(_ == "replacement_diff") shouldBe 2
   }
 
+  it("reads a replaced input beside an upstream view it joins, whether that view changed or not") {
+    source("crc_mix", week)
+    sql("CREATE TABLE crc_mix_p (k INT, label STRING) USING DELTA")
+    sql("INSERT INTO crc_mix_p VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (6, 'f'), (7, 'g')")
+    val upstream = "SELECT k, max(label) AS label FROM crc_mix_p GROUP BY k"
+    val query =
+      "SELECT s.d, count(*) AS n, sum(s.v) AS v, max(u.label) AS label FROM crc_mix s JOIN crc_mix_up u " +
+        "ON s.k = u.k WHERE s.d >= date_sub(current_date(), 7) GROUP BY s.d"
+    create("crc_mix_up", upstream, clock = false)
+    create("crc_mix_k", query)
+    fabricReplace("crc_mix", changed)
+    refreshed("crc_mix_up", upstream) shouldBe "no_pending_deltas"
+    refreshed("crc_mix_k", query) shouldBe "incremental_executed"
+    sql("UPDATE crc_mix_p SET label = 'b2' WHERE k = 2")
+    refreshed("crc_mix_up", upstream) shouldBe "incremental_executed"
+    fabricReplace("crc_mix", week)
+    refreshed("crc_mix_k", query) shouldBe "incremental_executed"
+  }
+
   it("moves its window past a day boundary in the same refresh that reads a replacement") {
     source("crc_day", week)
     create("crc_day_k", clocked("crc_day"))
