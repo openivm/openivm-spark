@@ -1006,6 +1006,12 @@ private[commands] object DeltaInputs extends Logging {
     /** Whether evaluating at `clock` can select rows this input's frozen floor left out of its capture. */
     def floorAfter(clock: Long): Boolean = floor.exists(!_.covers(clock))
 
+    /** Refuses evaluating at `clock` where it could select rows this input keeps none of: below its floor, as a capture
+      * froze it or a refresh raised it, or below the floor its compensation dropped rows under.
+      */
+    def requireCovered(view: String, clock: Long): Unit =
+      (floor.flatMap(_.micros).toSeq ++ pruned.toSeq).foreach(RetainedFloor.requireCovers(view, name, _, clock))
+
     // Recapture every accepted row without the floor, so an evaluation before it sees all of them.
     def release(spark: SparkSession, view: String, clock: Long): Point = {
       val projection = rule.projection.get.copy(floor = None)
@@ -1868,6 +1874,11 @@ private[commands] object DeltaInputs extends Logging {
               recordedReads(meta, query)
             ).map(p => p.name -> p).toMap
             val clock = DateTimeUtils.instantToMicros(program.now)
+            // A re-cut carries forward only the rows each skipping input kept, so a clock that could select rows below
+            // a floor they rely on refuses before any input is re-cut.
+            captured.sources
+              .filter(source => rules(source.name).policy.skip)
+              .foreach(source => published(source.name).requireCovered(view, clock))
             val recuts = captured.sources.sortBy(_.name).map { source =>
               val rule = rules(source.name)
               if (!rule.policy.skip) Right(Recut(Point(source, rule, source.version, None), None))
