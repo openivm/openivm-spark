@@ -107,7 +107,7 @@ abstract class ColumnCommentDriftScenarios extends IvmParitySpecBase("column-com
     write(source, 10)
     refresh(views)
     document(source, "v" -> "amount in cents")
-    refresh(views, Set("incremental_executed", "no_pending_deltas", "noop_fast_exit"))
+    refresh(views, Set("incremental_executed", "no_pending_deltas", "noop_fast_exit", "cdf_net_zero_skip"))
     write(source, 11)
     refresh(views)
     // The next dbt run re-applies every description.
