@@ -46,7 +46,8 @@ object OpenIvmRocksDBRegistry {
     // RocksDB whose `<dbPath>/LOCK` a fresh slot then fails to acquire
     // ("lock hold by current process"). A retired slot refuses `getOrOpen` so
     // the registry re-fetches the current slot instead.
-    private var retired: Boolean = false
+    // Written under `lock` and never cleared, so a reader may check it without the lock.
+    @volatile private var retired: Boolean = false
 
     def getOrOpen(spark: SparkSession, appId: String, requestedColumnFamilies: Set[String]): OpenIvmRocksDB = {
       lock.lock()
@@ -160,26 +161,20 @@ object OpenIvmRocksDBRegistry {
       * slot that still has an entry is left untouched. Called inside the map's
       * `computeIfPresent` so the retire + map removal are atomic with respect to
       * a concurrent `getOrOpen` that has already fetched this slot.
+      *
+      * Never waits: the map bin also holds other stores' slots, and a store being
+      * opened or closed keeps its slot locked. A thread that holds the slot or
+      * waits for it opens the store or prunes the slot itself.
       */
-    def retireIfEmpty(): Boolean = {
-      lock.lock()
-      try {
-        if (entry == null) {
-          retired = true
-          true
-        } else {
-          false
-        }
-      } finally {
-        lock.unlock()
+    def retireIfEmpty(): Boolean =
+      !lock.hasQueuedThreads && lock.tryLock() && {
+        try {
+          if (entry == null) retired = true
+          retired
+        } finally lock.unlock()
       }
-    }
 
-    def isRetired: Boolean = {
-      lock.lock()
-      try retired
-      finally lock.unlock()
-    }
+    def isRetired: Boolean = retired
 
     def hasEntry: Boolean = {
       lock.lock()
@@ -660,7 +655,7 @@ object OpenIvmRocksDBRegistry {
   private def publishOpenEntryCount(count: Int): Unit =
     OpenIvmMetrics.OpenDbHandles.set(count)
 
-  private def pruneSlotIfEmpty(canonicalPath: String): Unit =
+  private[rocksdb] def pruneSlotIfEmpty(canonicalPath: String): Unit =
     entries.computeIfPresent(
       canonicalPath,
       new java.util.function.BiFunction[String, Slot, Slot] {
@@ -674,10 +669,8 @@ object OpenIvmRocksDBRegistry {
 
   // Remove a slot from the map only if it is the exact slot we looked up AND it
   // is retired. Identity-checked so a fresh slot installed by a concurrent
-  // open+retry is never evicted. Runs under the map bin lock, then the slot lock
-  // (via `isRetired`) — the same map -> slot order as `pruneSlotIfEmpty`, and no
-  // thread ever holds a slot lock while touching the map, so there is no lock
-  // inversion or deadlock.
+  // open+retry is never evicted. Runs under the map bin lock and, like
+  // `pruneSlotIfEmpty`, never waits for a slot lock there.
   private def evictIfRetired(canonicalPath: String, expected: Slot): Unit =
     entries.computeIfPresent(
       canonicalPath,

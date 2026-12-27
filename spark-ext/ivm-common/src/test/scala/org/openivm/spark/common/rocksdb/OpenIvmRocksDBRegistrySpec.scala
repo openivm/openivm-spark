@@ -626,6 +626,26 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       error.getMessage should include("Registered column families")
     }
 
+    it("prunes without waiting for a thread that uses the store") {
+      val spark = newSpark("registry-prune-busy")
+      val path  = newDir("prune-busy-db").getCanonicalPath
+      OpenIvmRocksDBRegistry.withTransient(spark, path, Seq("meta"))(_ => ())
+
+      val entered = new CountDownLatch(1)
+      val release = new CountDownLatch(1)
+      val user = Future(OpenIvmRocksDBRegistry.withTransient(spark, path, Seq("meta")) { _ =>
+        entered.countDown()
+        awaitLatch(release, "the store was not released")
+      })
+      try {
+        awaitLatch(entered, "the store was not opened")
+        // A prune that waits holds the registry's map bin, and with it other stores, until the user is done.
+        Await.result(Future(OpenIvmRocksDBRegistry.pruneSlotIfEmpty(path)), 10.seconds)
+      } finally release.countDown()
+      Await.result(user, RegistryRaceTimeout)
+      OpenIvmRocksDBRegistry.handleSnapshotForTesting shouldBe NoLiveOrReachableRocksDbHandles
+    }
+
     it("closes only the databases associated with the given Spark application id") {
       val spark = newSpark("registry-app-id")
       val appId = spark.sparkContext.applicationId
