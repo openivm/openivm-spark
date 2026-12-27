@@ -732,6 +732,8 @@ private[commands] object DeltaInputs extends Logging {
   // A snapshot input whose appends its view takes as a feed. An engine that reads snapshot inputs only for views that
   // recompute from them takes this for a retained copy, finds no chain, and refuses instead of dropping the appends.
   private val FedSnapshot = "snapshot_feed"
+  // The `accepted_source` of a skipping input read from its snapshot, corrected by its compensation, not from a copy.
+  private[commands] val SnapshotSources: Set[String] = Set("snapshot", FedSnapshot)
 
   // `legacy` is the source schema a recorded signature hashed whole, comments included, before signatures covered
   // only the columns a view reads. It keeps a retained chain's identity until the chain restarts. `released` holds
@@ -1171,9 +1173,8 @@ private[commands] object DeltaInputs extends Logging {
         node.path("managed").isBoolean && node.path("baseline_version").isIntegralNumber,
       s"Delta input ${source.name} changed identity or lost its cursor"
     )
-    val policy = rule.policy
-    val snapshot =
-      policy.skip && Set("snapshot", FedSnapshot).contains(node.path("accepted_source").asText())
+    val policy   = rule.policy
+    val snapshot = policy.skip && SnapshotSources.contains(node.path("accepted_source").asText())
     val state =
       if (!policy.skip) None
       else if (snapshot) {

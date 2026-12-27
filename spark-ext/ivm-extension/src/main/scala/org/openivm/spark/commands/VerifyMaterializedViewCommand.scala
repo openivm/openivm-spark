@@ -56,6 +56,7 @@ private[commands] object VerifyMaterializedView {
   val EvidenceExpired              = "REFRESH_EVIDENCE_EXPIRED"
   val InputNotDelta                = "INPUT_NOT_DELTA"
   val InputBindingLogical          = "INPUT_BINDING_LOGICAL"
+  val InputCompensationUnavailable = "INPUT_COMPENSATION_UNAVAILABLE"
   val InputReplaced                = "INPUT_REPLACED"
   val InputVersionUnavailable      = "INPUT_VERSION_UNAVAILABLE"
   val InputFilesUnavailable        = "INPUT_FILES_UNAVAILABLE"
@@ -320,7 +321,10 @@ private[commands] object VerifyMaterializedView {
         Left(ReplayRefused -> describe(error))
     }
 
-  /** Why an input, or the view's own committed version, cannot be read at the version `row` recorded for it. */
+  /** Why an input, or the view's own committed version, cannot be read at the version `row` recorded for it. A
+    * skipChangeCommits input read from its snapshot is checked at that version, and with every generation of the
+    * skipped-change compensation its refresh read.
+    */
   private def unpinned(
       spark: SparkSession,
       row: JsonNode,
@@ -328,19 +332,22 @@ private[commands] object VerifyMaterializedView {
       refreshId: String
   ): Option[(String, String)] = {
     val inputs = sources(row).iterator.map { source =>
-      val name    = text(source, "name").getOrElse("")
-      val binding = text(source, "binding")
+      val name     = text(source, "name").getOrElse("")
+      val binding  = text(source, "binding")
+      val snapshot = fromSnapshot(source)
       (text(source, "path"), text(source, "table_id"), long(source, "version")) match {
-        case _ if binding.contains("logical") =>
+        case _ if binding.contains("logical") && !snapshot =>
           Some(
-            InputBindingLogical -> (s"Refresh $refreshId reads $name with skipChangeCommits, from rows the view " +
-              "retained rather than from a Delta version")
+            InputBindingLogical -> (s"Refresh $refreshId reads $name with skipChangeCommits from a copy of its rows " +
+              "that the view retains, rather than from a Delta version")
           )
         case (None, _, _) | (_, None, _) =>
           Some(InputNotDelta -> s"$name is not a Delta table, so refresh $refreshId recorded no version of it")
-        case (Some(path), Some(tableId), Some(version)) if binding.exists(Pinned) =>
+        case (Some(path), Some(tableId), Some(version)) if snapshot || binding.exists(Pinned) =>
           val identity = renamed(spark, source, name, path, tableId)
-          identity.orElse(unreadable(spark, name, path, tableId, version, input = true))
+          identity
+            .orElse(unreadable(spark, name, path, tableId, version, input = true))
+            .orElse(if (snapshot) uncompensated(spark, source, name, refreshId) else None)
         case _ =>
           Some(Unreplayable.InputNotPinned -> s"Refresh $refreshId did not record which version of $name it read")
       }
@@ -356,6 +363,31 @@ private[commands] object VerifyMaterializedView {
       }
     }
   }
+
+  /** Whether `source` is a skipChangeCommits input that its refresh read from its snapshot, corrected by the
+    * compensation its cut names, rather than from a copy of its rows the view retains.
+    */
+  private def fromSnapshot(source: JsonNode): Boolean =
+    text(source, "binding").contains("logical") && !source.has("history_id") &&
+      text(source, "accepted_source").exists(DeltaInputs.SnapshotSources)
+
+  /** Why a generation of the skipped-change compensation that refresh `refreshId` read for the snapshot input `name` is
+    * no longer the table OpenIVM wrote: gone, another table, changed by a commit that does not keep its rows, or
+    * missing a file. A compensation the evidence cannot describe is left to the replay, which refuses it.
+    */
+  private def uncompensated(
+      spark: SparkSession,
+      source: JsonNode,
+      name: String,
+      refreshId: String
+  ): Option[(String, String)] =
+    Try(SkippedCompensation.recorded(source)).toOption.flatten.iterator
+      .flatMap(_.generations)
+      .map(generation => generation -> SkippedCompensation.unavailable(spark, generation))
+      .collectFirst { case (generation, Some(detail)) =>
+        InputCompensationUnavailable -> (s"The skipped-change compensation at ${generation.path} that refresh " +
+          s"$refreshId read for $name $detail, so VERIFY cannot rebuild the rows that input accepted")
+      }
 
   /** Why a tracked input's name no longer resolves to the Delta table the refresh read, if it does not. */
   private def renamed(

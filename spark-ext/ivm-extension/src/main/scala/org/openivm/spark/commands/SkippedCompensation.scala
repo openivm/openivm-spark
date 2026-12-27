@@ -6,7 +6,7 @@ import org.apache.hadoop.fs.{FileSystem, Path}
 import org.apache.spark.sql.{Column, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression}
 import org.apache.spark.sql.catalyst.plans.logical.Filter
-import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.functions.{broadcast, col, lit, xxhash64}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{
@@ -28,6 +28,7 @@ import org.apache.spark.sql.types.{
   TimestampType
 }
 import org.openivm.spark.common.{
+  CdfChangeAvailability,
   FloatingPointBits,
   LakehouseRoots,
   OpenIvmInputRebaselineRequiredException,
@@ -37,7 +38,7 @@ import org.openivm.spark.common.{
 import java.nio.charset.StandardCharsets
 import java.util.UUID
 import scala.jdk.CollectionConverters._
-import scala.util.Try
+import scala.util.{Failure, Success, Try}
 import scala.util.control.NonFatal
 
 /** What the accepted rows of a skipping input and its snapshot differ by: the net of the change commits it skipped
@@ -163,17 +164,26 @@ private[commands] object SkippedCompensation {
       case _ => false
     }
 
+  /** The latest snapshot of `generation` while it is still the table OpenIVM wrote, changed since only by rewrites that
+    * keep its rows, or what happened to it instead.
+    */
+  private def checked(spark: SparkSession, generation: Generation): Either[String, Snapshot] = {
+    val log = DeltaLog.forTable(spark, new Path(generation.path))
+    def keepsRows(latest: Snapshot): Boolean =
+      (1L to latest.version).forall(version => Try(rowPreserving(log, version)).getOrElse(false))
+    Try(log.update()) match {
+      case Failure(failure)                       => Left(s"is unreadable: $failure")
+      case Success(latest) if latest.version < 0L => Left("no longer exists")
+      case Success(latest) if latest.metadata.id != generation.tableId =>
+        Left(s"is now another table (${latest.metadata.id})")
+      case Success(latest) if !keepsRows(latest) => Left("was changed after OpenIVM wrote it")
+      case Success(latest)                       => Right(latest)
+    }
+  }
+
   /** The rows of `generation`, from its own version or a later one that only rewrote its files. */
   def read(spark: SparkSession, generation: Generation, view: String = ""): DataFrame = {
-    val log = DeltaLog.forTable(spark, new Path(generation.path))
-    val latest =
-      try log.update()
-      catch { case NonFatal(failure) => throw modified(view, generation, s"is unreadable: $failure") }
-    if (latest.version < 0L) throw modified(view, generation, "no longer exists")
-    if (latest.metadata.id != generation.tableId)
-      throw modified(view, generation, s"is now another table (${latest.metadata.id})")
-    if (!(1L to latest.version).forall(version => Try(rowPreserving(log, version)).getOrElse(false)))
-      throw modified(view, generation, "was changed after OpenIVM wrote it")
+    val latest = checked(spark, generation).fold(detail => throw modified(view, generation, detail), identity)
     val rows = spark.read
       .format("delta")
       .option("ignoreMissingFiles", "false")
@@ -189,6 +199,20 @@ private[commands] object SkippedCompensation {
     )
     rows
   }
+
+  /** Why [[read]] cannot read `generation` as OpenIVM wrote it, if it cannot: what [[read]] refuses, or a file of its
+    * latest version that no longer exists. Reads its Delta log and checks its files, not its rows.
+    */
+  def unavailable(spark: SparkSession, generation: Generation): Option[String] =
+    checked(spark, generation) match {
+      case Left(detail) => Some(detail)
+      case Right(latest) =>
+        val files = latest.allFiles.collect().toSeq.flatMap(RefreshCommitEvidence.required(latest.deltaLog.dataPath, _))
+        CdfChangeAvailability.missingFiles(files, spark.sessionState.newHadoopConf()) match {
+          case Seq()   => None
+          case missing => Some(s"lost ${missing.size} file(s) of version ${latest.version}, such as ${missing.head}")
+        }
+    }
 
   private def side(rows: DataFrame, sign: Int, columns: Seq[String]): DataFrame =
     rows.where(col(Sign) === sign).select(columns.map(c => col(DistinctPresence.quote(c))): _*)

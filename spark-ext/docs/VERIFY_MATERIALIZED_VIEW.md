@@ -82,8 +82,10 @@ and NULL when it stopped before. `missing_rows`, `extra_rows` and
 1. It evaluates the defining query with each input read at the version the
    refresh recorded. That is the snapshot an initial load or full refresh read
    (`exact`), or the change-feed version an incremental refresh consumed
-   (`consumed`). It binds `CURRENT_TIMESTAMP()` and related functions to the
-   recorded statement clock.
+   (`consumed`). A `skipChangeCommits` input is that snapshot corrected by the
+   skipped-change compensation the refresh read (`logical`; see
+   [skipChangeCommits inputs](#skipchangecommits-inputs)). It binds
+   `CURRENT_TIMESTAMP()` and related functions to the recorded statement clock.
 2. It reads the view at the Delta version that refresh committed, through the
    public filter or limit recorded with it.
 3. It compares the two schemas. Different schemas fail with `SCHEMA_MISMATCH`
@@ -144,7 +146,8 @@ depend on how other orderings break ties.
 | `VIEW_DEFINITION_CHANGED` | `UNAVAILABLE` | a catalog view the query reads changed |
 | `INPUT_NOT_PINNED` | `UNAVAILABLE` | the refresh read an input without recording its version |
 | `INPUT_NOT_DELTA` | `UNAVAILABLE` | an input is not a Delta table |
-| `INPUT_BINDING_LOGICAL` | `UNAVAILABLE` | a `skipChangeCommits` input, whose rows come from the view's retained history rather than a Delta version |
+| `INPUT_BINDING_LOGICAL` | `UNAVAILABLE` | a `skipChangeCommits` input that keeps a copy of its rows in the view's state rather than reading its snapshot |
+| `INPUT_COMPENSATION_UNAVAILABLE` | `UNAVAILABLE` | a generation of the skipped-change compensation the refresh read is gone, is another table, was changed by a commit that does not keep its rows, or lost a file |
 | `INPUT_REPLACED` | `UNAVAILABLE` | the input's name or path now holds a different Delta table |
 | `INPUT_VERSION_UNAVAILABLE` | `UNAVAILABLE` | log cleanup removed the commits the input's version is read from |
 | `INPUT_FILES_UNAVAILABLE` | `UNAVAILABLE` | VACUUM deleted files that the input's version reads |
@@ -174,10 +177,36 @@ initializes a maintained policy is the exception: for example,
 `ALTER MATERIALIZED VIEW ... SET REFRESH POLICY INCREMENTAL STRICT` from
 `FULL` records a pinned cut, and VERIFY can pass it.
 
+## skipChangeCommits inputs
+
+A refresh reads a `skipChangeCommits` input from its snapshot at the recorded
+version, corrected by its skipped-change compensation: the rows the skipped
+commits removed, which the view still sees, less the rows they wrote (see
+[relation-local Delta inputs](MATERIALIZED_VIEWS.md#relation-local-delta-inputs)).
+VERIFY reads it the same way. It checks the input's version as it checks any
+input's, and that each generation of the compensation the refresh's cut names:
+
+- still holds the Delta table OpenIVM wrote;
+- has changed since only by rewrites that keep its rows, such as `OPTIMIZE`;
+- still has every file of its latest version.
+
+Otherwise it returns `UNAVAILABLE` with `INPUT_COMPENSATION_UNAVAILABLE`. A
+refresh can be verified while the input's recorded version is within that
+input's `delta.logRetentionDuration` and `delta.deletedFileRetentionDuration`,
+and while the generations its cut names remain. A generation the view's cut no
+longer names stays for `spark.openivm.deltaInputs.compensationRetention`
+(default `168h`) after a later refresh finds it so, and until a state
+publication requested after that has succeeded.
+
+An input that keeps a copy of its rows in the view's state instead, such as each
+new skipping input under `spark.openivm.deltaInputs.retainedCopy.enabled=true`,
+returns `UNAVAILABLE` with `INPUT_BINDING_LOGICAL`.
+
 ## Read-only
 
 VERIFY makes no Delta commit and changes no catalog or state row, temporary view
 or session setting. It reads the view's catalog row, the refresh profile (only
-when it exists), Delta logs and versions of the view and its inputs. Like any
+when it exists), Delta logs and versions of the view, its inputs and the
+skipped-change compensation they read. Like any
 openivm read, it can restore local state from
 [state synchronization](STATE_SYNCHRONIZATION.md).
