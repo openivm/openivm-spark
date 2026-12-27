@@ -612,6 +612,12 @@ object FeatureGate {
     */
   val ClockWindowClockDeltaEnabledKey: String = "spark.openivm.clockWindow.clockDelta.enabled"
 
+  /** Whether such a refresh rewrites a region only while the view's table holds rows its CREATE loaded or a refresh of
+    * this build wrote, and otherwise compares every stored row with the recompute and rewrites those that differ
+    * (#597). Off, a region refresh trusts the stored rows outside its region, as before. Default true.
+    */
+  val ClockWindowRegionProofEnabledKey: String = "spark.openivm.clockWindow.regionProof.enabled"
+
   /** Compile-time cost model observability. Default OFF: when opted in, REFRESH
     * records the deterministic WorkloadFacts-derived cost hint in MV metadata.
     */
@@ -1072,6 +1078,12 @@ object FeatureGate {
     spark.conf
       .getOption(ClockWindowClockDeltaEnabledKey)
       .orElse(spark.sparkContext.getConf.getOption(ClockWindowClockDeltaEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
+
+  def clockWindowRegionProofEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(ClockWindowRegionProofEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(ClockWindowRegionProofEnabledKey))
       .forall(!_.trim.equalsIgnoreCase("false"))
 
   def clockWindowMaxProbeBytes(spark: SparkSession): Long =

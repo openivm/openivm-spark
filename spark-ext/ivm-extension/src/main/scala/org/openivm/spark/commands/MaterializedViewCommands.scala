@@ -7059,9 +7059,16 @@ case class CreateMaterializedViewCommand(
               }
             }
             val committed = meta.properties ++ MvMetadata.committedWatermarks(watermarkProps, writtenDataTableId.get)
+            // The rows CREATE loaded are its definition's at the instant its clocked plan records (#597).
+            val clockWindowRows = clocked
+              .filter(p => sourceRules.isEmpty && !reusedDeltaPath && p.plan.isInstanceOf[ClockWindow.Recompute])
+              .filter(_ => FeatureGate.clockWindowRegionProofEnabled(spark))
+              .flatMap(_.state.get(ClockedCdf.Property))
+              .flatMap(ExactTextCdf.clockWindowRows(spark, meta, writtenDataTableId.get, version, _))
             val builtMeta = meta.copy(
               lastVersion = version,
               properties = committed ++ Map(MvMetadata.TargetDeltaTableIdKey -> writtenDataTableId.get) ++
+                clockWindowRows ++
                 Some(RecomputeDiff.LoadMsProperty -> dataWriteMs.toString).filterNot(_ => reusedDeltaPath) ++
                 rangeBaseline.map(r => RangeAggregateState.Property -> r.stamp) ++
                 initialSet
@@ -10701,6 +10708,7 @@ case class RefreshMaterializedViewCommand(
       var statementClock           = Option.empty[StatementClockProjection.Proof]
       var rewrittenClock           = Option.empty[String]
       var clockedTextWindow        = Option.empty[ExactTextCdf.ClockedWindow]
+      var clockWindowState         = Option.empty[String]
       var calendarSet              = Option.empty[RollingSetAppend.Plan]
       var runningWindowStateUpdate = Option.empty[RunningWindowStateCache.Update]
       var groupedWindowStateUpdate = Option.empty[GroupedWindowStatePlan.Refresh]
@@ -10806,6 +10814,11 @@ case class RefreshMaterializedViewCommand(
           RefreshPolicyTransition.wrapper(previous) != RefreshPolicyTransition.wrapper(cleanupMeta)
         )
           policyBaselineProperties += RefreshPolicyTransition.WrapperVersionKey -> dataVersion.toString
+        // This version holds the clock-window view's rows at the instant the refresh records, for the next one (#597).
+        clockWindowState.foreach { clock =>
+          policyBaselineProperties ++=
+            ExactTextCdf.clockWindowRows(spark, meta, dataSnapshot.metadata.id, dataVersion, clock)
+        }
         val snapshotMeta = cleanupMeta.copy(properties =
           fullSourceSnapshot.fold(
             cleanupMeta.properties - FullSourceSnapshot.Key
@@ -11296,7 +11309,8 @@ case class RefreshMaterializedViewCommand(
           batches: Seq[CdfChangeBatch],
           step: String,
           state: => Map[String, String] = Map.empty,
-          projectionAppend: Boolean = false
+          projectionAppend: Boolean = false,
+          repaired: => Option[(Long, Long)] = None
       )(write: => Unit): Seq[Row] = {
         verifyProjectionBinding()
         beginPinnedGuardBeforeMutation()
@@ -11321,8 +11335,20 @@ case class RefreshMaterializedViewCommand(
         ) ++ state
         profile.timeStep("metadata_post_sql", "phase=post_cleanup") { finalizeRefresh() }
         clearPinnedGuardOnSuccess()
-        decisionReason = Some(step)
-        emitEnd("incremental_executed", meta.refreshTypeName, changeBatches.size)
+        // Stored rows the write found wrong outside the region it could rewrite are a finding, not a step (#597).
+        val wrong = repaired
+        decisionReason = Some(if (wrong.isEmpty) step else ClockWindow.RepairedReason)
+        wrong.foreach { case (removed, appended) =>
+          logWarning(
+            s"[openivm-mv] refresh view='${sqlIdent(name)}' outcome='correctness_repair_executed' " +
+              s"reason='${ClockWindow.RepairedReason}' removed_rows=$removed appended_rows=$appended"
+          )
+        }
+        emitEnd(
+          if (wrong.isEmpty) "incremental_executed" else "correctness_repair_executed",
+          meta.refreshTypeName,
+          changeBatches.size
+        )
         Seq.empty
       }
 
@@ -11410,6 +11436,12 @@ case class RefreshMaterializedViewCommand(
           ClockedCdf.prepare(spark, meta.querySql, originalAnalyzed, meta.sourceTables, registered = Some(meta))
         }
         else None
+
+      // A clock-window view's clocked state, at whose instant the rows its program writes are its definition's (#597).
+      def clockWindowClock: Option[String] =
+        clockedProgram
+          .filter(p => p.plan.isInstanceOf[ClockWindow.Recompute] && FeatureGate.clockWindowRegionProofEnabled(spark))
+          .flatMap(_.state.get(ClockedCdf.Property))
 
       def executeFull(reason: String): Seq[Row] = {
         // This recompute would read an advance's pinned sources at their previous versions while the advance publishes
@@ -11946,6 +11978,8 @@ case class RefreshMaterializedViewCommand(
             FullSourceSnapshot.StaticSettingsKey -> settings.head
           )
           policyBaselineProperties ++= clockedProgram.toSeq.flatMap(_.state)
+          // A whole recompute writes the definition's rows at that state's instant, so, as CREATE, it records them.
+          clockWindowState = clockWindowClock
           policyBaselineProperties ++= clockWindowAdmission.toSeq.flatMap(ClockWindow.state(spark, _))
           val publicSchema = spark.table(sqlIdent(name)).schema
           val publicNames  = PublicOutputNames.of(meta.properties)
@@ -12411,7 +12445,13 @@ case class RefreshMaterializedViewCommand(
           case Some(update: ClockedCdf.Update) =>
             rewrittenClock = update.uniformClock
             clockedTextWindow = update.textWindow
-            return applyBoundedCdf(cdfChangeBatches, update.step, clockedProgram.get.state)(update.write())
+            clockWindowState = clockWindowClock
+            return applyBoundedCdf(
+              cdfChangeBatches,
+              update.step,
+              clockedProgram.get.state,
+              repaired = update.repaired()
+            )(update.write())
           case Some(ClockedCdf.RangeUpdate(pinned, update)) =>
             return publishRanges(pinned, update, clockedProgram.get.state)
           // A lag makes the refresh ineligible whatever its plan; name it, so STRICT reports what repairs the view.

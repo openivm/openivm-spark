@@ -92,7 +92,10 @@ private[commands] object ClockedCdf {
       policies: Map[String, MaintainedReads.Policy] = Map.empty,
       // Whether the cut holds each input's accepted rows as the view's last refresh read them plus the changes in
       // `batches`, so a clock-window refresh may rewrite only the region those changes and the clock reach.
-      regional: Boolean = true
+      regional: Boolean = true,
+      // Whether the view's table holds rows its CREATE loaded or a refresh of this build wrote, so that each stored
+      // row outside such a region is already the definition's (#597).
+      rowsProven: Boolean = true
   ) {
     lazy val before: CdfCreateSnapshots.Captured = pinned.before(batches)
 
@@ -215,7 +218,9 @@ private[commands] object ClockedCdf {
       step: String,
       write: () => Unit,
       uniformClock: Option[String] = None,
-      textWindow: Option[ExactTextCdf.ClockedWindow] = None
+      textWindow: Option[ExactTextCdf.ClockedWindow] = None,
+      // Once `write` ran, the rows it rewrote outside the region it could not prove, removed and appended (#597).
+      repaired: () => Option[(Long, Long)] = () => None
   ) extends Result
   final case class RangeUpdate(pinned: CdfCreateSnapshots.Captured, prepared: RangeAggregateState.Prepared)
       extends Result
@@ -506,6 +511,17 @@ private[commands] object ClockedCdf {
           cut.remember(meta.lastVersion)
         }
       }
+      // A clock-window refresh that rewrites a region leaves every other stored row as it was, so it may only while
+      // the table holds rows its CREATE loaded or a refresh of this build wrote (#597).
+      val rowsProven = plan match {
+        case _: ClockWindow.Recompute if FeatureGate.clockWindowRegionProofEnabled(spark) =>
+          val proven = ExactTextCdf.clockWindowProven(spark, meta, head)
+          proven.foreach { version =>
+            profile.appendStep("stored_rows_proof", s"proof=clock_window;outcome=reused;version=$version", 0L)
+          }
+          proven.nonEmpty
+        case _ => true
+      }
       changes(
         Inputs(
           spark,
@@ -563,7 +579,8 @@ private[commands] object ClockedCdf {
                 }
                 .toMap
             case _ => Map.empty[String, MaintainedReads.Policy]
-          }
+          },
+          rowsProven = rowsProven
         ),
         head
       ).map {
