@@ -18,7 +18,8 @@ import scala.util.Try
   * can select it: below a floor at most 48 hours before the earlier of the refresh clock and the actual time, and at
   * most 24 hours before the view's previous evaluation. Every refresh must equal the query at its clock over the
   * input's accepted rows: every row appended since CREATE, including rows a skipped DELETE or UPDATE removed, and none
-  * a skipped commit wrote. A clock too far behind may be refused, but a refusal must leave the view where it was.
+  * a skipped commit wrote. A clock too far behind may be refused, but a refusal must leave the view where it was. A
+  * re-cut of the inputs by RESUME INPUTS FROM CURRENT SNAPSHOT is held to the same.
   */
 class RetainedFloorPruningSafetySpec extends IvmParitySpecBase("retained-floor-pruning") with CdfMode {
   override protected def sparkMaster: String = "local[4]"
@@ -183,12 +184,23 @@ class RetainedFloorPruningSafetySpec extends IvmParitySpecBase("retained-floor-p
     /** Refreshes `mv` at `at`. It must succeed, or, if `mayRefuse`, refuse as too far behind a floor and move
       * nothing.
       */
-    def refresh(mv: String, at: Instant, mayRefuse: Boolean = false): Boolean = {
+    def refresh(mv: String, at: Instant, mayRefuse: Boolean = false): Boolean =
+      evaluate(mv, at, mayRefuse)(s"REFRESH MATERIALIZED VIEW $mv EXPECT QUERY HASH '${views(mv).hash}' IF EXISTS")
+
+    /** Re-cuts `mv`'s inputs at their current snapshots at `at`, as [[refresh]] refreshes it. */
+    def resume(mv: String, at: Instant, mayRefuse: Boolean = false): Boolean =
+      evaluate(mv, at, mayRefuse)(s"ALTER MATERIALIZED VIEW $mv RESUME INPUTS FROM CURRENT SNAPSHOT")
+
+    /** Duplicates `mv`'s rows in a commit no refresh wrote: its refresh refuses with `state_lag` until a re-cut. */
+    def foreignWrite(mv: String): Unit = {
+      val target = s"delta.`${mvDataLocation(mv)}`"
+      spark.sql(s"INSERT INTO $target SELECT * FROM $target").collect()
+    }
+
+    private def evaluate(mv: String, at: Instant, mayRefuse: Boolean)(statement: String): Boolean = {
       val view   = views(mv)
       val before = (entries(mv).map(_.toString), mvDataVersion(mv))
-      val result = Try(EvaluationClock.withFixedClock(at) {
-        sql(s"REFRESH MATERIALIZED VIEW $mv EXPECT QUERY HASH '${view.hash}' IF EXISTS").head()
-      })
+      val result = Try(EvaluationClock.withFixedClock(at)(sql(statement).collect()))
       result.failed.foreach { failure =>
         if (!mayRefuse || !messages(failure).contains("too far behind the floor")) throw failure
         withClue(s"$mv refused a clock at $at but moved: ") {
@@ -196,7 +208,7 @@ class RetainedFloorPruningSafetySpec extends IvmParitySpecBase("retained-floor-p
         }
       }
       if (result.isSuccess) {
-        // Taken after the refresh, so it is never earlier than the actual time the refresh read.
+        // Taken after the evaluation, so it is never earlier than the actual time the evaluation read.
         view.clocks += at -> Instant.now()
         check(mv, at)
       }
@@ -208,7 +220,7 @@ class RetainedFloorPruningSafetySpec extends IvmParitySpecBase("retained-floor-p
       */
     def check(mv: String, at: Instant): Unit = {
       assertMvCorrect(mv, views(mv).body(ledgers, frozen(at)))
-      views(mv).lookback.foreach(covers(mv, _))
+      views(mv).lookback.filter(_ => entries(mv).head.has("history_id")).foreach(covers(mv, _))
     }
 
     /** The highest floor the evaluations recorded so far let a view drop its input's rows below: 48 hours before its
@@ -350,5 +362,33 @@ class RetainedFloorPruningSafetySpec extends IvmParitySpecBase("retained-floor-p
     lane.append(0, Seq(hours(now, -1L)))
     Seq(hours(now, 24L), hours(now, 48L)).foreach(at => views.foreach(lane.refresh(_, at, mayRefuse = true)))
     views.foreach(lane.refresh(_, hours(now, 990L)))
+  }
+
+  it("refuses a re-cut behind a copy's raised floor or a migrated snapshot's frozen floor, and moves nothing") {
+    val lane = new Lane("rfps_recut")
+    lane.seed(T0, 14)
+    val (raised, frozen) = ("rfps_recut_raised", "rfps_recut_frozen")
+    Seq(raised, frozen).foreach(mv => lane.create(mv, T0, Some(7))(copying(7)))
+    (1L to 10L).foreach { n =>
+      val fresh = lane.append(0, Seq(hours(days(n), -1L), hours(days(n), -100L)))
+      lane.skip(s"DELETE FROM ${lane.inputs(0)} WHERE id = ${fresh(3)}")
+      lane.refresh(raised, days(n))
+    }
+    // A re-cut at the current clock makes the copy a snapshot input that keeps the floor its capture froze.
+    lane.foreignWrite(frozen)
+    lane.resume(frozen, days(10)) shouldBe true
+    def floor(mv: String): JsonNode = lane.entries(mv).head.get("retained_floor")
+    lane.entries(frozen).head.has("history_id") shouldBe false
+    floor(frozen).has("raised") shouldBe false
+    floor(raised).get("raised").asBoolean() shouldBe true
+    Seq(raised, frozen).foreach { mv =>
+      // Two days behind its floor, a re-cut could select rows below it, which the input does not keep.
+      val behind = Instant.parse(floor(mv).get("instant").asText()).minus(2L, ChronoUnit.DAYS)
+      lane.foreignWrite(mv)
+      lane.resume(mv, behind, mayRefuse = true) shouldBe false
+      lane.resume(mv, days(10)) shouldBe true
+      lane.refresh(mv, behind, mayRefuse = true) shouldBe false
+      lane.refresh(mv, days(11)) shouldBe true
+    }
   }
 }
