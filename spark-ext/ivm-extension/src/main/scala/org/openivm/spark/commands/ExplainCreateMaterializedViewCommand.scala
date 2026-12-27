@@ -6,10 +6,14 @@ import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference}
 import org.apache.spark.sql.execution.command.LeafRunnableCommand
 import org.apache.spark.sql.types._
 import org.openivm.spark.common.{
+  ChangeFeedMode,
   ChangePropagationFactory,
   DeltaSourcePolicy,
   FeatureGate,
   LakehouseRoots,
+  LogInputs,
+  NestedDistinctMembership,
+  NestedGroupChanges,
   PublicOutputNames,
   RefreshPolicy,
   RefreshTypeCode,
@@ -136,7 +140,13 @@ case class ExplainCreateMaterializedViewCommand(
         result.analyzed,
         refreshPolicy,
         classification.refreshType,
-        ChangePropagationFactory.forSession(spark)
+        ChangePropagationFactory.forSession(spark),
+        Some(NestedDistinctMembership.proof(result.compiled.sql))
+      ) ++ Incrementalization.nestedGroups(
+        result.analyzed,
+        refreshPolicy,
+        classification.refreshType,
+        Some(NestedGroupChanges.proof(result.compiled.sql))
       )
       // As CREATE does, the trace follows the plan a refresh runs: the load a backed view stores, which carries any
       // hidden keys, and otherwise the definition. A view is backed when that load outputs other columns than the
@@ -178,8 +188,26 @@ case class ExplainCreateMaterializedViewCommand(
             // else the definition.
             WindowPartitionKeys.ordinalPrefix(spark, carried.fold(result.analyzed)(_.plan), tieMemo).getOrElse(Nil)
           )
-      val listed =
-        Incrementalization.inputs(result.analyzed) ++ refused ++ recompute ++ unscopedWindows ++ untracedWindows
+      // As CREATE does, refuse a grouped join whose STRICT refresh can't key the groups it recomputes (#498).
+      val untracedGroups =
+        if (unscopedWindows.nonEmpty) Nil
+        else
+          Incrementalization.untracedGroup(
+            spark,
+            result.analyzed,
+            refreshed,
+            refreshPolicy,
+            classification.refreshType,
+            propagation,
+            ordinaryCut,
+            having = MvCommandHelper.extractHavingPredicateSql(result.analyzed).nonEmpty,
+            name,
+            result.rewrittenStatements,
+            result.sourceTables,
+            result.sourceSchemas
+          )
+      val listed = Incrementalization.inputs(result.analyzed) ++ refused ++ recompute ++ unscopedWindows ++
+        untracedWindows ++ untracedGroups
       val maintained = refreshPolicy == RefreshPolicy.Incremental || refreshPolicy == RefreshPolicy.IncrementalStrict
       // As CREATE does, a refused definition that reads the clock also says why CLOCK_WINDOW_RECOMPUTE cannot bound it.
       val blockers =
@@ -253,6 +281,14 @@ case class ExplainCreateMaterializedViewCommand(
           s""""reason":${ExplainCreateMaterializedViewCommand.jsonStr(classification.reason)},""" +
           clockWindow +
           s""""source_tables":${ExplainCreateMaterializedViewCommand.jsonStrArray(result.sourceTables)},""" +
+          // As CREATE does, CDF mode reads an unmaintained Delta input without a change data feed from its log.
+          s""""log_inputs":${LogInputs.encode(
+              if (
+                refreshPolicy == RefreshPolicy.Full || sourceOptions.nonEmpty ||
+                ChangePropagationFactory.forSession(spark).mode != ChangeFeedMode.Cdf
+              ) Nil
+              else Try(LogInputs.eligible(spark, result.sourceTables)).getOrElse(Nil)
+            )},""" +
           s""""delta_inputs":${DeltaInputs.explain(
               spark,
               name,

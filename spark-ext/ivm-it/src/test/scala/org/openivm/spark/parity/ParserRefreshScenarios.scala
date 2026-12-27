@@ -387,7 +387,7 @@ abstract class ParserRefreshScenarios extends IvmParitySpecBase("parser-refresh"
         }
         // Setting the hash back does not undo the commits that changed it: only an exact RESTORE does.
         val tampered = io.delta.tables.DeltaTable.forPath(spark, meta.location).history(1).head().getLong(0)
-        intercept[IllegalArgumentException](sql("REFRESH MATERIALIZED VIEW default.ensure_mv_p15")).getMessage should
+        intercept[IllegalStateException](sql("REFRESH MATERIALIZED VIEW default.ensure_mv_p15")).getMessage should
           include(s"Unproven target maintenance for `default`.`ensure_mv_p15` from ${meta.lastVersion} to $tampered")
         MvCatalog.lookup(spark, TableIdentifier("ensure_mv_p15", Some("default"))).get shouldBe meta
         io.delta.tables.DeltaTable.forPath(spark, meta.location).history(1).head().getLong(0) shouldBe tampered

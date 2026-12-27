@@ -26,10 +26,13 @@ trait StreamingTableTestFixture extends BeforeAndAfterAll with BeforeAndAfterEac
   protected def sessionExtensions: String =
     "io.delta.sql.DeltaSparkSessionExtension,org.openivm.spark.OpenIvmSparkExtensions"
 
+  /** Settings a suite adds to its session, such as ones Spark reads only when the session starts. */
+  protected def extraSparkConf: Map[String, String] = Map.empty
+
   override protected def beforeAll(): Unit = {
     super.beforeAll()
     warehouse.mkdirs()
-    spark = SparkSession
+    val builder = SparkSession
       .builder()
       .master("local[1]")
       .appName(s"${getClass.getSimpleName}-${UUID.randomUUID().toString.take(8)}")
@@ -43,7 +46,8 @@ trait StreamingTableTestFixture extends BeforeAndAfterAll with BeforeAndAfterEac
       .config("spark.sql.warehouse.dir", warehouse.getAbsolutePath)
       .config("spark.sql.shuffle.partitions", "1")
       .config("spark.ui.enabled", "false")
-      .getOrCreate()
+    extraSparkConf.foreach { case (key, value) => builder.config(key, value) }
+    spark = builder.getOrCreate()
   }
 
   override protected def afterAll(): Unit =

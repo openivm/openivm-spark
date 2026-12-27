@@ -4,7 +4,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.types.{DecimalType, DoubleType, LongType}
-import org.openivm.spark.common.{FeatureGate, MvCatalog, MvMetadata}
+import org.openivm.spark.common.{FeatureGate, MvCatalog, MvMetadata, RefreshPolicy}
 import org.openivm.spark.compiler.SparkExpressionPrepass
 import org.openivm.spark.parity.base.{IvmParityMode, IvmParitySpecBase}
 
@@ -190,13 +190,13 @@ abstract class RecordedProjectionScenarios extends IvmParitySpecBase("recorded-p
         val (version, recorded) = (backingVersion(view), meta(view).lastVersion)
         val refused             = intercept[AnalysisException](refresh(view))
         refused.getMessage should include(RecordedProjection.ErrorClass)
-        refused.getMessage should include("SET REFRESH POLICY FULL")
-        refused.getMessage should include("SET REFRESH POLICY INCREMENTAL STRICT")
+        val remedy = s"REFRESH MATERIALIZED VIEW `$view` FULL"
+        refused.getMessage should include(remedy)
         backingVersion(view) shouldBe version
         meta(view).lastVersion shouldBe recorded
 
-        sql(s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY FULL")
-        sql(s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY INCREMENTAL STRICT")
+        sql(remedy)
+        meta(view).refreshPolicy shouldBe RefreshPolicy.IncrementalStrict
         assertMvCorrect(view, query)
         keepsExactAverage(view)
       }
@@ -344,8 +344,7 @@ abstract class RecordedProjectionScenarios extends IvmParitySpecBase("recorded-p
         val refused             = intercept[AnalysisException](refresh(view))
         refused.getMessage should include(RecordedProjection.ErrorClass)
         refused.getMessage should include(s"stores `$column` as DECIMAL(38,6)")
-        refused.getMessage should include("SET REFRESH POLICY AUTO")
-        refused.getMessage should include("SET REFRESH POLICY FULL")
+        refused.getMessage should include(s"with REFRESH MATERIALIZED VIEW `$view` FULL")
         backingVersion(view) shouldBe version
         meta(view).lastVersion shouldBe recorded
       }
@@ -412,7 +411,7 @@ abstract class RecordedProjectionScenarios extends IvmParitySpecBase("recorded-p
       refused.getMessage should include(
         "keeps the sum `openivm_sum_m` of an AVG in BIGINT where Spark sums it in DOUBLE"
       )
-      refused.getMessage should include("SET REFRESH POLICY AUTO")
+      refused.getMessage should include("with REFRESH MATERIALIZED VIEW `rpi_strict` FULL")
       backingVersion("rpi_strict") shouldBe version
       meta("rpi_strict").lastVersion shouldBe recorded
       sql("ALTER MATERIALIZED VIEW rpi_strict SET REFRESH POLICY AUTO")
@@ -492,7 +491,7 @@ abstract class RecordedProjectionScenarios extends IvmParitySpecBase("recorded-p
     val refused             = intercept[AnalysisException](refresh("rpm_strict"))
     refused.getMessage should include(RecordedProjection.ErrorClass)
     refused.getMessage should include("stores `u` as DECIMAL(38,9) where Spark gives DECIMAL(31,10)")
-    refused.getMessage should include("SET REFRESH POLICY AUTO")
+    refused.getMessage should include("with REFRESH MATERIALIZED VIEW `rpm_strict` FULL")
     backingVersion("rpm_strict") shouldBe version
     meta("rpm_strict").lastVersion shouldBe recorded
     sql("ALTER MATERIALIZED VIEW rpm_strict SET REFRESH POLICY AUTO")

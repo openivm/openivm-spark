@@ -73,15 +73,17 @@ class SubscriptionPolicySwitchCdfSpec extends IvmParitySpecBase("subscription-po
     switches(src, mv, RefreshPolicy.Incremental, 3)
   }
 
-  it("refuses FULL and ADVANCE SOURCE VERSIONS with a typed reason that names the remedy, and changes nothing") {
+  it("refuses FULL, REFRESH ... FULL and ADVANCE SOURCE VERSIONS with a typed reason that names the remedy") {
     val (src, mv) = subscription("sps_full", "REFRESH POLICY INCREMENTAL STRICT")
     val version   = mvDataVersion(mv)
     val full      = intercept[AnalysisException](sql(s"ALTER MATERIALIZED VIEW $mv SET REFRESH POLICY FULL"))
-    Seq(
-      RefreshPolicyTransition.SubscriptionErrorClass,
-      s"$mv` SET REFRESH POLICY AUTO",
-      "REFRESH POLICY FULL and no WITH options"
-    ).foreach(text => full.getMessage should include(text))
+    val recompute = intercept[AnalysisException](sql(s"REFRESH MATERIALIZED VIEW $mv FULL"))
+    for (refusal <- Seq(full, recompute))
+      Seq(
+        RefreshPolicyTransition.SubscriptionErrorClass,
+        s"$mv` SET REFRESH POLICY AUTO",
+        "REFRESH POLICY FULL and no WITH options"
+      ).foreach(text => refusal.getMessage should include(text))
     val advance =
       intercept[AnalysisException](sql(s"ALTER MATERIALIZED VIEW $mv ADVANCE SOURCE VERSIONS ($src = 1)"))
     Seq(RefreshPolicyTransition.SubscriptionErrorClass, "VERSION AS OF", "REFRESH MATERIALIZED VIEW", s"$mv`")
