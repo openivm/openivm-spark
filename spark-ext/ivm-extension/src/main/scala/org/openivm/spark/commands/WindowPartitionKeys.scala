@@ -557,6 +557,16 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     def constants(terms: Terms): Terms = terms.map(_.transform { case a: Attribute => values(a) })
   }
 
+  /** A ROW_NUMBER over one input of which only the first rows are read, in terms of its columns. `by` holds the
+    * partition, `shown` the columns read above the first rows and `guards` the filters below the window.
+    */
+  private final case class FirstRows(name: String, by: Terms, orders: Seq[SortOrder], shown: Terms, guards: Terms) {
+    def covers(other: FirstRows): Boolean = Seq(by -> other.by, guards -> other.guards).forall { case (a, b) =>
+      a.forall(x => b.exists(_.semanticEquals(x)))
+    }
+    def of(rows: LogicalPlan): LogicalPlan = guards.foldLeft(rows)((in, guard) => Filter(guard, in))
+  }
+
   private final class Planner(
       val spark: SparkSession,
       definition: LogicalPlan,
@@ -2362,6 +2372,155 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       }
     }
 
+    private def inputOf(name: String): LogicalPlan = root.collectFirst { case n if sources.get(n) == name => n }.get
+
+    private def firstRows(w: Window, owners: Terms = Nil): Option[FirstRows] = {
+      def atSource(n: LogicalPlan, terms: Terms): (String, Terms) = n match {
+        case _ if sources.containsKey(n) =>
+          val name = sources.get(n)
+          name -> terms.map(through(_, n.output, sourceColumns(n, inputOf(name))))
+        case p: Project => atSource(p.child, terms.map(through(_, p.output, p.projectList)))
+        case f: Filter  => atSource(f.child, terms :+ f.condition)
+        case _          => atSource(n.children.head, terms)
+      }
+      if (
+        dry || refreshType != RefreshTypeCode.WindowPartition || firstOnly.get(w) != java.lang.Boolean.TRUE ||
+        !singleSourceInput(w.child)
+      ) None
+      else {
+        val by               = owners ++ w.partitionSpec.filterNot(p => owners.exists(_.semanticEquals(p)))
+        val shown            = w.child.output.filter(required.get(w).contains)
+        val fields           = by ++ w.orderSpec.map(_.child) ++ shown
+        val (name, terms)    = atSource(w.child, fields)
+        val (keys, rest)     = terms.splitAt(by.size)
+        val (sorted, reads)  = rest.splitAt(w.orderSpec.size)
+        val (values, guards) = reads.splitAt(shown.size)
+        val orders           = w.orderSpec.zip(sorted).map { case (o, e) => o.copy(child = e, sameOrderExpressions = Nil) }
+        def exact(e: Expression) = CdfNetChangeGrouping.lossless(e.dataType)
+        val proven = keys.exists(_.references.nonEmpty) && terms.take(fields.size).forall(exact) &&
+          terms.forall(e => safeProbe(e) && e.references.forall(exact))
+        if (proven) Some(FirstRows(name, keys, orders, values, guards)) else None
+      }
+    }
+
+    // The rows of an input in each partition a batch touches, for all rankings over that input: how often it holds
+    // each row now, and the net change of the batch. The rankings share this one read of the input. For a single
+    // ranking it would be one read more whenever a first row does change.
+    private val held        = AttributeReference("openivm_held", LongType, nullable = false)()
+    private val change      = AttributeReference("openivm_change", LongType, nullable = false)()
+    private val touchedRows = mutable.Map.empty[String, Option[LogicalPlan]]
+    private def touched(name: String): Option[LogicalPlan] = touchedRows.getOrElseUpdate(
+      name, {
+        import org.apache.spark.sql.functions.{col, lit, sum}
+        val input = inputOf(name)
+        val ranks = root.collect { case w: Window => w }.flatMap(firstRows(_)).filter(_.name == name)
+        val read = AttributeSet(
+          ranks.flatMap(r => r.by ++ r.orders ++ r.shown ++ r.guards).flatMap(_.references)
+        )
+        val columns = input.output.filter(read.contains)
+        def counted(rows: DataFrame, step: String) = {
+          val staged = stage(rows, step).rows.queryExecution.analyzed
+          Project(
+            staged.output.zip(columns ++ Seq(held, change)).map { case (a, c) => Alias(a, c.name)(exprId = c.exprId) },
+            staged
+          )
+        }
+        if (
+          broadcastBudget <= 0L || ranks.size < 2 || !rawChanges.contains(name) || feed(name).isEmpty ||
+          input.output.exists(_.name.equalsIgnoreCase("_change_type"))
+        ) None
+        else {
+          val fields = columns.map(c => col(DistinctPresence.quote(c.name)))
+          val net = rawChanges(name)()
+            .groupBy(fields: _*)
+            .agg(sum(NetProjection.changeWeight).as(change.name))
+            .where(col(change.name) =!= 0)
+            .select(fields ++ Seq(lit(0L), col(change.name)): _*)
+          val changes = counted(net, "window_input_changes")
+          // The rows of every changed account hold those of every changed (account, household).
+          val widest = ranks.foldLeft(Seq.empty[FirstRows]) { (kept, r) =>
+            if (kept.exists(_.covers(r))) kept else kept.filterNot(r.covers) :+ r
+          }
+          val domains = widest
+            .map(r => Domain(r.by, share(Distinct(project(r.of(changes), r.by)))))
+            .filterNot(_.keys.maxRows.contains(0L))
+          // Without a broadcast the read would shuffle the whole input once for each partitioning.
+          val sizes = domains.map(d => BroadcastBoundedSides.bound(d.keys))
+          if (!sizes.forall(_.exists(_ <= broadcastBudget))) {
+            profile.appendStep(
+              "window_touched_rows_skipped",
+              s"key_bytes=${sizes.map(_.fold("unknown")(_.toString)).mkString(",")};broadcast_budget=$broadcastBudget",
+              0L
+            )
+            None
+          } else {
+            val broadcast = JoinHint(None, Some(HintInfo(strategy = Some(BROADCAST))))
+            val marks     = domains.map(_ => AttributeReference("openivm_touched", BooleanType, nullable = false)())
+            val marked = domains.zip(marks).foldLeft(input) { case (rows, (d, mark)) =>
+              Join(rows, d.keys, ExistenceJoin(mark), Some(d.condition), broadcast)
+            }
+            val current = marks.reduceOption[Expression](Or(_, _)).map { any =>
+              Project(columns ++ Seq(Literal(1L), Literal(0L)).map(Alias(_, "openivm_count")()), Filter(any, marked))
+            }
+            Some(counted(rows(current.fold[LogicalPlan](changes)(c => Union(Seq(c, changes)))), "window_touched_rows"))
+          }
+        }
+      }
+    )
+
+    // Nothing above ROW_NUMBER() = 1 can tell two versions of a partition apart whose first rows show the same values.
+    // The previous rows are the current ones less the net change. A partition is unchanged only if every tied first
+    // row of both versions shows one and the same tuple, so that the choice between them does not matter either.
+    private def movedFirstRows(w: Window, owners: Terms): Option[LogicalPlan] =
+      for {
+        first  <- firstRows(w, owners)
+        counts <- touched(first.name)
+      } yield {
+        import org.apache.spark.sql.expressions.{Window => Over}
+        import org.apache.spark.sql.functions.{col, dense_rank, lit, struct, sum, when}
+        val fields  = first.by ++ first.orders.map(_.child) ++ first.shown
+        val data    = rows(project(first.of(counts), fields ++ Seq(held, change)))
+        val columns = data.columns.toSeq.map(col)
+        val (tuple, Seq(present, moved)) = columns.splitAt(fields.size)
+        val (by, rest)                   = tuple.splitAt(first.by.size)
+        val (sorted, shown)              = rest.splitAt(first.orders.size)
+        val orders = sorted.zip(first.orders).map { case (c, o) =>
+          (o.direction, o.nullOrdering) match {
+            case (Ascending, NullsFirst)  => c.asc_nulls_first
+            case (Ascending, _)           => c.asc_nulls_last
+            case (Descending, NullsFirst) => c.desc_nulls_first
+            case (Descending, _)          => c.desc_nulls_last
+          }
+        }
+        def leads(exists: Column) =
+          exists && dense_rank().over(Over.partitionBy(by: _*).orderBy(exists.desc +: orders: _*)) === 1
+        val (now, net) = (col("now"), col("net"))
+        val (was, is)  = (col("was"), col("is"))
+        val value      = when(was || is, col("shown"))
+        val changed = data
+          .groupBy(tuple: _*)
+          .agg(sum(present).as("now"), sum(moved).as("net"))
+          .select(
+            by ++ Seq(
+              now,
+              net,
+              struct(lit(1) +: shown: _*).as("shown"),
+              leads(now > net).as("was"),
+              leads(now > 0).as("is")
+            ): _*
+          )
+          .groupBy(by: _*)
+          .agg(
+            max(net =!= 0).as("touched"),
+            (max(was) && max(is) && min(value) === max(value)).as("same"),
+            // An added row that the input does not hold: the two reads disagree on its bytes.
+            max(now < net).as("unmatched")
+          )
+          .where("touched AND (unmatched OR NOT coalesce(same, false))")
+          .select(by.take(owners.size): _*)
+        share(changed.queryExecution.analyzed)
+      }
+
     /** Every returned key is a candidate, not necessarily a change. A missing old
       * owner in a reverse lookup is covered by the owner's own preimage.
       */
@@ -2485,8 +2644,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
                   val groups = a.groupingExpressions
                   both(a.child, groups, child => a.copy(child = stableAggregates(child, groups, mapped)))
               }
-          case w: Window if terms.forall(partitionLocal(w, _, expandProject = true)) => affected(w.child, terms)
-          case w: Window                                                             =>
+          case w: Window if terms.forall(partitionLocal(w, _, expandProject = true)) =>
+            movedFirstRows(w, terms).orElse(affected(w.child, terms))
+          case w: Window =>
             // A partition can lose its old winner or acquire another owner. Include
             // every candidate in both images, without assuming a digest is unique.
             if (firstOnly.get(w) == java.lang.Boolean.TRUE)
