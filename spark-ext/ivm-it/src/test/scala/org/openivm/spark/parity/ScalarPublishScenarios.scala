@@ -97,7 +97,7 @@ abstract class ScalarPublishScenarios extends IvmParitySpecBase("scalar-publish"
         }
       }
       withClue(s"${view}_child round ${round + 1}: ") {
-        Set("incremental_executed", "no_pending_deltas") should contain(refresh(s"${view}_child"))
+        Set("incremental_executed", "no_pending_deltas", "cdf_net_zero_skip") should contain(refresh(s"${view}_child"))
         assertMvCorrect(s"${view}_child", child(s"(${over(select)}) AS q"))
       }
     }

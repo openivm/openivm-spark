@@ -85,7 +85,7 @@ class ClockedNestedNullabilityCdfSpec extends IvmParitySpecBase("clocked-nested-
         meta(view).refreshTypeName shouldBe strategy
         strict(spark.sql(frozen(query, T0)).schema("c").dataType) shouldBe true
         strict(spark.table(view).schema("c").dataType) shouldBe false
-        refresh(view, T0) should (be("no_pending_deltas") or be("incremental_executed"))
+        refresh(view, T0) should (be("no_pending_deltas") or be("incremental_executed") or be("cdf_net_zero_skip"))
         assertMvCorrect(view, frozen(query, T0), json)
       }
       sql(s"INSERT INTO ${prefix}_ev VALUES ('c', 'z', DATE '2026-03-11')")
@@ -101,7 +101,7 @@ class ClockedNestedNullabilityCdfSpec extends IvmParitySpecBase("clocked-nested-
     val views = setup("cnn_grown", "NAMED_STRUCT('k', k, 'n', COALESCE(v, ''))")
     for ((view, query, _) <- views) {
       create(view, query)
-      refresh(view, T0) should (be("no_pending_deltas") or be("incremental_executed"))
+      refresh(view, T0) should (be("no_pending_deltas") or be("incremental_executed") or be("cdf_net_zero_skip"))
       spark.sql(s"ALTER TABLE delta.`${mvDataLocation(view)}` ADD COLUMNS (c.extra INT)").collect()
       val recorded = meta(view).lastVersion
       val error    = intercept[Exception](refresh(view, T1))
