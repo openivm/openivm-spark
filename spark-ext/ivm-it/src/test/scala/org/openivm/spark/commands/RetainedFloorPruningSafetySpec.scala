@@ -159,6 +159,13 @@ class RetainedFloorPruningSafetySpec extends IvmParitySpecBase("retained-floor-p
         .filter(_.get("skip_change_commits").asBoolean())
         .toVector
 
+    /** Input 0's entry in `mv`'s cut. */
+    def first(mv: String): JsonNode = entries(mv).find(_.get("name").asText().endsWith("_t0")).get
+
+    /** The floor below which input 0's compensation in `mv` dropped rows, once it dropped any. */
+    def compensationFloor(mv: String): Option[Instant] =
+      Option(first(mv).get("compensation_floor_micros")).map(m => Instant.EPOCH.plus(m.asLong(), ChronoUnit.MICROS))
+
     /** Creates `mv` at `at`. With a `lookback`, the view copies input 0; without one, it recomputes its clock window
       * and reads its inputs from their snapshots.
       */
@@ -390,5 +397,47 @@ class RetainedFloorPruningSafetySpec extends IvmParitySpecBase("retained-floor-p
       lane.refresh(mv, behind, mayRefuse = true) shouldBe false
       lane.refresh(mv, days(11)) shouldBe true
     }
+  }
+
+  it("refuses a re-cut behind the floor a compensation dropped rows under, and keeps that floor after it") {
+    val lane = new Lane("rfps_recomp")
+    lane.seed(T0, 14)
+    val mv = "rfps_recomp_snap"
+    lane.create(mv, T0, None)(recomputing(lane.dim, 168))
+    (1L to 10L).foreach { n =>
+      val fresh = lane.append(0, Seq(hours(days(n), -1L), hours(days(n), -100L)))
+      lane.skip(s"DELETE FROM ${lane.inputs(0)} WHERE id = ${fresh(3)}")
+      lane.refresh(mv, days(n))
+    }
+    // Two days behind that floor, an evaluation could select compensation rows below it, which are gone.
+    val behind = lane.compensationFloor(mv).get.minus(2L, ChronoUnit.DAYS)
+    lane.foreignWrite(mv)
+    lane.resume(mv, behind, mayRefuse = true) shouldBe false
+    lane.resume(mv, days(10)) shouldBe true
+    lane.refresh(mv, behind, mayRefuse = true) shouldBe false
+    lane.compensationFloor(mv).nonEmpty shouldBe true
+    lane.refresh(mv, days(11)) shouldBe true
+  }
+
+  it("keeps a compensation's floor through a re-cut after the compensation dropped its last row") {
+    val lane = new Lane("rfps_drained")
+    lane.seed(T0, 14)
+    val mv = "rfps_drained_snap"
+    lane.create(mv, T0, None)(recomputing(lane.dim, 168))
+    // An accepted row that a skipped DELETE removed: the compensation keeps it until the window passes it.
+    val gone = lane.append(0, Seq(hours(days(1), -30L)))
+    lane.skip(s"DELETE FROM ${lane.inputs(0)} WHERE id = ${gone.head}")
+    (1L to 14L).foreach(n => lane.refresh(mv, days(n)))
+    lane.first(mv).has("compensation") shouldBe false
+    val floor = lane.compensationFloor(mv).get
+    // The re-cut finds a new skipped DELETE, and the compensation it starts keeps the floor the old one dropped rows
+    // under, so a clock whose window selects the row that went with them refuses.
+    val fresh = lane.append(0, Seq(hours(days(14), -1L)))
+    lane.skip(s"DELETE FROM ${lane.inputs(0)} WHERE id = ${fresh.head}")
+    lane.foreignWrite(mv)
+    lane.resume(mv, days(14)) shouldBe true
+    lane.compensationFloor(mv) shouldBe Some(floor)
+    lane.refresh(mv, hours(days(1), 70L), mayRefuse = true) shouldBe false
+    lane.refresh(mv, days(15)) shouldBe true
   }
 }

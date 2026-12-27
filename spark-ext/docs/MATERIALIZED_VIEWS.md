@@ -1301,7 +1301,8 @@ clock allows: 48 hours before the earlier of its clock and the actual time,
 and a day before its previous clock. Refresh evidence records that floor as
 `compensation_floor_micros`, and a later refresh whose clock is less than a day
 past it refuses with `RETAINED_FLOOR_CLOCK_REGRESSION` before anything
-advances. For a copy, CREATE freezes that bound 48 hours before its clock and
+advances. A re-cut of the input keeps that floor until a reset restarts its
+compensation. For a copy, CREATE freezes that bound 48 hours before its clock and
 retains only the rows it admits, so the capture prunes partitions below it.
 The bound compares a date, timestamp or string column with the clock shifted by
 constant intervals, truncated, cast between dates and timestamps, or rendered
