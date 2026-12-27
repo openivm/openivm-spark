@@ -68,6 +68,16 @@ private[streaming] object StreamingPlanCompatibility {
       case _                    => false
     }.nonEmpty
 
+  /** `plan` with each Delta stream that reads the change data feed natively read by [[StreamingChangeFeedProvider]]. */
+  def withChangeFeedReplay(plan: LogicalPlan): LogicalPlan = plan.transformUp {
+    case r: StreamingRelation if StreamingChangeFeed.takesOver(r.dataSource.className, r.dataSource.options) =>
+      StreamingChangeFeed
+        .withPath(r.dataSource.paths, r.dataSource.options, r.dataSource.catalogTable)
+        .fold(r) { options =>
+          r.copy(dataSource = r.dataSource.copy(className = StreamingChangeFeed.Provider, options = options))
+        }
+  }
+
   def initialRestore(plan: SparkPlan, keys: Seq[Attribute]): Option[SparkPlan] = plan match {
     case r: StateStoreRestoreExec if r.stateInfo.exists(_.storeVersion == 0L) && r.keyExpressions == keys =>
       Some(r.child)

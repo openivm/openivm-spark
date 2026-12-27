@@ -7,7 +7,7 @@ import org.apache.spark.sql.catalyst.expressions.{CurrentDate, CurrentTimestamp,
 import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, PushDownPredicates}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
-import org.apache.spark.sql.delta.Snapshot
+import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.files.TahoeFileIndex
 import org.apache.spark.sql.execution.FileSourceScanExec
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
@@ -603,14 +603,21 @@ private[commands] object ClockedCdf {
           LogInputs
             .logOf(spark, source.dataPath)
             .fold(
-              spark.read
-                .format("delta")
-                .option("ignoreMissingFiles", "false")
-                .option("ignoreCorruptFiles", "false")
-                .option("readChangeFeed", "true")
-                .option("startingVersion", batch.startVersionExclusive + 1L)
-                .option("endingVersion", source.version)
-                .load(source.dataPath)
+              InlineDeletionVectors.read(
+                spark,
+                DeltaLog.forTable(spark, source.dataPath),
+                batch.startVersionExclusive,
+                source.version
+              )((first, last) =>
+                spark.read
+                  .format("delta")
+                  .option("ignoreMissingFiles", "false")
+                  .option("ignoreCorruptFiles", "false")
+                  .option("readChangeFeed", "true")
+                  .option("startingVersion", first)
+                  .option("endingVersion", last)
+                  .load(source.dataPath)
+              )
             )(log => LogInputs.changes(spark, log, batch.startVersionExclusive, source.version))
         ) { end =>
           require(
