@@ -144,6 +144,10 @@ doubling up to `spark.openivm.stateSync.async.retry.maxBackoff` (`30s`). After
 logs an error and parks; the requests stay pending until the next asynchronous
 request or the end of the session. A successful pass publishes the then-current
 state, so it covers every earlier request, and only then runs their cleanup.
+A refresh that rewrites a view's table schema, such as a rebuild with new
+column types, publishes its restore journal synchronously before that write, in
+this mode too, so a lost driver never leaves the write without it (see
+[materialized views](MATERIALIZED_VIEWS.md), #494).
 
 Application end (`SparkContext.stop()`) and JVM shutdown wait for pending and
 in-flight passes, retrying failures, before RocksDB closes. The wait is bounded
@@ -301,7 +305,14 @@ lease is a log of small records under `.openivm-state-sync/writer/`, and each
 takeover starts a new tenure whose number is the fencing token. A publication
 records its token beside its archive. A commit that lands after a takeover, for
 example a rename held up in storage retries, is ignored by the new writer and
-sorts below everything the new writer publishes. Restore ignores the folder.
+sorts below everything the new writer publishes: a generation's name sorts
+above every generation whose publication had begun, committed or not. An
+application checks the root's newest generation again once it has taken the
+lease, so a generation committed before its tenure began is never taken for
+a late one. Only the tenure that named a generation commits it. An application
+that restored an interrupted first publication, which was never committed,
+refuses to write once any other generation is committed. Restore ignores the
+folder.
 A refresh also stamps the token on its last write to a view's table, so the
 next refresh publishes that write after a stop only under the same lease or a
 later one (see [Materialized views](MATERIALIZED_VIEWS.md)).

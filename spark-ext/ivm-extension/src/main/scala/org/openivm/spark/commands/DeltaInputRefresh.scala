@@ -483,29 +483,38 @@ private[commands] object DeltaInputRefresh {
     */
   private[commands] def retainsChain(meta: MvMetadata): Boolean = sourceEntries(meta).exists(_.has("history_id"))
 
+  /** Whether a stopped refresh of `meta` can be one that [[restoresStopped]] restores: a skipping input keeps a retained
+    * chain, or the view's inputs skip change commits. It reads only the view's metadata.
+    */
+  private[commands] def mayRestoreStopped(meta: MvMetadata): Boolean = retainsChain(meta) || skipsChangeCommits(meta)
+
   /** Whether an INCREMENTAL STRICT refresh restores the recorded version of `meta` and replays a stopped refresh rather
     * than publish it from its write's evidence: a skipping input keeps a retained chain (see [[retainsChain]]), or the
-    * view's inputs skip change commits and no commit of its table after the recorded version carries a refresh's
-    * intent, as a release before #516 wrote them.
+    * view's inputs skip change commits and no commit of its table after the recorded version through `head` carries a
+    * refresh's intent, as a release before #516 wrote them. Either holds only while the view's state has none of that
+    * refresh's intent: a state that still holds it, as after a stop in the same application, publishes the refresh
+    * exactly.
     */
-  private[commands] def restoresStopped(spark: SparkSession, meta: MvMetadata): Boolean =
-    retainsChain(meta) || skipsChangeCommits(meta) && !writtenIntent(spark, meta)
+  private[commands] def restoresStopped(spark: SparkSession, meta: MvMetadata, head: Snapshot): Boolean =
+    (retainsChain(meta) || skipsChangeCommits(meta) && !writtenIntent(meta, head)) &&
+      RetainedDeltaRows.pending(spark, metaName(meta.name)).isEmpty
 
-  // Whether a commit of `meta`'s table after its recorded version carries a refresh's intent. A log that cannot be read
-  // counts as one, so the refresh keeps the path that refuses.
-  private def writtenIntent(spark: SparkSession, meta: MvMetadata): Boolean =
+  // Whether a commit of `head`'s table after the recorded version of `meta` carries a refresh's intent. A log that
+  // cannot be read counts as one, so the refresh keeps the path that refuses.
+  private def writtenIntent(meta: MvMetadata, head: Snapshot): Boolean =
     scala.util
       .Try {
-        val target  = DeltaLog.forTable(spark, new Path(meta.location))
-        val tableId = target.update().metadata.id
-        target
+        head.deltaLog
           .getChanges(meta.lastVersion + 1L, failOnDataLoss = true)
+          .takeWhile(_._1 <= head.version)
           .map(_._2)
           .toVector
           .flatMap(_.collectFirst { case info: CommitInfo => info })
           .flatMap(_.userMetadata)
           .flatMap(DeltaCommitClassifier.refreshEvidence)
-          .exists(fields => fields.get("mv").contains(tableId) && RefreshCommitEvidence.intentOf(fields).nonEmpty)
+          .exists(fields =>
+            fields.get("mv").contains(head.metadata.id) && RefreshCommitEvidence.intentOf(fields).nonEmpty
+          )
       }
       .getOrElse(true)
 

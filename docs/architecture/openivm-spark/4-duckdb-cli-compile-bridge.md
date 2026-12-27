@@ -160,12 +160,20 @@ That map is used in two directions.
 Before compile it strips Spark database qualifiers because the ephemeral DuckDB
 session only registers short table names.
 A column qualified with its input's database, as `d.facts.sid` or
-`spark_catalog.d.facts.sid`, is written `facts.sid` when its qualifier names
-exactly one input (#435). Two inputs that share a table name across databases
-can't be told apart under that name, with or without aliases, so neither is
-registered. The compile then fails: in intercept mode `AUTO` refreshes the view
-in full and `INCREMENTAL STRICT` refuses it with that reason, and CDF mode
-already refuses such sources at CREATE.
+`spark_catalog.d.facts.sid`, is written `facts.sid` when its qualifier names an
+unaliased input of the column's own query block, and that source has the
+column (#435). Any other qualifier keeps its text, for the native compiler to
+bind as Spark does, for example to a struct column, or to fail on. That
+includes a qualifier that only another set-operation arm, subquery or CTE body
+names, and one beside a CTE that has the source's name. Two inputs that share a
+table name across databases can't be told apart under that name, with or
+without aliases, so neither is registered. The compile then fails: in intercept
+mode `AUTO` refreshes the view in full and `INCREMENTAL STRICT` refuses it with
+that reason, and CDF mode already refuses such sources at CREATE. A relation
+qualified with its database that a CTE of its table's name would shadow, as
+`d.facts` beside `WITH facts AS (...)`, is written `memory.main.facts`: DuckDB,
+like Spark, reads a bare name as the CTE first, while Spark reads the qualified
+relation as the table (#521).
 After compile it rewrites `memory.main.<short>` references from the OpenIVM
 sidecar initial-load SQL back to the Spark qualified name.
 
@@ -312,13 +320,19 @@ The mapping is defined by `sparkToDuckdbType()`.
 | `ArrayType(element)`                                                             | `<element>[]`             | Element type is mapped recursively.           |
 | `StructType(fields)`                                                             | `STRUCT(field type, ...)` | Nested fields are mapped recursively.         |
 | `MapType(key,value)`                                                             | `MAP(keyType, valueType)` | Key and value types are mapped recursively.   |
-| `UserDefinedType[_]`                                                             | unsupported               | Throws `NotImplementedError`.                 |
-| unknown type                                                                     | unsupported               | Throws `NotImplementedError`.                 |
-| Unsupported types fail before the CLI script is built.                           |                           |                                               |
-| That is intentional.                                                             |                           |                                               |
-| A Spark type that cannot be represented in DuckDB DDL cannot be safely passed to |                           |                                               |
-| OpenIVM for binding.                                                             |                           |                                               |
-| The failure is not wrapped as a DuckDB CLI error.                                |                           |                                               |
+| `UserDefinedType[_]`                                                             | unsupported               | Registered under a marker name; see below.    |
+| any other type, such as `TIMESTAMP_NTZ`, `VARIANT` or an interval type           | unsupported               | Registered under a marker name; see below.    |
+
+A column of an unsupported type registers under a name no definition can spell,
+with a `BLOB` placeholder (#568).
+A definition that doesn't read the column compiles as it would without it.
+One that reads it by name fails to bind.
+One that reads it through `*` carries the marker into its program, which the
+bridge refuses before any published schema or Spark plan sees it.
+Either way `compile()` throws `OpenIvmCompileException` naming the source column
+and its type, so CREATE recomputes the view under AUTO and refuses it, naming the
+column, under INCREMENTAL STRICT.
+`sparkToDuckdbType()` itself still throws `NotImplementedError` for these types.
 
 ______________________________________________________________________
 
@@ -375,16 +389,13 @@ at another scale the marker, which also covers the arithmetic around it. Below
 38 digits Spark computes such a cast operand's sum or difference at the query's
 scale with an integer digit more, so the prepass gives one it would widen the
 marker too where the view stores it (#427), but not in a filter, a join
-condition or an ordering. A `HAVING` that reads or repeats an output DuckDB's
-types round or widen keeps the native arithmetic for every output of the view,
-which DuckDB relates to the clause: the prepass flags a view with a rounded one
-(`Prepared.roundedHaving`), whose classification recomputes it in full with
-reason `decimal_having_rounded`, which `INCREMENTAL` and `INCREMENTAL STRICT`
-refuse (#411), and a widened one keeps the wider type. A `HAVING` over other
-aggregates leaves every output its marker, and the classification finds the
-backing columns that the `HAVING` reads in the initial load with Spark's
-expressions restored. Refresh derives the others from the aggregates the program keeps,
-and Spark rounds each of their steps.
+condition or an ordering. An output that a `HAVING` reads or repeats takes its
+marker too: Spark publishes the view's `HAVING` as its own condition over the
+stored outputs, reading such an output by its name, so the clause filters on
+Spark's value and the view keeps its refresh type (#411). The classification
+finds the backing columns that the `HAVING` reads in the initial load with
+Spark's expressions restored. Refresh derives the others from the aggregates the
+program keeps, and Spark rounds each of their steps.
 
 The walk from the query's root to its output rows reads a CTE as the derived
 table it stands for (#489). Every other aggregate, such as one under a join, a
@@ -442,12 +453,16 @@ overflows to `NULL`. DuckDB casts the integer to the `DECIMAL`'s own type
 instead (#364). So where Spark's type rounds an operand or can't hold its
 integer digits, the prepass writes out the `DECIMAL` casts Spark adds to each
 operand of the comparison or the list, and to each branch's column of a
-`UNION`, keeping a bare column's name. A constant keeps its written form unless
-Spark's type changes its value, as a literal with more fraction digits than the
-column it meets; such a constant is written as the value Spark compares. One
-that Spark's type overflows to `NULL` keeps its cast instead, which Spark
-evaluates to that `NULL`: DuckDB would fold a typed `NULL` comparison into an
-empty plan, which the native compiler can't maintain.
+`UNION`, keeping a bare column's name. Spark casts what a branch outputs, so a
+column the branch deduplicates (`DISTINCT`) or groups by (`GROUP BY` by
+position, alias or `ALL`) keeps its written type where Spark's cast would join
+distinct values, as does a column another of its columns reads through a
+lateral alias; the native compiler widens that column itself. A constant keeps
+its written form unless Spark's type changes its value, as a literal with more
+fraction digits than the column it meets; such a constant is written as the
+value Spark compares. One that Spark's type overflows to `NULL` keeps its cast
+instead, which Spark evaluates to that `NULL`: DuckDB would fold a typed `NULL`
+comparison into an empty plan, which the native compiler can't maintain.
 
 A datetime parse that reads its format from each row, `to_timestamp`,
 `try_to_timestamp`, `to_timestamp_ltz` or `to_date` with a format that isn't a

@@ -368,6 +368,25 @@ private[openivm] object OpenIvmStateBarrier {
       }
     }
 
+  /** Ends the barrier epoch of the admitted command on this thread: a ticket that holds the read barrier finishes its
+    * mutation and releases the barrier, so a capture observes every state write the command made so far, and the
+    * command's next state write takes the barrier again. Returns whether this thread then holds no read barrier, as a
+    * capture needs; a scope that took the barrier other than through a ticket keeps it until it ends.
+    */
+  private[openivm] def endAdmittedEpoch(spark: SparkSession): Boolean = {
+    val state  = forRoot(root(spark))
+    val ticket = ticketFor(state)
+    if (ticket != null && ticket.dirty)
+      try if (ticket.tracked) state.closeScope(ticket.scope)
+      finally {
+        ticket.dirty = false
+        ticket.tracked = false
+        ticket.scope = null
+        state.lock.readLock().unlock()
+      }
+    state.lock.getReadHoldCount == 0
+  }
+
   // Stores whose rows are read only to report on past commands, never to maintain or recover a view.
   private val DiagnosticStores = Set("refresh_profile/rocksdb", "refresh_sql_log/rocksdb")
 

@@ -3,7 +3,7 @@ package org.openivm.spark.common
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, CTESubstitution, TimeTravelSpec, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
-import org.apache.spark.sql.catalyst.plans.logical.{Command, InsertIntoStatement, LogicalPlan}
+import org.apache.spark.sql.catalyst.plans.logical.{Command, InsertIntoStatement, LogicalPlan, View}
 import org.apache.spark.sql.catalyst.trees.TreePattern.PLAN_EXPRESSION
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
@@ -11,6 +11,7 @@ import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.openivm.{SparkSessionAccess, StreamingDatasetAccess}
 
 import scala.collection.mutable
+import scala.util.Try
 
 /** One look for new commits of each Delta table per statement.
   *
@@ -26,7 +27,9 @@ import scala.collection.mutable
   * resolves a table named twice in one query: the same relation, with new attributes, read at the same snapshot. A
   * relation stops standing in once its log loads another snapshot, as a commit of the statement's own does. It
   * still stands in after its name is dropped or bound to another table or view, so a check that a name still
-  * binds to what the statement read resolves the name with `spark.table`.
+  * binds to what the statement read resolves the name with `spark.table`. Spark's key for a resolved table does not
+  * hold a read's options, so a read with options, such as a change feed, neither stands in for another read of its
+  * table nor has one stand in for it, in a view's or a CTE's body as in the query itself.
   */
 object StatementSnapshots {
   private type Relations = mutable.Map[(Seq[String], Option[TimeTravelSpec]), LogicalPlan]
@@ -118,34 +121,66 @@ object StatementSnapshots {
       current.relations += ((spark, known))
       known
     }
-    StreamingDatasetAccess.ofRows(spark, if (shared(parsed)) resolve(spark, parsed, relations) else parsed)
+    val substituted = CTESubstitution(parsed)
+    StreamingDatasetAccess.ofRows(spark, if (shared(substituted)) resolve(spark, substituted, relations) else parsed)
   }
 
-  // A write, a stream or a read with options resolves its tables itself.
-  private def shared(parsed: LogicalPlan): Boolean =
-    !parsed.exists(node => node.isInstanceOf[Command] || node.isInstanceOf[InsertIntoStatement]) &&
-      parsed.collectWithSubqueries {
-        case relation: UnresolvedRelation if relation.isStreaming || !relation.options.isEmpty => relation
-      }.isEmpty
+  // A write, a stream or a read with options, in the query or a CTE's body, resolves its tables itself.
+  private def shared(substituted: LogicalPlan): Boolean =
+    !substituted.exists(node => node.isInstanceOf[Command] || node.isInstanceOf[InsertIntoStatement]) &&
+      !readsWithOptions(substituted)
 
-  /** `parsed` with its CTEs substituted and its tables resolved, each from `relations` while it holds there. Spark
-    * resolves the tables of one query through a relation cache of the same keys, so a cached table resolves exactly as
-    * a second mention of it would: views, CHAR padding and pinned versions included.
+  private def readsWithOptions(parsed: LogicalPlan): Boolean =
+    parsed.collectWithSubqueries {
+      case relation: UnresolvedRelation if relation.isStreaming || !relation.options.isEmpty => relation
+    }.nonEmpty
+
+  // Whether `relation` reads a table with options, which its key in Spark's relation cache does not record.
+  private def withOptions(relation: LogicalPlan): Boolean = relation.exists {
+    case scan: DataSourceV2Relation     => !scan.options.isEmpty
+    case unresolved: UnresolvedRelation => unresolved.isStreaming || !unresolved.options.isEmpty
+    case _                              => false
+  }
+
+  // Whether a persistent view that `plan` reads reads a table with options in its body.
+  private def viewReadsWithOptions(spark: SparkSession, plan: LogicalPlan): Boolean =
+    plan.collectWithSubqueries { case view: View if !view.isTempView => view.desc.viewText }.flatten.exists { text =>
+      readsWithOptions(CTESubstitution(spark.sessionState.sqlParser.parsePlan(text)))
+    }
+
+  /** `substituted`, a query whose CTEs are substituted, with its tables resolved, each from `relations` while it holds
+    * there. Spark resolves the tables of one query through a relation cache of the same keys, so a cached table
+    * resolves exactly as a second mention of it would: views, CHAR padding and pinned versions included. A table read
+    * with options is kept out of `relations`, and a query that fails with them or whose persistent views read a table
+    * with options is resolved again without them, as Spark resolves it.
     */
-  private def resolve(spark: SparkSession, parsed: LogicalPlan, relations: Relations): LogicalPlan =
+  private def resolve(spark: SparkSession, substituted: LogicalPlan, relations: Relations): LogicalPlan =
     SparkSessionAccess.withActiveSession(spark) {
-      AnalysisContext.withNewAnalysisContext {
-        val cache = AnalysisContext.get.relationCache
-        cache ++= relations.filter { case ((_, pinned), relation) => pinned.isDefined || unchanged(relation) }
-        val tables = spark.sessionState.analyzer.ResolveRelations
-        def resolved(plan: LogicalPlan): LogicalPlan =
-          tables(plan).transformAllExpressionsWithPruning(_.containsPattern(PLAN_EXPRESSION)) {
-            case subquery: SubqueryExpression => subquery.withNewPlan(resolved(subquery.plan))
-          }
-        val plan = resolved(CTESubstitution(parsed))
-        relations.clear()
-        relations ++= cache
-        plan
+      val tables = spark.sessionState.analyzer.ResolveRelations
+      def resolved(plan: LogicalPlan): LogicalPlan =
+        tables(plan).transformAllExpressionsWithPruning(_.containsPattern(PLAN_EXPRESSION)) {
+          case subquery: SubqueryExpression => subquery.withNewPlan(resolved(subquery.plan))
+        }
+      def attempt(known: Iterable[((Seq[String], Option[TimeTravelSpec]), LogicalPlan)]) =
+        AnalysisContext.withNewAnalysisContext {
+          val cache = AnalysisContext.get.relationCache
+          cache ++= known
+          val plan = resolved(substituted)
+          plan -> cache.toList.filterNot { case (_, relation) => withOptions(relation) }
+        }
+      // A view's body is checked as it resolves, so a table that stood in for one it reads with options can fail it.
+      val shared = Try(attempt(relations.filter { case ((_, pinned), relation) =>
+        pinned.isDefined || unchanged(relation)
+      })).toOption.filterNot { case (plan, _) => viewReadsWithOptions(spark, plan) }
+      shared match {
+        case Some((plan, cached)) =>
+          relations.clear()
+          relations ++= cached
+          plan
+        case None =>
+          val (alone, own) = attempt(Nil)
+          relations ++= own
+          alone
       }
     }
 
