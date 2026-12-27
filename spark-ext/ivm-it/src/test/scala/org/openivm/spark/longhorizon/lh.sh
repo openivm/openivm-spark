@@ -134,7 +134,8 @@ rcell() { # $1 = cell name, then phase specs
 }
 
 # Streaming tables across builds in one state tree (see LhStreamProbe): each spec is label:phase[:cycle], one
-# application each. SC_KEEP=1 continues an existing cell's tree, as a later upgrade or rollback does.
+# application each. SC_KEEP=1 continues an existing cell's tree, as a later upgrade or rollback does. SC_PROBE picks the
+# probe, such as LhProdStreamProbe or LhBarrierProbe; SC_XMX its heap (default 3g).
 scell() { # $1 = cell name, then phase specs
   local name="$1" root="${SC_ROOT:-$LH/sc-$1}" spec label phase cycle; shift
   [[ "${SC_KEEP:-0}" == 1 ]] || rm -rf "$root"
@@ -145,9 +146,9 @@ scell() { # $1 = cell name, then phase specs
     [[ -n "${extra:-}" ]] && IFS=, read -ra more <<< "$extra"
     echo "== $name $label $phase ${cycle:-} ${extra:-}"
     # shellcheck disable=SC2086
-    java $JOPTS -Xmx3g -Dlog4j2.configurationFile="file:$LH/log4j2.properties" -Dderby.stream.error.file="$root/derby.log" \
+    java $JOPTS -Xmx"${SC_XMX:-3g}" -Dlog4j2.configurationFile="file:$LH/log4j2.properties" -Dderby.stream.error.file="$root/derby.log" \
       -cp "$(cat "$LH/cp-$label.txt")" "org.openivm.spark.longhorizon.${SC_PROBE:-LhStreamProbe}" root="$root" "phase=$phase" \
-      ${cycle:+"cycle=$cycle"} "${more[@]}" 2>>"$root/probe.err" | grep -E '^LH_STREAM' || true
+      ${cycle:+"cycle=$cycle"} "${more[@]}" 2>>"$root/probe.err" | grep -E '^LH_(STREAM|BARRIER)' || true
   done
 }
 
