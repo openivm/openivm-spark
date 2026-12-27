@@ -86,7 +86,7 @@ import org.apache.spark.sql.types.{
   YearMonthIntervalType
 }
 import org.apache.spark.unsafe.types.{CalendarInterval, UTF8String}
-import org.openivm.spark.common.{MvCatalog, MvMetadata}
+import org.openivm.spark.common.{MvCatalog, MvMetadata, MvProjectionSource}
 
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
@@ -611,11 +611,11 @@ private[commands] final class UniqueKeys(
     memo.views.getOrElseUpdate(
       identifier, {
         def views = memo.published.getOrElse {
-          val listed = read(MvCatalog.listReadOnly(spark)).getOrElse(Nil)
+          val listed = memo.read(MvCatalog.listReadOnly(spark)).getOrElse(Nil)
           memo.published = Some(listed)
           listed
         }
-        read(MvCatalog.lookupPublishedRelation(spark, identifier, views)).flatten
+        memo.read(MvCatalog.lookupPublishedRelation(spark, identifier, views)).flatten
       }
     )
 
@@ -715,9 +715,12 @@ private[commands] final class UniqueKeys(
 
   private def mark(plan: LogicalPlan): LogicalPlan = {
     val stripped = plan.transformUp {
-      case alias: SubqueryAlias          => alias.child
-      case view: View if view.isTempView => view.child
-      case view: View => upstream(view.desc.identifier, view.output).fold(view.child)(withKeys(view.child, _))
+      case alias: SubqueryAlias => alias.child
+      case view: View           =>
+        // Replacing a Spark view can change a key or a join's row bound without changing any tracked MV row.
+        if (!MvProjectionSource.isProjection(view)) memo.recordable = false
+        if (view.isTempView) view.child
+        else upstream(view.desc.identifier, view.output).fold(view.child)(withKeys(view.child, _))
       case relation: LogicalRelation =>
         relation.catalogTable
           .flatMap(table =>
@@ -1101,36 +1104,30 @@ private[commands] final class UniqueKeys(
     memo.upstream.getOrElse(identifier, None)
   }
 
-  // What could not be read this time is not what a later statement finds, so CREATE records nothing proved from it.
-  private def read[A](body: => A): Option[A] = {
-    val result = Try(body).toOption
-    if (result.isEmpty) memo.recordable = false
-    result
-  }
-
-  // The keys the CREATE of the view a reader names `identifier` recorded, which need no definition analyzed.
-  private def recordedKeys(identifier: TableIdentifier): Option[Seq[Seq[String]]] =
-    memo.recorded.getOrElseUpdate(identifier, publishedView(identifier).flatMap(recorded(spark, _, memo)))
-
   // A view's keys: those its definition proves, and the one it declares, which its CREATE and each refresh check.
   private def derive(identifier: TableIdentifier): Option[Seq[Seq[String]]] =
     publishedView(identifier).flatMap { meta =>
-      val proven = recordedKeys(identifier).orElse {
+      memo.identities.update(meta.name, rowIdentity(meta))
+      val proven = memo.proofs.remove(identifier).orElse {
         val plan = definition(meta)
         if (plan.isEmpty) memo.recordable = false
-        plan.flatMap(plan => read(TieOrder.outputKeys(spark, plan, memo)))
+        plan.flatMap(p => memo.read(TieOrder.outputKeys(spark, p, memo)))
       }
-      memo.rows.update(meta.name, rowIdentity(meta))
       val declared = MvColumnContract.verifiedKey(meta.properties).toSeq
       if (proven.isEmpty && declared.isEmpty) None else Some(proven.getOrElse(Nil) ++ declared)
     }
 
-  // The relations the definition of the view a reader names `identifier` reads, by the names its plan gives them. None
-  // when that view's keys are recorded.
+  // The relations the definition of the view a reader names `identifier` reads, by the names its plan gives them.
   private def reads(identifier: TableIdentifier): Seq[TableIdentifier] =
     publishedView(identifier)
-      .filter(_ => recordedKeys(identifier).isEmpty)
-      .flatMap(definition)
+      .flatMap { meta =>
+        UniqueKeys.recorded(spark, meta, memo) match {
+          case Some(keys) =>
+            memo.proofs.update(identifier, keys)
+            None
+          case None => definition(meta)
+        }
+      }
       .toSeq
       .flatMap(_.collectWithSubqueries {
         case view: View if !view.isTempView                               => view.desc.identifier
@@ -1216,11 +1213,18 @@ private[commands] object UniqueKeys {
     var published: Option[Seq[MvMetadata]] = None
     val bounds                             = new java.util.IdentityHashMap[LogicalPlan, Option[Long]]()
 
+    def read[A](body: => A): Option[A] = {
+      val result = Try(body).toOption
+      if (result.isEmpty) recordable = false
+      result
+    }
+
+    val proofs = mutable.HashMap.empty[TableIdentifier, Seq[Seq[String]]]
+
     // Every view the checks read keys of, by the name its row is stored under, with the identity of that row; and
     // whether those rows are all the keys were proved from, so that CREATE can record them (see `recordedProperties`).
-    val rows           = mutable.HashMap.empty[TableIdentifier, String]
+    val identities     = mutable.HashMap.empty[TableIdentifier, String]
     var recordable     = true
-    val recorded       = mutable.HashMap.empty[TableIdentifier, Option[Seq[Seq[String]]]]
     private val stored = mutable.HashMap.empty[TableIdentifier, Option[String]]
 
     /** The identity of the row stored under `name` now. */
@@ -1228,16 +1232,14 @@ private[commands] object UniqueKeys {
       stored.getOrElseUpdate(name, Try(MvCatalog.lookupStoredPublished(spark, name)).toOption.flatten.map(rowIdentity))
   }
 
-  // Stands in for a subtree as only its row bound, so a node's own maxRows rule reads it without the subtree's.
-  private final case class Bounded(output: Seq[Attribute], override val maxRows: Option[Long]) extends LeafNode
-
   /** Row property: the unique keys CREATE proved for the view's output, by output name, with the views they were
     * proved from. A view that reads this one takes the keys from here instead of proving them from its definition and
     * from the definitions of the views that one reads, level by level, for every statement.
     */
   val RecordedKey = "_ivm_output_unique_keys"
 
-  private val RecordedVersion  = 1
+  // Version 1 could depend on an untracked Spark view. Re-derive those keys from the definition.
+  private val RecordedVersion  = 2
   private val MaxRecordedBytes = 65536
   private val json             = new com.fasterxml.jackson.databind.ObjectMapper()
 
@@ -1267,7 +1269,7 @@ private[commands] object UniqueKeys {
     * the view's own, keeps the identity it had.
     */
   def recordedProperties(spark: SparkSession, meta: MvMetadata, plan: LogicalPlan, memo: Memo): Map[String, String] =
-    Try(TieOrder.outputKeys(spark, plan, memo)).toOption
+    Try(TieOrder.outputKeys(spark, plan, memo = memo)).toOption
       .filter(_ => memo.recordable)
       .fold(Map.empty[String, String]) { keys =>
         val root = json.createObjectNode()
@@ -1279,7 +1281,7 @@ private[commands] object UniqueKeys {
           key.foreach(columns.add)
         }
         val from = root.putArray("from")
-        memo.rows.toSeq.sortBy(_._1.unquotedString).foreach { case (name, id) =>
+        memo.identities.toSeq.sortBy(_._1.unquotedString).foreach { case (name, id) =>
           from.addArray().add(name.database.getOrElse("")).add(name.table).add(id)
         }
         val encoded = json.writeValueAsString(root)
@@ -1302,10 +1304,13 @@ private[commands] object UniqueKeys {
         }
         require(from.forall { case (name, id) => memo.identityOf(spark, name).contains(id) })
         val keys = root.get("keys").elements().asScala.toSeq.map(_.elements().asScala.toSeq.map(_.asText()))
-        memo.rows ++= from
+        memo.identities ++= from
         keys
       }.toOption
     }
+
+  // Stands in for a subtree as only its row bound, so a node's own maxRows rule reads it without the subtree's.
+  private final case class Bounded(output: Seq[Attribute], override val maxRows: Option[Long]) extends LeafNode
 
   /** Types whose values are equal only when their bytes are, so a constant's value is the only equal one. */
   def comparable(dataType: DataType): Boolean = dataType match {
