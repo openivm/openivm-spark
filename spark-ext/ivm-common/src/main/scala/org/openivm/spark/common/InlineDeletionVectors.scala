@@ -16,7 +16,7 @@ import org.apache.spark.sql.delta.actions.{
 import org.apache.spark.sql.delta.openivm.InlineVectorSize
 import org.apache.spark.sql.delta.util.FileNames
 import org.apache.spark.sql.functions.{col, lit}
-import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StructType, TimestampType}
+import org.apache.spark.sql.types.{StructType, TimestampType}
 
 import scala.util.Try
 
@@ -105,15 +105,7 @@ object InlineDeletionVectors extends Logging {
   /** Whether a replay can compare rows of `schema` as bags. Spark's set operations reject maps and variants at any
     * depth.
     */
-  private[spark] def comparable(schema: StructType): Boolean = {
-    def comparable(dataType: DataType): Boolean = dataType match {
-      case _: MapType         => false
-      case array: ArrayType   => comparable(array.elementType)
-      case struct: StructType => struct.fields.forall(field => comparable(field.dataType))
-      case other              => other.typeName != "variant"
-    }
-    schema.fields.forall(field => comparable(field.dataType))
-  }
+  private[spark] def comparable(schema: StructType): Boolean = SourceVersionDelta.supportsBagDiff(schema)
 
   /** Whether `check` holds for the files Delta's change-feed reader reads of a commit without change files: those it
     * removed, with their deletion vectors, and those it added, whose paths `admit` keeps.
