@@ -33,6 +33,7 @@ import org.apache.spark.sql.catalyst.plans.{
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.execution.{LogicalRDD, SQLExecution}
 import org.apache.spark.sql.functions.{max, min}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{
   ArrayType,
@@ -490,7 +491,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         .reduce(And(_, _))
 
     def restrict(plan: LogicalPlan): LogicalPlan =
-      Join(plan, keys, LeftSemi, Some(condition), JoinHint.NONE)
+      Join(plan, keys, LeftSemi, Some(condition), broadcastMeasured(keys))
 
     def subset(indices: Seq[Int]): Domain = {
       val kept = indices.map(terms)
@@ -569,6 +570,17 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       case _ => frame
     }
   }
+
+  // The bytes a staged key set is measured within.
+  private def keyBudget(conf: SQLConf): Long =
+    math.min(conf.filesOpenCostInBytes, conf.filesMaxPartitionBytes).min(Int.MaxValue.toLong)
+
+  // A refresh plans with broadcasts off, as Catalyst can under-estimate a relation that then overruns the build side
+  // (withPlanTimeBroadcastDisabled). A measured key set's size is exact, so a probe broadcasts it: a shuffle join would
+  // move every probed row ahead of its partial aggregation and evaluate a computed key again at each step (#573).
+  private def broadcastMeasured(keys: LogicalPlan): JoinHint =
+    if (keys.stats.sizeInBytes <= keyBudget(SQLConf.get)) JoinHint(None, Some(HintInfo(strategy = Some(BROADCAST))))
+    else JoinHint.NONE
 
   private final case class Staged(rows: DataFrame, size: Long, singleWriter: Boolean, bytes: Option[Long] = None)
 
@@ -927,12 +939,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         // Staging hides the scan estimates used by CompactCdfWrite. Measure the
         // actual output during the existing count, before any further filtering.
         // A write, or rows that may become one (`measure`), measures all of its bytes on any master, to size its files.
+        // A key set measures within its budget on any master, so that a probe can broadcast it (#573).
         val conf  = spark.sessionState.conf
-        val small = math.min(conf.filesOpenCostInBytes, conf.filesMaxPartitionBytes).min(Int.MaxValue.toLong)
+        val small = keyBudget(conf)
         val local = spark.sparkContext.isLocal && conf.numShufflePartitions > 1
         val budget =
           if (forWrite || measure) Long.MaxValue
-          else if (forKeys && conf.autoBroadcastJoinThreshold > 0L && local) small
+          else if (forKeys) small
           else 0L
         val (size, bytes) =
           if (budget <= 0) data.count() -> 0L
