@@ -624,17 +624,21 @@ private[openivm] object OpenIvmStateBarrier {
 
   private[rocksdb] val ParallelCaptureKey = "spark.openivm.stateSync.parallelCapture.enabled"
 
+  /** Captures each store of `jobs` into its destination. With `copyClosed`, a closed store unchanged since this JVM
+    * last captured it is copied from its files instead of being opened (#583).
+    */
   private[rocksdb] def captureDatabases(
       spark: SparkSession,
       jobs: Vector[(String, NioPath)],
-      reuse: Boolean
+      reuse: Boolean,
+      copyClosed: Boolean = false
   ): Vector[OpenIvmCheckpointReuse.Capture] = {
     val outcomes = new Array[OpenIvmCheckpointReuse.Capture](jobs.size)
     def capture(index: Int): Unit = {
       val job = jobs(index)
       OpenIvmSnapshotArchive.checkInterrupted()
       Files.createDirectories(job._2.getParent)
-      outcomes(index) = OpenIvmRocksDBRegistry.checkpoint(spark, job._1, job._2, reuse)
+      outcomes(index) = OpenIvmRocksDBRegistry.checkpoint(spark, job._1, job._2, reuse, copyClosed)
     }
 
     val state = forRoot(root(spark))
