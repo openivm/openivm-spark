@@ -1,7 +1,7 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.{DataFrame, SparkSession}
-import org.apache.spark.sql.functions.{col, instr, struct, to_json}
+import org.apache.spark.sql.functions.{col, instr, lit, max, struct, to_json, when}
 import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StringType, StructType}
 import org.openivm.spark.common.DeltaSourceChanges
 
@@ -22,7 +22,10 @@ private[commands] object ExactChanges {
     case _                  => false
   }
 
-  /** Whether some text of `rows`, nested text included, holds U+FFFD. */
+  /** Whether some text of `rows`, nested text included, holds U+FFFD as their readers get it. Delta 4.2's change-feed
+    * relation applies a filter to its rows before it decodes their text, so no filter there meets that U+FFFD: the
+    * check projects each row and aggregates the result.
+    */
   def replaced(rows: DataFrame): Boolean = {
     val holds = rows.schema.fields.toSeq.filter(field => text(field.dataType)).map { field =>
       val column = col(s"`${field.name.replace("`", "``")}`")
@@ -34,7 +37,10 @@ private[commands] object ExactChanges {
         Replacement
       ) > 0
     }
-    holds.nonEmpty && !rows.where(holds.reduce(_ || _)).limit(1).isEmpty
+    holds.nonEmpty && {
+      val seen = rows.select(max(when(holds.reduce(_ || _), lit(1)).otherwise(lit(0)))).head()
+      !seen.isNullAt(0) && seen.getInt(0) == 1
+    }
   }
 
   /** Whether a clocked batch read through Delta's change feed must be read again byte for byte. A log input already
