@@ -42,6 +42,9 @@ import scala.util.Try
 private[commands] object RefreshCommitEvidence extends Logging {
   private val json = new ObjectMapper()
 
+  // The most combinations of cursors a chain's first run is matched from, past source commits that keep their rows.
+  private val MaxAdvancedStarts = 1024L
+
   // A recorded state a refresh can start from, with its acknowledged source cursors.
   private final case class Start(state: MvMetadata, from: Map[String, Long])
 
@@ -285,7 +288,9 @@ private[commands] object RefreshCommitEvidence extends Logging {
 
   /** The acknowledged snapshot `meta` records, when every commit after it through `head` is proven to come from a
     * chain of refreshes that started from that state. The commits form runs that each carry one binding. The first
-    * run must carry `binding`. Each later run must carry exactly the binding of the state that the run before it
+    * run must carry `binding`, or that of the state with some source cursors past commits that keep the source's rows,
+    * metadata and protocol, as a refresh that found only those advances them without writing (#527). Each later run
+    * must carry exactly the binding of the state that the run before it
     * published, as that run's evidence determines it: the version of one of the commits of its last refresh, and for
     * each source interval that refresh states, its end as the source's cursor and change watermark. An intercept run
     * also states the consumed cut it started from and, under the intercept witness, the completed-refresh token of
@@ -500,17 +505,55 @@ private[commands] object RefreshCommitEvidence extends Logging {
         Some(start.copy(state = state) -> cut.flatten)
       }
     }
+    // The versions after `cursor` through which every commit of `source` keeps its rows, metadata and protocol.
+    def maintainedPast(source: String, cursor: Long, end: Long): Seq[Long] =
+      Try(DeltaTableVersion.deltaLogOption(spark, source).toSeq.flatMap { log =>
+        log
+          .getChanges(cursor + 1L, failOnDataLoss = true)
+          .takeWhile(_._1 <= end)
+          .zipWithIndex
+          .takeWhile { case ((version, actions), i) =>
+            version == cursor + 1L + i && DeltaCommitClassifier.maintains(actions)
+          }
+          .map(_._1._1)
+          .toVector
+      }).getOrElse(Nil)
+    // A refresh that finds only source commits keeping their rows, as after an OPTIMIZE of a source, advances its live
+    // cursors past them and writes nothing to the table. When its publication is lost, a later refresh started from
+    // those cursors, so the first run may start there too, and its binding names them (#527).
+    def advanced(start: Start): Iterator[Start] = {
+      val reach = sources.zipWithIndex.map { case (source, i) =>
+        val past = for {
+          cursor  <- start.from.get(source).toSeq
+          end     <- current(i).toSeq
+          version <- maintainedPast(source, cursor, end)
+        } yield source -> version
+        None +: past.map(Some(_))
+      }
+      if (reach.map(_.size.toLong).product > MaxAdvancedStarts) Iterator.empty
+      else
+        reach
+          .foldLeft(Iterator(Seq.empty[(String, Long)])) { (prefixes, options) =>
+            prefixes.flatMap(prefix => options.iterator.map(prefix ++ _))
+          }
+          .filter(_.nonEmpty)
+          .map(moved => start.copy(from = start.from ++ moved))
+    }
     val chained = runs.zipWithIndex.foldLeft(Option(Seq(Start(meta, cursors)))) {
       case (Some(starts), (run, index)) =>
         val fields = run.head._2
-        starts
-          .flatMap(start => if (index == 0) Some(start -> None) else stated(start, fields))
-          .collectFirst {
-            case (start, cut)
-                if fields("b") ==
-                  (if (index == 0) binding else RefreshCommitEvidence.binding(start.state, start.from, cut)) =>
-              start
-          }
+        val candidates =
+          if (index > 0)
+            starts.iterator.flatMap(stated(_, fields)).map { case (start, cut) =>
+              start -> RefreshCommitEvidence.binding(start.state, start.from, cut)
+            }
+          else
+            Iterator(starts.head -> binding) ++ {
+              if (fields.contains("c") || fields.contains("t")) Iterator.empty
+              else advanced(starts.head).map(start => start -> RefreshCommitEvidence.binding(start.state, start.from))
+            }
+        candidates
+          .collectFirst { case (start, bound) if fields("b") == bound => start }
           .filter(start => run.forall(_._2.get("x").forall(interval(start.from, _))))
           .map(published(_, run, maintainedAfter(index)))
       case (None, _) => None

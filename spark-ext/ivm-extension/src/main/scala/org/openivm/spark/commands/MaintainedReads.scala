@@ -19,16 +19,22 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{
 }
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
+  Expand,
   Filter,
+  Generate,
+  Join,
   LogicalPlan,
   Project,
   SubqueryAlias,
+  Union,
   View,
   Window
 }
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
+import org.apache.spark.sql.catalyst.util.toPrettySQL
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.{AddFile, CommitInfo, RemoveFile}
-import org.apache.spark.sql.functions.{coalesce, col, greatest, least, lit, max, when}
+import org.apache.spark.sql.functions.{coalesce, col, greatest, least, lit, max, min, sum, when}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{ByteType, IntegerType, LongType, ShortType}
 import org.apache.spark.storage.StorageLevel
@@ -53,7 +59,8 @@ import scala.util.control.NonFatal
   *
   * A summary is a clock-free aggregate of MIN, MAX, COUNT and integral SUM, grouped or global, over projections and
   * filters of one read of a lookup, a probe or a windowed view. COUNT_IF, BOOL_OR and BOOL_AND count as the COUNT, MAX
-  * and MIN Spark runs them as ([[normalized]]). Its state at an input version holds that aggregate over
+  * and MIN Spark runs them as ([[normalized]]), and a COUNT(DISTINCT) once split as Spark splits it
+  * ([[splitDistinct]]). Its state at an input version holds that aggregate over
   * the rows the view reads from the input at that version, so it is a pure function of the version, the definition and
   * the view's target table. A refresh takes the state at the version it pins: the generation written for that version,
   * or the newest earlier one with the input's accepted changes since then applied, or a rebuild from the pinned read when
@@ -97,11 +104,17 @@ private[commands] object MaintainedReads extends Logging {
   }
 
   /** What a view keeps as state: its summaries, the reads they cover, and the inputs whose every whole read they cover.
+    * `summarized` holds every read that some summary covers, kept or not: a read outside it is one no summary takes.
     */
-  final case class Detection(summaries: Seq[Summary], covered: java.util.Set[LogicalPlan], inputs: Set[String])
+  final case class Detection(
+      summaries: Seq[Summary],
+      covered: java.util.Set[LogicalPlan],
+      inputs: Set[String],
+      summarized: java.util.Set[LogicalPlan]
+  )
 
   object Detection {
-    val Empty: Detection = Detection(Nil, identities(Nil), Set.empty)
+    val Empty: Detection = Detection(Nil, identities(Nil), Set.empty, identities(Nil))
   }
 
   /** Where an output of a summarized aggregate comes from in its state: a grouping key or an aggregate value. */
@@ -151,11 +164,26 @@ private[commands] object MaintainedReads extends Logging {
     * and the MIN Spark's optimizer runs it as, so a summary keeps it as state like the aggregates it reads.
     */
   private[commands] def normalized(plan: LogicalPlan): LogicalPlan =
-    plan.transformDownWithSubqueries { case node =>
-      node.transformExpressions { case ae: AggregateExpression =>
-        replacement(ae.aggregateFunction).fold(ae)(f => ae.copy(aggregateFunction = f))
+    if (older.get) plan
+    else
+      plan.transformDownWithSubqueries { case node =>
+        node.transformExpressions { case ae: AggregateExpression =>
+          replacement(ae.aggregateFunction).fold(ae)(f => ae.copy(aggregateFunction = f))
+        }
       }
-    }
+
+  private val older = new ThreadLocal[java.lang.Boolean] {
+    override def initialValue(): java.lang.Boolean = java.lang.Boolean.FALSE
+  }
+
+  /** Runs `body` detecting maintained reads as an engine without [[normalized]] did, which kept no COUNT_IF, BOOL_OR or
+    * BOOL_AND as state, so tests can cover the state such an engine wrote.
+    */
+  private[commands] def asOlderEngine[T](body: => T): T = {
+    older.set(java.lang.Boolean.TRUE)
+    try body
+    finally older.set(java.lang.Boolean.FALSE)
+  }
 
   private def replacement(f: AggregateFunction): Option[AggregateFunction] =
     (f match {
@@ -216,11 +244,12 @@ private[commands] object MaintainedReads extends Logging {
       case Some(input) => if (whole.contains(plan)) Some(input -> plan) else None
       case None =>
         plan match {
-          case p: Project if p.projectList.forall(plain) => chain(p.child, sourceOf, whole)
-          case f: Filter if plain(f.condition)           => chain(f.child, sourceOf, whole)
-          case s: SubqueryAlias                          => chain(s.child, sourceOf, whole)
-          case v: View                                   => chain(v.child, sourceOf, whole)
-          case _                                         => None
+          case p: Project if p.projectList.forall(plain)   => chain(p.child, sourceOf, whole)
+          case f: Filter if plain(f.condition)             => chain(f.child, sourceOf, whole)
+          case s: SubqueryAlias                            => chain(s.child, sourceOf, whole)
+          case v: View                                     => chain(v.child, sourceOf, whole)
+          case e: Expand if e.getTagValue(Split).isDefined => chain(e.child, sourceOf, whole)
+          case _                                           => None
         }
     }
 
@@ -292,8 +321,250 @@ private[commands] object MaintainedReads extends Logging {
       val distinct = mutable.LinkedHashMap.empty[Seq[ExprId], Summary]
       kept.foreach(s => distinct.getOrElseUpdate(s.node.output.map(_.exprId), s))
       val keptReads = kept.flatMap(reads).toVector
-      Detection(distinct.values.toVector, identities(keptReads.map(_._2)), keptReads.map(_._1).toSet)
+      Detection(distinct.values.toVector, identities(keptReads.map(_._2)), keptReads.map(_._1).toSet, covered)
     }
+
+  /** Marks an Expand that [[splitDistinct]] built, which a summary reads through as it reads through a projection. */
+  private val Split = TreeNodeTag[Unit]("openivm.maintainedRead.distinctSplit")
+
+  /** A COUNT(DISTINCT) the split keeps as state: no FILTER, and arguments that are plain and not constant. */
+  private def separable(ae: AggregateExpression): Boolean =
+    ae.isDistinct && ae.mode == Complete && ae.filter.isEmpty && (ae.aggregateFunction match {
+      case c: Count => c.children.nonEmpty && c.children.forall(e => !e.foldable && plain(e))
+      case _        => false
+    })
+
+  /** `plan` with each aggregate over a whole read among `candidates` that no summary takes (`summarized`), whose keys
+    * are plain and whose aggregates are supported or a COUNT(DISTINCT) the split keeps, split as Spark's optimizer
+    * splits distinct aggregates: an Expand of each row into one row per argument set of its COUNT(DISTINCT)s and one for
+    * its other aggregates, the aggregate of those rows by its keys, those arguments and the set, which a summary keeps
+    * as state, and the aggregate of that by its keys, which a refresh computes from the state. A delete that removes the
+    * last row of a value removes the value's group, so each count stays exact.
+    */
+  def splitDistinct(
+      plan: LogicalPlan,
+      sourceOf: LogicalPlan => Option[String],
+      candidates: java.util.Set[LogicalPlan],
+      summarized: java.util.Set[LogicalPlan]
+  ): LogicalPlan =
+    plan.transformDownWithSubqueries {
+      case a: Aggregate if chain(a.child, sourceOf, candidates).exists { case (_, read) =>
+            !summarized.contains(read)
+          } =>
+        split(a).getOrElse(a)
+    }
+
+  private def split(a: Aggregate): Option[Aggregate] = {
+    val aggregates = a.aggregateExpressions.flatMap(_.collect { case ae: AggregateExpression => ae })
+    def unique[E <: Expression](es: Seq[E]): Vector[E] =
+      es.foldLeft(Vector.empty[E])((seen, e) => if (seen.exists(_.semanticEquals(e))) seen else seen :+ e)
+    def at(es: Seq[Expression], e: Expression): Int = es.indexWhere(_.semanticEquals(e))
+    def nulled(e: Expression): Expression           = Literal.create(null, e.dataType)
+    def named(e: Expression): String = e match {
+      case n: NamedExpression => n.name
+      case other              => Try(toPrettySQL(other)).getOrElse("key")
+    }
+    val keyed = a.groupingExpressions.forall(plain) && a.aggregateExpressions.forall {
+      case attribute: Attribute => at(a.groupingExpressions, attribute) >= 0
+      case _                    => true
+    }
+    if (!keyed || !aggregates.exists(_.isDistinct) || !aggregates.forall(ae => supported(ae) || separable(ae))) None
+    else {
+      val sets      = unique(aggregates.filter(_.isDistinct)).map(ae => ExpressionSet(ae.aggregateFunction.children))
+      val distinct  = sets.distinct
+      val arguments = unique(distinct.flatMap(_.toSeq))
+      val regular   = unique(aggregates.filterNot(_.isDistinct))
+      val inputs    = unique(regular.flatMap(_.aggregateFunction.children))
+      val keys      = a.groupingExpressions.map(k => AttributeReference(named(k), k.dataType, k.nullable)())
+      val values    = arguments.map(e => AttributeReference(named(e), e.dataType, nullable = true)())
+      val set       = AttributeReference("distinct_set", IntegerType, nullable = false)()
+      val fed = inputs.zipWithIndex.map { case (e, i) =>
+        AttributeReference(s"input_$i", e.dataType, nullable = true)()
+      }
+      // Set 0 carries the arguments of the other aggregates; set i the arguments of the i-th COUNT(DISTINCT) set.
+      val projections =
+        (if (regular.isEmpty) Nil
+         else Seq(a.groupingExpressions ++ arguments.map(nulled) ++ Seq(Literal(0)) ++ inputs)) ++
+          distinct.zipWithIndex.map { case (args, i) =>
+            a.groupingExpressions ++ arguments.map(e => if (args.contains(e)) e else nulled(e)) ++ Seq(
+              Literal(i + 1)
+            ) ++
+              inputs.map(nulled)
+          }
+      val expand = Expand(projections, keys ++ values ++ Seq(set) ++ fed, a.child)
+      expand.setTagValue(Split, ())
+      val partials = regular.zipWithIndex.map { case (ae, i) =>
+        val f = ae.aggregateFunction.withNewChildren(ae.aggregateFunction.children.map(c => fed(at(inputs, c))))
+        Alias(
+          ae.copy(aggregateFunction = f.asInstanceOf[AggregateFunction], resultId = NamedExpression.newExprId),
+          s"partial_$i"
+        )()
+      }
+      val grouping = keys ++ values :+ set
+      val first    = Aggregate(grouping, grouping ++ partials, expand)
+      // The other aggregates come from the one row of set 0 of each key; a COUNT(DISTINCT) counts the rows of its set.
+      def finished(ae: AggregateExpression): Expression =
+        if (ae.isDistinct) {
+          val id = Literal(distinct.indexOf(ExpressionSet(ae.aggregateFunction.children)) + 1)
+          val f = ae.aggregateFunction.withNewChildren(ae.aggregateFunction.children.map { c =>
+            If(EqualTo(set, id), values(at(arguments, c)), nulled(c))
+          })
+          ae.copy(
+            aggregateFunction = f.asInstanceOf[AggregateFunction],
+            isDistinct = false,
+            resultId = NamedExpression.newExprId
+          )
+        } else {
+          val partial = partials(at(regular, ae)).toAttribute
+          val picked  = Max(If(EqualTo(set, Literal(0)), partial, nulled(partial))).toAggregateExpression()
+          ae.aggregateFunction.defaultResult.fold[Expression](picked)(d => Coalesce(Seq(picked, d)))
+        }
+      val held = mutable.Map.empty[ExprId, Expression]
+      val outputs = a.aggregateExpressions.map {
+        case attribute: Attribute =>
+          Alias(keys(at(a.groupingExpressions, attribute)), attribute.name)(
+            exprId = attribute.exprId,
+            qualifier = attribute.qualifier
+          )
+        case output =>
+          output
+            .transformDown { case ae: AggregateExpression =>
+              val placeholder = AttributeReference("aggregate", ae.dataType, ae.nullable)()
+              held(placeholder.exprId) = finished(ae)
+              placeholder
+            }
+            .transformDown {
+              case e if !e.isInstanceOf[Attribute] && at(a.groupingExpressions, e) >= 0 =>
+                keys(at(a.groupingExpressions, e))
+            }
+            .transformDown {
+              case e: Attribute if at(a.groupingExpressions, e) >= 0 => keys(at(a.groupingExpressions, e))
+              case p: AttributeReference if held.contains(p.exprId)  => held(p.exprId)
+            }
+            .asInstanceOf[NamedExpression]
+      }
+      Some(Aggregate(keys, outputs, first))
+    }
+  }
+
+  /** Why no summary keeps `input` as state, from the first of its whole `reads` that no summary takes: what reads it
+    * before, or instead of, an aggregate a refresh can update from the input's changes.
+    */
+  def blocker(
+      plan: LogicalPlan,
+      sourceOf: LogicalPlan => Option[String],
+      input: String,
+      reads: Seq[LogicalPlan],
+      summarized: java.util.Set[LogicalPlan]
+  ): Option[String] =
+    reads.iterator
+      .filterNot(summarized.contains)
+      .map(read => above(plan, read).flatMap(why(_, sourceOf, input)))
+      .collectFirst { case Some(reason) => reason }
+
+  /** A node above a read: an operator, or the subquery expression whose plan holds the read. */
+  private sealed trait Above
+  private final case class Parent(node: LogicalPlan)            extends Above
+  private final case class Nested(subquery: SubqueryExpression) extends Above
+
+  /** The nodes above `read` in `plan`, nearest first, through subqueries. */
+  private def above(plan: LogicalPlan, read: LogicalPlan): Option[List[Above]] =
+    if (plan eq read) Some(Nil)
+    else
+      plan.children.iterator
+        .map(child => above(child, read).map(_ :+ Parent(plan)))
+        .collectFirst { case Some(path) => path }
+        .orElse(
+          plan.expressions.iterator
+            .flatMap(_.collect { case s: SubqueryExpression => s })
+            .map(s => above(s.plan, read).map(_ ++ List(Nested(s), Parent(plan))))
+            .collectFirst { case Some(path) => path }
+        )
+
+  // The first operator above a read that a summary does not read through, as `chain` walks it, and why.
+  private def why(path: List[Above], sourceOf: LogicalPlan => Option[String], input: String): Option[String] =
+    path.dropWhile {
+      case Parent(p: Project)                                  => p.projectList.forall(plain)
+      case Parent(f: Filter)                                   => plain(f.condition)
+      case Parent(_: SubqueryAlias)                            => true
+      case Parent(_: View)                                     => true
+      case Parent(e: Expand) if e.getTagValue(Split).isDefined => true
+      case _                                                   => false
+    } match {
+      case Nil                   => Some("the view returns its rows rather than aggregating them")
+      case Nested(subquery) :: _ => Some(s"${subqueryKind(subquery)} subquery reads it")
+      case Parent(node) :: _ =>
+        node match {
+          case p: Project =>
+            p.projectList.find(e => !plain(e)).map(e => s"the expression ${shown(e)} above it ${impurity(e)}")
+          case f: Filter =>
+            conjuncts(f.condition).find(c => !plain(c)).map(c => s"the condition ${shown(c)} above it ${impurity(c)}")
+          case a: Aggregate => aggregated(a)
+          case j: Join =>
+            j.collect { case read => sourceOf(read) }.flatten.distinct.filterNot(_ == input) match {
+              case Nil    => Some(s"a ${j.joinType.sql} JOIN reads it before any aggregate does")
+              case others => Some(s"it is joined with ${others.mkString(", ")} before any aggregate reads it")
+            }
+          case _: Union    => Some("a UNION combines it with other reads before any aggregate reads it")
+          case _: Expand   => Some("GROUPING SETS, ROLLUP or CUBE reads it before the aggregate does")
+          case _: Generate => Some("a generator such as explode() reads it before any aggregate does")
+          case _: Window   => Some("a window function reads it before any aggregate does")
+          case other       => Some(s"${other.nodeName} reads it before any aggregate does")
+        }
+    }
+
+  // Why `a`, the first operator above a read, is no summary: a GROUP BY key, an aggregate or an output.
+  private def aggregated(a: Aggregate): Option[String] =
+    a.groupingExpressions
+      .find(k => !plain(k))
+      .map(k => s"its GROUP BY key ${shown(k)} ${impurity(k)}")
+      .orElse(
+        a.aggregateExpressions
+          .flatMap(_.collect { case ae: AggregateExpression if !supported(ae) && !separable(ae) => ae })
+          .headOption
+          .map(ae =>
+            s"the aggregate over it computes ${shown(ae)}, which a refresh can't update from the input's changes " +
+              "(it keeps MIN, MAX, COUNT, COUNT(DISTINCT), integer SUM, COUNT_IF, BOOL_OR and BOOL_AND)"
+          )
+      )
+      .orElse(a.aggregateExpressions.find(e => !slotted(a, e)).map { e =>
+        s"the aggregate over it outputs ${shown(e)}, which is neither an aggregate nor a GROUP BY key; compute it " +
+          "in an outer query instead"
+      })
+
+  // Whether an output of `a` is a supported aggregate or a grouping key, as `slots` maps it.
+  private def slotted(a: Aggregate, e: NamedExpression): Boolean = e match {
+    case Alias(ae: AggregateExpression, _) if supported(ae) => true
+    case Alias(child, _)                                    => a.groupingExpressions.exists(_.semanticEquals(child))
+    case other                                              => a.groupingExpressions.exists(_.semanticEquals(other))
+  }
+
+  private def impurity(e: Expression): String =
+    if (clocked(e)) "reads the clock"
+    else if (SubqueryExpression.hasSubquery(e)) "has a subquery"
+    else "is not deterministic"
+
+  private def conjuncts(e: Expression): Seq[Expression] = e match {
+    case And(left, right) => conjuncts(left) ++ conjuncts(right)
+    case other            => Seq(other)
+  }
+
+  private def subqueryKind(subquery: SubqueryExpression): String = subquery match {
+    case _: Exists         => "an EXISTS"
+    case _: ListQuery      => "an IN"
+    case _: ScalarSubquery => "a scalar"
+    case _                 => "a"
+  }
+
+  // An expression as the error shows it: Spark's SQL for a column name, without an alias, cut short when long.
+  private def shown(e: Expression): String = {
+    val bare = e match {
+      case Alias(child, _) => child
+      case other           => other
+    }
+    val sql = Try(toPrettySQL(bare)).getOrElse(render(bare))
+    if (sql.length <= 120) sql else sql.take(117) + "..."
+  }
 
   def report(summaries: Seq[Summary], array: ArrayNode): Unit =
     summaries.foreach { s =>
@@ -319,6 +590,20 @@ private[commands] object MaintainedReads extends Logging {
 
   private[commands] def rootOf(spark: SparkSession, location: String): Path =
     new Path(s"${LakehouseRoots.workRoot(spark).stripSuffix("/")}/_ivm/whole_reads/${sha(Seq(location))}")
+
+  // What the state of `summary` holds: each operator from its aggregate or window down to its reads, with their
+  // expressions and output columns, and the columns of each read. No two summaries that keep different state share it,
+  // whatever their position among the view's summaries, so an engine that keeps other reads never reads their state.
+  private def content(summary: Summary): Seq[String] = {
+    val reads                           = identities(summary.leaves)
+    def columns(p: LogicalPlan): String = p.output.map(a => s"${a.name}:${a.dataType.catalogString}").mkString(", ")
+    def sql(e: Expression): String =
+      Try(e.transform { case a: AttributeReference => a.withQualifier(Nil) }.sql).getOrElse(e.canonicalized.toString)
+    def walk(p: LogicalPlan): Seq[String] =
+      if (reads.contains(p)) Seq(s"read(${columns(p)})")
+      else s"${p.nodeName}(${p.expressions.map(sql).mkString(", ")}) -> (${columns(p)})" +: p.children.flatMap(walk)
+    walk(summary.node)
+  }
 
   // The generation of one summary is a function of everything this signs. A new target table, after DROP and CREATE or
   // a replacement, signs another folder, so no view adopts the state of an earlier one.
@@ -352,15 +637,15 @@ private[commands] object MaintainedReads extends Logging {
     sha(
       Seq(
         summary.shape match {
-          case "ranked" => "openivm-maintained-read-ranked-v1"
-          case "sliced" => "openivm-maintained-read-sliced-v1"
-          case _        => "openivm-maintained-read-v1"
+          case "ranked" => "openivm-maintained-read-ranked-v2"
+          case "sliced" => "openivm-maintained-read-sliced-v2"
+          case _        => "openivm-maintained-read-v2"
         },
         meta.properties.getOrElse(MvMetadata.TargetDeltaTableIdKey, ""),
         meta.querySql,
         index.toString,
         summary.input
-      ) ++ read ++ Seq(
+      ) ++ content(summary) ++ read ++ Seq(
         spark.version,
         conf.ansiEnabled.toString,
         conf.caseSensitiveAnalysis.toString,
@@ -482,8 +767,8 @@ private[commands] object MaintainedReads extends Logging {
   }
 
   /** The state after applying `inserts` and `deletes`, the summarized rows a change added and removed, to `state`,
-    * written by `save`. None when a delete removed an extremum no inserted value restores, or the state disagrees with
-    * the changes.
+    * written by `save`. None when a delete removed an extremum no inserted value restores, once the inserts and deletes
+    * of the same values cancel, or the state disagrees with the changes.
     */
   private def merge(
       spark: SparkSession,
@@ -496,14 +781,22 @@ private[commands] object MaintainedReads extends Logging {
   ): Option[DataFrame] = {
     val keys    = a.groupingExpressions.indices.map(j => s"k$j")
     val metrics = Rows +: values.indices.flatMap(i => Seq(s"v$i", s"c$i"))
+    val extrema = values.indices.filter(i => extremum(values(i).aggregateFunction))
     val tagged =
       Seq(state, rowsOf(spark, partial(a, values, inserts)), rowsOf(spark, partial(a, values, deletes))).zipWithIndex
         .map { case (rows, tag) => rows.select((keys ++ metrics).map(col) :+ lit(tag).as("_ivm_t"): _*) }
-    val all = tagged.reduce(_.union(_))
-    // Each of the three holds at most one row per group, so its value is the maximum over that tag's rows.
+    val all = {
+      val summed = tagged.reduce(_.union(_))
+      if (extrema.isEmpty) summed
+      else summed.unionByName(netted(spark, a, values, extrema, inserts, deletes), allowMissingColumns = true)
+    }
+    // Each of the three holds at most one row per group, so its value is the maximum over that tag's rows. Only the
+    // netted extrema, one row per group, set `a$i` and `r$i`.
     val gathered = {
       val columns =
-        for (tag <- 0 to 2; metric <- metrics) yield max(when(col("_ivm_t") === tag, col(metric))).as(s"${metric}_$tag")
+        (for (tag <- 0 to 2; metric <- metrics)
+          yield max(when(col("_ivm_t") === tag, col(metric))).as(s"${metric}_$tag")) ++
+          extrema.flatMap(i => Seq(s"a$i", s"r$i")).map(c => max(col(c)).as(c))
       all.groupBy(keys.map(col): _*).agg(columns.head, columns.tail: _*)
     }
     def z(c: String): Column = coalesce(col(c), lit(0L))
@@ -511,21 +804,24 @@ private[commands] object MaintainedReads extends Logging {
     var invalid              = rows < 0
     val measured             = mutable.ArrayBuffer.empty[Column]
     values.zipWithIndex.foreach { case (ae, i) =>
-      val (old, added, removed) = (col(s"v${i}_0"), col(s"v${i}_1"), col(s"v${i}_2"))
-      val count                 = z(s"c${i}_0") + z(s"c${i}_1") - z(s"c${i}_2")
-      val deleted               = z(s"c${i}_2") > 0
+      val (old, put, taken) = (col(s"v${i}_0"), col(s"a$i"), col(s"r$i"))
+      val count             = z(s"c${i}_0") + z(s"c${i}_1") - z(s"c${i}_2")
       invalid = invalid || count < 0 || count > rows
       val value = ae.aggregateFunction match {
         case _: Count => count
         case _: Sum =>
           when(count === 0, lit(null).cast(LongType)).otherwise(z(s"v${i}_0") + z(s"v${i}_1") - z(s"v${i}_2"))
         case _: Max =>
-          // A delete at or above the old maximum loses it, unless an inserted value reaches it too.
-          invalid = invalid || (deleted && old.isNotNull && removed >= old && (added.isNull || added < old))
-          when(count === 0, lit(null).cast(ae.dataType)).otherwise(greatest(old, added))
+          // Net of each other, a delete takes a row the state holds and an insert puts a row the input holds. A delete
+          // below the old maximum leaves it, an insert at or above it is the new one, and a delete above it or with no
+          // old maximum disagrees with the state.
+          invalid = invalid ||
+            (taken.isNotNull && (old.isNull || taken > old || (taken === old && (put.isNull || put < old))))
+          when(count === 0, lit(null).cast(ae.dataType)).otherwise(greatest(old, put))
         case _: Min =>
-          invalid = invalid || (deleted && old.isNotNull && removed <= old && (added.isNull || added > old))
-          when(count === 0, lit(null).cast(ae.dataType)).otherwise(least(old, added))
+          invalid = invalid ||
+            (taken.isNotNull && (old.isNull || taken < old || (taken === old && (put.isNull || put > old))))
+          when(count === 0, lit(null).cast(ae.dataType)).otherwise(least(old, put))
         case other => throw new IllegalArgumentException(s"Unsupported maintained aggregate ${other.prettyName}")
       }
       measured += value.as(s"v$i")
@@ -540,6 +836,44 @@ private[commands] object MaintainedReads extends Logging {
         .persist(StorageLevel.MEMORY_AND_DISK)
     try if (kept.where(col("_ivm_invalid")).count() > 0) None else Some(save(kept.drop("_ivm_invalid")))
     finally kept.unpersist()
+  }
+
+  private def extremum(f: AggregateFunction): Boolean = f match {
+    case _: Max | _: Min => true
+    case _               => false
+  }
+
+  /** Per group of `a`, the largest argument of each MAX in `extrema` of `values`, or the smallest of each MIN, among the
+    * rows `inserts` adds, `a$i`, and among those `deletes` removes, `r$i`, once the rows with the same keys and extremum
+    * arguments on both sides cancel: an insert a later commit of the same changes deletes, or an update that keeps
+    * them. Each delete left then takes a row the state holds, and each insert left puts a row the input still holds.
+    */
+  private def netted(
+      spark: SparkSession,
+      a: Aggregate,
+      values: Seq[AggregateExpression],
+      extrema: Seq[Int],
+      inserts: LogicalPlan,
+      deletes: LogicalPlan
+  ): DataFrame = {
+    def side(plan: LogicalPlan, sign: Long): DataFrame = {
+      val keys      = a.groupingExpressions.zipWithIndex.map { case (g, j) => Alias(g, s"k$j")() }
+      val arguments = extrema.map(i => Alias(argument(values(i).aggregateFunction), s"x$i")())
+      rowsOf(spark, Project(keys ++ arguments :+ Alias(Literal(sign), "_ivm_s")(), plan))
+    }
+    val keys = a.groupingExpressions.indices.map(j => col(s"k$j"))
+    val net = side(inserts, 1L)
+      .union(side(deletes, -1L))
+      .groupBy(keys ++ extrema.map(i => col(s"x$i")): _*)
+      .agg(sum(col("_ivm_s")).as("_ivm_n"))
+    val ends = extrema.flatMap { i =>
+      val end: Column => Column = values(i).aggregateFunction match {
+        case _: Max => c => max(c)
+        case _      => c => min(c)
+      }
+      Seq(end(when(col("_ivm_n") > 0, col(s"x$i"))).as(s"a$i"), end(when(col("_ivm_n") < 0, col(s"x$i"))).as(s"r$i"))
+    }
+    net.groupBy(keys: _*).agg(ends.head, ends.tail: _*)
   }
 
   /** The state of `summary`, aggregate `frozen` over the input relation, at the version the cut pins, written by `save`,

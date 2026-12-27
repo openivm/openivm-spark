@@ -477,7 +477,6 @@ object MvDryCompile {
           rawHavingPred = rawHavingPred,
           aggregateHavingDataColumns = aggregateHavingDataColumns,
           unboundGroupHaving = publicationHaving.swap.toOption,
-          roundedHaving = expressionBridge.roundedHaving,
           unmaintained = MvCommandHelper.unmaintained(analyzed)
         )
 

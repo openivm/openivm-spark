@@ -43,5 +43,12 @@ class SourceVersionDeltaSpec extends AnyFunSpec with Matchers {
         )
       ) shouldBe false
     }
+
+    it("rejects VARIANT at any depth, as Spark's set operations do") {
+      assume(!org.apache.spark.SPARK_VERSION.startsWith("3."), "Spark 3.5 has no VARIANT type")
+      Seq("v VARIANT", "s STRUCT<v: VARIANT>", "a ARRAY<VARIANT>").foreach { ddl =>
+        SourceVersionDelta.supportsBagDiff(StructType.fromDDL(ddl)) shouldBe false
+      }
+    }
   }
 }

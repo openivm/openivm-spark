@@ -39,6 +39,7 @@ import org.apache.spark.sql.types.{
 import org.openivm.spark.common.{
   CdfChangeBatch,
   DeltaTableVersion,
+  InlineDeletionVectors,
   LakehouseRoots,
   LogInputs,
   MvCatalog,
@@ -107,11 +108,14 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
         if (LogInputs.isLogInput(log))
           LogInputs.changes(spark, log, batch.startVersionExclusive, batch.endVersionInclusive)
         else
-          strictReader(spark)
-            .option("readChangeFeed", "true")
-            .option("startingVersion", batch.startVersionExclusive + 1)
-            .option("endingVersion", batch.endVersionInclusive)
-            .load(source.dataPath)
+          InlineDeletionVectors.read(spark, log, batch.startVersionExclusive, batch.endVersionInclusive)(
+            (first, last) =>
+              strictReader(spark)
+                .option("readChangeFeed", "true")
+                .option("startingVersion", first)
+                .option("endingVersion", last)
+                .load(source.dataPath)
+          )
       MvProjectionSource.project(
         raw,
         source.schema,
@@ -251,11 +255,42 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
     .map(b => f"$b%02x")
     .mkString
 
+  private def homePath(spark: SparkSession, location: String): String =
+    s"${LakehouseRoots.workRoot(spark).stripSuffix("/")}/_ivm/range_aggregates/${hash(location)}"
+
+  private def home(spark: SparkSession, location: String): org.apache.hadoop.fs.Path =
+    new org.apache.hadoop.fs.Path(homePath(spark, location))
+
   private def root(spark: SparkSession, location: String, id: String): org.apache.hadoop.fs.Path = {
     require(java.util.UUID.fromString(id).toString == id)
-    val warehouse = LakehouseRoots.workRoot(spark).stripSuffix("/")
-    new org.apache.hadoop.fs.Path(s"$warehouse/_ivm/range_aggregates/${hash(location)}/$id")
+    new org.apache.hadoop.fs.Path(s"${homePath(spark, location)}/$id")
   }
+
+  // The generations of the view at `location` other than `keep`: the one its published state named, and those of
+  // refreshes that stopped before their state named them. A driver restored from the published state reads the
+  // generation it names, so they go only once a state that names `keep` is published (#526).
+  private def stale(spark: SparkSession, location: String, keep: String): Seq[org.apache.hadoop.fs.Path] =
+    try {
+      val dir = home(spark, location)
+      val fs  = dir.getFileSystem(spark.sessionState.newHadoopConf())
+      if (!fs.exists(dir)) Nil
+      else
+        fs.listStatus(dir)
+          .toSeq
+          .map(_.getPath)
+          .filter(p => p.getName != keep && scala.util.Try(java.util.UUID.fromString(p.getName)).isSuccess)
+    } catch { case NonFatal(_) => Nil }
+
+  /** Deletes the generations [[Prepared.committed]] listed. Call only after the state that names the committed one is
+    * published.
+    */
+  def reclaim(spark: SparkSession, generations: Seq[org.apache.hadoop.fs.Path]): Unit =
+    generations.foreach { path =>
+      try {
+        path.getFileSystem(spark.sessionState.newHadoopConf()).delete(path, true)
+        DeltaLog.invalidateCache(spark, path)
+      } catch { case NonFatal(_) => () }
+    }
 
   private def strictReader(spark: SparkSession) =
     spark.read.format("delta").option("ignoreMissingFiles", "false").option("ignoreCorruptFiles", "false")
@@ -302,9 +337,10 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
     def stamp: String = next.encode
     // A clock-only refresh borrows the published generation. Neither a
     // successful commit nor an abandoned write may retire it.
-    private def borrowed  = previous.exists(_.id == next.id)
-    def committed(): Unit = if (!borrowed) previous.foreach(retire(rows.sparkSession, location, _))
-    def discard(): Unit   = if (!borrowed) retire(rows.sparkSession, location, next)
+    private def borrowed = previous.exists(_.id == next.id)
+    // The generations to delete once the state that names `next` is published (see `reclaim`).
+    def committed(): Seq[org.apache.hadoop.fs.Path] = stale(rows.sparkSession, location, next.id)
+    def discard(): Unit                             = if (!borrowed) retire(rows.sparkSession, location, next)
 
     def discardAfterFailedCreate(meta: MvMetadata): Unit = {
       // A sealed CTAS can survive a failed publication. If the log cannot
