@@ -18,6 +18,7 @@ import org.apache.spark.sql.catalyst.analysis.{
   UnresolvedFunction,
   UnresolvedGenerator,
   UnresolvedInlineTable,
+  UnresolvedOrdinal,
   UnresolvedStar,
   UnresolvedSubqueryColumnAliases
 }
@@ -131,8 +132,7 @@ private[spark] object SparkExpressionPrepass {
       sql: String,
       markers: SparkExpressionMarker,
       supportsNativeCompile: Boolean = true,
-      hasPublicationHaving: Boolean = false,
-      roundedHaving: Boolean = false
+      hasPublicationHaving: Boolean = false
   ) {
     def nativeSql: String =
       if (supportsNativeCompile) sql
@@ -161,7 +161,6 @@ private[spark] object SparkExpressionPrepass {
       arithmetic: Map[(Int, Int), DecimalArithmetic],
       averages: Map[(Int, Int), DecimalType],
       aggregates: Map[(Int, Int), DecimalType],
-      roundedHaving: Boolean,
       wrapped: Map[(Int, Int), DataType] = Map.empty,
       calls: Set[(Int, Int)] = Set.empty
   )
@@ -176,6 +175,11 @@ private[spark] object SparkExpressionPrepass {
     )
     def constant: Option[String] = value.map(named)
   }
+
+  /** A written set operation branch's select list, with the columns the branch uses before it outputs them: those it
+    * deduplicates or groups by, `grouped`, and those another of its columns reads through a lateral alias, `reused`.
+    */
+  private final case class UnionBranch(list: Seq[Expression], grouped: Set[Int], reused: Set[Int])
 
   private val resultTypes: Map[String, ResultType] = Map(
     "regexp_replace"  -> Text,
@@ -717,51 +721,7 @@ private[spark] object SparkExpressionPrepass {
             .exists(e => e.exists(_.isInstanceOf[AggregateExpression]) || readsAggregates(e))
         case _ => false
       }
-      // The native compiler relates a HAVING to an output whose name it reads or whose arithmetic it repeats, and
-      // evaluates the clause over that stored output, so such an output keeps the native arithmetic: one the native
-      // types round keeps the view exact only by recomputing it (#411), and one they only widen keeps the native type.
-      // A HAVING that relates to no such output is evaluated over other aggregates, and the outputs take their markers
-      // as a view's without a HAVING do.
-      def havingConditions(plan: LogicalPlan): Option[(Aggregate, Seq[Expression])] = plan match {
-        case aggregate: Aggregate => Some(aggregate -> Nil)
-        case project: Project     => havingConditions(project.child)
-        case alias: SubqueryAlias => havingConditions(alias.child)
-        case cte: WithCTE         => havingConditions(cte.plan)
-        case ref: CTERelationRef  => cteDefinitions.get(ref.cteId).flatMap(havingConditions)
-        case filter: Filter =>
-          havingConditions(filter.child).map { case (output, conditions) => output -> (filter.condition +: conditions) }
-        case sort: Sort         => havingConditions(sort.child)
-        case limit: GlobalLimit => havingConditions(limit.child)
-        case limit: LocalLimit  => havingConditions(limit.child)
-        case _                  => None
-      }
-      // An aggregate a HAVING reads by the name Spark's analysis gives it, as the output computes it.
-      def inlined(expr: Expression): Expression = expr.transform {
-        case attribute: AttributeReference
-            if computed.get(attribute.exprId).exists(_.isInstanceOf[AggregateExpression]) =>
-          computed(attribute.exprId)
-      }
-      // Whether a HAVING reads an output that holds arithmetic `kind` finds, or repeats that arithmetic.
-      def havingRelates(kind: Expression => Boolean): Boolean =
-        analyzed.flatMap(havingConditions).exists { case (output, conditions) =>
-          val related = output.aggregateExpressions.flatMap(_.collect { case expr if kind(expr) => expr.canonicalized })
-          related.nonEmpty && conditions.exists(_.exists {
-            case attribute: AttributeReference => computed.get(attribute.exprId).exists(_.exists(kind))
-            case expr                          => related.contains(inlined(expr).canonicalized)
-          })
-        }
-      def roundedArithmetic(expr: Expression): Boolean = expr match {
-        case _: Add | _: Subtract => expr.resolved && !opaque(expr) && nativelyRounded(expr)
-        case _                    => false
-      }
-      def widenedArithmetic(expr: Expression): Boolean = expr match {
-        case _: Add | _: Subtract => expr.resolved && !opaque(expr) && nativelyWidened(expr)
-        case _                    => false
-      }
-      val having       = analyzed.flatMap(havingConditions).exists(_._2.nonEmpty)
-      val markedHaving = having && !havingRelates(roundedArithmetic) && !havingRelates(widenedArithmetic)
-      val widens       = !having || markedHaving
-      var projecting   = false
+      var projecting = false
       // A condition or an ordering stores no value, so one the native types only widen keeps the native arithmetic.
       var conditional = false
       def visitExpression(expr: Expression): Unit = {
@@ -827,7 +787,7 @@ private[spark] object SparkExpressionPrepass {
             (expr.dataType, span(expr)) match {
               case (decimal: DecimalType, Some(location))
                   if past38(expr.children.map(_.dataType)) ||
-                    ((nativelyRounded(expr) || widens && !conditional && nativelyWidened(expr)) &&
+                    ((nativelyRounded(expr) || !conditional && nativelyWidened(expr)) &&
                       (projecting || !readsAggregates(expr))) =>
                 arithmetic.update(location, DecimalArithmetic(decimal, overAggregates = false, expr.canonicalized))
               case _ =>
@@ -856,21 +816,21 @@ private[spark] object SparkExpressionPrepass {
       // Spark rounds or widens the result. So such a sum or difference among the view's own output rows reaches the
       // native compiler as a marker of Spark's type, like a product, which restores Spark's average and each sum's
       // type.
-      // The view applies an ORDER BY and LIMIT above them to its stored rows, which hold such a value as computed. A
-      // HAVING that reads or repeats such a value keeps the native arithmetic, which the native compiler relates to
-      // the same arithmetic in the clause, and one over other aggregates leaves the outputs the markers of a sum or
-      // difference the native types round or widen.
+      // Under another operator, such as a join, it keeps the native arithmetic. The view applies a HAVING, ORDER BY
+      // and LIMIT above them to its stored rows, which hold such a value as computed: Spark evaluates the HAVING over
+      // the stored outputs, reading one whose arithmetic the clause repeats by its name, so the clause filters on the
+      // value Spark computes (#411).
       def outputAggregate(plan: LogicalPlan, applied: Boolean): Option[(Aggregate, Boolean)] = plan match {
-        case aggregate: Aggregate           => Some(aggregate -> applied)
-        case project: Project               => outputAggregate(project.child, applied)
-        case filter: Filter if markedHaving => outputAggregate(filter.child, applied = true)
-        case alias: SubqueryAlias           => outputAggregate(alias.child, applied)
-        case cte: WithCTE                   => outputAggregate(cte.plan, applied)
-        case ref: CTERelationRef            => cteDefinitions.get(ref.cteId).flatMap(outputAggregate(_, applied))
-        case sort: Sort                     => outputAggregate(sort.child, applied = true)
-        case limit: GlobalLimit             => outputAggregate(limit.child, applied = true)
-        case limit: LocalLimit              => outputAggregate(limit.child, applied = true)
-        case _                              => None
+        case aggregate: Aggregate => Some(aggregate -> applied)
+        case project: Project     => outputAggregate(project.child, applied)
+        case filter: Filter       => outputAggregate(filter.child, applied = true)
+        case alias: SubqueryAlias => outputAggregate(alias.child, applied)
+        case cte: WithCTE         => outputAggregate(cte.plan, applied)
+        case ref: CTERelationRef  => cteDefinitions.get(ref.cteId).flatMap(outputAggregate(_, applied))
+        case sort: Sort           => outputAggregate(sort.child, applied = true)
+        case limit: GlobalLimit   => outputAggregate(limit.child, applied = true)
+        case limit: LocalLimit    => outputAggregate(limit.child, applied = true)
+        case _                    => None
       }
       analyzed
         .flatMap(outputAggregate(_, applied = false))
@@ -879,7 +839,7 @@ private[spark] object SparkExpressionPrepass {
             case expr @ (_: Add | _: Subtract)
                 if expr.resolved && !opaque(expr) && ((!applied && averagesDecimal(expr)) ||
                   (expr.exists(_.isInstanceOf[AggregateExpression]) &&
-                    (nativelyRounded(expr) || widens && nativelyWidened(expr)))) =>
+                    (nativelyRounded(expr) || nativelyWidened(expr)))) =>
               (expr.dataType, span(expr)) match {
                 case (decimal: DecimalType, Some(location)) =>
                   arithmetic.update(location, DecimalArithmetic(decimal, overAggregates = true, expr.canonicalized))
@@ -944,13 +904,6 @@ private[spark] object SparkExpressionPrepass {
             case _ =>
           }
         case _ =>
-      }
-      val roundedHaving = having && !markedHaving && analyzed.flatMap(havingConditions).exists { case (output, _) =>
-        output.aggregateExpressions.exists(_.exists {
-          case expr @ (_: Add | _: Subtract) =>
-            roundedArithmetic(expr) && expr.exists(_.isInstanceOf[AggregateExpression])
-          case _ => false
-        })
       }
       // The native compiler applies any other function of a DECIMAL AVG, such as ROUND, CAST, COALESCE or a comparison,
       // to its DOUBLE derivation of the average, which a boundary rounds the other way than Spark's exact average. So
@@ -1021,7 +974,7 @@ private[spark] object SparkExpressionPrepass {
         })
         .flatten
         .toSet
-      DecimalAnalysis(arithmetic.toMap, averages.toMap, aggregates.toMap, roundedHaving, wrapped.toMap, calls)
+      DecimalAnalysis(arithmetic.toMap, averages.toMap, aggregates.toMap, wrapped.toMap, calls)
     }
 
     def sourceSpan(expr: Expression): Option[(Int, Int)] =
@@ -2383,12 +2336,7 @@ private[spark] object SparkExpressionPrepass {
       output ++= text(cursor, fragment.end)
       output.toString
     }
-    Prepared(
-      renderFragment(Span(0, sql.length)),
-      markers,
-      hasPublicationHaving = publicationHaving.nonEmpty,
-      roundedHaving = decimalAnalysis.roundedHaving
-    )
+    Prepared(renderFragment(Span(0, sql.length)), markers, hasPublicationHaving = publicationHaving.nonEmpty)
   }
 
   private def expressionSpan(sql: String, expr: Expression): Span = {
@@ -2843,7 +2791,9 @@ private[spark] object SparkExpressionPrepass {
     * operand there that is the same column, or has the converted operand's own span. Spark 4 shares an operand some
     * expressions repeat, such as BETWEEN's, as a common expression, which is found as the expression it shares. A
     * cast that no single written operand matches is left out. A set operation's widening is found by the branch's
-    * place in its written set operation and the column's in the branch's select list.
+    * place in its written set operation and the column's in the branch's select list. Spark casts what a branch
+    * outputs, so a column the branch deduplicates or groups by keeps its written type where the cast would join
+    * distinct values, as does a column another of the branch's columns reads through a lateral alias.
     */
   private def implicitCasts(
       sql: String,
@@ -2998,22 +2948,52 @@ private[spark] object SparkExpressionPrepass {
       case chain => visitExpression(chain.last.child)
     }
 
-    // The select lists of a written set operation's branches, through nested ones.
-    def branches(plan: LogicalPlan): Option[Seq[Seq[Expression]]] = plan match {
+    // A branch's select list, with the columns its GROUP BY names by position, by alias or with ALL, and those another
+    // of its columns reads through a lateral alias.
+    def unionBranch(list: Seq[Expression], grouping: Seq[Expression]): UnionBranch = {
+      val groupingSets = Set("Cube", "Rollup", "GroupingSets")
+      def names(expr: Expression): Seq[String] =
+        expr.collect { case name: UnresolvedAttribute if name.nameParts.size == 1 => name.nameParts.head }
+      def positions(expr: Expression): Seq[Int] = expr match {
+        // Spark 3.5 parses a GROUP BY position as an INT constant, Spark 4 as an ordinal.
+        case Literal(position: Int, IntegerType)                        => Seq(position)
+        case ordinal: UnresolvedOrdinal                                 => Seq(ordinal.ordinal)
+        case sets if groupingSets.contains(sets.getClass.getSimpleName) => sets.children.flatMap(positions)
+        case _                                                          => Nil
+      }
+      val aliases = list.map {
+        case alias: Alias => Some(alias.name)
+        case _            => None
+      }
+      def reads(expr: Expression, k: Int): Boolean = aliases(k).exists(alias => names(expr).exists(same(_, alias)))
+      val all = grouping.exists {
+        case name: UnresolvedAttribute => name.nameParts.size == 1 && name.nameParts.head.equalsIgnoreCase("ALL")
+        case _                         => false
+      }
+      val grouped = grouping.flatMap(positions).toSet
+      UnionBranch(
+        list,
+        list.indices.filter(k => all || grouped(k + 1) || grouping.exists(reads(_, k))).toSet,
+        list.indices.filter(k => list.indices.exists(j => j != k && reads(list(j), k))).toSet
+      )
+    }
+    // The written branches of a set operation, through nested ones. A DISTINCT deduplicates every column below it.
+    def branches(plan: LogicalPlan): Option[Seq[UnionBranch]] = plan match {
       case union: Union =>
         val lists = union.children.map(branches)
         if (lists.forall(_.isDefined)) Some(lists.flatMap(_.get)) else None
-      case project: Project     => Some(Seq(project.projectList))
-      case aggregate: Aggregate => Some(Seq(aggregate.aggregateExpressions))
-      case distinct: Distinct   => branches(distinct.child)
-      case _                    => None
+      case project: Project     => Some(Seq(unionBranch(project.projectList, Nil)))
+      case aggregate: Aggregate => Some(Seq(unionBranch(aggregate.aggregateExpressions, aggregate.groupingExpressions)))
+      case distinct: Distinct =>
+        branches(distinct.child).map(_.map(branch => branch.copy(grouped = branch.list.indices.toSet)))
+      case _ => None
     }
-    // Each written branch column of `analyzed`, with the casts Spark adds to it there and above, `after`.
+    // Each written branch of `analyzed`, with the casts Spark adds to each of its columns there and above, `after`.
     def unionColumns(
         analyzed: Union,
         written: Union,
         after: Seq[List[Cast]]
-    ): Option[Seq[(Seq[Expression], Seq[List[Cast]])]] =
+    ): Option[Seq[(UnionBranch, Seq[List[Cast]])]] =
       if (analyzed.children.size != written.children.size) None
       else {
         widenedUnions.put(analyzed, java.lang.Boolean.TRUE)
@@ -3040,6 +3020,14 @@ private[spark] object SparkExpressionPrepass {
         }
         if (columns.forall(_.isDefined)) Some(columns.flatMap(_.get)) else None
       }
+    // A cast that keeps distinct values distinct, so a DISTINCT or GROUP BY compares the values it casts alike.
+    def lossless(cast: Cast): Boolean =
+      cast.child.foldable || ((cast.child.dataType, cast.dataType) match {
+        case (from: DecimalType, to: DecimalType) =>
+          to.scale >= from.scale && to.precision - to.scale >= from.precision - from.scale
+        case (from, to: DecimalType) => integralDigits.get(from).exists(_ <= to.precision - to.scale)
+        case (from, to) => integralDigits.get(from).exists(digits => integralDigits.get(to).exists(digits <= _))
+      })
     def widenUnion(analyzed: Union): Unit =
       for {
         start   <- analyzed.origin.startIndex
@@ -3047,16 +3035,22 @@ private[spark] object SparkExpressionPrepass {
         written <- unions.get((start, stop))
         columns <- unionColumns(analyzed, written, Nil)
         width = analyzed.output.size
-        if columns.forall { case (list, chains) => list.size == width && chains.size == width }
+        if columns.forall { case (branch, chains) => branch.list.size == width && chains.size == width }
         k <- 0 until width
         if columns.exists(_._2(k).exists(narrows))
-        targets = columns.zipWithIndex.map { case ((list, chains), branch) =>
-          (list(k) match {
+        // Spark casts what a branch outputs. Written in the branch's select list, a cast that joins distinct values
+        // joins them for a DISTINCT or GROUP BY there too, and any cast changes what a lateral alias reads. Such a
+        // column is left as written, for the native compiler to widen.
+        if columns.forall { case (branch, chains) =>
+          (!branch.grouped(k) || chains(k).forall(lossless)) && (!branch.reused(k) || chains(k).isEmpty)
+        }
+        targets = columns.zipWithIndex.map { case ((branch, chains), index) =>
+          (branch.list(k) match {
             case alias: Alias              => Some(alias.child -> None)
             case name: UnresolvedAttribute => Some(name -> Some(name.nameParts.last))
             // A later branch's column takes the first branch's name.
-            case unnamed: UnresolvedAlias if branch > 0 => Some(unnamed.child -> None)
-            case _                                      => None
+            case unnamed: UnresolvedAlias if index > 0 => Some(unnamed.child -> None)
+            case _                                     => None
           }) -> chains(k)
         }
         if targets.forall(_._1.isDefined)

@@ -3,10 +3,13 @@ package org.openivm.spark.commands
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.openivm.spark.common.MvCatalog
+import org.openivm.spark.common.{CdfChangeAvailability, CdfWatermarkCatalog, LogInputs, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
+import java.util.regex.Pattern
+
 import scala.jdk.CollectionConverters._
+import scala.util.Try
 
 /** In CDF mode a view reads a Delta input without a change data feed, such as a seed another project created and
   * reloads in place, from its Delta log: exactly, deletion vectors included, under INCREMENTAL STRICT.
@@ -141,5 +144,98 @@ class CdfLogInputCdfSpec extends IvmParitySpecBase("cdf-log-input") with CdfMode
     refused.getMessage should include("delta.enableChangeDataFeed")
     refused.getMessage should include("cli_tags")
     spark.catalog.tableExists("cli_tag_dim") shouldBe false
+  }
+
+  // A roster-shaped Delta table with its change data feed on and two rows.
+  private def fedRoster(table: String): Unit = {
+    spark.sql(
+      s"CREATE TABLE $table (alias STRING, display_name STRING, active BOOLEAN) USING DELTA " +
+        "TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
+    )
+    spark.sql(s"INSERT INTO $table VALUES ('ann', 'Ann A', true), ('bob', 'Bob B', false)")
+  }
+
+  private def setFeed(table: String, on: Boolean): Unit =
+    spark.sql(s"ALTER TABLE $table SET TBLPROPERTIES ('delta.enableChangeDataFeed'='$on')")
+
+  private def latestVersion(table: String): Long =
+    spark.sql(s"DESCRIBE HISTORY $table LIMIT 1").head().getAs[Long]("version")
+
+  /** What view `b`, an ordinary STRICT projection that reads `table` from its change data feed, does across the feed
+    * turned off and on again, while `other` runs with the feed off: the refusal of its REFRESH with the table and view
+    * named generically, its rows, its watermark, and the gap CdfChangeAvailability finds in the interval it reads.
+    */
+  private def acrossToggle(table: String, b: String)(
+      other: => Unit
+  ): (Option[String], Seq[String], Option[Long], Option[String]) = {
+    fedRoster(table)
+    sql(
+      s"CREATE MATERIALIZED VIEW $b REFRESH POLICY INCREMENTAL STRICT AS SELECT alias, display_name, active FROM $table"
+    )
+    val source = MvCatalog.lookupStored(spark, TableIdentifier(b)).get.sourceTables.head
+    properties(b).get(LogInputs.Property) shouldBe None
+    setFeed(table, on = false)
+    spark.sql(s"INSERT INTO $table VALUES ('cy', 'Cy C', true)")
+    other
+    setFeed(table, on = true)
+    val start = CdfWatermarkCatalog.get(spark, b, source)
+    val gap = start.flatMap(s =>
+      Try(CdfChangeAvailability.unavailableReason(spark, table, s, latestVersion(table))).toOption.flatten
+    )
+    def generic(text: String): String =
+      text.replaceAll("(?i)" + Pattern.quote(b), "<b>").replaceAll("(?i)" + Pattern.quote(table), "<t>")
+    val refused = Try(refreshMv(b)).failed.toOption.map(e => generic(String.valueOf(e.getMessage)))
+    val rows    = spark.table(b).select("alias", "display_name", "active").collect().map(_.toString).toSeq.sorted
+    (refused, rows, CdfWatermarkCatalog.get(spark, b, source), gap)
+  }
+
+  // A keyed dimension over `roster`, which the signed input program cannot serve, so CREATE records `roster`, whose
+  // feed is off, as a log input.
+  private def logInputView(view: String, roster: String, prefix: String): Unit = {
+    sql(s"CREATE TABLE ${prefix}_events (owner_alias STRING, kind STRING) USING DELTA")
+    sql(s"INSERT INTO ${prefix}_events VALUES ('ann', 'x'), ('cy', 'y')")
+    sql(
+      s"CREATE MATERIALIZED VIEW ${prefix}_seen AS " +
+        s"SELECT owner_alias, COUNT(*) AS n FROM ${prefix}_events GROUP BY owner_alias"
+    )
+    sql(
+      s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS ${dimension(roster, s"${prefix}_seen")}"
+    )
+    LogInputs.recorded(properties(view)).map(_.split('.').last) shouldBe Seq(roster)
+  }
+
+  it("keeps a change-feed view's contract when another view records its table as a log input") {
+    val withA    = acrossToggle("cli_gap_k", "cli_gap_k_b")(logInputView("cli_gap_k_a", "cli_gap_k", "cli_gap_k"))
+    val withoutA = acrossToggle("cli_gap_kn", "cli_gap_kn_b")(())
+    withA shouldBe withoutA
+  }
+
+  it("keeps a change-feed view's contract after the view recording its table as a log input is dropped") {
+    val withA = acrossToggle("cli_gap_d", "cli_gap_d_b") {
+      logInputView("cli_gap_d_a", "cli_gap_d", "cli_gap_d")
+      sql("DROP MATERIALIZED VIEW cli_gap_d_a")
+    }
+    val withoutA = acrossToggle("cli_gap_dn", "cli_gap_dn_b")(())
+    withA shouldBe withoutA
+  }
+
+  it("keeps a change-feed view's contract when a CREATE that would record its table as a log input fails") {
+    val withA = acrossToggle("cli_gap_f", "cli_gap_f_b") {
+      spark.sql(
+        "CREATE TABLE cli_gap_f_m (owner_alias STRING, n BIGINT, attrs MAP<STRING, STRING>) USING DELTA " +
+          "TBLPROPERTIES ('delta.enableChangeDataFeed'='false')"
+      )
+      spark.sql("INSERT INTO cli_gap_f_m VALUES ('ann', 1, map('k', 'v'))")
+      val refused = intercept[AnalysisException] {
+        sql(
+          "CREATE MATERIALIZED VIEW cli_gap_f_a REFRESH POLICY INCREMENTAL STRICT AS " +
+            dimension("cli_gap_f", "cli_gap_f_m")
+        )
+      }
+      refused.getMessage should include("cli_gap_f_m")
+      spark.catalog.tableExists("cli_gap_f_a") shouldBe false
+    }
+    val withoutA = acrossToggle("cli_gap_fn", "cli_gap_fn_b")(())
+    withA shouldBe withoutA
   }
 }
