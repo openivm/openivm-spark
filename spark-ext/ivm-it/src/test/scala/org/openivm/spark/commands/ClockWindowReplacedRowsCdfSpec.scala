@@ -6,7 +6,7 @@ import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.AddFile
 import org.apache.spark.sql.functions.desc
-import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
+import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import java.time.{Instant, ZoneOffset}
@@ -181,14 +181,18 @@ class ClockWindowReplacedRowsCdfSpec extends IvmParitySpecBase("clock-window-rep
       def files(label: String, properties: String): Int = {
         val view = s"$prefix$label"
         create(view, query, T0, properties)
-        check(view, query, minutes(60)) shouldBe "overwrite"
+        val meta     = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+        val expected = frozen(query, minutes(60))
+        val rows     = sql(expected).repartition(8)
+        ClockWindow.write(spark, meta, rows, moved = Some("window_first"))
+        assertMvCorrect(view, expected)
         val version        = latest(view).getAs[Long]("version")
         val log            = DeltaLog.forTable(spark, new Path(mvDataLocation(view)))
         val (actual, adds) = log.getChanges(version, failOnDataLoss = true).next()
         actual shouldBe version
         adds.count(_.isInstanceOf[AddFile])
       }
-      files("optout", ", 'delta.autoOptimize.optimizeWrite'='false'") should be > 1
+      files("optout", ", 'delta.autoOptimize.optimizeWrite'='false'") shouldBe 8
       files("sized", "") shouldBe 1
     }
   }
