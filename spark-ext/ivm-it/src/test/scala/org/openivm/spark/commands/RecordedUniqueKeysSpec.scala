@@ -165,6 +165,29 @@ class RecordedUniqueKeysSpec extends IvmParitySpecBase("recorded-unique-keys") w
       sql("DROP TABLE IF EXISTS ruk_again")
     }
 
+    it("rechecks a join's unique key when an ordinary Spark view stops being a singleton") {
+      sql("CREATE TABLE ruk_weights (w DOUBLE) USING DELTA")
+      sql("INSERT INTO ruk_weights VALUES (1.0), (1.0)")
+      sql("CREATE VIEW ruk_singleton AS SELECT max(w) AS w FROM ruk_weights")
+      val query = "SELECT a.k, a.t, a.v, b.w FROM ruk_latest a CROSS JOIN ruk_singleton b"
+      sql(s"CREATE MATERIALIZED VIEW ruk_join REFRESH POLICY FULL AS $query")
+      val consumer = byValue("ruk_join")
+      create("ruk_before", consumer)
+      assertMvCorrect("ruk_before", consumer)
+
+      // Equal weights make both tied outputs identical, but k no longer uniquely identifies a joined row.
+      sql("CREATE OR REPLACE VIEW ruk_singleton AS SELECT w FROM ruk_weights")
+      sql("INSERT INTO ruk_weights VALUES (1.0)")
+      sql("REFRESH MATERIALIZED VIEW ruk_join")
+      assertMvCorrect("ruk_join", query)
+      sql("REFRESH MATERIALIZED VIEW ruk_before")
+      assertMvCorrect("ruk_before", consumer)
+
+      val explained = explain("ruk_after", consumer)
+      explained.get("eligible").asBoolean() shouldBe false
+      explained.get("blockers").get(0).get("code").asText() shouldBe TieOrder.WindowCode
+    }
+
     it("are proved from the definitions of views created before the record") {
       withRows(Seq("ruk_latest", "ruk_second", "ruk_third")) { meta =>
         meta.copy(properties = meta.properties - UniqueKeys.RecordedKey)

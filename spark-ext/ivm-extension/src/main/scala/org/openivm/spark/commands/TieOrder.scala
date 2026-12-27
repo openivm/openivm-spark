@@ -86,7 +86,7 @@ import org.apache.spark.sql.types.{
   YearMonthIntervalType
 }
 import org.apache.spark.unsafe.types.{CalendarInterval, UTF8String}
-import org.openivm.spark.common.{MvCatalog, MvMetadata}
+import org.openivm.spark.common.{MvCatalog, MvMetadata, MvProjectionSource}
 
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
@@ -715,9 +715,12 @@ private[commands] final class UniqueKeys(
 
   private def mark(plan: LogicalPlan): LogicalPlan = {
     val stripped = plan.transformUp {
-      case alias: SubqueryAlias          => alias.child
-      case view: View if view.isTempView => view.child
-      case view: View => upstream(view.desc.identifier, view.output).fold(view.child)(withKeys(view.child, _))
+      case alias: SubqueryAlias => alias.child
+      case view: View           =>
+        // Replacing a Spark view can change a key or a join's row bound without changing any tracked MV row.
+        if (!MvProjectionSource.isProjection(view)) memo.recordable = false
+        if (view.isTempView) view.child
+        else upstream(view.desc.identifier, view.output).fold(view.child)(withKeys(view.child, _))
       case relation: LogicalRelation =>
         relation.catalogTable
           .flatMap(table =>
@@ -1235,7 +1238,8 @@ private[commands] object UniqueKeys {
     */
   val RecordedKey = "_ivm_output_unique_keys"
 
-  private val RecordedVersion  = 1
+  // Version 1 could depend on an untracked Spark view. Re-derive those keys from the definition.
+  private val RecordedVersion  = 2
   private val MaxRecordedBytes = 65536
   private val json             = new com.fasterxml.jackson.databind.ObjectMapper()
 
