@@ -535,6 +535,13 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       ) "digest_key_repair"
       else "membership_key_repair"
     private val ranked = frozen.exists(_.isInstanceOf[Window])
+    private def groupDelta(sources: Seq[String], sourceOf: LogicalPlan => Option[String]): Option[RankedGroupDelta] =
+      ordinal
+        .filter(o =>
+          o.clock.isEmpty && !o.hasConstant && sources.size == 1 &&
+            boundaries.isEmpty && projected.isEmpty && grid.isEmpty && flag.isEmpty && extrema.isEmpty
+        )
+        .flatMap(o => RankedGroupDelta.analyze(o.unnumbered, o.order, sourceOf))
     lazy val dateLookups: Boolean =
       (boundaries.nonEmpty || flag.nonEmpty) && projected.isEmpty && !ranked &&
         frozen.collect { case j: Join if j.joinType == LeftOuter => j }.size > 1
@@ -583,7 +590,8 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         name -> StreamingDatasetAccess.ofRows(spark, p)
       }.toMap
       val previous = day(input.previous)
-      val cdf      = input.batches.map(b => b.baseTable -> input.read(b).drop("_change_type"))
+      val images   = input.batches.map(b => b.baseTable -> input.read(b))
+      val cdf      = images.map { case (name, rows) => name -> rows.drop("_change_type") }
       // A deleted or moved row is already covered by its old CDF image.
       // For retained rows, compare membership at the two instants on the
       // pinned end snapshot. Both false and unknown exclude a row.
@@ -704,7 +712,12 @@ private[commands] object CalendarKeyed extends PredicateHelper {
             input.replaceKeys(probe, _ => rows, projected, keepDistinct = grid.isDefined || expanded) {
               UnionRepairKeys.restrict(rows, keys)
             }
-          }(_.write(input, keys, rows))
+          } { o =>
+            val moved = groupDelta(sources, sourceOf).exists {
+              _.write(input, images.map(_._2).reduce(_ unionByName _), sourceOf, bind)(o.write(input, _, _))
+            }
+            if (!moved) o.write(input, keys, rows)
+          }
       )
     }
   }
