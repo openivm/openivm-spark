@@ -1,5 +1,8 @@
 package org.openivm.spark.commands
 
+import java.nio.ByteBuffer
+import java.nio.charset.StandardCharsets
+
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
 import scala.util.Try
@@ -9,11 +12,13 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.CatalogTableType
-import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
+import org.apache.spark.sql.delta.{DeltaColumnMapping, DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.actions.{AddFile, CommitInfo, RemoveFile}
 import org.apache.spark.sql.delta.schema.DeltaInvariantViolationException
-import org.apache.spark.sql.functions.{col, count, lit, max, min}
+import org.apache.spark.sql.delta.sources.DeltaSQLConf
+import org.apache.spark.sql.functions.{col, count, from_json, instr, lit, max, min, substring}
 import org.apache.spark.sql.types.{
+  BinaryType,
   ByteType,
   DataType,
   DateType,
@@ -22,6 +27,7 @@ import org.apache.spark.sql.types.{
   LongType,
   ShortType,
   StringType,
+  StructField,
   StructType,
   TimestampNTZType,
   TimestampType
@@ -272,22 +278,31 @@ private[commands] object MvColumnContract {
           .createDataFrame(head, files, isStreaming = false)
           .select(columns.map(quoted): _*)
           .toDF(columns.indices.map(i => s"openivm_written_key_$i"): _*)
-        // Bounds of the written keys let Delta skip the files whose statistics hold none of them.
+        // Bounds of the written keys let Delta skip the files whose statistics hold none of them. Text bounds are
+        // read as their bytes, since Delta's statistics and the filters Spark pushes into Parquet hold text as Java
+        // strings, which replace bytes that aren't valid UTF-8: a bound of such bytes could pass over the rows that
+        // hold them, so it is left out, as is any text bound while a file's statistics may not bound its text.
         val ranged = columns.zipWithIndex.filter { case (c, _) => rangeable(stored.schema(c).dataType) }
         val keyed  = columns.indices.map(i => col(s"openivm_written_key_$i"))
         val summary = rows
           .agg(
             count(lit(1)),
-            ranged.flatMap { case (_, i) => Seq(min(keyed(i)), max(keyed(i)), max(keyed(i).isNull)) }: _*
+            ranged.flatMap { case (c, i) =>
+              val value = if (stored.schema(c).dataType == StringType) keyed(i).cast(BinaryType) else keyed(i)
+              Seq(min(value), max(value), max(keyed(i).isNull))
+            }: _*
           )
           .head()
         if (summary.getLong(0) == 0L) checkedAt(key, head) -> s"written;files=${files.size};rows=0"
         else {
           val bounded = ranged.zipWithIndex
-            .map { case ((c, _), j) =>
-              val (low, high, nulls) = (summary.get(1 + 3 * j), summary.get(2 + 3 * j), summary.getBoolean(3 + 3 * j))
-              val within             = if (low == null) lit(false) else quoted(c) >= lit(low) && quoted(c) <= lit(high)
-              if (nulls) within || quoted(c).isNull else within
+            .flatMap { case ((c, _), j) =>
+              exactBounds(summary.get(1 + 3 * j), summary.get(2 + 3 * j))
+                .filter(_ => stored.schema(c).dataType != StringType || textStatisticsBound(spark, head, c))
+                .map { case (low, high) =>
+                  val within = if (low == null) lit(false) else quoted(c) >= lit(low) && quoted(c) <= lit(high)
+                  if (summary.getBoolean(3 + 3 * j)) within || quoted(c).isNull else within
+                }
             }
             .reduceOption(_ && _)
             .getOrElse(lit(true))
@@ -390,6 +405,35 @@ private[commands] object MvColumnContract {
     }
     require(expected == head.version + 1L, s"Commits after $version of ${head.deltaLog.dataPath} are missing")
     active.values.toVector
+  }
+
+  // A column's written bounds as values Spark compares exactly: text bounds' bytes as the strings they encode, or none
+  // when either isn't valid UTF-8.
+  private def exactBounds(low: Any, high: Any): Option[(Any, Any)] = (low, high) match {
+    case (lowest: Array[Byte], highest: Array[Byte]) => for (l <- utf8(lowest); h <- utf8(highest)) yield (l, h)
+    case bounds                                      => Some(bounds)
+  }
+
+  private def utf8(bytes: Array[Byte]): Option[String] =
+    Try(StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString).toOption
+
+  // Whether the Delta statistics of every file of `head` bound the values of its text column `column`. Delta writes
+  // them as JSON, which turns bytes that aren't valid UTF-8 into U+FFFD, so a file whose lowest or highest value holds
+  // such bytes can record bounds that its own rows fall outside of. U+FFFD in a recorded lowest value, or in the prefix
+  // of a recorded highest value that Delta keeps before any tie-breaker, marks such a file.
+  private def textStatisticsBound(spark: SparkSession, head: Snapshot, column: String): Boolean = {
+    val field  = DeltaColumnMapping.getPhysicalName(head.schema(column))
+    val values = StructType(Seq(StructField(field, StringType)))
+    val stats =
+      from_json(col("stats"), StructType(Seq(StructField("minValues", values), StructField("maxValues", values))))
+    val prefix = spark.sessionState.conf.getConf(DeltaSQLConf.DATA_SKIPPING_STRING_PREFIX_LENGTH)
+    head.allFiles
+      .toDF()
+      .where(
+        instr(stats("minValues")(field), "\ufffd") > 0 ||
+          instr(substring(stats("maxValues")(field), 1, prefix), "\ufffd") > 0
+      )
+      .isEmpty
   }
 
   // Statistics bound these types' values in the order Spark compares them.

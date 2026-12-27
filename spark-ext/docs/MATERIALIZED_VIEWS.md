@@ -157,7 +157,10 @@ The proof holds while every commit to the view's table since that version
 keeps its rows, as maintenance such as `OPTIMIZE` and `VACUUM` or a refresh
 that a repeated unique key refused and took back out does. Any other write to
 the table, another build, another definition or other settings make the next
-refresh prove the rows again, as one whose record was lost does. Rows an
+refresh prove the rows again, as one whose record was lost does. So does, once,
+a view no `STRING` input feeds whose `DECIMAL` `SUM` or `AVG` keeps more than 6
+fractional digits: CREATE records that its sums are exact, and its first
+refresh records it once they hold (#370). Rows an
 earlier build wrote differently, such as a DECIMAL `AVG` derived in DOUBLE
 (#343), a DECIMAL `SUM` rounded to 6 places (#345) or DECIMAL products and
 quotients typed differently from Spark (#353), fail that proof. An `AUTO` or
@@ -759,7 +762,11 @@ rows of the version of the view's table that the check recorded, or of a later
 version that only maintenance such as `OPTIMIZE`, or a `RESTORE` back to those
 rows, follows. It reads the rows that hold those keys, which Delta's file
 statistics usually narrow to a few files, so its cost follows the change
-rather than the view.
+rather than the view. Text keys compare as bytes, so `CAST(X'80' AS STRING)`
+and the U+FFFD it decodes to are different keys. Delta's statistics and Spark's
+Parquet filters decode text, so a written key that isn't valid UTF-8 doesn't
+narrow the files the check reads, and no text key does while a file's lowest or
+highest value of it isn't valid UTF-8.
 Any other refresh, such as the first one after CREATE, checks every row with
 one aggregate, as does one that rewrote more than a quarter of the table. The
 refresh profile records which it ran as the step `unique_key_check`, with
@@ -1102,7 +1109,8 @@ feed from its Delta log as well, exactly and including deletion vectors, under
 any policy. CREATE, and `ALTER ... SET REFRESH POLICY` from `FULL`, record it
 on the view, and EXPLAIN CREATE and refresh evidence list it in `log_inputs`
 with mode `log` and reason `cdf_unavailable`. Every later read of that table
-reads its log, even after its change feed is turned on. An interval that
+by that view reads its log, even after its change feed is turned on; another
+view that reads the same table keeps its own change-feed contract. An interval that
 overwrites or replaces the whole table reads as the exact difference of the two
 snapshots. Such an input still needs a change feed when its columns include a
 `MAP`, whose rows Spark cannot compare as bags, and CREATE refuses it.
@@ -1182,6 +1190,15 @@ For a non-outer `STACK`, the owner must come from the input, not a generated
 column. The same restriction then applies before the rows expand.
 One atomic `MERGE` replaces only groups whose output bags changed. This
 bounds aggregation and join work, not the number of source files scanned.
+A view that holds at most one row, such as a `COUNT(*)` or `SUM` over all of
+a grouped join's groups, has no group to key that `MERGE` by. Its refresh
+reads the row whole from the pinned input and replaces it in one commit when
+it changed ([#498](https://github.com/openivm/openivm-spark/issues/498)).
+CREATE, `EXPLAIN` and `ALTER ... SET REFRESH POLICY` refuse under
+`INCREMENTAL STRICT` a grouped join this refresh can't key: one whose groups
+pass through a `HAVING`, which a table behind the view stores before the
+filter, or one where it can't trace a change to the groups it reaches, such as
+a one-row `COUNT(*)` cross joined into every row.
 Queries with a separate proof for replacing whole output groups keep that
 plan when the key cannot be pushed through every lookup, the result contains
 nested values that cannot be compared by the scoped writer, or early
@@ -2172,13 +2189,10 @@ as `x - y` of a `DECIMAL(37,10)` and a `DECIMAL(27,8)`, in a projection, a
 filter or the argument of an aggregate. Each such sum or difference now
 reaches the compiler as a value of Spark's type, so the initial load and every
 refresh compute it as the query does, and the view keeps its refresh type.
-Sums of one type keep the compiler's arithmetic. So does every output of a view
-whose `HAVING` reads or repeats such a sum or difference, which the compiler
-relates to the clause: a view with one the native types round recomputes in
-full under `AUTO`, and `INCREMENTAL` and `INCREMENTAL STRICT` refuse it with
-`decimal_having_rounded` (#411). A `HAVING` over other aggregates, such as
-`HAVING COUNT(*) >= 1`, leaves every output Spark's value and type, and the view
-its refresh type.
+Sums of one type keep the compiler's arithmetic. An output that a `HAVING`
+reads or repeats holds Spark's value too: the view evaluates its `HAVING` over
+the stored outputs as Spark does, so the clause filters on that value, and the
+view keeps its refresh type, such as `AGGREGATE_HAVING` (#411).
 
 Below 38 digits Spark keeps the value of such a sum or difference but gives it
 an integer digit more than the query's type, so the view stored the column
@@ -2187,11 +2201,10 @@ wider (#427): `MAX(e) - MIN(p)` as `DECIMAL(22,10)` where the query returns
 `DECIMAL(18,2)` and a `DECIMAL(20,4)` as `DECIMAL(38,4)` where the query
 returns `DECIMAL(31,4)`, as were `e - p` in a projection and a difference of
 window aggregates. Such a sum or difference now takes the same marker where the
-view stores it, and the view keeps its refresh type; in a filter, a join
-condition or an ordering, which store no value, it keeps the compiler's
-arithmetic. A view whose `HAVING` reads or repeats such an output keeps the
-compiler's arithmetic, and with it the wider type, until the compiler can relate
-a marker to the clause (#411). See `DecimalMixedScaleSpec`.
+view stores it, an output that a `HAVING` reads or repeats included (#411), and
+the view keeps its refresh type; in a filter, a join condition or an ordering,
+which store no value, it keeps the compiler's arithmetic. See
+`DecimalMixedScaleSpec`.
 
 Such a sum or difference of aggregates was stored at the compiler's type, and
 so rounded, wherever it sat outside the aggregate whose rows the view outputs
@@ -2208,9 +2221,8 @@ and every other aggregate takes the same markers, which refresh evaluates as
 Spark does, as does a `HAVING` of such an aggregate that repeats one of its
 outputs. A CTE whose `HAVING` repeats a sum the native types round, which
 refreshed incrementally and dropped rows, is now handled as the same query
-without the CTE: it recomputes in full as `decimal_having_rounded`, which
-`INCREMENTAL` and `INCREMENTAL STRICT` refuse (#411). See
-`DecimalAggregateArithmeticSpec`.
+without the CTE: its outputs hold Spark's value, which its `HAVING` filters on
+(#411). See `DecimalAggregateArithmeticSpec`.
 
 On Spark 4.1 a negated `DECIMAL` wider than 34 digits holds the value Spark
 4.1 computes (#350). Spark 4.1 rounds `-x` and `abs(x)` of such a value to 34
@@ -2486,7 +2498,12 @@ row for row. When they do, the view's rows can't change: the
 refresh commits nothing, reports `cdf_net_zero_skip`, and advances its input
 cursors, so the next refresh reports `no_pending_deltas`. That holds for
 inputs read through their change data feed and for those read from their
-Delta log. A view whose query reads the clock still refreshes. The check
+Delta log. When another input changed, the check leaves out an input whose
+new commits change no rows, such as a stream's empty micro-batch, whatever its
+column types. With file statistics, which Delta collects by default, Delta
+commits an empty micro-batch without files. Without them it writes an empty
+file that reads as an insert, and the view refreshes. A view
+whose query reads the clock still refreshes. The check
 costs one aggregate of the change rows. Set
 `spark.openivm.refresh.netZeroReloadSkip.enabled=false` to turn it off.
 Inputs that `UPDATE` or `MERGE` changed are checked only with
@@ -2567,6 +2584,44 @@ that Delta pinned to a version, except change-data reads, and only while
 default. Set `spark.openivm.optimizer.deletionVectorScans.enabled=false` to let
 Delta list the files for every scan again.
 
+## Deletion-vector changes that Delta's change feed cannot pass
+
+From Delta 3.3, Delta's change-feed reader passes the rows by which a commit
+changed a file's stored deletion vector as an inline deletion vector, encoded in
+at most 65,535 bytes (delta-io/delta#5662). It fails on a commit without change
+files that changes one file's vector by more: in a file of more than 393,216
+rows, one commit that deletes about 26,000 scattered rows is enough. View tables
+have deletion vectors on, so a view that reads another view's change feed meets
+such commits as well as a view over a large table.
+
+Every batch change-feed read of a refresh checks the commits of its range in the
+Delta log first. A commit is replayed from its files when it re-adds a file
+whose old and new stored vectors differ by enough rows that the inline vector
+could exceed `spark.openivm.cdf.inlineDeletionVectorBytes` encoded bytes
+(default 62,000), counting at most one 65,536-row container for each the file
+holds when its statistics record its rows. A replay reads the rows of each file
+the commit removed, under its old vector, against those of each file it added,
+under its new one, as a [log input](#inputs-without-annotations) is read, and stamps
+them with the commit timestamp Delta's reader gives that commit. The other
+commits of the range are still read by Delta's reader, and the refresh stays
+incremental. A replay scans the files the commit rewrote and compares their rows,
+so a table with a `MAP` column, whose rows Spark cannot compare as bags, still
+fails. An interval of appends cannot hold such a commit, so the insert-only path
+reads Delta's change feed directly. A streaming table that reads a change feed
+natively replays such commits as well (see
+[Native change data feed inputs](STREAMING_TABLES.md#native-change-data-feed-inputs)).
+
+A table with a `MAP` or `VARIANT` column, which a replay cannot read, is
+checked exactly instead. For each file the estimate flags, the check reads the
+file's two stored vectors and encodes the rows each one marks and the other
+doesn't, as Delta's reader encodes them. Only a commit with an encoding over
+65,535 bytes is replayed, and fails. Delta's reader reads every other flagged
+commit: one within the default's margin, or one whose changed rows fill a few
+containers, which the estimate can overstate several times over.
+
+Delta 3.2 passes such vectors without that limit, so on it no read replays a
+commit and `spark.openivm.cdf.inlineDeletionVectorBytes` has no effect.
+
 ## CDF window net-change detection
 
 For a downstream-fed window MV that has selected bounded single-pass
@@ -2595,7 +2650,8 @@ reports a failed command. CREATE retains its existing timing fields and does
 not yet emit `command_span`.
 
 A refresh of a view a `STRING` input feeds records the proof of its stored rows
-as `stored_rows_proof`. Its detail ends with `outcome=skipped` for the input
+as `stored_rows_proof`. The one-time proof of a view's `DECIMAL` sums (#370)
+records the same step. Its detail ends with `outcome=skipped` for the input
 versions CREATE loaded, `outcome=reused` with `from=session` or `from=recorded`
 and the `version` of the view's table whose proof it reused, or
 `outcome=proved` when it compared the stored rows with the definition's. An
@@ -2829,7 +2885,9 @@ database name, and a name without one has no folder. A Fabric lakehouse keeps sc
 its notebooks. A view named without a schema therefore lives in `Tables/dbo`, like one
 named `dbo.<view>`. A view that reads another view finds it by either name its relation
 reports: it gets the other view's unique keys, derived or declared, and a same-SQL
-CREATE OR REPLACE rebuilds it when its refresh can't read the other view's history.
+CREATE OR REPLACE rebuilds it when its refresh can't read the other view's history. A
+clock-window view reads a view its own window bounds as a windowed view, not as a
+lookup its lookup limit refuses (#534).
 
 ## Native namespace session isolation
 

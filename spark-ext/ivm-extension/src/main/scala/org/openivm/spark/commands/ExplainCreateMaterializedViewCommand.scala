@@ -192,8 +192,26 @@ case class ExplainCreateMaterializedViewCommand(
             // else the definition.
             WindowPartitionKeys.ordinalPrefix(spark, carried.fold(result.analyzed)(_.plan), tieMemo).getOrElse(Nil)
           )
-      val listed =
-        Incrementalization.inputs(result.analyzed) ++ refused ++ recompute ++ unscopedWindows ++ untracedWindows
+      // As CREATE does, refuse a grouped join whose STRICT refresh can't key the groups it recomputes (#498).
+      val untracedGroups =
+        if (unscopedWindows.nonEmpty) Nil
+        else
+          Incrementalization.untracedGroup(
+            spark,
+            result.analyzed,
+            refreshed,
+            refreshPolicy,
+            classification.refreshType,
+            propagation,
+            ordinaryCut,
+            having = MvCommandHelper.extractHavingPredicateSql(result.analyzed).nonEmpty,
+            name,
+            result.rewrittenStatements,
+            result.sourceTables,
+            result.sourceSchemas
+          )
+      val listed = Incrementalization.inputs(result.analyzed) ++ refused ++ recompute ++ unscopedWindows ++
+        untracedWindows ++ untracedGroups
       val maintained = refreshPolicy == RefreshPolicy.Incremental || refreshPolicy == RefreshPolicy.IncrementalStrict
       // As CREATE does, a refused definition that reads the clock also says why CLOCK_WINDOW_RECOMPUTE cannot bound it.
       val blockers =
