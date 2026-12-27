@@ -749,17 +749,22 @@ object DeltaSourceChanges {
       key.startsWith("_ivm_") || key.startsWith("openivm.streaming.")
     }
     val seal = DeltaCommitClassifier.isRefreshSeal(actions)
-    actions.collect { case info: CommitInfo => info.operation } match {
-      case Seq("OPTIMIZE") =>
-        actions.count(_.isInstanceOf[Metadata]) <= 1 && actions.forall {
+    // The same rewrite as OPTIMIZE: every file action keeps its rows, and the live rows they hold stay equal.
+    def rewrite: Boolean =
+      DeltaCommitClassifier.keepsRowCount(actions) && actions.count(_.isInstanceOf[Metadata]) <= 1 &&
+        actions.forall {
           case _: CommitInfo => true
           case f: AddFile    => !f.dataChange
           case f: RemoveFile => !f.dataChange
           case m: Metadata   => neutralMetadata(base, m)
           case _             => false
         }
-      case Seq("VACUUM START" | "VACUUM END") => actions.size == 1
-      case _ if seal                          => true
+    actions.collect { case info: CommitInfo => info.operation } match {
+      case Seq("OPTIMIZE") => rewrite
+      // Fabric commits its V-Order compaction as OPTIMIZE_VORDER_FAST_REWRITE.
+      case Seq(op) if DeltaCommitClassifier.isOptimize(op) && rewrite => true
+      case Seq("VACUUM START" | "VACUUM END")                         => actions.size == 1
+      case _ if seal                                                  => true
       case Seq("SET TBLPROPERTIES" | "UNSET TBLPROPERTIES") =>
         allowProperties && actions.size == 2 && actions.exists {
           case m: Metadata => compatible(base, m) && bindings(base) == bindings(m)

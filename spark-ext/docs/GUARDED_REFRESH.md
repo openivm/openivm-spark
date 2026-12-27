@@ -37,10 +37,13 @@ the capability and clients must retain their normal fallback.
 When an incremental refresh has no pending deltas, the catalog and new
 `mv_version` evidence can still advance past target-only maintenance. The
 same Delta table must have a continuous log of row-preserving `OPTIMIZE`
-or `REORG ... APPLY (PURGE)` rewrites (`dataChange=false`), file-free
+or `REORG ... APPLY (PURGE)` rewrites (`dataChange=false`, with as many live
+rows added as removed wherever every file records its row count), file-free
 `VACUUM START` / `VACUUM END` entries, or file-free commits of metadata and
 protocol alone, such as `SET` / `UNSET TBLPROPERTIES`, `ALTER TABLE ... ADD
-CONSTRAINT` and `DROP CONSTRAINT`. Ordinary labels, the
+CONSTRAINT` and `DROP CONSTRAINT`. Fabric's `OPTIMIZE_*` commits, such as the
+`OPTIMIZE_VORDER_FAST_REWRITE` its V-Order compaction and auto-compaction write,
+count as `OPTIMIZE`. Ordinary labels, the
 [read-neutral](MATERIALIZED_VIEWS.md#relation-local-delta-inputs) retention,
 checkpoint, statistics, auto-optimization, file-size and V-Order settings,
 `CHECK` constraints, which bind only the rows later writes add, and support for
