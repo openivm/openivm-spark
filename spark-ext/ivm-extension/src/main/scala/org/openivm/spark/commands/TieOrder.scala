@@ -1220,7 +1220,7 @@ private[commands] object UniqueKeys {
 
     // Every view the checks read keys of, by the name its row is stored under, with the identity of that row; and
     // whether those rows are all the keys were proved from, so that CREATE can record them (see `recordedProperties`).
-    val identities          = mutable.HashMap.empty[TableIdentifier, String]
+    val identities     = mutable.HashMap.empty[TableIdentifier, String]
     var recordable     = true
     private val stored = mutable.HashMap.empty[TableIdentifier, Option[String]]
 

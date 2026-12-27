@@ -41,7 +41,8 @@ class CreateCatalogBudgetSpec extends IvmParitySpecBase("create-catalog-budget")
   private val sources   = upstreams :+ "ccb_src_region"
 
   /** The verification of a bare-name row, the input defaults of a CREATE and its direct dependency map. */
-  private val watched = Set("legacyMatches", "implicitDeclarations", "resolveDirectMvDependencies")
+  private val watched =
+    Set("legacyMatches", "requireNoChangeFeedOutputs", "implicitDeclarations", "resolveDirectMvDependencies")
 
   // Sources are named with their database, as dbt names them.
   private val star =
@@ -147,8 +148,9 @@ class CreateCatalogBudgetSpec extends IvmParitySpecBase("create-catalog-budget")
       val perAnalysis = analysisReads(sources)
       def reads(method: String): Map[String, Int] =
         sources.map(source => source -> tableReads(createCalls.filter(_.within(method)), source)).toMap
-      // The input defaults analyze the definition once and take each input's log from the analyzed relation.
-      withClue("reads for the input defaults: ")(reads("implicitDeclarations") shouldBe perAnalysis)
+      // The output check fills StatementSnapshots before the defaults read the analyzed relations.
+      withClue("reads for the output check: ")(reads("requireNoChangeFeedOutputs") shouldBe perAnalysis)
+      withClue("reads for the input defaults: ")(reads("implicitDeclarations") shouldBe sources.map(_ -> 0).toMap)
       // The dependency map matches the Delta identities the CREATE snapshots captured.
       withClue("reads for the dependency map: ") {
         reads("resolveDirectMvDependencies") shouldBe sources.map(_ -> 0).toMap
