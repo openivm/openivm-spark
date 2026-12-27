@@ -95,7 +95,7 @@ object SourceVersionDelta {
         case NonFatal(cdfError) =>
           throw new IllegalStateException(
             s"Cannot advance '${batch.baseTable}' from version ${batch.startVersionInclusive} to " +
-              s"${batch.endVersionInclusive}: bounded CDF is unavailable and the source schema contains MapType, " +
+              s"${batch.endVersionInclusive}: bounded CDF is unavailable and the source schema contains a MAP or VARIANT, " +
               "which Spark cannot compare with EXCEPT ALL for an exact bag diff",
             cdfError
           )
@@ -106,13 +106,13 @@ object SourceVersionDelta {
       throw new IllegalStateException(
         s"Cannot advance '${batch.baseTable}' from version ${batch.startVersionInclusive} to " +
           s"${batch.endVersionInclusive}: columns ${remapped.toSeq.sorted.mkString(", ")} changed physical identity, " +
-          "so its bounded CDF does not describe their values, and the source schema contains MapType, which Spark " +
+          "so its bounded CDF does not describe their values, and the source schema contains a MAP or VARIANT, which Spark " +
           "cannot compare with EXCEPT ALL for an exact bag diff"
       )
     } else {
       throw new IllegalStateException(
         s"Cannot advance '${batch.baseTable}' from version ${batch.startVersionInclusive} to " +
-          s"${batch.endVersionInclusive}: Delta CDF is disabled and the source schema contains MapType, " +
+          s"${batch.endVersionInclusive}: Delta CDF is disabled and the source schema contains a MAP or VARIANT, " +
           "which Spark cannot compare with EXCEPT ALL for an exact bag diff"
       )
     }
@@ -160,15 +160,17 @@ object SourceVersionDelta {
        |FROM ($added) `openivm_repin_new`""".stripMargin
   }
 
-  def supportsBagDiff(schema: StructType): Boolean = {
-    def containsMap(dataType: DataType): Boolean = dataType match {
-      case _: MapType         => true
-      case struct: StructType => struct.fields.exists(field => containsMap(field.dataType))
-      case array: ArrayType   => containsMap(array.elementType)
-      case _                  => false
-    }
-    !schema.fields.exists(field => containsMap(field.dataType))
+  /** Whether Spark's set operations, such as `EXCEPT ALL`, can compare values of `dataType`: they reject maps and
+    * variants at any depth.
+    */
+  def setComparable(dataType: DataType): Boolean = dataType match {
+    case _: MapType         => false
+    case array: ArrayType   => setComparable(array.elementType)
+    case struct: StructType => struct.fields.forall(field => setComparable(field.dataType))
+    case other              => other.typeName != "variant"
   }
+
+  def supportsBagDiff(schema: StructType): Boolean = schema.fields.forall(field => setComparable(field.dataType))
 
   private def registerCdfView(
       spark: SparkSession,

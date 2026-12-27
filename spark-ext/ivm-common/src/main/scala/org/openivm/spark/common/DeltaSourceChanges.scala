@@ -1096,7 +1096,7 @@ object DeltaSourceChanges {
     else {
       require(
         SourceVersionDelta.supportsBagDiff(snapshot.schema),
-        "Cannot compare rewritten Delta files containing maps"
+        "Cannot compare rewritten Delta files containing maps or variants"
       )
       val before   = scan(change.removed)
       val after    = scan(change.added)
@@ -1123,7 +1123,7 @@ object DeltaSourceChanges {
     if (again.nonEmpty) {
       require(
         SourceVersionDelta.supportsBagDiff(snapshot.schema),
-        "Cannot compare rewritten Delta files containing maps"
+        "Cannot compare rewritten Delta files containing maps or variants"
       )
       // Each file's path goes in a column whose name no data column takes, in any case.
       val taken = snapshot.schema.fieldNames.map(_.toLowerCase(Locale.ROOT)).toSet
