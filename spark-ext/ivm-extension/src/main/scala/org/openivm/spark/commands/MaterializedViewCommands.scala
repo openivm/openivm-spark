@@ -12321,6 +12321,7 @@ case class RefreshMaterializedViewCommand(
                     writeSlice,
                     resolvedCdf,
                     keys => profile.timeStep("ordinal_scope_keys") { hashedKeyPredicate(keys) },
+                    keyPruning = hashedKeyPredicate(_, qualifier = "v.", pruning = true),
                     // A locked upstream keeps its live version check, even through another name.
                     collected = clockedCut.filterNot { case (source, end) =>
                       resolvedCdf.contains(source) ||
@@ -18456,7 +18457,8 @@ case class RefreshMaterializedViewCommand(
   ): Option[String] = {
     val bucket = keys.columns.map(quoteCol).mkString("xxhash64(", ",", ")")
     val tested = keys.columns.map(qualifier + quoteCol(_)).mkString("xxhash64(", ",", ")")
-    val limit  = MaxHashedRepairKeys
+    // A map that only prunes keeps its width as the keys grow. It is worth its evaluation while most bits stay clear.
+    val limit = if (pruning) WidestKeyMapBytes * 7 / 8 else MaxHashedRepairKeys
     // A duplicate cannot add a bucket. Avoid shuffling wide keys just to
     // eliminate duplicates before the bounded driver collection.
     val input = keys.queryExecution.analyzed match {
@@ -18473,8 +18475,9 @@ case class RefreshMaterializedViewCommand(
         // A feed may contain many rows for the same owner. Retry with
         // distributed deduplication only if even the smallest possible
         // complete set could still fit in the encoded predicate.
-        val encodedBytes = 4 * ((seen.length * java.lang.Long.BYTES + 2) / 3)
-        if (keepDistinct || encodedBytes > WindowReplaceMaxPredicateBytes) return None
+        def encodedBytes = 4L * ((seen.length * java.lang.Long.BYTES + 2) / 3)
+        val full         = if (pruning) seen.length > limit else encodedBytes > WindowReplaceMaxPredicateBytes
+        if (keepDistinct || full) return None
         val unique = buckets.distinct().limit(limit + 1).collect()
         if (unique.length > limit) return None
         unique.map(_.getLong(0))

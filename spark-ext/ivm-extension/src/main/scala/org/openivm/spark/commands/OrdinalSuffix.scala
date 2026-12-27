@@ -261,8 +261,15 @@ private[commands] final case class OrdinalSuffix(
                 case Some(f) => replaceSlice(input, replaced, s"${quote(rank)} > $fixedRanks AND ($f)")
                 case None =>
                   WindowRankOne.withStagedChanges(replaced) { staged =>
-                    // A fixed UNION member may share the key, but never the positive rank.
-                    WindowActiveKeys.replaceKeys(input.target, staged.select(cells :+ ordinal: _*), staged)
+                    // A fixed UNION member may share the key, but never the positive rank. The held ranks are the
+                    // stored ones, so they alone keep every other stored row out of the MERGE's joins.
+                    val among = input.keyPruning(staged.select(ordinal))
+                    WindowActiveKeys.replaceKeys(
+                      input.target,
+                      staged.select(cells :+ ordinal: _*),
+                      staged,
+                      among = among
+                    )
                   }
               }
             }

@@ -296,6 +296,29 @@ class OrdinalHeldRanksCdfSpec extends IvmParitySpecBase("ordinal-held-ranks") wi
       (-6 to -1).map(Option(_)).toSet ++ Set(1, 2, 3, 5, 6, 7, 8, 9, 10).map(Option(_))
   }
 
+  it("merges more held ranks than a slice can name with a predicate on the stored rows") {
+    val members = 600000
+    val changed = 140000
+    create("many_profiles", "many_members", before = members)
+    sql(s"CREATE MATERIALIZED VIEW many_members_child AS ${child("many_members")}")
+    sql(s"UPDATE many_profiles SET weight = 0.75 WHERE id < ${changed - members}")
+    refreshMv("many_members")
+    steps("many_members", "ordinal_held_ranks") shouldBe 1
+    val path = mvDataLocation("many_members")
+    spark.sql(s"DESCRIBE HISTORY delta.`$path` LIMIT 1").head().getAs[String]("operation") shouldBe "MERGE"
+    val condition = spark
+      .sql(s"DESCRIBE HISTORY delta.`$path` LIMIT 1")
+      .selectExpr("operationParameters['predicate']")
+      .head()
+      .getString(0)
+    condition should include("getbit")
+    val query = spark.sql(define("many_profiles"))
+    val view  = spark.table("many_members").select(columns.head, columns.tail: _*)
+    view.count() shouldBe members + 10L
+    view.exceptAll(query).isEmpty shouldBe true
+    view.where("weight = 0.75").count() shouldBe changed.toLong
+  }
+
   // Last: it replaces the session.
   it("publishes the new rows of held keys when Delta rewrites files and data-column change feeds are off") {
     restartSpark(extraSparkConf + (FeatureGate.DeltaEnableDeletionVectorsKey -> "false"))
