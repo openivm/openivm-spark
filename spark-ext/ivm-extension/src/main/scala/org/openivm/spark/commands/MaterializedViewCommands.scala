@@ -3212,7 +3212,7 @@ private[commands] object MvCommandHelper {
       properties: Option[Map[String, String]]
   )
 
-  private val CreateIdentityRetry = RetryPolicy(
+  private[commands] val CreateIdentityRetry = RetryPolicy(
     Array(
       """\b(SocketTimeoutException|ConnectTimeoutException|ServerBusy|ServiceUnavailable)\b""".r,
       """(?i)(?:status(?:\s*code)?[ :=]+|HTTP(?:/\d\.\d)?\s+|,\s*)503\b""".r
@@ -6376,23 +6376,25 @@ case class CreateMaterializedViewCommand(
           MvCatalog.mvIdentity(meta),
           meta.properties(StreamingDependencyWitness.SourcesKey)
         )
-    val requiredDataTableProps = wrapperGeneration ++ proofRequired ++
-      FeatureGate.mvDataTblProperties(spark, effectiveClusterCols.getOrElse(Nil)) ++
-      (if (sourceRules.nonEmpty) Map("delta.enableChangeDataFeed" -> "true") else Map.empty[String, String]) ++
-      (if (
-         effectiveRefreshType == RefreshTypeCode.AggregateGroup &&
-         usesBackingDataTable && havingPred.isEmpty && topKViewSuffix.isEmpty &&
-         !propagation.requiresMvCdf
-       ) Map("delta.enableChangeDataFeed" -> "true")
-       else Map.empty[String, String]) ++
-      // The CREATE recipe on Delta outlives changes to the rows. A retry that merely registers
-      // an existing path must not recover an invalidated window proof from that recipe.
-      (watermarkProps - WindowPartitionKeys.WindowSettingsKey) +
-      (CreateRecoveryWatermarksMarker -> "true") ++
-      staticSettings.map(FullSourceSnapshot.StaticSettingsKey -> _) ++
-      nonce.map(StreamingDependencyWitness.CreateKey -> _) ++
-      (if (recoveredLoad.isEmpty) CreateLoadInputs.record(spark, qualNames, fingerprint)
-       else Map.empty[String, String])
+    val createWriteToken = UUID.randomUUID().toString
+    val requiredDataTableProps =
+      Map(CreateCommitReceipt.TokenKey -> createWriteToken) ++ wrapperGeneration ++ proofRequired ++
+        FeatureGate.mvDataTblProperties(spark, effectiveClusterCols.getOrElse(Nil)) ++
+        (if (sourceRules.nonEmpty) Map("delta.enableChangeDataFeed" -> "true") else Map.empty[String, String]) ++
+        (if (
+           effectiveRefreshType == RefreshTypeCode.AggregateGroup &&
+           usesBackingDataTable && havingPred.isEmpty && topKViewSuffix.isEmpty &&
+           !propagation.requiresMvCdf
+         ) Map("delta.enableChangeDataFeed" -> "true")
+         else Map.empty[String, String]) ++
+        // The CREATE recipe on Delta outlives changes to the rows. A retry that merely registers
+        // an existing path must not recover an invalidated window proof from that recipe.
+        (watermarkProps - WindowPartitionKeys.WindowSettingsKey) +
+        (CreateRecoveryWatermarksMarker -> "true") ++
+        staticSettings.map(FullSourceSnapshot.StaticSettingsKey -> _) ++
+        nonce.map(StreamingDependencyWitness.CreateKey -> _) ++
+        (if (recoveredLoad.isEmpty) CreateLoadInputs.record(spark, qualNames, fingerprint)
+         else Map.empty[String, String])
     var rangeBaseline = Option.empty[RangeAggregateState.Prepared]
     val requiredDataTablePropKeys =
       (requiredDataTableProps.keySet + RangeAggregateState.Property).map(_.toLowerCase(java.util.Locale.ROOT))
@@ -6483,7 +6485,10 @@ case class CreateMaterializedViewCommand(
     var committedStaticSettings         = staticSettings
     // Delta identity of the backing table this operation actually wrote, used
     // to prove the catalog registration resolved to that exact table.
-    var writtenDataTableId: Option[String]      = None
+    var writtenDataTableId: Option[String] = None
+    var createReceipt                      = Option.empty[CreateCommitReceipt]
+    def verifyWrittenCommit(): Unit =
+      createReceipt.foreach(CreateCommitReceipt.verify(spark, dataLocation, createWriteToken, _))
     var provenLoad                              = Option.empty[(String, Long)]
     var createdPublicView: Option[CatalogTable] = None
     var publicationCommitted                    = false
@@ -6559,6 +6564,7 @@ case class CreateMaterializedViewCommand(
               var publicationSucceeded = false
               try {
                 rebind.foreach(RestoredGeneration.requireRebind(spark, name, _))
+                verifyWrittenCommit()
                 spark.sql(catalogRegistrationSql)
                 sqlLog.recordExecutedStatement(catalogRegistrationSql)
                 // The registration must resolve to the exact Delta table this
@@ -6828,7 +6834,18 @@ case class CreateMaterializedViewCommand(
             )
           }
 
+          if (!reusedDeltaPath) {
+            val receipt = CreateCommitReceipt.read(spark, dataLocation, createWriteToken)
+            if (writtenDataTableId.exists(_ != receipt.tableId))
+              throw new CreateCommitReceipt.Unverified(
+                dataLocation,
+                new IllegalStateException("declared table changed")
+              )
+            createReceipt = Some(receipt)
+            writtenDataTableId = Some(receipt.tableId)
+          }
           CommandConcurrencyInjection.maybePauseAfterCreateDataWrite()
+          verifyWrittenCommit()
           if (replaced.isEmpty && !protectBeforeLoad && recovering.isEmpty) awaitPreparation()
           MvColumnContract.verify(spark, dataLocation, requiredColumns, partitionColumns)
           MvColumnContract.requireUniqueKey(
@@ -6858,7 +6875,10 @@ case class CreateMaterializedViewCommand(
             DeltaTableVersion.requireSnapshot(spark, dataLocation).metadata
           }
           if (writtenDataTableId.exists(_ != dataTableId) || recovering.exists(_._1 != dataTableId))
-            throw new IllegalStateException("CREATE target changed before registration")
+            throw new CreateCommitReceipt.Unverified(
+              dataLocation,
+              new IllegalStateException("CREATE target changed before registration")
+            )
           writtenDataTableId = Some(dataTableId)
           StreamingDependencyWitness.finishMaterializedCreate(
             spark,
@@ -7025,6 +7045,7 @@ case class CreateMaterializedViewCommand(
             }
           }
           OpenIvmStateBarrier.withMutation(spark) {
+            verifyWrittenCommit()
             DeltaInputPlan.bindTarget(
               approval,
               writtenDataTableId.get,
@@ -7111,7 +7132,10 @@ case class CreateMaterializedViewCommand(
               CreatePublicationLedger.forgetUnpublished(spark, meta.name, dataLocation, writtenDataTableId.get)
             }
           catch { case NonFatal(error) => t.addSuppressed(error) }
-        if (replaced.isDefined) {
+        if (t.isInstanceOf[CreateCommitReceipt.Unverified]) {
+          // Ownership is uncertain. Rollback must not remove the data now at this path.
+          throw t
+        } else if (replaced.isDefined) {
           if (!publicationCommitted && !t.isInstanceOf[SimulatedReplaceCrash])
             try {
               MaterializedViewReplacement.rollback(spark, replaced.get, Seq(location, dataLocation).distinct)
