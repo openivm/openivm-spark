@@ -101,7 +101,8 @@ object OpenIvmStateSync {
       capturedMutationGeneration: Option[Long],
       archiveSha256: String,
       archiveBytes: Long,
-      trusted: Boolean = true
+      trusted: Boolean,
+      objectDestination: Option[String]
   )
 
   private final case class SynchronousCandidateRequest(
@@ -128,7 +129,8 @@ object OpenIvmStateSync {
       sinkTopology: Long,
       capturedMutationGeneration: Long,
       archiveSha256: String,
-      archiveBytes: Long
+      archiveBytes: Long,
+      objectDestination: Option[String]
   )
 
   private final case class CandidatePassResult(
@@ -282,7 +284,12 @@ object OpenIvmStateSync {
                 candidateRequests --= candidateRequests.filter(_.completion.isDone)
                 if (!request.completion.isDone && !candidateRunning) {
                   if (!sharedStateSyncUris.containsKey(uri) && !OpenIvmStateBarrier.hasUntrackedSink(root)) {
-                    publishedCoverage = publishedCoverage.filter(_.sinkTopology == topology)
+                    publishedCoverage = publishedCoverage.filter { coverage =>
+                      coverage.sinkTopology == topology && coverage.objectDestination.forall { destination =>
+                        listingCurrent(destination, collectionTime()) &&
+                        confirmedGeneration(root, uri).exists(c => c.trusted && c.generation == coverage.generation)
+                      }
+                    }
                     publishedCoverage.foreach { coverage =>
                       val reusable = candidateRequests
                         .filter(req =>
@@ -450,7 +457,8 @@ object OpenIvmStateSync {
                             passSinkTopology,
                             captured.get,
                             publication.archiveSha256,
-                            publication.archiveBytes
+                            publication.archiveBytes,
+                            publication.objectDestination
                           )
                         )
                       else None
@@ -1203,6 +1211,7 @@ object OpenIvmStateSync {
     * `trusted`: the next publication captures every store and checks each object of it that it keeps.
     */
   private final case class Confirmed(
+      applicationId: String,
       generation: String,
       inventory: OpenIvmIncrementalSnapshot.Inventory,
       stores: Map[String, StoreRecord],
@@ -1510,6 +1519,10 @@ object OpenIvmStateSync {
     * publications. A lease that cannot be released expires.
     */
   private[rocksdb] def releaseWriterLeases(applicationId: Option[String]): Unit = {
+    confirmedGenerations.entrySet().asScala.foreach { entry =>
+      if (applicationId.forall(_ == entry.getValue.applicationId))
+        confirmedGenerations.remove(entry.getKey, entry.getValue)
+    }
     writerBindings.entrySet().asScala.toVector.foreach { entry =>
       val binding = entry.getValue
       if (applicationId.forall(_ == binding.applicationId) && writerBindings.remove(entry.getKey, binding)) {
@@ -2112,7 +2125,16 @@ object OpenIvmStateSync {
     val stores      = scala.collection.mutable.Set.empty[String]
     var restored    = Option.empty[OpenIvmIncrementalSnapshot.Inventory]
     def read(destination: File, full: Boolean, localState: Boolean): Boolean =
-      readSnapshot(fs, remoteRoot, destination, restorable, localState, full, inventory => restored = Some(inventory)) {
+      readSnapshot(
+        fs,
+        remoteRoot,
+        destination,
+        restorable,
+        localState,
+        full,
+        FeatureGate.stateSyncConfirmedReuseEnabled(spark),
+        inventory => restored = Some(inventory)
+      ) {
         case StoreFile(store, name) =>
           stores += store
           full || name == "CURRENT" || name.startsWith("MANIFEST-")
@@ -2157,7 +2179,7 @@ object OpenIvmStateSync {
             .toMap
           confirmedGenerations.put(
             lineageKey(OpenIvmStateBarrier.root(spark), qualifyStateSyncUri(spark, uri)),
-            Confirmed(restoredGeneration, inventory, records, tables)
+            Confirmed(spark.sparkContext.applicationId, restoredGeneration, inventory, records, tables)
           )
         }
       }
@@ -2236,7 +2258,8 @@ object OpenIvmStateSync {
       committed: Option[CommittedSnapshot],
       localState: Boolean,
       full: Boolean,
-      onInventory: OpenIvmIncrementalSnapshot.Inventory => Unit = _ => ()
+      collectInventory: Boolean,
+      onInventory: OpenIvmIncrementalSnapshot.Inventory => Unit
   )(include: String => Boolean): Boolean = {
     val snapshotRoot = committed.map(_.root).getOrElse(remoteRoot)
     committed.flatMap(_.archive).foreach { info =>
@@ -2249,7 +2272,7 @@ object OpenIvmStateSync {
             info.digest,
             local,
             full,
-            collect = full
+            collect = full && collectInventory
           )(include)
           .foreach(onInventory)
       else {
@@ -2353,7 +2376,8 @@ object OpenIvmStateSync {
     maybeRestore(spark)
     val writer = writerLeaseFor(spark, uri)
     // The tenure that names this generation, taken before anything is listed: only it may commit the generation.
-    val namedUnder = writer.map(_.tenure)
+    val publishStarted = System.nanoTime()
+    val namedUnder     = writer.map(_.tenure)
 
     val hconf         = spark.sessionState.newHadoopConf()
     val namespaceRoot = new Path(uri)
@@ -2362,7 +2386,12 @@ object OpenIvmStateSync {
     val commitRoot    = new Path(controlRoot, "commits")
     if (!fs.mkdirs(commitRoot))
       throw new java.io.IOException(s"openivm state-sync: cannot create commit directory $commitRoot")
-    val committed = committedGenerations(fs, namespaceRoot)
+    val committed   = committedGenerations(fs, namespaceRoot)
+    val destination = controlRoot.toString
+    if (Option(collectionTenures.put(destination, namedUnder)).exists(_ != namedUnder)) {
+      collectionMarks.remove(destination)
+      objectListings.remove(destination)
+    }
     writer.foreach { lease =>
       val root = OpenIvmStateBarrier.root(spark)
       requireWriterLineage(
@@ -2408,33 +2437,45 @@ object OpenIvmStateSync {
       (incrementalSnapshotCommitted(spark, uri) && !FeatureGate.stateSyncIncrementalDisabled(spark))
     withPackedSnapshot(spark, local, generation, trace, Some(state), Some(objects), incremental, confirmed) {
       (archive, packed, onCommitted) =>
-        publishSnapshot(
-          spark,
-          uri,
-          fs,
-          controlRoot,
-          commitRoot,
-          remoteRoot,
-          generation,
-          archive,
-          packed,
-          trace,
-          onCommitted,
-          writer,
-          namedUnder
-        )
-        publication = Some(
-          SnapshotPublication(
+        try {
+          publishSnapshot(
+            spark,
+            uri,
+            fs,
+            controlRoot,
+            commitRoot,
+            remoteRoot,
             generation,
-            packed.mutationGeneration,
-            packed.checksum,
-            packed.archiveBytes,
-            trusted = packed.contents.isEmpty ||
-              confirmedGeneration(OpenIvmStateBarrier.root(spark), uri).exists(c =>
-                c.generation == generation && c.trusted
-              )
+            archive,
+            packed,
+            trace,
+            onCommitted,
+            writer,
+            namedUnder,
+            publishStarted
           )
-        )
+          publication = Some(
+            SnapshotPublication(
+              generation,
+              packed.mutationGeneration,
+              packed.checksum,
+              packed.archiveBytes,
+              trusted = packed.contents.isEmpty ||
+                confirmedGeneration(OpenIvmStateBarrier.root(spark), uri).exists(c =>
+                  c.generation == generation && c.trusted
+                ),
+              objectDestination = packed.contents.map(_ => destination)
+            )
+          )
+        } finally {
+          // Collection needs all object references during the pass, even if none can be cached afterwards.
+          if (packed.contents.exists(!_.cacheable)) {
+            val key = lineageKey(OpenIvmStateBarrier.root(spark), uri)
+            Option(confirmedGenerations.get(key))
+              .filter(_.generation == generation)
+              .foreach(c => confirmedGenerations.remove(key, c))
+          }
+        }
     }
     publication
   }
@@ -2616,7 +2657,8 @@ object OpenIvmStateSync {
             objects.get,
             beforeCopy,
             carriedFiles,
-            reuseTable
+            reuseTable,
+            remember = FeatureGate.stateSyncConfirmedReuseEnabled(spark)
           )
           val owners = stores.keySet
           val tables = contents.files.keysIterator
@@ -2737,13 +2779,13 @@ object OpenIvmStateSync {
       trace: BackupPassTrace,
       onCommitted: () => Unit,
       writer: Option[StateSyncWriterLease],
-      namedUnder: Option[Long]
+      namedUnder: Option[Long],
+      publishStarted: Long
   ): Unit = {
-    val publishStarted = System.nanoTime()
-    val incremental    = packed.objects.isDefined
-    val archiveBytes   = packed.archiveBytes
-    val checksum       = packed.checksum
-    val version        = if (incremental) "V3" else "V2"
+    val incremental  = packed.objects.isDefined
+    val archiveBytes = packed.archiveBytes
+    val checksum     = packed.checksum
+    val version      = if (incremental) "V3" else "V2"
     val remoteArchive =
       new Path(remoteRoot, if (incremental) OpenIvmIncrementalSnapshot.ManifestName else "snapshot.zip")
     val copyHook = copyLocalFileHookForTesting
@@ -2798,7 +2840,10 @@ object OpenIvmStateSync {
       val key = lineageKey(OpenIvmStateBarrier.root(spark), uri)
       packed.contents match {
         case Some(contents) =>
-          confirmedGenerations.put(key, Confirmed(generation, contents, packed.stores, packed.tables))
+          confirmedGenerations.put(
+            key,
+            Confirmed(spark.sparkContext.applicationId, generation, contents, packed.stores, packed.tables)
+          )
         case None => confirmedGenerations.remove(key)
       }
       // A committed generation references these objects again, so an earlier finding that they were unreferenced no
@@ -2816,7 +2861,10 @@ object OpenIvmStateSync {
       (System.nanoTime() - publishStarted) / 1000000L,
       (a: Long, b: Long) => math.max(a, b)
     )
-    packed.objects.foreach(objects => lastObjectsForTesting = Some(objects))
+    packed.objects.foreach { objects =>
+      lastObjectsForTesting =
+        Some(ObjectMetrics(objects.uploadedObjects, objects.objectStatusCalls, objects.readBackBytes))
+    }
     val detail = packed.objects.fold("") { objects =>
       s" uploaded_objects=${objects.uploadedObjects} uploaded_object_bytes=${objects.uploadedBytes}" +
         s" reused_objects=${objects.reusedObjects} reused_bytes=${objects.reusedBytes}" +
@@ -3007,13 +3055,24 @@ object OpenIvmStateSync {
   // Destinations whose V3 objects stay because no writer lease fences their deletion, once warned about.
   private val unfencedDestinations = ConcurrentHashMap.newKeySet[String]()
   // Objects found unreferenced, by destination, with when each was first found so.
-  private val collectionMarks = new ConcurrentHashMap[String, ConcurrentHashMap[String, java.lang.Long]]()
+  private val collectionTenures = new ConcurrentHashMap[String, Option[Long]]()
+  private val collectionMarks   = new ConcurrentHashMap[String, ConcurrentHashMap[String, java.lang.Long]]()
   // An object's directory: its publication's namespace, or, in the shared namespace of builds before namespaces, the
   // first two characters of its digest.
   private val ObjectDirectory  = ("[0-9a-f]{2}|" + OpenIvmSnapshotObjects.Namespace.regex).r
   private val StoredObject     = ("(?:" + ObjectDirectory.regex + ")/[0-9a-f]{64}").r
   private val NamespacedObject = (OpenIvmSnapshotObjects.Namespace.regex + "/[0-9a-f]{64}").r
   private val StagedObject     = ("(?:" + ObjectDirectory.regex + """)/\.[0-9a-f-]{36}\.pending""").r
+
+  private def collectionTime(): Long = {
+    val clock = collectionClockForTesting
+    if (clock == null) System.currentTimeMillis() else clock()
+  }
+
+  private def listingCurrent(destination: String, now: Long): Boolean = {
+    val last = objectListings.get(destination)
+    last != null && now >= last && now - last < objectListingMsForTesting.getOrElse(ObjectListingMs)
+  }
 
   /** How long an object must stay unreferenced before it is deleted: at least [[ObjectGraceMs]], and long enough
     * for a writer whose lease ended to notice, for the longest publication seen here to finish, and for clocks to
@@ -3053,11 +3112,9 @@ object OpenIvmStateSync {
   ): Collected = {
     val objectsRoot = new Path(controlRoot, "objects-v3")
     val destination = controlRoot.toString
-    val clock       = collectionClockForTesting
-    val now         = if (clock == null) System.currentTimeMillis() else clock()
+    val now         = collectionTime()
     val marks       = collectionMarks.computeIfAbsent(destination, _ => new ConcurrentHashMap[String, java.lang.Long]())
-    val listedAt    = objectListings.get(destination)
-    val listing     = listedAt == null || now - listedAt >= objectListingMsForTesting.getOrElse(ObjectListingMs)
+    val listing     = !listingCurrent(destination, now)
     // Without deletion enabled, only stale staged uploads go: no generation references them. An object of the shared
     // namespace stays, since a build before namespaces may still reuse it.
     def deletable(name: String): Boolean =
@@ -3135,7 +3192,6 @@ object OpenIvmStateSync {
     var census = Option.empty[ObjectCensus]
     val empty  = scala.collection.mutable.ArrayBuffer.empty[Path]
     if (listing) {
-      objectListings.put(destination, now)
       val unreferenced = scala.collection.mutable.HashSet.empty[String]
       val present      = scala.collection.mutable.HashMap.empty[String, Long]
       val occupied     = scala.collection.mutable.HashSet.empty[String]
@@ -3182,6 +3238,7 @@ object OpenIvmStateSync {
       }
     } else if (blind.isEmpty) marks.keySet().removeIf(name => live.contains(name))
     blind.foreach(error => throw error)
+    if (listing) objectListings.put(destination, now)
     val due = marks
       .entrySet()
       .asScala
@@ -3530,6 +3587,7 @@ object OpenIvmStateSync {
     stateSyncRootsByUri.clear()
     sharedStateSyncUris.clear()
     confirmedGenerations.clear()
+    collectionTenures.clear()
     collectionMarks.clear()
     objectListings.clear()
     unfencedDestinations.clear()
@@ -3542,7 +3600,10 @@ object OpenIvmStateSync {
     OpenIvmIncrementalSnapshot.forgetLinksForTesting()
   }
 
-  @volatile private var lastObjectsForTesting: Option[OpenIvmSnapshotObjects.Writer] = None
+  private[rocksdb] final case class ObjectMetrics(uploadedObjects: Long, objectStatusCalls: Long, readBackBytes: Long)
+  @volatile private var lastObjectsForTesting: Option[ObjectMetrics] = None
+
+  private[rocksdb] def longestPublicationMsForTesting: Long = longestPublicationMs.get()
 
   private[rocksdb] def setObjectGraceMsForTesting(graceMs: Option[Long]): Unit = objectGraceMsForTesting = graceMs
 
@@ -3553,8 +3614,7 @@ object OpenIvmStateSync {
 
   private[rocksdb] def setCollectionClockForTesting(clock: () => Long): Unit = collectionClockForTesting = clock
 
-  /** The object writer of the last V3 publication this JVM committed. */
-  private[rocksdb] def lastObjectsForTestingSnapshot: Option[OpenIvmSnapshotObjects.Writer] = lastObjectsForTesting
+  private[rocksdb] def lastObjectsForTestingSnapshot: Option[ObjectMetrics] = lastObjectsForTesting
 
   private def relativize(root: Path, child: Path): String = {
     val r = root.toUri.getPath.stripSuffix("/")

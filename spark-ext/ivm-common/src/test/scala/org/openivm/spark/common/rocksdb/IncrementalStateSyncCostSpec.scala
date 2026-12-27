@@ -23,6 +23,21 @@ class IncrementalStateSyncCostSpec extends IncrementalStateSyncFixtures {
       read(spark, restoreInto(spark), "b") shouldBe rows("b", 1)
     }
 
+    it("includes time spent packing objects before the manifest in the collection grace calculation") {
+      val spark = newSpark(newDir("remote"))
+      write(spark, "a", rows("a", 1))
+      var start = 0L
+      var end   = 0L
+      OpenIvmStateSync.setBeforeLocalFileCopyHookForTesting { _ =>
+        if (start == 0L) start = System.nanoTime()
+      }
+      OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(() => end = System.nanoTime())
+      OpenIvmStateSync.backupNow(spark)
+      start should be > 0L
+      end should be > start
+      OpenIvmStateSync.longestPublicationMsForTesting should be >= ((end - start) / 1000000L)
+    }
+
     it("reads only the changed store, and none of its table files that did not change") {
       val remote = newDir("remote")
       val spark  = newSpark(remote)

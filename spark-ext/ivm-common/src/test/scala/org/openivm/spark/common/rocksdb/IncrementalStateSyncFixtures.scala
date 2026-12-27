@@ -66,6 +66,7 @@ trait IncrementalStateSyncFixtures extends AnyFunSpec with BeforeAndAfterEach wi
       .config(FeatureGate.StateSyncUriKey, remote.toURI.toString)
       .config(FeatureGate.StateSyncAsyncEnabledKey, "false")
       .config(FeatureGate.StateSyncIncrementalEnabledKey, "true")
+      .config(FeatureGate.StateSyncCheckpointEnabledKey, "false")
     extra.foreach { case (key, value) => builder.config(key, value) }
     val spark = builder.getOrCreate()
     sparks += spark
@@ -162,5 +163,5 @@ trait IncrementalStateSyncFixtures extends AnyFunSpec with BeforeAndAfterEach wi
     objects.toSet
   }
 
-  protected def objects: OpenIvmSnapshotObjects.Writer = OpenIvmStateSync.lastObjectsForTestingSnapshot.get
+  protected def objects: OpenIvmStateSync.ObjectMetrics = OpenIvmStateSync.lastObjectsForTestingSnapshot.get
 }

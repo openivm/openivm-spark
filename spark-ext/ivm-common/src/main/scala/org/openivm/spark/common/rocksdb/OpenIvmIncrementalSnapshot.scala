@@ -92,7 +92,32 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
   final case class Listed(length: Long, content: Content)
 
   /** A complete inventory: every file by name, and every object it references. */
-  final case class Inventory(files: Map[String, Listed], objects: Set[Ref])
+  final case class Inventory(files: Map[String, Listed], objects: Set[Ref], cacheable: Boolean)
+
+  // Drop the entire reuse index on overflow. A partial index cannot prove an unchanged store is complete.
+  private final class ReuseIndex(enabled: Boolean) {
+    private val files  = mutable.HashMap.empty[String, Listed]
+    private var bytes  = 64L * 1024 * 1024
+    private var refs   = 1L << 20
+    private var active = enabled
+
+    def update(name: String, listed: Listed): Unit = if (active) {
+      bytes -= name.length.toLong * 2
+      refs -= 1
+      listed.content match {
+        case Inline(data)      => bytes -= data.length
+        case Stored(_, nested) => refs -= 1L + nested.size
+      }
+      if (bytes < 0 || refs < 0) {
+        active = false
+        files.clear()
+      } else files(name) = listed
+    }
+
+    def result(objects: Set[Ref]): Inventory =
+      if (active && objects.size <= refs) Inventory(files.toMap, objects, cacheable = true)
+      else Inventory(Map.empty, objects, cacheable = false)
+  }
 
   private def encode(write: DataOutputStream => Unit): Array[Byte] = {
     val buffer = new ByteArrayOutputStream()
@@ -151,7 +176,8 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
       objects: Writer,
       beforeCopy: File => Unit,
       carried: Map[String, Listed] = Map.empty,
-      reuse: (String, Long) => Option[Listed] = (_, _) => None
+      reuse: (String, Long) => Option[Listed] = (_, _) => None,
+      remember: Boolean = true
   ): (String, Inventory) = {
     var bytes = 0L
     val captured = files.iterator.map { file =>
@@ -177,7 +203,7 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
         bytes += listed.length
         Entry(name, None, listed.length, Some(listed))
       }
-    val listedFiles = mutable.HashMap.empty[String, Listed]
+    val listedFiles = new ReuseIndex(remember)
 
     val probe = new OpenIvmSnapshotArchive.CompressionProbe(new DirectZlib.Compressor(Deflater.BEST_SPEED, true))
     def writeFile(in: DataInputStream, length: Long, nested: mutable.ArrayBuffer[Ref]): Ref = {
@@ -275,7 +301,7 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
       inventory.write(out)
     }
     Files.write(manifest.toPath, raw, StandardOpenOption.CREATE_NEW)
-    sha256(raw) -> Inventory(listedFiles.toMap, objects.references.toSet)
+    sha256(raw) -> listedFiles.result(objects.references.toSet)
   }
 
   /** Extract only into the caller's private staging directory. Even a warm proof checks every object. */
@@ -309,7 +335,7 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
     Files.createDirectories(local.toPath)
     if (full && bytes > Files.getFileStore(local.toPath).getUsableSpace)
       throw new IOException("openivm state-sync: insufficient local space to restore " + bytes + " bytes")
-    val listedFiles = mutable.HashMap.empty[String, Listed]
+    val listedFiles = new ReuseIndex(collect)
     val objects     = mutable.HashSet.empty[Ref]
 
     def get(ref: Ref): Array[Byte] = verified(fs, ref.path(control), ref)
@@ -398,7 +424,7 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
 
     readPage(top, Nil)
     check(files == 0L && bytes == 0L, "inventory totals")
-    if (collect) Some(Inventory(listedFiles.toMap, objects.toSet)) else None
+    if (collect) Some(listedFiles.result(objects.toSet)).filter(_.cacheable) else None
   }
 
   private val MaxRememberedLinks = 1L << 21
@@ -453,11 +479,12 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
         }
         val result = found.result()
         links.synchronized {
-          links.put(ref, result)
-          rememberedLinks += result.size
+          val prior = links.put(ref, result)
+          if (prior != null) rememberedLinks -= 1L + prior.size
+          rememberedLinks += 1L + result.size
           val eldest = links.entrySet().iterator()
           while (rememberedLinks > MaxRememberedLinks && eldest.hasNext) {
-            rememberedLinks -= eldest.next().getValue.size
+            rememberedLinks -= 1L + eldest.next().getValue.size
             eldest.remove()
           }
         }

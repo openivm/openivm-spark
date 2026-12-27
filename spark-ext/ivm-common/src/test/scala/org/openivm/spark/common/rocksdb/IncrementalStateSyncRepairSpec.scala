@@ -3,7 +3,7 @@ package org.openivm.spark.common.rocksdb
 import org.apache.hadoop.fs.{FileSystem, FilterFileSystem, Path => HadoopPath}
 import org.openivm.spark.common.FeatureGate
 
-import java.io.{File, IOException}
+import java.io.{DataInputStream, File, IOException}
 import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.{CopyOnWriteArrayList, CountDownLatch, TimeUnit}
@@ -70,7 +70,8 @@ class IncrementalStateSyncRepairSpec extends IncrementalStateSyncFixtures {
 
     it("carries nothing from a generation the destination no longer commits") {
       val remote = newDir("remote")
-      val spark  = newSpark(remote)
+      val spark  = newSpark(remote, FeatureGate.StateSyncCheckpointEnabledKey -> "true")
+      OpenIvmStateSync.setObjectListingMsForTesting(Some(0L))
       Seq("a", "b").foreach(store => write(spark, store, rows(store, 1)))
       OpenIvmStateSync.backupNow(spark)
       val first = newDir("first")
@@ -83,6 +84,51 @@ class IncrementalStateSyncRepairSpec extends IncrementalStateSyncFixtures {
       OpenIvmStateSync.backupNow(spark)
       referenced(remote, commits(remote).last).diff(stored(remote)) shouldBe empty
       restores(spark, rows("a", 2))
+    }
+
+    Seq("page", "block").foreach { kind =>
+      it(s"expires cached coverage at the listing deadline and repairs a missing $kind without a write") {
+        val remote = newDir("remote")
+        val spark  = newSpark(remote, FeatureGate.StateSyncCheckpointEnabledKey -> "true")
+        val start  = System.currentTimeMillis()
+        var now    = start
+        OpenIvmStateSync.setCollectionClockForTesting(() => now)
+        Seq("a", "b").foreach(store => write(spark, store, rows(store, 1)))
+        OpenIvmStateSync.backupNow(spark)
+        val generation = commits(remote).last
+        val manifest = control(remote).toPath
+          .resolve("snapshots")
+          .resolve(generation)
+          .resolve(OpenIvmIncrementalSnapshot.ManifestName)
+        val in = new DataInputStream(Files.newInputStream(manifest))
+        val page =
+          try {
+            in.readFully(new Array[Byte](OpenIvmIncrementalSnapshot.RootBytes - OpenIvmSnapshotObjects.RefBytes))
+            OpenIvmSnapshotObjects.readRef(in).name
+          } finally in.close()
+        val data  = referenced(remote, generation) - page
+        val block = data.maxBy(name => Files.size(objectFile(remote, name)))
+        Files.size(objectFile(remote, block)) should be > 8192L
+        now = start + 3599999L
+        OpenIvmStateSync.backupNow(spark)
+        commits(remote).last shouldBe generation
+        Files.delete(objectFile(remote, if (kind == "page") page else block))
+        now += 1L
+        OpenIvmStateSync.backupNow(spark)
+        commits(remote).last should not be generation
+        restores(spark, rows("a", 1))
+      }
+    }
+
+    it("recaptures without retaining a confirmed inventory when reuse is disabled") {
+      val remote = newDir("remote")
+      val spark  = newSpark(remote, FeatureGate.StateSyncConfirmedReuseEnabledKey -> "false")
+      Seq("a", "b").foreach(store => write(spark, store, rows(store, 1)))
+      OpenIvmStateSync.backupNow(spark)
+      val initial = referenced(remote, commits(remote).last)
+      OpenIvmStateSync.backupNow(spark)
+      referenced(remote, commits(remote).last).intersect(initial) shouldBe empty
+      restores(spark, rows("a", 1))
     }
 
     it("acknowledges each request only with a generation that restores, with checkpoint acknowledgments on") {

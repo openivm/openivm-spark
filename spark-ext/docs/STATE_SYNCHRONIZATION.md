@@ -215,8 +215,16 @@ that generation holds, and no other existing object:
   found by the next restore, not by a listing.
 
 Set `spark.openivm.stateSync.confirmedReuse.enabled=false` to capture every
-store and check every object of that generation that a publication keeps, as
-before.
+store and write a fresh set of objects. A confirmed inventory is not kept
+when reuse is off or when the index exceeds 64 MiB of inline bytes and file
+names or 1,048,576 file and object references. In either case the next
+publication recaptures the entire root rather than carrying a partial index.
+
+For V3, a cached checkpoint acknowledgment also needs the same trusted
+generation and a current object listing. Once the hourly listing is due,
+even an unchanged synchronous request takes the publication path. A failed
+listing does not renew the deadline. External damage between listings may
+still go undetected until the next check.
 
 A restore records what it verified, so a new application's first publication
 reads, checks and uploads only what changed since. When publication checks an
