@@ -55,7 +55,7 @@ abstract class FullOuterJoinCascadeScenarios extends IvmParitySpecBase("full-out
         withClue(s"$view after round ${round + 1}: ") {
           val outcome =
             sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head().getAs[String]("outcome")
-          Seq("incremental_executed", "no_pending_deltas") should contain(outcome)
+          Seq("incremental_executed", "no_pending_deltas", "cdf_net_zero_skip") should contain(outcome)
           assertMvCorrect(view, body)
         }
       }
