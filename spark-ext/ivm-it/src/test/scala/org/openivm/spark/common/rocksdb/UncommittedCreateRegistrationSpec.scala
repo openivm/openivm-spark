@@ -79,7 +79,8 @@ abstract class UncommittedCreateScenarios(p: String, backend: String)
     * failed table format conversion OneLake writes under `metadata/`, the folder registered as `db`.`table` unless
     * `registered` is false, and the state store that the CREATE of `db`.`viewName` opened and never wrote, published
     * to state sync. The registration is the lakehouse's auto-discovered entry: MANAGED Delta, no columns, and a
-    * relation that cannot be resolved, so only a metastore read sees it.
+    * relation that cannot be resolved, so only a metastore read sees it. When `pending`, what rehearsal 1e left
+    * instead of the empty log: the CREATE's first commit, the table's schema and no file, still marked pending.
     */
   private def scaffold(
       db: String,
@@ -87,12 +88,20 @@ abstract class UncommittedCreateScenarios(p: String, backend: String)
       staged: Boolean,
       registered: Boolean = true,
       table: String = "ucr_view__ivm_data",
-      viewName: String = "ucr_view"
+      viewName: String = "ucr_view",
+      pending: Boolean = false
   ): Unit = {
-    val log = new Path(location, "_delta_log")
-    fs.mkdirs(if (staged) new Path(log, "_staged_commits") else log) shouldBe true
-    write(new Path(location, "metadata/conversion_history.json"), """{"getMetadataStatus":"Failed"}""")
-    write(new Path(location, "metadata/latest_conversion_log.txt"), "BAD_METADATA")
+    if (pending)
+      spark.sql(
+        s"CREATE TABLE delta.`$location` (k INT, v INT) USING DELTA " +
+          "TBLPROPERTIES ('_ivm_create_watermarks_v1' = 'pending')"
+      )
+    else {
+      val log = new Path(location, "_delta_log")
+      fs.mkdirs(if (staged) new Path(log, "_staged_commits") else log) shouldBe true
+      write(new Path(location, "metadata/conversion_history.json"), """{"getMetadataStatus":"Failed"}""")
+      write(new Path(location, "metadata/latest_conversion_log.txt"), "BAD_METADATA")
+    }
     if (registered) {
       val ident = TableIdentifier(table, Some(db))
       spark.sessionState.catalog.createTable(
@@ -108,7 +117,7 @@ abstract class UncommittedCreateScenarios(p: String, backend: String)
         validateLocation = false
       )
       spark.sessionState.catalog.getTableMetadata(ident).schema shouldBe empty
-      Try(spark.table(s"$db.$table").collect()).isFailure shouldBe true
+      Try(spark.table(s"$db.$table").collect()).isFailure shouldBe !pending
     }
     OpenIvmRocksDBRegistry.getOrOpen(
       spark,
@@ -274,6 +283,15 @@ abstract class UncommittedCreateScenarios(p: String, backend: String)
     dbtCreateOwn(db)
     healthyOwn(db)
     sql(hashOf).collect().map(_.getString(1)) shouldBe Array(hash)
+  }
+
+  it("reclaims a pending first commit the lakehouse registered at the view's own name and builds the view") {
+    val db = s"ucr_pending_$p"
+    source(db)
+    scaffold(db, ownLocation(db), staged = false, table = "ucr_own", viewName = "ucr_own", pending = true)
+    freshDriver(db, "ucr_own")
+    dbtCreateOwn(db)
+    healthyOwn(db)
   }
 
   it("keeps a leftover at the view's own name while a registered view reads that name") {

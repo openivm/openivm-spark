@@ -3099,7 +3099,10 @@ private[commands] object MvCommandHelper {
       }
     }
 
-  /** Called under the CREATE lock before capturing fresh source watermarks. */
+  /** Called under the CREATE lock before capturing fresh source watermarks. A managed lakehouse registers the folder
+    * of a CREATE cancelled after its first commit as `dataIdent` of its own accord: that entry is the CREATE's own, so
+    * it claims nothing, while a view that reads the view still does.
+    */
   private def reclaimPendingCreate(
       spark: SparkSession,
       name: TableIdentifier,
@@ -3107,11 +3110,30 @@ private[commands] object MvCommandHelper {
       location: String,
       expectedId: String
   ): Unit = {
-    if (!unclaimedCreateData(spark, name, dataIdent, location))
+    val discovered = autoDiscovered(spark, dataIdent, location)
+    val readers =
+      if (!discovered) Nil
+      else if (StreamingDependencyWitness.witnessed(spark, location)) Seq("a streaming table")
+      else createReaders(spark, name, MvCatalog.list(spark))
+    if (!unclaimedCreateData(spark, name, dataIdent, location, own = discovered) || readers.nonEmpty)
       throw new IllegalStateException(
-        s"Cannot establish that pending CREATE data at $location is unclaimed; refusing to remove it"
+        s"Cannot establish that pending CREATE data at $location is unclaimed; refusing to remove it" +
+          (if (readers.isEmpty) "" else s": ${readers.mkString(", ")} read the view")
       )
     removeCreateData(spark, location, expectedId, "pending")
+    if (discovered) spark.sql(s"DROP TABLE IF EXISTS ${sqlIdent(dataIdent)}")
+  }
+
+  // Whether `dataIdent` is the entry a managed lakehouse registered for the table folder at `location` of its own
+  // accord: a Delta table, not a view, at exactly that location.
+  private def autoDiscovered(spark: SparkSession, dataIdent: TableIdentifier, location: String): Boolean = {
+    val hconf              = spark.sessionState.newHadoopConf()
+    def qualified(p: Path) = p.getFileSystem(hconf).makeQualified(p).toUri.normalize()
+    Try(registeredCatalogEntry(spark, dataIdent)).toOption.flatten.exists { entry =>
+      entry.tableType != CatalogTableType.VIEW && entry.provider.exists(_.equalsIgnoreCase("delta")) &&
+      entry.properties.get("trident.autodiscovered.table").exists(_.equalsIgnoreCase("true")) &&
+      qualified(new Path(entry.location)) == qualified(new Path(location))
+    }
   }
 
   /** No relation, registration or catalog row claims the CREATE data at `location`, apart from the registration of
@@ -3129,7 +3151,10 @@ private[commands] object MvCommandHelper {
     val target                           = qualified(new Path(location))
     val sessionCatalog                   = "spark_catalog"
     val catalog                          = spark.sharedState.externalCatalog
-    val ownDatabase                      = dataIdent.database.getOrElse(spark.catalog.currentDatabase)
+    // A lakehouse keys its metastore by the database name `spark.catalog.getDatabase` reports.
+    val ownDatabase = (if (own) Try(registeredCatalogEntry(spark, dataIdent)).toOption.flatten else None)
+      .flatMap(_.identifier.database)
+      .getOrElse(dataIdent.database.getOrElse(spark.catalog.currentDatabase))
     def isOwn(db: String, table: String) =
       own && db.equalsIgnoreCase(ownDatabase) && table.equalsIgnoreCase(dataIdent.table)
     def hasRegistration = catalog.listDatabases().exists { db =>
@@ -3591,20 +3616,8 @@ private[commands] object MvCommandHelper {
     catalog
       .find(meta => qualified(new Path(meta.location)) == qualified(path))
       .foreach(meta => refuse(s"${sqlIdent(meta.name)} uses that location"))
-    val names = Seq(MvCatalog.qualifiedName(spark, name), name, TableIdentifier(name.table)).distinct
-    val keys  = names.map(id => metaName(id)).toSet
-    // Each view records the views it reads; one registered before that record names its inputs only by table.
-    val viewReaders = catalog.filterNot(meta => keys.contains(metaName(meta.name))).filter { meta =>
-      readMvDependencyMap(meta.properties) match {
-        case Right(upstreams) => upstreams.exists(upstream => keys.contains(upstream.key))
-        case Left(_)          => meta.sourceTables.exists(_.split("\\.").last.equalsIgnoreCase(name.table))
-      }
-    }
-    val readers = viewReaders.map(meta => sqlIdent(meta.name)) ++
-      Try(names.flatMap { id =>
-        StreamingDependencyCatalog.directChildren(spark, StreamingDependencyCatalog.materializedIdentity(metaName(id)))
-      }).getOrElse(refuse("its streaming readers cannot be read")).map(_.identity)
-    if (readers.nonEmpty) refuse(s"${readers.distinct.mkString(", ")} read the view")
+    val readers = Try(createReaders(spark, name, catalog)).getOrElse(refuse("its streaming readers cannot be read"))
+    if (readers.nonEmpty) refuse(s"${readers.mkString(", ")} read the view")
     if (StreamingDependencyWitness.witnessed(spark, location)) refuse("it records streaming readers")
     // An unreadable catalog drops nothing; removing the folder alone deregisters it in a lakehouse.
     val registered = Try(registeredCatalogEntry(spark, dataIdent)).getOrElse(None)
@@ -3620,6 +3633,23 @@ private[commands] object MvCommandHelper {
       throw new java.io.IOException(s"Could not remove $location, which an interrupted CREATE left without a commit")
     DeltaLog.invalidateCache(spark, path)
     Some(registered.fold(location)(_ => sqlIdent(dataIdent)))
+  }
+
+  // What reads the view `name`: each view that records it among the views it reads (or, registered before that
+  // record, names a table of that name), and each streaming table registered under it.
+  private def createReaders(spark: SparkSession, name: TableIdentifier, catalog: Seq[MvMetadata]): Seq[String] = {
+    val names = Seq(MvCatalog.qualifiedName(spark, name), name, TableIdentifier(name.table)).distinct
+    val keys  = names.map(id => metaName(id)).toSet
+    val views = catalog.filterNot(meta => keys.contains(metaName(meta.name))).filter { meta =>
+      readMvDependencyMap(meta.properties) match {
+        case Right(upstreams) => upstreams.exists(upstream => keys.contains(upstream.key))
+        case Left(_)          => meta.sourceTables.exists(_.split("\\.").last.equalsIgnoreCase(name.table))
+      }
+    }
+    val streams = names.flatMap { id =>
+      StreamingDependencyCatalog.directChildren(spark, StreamingDependencyCatalog.materializedIdentity(metaName(id)))
+    }
+    (views.map(meta => sqlIdent(meta.name)) ++ streams.map(_.identity)).distinct
   }
 
   def cleanupFailedCreatePublicView(
