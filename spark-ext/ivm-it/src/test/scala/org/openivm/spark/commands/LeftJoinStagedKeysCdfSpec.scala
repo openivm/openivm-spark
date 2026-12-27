@@ -94,6 +94,8 @@ class LeftJoinStagedKeysCdfSpec extends IvmParitySpecBase("left-join-staged-keys
     assertMvCorrect(view, body)
     val profile = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == row.getAs[String]("refresh_id"))
     val steps   = profile.map(s => s.stepName -> s.detail).toMap
+    // The keys of a single-column lookup prove the rows to replace, so no program is compiled only to be dropped.
+    steps.keySet should not contain "generate_refresh_sql.compile"
     // One count for each domain that reads a net no earlier domain read.
     val nets = profile.filter(_.stepName == "left_join_lookup_net_count").sortBy(_.stepOrder).map(_.detail)
     new Refreshed(domains.toSeq, selected.toSeq, steps, nets, shuffled.get())

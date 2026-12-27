@@ -167,13 +167,21 @@ class RefreshCatalogBudgetSpec extends IvmParitySpecBase("refresh-catalog-budget
           refreshCalls.count(call => call.within(method) && call.command == "get_multi_table") shouldBe 1
         }
       }
-      // The constraint facts read catalog properties, which the one call returns for a view as well.
-      withClue(s"get_table reads in $facts: ") {
-        readsWithin(refreshCalls, facts) shouldBe sources.map(_ -> 0).toMap
-      }
-      withClue(s"catalog calls for all sources in $facts: ") {
-        refreshCalls.count(call => call.within(facts) && call.command == "get_multi_table") shouldBe 1
-      }
+    }
+
+    it("reads the constraint facts of its sources in one call, and only to compile a program") {
+      def calls(made: Seq[RefreshMetastoreCall]) =
+        made.count(call => call.within(facts) && call.command == "get_multi_table")
+      // The first refresh replaces the rows of the changed lookups' keys and compiles nothing.
+      withClue(s"catalog calls in $facts of a lookup change: ")(calls(refreshCalls) shouldBe 0)
+
+      sql("DELETE FROM rcb_src_events WHERE event_id < 5")
+      refreshMv("rcb_events")
+      val compiled = metastoreCalls(sql("REFRESH MATERIALIZED VIEW rcb_star"))
+      withClue(s"catalog calls for all sources in $facts: ")(calls(compiled) shouldBe 1)
+      // The facts read catalog properties, which the one call returns for a view as well.
+      withClue(s"get_table reads in $facts: ")(readsWithin(compiled, facts) shouldBe sources.map(_ -> 0).toMap)
+      assertMvCorrect("rcb_star", star)
     }
   }
 }

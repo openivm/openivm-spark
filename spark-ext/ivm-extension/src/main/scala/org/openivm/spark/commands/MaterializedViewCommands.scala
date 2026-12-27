@@ -12650,14 +12650,13 @@ case class RefreshMaterializedViewCommand(
       // A composite lookup cannot use the native single-key repair. With
       // complete physical feeds we can consume the same verified cut here,
       // before materializing or compiling an unused change program.
-      lazy val compositeLookup = strictLookup && !filteredBackingCascade && !hasJoinedLookup &&
-        nullableInputs.values.forall(_ > 0) && changeBatches.exists(b =>
-          nullableInputs.get(b.baseTable).exists(_ > 1)
-        ) &&
-        wrapperResets.isEmpty && policyChange.isEmpty &&
+      lazy val keyedLookupRows = strictLookup && !filteredBackingCascade && !hasJoinedLookup &&
+        nullableInputs.values.forall(_ > 0) && wrapperResets.isEmpty && policyChange.isEmpty &&
         cdfRebaselineReasons.isEmpty && !SparkTimeTravelSql.hasSnapshotPin(meta.querySql) &&
         meta.usesBackingDataTable && meta.properties.contains(SparkExpressionPrepass.RestoredInitialLoadProperty) &&
         spark.read.format("delta").load(meta.location).schema.fieldNames.contains("openivm_left_key")
+      lazy val compositeLookup =
+        strictLookup && changeBatches.exists(b => nullableInputs.get(b.baseTable).exists(_ > 1)) && keyedLookupRows
       def applyScopedKeys(
           target: String,
           feeds: Map[String, DataFrame],
@@ -13311,6 +13310,15 @@ case class RefreshMaterializedViewCommand(
             else MvCommandHelper.ComputedLookupReason
           )
       }
+
+      // The program of a LEFT JOIN view that stores its preserved key replaces the rows of the affected keys, and the
+      // key-scoped refresh below takes its place without running a statement of it. Every check above has passed, so
+      // start that refresh here from the same verified cut, before the program is compiled, rewritten and dropped.
+      if (requireCommittedCut && layoutBatches.isEmpty && !hasUnion && keyedLookupRows)
+        return applyScopedKeys(
+          sqlIdent(dataTableId(name)),
+          changedInputs.keysIterator.map(s => s -> changedRows(s)).toMap
+        )
 
       // -----------------------------------------------------------------------
       // Incremental path — recompile, register source temp views, rewrite the
