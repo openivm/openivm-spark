@@ -3,6 +3,7 @@ package org.openivm.spark.common.rocksdb
 import java.io.{DataInputStream, DataOutputStream, FileNotFoundException, IOException}
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.{Callable, ExecutionException, ExecutorCompletionService, Executors, TimeUnit}
 
 import org.apache.hadoop.fs.{EtagSource, FileStatus, FileSystem, Path}
 
@@ -74,7 +75,56 @@ private[rocksdb] object OpenIvmSnapshotObjects {
     case _                  => None
   }
 
+  /** Backpressure includes completed work until the caller has observed its result. Workers never
+    * enqueue children or wait for each other. Do not release the staging tree while I/O is live.
+    */
+  final class Transfers private (width: Int) {
+    private val pool      = Executors.newFixedThreadPool(width)
+    private val completed = new ExecutorCompletionService[Unit](pool)
+    private var pending   = 0
+
+    private def awaitOne(): Unit =
+      try {
+        completed.take().get()
+        pending -= 1
+      } catch {
+        case error: ExecutionException => throw error.getCause
+        case _: InterruptedException =>
+          Thread.currentThread().interrupt()
+          throw new java.io.InterruptedIOException("openivm state-sync: interrupted V3 transfer")
+      }
+
+    def submit(work: => Unit): Unit = {
+      OpenIvmSnapshotArchive.checkInterrupted()
+      if (pending == width) awaitOne()
+      completed.submit(new Callable[Unit] {
+        override def call(): Unit = work
+      })
+      pending += 1
+    }
+  }
+
+  object Transfers {
+    def run[A](width: Int)(body: Transfers => A): A = {
+      val transfers = new Transfers(width)
+      try {
+        val result = body(transfers)
+        while (transfers.pending > 0) transfers.awaitOne()
+        OpenIvmSnapshotArchive.checkInterrupted()
+        result
+      } finally {
+        transfers.pool.shutdownNow()
+        var interrupted = false
+        while (!transfers.pool.isTerminated)
+          try transfers.pool.awaitTermination(Long.MaxValue, TimeUnit.NANOSECONDS)
+          catch { case _: InterruptedException => interrupted = true }
+        if (interrupted) Thread.currentThread().interrupt()
+      }
+    }
+  }
+
   final class Writer(fs: FileSystem, control: Path, receipts: Receipts) {
+    private val inFlight      = mutable.Set.empty[Ref]
     private val seen          = mutable.LinkedHashMap.empty[Ref, Option[String]]
     private var uploaded      = 0L
     private var created       = 0L
@@ -91,46 +141,63 @@ private[rocksdb] object OpenIvmSnapshotObjects {
     def objectIoNanos: Long   = nanos
 
     def committed(): Unit = {
+      require(inFlight.isEmpty)
       sealedWriter = true
       receipts.replace(seen)
     }
 
-    def put(data: Array[Byte]): Ref = {
+    def put(data: Array[Byte], transfers: Option[Transfers] = None): Ref = {
       OpenIvmSnapshotArchive.checkInterrupted()
       require(!sealedWriter && data.nonEmpty && data.length <= BlockBytes)
       val ref = Ref(data.length, sha256(data))
-      if (!seen.contains(ref)) {
-        val started = System.nanoTime()
-        val path    = ref.path(control)
-        val existing =
-          try Some(fs.getFileStatus(path))
-          catch { case _: FileNotFoundException => None }
-        val tag = existing match {
-          case Some(value) =>
-            if (value.getLen != ref.length || !value.isFile)
-              throw new IOException("openivm state-sync: invalid V3 object length at " + path)
-            // A timestamp cannot prove identity. Re-read unless the backend exposes the same strong ETag
-            // as the last confirmed publication. No ETag or an evicted receipt is a safe cache miss.
-            val current = version(value)
-            if (!receipts.contains(ref, current)) readBack(path, data)
-            reused += ref.length
-            hits += 1
-            current
-          case None =>
-            install(path, ref, data)
+      if (synchronized(!seen.contains(ref) && inFlight.add(ref))) {
+        transfers match {
+          case Some(window) => window.submit(transfer(ref, data))
+          case None         => transfer(ref, data)
         }
-        if (seen.size >= receipts.capacity) seen.remove(seen.head._1)
-        seen.put(ref, tag)
-        nanos += System.nanoTime() - started
       }
       ref
     }
 
+    private def transfer(ref: Ref, data: Array[Byte]): Unit = {
+      val started = System.nanoTime()
+      val path    = ref.path(control)
+      val existing =
+        try Some(fs.getFileStatus(path))
+        catch { case _: FileNotFoundException => None }
+      val tag = existing match {
+        case Some(value) =>
+          if (value.getLen != ref.length || !value.isFile)
+            throw new IOException("openivm state-sync: invalid V3 object length at " + path)
+          // A timestamp cannot prove identity. Re-read unless the backend exposes the same strong ETag
+          // as the last confirmed publication. No ETag or an evicted receipt is a safe cache miss.
+          val current = version(value)
+          if (!receipts.contains(ref, current)) readBack(path, data)
+          current
+        case None =>
+          install(path, ref, data)
+      }
+      val elapsed = System.nanoTime() - started
+      synchronized {
+        if (existing.isDefined) {
+          reused += ref.length
+          hits += 1
+        } else {
+          uploaded += ref.length
+          created += 1
+        }
+        inFlight.remove(ref)
+        if (seen.size >= receipts.capacity) seen.remove(seen.head._1)
+        seen.put(ref, tag)
+        nanos += elapsed
+      }
+    }
+
     // The writer already has the authenticated bytes. Compare them directly in bounded slices
     // instead of allocating and hashing a second full copy of every block on a cache miss.
-    private lazy val buffer = new Array[Byte](64 * 1024)
     private def readBack(path: Path, expected: Array[Byte]): Unit = {
-      val in = fs.open(path)
+      val buffer = new Array[Byte](math.min(64 * 1024, expected.length))
+      val in     = fs.open(path)
       try {
         var offset = 0
         while (offset < expected.length) {
@@ -142,7 +209,7 @@ private[rocksdb] object OpenIvmSnapshotObjects {
           offset += n
         }
         if (in.read() != -1) throw new IOException("openivm state-sync: V3 object length mismatch at " + path)
-        verifiedBytes += expected.length
+        synchronized { verifiedBytes += expected.length }
       } finally in.close()
     }
 
@@ -170,8 +237,6 @@ private[rocksdb] object OpenIvmSnapshotObjects {
           // matching strong versions, verify the installed bytes before committing the root.
           readBack(path, data)
         }
-        uploaded += ref.length
-        created += 1
         tag
       } finally
         if (!installed) {

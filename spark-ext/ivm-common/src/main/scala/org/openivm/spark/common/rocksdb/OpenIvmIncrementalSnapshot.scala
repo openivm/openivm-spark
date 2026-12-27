@@ -114,18 +114,18 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
     }.toVector
 
     val probe = new OpenIvmSnapshotArchive.CompressionProbe(new DirectZlib.Compressor(Deflater.BEST_SPEED, true))
-    def writeFile(in: DataInputStream, length: Long): Ref = {
+    def writeFile(in: DataInputStream, length: Long, transfers: Transfers): Ref = {
       if (length <= BlockBytes) {
         val data = new Array[Byte](length.toInt)
         in.readFully(data)
         // The parent proves the exact expanded size. A strictly shorter reference is DEFLATE,
         // so already compressed SSTs can use the original bytes with no extra framing.
         val encoded = if (probe.compressible(data, 0, data.length)) compress(data) else data
-        objects.put(if (encoded.length < data.length) encoded else data)
-      } else objects.put(encode(out => fileParts(length)(n => writeFile(in, n).write(out))))
+        objects.put(if (encoded.length < data.length) encoded else data, Some(transfers))
+      } else objects.put(encode(out => fileParts(length)(n => writeFile(in, n, transfers).write(out))), Some(transfers))
     }
 
-    def writePage(group: Vector[Entry], depth: Int): Ref = {
+    def writePage(group: Vector[Entry], depth: Int, transfers: Transfers): Ref = {
       val data = encode { out =>
         if (group.size <= PageEntries && group.iterator.map(_.weight).sum + 5 <= PageBytes) {
           out.writeByte(Leaf)
@@ -144,7 +144,7 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
                 val data = new Array[Byte](entry.length.toInt)
                 in.readFully(data)
                 out.write(data)
-              } else writeFile(in, entry.length).write(out)
+              } else writeFile(in, entry.length, transfers).write(out)
               check(in.read() == -1, "growing snapshot file")
             } finally in.close()
           }
@@ -159,16 +159,16 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
           out.writeByte(groups.size)
           groups.foreach { case (digit, subset) =>
             out.writeByte(digit.toInt)
-            writePage(subset, split + 1).write(out)
+            writePage(subset, split + 1, transfers).write(out)
           }
         }
       }
       check(data.length <= PageBytes, "page size")
-      objects.put(compress(data))
+      objects.put(compress(data), Some(transfers))
     }
 
     val inventory =
-      try writePage(entries, 0)
+      try Transfers.run(16)(writePage(entries, 0, _))
       finally probe.close()
     val raw = encode { out =>
       out.writeInt(Magic)
@@ -215,7 +215,7 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
       }
     }
 
-    def readPage(ref: Ref, route: List[(Int, Char)]): Unit = {
+    def readPage(ref: Ref, route: List[(Int, Char)], transfers: Transfers): Unit = {
       check(ref.length <= 2 * PageBytes, "compressed page length")
       val in = new DataInputStream(new ByteArrayInputStream(inflate(get(ref), PageBytes)))
       in.readUnsignedByte() match {
@@ -236,18 +236,27 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
             check(length >= 0 && length <= bytes, "file length")
             files -= 1
             bytes -= length
-            val out = if (include(name)) {
-              val path = local.toPath.resolve(name)
-              Files.createDirectories(path.getParent)
-              Files.newOutputStream(path, StandardOpenOption.CREATE_NEW)
-            } else OutputStream.nullOutputStream()
-            try {
-              if (length <= InlineBytes) {
-                val data = new Array[Byte](length.toInt)
-                in.readFully(data)
-                out.write(data)
-              } else readFile(readRef(in), length, out)
-            } finally out.close()
+            val selected = include(name)
+            def output(): OutputStream =
+              if (selected) {
+                val path = local.toPath.resolve(name)
+                Files.createDirectories(path.getParent)
+                Files.newOutputStream(path, StandardOpenOption.CREATE_NEW)
+              } else OutputStream.nullOutputStream()
+            if (length <= InlineBytes) {
+              val data = new Array[Byte](length.toInt)
+              in.readFully(data)
+              val out = output()
+              try out.write(data)
+              finally out.close()
+            } else {
+              val fileRef = readRef(in)
+              transfers.submit {
+                val out = output()
+                try readFile(fileRef, length, out)
+                finally out.close()
+              }
+            }
           }
         case Branch =>
           val split = in.readUnsignedByte()
@@ -261,14 +270,14 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
             val digit = in.readUnsignedByte()
             check(digit > previous && "0123456789abcdef".indexOf(digit) >= 0, "partition order")
             previous = digit
-            readPage(readRef(in), (split, digit.toChar) :: route)
+            readPage(readRef(in), (split, digit.toChar) :: route, transfers)
           }
         case _ => check(condition = false, "page kind")
       }
       check(in.read() == -1, "trailing directory entries")
     }
 
-    readPage(readRef(root), Nil)
+    Transfers.run(8)(readPage(readRef(root), Nil, _))
     check(files == 0L && bytes == 0L, "inventory totals")
   }
 }

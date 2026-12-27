@@ -154,6 +154,12 @@ and totals, and installs the staged tree only after verification. A warm
 check currently also reads all objects. Provision the driver for the full
 live state, capture files, recovery work and normal RocksDB compaction.
 
+A V3 publication overlaps at most 16 object transfers per pass (up to 128 MiB
+of encoded payload in flight, plus the block being encoded). Restore reads up
+to eight non-inline files concurrently, in block order within each file. The
+manifest is written only after every upload or reuse check succeeds. Restore
+drains all readers before installing or discarding its private staging tree.
+
 After the first V3 commit, new retained-input segments use the
 `retained_blocks` column family. Markers and segment seals remain in the
 default family. A seal ending in `retained_blocks:2` selects ordered keys.
@@ -194,7 +200,8 @@ still be referenced by a current root or a writer or reader in progress.
 For V3, `archive_bytes` and the receipt SHA-256 describe the root manifest.
 `uploaded_bytes` includes new objects and the root. `uploaded_objects`,
 `reused_objects`, `reused_bytes`, `object_read_back_bytes` and
-`object_io_nanos` describe object traffic during packing. The separate upload
+`object_io_nanos` describe object traffic during packing. Object I/O time
+is summed across transfers and can exceed elapsed time. The separate upload
 phase transfers the root. Lease traffic and the commit marker are excluded.
 
 ### Recovering a root that outgrew V2

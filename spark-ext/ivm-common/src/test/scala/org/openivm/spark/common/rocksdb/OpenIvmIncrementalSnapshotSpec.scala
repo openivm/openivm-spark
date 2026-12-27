@@ -318,6 +318,69 @@ class OpenIvmIncrementalSnapshotSpec extends AnyFunSpec with Matchers {
     }
   }
 
+  it("overlaps independent uploads and drains a failed transfer before exposing a manifest") {
+    fixture { f =>
+      val entered = new java.util.concurrent.CountDownLatch(2)
+      val active  = new java.util.concurrent.atomic.AtomicInteger()
+      val failure = new IOException("injected V3 failure")
+      val remote = new FilterFileSystem(fs) {
+        override def getFileStatus(path: RemotePath): FileStatus = {
+          if (path.getName.length == DigestChars) {
+            active.incrementAndGet()
+            try {
+              entered.countDown()
+              if (!entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                throw new IOException("serialized V3 writes")
+              throw failure
+            } finally active.decrementAndGet()
+          }
+          super.getFileStatus(path)
+        }
+      }
+      f.write("one", Array.fill[Byte](10000)(1))
+      f.write("two", Array.fill[Byte](10000)(2))
+      val manifest = f.dir.resolve("failed").toFile
+      val writer   = new Writer(remote, f.control, f.receipts)
+      intercept[IOException](pack(f.source, f.files.toVector, manifest, writer, _ => ())) shouldBe failure
+      active.get() shouldBe 0
+      manifest.exists() shouldBe false
+      f.publish("retry")
+      Files.readAllBytes(f.restore("retry").toPath.resolve("two")) shouldBe Array.fill[Byte](10000)(2)
+    }
+  }
+
+  it("overlaps verified file reads while checking excluded objects before restore returns") {
+    fixture { f =>
+      f.write("one", Array.fill[Byte](10000)(1))
+      f.write("two", Array.fill[Byte](10000)(2))
+      f.publish("snapshot")
+      val entered = new java.util.concurrent.CountDownLatch(2)
+      val reads   = new java.util.concurrent.atomic.AtomicInteger()
+      val remote = new FilterFileSystem(fs) {
+        override def open(path: RemotePath, size: Int): org.apache.hadoop.fs.FSDataInputStream = {
+          if (path.getName.length == DigestChars && reads.incrementAndGet() > 1) {
+            entered.countDown()
+            if (!entered.await(5, java.util.concurrent.TimeUnit.SECONDS)) throw new IOException("serialized V3 reads")
+          }
+          super.open(path, size)
+        }
+      }
+      val manifest = f.dir.resolve("snapshot").resolve(ManifestName).toFile
+      val local    = f.dir.resolve("copy")
+      extract(
+        remote,
+        f.control,
+        new RemotePath(manifest.getParentFile.toURI),
+        OpenIvmSnapshotArchive.sha256(manifest),
+        local.toFile,
+        full = false
+      )(_ == "two")
+      entered.getCount shouldBe 0L
+      Files.exists(local.resolve("one")) shouldBe false
+      Files.readAllBytes(local.resolve("two")) shouldBe Array.fill[Byte](10000)(2)
+    }
+  }
+
   it("represents an empty generation without relying on a previous generation") {
     fixture { f =>
       f.publish("empty")
