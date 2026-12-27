@@ -2395,7 +2395,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         val (keys, rest)     = terms.splitAt(by.size)
         val (sorted, reads)  = rest.splitAt(w.orderSpec.size)
         val (values, guards) = reads.splitAt(shown.size)
-        val orders           = w.orderSpec.zip(sorted).map { case (o, e) => o.copy(child = e, sameOrderExpressions = Nil) }
+        val orders = w.orderSpec.zip(sorted).map { case (o, e) => o.copy(child = e, sameOrderExpressions = Nil) }
         def exact(e: Expression) = CdfNetChangeGrouping.lossless(e.dataType)
         val proven = keys.exists(_.references.nonEmpty) && terms.take(fields.size).forall(exact) &&
           terms.forall(e => safeProbe(e) && e.references.forall(exact))
@@ -2478,9 +2478,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       } yield {
         import org.apache.spark.sql.expressions.{Window => Over}
         import org.apache.spark.sql.functions.{col, dense_rank, lit, struct, sum, when}
-        val fields  = first.by ++ first.orders.map(_.child) ++ first.shown
-        val data    = rows(project(first.of(counts), fields ++ Seq(held, change)))
-        val columns = data.columns.toSeq.map(col)
+        val fields                       = first.by ++ first.orders.map(_.child) ++ first.shown
+        val data                         = rows(project(first.of(counts), fields ++ Seq(held, change)))
+        val columns                      = data.columns.toSeq.map(col)
         val (tuple, Seq(present, moved)) = columns.splitAt(fields.size)
         val (by, rest)                   = tuple.splitAt(first.by.size)
         val (sorted, shown)              = rest.splitAt(first.orders.size)

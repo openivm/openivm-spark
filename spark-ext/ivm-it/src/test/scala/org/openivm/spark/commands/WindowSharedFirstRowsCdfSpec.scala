@@ -148,7 +148,14 @@ class WindowSharedFirstRowsCdfSpec extends IvmParitySpecBase("window-shared-firs
       }
       changes.foreach(sql(_))
       withClue(s"batch $batch: ${changes.mkString("; ")}: ") {
-        val steps = refresh("random_view", query, "incremental_executed", "no_pending_deltas", "noop_fast_exit", "cdf_net_zero_skip")._1
+        val steps = refresh(
+          "random_view",
+          query,
+          "incremental_executed",
+          "no_pending_deltas",
+          "noop_fast_exit",
+          "cdf_net_zero_skip"
+        )._1
         if (steps.exists(_._1 == "window_touched_rows_stage")) shared += 1
         if (scope(steps).contains("scope=affected_partitions;changed_keys=0;selected_rows=0")) stopped += 1
       }
@@ -187,7 +194,8 @@ class WindowSharedFirstRowsCdfSpec extends IvmParitySpecBase("window-shared-firs
     sql("INSERT INTO single_links VALUES ('x', 0.0D, 1), ('y', 1.0D, 1)")
     def latest(order: String) =
       s"(SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY link ORDER BY $order) rn FROM single_links) WHERE rn = 1)"
-    val one = s"SELECT r.owner, r.started, l.link FROM single_rows r LEFT JOIN ${latest("started DESC")} l ON r.link = l.link"
+    val one =
+      s"SELECT r.owner, r.started, l.link FROM single_rows r LEFT JOIN ${latest("started DESC")} l ON r.link = l.link"
     val two =
       s"""SELECT r.owner, r.started, l.units, f.units AS first_units FROM single_rows r
          |LEFT JOIN ${latest("started DESC")} l ON r.link = l.link
@@ -202,6 +210,11 @@ class WindowSharedFirstRowsCdfSpec extends IvmParitySpecBase("window-shared-firs
       withClue(s"$view $steps: ")(steps.exists(_._1 == "window_touched_rows_stage") shouldBe false)
     }
     // Bytes, not SQL equality: the stored zero takes the sign of the new first row.
-    spark.table("double_view").where("owner = 'a'").selectExpr("CAST(units AS STRING)").head().getString(0) shouldBe "-0.0"
+    spark
+      .table("double_view")
+      .where("owner = 'a'")
+      .selectExpr("CAST(units AS STRING)")
+      .head()
+      .getString(0) shouldBe "-0.0"
   }
 }
