@@ -96,6 +96,20 @@ private[commands] object WriteSizing {
     ) Map.empty
     else optimizedWrite(spark)
 
+  /** The settings of a refresh statement `sql`. A keyed `INSERT ... REPLACE WHERE` writes the rows of the keys it
+    * replaces in whatever partitions its plan ends with, and a staged or cached input keeps every shuffle partition
+    * where AQE may not coalesce it, so it writes through optimized write, binned by its bytes. Any other statement, and
+    * a replacement of the whole table, keeps the session's settings.
+    */
+  def replaceConf(spark: SparkSession, sql: String): Map[String, String] = {
+    val upper = sql.trim.toUpperCase(java.util.Locale.ROOT)
+    if (
+      spark.sessionState.conf.numShufflePartitions <= 1 || !upper.startsWith("INSERT INTO") ||
+      !upper.contains("REPLACE WHERE") || upper.matches("(?s).*REPLACE WHERE\\s+TRUE\\b.*")
+    ) Map.empty
+    else optimizedWrite(spark)
+  }
+
   /** Delta's optimized write, binning by bytes to the size auto compaction targets unless the session sets its own
     * bins.
     */

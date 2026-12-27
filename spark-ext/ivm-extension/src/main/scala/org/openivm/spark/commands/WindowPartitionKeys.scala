@@ -910,7 +910,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     // An SQL cache still embeds its producer in every physical plan and AQE event.
     // Stage the bounded data once, with its own observable SQL execution. Keep
     // recoverable RDD lineage, but never inline both copies at each lookup fork.
-    def stage(frame: DataFrame, name: String, forWrite: Boolean = false, forKeys: Boolean = false): Staged = {
+    def stage(
+        frame: DataFrame,
+        name: String,
+        forWrite: Boolean = false,
+        forKeys: Boolean = false,
+        measure: Boolean = false
+    ): Staged = {
       // A dry run reads no rows: what it would stage stays an unread relation of the same columns.
       if (dry) return Staged(unread(spark, frame.schema), 1L, singleWriter = false)
       val start     = System.nanoTime()
@@ -920,12 +926,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         cached += data
         // Staging hides the scan estimates used by CompactCdfWrite. Measure the
         // actual output during the existing count, before any further filtering.
-        // A write measures all of its bytes on any master, to size its files.
+        // A write, or rows that may become one (`measure`), measures all of its bytes on any master, to size its files.
         val conf  = spark.sessionState.conf
         val small = math.min(conf.filesOpenCostInBytes, conf.filesMaxPartitionBytes).min(Int.MaxValue.toLong)
         val local = spark.sparkContext.isLocal && conf.numShufflePartitions > 1
         val budget =
-          if (forWrite) Long.MaxValue
+          if (forWrite || measure) Long.MaxValue
           else if (forKeys && conf.autoBroadcastJoinThreshold > 0L && local) small
           else 0L
         val (size, bytes) =
@@ -950,7 +956,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         profile.appendStep(s"${name}_stage", s"rows=$size", (System.nanoTime() - start) / 1000000L)
         val result   = StreamingDatasetAccess.fromInternalRows(spark, data, frame.schema)
         val relation = if (forKeys) measuredKeys(result, size, bytes, budget) else result
-        Staged(relation, size, forWrite && local && bytes < small, Some(bytes).filter(_ => forWrite))
+        Staged(relation, size, forWrite && local && bytes < small, Some(bytes).filter(_ => forWrite || measure))
       }
     }
 
@@ -4081,7 +4087,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           rows
         }
         else None
-      val fresh = planner.stage(optimized.getOrElse(scoped), s"${kind}_selected_rows", forWrite = ordinal.isEmpty)
+      // A ranked view writes these rows too when no suffix restages them, so they are measured either way.
+      val fresh = planner.stage(
+        optimized.getOrElse(scoped),
+        s"${kind}_selected_rows",
+        forWrite = ordinal.isEmpty,
+        measure = true
+      )
       // Neither a stored ordinal nor an arriving row can shift the suffix.
       if (fresh.size == 0L && emptyOrdinal) {
         verifyTarget()

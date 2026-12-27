@@ -336,6 +336,31 @@ class ClusterWriteSizingSpec extends IvmParitySpecBase("cluster-write-sizing") w
     }
   }
 
+  it("replaces a ranked view's changed keys in one file when AQE coalesces no shuffle") {
+    // As on Fabric, where AQE effectively coalesces nothing: the rows a ranked view stages keep every shuffle partition.
+    withConf(
+      "spark.sql.optimizer.canChangeCachedPlanOutputPartitioning" -> "false",
+      "spark.sql.adaptive.coalescePartitions.enabled"             -> "false"
+    ) {
+      val table = "cws_ranked_src"
+      val view  = "cws_ranked"
+      sql(s"CREATE TABLE $table (k STRING, ts BIGINT, status STRING, v BIGINT) USING DELTA")
+      sql(
+        s"INSERT INTO $table SELECT concat('r', CAST(id % 400 AS STRING)), id, " +
+          "CASE WHEN id % 5 = 0 THEN 'void' WHEN id % 2 = 0 THEN 'ok' ELSE 'retry' END, id % 13 FROM range(0, 4000)"
+      ).collect()
+      val query = s"SELECT k, ts, status, v FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, " +
+        s"CASE WHEN status = 'ok' THEN 0 ELSE 1 END, v, struct(*)) AS rn FROM $table WHERE status <> 'void') WHERE rn = 1"
+      create(view, query)
+      assertMvCorrect(view, query)
+      // 240 rows that each take rank 1 of their key, as a refresh on Fabric that wrote 188 files did.
+      sql(s"INSERT INTO $table SELECT concat('r', CAST(id AS STRING)), 100000 + id, 'ok', id % 7 FROM range(0, 240)")
+        .collect()
+      filesAdded(view)(refresh(view)) should be <= 2
+      assertMvCorrect(view, query)
+    }
+  }
+
   // A daily snapshot input and a view of the latest snapshot row per key over a calendar window, as in #582.
   it("replaces a calendar window's changed partitions in one file, writing in fewer tasks than shuffle partitions") {
     // AQE splits the copying MERGE's join over every slot, as for a larger view on a large pool.

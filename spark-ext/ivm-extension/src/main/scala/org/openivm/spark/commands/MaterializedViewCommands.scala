@@ -15774,6 +15774,7 @@ case class RefreshMaterializedViewCommand(
                 case _ => run()
               }
             }
+            // A keyed REPLACE WHERE is sized by its bytes on this refresh's own session (WriteSizing.replaceConf).
             def executeSqlRowsAt(
                 plannedSql: String,
                 stmtIdx: Int,
@@ -15781,6 +15782,24 @@ case class RefreshMaterializedViewCommand(
                 fusedAggregateSources: Seq[Int] = Seq.empty,
                 sourceDispatchRule: String = "strip-execution-marker@1",
                 covers: Int = -1
+            ): Array[Row] =
+              withSessionConf(spark, WriteSizing.replaceConf(spark, plannedSql)) {
+                executeStatementRowsAt(
+                  plannedSql,
+                  stmtIdx,
+                  sourceIndex,
+                  fusedAggregateSources,
+                  sourceDispatchRule,
+                  covers
+                )
+              }
+            def executeStatementRowsAt(
+                plannedSql: String,
+                stmtIdx: Int,
+                sourceIndex: Option[Int],
+                fusedAggregateSources: Seq[Int],
+                sourceDispatchRule: String,
+                covers: Int
             ): Array[Row] = {
               val typedSql = typeScalarDeltaStage(plannedSql)
               val stageSql = typedSql.getOrElse(plannedSql)
