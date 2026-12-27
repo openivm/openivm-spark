@@ -28,8 +28,8 @@ import scala.util.control.NonFatal
   * `views=<a+b>` selects views; `copy=true` adds `rp_wincopy`, rp_win over a retained copy of its input;
   * `hours=<h>` moves the clock past day `n`; `behind=<h>` evaluates each view `h` hours behind the highest floor
   * below which its inputs keep no rows (negative: past it), where a refusal as too far behind that floor that moved
-  * neither the view's table nor its input record is the passing outcome; `cine=false` skips dbt's CREATE IF NOT
-  * EXISTS before the statement.
+  * neither the view's table nor its input record is the passing outcome (`guard=true` judges a run at day `n` so);
+  * `cine=false` skips dbt's CREATE IF NOT EXISTS before the statement.
   */
 object LhRecoveryProbe {
   // `t0=<instant>` moves day 0; days before the actual time let a refresh raise a retained floor, which a clock
@@ -157,7 +157,8 @@ object LhRecoveryProbe {
           clock match {
             case None => println(s"LH_RECOVERY ${probe.name} $phase day=$day NOFLOOR")
             case Some(when) =>
-              exit = math.max(exit, evaluate(spark, phase, day, probe, when, cine, a.get("behind").nonEmpty))
+              val guard = a.get("behind").nonEmpty || a.get("guard").contains("true")
+              exit = math.max(exit, evaluate(spark, phase, day, probe, when, cine, guard))
           }
         }
     } catch {
