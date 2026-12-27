@@ -82,6 +82,20 @@ private[commands] object WriteSizing {
       else optimizedWrite(spark)
     } catch { case NonFatal(_) => Map.empty }
 
+  /** The settings of a CREATE's initial load into a table of `properties`.
+    *
+    * A load writes a file per partition of its plan, one per shuffle partition or per file it reads, however small,
+    * and the view's first refresh in a later driver compacts them. With more than one shuffle partition the load
+    * writes through Delta's optimized write instead, binned by its bytes. A table that sets optimized write itself
+    * keeps its own setting.
+    */
+  def loadConf(spark: SparkSession, properties: Map[String, String]): Map[String, String] =
+    if (
+      spark.sessionState.conf.numShufflePartitions <= 1 ||
+      properties.keys.exists(_.equalsIgnoreCase("delta.autoOptimize.optimizeWrite"))
+    ) Map.empty
+    else optimizedWrite(spark)
+
   /** Delta's optimized write, binning by bytes to the size auto compaction targets unless the session sets its own
     * bins.
     */

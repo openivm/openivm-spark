@@ -3320,7 +3320,7 @@ with `by=merge`:
 Set `spark.openivm.refresh.windowTupleSlice.enabled=false` to replace every
 partition the per-column scope reaches again.
 
-## Refresh file sizing
+## Write file sizing
 
 A refresh sizes its writes by their bytes, on any master, so a small change
 writes one file rather than one per shuffle partition or per file it read. The
@@ -3351,6 +3351,13 @@ is regrouped onto its writers; one still to compute and larger than
 `spark.sql.files.openCostInBytes` is redistributed instead, so the stage that
 computes it keeps its parallelism. The changed keys a window view's replacement
 caches are counted before its `MERGE` reads them, and regrouped the same way.
+
+A `CREATE` sizes its initial load too. With more than one shuffle partition, the
+load writes through Delta's optimized write, binned into files of that target
+size, rather than a file per shuffle partition or per file it read, which the
+view's first refresh in a later driver would compact. The setting applies to the
+load alone, on the `CREATE`'s own session. A view whose `TBLPROPERTIES` set
+`delta.autoOptimize.optimizeWrite` keeps its own setting.
 
 ## Refresh timing
 

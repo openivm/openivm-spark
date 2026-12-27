@@ -5,6 +5,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.OpenIvmCostCountBus
 import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart, SparkListenerStageCompleted}
 import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.actions.{CommitInfo, RemoveFile}
 import org.openivm.spark.common.FeatureGate
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -364,5 +365,40 @@ class ClusterWriteSizingSpec extends IvmParitySpecBase("cluster-write-sizing") w
       widest should be < 500
       assertMvCorrect(view, query.format(""))
     }
+  }
+
+  it("writes a CREATE's load by its bytes, so a later driver's first refresh compacts at most two files") {
+    val table = "cws_load_src"
+    val view  = "cws_load"
+    eventTable(table)
+    events(table, 0L, 6000, files = 300)
+    val query = s"SELECT id, event_date, k, kind, payload FROM $table %s WHERE kind = 'signal'"
+    sql(
+      s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash', " +
+        s"'delta.autoOptimize.autoCompact'='true') REFRESH POLICY INCREMENTAL STRICT AS ${query.format(options)}"
+    ).collect()
+    val log     = DeltaLog.forTable(spark, new Path(mvDataLocation(view)))
+    val created = log.update()
+    created.numOfFiles shouldBe 1L
+    assertMvCorrect(view, query.format(""))
+    // The test build pins Delta's switch off, so nothing has compacted the view in this driver: its first commit under
+    // the table's own property compacts the view's small files, as a later driver's first refresh does.
+    val compaction = "spark.databricks.delta.autoCompact.enabled"
+    val pinned     = spark.conf.getOption(compaction)
+    spark.conf.unset(compaction)
+    try {
+      events(table, 10000L, 900, files = 192)
+      refresh(view)
+    } finally pinned.foreach(spark.conf.set(compaction, _))
+    val compacted = log
+      .getChanges(created.version + 1, failOnDataLoss = false)
+      .map { case (_, actions) =>
+        if (actions.exists { case c: CommitInfo => c.operation == "OPTIMIZE"; case _ => false })
+          actions.count(_.isInstanceOf[RemoveFile])
+        else 0
+      }
+      .sum
+    compacted should be <= 2
+    assertMvCorrect(view, query.format(""))
   }
 }
