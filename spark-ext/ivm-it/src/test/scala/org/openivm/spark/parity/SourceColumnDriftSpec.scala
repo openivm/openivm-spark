@@ -2,7 +2,7 @@ package org.openivm.spark.parity
 
 import org.apache.spark.sql.types.StructType
 import org.openivm.spark.commands.{MaterializedViewLifecycle, SourceReadColumns}
-import org.openivm.spark.common.MvCatalog
+import org.openivm.spark.common.{ChangeFeedMode, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParityMode, IvmParitySpecBase}
 
 import java.io.File
@@ -113,20 +113,24 @@ abstract class SourceColumnDriftScenarios(mixedCase: Boolean = false)
     write(source, 10)
     incremental(views)
     rebuild(source, columns :+ "extra", "(1, 1, 10, 'a', 7), (3, 2, 25, 'c', 8), (5, 4, 50, 'e', 9)")
-    // A rebuild replaces the source, as one without the new column does: AUTO recomputes, STRICT refuses that.
+    // The rebuild replaces the source in place under a new table ID. In CDF mode every view reads that as the
+    // difference of the source's rows (#503); with write interception AUTO recomputes and STRICT refuses that.
+    val cdf = changeFeedMode == ChangeFeedMode.Cdf
     views.filterNot(_.strict).foreach { view =>
       withClue(s"${view.name}: ")(Set("full_refresh_executed", "incremental_executed") should contain(refresh(view)))
       assertMvCorrect(view.name, view.body)
     }
-    views.filter(_.strict).foreach { view =>
-      withClue(s"${view.name}: ") {
-        val message = failure(view)
-        message should include("INCREMENTAL STRICT refuses a full refresh")
-        message should not include "INCOMPATIBLE_VIEW_SCHEMA_CHANGE"
+    if (cdf) incremental(views.filter(_.strict))
+    else
+      views.filter(_.strict).foreach { view =>
+        withClue(s"${view.name}: ") {
+          val message = failure(view)
+          message should include("INCREMENTAL STRICT refuses a full refresh")
+          message should not include "INCOMPATIBLE_VIEW_SCHEMA_CHANGE"
+        }
       }
-    }
     write(source, 11)
-    incremental(views.filterNot(_.strict))
+    incremental(if (cdf) views else views.filterNot(_.strict))
   }
 
   it("keeps views incremental and exact when a column no view reads is renamed") {

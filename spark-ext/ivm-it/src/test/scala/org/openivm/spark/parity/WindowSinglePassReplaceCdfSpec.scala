@@ -29,6 +29,12 @@ class WindowSinglePassReplaceCdfSpec extends IvmParitySpecBase("window-single-pa
       .filter(_.viewName.split("\\.").last == viewName)
       .exists(_.detail == "phase=cdf_window_net_change_probe")
 
+  private def nettedImages(viewName: String): Boolean =
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .filter(_.viewName.split("\\.").last == viewName)
+      .exists(_.stepName == "change_images_netted")
+
   describe("WINDOW_PARTITION single-pass replacement with a named affected-key view") {
     it("keeps global window changes incremental for downstream consumers") {
       sql("CREATE TABLE wspr_global_sales(id INT, amount INT) USING DELTA")
@@ -129,7 +135,9 @@ class WindowSinglePassReplaceCdfSpec extends IvmParitySpecBase("window-single-pa
       refreshMv("wspr_noop_mv")
       assertMvCorrect("wspr_noop_mv", viewSql)
       mvDataVersion("wspr_noop_mv") shouldBe upstreamVersion
-      ranNetChangeProbe("wspr_noop_mv") shouldBe true
+      // The batch's images cancel before key discovery (#544), so the net-change probe has nothing to check.
+      nettedImages("wspr_noop_mv") shouldBe true
+      ranNetChangeProbe("wspr_noop_mv") shouldBe false
 
       refreshMv("wspr_noop_downstream")
       assertMvCorrect("wspr_noop_downstream", downstreamSql)
@@ -175,7 +183,10 @@ class WindowSinglePassReplaceCdfSpec extends IvmParitySpecBase("window-single-pa
           assertMvCorrect(parent, s"SELECT DISTINCT region, item_value FROM $base")
           RefreshProfileCatalog.removeAll(spark)
           refreshMv(target)
-          ranNetChangeProbe(targetShort) shouldBe true
+          // Images that only move the parent's hidden DISTINCT count cancel before key discovery (#544), so the
+          // net-change probe runs only when a public row changed.
+          ranNetChangeProbe(targetShort) shouldBe changed
+          if (!changed) nettedImages(targetShort) shouldBe true
           CdfWatermarkCatalog.get(spark, target, parent) shouldBe Some(1L)
           refreshMv(child)
           val targetRows = spark.table(target)

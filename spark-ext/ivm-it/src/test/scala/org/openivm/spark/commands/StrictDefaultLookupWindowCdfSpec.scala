@@ -492,13 +492,17 @@ class StrictDefaultLookupWindowCdfSpec extends IvmParitySpecBase("strict-default
     routes(f, restamp) shouldBe Map("ranked" -> ranked, "netted" -> defaulted)
     mvDataVersion(f.view) shouldBe written
 
-    // A history row older than the winner republishes only its path's latest version. That lookup is
-    // keyed by the engagement itself, so its feed is not netted and selects just that path's owners.
+    // A history row older than the winner republishes only its path's latest version, with the same values.
+    // That lookup is keyed by the engagement itself, so the default netting leaves it out, but its images
+    // cancel (#544): they select no owner and the view writes nothing.
     sql(s"INSERT INTO ${p}_stg_engagement_product_history_raw VALUES ('path-4', 'V1', 'BASIC', ${time("-5")})")
-    val older = withClue(s"older row: ${defaultChanges(f, publicDefaults)}: ") {
-      refresh(f, Some("ei.engagement_path = 'path-4'"))
-    }
-    routes(f, older) shouldBe Map("ranked" -> ranked, "netted" -> Set("dim_product_tier", "dim_product_version"))
+    val latest = "int_engagement_version_latest" -> "engagement_path_norm = 'path-4'"
+    val older  = defaultChanges(f, publicDefaults :+ latest)
+    older should include("int_engagement_version_latest default[delete=1,insert=1]")
+    val restated = withClue(s"older row: $older: ")(refresh(f))
+    restated.get("window_execution_scope") shouldBe Some("scope=affected_partitions;changed_keys=0;selected_rows=0")
+    routes(f, restated) shouldBe Map("ranked" -> ranked, "netted" -> Set("dim_product_tier", "dim_product_version"))
+    mvDataVersion(f.view) shouldBe written
 
     // Existing values only: a later version for some paths, with known tiers and versions.
     sql(s"""INSERT INTO ${p}_stg_engagement_product_history_raw VALUES
