@@ -15057,8 +15057,10 @@ case class RefreshMaterializedViewCommand(
                     Some(source -> currentRelations(source))
                   else {
                     val relation = currentSourceRelations.get(source).orElse {
-                      try Some(StatementSnapshots.table(spark, source))
-                      catch { case _: AnalysisException => None }
+                      try {
+                        DeltaTableVersion.analyzedTable(spark, source)
+                        Some(StatementSnapshots.table(spark, source))
+                      } catch { case _: AnalysisException => None }
                     }
                     relation
                       .flatMap(MvProjectionSource.readProjection(spark, _, Map("versionAsOf" -> version.toString)))
@@ -21809,7 +21811,7 @@ case class RefreshMaterializedViewCommand(
   ): Option[String] = {
     import MvCommandHelper._
     val cols: Set[String] =
-      try spark.table(sqlIdent(name)).schema.fieldNames.toSet
+      try DeltaTableVersion.analyzedTable(spark, sqlIdent(name)).schema.fieldNames.toSet
       catch { case _: Throwable => Set.empty[String] }
     countMonoidColumn(cols, definition)
   }
@@ -22052,7 +22054,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
       path.getFileSystem(hadoopConf).makeQualified(path).toUri.normalize()
     val registeredData = qualified(new Path(meta.location))
     lazy val analyzed =
-      try Some(spark.table(ident).queryExecution.analyzed)
+      try Some(DeltaTableVersion.analyzedTable(spark, ident))
       catch { case _: AnalysisException => None }
     val publicExists = directDelta.isDefined ||
       (reuseResolution && dataOwned && meta.usesBackingDataTable && analyzed.isDefined) ||

@@ -246,7 +246,7 @@ object WorkloadFactsRegistry {
     catalogTable.fold(Map.empty[String, String])(_.properties)
 
   private def tableSchema(spark: SparkSession, table: String): StructType =
-    try spark.table(table).schema
+    try DeltaTableVersion.analyzedTable(spark, table).schema
     catch { case _: Throwable => StructType(Nil) }
 
   private[common] def sessionForeignKeys(

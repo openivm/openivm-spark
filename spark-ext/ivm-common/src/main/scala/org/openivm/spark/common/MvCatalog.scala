@@ -1423,7 +1423,7 @@ object MvCatalog {
         .map(view => parts(view.identifier))
     }
     val caseSensitive = spark.sessionState.conf.caseSensitiveAnalysis
-    (try entry(spark.table(sqlName).queryExecution.analyzed)
+    (try entry(DeltaTableVersion.analyzedTable(spark, sqlName))
     catch { case NonFatal(_) => unresolvedView })
       .map(_.map(part => if (caseSensitive) part else part.toLowerCase(java.util.Locale.ROOT)))
   }

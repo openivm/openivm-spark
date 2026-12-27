@@ -160,7 +160,7 @@ private[spark] object SessionCatalogLookup {
   private def resolve(spark: SparkSession, id: TableIdentifier, refused: Throwable): Resolution = {
     val asked = id.database.getOrElse(spark.sessionState.catalog.getCurrentDatabase)
     val analyzed =
-      try Right(spark.table(quoted(id)).queryExecution.analyzed)
+      try Right(DeltaTableVersion.analyzedTable(spark, quoted(id)))
       catch {
         case error: AnalysisException => Left(error)
         case NonFatal(error) =>

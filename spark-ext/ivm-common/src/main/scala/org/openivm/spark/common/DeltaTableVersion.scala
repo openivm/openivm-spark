@@ -3,12 +3,14 @@ package org.openivm.spark.common
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{AnalysisException, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
 import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTableType}
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, View}
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.files.TahoeFileIndex
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
+import org.apache.spark.sql.openivm.SparkSessionAccess
 import org.apache.spark.sql.types.StructType
 import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
 
@@ -160,7 +162,7 @@ object DeltaTableVersion {
     * Unexpected metadata read failures propagate instead of implying absence.
     */
   def registeredDeltaLogOption(spark: SparkSession, tableRef: String): Option[DeltaLog] =
-    try registeredDeltaLogOption(spark.table(tableRef).queryExecution.analyzed)
+    try registeredDeltaLogOption(analyzedTable(spark, tableRef))
     catch { case _: AnalysisException => None }
 
   private[spark] def registeredDeltaLogOption(plan: LogicalPlan): Option[DeltaLog] =
@@ -210,7 +212,7 @@ object DeltaTableVersion {
     * references OpenIVM has to read are outside that space: a source as the
     * analyzer reports it (CATALOG-qualified `spark_catalog.<db>.<table>`), and a
     * managed-lakehouse alias whose database the platform rewrites to an encoded
-    * namespace. Both resolve normally through `spark.table` and land on the same
+    * namespace. Both resolve normally through the analyzer and land on the same
     * `TahoeFileIndex`, so the log is taken from the analyzed plan instead of
     * failing closed. Analysis only — no Spark job is submitted.
     */
@@ -224,7 +226,18 @@ object DeltaTableVersion {
     * @param tableRef qualified target identifier
     */
   def analyzedDeltaLogOption(spark: SparkSession, tableRef: String): Option[DeltaLog] =
-    deltaLogFromPlan(spark.table(tableRef).queryExecution.analyzed)
+    deltaLogFromPlan(analyzedTable(spark, tableRef))
+
+  /** `name` analyzed as `spark.table(name)` analyzes it, with the same `AnalysisException` when it does not resolve.
+    * Unlike `spark.table`, a name that does not resolve posts no SQL execution: Spark 4 starts and fails one for every
+    * Dataset whose analysis fails, and listeners that read that execution's plan log the analysis error again.
+    */
+  private[spark] def analyzedTable(spark: SparkSession, name: String): LogicalPlan =
+    SparkSessionAccess.withActiveSession(spark) {
+      spark.sessionState
+        .executePlan(UnresolvedRelation(spark.sessionState.sqlParser.parseMultipartIdentifier(name)))
+        .analyzed
+    }
 
   private[spark] def deltaLogFromPlan(plan: LogicalPlan): Option[DeltaLog] =
     plan.collectFirst {

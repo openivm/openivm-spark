@@ -36,7 +36,7 @@ object TempViewSql {
   private[common] def referencesThreePartName(sql: String): Boolean = ThreePartName.findFirstIn(sql).nonEmpty
 
   private def rebindUnresolvableView(spark: SparkSession, view: String, body: String): Unit =
-    try spark.table(view).queryExecution.assertAnalyzed()
+    try DeltaTableVersion.analyzedTable(spark, view)
     catch {
       case viewError: AnalysisException =>
         try {

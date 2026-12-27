@@ -264,7 +264,7 @@ object CdfChangePropagation {
           .exists(log => log.tableExists && logHasCdf(log))
       case None =>
         val plan =
-          try spark.table(name).queryExecution.analyzed
+          try DeltaTableVersion.analyzedTable(spark, name)
           catch { case _: AnalysisException => return false }
         // Only the persisted row-local MV projection contract allows CDF through a
         // VIEW. Other views may filter/join rows and cannot expose the backing feed.
