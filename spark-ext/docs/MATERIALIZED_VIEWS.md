@@ -897,6 +897,23 @@ It claims no key it can't prove. For example, `DATE_FORMAT(d, 'yyyyMMdd')` of
 a unique `d` isn't a key, because the session's datetime parser policy can
 format two dates alike. Declare such a key instead.
 
+Grouping, joins and sorting compare `FLOAT` and `DOUBLE` values as equal when
+they differ only in the sign of zero or a NaN's payload, as a collation other
+than the default does for strings that differ. So the engine never leaves out
+of a key a function that can tell such values apart: `GROUP BY d,
+CAST(d AS STRING)` over a `DOUBLE` `d` can return `0.0` twice, as `'0.0'` and
+as `'-0.0'`, so its rows are unique only on both columns, and a
+`ROW_NUMBER()` ordered by `d` alone over them is refused with
+`NONDETERMINISTIC_WINDOW_ORDER` ([#561](https://github.com/openivm/openivm-spark/issues/561)).
+Arithmetic, rounding, numeric casts and comparisons give such values equal
+results, so `GROUP BY d, ROUND(d, 2)` stays unique on `d`. The finding names
+the order that fixes it, such as `ORDER BY d, s`, or
+`ORDER BY d, CAST(d AS STRING)` where the window's own `SELECT` computes the
+cast. An aggregate that keeps one row's value is checked the same way:
+`max_by(CAST(d AS STRING), d)` is refused with
+`NONDETERMINISTIC_AGGREGATE_ORDER` and told to rank by
+`struct(d, CAST(d AS STRING))`.
+
 #### Declared unique keys
 
 When a view's rows are unique on a key the engine can't prove, such as a
