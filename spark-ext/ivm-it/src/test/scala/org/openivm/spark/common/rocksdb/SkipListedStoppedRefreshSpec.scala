@@ -185,6 +185,14 @@ class SkipListedStoppedRefreshSpec extends StrictRefreshLagSpecBase("skip-listed
     (create, latest(ledger), recorded)
   }
 
+  // Runs `body` with each MERGE rewriting the files it changes rather than marking rows in deletion vectors.
+  private def withMergeRewrites[T](body: => T): T = {
+    val key = "spark.databricks.delta.merge.deletionVectors.persistent"
+    spark.conf.set(key, "false")
+    try body
+    finally spark.conf.unset(key)
+  }
+
   it("restores and replays a view whose retained chain the lost publication held, keeping its skipped DELETE") {
     val view                       = "slrc_latest"
     val (create, oracle, recorded) = lostChain("slrc", view)
@@ -202,7 +210,7 @@ class SkipListedStoppedRefreshSpec extends StrictRefreshLagSpecBase("skip-listed
     // the class conf.
     spark.conf.set(FeatureGate.AppendStateEnabledKey, "false")
     val view                       = "slrv_latest"
-    val (create, oracle, recorded) = lostChain("slrv", view)
+    val (create, oracle, recorded) = withMergeRewrites(lostChain("slrv", view))
     vacuum(meta(view).location, recorded)
     val live = mvDataVersion(view)
 
@@ -233,7 +241,7 @@ class SkipListedStoppedRefreshSpec extends StrictRefreshLagSpecBase("skip-listed
   it("resumes at dbt's CREATE IF NOT EXISTS a lost refresh it can neither publish nor restore") {
     spark.conf.set(FeatureGate.AppendStateEnabledKey, "false")
     val view                       = "slrd_latest"
-    val (create, oracle, recorded) = lostChain("slrd", view)
+    val (create, oracle, recorded) = withMergeRewrites(lostChain("slrd", view))
     vacuum(meta(view).location, recorded)
 
     coldStart()
