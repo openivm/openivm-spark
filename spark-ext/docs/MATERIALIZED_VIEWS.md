@@ -900,7 +900,11 @@ rows of the version of the view's table that the check recorded, or of a later
 version that only maintenance such as `OPTIMIZE`, or a `RESTORE` back to those
 rows, follows. It reads the rows that hold those keys, which Delta's file
 statistics usually narrow to a few files, so its cost follows the change
-rather than the view.
+rather than the view. Text keys compare as bytes, so `CAST(X'80' AS STRING)`
+and the U+FFFD it decodes to are different keys. Delta's statistics and Spark's
+Parquet filters decode text, so a written key that isn't valid UTF-8 doesn't
+narrow the files the check reads, and no text key does while a file's lowest or
+highest value of it isn't valid UTF-8.
 Any other refresh, such as the first one after CREATE, checks every row with
 one aggregate, as does one that rewrote more than a quarter of the table. The
 refresh profile records which it ran as the step `unique_key_check`, with
