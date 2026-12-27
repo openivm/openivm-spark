@@ -66,6 +66,11 @@ object FeatureGate {
   val StateSyncAsyncEnabledKey: String           = "spark.openivm.stateSync.async.enabled"
   val StateSyncCheckpointReuseEnabledKey: String = "spark.openivm.stateSync.checkpointReuse.enabled"
 
+  /** Publish a closed store's last capture again, without opening the store, while its files stay exactly as that
+    * capture left them (default true). See STATE_SYNCHRONIZATION.md.
+    */
+  val StateSyncClosedStoreCopyEnabledKey: String = "spark.openivm.stateSync.closedStoreCopy.enabled"
+
   /** Consecutive failed asynchronous backup passes before the retry loop parks. Parked requests
     * stay pending: the next asynchronous request or the session-end drain publishes them.
     */
@@ -793,6 +798,9 @@ object FeatureGate {
 
   def stateSyncCheckpointReuseEnabled(spark: SparkSession): Boolean =
     boolConf(spark.sparkContext.getConf, StateSyncCheckpointReuseEnabledKey, default = false)
+
+  def stateSyncClosedStoreCopyEnabled(spark: SparkSession): Boolean =
+    boolConf(spark.sparkContext.getConf, StateSyncClosedStoreCopyEnabledKey, default = true)
 
   def stateSyncRetainGenerations(spark: SparkSession): Int =
     math.max(2, spark.sparkContext.getConf.getInt(StateSyncRetainGenerationsKey, StateSyncRetainGenerationsDefault))
