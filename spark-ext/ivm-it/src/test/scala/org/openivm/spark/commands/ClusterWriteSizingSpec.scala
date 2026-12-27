@@ -361,6 +361,46 @@ class ClusterWriteSizingSpec extends IvmParitySpecBase("cluster-write-sizing") w
     }
   }
 
+  // A clocked key slice, a program's suffix INSERT and a program's MERGE, with nothing to size them by: AQE coalesces no
+  // shuffle, as on Fabric; Delta 3.2 writes no checksum to size a key slice from, and a 1 KiB partition makes Delta 4.2's
+  // inputs larger than a partition, as a production input is.
+  for (
+    (shape, template) <- Seq(
+      "numbered window" -> "SELECT k, id, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY id, struct(*)) AS rn FROM %s",
+      "running window" -> ("SELECT k, id, v, SUM(v) OVER (PARTITION BY k ORDER BY id, struct(*) ROWS BETWEEN " +
+        "UNBOUNDED PRECEDING AND CURRENT ROW) AS total FROM %s"),
+      "grouped" -> "SELECT k, COUNT(*) AS n, SUM(v) AS total FROM %s GROUP BY k"
+    )
+  )
+    it(s"writes a $shape view's changed keys in one file when no input size bounds them") {
+      withConf(
+        "spark.sql.optimizer.canChangeCachedPlanOutputPartitioning" -> "false",
+        "spark.sql.adaptive.coalescePartitions.enabled"             -> "false",
+        "spark.sql.files.maxPartitionBytes"                         -> "1024"
+      ) {
+        val name  = shape.takeWhile(_ != ' ')
+        val table = s"cws_keys_src_$name"
+        val view  = s"cws_keys_$name"
+        val query = template.format(table)
+        sql(s"CREATE TABLE $table (k STRING, id BIGINT, v BIGINT) USING DELTA")
+        sql(s"INSERT INTO $table SELECT concat('w', CAST(id % 1000 AS STRING)), id, id % 13 FROM range(0, 10000)")
+          .collect()
+        create(view, query)
+        assertMvCorrect(view, query)
+        // 240 of 1,000 keys, as a refresh on Spark 3.5 that wrote 185 files: rows after each key's, then before them.
+        Seq((100000L, 0, 1L), (-1L, 500, -1L)).foreach { case (from, first, step) =>
+          sql(
+            s"INSERT INTO $table SELECT concat('w', CAST($first + id AS STRING)), $from + $step * id, id % 7 " +
+              "FROM range(0, 240)"
+          ).collect()
+          withClue(s"from $from: ") {
+            filesAdded(view)(refresh(view)) should be <= 2
+          }
+          assertMvCorrect(view, query)
+        }
+      }
+    }
+
   // A daily snapshot input and a view of the latest snapshot row per key over a calendar window, as in #582.
   it("replaces a calendar window's changed partitions in one file, writing in fewer tasks than shuffle partitions") {
     // AQE splits the copying MERGE's join over every slot, as for a larger view on a large pool.

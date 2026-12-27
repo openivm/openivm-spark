@@ -1,6 +1,8 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.expressions.Literal
+import org.apache.spark.sql.catalyst.plans.logical.{InsertIntoStatement, MergeIntoTable, OverwriteByExpression}
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.internal.SQLConf
@@ -19,6 +21,9 @@ import scala.util.control.NonFatal
 private[commands] object WriteSizing {
 
   val OptimizedWrite: String = DeltaSQLConf.DELTA_OPTIMIZE_WRITE_ENABLED.key
+
+  // The subquery [[sizedSql]] sizes, which a statement then writes on its writers.
+  private val SizedAlias = "openivm_sized"
 
   /** The writers of a result of `bytes`. */
   def writers(spark: SparkSession, bytes: BigInt): Int = {
@@ -59,7 +64,7 @@ private[commands] object WriteSizing {
       if (n >= conf.numShufflePartitions) query
       else {
         val hint = if (bytes <= conf.filesOpenCostInBytes) "COALESCE" else "REPARTITION"
-        s"SELECT /*+ $hint($n) */ * FROM ($query) openivm_sized"
+        s"SELECT /*+ $hint($n) */ * FROM ($query) $SizedAlias"
       }
     } catch { case NonFatal(_) => query }
 
@@ -96,19 +101,41 @@ private[commands] object WriteSizing {
     ) Map.empty
     else optimizedWrite(spark)
 
-  /** The settings of a refresh statement `sql`. A keyed `INSERT ... REPLACE WHERE` writes the rows of the keys it
-    * replaces in whatever partitions its plan ends with, and a staged or cached input keeps every shuffle partition
-    * where AQE may not coalesce it, so it writes through optimized write, binned by its bytes. Any other statement, and
-    * a replacement of the whole table, keeps the session's settings.
+  /** The settings of a refresh statement `sql`. An `INSERT INTO`, a keyed `INSERT ... REPLACE WHERE` or a `MERGE INTO`
+    * writes its rows in whatever partitions its plan ends with, every shuffle partition where AQE coalesces none,
+    * however few they are: the rows a window's suffix appends, the keys a ranked view replaces, or a `MERGE` that joins
+    * its source to the view and rewrites the files it touches. It writes through optimized write instead, binned by its
+    * bytes. Any other statement, a replacement of the whole table and a statement [[sizedSql]] sized keep the session's
+    * settings.
     */
-  def replaceConf(spark: SparkSession, sql: String): Map[String, String] = {
-    val upper = sql.trim.toUpperCase(java.util.Locale.ROOT)
-    if (
-      spark.sessionState.conf.numShufflePartitions <= 1 || !upper.startsWith("INSERT INTO") ||
-      !upper.contains("REPLACE WHERE") || upper.matches("(?s).*REPLACE WHERE\\s+TRUE\\b.*")
-    ) Map.empty
+  def statementConf(spark: SparkSession, sql: String): Map[String, String] =
+    if (spark.sessionState.conf.numShufflePartitions <= 1 || sql.contains(SizedAlias) || !shuffledWrite(spark, sql))
+      Map.empty
     else optimizedWrite(spark)
-  }
+
+  private def shuffledWrite(spark: SparkSession, sql: String): Boolean =
+    try
+      spark.sessionState.sqlParser.parsePlan(sql).exists {
+        case insert: InsertIntoStatement    => !insert.overwrite
+        case replace: OverwriteByExpression => replace.deleteExpr != Literal.TrueLiteral
+        case _: MergeIntoTable              => true
+        case _                              => false
+      }
+    catch {
+      case NonFatal(_) =>
+        val upper = sql.trim.toUpperCase(java.util.Locale.ROOT)
+        (upper.startsWith("INSERT INTO") || upper.startsWith("MERGE INTO")) &&
+        !upper.matches("(?s).*REPLACE WHERE\\s+TRUE\\b.*")
+    }
+
+  /** The settings of a keyed overwrite (`replaceWhere`) of rows nothing sized by their bytes. CompactCdfWrite sizes
+    * such a slice from its inputs' Delta checksums, which Delta 3.2 doesn't write, and only while those inputs fit one
+    * partition (`spark.sql.files.maxPartitionBytes`), so a slice of a larger input keeps the partitions its plan ends
+    * with, every shuffle partition where AQE coalesces none. It writes through optimized write instead, binned by its
+    * bytes.
+    */
+  def sliceConf(spark: SparkSession): Map[String, String] =
+    if (spark.sessionState.conf.numShufflePartitions <= 1) Map.empty else optimizedWrite(spark)
 
   /** Delta's optimized write, binning by bytes to the size auto compaction targets unless the session sets its own
     * bins.

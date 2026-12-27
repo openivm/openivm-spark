@@ -3343,6 +3343,17 @@ by their bytes into files of that target size, unless the session sets
 then writes one file, and the join keeps its parallelism. Both settings apply to
 that `MERGE` alone, on the refresh's own session.
 
+A statement of a view's refresh program writes its rows in whatever partitions
+its plan ends with: an `INSERT INTO` of the rows a window's suffix appends, a
+keyed `INSERT ... REPLACE WHERE` of a ranked view's keys, or a `MERGE INTO` that
+rewrites the view's files it touches. So does the slice of a window or `UNION`
+view that a refresh replaces by its keys (`replaceWhere`), which is sized from
+its inputs' Delta checksums only while they fit one partition
+(`spark.sql.files.maxPartitionBytes`); Delta 3.2 writes no checksums. Each of
+these that nothing sized by its bytes turns on optimized write for that write
+alone, binned the same way. An `INSERT OVERWRITE` and a `REPLACE WHERE` of the
+whole table keep the session's settings.
+
 Sizing doesn't rely on AQE. A result a refresh caches or stages keeps every
 shuffle partition when AQE may not change a cached plan's partitioning
 (`spark.sql.optimizer.canChangeCachedPlanOutputPartitioning=false`, as on
