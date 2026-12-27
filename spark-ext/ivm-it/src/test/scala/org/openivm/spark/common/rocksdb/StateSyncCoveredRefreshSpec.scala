@@ -96,10 +96,12 @@ class StateSyncCoveredRefreshSpec extends IvmParitySpecBase("state-sync-covered"
       all.foreach { case (name, _) => refreshMv(name) }
     }
     val stores =
-      Option(new File(state, "_openivm/mvs").listFiles()).toSeq.flatten.map(new File(_, "rocksdb")).filter(_.isDirectory)
+      Option(new File(state, "_openivm/mvs").listFiles()).toSeq.flatten
+        .map(new File(_, "rocksdb"))
+        .filter(_.isDirectory)
     def retained: Int = stores.map(store => Option(new File(store, "openivm-manifests").list()).fold(0)(_.length)).sum
-    val published = commits
-    val manifests = retained
+    val published     = commits
+    val manifests     = retained
     // What a maintenance pass does to each store it holds open, here keeping only each store's current version.
     durableWrites {
       stores.foreach(store => OpenIvmRocksDBRegistry.getOrOpen(spark, store.getPath, Seq.empty).cleanup(0))
