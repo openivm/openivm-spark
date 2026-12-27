@@ -8,11 +8,13 @@ import org.apache.spark.sql.delta.actions.{
   AddCDCFile,
   AddFile,
   CommitInfo,
+  DeletionVectorDescriptor,
   DomainMetadata,
   Metadata,
   Protocol,
   RemoveFile
 }
+import org.apache.spark.sql.delta.util.JsonUtils
 
 import scala.util.control.NonFatal
 
@@ -598,7 +600,7 @@ object DeltaCommitClassifier {
     actions.exists { case add: AddFile => add.dataChange && add.deletionVector != null; case _ => false }
 
   private def isNoDataChangeOnly(actions: Seq[Action], operation: String): Boolean =
-    hasNoDataChange(actions) && (isKnownNoopOperation(operation) || hasNoFileActions(actions))
+    hasNoDataChange(actions) && (isKnownNoopOperation(operation) || hasNoFileActions(actions)) && keepsRowCount(actions)
 
   private[spark] def isPurge(actions: Seq[Action]): Boolean =
     actions.collect { case info: CommitInfo => info } match {
@@ -622,9 +624,37 @@ object DeltaCommitClassifier {
     }
 
   private def isKnownNoopOperation(operation: String): Boolean =
-    operation == "OPTIMIZE" || operation == "VACUUM START" || operation == "VACUUM END" || operation.contains(
+    isOptimize(operation) || operation == "VACUUM START" || operation == "VACUUM END" || operation.contains(
       "TBLPROPERTIES"
     )
+
+  /** Whether `operation` is Delta's OPTIMIZE or a variant Fabric commits the same compaction under, such as
+    * OPTIMIZE_VORDER_FAST_REWRITE for its V-Order rewrite. Only the commit's actions show that it keeps every row.
+    */
+  private[spark] def isOptimize(operation: String): Boolean =
+    operation == "OPTIMIZE" || operation.startsWith("OPTIMIZE_")
+
+  /** Whether a commit keeps the number of live rows: the rows its removed files held equal the rows its added files
+    * hold, each less the rows its deletion vector deletes. A file without a row count leaves the number unknown, which
+    * this check does not refuse.
+    */
+  private[spark] def keepsRowCount(actions: Seq[Action]): Boolean = {
+    def live(stats: String, dv: DeletionVectorDescriptor): Option[Long] =
+      numRecords(stats).map(_ - Option(dv).map(_.cardinality).getOrElse(0L))
+    val removed = actions.collect { case file: RemoveFile => live(file.stats, file.deletionVector) }
+    val added   = actions.collect { case file: AddFile => live(file.stats, file.deletionVector) }
+    (removed ++ added).exists(_.isEmpty) || removed.flatten.sum == added.flatten.sum
+  }
+
+  private def numRecords(stats: String): Option[Long] =
+    Option(stats).filter(_.nonEmpty).flatMap { json =>
+      scala.util
+        .Try(Option(JsonUtils.mapper.readTree(json).get("numRecords")))
+        .toOption
+        .flatten
+        .filter(_.isIntegralNumber)
+        .map(_.asLong)
+    }
 
   private def isProvenAppend(
       actions: Seq[Action],

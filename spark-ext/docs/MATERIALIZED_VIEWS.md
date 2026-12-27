@@ -1694,7 +1694,8 @@ unwritten segments.
 
 The view's own Delta table keeps the subscription's baseline only while its
 log proves that the rows and the table contract are unchanged: row-preserving
-`OPTIMIZE`, `REORG ... APPLY (PURGE)` and `VACUUM`, the read-neutral properties
+`OPTIMIZE`, including Fabric's `OPTIMIZE_VORDER_FAST_REWRITE`, `REORG ... APPLY
+(PURGE)` and `VACUUM`, the read-neutral properties
 above and column comments, or a `RESTORE` back to the recorded version that
 only such maintenance follows. Any other history since the last refresh is
 `state_lag`. Examples are a `RESTORE` to another version, another writer's
