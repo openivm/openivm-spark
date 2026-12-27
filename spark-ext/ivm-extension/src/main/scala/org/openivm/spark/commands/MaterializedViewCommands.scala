@@ -5202,7 +5202,14 @@ case class CreateMaterializedViewCommand(
           else if (ViewExtendedStats.pending(spark, live)) "full:stamp"
           else
             try if (restatesSubscription(spark, live, approval, locked = false)) "light" else "full:baseline"
-            catch { case NonFatal(_) => "full:refused" }
+            catch {
+              case NonFatal(e) =>
+                logWarning(
+                  s"[openivm-mv] view='${MvCommandHelper.sqlIdent(name)}' outcome='restatement_check_refused' " +
+                    s"error='$e'"
+                )
+                "full:refused"
+            }
         }(check => s"restatement_check=$check")
         OpenIvmExecutionSpan.recordActiveRestatementCheck(check)
         if (check != "light") None

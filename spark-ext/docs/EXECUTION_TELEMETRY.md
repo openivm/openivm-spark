@@ -50,7 +50,9 @@ report admission separately.
 A `CREATE MATERIALIZED VIEW IF NOT EXISTS` that restates a view with Delta
 input options reports `restatement_check`: `light` when the view's existence
 check held without its locks, or `full:` and why the statement took them
-(`registration`, `baseline`, `refused` or `stamp`). See
+(`registration`, `baseline`, `refused` or `stamp`). A refused check also logs
+a driver warning, `outcome='restatement_check_refused'`, with the error it
+raised. See
 [Materialized views](MATERIALIZED_VIEWS.md#per-view-refresh-policy).
 
 A CREATE or REFRESH reports how long it ran on its thread before its span
