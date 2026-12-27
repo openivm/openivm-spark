@@ -254,6 +254,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
       key.nonEmpty && !meta.properties.contains(MvColumnContract.VerifiedUniqueKey)
     }
     Try(MvCatalog.lookupReadOnly(spark, cmd.name)).toOption.flatten.flatMap { meta =>
+      // Only this statement, once it succeeds, lets the REFRESH after it resume the view (#518, #545).
+      DeltaInputRefresh.revoke(spark, meta)
       lazy val restated = restates(spark, cmd, meta)
       if (!stated(meta) && reconciliation(spark, cmd, meta, restated).isEmpty) Some(meta).filter(_ => restated)
       else {
@@ -262,7 +264,10 @@ private[spark] object MaterializedViewReplacement extends Logging {
         val changed = RefreshMutex.withLocks(upstream.getOrElse(Nil), viewKeys) {
           MvCatalog
             .lookupForRelation(spark, cmd.name)
-            .map(live => live -> reconciliation(spark, cmd, live, restates(spark, cmd, live)))
+            .map { live =>
+              live -> reconciliation(spark, cmd, live, restates(spark, cmd, live))
+                .orElse(if (stated(live)) resumption(spark, cmd, live) else None)
+            }
             .filter { case (live, found) =>
               found.nonEmpty || stated(live) && sameDefinition(spark, cmd, live, declaring = true)
             } match {
@@ -304,7 +309,17 @@ private[spark] object MaterializedViewReplacement extends Logging {
                           s"reason='${refresh.reconciled.getOrElse("")}' sources='${sources.mkString(",")}'"
                       )
                     // A refresh that stopped after writing leaves the view stale until a refresh recovers it (#348).
-                    case None => if (recovering) RefreshMaterializedViewCommand(cmd.name).run(spark)
+                    // With a Delta subscription it resumes the view where it refuses for a reason #518 resumes, as
+                    // the REFRESH after this statement would, before the key is declared. Only it may (#545).
+                    case None =>
+                      if (recovering)
+                        RefreshMaterializedViewCommand(cmd.name)
+                          .granting(
+                            if (live.properties.contains(DeltaSourcePolicy.Property))
+                              DeltaInputRefresh.resumption(spark, cmd, live)
+                            else None
+                          )
+                          .run(spark)
                   }
                   MvCatalog
                     .lookupForRelation(spark, cmd.name)
@@ -329,6 +344,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
     *   - in Delta CDF mode, a source that is no longer the table the view recorded, whose change rows the view has not
     *     consumed are gone, or that was overwritten, but not one replaced in place, whose rows a refresh reads as
     *     their difference (#413, #477).
+    * A view with a Delta subscription is not rebuilt here: the statement only lets the REFRESH after it in the same
+    * session resume the view (see [[DeltaInputRefresh.restate]]).
     */
   private def reconciliation(
       spark: SparkSession,
@@ -336,7 +353,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
       meta: MvMetadata,
       restated: Boolean
   ): Option[Either[RecordedProjection.Rederived, RefreshMaterializedViewCommand]] =
-    if (!restated) resumption(spark, cmd, meta)
+    if (!restated) None
     else {
       def rebuild(reason: String, sources: Map[String, String] = Map.empty) =
         Some(
@@ -364,11 +381,26 @@ private[spark] object MaterializedViewReplacement extends Logging {
         !meta.properties.contains(DeltaSourcePolicy.Property) && sameStatement(spark, cmd, meta, declaring = true)
     catch { case NonFatal(_) => false }
 
-  /** A view with a Delta subscription that `cmd` restates with the same statement and policy, whose every refresh
-    * refuses until ALTER MATERIALIZED VIEW ... RESUME INPUTS FROM CURRENT SNAPSHOT re-cuts its inputs (see
-    * [[DeltaInputs.resumeReason]]): resumed once, as that statement does (#518). Where only its own refreshes wrote its
-    * table past what its OpenIVM state can publish (see [[DeltaInputRefresh.stopped]]), the run's REFRESH publishes,
-    * or restores and replays, them where it can, and resumes the view's inputs only where it refuses.
+  /** Whether `cmd`, a CREATE IF NOT EXISTS, restates the Delta subscription of `meta`'s view, whose table has
+    * `partitionColumns`: the same statement (see [[sameStatement]]) and policy. A REFRESH that resumes the view for that
+    * statement checks it, so the statement itself reads nothing for it (#518, #545).
+    */
+  private[commands] def statesSubscription(
+      spark: SparkSession,
+      cmd: CreateMaterializedViewCommand,
+      meta: MvMetadata,
+      partitionColumns: Seq[String]
+  ): Boolean =
+    Try(
+      cmd.refreshPolicy == meta.refreshPolicy && meta.properties.contains(DeltaSourcePolicy.Property) &&
+        statedLayout(spark, cmd, meta, declaring = true).contains(partitionColumns)
+    ).getOrElse(false)
+
+  /** The resumption of a view with a Delta subscription that `cmd` restates with the same statement and policy while it
+    * declares another unique key on it, where every refresh of the view refuses until ALTER MATERIALIZED VIEW ...
+    * RESUME INPUTS FROM CURRENT SNAPSHOT re-cuts its inputs (see [[DeltaInputs.resumeReason]]): it resumes the view
+    * once, as that statement does (#518), before the key is checked against the view's rows and declared. Without
+    * another key, the REFRESH after the statement resumes the view (see [[DeltaInputRefresh.restate]], #545).
     */
   private def resumption(
       spark: SparkSession,
@@ -382,21 +414,13 @@ private[spark] object MaterializedViewReplacement extends Logging {
       ).getOrElse(false)
     ) None
     else
-      DeltaInputs.resumeReason(spark, meta) match {
-        case Some(_) =>
-          Some(
-            Right(
-              RefreshMaterializedViewCommand(
-                cmd.name,
-                reconciled = Some(DeltaInputRefresh.Resumed),
-                resumeInputs = true
-              )
-            )
+      DeltaInputs
+        .resumeReason(spark, meta)
+        .map(_ =>
+          Right(
+            RefreshMaterializedViewCommand(cmd.name, reconciled = Some(DeltaInputRefresh.Resumed), resumeInputs = true)
           )
-        case None =>
-          if (DeltaInputRefresh.stopped(spark, meta).nonEmpty) DeltaInputRefresh.restate(spark, meta)
-          None
-      }
+        )
 
   /** Each tracked source of `meta`'s view that is no longer the Delta table the view recorded, as a refresh in Delta
     * CDF mode finds it before it recomputes the view (#419).
@@ -947,7 +971,20 @@ private[spark] object MaterializedViewReplacement extends Logging {
       cmd: CreateMaterializedViewCommand,
       meta: MvMetadata,
       declaring: Boolean
-  ): Boolean = {
+  ): Boolean =
+    statedLayout(spark, cmd, meta, declaring).exists(
+      _ == StatementSnapshots.latest(DeltaLog.forTable(spark, new Path(meta.location))).metadata.partitionColumns
+    )
+
+  /** The partition columns `cmd` states for `meta`'s table, when it states everything else of `meta`'s definition (see
+    * [[sameStatement]]). It reads nothing but the statement and the registration.
+    */
+  private def statedLayout(
+      spark: SparkSession,
+      cmd: CreateMaterializedViewCommand,
+      meta: MvMetadata,
+      declaring: Boolean
+  ): Option[Seq[String]] = {
     val (querySql, names) =
       if (cmd.publicOutputs.nonEmpty) (cmd.originalQueryText, cmd.publicOutputs)
       else
@@ -961,13 +998,13 @@ private[spark] object MaterializedViewReplacement extends Logging {
       RecomputeDiff
         .withoutInterimCosts(meta.properties, userProps.keySet)
         .filterNot(_._1.startsWith("_ivm")) -- declared
-    names.properties == meta.properties.filter(_._1 == PublicOutputNames.CatalogProperty) &&
-    sameQueryText(querySql, meta.querySql) &&
-    cmd.provider.forall(_.equalsIgnoreCase("delta")) &&
-    cmd.clusterColumns.map(names.physical) == meta.clusterColumns &&
-    cmd.partitionColumns.map(names.physical) ==
-      StatementSnapshots.latest(DeltaLog.forTable(spark, new Path(meta.location))).metadata.partitionColumns &&
-      userProps == storedUserProps
+    Some(cmd.partitionColumns.map(names.physical)).filter(_ =>
+      names.properties == meta.properties.filter(_._1 == PublicOutputNames.CatalogProperty) &&
+        sameQueryText(querySql, meta.querySql) &&
+        cmd.provider.forall(_.equalsIgnoreCase("delta")) &&
+        cmd.clusterColumns.map(names.physical) == meta.clusterColumns &&
+        userProps == storedUserProps
+    )
   }
 
   /** Whether `cmd` restates `meta`'s definition. With `declaring`, the unique key it declares may differ: that path

@@ -84,7 +84,9 @@ The view recomputes only at these points of its lifecycle: its `CREATE`,
 `REFRESH ... FULL`, a switch of its policy that rebuilds it, a same-SQL
 `CREATE OR REPLACE MATERIALIZED VIEW`, and a
 `CREATE MATERIALIZED VIEW IF NOT EXISTS` that restates it with the same text,
-layout, properties and policy. That statement runs the
+layout, properties and policy, or, for a view with a Delta subscription, the
+`REFRESH` after that statement in the same session (see below). That statement
+runs the
 `REFRESH ... FULL` once, under the view's locks, when each refresh would refuse
 for one of these reasons, recorded as the rebuild's reason in its refresh
 evidence:
@@ -95,25 +97,39 @@ evidence:
 | `source_schema_changed` | A column the view reads changed type or nullability while every column it read is still there, as after type widening, a source rewritten with `overwriteSchema`, or a column dropped and added back with another type. |
 | `cdf_rebaseline` | In Delta CDF mode, a source lost change rows the view has not read, is no longer the table the view recorded, or was overwritten. The rebuild's refresh profile names each such source with its code in a `cdf_rebaseline` step, as a refresh that finds them does (see [Opt-in STRICT correctness repair](#opt-in-strict-correctness-repair)). |
 
-A view with a Delta subscription is restated this way only when each refresh
-would refuse until `ALTER MATERIALIZED VIEW ... RESUME INPUTS FROM CURRENT
-SNAPSHOT` re-cuts its inputs: the files an input's accepted commits wrote, or a
-skipped commit's files, are gone, its log was cleaned, or a skipping input's
-compensation changed. A restating `CREATE MATERIALIZED VIEW IF NOT EXISTS` then
-runs that statement once: it refreshes as `REFRESH` does where that refresh
-can, and otherwise rebuilds with reason `inputs_resumed`. When the view has a
-skipping input and only its own refreshes wrote its table after the version its
-OpenIVM state records, as after a lost state publication, the restating
-statement changes nothing itself. The next `REFRESH` of the view in the same
-session publishes those refreshes, or restores and replays them, where it can,
-and rebuilds with reason `inputs_resumed` only where it would refuse. Either
-way, the `CREATE IF NOT EXISTS` and `REFRESH` of a dbt run resume it. It
-rebuilds only where every input keeps the rows it accepted exactly; where only
-the statement itself would go past a loss (see below), it refuses with
-`[OPENIVM_INPUT_REBASELINE_REQUIRED]` instead and changes nothing. A statement with
-another definition keeps the view as it is. For a view without a subscription,
-`AUTO` and `INCREMENTAL` run the same rebuild in the `REFRESH` itself, with the
-same reason.
+A view with a Delta subscription isn't rebuilt by the restating statement
+itself, and the statement reads nothing to decide (#545). Once it succeeds, it
+only lets the next `REFRESH` of the view in the same session resume the view,
+while the view is still the one it restated. That `REFRESH` must find the
+registration the statement left. Where it refuses, the registration must
+still record that cut, or the cut the `REFRESH` itself published from it from
+a stopped refresh's write, and the view's table and the statement's
+definition, policy and partition columns must still match. That `REFRESH`
+runs as usual. Where it would refuse until
+`ALTER MATERIALIZED VIEW ... RESUME INPUTS FROM CURRENT SNAPSHOT` re-cuts the
+view's inputs, it rebuilds with reason `inputs_resumed` instead. It does so
+when the files an input's accepted commits wrote, or a skipped commit's files,
+are gone, an input's log was cleaned, or a skipping input's compensation
+changed. It also does so when the view has a skipping input and only its own
+refreshes wrote its table after the version its OpenIVM state records, as after
+a lost state publication, and the refresh can neither publish those refreshes
+nor restore and replay them. So the `CREATE IF NOT EXISTS` and `REFRESH` of a
+dbt run resume the view. A bare `CREATE IF NOT EXISTS` no longer does, and a
+`REFRESH` in another session refuses with `[OPENIVM_INPUT_REBASELINE_REQUIRED]`
+and names the statement. The rebuild happens only where every input keeps the
+rows it accepted exactly; where only the statement itself would go past a loss
+(see below), the `REFRESH` refuses with `[OPENIVM_INPUT_REBASELINE_REQUIRED]`
+instead and changes nothing. Each `CREATE IF NOT EXISTS` of the view withdraws
+what an earlier one allowed, and so does a `REFRESH` that fails before it
+reads the view. So a statement with another definition, which changes
+nothing, lets no `REFRESH` resume the view, and neither does one with another
+policy or a view replaced since. One statement still resumes the view itself:
+one that also declares another unique key on it. Where the view's inputs must
+be re-cut, or a refresh of it stopped after writing, that statement refreshes
+the view first, under the view's locks, and resumes it where the `REFRESH`
+after it would. So the key is checked against the refreshed rows. For a view
+without a subscription, `AUTO` and `INCREMENTAL` run the same rebuild in the
+`REFRESH` itself, with the same reason.
 
 Neither rebuilds a `source_schema_changed` view from a stand-in. Each source
 must still be the one the view subscribed to: a Delta table its name resolves
@@ -144,7 +160,9 @@ the analysis and the latest input snapshots the statement already read, and
 requires the statement's input options to resolve to the scope the view
 recorded, as the check under the locks does. A check that would replay a
 clocked baseline, or that refuses, runs again in full under the view's locks,
-which decide the statement as before. The execution span's
+which decide the statement as before. There, a baseline whose input history
+is gone, where every refresh refuses until the view's inputs are re-cut, is
+left to the `REFRESH` after the statement (see above). The execution span's
 `restatement_check` field reports `light` for a check that held without the
 locks, or `full:` and why the statement took them: `registration` for a view
 without Delta input options of its own or with an interrupted replacement,
@@ -1982,7 +2000,7 @@ a stopped refresh under another policy, the refresh refuses with
 `[OPENIVM_INPUT_REBASELINE_REQUIRED]` before it changes anything. The refusal
 names `ALTER MATERIALIZED VIEW <view> RESUME INPUTS FROM CURRENT SNAPSHOT`, which
 keeps the view's rows and resumes each input from its current snapshot, rather
-than `DROP` and `CREATE`. A restating `CREATE MATERIALIZED VIEW IF NOT EXISTS` runs that statement for such a view where it keeps every row exactly, so dbt's next run resumes it. A foreign commit keeps its `state_lag` refusal.
+than `DROP` and `CREATE`. After a restating `CREATE MATERIALIZED VIEW IF NOT EXISTS`, the `REFRESH` that follows it in the same session runs that statement for such a view where it keeps every row exactly, as a dbt run issues them; a bare `CREATE IF NOT EXISTS` doesn't. A foreign commit keeps its `state_lag` refusal.
 
 In DML-intercept mode with the RocksDB catalog, or with the Delta catalog and
 state synchronization, the binding of an `INCREMENTAL STRICT` refresh also

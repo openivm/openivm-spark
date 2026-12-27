@@ -634,46 +634,154 @@ private[commands] object DeltaInputRefresh {
         .toOption
         .flatten
 
-  // Per session, the views a CREATE IF NOT EXISTS restated while refreshes of them were stopped, by location, with the
-  // version their OpenIVM state recorded and their table's head then.
-  private val restated =
-    new java.util.WeakHashMap[SparkSession, java.util.concurrent.ConcurrentHashMap[String, (Long, Long)]]()
-
-  private def targetHead(spark: SparkSession, meta: MvMetadata): Option[Long] =
-    scala.util.Try(DeltaLog.forTable(spark, new Path(meta.location)).update().version).toOption
-
-  /** Lets the next refresh of `meta`'s view in this session resume the view's inputs where that refresh refuses the
-    * re-baseline, as long as its state and table stay as this CREATE IF NOT EXISTS, which restates the view, found
-    * them (#518). That refresh still publishes, or restores and replays, the stopped refreshes where it can.
+  /** A CREATE IF NOT EXISTS that restated a view with a Delta subscription, under the name it resolved to, and the cut,
+    * table ID, policy and definition of the registration it left.
     */
-  private[commands] def restate(spark: SparkSession, meta: MvMetadata): Unit =
-    targetHead(spark, meta).foreach { head =>
-      restated
-        .synchronized {
-          Option(restated.get(spark)).getOrElse {
-            val views = new java.util.concurrent.ConcurrentHashMap[String, (Long, Long)]()
-            restated.put(spark, views)
-            views
-          }
-        }
-        .put(meta.location, meta.lastVersion -> head)
+  private[commands] final case class Restatement(
+      statement: CreateMaterializedViewCommand,
+      name: TableIdentifier,
+      cut: Cut,
+      tableId: String,
+      policy: RefreshPolicy,
+      querySql: String
+  ) {
+
+    /** Whether `meta` is still the registration the statement left. */
+    def registers(meta: MvMetadata): Boolean =
+      cutOf(meta) == cut && meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(tableId) &&
+        meta.refreshPolicy == policy && meta.querySql == querySql
+  }
+
+  /** What a registration records of its view's cut: its table's version, and its inputs' versions and subscription. */
+  private[commands] final case class Cut(
+      version: Long,
+      inputs: Map[String, ChangeWatermark],
+      subscription: Option[String]
+  )
+
+  private def cutOf(meta: MvMetadata): Cut = Cut(meta.lastVersion, meta.changeWatermarks, meta.properties.get(Property))
+
+  /** What a restatement lets one refresh of its view do: resume the view's inputs where that refresh refuses the
+    * re-baseline for a reason #518 resumes (see [[resumes]]), while the view's registration records the cut the
+    * restatement left, or one the refresh published from that cut (see [[published]]).
+    */
+  private[commands] final class Resumption(recorded: Restatement) {
+    @volatile private var allowed = recorded.cut
+
+    /** Whether `meta`, as the refresh first finds it, before it writes anything, is the registration the restatement
+      * left.
+      */
+    def registers(meta: MvMetadata): Boolean = recorded.registers(meta)
+
+    /** Follows the refresh's publication of `to`, the write of a stopped refresh, from the registration `from` (#516),
+      * only from the cut this allows.
+      */
+    def published(from: MvMetadata, to: MvMetadata): Unit = if (cutOf(from) == allowed) allowed = cutOf(to)
+
+    /** Whether the refresh of `name`, which refused the re-baseline, resumes the view's inputs instead. The registration
+      * still records the cut this allows, over a table with the recorded ID. The restatement still states the view's
+      * definition, policy and partition columns (see [[MaterializedViewReplacement.statesSubscription]]), and every
+      * refresh of the view refuses until its inputs are re-cut (see [[DeltaInputs.resumeReason]]) or only its own
+      * refreshes wrote its table past what its OpenIVM state records (see [[stopped]]).
+      */
+    def resumes(spark: SparkSession, name: TableIdentifier): Boolean =
+      scala.util
+        .Try(MvCatalog.lookupForRelation(spark, name).exists { meta =>
+          cutOf(meta) == allowed && meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(recorded.tableId) &&
+          scala.util
+            .Try(DeltaLog.forTable(spark, new Path(meta.location)).update().metadata)
+            .toOption
+            .exists(table =>
+              table.id == recorded.tableId &&
+                MaterializedViewReplacement
+                  .statesSubscription(spark, recorded.statement, meta, table.partitionColumns)
+            ) &&
+          (DeltaInputs.resumeReason(spark, meta).nonEmpty || stopped(spark, meta).nonEmpty)
+        })
+        .getOrElse(false)
+  }
+
+  // Per session, the views a CREATE IF NOT EXISTS restated, by location.
+  private val restated =
+    new java.util.WeakHashMap[SparkSession, java.util.concurrent.ConcurrentHashMap[String, Restatement]]()
+
+  private def restatements(spark: SparkSession): java.util.concurrent.ConcurrentHashMap[String, Restatement] =
+    restated.synchronized {
+      Option(restated.get(spark)).getOrElse {
+        val views = new java.util.concurrent.ConcurrentHashMap[String, Restatement]()
+        restated.put(spark, views)
+        views
+      }
     }
 
-  /** Whether a refresh of `name` that refuses the re-baseline resumes the view's inputs instead: a CREATE IF NOT EXISTS
-    * restated the view in this session, and its state and table are still as that statement found them. Asking takes
-    * the permission, so it serves one refresh.
+  // The name `name` resolves to in this session now, with its catalog and database.
+  private def resolved(spark: SparkSession, name: TableIdentifier): TableIdentifier = {
+    val qualified = MvCatalog.qualifiedName(spark, name)
+    if (qualified.catalog.nonEmpty) qualified else qualified.copy(catalog = Some(spark.catalog.currentCatalog()))
+  }
+
+  private def restatement(
+      spark: SparkSession,
+      statement: CreateMaterializedViewCommand,
+      meta: MvMetadata
+  ): Option[Restatement] =
+    meta.properties.get(MvMetadata.TargetDeltaTableIdKey).map { tableId =>
+      Restatement(statement, resolved(spark, statement.name), cutOf(meta), tableId, meta.refreshPolicy, meta.querySql)
+    }
+
+  /** Lets the next refresh of `meta`'s view in this session resume the view's inputs where that refresh refuses for a
+    * reason #518 resumes (see [[Resumption]]), while `meta` is still the view's registration. `statement`, a CREATE IF
+    * NOT EXISTS that left the view as it was, grants it once it succeeds. It reads nothing: the refresh judges the
+    * statement, the view's table and the reason from its own reads (#545).
     */
-  private[commands] def resumable(spark: SparkSession, name: TableIdentifier): Option[() => Boolean] =
-    restated
-      .synchronized(Option(restated.get(spark)))
-      .filterNot(_.isEmpty)
-      .flatMap(views => MvCatalog.lookup(spark, name).flatMap(meta => Option(views.remove(meta.location))))
-      .map { case (recorded, head) =>
-        () =>
-          MvCatalog
-            .lookup(spark, name)
-            .exists(meta => meta.lastVersion == recorded && targetHead(spark, meta).contains(head))
-      }
+  private[commands] def restate(spark: SparkSession, statement: CreateMaterializedViewCommand, meta: MvMetadata): Unit =
+    restatement(spark, statement, meta).foreach(restatements(spark).put(meta.location, _))
+
+  /** What `statement` lets the refresh of `meta`'s view that it runs itself, under the view's locks, do: what
+    * [[restate]] lets the next refresh do, for that refresh alone (#545).
+    */
+  private[commands] def resumption(
+      spark: SparkSession,
+      statement: CreateMaterializedViewCommand,
+      meta: MvMetadata
+  ): Option[Resumption] =
+    restatement(spark, statement, meta).map(new Resumption(_))
+
+  /** Withdraws what an earlier CREATE IF NOT EXISTS let a refresh of `meta`'s view do in this session, as another one
+    * restates it.
+    */
+  private[commands] def revoke(spark: SparkSession, meta: MvMetadata): Unit =
+    Option(restated.synchronized(restated.get(spark))).foreach(_.remove(meta.location))
+
+  /** Withdraws what a CREATE IF NOT EXISTS let the next refresh of `name`'s view do in this session, for that refresh,
+    * which failed before it took it.
+    */
+  private[commands] def withdraw(spark: SparkSession, name: TableIdentifier): Unit =
+    Option(restated.synchronized(restated.get(spark))).filterNot(_.isEmpty).foreach { views =>
+      val view = resolved(spark, name)
+      views.values.removeIf(_.name == view)
+      // A name the view's row was published under in another database of the same catalog.
+      if (!views.isEmpty)
+        scala.util
+          .Try(MvCatalog.lookupForRelation(spark, name))
+          .toOption
+          .flatten
+          .foreach(meta =>
+            Option(views.get(meta.location))
+              .filter(_.name.catalog == view.catalog)
+              .foreach(views.remove(meta.location, _))
+          )
+    }
+
+  /** What a CREATE IF NOT EXISTS that restated the view of `found` in this session lets the refresh that finds `found`
+    * before it writes anything do, while `found` is still the registration that statement left (see [[Resumption]]).
+    * Asking takes it, so it serves one refresh, and costs that refresh nothing unless it refuses.
+    */
+  private[commands] def resumable(spark: SparkSession, found: MvMetadata): Option[Resumption] =
+    Option(restated.synchronized(restated.get(spark)))
+      .flatMap(views => Option(views.remove(found.location)))
+      .filter(_.registers(found))
+      .map(new Resumption(_))
 
   /** The intent of the refresh of `meta` that wrote its table after the recorded version, from that write's commit
     * evidence (see [[RefreshCommitEvidence.withIntent]]): OpenIVM state restored from before that refresh's

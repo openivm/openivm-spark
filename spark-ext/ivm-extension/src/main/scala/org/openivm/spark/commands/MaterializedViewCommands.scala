@@ -4916,6 +4916,8 @@ case class CreateMaterializedViewCommand(
     var pendingCreateOutcome        = Option.empty[String]
     var createInsightClassification =
       Option.empty[OpenIvmMaterializedViewInsightEvents.Classification]
+    // The registration an IF NOT EXISTS that leaves the view as it is found.
+    var existing = Option.empty[MvMetadata]
 
     def finalizeCreate(): Unit =
       if (!createFinalizationAttempted) {
@@ -5077,7 +5079,8 @@ case class CreateMaterializedViewCommand(
                           publication.previousFailure.flatten.getOrElse(OpenIvmStateSync.publicationBinding(spark))
                         )
                       publication.metadataPublicationAttempted = attempted
-                    }
+                    },
+                    meta => existing = Some(meta)
                   )
                   // A view created before gets its extended statistics turned off once, when this CREATE restates it.
                   MvCatalog
@@ -5104,6 +5107,7 @@ case class CreateMaterializedViewCommand(
         val unchanged =
           if (publication.previousFailure.nonEmpty) None
           else restated.flatMap(restatedView(spark, profile, _)).orElse(checkedView(spark, profile, approval))
+        existing = unchanged
         pendingCreateOutcome = Some(unchanged.fold(locked(publication))(alreadyExists(spark, _, profile)))
         Seq.empty[org.apache.spark.sql.Row]
       } { publication =>
@@ -5124,6 +5128,12 @@ case class CreateMaterializedViewCommand(
               } else OpenIvmStateSync.backupForCommand(spark)
             }
             createOutcome = outcome
+            // A restatement that left a view with a Delta subscription as it was lets the REFRESH after it in this
+            // session resume the view where that refresh refuses for a reason #518 resumes (#545).
+            if (ifNotExists && outcome == "create_already_exists")
+              existing
+                .filter(_.properties.contains(DeltaSourcePolicy.Property))
+                .foreach(DeltaInputRefresh.restate(spark, this, _))
             if (outcome == "create_executed")
               createInsightClassification.foreach { classification =>
                 OpenIvmMaterializedViewInsightEvents.createCompleted(
@@ -5232,24 +5242,34 @@ case class CreateMaterializedViewCommand(
           meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(target.metadata.id),
           "Existing Delta input target changed"
         )
-        val committed = DeltaInputs.recorded(
-          spark,
-          metaName(name),
-          live,
-          DeltaInputs.recordedReads(meta, live),
-          cut,
-          meta.properties(DeltaSourcePolicy.Property),
-          scope.digest,
-          LatestDistinctSnapshot.textSource(program.plan),
-          proveRetained = true
-        )
-        require(
-          committed.versions == meta.changeWatermarks.collect { case (s, ChangeWatermark.DeltaVersion(v)) =>
-            s -> v
-          },
-          "Delta input cursor differs from the committed cut"
-        )
-        ClockedCdf.verifyBaseline(spark, original, previous, committed, target, meta.lastVersion)
+        try {
+          val committed = DeltaInputs.recorded(
+            spark,
+            metaName(name),
+            live,
+            DeltaInputs.recordedReads(meta, live),
+            cut,
+            meta.properties(DeltaSourcePolicy.Property),
+            scope.digest,
+            LatestDistinctSnapshot.textSource(program.plan),
+            proveRetained = true
+          )
+          require(
+            committed.versions == meta.changeWatermarks.collect { case (s, ChangeWatermark.DeltaVersion(v)) =>
+              s -> v
+            },
+            "Delta input cursor differs from the committed cut"
+          )
+          ClockedCdf.verifyBaseline(spark, original, previous, committed, target, meta.lastVersion)
+        } catch {
+          // A statement that still states the view leaves a baseline whose inputs lost their history to the REFRESH
+          // after it, which resumes them, as #518 resumes them, or refuses with the re-baseline (#545).
+          case NonFatal(lost) if CdfChangeAvailability.isChangeDataUnavailable(lost) =>
+            if (
+              !MaterializedViewReplacement.statesSubscription(spark, this, meta, target.metadata.partitionColumns) ||
+              DeltaInputs.resumeReason(spark, meta).isEmpty
+            ) throw lost
+        }
       }
       true
     }
@@ -5285,7 +5305,8 @@ case class CreateMaterializedViewCommand(
       archived: Option[RestoredGeneration.Registration],
       approval: Option[String],
       recordInsightClassification: OpenIvmMaterializedViewInsightEvents.Classification => Unit,
-      metadataPublicationAttempted: Boolean => Unit
+      metadataPublicationAttempted: Boolean => Unit,
+      leftAsItIs: MvMetadata => Unit
   ): String = {
     import MvCommandHelper._
 
@@ -5333,6 +5354,7 @@ case class CreateMaterializedViewCommand(
               Some(meta.properties)
             )
           )
+        leftAsItIs(meta)
         return alreadyExists(spark, meta, profile)
       case Some(_) =>
         throw new AnalysisException(
@@ -7858,16 +7880,22 @@ case class RefreshMaterializedViewCommand(
   // The refresh's shuffle files are deleted when it ends instead of when the driver next collects
   // their dependencies; see RefreshShuffleScope.
   override def run(spark: SparkSession): Seq[Row] = {
-    // After a CREATE IF NOT EXISTS that restated the view while refreshes of it were stopped, this refresh publishes,
-    // or restores and replays, them where it can, and resumes the view's inputs only where it refuses (#518).
-    val resumable =
-      if (resumeInputs || lossyResume || full || reconciled.nonEmpty || policyChange.nonEmpty) None
-      else if (sourceVersionAdvance.nonEmpty) None
-      else DeltaInputRefresh.resumable(spark, name)
+    // After a CREATE IF NOT EXISTS restated the view in this session, this refresh resumes the view's inputs where it
+    // refuses for a reason #518 resumes. It still publishes, or restores and replays, stopped refreshes where it can
+    // (#518, #545).
+    restating = !(resumeInputs || lossyResume || full || reconciled.nonEmpty || policyChange.nonEmpty) &&
+      sourceVersionAdvance.isEmpty
+    resumption = None
     try LakehouseRoots.command(spark)(StatementSnapshots(LogInputs.scoped(statement(spark))))
     catch {
-      case NonFatal(refused) if ResumeMaterializedViewInputsCommand.rebaselines(refused) && resumable.exists(_()) =>
+      case NonFatal(refused)
+          if ResumeMaterializedViewInputsCommand.rebaselines(refused) && resumption.exists(_.resumes(spark, name)) =>
         copy(reconciled = Some(DeltaInputRefresh.Resumed), resumeInputs = true).run(spark)
+      // A refresh that fails before it takes that permission withdraws it, so no later refresh uses it.
+      case NonFatal(failed) if restating =>
+        restating = false
+        if (granted.isEmpty) DeltaInputRefresh.withdraw(spark, name)
+        throw failed
     }
   }
 
@@ -7887,7 +7915,7 @@ case class RefreshMaterializedViewCommand(
     }
     // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
     val published = MvCatalog.publishedName(spark, name)
-    if (published != name) return copy(name = published).run(spark)
+    if (published != name) return copy(name = published).granting(granted).run(spark)
     // Delta skips a write whose app ID and version it has already committed. Refuse before
     // recovery writes anything; the isolated refresh session would inherit both settings.
     val txnAppId   = DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_APP_ID.key
@@ -7917,6 +7945,21 @@ case class RefreshMaterializedViewCommand(
   // Set by a refresh that published a stopped refresh from its write's evidence, and read by `statement`.
   @transient private var recoveredPublication = false
 
+  // What a CREATE IF NOT EXISTS that restated the view lets this refresh do where it refuses (see
+  // DeltaInputRefresh.Resumption): given by the statement that runs this refresh itself, or taken, as this refresh first
+  // finds the view, from one that restated it earlier in this session.
+  @transient private var granted    = Option.empty[DeltaInputRefresh.Resumption]
+  @transient private var restating  = false
+  @transient private var resumption = Option.empty[DeltaInputRefresh.Resumption]
+
+  /** This refresh, run by a CREATE IF NOT EXISTS of its view, with what that statement lets it do (see
+    * [[DeltaInputRefresh.resumption]]).
+    */
+  private[commands] def granting(permission: Option[DeltaInputRefresh.Resumption]): RefreshMaterializedViewCommand = {
+    granted = permission
+    this
+  }
+
   // Range generations the refresh's state stopped naming, deleted once that state is published (#526).
   @transient private var staleRanges = Vector.empty[org.apache.hadoop.fs.Path]
 
@@ -7926,6 +7969,13 @@ case class RefreshMaterializedViewCommand(
     val foundMeta =
       try MvCatalog.lookupForRelation(spark, name)
       catch { case failure: IllegalStateException => throw RestoredGeneration.releasable(spark, name, failure) }
+    // Before this refresh writes anything, as a publication of a stopped refresh advances the registration (#545).
+    if (restating) {
+      restating = false
+      resumption = foundMeta.flatMap(found =>
+        if (granted.nonEmpty) granted.filter(_.registers(found)) else DeltaInputRefresh.resumable(spark, found)
+      )
+    }
     val initialMeta = MaterializedViewReplacement.recoverInterrupted(spark, name, foundMeta)
     initialMeta match {
       case Some(meta) if metaName(meta.name) != metaName(name) =>
@@ -7933,6 +7983,7 @@ case class RefreshMaterializedViewCommand(
         val catalog    = if (meta.name.database.isEmpty) None else name.catalog.orElse(meta.name.catalog)
         val storedName = TableIdentifier(meta.name.table, meta.name.database, catalog)
         val stored     = copy(name = storedName)
+        stored.resumption = resumption
         val rows = org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { isolated =>
           name.catalog.foreach(isolated.catalog.setCurrentCatalog)
           name.database.foreach(isolated.catalog.setCurrentDatabase)
@@ -9725,8 +9776,10 @@ case class RefreshMaterializedViewCommand(
           }
         if (propagation.requiresDmlInterception && completed.meta.lastVersion > meta.lastVersion)
           DeltaInputRefresh.publishInterceptCascade(spark, meta, completed)
-        if (completed.recovered && sourceVersionAdvance.isEmpty && policyChange.isEmpty && !full)
+        if (completed.recovered && sourceVersionAdvance.isEmpty && policyChange.isEmpty && !full) {
           recoveredPublication = true
+          resumption.foreach(_.published(meta, completed.meta))
+        }
         evidenceCapture = Some(completed.inputs)
         decisionReason = completed.reason
         val observed = completed.inputs.sources.map { source =>

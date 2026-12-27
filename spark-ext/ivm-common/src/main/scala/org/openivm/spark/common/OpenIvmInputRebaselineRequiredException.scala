@@ -21,11 +21,11 @@ object OpenIvmInputRebaselineRequiredException {
 
   /** What a dbt run already issues that resumes a view's inputs where no row is lost. */
   val Restating: String =
-    "A CREATE IF NOT EXISTS that restates the view, which a dbt run issues before its refresh, does the same where " +
-      "that loses no row."
+    "A REFRESH after a CREATE IF NOT EXISTS that restates the view in the same session, as a dbt run issues them, " +
+      "does the same where that loses no row; a CREATE IF NOT EXISTS alone does not."
 
   /** Why a loss needs the statement itself. */
   val Explicit: String =
-    "A CREATE IF NOT EXISTS never accepts a loss, so issue the statement directly, for example through a dbt " +
-      "run-operation."
+    "A dbt run's CREATE IF NOT EXISTS and REFRESH never accept a loss, so issue the statement directly, for example " +
+      "through a dbt run-operation."
 }

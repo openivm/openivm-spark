@@ -148,7 +148,7 @@ class SkippingInputResumeSpec extends IvmParitySpecBase("skipping-input-resume")
     entry("sir_forged_mv").get("resumed").get("accepted_rows").asText() shouldBe "compensation_dropped"
   }
 
-  it("refuses at a restating CREATE IF NOT EXISTS a resume that would accept an unread skipped commit") {
+  it("refuses at the REFRESH after a restating CREATE IF NOT EXISTS a resume that accepts an unread skipped commit") {
     val feed                 = new Feed("sir_cine")
     def query(table: String) = s"SELECT k, v FROM $table"
     def cine(): Unit =
@@ -160,13 +160,16 @@ class SkippingInputResumeSpec extends IvmParitySpecBase("skipping-input-resume")
     feed.skip("DELETE FROM $input WHERE k = 1")
     feed.append("(3, 30)")
     feed.compactAndVacuum()
-    val before  = (entry("sir_cine_mv").toString, mvDataVersion("sir_cine_mv"))
-    val failure = intercept[Exception](cine())
-    withClue(causes(failure).map(e => String.valueOf(e.getMessage)).mkString("\n")) {
+    val before = (entry("sir_cine_mv").toString, mvDataVersion("sir_cine_mv"))
+    // dbt's run: the restating statement changes nothing, and the REFRESH after it refuses the loss.
+    cine()
+    (entry("sir_cine_mv").toString, mvDataVersion("sir_cine_mv")) shouldBe before
+    val failure  = intercept[Exception](refreshMv("sir_cine_mv"))
+    val messages = causes(failure).map(e => String.valueOf(e.getMessage))
+    withClue(messages.mkString("\n")) {
       causes(failure).exists(_.isInstanceOf[OpenIvmInputRebaselineRequiredException]) shouldBe true
-      causes(failure).exists(e =>
-        String.valueOf(e.getMessage).contains(OpenIvmInputRebaselineRequiredException.remedy("sir_cine_mv"))
-      ) shouldBe true
+      messages.exists(_.contains(OpenIvmInputRebaselineRequiredException.remedy("sir_cine_mv"))) shouldBe true
+      messages.exists(_.contains(OpenIvmInputRebaselineRequiredException.Explicit)) shouldBe true
     }
     (entry("sir_cine_mv").toString, mvDataVersion("sir_cine_mv")) shouldBe before
     // Only the statement goes past what the unread DELETE removed.
