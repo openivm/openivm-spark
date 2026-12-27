@@ -2244,6 +2244,7 @@ object OpenIvmStateSync {
     val archive            = new File(local.getParentFile, s".openivm-state-snapshot-$generation.zip")
     val capture            = Files.createTempDirectory(local.getParentFile.toPath, ".openivm-state-capture-").toFile
     val reuse              = allowReuse && FeatureGate.stateSyncCheckpointReuseEnabled(spark)
+    val copyClosed         = allowReuse && FeatureGate.stateSyncClosedStoreCopyEnabled(spark)
     var outcomes           = Vector.empty[(String, OpenIvmCheckpointReuse.Capture)]
     var published          = false
     var coveredLegacyDrop  = Option.empty[(BackupState, LegacyDrop)]
@@ -2288,7 +2289,8 @@ object OpenIvmStateSync {
                   databases.iterator.map { db =>
                     db.toFile.getCanonicalPath -> capture.toPath.resolve(localBase.relativize(db))
                   }.toVector,
-                  reuse
+                  reuse,
+                  copyClosed
                 )
               }
             }
@@ -2574,7 +2576,7 @@ object OpenIvmStateSync {
       .filterNot(file => isTransientRocksDbFile(file.getName))
       .sortBy(_.getAbsolutePath)
 
-  private def isTransientRocksDbFile(name: String): Boolean =
+  private[rocksdb] def isTransientRocksDbFile(name: String): Boolean =
     name.endsWith(".crc") ||
       name == "LOCK" ||
       name == "LOG" ||
