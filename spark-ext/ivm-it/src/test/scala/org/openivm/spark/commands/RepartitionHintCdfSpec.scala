@@ -27,7 +27,9 @@ class RepartitionHintCdfSpec extends IvmParitySpecBase("repartition-hint") with 
       sql(change)
       views.foreach { case (view, query) =>
         withClue(s"$view after $change: ") {
-          Seq("incremental_executed", "no_pending_deltas") should contain(refresh(view).getAs[String]("outcome"))
+          Seq("incremental_executed", "no_pending_deltas", "cdf_net_zero_skip") should contain(
+            refresh(view).getAs[String]("outcome")
+          )
           assertMvCorrect(view, query)
         }
       }

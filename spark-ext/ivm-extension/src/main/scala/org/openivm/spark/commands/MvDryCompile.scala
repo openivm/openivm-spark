@@ -193,6 +193,7 @@ object MvDryCompile {
     * the classification binds already fixed, as CREATE checks it for random or time-dependent expressions, and
     * `clocked` says whether the view refreshes through that clock binding. `clockWindow` is the
     * CLOCK_WINDOW_RECOMPUTE analysis of a definition that reads the clock and no exact recognizer claims.
+    * `publicOutputs` maps each output that `analyzed` spells under another name, as CREATE records it, to that name.
     */
   final case class DryCompileResult(
       name: TableIdentifier,
@@ -207,7 +208,8 @@ object MvDryCompile {
       clockWindow: Option[Either[ClockWindow.Refusal, ClockWindow.Admission]] = None,
       sourceSchemas: Map[String, StructType] = Map.empty,
       physicalLoad: () => String = () => "",
-      definitionLoad: () => String = () => ""
+      definitionLoad: () => String = () => "",
+      publicOutputs: PublicOutputNames = PublicOutputNames.Empty
   )
 
   /** The reason recorded when relation-local Delta inputs admit no signed incremental plan. */
@@ -226,10 +228,12 @@ object MvDryCompile {
     // classification nor the rewritten SQL, so it is intentionally unused here.
     val _ = clusterColumns
     // Classify exactly what CREATE compiles; the registry keeps the public schema.
-    val queryText     = PublicOutputNames.plan(spark, userQueryText).fold(userQueryText)(_.physicalSql)
+    val planned       = PublicOutputNames.plan(spark, userQueryText)
+    val queryText     = planned.fold(userQueryText)(_.physicalSql)
     lazy val original = Try(classify(spark, name, userQueryText, queryText, policy, sourceOptions, properties))
     semiJoinRewrite(spark, name, userQueryText, queryText, policy, sourceOptions, properties)(original)
       .fold(original.get)(_._2)
+      .copy(publicOutputs = planned.fold(PublicOutputNames.Empty)(_.names))
   }
 
   /** The definition CREATE maintains instead of `queryText` when that compiles only to a full recompute: its semi-
