@@ -1,6 +1,8 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** A keyed replace keeps deletion vectors unless a changed key is NULL in every column. Turning them off for every
@@ -43,6 +45,11 @@ class KeyedReplaceDeletionVectorsCdfSpec extends IvmParitySpecBase("keyed-replac
 
   private val replaced = s"SELECT g, d, v + IF($changed, 1, 0) AS v FROM ($stored)"
 
+  private def deletionVectors(table: String): Long = {
+    val location = spark.sessionState.catalog.getTableMetadata(TableIdentifier(table)).location.toString
+    DeltaLog.forTable(spark, location).update().allFiles.where("deletionVector IS NOT NULL").count()
+  }
+
   it("keeps deletion vectors when replacing the keys of ten dimension rows") {
     val name = target("krdv_kept")
     // 200 rows under 11 keys: ten dates in their group, and (NULL, 2026-01-04) for row 3.
@@ -52,6 +59,27 @@ class KeyedReplaceDeletionVectorsCdfSpec extends IvmParitySpecBase("keyed-replac
       metrics("numTargetRowsInserted") shouldBe 200L
     }
     assertMvCorrect(name, replaced)
+  }
+
+  it("marks the stored rows of a key that is NULL in only one column with deletion vectors") {
+    // The keys and rows are read back from Delta, so every key column is nullable.
+    spark.sql(
+      "CREATE TABLE krdv_half (a STRING, b INT, v INT) USING DELTA " +
+        "TBLPROPERTIES ('delta.enableDeletionVectors' = 'true')"
+    )
+    spark.sql("INSERT INTO krdv_half VALUES ('x', 1, 10), ('x', 2, 20), ('y', 1, 30), (NULL, 3, 40)")
+    spark.sql("CREATE TABLE krdv_half_keys (a STRING, b INT) USING DELTA")
+    spark.sql("INSERT INTO krdv_half_keys VALUES ('x', 1), (NULL, 3)")
+    spark.sql("CREATE TABLE krdv_half_rows (a STRING, b INT, v INT) USING DELTA")
+    spark.sql("INSERT INTO krdv_half_rows VALUES ('x', 1, 11), (NULL, 3, 41)")
+    CommandLocalState.withDmlBypass {
+      WindowActiveKeys.replaceKeys("krdv_half", spark.table("krdv_half_keys"), spark.table("krdv_half_rows"))
+    }
+    deletionVectors("krdv_half") should be > 0L
+    assertMvCorrect(
+      "krdv_half",
+      "SELECT * FROM VALUES ('x', 1, 11), ('x', 2, 20), ('y', 1, 30), (NULL, 3, 41) AS t(a, b, v)"
+    )
   }
 
   it("still turns deletion vectors off for a key that is NULL in every column") {
