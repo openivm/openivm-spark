@@ -1,0 +1,88 @@
+package org.openivm.spark.commands
+
+import org.apache.spark.OpenIvmCostCountBus
+import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
+import org.openivm.spark.common.FeatureGate
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+/** The latest event of each registry entry, joined to the small registry and through it to a lookup too large to
+  * broadcast.
+  */
+class WindowStagedKeysCdfSpec extends IvmParitySpecBase("window-staged-keys") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] =
+    Map(
+      FeatureGate.StateSyncAsyncEnabledKey -> "false",
+      // The registry and its keys fit this budget. The lookup, of 40001 rows, does not.
+      "spark.sql.autoBroadcastJoinThreshold" -> "16384"
+    )
+
+  private val hash = "0123456789abcdef0123456789abcdef"
+  private val view = "wsk_latest"
+  private val body = """SELECT l.reg, l.ts, r.path, COALESCE(h.hkey, 1) AS hkey FROM (
+                       |  SELECT reg, ts FROM (
+                       |    SELECT e.reg, e.ts, ROW_NUMBER() OVER (PARTITION BY e.reg ORDER BY e.ts DESC) AS rn
+                       |    FROM wsk_events e JOIN wsk_registry r ON e.reg = r.reg
+                       |  ) x WHERE rn = 1
+                       |) l JOIN wsk_registry r ON l.reg = r.reg
+                       |LEFT JOIN wsk_households h ON COALESCE(r.household, -1) = h.household""".stripMargin
+
+  /** Refreshes the view, compares it with a recompute, and returns how many rows the refresh shuffled. */
+  private def refresh(): Long = {
+    val shuffled = new java.util.concurrent.atomic.AtomicLong()
+    val tasks = new SparkListener {
+      override def onTaskEnd(end: SparkListenerTaskEnd): Unit =
+        Option(end.taskMetrics).foreach(m => shuffled.addAndGet(m.shuffleWriteMetrics.recordsWritten))
+    }
+    OpenIvmCostCountBus.drain(spark.sparkContext)
+    spark.sparkContext.addSparkListener(tasks)
+    val outcome =
+      try {
+        val row = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
+        OpenIvmCostCountBus.drain(spark.sparkContext)
+        row.getAs[String]("outcome")
+      } finally spark.sparkContext.removeSparkListener(tasks)
+    outcome shouldBe "incremental_executed"
+    assertMvCorrect(view, body)
+    shuffled.get()
+  }
+
+  it("reads a lookup too large to broadcast by the keys of a small input") {
+    sql("CREATE TABLE wsk_events (reg INT, ts INT) USING DELTA")
+    sql("CREATE TABLE wsk_registry (reg INT, path STRING, household INT) USING DELTA")
+    sql("CREATE TABLE wsk_households (household INT, hkey INT) USING DELTA")
+    sql("INSERT INTO wsk_events VALUES (1,10),(1,11),(2,12),(3,13),(4,14)")
+    // Registry 3 has no household, and no household row exists for the one of registry 4.
+    sql("INSERT INTO wsk_registry VALUES (1,'a',5),(2,'b',6),(3,'c',NULL),(4,'d',90000)")
+    // Household -1 is the member an entry without a household defaults to.
+    sql(
+      "INSERT INTO wsk_households SELECT CAST(id AS INT), CAST(id + 100 AS INT) FROM range(40000) UNION ALL SELECT -1, 7"
+    )
+    sql(
+      s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+        s"REFRESH POLICY INCREMENTAL STRICT AS $body"
+    )
+    assertMvCorrect(view, body)
+
+    // New winners, one of them for an entry without a household and one for a missing household.
+    sql("INSERT INTO wsk_events VALUES (1,20),(3,21),(4,22)")
+    // No job of the refresh shuffles the whole lookup.
+    refresh() should be < 40000L
+
+    // The household of an entry changes, and a new entry arrives.
+    sql("UPDATE wsk_registry SET household = 7 WHERE reg = 1")
+    sql("INSERT INTO wsk_registry VALUES (5,'e',8)")
+    sql("INSERT INTO wsk_events VALUES (5,30)")
+    refresh()
+
+    // Lookup rows change, leave, repeat and arrive, the default member among them.
+    sql("UPDATE wsk_households SET hkey = 999 WHERE household IN (-1, 7)")
+    sql("DELETE FROM wsk_households WHERE household = 6")
+    sql("INSERT INTO wsk_households VALUES (8, 1), (90000, 2)")
+    refresh()
+
+    // An entry loses its household, and another its latest event.
+    sql("UPDATE wsk_registry SET household = NULL WHERE reg = 5")
+    sql("DELETE FROM wsk_events WHERE ts = 20")
+    refresh()
+  }
+}

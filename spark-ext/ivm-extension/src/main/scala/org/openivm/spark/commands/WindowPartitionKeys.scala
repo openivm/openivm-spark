@@ -3393,9 +3393,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       }
     }
 
+    private def broadcastable(plan: LogicalPlan) = BroadcastBoundedSides.bound(plan).exists(_ <= broadcastBudget)
+
     // Rows carrying every value `terms` take on the rows of `plan`, and possibly more, read only from
-    // relations this planner staged and from lookups it restricted by them: never from a source scan. TRY
-    // keeps a term from failing on a row that the query filters before it evaluates the term.
+    // relations this planner staged, from lookups it restricted by them, and from inputs small enough to broadcast:
+    // never from a large source scan. TRY keeps a term from failing on a row that the query filters before it
+    // evaluates the term.
     private val restricted = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
     private def stagedValues(plan: LogicalPlan, terms: Terms): Option[LogicalPlan] = {
       def within(side: LogicalPlan) = terms.forall(_.references.subsetOf(side.outputSet))
@@ -3405,6 +3408,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         plan match {
           case _: LogicalRDD | _: LocalRelation  => Some(project(plan, terms.map(tolerant)))
           case _ if restricted.containsKey(plan) => Some(project(plan, terms.map(tolerant)))
+          case _ if broadcastable(plan)          => Some(project(plan, terms.map(tolerant)))
           case p: Project                   => stagedValues(p.child, terms.map(through(_, p.output, p.projectList)))
           case _: Filter | _: SubqueryAlias => stagedValues(plan.children.head, terms)
           case u: Union if !u.byName && !u.allowMissingCol =>
@@ -3427,8 +3431,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     // is first sorted whole against them. Where staged relations hold the join keys of those rows, read the
     // lookup by them: a lookup row whose key none of them has matches no selected row.
     private def byStagedKeys(j: Join, selected: LogicalPlan, pair: Link, lookup: LogicalPlan): LogicalPlan = {
-      def small(plan: LogicalPlan) = BroadcastBoundedSides.bound(plan).exists(_ <= broadcastBudget)
-      if (!strictLookup || j.joinType != LeftOuter || broadcastBudget <= 0L || small(lookup)) lookup
+      val scoped = strictLookup || refreshType == RefreshTypeCode.WindowPartition
+      if (!scoped || j.joinType != LeftOuter || broadcastBudget <= 0L || broadcastable(lookup)) lookup
       else
         pair.left.indices.iterator
           .filter(i => pair.right(i).references.nonEmpty && pair.left(i).dataType == pair.right(i).dataType)
@@ -3437,7 +3441,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               counted(probe(Seq(pair.right(i)), values, if (pair.ordinary(i)) Set(0) else Set.empty))
             }
           }
-          .find(domain => small(domain.keys))
+          .find(domain => broadcastable(domain.keys))
           .fold(lookup) { domain =>
             val read = domain.restrict(lookup)
             restricted.put(read, java.lang.Boolean.TRUE)
