@@ -193,6 +193,35 @@ object DeltaSourceChanges {
     /** The caller supplies the last overwrite snapshot. Replay only the accepted commits following that snapshot. */
     def read(spark: SparkSession): DataFrame = read(spark, byteExact = false)
 
+    /** The change rows Delta's change-feed reader gives each accepted commit: all rows of a file it removed or added
+      * whole, and for a file it removed and added back under another deletion vector, the rows only the new vector
+      * hides as deletes and those only the old one hides as inserts. Unlike [[read]], rows of one file never cancel rows
+      * of another. Only files whose paths `admit` keeps are read, as a stream's `excludeRegex` admits them.
+      */
+    private[spark] def changeFeed(spark: SparkSession, admit: String => Boolean = _ => true): DataFrame = {
+      require(overwrites.isEmpty, "A whole-table overwrite has no change rows of its files")
+      checkIdentity(log, snapshot.metadata.id, end)
+      val conf = spark.sessionState.conf
+      require(
+        changes.isEmpty || (!conf.ignoreMissingFiles && !conf.ignoreCorruptFiles),
+        "Delta replay requires strict file reads"
+      )
+      val admitted = changes
+        .map(change =>
+          change
+            .copy(added = change.added.filter(f => admit(f.path)), removed = change.removed.filter(f => admit(f.path)))
+        )
+        .filter(change => change.added.nonEmpty || change.removed.nonEmpty)
+      if (admitted.isEmpty)
+        stamp(
+          spark.createDataFrame(spark.sparkContext.emptyRDD[Row], snapshot.schema),
+          "insert",
+          new Timestamp(0L),
+          end
+        )
+      else admitted.map(readEachFile(log, snapshot, _)).reduce(_.unionByName(_))
+    }
+
     private[spark] def pastRetention(version: Long): Boolean = CollectedChangeFeed.pastRetention(snapshot, version)
 
     // Only the accepted images after the final overwrite can need a change file.
@@ -218,7 +247,18 @@ object DeltaSourceChanges {
         val drift = readContractChanges(snapshot.metadata, live.metadata, readColumns) ++
           protocolChanges(snapshot.protocol, live.protocol)
         if (drift.nonEmpty) throw new ReadContractChange(log.dataPath.toString, live.version, drift)
-        val rows = ranges(changes.map(_.version))
+        // A commit whose deletion vectors outgrow what Delta's reader passes inline is replayed from its files.
+        val limit      = InlineDeletionVectors.limit(spark)
+        val comparable = InlineDeletionVectors.comparable(snapshot.schema)
+        val (replayed, fed) = changes.partition { change =>
+          val removed = change.removed.map(file => file.path -> file.deletionVector)
+          change.cdc.isEmpty && InlineDeletionVectors.atRisk(removed, change.added, limit) &&
+          (comparable || InlineDeletionVectors.overflows(log, removed, change.added, limit))
+        }
+        val replays = replayed.map { change =>
+          InlineDeletionVectors.stamped(spark, log, change.version, readFiles(log, snapshot, change))
+        }
+        val rows = (ranges(fed.map(_.version))
           .map { case (first, last) =>
             // Under column mapping Delta reads a range with the schema it ends at, which an unread column added,
             // renamed or dropped later in the interval no longer matches (#320). Read such a range with that schema.
@@ -249,8 +289,8 @@ object DeltaSourceChanges {
             frame
               .filter(when(valid, lit(true)).otherwise(raise_error(lit(s"Invalid Delta CDF row in [$first,$last]"))))
               .select((projected(frame, own, first, last) ++ FeedColumns.map(col)): _*)
-          }
-          .reduce(_.union(_))
+          } ++ replays)
+          .reduce(_.unionByName(_))
         // Without explicit CDC files, CDF can report copied target rows on both sides of an insert-only MERGE.
         val rewrites = changes.filter(c => c.insertOnly && c.removed.nonEmpty && c.cdc.isEmpty).map(_.version)
         if (rewrites.isEmpty) rows
@@ -318,6 +358,18 @@ object DeltaSourceChanges {
   /** Plans the interval for a reader of the columns in `readColumns`, or of every column when it is `None`. A
     * metadata change of another column, or of a comment, leaves that reader's rows unchanged.
     */
+  /** The change rows Delta's change-feed reader gives `version` of the table `tableId` at `log`, read from the commit's
+    * files whose paths `admit` keeps (see [[Plan.changeFeed]]).
+    */
+  private[spark] def commitChangeFeed(
+      spark: SparkSession,
+      log: DeltaLog,
+      tableId: String,
+      version: Long,
+      admit: String => Boolean = _ => true
+  ): DataFrame =
+    plan(log, tableId, version - 1L, version, "log", skip = false, managed = false).changeFeed(spark, admit)
+
   def plan(
       log: DeltaLog,
       tableId: String,
@@ -993,6 +1045,37 @@ object DeltaSourceChanges {
   }
 
   private def dataColumns(snapshot: Snapshot) = snapshot.schema.fieldNames.toVector.map(dataColumn)
+
+  private val FileColumn = "__openivm_change_file"
+
+  // Delta's change-feed reader compares each file only with itself, so equal rows of two files never cancel.
+  private def readEachFile(log: DeltaLog, snapshot: Snapshot, change: Change): DataFrame = {
+    def scan(files: Seq[AddFile]): DataFrame =
+      log.createDataFrame(snapshot, files.toList, isStreaming = false).select(dataColumns(snapshot): _*)
+    def signed(rows: DataFrame, kind: String): DataFrame = stamp(rows, kind, change.timestamp, change.version)
+    val again                  = change.removed.map(_.path).toSet.intersect(change.added.map(_.path).toSet)
+    val (before, removedWhole) = change.removed.partition(file => again(file.path))
+    val (after, addedWhole)    = change.added.partition(file => again(file.path))
+    val parts                  = Vector.newBuilder[DataFrame]
+    if (removedWhole.nonEmpty) parts += signed(scan(removedWhole), "delete")
+    if (addedWhole.nonEmpty) parts += signed(scan(addedWhole), "insert")
+    if (again.nonEmpty) {
+      require(
+        SourceVersionDelta.supportsBagDiff(snapshot.schema),
+        "Cannot compare rewritten Delta files containing maps"
+      )
+      // Each file's path goes in a column whose name no data column takes, in any case.
+      val taken = snapshot.schema.fieldNames.map(_.toLowerCase(Locale.ROOT)).toSet
+      val tag   = Iterator.iterate(FileColumn)(_ + "_").find(name => !taken(name)).get
+      def tagged(files: Vector[AddFile]): DataFrame =
+        files.map(file => scan(Seq(file)).withColumn(tag, lit(file.path))).reduce(_.unionByName(_))
+      val old = tagged(before)
+      val now = tagged(after)
+      parts += signed(FloatingPointBits.exceptAll(old, now).drop(tag), "delete")
+      parts += signed(FloatingPointBits.exceptAll(now, old).drop(tag), "insert")
+    }
+    parts.result().reduce(_.unionByName(_))
+  }
 
   private def dataColumn(name: String): Column = col(s"`${name.replace("`", "``")}`")
 

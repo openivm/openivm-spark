@@ -348,7 +348,7 @@ class TargetMaintenanceEvidenceSpec extends IvmParitySpecBase("target-maintenanc
       val recorded = receipts
       if (pending) sql("UPDATE tme_race_src SET k=k+1")
       var interfered = -1L
-      val failure = intercept[IllegalArgumentException] {
+      val failure = intercept[IllegalStateException] {
         CommandConcurrencyInjection.withAfterRefreshCollect {
           interfere(s"delta.`${before.location}`")
           interfered = mvDataVersion(mv)

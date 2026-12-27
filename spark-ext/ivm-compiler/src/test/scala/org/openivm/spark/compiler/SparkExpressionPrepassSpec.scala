@@ -215,7 +215,7 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
           |AS t(g, e, f, p, m, c) GROUP BY g""".stripMargin
       // The native compiler casts y to DECIMAL(38,10) beside x, and p to DECIMAL(21,10) beside e, at which Spark
       // subtracts in DECIMAL(22,10) where the query keeps DECIMAL(21,10). A filter stores no value, so it keeps the
-      // native arithmetic, as does a HAVING, which the native compiler relates to the output it repeats (#411).
+      // native arithmetic, as does a HAVING, which Spark evaluates over the output it repeats (#411).
       val rows =
         """SELECT x - y AS d, e - p AS r
           |FROM VALUES (CAST('0.0000000004' AS DECIMAL(37,10)), CAST('0' AS DECIMAL(27,8)),
@@ -233,7 +233,7 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
       Seq(
         (grouped, 2, Seq("SUM(e) - SUM(f) AS s")),
         (rows, 2, Seq("e - p < 0")),
-        (having, 0, Seq("MAX(e) - MIN(p) AS d")),
+        (having, 1, Seq("HAVING MAX(e) - MIN(p) <")),
         (other, 1, Seq("HAVING COUNT(*) >= 1"))
       ).foreach { case (query, markers, kept) =>
         val prepared =
