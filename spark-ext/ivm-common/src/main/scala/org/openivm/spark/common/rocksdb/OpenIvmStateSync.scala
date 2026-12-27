@@ -615,6 +615,7 @@ object OpenIvmStateSync {
   @volatile private var copyLocalFileHookForTesting: (FileSystem, File, Path) => Unit    = null
   @volatile private var beforeSnapshotCommitHookForTesting: () => Unit                   = null
   @volatile private var afterSnapshotCommitHookForTesting: () => Unit                    = null
+  @volatile private var beforeWriterAcquireHookForTesting: () => Unit                    = null
 
   private final class BackupPassTrace(
       requests: Seq[BackupRequest],
@@ -1142,7 +1143,10 @@ object OpenIvmStateSync {
   private val writerBindingAliases = new ConcurrentHashMap[String, WriterBinding]()
   // The generation each local state root last restored from or published to each qualified state-sync URI.
   private final case class Lineage(generation: Option[String], incremental: Boolean)
-  private val destinationLineage                               = new ConcurrentHashMap[String, Lineage]()
+  private val destinationLineage = new ConcurrentHashMap[String, Lineage]()
+  // The local roots, by URI, whose lineage is an upload restore adopted without a commit, as an interrupted first
+  // publication: no other commit may follow it.
+  private val adoptedUploads                                   = ConcurrentHashMap.newKeySet[String]()
   @volatile private var writerLeaseClockForTesting: () => Long = null
   private val WriterMarker                                     = "writer"
 
@@ -1166,6 +1170,10 @@ object OpenIvmStateSync {
   /** The newest generation `root` restored from or published to `uri`; None while unknown. */
   private def lineage(root: java.nio.file.Path, uri: String): Option[Option[String]] =
     Option(destinationLineage.get(lineageKey(root, uri))).map(_.generation)
+
+  /** Whether `root` restored from `uri` an upload that was never committed, as an interrupted first publication. */
+  private def adoptedUpload(root: java.nio.file.Path, uri: String): Boolean =
+    adoptedUploads.contains(lineageKey(root, uri))
 
   /** New retained layouts must never become visible to a reader that only understands V2. */
   private[common] def incrementalSnapshotCommitted(spark: SparkSession): Boolean =
@@ -1346,7 +1354,16 @@ object OpenIvmStateSync {
             val namespace = new Path(uri)
             val fs        = namespace.getFileSystem(spark.sessionState.newHadoopConf())
             val committed = committedGenerations(fs, namespace)
-            requireWriterLineage(fs, namespace, uri, lease, lineage(root, uri), committed, writing = false)
+            requireWriterLineage(
+              fs,
+              namespace,
+              uri,
+              lease,
+              lineage(root, uri),
+              committed,
+              writing = false,
+              adoptedUpload(root, uri)
+            )
           }
         }
       }
@@ -1406,8 +1423,37 @@ object OpenIvmStateSync {
           val fs        = namespace.getFileSystem(spark.sessionState.newHadoopConf())
           lease.requireAvailable()
           val committed = committedGenerations(fs, namespace)
-          requireWriterLineage(fs, namespace, uri, lease, lineage(root, uri), committed, writing = false)
+          requireWriterLineage(
+            fs,
+            namespace,
+            uri,
+            lease,
+            lineage(root, uri),
+            committed,
+            writing = false,
+            adoptedUpload(root, uri)
+          )
+          val acquireHook = beforeWriterAcquireHookForTesting
+          if (acquireHook != null) acquireHook()
           lease.acquire(committed.sorted.lastOption)
+          // The holder whose lease this one replaced may have renewed it and committed since that check: a generation
+          // committed before this tenure began must never be taken for a late one.
+          try
+            requireWriterLineage(
+              fs,
+              namespace,
+              uri,
+              lease,
+              lineage(root, uri),
+              committedGenerations(fs, namespace),
+              writing = false,
+              adoptedUpload(root, uri)
+            )
+          catch {
+            case failure: Throwable =>
+              lease.release()
+              throw failure
+          }
           OpenIvmRocksDBRegistry.installSessionEndHooks(spark)
           scheduleRenewal(binding)
         }
@@ -1480,9 +1526,21 @@ object OpenIvmStateSync {
         .toVector
     catch { case _: FileNotFoundException => Vector.empty }
 
+  private val GenerationName = """[0-9]{19}-[0-9a-f-]{36}""".r
+
+  /** The generations whose publication began: one creates its snapshot directory before anything else. */
+  private def startedGenerations(fs: FileSystem, controlRoot: Path): Vector[String] =
+    try
+      fs.listStatus(new Path(controlRoot, "snapshots"))
+        .iterator
+        .map(_.getPath.getName)
+        .filter(name => GenerationName.pattern.matcher(name).matches())
+        .toVector
+    catch { case _: FileNotFoundException => Vector.empty }
+
   /** Refuses to write from state older than the root's newest generation. While writing, a newer generation is
     * tolerated only when an earlier tenure committed it after losing the lease: it sorts below every generation
-    * this tenure publishes.
+    * this tenure publishes. After restore adopted an upload that was never committed, every other commit is newer.
     */
   private def requireWriterLineage(
       fs: FileSystem,
@@ -1491,12 +1549,14 @@ object OpenIvmStateSync {
       lease: StateSyncWriterLease,
       lineage: Option[Option[String]],
       committed: Vector[String],
-      writing: Boolean
+      writing: Boolean,
+      adopted: Boolean
   ): Unit = {
     val restored = lineage.flatten
-    val newer    = committed.filter(name => restored.forall(name > _)).sorted
+    val newer    = committed.filter(name => restored.forall(name > _) || (adopted && !restored.contains(name))).sorted
     if (newer.nonEmpty) {
-      val late = writing && lineage.isDefined &&
+      // An upload restore adopted is provisional: any commit, even a late one, is newer.
+      val late = writing && !adopted && lineage.isDefined &&
         newer.forall(generation => writerTenure(fs, namespaceRoot, generation).exists(_ < lease.tenure))
       if (!late) throw StateSyncWriterException.staleState(uri, newer.last, restored)
       log.warn(
@@ -1527,6 +1587,7 @@ object OpenIvmStateSync {
       generation: Option[String],
       incremental: Boolean = false
   ): Unit = {
+    adoptedUploads.remove(lineageKey(root, uri))
     destinationLineage.put(lineageKey(root, uri), Lineage(generation, incremental))
     ()
   }
@@ -1540,6 +1601,11 @@ object OpenIvmStateSync {
   ): Unit =
     if (backupPassHookForTesting == null)
       recordLineage(OpenIvmStateBarrier.root(spark), qualifyStateSyncUri(spark, uri), generation, incremental)
+
+  /** Marks the lineage restore just recorded as an upload that was never committed. */
+  private def adoptUpload(spark: SparkSession, uri: String): Unit =
+    if (backupPassHookForTesting == null)
+      adoptedUploads.add(lineageKey(OpenIvmStateBarrier.root(spark), qualifyStateSyncUri(spark, uri)))
 
   /** A state stopped at its application's end is replaced; the replacement keeps its pass lock, its pending DROP
     * and that DROP's cleanups.
@@ -2136,6 +2202,7 @@ object OpenIvmStateSync {
     }
     OpenIvmStateBarrier.verifiedPublication(spark, generation)
     recordRestoredLineage(spark, uri, generation, committed.flatMap(_.archive).exists(_.incremental))
+    if (committed.isEmpty && unpublished.isDefined) adoptUpload(spark, uri)
   }
 
   // Reuse normal undo/commit recovery only for dirty stores and only on private bytes.
@@ -2261,6 +2328,8 @@ object OpenIvmStateSync {
     if (!local.exists()) return None
     maybeRestore(spark)
     val writer = writerLeaseFor(spark, uri)
+    // The tenure that names this generation, taken before anything is listed: only it may commit the generation.
+    val namedUnder = writer.map(_.tenure)
 
     val hconf         = spark.sessionState.newHadoopConf()
     val namespaceRoot = new Path(uri)
@@ -2271,10 +2340,22 @@ object OpenIvmStateSync {
       throw new java.io.IOException(s"openivm state-sync: cannot create commit directory $commitRoot")
     val committed = committedGenerations(fs, namespaceRoot)
     writer.foreach { lease =>
-      val known = lineage(OpenIvmStateBarrier.root(spark), uri)
-      requireWriterLineage(fs, namespaceRoot, uri, lease, known, committed, writing = true)
+      val root = OpenIvmStateBarrier.root(spark)
+      requireWriterLineage(
+        fs,
+        namespaceRoot,
+        uri,
+        lease,
+        lineage(root, uri),
+        committed,
+        writing = true,
+        adoptedUpload(root, uri)
+      )
     }
-    val previous   = committed.iterator.map(_.takeWhile(_ != '-').toLong).foldLeft(0L)(math.max)
+    // A generation sorts above every generation whose publication began before it, committed or not, so neither a commit
+    // that lands after its writer lost the lease nor an upload a reader adopts can sort above this tenure's.
+    val begun      = committed ++ startedGenerations(fs, controlRoot)
+    val previous   = begun.iterator.map(_.takeWhile(_ != '-').toLong).foldLeft(0L)(math.max)
     val stamp      = math.max(System.currentTimeMillis(), previous + 1L)
     val generation = f"$stamp%019d-${UUID.randomUUID()}"
     val remoteRoot = new Path(new Path(controlRoot, "snapshots"), generation)
@@ -2311,7 +2392,8 @@ object OpenIvmStateSync {
           packed,
           trace,
           onCommitted,
-          writer
+          writer,
+          namedUnder
         )
         publication = Some(
           SnapshotPublication(
@@ -2624,7 +2706,8 @@ object OpenIvmStateSync {
       packed: PackedArchive,
       trace: BackupPassTrace,
       onCommitted: () => Unit,
-      writer: Option[StateSyncWriterLease]
+      writer: Option[StateSyncWriterLease],
+      namedUnder: Option[Long]
   ): Unit = {
     val publishStarted = System.nanoTime()
     val incremental    = packed.objects.isDefined
@@ -2659,8 +2742,20 @@ object OpenIvmStateSync {
       if (commitHook != null) commitHook()
       OpenIvmSnapshotArchive.checkInterrupted()
       writer.foreach { lease =>
-        try lease.beforeCommit()
-        catch {
+        try {
+          lease.beforeCommit()
+          // Only the tenure that named the generation may commit it: a writer that took the lease again since then may
+          // follow a generation that another tenure named above this one.
+          namedUnder.filter(_ != lease.tenure).foreach { named =>
+            throw StateSyncWriterException.leaseLost(
+              lease.root,
+              named,
+              s"it took the lease again, with token ${lease.tenure}, after it named generation $generation",
+              None,
+              "Nothing was published."
+            )
+          }
+        } catch {
           case refused: StateSyncWriterException =>
             // Restore could otherwise adopt the recorded upload as an interrupted first publication.
             try fs.delete(pendingCommit, false)
@@ -2683,7 +2778,7 @@ object OpenIvmStateSync {
       }
       OpenIvmStateBarrier.verifiedPublication(spark, Some(generation))
       trace.markPublished()
-      writer.foreach(_.afterCommit(generation))
+      writer.foreach(lease => namedUnder.fold(lease.afterCommit(generation))(lease.afterCommit(generation, _)))
       packed.objects.foreach(_.committed())
     }
     onCommitted()
@@ -3066,6 +3161,10 @@ object OpenIvmStateSync {
   private[rocksdb] def setAfterSnapshotCommitHookForTesting(hook: () => Unit): Unit =
     afterSnapshotCommitHookForTesting = hook
 
+  /** Runs between an application's check of the root's newest generation and its takeover of the writer lease. */
+  private[rocksdb] def setBeforeWriterAcquireHookForTesting(hook: () => Unit): Unit =
+    beforeWriterAcquireHookForTesting = hook
+
   private[rocksdb] def setCopyLocalFileHookForTesting(hook: (FileSystem, File, Path) => Unit): Unit =
     copyLocalFileHookForTesting = hook
 
@@ -3294,6 +3393,7 @@ object OpenIvmStateSync {
     backupStates.values().asScala.foreach(_.stop())
     releaseWriterLeases(None)
     destinationLineage.clear()
+    adoptedUploads.clear()
     writerLeaseClockForTesting = null
     backupPassHookForTesting = null
     stateSyncKeyHookForTesting = null
@@ -3304,6 +3404,7 @@ object OpenIvmStateSync {
     copyLocalFileHookForTesting = null
     beforeSnapshotCommitHookForTesting = null
     afterSnapshotCommitHookForTesting = null
+    beforeWriterAcquireHookForTesting = null
     OpenIvmExecutionSpan.resetStateSyncForTesting()
     stateSyncRequestReceiptHookForTesting = null
     restoreStates.clear()

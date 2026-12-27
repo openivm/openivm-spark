@@ -377,6 +377,57 @@ class StateSyncWriterLeaseSpec extends IvmParitySpecBase("state-sync-writer-leas
     }
   }
 
+  it("refuses to take the lease over once a generation was committed after its check") {
+    withRoot("raced") { root =>
+      sql("CREATE TABLE wl_raced_src (id INT) USING DELTA")
+      sql("INSERT INTO wl_raced_src VALUES (1)")
+      sql("CREATE MATERIALIZED VIEW wl_raced_mv AS SELECT id FROM wl_raced_src").collect()
+      OpenIvmStateSync.releaseWriterLeases(None)
+      // Between this application's check and its takeover, the writer it replaces publishes once more.
+      val control   = root.resolve(".openivm-state-sync")
+      val newest    = commits(root).last.stripSuffix(".commit")
+      val next      = f"${newest.takeWhile(_ != '-').toLong + 1000L}%019d-${UUID.randomUUID()}"
+      val published = new java.util.concurrent.atomic.AtomicBoolean(false)
+      OpenIvmStateSync.setBeforeWriterAcquireHookForTesting { () =>
+        if (published.compareAndSet(false, true)) {
+          val snapshot = Files.createDirectories(control.resolve("snapshots").resolve(next))
+          Files.copy(
+            control.resolve("snapshots").resolve(newest).resolve("snapshot.zip"),
+            snapshot.resolve("snapshot.zip"),
+            StandardCopyOption.COPY_ATTRIBUTES
+          )
+          val record = new String(Files.readAllBytes(control.resolve("commits").resolve(s"$newest.commit")), UTF_8)
+          Files.write(control.resolve("commits").resolve(s"$next.commit"), record.replace(newest, next).getBytes(UTF_8))
+        }
+        ()
+      }
+      val refused =
+        try refusal(sql("INSERT INTO wl_raced_src VALUES (2)").collect())
+        finally OpenIvmStateSync.setBeforeWriterAcquireHookForTesting(null)
+      published.get shouldBe true
+      refused.errorClass shouldBe StaleState
+      refused.getMessage should include(next)
+      newestRecord(root).held shouldBe false
+      spark.table("wl_raced_src").count() shouldBe 1L
+    }
+  }
+
+  it("names a generation above every generation whose publication began, committed or not") {
+    withRoot("ahead") { root =>
+      sql("CREATE TABLE wl_ahead_src (id INT) USING DELTA")
+      sql("INSERT INTO wl_ahead_src VALUES (1)")
+      sql("CREATE MATERIALIZED VIEW wl_ahead_mv AS SELECT id FROM wl_ahead_src").collect()
+      // A publication that began on a clock a day ahead, and has not committed.
+      val newest = commits(root).last.stripSuffix(".commit")
+      val ahead  = f"${newest.takeWhile(_ != '-').toLong + 86400000L}%019d-${UUID.randomUUID()}"
+      Files.createDirectories(root.resolve(".openivm-state-sync").resolve("snapshots").resolve(ahead))
+      sql("INSERT INTO wl_ahead_src VALUES (2)")
+      refreshMv("wl_ahead_mv")
+      commits(root).last.stripSuffix(".commit") should be > ahead
+      assertMvCorrect("wl_ahead_mv", "SELECT id FROM wl_ahead_src")
+    }
+  }
+
   it("keeps a single writer's create, refresh, restart and drop, and takes no lease to restore") {
     withRoot("single") { root =>
       sql("CREATE TABLE wl_single_src (id INT) USING DELTA")
