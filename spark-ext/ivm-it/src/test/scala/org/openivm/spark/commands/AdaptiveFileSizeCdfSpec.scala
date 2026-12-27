@@ -150,7 +150,7 @@ class AdaptiveFileSizeCdfSpec extends IvmParitySpecBase("adaptive-file-size") wi
     assertMvCorrect(mv, query)
     val before = meta(mv)
     sql("UPDATE afs_guard_src SET id=3 WHERE id=1")
-    val err = intercept[IllegalArgumentException] {
+    val err = intercept[DeltaInputRefresh.UnprovenTarget] {
       CommandConcurrencyInjection.withBeforeRefreshFinalize {
         spark.newSession().sql(s"INSERT INTO delta.`${before.location}` VALUES (99)").collect()
       }(guarded(mv))

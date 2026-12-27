@@ -103,7 +103,8 @@ object OpenIvmRocksDBRegistry {
     def checkpoint(
         spark: SparkSession,
         destination: java.nio.file.Path,
-        reuse: Boolean
+        reuse: Boolean,
+        copyClosed: Boolean
     ): OpenIvmCheckpointReuse.Capture = {
       lock.lock()
       try {
@@ -115,10 +116,27 @@ object OpenIvmRocksDBRegistry {
             OpenIvmCheckpointReuse.Capture("fresh")
           }
         } else {
-          val db = new OpenIvmRocksDB(canonicalPath, OpenIvmRocksDBConf.fromSpark(spark), Seq.empty)
-          try db.checkpointTo(destination)
-          finally db.close()
-          OpenIvmCheckpointReuse.Capture(if (reuse) "fallback" else "fresh")
+          val conf  = OpenIvmRocksDBConf.fromSpark(spark)
+          val store = java.nio.file.Paths.get(canonicalPath)
+          // Another process can change a store without this JVM seeing it. In this one, the slot lock held here admits
+          // no other open of the store.
+          val copying = copyClosed && !conf.multiProcess
+          if (copying && OpenIvmClosedStoreCapture.replay(store, destination)) {
+            OpenIvmMetrics.increment("rocksdb.registry.checkpoint.closed_copy")
+            OpenIvmCheckpointReuse.Capture("closed")
+          } else {
+            OpenIvmMetrics.increment("rocksdb.registry.checkpoint.closed_open")
+            val db = new OpenIvmRocksDB(canonicalPath, conf, Seq.empty)
+            // Only a capture that left nothing for a later one to seal can stand in for it.
+            val settled =
+              try {
+                db.checkpointTo(destination)
+                copying && db.headSettled
+              } finally db.close()
+            if (settled) OpenIvmClosedStoreCapture.remember(store, destination)
+            else if (copying) OpenIvmClosedStoreCapture.forget(store)
+            OpenIvmCheckpointReuse.Capture(if (reuse) "fallback" else "fresh")
+          }
         }
       } finally lock.unlock()
     }
@@ -618,7 +636,10 @@ object OpenIvmRocksDBRegistry {
       val slot = slotFor(canonicalPath)
       afterSlotSelectionHookForTesting(canonicalPath)
       try {
-        completed = slot.closeAndRun(() => delete(canonicalPath))
+        completed = slot.closeAndRun { () =>
+          OpenIvmClosedStoreCapture.forget(java.nio.file.Paths.get(canonicalPath))
+          delete(canonicalPath)
+        }
       } finally {
         evictIfRetired(canonicalPath, slot)
       }
@@ -644,6 +665,7 @@ object OpenIvmRocksDBRegistry {
         pruneSlotIfEmpty(mapEntry.getKey)
       }
     }
+    OpenIvmClosedStoreCapture.clear()
     OpenIvmMaintenanceCoordinator.shutdownIfIdle()
   }
 
@@ -651,7 +673,8 @@ object OpenIvmRocksDBRegistry {
       spark: SparkSession,
       dbPath: String,
       destination: java.nio.file.Path,
-      reuse: Boolean
+      reuse: Boolean,
+      copyClosed: Boolean = false
   ): OpenIvmCheckpointReuse.Capture = {
     val canonicalPath                           = canonicalLocalPath(dbPath)
     var completed                               = false
@@ -659,7 +682,7 @@ object OpenIvmRocksDBRegistry {
     while (!completed) {
       val slot = slotFor(canonicalPath)
       try {
-        outcome = slot.checkpoint(spark, destination, reuse)
+        outcome = slot.checkpoint(spark, destination, reuse, copyClosed)
         completed = true
       } catch {
         case SlotRetiredSignal => evictIfRetired(canonicalPath, slot)

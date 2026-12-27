@@ -47,7 +47,8 @@ private[commands] object DeltaInputRefresh {
   val TargetUnproven = "MATERIALIZED_VIEW_TARGET_UNPROVEN"
 
   /** The view's own Delta table holds history this refresh cannot prove, and the refresh may not rebuild the view.
-    * It fails before writing anything, with a message that starts with [[TargetUnproven]].
+    * It fails before writing anything, except [[unprovenOutput]] after its write, with a message that starts with
+    * [[TargetUnproven]].
     *
     * @param reason refresh decision reason
     */
@@ -268,6 +269,95 @@ private[commands] object DeltaInputRefresh {
         s"that its last refresh recorded. ${rewrite(spark, view, meta, head)}"
     )
 
+  /** The refusal of a refresh whose own write to `view`'s table, or a commit after that write, is not proven to keep the
+    * rows and table contract the refresh wrote: another writer's commit, or a write that changed the table's metadata
+    * beyond a read-neutral property, as a writer's configuration can inside the refresh's own commit (#590). The
+    * refresh's writes stay committed, but the view still records its last refresh's version and no source cursor
+    * advanced. A refresh under REFRESH POLICY FULL rewrites its rows from its query, a RESTORE back to the recorded
+    * version keeps the view incremental where it can, and DROP and CREATE always rebuild it.
+    *
+    * @param view     the view, as its errors name it
+    * @param meta     the view's recorded state
+    * @param verified the last snapshot of its own table that the refresh proved
+    * @param after    the latest snapshot of its own table
+    * @param expected the transaction of the refresh's write after `verified`, when it wrote
+    */
+  private[commands] def unprovenOutput(
+      spark: SparkSession,
+      view: String,
+      meta: MvMetadata,
+      verified: Snapshot,
+      after: Snapshot,
+      expected: Option[TxnMarker]
+  ): UnprovenTarget =
+    new UnprovenTarget(
+      "projection_output_unproven",
+      s"Unproven projection output for $view from ${verified.version} to ${after.version}: " +
+        s"${unprovenOutputCommit(verified, after, expected)} is not proven to keep the rows and table contract that " +
+        "the refresh wrote. A refresh's own write may change only read-neutral table properties, such as " +
+        s"${DeltaSourceChanges.AdaptiveFileSize}, and no other writer may commit to the view's table while it " +
+        s"refreshes. Stop the writer or setting that made that change. Then ALTER MATERIALIZED VIEW $view SET REFRESH " +
+        s"POLICY FULL lets the next refresh rewrite its rows from its query, and ALTER MATERIALIZED VIEW $view SET " +
+        s"REFRESH POLICY ${meta.refreshPolicy.sql} after that refresh restores its policy. Alternatively, " +
+        s"${recovery(spark, view, meta, after)}. Any write of this refresh stays committed, but the view still records " +
+        s"version ${meta.lastVersion}, and no source cursor was advanced."
+    )
+
+  // The first commit after `verified` that keeps the refresh's output from being proven, for the error that names it.
+  private def unprovenOutputCommit(verified: Snapshot, after: Snapshot, expected: Option[TxnMarker]): String =
+    scala.util
+      .Try {
+        val log = after.deltaLog
+        val commits = log
+          .getChanges(verified.version + 1L, failOnDataLoss = true)
+          .takeWhile(_._1 <= after.version)
+          .map { case (version, actions) => version -> actions.toVector }
+          .toVector
+        def own(actions: Seq[Action]): Boolean = actions.exists {
+          case txn: SetTransaction => expected.contains(TxnMarker(txn.appId, txn.version))
+          case _                   => false
+        }
+        val written = commits.collectFirst { case (version, actions) if own(actions) => version }
+        commits
+          .find { case (version, _) =>
+            val marker = expected.filter(_ => written.exists(_ <= version))
+            !provesTargetInterval(log, verified.version, version, marker, Some(verified))
+          }
+          .map { case (version, actions) =>
+            val operation = actions.collectFirst { case info: CommitInfo => info.operation }.getOrElse("unknown")
+            val metadata  = actions.collectFirst { case m: Metadata => m }
+            val changes = metadata.toSeq.flatMap(metadataChanges(log.getSnapshotAt(version - 1L).metadata, _)) ++
+              actions.collectFirst { case _: Protocol => "a protocol change" }
+            val by     = if (own(actions)) "this refresh's " else ""
+            val detail = if (changes.isEmpty) "" else changes.mkString(": ", ", ", "")
+            s"version $version of its Delta table ($by$operation$detail)"
+          }
+          .getOrElse {
+            if (written.isEmpty && expected.nonEmpty)
+              s"its Delta table after version ${verified.version}, which does not hold the refresh's write"
+            else s"its Delta table at version ${after.version}"
+          }
+      }
+      .getOrElse(s"the history of its Delta table after version ${verified.version}, which cannot be read in full")
+
+  // What one commit's metadata changed beyond read-neutral properties.
+  private def metadataChanges(before: Metadata, after: Metadata): Seq[String] =
+    if (DeltaSourceChanges.neutralMetadata(before, after)) Nil
+    else {
+      // readContractChanges names the Delta properties that change how the table is read; these are the others.
+      def others(m: Metadata): Map[String, String] = m.configuration.filter { case (key, _) =>
+        val lower = key.toLowerCase(java.util.Locale.ROOT)
+        !lower.startsWith("delta.") || lower.startsWith("delta.constraints.")
+      }
+      val (was, now) = (others(before), others(after))
+      val properties = (was.keySet ++ now.keySet).toVector.sorted.collect {
+        case key if was.get(key) != now.get(key) =>
+          s"$key: ${was.getOrElse(key, "unset")} -> ${now.getOrElse(key, "unset")}"
+      }
+      val changes = DeltaSourceChanges.readContractChanges(before, after) ++ properties
+      if (changes.isEmpty) Seq("table metadata") else changes
+    }
+
   /** The refusal of a refresh of `view` whose own table's log cleanup removed the history after the version its last
     * refresh recorded, so nothing proves its rows did not change since.
     */
@@ -453,10 +543,14 @@ private[commands] object DeltaInputRefresh {
           if (operations.size > 1 || txns.size != 1 || !remaining.contains(txns.head))
             return false
           remaining = None
-          actions.forall {
+          // A writer may record a read-neutral property in the refresh's own write, as Fabric's adaptive file sizing
+          // records the size it chose for a table that has none (#590).
+          actions.count(_.isInstanceOf[Metadata]) <= 1 && actions.forall {
             case _: CommitInfo | _: SetTransaction | _: AddCDCFile | _: AddFile | _: RemoveFile => true
             case _: DomainMetadata => highWaterMark.nonEmpty
-            case _                 => false
+            case m: Metadata =>
+              DeltaSourceChanges.neutralMetadata(previous.getOrElse(log.getSnapshotAt(cursor).metadata), m)
+            case _ => false
           }
       }
       if (!valid) return false

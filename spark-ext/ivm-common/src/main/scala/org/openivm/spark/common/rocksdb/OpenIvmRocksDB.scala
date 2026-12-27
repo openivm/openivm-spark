@@ -1621,6 +1621,19 @@ final class OpenIvmRocksDB(
         if (!conf.walEnabled) flushDirtyColumnFamilies(dbHandle)
       }
 
+  /** Whether recovery left no transaction behind and [[sealLegacyCommit]] has nothing to seal here under any
+    * publication lineage: the internal family holds no row but the native head, which a store with commits has. A
+    * capture of the same files would then recover and seal nothing (#583). False when that cannot be read.
+    */
+  private[rocksdb] def headSettled: Boolean =
+    try
+      withNativeHandle("head_settled") {
+        val internal = cf(InternalTxnColumnFamilyName)
+        !hasRows(dbHandle, internal, skipHead = true) &&
+        (versionValue <= 0L || dbHandle.get(internal, NativeHead) != null)
+      }
+    catch { case _: RocksDBException => false }
+
   private[rocksdb] def checkpointTo(destination: java.nio.file.Path): Unit = withNativeHandle("checkpoint") {
     sealLegacyCommit(OpenIvmStateBarrier.publicationLineage(normalizedDbPath))
     val checkpoint = Checkpoint.create(dbHandle)
