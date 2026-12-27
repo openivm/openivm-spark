@@ -1,6 +1,7 @@
 package org.openivm.spark.common.rocksdb
 
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
+import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.commands.{CommandConcurrencyInjection, EvaluationClock, MaterializedViewLifecycle}
 import org.openivm.spark.common.{
   DeltaSourcePolicy,
@@ -179,9 +180,26 @@ class SkipListedStoppedRefreshSpec extends StrictRefreshLagSpecBase("skip-listed
     (create, latest(ledger), recorded)
   }
 
+  // The recorded version's data files that the table's head no longer reads: the ones VACUUM may remove.
+  private def retired(location: String, recorded: Long): Seq[String] = {
+    val log  = DeltaLog.forTable(spark, location)
+    val live = log.update().allFiles.collect().map(_.path).toSet
+    log.getSnapshotAt(recorded).allFiles.collect().map(_.path).filterNot(live).toSeq
+  }
+
+  // Runs `body` with each MERGE rewriting the files it changes rather than marking rows in deletion vectors.
+  private def withMergeRewrites[T](body: => T): T = {
+    val key = "spark.databricks.delta.merge.deletionVectors.persistent"
+    spark.conf.set(key, "false")
+    try body
+    finally spark.conf.unset(key)
+  }
+
   it("restores and replays a view whose retained chain the lost publication held, keeping its skipped DELETE") {
     val view                       = "slrc_latest"
     val (create, oracle, recorded) = lostChain("slrc", view)
+    // Its keyed replace kept deletion vectors, so VACUUM finds no file of the recorded version to remove.
+    retired(meta(view).location, recorded) shouldBe empty
 
     coldStart()
     sql(create).collect()
@@ -192,8 +210,9 @@ class SkipListedStoppedRefreshSpec extends StrictRefreshLagSpecBase("skip-listed
   }
 
   it("refuses with the re-baseline a lost refresh it can neither publish nor restore, changing nothing") {
+    // Only a refresh that rewrites its files retires any of the recorded version's, for VACUUM to remove.
     val view                  = "slrv_latest"
-    val (create, _, recorded) = lostChain("slrv", view)
+    val (create, _, recorded) = withMergeRewrites(lostChain("slrv", view))
     vacuum(meta(view).location, recorded)
     val live = mvDataVersion(view)
 
