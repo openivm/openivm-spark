@@ -261,6 +261,21 @@ abstract class UncommittedCreateScenarios(p: String, backend: String)
     healthyOwn(db)
   }
 
+  // Rehearsal 1d: a CREATE cancelled before its first write left only the empty log at the view's own name. The
+  // name is listed, so a materialization that reads the hash first fails; CREATE IF NOT EXISTS reclaims it.
+  it("reclaims an empty log at the view's own name that SHOW TBLPROPERTIES can't read, and builds the view") {
+    val db = s"ucr_phantom_$p"
+    source(db)
+    scaffold(db, ownLocation(db), staged = true, table = "ucr_own", viewName = "ucr_own")
+    freshDriver(db, "ucr_own")
+    val hashOf = s"SHOW TBLPROPERTIES $db.ucr_own ('dbt.fabricspark.materialized_view.query_hash')"
+    spark.sessionState.catalog.tableExists(own(db)) shouldBe true
+    an[Exception] should be thrownBy sql(hashOf).collect()
+    dbtCreateOwn(db)
+    healthyOwn(db)
+    sql(hashOf).collect().map(_.getString(1)) shouldBe Array(hash)
+  }
+
   it("keeps a leftover at the view's own name while a registered view reads that name") {
     val db = s"ucr_read_$p"
     source(db)
