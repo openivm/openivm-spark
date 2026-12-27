@@ -10970,25 +10970,22 @@ case class RefreshMaterializedViewCommand(
         groupSnapshotMergeEnabled && !propagation.requiresDmlInterception && propagation.requiresMvCdf &&
           cdfChangeBatches.nonEmpty && cdfChangeBatches.size == changeBatches.size && cdfRebaselineReasons.isEmpty &&
           !filteredBackingCascade && targetHasCdf
+      // The compiler extends running windows only for a batch it may assume insert-only. Any other CDF window batch
+      // compiles a signed program over every source, so leave its request at the CREATE shape, whose program the
+      // cache already holds. Runtime selection, source binding and rewriting still use each batch's actual changes.
+      lazy val runningWindowBatch = FeatureGate.windowRunningIncrementalEnabled(spark) && batchInsertOnly
+      lazy val signedWindowProgram =
+        meta.refreshType == RefreshTypeCode.WindowPartition && canBindCdf && !runningWindowBatch &&
+          FeatureGate.compileClassificationCacheEnabled(spark) &&
+          layoutBatches.isEmpty && cdfRebaselineReasons.isEmpty && wrapperResets.isEmpty &&
+          cdfChangeBatches.size == changeBatches.size
       lazy val cacheTierFacts = WorkloadFacts(
         // Delta CDF supplies pre/post images to downstream consumers of these grouped aggregates.
         forceViewDeltaCascade = !insertOnlyAggregate && !unconsumedCascade && !cdfCurrentDiffMerge,
-        runningWindowIncremental = FeatureGate.windowRunningIncrementalEnabled(spark),
+        runningWindowIncremental = FeatureGate.windowRunningIncrementalEnabled(spark) && !signedWindowProgram,
         assumeInsertOnly = insertOnlyAggregate ||
-          (FeatureGate.windowRunningIncrementalEnabled(spark) &&
-            meta.refreshType == RefreshTypeCode.WindowPartition && batchInsertOnly),
-        // A non-running CDF window compiles a signed program over every source.
-        // Leave the native request at the CREATE shape. Runtime selection, source
-        // binding and rewriting still use each batch's actual changes.
-        deltaShape =
-          if (
-            meta.refreshType == RefreshTypeCode.WindowPartition &&
-            canBindCdf && !FeatureGate.windowRunningIncrementalEnabled(spark) &&
-            FeatureGate.compileClassificationCacheEnabled(spark) &&
-            layoutBatches.isEmpty && cdfRebaselineReasons.isEmpty && wrapperResets.isEmpty &&
-            cdfChangeBatches.size == changeBatches.size
-          ) Map.empty
-          else sourceDeltaShape,
+          (runningWindowBatch && meta.refreshType == RefreshTypeCode.WindowPartition),
+        deltaShape = if (signedWindowProgram) Map.empty else sourceDeltaShape,
         fkRelations = constraintFacts.fkRelations,
         uniqueKeys = constraintFacts.uniqueKeys
       )
