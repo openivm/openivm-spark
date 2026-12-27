@@ -692,6 +692,41 @@ class StateSyncBackedCreateSpec extends StateSyncLostCreateSpec("state-sync-back
     refreshMv(view)
     assertMvCorrect(view, query)
   }
+
+  it("keeps every row an alias reads when DROP or CREATE OR REPLACE cannot prove a lost backed CREATE") {
+    val source = "default.sba_source"
+    val query  = s"SELECT id, SUM(v) AS total FROM $source GROUP BY id"
+    val view   = "sba_lost"
+    val alias  = "sba_alias"
+    def replace(body: String) =
+      s"CREATE OR REPLACE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $body"
+    sql(s"CREATE TABLE $source (id INT, v INT) USING DELTA")
+    sql(s"INSERT INTO $source VALUES (1,10),(1,10),(2,30)")
+    sql(s"CREATE MATERIALIZED VIEW sba_seed AS $query").collect()
+    losePublication(sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query").collect())
+    val path = mvDataLocation(view)
+
+    coldStart()
+    MvCatalog.lookupReadOnly(spark, TableIdentifier(view)) shouldBe empty
+    spark.sql(s"CREATE TABLE $alias USING DELTA LOCATION '$path'")
+    val rows    = spark.table(alias).collect().toSet
+    val version = DeltaTableVersion.requireSnapshot(spark, path).version
+    rows should not be empty
+    Seq(
+      s"DROP MATERIALIZED VIEW $view",
+      s"DROP MATERIALIZED VIEW IF EXISTS $view",
+      replace(query),
+      replace(s"SELECT id, MAX(v) AS total FROM $source GROUP BY id")
+    ).foreach { refused =>
+      withClue(refused)(intercept[Exception](sql(refused).collect()))
+      spark.table(alias).collect().toSet shouldBe rows
+      DeltaTableVersion.requireSnapshot(spark, path).version shouldBe version
+      Seq(view, s"${view}__ivm_data").foreach(spark.catalog.tableExists(_) shouldBe true)
+    }
+    sql(s"DROP TABLE $alias")
+    sql(s"DROP MATERIALIZED VIEW $view")
+    Seq(view, s"${view}__ivm_data").foreach(spark.catalog.tableExists(_) shouldBe false)
+  }
 }
 
 class StateSyncCreateBoundarySpec extends StateSyncLostCreateSpec("state-sync-create-boundary") {

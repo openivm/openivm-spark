@@ -3451,10 +3451,16 @@ changed, it was removed, or it predates the view's CREATE. The same statements
 then refuse with `[OPENIVM_VIEW_STATE_LOST]` before they change anything, and
 the refusal names the remedies. Set `spark.openivm.stateSync.uri` back to the
 location that holds the view's state, or else rebuild the view with
-`DROP MATERIALIZED VIEW` and `CREATE`. A view's CREATE receipt names the
-state-sync location it was created under, so after that location moved, the
-DROP proves the view by its own relations, as above. A DROP keeps a view whose
-dependency witness records a reader, as it keeps a registered one. A name that a
+`DROP MATERIALIZED VIEW` and `CREATE`. Under state sync, `DROP MATERIALIZED
+VIEW` and `CREATE OR REPLACE` remove such a view only where what its CREATE
+recorded at this state-sync location proves its relations: unchanged since
+CREATE apart from the rows its refreshes wrote, and used by no other table,
+view or reader. Otherwise they refuse with `[OPENIVM_VIEW_STATE_LOST]` before
+they change anything, since the relations alone can be another application's
+view. What a CREATE records names the state-sync location it ran under, so
+after that location moved, set `spark.openivm.stateSync.uri` back to it and
+drop the view there. Where no location proves the view, remove its relations
+and its data yourself once nothing else uses them. A name that a
 restored row still registers, as after a DROP and re-CREATE that the restored
 state predates, keeps the refusals and recovery of the restored-generation
 checks. So does a table whose CREATE sealed its registration at this location

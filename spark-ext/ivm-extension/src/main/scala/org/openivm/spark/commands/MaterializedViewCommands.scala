@@ -22850,19 +22850,18 @@ case class DropMaterializedViewCommand(
         else {
           // What OpenIVM left of a view whose state this application does not have, which this DROP removes (#486).
           lazy val lost = LostViewState.leftover(spark, name)
-          // The receipt of a wrapper's CREATE binds the state-sync location it was created under, so it cannot prove
-          // the wrapper of a lost view after that location moved. The view's own relations, unchanged, still do.
-          def droppedWrapper(): Boolean = MvCatalog.withLifecycle(spark, name) {
-            val found = lost
-            try CreateRecoveryProof.dropWrapper(spark, name)
-            catch {
-              case _: IllegalStateException if found.nonEmpty && LostViewState.leftover(spark, name) == found => false
-            }
-          }
+          // Under state sync, only what a CREATE recorded at this location removes a lost view (#218).
+          def droppedWrapper(): Boolean =
+            MvCatalog.withLifecycle(spark, name)(
+              LostViewState.dropWrapper(spark, name, lost, "DROP MATERIALIZED VIEW")
+            )
           lookupRoot() match {
             case None if preflight.isEmpty && (removedUnpublished || droppedWrapper()) =>
               OpenIvmStateSync.retryDropBackup(spark)
-            case None if preflight.isEmpty && lost.nonEmpty =>
+            case None
+                if preflight.isEmpty && lost.exists(_.refreshed) && StreamingDependencyWitness.configured(spark) =>
+              throw LostViewState.unremovable(spark, lost.get, "DROP MATERIALIZED VIEW")
+            case None if preflight.isEmpty && lost.nonEmpty && !StreamingDependencyWitness.configured(spark) =>
               LostViewState.requireUnread(spark, lost.get, "DROP MATERIALIZED VIEW")
               MvCatalog.withLifecycle(spark, name)(LostViewState.release(spark, lost.get))
               outcome = "drop_lost_state_released"

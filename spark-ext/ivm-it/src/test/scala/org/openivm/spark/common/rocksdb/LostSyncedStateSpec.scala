@@ -12,8 +12,9 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 /** With state sync, the state an application restores can lack a view whose relations OpenIVM made and refreshed: its
   * state-sync location was emptied, or the application now uses another one. Every statement that would maintain such
   * a view refuses typed before it changes anything, naming the state-sync location to restore and the rebuild that
-  * recover it. CREATE IF NOT EXISTS adopts the table of a view that reads its inputs exactly instead; DROP, also after
-  * the location moved, and CREATE OR REPLACE let CREATE maintain any other view again.
+  * recover it. CREATE IF NOT EXISTS adopts the table of a view that reads its inputs exactly instead. DROP and CREATE
+  * OR REPLACE remove any other view only where what its CREATE recorded at this state-sync location proves it, and
+  * refuse typed otherwise, naming that location.
   */
 class LostSyncedStateSpec extends IvmParitySpecBase("lost-synced-state") with CdfMode {
   private val Land = "lss_land"
@@ -162,10 +163,22 @@ class LostSyncedStateSpec extends IvmParitySpecBase("lost-synced-state") with Cd
     views.foreach { case (view, _, _) => MvCatalog.lookup(spark, id(view)) shouldBe None }
   }
 
-  it("drops a view after its state-sync location moved, so that CREATE maintains it again") {
+  it("refuses to remove views whose state-sync location moved, naming it, and the original location drops them") {
     nextRun("remote-drp")
     val views = created("drp")
     nextRun("remote-drp-moved")
+    val moved = new File(warehouseDir, "remote-drp-moved").toURI.toString.stripSuffix("/")
+    views.foreach { case (view, query, location) =>
+      val version = DeltaTableVersion.requireLatest(spark, location)
+      Seq(
+        s"DROP MATERIALIZED VIEW $view",
+        s"DROP MATERIALIZED VIEW IF EXISTS $view",
+        s"CREATE OR REPLACE MATERIALIZED VIEW ${definition(view, query)}"
+      ).foreach(statement => refuses(statement, view) should include(moved))
+      DeltaTableVersion.requireLatest(spark, location) shouldBe version
+      spark.catalog.tableExists(view) shouldBe true
+    }
+    nextRun("remote-drp")
     sql("DROP MATERIALIZED VIEW lss.drp_h")
     sql("DROP MATERIALIZED VIEW IF EXISTS lss.drp_v")
     views.foreach { case (view, _, location) =>
@@ -173,12 +186,43 @@ class LostSyncedStateSpec extends IvmParitySpecBase("lost-synced-state") with Cd
       exists(location) shouldBe false
     }
     spark.catalog.tableExists("lss.drp_h__ivm_data") shouldBe false
+    nextRun("remote-drp-moved")
     sql("INSERT INTO lss.drp_src VALUES (5, 'd', 60)")
     views.foreach { case (view, query, _) =>
       sql(s"CREATE MATERIALIZED VIEW IF NOT EXISTS ${definition(view, query)}")
       assertMvCorrect(view, query)
     }
     maintained("drp", views)
+  }
+
+  it("keeps every row another table reads at a lost view's location: DROP and CREATE OR REPLACE refuse") {
+    nextRun("remote-als")
+    val views = created("als")
+    nextRun("remote-als", emptied = true)
+    views.foreach { case (view, query, location) =>
+      val alias = s"${view}_alias"
+      spark.sql(s"CREATE TABLE $alias USING DELTA LOCATION '$location'").collect()
+      val rows    = spark.table(alias).collect().toSet
+      val version = DeltaTableVersion.requireLatest(spark, location)
+      rows should not be empty
+      Seq(
+        s"DROP MATERIALIZED VIEW $view",
+        s"DROP MATERIALIZED VIEW IF EXISTS $view",
+        s"CREATE OR REPLACE MATERIALIZED VIEW ${definition(view, query)}"
+      ).foreach { statement =>
+        withClue(statement)(intercept[Exception](sql(statement).collect()))
+        spark.table(alias).collect().toSet shouldBe rows
+        DeltaTableVersion.requireLatest(spark, location) shouldBe version
+        spark.catalog.tableExists(view) shouldBe true
+      }
+      sql(s"DROP TABLE $alias")
+    }
+    // With nothing else reading their data, what their CREATE recorded here removes them.
+    views.foreach { case (view, _, location) =>
+      sql(s"DROP MATERIALIZED VIEW $view")
+      spark.catalog.tableExists(view) shouldBe false
+      exists(location) shouldBe false
+    }
   }
 
   it("releases at CREATE OR REPLACE what an emptied state-sync location lost, and creates the view again") {

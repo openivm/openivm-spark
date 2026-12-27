@@ -12,10 +12,9 @@ import org.openivm.spark.common.{
   FeatureGate,
   MvCatalog,
   OpenIvmViewStateLostException,
-  SessionCatalogLookup,
-  StreamingDependencyCatalog
+  SessionCatalogLookup
 }
-import org.openivm.spark.streaming.{StreamingDependencyWitness, StreamingTableCascadeTarget, StreamingTableMetadata}
+import org.openivm.spark.streaming.{StreamingDependencyWitness, StreamingTableMetadata}
 
 import scala.util.Try
 
@@ -29,6 +28,10 @@ import scala.util.Try
   * that name stores it, behind a public view that reads exactly that table when the view has one, at a location no
   * registration claims. A commit a refresh tagged proves the view was registered and refreshed, which tells lost state
   * apart from a first CREATE that stopped before it registered the view; CREATE adopts that one as before.
+  *
+  * That shape proves no ownership under state sync, where another application's state-sync location can register the
+  * same relations. There, DROP and CREATE OR REPLACE remove a lost view only where what its CREATE recorded at this
+  * application's state-sync location proves it (RestoredGeneration, CreateRecoveryProof), and refuse otherwise.
   */
 private[commands] object LostViewState {
   import MvCommandHelper._
@@ -252,29 +255,14 @@ private[commands] object LostViewState {
     }
 
   /** Removes what OpenIVM left of the view: its public view, its table and its Delta table's directory. Called under
-    * the view's lifecycle locks, after [[requireUnread]]; refuses when the view changed since `left` was found. Under
-    * state sync, a table whose dependency witness records a reader is kept, as the DROP of a registered view keeps it.
+    * the view's lifecycle locks, after [[requireUnread]], without state sync only (see [[removeProven]]); refuses when
+    * the view changed since `left` was found.
     */
   def release(spark: SparkSession, left: Leftover): Unit = {
     val current = leftover(spark, left.name)
     if (!current.exists(found => found.tableId == left.tableId && found.location == left.location))
       throw new IllegalStateException(
         s"Materialized view ${sqlIdent(left.name)} changed while its DROP waited for its locks. Nothing was changed."
-      )
-    if (StreamingDependencyWitness.configured(spark) && StreamingDependencyWitness.witnessed(spark, left.location))
-      StreamingDependencyWitness.verify(
-        spark,
-        StreamingTableCascadeTarget(
-          "materialized",
-          left.name.database.toSeq :+ left.name.table,
-          StreamingDependencyCatalog.materializedIdentity(metaName(left.name)),
-          left.location,
-          left.tableId,
-          "",
-          Nil
-        ),
-        Nil,
-        Nil
       )
     left.data.foreach(_ => spark.sql(s"DROP VIEW ${sqlIdent(left.name)}"))
     spark.sql(s"DROP TABLE IF EXISTS ${sqlIdent(left.data.getOrElse(left.name))}")
@@ -286,5 +274,58 @@ private[commands] object LostViewState {
         throw new java.io.IOException(s"Could not remove the Delta table of ${sqlIdent(left.name)} at ${left.location}")
     }
     DeltaLog.invalidateCache(spark, path)
+  }
+
+  /** [[CreateRecoveryProof.dropWrapper]] for `name`, whose state was lost when `left` is defined. Under state sync, a
+    * wrapper of a view whose state was lost that its CREATE's receipt at this location cannot prove refuses typed: the
+    * receipt binds the state-sync location the view was created under, so this one cannot tell a wrapper created under
+    * another location from one changed, shared or unprovable since CREATE.
+    */
+  def dropWrapper(spark: SparkSession, name: TableIdentifier, left: Option[Leftover], statement: String): Boolean =
+    try CreateRecoveryProof.dropWrapper(spark, name)
+    catch {
+      case error: IllegalStateException if StreamingDependencyWitness.configured(spark) && left.exists(_.refreshed) =>
+        throw unremovable(spark, left.get, statement, Some(error))
+    }
+
+  /** Removes, under state sync, what is left of the view `name` whose state was lost (`left`), where what its CREATE
+    * recorded at this state-sync location proves it: the sealed registration of a view in its own table, or the receipt
+    * of a public view's wrapper. Refuses before anything changes otherwise.
+    */
+  def removeProven(spark: SparkSession, name: TableIdentifier, left: Leftover, statement: String): Unit = {
+    val removed =
+      (RestoredGeneration.holdsUnregistered(spark, name) &&
+        RefreshMutex.withLocks(RestoredGeneration.unpublishedLocks(spark, name)) {
+          MvCatalog.withLifecycle(spark, name)(RestoredGeneration.dropUnregistered(spark, name))
+        }) ||
+        RefreshMutex.withLocks(mvLockKeys(spark, name, None) ++ CreateRecoveryProof.wrapperLocks(spark, name)) {
+          MvCatalog.withLifecycle(spark, name)(dropWrapper(spark, name, Some(left), statement))
+        }
+    if (!removed) throw unremovable(spark, left, statement)
+  }
+
+  /** The refusal of `statement`, which would remove what is left of the view whose state was lost, under state sync
+    * where nothing that its CREATE recorded at this application's state-sync location proves the view's relations.
+    */
+  def unremovable(
+      spark: SparkSession,
+      left: Leftover,
+      statement: String,
+      cause: Option[Throwable] = None
+  ): OpenIvmViewStateLostException = {
+    val view      = sqlIdent(left.name)
+    val relations = left.data.fold(s"DROP TABLE $view")(data => s"DROP VIEW $view and DROP TABLE ${sqlIdent(data)}")
+    val error = new OpenIvmViewStateLostException(
+      view,
+      s"$statement cannot remove materialized view $view: the OpenIVM state this Spark application restored from its " +
+        s"state-sync location (${FeatureGate.stateSyncUri(spark).getOrElse("")}) has none of it, and nothing that " +
+        "its CREATE recorded at that location proves that OpenIVM made its relations, unchanged and used by no other " +
+        "relation. Nothing was changed. If the view was created while this application used another state-sync " +
+        s"location, set ${FeatureGate.StateSyncUriKey} back to that location and run DROP MATERIALIZED VIEW $view " +
+        s"there. Otherwise, if no other relation uses its data, remove it with $relations, delete its data at " +
+        s"${left.location}, and run CREATE again."
+    )
+    cause.foreach(error.initCause)
+    error
   }
 }
