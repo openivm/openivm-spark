@@ -320,13 +320,19 @@ The mapping is defined by `sparkToDuckdbType()`.
 | `ArrayType(element)`                                                             | `<element>[]`             | Element type is mapped recursively.           |
 | `StructType(fields)`                                                             | `STRUCT(field type, ...)` | Nested fields are mapped recursively.         |
 | `MapType(key,value)`                                                             | `MAP(keyType, valueType)` | Key and value types are mapped recursively.   |
-| `UserDefinedType[_]`                                                             | unsupported               | Throws `NotImplementedError`.                 |
-| unknown type                                                                     | unsupported               | Throws `NotImplementedError`.                 |
-| Unsupported types fail before the CLI script is built.                           |                           |                                               |
-| That is intentional.                                                             |                           |                                               |
-| A Spark type that cannot be represented in DuckDB DDL cannot be safely passed to |                           |                                               |
-| OpenIVM for binding.                                                             |                           |                                               |
-| The failure is not wrapped as a DuckDB CLI error.                                |                           |                                               |
+| `UserDefinedType[_]`                                                             | unsupported               | Registered under a marker name; see below.    |
+| any other type, such as `TIMESTAMP_NTZ`, `VARIANT` or an interval type           | unsupported               | Registered under a marker name; see below.    |
+
+A column of an unsupported type registers under a name no definition can spell,
+with a `BLOB` placeholder (#568).
+A definition that doesn't read the column compiles as it would without it.
+One that reads it by name fails to bind.
+One that reads it through `*` carries the marker into its program, which the
+bridge refuses before any published schema or Spark plan sees it.
+Either way `compile()` throws `OpenIvmCompileException` naming the source column
+and its type, so CREATE recomputes the view under AUTO and refuses it, naming the
+column, under INCREMENTAL STRICT.
+`sparkToDuckdbType()` itself still throws `NotImplementedError` for these types.
 
 ______________________________________________________________________
 
