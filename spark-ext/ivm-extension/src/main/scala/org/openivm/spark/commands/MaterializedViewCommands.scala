@@ -19145,14 +19145,16 @@ case class RefreshMaterializedViewCommand(
   /** `literals` are exact typed SQL values for one key column. Spark treats `-0.0` and `0.0`
     * as one floating-point key, but Parquet dictionary filters treat them as two values and
     * drop row groups that hold only `-0.0` from an equality. A zero key of type `zeroType`
-    * is therefore matched as the closed range from `-0.0` to `0.0`.
+    * is therefore matched as the closed range from `-0.0` to `0.0`. `text` holds the bytes of
+    * text keys, which Delta's file statistics can misplace (#562).
     */
   private case class WindowReplaceKeySet(
       targetCol: String,
       literals: Seq[String],
       hasNull: Boolean,
       floating: Boolean = false,
-      zeroType: Option[String] = None
+      zeroType: Option[String] = None,
+      text: Seq[Array[Byte]] = Nil
   ) {
     def isEmpty: Boolean = literals.isEmpty && zeroType.isEmpty && !hasNull
 
@@ -19474,6 +19476,11 @@ case class RefreshMaterializedViewCommand(
     if (keySets.forall(_.isEmpty))
       return Some(WindowSinglePassNoAffectedPartitions)
 
+    // Delta finds the view's files that REPLACE WHERE replaces by their statistics, which record text that isn't
+    // valid UTF-8 as U+FFFD. Keys those statistics could misplace keep the compiled program, which joins on them
+    // (#562).
+    if (keySets.exists(keys => keys.text.nonEmpty && !windowReplaceTextPushable(spark, meta, keys))) return None
+
     val predicates = keySets.flatMap(_.predicate)
     if (predicates.isEmpty) return Some(WindowSinglePassNoAffectedPartitions)
 
@@ -19482,6 +19489,14 @@ case class RefreshMaterializedViewCommand(
 
     Some(windowSinglePassWrite(spark, meta, targetId, predicate, viewDeltaPath))
   }
+
+  private def windowReplaceTextPushable(spark: SparkSession, meta: MvMetadata, keys: WindowReplaceKeySet): Boolean =
+    DeltaTableVersion
+      .deltaLogOption(spark, meta.location)
+      .exists(log =>
+        org.openivm.spark.optimizer.TextStatistics
+          .pushable(spark, log.update(), stripSqlIdent(keys.targetCol), keys.text)
+      )
 
   private def windowSinglePassWrite(
       spark: SparkSession,
@@ -19877,6 +19892,7 @@ case class RefreshMaterializedViewCommand(
       }
     val floating = field.dataType == FloatType || field.dataType == DoubleType
     val literals = scala.collection.mutable.ArrayBuffer.empty[String]
+    val text     = scala.collection.mutable.ArrayBuffer.empty[Array[Byte]]
     var hasNull  = false
     var hasZero  = false
     rows.foreach { row =>
@@ -19884,14 +19900,26 @@ case class RefreshMaterializedViewCommand(
       else if (floating && row.get(0).asInstanceOf[Number].doubleValue() == 0.0d) hasZero = true
       else
         windowKeyLiteral(row.get(0), field.dataType) match {
-          case Some(lit) => literals += lit
-          case None      => return None
+          case Some(lit) =>
+            literals += lit
+            row.get(0) match {
+              case bytes: Array[Byte] => text += bytes
+              case _                  => ()
+            }
+          case None => return None
         }
     }
     val distinct = literals.distinct.toSeq
     if (distinct.iterator.map(_.length.toLong + 2L).sum > WindowReplaceMaxPredicateBytes) return None
     Some(
-      WindowReplaceKeySet(targetCol, distinct, hasNull, floating, Some(field.dataType.sql).filter(_ => hasZero))
+      WindowReplaceKeySet(
+        targetCol,
+        distinct,
+        hasNull,
+        floating,
+        Some(field.dataType.sql).filter(_ => hasZero),
+        text.toSeq
+      )
     )
   }
 

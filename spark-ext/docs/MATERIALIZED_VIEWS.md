@@ -2707,6 +2707,32 @@ that Delta pinned to a version, except change-data reads, and only while
 default. Set `spark.openivm.optimizer.deletionVectorScans.enabled=false` to let
 Delta list the files for every scan again.
 
+## Exact text comparisons in refresh scans
+
+Spark pushes a comparison's text literal into a Parquet scan through a Java
+string, which replaces bytes that aren't valid UTF-8 with U+FFFD. Delta records
+a file's lowest and highest text values the same way, so its data skipping can
+drop a file that holds rows a valid non-ASCII value matches (#562).
+
+In the plans OpenIVM runs itself (refreshes, maintenance and compiled
+programs), a comparison, `IN` list or prefix test of a text column is evaluated
+on the column's bytes instead, which neither Parquet nor Delta pushes into the
+scan, when:
+
+- its text isn't valid UTF-8; or
+- its text isn't ASCII and the scanned Delta version's statistics for the
+  column hold U+FFFD, which a table version is checked for once per column.
+
+ASCII text and clean statistics keep their pruning. The rewrite runs only on
+the session clones OpenIVM uses for its own work: queries that users and dbt
+run in the same session are never changed.
+
+A WINDOW_PARTITION refresh that would replace partitions with `REPLACE WHERE`
+keeps its compiled program instead when the view's statistics could misplace
+one of its text keys, because Delta picks the files `REPLACE WHERE` replaces
+by those statistics. Set `spark.openivm.optimizer.textScanGuard.enabled=false`
+to push those comparisons into the scan as before.
+
 ## CDF window net-change detection
 
 For a downstream-fed window MV that has selected bounded single-pass
