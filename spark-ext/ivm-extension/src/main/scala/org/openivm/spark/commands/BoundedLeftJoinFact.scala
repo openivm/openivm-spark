@@ -10,6 +10,7 @@ import org.openivm.spark.common.{
   CdfWatermarkCatalog,
   ChangeWatermark,
   DeltaTableVersion,
+  InlineDeletionVectors,
   MvMetadata
 }
 
@@ -87,11 +88,13 @@ private[commands] object BoundedLeftJoinFact {
     // can supply the unmodified append arm of the hybrid repair.
     val changes = batch.map { _ =>
       exactRows.getOrElse(
-        reader
-          .option("readChangeFeed", "true")
-          .option("startingVersion", start + 1L)
-          .option("endingVersion", end)
-          .load(path)
+        InlineDeletionVectors.read(spark, log, start, end)((first, last) =>
+          reader
+            .option("readChangeFeed", "true")
+            .option("startingVersion", first)
+            .option("endingVersion", last)
+            .load(path)
+        )
       )
     }
     // Both the reverse lookup and the replacement scan the same end version.

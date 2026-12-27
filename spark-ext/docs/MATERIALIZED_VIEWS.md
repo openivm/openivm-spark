@@ -1815,6 +1815,16 @@ through more than one anti-join or `NOT IN` that the compiler can't maintain
 together, as in a query without `DISTINCT` or `GROUP BY` above them; split it
 into a view per anti-join.
 
+A `DISTINCT` that the query reads below its output, such as
+`JOIN (SELECT DISTINCT k FROM t)` or the distinct keys a semi-join is written as,
+changes the view only when a value gains its first row or loses its last. A
+refresh counts each changed value's rows in that `DISTINCT`'s input at the
+refresh's current state of its source, the same table, snapshot or view the rest
+of the program reads, and applies only those changes in membership
+(`DistinctLookupMembershipSpec`). Deleting one of two duplicates keeps the value,
+and deleting both removes it once. This holds for a `DISTINCT` that reads one
+table or view row by row, through filters and projections.
+
 A row-level (`SIMPLE_PROJECTION`) view also recomputes in full under `AUTO`, and
 `INCREMENTAL STRICT` refuses it, when it tests a `LEFT JOIN`'s right side for
 `NULL` in a way its program misses: a column the join doesn't compare, of a right
@@ -1828,24 +1838,25 @@ them exactly.
 A view that keeps a count for each of its rows, as `SELECT DISTINCT` does
 (`AGGREGATE_GROUP`), over a join to the distinct rows of a lookup (a `DISTINCT`
 subquery, one grouped by its columns alone, or an `IN` or `EXISTS` subquery
-written as one) has a program that takes a change in how many rows of the lookup
-share a key for a change in whether the key is there
-([#444](https://github.com/openivm/openivm-spark/issues/444)). A row-level view
-that keeps the rows a deduplicated lookup doesn't match also misses the rows a
-change to the lookup moves when the join compares a column the lookup computes,
-such as `lower(k)` ([#443](https://github.com/openivm/openivm-spark/issues/443)).
-A refresh recomputes such a view when its lookup changed, with reason
+written as one) that a refresh can't count that way, such as a `DISTINCT` over a
+join, a union, a window or another `DISTINCT`, has a program that takes a change
+in how many rows of the lookup share a key for a change in whether the key is
+there ([#444](https://github.com/openivm/openivm-spark/issues/444)). A row-level
+view that keeps the rows a deduplicated lookup doesn't match also misses the
+rows a change to the lookup moves when the join compares a column the lookup
+computes, such as `lower(k)`
+([#443](https://github.com/openivm/openivm-spark/issues/443)). A refresh
+recomputes such a view when its lookup changed, with reason
 `deduplicated_lookup_count` or `computed_lookup_null_test`, and refreshes it
 incrementally when only its other inputs changed. `ADVANCE SOURCE VERSIONS`
 refuses such a change to a pinned lookup instead of recomputing. CREATE, `ALTER
 ... SET REFRESH POLICY` and `EXPLAIN` refuse it under `INCREMENTAL STRICT`, which
 would refuse each such recompute. In CDF mode, `INCREMENTAL STRICT` accepts the
 anti-join on a computed column, whose refresh keeps it exact, and a count over
-joins of materialized views that compare
-their columns as they are stays incremental, since the refresh recomputes the
-groups the changes reach. Deduplicate the lookup, or compute the compared
-column, in a materialized view of its own and join that view instead
-(`DeduplicatedLookupSpec`).
+joins of materialized views that compare their columns as they are stays
+incremental, since the refresh recomputes the groups the changes reach.
+Deduplicate the lookup, or compute the compared column, in a materialized view of
+its own and join that view instead (`DeduplicatedLookupSpec`).
 
 When an `AGGREGATE_GROUP` or `AGGREGATE_HAVING` refresh recomputes its affected
 groups, it applies them to the view's table in one `MERGE`: a group that no
@@ -2397,6 +2408,43 @@ that Delta pinned to a version, except change-data reads, and only while
 `spark.databricks.delta.deletionVectors.useMetadataRowIndex` is on, as it is by
 default. Set `spark.openivm.optimizer.deletionVectorScans.enabled=false` to let
 Delta list the files for every scan again.
+
+## Deletion-vector changes that Delta's change feed cannot pass
+
+From Delta 3.3, Delta's change-feed reader passes the rows by which a commit
+changed a file's stored deletion vector as an inline deletion vector, encoded in
+at most 65,535 bytes (delta-io/delta#5662). It fails on a commit without change
+files that changes one file's vector by more: in a file of more than 393,216
+rows, one commit that deletes about 26,000 scattered rows is enough. View tables
+have deletion vectors on, so a view that reads another view's change feed meets
+such commits as well as a view over a large table.
+
+Every batch change-feed read of a refresh checks the commits of its range in the
+Delta log first. A commit is replayed from its files when it re-adds a file
+whose old and new stored vectors differ by enough rows that the inline vector
+could exceed `spark.openivm.cdf.inlineDeletionVectorBytes` encoded bytes
+(default 62,000), counting at most one 65,536-row container for each the file
+holds when its statistics record its rows. A replay reads the rows of each file
+the commit removed, under its old vector, against those of each file it added,
+under its new one, and stamps them with the commit timestamp Delta's reader
+gives that commit. The other commits of the range are still read by Delta's
+reader, and the refresh stays incremental. A replay scans the files the commit
+rewrote and compares their rows, so a table with a `MAP` column, whose rows
+Spark cannot compare as bags, still fails. An interval of appends cannot hold
+such a commit, so the insert-only path reads Delta's change feed directly. A
+streaming table that reads a change feed natively replays such commits as well
+(see [Native change data feed inputs](STREAMING_TABLES.md#native-change-data-feed-inputs)).
+
+A table with a `MAP` or `VARIANT` column, which a replay cannot read, is
+checked exactly instead. For each file the estimate flags, the check reads the
+file's two stored vectors and encodes the rows each one marks and the other
+doesn't, as Delta's reader encodes them. Only a commit with an encoding over
+65,535 bytes is replayed, and fails. Delta's reader reads every other flagged
+commit: one within the default's margin, or one whose changed rows fill a few
+containers, which the estimate can overstate several times over.
+
+Delta 3.2 passes such vectors without that limit, so on it no read replays a
+commit and `spark.openivm.cdf.inlineDeletionVectorBytes` has no effect.
 
 ## CDF window net-change detection
 

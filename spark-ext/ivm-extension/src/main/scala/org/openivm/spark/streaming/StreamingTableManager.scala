@@ -3005,7 +3005,7 @@ object StreamingTableManager {
     val resumed    = StreamingCommittedReplayRepair.resumeFrame(output, runtime, target.checkpointLocation)
     val resettable = inputs.flatMap(_ => StreamingDeltaReset.enable(resumed, runtime, target))
     val writer = StreamingReadColumns
-      .annotate(resettable.getOrElse(resumed))
+      .annotate(StreamingChangeFeed.route(resettable.getOrElse(resumed)))
       .writeStream
       .format(classOf[StreamingDeltaResetSink].getName)
       .outputMode(runtime.outputMode)

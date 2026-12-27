@@ -638,6 +638,18 @@ private[commands] object RefreshPolicyTransition {
         .filter(_ => meta.usesBackingDataTable)
         .flatMap(sql => scala.util.Try(spark.sql(sql).queryExecution.analyzed).toOption)
       val carried = restored.nonEmpty && HiddenOrdinalKeys.decode(meta.properties).nonEmpty
+      // Which DISTINCT lookups a refresh counts is a property of the program it runs, which ALTER compiles only for a
+      // view that joins one.
+      lazy val distinctProof =
+        if (DeduplicatedLookups.unmaintained(plan, meta.refreshType).isEmpty)
+          None
+        else
+          scala.util
+            .Try(
+              MvDryCompile.dryCompile(spark, meta.name, meta.querySql, policy = policy, properties = meta.properties)
+            )
+            .toOption
+            .map(result => NestedDistinctMembership.proof(result.compiled.sql))
       val findings = Incrementalization.determinism(spark, plan, varying, memo) ++
         ((if (carried) Nil else Seq(plan)) ++ restored.toSeq).flatMap { refreshed =>
           Incrementalization.windowOverWindow(
@@ -657,7 +669,8 @@ private[commands] object RefreshPolicyTransition {
             refreshed,
             policy,
             meta.refreshType,
-            ChangePropagationFactory.forSession(spark)
+            ChangePropagationFactory.forSession(spark),
+            distinctProof
           )
         }.distinct
       if (findings.nonEmpty) reject(meta, policy, findings.head.code + Incrementalization.lines(findings))
