@@ -3,9 +3,10 @@ package org.openivm.spark.common.rocksdb
 import java.io.{File, IOException}
 import java.time.Instant
 
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
-import org.openivm.spark.commands.EvaluationClock
-import org.openivm.spark.common.FeatureGate
+import org.openivm.spark.commands.{EvaluationClock, RetainedFloor}
+import org.openivm.spark.common.{DeltaSourcePolicy, FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** Views over inputs of a database in spark.openivm.deltaInputs.skipChangeCommits.databases, the product's setup, when
@@ -100,6 +101,40 @@ class SkipSubscriptionLostPublicationSpec extends IvmParitySpecBase("skip-subscr
     coldStart()
     EvaluationClock.withFixedClock(clock)(run("sslp_c_mv", query))
     assertMvCorrect("sslp_c_mv", oracle)
+  }
+
+  it("leaves a lost publication pending when the refresh clock is behind its compensation floor") {
+    val src          = source("sslp_e_src")
+    val mv           = "sslp_e_mv"
+    val query        = s"SELECT k, v, d FROM $src WHERE d >= date_sub(current_date(), 7)"
+    def at(day: Int) = Instant.parse(f"2024-01-$day%02dT02:00:00Z")
+    def cut          = MvCatalog.lookup(spark, TableIdentifier(mv)).get.properties(DeltaSourcePolicy.Property)
+
+    sql(s"INSERT INTO $src VALUES (1, 10, DATE'2024-01-05')")
+    EvaluationClock.withFixedClock(at(9))(sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY AUTO AS $query").collect())
+    sql(s"DELETE FROM $src WHERE k = 1")
+    sql(s"INSERT INTO $src VALUES (2, 20, DATE'2024-01-10')")
+    val published = cut
+    val version   = mvDataVersion(mv)
+    EvaluationClock.withFixedClock(at(10))(losePublication(mv))
+    // A lost driver cannot publish the failed refresh in its application-end evidence flush.
+    OpenIvmStateSync.resetForTesting()
+    coldStart()
+
+    cut shouldBe published
+    val written = mvDataVersion(mv)
+    written should be > version
+    intercept[RetainedFloor.Regression](EvaluationClock.withFixedClock(at(6))(refreshMv(mv)))
+    (mvDataVersion(mv), cut) shouldBe ((written, published))
+
+    sql(s"INSERT INTO $src VALUES (3, 30, DATE'2024-01-11')")
+    sql(s"DELETE FROM $src WHERE k = 2")
+    EvaluationClock.withFixedClock(at(11))(refreshMv(mv))
+    assertMvCorrect(
+      mv,
+      "SELECT * FROM VALUES (1, 10, DATE'2024-01-05'), (2, 20, DATE'2024-01-10'), " +
+        "(3, 30, DATE'2024-01-11') AS t(k, v, d)"
+    )
   }
 
   it("refreshes a skip-listed clock-window view after two lost publications of skipped DELETEs") {

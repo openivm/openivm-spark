@@ -1590,7 +1590,8 @@ private[commands] object DeltaInputs extends Logging {
       digest: String,
       winner: Option[String],
       proveRetained: Boolean,
-      provenExact: Boolean = false
+      provenExact: Boolean = false,
+      recoveryClock: Option[Long] = None
   ): () => Captured = {
     val state    = readCut(encoded)
     val entries  = state.get("sources").elements().asScala.toVector
@@ -1603,6 +1604,14 @@ private[commands] object DeltaInputs extends Logging {
     val cut    = captured.before(intervals).withTableIds(recordedIds(entries))
     val points = vector(spark, view, query, cut, entries, winner, provenExact, read)
     require(state.get("definition").asText() == digest, "Recovered Delta input definition changed")
+    // Recovery publishes this cut before the same statement refreshes from it. Only a copy's unraised CREATE
+    // floor can be released by recapturing its history on that second pass.
+    recoveryClock.foreach { clock =>
+      points.foreach { p =>
+        if (p.snapshot) p.requireCovered(view, clock)
+        else p.raisedFloor.foreach(RetainedFloor.requireCovers(view, p.name, _, clock))
+      }
+    }
     () =>
       cut
         .withInputs(points.flatMap(_.retained(spark, view, proveRetained)).toMap)
