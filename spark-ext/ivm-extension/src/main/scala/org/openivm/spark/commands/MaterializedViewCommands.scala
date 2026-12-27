@@ -1501,6 +1501,17 @@ private[commands] object MvStateLag {
   def maintenanceVersion(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Option[Long] =
     checkedVersion(spark, name, meta, DeltaTableVersion.requireSnapshot(spark, meta.location), allowMissingId = false)
 
+  /** [[maintenanceVersion]] for a refresh that writes nothing, which records the proven head so that the history each
+    * later refresh proves stays short and log cleanup never removes it (#593). History that is not proven gives `None`,
+    * not a refusal: that refresh keeps the recorded version, and its outcome, as it would without this proof.
+    */
+  def quietMaintenanceVersion(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Option[Long] = {
+    val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
+    val id   = meta.properties.get(MvMetadata.TargetDeltaTableIdKey)
+    if (meta.lastVersion < 0L || head.version <= meta.lastVersion || !id.contains(head.metadata.id)) None
+    else checkedVersion(spark, name, meta, head, allowMissingId = false, refuse = false)
+  }
+
   /** The target version whose rows a refresh reads as its state before writing. Commits after the last refresh that
     * only maintain the table (OPTIMIZE, REORG PURGE, VACUUM, read-neutral properties) keep those rows, but Delta 4.2
     * refuses to time-travel to a version older than `delta.deletedFileRetentionDuration` once newer commits exist.
@@ -1521,12 +1532,14 @@ private[commands] object MvStateLag {
     ()
   }
 
+  // With `refuse` off, history that does not prove maintenance gives None rather than the typed refusal.
   private def checkedVersion(
       spark: SparkSession,
       name: TableIdentifier,
       meta: MvMetadata,
       head: Snapshot,
-      allowMissingId: Boolean
+      allowMissingId: Boolean,
+      refuse: Boolean = true
   ): Option[Long] = {
     val id = meta.properties.get(MvMetadata.TargetDeltaTableIdKey)
     require(id.forall(_ == head.metadata.id), s"Materialized view $name changed Delta identity")
@@ -1538,9 +1551,9 @@ private[commands] object MvStateLag {
       )
       val log = head.deltaLog
       // Log cleanup can remove the recorded version's commit while every later commit remains (#315).
-      val base = DeltaCommitClassifier
-        .stateAt(log, meta.lastVersion, head)
-        .getOrElse(throw DeltaInputRefresh.unavailableHistory(spark, name.toString, meta, head))
+      val recorded = DeltaCommitClassifier.stateAt(log, meta.lastVersion, head)
+      if (recorded.isEmpty && !refuse) return None
+      val base = recorded.getOrElse(throw DeltaInputRefresh.unavailableHistory(spark, name.toString, meta, head))
       lazy val maintained =
         DeltaInputRefresh.provesInterval(log, meta.lastVersion, head.version, None, Some(base))
       // An exact rollback permits both a quiet refresh and a projection read at the
@@ -1549,8 +1562,10 @@ private[commands] object MvStateLag {
         DeltaCommitClassifier.unchangedSuffixStart(log, meta.lastVersion, head.version).exists { restored =>
           restored > meta.lastVersion && DeltaInputRefresh.provesMaintenance(log, restored, head)
         }
+      val columnsChanged = DeltaInputRefresh.columnsChanged(base, head)
+      if (!refuse && (columnsChanged || !DeltaInputRefresh.compatibleTarget(base, head) || !maintained)) return None
       // A refresh writes only the columns its definition produces, so it refuses a table whose columns changed.
-      if (DeltaInputRefresh.columnsChanged(base, head))
+      if (columnsChanged)
         throw DeltaInputRefresh.changedTarget(spark, name.toString, meta, head)
       if (!DeltaInputRefresh.compatibleTarget(base, head) || !(maintained || rolledBack))
         throw DeltaInputRefresh.unprovenMaintenance(spark, name.toString, meta, head)
@@ -10943,16 +10958,40 @@ case class RefreshMaterializedViewCommand(
             CdfWatermarkCatalog.putAll(spark, viewNameStr, repairs)
           }
 
+      // An ordinary refresh keeps the recorded target version of a view whose state lacks the identities the maintenance
+      // proof binds. A clocked Unchanged result already proved row equivalence, including ordinary property updates.
+      // Those can retain the old pin, but cannot promote it.
+      def keepsTargetPin: Boolean = {
+        val legacy = meta.properties.get(MvMetadata.TargetDeltaTableIdKey).isEmpty ||
+          (propagation.mode == ChangeFeedMode.Cdf && !meta.properties.contains(CdfCreateSnapshots.Property))
+        def keepClockPin: Boolean = clocked && initialTarget.version > meta.lastVersion &&
+          !DeltaInputRefresh.provesTargetInterval(initialTarget.deltaLog, meta.lastVersion, initialTarget.version, None)
+        expectedQueryHash.isEmpty && (legacy || keepClockPin)
+      }
+
+      // Records proven maintenance of the view's own table as the view's version, without writing to that table.
+      def recordMaintenance(version: Long): Unit = {
+        postRefreshCleanup(
+          spark,
+          name,
+          meta,
+          Nil,
+          viewNameStr,
+          profile,
+          committedDataVersion = Some(version),
+          suppressNonCascadeTrigger = true
+        )
+        require(
+          MvCatalog.lookupStored(spark, meta.name).exists(_.lastVersion == version),
+          s"Catalog did not commit target maintenance for $viewLabel"
+        )
+      }
+
       def finalizeNoPending(): Unit = {
         enforcePinnedSourceIdentityGate(meta)
         val cdf      = propagation.mode == ChangeFeedMode.Cdf
         val targetId = meta.properties.get(MvMetadata.TargetDeltaTableIdKey)
-        val legacy   = targetId.isEmpty || (cdf && !meta.properties.contains(CdfCreateSnapshots.Property))
-        // A clocked Unchanged result already proved row equivalence, including ordinary
-        // property updates. Those can retain the old pin, but cannot promote it.
-        def keepClockPin: Boolean = clocked && initialTarget.version > meta.lastVersion &&
-          !DeltaInputRefresh.provesTargetInterval(initialTarget.deltaLog, meta.lastVersion, initialTarget.version, None)
-        if (expectedQueryHash.isEmpty && (legacy || keepClockPin)) {
+        if (keepsTargetPin) {
           val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
           require(
             head.version == initialTarget.version && head.metadata.id == initialTarget.metadata.id &&
@@ -10970,25 +11009,29 @@ case class RefreshMaterializedViewCommand(
           else Some(Map.empty[String, Long])
         consumeFrozenSourceDeltas()
         repairs.foreach { cursors =>
-          maintenance.foreach { version =>
-            postRefreshCleanup(
-              spark,
-              name,
-              meta,
-              Nil,
-              viewNameStr,
-              profile,
-              committedDataVersion = Some(version),
-              suppressNonCascadeTrigger = true
-            )
-            require(
-              MvCatalog.lookupStored(spark, meta.name).exists(_.lastVersion == version),
-              s"Catalog did not commit target maintenance for $viewLabel"
-            )
-          }
+          maintenance.foreach(recordMaintenance)
           if (cursors.nonEmpty) CdfWatermarkCatalog.putAll(spark, viewNameStr, cursors)
         }
       }
+
+      // A refresh whose input commits change no rows records proven maintenance of the view's own table as one without
+      // input commits does, so that the history later refreshes prove stays short and log cleanup never removes it
+      // (#593). History or a quiet input it cannot prove refuses nothing here: the view keeps its recorded version.
+      def acknowledgeQuietMaintenance(): Option[Long] =
+        if (keepsTargetPin) None
+        else
+          (try
+            MvStateLag
+              .quietMaintenanceVersion(spark, name, meta)
+              .filter(_ => checkedQuietRepairs(publishing = false).isDefined)
+          catch {
+            case NonFatal(e) =>
+              logWarning(s"[openivm-mv] refresh view='${sqlIdent(name)}' target_maintenance_unacknowledged: $e")
+              None
+          }).map { version =>
+            recordMaintenance(version)
+            version
+          }
 
       // Defensive backstop: the cheap existence probe above and the full collect
       // can diverge if another refresh consumes the same rows before we collect.
@@ -11509,7 +11552,8 @@ case class RefreshMaterializedViewCommand(
           }
           MvCatalog.updateProperties(spark, name, meta.properties ++ MvMetadata.changeWatermarkProperties(advanced))
         }
-        rememberText(meta.lastVersion)
+        val recorded = acknowledgeQuietMaintenance().getOrElse(meta.lastVersion)
+        rememberText(recorded)
         repairQuietCursors()
         logInfo(
           s"[openivm-mv] refresh view='${sqlIdent(name)}' refresh_type='${meta.refreshTypeName}' " +

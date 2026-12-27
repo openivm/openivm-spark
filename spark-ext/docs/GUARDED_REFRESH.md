@@ -63,6 +63,14 @@ evaluation clock. Only after source and target verification can a lagging
 secondary cursor catch up to an already committed input version. Older
 receipts keep their original versions and require those files.
 
+A refresh whose pending input commits change no rows, which reports
+`noop_fast_exit` or `cdf_net_zero_skip`, also advances the catalog and
+`mv_version` past such maintenance, so a view whose inputs stay quiet for
+longer than its table's `delta.logRetentionDuration` keeps every commit after
+the version it records (#593). Where it cannot prove that maintenance, or the
+cut of an input without pending commits, it keeps the recorded version rather
+than refusing.
+
 Automatic and manual `OPTIMIZE` may record a new or repeated
 `delta.targetFileSize.adaptive`, or change another read-neutral property,
 alongside the rewritten files. On a source or
