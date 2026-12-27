@@ -19,9 +19,7 @@ class StateSyncCoveredRefreshSpec extends IvmParitySpecBase("state-sync-covered"
     FeatureGate.StateSyncUriKey          -> remote.toURI.toString,
     FeatureGate.StateSyncAsyncEnabledKey -> "false",
     FeatureGate.StatePathKey             -> state.getPath,
-    FeatureGate.ProfileRefreshKey        -> "true",
-    // A maintenance pass that retires old manifests is a durable change of its own, published by the next command.
-    OpenIvmRocksDBConf.MaintenanceIntervalKey -> "1h"
+    FeatureGate.ProfileRefreshKey        -> "true"
   )
 
   private val receipts = new CopyOnWriteArrayList[OpenIvmStateSync.StateSyncRequestReceipt]()
@@ -41,6 +39,15 @@ class StateSyncCoveredRefreshSpec extends IvmParitySpecBase("state-sync-covered"
 
   private def commits: Seq[String] =
     Option(new File(remote, ".openivm-state-sync/commits").list()).toSeq.flatten.filter(_.endsWith(".commit")).sorted
+
+  /** The stores `body` writes durably, which every state-sync request after them waits to have published. */
+  private def durableWrites(body: => Unit): Seq[String] = {
+    val written = new CopyOnWriteArrayList[String]()
+    OpenIvmStateBarrier.setWriteObserverForTesting((path, durable) => if (durable) { written.add(path); () })
+    try body
+    finally OpenIvmStateBarrier.setWriteObserverForTesting(null)
+    written.asScala.toSeq
+  }
 
   /** A new driver: its local state is gone, so its first command restores the newest published generation. */
   private def newDriver(): Unit = {
@@ -73,6 +80,37 @@ class StateSyncCoveredRefreshSpec extends IvmParitySpecBase("state-sync-covered"
     commits shouldBe published
     receipts.asScala.map(_.outcome).toSet shouldBe Set("reused_committed_coverage")
     receipts.asScala.foreach(_.acknowledged shouldBe true)
+    all.foreach { case (name, query) => assertMvCorrect(name, query) }
+  }
+
+  it("acknowledges no-op refreshes after maintenance retired its stores' superseded manifests") {
+    val all = create("sscr_retire")
+    (3 to 6).foreach { i =>
+      sql(s"INSERT INTO sscr_retire_src VALUES ($i, 1, ${i * 10})")
+      all.foreach { case (name, _) => refreshMv(name) }
+    }
+    val stores =
+      Option(new File(state, "_openivm/mvs").listFiles()).toSeq.flatten
+        .map(new File(_, "rocksdb"))
+        .filter(_.isDirectory)
+    def retained: Int = stores.map(store => Option(new File(store, "openivm-manifests").list()).fold(0)(_.length)).sum
+    val published     = commits
+    val manifests     = retained
+    // What a maintenance pass does to each store it holds open, here keeping only each store's current version.
+    durableWrites {
+      stores.foreach(store => OpenIvmRocksDBRegistry.getOrOpen(spark, store.getPath, Seq.empty).cleanup(0))
+    } shouldBe empty
+    retained should be < manifests
+    receipts.clear()
+    all.foreach { case (name, _) => refreshMv(name) }
+    commits shouldBe published
+    receipts.asScala.map(_.outcome).toSet shouldBe Set("reused_committed_coverage")
+
+    // The generation those refreshes acknowledged still retains the manifests, and restores the same views.
+    newDriver()
+    all.foreach { case (name, query) => assertMvCorrect(name, query) }
+    sql("INSERT INTO sscr_retire_src VALUES (7, 2, 70)")
+    all.foreach { case (name, _) => refreshMv(name) }
     all.foreach { case (name, query) => assertMvCorrect(name, query) }
   }
 

@@ -44,8 +44,10 @@ private[openivm] object OpenIvmStateBarrier {
     @volatile var lineage                       = Option.empty[Lineage]
     @volatile var trackingEnabled               = false
     @volatile var untrackedSinkObserved         = false
-    private val mutationMonitor                 = new Object
-    private var activeDurable                   = 0
+    // Commands admitted under this root that have not finished.
+    val admitted: AtomicInteger = new AtomicInteger(0)
+    private val mutationMonitor = new Object
+    private var activeDurable   = 0
 
     def openScope(diagnostic: Boolean, durable: Boolean): MutationScope = {
       val scope = new MutationScope(this, diagnostic)
@@ -232,6 +234,15 @@ private[openivm] object OpenIvmStateBarrier {
   private[rocksdb] def unpublishedEvidence(spark: SparkSession): Boolean = {
     val state = forRoot(root(spark))
     state.trackingEnabled && state.evidenceGeneration.get() > state.publishedEvidenceGeneration.get()
+  }
+
+  /** Whether no command is admitted under `spark`'s root and nothing holds or waits for its barrier, so a capture would
+    * neither wait for a command nor hold one back.
+    */
+  private[rocksdb] def idle(spark: SparkSession): Boolean = {
+    val state = forRoot(root(spark))
+    state.admitted.get() == 0 && state.lock.getReadLockCount == 0 && !state.lock.isWriteLocked &&
+    !state.lock.hasQueuedThreads
   }
 
   private[rocksdb] def publicationLineage(dbPath: String): Option[Seq[String]] =
@@ -465,12 +476,14 @@ private[openivm] object OpenIvmStateBarrier {
       val ticket          = new AdmissionTicket(state)
       val previous        = admissionTicket.get()
       admissionTicket.set(ticket)
+      state.admitted.incrementAndGet()
       var succeeded = false
       try {
         val result = body
         succeeded = true
         result
       } finally {
+        state.admitted.decrementAndGet()
         if (previous == null) admissionTicket.remove() else admissionTicket.set(previous)
         val releasedNs = System.nanoTime()
         if (ticket.dirty)
@@ -621,17 +634,21 @@ private[openivm] object OpenIvmStateBarrier {
 
   private[rocksdb] val ParallelCaptureKey = "spark.openivm.stateSync.parallelCapture.enabled"
 
+  /** Captures each store of `jobs` into its destination. With `copyClosed`, a closed store unchanged since this JVM
+    * last captured it is copied from its files instead of being opened (#583).
+    */
   private[rocksdb] def captureDatabases(
       spark: SparkSession,
       jobs: Vector[(String, NioPath)],
-      reuse: Boolean
+      reuse: Boolean,
+      copyClosed: Boolean = false
   ): Vector[OpenIvmCheckpointReuse.Capture] = {
     val outcomes = new Array[OpenIvmCheckpointReuse.Capture](jobs.size)
     def capture(index: Int): Unit = {
       val job = jobs(index)
       OpenIvmSnapshotArchive.checkInterrupted()
       Files.createDirectories(job._2.getParent)
-      outcomes(index) = OpenIvmRocksDBRegistry.checkpoint(spark, job._1, job._2, reuse)
+      outcomes(index) = OpenIvmRocksDBRegistry.checkpoint(spark, job._1, job._2, reuse, copyClosed)
     }
 
     val state = forRoot(root(spark))

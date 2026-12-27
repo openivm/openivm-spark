@@ -1574,12 +1574,9 @@ private[commands] object MvStateLag {
 
     private def prove(expected: Option[DeltaInputRefresh.TxnMarker]): Snapshot = {
       val after = head.deltaLog.update()
-      require(
-        DeltaInputRefresh.compatibleTarget(verified, after) &&
-          DeltaInputRefresh
-            .provesTargetInterval(head.deltaLog, verified.version, after.version, expected, Some(verified)),
-        s"Unproven projection output for $name from ${verified.version} to ${after.version}"
-      )
+      val proven = DeltaInputRefresh.compatibleTarget(verified, after) &&
+        DeltaInputRefresh.provesTargetInterval(head.deltaLog, verified.version, after.version, expected, Some(verified))
+      if (!proven) throw DeltaInputRefresh.unprovenOutput(spark, name.toString, meta, verified, after, expected)
       after
     }
 
@@ -4981,7 +4978,7 @@ case class CreateMaterializedViewCommand(
                   .fold(named)(definition => named.copy(originalQueryText = definition))
                 // Held from before the first reverse-index write until publication or rollback cleans up.
                 MvCatalog.withLifecycle(isolated, create.name) {
-                  create.runCreate(
+                  val outcome = create.runCreate(
                     isolated,
                     profile,
                     sqlLog,
@@ -5001,6 +4998,11 @@ case class CreateMaterializedViewCommand(
                       publication.metadataPublicationAttempted = attempted
                     }
                   )
+                  // A view created before gets its extended statistics turned off once, when this CREATE restates it.
+                  MvCatalog
+                    .lookupForRelation(isolated, create.name)
+                    .foreach(view => ViewExtendedStats.stamp(isolated, view))
+                  outcome
                 }
               }
             } finally OpenIvmMetrics.CreateInflight.decrementAndGet()
@@ -5092,7 +5094,15 @@ case class CreateMaterializedViewCommand(
           val live                     = StatementSnapshots.frame(spark, originalQueryText).queryExecution.analyzed
           val (sources, schemas, _, _) = collectSourceSchemas(live)
           val rules =
-            DeltaInputs.resolve(spark, live, sourceOptions, sources, Some(name), DeltaInputs.recordedPolicies(meta))
+            DeltaInputs.resolve(
+              spark,
+              live,
+              sourceOptions,
+              sources,
+              Some(name),
+              DeltaInputs.recordedPolicies(meta),
+              defines = false
+            )
           val cut   = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, live)
           val scope = DeltaInputPlan.batch(spark, meta.name, originalQueryText, live, cut, rules, Some(meta.properties))
           DeltaInputPlan.validate(spark, approval, Some(scope))
@@ -6423,8 +6433,12 @@ case class CreateMaterializedViewCommand(
           MvCatalog.mvIdentity(meta),
           meta.properties(StreamingDependencyWitness.SourcesKey)
         )
+    val namedProps = userProps.keySet.map(_.toLowerCase(java.util.Locale.ROOT))
     val requiredDataTableProps = wrapperGeneration ++ proofRequired ++
       FeatureGate.mvDataTblProperties(spark, effectiveClusterCols.getOrElse(Nil)) ++
+      FeatureGate.mvStatsTblProperties(spark).filterNot { case (key, _) =>
+        namedProps.contains(key.toLowerCase(java.util.Locale.ROOT))
+      } ++
       (if (sourceRules.nonEmpty) Map("delta.enableChangeDataFeed" -> "true") else Map.empty[String, String]) ++
       (if (
          effectiveRefreshType == RefreshTypeCode.AggregateGroup &&
@@ -7848,6 +7862,10 @@ case class RefreshMaterializedViewCommand(
                     recordedFingerprint.foreach { case (stored, from, to, properties) =>
                       MvCatalog.replaceSchemaFingerprint(cloned, stored, from, to, properties)
                     }
+                    // A view created before gets its extended statistics turned off once, after a refresh completed.
+                    MvCatalog
+                      .lookupForRelation(cloned, name)
+                      .foreach(view => ViewExtendedStats.stamp(cloned, view))
                     refreshed
                   }
                 }
@@ -9585,6 +9603,10 @@ case class RefreshMaterializedViewCommand(
       lazy val groupedLookupTest = nullableInputs.nonEmpty && LeftJoinAffectedKeys.groupedLookupTest(scopeQuery)
       val ordinaryCdfCut = propagation.mode == ChangeFeedMode.Cdf && !clocked && !initializingPolicy &&
         preparedSourceAdvance.isEmpty && executionSnapshotPinsByQualified.isEmpty
+      // A clocked view that reads its inputs' change rows binds each input at the version that ends them, as this cut
+      // does, so it can read an input's whole-table replacement as the same exact difference of its rows (#574).
+      val replacementCut = ordinaryCdfCut || (collectClocked && executionSnapshotPinsByQualified.isEmpty &&
+        meta.refreshType != RefreshTypeCode.ClockWindowRecompute)
       // A refresh that restores an unpublished commit decides its lag only after the cut.
       lazy val exactText = ordinaryCdfCut && !restoreAfterCut && !forcedFull && lagBeforeCollection.isEmpty &&
         (ExactTextCdf.applies(meta, scopeQuery) || ExactTextCdf.window(meta, scopeQuery))
@@ -9857,7 +9879,7 @@ case class RefreshMaterializedViewCommand(
       // the new ID (#503). Every other source with another identity, or one whose rows cannot be compared, is rebuilt
       // from as before. By source: the ID the view last read and the version it last read.
       val connectedReplacements: Map[String, (String, Long)] =
-        if (identityChanged.isEmpty || !ordinaryCdfCut || !FeatureGate.replacementDiffEnabled(spark)) Map.empty
+        if (identityChanged.isEmpty || !replacementCut || !FeatureGate.replacementDiffEnabled(spark)) Map.empty
         else {
           lazy val maintained = DeltaSourcePolicy.managedTargets(spark)
           val batches         = collectedChangeBatches.map(afterLogCleanup).collect { case b: CdfChangeBatch => b }
@@ -10654,7 +10676,7 @@ case class RefreshMaterializedViewCommand(
             start,
             end,
             if (!FeatureGate.replacementDiffEnabled(spark)) s"${FeatureGate.ReplacementDiffEnabledKey} is false"
-            else if (!ordinaryCdfCut) "this refresh reads its sources at a clock or at pinned versions"
+            else if (!replacementCut) "this refresh reads its sources at a clock or at pinned versions"
             else if (
               DeltaSourcePolicy.isManaged(end.metadata, end.metadata.id, DeltaSourcePolicy.managedTargets(spark))
             )
@@ -10705,7 +10727,7 @@ case class RefreshMaterializedViewCommand(
         val start     = batch.startVersionExclusive
         val connected = connectedReplacements.get(source).filter(_._2 == start).map(_._1)
         val replaced =
-          ordinaryCdfCut && batch.hasBaseline && FeatureGate.replacementDiffEnabled(spark) &&
+          replacementCut && batch.hasBaseline && FeatureGate.replacementDiffEnabled(spark) &&
             ordinaryCdf.count(_.baseTable == source) == 1 && !upstreamBySource.contains(source) &&
             (connected.nonEmpty || Try(DeltaCommitClassifier.classify(end, start)).toOption
               .contains(BatchVerdict.Replace) &&
@@ -11590,6 +11612,42 @@ case class RefreshMaterializedViewCommand(
       // FULL_REFRESH at CREATE.
       lazy val replaceBatch: Boolean =
         hasReplacementBatch(changeBatches, cdfBatchVerdicts.values)
+      // The inputs whose range only a whole-table replacement keeps from being read as change rows: no rebaseline
+      // reason or reset covers them, and this refresh could not read the range as the difference of their rows (#574).
+      lazy val unreadReplacements: Seq[String] = cdfBatchVerdicts
+        .collect {
+          case (source, BatchVerdict.Replace)
+              if !replacedSources.contains(source) && !cdfRebaselineReasons.contains(source) &&
+                !wrapperResets.contains(source) =>
+            source
+        }
+        .toSeq
+        .sorted
+      // Why such an input's range was not read as the difference of its rows, for its refusal (#574).
+      def replacementUnread(source: String): String = {
+        val batches = cdfChangeBatches.filter(_.baseTable == source)
+        val start   = batches.map(_.startVersionExclusive).min
+        val end     = feedEnds.get(source)
+        val range   = s"($start,${end.fold(batches.map(_.endVersionInclusive).max)(_.version)}]"
+        val why =
+          if (classifierFailedSources.contains(source)) "its commits could not be classified"
+          else if (!FeatureGate.replacementDiffEnabled(spark)) s"${FeatureGate.ReplacementDiffEnabledKey} is false"
+          else if (
+            upstreamBySource.contains(source) || end.exists(e =>
+              DeltaSourcePolicy.isManaged(e.metadata, e.metadata.id, DeltaSourcePolicy.managedTargets(spark))
+            )
+          ) "it is a view or streaming table that OpenIVM maintains"
+          else if (
+            !end.exists(e =>
+              batches.size == 1 && DeltaSourceChanges.replacedInPlace(e.deltaLog, e.metadata.id, start, e.version)
+            )
+          ) "it was overwritten or truncated, not replaced by CREATE OR REPLACE TABLE or REPLACE TABLE"
+          else
+            "the rows the view last read can no longer be read, or a column it reads changed its type or can't be " +
+              "compared as a set"
+        s"a whole-table replacement rewrote it in $range, and its change rows can't be read as the difference " +
+          s"between the rows the view last read and the rows it reads now: $why"
+      }
 
       // The typed reasons that let an INCREMENTAL STRICT view recompute from captured snapshots
       // (`spark.openivm.refresh.strictRepair.enabled`): every replaced source has one, and nothing
@@ -11857,7 +11915,12 @@ case class RefreshMaterializedViewCommand(
           meta.refreshType != RefreshTypeCode.ClockWindowRecompute
         ) {
           emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
-          val sources = cdfRebaselineReasons.toSeq.sorted.map { case (source, why) => s"$source: $why" }
+          // An input a whole-table replacement rewrote in a range a clocked refresh couldn't read as the difference of
+          // its rows is named with why (#574).
+          val replaced =
+            if (reason != ClockedCdf.InputReplacedReason) Nil
+            else unreadReplacements.map(source => s"$source: ${replacementUnread(source)}")
+          val sources = cdfRebaselineReasons.toSeq.sorted.map { case (source, why) => s"$source: $why" } ++ replaced
           val remedy =
             if (reason == "state_lag")
               s". Rebuild it in place with ALTER MATERIALIZED VIEW ${sqlIdent(name)} SET REFRESH POLICY FULL, then " +
@@ -12809,6 +12872,9 @@ case class RefreshMaterializedViewCommand(
           }
         val eligible = cdfAppendAllowed && wrapperResets.isEmpty && cdfChangeBatches.size == changeBatches.size &&
           (checkedUnionAppends.nonEmpty || !replaceBatch)
+        // Name a whole-table replacement that alone keeps this refresh from its program (#574).
+        val replacedOnly = !eligible && cdfAppendAllowed && wrapperResets.isEmpty &&
+          cdfChangeBatches.size == changeBatches.size && unreadReplacements.nonEmpty
         if (lenientCdf && (!eligible || !clockedProgram.exists(_.idle(meta))))
           refuseLenientFileReads()
         val result =
@@ -12858,7 +12924,12 @@ case class RefreshMaterializedViewCommand(
           case Some(ClockedCdf.RangeUpdate(pinned, update)) =>
             return publishRanges(pinned, update, clockedProgram.get.state)
           // A lag makes the refresh ineligible whatever its plan; name it, so STRICT reports what repairs the view.
-          case None => return executeFull(stateLag.fold("clocked_cdf_plan_unavailable")(_.reason))
+          case None =>
+            return executeFull(
+              stateLag.fold(if (replacedOnly) ClockedCdf.InputReplacedReason else "clocked_cdf_plan_unavailable")(
+                _.reason
+              )
+            )
         }
       }
       if (

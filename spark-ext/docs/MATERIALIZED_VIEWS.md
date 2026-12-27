@@ -1131,9 +1131,26 @@ entry the catalog cannot resolve for any reason other than that it does not
 exist. A listed database that does not exist, as when one environment lacks a
 database another has, holds no input: CREATE leaves it out, and EXPLAIN
 CREATE's `delta_inputs` and the refresh evidence CREATE records name it in
-`unresolved_listed_databases`. A read of a table in that database fails as
-Spark reports any missing table. The setting is read for each statement, so
-each notebook can carry its own list in `SET` or its session configuration.
+`unresolved_listed_databases`, as the statement that decided the view's options
+resolved the list. A read of a table in that database fails as Spark reports
+any missing table. A lakehouse catalog can also miss a schema that exists for a
+moment. So when an input could lie in a listed database the catalog reports
+missing, CREATE, and OR REPLACE with another definition, looks that database up
+again for about 1.3 seconds. A lakehouse catalog names each input's lakehouse
+and schema, and the input could lie there when the listed name spells them;
+elsewhere, when the input's database or the folder that holds its table carries
+the listed name. If the database is still missing, the statement fails with
+`ListedDatabaseUnresolvedException` before it records anything, rather than read
+the input exactly; a definition that relation-local inputs cannot serve keeps
+the usual path, which the list does not change, and is not refused. Run it
+again, or remove the database from the list in an
+environment that lacks it. Such a statement likewise reads its definition again
+when the catalog misses one of its inputs, and fails if the input is still
+missing. A view that IF NOT EXISTS finds, or that OR REPLACE restates with the
+same definition, keeps the options it recorded and never fails for a listed
+database the catalog misses. The setting
+is read for each statement, so each notebook can carry its own list in `SET` or
+its session configuration.
 Streaming tables never read the list or the table property; their readers keep
 their own options.
 
@@ -1449,7 +1466,8 @@ the retention settings (`delta.logRetentionDuration`,
 checkpoint and statistics settings (`delta.checkpointInterval`,
 `delta.checkpoint.writeStatsAsJson`, `delta.checkpoint.writeStatsAsStruct`,
 `delta.dataSkippingNumIndexedCols`, `delta.dataSkippingStatsColumns`,
-`delta.dataSkippingStringPrefixLength`), `delta.autoOptimize`,
+`delta.dataSkippingStringPrefixLength`, Fabric's `delta.stats.extended.collect`
+and `delta.stats.extended.inject`), `delta.autoOptimize`,
 `delta.autoOptimize.autoCompact`, `delta.autoOptimize.optimizeWrite`, and the
 file-size and layout settings `delta.targetFileSize`,
 `delta.tuneFileSizesForRewrites`, Fabric's `delta.targetFileSize.adaptive` and

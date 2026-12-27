@@ -8,6 +8,7 @@ import org.apache.spark.scheduler.{
   SparkListenerJobStart,
   SparkListenerStageSubmitted
 }
+import org.apache.spark.sql.openivm.OpenIvmListenerQueue
 
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -64,7 +65,7 @@ object RefreshShuffleScope {
       case _ =>
         try {
           val t = new Tracker(context)
-          context.addSparkListener(t)
+          OpenIvmListenerQueue.add(context, t)
           installed = Some((context, t))
           Some(t)
         } catch { case NonFatal(_) => None }

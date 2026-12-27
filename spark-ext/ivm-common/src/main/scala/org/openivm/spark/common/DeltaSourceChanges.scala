@@ -658,8 +658,8 @@ object DeltaSourceChanges {
 
   private[spark] val AdaptiveFileSize = "delta.targetFileSize.adaptive"
 
-  // Each only governs how long history is kept, how checkpoints and statistics are written, or how new
-  // files are sized and laid out. None changes the rows of any version or how their files are decoded.
+  // Each only governs how long history is kept, how checkpoints and statistics are written or given to the optimizer,
+  // or how new files are sized and laid out. None changes the rows of any version or how their files are decoded.
   private[spark] val ReadNeutralProperties: Set[String] = Set(
     "delta.logRetentionDuration",
     "delta.deletedFileRetentionDuration",
@@ -672,6 +672,9 @@ object DeltaSourceChanges {
     "delta.dataSkippingNumIndexedCols",
     "delta.dataSkippingStatsColumns",
     "delta.dataSkippingStringPrefixLength",
+    // Fabric's extended statistics: collected as files are written, and given to the optimizer.
+    "delta.stats.extended.collect",
+    "delta.stats.extended.inject",
     "delta.autoOptimize",
     "delta.autoOptimize.autoCompact",
     "delta.autoOptimize.optimizeWrite",

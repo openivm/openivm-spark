@@ -91,7 +91,7 @@ abstract class ZeroCountGroupPublishScenarios extends IvmParitySpecBase("zero-co
           val start   = mvDataVersion(name)
           val outcome = refresh(name)
           val end     = mvDataVersion(name)
-          if (outcome == "no_pending_deltas") end shouldBe start
+          if (Set("no_pending_deltas", "cdf_net_zero_skip").contains(outcome)) end shouldBe start
           else {
             outcome shouldBe "incremental_executed"
             end shouldBe start + 1

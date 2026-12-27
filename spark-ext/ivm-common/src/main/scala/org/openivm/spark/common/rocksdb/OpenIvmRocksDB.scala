@@ -1621,6 +1621,19 @@ final class OpenIvmRocksDB(
         if (!conf.walEnabled) flushDirtyColumnFamilies(dbHandle)
       }
 
+  /** Whether recovery left no transaction behind and [[sealLegacyCommit]] has nothing to seal here under any
+    * publication lineage: the internal family holds no row but the native head, which a store with commits has. A
+    * capture of the same files would then recover and seal nothing (#583). False when that cannot be read.
+    */
+  private[rocksdb] def headSettled: Boolean =
+    try
+      withNativeHandle("head_settled") {
+        val internal = cf(InternalTxnColumnFamilyName)
+        !hasRows(dbHandle, internal, skipHead = true) &&
+        (versionValue <= 0L || dbHandle.get(internal, NativeHead) != null)
+      }
+    catch { case _: RocksDBException => false }
+
   private[rocksdb] def checkpointTo(destination: java.nio.file.Path): Unit = withNativeHandle("checkpoint") {
     sealLegacyCommit(OpenIvmStateBarrier.publicationLineage(normalizedDbPath))
     val checkpoint = Checkpoint.create(dbHandle)
@@ -1880,11 +1893,13 @@ final class OpenIvmRocksDB(
     withWriteLock {
       if (closed) return
       require(minVersionsToRetain >= 0, s"minVersionsToRetain must be >= 0, found $minVersionsToRetain")
+      // Retiring the manifest of a superseded version, like compaction, changes no row and not the version a reader
+      // or a restore uses, so it changes no durable generation: a publication from before it restores the same store,
+      // with that version still retained, and the next publication captures the store without it.
       def body(): Unit = {
         val threshold = readCurrentVersion() - minVersionsToRetain
         manifestVersions.filter(_ < threshold).foreach { version =>
-          if (Files.deleteIfExists(manifestsDir.resolve(s"$ManifestPrefix$version")))
-            OpenIvmStateBarrier.recordWrite(normalizedDbPath)
+          Files.deleteIfExists(manifestsDir.resolve(s"$ManifestPrefix$version"))
         }
       }
       if (conf.multiProcess) withExternalLock(measureWait = false)(_ => ())(body()) else body()
