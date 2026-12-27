@@ -247,7 +247,7 @@ class SkipListedStoppedRefreshSpec extends StrictRefreshLagSpecBase("skip-listed
 
   it("resumes at dbt's CREATE IF NOT EXISTS a lost refresh it can neither publish nor restore") {
     val view                       = "slrd_latest"
-    val (create, oracle, recorded) = lostChain("slrd", view)
+    val (create, oracle, recorded) = withMergeRewrites(lostChain("slrd", view))
     vacuum(meta(view).location, recorded)
 
     coldStart()
