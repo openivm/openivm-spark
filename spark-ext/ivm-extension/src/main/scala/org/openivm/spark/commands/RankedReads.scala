@@ -358,7 +358,7 @@ private[commands] object RankedReads extends Logging {
     else {
       val projected = MvProjectionSource
         .project(
-          changes.read(spark),
+          ExactChanges.read(spark, changes),
           source.schema,
           Seq(ChangeType),
           MvProjectionSource.outputNames(spark, source.name)

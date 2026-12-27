@@ -2726,7 +2726,10 @@ scan, when:
 Text that OpenIVM collects from rows to build such a comparison, such as the
 slices of a ranked read, is taken as its bytes, and a folded text constant that
 isn't valid UTF-8 keeps its cast. The opt-in active-keys rewrite leaves a
-non-ASCII key to its join.
+non-ASCII key to its join. Delta's change feed decodes text the same way, so a
+change batch that a clocked view or a ranked read takes keys from is read again
+byte for byte when its decoded text holds U+FFFD; a batch without it is used as
+read.
 
 ASCII text and clean statistics keep their pruning. The rewrite runs only on
 the session clones OpenIVM uses for its own work: queries that users and dbt
