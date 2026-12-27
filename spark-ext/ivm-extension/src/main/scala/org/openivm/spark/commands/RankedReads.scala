@@ -16,7 +16,9 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Window
 }
 import org.apache.spark.sql.functions.col
+import org.apache.spark.sql.types.{BinaryType, StringType}
 import org.apache.spark.storage.StorageLevel
+import org.apache.spark.unsafe.types.UTF8String
 import org.openivm.spark.common.{CdfChangeAvailability, DeltaSourceChanges, MvProjectionSource}
 
 import java.util.UUID
@@ -375,20 +377,27 @@ private[commands] object RankedReads extends Logging {
           if (MaintainedReads.rowsOf(spark, lost).isEmpty) scala.util.Right(save(firsts(merged)) -> Nil)
           else
             ranked.slice match {
-              case None => scala.util.Left("rows_deleted")
+              case None        => scala.util.Left("rows_deleted")
               case Some(slice) =>
+                // A text slice is collected as its bytes: a Java string turns bytes that aren't valid UTF-8 into
+                // U+FFFD, which names another slice (#562).
+                val text  = slice.dataType == StringType
+                val named = if (text) Alias(Cast(slice, BinaryType), slice.name)() else slice
                 val values = MaintainedReads
-                  .rowsOf(spark, Project(Seq(slice), lost))
+                  .rowsOf(spark, Project(Seq(named), lost))
                   .distinct()
                   .limit(MaxSlices + 1)
                   .collect()
                   .map(_.get(0))
                 if (values.length > MaxSlices) scala.util.Left("too_many_slices")
                 else {
-                  val touched = values.toSeq.filter(_ != null).map(Literal.create(_, slice.dataType))
-                  val dirty   = (IsNull(slice) +: (if (touched.isEmpty) Nil else Seq(In(slice, touched)))).reduce(Or)
-                  val clean   = firsts(Filter(Not(dirty), merged))
-                  val again   = renewed(firsts(Filter(dirty, pinned)))
+                  val touched = values.toSeq.filter(_ != null).map {
+                    case bytes: Array[Byte] if text => Literal(UTF8String.fromBytes(bytes), StringType)
+                    case value                      => Literal.create(value, slice.dataType)
+                  }
+                  val dirty = (IsNull(slice) +: (if (touched.isEmpty) Nil else Seq(In(slice, touched)))).reduce(Or)
+                  val clean = firsts(Filter(Not(dirty), merged))
+                  val again = renewed(firsts(Filter(dirty, pinned)))
                   scala.util.Right(save(Union(Seq(clean, again))) -> Seq("changed_slices" -> values.length.toLong))
                 }
             }

@@ -2723,6 +2723,11 @@ scan, when:
 - its text isn't ASCII and the scanned Delta version's statistics for the
   column hold U+FFFD, which a table version is checked for once per column.
 
+Text that OpenIVM collects from rows to build such a comparison, such as the
+slices of a ranked read, is taken as its bytes, and a folded text constant that
+isn't valid UTF-8 keeps its cast. The opt-in active-keys rewrite leaves a
+non-ASCII key to its join.
+
 ASCII text and clean statistics keep their pruning. The rewrite runs only on
 the session clones OpenIVM uses for its own work: queries that users and dbt
 run in the same session are never changed.

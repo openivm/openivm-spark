@@ -1016,6 +1016,14 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     val rows = keysDf.limit(maxRows + 1).collect()
     if (rows.length > maxRows) return None
     val types = keys.map(k => keysDf.schema(k).dataType)
+    // A text key collected through a Java string has lost any bytes that aren't valid UTF-8, and Delta's statistics
+    // can misplace a non-ASCII one when the predicate picks files: such keys keep the caller's join (#562).
+    val nonAscii = rows.exists { row =>
+      keys.indices.exists { i =>
+        types(i) == org.apache.spark.sql.types.StringType && !row.isNullAt(i) && row.getString(i).exists(_ >= 0x80)
+      }
+    }
+    if (nonAscii) return None
     val terms = rows.toSeq
       .map { row =>
         keys.indices
