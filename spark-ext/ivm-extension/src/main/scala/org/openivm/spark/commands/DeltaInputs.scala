@@ -8,6 +8,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.analysis.NoSuchTableException
 import org.apache.spark.sql.catalyst.expressions.{Expression, SubqueryExpression}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
@@ -18,13 +19,14 @@ import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.functions.{col, lit}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.openivm.SparkSessionAccess
 import org.apache.spark.sql.types.{DataType, StructType}
 import org.openivm.spark.common._
 
 import java.io.FileNotFoundException
 import java.time.Instant
 import scala.jdk.CollectionConverters._
-import scala.util.Try
+import scala.util.{Failure, Success, Try}
 import scala.util.control.NonFatal
 
 /** One subscription per physical input and MV, independent of the session's staging ledger. */
@@ -222,10 +224,11 @@ private[commands] object DeltaInputs extends Logging {
       declarations: Seq[Declaration],
       sources: Seq[String],
       view: Option[TableIdentifier] = None,
-      recorded: Map[String, DeltaSourcePolicy] = Map.empty
+      recorded: Map[String, DeltaSourcePolicy] = Map.empty,
+      defines: Boolean = true
   ): Map[String, Rule] = {
     requireLiveInputs(query)
-    val listing = view.map(new Listing(spark, _))
+    val listing = view.map(new Listing(spark, _, defines))
     val leaves  = occurrences(query).groupBy(_._1)
     require(leaves.keySet == sources.toSet, "Every Delta subscription must have a resolved physical input")
     // A default names the input it was derived from, so resolving its name again would only list that input's log.
@@ -341,75 +344,146 @@ private[commands] object DeltaInputs extends Logging {
   private def namespaceLocation(spark: SparkSession, parts: Seq[String]): Option[String] =
     describedLocation(spark, parts).toOption
 
+  // One entry of the session's list: as written, its name parts, and the location the catalog gives it or, when the
+  // catalog reports it missing, that report.
+  private final case class ListedEntry(
+      entry: String,
+      parts: Seq[String],
+      location: Option[String],
+      miss: Option[Throwable]
+  ) {
+    // This entry as `lookup` found it. A failure other than a missing database fails the statement.
+    def as(lookup: Try[String]): ListedEntry = lookup match {
+      case Success(found)                                          => copy(location = Some(found), miss = None)
+      case Failure(error) if LakehouseRoots.missingDatabase(error) => copy(location = None, miss = Some(error))
+      case Failure(error) =>
+        throw new IllegalArgumentException(
+          s"${FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey} lists '$entry', which this session's catalog " +
+            "cannot resolve",
+          error
+        )
+    }
+  }
+
   /** Each entry of [[FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey]] with the location the session's catalog
     * gives it, or None when the catalog reports it missing. An entry that is not a database name, or that the catalog
     * cannot resolve for any other reason, fails the statement. On OneLake an entry found before keeps the location last
     * found while the catalog misses it.
     */
-  private def listedEntries(spark: SparkSession): Seq[(String, Option[String])] = {
+  private def listedEntries(spark: SparkSession): Seq[ListedEntry] = {
     val key = FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey
     FeatureGate.deltaInputsSkipChangeCommitsDatabases(spark).map { entry =>
       val parts = Try(spark.sessionState.sqlParser.parseMultipartIdentifier(entry)).getOrElse(
         throw new IllegalArgumentException(s"$key lists '$entry', which is not a database name")
       )
-      val location =
-        try Some(describedLocation(spark, parts).get)
-        catch {
-          case NonFatal(error) if LakehouseRoots.missingDatabase(error) => None
-          case NonFatal(error) =>
-            throw new IllegalArgumentException(
-              s"$key lists '$entry', which this session's catalog cannot resolve",
-              error
-            )
-        }
-      entry -> location
+      ListedEntry(entry, parts, None, None).as(describedLocation(spark, parts))
     }
   }
 
-  /** Names in `node`, as `unresolved_listed_databases`, each listed database the session's catalog reports missing.
-    * No input can lie in one, so CREATE leaves it out of the list. Nothing when the list itself cannot be read: a
-    * CREATE that consults it reports why.
+  // The session's list as one statement resolves it, in the session and in the clones it runs parts of itself in, so
+  // that every input policy the statement decides, a refusal and the evidence it records agree on one result. An entry
+  // looked up again keeps what that lookup found.
+  private final class Listed(spark: SparkSession, initial: Seq[ListedEntry]) {
+    private val again = scala.collection.mutable.Map.empty[String, ListedEntry]
+
+    def entries: Seq[ListedEntry] = initial.map(entry => again.getOrElse(entry.entry, entry))
+    def found: Seq[ListedEntry]   = entries.filter(_.location.nonEmpty)
+    def missing: Seq[ListedEntry] = entries.filter(_.location.isEmpty)
+
+    // `entry` looked up again, once in the statement, after the pauses a missed lakehouse schema waits.
+    def lookAgain(entry: ListedEntry): ListedEntry =
+      again.getOrElseUpdate(entry.entry, entry.as(LakehouseRoots.lookAgain(describedLocation(spark, entry.parts))))
+  }
+
+  private case object ListedKey
+
+  private def listed(spark: SparkSession): Listed =
+    StatementSnapshots.once(
+      (ListedKey, SparkSessionAccess.lineage(spark), FeatureGate.deltaInputsSkipChangeCommitsDatabases(spark))
+    )(new Listed(spark, listedEntries(spark)))
+
+  /** Names in `node`, as `unresolved_listed_databases`, each listed database the catalog reported missing to the
+    * statement that decided its inputs' options, or to this one. No input lies in one, so CREATE leaves it out of the
+    * list. Nothing when the list itself cannot be read: a CREATE that consults it reports why.
     */
   def putUnresolvedListedDatabases(spark: SparkSession, node: ObjectNode): Unit = {
-    val missing = Try(listedEntries(spark).collect { case (entry, None) => entry }).getOrElse(Nil)
+    val missing = Try(listed(spark).missing.map(_.entry)).getOrElse(Nil)
     if (missing.nonEmpty) {
       val array = node.putArray("unresolved_listed_databases")
       missing.foreach(array.add)
     }
   }
 
-  /** The databases whose inputs a CREATE of `view` reads skipping change commits, as
-    * [[FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey]] lists them and [[listedEntries]] resolves them. One the
-    * catalog reports missing holds no input and is left out; one that resolves to the view's own database fails the
-    * statement.
-    */
-  private final class Listing(spark: SparkSession, view: TableIdentifier) {
-    private val key = FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey
+  // Whether a listed database named `parts`, which the catalog did not find, could hold an input whose catalog
+  // database is `database` and whose table lies in `folder`: the listed name is that database, or, as a lakehouse
+  // catalog names the input's lakehouse and schema in its database, spells them; elsewhere the input's folder carries
+  // the listed name.
+  private def mayHold(parts: Seq[String], database: Option[String], folder: Option[Path]): Boolean = {
+    val name = parts.last
+    database.exists(_.equalsIgnoreCase(name)) ||
+    database
+      .flatMap(LakehouseRoots.namesLakehouseSchema(parts, _))
+      .getOrElse(
+        folder.map(_.getName).exists(own => own.equalsIgnoreCase(name) || own.equalsIgnoreCase(s"$name.db"))
+      )
+  }
 
-    private lazy val locations: Set[String] = {
-      val resolved = listedEntries(spark).collect { case (entry, Some(location)) => entry -> location }
-      val own = view.catalog.toSeq ++ view.database.toSeq match {
+  /** The databases whose inputs a CREATE of `view` reads skipping change commits, as
+    * [[FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey]] lists them and the statement resolves them. One that
+    * resolves to the view's own database fails the statement. One the catalog reports missing holds no input unless it
+    * could hold one, as `mayHold` tells. When the statement `defines` the view's options, it is then looked up again and,
+    * still missing, fails the statement with [[ListedDatabaseUnresolvedException]] rather than leave that input exact.
+    * For a view whose recorded options the statement keeps, it holds nothing.
+    */
+  private final class Listing(spark: SparkSession, view: TableIdentifier, defines: Boolean) {
+    private val key         = FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey
+    private lazy val listed = DeltaInputs.listed(spark)
+    private lazy val own = namespaceLocation(
+      spark,
+      view.catalog.toSeq ++ view.database.toSeq match {
         case Seq() => Seq(spark.catalog.currentDatabase)
         case parts => parts
       }
-      if (resolved.nonEmpty)
-        namespaceLocation(spark, own).flatMap(location => resolved.find(_._2 == location)).foreach { case (entry, _) =>
+    )
+
+    // The locations of the listed databases the statement found.
+    private def locations: Set[String] = {
+      val found = listed.found
+      if (found.nonEmpty)
+        own.flatMap(location => found.find(_.location.contains(location))).foreach { entry =>
           throw new IllegalArgumentException(
-            s"$key lists '$entry', the database of materialized view ${view.unquotedString}. Its inputs there " +
-              s"stay exact; set the table property $SkipChangeCommitsProperty='true' on a table that should skip " +
-              "change commits."
+            s"$key lists '${entry.entry}', the database of materialized view ${view.unquotedString}. Its inputs " +
+              s"there stay exact; set the table property $SkipChangeCommitsProperty='true' on a table that should " +
+              "skip change commits."
           )
         }
-      resolved.map(_._2).toSet
+      found.flatMap(_.location).toSet
     }
 
     /** Whether the Delta table of `leaf` lies in a listed database: by its catalog database or its folder. */
     def contains(leaf: LogicalPlan, log: DeltaLog): Boolean =
-      locations.nonEmpty && {
-        def database = WindowRefreshSources.identifier(leaf).flatMap(_.database).flatMap { db =>
+      listed.entries.nonEmpty && {
+        val folder = Option(log.dataPath.getParent)
+        val id     = WindowRefreshSources.identifier(leaf)
+        lazy val database = id.flatMap(_.database).flatMap { db =>
           LakehouseRoots.catalogLocation(spark, db).map(location => normalizedLocation(new Path(location))).toOption
         }
-        Option(log.dataPath.getParent).map(normalizedLocation).exists(locations) || database.exists(locations)
+        def in(found: Set[String]) =
+          found.nonEmpty && (folder.map(normalizedLocation).exists(found) || database.exists(found))
+        in(locations) || defines && {
+          val candidates = listed.missing.filter(entry => mayHold(entry.parts, id.flatMap(_.database), folder))
+          candidates.nonEmpty && {
+            val again = candidates.map(listed.lookAgain)
+            in(locations) || again.find(_.location.isEmpty).fold(false) { entry =>
+              throw ListedDatabaseUnresolvedException(
+                view.unquotedString,
+                entry.entry,
+                id.fold(log.dataPath.toString)(_.unquotedString),
+                entry.miss
+              )
+            }
+          }
+        }
       }
   }
 
@@ -489,7 +563,7 @@ private[commands] object DeltaInputs extends Logging {
       val rules =
         if (declarations.isEmpty && implied.isEmpty) Map.empty[String, Rule]
         else resolve(spark, query, declarations ++ implied, leaves.map(_._1), Some(view))
-      val listing         = Some(new Listing(spark, view))
+      val listing         = Some(new Listing(spark, view, defines = true))
       val root            = json.createObjectNode().put("relation_local", rules.nonEmpty)
       val inputs          = root.putArray("inputs")
       lazy val reads      = SourceReadColumns.of(query)
@@ -556,7 +630,9 @@ private[commands] object DeltaInputs extends Logging {
     * databases, in CDF mode when one has no change data feed, which only its log can serve, and in intercept mode when
     * it reads a Delta table by path, whose writes DML interception cannot see. None for a `FULL` view, a time-travel
     * scan, an input that is not a Delta table, or a query the signed input program cannot serve; those keep the usual
-    * path.
+    * path. A new view whose inputs the session's list may decide is the exception for an input the catalog reports
+    * missing: the definition is read again after the pauses a missed listed database waits, and an input still
+    * missing fails the statement, since the usual path would read it exactly once the catalog finds it.
     */
   def implicitDeclarations(
       spark: SparkSession,
@@ -570,19 +646,29 @@ private[commands] object DeltaInputs extends Logging {
     val listing  = FeatureGate.deltaInputsSkipChangeCommitsDatabases(spark).nonEmpty
     val cdfMode  = ChangeFeedMode.fromSession(spark) == ChangeFeedMode.Cdf
     def byPath   = Try(PathInputs.readsByPath(spark.sessionState.sqlParser.parsePlan(queryText))).getOrElse(false)
-    // A definition this path cannot read keeps the usual path, which reports its own errors.
-    lazy val analyzed = Try {
+    def read = Try {
       val sql   = PublicOutputNames.plan(spark, queryText).fold(queryText)(_.physicalSql)
       val query = StatementSnapshots.analyzed(spark, sql)
       requireLiveInputs(query)
       sql -> query
-    }.toOption
+    }
+    // A definition this path cannot read keeps the usual path, which reports its own errors.
+    lazy val analyzed =
+      if (!listing || existing.nonEmpty) read.toOption
+      else
+        read.recoverWith { case missed if unfound(missed) => LakehouseRoots.lookAgain(read) } match {
+          case Failure(missed) if unfound(missed) => throw missed
+          case other                              => other.toOption
+        }
     if (recorded.fold(policy == RefreshPolicy.Full || (!listing && !cdfMode && !byPath))(_.isEmpty)) Nil
     else
       analyzed.fold(Seq.empty[Declaration]) { case (sql, query) =>
-        val listed          = Some(new Listing(spark, view))
+        val listed          = Some(new Listing(spark, view, defines = existing.isEmpty))
         val leaves          = occurrences(query).groupBy(_._1).toSeq.sortBy(_._1)
         lazy val maintained = DeltaSourcePolicy.managedTargets(spark)
+        // A listed database still missing refuses the statement only for a definition the signed input program serves:
+        // one it cannot serve keeps the usual path, which the list does not change.
+        val refusals = scala.collection.mutable.ArrayBuffer.empty[ListedDatabaseUnresolvedException]
         val inputs = leaves.flatMap { case (name, uses) =>
           for {
             log <- DeltaTableVersion.deltaLogOption(spark, name)
@@ -591,9 +677,14 @@ private[commands] object DeltaInputs extends Logging {
             val snapshot = StatementSnapshots.latest(log)
             val managed  = DeltaSourcePolicy.isManaged(snapshot.metadata, snapshot.metadata.id, maintained)
             val cdf      = CdfChangePropagation.logHasCdf(log)
-            val chosen = recorded
-              .flatMap(_.get(name))
-              .getOrElse(defaultChoice(managed, cdf, uses.head._2, log, snapshot, listed)._1)
+            val chosen = recorded.flatMap(_.get(name)).getOrElse {
+              try defaultChoice(managed, cdf, uses.head._2, log, snapshot, listed)._1
+              catch {
+                case refused: ListedDatabaseUnresolvedException =>
+                  refusals += refused
+                  DeltaSourcePolicy(feedMode(cdf), skip = true)
+              }
+            }
             (name, id, managed, cdf, chosen)
           }
         }
@@ -605,6 +696,7 @@ private[commands] object DeltaInputs extends Logging {
         def servable = signedProgramServes(spark, sql, query, inputs.map(_._1), properties)
         if (!declared || (recorded.isEmpty && !servable)) Nil
         else {
+          refusals.headOption.foreach(refused => throw refused)
           // Written options annotate each occurrence of an input, so the defaults declare one per occurrence too.
           val counts = leaves.map { case (name, uses) => name -> uses.size }.toMap
           unmanaged.flatMap { case (name, id, _, _, inputPolicy) =>
@@ -615,6 +707,14 @@ private[commands] object DeltaInputs extends Logging {
         }
       }
   }
+
+  // Whether `error` reports a relation the definition reads, or the database that holds it, missing.
+  private def unfound(error: Throwable): Boolean =
+    LakehouseRoots.missingDatabase(error) ||
+      Iterator.iterate(error)(_.getCause).takeWhile(_ != null).take(8).exists { cause =>
+        cause.isInstanceOf[NoSuchTableException] ||
+        Option(cause.getMessage).exists(_.contains("[TABLE_OR_VIEW_NOT_FOUND]"))
+      }
 
   def expanded(analyzed: LogicalPlan): LogicalPlan =
     analyzed.transformDownWithSubqueries {

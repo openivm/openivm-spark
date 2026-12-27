@@ -116,8 +116,10 @@ set `spark.openivm.stateSync.uri` and `spark.openivm.managedTablesRoot`. A
 failed lookup of a database that
 `spark.openivm.deltaInputs.skipChangeCommits.databases` lists uses the location
 last found for it while that folder exists, so a miss doesn't make a new view
-read its inputs exactly. A listed database that was never found isn't looked up
-again, since an environment may lack it.
+read its inputs exactly. A listed database that was never found is looked up
+again only when a new view's input may lie in it, and CREATE then fails rather
+than read that input exactly (see
+[Inputs without annotations](MATERIALIZED_VIEWS.md#inputs-without-annotations)).
 
 ## Explicit settings stay in the view's lakehouse
 

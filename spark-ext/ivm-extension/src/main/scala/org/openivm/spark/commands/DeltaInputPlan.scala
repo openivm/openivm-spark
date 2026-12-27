@@ -387,9 +387,9 @@ object DeltaInputPlan {
         val sql      = PublicOutputNames.plan(spark, c.originalQueryText).fold(c.originalQueryText)(_.physicalSql)
         val query    = spark.sql(sql).queryExecution.analyzed
         val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(query)
-        val recorded =
-          DeltaInputs.kept(spark, c).fold(Map.empty[String, DeltaSourcePolicy])(DeltaInputs.recordedPolicies)
-        val rules = DeltaInputs.resolve(spark, query, declared, sources, Some(c.name), recorded)
+        val kept                     = DeltaInputs.kept(spark, c)
+        val recorded                 = kept.fold(Map.empty[String, DeltaSourcePolicy])(DeltaInputs.recordedPolicies)
+        val rules = DeltaInputs.resolve(spark, query, declared, sources, Some(c.name), recorded, kept.isEmpty)
         val cut   = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, query)
         Some(createScope(spark, c.name)(batch(spark, c.name, sql, query, cut, rules, _)))
       }

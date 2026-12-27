@@ -5077,7 +5077,15 @@ case class CreateMaterializedViewCommand(
           val live                     = StatementSnapshots.frame(spark, originalQueryText).queryExecution.analyzed
           val (sources, schemas, _, _) = collectSourceSchemas(live)
           val rules =
-            DeltaInputs.resolve(spark, live, sourceOptions, sources, Some(name), DeltaInputs.recordedPolicies(meta))
+            DeltaInputs.resolve(
+              spark,
+              live,
+              sourceOptions,
+              sources,
+              Some(name),
+              DeltaInputs.recordedPolicies(meta),
+              defines = false
+            )
           val cut   = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, live)
           val scope = DeltaInputPlan.batch(spark, meta.name, originalQueryText, live, cut, rules, Some(meta.properties))
           DeltaInputPlan.validate(spark, approval, Some(scope))

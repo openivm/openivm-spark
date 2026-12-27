@@ -1,5 +1,8 @@
 package org.openivm.spark.common
 
+import java.util.Locale
+
+import org.apache.commons.codec.binary.Base32
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -75,6 +78,34 @@ class LakehouseRootsSpec extends AnyFunSpec with Matchers {
 
     it("leaves locations off OneLake to a path comparison") {
       LakehouseRoots.differentOnOneLake("file:/tmp/north", "file:/tmp/south") shouldBe None
+    }
+  }
+
+  describe("LakehouseRoots.namesLakehouseSchema") {
+    // The internal database a lakehouse catalog reports the entries of a schema under.
+    def internal(names: String) =
+      new Base32(true).encodeAsString(s"default%$names".getBytes("UTF-8")).toLowerCase(Locale.ROOT).replace("=", "")
+    val bronze = internal("ContosoSales%bronze%dbo")
+
+    it("could name the schema by itself or with its lakehouse, but not another lakehouse's schema of that name") {
+      Seq(
+        Seq("dbo"),
+        Seq("Bronze", "DBO"),
+        Seq("ContosoSales", "bronze", "dbo"),
+        Seq("Other", "bronze", "dbo"),
+        Seq("spark_catalog", "dbo"),
+        Seq("SPARK_CATALOG", "bronze", "dbo")
+      ).map(LakehouseRoots.namesLakehouseSchema(_, bronze)) shouldBe Seq.fill(6)(Some(true))
+      Seq(Seq("gold", "dbo"), Seq("bronze", "sales"), Seq("sales"), Seq("spark_catalog", "gold", "dbo"))
+        .map(LakehouseRoots.namesLakehouseSchema(_, bronze)) shouldBe Seq.fill(4)(Some(false))
+      LakehouseRoots.namesLakehouseSchema(Seq("5f0e2b1c-7a3d-4e9f-8b6a-2c4d6e8f0a1b", "dbo"), bronze) shouldBe Some(
+        true
+      )
+    }
+
+    it("leaves a database that names no lakehouse schema to the caller") {
+      Seq("dbo", "sales", "lmc_feed", internal("bronze"))
+        .map(LakehouseRoots.namesLakehouseSchema(Seq("dbo"), _)) shouldBe Seq.fill(4)(None)
     }
   }
 
