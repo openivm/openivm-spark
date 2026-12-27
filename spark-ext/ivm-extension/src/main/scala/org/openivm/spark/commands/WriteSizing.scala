@@ -7,6 +7,7 @@ import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUti
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.storage.StorageLevel
+import org.openivm.spark.common.FeatureGate
 
 import scala.util.control.NonFatal
 
@@ -21,6 +22,21 @@ import scala.util.control.NonFatal
 private[commands] object WriteSizing {
 
   val OptimizedWrite: String = DeltaSQLConf.DELTA_OPTIMIZE_WRITE_ENABLED.key
+
+  /** The Parquet setting of a row group's size, which a write's Hadoop configuration takes from the session and,
+    * over it, from the table's properties.
+    */
+  val RowGroupSize: String = "parquet.block.size"
+
+  /** The row-group size [[FeatureGate.writeRowGroupBytes]] sets, for a write's session. */
+  def rowGroups(spark: SparkSession): Map[String, String] = {
+    val bytes = FeatureGate.writeRowGroupBytes(spark)
+    if (bytes <= 0L) Map.empty else Map(RowGroupSize -> bytes.toString)
+  }
+
+  /** The row-group size of a view's table created with `properties`, unless they name one. */
+  def rowGroupProperties(spark: SparkSession, properties: Map[String, String]): Map[String, String] =
+    if (properties.keys.exists(_.equalsIgnoreCase(RowGroupSize))) Map.empty else rowGroups(spark)
 
   // The subquery [[sizedSql]] sizes, which a statement then writes on its writers.
   private val SizedAlias = "openivm_sized"
@@ -83,7 +99,7 @@ private[commands] object WriteSizing {
       val spark = frame.sparkSession
       if (spark.sessionState.conf.numShufflePartitions <= 1) Map.empty
       else if (writers(spark, frame.queryExecution.optimizedPlan.stats.sizeInBytes + sourceBytes.max(BigInt(0))) <= 1)
-        Map(SQLConf.SHUFFLE_PARTITIONS.key -> "1")
+        Map(SQLConf.SHUFFLE_PARTITIONS.key -> "1") ++ rowGroups(spark)
       else optimizedWrite(spark)
     } catch { case NonFatal(_) => Map.empty }
 
@@ -146,6 +162,6 @@ private[commands] object WriteSizing {
     val mib  = 1024L * 1024L
     val size = (conf.getConf(DeltaSQLConf.DELTA_AUTO_COMPACT_MAX_FILE_SIZE).max(1L) + mib - 1) / mib
     Map(OptimizedWrite -> "true") ++ (if (conf.contains(bins)) Map.empty[String, String]
-                                      else Map(bins -> size.toString))
+                                      else Map(bins -> size.toString)) ++ rowGroups(spark)
   }
 }

@@ -6728,7 +6728,7 @@ case class CreateMaterializedViewCommand(
     val baseTableProps =
       userProps.filterNot { case (key, _) =>
         requiredDataTablePropKeys.contains(key.toLowerCase(java.util.Locale.ROOT))
-      } ++ requiredDataTableProps
+      } ++ requiredDataTableProps ++ WriteSizing.rowGroupProperties(spark, userProps)
     // The generation is prepared just before the load, after the SQL preview.
     def dataTableProps = baseTableProps ++ rangeBaseline.map(r => RangeAggregateState.Property -> r.stamp)
     def tblPropsClause: String = {

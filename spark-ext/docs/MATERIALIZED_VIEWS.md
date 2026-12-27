@@ -3396,6 +3396,17 @@ these that nothing sized by its bytes turns on optimized write for that write
 alone, binned the same way. An `INSERT OVERWRITE` and a `REPLACE WHERE` of the
 whole table keep the session's settings.
 
+A view's table keeps Parquet row groups of `spark.openivm.write.rowGroupBytes`
+(16 MiB by default). A `CREATE` sets the table's `parquet.block.size` property to
+it unless the view's `TBLPROPERTIES` name one, and Delta's every later write of
+the table takes it, over the session's setting: refreshes, auto compaction and
+`OPTIMIZE`. A write sized by its bytes takes it in the session too. A view whose
+rows fit one file then still scans in a task per row group, rather than in one
+task. A view created before this keeps one row group per file in its rewrites
+until its table names the property, which an `ALTER TABLE ... SET TBLPROPERTIES
+('parquet.block.size' = '16777216')` of the view's data table does while the
+view is quiet; its next refresh stays incremental.
+
 Sizing doesn't rely on AQE. A result a refresh caches or stages keeps every
 shuffle partition when AQE may not change a cached plan's partitioning
 (`spark.sql.optimizer.canChangeCachedPlanOutputPartitioning=false`, as on

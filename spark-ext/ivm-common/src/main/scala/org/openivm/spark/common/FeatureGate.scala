@@ -673,6 +673,14 @@ object FeatureGate {
     */
   val ClockWindowEnabledKey: String = "spark.openivm.clockWindow.enabled"
 
+  /** The Parquet row-group size, in bytes, of a view's table. A CREATE sets the table's `parquet.block.size` property
+    * to it unless the view's TBLPROPERTIES name one, so every later Delta write of the table takes it, auto compaction
+    * and OPTIMIZE included, and a write sized by its bytes takes it in the session too. A view binned into one file
+    * still scans in a task per row group. Accepts byte strings such as `16m`. Default 16 MiB; 0 turns it off.
+    */
+  val WriteRowGroupBytesKey: String   = "spark.openivm.write.rowGroupBytes"
+  val WriteRowGroupBytesDefault: Long = 16L * 1024L * 1024L
+
   /** Largest input, in bytes of its current Delta snapshot, that a CLOCK_WINDOW_RECOMPUTE view reads whole at each
     * refresh because no lower-bound clock window bounds it (a lookup such as a small dimension). CREATE refuses a
     * larger one. A refresh always runs and records an input that has since outgrown it in its refresh evidence.
@@ -1274,6 +1282,14 @@ object FeatureGate {
       .flatMap(value => scala.util.Try(org.apache.spark.network.util.JavaUtils.byteStringAsBytes(value.trim)).toOption)
       .filter(_ >= 0L)
       .getOrElse(ClockWindowMaxLookupBytesDefault)
+
+  def writeRowGroupBytes(spark: SparkSession): Long =
+    spark.conf
+      .getOption(WriteRowGroupBytesKey)
+      .orElse(spark.sparkContext.getConf.getOption(WriteRowGroupBytesKey))
+      .flatMap(value => scala.util.Try(org.apache.spark.network.util.JavaUtils.byteStringAsBytes(value.trim)).toOption)
+      .filter(_ >= 0L)
+      .getOrElse(WriteRowGroupBytesDefault)
 
   def clockWindowMaintainedReadsEnabled(spark: SparkSession): Boolean =
     spark.conf
