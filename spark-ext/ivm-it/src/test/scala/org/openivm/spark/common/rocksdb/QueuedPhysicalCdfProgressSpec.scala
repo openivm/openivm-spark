@@ -214,7 +214,12 @@ abstract class QueuedPhysicalCdfProgressScenarios(slug: String, tag: String, com
 }
 
 class QueuedPhysicalCdfProgressSpec
-    extends QueuedPhysicalCdfProgressScenarios("queued-physical-cdf-progress", "qpc", compiled = true)
+    extends QueuedPhysicalCdfProgressScenarios("queued-physical-cdf-progress", "qpc", compiled = true) {
+  // The upstream's rewrite only deletes and re-inserts its rows, a reload a refresh skips (#459). This variant asserts
+  // the compiled reads of those change rows; the default variant covers the skip.
+  override protected def extraSparkConf: Map[String, String] =
+    super.extraSparkConf + (FeatureGate.NetZeroReloadSkipEnabledKey -> "false")
+}
 
 class QueuedPhysicalCdfDefaultProgressSpec
     extends QueuedPhysicalCdfProgressScenarios("queued-physical-cdf-default-progress", "qpd", compiled = false)
