@@ -541,6 +541,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     }
   }
 
+  /** Replaces the stored rows of changed keys: the keys, their new rows, whether one writer suffices for these, whether
+    * they include rows of other keys, and a commit of these rows that returns false where it can't stand in for a MERGE.
+    */
+  type Replace = (DataFrame, DataFrame, Boolean, Boolean, DataFrame => Boolean) => Unit
+
   private final case class Staged(rows: DataFrame, size: Long, singleWriter: Boolean)
 
   /** `added` names the column of `current` that marks the rows of view the added input rows make. */
@@ -4182,8 +4187,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           )
           val planner =
             new Planner(input.spark, frozen, input.pinned, input.before, feeds, refreshType, profile = input.profile)
-          publish(planner, input.meta, input.target, None, input.profile, Some(owner)) { (keys, rows, _, _) =>
-            WindowActiveKeys.replaceKeys(input.target, keys, rows)
+          publish(planner, input.meta, input.target, None, input.profile, Some(owner)) { (keys, rows, _, _, located) =>
+            if (!located(rows)) WindowActiveKeys.replaceKeys(input.target, keys, rows)
           }
         }
       )
@@ -4260,7 +4265,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       profile: RefreshProfile,
       joinedOwner: Set[String],
       aged: AgedCdf.Feeds = Map.empty
-  )(replace: (DataFrame, DataFrame, Boolean, Boolean) => Unit): Unit = {
+  )(replace: Replace): Unit = {
     val query = windowQuery(analyzed)
     // Outer projections already checked their baseline before choosing a writer.
     if (meta.refreshType != RefreshTypeCode.SimpleProjection) requireSettings(spark, meta, analyzed)
@@ -4367,7 +4372,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       profile: RefreshProfile,
       groupedOwner: Option[String] = None,
       lookupInserts: Boolean = false
-  )(replace: (DataFrame, DataFrame, Boolean, Boolean) => Unit): Unit = {
+  )(replace: Replace): Unit = {
     val spark = planner.spark
     val table = spark.table(target)
     val log = DeltaTableVersion
@@ -4446,7 +4451,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             .Try(fresh.rows.exceptAll(stored).isEmpty && stored.exceptAll(fresh.rows).isEmpty)
             .getOrElse(false)
           verifyTarget()
-          if (!same) replace(spark.emptyDataFrame, fresh.rows, fresh.singleWriter, false)
+          if (!same) replace(spark.emptyDataFrame, fresh.rows, fresh.singleWriter, false, _ => false)
           profile.appendStep(
             s"${kind}_execution_scope",
             s"scope=whole_row;changed_keys=${if (same) 0 else 1};selected_rows=${fresh.size}",
@@ -4477,12 +4482,19 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         profile.appendStep(s"${kind}_execution_scope", "scope=affected_partitions;changed_keys=0;selected_rows=0", 0L)
         return
       }
+      // Read the stored rows of the owners once, with their positions: their comparison and their removal both use them.
+      val located =
+        if (ordinal.nonEmpty || planner.extrema.nonEmpty || !keys.columns.forall(writeFields.contains)) None
+        else
+          LocatedReplace
+            .locate(stored, head, fresh.size)
+            .map(rows => planner.stage(UnionRepairKeys.restrict(rows, keys), s"${kind}_stored_rows"))
       val (current, prior) = ordinal.flatMap(_.suffix(keys, fresh.rows, stored)) match {
         case Some((tail, numbered, offset)) =>
           val staged = planner.stage(numbered, "window_ordinal_suffix", forWrite = true)
           profile.appendStep("window_ordinal_suffix", s"prefix=$offset;rows=${staged.size}", 0L)
           staged -> tail
-        case None => fresh -> UnionRepairKeys.restrict(stored, keys)
+        case None => fresh -> located.fold(UnionRepairKeys.restrict(stored, keys))(s => LocatedReplace.rows(s.rows))
       }
       // A fixed UNION member may share the leading key, but never the positive rank.
       val fields = ordinal.filter(_.hasConstant).fold(writeFields)(o => Seq(o.rank))
@@ -4517,15 +4529,30 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       // The rows of a changed owner already hold its added ones.
       val appended =
         added.map(rows => if (size == 0L) rows else UnionRepairKeys.restrict(rows, changed, exclude = true))
+      // A changed key outside the owners would have stored rows that were not read.
+      def replaceLocated(rows: DataFrame): Boolean = located.exists { held =>
+        UnionRepairKeys.restrict(changed, keys, exclude = true).isEmpty && {
+          val writers = if (current.singleWriter) 1 else current.rows.rdd.getNumPartitions.max(1)
+          val files   = LocatedReplace.commit(log, head, UnionRepairKeys.restrict(held.rows, changed), rows, writers)
+          files.foreach(n => profile.appendStep(s"${kind}_located_replace", s"files=$n;writers=$writers", 0L))
+          files.nonEmpty
+        }
+      }
       retained match {
         case Some(extra) =>
           val columns   = keys.columns.toSeq.map(name => extra.rows.col(DistinctPresence.quote(name)))
           val extraKeys = extra.rows.select(columns: _*).distinct()
-          replace(changed.unionByName(extraKeys), updated.unionByName(extra.rows), false, false)
+          replace(changed.unionByName(extraKeys), updated.unionByName(extra.rows), false, false, _ => false)
           profile.appendStep("window_retained_extrema", s"rows=${extra.size}", 0L)
         case None if appendOnly => CompactCdfWrite.appendSlice(current.rows.coalesce(1), meta)
         case None if size != 0 =>
-          replace(changed, appended.fold(updated)(updated.unionByName(_)), current.singleWriter, appended.nonEmpty)
+          replace(
+            changed,
+            appended.fold(updated)(updated.unionByName(_)),
+            current.singleWriter,
+            appended.nonEmpty,
+            replaceLocated
+          )
         // No stored row changes, so the added rows are the whole commit and the stored rows are not read.
         case None =>
           appended.filterNot(_.isEmpty).foreach { rows =>

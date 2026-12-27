@@ -12832,7 +12832,7 @@ case class RefreshMaterializedViewCommand(
               profile,
               joinedOwner,
               aged = agedFeeds
-            ) { (keys, rows, singleWriter, appended) =>
+            ) { (keys, rows, singleWriter, appended, located) =>
               // A tuple of independent IN lists is a Cartesian superset, not the exact
               // keys used to select these rows. Keep composite or wide sets relational.
               val fields = keys.schema.fields
@@ -12864,13 +12864,13 @@ case class RefreshMaterializedViewCommand(
                         org.apache.spark.sql.catalyst.util.CharVarcharUtils.getRawType(s.metadata).isEmpty
                       }
                     }
-                    val among =
+                    lazy val among =
                       if (hashed.isEmpty) None
                       else {
                         val columns = hashed.map(f => keys.col(quoteCol(f.name))).toSeq
                         hashedKeyPredicate(keys.select(columns: _*), qualifier = "v.", pruning = true)
                       }
-                    WindowActiveKeys.replaceKeys(target, keys, rows, among = among)
+                    if (!located(rows)) WindowActiveKeys.replaceKeys(target, keys, rows, among = among)
                   }
               }
             }
