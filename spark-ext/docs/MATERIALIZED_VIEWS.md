@@ -1402,8 +1402,13 @@ current snapshot, compensated as before and for each commit it skipped since
 its cut whose files remain. Appends whose files a `VACUUM` removed after a
 compaction are therefore read, exactly, from the snapshot that still holds
 them. A copy of the input becomes such a compensation exactly, from its rows
-and every append since it, where those appends' files remain. Only this
-statement goes past what no re-cut keeps exactly. Nothing can tell which rows a
+and every append since it, where those appends' files remain. Like a refresh, a
+re-cut, by this statement or by a rebuild under `AUTO`, refuses with
+`RETAINED_FLOOR_CLOCK_REGRESSION` before anything advances when its clock is
+less than a day past a floor below which an input keeps no rows: a copy's
+floor, as its capture froze it or a refresh raised it, or the floor its
+compensation dropped rows under. Only this statement goes past what no re-cut
+keeps exactly. Nothing can tell which rows a
 skipped commit whose files are gone removed or wrote, so the input accepts that
 commit's change as the snapshot holds it. A compensation that was changed is
 dropped, and a copy whose later appends are gone keeps every row it accepted
