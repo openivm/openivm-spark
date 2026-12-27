@@ -3240,9 +3240,23 @@ of one sort of all rows.
 It applies only when rows that tie on the ORDER BY are identical in every column
 the window reads: the ORDER BY ends in `STRUCT(*)`, lists every column, or covers
 a unique key Spark proves, such as a GROUP BY output. Any numbering of such rows
-returns the same rows. Spark ties `0.0` with `-0.0`, and on Spark 4.1 strings
-that a non-binary collation compares as equal, so a FLOAT, DOUBLE or such a
-string column that only the ORDER BY pins keeps Spark's window operator unless a
+returns the same rows.
+
+FLOAT and DOUBLE values are the one exception. Spark's ORDER BY ties `0.0` with
+`-0.0`, and a NaN with every NaN of another payload, as Spark's equality does, so
+rows can tie though such a value in them differs. Spark's window operator numbers
+those rows in the order they reach its one task, which can change from run to
+run. This operator orders them after the ORDER BY by the raw bits of each FLOAT
+and DOUBLE its keys hold, read as signed 32- or 64-bit integers, ascending: key
+by key, and within a struct key such as `STRUCT(*)` field by field. `-0.0` thus
+numbers before `0.0`. Each tie gets the numbers Spark's window gives it, in an
+order Spark's window can also give, the same on every run and for every
+partition count. Every other row gets the number Spark's window gives it.
+`EXPLAIN` shows these keys as `raw_bits(...)` after the ORDER BY.
+
+A FLOAT or DOUBLE inside an array or a map has no such order, and neither has a
+string that a non-binary collation compares as equal on Spark 4.1. So a window
+whose ORDER BY only pins such a value keeps Spark's window operator unless a
 unique key separates the rows. So do windows with a PARTITION BY, other ranking
 functions, orderings that leave other ties, and windows over an input Spark
 already reduces to one partition, such as a LIMIT, a top-N filter on the number

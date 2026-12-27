@@ -47,7 +47,8 @@ import java.util.concurrent.TimeUnit.NANOSECONDS
   * sort of all rows. Both passes read the same shuffle files, or the input kept from one read of it. A partition whose
   * rows changed between the passes fails rather than return wrong numbers.
   * [[org.openivm.spark.optimizer.DistributedRowNumber]] plans it only for an ORDER BY that ties only rows identical in
-  * every column, where every such numbering returns the same rows.
+  * every column, where every such numbering returns the same rows. That ORDER BY can end in the raw bits of the FLOAT
+  * and DOUBLE values its keys hold, which order the rows Spark's ordering ties though they differ.
   */
 case class DistributedRowNumberExec(
     windowExpressions: Seq[NamedExpression],

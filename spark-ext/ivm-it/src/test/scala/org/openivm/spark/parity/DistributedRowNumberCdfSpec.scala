@@ -11,6 +11,7 @@ import org.apache.spark.sql.execution.adaptive.{AQEShuffleReadExec, AdaptiveSpar
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 import org.apache.spark.sql.execution.ui.{SparkListenerSQLAdaptiveExecutionUpdate, SparkListenerSQLExecutionStart}
 import org.apache.spark.sql.execution.window.WindowExec
+import org.apache.spark.sql.types.{DoubleType, FloatType, IntegerType, StringType, StructField, StructType}
 import org.openivm.spark.common.FeatureGate
 import org.openivm.spark.executor.DistributedRowNumberExec
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
@@ -188,7 +189,7 @@ class DistributedRowNumberCdfSpec extends IvmParitySpecBase("distributed-row-num
   }
 
   it("leaves to Spark's window every window whose rows can tie unequal, or whose input is already one partition") {
-    // 0.0 and -0.0 tie on the ORDER BY but read back differently.
+    // 0.0 and -0.0 tie on the ORDER BY but read back differently, and no raw bits order them inside an array.
     val signed = "SELECT g1, (outcome - 1) * 0.0D AS z FROM drn_src"
     spark.sql(s"SELECT DISTINCT CAST(z AS STRING) FROM ($signed)").collect().map(_.getString(0)).sorted shouldBe
       Array("-0.0", "0.0")
@@ -200,7 +201,7 @@ class DistributedRowNumberCdfSpec extends IvmParitySpecBase("distributed-row-num
       "SELECT RANK() OVER (ORDER BY g1, g2, g3, STRUCT(*)) AS r, * FROM drn_src",
       "SELECT ROW_NUMBER() OVER (ORDER BY g1, g2, g3, payload, outcome) AS rn, " +
         "SUM(outcome) OVER (ORDER BY g1, g2, g3, payload, outcome) AS s, * FROM drn_src",
-      s"SELECT ROW_NUMBER() OVER (ORDER BY g1, STRUCT(*)) AS rn, * FROM ($signed)",
+      s"SELECT ROW_NUMBER() OVER (ORDER BY g1, STRUCT(*)) AS rn, * FROM (SELECT g1, array(z) AS z FROM ($signed))",
       "SELECT ROW_NUMBER() OVER (ORDER BY g1, g2, g3, STRUCT(*)) AS rn, * FROM (SELECT * FROM drn_src LIMIT 100)",
       "SELECT * FROM (SELECT ROW_NUMBER() OVER (ORDER BY g1, g2, g3, STRUCT(*)) AS rn, * FROM drn_src) WHERE rn <= 5"
     ).foreach { query =>
@@ -208,6 +209,76 @@ class DistributedRowNumberCdfSpec extends IvmParitySpecBase("distributed-row-num
       withClue(query)(distributed(plan) shouldBe false)
       withClue(query)(plan.exists(_.isInstanceOf[WindowExec]) shouldBe true)
     }
+  }
+
+  it("orders rows that tie but for a zero's sign or a NaN's payload by their bits, on every run and partition count") {
+    // Spark's ORDER BY ties 0.0 with -0.0 and a NaN with NaNs of other payloads; its window numbers those as they come.
+    val doubles = Seq(0x0L, 0x8000000000000000L, 0x7ff8000000000000L, 0x7ff8000000000001L, 0xfff8000000000002L)
+    val floats  = Seq(0x0, 0x80000000, 0x7fc00000, 0x7fc00001, 0xffc00002)
+    val schema = StructType(
+      Seq(
+        StructField("k", IntegerType),
+        StructField("d", DoubleType),
+        StructField("f", FloatType),
+        StructField("s", StringType)
+      )
+    )
+    // Built where the tasks read them: Java serialization of a driver's rows would make every NaN the canonical one.
+    val source = spark.sparkContext.parallelize(0 until 3000, 4).map { i =>
+      Row(
+        i % 7,
+        java.lang.Double.longBitsToDouble(doubles(i % 5)),
+        java.lang.Float.intBitsToFloat(floats(i / 5 % 5)),
+        s"s${i % 3}"
+      )
+    }
+    spark.createDataFrame(source, schema).createOrReplaceTempView("drn_bits_src")
+    val kept = spark.table("drn_bits_src").collect()
+    withClue("bit patterns the source keeps: ") {
+      kept.map(row => java.lang.Double.doubleToRawLongBits(row.getDouble(1))).distinct.length shouldBe 5
+      kept.map(row => java.lang.Float.floatToRawIntBits(row.getFloat(2))).distinct.length shouldBe 5
+    }
+    val query = "SELECT CAST(ROW_NUMBER() OVER (ORDER BY k, STRUCT(*)) AS BIGINT) AS sk, * FROM drn_bits_src"
+    type Numbered = (Long, Int, Long, Int, String)
+    def numbered(): Vector[Numbered] = spark
+      .sql(query)
+      .collect()
+      .toVector
+      .map { row =>
+        (
+          row.getLong(0),
+          row.getInt(1),
+          java.lang.Double.doubleToRawLongBits(row.getDouble(2)),
+          java.lang.Float.floatToRawIntBits(row.getFloat(3)),
+          row.getString(4)
+        )
+      }
+      .sortBy(_._1)
+    // The rows Spark's ordering ties: equal key and string, and values equal as Spark compares them.
+    def tie(row: Numbered): (Int, String, String, String) = {
+      def value(v: Double): String = if (v.isNaN) "NaN" else if (v == 0.0d) "0" else v.toString
+      val float                    = java.lang.Float.intBitsToFloat(row._4).toDouble
+      (row._2, row._5, value(java.lang.Double.longBitsToDouble(row._3)), value(float))
+    }
+    distributed(planned(query)) shouldBe true
+    spark.sql(s"EXPLAIN $query").head().getString(0) should include("raw_bits")
+    val runs = Seq(1, 3, 8, 8, 16).map(n => withSettings(Map("spark.sql.shuffle.partitions" -> n.toString))(numbered()))
+    withClue("runs over 1, 3, 8, 8 and 16 partitions: ")(runs.distinct.size shouldBe 1)
+    val rows = runs.head
+    rows.map(_._1) shouldBe (1L to rows.size.toLong).toVector
+    // Within each tie the rows go by the raw bits of d, then of f.
+    rows.groupBy(tie).values.foreach { group =>
+      val bits = group.sortBy(_._1).map(row => (row._3, row._4))
+      bits shouldBe bits.sorted
+    }
+    // Spark's window gives each tie the same numbers, over the same rows, bit for bit.
+    val window = switched(on = false)(numbered())
+    def numbers(found: Vector[Numbered]): Map[(Int, String, String, String), Vector[Long]] =
+      found.groupBy(tie).map { case (key, group) => key -> group.map(_._1).sorted }
+    numbers(rows) shouldBe numbers(window)
+    def values(found: Vector[Numbered]): Vector[(Int, Long, Int, String)] =
+      found.map(row => (row._2, row._3, row._4, row._5)).sorted
+    values(rows) shouldBe values(window)
   }
 
   it("numbers the coalesced partitions of an adaptive range shuffle exactly") {
