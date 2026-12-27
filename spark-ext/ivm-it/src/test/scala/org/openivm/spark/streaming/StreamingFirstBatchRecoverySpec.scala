@@ -26,27 +26,34 @@ package org.openivm.spark.streaming {
   import java.util.UUID
 
   class StreamingFirstBatchRecoverySpec extends AnyFunSpec with StreamingCheckpointParityTestSupport {
-    it("retries a failed first offset publication but leaves committed checkpoints intact") {
-      val source = Files.createDirectories(Paths.get(scratchPath("first-offset")))
-      val target = "first_offset_dst"
-      val ddl = s"""CREATE STREAMING TABLE $target OPTIONS ('trigger'='availableNow')
+    for ((shape, payload) <- Seq("empty" -> "", "partial" -> "v1\n")) {
+      it(s"retries a failed first offset publication with a $shape temp but leaves committed checkpoints intact") {
+        val source = Files.createDirectories(Paths.get(scratchPath(s"first-offset-$shape")))
+        val target = s"first_offset_${shape}_dst"
+        val ddl = s"""CREATE STREAMING TABLE $target OPTIONS ('trigger'='availableNow')
                    |AS SELECT value FROM STREAM(text.`$source`)""".stripMargin
-      val first = createStreamingSqlToCompletion(ddl).status
-      val temp  = new Path(first.checkpointLocation, s"offsets/.0.${UUID.randomUUID()}.tmp")
-      val fs    = temp.getFileSystem(spark.sessionState.newHadoopConf())
-      assert(!fs.exists(new Path(first.checkpointLocation, "offsets/0")))
-      fs.create(temp, false).close()
-      Files.write(source.resolve("one.txt"), "a\na\n".getBytes(UTF_8))
-      createStreamingSqlToCompletion(ddl).status.queryId shouldBe first.queryId
-      assert(!fs.exists(temp))
-      assert(fs.exists(new Path(first.checkpointLocation, "commits/0")))
-      assertBagEqual(target, "SELECT * FROM VALUES ('a'), ('a')")
+        val first = createStreamingSqlToCompletion(ddl).status
+        val temp  = new Path(first.checkpointLocation, s"offsets/.0.${UUID.randomUUID()}.tmp")
+        val fs    = temp.getFileSystem(spark.sessionState.newHadoopConf())
+        assert(!fs.exists(new Path(first.checkpointLocation, "offsets/0")))
+        def writeTemp(): Unit = {
+          val out = fs.create(temp, false)
+          try out.write(payload.getBytes(UTF_8))
+          finally out.close()
+        }
+        writeTemp()
+        Files.write(source.resolve("one.txt"), "a\na\n".getBytes(UTF_8))
+        createStreamingSqlToCompletion(ddl).status.queryId shouldBe first.queryId
+        assert(!fs.exists(temp))
+        assert(fs.exists(new Path(first.checkpointLocation, "commits/0")))
+        assertBagEqual(target, "SELECT * FROM VALUES ('a'), ('a')")
 
-      fs.create(temp, false).close()
-      Files.write(source.resolve("two.txt"), "b\n".getBytes(UTF_8))
-      createStreamingSqlToCompletion(ddl).status.queryId shouldBe first.queryId
-      assert(fs.exists(temp))
-      assertBagEqual(target, "SELECT * FROM VALUES ('a'), ('a'), ('b')")
+        writeTemp()
+        Files.write(source.resolve("two.txt"), "b\n".getBytes(UTF_8))
+        createStreamingSqlToCompletion(ddl).status.queryId shouldBe first.queryId
+        assert(fs.exists(temp))
+        assertBagEqual(target, "SELECT * FROM VALUES ('a'), ('a'), ('b')")
+      }
     }
 
     it("refuses a temp-only offset log when Delta already committed batch zero") {

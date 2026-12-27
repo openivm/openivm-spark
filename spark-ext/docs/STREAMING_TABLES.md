@@ -549,8 +549,8 @@ A first `CREATE`, or its pending first batch before any sink commit, needs no
 proof because the target has no writer transaction or data files yet.
 If the first offset write failed before publication, rerun the same `CREATE`.
 For an owned checkpoint with a query ID, no state or commits, and no target
-transactions or data files, OpenIVM removes zero-byte `offsets/.0.<uuid>.tmp`
-files only when they are the sole entries in `offsets`. A published `offsets/0`
+transactions or data files, OpenIVM removes unpublished `offsets/.0.<uuid>.tmp`
+files, empty or partially written, only when they are the sole entries in `offsets`. A published `offsets/0`
 instead follows Spark's normal replay path.
 
 A retained epoch from an older query is not enough if the target also records
