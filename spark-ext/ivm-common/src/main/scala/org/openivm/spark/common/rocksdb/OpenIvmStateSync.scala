@@ -650,6 +650,8 @@ object OpenIvmStateSync {
     private var reusedBytes                      = Option.empty[Long]
     private var reusedObjects                    = Option.empty[Long]
     private var prunedPaths                      = Option.empty[Long]
+    private var deletedObjects                   = Option.empty[Long]
+    private var objectCensus                     = Option.empty[ObjectCensus]
 
     def markAdmitted(atNanos: Long): Unit = if (enabled) admittedAtNanos = Some(atNanos)
 
@@ -718,7 +720,11 @@ object OpenIvmStateSync {
 
     def markPublished(): Unit = published = true
 
-    def markPruned(paths: Long): Unit = if (enabled) prunedPaths = Some(paths)
+    def markPruned(pruned: PruneResult): Unit = if (enabled) {
+      prunedPaths = Some(pruned.deletedPaths)
+      deletedObjects = Some(pruned.deletedObjects)
+      objectCensus = pruned.census
+    }
 
     def finish(status: String, endNanos: Long, error: Option[Throwable]): Unit = {
       if (!enabled) return
@@ -775,8 +781,9 @@ object OpenIvmStateSync {
         "reused_bytes"           -> reusedBytes,
         "archive_bytes"          -> archiveBytes,
         "uploaded_bytes"         -> uploadedBytes,
-        "pruned_paths"           -> prunedPaths
-      )
+        "pruned_paths"           -> prunedPaths,
+        "deleted_objects"        -> deletedObjects
+      ) ++ objectCensus.toSeq.flatMap(censusCounts(_).map { case (key, value) => key -> Some(value) })
       OpenIvmExecutionSpan.StateSyncPublicationEvidence(
         publicationId = publicationId,
         effectiveMode = mode,
@@ -1191,14 +1198,16 @@ object OpenIvmStateSync {
   private final case class StoreRecord(identity: Option[String], state: Option[StoreState])
 
   /** A V3 generation this application committed or restored for one local root and destination: its inventory, and
-    * its stores. It names the objects the next publication may reuse without a status call or a read-back, the files
-    * of stores unchanged since, and the table files a changed store still has.
+    * its stores. It names the objects the next publication may reuse, the files of stores unchanged since, and the
+    * table files a changed store still has. Once collection finds one of its objects missing or damaged it is no longer
+    * `trusted`: the next publication captures every store and checks each object of it that it keeps.
     */
   private final case class Confirmed(
       generation: String,
       inventory: OpenIvmIncrementalSnapshot.Inventory,
       stores: Map[String, StoreRecord],
-      tables: Map[String, String] = Map.empty
+      tables: Map[String, String] = Map.empty,
+      trusted: Boolean = true
   )
 
   private val confirmedGenerations = new ConcurrentHashMap[String, Confirmed]()
@@ -2287,12 +2296,27 @@ object OpenIvmStateSync {
       stores: Map[String, StoreRecord] = Map.empty,
       tables: Map[String, String] = Map.empty
   )
-  private[rocksdb] final case class PruneResult(deletedPaths: Long, failure: Option[Throwable])
+
+  /** What an object listing found: every V3 object, and those no retained generation and no newer snapshot references,
+    * with their bytes.
+    */
+  private[rocksdb] final case class ObjectCensus(
+      objects: Long,
+      bytes: Long,
+      unreferencedObjects: Long,
+      unreferencedBytes: Long
+  )
+  private[rocksdb] final case class PruneResult(
+      deletedPaths: Long,
+      failure: Option[Throwable],
+      deletedObjects: Long = 0L,
+      census: Option[ObjectCensus] = None
+  )
 
   /** Publishes the local state at `uri`. When collection finds that the V3 generation just committed references a
     * missing or damaged object, it stops trusting that generation, which then cannot restore. Publish once more,
-    * checking each object kept and replacing what is missing or damaged, before anything acknowledges the requests;
-    * if that generation is lost too, fail them.
+    * checking each object of that generation it keeps and uploading afresh what is missing or damaged, before anything
+    * acknowledges the requests; if that generation is lost too, fail them.
     */
   private def backupNowInternal(
       spark: SparkSession,
@@ -2365,15 +2389,19 @@ object OpenIvmStateSync {
     var publication = Option.empty[SnapshotPublication]
     // A generation that is no longer committed here, as after the destination was put back to an older copy or
     // retention removed it, cannot vouch for its objects.
-    val confirmed = confirmedGeneration(OpenIvmStateBarrier.root(spark), uri)
-      .filter(base => FeatureGate.stateSyncConfirmedReuseEnabled(spark) && committed.contains(base.generation))
-    // The generation this root descends from is retained, so every object it references exists and stays.
+    val base = confirmedGeneration(OpenIvmStateBarrier.root(spark), uri).filter(c => committed.contains(c.generation))
+    // The generation this root descends from is retained, so unless collection found otherwise, every object it
+    // references exists and stays.
+    val confirmed = base.filter(c => c.trusted && FeatureGate.stateSyncConfirmedReuseEnabled(spark))
+    // New objects go into a namespace named after this generation, which no delete planned earlier can name.
     val objects =
       new OpenIvmSnapshotObjects.Writer(
         fs,
         controlRoot,
+        Some(generation),
         state.receipts,
-        ref => confirmed.exists(_.inventory.objects(ref))
+        base.fold(Iterable.empty[OpenIvmSnapshotObjects.Ref])(_.inventory.objects),
+        trusted = confirmed.isDefined
       )
     // A root that uses V3 keeps it, unless this application was started to take it back to V2.
     val incremental = FeatureGate.stateSyncIncrementalEnabled(spark) ||
@@ -2402,7 +2430,9 @@ object OpenIvmStateSync {
             packed.checksum,
             packed.archiveBytes,
             trusted = packed.contents.isEmpty ||
-              confirmedGeneration(OpenIvmStateBarrier.root(spark), uri).exists(_.generation == generation)
+              confirmedGeneration(OpenIvmStateBarrier.root(spark), uri).exists(c =>
+                c.generation == generation && c.trusted
+              )
           )
         )
     }
@@ -2774,7 +2804,7 @@ object OpenIvmStateSync {
       // A committed generation references these objects again, so an earlier finding that they were unreferenced no
       // longer counts: collection must see them unreferenced anew, and then wait the whole grace period.
       Option(collectionMarks.get(controlRoot.toString)).foreach { marks =>
-        packed.objects.foreach(_.references.foreach(ref => marks.remove(objectName(ref))))
+        packed.objects.foreach(_.references.foreach(ref => marks.remove(ref.name)))
       }
       OpenIvmStateBarrier.verifiedPublication(spark, Some(generation))
       trace.markPublished()
@@ -2799,6 +2829,15 @@ object OpenIvmStateSync {
         s" v2_max_files=${OpenIvmSnapshotArchive.MaxEntries} v2_max_bytes=${OpenIvmSnapshotArchive.MaxBytes}" +
         s" archive_bytes=$archiveBytes$detail"
     )
+    val deletionSetting = FeatureGate.stateSyncObjectDeletionSetting(spark)
+    // Only the writer lease fences a delete, so without one objects stay unless the operator sets deletion.
+    val deleteObjects = deletionSetting.getOrElse(writer.isDefined)
+    if (incremental && deletionSetting.isEmpty && writer.isEmpty && unfencedDestinations.add(controlRoot.toString))
+      log.warn(
+        s"openivm state-sync: keeping the V3 objects no generation references at $uri, since no writer lease " +
+          s"fences their deletion; set ${FeatureGate.StateSyncObjectDeletionEnabledKey}=true if only one " +
+          "application at a time writes this root"
+      )
     val pruneStarted = trace.beginPhase("spark.backup.prune", "lifecycle")
     val pruned = pruneGenerations(
       fs,
@@ -2807,16 +2846,24 @@ object OpenIvmStateSync {
       writer,
       collectionGraceMs(spark),
       Some(lineageKey(OpenIvmStateBarrier.root(spark), uri)),
-      FeatureGate.stateSyncObjectDeletionEnabled(spark)
+      deleteObjects
     )
-    trace.markPruned(pruned.deletedPaths)
+    trace.markPruned(pruned)
     trace.endPhase(
       pruneStarted,
       if (pruned.failure.isDefined) "failed" else "success",
-      counts = Map("deleted_paths" -> pruned.deletedPaths),
+      counts = Map("deleted_paths" -> pruned.deletedPaths, "deleted_objects" -> pruned.deletedObjects) ++
+        pruned.census.fold(Map.empty[String, Long])(censusCounts),
       error = pruned.failure
     )
   }
+
+  private def censusCounts(census: ObjectCensus): Map[String, Long] = Map(
+    "listed_objects"            -> census.objects,
+    "listed_object_bytes"       -> census.bytes,
+    "unreferenced_objects"      -> census.unreferencedObjects,
+    "unreferenced_object_bytes" -> census.unreferencedBytes
+  )
 
   // Explicit guarded entry points; there is no configured OneLake transport or legacy fallback.
   private[rocksdb] def publishGuarded(
@@ -2930,8 +2977,9 @@ object OpenIvmStateSync {
           if (fs.delete(path, true)) deletedPaths += 1
         }
       }
-      deletedPaths += collectObjects(fs, controlRoot, retained, writer, graceMs, confirmedKey, deleteObjects)
-      PruneResult(deletedPaths, None)
+      val collected = collectObjects(fs, controlRoot, retained, writer, graceMs, confirmedKey, deleteObjects)
+      deletedPaths += collected.objects + collected.directories
+      PruneResult(deletedPaths, None, collected.objects, collected.census)
     } catch {
       case NonFatal(error) =>
         log.warn(s"openivm state-sync: cannot prune old snapshot generations: $error")
@@ -2956,10 +3004,16 @@ object OpenIvmStateSync {
   @volatile private var collectionClockForTesting: () => Long   = null
   private val longestPublicationMs                              = new java.util.concurrent.atomic.AtomicLong(0L)
   private val objectListings                                    = new ConcurrentHashMap[String, java.lang.Long]()
+  // Destinations whose V3 objects stay because no writer lease fences their deletion, once warned about.
+  private val unfencedDestinations = ConcurrentHashMap.newKeySet[String]()
   // Objects found unreferenced, by destination, with when each was first found so.
   private val collectionMarks = new ConcurrentHashMap[String, ConcurrentHashMap[String, java.lang.Long]]()
-  private val StoredObject    = """[0-9a-f]{2}/[0-9a-f]{64}""".r
-  private val StagedObject    = """[0-9a-f]{2}/\.[0-9a-f-]{36}\.pending""".r
+  // An object's directory: its publication's namespace, or, in the shared namespace of builds before namespaces, the
+  // first two characters of its digest.
+  private val ObjectDirectory  = ("[0-9a-f]{2}|" + OpenIvmSnapshotObjects.Namespace.regex).r
+  private val StoredObject     = ("(?:" + ObjectDirectory.regex + ")/[0-9a-f]{64}").r
+  private val NamespacedObject = (OpenIvmSnapshotObjects.Namespace.regex + "/[0-9a-f]{64}").r
+  private val StagedObject     = ("(?:" + ObjectDirectory.regex + """)/\.[0-9a-f-]{36}\.pending""").r
 
   /** How long an object must stay unreferenced before it is deleted: at least [[ObjectGraceMs]], and long enough
     * for a writer whose lease ended to notice, for the longest publication seen here to finish, and for clocks to
@@ -2970,15 +3024,23 @@ object OpenIvmStateSync {
       math.max(ObjectGraceMs, FeatureGate.stateSyncWriterLeaseTtlMs(spark) + longestPublicationMs.get() + ClockSkewMs)
     )
 
-  private def objectName(ref: OpenIvmSnapshotObjects.Ref): String = ref.digest.take(2) + "/" + ref.digest
+  /** What one pass of [[collectObjects]] deleted, and what its listing, if one ran, found. */
+  private final case class Collected(objects: Long, directories: Long, census: Option[ObjectCensus])
 
   /** Deletes the V3 objects that no retained generation and no newer snapshot references. Objects are found by
     * listing the destination at most once per [[ObjectListingMs]], and marked with a time since which no newest
     * generation can have referenced them. A marked object is deleted only once that time is `graceMs` past and it is
-    * still unreferenced, at most [[MaxObjectDeletesPerPublish]] per publish: a reader of a recently replaced
-    * generation can finish, and with the writer lease confirmed before each batch of deletes, nothing a newer writer
-    * references is deleted. A publish with no listing due and no mark old enough reads nothing. Returns the deleted
-    * objects.
+    * still unreferenced, at most [[MaxObjectDeletesPerPublish]] per publish, so a reader of a recently replaced
+    * generation can finish. A publish with no listing due and no mark old enough reads nothing.
+    *
+    * No delete, however late it lands, removes an object that a later generation references, even when this writer
+    * stalls after it confirms its lease and another application takes the root over. Each deleted name was listed
+    * while this writer held the lease, and no retained generation referenced it then. A later publication writes new
+    * objects only into a namespace named after its own generation, never under an existing name, and reuses only
+    * objects of the generation it descends from. That generation was the newest when the listing ran, or descends from
+    * it through publications that each kept only objects of the one before or wrote their own; every object it keeps
+    * was thus referenced at the listing. The lease is still confirmed before each batch of deletes, so a writer that
+    * knows it lost the root deletes nothing. A listing also removes the object directories it finds empty.
     */
   private def collectObjects(
       fs: FileSystem,
@@ -2988,7 +3050,7 @@ object OpenIvmStateSync {
       graceMs: Long,
       confirmedKey: Option[String],
       deleteObjects: Boolean
-  ): Long = {
+  ): Collected = {
     val objectsRoot = new Path(controlRoot, "objects-v3")
     val destination = controlRoot.toString
     val clock       = collectionClockForTesting
@@ -2996,38 +3058,48 @@ object OpenIvmStateSync {
     val marks       = collectionMarks.computeIfAbsent(destination, _ => new ConcurrentHashMap[String, java.lang.Long]())
     val listedAt    = objectListings.get(destination)
     val listing     = listedAt == null || now - listedAt >= objectListingMsForTesting.getOrElse(ObjectListingMs)
-    if (!listing && !marks.values().asScala.exists(now - _ >= graceMs)) return 0L
-    // Stop trusting the confirmed generation when `lost` holds for it, so the next publication checks each object it
-    // keeps and replaces what is missing or damaged.
+    // Without deletion enabled, only stale staged uploads go: no generation references them. An object of the shared
+    // namespace stays, since a build before namespaces may still reuse it.
+    def deletable(name: String): Boolean =
+      StagedObject.pattern
+        .matcher(name)
+        .matches() || (deleteObjects && NamespacedObject.pattern.matcher(name).matches())
+    if (!listing && !marks.values().asScala.exists(now - _ >= graceMs)) return Collected(0L, 0L, None)
+    // Stop trusting the confirmed generation when `lost` holds for it, so the next publication checks each object of
+    // it that it keeps, and uploads afresh what is missing or damaged.
     def distrust(reason: => String)(lost: Confirmed => Boolean): Unit =
       for {
         key       <- confirmedKey
         confirmed <- Option(confirmedGenerations.get(key))
-        if lost(confirmed)
-      } {
-        confirmedGenerations.remove(key, confirmed)
-        log.warn(s"openivm state-sync: generation ${confirmed.generation} at $controlRoot $reason")
-      }
+        if confirmed.trusted && lost(confirmed)
+        if confirmedGenerations.replace(key, confirmed, confirmed.copy(trusted = false))
+      } log.warn(s"openivm state-sync: generation ${confirmed.generation} at $controlRoot $reason")
     if (!fs.exists(objectsRoot)) {
       distrust("references objects, but no object is left")(_.inventory.objects.nonEmpty)
-      return 0L
+      return Collected(0L, 0L, None)
     }
     val snapshotsRoot = new Path(controlRoot, "snapshots")
     val live          = scala.collection.mutable.HashSet.empty[String]
     val unreadable    = scala.collection.mutable.ArrayBuffer.empty[(String, java.io.IOException)]
     // A page that cannot be read leaves the live set unknown, so nothing is deleted.
     def keep(snapshot: Path, digest: String): Unit =
-      try OpenIvmIncrementalSnapshot.references(fs, controlRoot, snapshot, digest)(ref => live += objectName(ref))
+      try OpenIvmIncrementalSnapshot.references(fs, controlRoot, snapshot, digest)(ref => live += ref.name)
       catch {
         case error: java.io.IOException if !error.isInstanceOf[java.io.InterruptedIOException] =>
           unreadable += snapshot.getName -> error
       }
-    val commitTimes = retained.map { generation =>
-      val commit = fs.getFileStatus(new Path(new Path(controlRoot, "commits"), s"$generation.commit"))
-      readCommitRecord(fs, commit, generation)
-        .filter(_.incremental)
-        .foreach(proof => keep(new Path(snapshotsRoot, generation), proof.digest))
-      commit.getModificationTime
+    val commitTimes = retained.flatMap { generation =>
+      try {
+        val commit = fs.getFileStatus(new Path(new Path(controlRoot, "commits"), s"$generation.commit"))
+        readCommitRecord(fs, commit, generation)
+          .filter(_.incremental)
+          .foreach(proof => keep(new Path(snapshotsRoot, generation), proof.digest))
+        Some(commit.getModificationTime)
+      } catch {
+        case error: java.io.IOException if !error.isInstanceOf[java.io.InterruptedIOException] =>
+          unreadable += generation -> error
+          None
+      }
     }
     // No generation committed since the oldest retained one references an unreferenced object, so no newest
     // generation has referenced it since that commit, give or take clock skew. A commit record is renamed into place
@@ -3044,53 +3116,79 @@ object OpenIvmStateSync {
       .foreach { snapshot =>
         val manifest = new Path(snapshot, OpenIvmIncrementalSnapshot.ManifestName)
         if (fs.exists(manifest)) {
-          val bytes = new Array[Byte](OpenIvmIncrementalSnapshot.RootBytes)
           val input = fs.open(manifest)
-          try input.readFully(0L, bytes)
-          finally input.close()
+          val bytes =
+            try input.readNBytes(OpenIvmIncrementalSnapshot.RootBytes + 1)
+            finally input.close()
           keep(snapshot, OpenIvmSnapshotObjects.sha256(bytes))
         }
       }
-    unreadable.headOption.foreach { case (_, error) =>
-      // A lost page of an older generation leaves the confirmed one alone, whose own pages were all read.
+    // A page that cannot be read leaves the live set unknown: nothing is marked or deleted. A lost page of an older
+    // generation leaves the confirmed one alone, whose own pages were all read, and the listing still checks its
+    // objects.
+    val blind = unreadable.headOption.map(_._2)
+    blind.foreach { error =>
       distrust(s"references objects that cannot be read: $error")(confirmed =>
         unreadable.exists(_._1 == confirmed.generation)
       )
-      throw error
     }
+    var census = Option.empty[ObjectCensus]
+    val empty  = scala.collection.mutable.ArrayBuffer.empty[Path]
     if (listing) {
       objectListings.put(destination, now)
       val unreferenced = scala.collection.mutable.HashSet.empty[String]
       val present      = scala.collection.mutable.HashMap.empty[String, Long]
+      val occupied     = scala.collection.mutable.HashSet.empty[String]
+      var unusedCount  = 0L
+      var unusedBytes  = 0L
       val it           = fs.listFiles(objectsRoot, true)
       while (it.hasNext) {
         val status = it.next()
         val name   = relativize(objectsRoot, status.getPath)
-        if (StoredObject.pattern.matcher(name).matches()) present.put(name, status.getLen)
-        if (
-          (StoredObject.pattern.matcher(name).matches() && !live.contains(name)) ||
-          (StagedObject.pattern.matcher(name).matches() && now - status.getModificationTime >= StaleUploadMs)
-        ) {
-          unreferenced += name
-          marks.putIfAbsent(name, unusedSince(status.getModificationTime))
+        val stored = StoredObject.pattern.matcher(name).matches()
+        occupied += name.takeWhile(_ != '/')
+        if (stored) present.put(name, status.getLen)
+        if (stored && !live.contains(name)) {
+          unusedCount += 1
+          unusedBytes += status.getLen
+        }
+        // Only what a later pass may delete is marked: an aged mark makes every publication run collection.
+        if (blind.isEmpty && deletable(name)) {
+          if (
+            (stored && !live.contains(name)) ||
+            (StagedObject.pattern.matcher(name).matches() && now - status.getModificationTime >= StaleUploadMs)
+          ) {
+            unreferenced += name
+            marks.putIfAbsent(name, unusedSince(status.getModificationTime))
+          }
         }
       }
-      marks.keySet().retainAll(unreferenced.asJava)
       // Reuse skips the status call for objects the confirmed generation names: only the collector deletes objects,
       // and never one a retained generation references. If something else removed or resized one, stop trusting that
       // generation.
       distrust("references objects that are missing or resized")(
-        _.inventory.objects.exists(ref => !present.get(objectName(ref)).contains(ref.length.toLong))
+        _.inventory.objects.exists(ref => !present.get(ref.name).contains(ref.length.toLong))
       )
-    } else marks.keySet().removeIf(name => live.contains(name))
+      if (blind.isEmpty) {
+        marks.keySet().retainAll(unreferenced.asJava)
+        census = Some(ObjectCensus(present.size.toLong, present.valuesIterator.sum, unusedCount, unusedBytes))
+        // Only a publication writes into its namespace, so a namespace found empty stays so, unless that publication,
+        // which lost the lease, still uploads. Prefixes of the shared namespace stay.
+        fs.listStatus(objectsRoot).foreach { status =>
+          val name = status.getPath.getName
+          if (status.isDirectory && OpenIvmSnapshotObjects.Namespace.pattern.matcher(name).matches() && !occupied(name))
+            empty += status.getPath
+        }
+      }
+    } else if (blind.isEmpty) marks.keySet().removeIf(name => live.contains(name))
+    blind.foreach(error => throw error)
     val due = marks
       .entrySet()
       .asScala
       .iterator
       .filter(entry => entry.getValue < now && now - entry.getValue >= graceMs && !live.contains(entry.getKey))
       .map(_.getKey)
-      // A stale staged upload has a name no writer reuses, so only its deletion is safe without deletion enabled.
-      .filter(name => deleteObjects || StagedObject.pattern.matcher(name).matches())
+      .filter(deletable)
       .toVector
       .sorted
       .take(maxObjectDeletesForTesting.getOrElse(MaxObjectDeletesPerPublish))
@@ -3109,8 +3207,8 @@ object OpenIvmStateSync {
           marks.remove(name)
         }
       finally {
-        // Cancel what has not started and wait for every delete already sent, even on failure or interruption: one
-        // that landed after this publication returned could remove an object a later commit references again.
+        // Cancel what has not started and wait for every delete already sent, even on failure or interruption, so
+        // none is still running when this publication returns.
         results.foreach(_._2.cancel(false))
         pool.shutdown()
         var interrupted = false
@@ -3120,8 +3218,23 @@ object OpenIvmStateSync {
         if (interrupted) Thread.currentThread().interrupt()
       }
     }
+    // An empty directory holds no object. A writer that still uploads into it creates it again.
+    var removed = 0L
+    if (empty.nonEmpty) {
+      writer.foreach(_.beforeDelete())
+      empty.take(MaxObjectDeletesPerPublish).foreach { directory =>
+        try if (fs.delete(directory, false)) removed += 1
+        catch { case error: java.io.IOException if !error.isInstanceOf[java.io.InterruptedIOException] => () }
+      }
+    }
+    census.foreach { found =>
+      log.info(
+        s"openivm state-sync: $controlRoot holds ${found.objects} V3 objects of ${found.bytes} bytes, " +
+          s"${found.unreferencedObjects} of them unreferenced, of ${found.unreferencedBytes} bytes"
+      )
+    }
     if (deleted > 0) log.info(s"openivm state-sync: collected $deleted unreferenced V3 objects at $controlRoot")
-    deleted
+    Collected(deleted, removed, census)
   }
 
   private[rocksdb] def backupFiles(local: File): Seq[File] =
@@ -3234,7 +3347,10 @@ object OpenIvmStateSync {
       val length = lines(2).toLong
       if (length > OpenIvmSnapshotArchive.MaxBytes)
         throw new java.io.IOException("openivm state-sync: archive size limit exceeded")
-      if (incremental && length != OpenIvmIncrementalSnapshot.RootBytes)
+      if (
+        incremental && length != OpenIvmIncrementalSnapshot.RootBytes &&
+        length != OpenIvmIncrementalSnapshot.LegacyRootBytes
+      )
         throw new java.io.IOException("openivm state-sync: invalid V3 manifest length")
       Some(SnapshotProof(length, lines(3), incremental))
     }
@@ -3416,6 +3532,7 @@ object OpenIvmStateSync {
     confirmedGenerations.clear()
     collectionMarks.clear()
     objectListings.clear()
+    unfencedDestinations.clear()
     longestPublicationMs.set(0L)
     objectGraceMsForTesting = None
     objectListingMsForTesting = None

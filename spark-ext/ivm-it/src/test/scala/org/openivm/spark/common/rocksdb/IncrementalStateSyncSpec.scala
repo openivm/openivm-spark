@@ -57,7 +57,14 @@ class IncrementalStateSyncSpec extends IvmParitySpecBase("incremental-state-sync
     val file = Files.write(local.resolve("large"), bytes)
     val hash = OpenIvmSnapshotArchive.sha256(file.toFile)
     OpenIvmStateSync.backupNow(spark)
-    control.resolve("objects-v3").resolve(hash.take(2)).resolve(hash)
+    objectFor(hash)
+  }
+
+  /** The newest object holding the bytes whose SHA-256 is `hash`: the one in the latest publication's namespace. */
+  private def objectFor(hash: String): Path = {
+    val files = Files.walk(control.resolve("objects-v3"))
+    try files.iterator().asScala.filter(_.getFileName.toString == hash).toVector.maxBy(_.getParent.getFileName.toString)
+    finally files.close()
   }
 
   private def interruptCommit(): Unit = {
@@ -128,7 +135,7 @@ class IncrementalStateSyncSpec extends IvmParitySpecBase("incremental-state-sync
     records(".commit") shouldBe empty
   }
 
-  it("puts back a corrupt shared object when it publishes, and a restore refuses one without installing staged files") {
+  it("uploads afresh a corrupt object it would keep, and a restore refuses one without installing staged files") {
     // Without confirmed reuse, a publication checks every object it keeps, even one its own generation names.
     spark.conf.set(FeatureGate.StateSyncConfirmedReuseEnabledKey, "false")
     try {
@@ -139,32 +146,33 @@ class IncrementalStateSyncSpec extends IvmParitySpecBase("incremental-state-sync
       val corrupt  = original.clone()
       corrupt(0) = (corrupt(0) ^ 1).toByte
       // Rewrite through Hadoop so that the local filesystem's checksum remains valid, keeping the modification time.
-      val path = new HadoopPath(blob.toUri)
-      def rewrite(bytes: Array[Byte]): Unit = {
-        val time = Files.getLastModifiedTime(blob)
+      def rewrite(target: Path, bytes: Array[Byte]): Unit = {
+        val path = new HadoopPath(target.toUri)
+        val time = Files.getLastModifiedTime(target)
         val out  = path.getFileSystem(spark.sessionState.newHadoopConf()).create(path, true)
         try out.write(bytes)
         finally out.close()
-        Files.setLastModifiedTime(blob, time)
+        Files.setLastModifiedTime(target, time)
       }
-      rewrite(corrupt)
-      // The publication holds the bytes whose digest names the object, so it puts them back.
+      rewrite(blob, corrupt)
+      // The publication finds other bytes under that name, so it uploads its own copy under its namespace.
       OpenIvmStateSync.backupNow(spark)
       records(".commit") should have size 2
-      Files.readAllBytes(blob) shouldBe original
+      val copy = objectFor(OpenIvmSnapshotArchive.sha256(local.resolve("large").toFile))
+      copy should not be blob
+      Files.readAllBytes(copy) shouldBe original
 
-      rewrite(corrupt)
+      rewrite(copy, corrupt)
       reset()
       intercept[IOException](OpenIvmStateSync.maybeRestore(spark)).getMessage should include("checksum")
       Files.exists(early) shouldBe false
       Files.exists(local.resolve("large")) shouldBe false
-      rewrite(original)
+      rewrite(copy, original)
       OpenIvmStateSync.maybeRestore(spark)
       Files.readAllBytes(early) shouldBe Array[Byte](1)
-      OpenIvmSnapshotArchive.sha256(local.resolve("large").toFile) shouldBe OpenIvmSnapshotArchive.sha256(blob.toFile)
+      OpenIvmSnapshotArchive.sha256(local.resolve("large").toFile) shouldBe OpenIvmSnapshotArchive.sha256(copy.toFile)
     } finally spark.conf.unset(FeatureGate.StateSyncConfirmedReuseEnabledKey)
   }
-
   it("does not commit a new object tree after losing the writer lease") {
     freshRoot()
     publishLargeFile()

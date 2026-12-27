@@ -167,10 +167,18 @@ The bytes must match exactly. With writer fencing enabled, the application
 must also pass the usual post-commit lease check.
 
 Publication hashes the captured contents and verifies new objects before
-installing them under `.openivm-state-sync/objects-v3/`. When this application
-committed or restored the generation the root descends from, and that
-generation is still committed at the destination, publication reuses what that
-generation holds:
+installing them under `.openivm-state-sync/objects-v3/<generation>/`, a
+namespace named after the generation it publishes. No earlier publication
+wrote there, so publication never checks for an existing object before an
+upload. Each reference names its object's namespace. Builds before
+namespaces kept every object in one shared namespace,
+`objects-v3/<first two digest characters>/`. Their generations still restore.
+Their objects stay, since such a build may still reuse one. A V3 build from
+before namespaces refuses every generation this build publishes: its root
+references a page in the publication's own namespace. When this
+application committed or restored the generation the root descends from, and
+that generation is still committed at the destination, publication reuses what
+that generation holds, and no other existing object:
 
 - A store unchanged since that generation is neither checkpointed nor read,
   and its files keep their entries. An open store is unchanged while its
@@ -190,30 +198,33 @@ generation holds:
   without that evidence is read and hashed.
 - An object that generation references is reused without a status call or a
   read-back. This relies on a storage guarantee, not on storage metadata:
-  objects are written once under their digest and never rewritten, and only
-  OpenIVM's fenced collection deletes them, never one that a retained
-  generation references. Nothing else may delete or rewrite files under
-  `objects-v3`. If something does, restore detects it, since it checks every
-  object's length and SHA-256, and refuses. An object listing that finds one
-  of them missing or resized, or the whole directory gone, stops trusting the
-  generation, and so does collection that cannot read one of its pages. When
-  that happens to the generation a publication has just committed, the
-  publication runs once more before it acknowledges anything: it checks each
-  object it keeps, uploads what is missing and replaces what has other bytes.
-  If that generation loses objects too, the request fails. The same holds on
-  storage without ETags. A same-size replacement is found by the next restore,
-  not by a listing.
+  objects are written once, under their publication's namespace and their
+  digest, and never rewritten, and only OpenIVM's collection deletes them,
+  never one that a retained generation references. Nothing else may delete or
+  rewrite files under `objects-v3`. If something does, restore detects it,
+  since it checks every object's length and SHA-256, and refuses. An object
+  listing that finds one of them missing or resized, or the whole directory
+  gone, stops trusting the generation, and so does collection that cannot read
+  one of its pages. When that happens to the generation a publication has just
+  committed, the publication runs once more before it acknowledges anything:
+  it captures every store, checks each object of that generation it keeps, and
+  uploads afresh, under its own namespace, what is missing or has other bytes.
+  The damaged object stays until no retained generation references it, and
+  collection then deletes it. If that generation loses objects too, the request
+  fails. The same holds on storage without ETags. A same-size replacement is
+  found by the next restore, not by a listing.
 
 Set `spark.openivm.stateSync.confirmedReuse.enabled=false` to capture every
-store and check every object on each publication, as before.
+store and check every object of that generation that a publication keeps, as
+before.
 
 A restore records what it verified, so a new application's first publication
-reads, checks and uploads only what changed since. For other objects, if
-rename does not preserve a strong ETag, publication also verifies the
-installed bytes. A bounded cache can skip read-back when a strong storage
+reads, checks and uploads only what changed since. When publication checks an
+object it keeps, a bounded cache can skip the read-back when a strong storage
 ETag matches the previous confirmed publication for that destination. An
 absent, weak, changed or evicted version requires verification of the bytes.
-A filename or timestamp cannot establish identity. A cold restore checks
+A filename or timestamp cannot establish identity. If rename does not preserve
+a strong ETag, publication also verifies the bytes it installs. A cold restore checks
 available local space, verifies all objects and totals, and installs the
 staged tree only after verification. A warm check currently also reads all
 objects. Provision the driver for the full live state, capture files,
@@ -256,33 +267,36 @@ every object that no retained generation and no newer snapshot references. The
 mark is a time since which no newest generation can have referenced the
 object: the later of the oldest retained generation's commit and the object's
 own write, plus five minutes of clock skew, or the listing time when that is
-earlier. With deletion enabled, as below, a marked object is deleted when a
-publication finds it still unreferenced at least a grace period after its mark.
-A new application thus collects at its first publication what earlier
-applications replaced long enough ago, while a fresh upload of an unfinished
-publication waits a whole grace period. The grace is 30 minutes, or the writer lease TTL plus the longest
+earlier. A marked object is deleted when a publication finds it still
+unreferenced at least a grace period after its mark. A new application thus
+collects at its first publication what earlier applications replaced long
+enough ago, while a fresh upload of an unfinished publication waits a whole
+grace period. The grace is 30 minutes, or the writer lease TTL plus the longest
 publication seen plus five minutes of clock skew when that is longer, so an
-application that began restoring a replaced generation can finish. A
-generation that references an object again, as when the same bytes return,
-clears its mark when it commits, so the object waits a whole grace period
-again once that generation is replaced. A reader slower than the grace period
-finds an object missing and refuses; it never reads other rows. Deletion is off
-by default: objects stay, and the directory grows, until you set
-`spark.openivm.stateSync.incremental.objectDeletion.enabled=true`. That
-includes a root that never opted in to V3: once its capture exceeds a V2
-limit, it publishes V3, and keeps doing so. While deletion is off, each
-listing still walks every object the root ever kept. Without it,
-only staged uploads older than a day, whose names no writer reuses, are
-deleted. With it, each publication deletes at most 1,024 objects. It confirms
+application that began restoring a replaced generation can finish. A reader
+slower than the grace period finds an object missing and refuses; it never
+reads other rows. Each publication deletes at most 1,024 objects. It confirms
 the writer lease before each batch of deletes and waits for every delete it
-started before it returns, even when one fails. A writer that stalls between
-that check and its deletes for longer than the lease TTL can still delete an
-object that the writer that took over references again; restores of that
-generation then refuse until a publication finds the object missing and
-publishes it again. Enable deletion only where no other application takes over
-the root's lease. A publication with no listing due and no mark old enough
-reads nothing for collection. Do not apply your own time-based deletion policy
-to this directory.
+started before it returns, even when one fails. A delete that lands late, as
+from a writer that stalls after that check for longer than the lease TTL while
+another application takes the root over, still removes only an object that no
+later generation references. A later publication writes new objects only under
+its own namespace, and reuses only objects of the generation it descends from,
+which were all referenced when the delete was planned. A listing also deletes
+the namespace directories it finds empty. A publication with no listing due and
+no mark old enough reads nothing for collection.
+
+Set `spark.openivm.stateSync.incremental.objectDeletion.enabled=false` to keep
+every object. Then only staged uploads older than a day, which no generation
+references, and the namespace directories they leave empty are deleted, and
+the directory grows. Without a writer lease
+(`spark.openivm.stateSync.writerLease.enabled=false`), nothing fences a delete,
+so objects stay the same way, and the driver log says so once, unless you set
+`spark.openivm.stateSync.incremental.objectDeletion.enabled=true`. Set it only
+where one application at a time writes the root. That includes a root that never opted in to V3: once its
+capture exceeds a V2 limit, it publishes V3, and keeps doing so. Each listing
+still walks every object the root ever kept. Do not apply your own time-based
+deletion policy to this directory.
 
 **Observability.** The publication span reports `snapshot_version`,
 `captured_files`, `captured_bytes`, `v2_max_files` and `v2_max_bytes`.
@@ -291,8 +305,14 @@ For V3, `archive_bytes` and the receipt SHA-256 describe the root manifest.
 `reused_objects`, `reused_bytes`, `object_read_back_bytes`,
 `object_status_calls` and `object_io_nanos` describe object traffic during
 packing. `object_status_calls` counts every status read: one for each object
-checked, and two more for each object uploaded. The separate upload
-phase transfers the root. Lease traffic and the commit marker are excluded.
+publication checks before it keeps it, and two for each object it uploads. The
+separate upload phase transfers the root. Lease traffic and the commit marker
+are excluded. The span also reports `pruned_paths` and `deleted_objects`, and,
+when the publication listed the destination's objects, `listed_objects`,
+`listed_object_bytes`, `unreferenced_objects` and `unreferenced_object_bytes`:
+every object the destination holds, and those that no retained generation and
+no newer snapshot references, before that publication's deletes. The driver
+log records each listing's numbers too.
 
 ### Rolling back to a build without V3
 
@@ -322,11 +342,11 @@ generation is V2. Publish that generation with the build that has V3:
    to that build. On a root whose newest generation is V3 it fails with
    `invalid snapshot commit` and changes nothing.
 6. V3 objects stay under `.openivm-state-sync/objects-v3/` until a build with
-   V3 and object deletion enabled publishes again and deletes the ones no
-   retained generation references. A build without V3 ignores them. If you stay on that build,
-   delete the directory once no file under `.openivm-state-sync/commits/`
-   starts with `OPENIVM_STATE_SNAPSHOT_V3`, which takes
-   `spark.openivm.stateSync.retainGenerations` V2 publications.
+   V3 publishes again and deletes the ones no retained generation references,
+   unless object deletion is off for it, as above. A build without V3 ignores
+   them. If you stay on that build, delete the directory once no file under
+   `.openivm-state-sync/commits/` starts with `OPENIVM_STATE_SNAPSHOT_V3`, which
+   takes `spark.openivm.stateSync.retainGenerations` V2 publications.
 
 ### Recovering a root that outgrew V2
 

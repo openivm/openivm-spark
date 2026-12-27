@@ -74,10 +74,13 @@ object FeatureGate {
     */
   val StateSyncConfirmedReuseEnabledKey: String = "spark.openivm.stateSync.confirmedReuse.enabled"
 
-  /** Delete the V3 objects that no retained generation references (default `false`). A writer that stalls after it
-    * confirms its lease, for longer than the lease TTL, can still delete an object that the writer that took over
-    * references again, so deletion stays off until a fencing protocol prevents that. While it is off, objects stay,
-    * and only stale staged uploads, whose names no writer reuses, are deleted.
+  /** Delete the V3 objects that no retained generation references. Each publication writes new objects into a
+    * namespace of its own and reuses only objects of the generation it descends from, so a delete that lands late, as
+    * from a writer that stalled after it confirmed its lease, never removes an object that a later generation
+    * references. Unset, deletion follows the writer lease: on while it fences the root's writers, off without one
+    * ([[StateSyncWriterLeaseEnabledKey]] `false`), since nothing then fences a delete. `true` deletes without a lease
+    * too, which is safe only while one application at a time writes the root. With `false`, objects stay, and only
+    * stale staged uploads, which no generation references, are deleted.
     */
   val StateSyncObjectDeletionEnabledKey: String = "spark.openivm.stateSync.incremental.objectDeletion.enabled"
 
@@ -690,8 +693,9 @@ object FeatureGate {
   def stateSyncConfirmedReuseEnabled(spark: SparkSession): Boolean =
     sessionConf(spark, StateSyncConfirmedReuseEnabledKey).forall(_.toBoolean)
 
-  def stateSyncObjectDeletionEnabled(spark: SparkSession): Boolean =
-    SparkSessionAccess.contextConfBoolean(spark, StateSyncObjectDeletionEnabledKey, default = false)
+  /** [[StateSyncObjectDeletionEnabledKey]] as set at startup; None when unset. */
+  def stateSyncObjectDeletionSetting(spark: SparkSession): Option[Boolean] =
+    SparkSessionAccess.contextConfOption(spark, StateSyncObjectDeletionEnabledKey).map(_.toBoolean)
 
   def stateSyncCheckpointEnabled(spark: SparkSession): Boolean =
     SparkSessionAccess.contextConfBoolean(spark, StateSyncCheckpointEnabledKey, default = false)

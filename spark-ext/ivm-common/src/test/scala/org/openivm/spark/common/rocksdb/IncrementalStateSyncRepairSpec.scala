@@ -45,19 +45,27 @@ class IncrementalStateSyncRepairSpec extends IncrementalStateSyncFixtures {
       restores(spark, rows("a", 1))
     }
 
-    it("replaces an object of another length instead of failing every publication") {
+    it("uploads afresh an object found with another length, instead of failing every publication") {
       val remote = newDir("remote")
       val spark  = newSpark(remote)
       OpenIvmStateSync.setObjectListingMsForTesting(Some(0L))
       Seq("a", "b").foreach(store => write(spark, store, rows(store, 1)))
       OpenIvmStateSync.backupNow(spark)
-      val damaged = referenced(remote, commits(remote).last).map(objectFile(remote, _)).maxBy(Files.size(_))
-      val bytes   = Files.readAllBytes(damaged)
+      val damaged = referenced(remote, commits(remote).last).maxBy(name => Files.size(objectFile(remote, name)))
+      val digest  = damaged.substring(damaged.lastIndexOf('/') + 1)
+      val bytes   = Files.readAllBytes(objectFile(remote, damaged))
       newApplication(spark)
-      Files.write(damaged, bytes.take(bytes.length / 2))
+      Files.write(objectFile(remote, damaged), bytes.take(bytes.length / 2))
       OpenIvmStateSync.backupNow(spark)
-      Files.readAllBytes(damaged) shouldBe bytes
+      // The new generation holds those bytes under its own namespace; the damaged object waits for collection.
+      val latest = referenced(remote, commits(remote).last)
+      latest should not contain damaged
+      latest.exists(_.endsWith("/" + digest)) shouldBe true
+      latest.diff(stored(remote)) shouldBe empty
       restores(spark, rows("a", 1))
+      write(spark, "a", rows("a", 2))
+      OpenIvmStateSync.backupNow(spark)
+      restores(spark, rows("a", 2))
     }
 
     it("carries nothing from a generation the destination no longer commits") {
@@ -104,8 +112,10 @@ class IncrementalStateSyncRepairSpec extends IncrementalStateSyncFixtures {
       val spark  = newSpark(remote)
       write(spark, "a", rows("a", 1))
       OpenIvmStateSync.backupNow(spark)
-      // Unreferenced objects long past their grace. Deletes go in name order, so the one that stalls goes last.
-      val names = (0 until 4).map(i => f"$i%02x/" + f"$i%02x" * 32)
+      // Unreferenced objects of an abandoned publication, long past their grace. Deletes go in name order, so the one
+      // that stalls goes last.
+      val abandoned = f"${System.currentTimeMillis()}%019d-${java.util.UUID.randomUUID()}"
+      val names     = (0 until 4).map(i => s"$abandoned/" + f"$i%02x" * 32)
       names.foreach { name =>
         Files.createDirectories(objectFile(remote, name).getParent)
         Files.write(objectFile(remote, name), Array[Byte](1, 2, 3))

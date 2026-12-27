@@ -9,12 +9,29 @@ import org.apache.hadoop.fs.{EtagSource, FileStatus, FileSystem, Path}
 import scala.collection.mutable
 import scala.util.control.NonFatal
 
-/** Immutable V3 objects are siblings of snapshots, never owned by any one generation. */
+/** Immutable V3 objects are siblings of snapshots, never owned by any one generation.
+  *
+  * A publication installs the objects it writes in a namespace of its own, named after its generation, and reuses an
+  * existing object only when the generation it descends from references it. No name is written twice, so a delete
+  * that lands late, as from a writer that stalled after it confirmed its lease, never removes an object that a later
+  * generation references. Builds before namespaces kept every object in one shared namespace; their references still
+  * read.
+  */
 private[rocksdb] object OpenIvmSnapshotObjects {
   val BlockBytes: Int = 8 * 1024 * 1024
   val DigestChars     = 64
-  val RefBytes        = 4 + DigestChars
-  private val Hex     = "0123456789abcdef"
+
+  /** A reference to an object of the shared namespace. */
+  val LegacyRefBytes: Int = 4 + DigestChars
+
+  /** The longest reference: one to an object of a publication's namespace. */
+  val RefBytes: Int = LegacyRefBytes + 24
+
+  /** A publication's namespace: its generation. */
+  val Namespace: scala.util.matching.Regex =
+    "[0-9]{19}-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}".r
+  private val Namespaced = Int.MinValue
+  private val Hex        = "0123456789abcdef"
 
   def sha256(data: Array[Byte]): String = {
     val digest = MessageDigest.getInstance("SHA-256").digest(data)
@@ -26,21 +43,46 @@ private[rocksdb] object OpenIvmSnapshotObjects {
     hex.toString
   }
 
-  final case class Ref(length: Int, digest: String) {
-    def write(out: DataOutputStream): Unit = {
-      out.writeInt(length)
-      out.writeBytes(digest)
+  /** An object: its encoded length and SHA-256, and the namespace of the publication that installed it, or None for the
+    * shared namespace of builds before namespaces. A namespaced reference sets the high bit of its length and adds the
+    * generation's time stamp and UUID.
+    */
+  final case class Ref(length: Int, digest: String, namespace: Option[String] = None) {
+    def write(out: DataOutputStream): Unit = namespace match {
+      case None =>
+        out.writeInt(length)
+        out.writeBytes(digest)
+      case Some(generation) =>
+        require(Namespace.pattern.matcher(generation).matches(), "invalid V3 object namespace")
+        val id = UUID.fromString(generation.substring(20))
+        out.writeInt(length | Namespaced)
+        out.writeBytes(digest)
+        out.writeLong(generation.substring(0, 19).toLong)
+        out.writeLong(id.getMostSignificantBits)
+        out.writeLong(id.getLeastSignificantBits)
     }
-    private[rocksdb] def path(control: Path): Path =
-      new Path(new Path(control, "objects-v3"), digest.take(2) + "/" + digest)
+
+    /** Where the object is, below `objects-v3`. */
+    def name: String = namespace.getOrElse(digest.take(2)) + "/" + digest
+
+    private[rocksdb] def path(control: Path): Path = new Path(new Path(control, "objects-v3"), name)
   }
 
   def readRef(in: DataInputStream): Ref = {
-    val length = in.readInt()
-    val digest = new String(in.readNBytes(DigestChars), java.nio.charset.StandardCharsets.US_ASCII)
+    val encoded = in.readInt()
+    val length  = encoded & Int.MaxValue
+    val digest  = new String(in.readNBytes(DigestChars), java.nio.charset.StandardCharsets.US_ASCII)
+    val namespace =
+      if (encoded >= 0) None
+      else {
+        val stamp = in.readLong()
+        val id    = new UUID(in.readLong(), in.readLong())
+        if (stamp < 0) throw new IOException("openivm state-sync: invalid V3 object reference")
+        Some(f"$stamp%019d-$id")
+      }
     if (length <= 0 || length > BlockBytes || digest.length != DigestChars || !digest.forall(c => Hex.indexOf(c) >= 0))
       throw new IOException("openivm state-sync: invalid V3 object reference")
-    Ref(length, digest)
+    Ref(length, digest, namespace)
   }
 
   def verified(fs: FileSystem, path: Path, ref: Ref): Array[Byte] = {
@@ -74,12 +116,27 @@ private[rocksdb] object OpenIvmSnapshotObjects {
     case _                  => None
   }
 
+  /** Writes the objects of one publication into `namespace`, its generation, which no earlier publication used. With
+    * None it writes the shared namespace of builds before namespaces, as only tests do.
+    *
+    * Of existing objects it reuses only those of `base`, the references of the generation the publication descends
+    * from. With `trusted` it reuses them without a status call or a read-back: that generation is retained, and only
+    * collection deletes objects, never one that a retained generation references. Otherwise an object of `base` is
+    * reused only once its storage version or its bytes prove it holds the same bytes. Anything else is uploaded into
+    * the namespace, never over an existing object, so a delete planned before this publication began, however late it
+    * lands, cannot remove an object it references.
+    */
   final class Writer(
       fs: FileSystem,
       control: Path,
+      namespace: Option[String],
       receipts: Receipts,
-      confirmed: Ref => Boolean = _ => false
+      base: Iterable[Ref] = Nil,
+      trusted: Boolean = false
   ) {
+    require(namespace.forall(Namespace.pattern.matcher(_).matches()), "invalid V3 object namespace")
+    private lazy val kept       = base.iterator.map(ref => (ref.length, ref.digest) -> ref).toMap
+    private val chosen          = mutable.HashMap.empty[(Int, String), Ref]
     private val seen            = mutable.LinkedHashMap.empty[Ref, Option[String]]
     private val referenced      = mutable.HashSet.empty[Ref]
     private var uploaded        = 0L
@@ -115,48 +172,66 @@ private[rocksdb] object OpenIvmSnapshotObjects {
       hits += 1
     }
 
-    def put(data: Array[Byte]): Ref = {
+    def put(data: Array[Byte]): Ref = put(data, shared = true)
+
+    /** [[put]]; with `shared` false, an object of the shared namespace is uploaded into this one instead of reused, so
+      * that builds before namespaces cannot read a root that references it.
+      */
+    def put(data: Array[Byte], shared: Boolean): Ref = {
       OpenIvmSnapshotArchive.checkInterrupted()
       require(!sealedWriter && data.nonEmpty && data.length <= BlockBytes)
-      val ref = Ref(data.length, sha256(data))
+      val key                       = data.length -> sha256(data)
+      def usable(ref: Ref): Boolean = shared || ref.namespace.isDefined || namespace.isEmpty
+      val ref = chosen.get(key).filter(usable) match {
+        case Some(known) => known
+        case None =>
+          val started = System.nanoTime()
+          val ref = kept.get(key).filter(usable) match {
+            case Some(existing) if trusted => reuse(existing, None)
+            case Some(existing)            => intact(existing, data).fold(upload(key, data))(reuse(existing, _))
+            case None                      => upload(key, data)
+          }
+          nanos += System.nanoTime() - started
+          chosen.put(key, ref)
+          ref
+      }
       referenced += ref
-      // The generation this publication descends from references the object, so it exists and stays.
-      if (!seen.contains(ref) && confirmed(ref)) {
-        reused += ref.length
-        hits += 1
-        if (seen.size >= receipts.capacity) seen.remove(seen.head._1)
-        seen.put(ref, None)
-      }
-      if (!seen.contains(ref)) {
-        val started = System.nanoTime()
-        val path    = ref.path(control)
-        statusCalls += 1
-        val existing =
-          try Some(fs.getFileStatus(path))
-          catch { case _: FileNotFoundException => None }
-        val tag = existing match {
-          case Some(value) if !value.isFile =>
-            throw new IOException("openivm state-sync: invalid V3 object at " + path)
-          // A timestamp cannot prove identity. Re-read unless the backend exposes the same strong ETag
-          // as the last confirmed publication. No ETag or an evicted receipt is a safe cache miss.
-          case Some(value)
-              if value.getLen == ref.length && (receipts.contains(ref, version(value)) || sameBytes(path, data)) =>
-            reused += ref.length
-            hits += 1
-            version(value)
-          case Some(_) =>
-            // The name is the digest of these bytes, so other bytes there damage every generation that references
-            // them. Replace them.
-            fs.delete(path, false)
-            install(path, ref, data)
-          case None =>
-            install(path, ref, data)
-        }
-        if (seen.size >= receipts.capacity) seen.remove(seen.head._1)
-        seen.put(ref, tag)
-        nanos += System.nanoTime() - started
-      }
       ref
+    }
+
+    private def reuse(ref: Ref, tag: Option[String]): Ref = {
+      reused += ref.length
+      hits += 1
+      remember(ref, tag)
+      ref
+    }
+
+    private def upload(key: (Int, String), data: Array[Byte]): Ref = {
+      val ref = Ref(key._1, key._2, namespace)
+      remember(ref, install(ref.path(control), ref, data))
+      ref
+    }
+
+    private def remember(ref: Ref, tag: Option[String]): Unit = {
+      if (seen.size >= receipts.capacity) seen.remove(seen.head._1)
+      seen.put(ref, tag)
+    }
+
+    /** The storage version of `ref`, an object of the base, once it proves to hold `data`. A missing or different
+      * object is left to collection, and `data` is uploaded instead.
+      */
+    private def intact(ref: Ref, data: Array[Byte]): Option[Option[String]] = {
+      val path = ref.path(control)
+      statusCalls += 1
+      val existing =
+        try Some(fs.getFileStatus(path))
+        catch { case _: FileNotFoundException => None }
+      existing.filter(value => value.isFile && value.getLen == ref.length).flatMap { value =>
+        // A timestamp cannot prove identity. Re-read unless the backend exposes the same strong ETag
+        // as the last confirmed publication. No ETag or an evicted receipt is a safe cache miss.
+        val tag = version(value)
+        if (receipts.contains(ref, tag) || sameBytes(path, data)) Some(tag) else None
+      }
     }
 
     // The writer already has the authenticated bytes. Compare them directly in bounded slices
@@ -196,8 +271,8 @@ private[rocksdb] object OpenIvmSnapshotObjects {
         val pending = fs.getFileStatus(temp)
         if (!pending.isFile || pending.getLen != ref.length)
           throw new IOException("openivm state-sync: V3 temporary upload length mismatch at " + temp)
-        // The temporary path is unique. Check it before installation so a bad upload cannot poison a
-        // reusable name. A tag observed only after rename cannot prove the identity of those bytes.
+        // The temporary path is unique. Check it before installation so a bad upload cannot poison the object's
+        // name. A tag observed only after rename cannot prove the identity of those bytes.
         readBack(temp, data)
         installed = fs.rename(temp, path)
         statusCalls += 1

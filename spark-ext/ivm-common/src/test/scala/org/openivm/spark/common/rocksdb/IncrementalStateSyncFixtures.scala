@@ -141,6 +141,13 @@ trait IncrementalStateSyncFixtures extends AnyFunSpec with BeforeAndAfterEach wi
     }
   }
 
+  /** The directories under `objects-v3`: publications' namespaces, and digest prefixes of the shared namespace. */
+  protected def objectDirectories(remote: File): Set[String] =
+    Option(new File(control(remote), "objects-v3").listFiles()).toSeq.flatten
+      .filter(_.isDirectory)
+      .map(_.getName)
+      .toSet
+
   /** The objects the committed generation `generation` references. */
   protected def referenced(remote: File, generation: String): Set[String] = {
     val lines   = Files.readAllLines(new File(control(remote), s"commits/$generation.commit").toPath).asScala
@@ -151,7 +158,7 @@ trait IncrementalStateSyncFixtures extends AnyFunSpec with BeforeAndAfterEach wi
       new HadoopPath(control(remote).toURI),
       new HadoopPath(new File(control(remote), s"snapshots/$generation").toURI),
       lines(3)
-    )(ref => objects += ref.digest.take(2) + "/" + ref.digest)
+    )(ref => objects += ref.name)
     objects.toSet
   }
 

@@ -29,18 +29,45 @@ import scala.collection.mutable
 private[rocksdb] object OpenIvmIncrementalSnapshot {
   import OpenIvmSnapshotObjects._
 
-  val ManifestName        = "manifest.v3"
-  val RootBytes           = 4 + 8 + 8 + RefBytes
-  private val Magic       = 0x49564d33
-  private val InlineBytes = 8192
-  private val PageBytes   = 256 * 1024
-  private val PageEntries = 256
-  private val Fanout      = 256
-  private val Leaf        = 0
-  private val Branch      = 1
+  val ManifestName = "manifest.v3"
+
+  /** The root of an inventory whose top page is in a publication's namespace. */
+  val RootBytes: Int = 4 + 8 + 8 + RefBytes
+
+  /** The root of an inventory whose top page is in the shared namespace of builds before namespaces. */
+  val LegacyRootBytes: Int = 4 + 8 + 8 + LegacyRefBytes
+  private val Magic        = 0x49564d33
+  private val InlineBytes  = 8192
+  private val PageBytes    = 256 * 1024
+  private val PageEntries  = 256
+  private val Fanout       = 256
+  private val Leaf         = 0
+  private val Branch       = 1
 
   private def check(condition: Boolean, reason: String): Unit =
     if (!condition) throw new IOException("openivm state-sync: invalid V3 " + reason)
+
+  /** The root of the inventory whose SHA-256 is `digest`, read to its end: past the magic, at the totals. */
+  private def readRoot(fs: FileSystem, snapshot: Path, digest: String): DataInputStream = {
+    OpenIvmSnapshotArchive.checkInterrupted()
+    val path  = new Path(snapshot, ManifestName)
+    val input = fs.open(path)
+    val raw =
+      try input.readNBytes(RootBytes + 1)
+      finally input.close()
+    if ((raw.length != RootBytes && raw.length != LegacyRootBytes) || sha256(raw) != digest)
+      throw new IOException("openivm state-sync: V3 object checksum or length mismatch at " + path)
+    val root = new DataInputStream(new ByteArrayInputStream(raw))
+    check(root.readInt() == Magic, "root magic")
+    root
+  }
+
+  /** The reference to the top page, which ends the root. */
+  private def topPage(root: DataInputStream): Ref = {
+    val top = readRef(root)
+    check(root.read() == -1, "root length")
+    top
+  }
 
   private def address(name: String): String = {
     val index = name.indexOf("rocksdb/")
@@ -234,7 +261,8 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
         }
       }
       check(data.length <= PageBytes, "page size")
-      objects.put(compress(data))
+      // A root always references a top page of this publication's namespace: builds before namespaces refuse it.
+      objects.put(compress(data), shared = depth > 0)
     }
 
     val inventory =
@@ -273,12 +301,11 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
       full: Boolean,
       collect: Boolean
   )(include: String => Boolean): Option[Inventory] = {
-    val raw  = verified(fs, new Path(snapshot, ManifestName), Ref(RootBytes, digest))
-    val root = new DataInputStream(new ByteArrayInputStream(raw))
-    check(root.readInt() == Magic, "root magic")
+    val root  = readRoot(fs, snapshot, digest)
     var files = root.readLong()
     var bytes = root.readLong()
     check(files >= 0 && bytes >= 0, "inventory totals")
+    val top = topPage(root)
     Files.createDirectories(local.toPath)
     if (full && bytes > Files.getFileStore(local.toPath).getUsableSpace)
       throw new IOException("openivm state-sync: insufficient local space to restore " + bytes + " bytes")
@@ -369,7 +396,7 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
       check(in.read() == -1, "trailing directory entries")
     }
 
-    readPage(readRef(root), Nil)
+    readPage(top, Nil)
     check(files == 0L && bytes == 0L, "inventory totals")
     if (collect) Some(Inventory(listedFiles.toMap, objects.toSet)) else None
   }
@@ -383,11 +410,10 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
     * blocks. Only pages and block indexes are read, and only those no earlier walk read.
     */
   def references(fs: FileSystem, control: Path, snapshot: Path, digest: String)(visit: Ref => Unit): Unit = {
-    val raw  = verified(fs, new Path(snapshot, ManifestName), Ref(RootBytes, digest))
-    val root = new DataInputStream(new ByteArrayInputStream(raw))
-    check(root.readInt() == Magic, "root magic")
+    val root = readRoot(fs, snapshot, digest)
     root.readLong()
     root.readLong()
+    val top = topPage(root)
     // A negative length marks a page; any other length is the length of the file an object holds.
     def linksOf(ref: Ref, length: Long): Vector[(Ref, Long)] =
       links.synchronized(Option(links.get(ref))).getOrElse {
@@ -420,7 +446,7 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
           }
           check(in.read() == -1, "trailing directory entries")
         } else {
-          check(ref.length <= Fanout * 68, "file index size")
+          check(ref.length <= Fanout * RefBytes, "file index size")
           val in = new DataInputStream(new ByteArrayInputStream(verified(fs, ref.path(control), ref)))
           fileParts(length)(n => found += readRef(in) -> n)
           check(in.read() == -1, "trailing block references")
@@ -441,7 +467,7 @@ private[rocksdb] object OpenIvmIncrementalSnapshot {
       visit(ref)
       if (length < 0 || length > BlockBytes) linksOf(ref, length).foreach { case (child, size) => walk(child, size) }
     }
-    walk(readRef(root), -1L)
+    walk(top, -1L)
   }
 
   private[rocksdb] def forgetLinksForTesting(): Unit = links.synchronized {
