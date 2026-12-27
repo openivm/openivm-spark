@@ -103,7 +103,7 @@ private[commands] object WriteSizing {
       else optimizedWrite(spark)
     } catch { case NonFatal(_) => Map.empty }
 
-  /** The settings of a CREATE's initial load into a table of `properties`.
+  /** The settings for an initial load or a clock-window refresh that replaces the whole view.
     *
     * A load writes a file per partition of its plan, one per shuffle partition or per file it reads, however small,
     * and the view's first refresh in a later driver compacts them. With more than one shuffle partition the load

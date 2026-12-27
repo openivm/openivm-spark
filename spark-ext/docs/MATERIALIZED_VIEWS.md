@@ -3419,7 +3419,12 @@ its inputs' Delta checksums only while they fit one partition
 (`spark.sql.files.maxPartitionBytes`); Delta 3.2 writes no checksums. Each of
 these that nothing sized by its bytes turns on optimized write for that write
 alone, binned the same way. An `INSERT OVERWRITE` and a `REPLACE WHERE` of the
-whole table keep the session's settings.
+whole table in a refresh program keep the session's settings.
+
+When `CLOCK_WINDOW_RECOMPUTE` overwrites the whole view, it sizes that write
+like the initial load: with multiple shuffle partitions, Delta bins the output
+by bytes unless the target table sets `delta.autoOptimize.optimizeWrite` itself.
+This changes the data file layout, not which rows downstream views replay.
 
 A view's table keeps Parquet row groups of `spark.openivm.write.rowGroupBytes`
 (16 MiB by default). A `CREATE` sets the table's `parquet.block.size` property to

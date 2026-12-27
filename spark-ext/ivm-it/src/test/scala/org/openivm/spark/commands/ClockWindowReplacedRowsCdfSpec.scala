@@ -1,7 +1,10 @@
 package org.openivm.spark.commands
 
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
+import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.actions.AddFile
 import org.apache.spark.sql.functions.desc
 import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
@@ -34,10 +37,11 @@ class ClockWindowReplacedRowsCdfSpec extends IvmParitySpecBase("clock-window-rep
   private def frozen(query: String, at: Instant): String =
     query.replaceAll("(?i)current_timestamp\\(\\)", s"TIMESTAMP '${timestamp.format(at)}'")
 
-  private def create(view: String, query: String, at: Instant): Unit =
+  private def create(view: String, query: String, at: Instant, properties: String = ""): Unit =
     EvaluationClock.withFixedClock(at) {
       sql(
-        s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+        s"CREATE MATERIALIZED VIEW $view " +
+          s"TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash'$properties) " +
           s"REFRESH POLICY INCREMENTAL STRICT AS $query"
       ).collect()
     }
@@ -158,6 +162,35 @@ class ClockWindowReplacedRowsCdfSpec extends IvmParitySpecBase("clock-window-rep
     details("clock_window_diff") should startWith("changed_rows=")
     details("clock_window_merged") should fullyMatch regex "removed_rows=[0-9]+;appended_rows=[0-9]+"
     assertMvCorrect(view, frozen(query, minutes(25)))
+  }
+
+  it("bins small clock overwrites by bytes unless the target disables optimized write") {
+    val prefix = s"${p}sizing_"
+    tables(prefix)
+    sql(
+      s"INSERT INTO ${prefix}events SELECT 'vm', CAST(id AS STRING), TIMESTAMP '2026-03-10 08:00:00' FROM range(256)"
+    )
+    val query = intervals(prefix)
+    val settings = Map(
+      "spark.sql.shuffle.partitions"                 -> "8",
+      "spark.sql.adaptive.enabled"                   -> "false",
+      "spark.databricks.delta.optimizeWrite.enabled" -> "false",
+      "spark.databricks.delta.autoCompact.enabled"   -> "false"
+    )
+    MvCommandHelper.withSessionConf(spark, settings) {
+      def files(label: String, properties: String): Int = {
+        val view = s"$prefix$label"
+        create(view, query, T0, properties)
+        check(view, query, minutes(60)) shouldBe "overwrite"
+        val version        = latest(view).getAs[Long]("version")
+        val log            = DeltaLog.forTable(spark, new Path(mvDataLocation(view)))
+        val (actual, adds) = log.getChanges(version, failOnDataLoss = true).next()
+        actual shouldBe version
+        adds.count(_.isInstanceOf[AddFile])
+      }
+      files("optout", ", 'delta.autoOptimize.optimizeWrite'='false'") should be > 1
+      files("sized", "") shouldBe 1
+    }
   }
 
   it("merges when the moved clock value comes from the side an outer join extends with nulls") {
