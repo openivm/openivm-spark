@@ -59,7 +59,7 @@ class JoinedCdfPublicationSpec extends IvmParitySpecBase("joined-cdf-publication
       sql(s"INSERT INTO $facts VALUES (2,2)")
       val end      = DeltaTableVersion.requireLatest(spark, facts)
       var restored = -1L
-      val failure = intercept[IllegalArgumentException] {
+      val failure = intercept[DeltaInputRefresh.UnprovenTarget] {
         CommandConcurrencyInjection.withBeforeRefreshFinalize {
           val written = mvDataVersion(mv)
           written should be > before.lastVersion

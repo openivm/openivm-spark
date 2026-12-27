@@ -1574,12 +1574,9 @@ private[commands] object MvStateLag {
 
     private def prove(expected: Option[DeltaInputRefresh.TxnMarker]): Snapshot = {
       val after = head.deltaLog.update()
-      require(
-        DeltaInputRefresh.compatibleTarget(verified, after) &&
-          DeltaInputRefresh
-            .provesTargetInterval(head.deltaLog, verified.version, after.version, expected, Some(verified)),
-        s"Unproven projection output for $name from ${verified.version} to ${after.version}"
-      )
+      val proven = DeltaInputRefresh.compatibleTarget(verified, after) &&
+        DeltaInputRefresh.provesTargetInterval(head.deltaLog, verified.version, after.version, expected, Some(verified))
+      if (!proven) throw DeltaInputRefresh.unprovenOutput(spark, name.toString, meta, verified, after, expected)
       after
     }
 

@@ -265,10 +265,17 @@ When Delta automatically compacts an MV after its write, `mv_version`
 includes the compaction. Both normal completion and interrupted publication
 require a contiguous target log with exactly one transaction for the staged
 refresh. Only proven `OPTIMIZE` or `REORG ... APPLY (PURGE)` commits and
-file-free `VACUUM` entries can accompany it. A missing or duplicate
-transaction, another logical write, a protocol action or any metadata change
-other than a read-neutral property on `OPTIMIZE` fails the refresh without
-advancing the input cursors.
+file-free `VACUUM` entries can accompany it. The refresh's own write, like
+`OPTIMIZE`, may also record a read-neutral property, as Fabric's adaptive
+file sizing records `delta.targetFileSize.adaptive` in a write to a table that
+has none. A missing or duplicate transaction, another logical write, a
+protocol action or any other metadata change fails the refresh without
+advancing the input cursors. When a projection's own write or a commit after
+it fails that proof, the error starts with
+`MATERIALIZED_VIEW_TARGET_UNPROVEN`, its decision reason is
+`projection_output_unproven`, and it names the commit, what it changed and how
+to recover. The write stays committed, and the view keeps the version its last
+refresh recorded.
 
 Delta keeps each transaction's app ID for the life of the table. Projection
 writes and relation-local inputs therefore reuse one app ID per view,
