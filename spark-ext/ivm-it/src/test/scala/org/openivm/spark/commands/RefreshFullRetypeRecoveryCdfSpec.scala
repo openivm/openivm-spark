@@ -63,13 +63,14 @@ class RefreshFullRetypeRecoveryCdfSpec extends IvmParitySpecBase("refresh-full-r
                else new IllegalStateException(s"injected failure after $step"))
     }(sql(s"REFRESH MATERIALIZED VIEW $view FULL").collect()))
     stopped.isFailure shouldBe true
-    if (crash) {
-      journaled(view) shouldBe true
-      // The next statement recovers the view first, then refuses the widened column as before.
-      intercept[AnalysisException](
-        sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").collect()
-      ).getMessage should include("INCOMPATIBLE_VIEW_SCHEMA_CHANGE")
-    }
+    if (crash) journaled(view) shouldBe true
+    // The next statement recovers the view first, then refuses the widened column as before. Only a stop that left its
+    // journal for that statement, as a crash does, says its last rebuild stopped and was undone (#494).
+    val refused = intercept[AnalysisException](
+      sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").collect()
+    ).getMessage
+    refused should include("INCOMPATIBLE_VIEW_SCHEMA_CHANGE")
+    refused.contains("its last rebuild stopped before it completed and was undone") shouldBe crash
     state(view) shouldBe before
   }
 
@@ -177,5 +178,47 @@ class RefreshFullRetypeRecoveryCdfSpec extends IvmParitySpecBase("refresh-full-r
     rebuilt("rfr_ids", query)
     sql("INSERT INTO rfr_own VALUES (6, 'b', 60000)")
     incremental("rfr_ids", query)
+  }
+
+  it("names the stopped rebuild, not an earlier build, when its journal was lost (#494)") {
+    sql("CREATE TABLE rfr_lost (id INT, g STRING, x DECIMAL(10,2)) USING DELTA")
+    sql("INSERT INTO rfr_lost VALUES (1, 'a', 10.25), (2, 'b', 20.50), (3, 'a', 30.75)")
+    val query = "SELECT g, SUM(x) AS s, AVG(x) AS m, COUNT(*) AS n FROM rfr_lost GROUP BY g"
+    create("rfr_lost_sums", query)
+    meta("rfr_lost_sums").usesBackingDataTable shouldBe true
+    // Delta 3.2 widens no DECIMAL in place, so the source is replaced with its new type, as a reload does.
+    spark
+      .table("rfr_lost")
+      .selectExpr("id", "g", "CAST(x AS DECIMAL(12,2)) AS x")
+      .write
+      .format("delta")
+      .mode("overwrite")
+      .option("overwriteSchema", "true")
+      .saveAsTable("rfr_lost")
+    sql("INSERT INTO rfr_lost VALUES (4, 'b', 1234567890.12)")
+    Try(CommandConcurrencyInjection.withAfterSchemaRewrite { reached =>
+      if (reached == "view") throw new CommandConcurrencyInjection.SimulatedCrash(reached)
+    }(sql("REFRESH MATERIALIZED VIEW rfr_lost_sums FULL").collect())).isFailure shouldBe true
+    // A driver that never published the journal restores the entry without it, as builds before #494 left it.
+    val stopped = meta("rfr_lost_sums")
+    MvCatalog.upsert(
+      spark,
+      stopped.copy(properties =
+        stopped.properties -- Seq(
+          MvMetadata.SourceVersionAdvancePreMvVersionKey,
+          MvMetadata.SourceVersionAdvanceCascadePathKey,
+          RefreshPolicyTransition.ViewPinVersionKey,
+          RefreshPolicyTransition.ViewPinSchemaKey,
+          RefreshPolicyTransition.RetypeJournalKey
+        )
+      )
+    )
+    val refused = intercept[AnalysisException](
+      sql(s"REFRESH MATERIALIZED VIEW rfr_lost_sums EXPECT QUERY HASH '$hash' IF EXISTS").collect()
+    ).getMessage
+    refused should include("rebuild stopped before it completed and was undone")
+    refused should include("REFRESH MATERIALIZED VIEW `rfr_lost_sums` FULL")
+    refused should not include "earlier build"
+    rebuilt("rfr_lost_sums", query)
   }
 }

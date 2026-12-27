@@ -359,7 +359,7 @@ private[commands] object RefreshPolicyTransition {
   private def readers(spark: SparkSession, meta: MvMetadata): Boolean =
     scala.util.Try(MaterializedViewReplacement.readBy(spark, meta)).getOrElse(true)
 
-  private def dropAndCreate(view: String, read: Boolean): String =
+  private[commands] def dropAndCreate(view: String, read: Boolean): String =
     if (read)
       s"DROP MATERIALIZED VIEW $view, which also drops the views and streaming tables that read it, and CREATE " +
         "them again"
@@ -728,6 +728,24 @@ private[commands] object RefreshPolicyTransition {
         meta.properties.get(OrdinalSuffix.UniquePrefixKey).fold(Seq.empty[String])(OrdinalSuffix.decodePrefix)
       )
       if (untraced.nonEmpty) reject(meta, policy, untraced.head.code + Incrementalization.lines(untraced))
+      // So do they a grouped join whose STRICT refresh can't key the groups it recomputes (#498).
+      val untracedGroups = Incrementalization.untracedGroup(
+        spark,
+        plan,
+        restored.getOrElse(plan),
+        policy,
+        meta.refreshType,
+        ChangePropagationFactory.forSession(spark),
+        ordinaryCut = !bound,
+        having =
+          meta.usesBackingDataTable && !MvProjectionSource.isProjection(spark, MvCommandHelper.sqlIdent(meta.name)),
+        meta.name,
+        dry.fold(Seq.empty[String])(_.rewrittenStatements),
+        sources,
+        schemas
+      )
+      if (untracedGroups.nonEmpty)
+        reject(meta, policy, untracedGroups.head.code + Incrementalization.lines(untracedGroups))
     }
     if (policy == RefreshPolicy.Full) {
       val obsolete = Set(
@@ -896,7 +914,6 @@ private[commands] object RefreshPolicyTransition {
         computeAggregateHavingDataColumns(spark, compiled, meta.querySql, sparkInitialLoadSql),
         overrideClass,
         publicationHaving.swap.toOption,
-        bridge.roundedHaving,
         unmaintained(plan)
       )
       if (needsIncremental && classification.refreshType == RefreshTypeCode.FullRefresh)
