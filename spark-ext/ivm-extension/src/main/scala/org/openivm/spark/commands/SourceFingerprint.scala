@@ -44,7 +44,7 @@ private[commands] object SourceFingerprint {
     */
   def retyped(spark: SparkSession, meta: MvMetadata): Boolean =
     try {
-      val analyzed               = spark.sql(meta.querySql).queryExecution.analyzed
+      val analyzed               = StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed
       val (names, schemas, _, _) = MvCommandHelper.collectSourceSchemas(analyzed)
       val identities = MvCommandHelper.computeUpstreamMvByQual(spark, names).map { case (source, view) =>
         source -> MvCatalog.mvIdentity(view)
@@ -62,10 +62,12 @@ private[commands] object SourceFingerprint {
 
   /** [[retyped]], when each source `meta`'s view reads is still the one it subscribed to, which an automatic rebuild
     * then reads. Its query binds to the sources CREATE recorded, with no session-local view in the way. A Delta table
-    * is the whole table its name resolves to and, where CREATE recorded one, that physical table. An upstream
-    * materialized view keeps the backing table the view recorded, and its public relation is the projection CREATE
-    * generates over it. A decoy, a recreated source or a view of the same name proves nothing, so the refresh refuses
-    * or completes as it would without the rebuild. An explicit REFRESH ... FULL does not ask.
+    * is the whole table its name resolves to and, where CREATE recorded one, that physical table, or that table after
+    * a whole-table replacement that gave it a new ID while it continued its Delta log from the version the view last
+    * read, as dbt's CREATE OR REPLACE TABLE does and as a refresh reads it (#503). An upstream materialized view keeps
+    * the backing table the view recorded, and its public relation is the projection CREATE generates over it. A
+    * decoy, a source dropped and created again or a view of the same name proves nothing, so the refresh refuses or
+    * completes as it would without the rebuild. An explicit REFRESH ... FULL does not ask.
     */
   def retypedCommitted(spark: SparkSession, meta: MvMetadata): Boolean =
     retyped(spark, meta) && committed(spark, meta)
@@ -73,8 +75,9 @@ private[commands] object SourceFingerprint {
   private def committed(spark: SparkSession, meta: MvMetadata): Boolean =
     try {
       def key(name: String) = MvCommandHelper.qualifiedSourceKey(spark, name)
-      val read              = MvCommandHelper.collectSourceSchemas(spark.sql(meta.querySql).queryExecution.analyzed)._1
-      val upstreams         = MvCommandHelper.readMvDependencyMap(meta.properties).toOption
+      val read =
+        MvCommandHelper.collectSourceSchemas(StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed)._1
+      val upstreams = MvCommandHelper.readMvDependencyMap(meta.properties).toOption
       upstreams.nonEmpty && read.map(key).toSet == meta.sourceTables.map(key).toSet && meta.sourceTables.forall {
         source =>
           val rows = spark.table(source)
@@ -94,8 +97,13 @@ private[commands] object SourceFingerprint {
               }
             case None =>
               view.isEmpty && log.exists { l =>
-                Try(CdfCreateSnapshots.verifyProjectionFeed(source, rows, StatementSnapshots.latest(l), None)).isSuccess
-              } && CdfCreateSnapshots.replacedSources(spark, meta.properties, Seq(source)).isEmpty
+                val end = StatementSnapshots.latest(l)
+                Try(CdfCreateSnapshots.verifyProjectionFeed(source, rows, end, None)).isSuccess &&
+                (CdfCreateSnapshots.replacedSources(spark, meta.properties, Seq(source)).isEmpty ||
+                  meta.changeWatermarks.get(source).collect { case ChangeWatermark.DeltaVersion(v) => v }.exists {
+                    start => CdfCreateSnapshots.replacedFrom(meta.properties, source, start, end).nonEmpty
+                  })
+              }
           }
       }
     } catch { case NonFatal(_) => false }
