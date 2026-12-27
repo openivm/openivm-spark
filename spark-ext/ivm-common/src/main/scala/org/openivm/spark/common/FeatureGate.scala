@@ -89,6 +89,12 @@ object FeatureGate {
   val StateSyncDrainTimeoutKey: String     = "spark.openivm.stateSync.drainTimeout"
   val StateSyncDrainTimeoutDefault: String = "120s"
 
+  /** How long a local root must go without a command before a publication captures the refresh evidence that covered
+    * synchronous commands left unpublished; a negative value leaves it to the next publication or the application's end.
+    */
+  val StateSyncEvidenceTailDelayKey: String     = "spark.openivm.stateSync.evidenceTailDelay"
+  val StateSyncEvidenceTailDelayDefault: String = "5s"
+
   /** Number of newest published state-sync snapshot generations kept under [[StateSyncUriKey]];
     * older generations are deleted after each publish. Restore only reads the newest one. Minimum 2.
     */
@@ -215,6 +221,30 @@ object FeatureGate {
   val DeltaEnableDeletionVectorsKey: String = "spark.openivm.delta.enableDeletionVectors"
   val DeltaOptimizeWriteKey: String         = "spark.openivm.delta.optimizeWrite"
   val DeltaAutoCompactKey: String           = "spark.openivm.delta.autoCompact"
+
+  /** Turns Fabric's extended statistics off on each new view's table, where Delta accepts the properties (see
+    * [[extendedStatsStampable]]): Fabric collects them with extra jobs on every write and, while
+    * [[StatsInjectProperty]] is true, gives them to the optimizer, where the deletion vectors most refreshes write
+    * leave them stale, so Spark can broadcast a large view. A table's properties override Fabric's session settings,
+    * so the view's own properties decide. On by default; false leaves both properties to Fabric. Read per statement.
+    */
+  val DeltaExtendedStatsKey: String = "spark.openivm.delta.disableExtendedStats"
+
+  /** Also turns them off, once, on each view created before [[DeltaExtendedStatsKey]], after its next REFRESH or
+    * CREATE IF NOT EXISTS. Off by default: a release that does not count the properties as read-neutral refuses that
+    * commit on a refresh of a STRICT view, so turn it on once no deployment rolls back to such a release. Read per
+    * statement.
+    */
+  val DeltaExtendedStatsExistingKey: String = "spark.openivm.delta.disableExtendedStats.existingViews"
+
+  /** Fabric's table property that gives the optimizer the extended statistics collected as the table is written. */
+  val StatsInjectProperty: String = "delta.stats.extended.inject"
+
+  /** Fabric's table property that collects extended statistics as the table is written. */
+  val StatsCollectProperty: String = "delta.stats.extended.collect"
+
+  /** The properties [[DeltaExtendedStatsKey]] sets to false. */
+  val ExtendedStatsProperties: Seq[String] = Seq(StatsCollectProperty, StatsInjectProperty)
 
   /** Fuse `view_delta_ctas` + `insert_into` for SIMPLE_PROJECTION MVs.
     *
@@ -709,6 +739,12 @@ object FeatureGate {
   def stateSyncDrainTimeoutMs(spark: SparkSession): Long =
     JavaUtils.timeStringAsMs(spark.sparkContext.getConf.get(StateSyncDrainTimeoutKey, StateSyncDrainTimeoutDefault))
 
+  /** The idle time before covered evidence is published, or -1 when that is turned off. */
+  def stateSyncEvidenceTailDelayMs(spark: SparkSession): Long = {
+    val value = sessionConf(spark, StateSyncEvidenceTailDelayKey).getOrElse(StateSyncEvidenceTailDelayDefault)
+    if (value.startsWith("-")) -1L else JavaUtils.timeStringAsMs(value)
+  }
+
   private def sessionConf(spark: SparkSession, key: String): Option[String] =
     spark.conf.getOption(key).orElse(spark.sparkContext.getConf.getOption(key)).map(_.trim).filter(_.nonEmpty)
 
@@ -814,6 +850,40 @@ object FeatureGate {
 
   def autoCompactEnabled(spark: SparkSession): Boolean =
     boolConf(spark.sparkContext.getConf, DeltaAutoCompactKey, default = true)
+
+  def extendedStatsDisabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(DeltaExtendedStatsKey)
+      .orElse(spark.sparkContext.getConf.getOption(DeltaExtendedStatsKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
+
+  def extendedStatsDisabledOnExistingViews(spark: SparkSession): Boolean =
+    extendedStatsDisabled(spark) && spark.conf
+      .getOption(DeltaExtendedStatsExistingKey)
+      .orElse(spark.sparkContext.getConf.getOption(DeltaExtendedStatsExistingKey))
+      .exists(_.trim.equalsIgnoreCase("true"))
+
+  /** Whether this Delta build accepts [[ExtendedStatsProperties]] on a table. Fabric's does; open-source Delta rejects
+    * an unknown `delta.` property unless `spark.databricks.delta.allowArbitraryProperties.enabled` is true.
+    */
+  def extendedStatsStampable(spark: SparkSession): Boolean = {
+    val previous = SparkSession.getActiveSession
+    try {
+      // Delta reads the arbitrary-property switch from the active session.
+      SparkSession.setActiveSession(spark)
+      org.apache.spark.sql.delta.DeltaConfigs.validateConfigurations(ExtendedStatsProperties.map(_ -> "false").toMap)
+      true
+    } catch {
+      case scala.util.control.NonFatal(_) | _: LinkageError => false
+    } finally previous.fold(SparkSession.clearActiveSession())(SparkSession.setActiveSession)
+  }
+
+  /** The properties a new view's table gets while [[DeltaExtendedStatsKey]] is on: each of [[ExtendedStatsProperties]]
+    * false, where Delta accepts them. A property the view names itself wins.
+    */
+  def mvStatsTblProperties(spark: SparkSession): Map[String, String] =
+    if (extendedStatsDisabled(spark) && extendedStatsStampable(spark)) ExtendedStatsProperties.map(_ -> "false").toMap
+    else Map.empty
 
   def fuseScratchEnabled(spark: SparkSession): Boolean =
     boolConf(spark.sparkContext.getConf, FuseScratchEnabledKey, default = false)

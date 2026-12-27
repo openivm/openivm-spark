@@ -193,6 +193,35 @@ keeps its mixed-case columns in its own table. The choice is part of each
 view's recorded layout, so existing views keep the layout they were created
 with.
 
+## Extended statistics on Fabric
+
+Fabric collects extended statistics with extra Spark jobs every time it writes
+a Delta table and, while the table's `delta.stats.extended.inject` is true,
+gives them to Spark's optimizer. A view's refreshes pay for that collection on
+every write, and the deletion vectors most refreshes write leave the statistics
+stale, so Spark can underestimate a view and broadcast it
+([Microsoft's guidance](https://learn.microsoft.com/fabric/data-engineering/automated-table-statistics)).
+A table's own properties override Fabric's session settings, so OpenIVM turns
+both off on each view's own table:
+
+- CREATE writes `delta.stats.extended.collect=false` and
+  `delta.stats.extended.inject=false` with the view's other table properties.
+  A view that names either property in its own TBLPROPERTIES keeps its value.
+- A view created before gets them only when
+  `spark.openivm.delta.disableExtendedStats.existingViews=true`: once, in one
+  metadata-only commit after its next REFRESH, or when CREATE IF NOT EXISTS
+  restates it, again leaving a property the view names. Its refreshes treat
+  that commit as maintenance, and readers of its changes see no rows from it.
+  It is off by default because a release without this change refuses that
+  commit on a refresh of a STRICT view, so a rollback to such a release would
+  stop those views. Turn it on once no deployment rolls back that far.
+- Source tables, streaming tables and any other table are left alone.
+
+Open-source Delta rejects an unknown `delta.*` property unless
+`spark.databricks.delta.allowArbitraryProperties.enabled` is true, so there
+OpenIVM sets neither. `spark.openivm.delta.disableExtendedStats=false` leaves
+both properties to Fabric. These settings are read per statement.
+
 ## Defaults for view definitions
 
 Two session settings let a project, such as a dbt project, set view options

@@ -102,7 +102,9 @@ abstract class DecimalAverageScenarios extends IvmParitySpecBase("decimal-averag
         }
         shape.child.foreach { child =>
           withClue(s"${view}_child round ${round + 1}: ") {
-            Set("incremental_executed", "no_pending_deltas") should contain(refresh(s"${view}_child"))
+            Set("incremental_executed", "no_pending_deltas", "cdf_net_zero_skip") should contain(
+              refresh(s"${view}_child")
+            )
             assertMvCorrect(s"${view}_child", child.replace("MV", s"(${over(shape.select)}) AS q"))
           }
         }

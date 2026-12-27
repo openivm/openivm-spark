@@ -18,6 +18,7 @@ import org.apache.spark.sql.execution.ui.{
   SparkListenerSQLExecutionStart
 }
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.openivm.OpenIvmListenerQueue
 import org.openivm.spark.common.DeltaTableVersion
 
 import java.util.UUID
@@ -139,7 +140,7 @@ private[commands] object CreateLoadShape {
 
     private[CreateLoadShape] def start(): Unit = {
       previous = Option(context.getLocalProperty(OwnerProperty))
-      context.addSparkListener(this)
+      OpenIvmListenerQueue.add(context, this)
       context.setLocalProperty(OwnerProperty, token)
     }
 

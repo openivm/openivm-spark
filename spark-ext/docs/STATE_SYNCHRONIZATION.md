@@ -156,7 +156,13 @@ by `spark.openivm.stateSync.drainTimeout` (default `120s`, read at startup), so
 lower `spark.scheduler.listenerbus.exitTimeout` lets `spark.stop()` return
 earlier (Spark 3.5 has no such setting); the JVM shutdown hook still waits.
 That hook runs before Spark's own shutdown
-hook and before Hadoop closes its cached file systems. If the wait expires, an
+hook and before Hadoop closes its cached file systems. OpenIVM hears of the
+application's end on a listener-bus queue of its own, `openivm`, so another
+library's listener that slows Spark's shared queue cannot keep this wait, or
+the release of the writer lease after it, from running: not while the end of
+the application waits behind that queue's backlog, nor once the full queue
+drops it (#595).
+If the wait expires, an
 error reports the unpublished requests and the remote copy stays at the last
 published generation. A fresh driver restores that generation. A refresh whose
 target commits were not published is then recovered as after a lost driver
@@ -200,8 +206,13 @@ creation or deletion of a store, and any other change made under the state
 barrier. Writes that change nothing, such as an empty batch, are not counted.
 A view over Delta inputs records its evaluation clock in its catalog row on
 every REFRESH, so even its no-op REFRESH publishes a generation.
-A maintenance pass that retires a store's old commit manifests is counted too,
-so the next request waits for a publication that includes it.
+A maintenance pass that compacts a store or retires its old commit manifests is
+not counted: neither changes a row or the version a reader or a restore uses, so
+a publication from before it restores the same state, and the next publication
+captures the store as maintenance left it. A `CREATE MATERIALIZED VIEW IF NOT
+EXISTS` that finds its view unchanged therefore leaves a REFRESH after it that
+writes nothing covered, even once maintenance retires the old manifests of the
+stores it opened.
 Writes to the refresh-profile and query-log stores, which only report on past
 commands, are counted separately: a later publication captures them, but no
 request waits for one. A request acknowledged while such rows are unpublished
@@ -210,7 +221,17 @@ of the commands since the last publication. That includes the
 `refresh_evidence` of a command that changed no other state, such as a REFRESH
 that reports `no_pending_deltas`, which `VERIFY MATERIALIZED VIEW ... AT REFRESH`
 reads. The evidence of a command that changed state is published with that
-change. Whenever state sync has a destination, `spark.openivm.stateSync.uri`
+change. An asynchronous pass also captures the evidence its command wrote. With
+synchronous publication, once the root goes
+`spark.openivm.stateSync.evidenceTailDelay` (default `5s`; a negative value
+turns this off) without a running command, a publication captures the evidence
+still unpublished, with the query log's pending rows, so a driver stopped
+without its application's end loses at most the last few seconds of it (#595).
+That publication waits while a command holds or waits for the root, uses the
+application's writer lease but never takes one, so it publishes nothing once
+the lease is released, lost or taken over, and never runs alongside the
+application end's publication.
+Whenever state sync has a destination, `spark.openivm.stateSync.uri`
 or the home lakehouse's `Files/_openivm-state-sync`, the application's end
 publishes once more if refresh evidence is still unpublished, with the query
 log's pending rows. A query log row alone does not. The root's last
