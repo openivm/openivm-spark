@@ -371,6 +371,21 @@ private[rocksdb] final class StateSyncWriterLease(
     }
   }
 
+  /** [[afterCommit]] for a generation named under the tenure `tenure`: a commit this application lands after it took
+    * the lease again does not count either, since another tenure may have named a generation above it meanwhile.
+    */
+  def afterCommit(generation: String, tenure: Long): Unit = synchronized {
+    afterCommit(generation)
+    if (tenure != lastTenure)
+      throw StateSyncWriterException.leaseLost(
+        root,
+        tenure,
+        s"it took the lease again, with token $lastTenure, after it named generation $generation",
+        None,
+        s"Generation $generation was committed after the lease ended; the next writer ignores it."
+      )
+  }
+
   /** Releases a held lease, so the next writer need not wait for it to expire. Never throws. */
   def release(): Unit = synchronized {
     current.foreach { mine =>
