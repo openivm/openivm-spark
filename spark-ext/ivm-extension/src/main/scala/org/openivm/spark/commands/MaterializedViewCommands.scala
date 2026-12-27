@@ -58,6 +58,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   View,
   WithCTE
 }
+import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.execution.command.LeafRunnableCommand
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
@@ -14764,11 +14765,13 @@ case class RefreshMaterializedViewCommand(
               val idx = stmtCounter.getAndIncrement()
               executeSqlAt(sql, idx)
             }
-            def executeCdfWindowWrite(sql: String, idx: Int, covers: Int = -1): Unit = {
+            def executeCdfWindowWrite(sql: String, idx: Int, covers: Int = -1): Unit =
+              taggedWindowWrite(executeSqlAt(sql, idx, covers = covers))
+            def taggedWindowWrite[A](write: => A): A = {
               val key      = DeltaCommitClassifier.CommitUserMetadataKey
               val previous = spark.conf.getOption(key)
               spark.conf.set(key, DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.WindowCdfCommit))
-              try executeSqlAt(sql, idx, covers = covers)
+              try write
               finally
                 previous match {
                   case Some(value) => spark.conf.set(key, value)
@@ -16940,6 +16943,53 @@ case class RefreshMaterializedViewCommand(
                 if (propagation.requiresDmlInterception) executeSqlAt(s"CACHE TABLE ${quoteCol(input.deltaName)}", idx)
               }
 
+              // Runs `write`, which commits rows at known positions or returns None where a MERGE must.
+              def replaceLocated(idx: Int)(write: => Option[String]): Boolean = {
+                val started = System.nanoTime()
+                val written = finalAt(idx) { withPlanTimeBroadcastDisabled(write) }
+                written.foreach { detail =>
+                  profile.appendStep("window_located_replace", detail, (System.nanoTime() - started) / 1000000L)
+                }
+                written.nonEmpty
+              }
+
+              // The partition MERGE without its scans of the view: one read finds the stored rows of the affected keys,
+              // and one commit removes them and inserts the staged recomputed rows.
+              def tryLocatedPartitions(idx: Int, plan: WindowSinglePassWrite): Boolean = {
+                val snapshot = quoteCol(s"openivm_new_${name.table}")
+                def cached = spark.table(snapshot).queryExecution.withCachedData.collectFirst {
+                  case r: InMemoryRelation => r
+                }
+                def loaded = cached.filter(_.cacheBuilder.isCachedColumnBuffersLoaded).map(_.stats)
+                var done   = false
+                if (
+                  plan.directSql.startsWith("MERGE INTO ") && cached.nonEmpty &&
+                  propagation.requiresMvCdf && !propagation.requiresDmlInterception
+                ) {
+                  // A snapshot that is cached lazily has no size yet.
+                  val staged = loaded.orElse { spark.table(snapshot).count(); loaded }
+                  for (shape <- windowCascadeMergeShape; size <- staged; count <- size.rowCount) {
+                    val keys = spark
+                      .table(quoteCol(shape.affectedViewName))
+                      .select(col(shape.affectedCol).as(stripSqlIdent(shape.partitionCol)))
+                    val target  = spark.table(sqlIdent(mergeTargetId))
+                    val current = spark.table(snapshot).select(target.columns.toSeq.map(c => col(quoteCol(c))): _*)
+                    if (count.isValidLong && UnionRepairKeys.matches(keys, current, target.schema))
+                      withPlanTimeBroadcastDisabled {
+                        LocatedReplace.hold(spark, meta.location, count.toLong)(UnionRepairKeys.restrict(_, keys)) {
+                          _.filter(_.matches(keys, current)).foreach { held =>
+                            done = replaceLocated(idx) {
+                              held.replace(held.located, current, size.sizeInBytes.toLong)
+                            }
+                          }
+                        }
+                      }
+                  }
+                }
+                if (done) advanceStmtCounterPast(idx)
+                done
+              }
+
               def publishCdfWinners(input: WindowAppendCandidates, target: String, idx: Int)(onTie: => Unit): Unit = {
                 val flag    = quoteCol(input.storedFlag)
                 val changed = quoteCol(input.changedName)
@@ -16954,15 +17004,15 @@ case class RefreshMaterializedViewCommand(
                     s"outcome='window_cdf_append_winners' action=$outcome"
                   )
                 }
-                def write(stored: String): Unit = {
+                def write(stored: String, held: Option[LocatedReplace.Held]): Unit = {
                   val candidates = profile.timeStep("window_winner_candidates") {
                     spark.sql(
                       WindowRankOne.changedWinnersSql(input.shape, input.columns, stored, input.deltaName, flag)
                     )
                   }
-                  WindowRankOne.withStagedChanges(candidates)(publish)
+                  WindowRankOne.withStagedChanges(candidates)(publish(_, held))
                 }
-                def publish(winners: DataFrame): Unit = {
+                def publish(winners: DataFrame, held: Option[LocatedReplace.Held]): Unit = {
                   winners.createOrReplaceTempView(input.changedName)
                   sourceSnapshotTempViews += input.changedName
                   val keys = input.shape.keys.map(quoteCol).mkString(", ")
@@ -16975,39 +17025,51 @@ case class RefreshMaterializedViewCommand(
                     result("tie")
                     onTie
                   } else {
-                    val append = summary.getInt(1) == 0
-                    val write = if (append) {
-                      val cols = input.columns.map(quoteCol).mkString(", ")
-                      s"INSERT INTO $target SELECT $cols FROM $changed"
-                    } else {
-                      val keys = winners.select(input.shape.keys.map(k => col(quoteCol(k))): _*)
-                      WindowRankOne.appendMergeSql(
-                        target,
-                        input.columns,
-                        input.shape,
-                        input.changedName,
-                        hashedKeyPredicate(keys, qualifier = "v.")
-                      )
+                    val append    = summary.getInt(1) == 0
+                    lazy val keys = winners.select(input.shape.keys.map(k => col(quoteCol(k))): _*)
+                    // The winners were compared with the stored rows they replace, so these need no second read.
+                    val replaced = !append && held.exists { stored =>
+                      val rows = winners.select(input.columns.map(c => col(quoteCol(c))): _*)
+                      stored.matches(keys, rows) && replaceLocated(idx) {
+                        val bytes = rows.queryExecution.toRdd.map(WindowRankOne.rowBytes).fold(0L)(_ + _)
+                        stored.replace(UnionRepairKeys.restrict(stored.located, keys), rows, bytes)
+                      }
                     }
-                    val overrides =
-                      if (append) Map.empty[String, String] else smallTargetWriteConf(spark, meta.location, "merge")
-                    withPlanTimeBroadcastDisabled {
-                      withSessionConf(spark, overrides) { executeSqlAt(write, idx) }
+                    if (!replaced) {
+                      val write = if (append) {
+                        val cols = input.columns.map(quoteCol).mkString(", ")
+                        s"INSERT INTO $target SELECT $cols FROM $changed"
+                      } else
+                        WindowRankOne.appendMergeSql(
+                          target,
+                          input.columns,
+                          input.shape,
+                          input.changedName,
+                          hashedKeyPredicate(keys, qualifier = "v.")
+                        )
+                      val overrides =
+                        if (append) Map.empty[String, String] else smallTargetWriteConf(spark, meta.location, "merge")
+                      withPlanTimeBroadcastDisabled {
+                        withSessionConf(spark, overrides) { executeSqlAt(write, idx) }
+                      }
                     }
                     result(if (append) "append" else "upsert")
                   }
                 }
                 if (spark.sessionState.conf.runtimeFilterBloomFilterEnabled) {
                   WindowRankOne.withStagedChanges(spark.table(quoteCol(input.deltaName))) { changes =>
-                    val filtered = profile.timeStep("window_rank_prefilter") {
-                      WindowRankOne.filterStored(spark.table(target), changes, input.shape)
+                    def filtered(stored: DataFrame) =
+                      profile.timeStep("window_rank_prefilter") {
+                        WindowRankOne.filterStored(stored, changes, input.shape)
+                      }
+                    LocatedReplace.hold(spark, meta.location, changes.count())(filtered) { held =>
+                      held.fold(filtered(spark.table(target)))(_.rows).createOrReplaceTempView(input.bestName)
+                      sourceSnapshotTempViews += input.bestName
+                      changes.createOrReplaceTempView(input.deltaName)
+                      write(quoteCol(input.bestName), held)
                     }
-                    filtered.createOrReplaceTempView(input.bestName)
-                    sourceSnapshotTempViews += input.bestName
-                    changes.createOrReplaceTempView(input.deltaName)
-                    write(quoteCol(input.bestName))
                   }
-                } else write(target)
+                } else write(target, None)
               }
 
               def countTiedAppendKeys(input: WindowAppendCandidates, storedView: String, idx: Int): Long = {
@@ -17758,10 +17820,11 @@ case class RefreshMaterializedViewCommand(
                           s"[openivm-mv] refresh view='${sqlIdent(name)}' " +
                             "outcome='window_single_pass_replace'"
                         )
-                        withPlanTimeBroadcastDisabled {
-                          if (propagation.requiresMvCdf) executeCdfWindowWrite(plan.directSql, idx)
-                          else executeSqlAt(plan.directSql, idx)
-                        }
+                        if (!taggedWindowWrite(tryLocatedPartitions(idx, plan)))
+                          withPlanTimeBroadcastDisabled {
+                            if (propagation.requiresMvCdf) executeCdfWindowWrite(plan.directSql, idx)
+                            else executeSqlAt(plan.directSql, idx)
+                          }
                     }
                   } else if (
                     idx == windowCascadeCtasIdx && unconsumedWindowCascade &&
@@ -17977,15 +18040,18 @@ case class RefreshMaterializedViewCommand(
                           profile.appendStep("window_prefix_range_min", "", 0L)
                         }
                         profile.appendStep("window_single_reader", "", 0L)
-                      } else if (
-                        cdfWindowSnapshot && materializedWindowAffectedView.nonEmpty &&
-                        meta.sourceTables.size == 1 && lockedInputs.size == 1 && stable
-                      ) {
-                        // The partition MERGE deletes by the staged keys. Populate the cache
-                        // on its first read of the new rows, avoiding a separate count job.
-                        executeSqlAt(s"CACHE LAZY TABLE $snapshot", idx)
-                        profile.appendStep("window_merge_lazy_snapshot", "", 0L)
-                      } else executeSqlAt(s"CACHE TABLE $snapshot", idx)
+                      } else {
+                        MvCommandHelper.pinTempViewPlan(spark, snapshotName)
+                        if (
+                          cdfWindowSnapshot && materializedWindowAffectedView.nonEmpty &&
+                          meta.sourceTables.size == 1 && lockedInputs.size == 1 && stable
+                        ) {
+                          // The partition MERGE deletes by the staged keys. Populate the cache
+                          // on its first read of the new rows, avoiding a separate count job.
+                          executeSqlAt(s"CACHE LAZY TABLE $snapshot", idx)
+                          profile.appendStep("window_merge_lazy_snapshot", "", 0L)
+                        } else executeSqlAt(s"CACHE TABLE $snapshot", idx)
+                      }
                     }
                     // After any CTAS that wrote to the view-delta path, log a diagnostic
                     // (multiplicity-sign counts + small JSON sample). Cheap: bounded to 8

@@ -1,6 +1,7 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
   Ascending,
@@ -15,6 +16,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   NamedExpression,
   RowNumber,
   SubqueryExpression,
+  UnsafeRow,
   WindowExpression
 }
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
@@ -347,6 +349,11 @@ private[commands] object WindowRankOne {
     val staged = rows.queryExecution.toRdd.map(_.copy()).persist(org.apache.spark.storage.StorageLevel.MEMORY_AND_DISK)
     try use(StreamingDatasetAccess.fromInternalRows(rows.sparkSession, staged, rows.schema))
     finally staged.unpersist()
+  }
+
+  def rowBytes(row: InternalRow): Long = row match {
+    case r: UnsafeRow => r.getSizeInBytes.toLong
+    case _            => 0L
   }
 
   // Keep the full null-safe comparison below. A false positive can only

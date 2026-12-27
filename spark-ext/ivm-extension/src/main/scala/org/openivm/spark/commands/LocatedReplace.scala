@@ -1,5 +1,6 @@
 package org.openivm.spark.commands
 
+import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
@@ -59,6 +60,56 @@ private[commands] object LocatedReplace {
   }
 
   def rows(located: DataFrame): DataFrame = located.drop(File, Position)
+
+  /** The rows of the table at `location` as of `head`. A missing or corrupt file fails the read. */
+  def read(spark: SparkSession, location: String, head: Snapshot): DataFrame = {
+    val rows = spark.read
+      .format("delta")
+      .option("ignoreMissingFiles", "false")
+      .option("ignoreCorruptFiles", "false")
+      .option("versionAsOf", head.version)
+      .load(location)
+    if (spark.sparkContext.isLocal) LockedDeltaScan.pinned(rows, head.version) else rows
+  }
+
+  /** The stored rows that a refresh read, with their positions, and the version it read them from. */
+  final class Held(log: DeltaLog, head: Snapshot, val located: DataFrame) {
+    def rows: DataFrame = LocatedReplace.rows(located)
+
+    /** Whether the rows of `current` and the columns of `keys` have the names and types of the stored ones. */
+    def matches(keys: DataFrame, current: DataFrame): Boolean = UnionRepairKeys.matches(keys, current, rows.schema)
+
+    /** [[commit]]s the removal of the held rows `removed` and the insertion of `current`, about `bytes` large. Returns
+      * a description of the commit, or None, with nothing written, where the caller must MERGE.
+      */
+    def replace(removed: DataFrame, current: DataFrame, bytes: Long): Option[String] =
+      if (log.update().version != head.version) None
+      else {
+        val spark = current.sparkSession
+        val writers =
+          if (bytes <= spark.sessionState.conf.filesOpenCostInBytes) 1
+          else current.rdd.getNumPartitions.min(spark.sparkContext.defaultParallelism).max(1)
+        commit(log, head, removed, current, writers).map(files => s"files=$files;writers=$writers")
+      }
+  }
+
+  /** Runs `use` with the rows that `select` keeps of the table at `location`, read once, or with None where only a MERGE
+    * may replace them. `select` returns its argument where it can't narrow it.
+    */
+  def hold(spark: SparkSession, location: String, recomputed: Long)(
+      select: DataFrame => DataFrame
+  )(use: Option[Held] => Unit): Unit = {
+    val log  = DeltaLog.forTable(spark, new Path(location))
+    val head = log.update()
+    val selected =
+      if (head.version < 0L) None
+      else locate(read(spark, location, head), head, recomputed).map(all => all -> select(all))
+    selected match {
+      case Some((all, some)) if all ne some =>
+        WindowRankOne.withStagedChanges(some)(rows => use(Some(new Held(log, head, rows))))
+      case _ => use(None)
+    }
+  }
 
   /** Commits, on top of `head`, the removal of the `removed` located rows and the insertion of `rows`. Returns the
     * number of files that lost rows, or None, with nothing written, if a file does not record its row count.

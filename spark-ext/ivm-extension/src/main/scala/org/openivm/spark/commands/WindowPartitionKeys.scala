@@ -4409,13 +4409,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     val window = meta.refreshType == RefreshTypeCode.WindowPartition
     val kind   = planner.kind
     try {
-      val previous = spark.read
-        .format("delta")
-        .option("ignoreMissingFiles", "false")
-        .option("ignoreCorruptFiles", "false")
-        .option("versionAsOf", head.version)
-        .load(meta.location)
-      val stored = if (spark.sparkContext.isLocal) LockedDeltaScan.pinned(previous, head.version) else previous
+      val stored = LocatedReplace.read(spark, meta.location, head)
       def verifyTarget(): Unit = {
         planner.cut.verify(spark)
         require(
