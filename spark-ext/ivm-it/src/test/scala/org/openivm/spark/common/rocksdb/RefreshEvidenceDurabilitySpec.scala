@@ -26,6 +26,9 @@ class RefreshEvidenceDurabilitySpec extends IvmParitySpecBase("refresh-evidence-
     FeatureGate.StateSyncAsyncEnabledKey -> "false",
     FeatureGate.StatePathKey             -> state.getPath,
     FeatureGate.QueryLogEnabledKey       -> "true",
+    // These cases leave a no-op refresh's evidence to the end of the application; SharedListenerQueueSpec covers its
+    // publication by a root without commands.
+    FeatureGate.StateSyncEvidenceTailDelayKey -> "-1",
     // A later application resolves the view through the catalog.
     "spark.sql.catalogImplementation"             -> "hive",
     "spark.hadoop.javax.jdo.option.ConnectionURL" -> s"jdbc:derby:;databaseName=$warehouseDir/metastore;create=true"

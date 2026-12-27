@@ -4,6 +4,7 @@ import org.apache.hadoop.fs.FileSystem
 import org.apache.hadoop.util.ShutdownHookManager
 import org.apache.spark.scheduler.{SparkListener, SparkListenerApplicationEnd}
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.openivm.OpenIvmListenerQueue
 import org.openivm.spark.common.FeatureGate
 import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
 import org.rocksdb.RocksDBException
@@ -788,15 +789,19 @@ object OpenIvmRocksDBRegistry {
   private def registerSparkListenerIfNeeded(spark: SparkSession, appId: String): Unit =
     if (listenerAppIds.add(appId)) {
       val drainMs = FeatureGate.stateSyncDrainTimeoutMs(spark)
-      // SparkContext.stop() waits for the listener bus, so it returns only after this drain.
-      spark.sparkContext.addSparkListener(new SparkListener {
-        override def onApplicationEnd(applicationEnd: SparkListenerApplicationEnd): Unit =
-          try {
-            try OpenIvmStateSync.drainAtSessionEnd(Some(appId), drainMs)
-            finally OpenIvmStateSync.releaseWriterLeases(Some(appId))
-            ()
-          } finally OpenIvmRocksDBRegistry.closeAllForSparkContext(appId)
-      })
+      // SparkContext.stop() waits for the listener bus, so it returns only after this drain. OpenIVM's own queue delivers
+      // the end of the application at once, while a slow shared queue holds it behind a backlog or drops it when full.
+      OpenIvmListenerQueue.add(
+        spark.sparkContext,
+        new SparkListener {
+          override def onApplicationEnd(applicationEnd: SparkListenerApplicationEnd): Unit =
+            try {
+              try OpenIvmStateSync.drainAtSessionEnd(Some(appId), drainMs)
+              finally OpenIvmStateSync.releaseWriterLeases(Some(appId))
+              ()
+            } finally OpenIvmRocksDBRegistry.closeAllForSparkContext(appId)
+        }
+      )
     }
 
   private def assertSubset(canonicalPath: String, entry: Entry, requestedColumnFamilies: Set[String]): Unit = {

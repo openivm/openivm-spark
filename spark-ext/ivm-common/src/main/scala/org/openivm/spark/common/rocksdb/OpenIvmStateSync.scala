@@ -66,7 +66,9 @@ object OpenIvmStateSync {
       requestedAtUtc: String,
       mode: String,
       captureTelemetry: Boolean,
-      receiptWriter: Option[OpenIvmExecutionSpan.StateSyncReceiptWriter]
+      receiptWriter: Option[OpenIvmExecutionSpan.StateSyncReceiptWriter],
+      // False for a publication no command waits for: it may use the application's writer lease, never take one.
+      acquiresWriter: Boolean = true
   )
 
   private final case class AsyncRequest(request: BackupRequest, afterPublish: () => Unit)
@@ -616,7 +618,7 @@ object OpenIvmStateSync {
   @volatile private var beforeWriterAcquireHookForTesting: () => Unit                    = null
 
   private final class BackupPassTrace(
-      requests: Seq[BackupRequest],
+      val requests: Seq[BackupRequest],
       mode: String,
       val publicationId: String
   ) {
@@ -888,7 +890,7 @@ object OpenIvmStateSync {
     else if (error.isInstanceOf[InterruptedException] || error.isInstanceOf[java.io.InterruptedIOException]) "cancelled"
     else "failed"
 
-  private def newBackupRequest(spark: SparkSession, mode: String): BackupRequest = {
+  private def newBackupRequest(spark: SparkSession, mode: String, acquiresWriter: Boolean = true): BackupRequest = {
     val span             = OpenIvmExecutionSpan.captureCurrent()
     val captureTelemetry = OpenIvmExecutionSpan.stateSyncCaptureEnabled(spark, span)
     val emptyParent = OpenIvmExecutionSpan.StateSyncParentContext(
@@ -917,7 +919,8 @@ object OpenIvmStateSync {
       requestedAtUtc = if (captureTelemetry) Instant.now().toString else "",
       mode = mode,
       captureTelemetry = captureTelemetry,
-      receiptWriter = if (captureTelemetry) OpenIvmExecutionSpan.captureStateSyncReceiptWriter(spark, span) else None
+      receiptWriter = if (captureTelemetry) OpenIvmExecutionSpan.captureStateSyncReceiptWriter(spark, span) else None,
+      acquiresWriter = acquiresWriter
     )
   }
 
@@ -1200,9 +1203,20 @@ object OpenIvmStateSync {
         writerBindingAliases.put(alias, writerBinding(spark, qualifyStateSyncUri(spark, configured), root))
     }
 
-  private def writerLeaseFor(spark: SparkSession, uri: String): Option[StateSyncWriterLease] =
+  private def writerLeaseFor(spark: SparkSession, uri: String, acquire: Boolean = true): Option[StateSyncWriterLease] =
     if (!writerLeaseApplies(spark)) None
-    else Some(writerBinding(spark, uri, OpenIvmStateBarrier.root(spark), publishing = true).lease)
+    else Some(writerBinding(spark, uri, OpenIvmStateBarrier.root(spark), publishing = true, acquire).lease)
+
+  /** Whether the application holds the newest writer lease record of its root at `uri`, read without acting on a newer
+    * one, so another application's lease leaves this one as it is; or whether it publishes there without a lease.
+    */
+  private def holdsWriterLease(spark: SparkSession, uri: String): Boolean =
+    !writerLeaseApplies(spark) ||
+      Option(writerBindings.get(s"${spark.sparkContext.applicationId}|$uri|${OpenIvmStateBarrier.root(spark)}"))
+        .map(_.lease)
+        .exists(lease =>
+          lease.held && lease.newestRecord().exists(record => record.held && record.tenure == lease.tenure)
+        )
 
   private def writerBindingFor(spark: SparkSession, uri: String, root: java.nio.file.Path): WriterBinding = {
     val applicationId = spark.sparkContext.applicationId
@@ -1213,13 +1227,15 @@ object OpenIvmStateSync {
   }
 
   /** A publication first confirms its record: one that another application took over is refused, while one whose
-    * own records were replaced, for example by restoring an older copy of the root, is taken again.
+    * own records were replaced, for example by restoring an older copy of the root, is taken again unless `acquire` is
+    * false, which refuses it too.
     */
   private def writerBinding(
       spark: SparkSession,
       uri: String,
       root: java.nio.file.Path,
-      publishing: Boolean = false
+      publishing: Boolean = false,
+      acquire: Boolean = true
   ): WriterBinding = {
     val binding = writerBindingFor(spark, uri, root)
     val lease   = binding.lease
@@ -1233,6 +1249,14 @@ object OpenIvmStateSync {
       }
       if (!lease.usable) {
         if (lease.held) lease.renew()
+        else if (!acquire)
+          throw StateSyncWriterException.leaseLost(
+            lease.root,
+            lease.tenure,
+            "it was released or lost before a publication that takes no lease",
+            None,
+            "Its state was not published."
+          )
         else {
           val namespace = new Path(uri)
           val fs        = namespace.getFileSystem(spark.sessionState.newHadoopConf())
@@ -1546,9 +1570,104 @@ object OpenIvmStateSync {
     publishEvidenceAtSessionEnd(spark)
     if (FeatureGate.stateSyncAsyncEnabled(spark)) backupAsync(spark, afterPublish)
     else {
+      evidenceTailActivity.put(evidenceTailKey(spark), System.nanoTime())
       backupNow(spark)
+      scheduleEvidenceTail(spark)
       afterPublish()
     }
+  }
+
+  // When a synchronous command last published or ended on each local root of each application, which of those wait for
+  // a scheduled publication of their refresh evidence, and the applications whose end began ("*" for the JVM's).
+  private val evidenceTailActivity  = new ConcurrentHashMap[String, java.lang.Long]()
+  private val evidenceTailScheduled = ConcurrentHashMap.newKeySet[String]()
+  private val evidenceTailsEnded    = ConcurrentHashMap.newKeySet[String]()
+  // Held by an idle publication of refresh evidence and by the session-end drain's, so neither runs during the other.
+  private val evidenceTailLock = new ReentrantLock()
+  private lazy val evidenceTailTimer = {
+    val executor = new ScheduledThreadPoolExecutor(
+      1,
+      new java.util.concurrent.ThreadFactory {
+        // Not the properties of the command that happened to start it, such as its request ID.
+        override def newThread(r: Runnable): Thread = {
+          val thread = new Thread(null, r, "openivm-state-sync-evidence-tail", 0L, false)
+          thread.setDaemon(true)
+          thread
+        }
+      }
+    )
+    executor.setRemoveOnCancelPolicy(true)
+    executor
+  }
+
+  private def evidenceTailKey(spark: SparkSession): String =
+    s"${canonicalLocalRoot(spark)}|${spark.sparkContext.applicationId}"
+
+  /** A synchronous command whose request a committed generation covers publishes none of the refresh evidence it
+    * recorded (#502), and without a later command only the application's end would (#595). So once the root goes
+    * [[FeatureGate.StateSyncEvidenceTailDelayKey]] without a command, a publication captures that evidence, and a
+    * driver stopped without its application's end loses at most its last few seconds of it.
+    */
+  private def scheduleEvidenceTail(spark: SparkSession): Unit = {
+    val delayMs = FeatureGate.stateSyncEvidenceTailDelayMs(spark)
+    val key     = evidenceTailKey(spark)
+    evidenceTailActivity.put(key, System.nanoTime())
+    if (delayMs >= 0L && OpenIvmStateBarrier.unpublishedEvidence(spark))
+      scheduleEvidenceTail(key, spark, delayMs, delayMs)
+  }
+
+  private def scheduleEvidenceTail(key: String, spark: SparkSession, delayMs: Long, inMs: Long): Unit =
+    if (evidenceTailScheduled.add(key)) {
+      evidenceTailTimer.schedule((() => flushEvidenceTail(key, spark, delayMs)): Runnable, inMs, TimeUnit.MILLISECONDS)
+      ()
+    }
+
+  private def flushEvidenceTail(key: String, spark: SparkSession, delayMs: Long): Unit = {
+    evidenceTailScheduled.remove(key)
+    // The session-end drain holds this while it publishes what is left, and this then has nothing to do.
+    if (evidenceTailLock.tryLock())
+      try {
+        val ended = evidenceTailsEnded.contains("*") || evidenceTailsEnded.contains(spark.sparkContext.applicationId)
+        if (!ended && !spark.sparkContext.isStopped && OpenIvmStateBarrier.unpublishedEvidence(spark)) {
+          val last    = evidenceTailActivity.get(key)
+          val quietMs = if (last == null) delayMs else TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - last.longValue)
+          // A running command publishes the evidence or schedules this again when it ends, and a capture now would
+          // wait for it, holding back every command admitted after the capture.
+          def busy: Boolean =
+            OpenIvmMetrics.RefreshInflight.get() > 0 || OpenIvmMetrics.CreateInflight.get() > 0 ||
+              !OpenIvmStateBarrier.idle(spark)
+          if (busy || quietMs < delayMs)
+            scheduleEvidenceTail(key, spark, delayMs, if (quietMs < delayMs) delayMs - quietMs else delayMs max 100L)
+          else
+            stateSyncUri(spark).foreach { uri =>
+              try
+                if (!holdsWriterLease(spark, uri))
+                  log.info(
+                    s"openivm state-sync: the application does not hold the newest writer lease of $key, so the " +
+                      "refresh evidence of its last commands waits for the next command or the application's end"
+                  )
+                else {
+                  // The query log's rows for those commands go with their evidence when it writes them in time.
+                  RefreshSqlLogAsyncFlusher.awaitQuiescence(delayMs max 100L)
+                  if (busy) scheduleEvidenceTail(key, spark, delayMs, delayMs max 100L)
+                  else {
+                    // No durable change waits, so a covered request would otherwise answer without publishing.
+                    backupStateFor(effectiveStateSyncKey(spark, uri)).invalidatePublishedCoverage()
+                    backupNowImpl(spark, None, acquiresWriter = false)
+                    log.info(s"openivm state-sync: published the refresh evidence of the last commands on $key")
+                    // A publication that committed meanwhile covers this one, but perhaps not the newest evidence.
+                    if (OpenIvmStateBarrier.unpublishedEvidence(spark))
+                      scheduleEvidenceTail(key, spark, delayMs, delayMs max 100L)
+                  }
+                }
+              catch {
+                case NonFatal(error) =>
+                  // Without the lease, or after a failure, the next command or the application's end publishes it.
+                  log.warn(s"openivm state-sync: the refresh evidence on $key stays unpublished for now: $error")
+              }
+            }
+        }
+      } finally evidenceTailLock.unlock()
   }
 
   // The session that publishes each local root's unpublished refresh evidence at session end, by root.
@@ -1560,7 +1679,7 @@ object OpenIvmStateSync {
   private val QueryLogQuiesceMs = 30000L
 
   // A command whose other writes change nothing publishes none of its own (#502), so the refresh evidence it records
-  // waits for a later publication, which the session end makes if none did.
+  // waits for a later publication: another command's, the one a root without commands schedules, or the session end's.
   private def publishEvidenceAtSessionEnd(spark: SparkSession): Unit =
     if (
       stateSyncUri(spark).nonEmpty && (FeatureGate.queryLogEnabled(spark) || FeatureGate.profileRefreshEnabled(spark))
@@ -1752,6 +1871,7 @@ object OpenIvmStateSync {
     * published generation and recovers from it.
     */
   private[rocksdb] def drainAtSessionEnd(appId: Option[String], timeoutMs: Long): Boolean = {
+    evidenceTailsEnded.add(appId.getOrElse("*"))
     val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(math.max(0L, timeoutMs))
     val targets = backupStates
       .values()
@@ -1771,7 +1891,22 @@ object OpenIvmStateSync {
         unfinished = unfinished.filter(state => state.publicationPending && !state.writerRefused)
       }
       unfinished = targets.filter(_.publicationPending)
-      publishEvidenceTails(appId, deadline)
+      // An idle publication of refresh evidence in flight finishes first, so that evidence is published only once.
+      val tailLocked =
+        try evidenceTailLock.tryLock(math.max(0L, deadline - System.nanoTime()), TimeUnit.NANOSECONDS)
+        catch {
+          case _: InterruptedException =>
+            Thread.currentThread().interrupt()
+            false
+        }
+      if (tailLocked)
+        try publishEvidenceTails(appId, deadline)
+        finally evidenceTailLock.unlock()
+      else
+        log.warn(
+          "openivm state-sync: an idle publication of refresh evidence outlasted " +
+            s"${FeatureGate.StateSyncDrainTimeoutKey}; the application's end publishes no more of it"
+        )
     } finally {
       targets.foreach { state =>
         state.endDrain()
@@ -1833,7 +1968,11 @@ object OpenIvmStateSync {
   private[openivm] def backupNowBound(spark: SparkSession, binding: PublicationBinding): Unit =
     backupNowImpl(spark, Some(binding))
 
-  private def backupNowImpl(spark: SparkSession, expected: Option[PublicationBinding]): Unit = {
+  private def backupNowImpl(
+      spark: SparkSession,
+      expected: Option[PublicationBinding],
+      acquiresWriter: Boolean = true
+  ): Unit = {
     guardedBinding(spark) match {
       case Some(binding) =>
         expected.foreach { required =>
@@ -1889,7 +2028,7 @@ object OpenIvmStateSync {
     )
     val key               = effectiveStateSyncKey(spark, uri)
     val sharedDestination = registerRootForUri(uri, canonicalLocalRoot(spark))
-    val request           = newBackupRequest(spark, "synchronous")
+    val request           = newBackupRequest(spark, "synchronous", acquiresWriter)
     val started           = System.nanoTime()
     try {
       val state = backupStateFor(key)
@@ -2178,7 +2317,8 @@ object OpenIvmStateSync {
     val local = localRoot(spark)
     if (!local.exists()) return None
     maybeRestore(spark)
-    val writer = writerLeaseFor(spark, uri)
+    // A pass that only publications no command waits for make takes no lease the application does not hold.
+    val writer = writerLeaseFor(spark, uri, acquire = trace.requests.isEmpty || trace.requests.exists(_.acquiresWriter))
     // The tenure that names this generation, taken before anything is listed: only it may commit the generation.
     val namedUnder = writer.map(_.tenure)
 
@@ -2848,6 +2988,9 @@ object OpenIvmStateSync {
     stateSyncRootsByUri.clear()
     sharedStateSyncUris.clear()
     evidenceTails.clear()
+    evidenceTailActivity.clear()
+    evidenceTailScheduled.clear()
+    evidenceTailsEnded.clear()
     lastPublicationNanos.clear()
     lastRestoreNanos.clear()
   }

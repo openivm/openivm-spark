@@ -9,7 +9,7 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.UnsupportedOperationChecker
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark
 import org.apache.spark.sql.catalyst.util.StringUtils
-import org.apache.spark.sql.openivm.{SparkSessionAccess, StreamingDatasetAccess}
+import org.apache.spark.sql.openivm.{OpenIvmListenerQueue, SparkSessionAccess, StreamingDatasetAccess}
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOptions, Snapshot}
 import org.apache.spark.sql.streaming.{StreamingQuery, StreamingQueryException, StreamingQueryListener}
 import org.apache.spark.sql.types.{TimestampNTZType, TimestampType}
@@ -3874,10 +3874,13 @@ private[streaming] object StreamingTableRegistry {
       else {
         val created = new ContextRegistry(run => OpenIvmSchedulerObservation.workActive(contextKey, run))
         registries.put(contextKey, created)
-        contextKey.addSparkListener(new SparkListener {
-          override def onApplicationEnd(applicationEnd: SparkListenerApplicationEnd): Unit =
-            removeContext(contextKey)
-        })
+        OpenIvmListenerQueue.add(
+          contextKey,
+          new SparkListener {
+            override def onApplicationEnd(applicationEnd: SparkListenerApplicationEnd): Unit =
+              removeContext(contextKey)
+          }
+        )
         created
       }
     }
