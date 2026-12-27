@@ -142,7 +142,7 @@ private[commands] object ExactTextCdf {
       !SparkTimeTravelSql.hasSnapshotPin(meta.querySql) &&
       (try {
         val query = spark.sql(meta.querySql).queryExecution.analyzed
-        (applies(meta, query) || window(meta, query)) && {
+        (applies(meta, query) || window(meta, query) || ExactDecimalSums.unproven(meta, query)) && {
           val schemas  = MvCommandHelper.collectSourceSchemas(query)._2
           val captured = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, query)
           // The cursor a refresh starts from: the later of the recorded watermark and its receipt.

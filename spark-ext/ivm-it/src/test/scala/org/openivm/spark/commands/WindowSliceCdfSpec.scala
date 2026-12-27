@@ -1,5 +1,6 @@
 package org.openivm.spark.commands
 
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.plans.logical.{Distinct, Sort}
 import org.openivm.spark.common.{
   CdfWatermarkCatalog,
@@ -283,9 +284,11 @@ class WindowSliceCdfSpec extends IvmParitySpecBase("window-slice") with CdfMode 
     sql(s"INSERT INTO $dim VALUES (1,'replaced')")
     DeltaCommitClassifier.latestVersion(spark, dim) shouldBe version
     CdfWatermarkCatalog.put(spark, view, fact, DeltaCommitClassifier.latestVersion(spark, fact) - 1)
-    def state  = (metadata, mvDataVersion(view), CdfWatermarkCatalog.getAll(spark, view, metadata.sourceTables))
-    val before = state
-    intercept[IllegalStateException](refreshMv(view)).getMessage should include("INCREMENTAL STRICT")
+    def state   = (metadata, mvDataVersion(view), CdfWatermarkCatalog.getAll(spark, view, metadata.sourceTables))
+    val before  = state
+    val refused = intercept[AnalysisException](refreshMv(view)).getMessage
+    refused should include("MATERIALIZED_VIEW_SOURCE_REPLACED")
+    refused should include("INCREMENTAL STRICT")
     state shouldBe before
   }
 
