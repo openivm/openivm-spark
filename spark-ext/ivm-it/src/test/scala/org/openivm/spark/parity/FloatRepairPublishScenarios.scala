@@ -93,7 +93,7 @@ abstract class FloatRepairPublishScenarios(name: String) extends IvmParitySpecBa
           val start   = mvDataVersion(mv)
           val outcome = refresh(mv)
           val end     = mvDataVersion(mv)
-          if (outcome == "no_pending_deltas") end shouldBe start
+          if (Set("no_pending_deltas", "cdf_net_zero_skip").contains(outcome)) end shouldBe start
           else {
             outcome shouldBe "incremental_executed"
             end shouldBe start + 1
@@ -117,7 +117,7 @@ abstract class FloatRepairPublishScenarios(name: String) extends IvmParitySpecBa
       }
       child.foreach { query =>
         withClue(s"$consumer round ${round + 1}: ") {
-          Set("incremental_executed", "no_pending_deltas") should contain(refresh(consumer))
+          Set("incremental_executed", "no_pending_deltas", "cdf_net_zero_skip") should contain(refresh(consumer))
           assertMvCorrect(consumer, query(s"(${over(select)}) AS q"))
         }
       }

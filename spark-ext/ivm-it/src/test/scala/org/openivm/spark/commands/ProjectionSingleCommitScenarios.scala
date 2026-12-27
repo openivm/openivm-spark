@@ -133,7 +133,7 @@ abstract class ProjectionSingleCommitScenarios(slug: String) extends IvmParitySp
               expected.exceptAll(visible).count() shouldBe 0L
             }
           }
-          if (outcome == "no_pending_deltas") after shouldBe before
+          if (Set("no_pending_deltas", "cdf_net_zero_skip").contains(outcome)) after shouldBe before
           else {
             outcome shouldBe "incremental_executed"
             after shouldBe before + 1
