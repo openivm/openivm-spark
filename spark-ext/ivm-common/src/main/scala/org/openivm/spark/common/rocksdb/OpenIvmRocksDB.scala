@@ -1879,11 +1879,13 @@ final class OpenIvmRocksDB(
     withWriteLock {
       if (closed) return
       require(minVersionsToRetain >= 0, s"minVersionsToRetain must be >= 0, found $minVersionsToRetain")
+      // Retiring the manifest of a superseded version, like compaction, changes no row and not the version a reader
+      // or a restore uses, so it changes no durable generation: a publication from before it restores the same store,
+      // with that version still retained, and the next publication captures the store without it.
       def body(): Unit = {
         val threshold = readCurrentVersion() - minVersionsToRetain
         manifestVersions.filter(_ < threshold).foreach { version =>
-          if (Files.deleteIfExists(manifestsDir.resolve(s"$ManifestPrefix$version")))
-            OpenIvmStateBarrier.recordWrite(normalizedDbPath)
+          Files.deleteIfExists(manifestsDir.resolve(s"$ManifestPrefix$version"))
         }
       }
       if (conf.multiProcess) withExternalLock(measureWait = false)(_ => ())(body()) else body()

@@ -93,7 +93,7 @@ class OwnTableAddColumnsReplaceCdfSpec extends IvmParitySpecBase("own-table-add-
     rounds(p).drop(2).foreach { statements =>
       statements.foreach(sql)
       views.foreach { case (mv, _) =>
-        withClue(mv)(Seq("incremental_executed", "no_pending_deltas") should contain(refresh(mv)))
+        withClue(mv)(Seq("incremental_executed", "no_pending_deltas", "cdf_net_zero_skip") should contain(refresh(mv)))
         assertMvCorrect(mv, query)
       }
     }

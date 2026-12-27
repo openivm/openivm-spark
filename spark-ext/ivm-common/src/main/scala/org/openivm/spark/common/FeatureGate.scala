@@ -89,6 +89,12 @@ object FeatureGate {
   val StateSyncDrainTimeoutKey: String     = "spark.openivm.stateSync.drainTimeout"
   val StateSyncDrainTimeoutDefault: String = "120s"
 
+  /** How long a local root must go without a command before a publication captures the refresh evidence that covered
+    * synchronous commands left unpublished; a negative value leaves it to the next publication or the application's end.
+    */
+  val StateSyncEvidenceTailDelayKey: String     = "spark.openivm.stateSync.evidenceTailDelay"
+  val StateSyncEvidenceTailDelayDefault: String = "5s"
+
   /** Number of newest published state-sync snapshot generations kept under [[StateSyncUriKey]];
     * older generations are deleted after each publish. Restore only reads the newest one. Minimum 2.
     */
@@ -732,6 +738,12 @@ object FeatureGate {
 
   def stateSyncDrainTimeoutMs(spark: SparkSession): Long =
     JavaUtils.timeStringAsMs(spark.sparkContext.getConf.get(StateSyncDrainTimeoutKey, StateSyncDrainTimeoutDefault))
+
+  /** The idle time before covered evidence is published, or -1 when that is turned off. */
+  def stateSyncEvidenceTailDelayMs(spark: SparkSession): Long = {
+    val value = sessionConf(spark, StateSyncEvidenceTailDelayKey).getOrElse(StateSyncEvidenceTailDelayDefault)
+    if (value.startsWith("-")) -1L else JavaUtils.timeStringAsMs(value)
+  }
 
   private def sessionConf(spark: SparkSession, key: String): Option[String] =
     spark.conf.getOption(key).orElse(spark.sparkContext.getConf.getOption(key)).map(_.trim).filter(_.nonEmpty)
