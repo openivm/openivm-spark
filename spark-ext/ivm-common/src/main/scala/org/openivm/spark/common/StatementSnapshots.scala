@@ -35,6 +35,7 @@ object StatementSnapshots {
     val plans     = mutable.ArrayBuffer.empty[(SparkSession, String, LogicalPlan)]
     val versions  = mutable.Map.empty[(String, Long), Snapshot]
     val relations = mutable.ArrayBuffer.empty[(SparkSession, Relations)]
+    val values    = mutable.Map.empty[Any, Any]
   }
 
   private val scope = new ThreadLocal[Scope]
@@ -58,6 +59,12 @@ object StatementSnapshots {
       try body
       finally scope.remove()
     }
+
+  /** `value` computed once for `key` in the statement running on this thread, so that every step of the statement that
+    * asks for it agrees on one result; computed on every call outside a statement.
+    */
+  def once[T](key: Any)(value: => T): T =
+    Option(scope.get).fold(value)(current => current.values.getOrElseUpdate(key, value).asInstanceOf[T])
 
   /** Marks a lock just taken: the reads that follow look for commits again, even one that a read in the same
     * millisecond, before the lock, missed.

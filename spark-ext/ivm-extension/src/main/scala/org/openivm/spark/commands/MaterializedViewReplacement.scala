@@ -115,6 +115,9 @@ private[spark] object MaterializedViewReplacement extends Logging {
     recoverInterrupted(spark, cmd.name, MvCatalog.lookupForRelation(spark, cmd.name)) match {
       case None =>
         LostViewState.leftover(spark, cmd.name).foreach { left =>
+          // A listed database the view's inputs may lie in, or anything else that would fail CREATE's options, fails
+          // the statement before anything is removed or released.
+          DeltaInputs.requireListedInputs(spark, cmd)
           if (StreamingDependencyWitness.configured(spark)) {
             // Under state sync, only what its CREATE recorded at this location removes a view whose state was lost
             // (#218). One no refresh committed to is a CREATE whose publication was lost, which CREATE recovers.

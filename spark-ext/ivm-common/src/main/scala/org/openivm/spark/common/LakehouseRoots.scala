@@ -2,8 +2,11 @@ package org.openivm.spark.common
 
 import java.io.File
 import java.net.URI
+import java.nio.ByteBuffer
+import java.nio.charset.StandardCharsets
 import java.util.Locale
 
+import org.apache.commons.codec.binary.Base32
 import org.apache.hadoop.fs.Path
 import org.apache.spark.SparkContext
 import org.apache.spark.sql.{AnalysisException, SparkSession}
@@ -136,6 +139,20 @@ object LakehouseRoots {
 
   // The pauses before each lookup that follows a failed one.
   private val RetryPauseMillis = Seq(100L, 300L, 900L)
+
+  /** `lookup` again after each of the pauses a failed lookup of a lakehouse schema waits, about 1.3 seconds in all,
+    * until it succeeds: a lakehouse catalog can miss a schema that exists for a moment. The last failure when none
+    * succeeds.
+    */
+  def lookAgain[T](lookup: => Try[T]): Try[T] = {
+    val attempts = RetryPauseMillis.iterator.map { pause =>
+      Thread.sleep(pause)
+      lookup
+    }
+    var attempt = attempts.next()
+    while (attempt.isFailure && attempts.hasNext) attempt = attempts.next()
+    attempt
+  }
 
   private def located(spark: SparkSession, database: String): Try[String] = {
     val pins = memo(pinned, spark.sparkContext)(new Pinned)
@@ -595,6 +612,34 @@ object LakehouseRoots {
         item      <- Option(uri.getPath).map(_.stripPrefix("/").takeWhile(_ != '/')).filter(_.nonEmpty)
       } yield workspace -> item
     }
+
+  /** Whether the namespace `parts` names, as the session's list of databases spells it, could be the lakehouse schema
+    * whose entries a lakehouse catalog reports under the internal database `database`: its workspace, lakehouse and
+    * schema names as `default%<workspace>%<lakehouse>%<schema>` in lowercase base32hex. `parts` names the schema alone,
+    * as `dbo` does in the current lakehouse, or the lakehouse and the schema, which must then be the ones `database`
+    * names, after the session catalog, `spark_catalog`, that SQL resolves the rest in; a workspace before them is not
+    * compared, and a GUID stands for any name. None when `database` is no such name.
+    */
+  def namesLakehouseSchema(parts: Seq[String], database: String): Option[Boolean] =
+    lakehouseNames(database).map { names =>
+      val named = if (parts.size > 1 && parts.head.equalsIgnoreCase("spark_catalog")) parts.tail else parts
+      named.reverse.zip(names.reverse).take(2).forall { case (part, name) =>
+        part.equalsIgnoreCase(name) || Guid.pattern.matcher(part).matches()
+      }
+    }
+
+  // The names a lakehouse catalog encodes in an internal database, after `default`: workspace, lakehouse and schema.
+  private def lakehouseNames(database: String): Option[Seq[String]] =
+    Some(database)
+      .filter(_.matches("[0-9a-v]+"))
+      .flatMap { encoded =>
+        Try {
+          val bytes = new Base32(true).decode(encoded.toUpperCase(Locale.ROOT))
+          StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString
+        }.toOption
+      }
+      .map(_.split("%", -1).toSeq)
+      .collect { case "default" +: names if names.size >= 2 && names.forall(_.nonEmpty) => names }
 
   def bind(spark: SparkSession, name: Seq[String], kind: String): Unit =
     name.reverse.toList match {

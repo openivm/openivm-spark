@@ -77,6 +77,7 @@ object FabricLakehouseCatalog {
     val refused   = new AtomicLong()
     val misses    = new ConcurrentHashMap[String, AtomicLong]()
     val missed    = new ConcurrentHashMap[String, AtomicLong]()
+    val moments   = new ConcurrentHashMap[String, Seq[StackTraceElement] => Boolean]()
     val relocated = new ConcurrentHashMap[String, String]()
 
     // Whether OpenIVM is asking the catalog, through `DESCRIBE SCHEMA`, where a schema is.
@@ -85,9 +86,11 @@ object FabricLakehouseCatalog {
         frame.getClassName == "org.openivm.spark.common.LakehouseRoots$" && frame.getMethodName == "describedLocation"
       }
 
-    // Whether this check that internal database `database` exists misses it, using up one miss a spec arranged.
+    // Whether this check that internal database `database` exists misses it, using up one miss a spec arranged or
+    // falling in a moment a spec arranged.
     private def missing(database: String): Boolean =
-      Option(misses.get(database)).exists(left => locating && left.getAndUpdate(n => math.max(n - 1, 0L)) > 0) && {
+      (Option(misses.get(database)).exists(left => locating && left.getAndUpdate(n => math.max(n - 1, 0L)) > 0) ||
+        Option(moments.get(database)).exists(_(Thread.currentThread.getStackTrace.toSeq))) && {
         missed.computeIfAbsent(database, _ => new AtomicLong()).incrementAndGet()
         true
       }
@@ -192,6 +195,16 @@ object FabricLakehouseCatalog {
   def missed(spark: SparkSession, schema: String): Long = {
     val handler = aliasing(spark)
     Option(handler.missed.get(internalName(handler, schema))).fold(0L)(_.get)
+  }
+
+  /** Makes each check whether `schema` exists that a caller makes while `moment` holds for its stack find it missing,
+    * as a lakehouse catalog misses a schema for a moment; None ends that.
+    */
+  def missWhile(spark: SparkSession, schema: String, moment: Option[Seq[StackTraceElement] => Boolean]): Unit = {
+    val handler = aliasing(spark)
+    val name    = internalName(handler, schema)
+    moment.fold(handler.moments.remove(name))(handler.moments.put(name, _))
+    ()
   }
 
   /** Makes the lookups OpenIVM makes of where `schema` is find it at `location`, as after the schema moved there; None
