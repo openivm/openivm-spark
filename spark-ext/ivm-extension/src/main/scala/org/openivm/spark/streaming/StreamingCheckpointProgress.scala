@@ -131,6 +131,8 @@ private[streaming] object StreamingCheckpointProgress {
   private def isQueryId(id: String): Boolean =
     id != null && Try(UUID.fromString(id)).toOption.exists(_.toString == id)
 
+  private val FirstOffsetTemp = """\.0\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp""".r
+
   def verifyUnstarted(spark: SparkSession, target: StreamingTableTarget): Unit =
     verify(spark, target, None)
 
@@ -173,6 +175,21 @@ private[streaming] object StreamingCheckpointProgress {
     if (latest.isEmpty) {
       if (committed.nonEmpty || !pristine || manager.exists(idleSources(root)))
         refuse("missing checkpoint offsets for an existing stream")
+      // Spark ignores failed atomic writes in getLatest, but 4.1 rejects even an empty temp on first start.
+      if (resume.nonEmpty && writer.nonEmpty && manager.exists(offsetPath)) {
+        val files                      = manager.list(offsetPath)
+        val state                      = new Path(root, "state")
+        def empty(path: Path): Boolean = !manager.exists(path) || manager.list(path).isEmpty
+        val abandoned = files.nonEmpty && files.forall { file =>
+          file.isFile && file.getLen == 0L && FirstOffsetTemp.pattern.matcher(file.getPath.getName).matches()
+        }
+        if (abandoned && empty(commitPath) && empty(state)) {
+          val fs = offsetPath.getFileSystem(conf)
+          files.foreach { file =>
+            if (!fs.delete(file.getPath, false)) refuse("could not remove an abandoned first offset temporary file")
+          }
+        }
+      }
       return None
     }
     // First CREATE persists its manifest before starting Spark, even for a zero-row batch.
