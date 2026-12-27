@@ -1288,7 +1288,6 @@ final class OpenIvmRocksDB(
       .setCreateIfMissing(true)
       .setCreateMissingColumnFamilies(true)
       .setAtomicFlush(true)
-      .setAllowFAllocate(false)
       .setKeepLogFileNum(InfoLogFiles)
     var openedDb: RocksDB = null
     try {
