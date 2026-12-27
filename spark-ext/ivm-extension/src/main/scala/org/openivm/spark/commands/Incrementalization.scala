@@ -14,7 +14,19 @@ import org.apache.spark.sql.catalyst.expressions.{
   WindowExpression
 }
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LogicalPlan, Sample, Sort, Union, Window}
+import org.apache.spark.sql.catalyst.plans.logical.{
+  Aggregate,
+  Distinct,
+  Filter,
+  Join,
+  LeafNode,
+  LogicalPlan,
+  Sample,
+  SetOperation,
+  Sort,
+  Union,
+  Window
+}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types.{DataType, DateType, LongType, StringType, StructType, TimestampType}
@@ -27,6 +39,7 @@ import org.openivm.spark.common.{
   RefreshTypeCode,
   SparkRefreshRewriter
 }
+import org.openivm.spark.compiler.OpenIvmCompiler
 
 import scala.util.Try
 
@@ -140,8 +153,10 @@ private[spark] object Incrementalization {
     val aggregates = unmaintained(analyzed)
     val formats    = if (reason == "compile_failed") perRowFormats(analyzed) else Nil
     val shared     = if (reason == "compile_failed") sharedTableNames(sources) else Nil
+    val types      = if (reason == "compile_failed") unregistrableColumns(analyzed) else Nil
     if (reason == MvDryCompile.NoSignedInputPlanReason) Seq(noInputPlan(analyzed, sources))
     else if (shared.nonEmpty) shared
+    else if (types.nonEmpty) types
     else if (formats.nonEmpty) formats
     else if (clocks.nonEmpty && RecomputeReasons(reason)) clocks
     else if (aggregates.nonEmpty && RecomputeReasons(reason))
@@ -187,6 +202,49 @@ private[spark] object Incrementalization {
               "REFRESH POLICY AUTO or FULL."
           )
       }
+
+  /** Source columns the definition reads whose type the incremental compiler can't register, such as a VARIANT or a
+    * TIMESTAMP_NTZ (#568). The compiler registers the columns a definition doesn't read without their type, so only
+    * the read ones are named.
+    */
+  private def unregistrableColumns(analyzed: LogicalPlan): Seq[Finding] = {
+    val read = analyzed.output.map(_.exprId).toSet ++ analyzed
+      .collectWithSubqueries {
+        case union: Union                         => union.children.flatMap(_.output)
+        case distinct: Distinct                   => distinct.child.output
+        case operation: SetOperation              => operation.left.output ++ operation.right.output
+        case node if !node.isInstanceOf[LeafNode] => node.expressions.flatMap(_.references)
+      }
+      .flatten
+      .map(_.exprId)
+    val columns = analyzed
+      .collectWithSubqueries { case leaf: LeafNode =>
+        // A relation's own columns carry no qualifier, so name them by its table.
+        val table = leaf match {
+          case relation: LogicalRelation      => relation.catalogTable.map(_.identifier.table)
+          case relation: DataSourceV2Relation => relation.identifier.map(_.name())
+          case relation: HiveTableRelation    => Some(relation.tableMeta.identifier.table)
+          case _                              => None
+        }
+        leaf.output.map(column => (table.orElse(column.qualifier.lastOption), column))
+      }
+      .flatten
+      .collect {
+        case (table, column) if read(column.exprId) && !OpenIvmCompiler.registrable(column.dataType) =>
+          s"${table.fold("")(_ + ".")}${column.name} (${column.dataType.typeName})"
+      }
+      .distinct
+    if (columns.isEmpty) Nil
+    else
+      Seq(
+        Finding(
+          OperatorCode,
+          s"The query reads ${columns.mkString(", ")}, whose type the incremental compiler can't register, so every " +
+            "refresh would recompute the whole view. Leave the column out of the query, or use REFRESH POLICY AUTO " +
+            "or FULL."
+        )
+      )
+  }
 
   /** Tracks maintaining the LEFT JOIN NULL tests the row-level program gets wrong. */
   private[spark] val LeftJoinIssue = "https://github.com/openivm/openivm-spark/issues/383"
