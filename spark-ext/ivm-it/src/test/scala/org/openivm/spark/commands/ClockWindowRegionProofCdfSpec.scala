@@ -46,26 +46,34 @@ class ClockWindowRegionProofCdfSpec extends IvmParitySpecBase("clock-window-regi
     assertMvCorrect(view, frozen(query, T0))
   }
 
-  /** The profile steps of a refresh of `view` at `at`. */
-  private def refresh(view: String, at: Instant): Map[String, String] = {
-    val refreshId = EvaluationClock.withFixedClock(at) {
-      sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head().getAs[String]("refresh_id")
+  /** The outcome, reason and profile steps of a refresh of `view` at `at`. */
+  private def refresh(view: String, at: Instant): (String, String, Map[String, String]) = {
+    val row = EvaluationClock.withFixedClock(at) {
+      sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
     }
-    RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == refreshId).map(r => r.stepName -> r.detail).toMap
+    val id    = row.getAs[String]("refresh_id")
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == id).map(r => r.stepName -> r.detail).toMap
+    (row.getAs[String]("outcome"), row.getAs[String]("reason"), steps)
   }
 
   /** Refreshes `view` at `at`, checks that it equals its query there, and returns the refresh's profile steps. */
   private def refreshed(view: String, query: String, at: Instant): Map[String, String] = {
-    val steps = refresh(view, at)
+    val (_, _, steps) = refresh(view, at)
     assertMvCorrect(view, frozen(query, at))
     steps
   }
 
-  /** The refresh rewrote only a region of the view. */
+  /** The refresh rewrote only a region of the view, as the record of rows it holds let it. */
   private def regional(steps: Map[String, String]): Unit =
     withClue(steps.getOrElse("clock_window_region_skipped", "")) {
       steps.keySet should contain("clock_window_region")
     }
+
+  /** The refresh rewrote only a region, proven by the record CREATE or an earlier refresh of this build left. */
+  private def reused(steps: Map[String, String]): Unit = {
+    regional(steps)
+    steps("stored_rows_proof") should startWith("proof=clock_window;outcome=reused;version=")
+  }
 
   /** Why the refresh recomputed the whole view. */
   private def whole(steps: Map[String, String]): String = {
@@ -101,39 +109,51 @@ class ClockWindowRegionProofCdfSpec extends IvmParitySpecBase("clock-window-regi
     val (src, view) = ("cwrp_fix_ev", "cwrp_fix")
     val query       = seed(src)
     created(view, query)
-    regional(refreshed(view, query, hours(1)))
+    reused(refreshed(view, query, hours(1)))
     // The clock's move from hours(1) to hours(4) reaches a and e only.
     store(view, "id = 'b'", "kind" -> "'gpu'")
-    val steps = refresh(view, hours(4))
+    val (outcome, reason, steps) = refresh(view, hours(4))
     withClue("a wrong stored row outside the region: ")(assertMvCorrect(view, frozen(query, hours(4))))
+    (outcome, reason) shouldBe (("correctness_repair_executed", "stored_rows_repaired"))
     whole(steps) shouldBe unproven
     steps("stored_rows_proof") shouldBe "proof=clock_window;outcome=repaired;removed_rows=1;appended_rows=1"
     // The rows that refresh wrote are this build's own, so the next one rewrites a region again.
-    regional(refreshed(view, query, hours(5)))
+    reused(refreshed(view, query, hours(5)))
   }
 
   it("rewrites only regions while it holds the rows CREATE loaded and its own refreshes wrote, on a new driver too") {
     val (src, view) = ("cwrp_own_ev", "cwrp_own")
     val query       = seed(src)
     created(view, query)
-    regional(refreshed(view, query, hours(1)))
+    reused(refreshed(view, query, hours(1)))
     sql(s"INSERT INTO $src VALUES ('g', ${ts(hours(3))}, 'disk'), ('h', ${ts(hours(-30))}, 'nic')")
-    regional(refreshed(view, query, hours(4)))
+    reused(refreshed(view, query, hours(4)))
     ExactTextCdf.forgetProofsForTesting()
-    regional(refreshed(view, query, hours(6)))
+    reused(refreshed(view, query, hours(6)))
   }
 
-  it("compares every row once on a new build, then rewrites only regions again") {
+  it("compares every row once on a new build, then rewrites only regions again, unless switched off") {
     val (src, view) = ("cwrp_build_ev", "cwrp_build")
     val query       = seed(src)
     created(view, query)
-    regional(refreshed(view, query, hours(1)))
+    reused(refreshed(view, query, hours(1)))
     spark.conf.set(MaintenanceBuild.TestBuildKey, "cwrp-next")
     try {
-      val steps = refreshed(view, query, hours(4))
+      val (outcome, _, steps) = refresh(view, hours(4))
+      assertMvCorrect(view, frozen(query, hours(4)))
+      outcome shouldBe "incremental_executed"
       whole(steps) shouldBe unproven
       steps("stored_rows_proof") shouldBe "proof=clock_window;outcome=proved"
-      regional(refreshed(view, query, hours(5)))
-    } finally spark.conf.unset(MaintenanceBuild.TestBuildKey)
+      reused(refreshed(view, query, hours(5)))
+      // Switched off, a refresh of yet another build trusts the rows outside its region, as before.
+      spark.conf.set(MaintenanceBuild.TestBuildKey, "cwrp-third")
+      spark.conf.set(FeatureGate.ClockWindowRegionProofEnabledKey, "false")
+      val trusted = refreshed(view, query, hours(6))
+      regional(trusted)
+      trusted.keySet should not contain "stored_rows_proof"
+    } finally {
+      spark.conf.unset(FeatureGate.ClockWindowRegionProofEnabledKey)
+      spark.conf.unset(MaintenanceBuild.TestBuildKey)
+    }
   }
 }

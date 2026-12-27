@@ -716,6 +716,12 @@ object FeatureGate {
     */
   val ClockWindowClockDeltaEnabledKey: String = "spark.openivm.clockWindow.clockDelta.enabled"
 
+  /** Whether such a refresh rewrites a region only while the view's table holds rows its CREATE loaded or a refresh of
+    * this build wrote, and otherwise compares every stored row with the recompute and rewrites those that differ
+    * (#597). Off, a region refresh trusts the stored rows outside its region, as before. Default true.
+    */
+  val ClockWindowRegionProofEnabledKey: String = "spark.openivm.clockWindow.regionProof.enabled"
+
   /** Whether such a region refresh takes a lookup's change to the side of a LEFT JOIN that only extends the view's rows
     * from the stored rows of the keys that changed, with the lookup's columns read again from its new rows, instead of
     * recomputing those rows from the view's inputs. It applies where the view's columns take the lookup's values alone
@@ -1301,6 +1307,12 @@ object FeatureGate {
     spark.conf
       .getOption(ClockWindowClockDeltaEnabledKey)
       .orElse(spark.sparkContext.getConf.getOption(ClockWindowClockDeltaEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
+
+  def clockWindowRegionProofEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(ClockWindowRegionProofEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(ClockWindowRegionProofEnabledKey))
       .forall(!_.trim.equalsIgnoreCase("false"))
 
   def clockWindowRelookupEnabled(spark: SparkSession): Boolean =

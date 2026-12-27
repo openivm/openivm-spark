@@ -1606,6 +1606,14 @@ private[commands] object ClockDelta extends PredicateHelper {
     )
   }
 
+  /** Of `changed`, a diff of all of a view's rows by [[RecomputeDiff.changes]], those `region` holds, as the rows
+    * [[RecomputeDiff.write]] removes and appends for them (#597).
+    */
+  def counts(spark: SparkSession, changed: DataFrame, region: Region): (Long, Long) = {
+    val pieces = region.stored ++ region.recomputed ++ region.relooked.map(_.piece)
+    RecomputeDiff.counts(restrict(spark, changed, region.output, pieces, byName = true))
+  }
+
   /** Replaces the rows of `meta`'s table in `region` with those of `rows`, the view's query at the refresh's instant
     * over its cut, whose columns are the region's by position. False, writing nothing, when the stored rows cannot be
     * compared exactly.

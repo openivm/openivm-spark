@@ -81,6 +81,13 @@ private[commands] object ClockWindow extends PredicateHelper {
   val ProbeTooLarge  = "CLOCK_WINDOW_PROBE_TOO_LARGE"
   val Unsupported    = "CLOCK_WINDOW_UNSUPPORTED"
 
+  /** The reason a refresh that rewrote stored rows its region did not reach reports with `correctness_repair_executed`:
+    * rows a defect or a write OpenIVM did not make left wrong (#597).
+    */
+  val RepairedReason = "stored_rows_repaired"
+
+  private val Unproven = "the stored rows are not proven"
+
   /** A view's own lookup limit in its TBLPROPERTIES, which CREATE, EXPLAIN and each refresh read before the session's
     * [[FeatureGate.ClockWindowMaxLookupBytesKey]].
     */
@@ -1161,6 +1168,7 @@ private[commands] object ClockWindow extends PredicateHelper {
 
     def changes(input: ClockedCdf.Inputs): Option[ClockedCdf.Result] = {
       requireProbesWithinLimit(input.meta.name, this)
+      var repaired = Option.empty[(Long, Long)]
       Some(
         ClockedCdf.Update(
           Reason,
@@ -1168,11 +1176,14 @@ private[commands] object ClockWindow extends PredicateHelper {
             val from       = DateTimeUtils.instantToMicros(input.previous)
             val moved      = movedColumn(spark, admission.plan, from, micros)
             val recomputed = rows(input)
-            // The whole-view write compares with the table's head, so it stays exact after a region attempt that failed
-            // past its commit.
-            val written = region(input, from, moved).flatMap { area =>
+            val area       = region(input, from, moved)
+            // A region leaves every other stored row as it was, which holds only while they are rows its CREATE loaded
+            // or a refresh of this build wrote; otherwise the whole view is compared, and the region tells the rows its
+            // changes reach from stored rows that were wrong (#597). The whole-view write compares with the table's
+            // head, so it stays exact after a region attempt that failed past its commit.
+            val written = area.filterOrElse(_ => input.rowsProven, Unproven).flatMap { bounded =>
               try
-                if (ClockDelta.write(input.spark, input.meta, recomputed, area, input.profile)) scala.util.Right(())
+                if (ClockDelta.write(input.spark, input.meta, recomputed, bounded, input.profile)) scala.util.Right(())
                 else scala.util.Left("the stored rows cannot be compared exactly")
               catch {
                 case NonFatal(failure) =>
@@ -1181,9 +1192,20 @@ private[commands] object ClockWindow extends PredicateHelper {
             }
             written.left.foreach { reason =>
               input.profile.appendStep("clock_window_region_skipped", s"reason=$reason", 0L)
-              write(input.spark, input.meta, recomputed, input.profile, moved)
+              val outside = area.toOption.filterNot(_ => input.rowsProven)
+              val wrong   = write(input.spark, input.meta, recomputed, input.profile, moved, outside)
+              if (!input.rowsProven) {
+                val outcome = wrong.fold("checked") {
+                  case (0L, 0L)            => "proved"
+                  case (removed, appended) => s"repaired;removed_rows=$removed;appended_rows=$appended"
+                }
+                input.profile.appendStep("stored_rows_proof", s"proof=clock_window;outcome=$outcome", 0L)
+                // A retry after a committed attempt finds nothing to rewrite; the rows that attempt repaired still count.
+                repaired = wrong.filter { case (removed, appended) => removed + appended > 0L }.orElse(repaired)
+              }
             }
-          }
+          },
+          repaired = () => repaired
         )
       )
     }
@@ -1284,19 +1306,21 @@ private[commands] object ClockWindow extends PredicateHelper {
     * moved since the stored rows were computed, so while the table still holds them no row of `rows` equals a stored
     * row: one overwrite writes them, a signed refresh write whose consumers read it as change rows. Otherwise only the
     * rows that changed are written. Each attempt compares with the table's head, so a retry after a committed attempt
-    * writes nothing.
+    * writes nothing. With `region`, returns the rows that changed outside it, removed and appended (#597).
     */
   def write(
       spark: SparkSession,
       meta: MvMetadata,
       rows: DataFrame,
       profile: RefreshProfile = RefreshProfile.NoOp,
-      moved: Option[String] = None
-  ): Unit = {
+      moved: Option[String] = None,
+      region: Option[ClockDelta.Region] = None
+  ): Option[(Long, Long)] = {
     val head = DeltaTableVersion.requireLatest(spark, meta.location)
     moved.filter(_ => head == meta.lastVersion) match {
       case Some(column) =>
         profile.timeStep("clock_window_overwrite", s"moved_column=$column")(replace(spark, meta, rows))
+        None
       case None =>
         val prior = StatementClockProjection.previousRows(spark, meta.copy(lastVersion = head))
         if (RecomputeDiff.supports(prior.schema)) {
@@ -1308,11 +1332,16 @@ private[commands] object ClockWindow extends PredicateHelper {
               val count = changed.count()
               profile.appendStep("clock_window_diff", s"changed_rows=$count", (System.nanoTime() - start) / 1000000L)
             }
+            val inside = region.flatMap(area => Try(ClockDelta.counts(spark, changed, area)).toOption)
             val (removed, appended) =
               profile.timeStep("clock_window_merge")(RecomputeDiff.write(spark, meta.location, changed, prior.schema))
             profile.appendStep("clock_window_merged", s"removed_rows=$removed;appended_rows=$appended", 0L)
+            inside.map { case (removedInside, appendedInside) => (removed - removedInside, appended - appendedInside) }
           } finally changed.unpersist()
-        } else profile.timeStep("clock_window_overwrite", "unsupported_columns")(replace(spark, meta, rows))
+        } else {
+          profile.timeStep("clock_window_overwrite", "unsupported_columns")(replace(spark, meta, rows))
+          None
+        }
     }
   }
 

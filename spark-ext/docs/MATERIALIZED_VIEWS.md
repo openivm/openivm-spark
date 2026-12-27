@@ -3072,7 +3072,9 @@ The refresh recomputes the whole view instead when:
 - an input read outside the row-local part changed, a lookup a left join matches holds other rows
   than before and the view holds the value the join matches it by neither as a column nor as a
   hidden one, or two changed inputs are joined;
-- the cut was recovered or an input replaced, or the session time zone is not the view's.
+- the cut was recovered or an input replaced, or the session time zone is not the view's;
+- its table does not hold rows its `CREATE` loaded or a refresh of this build wrote, as on the first
+  refresh after an upgrade or after a commit changed its rows outside OpenIVM's refreshes (#597).
 
 With `spark.openivm.profile.refresh=true` the refresh records `clock_window_region` with the
 values that moved and the ranges it compared, `clock_window_region_generator` with the key range it
@@ -3081,6 +3083,17 @@ it read again, or `clock_window_region_skipped` with the reason.
 Set `spark.openivm.clockWindow.clockDelta.enabled=false` to recompute the whole view at every
 refresh, or `spark.openivm.clockWindow.relookup.enabled=false` to recompute a changed lookup's rows
 from the view's inputs. A view created with either set to `false` keeps no hidden lookup keys.
+
+A region leaves every other stored row as it was, so a wrong one, left by a defect or a write
+OpenIVM did not make, would stay. `CREATE` and each refresh, a whole recompute included, record, in
+`_ivm_clock_window_rows_proven_v1`, the version of the view's table they wrote, with the instant
+they recorded and their build. A refresh rewrites a region only while that record is its own
+build's and no commit since changed the table's rows. Otherwise it compares every stored row with
+the recompute and rewrites those that differ. The `stored_rows_proof` step reports
+`proof=clock_window` with `outcome=reused`, `proved`, or `repaired` and the rows it removed and
+appended outside the region. A refresh that repaired rows reports
+`outcome=correctness_repair_executed` with `reason=stored_rows_repaired`. Set
+`spark.openivm.clockWindow.regionProof.enabled=false` to trust the rows outside a region, as before.
 
 A projection over `UNION ALL` branches of one upstream view replaces the rows of
 the keys its input's changes reach. When the changes remove every file the input

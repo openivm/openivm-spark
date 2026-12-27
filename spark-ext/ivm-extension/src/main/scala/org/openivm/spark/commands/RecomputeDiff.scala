@@ -207,6 +207,15 @@ private[commands] object RecomputeDiff {
       } ++ Seq(col(NewRows), col(OldRows)): _*)
   }
 
+  /** Of `changed`, the tuples that shrink and the copies added, as [[write]] counts the rows it removes and appends. */
+  def counts(changed: DataFrame): (Long, Long) = {
+    val shrinks = col(NewRows) < col(OldRows)
+    val copies  = when(shrinks, col(NewRows)).otherwise(col(NewRows) - col(OldRows))
+    val stats =
+      changed.agg(sum(when(shrinks, 1L).otherwise(0L)), sum(when(copies > 0, copies.cast("long")).otherwise(0L))).head()
+    (if (stats.isNullAt(0)) 0L else stats.getLong(0), if (stats.isNullAt(1)) 0L else stats.getLong(1))
+  }
+
   /** Same value, telling signed zeros apart as the grouping did. */
   private def same(field: org.apache.spark.sql.types.StructField, left: String, right: String): String = {
     val name  = quote(field.name)
