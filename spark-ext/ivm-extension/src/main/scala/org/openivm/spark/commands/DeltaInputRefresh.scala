@@ -1179,7 +1179,7 @@ private[commands] object DeltaInputRefresh {
       DeltaInputs.advancedWindowCdf(meta.properties(Property), windowSources) && !priorWindow.known
     // Only a lenient baseline needs the retained seed files again. The window probe changes
     // non-skipping CDF reads; its proof uses the verified logical bag for any skipping peer.
-    def validate(encoded: String, provenExact: Boolean = false) =
+    def validate(encoded: String, provenExact: Boolean = false, recoveryClock: Option[Long] = None) =
       DeltaInputs.validateRecorded(
         spark,
         view,
@@ -1190,7 +1190,8 @@ private[commands] object DeltaInputRefresh {
         scope.digest,
         winner,
         program.proofQuery.nonEmpty && !replaced,
-        provenExact
+        provenExact,
+        recoveryClock
       )
     lazy val committed = validate(meta.properties(Property), legacyExact)()
     if (winner.nonEmpty || program.proofQuery.nonEmpty || windowSources.nonEmpty)
@@ -1310,7 +1311,8 @@ private[commands] object DeltaInputRefresh {
               // Only its own transaction wrote the target, so the target must match that cut.
               val preparedExact  = DeltaInputs.unmarkedExact(encoded, winner)
               val preparedWindow = DeltaInputs.advancedWindowCdf(encoded, windowSources)
-              val restored       = validate(encoded, preparedExact)()
+              val recoveryClock  = recovered.map(_ => DateTimeUtils.instantToMicros(program.now))
+              val restored       = validate(encoded, preparedExact, recoveryClock)()
               exact.foreach(c => c.verify(spark, query, base, restored.versions))
               if ((preparedExact || preparedWindow) && program.proofQuery.isEmpty) {
                 requireStrictReads()
@@ -1336,6 +1338,7 @@ private[commands] object DeltaInputRefresh {
                 .copy(exactText = exactOutput, recovered = recovered.nonEmpty)
             }
           } catch {
+            case regression: RetainedFloor.Regression => throw regression
             // Its write's evidence names a cut whose retained rows this state lacks, such as a chain the lost
             // publication held, or that no longer proves the rows it wrote.
             case NonFatal(cause) if recovered.nonEmpty =>
