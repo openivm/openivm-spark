@@ -28,9 +28,7 @@ class RefreshEvidenceDurabilitySpec extends IvmParitySpecBase("refresh-evidence-
     FeatureGate.QueryLogEnabledKey       -> "true",
     // A later application resolves the view through the catalog.
     "spark.sql.catalogImplementation"             -> "hive",
-    "spark.hadoop.javax.jdo.option.ConnectionURL" -> s"jdbc:derby:;databaseName=$warehouseDir/metastore;create=true",
-    // A maintenance pass that retires old manifests is a durable change of its own, published by the next command.
-    OpenIvmRocksDBConf.MaintenanceIntervalKey -> "1h"
+    "spark.hadoop.javax.jdo.option.ConnectionURL" -> s"jdbc:derby:;databaseName=$warehouseDir/metastore;create=true"
   )
 
   override def afterAll(): Unit =
