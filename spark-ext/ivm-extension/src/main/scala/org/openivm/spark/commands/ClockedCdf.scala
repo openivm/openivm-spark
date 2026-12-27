@@ -271,12 +271,17 @@ private[commands] object ClockedCdf {
     def columns(frame: DataFrame) = frame.schema.fields.map(f => f.name -> f.dataType).toSeq
     require(sameColumns(columns(actual), columns(expected)), "Cannot verify a changed clocked baseline schema")
     val (left, right) = (FloatingPointBits.comparable(actual), FloatingPointBits.comparable(expected))
-    val difference    = left.exceptAll(right).union(right.exceptAll(left)).select().limit(1)
+    nonEmpty(left.exceptAll(right).union(right.exceptAll(left)))
+  }
+
+  /** Whether `difference`, rows a proof derives from tables, has any. Cached rows prove nothing about the tables. */
+  def nonEmpty(difference: DataFrame): Boolean = {
+    val any = difference.select().limit(1)
     require(
-      difference.queryExecution.withCachedData.collectWithSubqueries { case _: InMemoryRelation => true }.isEmpty,
+      any.queryExecution.withCachedData.collectWithSubqueries { case _: InMemoryRelation => true }.isEmpty,
       "Cannot prove a clocked baseline from cached rows"
     )
-    difference.collect().nonEmpty
+    any.collect().nonEmpty
   }
 
   // A settings match proves which options were used, not whether every file was actually read.

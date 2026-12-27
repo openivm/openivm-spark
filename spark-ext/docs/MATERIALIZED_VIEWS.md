@@ -296,6 +296,24 @@ rebuild, `SET REFRESH POLICY` restores its earlier policy (see
 [Policy switches of a subscription](#policy-switches-of-a-subscription)), and
 `DROP` and `CREATE` keeps its policy.
 
+That proof compares every value exactly except a `SUM` or `AVG` of `FLOAT` or
+`DOUBLE` values (or the `DOUBLE` `AVG` of integers) that a view outputs with
+one row per group, that is, with each `GROUP BY` expression among its
+columns. Spark adds such values in no fixed order, so `CREATE`, a refresh that
+sums a changed group again and the proof can each store other last digits.
+Each refresh of such a view used to fail the proof on its next driver, or,
+where a build records the proof, under the next build (#563). Such a value
+now matches when it is within `2 * g(n - 1) * S` of the proof's, where `n` is
+the number of its group's values, `S` the sum of their magnitudes,
+`g(k) = k * u / (1 - k * u)` and `u = 2^-53`: no two orders of adding them
+differ by more. An average also allows the rounding of each division.
+The groups, their number of rows, every other column, NULL, NaN, infinity,
+the sign of zero and the value of a group of one row still compare exactly.
+So the proof cannot tell a missing or extra row, or a changed value, from
+rounding when its effect on the group's sum is within that bound, unless it
+changes a group or a column such as a `COUNT`. See
+`FloatingSumProofCdfSpec`.
+
 A view stores each numeric column that `ROW_NUMBER`, `RANK`, `DENSE_RANK` or
 `NTILE` feeds at the type Spark gives the definition's expression, although
 OpenIVM's compiler types those functions `BIGINT`: a cast of one to `BIGINT` as
