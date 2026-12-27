@@ -4,6 +4,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.Files
 import java.time.Instant
 import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
@@ -20,6 +21,15 @@ import scala.util.control.NonFatal
   * publication after the view's write. `loseretry` does the same, then retries each view in the same application as
   * dbt retries a failed model, and checks it there. `maint` runs OPTIMIZE and VACUUM on every table of the views'
   * database, as the product does between runs.
+  *
+  * Re-cuts: `resume` issues ALTER MATERIALIZED VIEW ... RESUME INPUTS FROM CURRENT SNAPSHOT instead of REFRESH and
+  * checks it the same way. `policy=AUTO|INCREMENTAL|STRICT` sets each view's refresh policy. `foreign` duplicates each
+  * view's rows in a commit no refresh wrote, so its next refresh finds history it cannot prove (`state_lag`). Options:
+  * `views=<a+b>` selects views; `copy=true` adds `rp_wincopy`, rp_win over a retained copy of its input;
+  * `hours=<h>` moves the clock past day `n`; `behind=<h>` evaluates each view `h` hours behind the highest floor
+  * below which its inputs keep no rows (negative: past it), where a refusal as too far behind that floor that moved
+  * neither the view's table nor its input record is the passing outcome; `cine=false` skips dbt's CREATE IF NOT
+  * EXISTS before the statement.
   */
 object LhRecoveryProbe {
   // `t0=<instant>` moves day 0; days before the actual time let a refresh raise a retained floor, which a clock
@@ -33,8 +43,22 @@ object LhRecoveryProbe {
   /** How a body reads the clock: the live functions in a view, or literals at one instant in its oracle. */
   private final case class Clock(ts: String, date: String)
 
-  /** A view's definition over its inputs and over the rows they accepted, at a clock. */
-  private final case class Probe(name: String, query: Clock => String, oracle: Clock => String)
+  /** A view's definition over its inputs and over the rows they accepted, at a clock, and the settings its statements
+    * run under.
+    */
+  private final case class Probe(
+      name: String,
+      query: Clock => String,
+      oracle: Clock => String,
+      conf: Map[String, String] = Map.empty
+  )
+
+  private val RetainedCopyKey = "spark.openivm.deltaInputs.retainedCopy.enabled"
+  private val Policies        = Map("AUTO" -> "AUTO", "INCREMENTAL" -> "INCREMENTAL", "STRICT" -> "INCREMENTAL STRICT")
+
+  // A rising bound on one skipping input: a refresh keeps only the rows at or above the floor its clock allows.
+  private def window(table: String): Clock => String =
+    c => s"SELECT k, v, d FROM $table WHERE d >= date_sub(${c.date}, 7)"
 
   // A staging view over feeds, which reads its skipping inputs from their snapshots plus the net of their skipped
   // commits, as a clock-window recompute: text timestamps, month partitions and an hour window from DATE_TRUNC.
@@ -60,11 +84,7 @@ object LhRecoveryProbe {
   // Inputs in `landing` skip change commits; `ledger` holds the rows they accepted; `bronze` is read exactly.
   private val Probes = Seq(
     Probe("rp_proj", _ => "SELECT k, v FROM landing.s1", _ => "SELECT k, v FROM ledger.s1"),
-    Probe(
-      "rp_win",
-      c => s"SELECT k, v, d FROM landing.s1 WHERE d >= date_sub(${c.date}, 7)",
-      c => s"SELECT k, v, d FROM ledger.s1 WHERE d >= date_sub(${c.date}, 7)"
-    ),
+    Probe("rp_win", window("landing.s1"), window("ledger.s1")),
     Probe(
       "rp_recomp",
       c => recompute(Seq("landing.s1", "landing.s2"), c),
@@ -82,13 +102,20 @@ object LhRecoveryProbe {
     )
   )
 
+  // `copy=true`: rp_win over a retained copy of its input, whose floor a refresh raises as the clock advances.
+  private val CopyProbe =
+    Probe("rp_wincopy", window("landing.s1"), window("ledger.s1"), Map(RetainedCopyKey -> "true"))
+
   def main(args: Array[String]): Unit = {
     val a       = LhArgs.parse(args)
     val phase   = a("phase")
     val day     = a.get("day").map(_.toLong).getOrElse(0L)
     a.get("t0").foreach(v => T0 = Instant.parse(v))
-    val at      = T0.plusSeconds(day * 86400L)
-    val openivm = Set("run", "lose", "loseretry", "maint")(phase)
+    val at      = T0.plusSeconds(day * 86400L + a.get("hours").fold(0L)(_.toLong) * 3600L)
+    val only    = a.get("views").map(_.split('+').toSet)
+    val probes  =
+      (Probes ++ (if (a.get("copy").contains("true")) Seq(CopyProbe) else Nil)).filter(p => only.forall(_(p.name)))
+    val openivm = Set("run", "lose", "loseretry", "maint", "resume", "policy", "foreign")(phase)
     // Each product run's driver uses the same empty local state root; OpenIVM binds a view's scope to that path.
     val local = a.root.resolve("local-state")
     if (openivm) LhSession.wipe(local.toFile)
@@ -113,39 +140,24 @@ object LhRecoveryProbe {
         Seq("landing.s1", "landing.s2").foreach(t => spark.sql(s"VACUUM $t RETAIN 0 HOURS").collect())
         println(s"LH_RECOVERY all vacuum day=$day sources vacuumed")
       case "maint"  => maintain(spark)
+      case "foreign" => probes.foreach(probe => foreign(spark, probe.name))
+      case "policy" =>
+        val policy = Policies(a("policy"))
+        probes.foreach { probe =>
+          spark.sql(s"ALTER MATERIALIZED VIEW proj.${probe.name} SET REFRESH POLICY $policy").collect()
+          println(s"LH_RECOVERY ${probe.name} policy day=$day $policy")
+        }
       case _ =>
-        val live   = Clock("current_timestamp()", "current_date()")
-        val frozen = Clock(s"TIMESTAMP'${Ts.format(at)}'", s"DATE'${At.format(at)}'")
-        Probes.foreach { probe =>
-          val view = s"proj.${probe.name}"
-          LhClock.fixed(at) {
-            val create =
-              s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view REFRESH POLICY INCREMENTAL STRICT AS " + probe.query(live)
-            try {
-              spark.sql(create).collect()
-              if (phase.startsWith("lose")) lose(spark, view)
-              else spark.sql(s"REFRESH MATERIALIZED VIEW $view").collect()
-              if (phase == "loseretry") {
-                spark.sql(create).collect()
-                spark.sql(s"REFRESH MATERIALIZED VIEW $view").collect()
-              }
-            } catch {
-              case NonFatal(error) =>
-                println(s"LH_RECOVERY ${probe.name} $phase day=$day ERROR ${LhSession.describe(error).take(700)}")
-                exit = 1
-            }
+        val cine = !a.get("cine").contains("false")
+        probes.foreach { probe =>
+          val clock = a.get("behind").map(_.toLong) match {
+            case None        => Some(at)
+            case Some(hours) => highestFloor(spark, s"proj.${probe.name}").map(_.minusSeconds(hours * 3600L))
           }
-          println(s"LH_RECOVERY ${probe.name} $phase day=$day floor=${floorNotes(spark, view)}")
-          if (phase == "run" || phase == "loseretry") {
-            val expected = spark.sql(probe.oracle(frozen))
-            val columns  = expected.columns.map(c => s"`$c`").mkString(", ")
-            val actual   = spark.sql(s"SELECT $columns FROM $view")
-            val (m, e)   = (expected.exceptAll(actual).count(), actual.exceptAll(expected).count())
-            println(
-              s"LH_RECOVERY ${probe.name} $phase day=$day ${if (m == 0L && e == 0L) "PASS" else "FAIL"} " +
-                s"missing=$m extra=$e"
-            )
-            if (m != 0L || e != 0L) exit = math.max(exit, 3)
+          clock match {
+            case None => println(s"LH_RECOVERY ${probe.name} $phase day=$day NOFLOOR")
+            case Some(when) =>
+              exit = math.max(exit, evaluate(spark, phase, day, probe, when, cine, a.get("behind").nonEmpty))
           }
         }
     } catch {
@@ -155,6 +167,129 @@ object LhRecoveryProbe {
     } finally spark.stop()
     sys.exit(exit)
   }
+
+  /** Runs `phase`'s statement for one view at `at`, after dbt's CREATE IF NOT EXISTS unless `cine` is off, and checks
+    * the view against its definition there. With `guard`, a refusal as too far behind a retained floor that moved
+    * neither the view's table nor its input record passes; anything that succeeds must be exact.
+    */
+  private def evaluate(
+      spark: SparkSession,
+      phase: String,
+      day: Long,
+      probe: Probe,
+      at: Instant,
+      cine: Boolean,
+      guard: Boolean
+  ): Int = {
+    val view    = s"proj.${probe.name}"
+    val live    = Clock("current_timestamp()", "current_date()")
+    val frozen  = Clock(s"TIMESTAMP'${Ts.format(at)}'", s"DATE'${At.format(at)}'")
+    val create  =
+      s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view REFRESH POLICY INCREMENTAL STRICT AS " + probe.query(live)
+    val before  = position(spark, view)
+    var failure = Option.empty[Throwable]
+    probe.conf.foreach { case (key, value) => spark.conf.set(key, value) }
+    try
+      LhClock.fixed(at) {
+        try {
+          if (cine) spark.sql(create).collect()
+          phase match {
+            case "resume" =>
+              val row = spark.sql(s"ALTER MATERIALIZED VIEW $view RESUME INPUTS FROM CURRENT SNAPSHOT").collect()
+              println(s"LH_RECOVERY ${probe.name} resume day=$day result=${row.headOption.fold("none")(_.toString)}")
+            case "lose" | "loseretry" => lose(spark, view)
+            case _                    => spark.sql(s"REFRESH MATERIALIZED VIEW $view").collect()
+          }
+          if (phase == "loseretry") {
+            spark.sql(create).collect()
+            spark.sql(s"REFRESH MATERIALIZED VIEW $view").collect()
+          }
+        } catch {
+          case NonFatal(error) =>
+            failure = Some(error)
+            println(s"LH_RECOVERY ${probe.name} $phase day=$day ERROR ${LhSession.describe(error).take(700)}")
+        }
+      }
+    finally probe.conf.keys.foreach(spark.conf.unset)
+    println(s"LH_RECOVERY ${probe.name} $phase day=$day floor=${floorNotes(spark, view)}")
+    val after = position(spark, view)
+    val moved = after != before
+    println(s"LH_RECOVERY ${probe.name} $phase day=$day at=$at moved=$moved version=${before._1}->${after._1}")
+    val typed = failure.exists { f =>
+      LhSession.chain(f).exists { e =>
+        val message = String.valueOf(e.getMessage)
+        message.contains("RETAINED_FLOOR_CLOCK_REGRESSION") || message.contains("too far behind the floor")
+      }
+    }
+    if (guard && failure.nonEmpty) {
+      val refused = typed && !moved
+      val verdict = if (refused) "REFUSED" else "FAIL"
+      println(s"LH_RECOVERY ${probe.name} $phase day=$day $verdict typed=$typed moved=$moved")
+      if (refused) 0 else 3
+    } else {
+      var exit = if (failure.nonEmpty) 1 else 0
+      if (phase == "run" || phase == "loseretry" || phase == "resume") {
+        val expected = spark.sql(probe.oracle(frozen))
+        val columns  = expected.columns.map(c => s"`$c`").mkString(", ")
+        val actual   = spark.sql(s"SELECT $columns FROM $view")
+        val (m, e)   = (expected.exceptAll(actual).count(), actual.exceptAll(expected).count())
+        println(
+          s"LH_RECOVERY ${probe.name} $phase day=$day ${if (m == 0L && e == 0L) "PASS" else "FAIL"} " +
+            s"missing=$m extra=$e"
+        )
+        if (m != 0L || e != 0L) exit = math.max(exit, 3)
+      }
+      exit
+    }
+  }
+
+  /** The view's catalog record of its Delta inputs: their sources, with each one's retained-floor notes. */
+  private def sourcesOf(spark: SparkSession, view: String): com.fasterxml.jackson.databind.JsonNode = {
+    val parts  = view.split('.')
+    val record = MvCatalog
+      .lookup(spark, TableIdentifier(parts(1), Some(parts(0))))
+      .flatMap(_.properties.get(DeltaSourcePolicy.Property))
+      .getOrElse("")
+    new com.fasterxml.jackson.databind.ObjectMapper().readTree(if (record.isEmpty) "{}" else record).path("sources")
+  }
+
+  /** The newest version of the view's table and its Delta-input record: a refusal must leave both where they were. */
+  private def position(spark: SparkSession, view: String): (Long, String) =
+    try {
+      val parts   = view.split('.')
+      val meta    = MvCatalog.lookup(spark, TableIdentifier(parts(1), Some(parts(0))))
+      val version = meta.fold(-1L) { m =>
+        spark.sql(s"DESCRIBE HISTORY delta.`${m.location}` LIMIT 1").head().getAs[Long]("version")
+      }
+      (version, meta.flatMap(_.properties.get(DeltaSourcePolicy.Property)).getOrElse(""))
+    } catch { case NonFatal(error) => (-2L, error.getClass.getSimpleName) }
+
+  /** The highest floor below which the view's inputs keep no rows: a copy's retained floor, as its capture froze it or
+    * a refresh raised it, or the floor its compensation dropped rows under.
+    */
+  private def highestFloor(spark: SparkSession, view: String): Option[Instant] =
+    try {
+      val sources = sourcesOf(spark, view)
+      val micros = (0 until sources.size()).flatMap { i =>
+        val entry = sources.get(i)
+        val copy = Option(entry.get("retained_floor"))
+          .flatMap(floor => Option(floor.get("instant")))
+          .map(instant => ChronoUnit.MICROS.between(Instant.EPOCH, Instant.parse(instant.asText())))
+        copy.toSeq ++ Option(entry.get("compensation_floor_micros")).map(_.asLong()).toSeq
+      }
+      if (micros.isEmpty) None else Some(Instant.EPOCH.plus(micros.max, ChronoUnit.MICROS))
+    } catch { case NonFatal(_) => None }
+
+  /** Duplicates the view's rows in a commit no refresh wrote, so its next refresh finds history it cannot prove
+    * (`state_lag`) until a re-cut: RESUME INPUTS FROM CURRENT SNAPSHOT, or a rebuild under AUTO.
+    */
+  private def foreign(spark: SparkSession, name: String): Unit =
+    MvCatalog.lookup(spark, TableIdentifier(name, Some("proj"))).map(_.location) match {
+      case Some(location) =>
+        spark.sql(s"INSERT INTO delta.`$location` SELECT * FROM delta.`$location`").collect()
+        println(s"LH_RECOVERY $name foreign WROTE")
+      case None => println(s"LH_RECOVERY $name foreign MISSING")
+    }
 
   // The view's write commits, then its synchronous state publication fails, as when the driver is lost there.
   private def lose(spark: SparkSession, view: String): Unit = {
@@ -173,24 +308,22 @@ object LhRecoveryProbe {
   }
 
   /** The retained-floor notes of a view's live Delta-input record, from its catalog entry (the table property holds
-    * only the CREATE-time copy): each `retained_floor*` key, with the fields of the raised, released and counted ones.
+    * only the CREATE-time copy): each `retained_floor*` key, with the fields of the raised, released and counted ones,
+    * the retained floor's instant, and the floor a compensation dropped rows under.
     */
   private def floorNotes(spark: SparkSession, view: String): String =
     try {
-      val parts  = view.split('.')
-      val record = MvCatalog
-        .lookup(spark, TableIdentifier(parts(1), Some(parts(0))))
-        .flatMap(_.properties.get(DeltaSourcePolicy.Property))
-        .getOrElse("")
-      val sources = new com.fasterxml.jackson.databind.ObjectMapper().readTree(if (record.isEmpty) "{}" else record).path("sources")
+      val sources = sourcesOf(spark, view)
       val notes = (0 until sources.size()).flatMap { i =>
         val entry = sources.get(i)
         val keys  = entry.fieldNames()
         val found = Seq.newBuilder[String]
         while (keys.hasNext) {
           val key = keys.next()
-          if (key == "retained_floor") found += key
-          else if (key.startsWith("retained_floor")) found += key + entry.get(key).toString.replace("\"", "").take(200)
+          if (key == "retained_floor")
+            found += key + Option(entry.get(key).get("instant")).fold("")(instant => "@" + instant.asText())
+          else if (key.startsWith("retained_floor") || key == "compensation_floor_micros")
+            found += key + entry.get(key).toString.replace("\"", "").take(200)
         }
         found.result()
       }.distinct
