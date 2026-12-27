@@ -39,8 +39,23 @@ private[spark] object CdfCreateSnapshots {
   val Property     = "_ivm_cdf_create_snapshots_v1"
   private val json = new ObjectMapper()
 
-  private def path(value: String): String =
-    new org.apache.hadoop.fs.Path(value).toUri.normalize().toString.stripSuffix("/")
+  // One directory, however a location spells it. One without a scheme, as a view under a scheme-less managed root
+  // records, is on the default file system, where Delta qualifies its logs and file indexes. An empty authority, as
+  // in `file:///x`, is none: Delta writes that directory `file:/x`.
+  private def path(value: String): String = {
+    val raw = new org.apache.hadoop.fs.Path(value)
+    val qualified =
+      if (raw.toUri.getScheme != null) raw
+      else
+        SparkSession.getActiveSession
+          .flatMap(spark => Try(raw.getFileSystem(spark.sessionState.newHadoopConf()).makeQualified(raw)).toOption)
+          .getOrElse(raw)
+    val uri = qualified.toUri.normalize()
+    val canonical =
+      if (uri.getScheme == null || uri.getRawAuthority != null) uri
+      else new java.net.URI(uri.getScheme, null, uri.getPath, uri.getQuery, uri.getFragment)
+    canonical.toString.stripSuffix("/")
+  }
 
   /** Whether a relation in `plan`, or in a subquery of it, names `source` or reads its Delta table. A definition can
     * name a table only in a common table expression it never uses, which leaves no relation for it in the plan.
@@ -617,8 +632,8 @@ private[spark] object CdfCreateSnapshots {
       val sourcePins = pins.filter(_.emitsResolved == name)
       sourcePins.foreach { pin =>
         require(
-          path(pin.operationalSource.deltaLogDataPath) == path(log.dataPath.toString) &&
-            pin.operationalSource.deltaTableMetadataId == snapshot.metadata.id,
+          path(MvCommandHelper.normalizedDeltaPath(pin.operationalSource.deltaLogDataPath).toString) ==
+            path(log.dataPath.toString) && pin.operationalSource.deltaTableMetadataId == snapshot.metadata.id,
           s"CREATE pinned source '$name' changed physical Delta identity"
         )
       }

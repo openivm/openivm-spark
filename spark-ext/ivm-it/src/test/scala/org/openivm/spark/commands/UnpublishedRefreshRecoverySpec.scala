@@ -39,6 +39,9 @@ private[commands] object UnpublishedRefreshDriver {
     *                inserts them again in a second write, rather than a join
     * @param lease   whether the recovering driver writes its state-sync root under a writer lease, as the stopped
     *                one always does
+    * @param full      whether the stopped refresh is a REFRESH ... FULL, which recomputes the upstream view
+    * @param aggregate whether the upstream view is a clustered aggregate of the labels, read by a filter on its
+    *                  counts, rather than a join
     */
   final case class Case(
       prefix: String,
@@ -50,10 +53,12 @@ private[commands] object UnpublishedRefreshDriver {
       catalog: String = "rocksdb",
       seal: Boolean = false,
       window: Boolean = false,
-      lease: Boolean = true
+      lease: Boolean = true,
+      full: Boolean = false,
+      aggregate: Boolean = false
   ) {
     def args: Seq[String] =
-      Seq(prefix, mode, cut, policy, sync.toString, scenario, catalog, seal.toString, window.toString, lease.toString)
+      Seq[Any](prefix, mode, cut, policy, sync, scenario, catalog, seal, window, lease, full, aggregate).map(_.toString)
   }
 
   def main(args: Array[String]): Unit = {
@@ -69,7 +74,9 @@ private[commands] object UnpublishedRefreshDriver {
       args(8),
       args(9).toBoolean,
       args(10).toBoolean,
-      args(11).toBoolean
+      args(11).toBoolean,
+      args(12).toBoolean,
+      args(13).toBoolean
     )
     val result = root.resolve(s"$phase.result")
     try {
@@ -141,9 +148,17 @@ private[commands] object UnpublishedRefreshDriver {
     private val child  = s"${c.prefix}_child"
     private val body =
       if (c.window) s"SELECT id, label, ROW_NUMBER() OVER (ORDER BY id, label) AS pos FROM $labels"
+      else if (c.aggregate)
+        s"SELECT label AS g, COUNT(*) AS n, SUM(id) AS s, AVG(CAST(id AS DECIMAL(12,2))) AS m FROM $labels " +
+          "GROUP BY label"
       else s"SELECT f.id, d.label FROM $items f LEFT JOIN $labels d ON f.id = d.id"
-    private val columns  = if (c.window) "id, label, pos" else "id, label"
+    private val columns  = if (c.window) "id, label, pos" else if (c.aggregate) "g, n, s, m" else "id, label"
     private val outcomes = ArrayBuffer.empty[String]
+
+    // The child's definition over `from`: the parent, or the parent's query.
+    private def reader(from: String): String =
+      if (c.aggregate) s"SELECT g, n, s FROM $from WHERE n > 0" else s"SELECT id, label FROM $from"
+    private val readerColumns = if (c.aggregate) "g, n, s" else "id, label"
 
     private def sql(text: String): Unit      = { spark.sql(text).collect(); () }
     private def meta(mv: String): MvMetadata = MvCatalog.lookup(spark, TableIdentifier(mv)).get
@@ -177,9 +192,21 @@ private[commands] object UnpublishedRefreshDriver {
           val outcome = row.getAs[String]("outcome")
           outcomes += s"$mv:$outcome"
           Right(outcome)
-        case Left(error) =>
-          Left(Iterator.iterate(error)(_.getCause).takeWhile(_ != null).map(_.getMessage).mkString(" <- "))
+        case Left(error) => Left(describe(error))
       }
+
+    // REFRESH ... FULL returns no row, so it reports only that it ran.
+    private def refreshFull(mv: String): Either[String, String] =
+      Try(spark.sql(s"REFRESH MATERIALIZED VIEW $mv FULL").collect()).toEither match {
+        case Right(_)    => Right("full")
+        case Left(error) => Left(describe(error))
+      }
+
+    private def describe(error: Throwable): String =
+      Iterator.iterate(error)(_.getCause).takeWhile(_ != null).map(_.getMessage).mkString(" <- ")
+
+    private def eligibility(mv: String): String =
+      spark.sql(s"SHOW OPENIVM REFRESH ELIGIBILITY $mv EXPECT QUERY HASH '$Hash'").head().getString(0)
 
     private def refused(outcome: Either[String, String], reason: String): Boolean =
       outcome.fold(_.contains(reason), _ => false)
@@ -191,21 +218,24 @@ private[commands] object UnpublishedRefreshDriver {
         (l.exceptAll(r).count(), r.exceptAll(l).count())
       }
       val parentRows = s"SELECT $columns FROM $parent"
-      val childRows  = s"SELECT id, label FROM $child"
+      val childRows  = s"SELECT $readerColumns FROM $child"
       def differs(left: String, right: String, what: String): Unit = {
         val (missing, extra) = bag(left, right)
         require(missing == 0L && extra == 0L, s"$at: $what (missing $missing rows, extra $extra rows)")
       }
       differs(body, parentRows, s"$parent differs from its query")
-      differs(s"SELECT id, label FROM ($body)", childRows, s"$child differs from its query")
-      differs(s"SELECT id, label FROM $parent", childRows, s"$child differs from $parent")
+      differs(reader(s"($body)"), childRows, s"$child differs from its query")
+      differs(reader(parent), childRows, s"$child differs from $parent")
     }
 
-    private def create(mv: String, query: String): Unit = {
+    private def create(mv: String, query: String, ifNotExists: Boolean = false): Unit = {
       val policy = if (c.policy == "auto") "AUTO" else "INCREMENTAL STRICT"
+      // The aggregate parent keeps a clustered layout, as #485's view does.
+      val layout = if (c.aggregate && mv == parent) "CLUSTER BY (g) " else ""
       sql(
-        s"CREATE MATERIALIZED VIEW $mv TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$Hash') " +
-          s"REFRESH POLICY $policy AS $query"
+        s"CREATE MATERIALIZED VIEW ${if (ifNotExists) "IF NOT EXISTS " else ""}$mv " +
+          s"TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$Hash') ${layout}REFRESH POLICY $policy " +
+          s"AS $query"
       )
     }
 
@@ -215,22 +245,25 @@ private[commands] object UnpublishedRefreshDriver {
       sql(s"CREATE TABLE $labels (id INT, label STRING) USING DELTA$cdf")
       sql(s"INSERT INTO $items VALUES (1), (1), (2)")
       // A window that starts with rows deletes them before it inserts their new positions.
-      if (c.window) sql(s"INSERT INTO $labels VALUES (5, 'z')")
+      if (c.window || c.aggregate) sql(s"INSERT INTO $labels VALUES (5, 'z')")
       create(parent, body)
-      create(child, s"SELECT id, label FROM $parent")
+      create(child, reader(parent))
       sql(s"INSERT INTO $labels VALUES (1, 'a')")
       if (c.sync) OpenIvmStateSync.backupNow(spark)
-      def stop(): Unit = Runtime.getRuntime.halt(73)
+      def stop(): Unit                  = Runtime.getRuntime.halt(73)
+      def run(): Either[String, String] = if (c.full) refreshFull(parent) else refresh(parent)
       val outcome = c.cut match {
-        case "k0" => CommandConcurrencyInjection.withBeforeLaterTargetWrite(stop())(refresh(parent))
-        case "k1" => CommandConcurrencyInjection.withBeforeRefreshFinalize(stop())(refresh(parent))
-        case _    => CommandConcurrencyInjection.withBeforeRefreshPublication(stop())(refresh(parent))
+        case "kc" => CommandConcurrencyInjection.withBeforeRefreshCapture(stop())(run())
+        case "k0" => CommandConcurrencyInjection.withBeforeLaterTargetWrite(stop())(run())
+        case "k1" => CommandConcurrencyInjection.withBeforeRefreshFinalize(stop())(run())
+        case _    => CommandConcurrencyInjection.withBeforeRefreshPublication(stop())(run())
       }
       sys.error(s"The ${c.cut} cut was not reached: $outcome")
     }
 
     def recover(): Unit = {
       val start = state()
+      if (c.full) return recoverFull(start)
       require(start.parentHead > start.parentLast, s"The stopped refresh left no unpublished commit: $start")
       val orphan = c.mode == "intercept" && c.cut == "k2" && !c.sync
       require(start.childPending == (if (orphan) 1 else 0), s"Unexpected pending stages: $start")
@@ -330,6 +363,24 @@ private[commands] object UnpublishedRefreshDriver {
           }
           require(!history(parent, start.parentLast).exists(_._2 == "RESTORE"), "A consumed refresh was rolled back")
       }
+    }
+
+    // A driver stopped inside the parent's REFRESH ... FULL: before its recompute wrote, after the recompute committed,
+    // or after it recorded its reader's changes. Each run restates a view, as dbt's CREATE IF NOT EXISTS does, then
+    // refreshes it. Neither refresh refuses, ELIGIBILITY agrees, and the STRICT reader stays incremental and exact.
+    private def recoverFull(start: State): Unit = {
+      val committed = c.cut != "kc"
+      require((start.parentHead > start.parentLast) == committed, s"Unexpected state after the ${c.cut} stop: $start")
+      Seq(parent -> body, child -> reader(parent)).foreach { case (mv, query) =>
+        create(mv, query, ifNotExists = true)
+        val ready = eligibility(mv)
+        val read  = refresh(mv)
+        require(read.isRight, s"$mv after the stop, ELIGIBILITY $ready: $read; ${history(parent, start.parentLast)}")
+        require(ready == "eligible", s"$mv refreshed ($read), but ELIGIBILITY reported $ready")
+      }
+      requireExact("after recovery")
+      outcomes.clear()
+      quietAndNext(start)
     }
 
     // Adds a copy of one target file directly through Delta, as another writer would.
@@ -467,9 +518,12 @@ abstract class UnpublishedRefreshCrashBase extends AnyFunSpec with Matchers {
       catalog: String = "rocksdb",
       seal: Boolean = false,
       window: Boolean = false,
-      lease: Boolean = true
+      lease: Boolean = true,
+      full: Boolean = false,
+      aggregate: Boolean = false
   ): Unit = {
-    val c    = UnpublishedRefreshDriver.Case(prefix, mode, cut, policy, sync, scenario, catalog, seal, window, lease)
+    val c = UnpublishedRefreshDriver
+      .Case(prefix, mode, cut, policy, sync, scenario, catalog, seal, window, lease, full, aggregate)
     val root = Paths.get("target").toAbsolutePath.resolve(s"$prefix-${UUID.randomUUID().toString.take(8)}")
     Files.createDirectories(root)
     for ((phase, exit) <- Seq("crash" -> 73, "recover" -> 0)) {
@@ -670,4 +724,38 @@ class UnpublishedRefreshRestoredTargetSpec extends UnpublishedRefreshCrashBase {
   it("refuses, without changes, a refresh after a RESTORE while a pending stage names no refresh") {
     crashAndRecover("intercept", "k2", "auto", sync = false, "restore-unattributed")
   }
+}
+
+/** A driver that stops inside a STRICT view's REFRESH ... FULL, before its recompute writes, after the recompute
+  * commits, or after it records its reader's changes, leaves the STRICT view that reads it refreshing incrementally
+  * and exactly once both views are restated and refreshed, as dbt runs them (#485). The upstream view is a join, or
+  * a clustered aggregate whose table keeps hidden columns.
+  */
+abstract class UnpublishedRefreshFullBase(mode: String, aggregate: Boolean = false)
+    extends UnpublishedRefreshCrashBase {
+  Seq(
+    "kc" -> "before its recompute writes",
+    "k1" -> "after its recompute commits",
+    "k2" -> "after it records its reader's changes"
+  ).foreach { case (cut, when) =>
+    it(s"keeps a STRICT reader incremental after a driver stops a REFRESH ... FULL $when") {
+      crashAndRecover(mode, cut, "strict", sync = true, "full", full = true, aggregate = aggregate)
+    }
+  }
+}
+
+class UnpublishedRefreshFullCdfSpec extends UnpublishedRefreshFullBase("cdf") {
+  protected val prefix = "fkc"
+}
+
+class UnpublishedRefreshFullInterceptSpec extends UnpublishedRefreshFullBase("intercept") {
+  protected val prefix = "fki"
+}
+
+class UnpublishedRefreshFullAggregateCdfSpec extends UnpublishedRefreshFullBase("cdf", aggregate = true) {
+  protected val prefix = "fka"
+}
+
+class UnpublishedRefreshFullAggregateInterceptSpec extends UnpublishedRefreshFullBase("intercept", aggregate = true) {
+  protected val prefix = "fkb"
 }

@@ -5,10 +5,12 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.openivm.spark.common.{MvCatalog, RefreshTypeCode}
 import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParityMode}
 
-/** Views over joins to deduplicated lookups whose changes the compiled program applies wrongly (#444, #443):
-  * INCREMENTAL STRICT refuses them at EXPLAIN, CREATE and ALTER, AUTO recomputes them after their lookup changes,
-  * ADVANCE SOURCE VERSIONS refuses a change to their pinned lookup, and the shapes a refresh maintains exactly stay
-  * incremental.
+/** Views over joins to deduplicated lookups. The refresh counts the membership of a DISTINCT lookup that reads one
+  * table or view row by row (#444), so a count over a join to it stays incremental under INCREMENTAL STRICT, and
+  * ADVANCE SOURCE VERSIONS maintains it at the new versions. An anti-join that compares a column its lookup computes
+  * misses rows (#443): AUTO recomputes it after its lookup changes, and INCREMENTAL STRICT refuses it at EXPLAIN and
+  * CREATE in intercept mode and keeps it exact in CDF mode. ADVANCE SOURCE VERSIONS refuses a change to a pinned lookup
+  * that a refresh would recompute.
   */
 abstract class DeduplicatedLookupScenarios extends SemiAntiStrictScenarios("deduplicated-lookup") {
   self: IvmParityMode =>
@@ -69,9 +71,7 @@ abstract class DeduplicatedLookupScenarios extends SemiAntiStrictScenarios("dedu
       }
     }
 
-  it(
-    "refuses SELECT DISTINCT over a join to a DISTINCT lookup under INCREMENTAL STRICT, and recomputes it under AUTO"
-  ) {
+  it("maintains SELECT DISTINCT over a join to a DISTINCT lookup under INCREMENTAL STRICT") {
     val (a, b) = tables("dlk_count")
     val views = Seq(
       "dlk_count_plain" -> s"SELECT DISTINCT x.k FROM $a x JOIN (SELECT DISTINCT k2 AS s0 FROM $b) s ON x.k2 = s.s0",
@@ -86,16 +86,13 @@ abstract class DeduplicatedLookupScenarios extends SemiAntiStrictScenarios("dedu
       "dlk_count_exists" ->
         s"SELECT DISTINCT x.k FROM $a x WHERE EXISTS (SELECT 1 FROM $b y WHERE y.k = CAST(x.k2 AS STRING))"
     )
-    views.foreach { case (view, query) =>
-      withClue(query)(refused(s"${view}_strict", query, "deduplicated_lookup_count", s"the distinct rows of `$b`"))
-      create(view, query, "AUTO")
-      strategy(view) shouldBe "AGGREGATE_GROUP"
-    }
-    refreshed(views, changes("dlk_count"), recomputes = (_, change) => change.contains(b))
-    val error = intercept[AnalysisException](
-      sql("ALTER MATERIALIZED VIEW dlk_count_plain SET REFRESH POLICY INCREMENTAL STRICT")
-    )
-    error.getMessage should include("deduplicated_lookup_count")
+    val twins = views.map { case (view, query) => s"${view}_auto" -> query }
+    views.foreach { case (view, query) => create(view, query) }
+    twins.foreach { case (view, query) => create(view, query, "AUTO") }
+    (views ++ twins).foreach { case (view, _) => strategy(view) shouldBe "AGGREGATE_GROUP" }
+    refreshed(views ++ twins, changes("dlk_count"))
+    sql("ALTER MATERIALIZED VIEW dlk_count_plain_auto SET REFRESH POLICY INCREMENTAL STRICT")
+    refreshed(twins.take(1), Seq(s"DELETE FROM $b WHERE k = 'z'", s"DELETE FROM $b WHERE k = 'w'"))
   }
 
   it("keeps the views over DISTINCT lookups it maintains exactly incremental under INCREMENTAL STRICT") {
@@ -121,30 +118,18 @@ abstract class DeduplicatedLookupScenarios extends SemiAntiStrictScenarios("dedu
     refreshed(views, changes("dlk_exact"), inputs = Seq("dlk_exact_lookup"))
   }
 
-  it("keeps SELECT DISTINCT over materialized views joined to their DISTINCT rows incremental in CDF mode only") {
+  it("keeps SELECT DISTINCT over materialized views joined to their DISTINCT rows incremental") {
     val (a, b) = inputs("dlk_viewed", facts, codes)
     val views = Seq(
       "dlk_viewed_join" -> s"SELECT DISTINCT x.k FROM $a x JOIN (SELECT DISTINCT k2 AS s0 FROM $b) s ON x.k2 = s.s0",
-      "dlk_viewed_in"   -> s"SELECT DISTINCT x.k FROM $a x WHERE x.k2 IN (SELECT k2 FROM $b)"
+      "dlk_viewed_in"   -> s"SELECT DISTINCT x.k FROM $a x WHERE x.k2 IN (SELECT k2 FROM $b)",
+      "dlk_viewed_cast" ->
+        s"SELECT DISTINCT x.k FROM $a x JOIN (SELECT DISTINCT k AS s0 FROM $b) s ON CAST(x.k2 AS STRING) = s.s0"
     )
-    val cast =
-      s"SELECT DISTINCT x.k FROM $a x JOIN (SELECT DISTINCT k AS s0 FROM $b) s ON CAST(x.k2 AS STRING) = s.s0"
-    refused("dlk_viewed_cast", cast, "deduplicated_lookup_count", s"the distinct rows of `$b`")
-    if (modeLabel == "cdf") {
-      views.foreach { case (view, query) => create(view, query) }
-      refreshed(views, changes("dlk_viewed"), inputs = Seq(a, b))
-    } else {
-      views.foreach { case (view, query) =>
-        refused(s"${view}_strict", query, "deduplicated_lookup_count", s"the distinct rows of `$b`")
-        create(view, query, "AUTO")
-      }
-      refreshed(
-        views,
-        changes("dlk_viewed"),
-        inputs = Seq(a, b),
-        recomputes = (_, change) => change.contains("dlk_viewed_b")
-      )
-    }
+    val twins = views.map { case (view, query) => s"${view}_auto" -> query }
+    views.foreach { case (view, query) => create(view, query) }
+    twins.foreach { case (view, query) => create(view, query, "AUTO") }
+    refreshed(views ++ twins, changes("dlk_viewed"), inputs = Seq(a, b))
   }
 
   it("recomputes an anti-join that compares a column its lookup computes, refusing it in intercept mode only") {
@@ -214,12 +199,16 @@ abstract class DeduplicatedLookupScenarios extends SemiAntiStrictScenarios("dedu
         "ON x.v = s.s0 WHERE s.s0 IS NULL"
     val excluded = (v: Long) =>
       s"SELECT x.* FROM $a x WHERE NOT EXISTS (SELECT 1 FROM $b VERSION AS OF $v y WHERE CAST(y.k2 AS STRING) = x.v)"
+    // A refresh can't count the membership of a DISTINCT over another DISTINCT.
+    val nested = (v: Long) =>
+      s"SELECT DISTINCT x.k FROM $a x JOIN (SELECT DISTINCT k2 AS s0 FROM (SELECT DISTINCT k, k2 FROM $b " +
+        s"VERSION AS OF $v) d) s ON x.k2 = s.s0"
     val counted = (v: Long) =>
       s"SELECT DISTINCT x.k FROM $a x JOIN (SELECT DISTINCT k2 AS s0 FROM $b VERSION AS OF $v) s ON x.k2 = s.s0"
     val views = (if (modeLabel == "cdf")
                    Seq(("dlk_pinned_excluded", "INCREMENTAL STRICT", "computed_lookup_null_test", excluded))
                  else Nil) ++ Seq(
-      ("dlk_pinned_count", "AUTO", "deduplicated_lookup_count", counted),
+      ("dlk_pinned_count", "AUTO", "deduplicated_lookup_count", nested),
       ("dlk_pinned_grouped", "AUTO", "grouped_lookup_null_test", grouped),
       ("dlk_pinned_grouped_strict", "INCREMENTAL STRICT", "grouped_lookup_null_test", grouped),
       ("dlk_pinned_computed", "AUTO", "computed_lookup_null_test", computed)
@@ -228,10 +217,14 @@ abstract class DeduplicatedLookupScenarios extends SemiAntiStrictScenarios("dedu
       s"SELECT DISTINCT x.k FROM $a VERSION AS OF $v x JOIN (SELECT DISTINCT k2 AS s0 FROM $b VERSION AS OF $b0) s " +
         "ON x.k2 = s.s0"
     views.foreach { case (view, policy, _, query) => create(view, query(b0), policy) }
+    create("dlk_pinned_counted", counted(b0))
     create("dlk_pinned_facts", factsAt(a0), "AUTO")
     Seq(s"DELETE FROM $b WHERE k = 'x'", s"DELETE FROM $b WHERE k2 = 9", s"INSERT INTO $b VALUES ('a', 1, 6)")
       .foreach(sql)
     val b1 = version(b)
+    // The refresh counts the membership of a DISTINCT over one table, so the advance maintains it at the new version.
+    sql(s"ALTER MATERIALIZED VIEW dlk_pinned_counted ADVANCE SOURCE VERSIONS ($b = $b1)")
+    assertMvCorrect("dlk_pinned_counted", counted(b1))
     views.foreach { case (view, policy, reason, query) =>
       withClue(s"$view: ") {
         val error = intercept[AnalysisException](

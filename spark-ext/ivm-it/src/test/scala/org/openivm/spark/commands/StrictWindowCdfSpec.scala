@@ -14,6 +14,8 @@ import org.openivm.spark.common.{
   DeltaTableVersion,
   FeatureGate,
   MvCatalog,
+  MvMetadata,
+  RefreshPolicy,
   RefreshProfileCatalog
 }
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
@@ -1243,7 +1245,7 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     }
   }
 
-  it("refuses an unanchored window join at CREATE, and without repairing a lagging cursor once set STRICT") {
+  it("refuses an unanchored window join at CREATE and at ALTER, and without repairing a lagging cursor once STRICT") {
     sql("CREATE TABLE sw_input_rows (k INT, fk INT, t INT) USING DELTA")
     sql("CREATE TABLE sw_text (id INT, v STRING) USING DELTA")
     sql("INSERT INTO sw_input_rows VALUES (1,1,2),(2,2,3)")
@@ -1252,11 +1254,20 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       |SELECT a.k,b.v FROM a LEFT JOIN sw_text b ON a.fk<b.id WHERE a.r=1""".stripMargin
     intercept[AnalysisException](sql(s"CREATE MATERIALIZED VIEW sw_no_owner $strict AS $q")).getMessage should
       include("equality anchor")
-    // A view made STRICT after CREATE still reaches the refresh, which refuses it before writing.
+    // ALTER refuses it as CREATE does, and the view keeps its policy (#458).
     val view = "sw_no_owner_later"
+    val id   = spark.sessionState.sqlParser.parseTableIdentifier(view)
     sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY AUTO AS $q")
-    sql(s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY INCREMENTAL STRICT")
-    val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+    intercept[AnalysisException](
+      sql(s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY INCREMENTAL STRICT")
+    ).getMessage should include("equality anchor")
+    val meta = MvCatalog.lookup(spark, id).get
+    meta.refreshPolicy shouldBe RefreshPolicy.Auto
+    // A view an engine without that check made STRICT still reaches the refresh, which refuses it before writing.
+    MvCatalog.upsert(
+      spark,
+      meta.copy(properties = meta.properties ++ MvMetadata.refreshPolicyProperties(RefreshPolicy.IncrementalStrict))
+    )
     meta.sourceTables.foreach(s => CdfWatermarkCatalog.put(spark, view, s, 0L))
     sql("UPDATE sw_text SET v='new' WHERE id=2")
     rejectWithoutProgress(view).getMessage should include("equality anchor")

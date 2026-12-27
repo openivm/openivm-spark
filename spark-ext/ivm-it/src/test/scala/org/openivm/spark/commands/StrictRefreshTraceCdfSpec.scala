@@ -1,14 +1,15 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.{AnalysisException, Row}
-import org.openivm.spark.common.FeatureGate
+import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshPolicy}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import scala.util.{Failure, Success, Try}
 
 /** A STRICT refresh repairs some window views by the window partitions a change reaches, and refuses a change it can't
-  * trace there. CREATE and EXPLAIN build that trace for a change to each input and refuse such a view with the
-  * refresh's reason, so a STRICT view is either refused up front or refreshes exactly after changes to its inputs.
+  * trace there. CREATE, EXPLAIN and ALTER to STRICT build that trace for a change to each input and refuse such a view
+  * with the refresh's reason, so a STRICT view is either refused up front or refreshes exactly after changes to its
+  * inputs.
   */
 class StrictRefreshTraceCdfSpec extends IvmParitySpecBase("strict-refresh-trace") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
@@ -98,5 +99,75 @@ class StrictRefreshTraceCdfSpec extends IvmParitySpecBase("strict-refresh-trace"
         "DELETE FROM srt_b_t WHERE id = 'r2'"
       )
     )
+  }
+
+  it("refuses at ALTER to STRICT what CREATE refuses, with the same reason, and keeps the view's policy") {
+    sql("CREATE TABLE srt_c_snaps (id STRING, dt DATE, t TIMESTAMP, a STRING) USING DELTA")
+    sql(
+      """INSERT INTO srt_c_snaps VALUES
+        | ('i1', DATE'2026-12-20', TIMESTAMP'2026-12-20 01:00:00', 'x1'),
+        | ('i1', DATE'2026-12-20', TIMESTAMP'2026-12-20 03:00:00', 'x2'),
+        | ('i2', DATE'2026-12-20', TIMESTAMP'2026-12-20 02:00:00', 'y1'),
+        | ('i1', DATE'2026-12-19', TIMESTAMP'2026-12-19 05:00:00', 'z1')""".stripMargin
+    )
+    val latest = "dt = (SELECT MAX(dt) FROM srt_c_snaps)"
+    // The first two window the latest date's rows by a partition that the date doesn't follow (#458).
+    val views = Seq(
+      "srt_c_latest" ->
+        s"""WITH r AS (SELECT id, dt, t, a, MAX(t) OVER (PARTITION BY id) AS mt FROM srt_c_snaps WHERE $latest)
+           |SELECT id, dt, t, a FROM r WHERE t = mt""".stripMargin,
+      "srt_c_joined" ->
+        s"""WITH f AS (SELECT id, dt, t, a FROM srt_c_snaps WHERE $latest),
+           |w AS (SELECT DISTINCT id, MAX(t) OVER (PARTITION BY id) AS mt FROM srt_c_snaps)
+           |SELECT w.id, w.mt, f.dt, f.a FROM w LEFT JOIN f ON w.id = f.id AND w.mt = f.t""".stripMargin,
+      "srt_c_keyed" ->
+        "SELECT id, t, a FROM (SELECT id, t, a, MAX(t) OVER (PARTITION BY id) AS mt FROM srt_c_snaps) WHERE t = mt"
+    )
+    def refused(statement: => Any): Option[String] = Try(statement) match {
+      case Failure(error: AnalysisException) => Some(error.getMessage)
+      case Failure(error)                    => throw error
+      case Success(_)                        => None
+    }
+    def create(view: String, policy: String, query: String) =
+      sql(
+        s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash') " +
+          s"REFRESH POLICY $policy AS $query"
+      )
+    val verdicts = views.map { case (view, query) =>
+      val created = refused(create(view, "INCREMENTAL STRICT", query))
+      create(s"${view}_auto", "AUTO", query)
+      val altered = refused(sql(s"ALTER MATERIALIZED VIEW ${view}_auto SET REFRESH POLICY INCREMENTAL STRICT"))
+      withClue(s"$view: ") {
+        altered.isDefined shouldBe created.isDefined
+        created.foreach { refusal =>
+          val reason = refusal.linesIterator.find(_.contains("can't trace")).getOrElse(fail(refusal))
+          altered.get should include(
+            s"Cannot set REFRESH POLICY INCREMENTAL STRICT on `${view}_auto`: OPERATOR_NOT_INCREMENTALIZABLE"
+          )
+          altered.get should include(reason)
+          val id = spark.sessionState.sqlParser.parseTableIdentifier(s"${view}_auto")
+          MvCatalog.lookup(spark, id).get.refreshPolicy shouldBe RefreshPolicy.Auto
+        }
+      }
+      created.isDefined
+    }
+    verdicts shouldBe Seq(true, true, false)
+    // The refused views stay on AUTO, which recomputes what it can't trace; the accepted one refreshes under STRICT.
+    Seq(
+      "INSERT INTO srt_c_snaps VALUES ('i1', DATE'2026-12-21', TIMESTAMP'2026-12-21 01:00:00', 'x3')",
+      "UPDATE srt_c_snaps SET a = 'y2' WHERE id = 'i2'",
+      "DELETE FROM srt_c_snaps WHERE dt = DATE'2026-12-21'"
+    ).foreach { change =>
+      sql(change)
+      views.zip(verdicts).foreach { case ((view, query), refusedAtCreate) =>
+        (if (refusedAtCreate) Seq(s"${view}_auto") else Seq(view, s"${view}_auto")).foreach { refreshed =>
+          withClue(s"$refreshed after $change: ") {
+            val outcome = refresh(refreshed).getAs[String]("outcome")
+            if (!refusedAtCreate) outcome shouldBe "incremental_executed"
+            assertMvCorrect(refreshed, query)
+          }
+        }
+      }
+    }
   }
 }

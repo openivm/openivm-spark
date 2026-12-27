@@ -354,4 +354,18 @@ private[commands] object FullSourceSnapshot {
         capture(spark, meta.sourceTables, spark.sql(query).queryExecution.analyzed).exists(_.reproduces(recorded))
       }
     } catch { case NonFatal(_) => false }
+
+  /** True only when the Delta table at `location` holds exactly the rows `query` gives under the session's settings:
+    * the same column names in the same order, the same types up to nullability, and the same rows as a multiset.
+    * False when `query` fails, as it does when a setting such as ANSI mode makes it raise, or when its rows cannot be
+    * compared, as rows with a map cannot.
+    */
+  def holdsRows(spark: SparkSession, location: String, query: String): Boolean =
+    try {
+      val held = spark.read.format("delta").load(location)
+      val rows = spark.sql(query)
+      held.schema.fieldNames.toSeq == rows.schema.fieldNames.toSeq &&
+      DataType.equalsIgnoreNullability(held.schema, rows.schema) &&
+      held.exceptAll(rows).isEmpty && rows.exceptAll(held).isEmpty
+    } catch { case NonFatal(_) => false }
 }

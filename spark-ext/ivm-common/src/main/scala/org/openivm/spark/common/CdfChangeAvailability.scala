@@ -270,8 +270,11 @@ object CdfChangeAvailability {
     }
     val startMetadata =
       if (metadataChanges.isEmpty) snapshot.metadata else StatementSnapshots.at(deltaLog, first).metadata
+    // A log input is read from its data files and deletion vectors, never from a change data feed (LogInputs).
+    val logRead = LogInputs.isLogInput(deltaLog)
     val disabledAt =
-      if (!changeDataFeedEnabled(startMetadata)) Some(first)
+      if (logRead) None
+      else if (!changeDataFeedEnabled(startMetadata)) Some(first)
       else
         metadataChanges.collectFirst {
           case (version, metadata) if version <= endVersionInclusive && !changeDataFeedEnabled(metadata) => version
@@ -299,7 +302,7 @@ object CdfChangeAvailability {
             "column is renamed away and back, so the change feed cannot be applied to rows read before it"
         () => Left(Gap(SourceColumnIdentity.Reason, detail))
       case None =>
-        val files = range.flatMap { case (_, actions) => filesRead(actions, deltaLog.dataPath) }.distinct
+        val files = range.flatMap { case (_, actions) => filesRead(actions, deltaLog.dataPath, logRead) }.distinct
         val conf  = deltaLog.newDeltaHadoopConf()
         // Let small file checks run while the caller opens the next source log.
         // Large ranges still submit their file work one source at a time.
@@ -333,11 +336,12 @@ object CdfChangeAvailability {
     }
   }
 
-  /** Files Delta's change-feed reader opens for one commit. */
-  private def filesRead(actions: Seq[Action], dataPath: Path): Seq[Path] = {
-    val changeFiles = actions.collect { case change: AddCDCFile => change.path }
+  /** Files Delta's change-feed reader opens for one commit, or the log reader of a log input when `logRead`. */
+  private def filesRead(actions: Seq[Action], dataPath: Path, logRead: Boolean): Seq[Path] = {
+    val changeFiles = if (logRead) Nil else actions.collect { case change: AddCDCFile => change.path }
     if (changeFiles.nonEmpty) changeFiles.map(absolute(dataPath, _))
-    else if (actions.exists { case info: CommitInfo => isMergeWithoutChangedRows(info); case _ => false }) Nil
+    else if (!logRead && actions.exists { case info: CommitInfo => isMergeWithoutChangedRows(info); case _ => false })
+      Nil
     else
       actions.flatMap {
         case add: AddFile if add.dataChange =>

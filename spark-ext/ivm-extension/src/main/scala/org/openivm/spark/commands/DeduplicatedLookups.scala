@@ -29,13 +29,20 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Union,
   View
 }
-import org.openivm.spark.common.{ChangeFeedMode, ChangePropagation, MvCatalog, RefreshTypeCode}
+import org.openivm.spark.common.{
+  ChangeFeedMode,
+  ChangePropagation,
+  MvCatalog,
+  NestedDistinctMembership,
+  RefreshTypeCode
+}
 
 /** Joins to deduplicated lookups, a DISTINCT subquery or one grouped by its columns alone, whose changes a view's
   * compiled program applies wrongly:
   *   - a view that keeps a count for each row, as SELECT DISTINCT does, takes the change in how many rows of the lookup
-  *     share a key for the change in whether the key is there. Deleting one of two rows of a key drops the key, and
-  *     deleting both leaves a count below zero that never drops it.
+  *     share a key for the change in whether the key is there, unless the refresh counts the lookup's membership
+  *     ([[NestedDistinctMembership]]). Deleting one of two rows of a key drops the key, and deleting both leaves a
+  *     count below zero that never drops it.
   *   - a row-level view that keeps the rows a lookup doesn't match misses the rows a change to the lookup moves when
   *     the join compares a column the lookup computes, such as `lower(k)`.
   * A refresh recomputes such a view after its lookup changes, so INCREMENTAL STRICT refuses it at CREATE, except the
@@ -46,12 +53,21 @@ private[commands] object DeduplicatedLookups extends PredicateHelper {
   /** A deduplicated side of a join, and the column it computes when the view keeps the rows it doesn't match. */
   final case class Lookup(join: Join, side: LogicalPlan, computed: Option[Expression])
 
-  /** The lookups of a view of `plan`, compiled as `refreshType`, whose changes its program applies wrongly. */
-  def unmaintained(plan: => LogicalPlan, refreshType: Int): Seq[Lookup] = {
+  /** The lookups of a view of `plan`, compiled as `refreshType`, whose changes its program applies wrongly. The
+    * lookups of a view that keeps counts are maintained when `proof`, of the program the refresh runs, counts the
+    * membership of every DISTINCT it reads below its output, at least one for each lookup.
+    */
+  def unmaintained(
+      plan: => LogicalPlan,
+      refreshType: Int,
+      proof: Option[NestedDistinctMembership.Proof] = None
+  ): Seq[Lookup] = {
     lazy val inlined = Try(InlineCTE(alwaysInline = true)(plan)).getOrElse(plan)
-    if (refreshType == RefreshTypeCode.AggregateGroup)
-      inlined.collect { case join: Join => join.children.filter(deduplicated).map(Lookup(join, _, None)) }.flatten
-    else if (refreshType == RefreshTypeCode.SimpleProjection) {
+    if (refreshType == RefreshTypeCode.AggregateGroup) {
+      val lookups =
+        inlined.collect { case join: Join => join.children.filter(deduplicated).map(Lookup(join, _, None)) }.flatten
+      if (proof.exists(_.covers(lookups.size))) Nil else lookups
+    } else if (refreshType == RefreshTypeCode.SimpleProjection) {
       val tested  = nullTested(inlined)
       val grouped = LeftJoinAffectedKeys.groupedLookups(inlined).map(_.join).toSet
       inlined.collect {
@@ -64,9 +80,16 @@ private[commands] object DeduplicatedLookups extends PredicateHelper {
   /** The lookups of [[unmaintained]] that CREATE refuses under INCREMENTAL STRICT. A CDF refresh maintains a count
     * over joins of materialized views that compare their columns as they are, by the keys the changes reach.
     */
-  def refused(spark: SparkSession, plan: LogicalPlan, refreshType: Int, propagation: ChangePropagation): Seq[Lookup] = {
-    val lookups =
-      unmaintained(plan, refreshType).filter(lookup => lookup.computed.isEmpty || propagation.requiresDmlInterception)
+  def refused(
+      spark: SparkSession,
+      plan: LogicalPlan,
+      refreshType: Int,
+      propagation: ChangePropagation,
+      proof: Option[NestedDistinctMembership.Proof] = None
+  ): Seq[Lookup] = {
+    val lookups = unmaintained(plan, refreshType, proof).filter(lookup =>
+      lookup.computed.isEmpty || propagation.requiresDmlInterception
+    )
     val keyed = lookups.nonEmpty && refreshType == RefreshTypeCode.AggregateGroup &&
       propagation.mode == ChangeFeedMode.Cdf && !propagation.requiresDmlInterception &&
       !plan.exists(_.isInstanceOf[Union]) && lookups.forall(l => columnsCompared(l.join)) &&
