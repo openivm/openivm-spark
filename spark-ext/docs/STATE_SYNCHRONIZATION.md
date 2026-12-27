@@ -478,8 +478,29 @@ restorable generation. Guarded SQL checkpoints take a fresh store capture.
 The cache
 retains at most 128 MiB of file bytes across 256 stores, with at most 16 MiB
 and 1,024 files per store. Successful
-generation logs report `fresh`, `reuse`, or `fallback` per hashed store path;
+generation logs report `fresh`, `reuse`, `fallback` or `closed` per hashed store path;
 failed publication logs are reported separately.
+
+## Closed-store capture
+
+A publication captures every store in the state root, including stores no
+statement has open. Capturing a closed store opens it, which writes a new
+MANIFEST, write-ahead log and OPTIONS file into it, recovers its logical
+transactions and seals its newest commit, then checkpoints and closes it.
+
+Once such a capture left nothing to seal, a capture of the same files would
+recover and seal nothing either, and so capture the same state. So while the
+store's files stay exactly as that capture left them (the same paths, sizes,
+modification times and file keys, checked before and after), the next capture
+publishes that checkpoint again instead of opening the store: its table files,
+linked again from the store, and the bytes of its other files, kept in memory.
+The kept bytes are bounded at 128 MiB across 65,536 stores and 4 MiB per store.
+
+A store whose files changed, whose newest commit still awaits its native head,
+or that this application has not captured yet is opened and checkpointed, and
+so is every store in multi-process mode and for guarded SQL. Set
+`spark.openivm.stateSync.closedStoreCopy.enabled` to `false` to open every
+closed store at every capture.
 
 See [guarded refresh](GUARDED_REFRESH.md) for synchronous acknowledgement
 requirements and [bounded telemetry](BOUNDED_TELEMETRY_QUEUE.md#checkpoint-safety-and-sink-topology)
