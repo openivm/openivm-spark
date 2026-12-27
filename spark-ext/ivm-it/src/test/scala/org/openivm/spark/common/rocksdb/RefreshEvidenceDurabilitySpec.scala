@@ -197,4 +197,30 @@ class RefreshEvidenceDurabilitySpec extends IvmParitySpecBase("refresh-evidence-
     startSpark(extraSparkConf)
     evidence(mv) shouldBe recorded.init
   }
+
+  it("records and verifies a no-op refresh of a view over Delta inputs, which writes nothing") {
+    val mv       = "rqd_input_mv"
+    val receipts = new CopyOnWriteArrayList[OpenIvmStateSync.StateSyncRequestReceipt]()
+    sql("CREATE TABLE rqd_input_src (k INT, v BIGINT) USING DELTA")
+    sql("INSERT INTO rqd_input_src VALUES (1, 10), (2, 20)")
+    sql(
+      s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS " +
+        "SELECT k, v FROM rqd_input_src WITH ('changeFeedMode'='cdf') WHERE v > 0"
+    )
+    sql("INSERT INTO rqd_input_src VALUES (3, 30)")
+    refreshMv(mv)
+    refreshMv(mv)
+    val published = commits
+    OpenIvmStateSync.setStateSyncRequestReceiptHookForTesting(receipt => { receipts.add(receipt); () })
+    try refreshMv(mv)
+    finally OpenIvmStateSync.setStateSyncRequestReceiptHookForTesting(null)
+    // Its query doesn't read the clock, so its catalog row stays as it was and its only writes are diagnostic.
+    commits shouldBe published
+    receipts.asScala.map(_.outcome).toSet shouldBe Set("reused_committed_coverage")
+    val noOp = evidence(mv).last
+    noOp.get("outcome").asText() shouldBe "no_pending_deltas"
+    val refreshId = noOp.get("refresh_id").asText()
+    sql(s"VERIFY MATERIALIZED VIEW $mv AT REFRESH '$refreshId'").head().getAs[String]("status") shouldBe "PASS"
+    assertMvCorrect(mv, "SELECT k, v FROM rqd_input_src WHERE v > 0")
+  }
 }

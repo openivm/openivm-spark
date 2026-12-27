@@ -12,6 +12,7 @@ import java.nio.file.Path
 import java.time.Instant
 import java.util.{LinkedHashMap, UUID}
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
 
@@ -86,6 +87,8 @@ final class OpenIvmExecutionSpan private[telemetry] (
   private var rocksDbJvmLockWaitMs             = Option.empty[Long]
   private var rocksDbExternalWaitMs            = Option.empty[Long]
   private var rocksDbBackupMs                  = Option.empty[Long]
+  private var preSpanMs                        = Option.empty[Long]
+  private var preSpanSteps                     = Option.empty[String]
   private var sourceVersions                   = Map.empty[String, OpenIvmTelemetryContract.SourceVersion]
   private var pendingDeltaCount                = 0L
   private var completedAtEpochMs               = Option.empty[Long]
@@ -94,6 +97,9 @@ final class OpenIvmExecutionSpan private[telemetry] (
   private var driverThread                     = Option.empty[String]
   private var completedExportReuseAllowed      = false
   private var emitted                          = false
+
+  // Updated without the span's lock: a barrier read records its wait while it holds the barrier.
+  private val barrierReadWaitNanos = new AtomicLong(0L)
 
   private[telemetry] def matchesCommand(expectedView: String, expectedOperation: String): Boolean =
     lock.synchronized {
@@ -154,6 +160,18 @@ final class OpenIvmExecutionSpan private[telemetry] (
     recordBeforeComplete {
       driverAdmissionMs = addDuration(driverAdmissionMs, durationMs)
     }
+
+  /** The work its command did on this thread before the span started: how long, and the steps it names. */
+  private[telemetry] def recordPreSpan(durationMs: Long, steps: Seq[(String, Long)], barrierWaitNanos: Long): Unit = {
+    recordBeforeComplete {
+      preSpanMs = Some(math.max(0L, durationMs))
+      if (steps.nonEmpty) preSpanSteps = Some(steps.map { case (step, ms) => s"$step=$ms" }.mkString(","))
+    }
+    recordBarrierReadWait(barrierWaitNanos)
+  }
+
+  def recordBarrierReadWait(nanos: Long): Unit =
+    if (enabled && nanos > 0L) barrierReadWaitNanos.addAndGet(nanos)
 
   def recordCatalogPublicationAdmission(width: Int, durationMs: Long): Unit =
     recordBeforeComplete {
@@ -569,6 +587,10 @@ final class OpenIvmExecutionSpan private[telemetry] (
     putMillis("rocksdb_jvm_lock_wait_ms", rocksDbJvmLockWaitMs)
     putMillis("rocksdb_external_lock_wait_ms", rocksDbExternalWaitMs)
     putMillis("rocksdb_backup_ms", rocksDbBackupMs)
+    putMillis("pre_span_ms", preSpanMs)
+    preSpanSteps.foreach(fields.put("pre_span_steps", _))
+    val barrierWaitMs = TimeUnit.NANOSECONDS.toMillis(barrierReadWaitNanos.get())
+    if (barrierWaitMs > 0L) putCount("barrier_read_wait_ms", barrierWaitMs)
     OpenIvmExecutionSpan.Json.writeValueAsString(fields)
   }
 
@@ -1073,6 +1095,7 @@ object OpenIvmExecutionSpan extends Logging {
   @volatile private var stateSyncSerializationHookForTesting: () => Unit           = null
   private val current                  = new ThreadLocal[OpenIvmExecutionSpan]()
   private val pending                  = new ThreadLocal[PendingDurations]()
+  private val preSpan                  = new ThreadLocal[PreSpanWindow]()
   private val RequestIdKeys            = Seq("openivm.request_id", "request_id", "requestId")
   private val DbtNodeIdKeys            = Seq("openivm.node_id", "spark.jobGroup.id")
   private val PendingTtlNanos          = TimeUnit.SECONDS.toNanos(30L)
@@ -1186,6 +1209,11 @@ object OpenIvmExecutionSpan extends Logging {
       sinkDisjoint = sinkDisjoint
     )
     consumePending(span, nowNanos)
+    Option(preSpan.get()).filter(_.operation == span.operation).foreach { window =>
+      preSpan.remove()
+      val beforeMs = TimeUnit.NANOSECONDS.toMillis(nowNanos - window.startedNanos)
+      span.recordPreSpan(beforeMs, window.steps, window.barrierNanos)
+    }
     current.set(span)
     span
   }
@@ -1356,6 +1384,47 @@ object OpenIvmExecutionSpan extends Logging {
   def observeRocksDbBackup(nanos: Long): Unit =
     if (nanos >= 0L) Option(current.get()).foreach(_.recordRocksDbBackup(TimeUnit.NANOSECONDS.toMillis(nanos)))
 
+  /** The work a CREATE or REFRESH does on its thread before its execution span starts, which that span reports. */
+  private final class PreSpanWindow(val operation: String, val startedNanos: Long) {
+    var steps        = Vector.empty[(String, Long)]
+    var barrierNanos = 0L
+  }
+
+  /** Runs a CREATE or REFRESH statement, reporting on its span what it did before the span started. A statement that
+    * runs inside another's window or span leaves them as they are.
+    */
+  def command[A](operation: String)(body: => A): A =
+    if (current.get() != null || preSpan.get() != null) body
+    else {
+      preSpan.set(new PreSpanWindow(normalizeOperation(operation), System.nanoTime()))
+      try body
+      finally preSpan.remove()
+    }
+
+  /** Times `body` as a step of the window [[command]] opened on this thread, before its span starts. */
+  def preSpanStep[A](step: String)(body: => A): A = {
+    val window = preSpan.get()
+    if (window == null || current.get() != null) body
+    else {
+      val started = System.nanoTime()
+      try body
+      finally {
+        val ms = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+        window.steps = window.steps.indexWhere(_._1 == step) match {
+          case -1 => window.steps :+ (step -> ms)
+          case at => window.steps.updated(at, step -> (window.steps(at)._2 + ms))
+        }
+      }
+    }
+  }
+
+  /** A wait to read OpenIVM state while a state-sync capture held it: the running span's, or its command's before it. */
+  def observeBarrierReadWait(nanos: Long): Unit =
+    if (nanos > 0L) Option(current.get()) match {
+      case Some(span) => span.recordBarrierReadWait(nanos)
+      case None       => Option(preSpan.get()).foreach(window => window.barrierNanos += nanos)
+    }
+
   def needsProfileStepTiming(stepName: String): Boolean =
     stepName == "create_catalog_lookup" ||
       stepName == "create_analyze_query" ||
@@ -1368,6 +1437,7 @@ object OpenIvmExecutionSpan extends Logging {
   private[telemetry] def resetForTesting(): Unit = {
     current.remove()
     pending.remove()
+    preSpan.remove()
     resetStateSyncForTesting()
   }
 

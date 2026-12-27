@@ -4,7 +4,7 @@ import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileSystem, LocalFileSystem, Path, RawLocalFileSystem}
 import org.apache.spark.sql.SparkSession
 import org.openivm.spark.common.{FeatureGate, OpenIvmStatePaths}
-import org.openivm.spark.telemetry.{BoundedTelemetryQueue, BoundedTelemetryRuntime}
+import org.openivm.spark.telemetry.{BoundedTelemetryQueue, BoundedTelemetryRuntime, OpenIvmExecutionSpan}
 import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
 
 import java.nio.file.{Files, NoSuchFileException, Path => NioPath, Paths}
@@ -287,8 +287,11 @@ private[openivm] object OpenIvmStateBarrier {
   private def withRead[A](state: RootState)(body: => A): A = {
     val ticket = ticketFor(state)
     if (ticket == null) {
-      val lock = state.lock.readLock()
+      val lock    = state.lock.readLock()
+      val started = System.nanoTime()
       lock.lock()
+      // A read waits here only while a capture holds the barrier or queues for it.
+      OpenIvmExecutionSpan.observeBarrierReadWait(System.nanoTime() - started)
       try body
       finally lock.unlock()
     } else if (ticket.dirty) body

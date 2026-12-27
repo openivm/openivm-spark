@@ -284,6 +284,21 @@
       "type": "integer",
       "minimum": 0
     },
+    "pre_span_ms": {
+      "description": "How long the command ran on its thread before this span started.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "pre_span_steps": {
+      "description": "Milliseconds of each named step of pre_span_ms, in order.",
+      "type": "string",
+      "pattern": "^[a-z_]+=[0-9]+(,[a-z_]+=[0-9]+)*$"
+    },
+    "barrier_read_wait_ms": {
+      "description": "How long the command waited, before and during this span, to read OpenIVM state while a state-sync capture held it.",
+      "type": "integer",
+      "minimum": 0
+    },
     "lock_acquisitions": {
       "type": "array",
       "items": {

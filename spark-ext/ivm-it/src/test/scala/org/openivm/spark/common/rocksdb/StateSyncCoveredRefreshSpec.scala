@@ -1,9 +1,11 @@
 package org.openivm.spark.common.rocksdb
 
-import org.openivm.spark.common.FeatureGate
+import org.openivm.spark.commands.EvaluationClock
+import org.openivm.spark.common.{FeatureGate, MvCatalog, MvMetadata}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import java.io.{File, IOException}
+import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.{CopyOnWriteArrayList, Executors}
 import scala.concurrent.duration._
@@ -20,6 +22,7 @@ class StateSyncCoveredRefreshSpec extends IvmParitySpecBase("state-sync-covered"
     FeatureGate.StateSyncAsyncEnabledKey -> "false",
     FeatureGate.StatePathKey             -> state.getPath,
     FeatureGate.ProfileRefreshKey        -> "true",
+    "spark.sql.session.timeZone"         -> "UTC",
     // A maintenance pass that retires old manifests is a durable change of its own, published by the next command.
     OpenIvmRocksDBConf.MaintenanceIntervalKey -> "1h"
   )
@@ -41,6 +44,18 @@ class StateSyncCoveredRefreshSpec extends IvmParitySpecBase("state-sync-covered"
 
   private def commits: Seq[String] =
     Option(new File(remote, ".openivm-state-sync/commits").list()).toSeq.flatten.filter(_.endsWith(".commit")).sorted
+
+  private def stored(view: String): MvMetadata =
+    MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+
+  /** The stores `body` writes durably, which every state-sync request after them waits to have published. */
+  private def durableWrites(body: => Unit): Seq[String] = {
+    val written = new CopyOnWriteArrayList[String]()
+    OpenIvmStateBarrier.setWriteObserverForTesting((path, durable) => if (durable) { written.add(path); () })
+    try body
+    finally OpenIvmStateBarrier.setWriteObserverForTesting(null)
+    written.asScala.toSeq
+  }
 
   /** A new driver: its local state is gone, so its first command restores the newest published generation. */
   private def newDriver(): Unit = {
@@ -94,7 +109,7 @@ class StateSyncCoveredRefreshSpec extends IvmParitySpecBase("state-sync-covered"
     all.foreach { case (name, query) => assertMvCorrect(name, query) }
   }
 
-  it("publishes the catalog row that a no-op refresh of a STRICT view over a skip-listed source rewrites") {
+  it("acknowledges a no-op refresh of a STRICT view over a skip-listed source without writing its catalog row") {
     val log = "sscr_log_src WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
     sql("CREATE TABLE sscr_log_src (id INT, k INT, v INT) USING DELTA")
     sql("INSERT INTO sscr_log_src VALUES (1, 1, 10), (2, 2, 20), (3, 1, 30)")
@@ -113,18 +128,84 @@ class StateSyncCoveredRefreshSpec extends IvmParitySpecBase("state-sync-covered"
     // The first refresh after a consumed change advances each view's cut.
     strict.foreach { case (name, _) => refreshMv(name) }
     val published = commits
+    val rows      = strict.map { case (name, _) => stored(name) }
     receipts.clear()
-    // Such a view records its evaluation clock on every refresh, so a no-op refresh rewrites its catalog row.
-    strict.foreach { case (name, _) => refreshMv(name) }
-    commits.last should not be published.last
-    receipts.asScala should not be empty
-    receipts.asScala.foreach(_.acknowledged shouldBe true)
+    // Their queries don't read the clock, so they keep the evaluation clock their rows record, and write nothing.
+    durableWrites(strict.foreach { case (name, _) => refreshMv(name) }) shouldBe empty
+    strict.map { case (name, _) => stored(name) } shouldBe rows
+    commits shouldBe published
+    receipts.asScala.map(_.outcome).toSet shouldBe Set("reused_committed_coverage")
     strict.foreach { case (name, (_, expected)) => assertMvCorrect(name, expected) }
 
+    // A change after them still refreshes exactly, also from the state a new driver restores.
     sql("INSERT INTO sscr_log_src VALUES (5, 1, 50)")
     strict.foreach { case (name, _) => refreshMv(name) }
+    strict.foreach { case (name, (_, expected)) => assertMvCorrect(name, expected) }
     newDriver()
     strict.foreach { case (name, (_, expected)) => assertMvCorrect(name, expected) }
+  }
+
+  it("acknowledges a concurrent burst of no-op refreshes of STRICT views over skip-listed sources without a write") {
+    val views = (1 to 3).flatMap { i =>
+      val src  = s"sscr_burst${i}_src"
+      val read = s"$src WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
+      sql(s"CREATE TABLE $src (id INT, k INT, v INT) USING DELTA")
+      sql(s"INSERT INTO $src VALUES (1, 1, 10), (2, 2, 20)")
+      Seq(
+        s"sscr_burst${i}_proj" -> (s"SELECT id, k, v FROM $read WHERE v > 0", s"SELECT id, k, v FROM $src WHERE v > 0"),
+        s"sscr_burst${i}_keys" -> (s"SELECT k, id FROM $read WHERE k > 0", s"SELECT k, id FROM $src WHERE k > 0")
+      )
+    }
+    views.foreach { case (name, (query, _)) =>
+      sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY INCREMENTAL STRICT AS $query")
+    }
+    (1 to 3).foreach(i => sql(s"INSERT INTO sscr_burst${i}_src VALUES (3, 1, 30)"))
+    views.foreach { case (name, _) => refreshMv(name) }
+    views.foreach { case (name, _) => refreshMv(name) }
+    val published = commits
+    receipts.clear()
+    val pool = Executors.newFixedThreadPool(views.size)
+    val written =
+      try
+        durableWrites {
+          implicit val ec: ExecutionContext = ExecutionContext.fromExecutor(pool)
+          Await.result(Future.sequence(views.map { case (name, _) => Future(refreshMv(name)) }), 5.minutes)
+          ()
+        }
+      finally pool.shutdown()
+    written shouldBe empty
+    commits shouldBe published
+    receipts.asScala.map(_.outcome).toSet shouldBe Set("reused_committed_coverage")
+    views.foreach { case (name, (_, expected)) => assertMvCorrect(name, expected) }
+  }
+
+  it("records each refresh's evaluation clock on a view whose query reads it") {
+    // A day window above month-windowed log-mode reads, as ClockWindowDeltaInputSpec keeps STRICT.
+    val read = "WITH ('changeFeedMode' = 'log', 'skipChangeCommits' = 'true')"
+    val months =
+      "ym BETWEEN DATE_FORMAT(DATE_SUB(current_date(), 9), 'yyyyMM') AND DATE_FORMAT(current_date(), 'yyyyMM')"
+    def query(options: String) =
+      s"SELECT * FROM (SELECT k, t, v FROM sscr_clock_a $options WHERE $months UNION ALL " +
+        s"SELECT k, t, v FROM sscr_clock_b $options WHERE $months) u WHERE t >= date_sub(current_date(), 7)"
+    Seq("sscr_clock_a", "sscr_clock_b").foreach { table =>
+      sql(s"CREATE TABLE $table (k INT, t TIMESTAMP, v STRING, ym STRING) USING DELTA")
+      sql(
+        s"INSERT INTO $table VALUES (1, TIMESTAMP '2026-03-01 08:00:00', 'old', '202603'), " +
+          "(2, TIMESTAMP '2026-03-09 23:00:00', 'yesterday', '202603')"
+      )
+    }
+    val at = Instant.parse("2026-03-10T10:30:00Z")
+    EvaluationClock.withFixedClock(at) {
+      sql(s"CREATE MATERIALIZED VIEW sscr_clock_mv REFRESH POLICY INCREMENTAL STRICT AS ${query(read)}").collect()
+    }
+    def clock = stored("sscr_clock_mv").properties("_ivm_clocked_cdf_v1").takeWhile(_ != '|')
+    clock shouldBe at.toString
+    val later = at.plusSeconds(3600L)
+    receipts.clear()
+    EvaluationClock.withFixedClock(later)(refreshMv("sscr_clock_mv"))
+    clock shouldBe later.toString
+    receipts.asScala.map(_.outcome) should contain("published_covered_generation")
+    assertMvCorrect("sscr_clock_mv", query("").replaceAll("(?i)current_date\\(\\)", "DATE '2026-03-10'"))
   }
 
   it("acknowledges concurrent refreshes only with generations that cover each of them") {

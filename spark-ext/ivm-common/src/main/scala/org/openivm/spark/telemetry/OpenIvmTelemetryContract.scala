@@ -98,7 +98,8 @@ object OpenIvmTelemetryContract {
     "refresh_reason",
     "time_travel_pin_status",
     "time_travel_pin_reason",
-    "restatement_check"
+    "restatement_check",
+    "pre_span_steps"
   )
 
   private[telemetry] val IntegralFields: Set[String] = Set(
@@ -126,7 +127,9 @@ object OpenIvmTelemetryContract {
     "rocksdb_flush_failed_count",
     "rocksdb_jvm_lock_wait_ms",
     "rocksdb_external_lock_wait_ms",
-    "rocksdb_backup_ms"
+    "rocksdb_backup_ms",
+    "pre_span_ms",
+    "barrier_read_wait_ms"
   )
 
   private[telemetry] val AllowedFields: Set[String] =

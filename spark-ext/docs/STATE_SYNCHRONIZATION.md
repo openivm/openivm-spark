@@ -222,8 +222,11 @@ generation for every synchronous request batch.
 The driver counts state changes as they happen: a write to a RocksDB store, the
 creation or deletion of a store, and any other change made under the state
 barrier. Writes that change nothing, such as an empty batch, are not counted.
-A view over Delta inputs records its evaluation clock in its catalog row on
-every REFRESH, so even its no-op REFRESH publishes a generation.
+A REFRESH that finds nothing to apply leaves a view over Delta inputs as it was:
+a query that doesn't read the clock evaluates the same at any instant, so the
+view keeps the evaluation clock its catalog row records, and the REFRESH writes
+nothing. A view whose query reads the clock records each REFRESH's clock, so
+even its no-op REFRESH publishes a generation.
 A maintenance pass that retires a store's old commit manifests is counted too,
 so the next request waits for a publication that includes it.
 Writes to the refresh-profile and query-log stores, which only report on past

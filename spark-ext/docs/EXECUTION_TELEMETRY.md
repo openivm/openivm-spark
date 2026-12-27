@@ -53,6 +53,16 @@ check held without its locks, or `full:` and why the statement took them
 (`registration`, `baseline`, `refused` or `stamp`). See
 [Materialized views](MATERIALIZED_VIEWS.md#per-view-refresh-policy).
 
+A CREATE or REFRESH reports how long it ran on its thread before its span
+started as `pre_span_ms`, and the steps of that time it names as
+`pre_span_steps`: `step=ms`, comma-separated, in order. CREATE names
+`check_writer` (the state-sync writer check, which restores a new
+application's state), `lost_view_state`, `published_name`,
+`implicit_declarations` and `declare`; REFRESH names `check_writer` and
+`lost_view_state`. `barrier_read_wait_ms` reports how long the command waited,
+before and during its span, to read OpenIVM state while a state-sync capture
+held it.
+
 ## Optional best-effort mirror
 
 The [bounded telemetry queue](BOUNDED_TELEMETRY_QUEUE.md) can mirror records to local and OneLake destinations without replacing the synchronous export contract above.

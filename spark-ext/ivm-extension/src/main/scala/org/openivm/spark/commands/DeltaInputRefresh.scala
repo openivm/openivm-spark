@@ -920,6 +920,14 @@ private[commands] object DeltaInputRefresh {
     }
   }
 
+  /** The evaluation clock a refresh that applies nothing leaves on its view. A query that doesn't read the clock
+    * evaluates the same at any instant, so it keeps the clock it recorded: the view's row then stays as it was, and the
+    * refresh leaves state sync nothing to publish. Its signature is the current one, as `program.previous` checked when
+    * the refresh started. A query that reads the clock records this refresh's.
+    */
+  private def unchangedClock(meta: MvMetadata, query: LogicalPlan, clock: String): String =
+    if (EvaluationClock.dependsOn(query)) clock else meta.properties(ClockedCdf.Property)
+
   private def result(
       meta: MvMetadata,
       cut: CdfCreateSnapshots.Captured,
@@ -1474,7 +1482,8 @@ private[commands] object DeltaInputRefresh {
         }
       }
     }
-    // An idle cut publishes no rows and no cursor, so it keeps an unproven legacy vector as recorded.
+    // An idle cut publishes no rows and no cursor, so it keeps an unproven legacy vector as recorded, and the clock its
+    // query doesn't read.
     val idle = rebuild.isEmpty && lag.isEmpty && !EvaluationClock.dependsOn(query) && pinned.versions == positions &&
       consumed == positions && published.isEmpty
     if (legacyExact && idle) {
@@ -1485,7 +1494,7 @@ private[commands] object DeltaInputRefresh {
         committed,
         base,
         meta.properties(Property),
-        program.state(ClockedCdf.Property),
+        unchangedClock(meta, query, program.state(ClockedCdf.Property)),
         "no_pending_deltas",
         None,
         scope
@@ -1635,7 +1644,8 @@ private[commands] object DeltaInputRefresh {
               else if (cut.skipped) "skip_change_commits"
               else "maintenance_only"
             )
-        result(meta, cut.pinned, base, cut.encoded, clock, outcome, reason, scope)
+        val kept = if (outcome == "no_pending_deltas") unchangedClock(meta, query, clock) else clock
+        result(meta, cut.pinned, base, cut.encoded, kept, outcome, reason, scope)
       case update: ClockedCdf.Update =>
         val ready = target.update()
         require(ready.version == base && ready.metadata.id == tableId, "Delta subscription target changed before write")

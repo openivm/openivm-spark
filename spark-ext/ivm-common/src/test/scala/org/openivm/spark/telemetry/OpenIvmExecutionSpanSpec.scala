@@ -967,6 +967,42 @@ class OpenIvmExecutionSpanSpec extends AnyFunSpec with Matchers with BeforeAndAf
       payloads.head.get("restatement_check").asText() shouldBe "full:baseline"
     }
 
+    it("reports what a command did before its span started, on its own span only") {
+      val payloads = withLogCapture { appender =>
+        OpenIvmExecutionSpan.command("create") {
+          OpenIvmExecutionSpan.preSpanStep("check_writer")(())
+          OpenIvmExecutionSpan.preSpanStep("declare") {
+            Thread.sleep(5L)
+            // A REFRESH that runs inside the CREATE before its span leaves the CREATE's window to it.
+            OpenIvmExecutionSpan.command("refresh") {
+              OpenIvmExecutionSpan.start("default.inner_mv", "refresh")
+              OpenIvmExecutionSpan.finishActive("no_pending_deltas", "driver-inner")
+            }
+          }
+          OpenIvmExecutionSpan.observeBarrierReadWait(millis(3L))
+          OpenIvmExecutionSpan.start("default.pre_span_mv", "create")
+          OpenIvmExecutionSpan.observeBarrierReadWait(millis(2L))
+          OpenIvmExecutionSpan.finishActive("create_already_exists", "driver-active")
+          OpenIvmExecutionSpan.start("default.pre_span_mv", "refresh")
+          OpenIvmExecutionSpan.finishActive("no_pending_deltas", "driver-active")
+        }
+        spanPayloads(appender.messages)
+      }
+
+      payloads.map(p => p.get("materialized_view").asText() -> p.get("operation").asText()) shouldBe Seq(
+        "default.inner_mv"    -> "refresh",
+        "default.pre_span_mv" -> "create",
+        "default.pre_span_mv" -> "refresh"
+      )
+      val created = payloads(1)
+      created.get("pre_span_ms").asLong() should be >= 5L
+      created.get("pre_span_steps").asText() should fullyMatch regex "check_writer=[0-9]+,declare=([5-9]|[0-9]{2,})"
+      created.get("barrier_read_wait_ms").asLong() shouldBe 5L
+      Seq(payloads.head, payloads(2)).foreach { other =>
+        Seq("pre_span_ms", "pre_span_steps", "barrier_read_wait_ms").foreach(other.has(_) shouldBe false)
+      }
+    }
+
     it("reuses the same command span and does not re-emit for late async backup timing") {
       val payloads = withLogCapture { appender =>
         val span = OpenIvmExecutionSpan.start(

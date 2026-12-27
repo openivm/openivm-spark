@@ -1877,13 +1877,21 @@ object MvCatalog {
 
   def upsert(spark: SparkSession, meta: MvMetadata): Unit =
     OpenIvmStateBarrier.withMutation(spark) {
-      val stored =
-        if (!meta.properties.contains(DeltaSourcePolicy.Property)) meta
-        else {
-          val key = MvMetadata.InputCatalogKey
-          meta.copy(properties = (meta.properties - key) ++ meta.name.catalog.map(key -> _))
-        }
-      backend(spark).upsert(spark, stored)
+      backend(spark).upsert(spark, storedForm(meta))
+    }
+
+  /** Whether the view's row already is the one [[upsert]] would write for `meta`. It reads only the row, so a caller
+    * that holds the view's locks can skip a write that would change nothing, and with it the state-sync publication
+    * that every durable write needs.
+    */
+  private[spark] def stores(spark: SparkSession, meta: MvMetadata): Boolean =
+    lookupStored(spark, meta.name).contains(storedForm(meta))
+
+  private def storedForm(meta: MvMetadata): MvMetadata =
+    if (!meta.properties.contains(DeltaSourcePolicy.Property)) meta
+    else {
+      val key = MvMetadata.InputCatalogKey
+      meta.copy(properties = (meta.properties - key) ++ meta.name.catalog.map(key -> _))
     }
 
   def lookup(spark: SparkSession, name: TableIdentifier): Option[MvMetadata] =

@@ -4765,17 +4765,19 @@ case class CreateMaterializedViewCommand(
 ) extends LeafRunnableCommand {
 
   override def run(spark: SparkSession): Seq[Row] =
-    LakehouseRoots.command(spark)(StatementSnapshots.scanningLatest(LogInputs.scoped(statement(spark))))
+    OpenIvmExecutionSpan.command("create") {
+      LakehouseRoots.command(spark)(StatementSnapshots.scanningLatest(LogInputs.scoped(statement(spark))))
+    }
 
   private def statement(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Materialized view")
-    OpenIvmStateSync.checkWriter(spark)
+    OpenIvmExecutionSpan.preSpanStep("check_writer")(OpenIvmStateSync.checkWriter(spark))
     // A view whose state this application does not have is refused before anything changes; CREATE OR REPLACE releases
     // it (#486). CREATE IF NOT EXISTS adopts the table of such a view whose inputs it reads exactly, and rebuilds its
     // state there.
     val lost =
       if (orReplace || replacing.nonEmpty || adopting.nonEmpty) None
-      else LostViewState.leftover(spark, name).filter(_.refreshed)
+      else OpenIvmExecutionSpan.preSpanStep("lost_view_state")(LostViewState.leftover(spark, name)).filter(_.refreshed)
     lost match {
       case Some(left) if adopts(spark, left) => return copy(adopting = Some(left.tableId)).run(spark)
       case Some(left) =>
@@ -4788,7 +4790,7 @@ case class CreateMaterializedViewCommand(
       case None => ()
     }
     // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
-    val published = MvCatalog.publishedName(spark, name)
+    val published = OpenIvmExecutionSpan.preSpanStep("published_name")(MvCatalog.publishedName(spark, name))
     if (published != name) return copy(name = published).run(spark)
     if (properties.contains(MvColumnContract.UniqueKeyProperty)) MvColumnContract.declaredKey(properties)
     PublicOutputNames.requireNoChangeFeedOutputs(spark, MvCommandHelper.sqlIdent(name), originalQueryText)
@@ -4801,7 +4803,8 @@ case class CreateMaterializedViewCommand(
   // The statement after the checks of its name, query and properties, which the inputs it declares leave as they were.
   private def inputStatement(spark: SparkSession): Seq[Row] = {
     if (sourceOptions.isEmpty && replacing.isEmpty && inputDefaults) {
-      val declared = DeltaInputs.implicitDeclarations(spark, this)
+      val declared =
+        OpenIvmExecutionSpan.preSpanStep("implicit_declarations")(DeltaInputs.implicitDeclarations(spark, this))
       if (declared.nonEmpty) return copy(sourceOptions = declared).inputStatement(spark)
     }
     // Exact pins that relation-local inputs cannot serve keep the usual path, which reads every input exactly.
@@ -4827,7 +4830,10 @@ case class CreateMaterializedViewCommand(
         if (sourceOptions.nonEmpty) DeltaInputPlan.requireApproval(spark, approval)
         // IF NOT EXISTS that restates an existing view declares the unique key it states on the view as it is, or
         // removes the view's key when it states none, as a run that stops declaring the key restates it (#449).
-        val restated = if (ifNotExists) MaterializedViewReplacement.declare(spark, this, approval) else None
+        val restated =
+          if (ifNotExists)
+            OpenIvmExecutionSpan.preSpanStep("declare")(MaterializedViewReplacement.declare(spark, this, approval))
+          else None
         runStatement(spark, approval, restated)
       }
   }
@@ -7900,10 +7906,14 @@ case class RefreshMaterializedViewCommand(
   }
 
   private def statement(spark: SparkSession): Seq[Row] = {
+    OpenIvmExecutionSpan.command("refresh")(refreshStatement(spark))
+  }
+
+  private def refreshStatement(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Materialized view")
-    OpenIvmStateSync.checkWriter(spark)
+    OpenIvmExecutionSpan.preSpanStep("check_writer")(OpenIvmStateSync.checkWriter(spark))
     // A view whose state an earlier driver kept is refused before anything changes (#486).
-    LostViewState.unmaintainable(spark, name).foreach { left =>
+    OpenIvmExecutionSpan.preSpanStep("lost_view_state")(LostViewState.unmaintainable(spark, name)).foreach { left =>
       throw LostViewState.refusal(
         spark,
         left,
@@ -21783,20 +21793,23 @@ case class RefreshMaterializedViewCommand(
       StagingCatalog.recordCompletedRefresh(spark, witnessName, token, newVersion, previousWitness.get.tableId)
     )
     var consumedWithAdvance = false
+    // A refresh of a Delta subscription that leaves its view's row as stored, with nothing consumed and no prepared intent
+    // or staged segment to clear, writes nothing: the view's locks keep that row current, and writing it again would
+    // only make state sync publish a pass for a change that isn't there.
+    var unchanged = false
     profile.timeObservedStep("finalize_catalog_advance") {
       replacementMeta match {
         case _ if propagation.requiresDmlInterception && !FeatureGate.deltaCatalogEnabled(spark) =>
           MvCatalog.finalizeIntercept(spark, meta.name, newVersion, replacementMeta, changeBatches)
           consumedWithAdvance = true
         case Some(updated) =>
-          MvCatalog.upsert(
-            spark,
-            updated.copy(
-              lastVersion = newVersion,
-              properties =
-                updated.properties ++ cursorProperties ++ witnessToken.map(StagingCatalog.CompletedRefreshTokenKey -> _)
-            )
+          val next = updated.copy(
+            lastVersion = newVersion,
+            properties =
+              updated.properties ++ cursorProperties ++ witnessToken.map(StagingCatalog.CompletedRefreshTokenKey -> _)
           )
+          unchanged = sameCut && MvCatalog.stores(spark, next) && RetainedDeltaRows.settled(spark, witnessName)
+          if (!unchanged) MvCatalog.upsert(spark, next)
           consumedWithAdvance = sourceLocal && !FeatureGate.deltaCatalogEnabled(spark)
         case None if propagation.mode == ChangeFeedMode.Cdf =>
           val cdfWatermarks = changeBatches
@@ -21836,7 +21849,7 @@ case class RefreshMaterializedViewCommand(
           throw new IllegalStateException(s"Catalog did not commit the refresh witness for $viewNameStr")
       }
       if (sourceLocal) recordWitness()
-      if (!consumedWithAdvance) {
+      if (!consumedWithAdvance && !unchanged) {
         propagation.markConsumed(spark, if (sourceLocal) witnessName else viewNameStr, changeBatches)
         if (sourceLocal) RetainedDeltaRows.committed(spark, witnessName)
       }

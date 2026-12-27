@@ -113,6 +113,17 @@ private[spark] object RetainedDeltaRows {
     db.foreachPrefix(Family, Staged)((k, _) => OpenIvmRocksDBBatchOps.delete(db, batch, Family, k))
   }
 
+  /** Whether `view` keeps no prepared intent and no staged segment, which committing its view's next cut would clear.
+    * It reads the view's store only where that store exists.
+    */
+  private[spark] def settled(spark: SparkSession, view: String): Boolean =
+    !OpenIvmStatePaths.isExistingDb(statePath(spark, view)) || {
+      val db     = open(spark, view)
+      var staged = false
+      db.foreachPrefix(Family, Staged)((_, _) => staged = true)
+      db.get(Family, Pending).isEmpty && !staged
+    }
+
   def retire(spark: SparkSession, owner: String): Unit =
     if (OpenIvmStatePaths.isExistingDb(statePath(spark, owner))) {
       val db = open(spark, owner)
