@@ -105,7 +105,7 @@ abstract class DecimalOverflowRefreshScenarios(name: String) extends IvmParitySp
                 case Recomputed => (outcome, end) shouldBe (("full_refresh_executed", start + 1))
                 case Applied    => (outcome, end) shouldBe (("incremental_executed", start + 1))
                 case _ =>
-                  Set("incremental_executed", "no_pending_deltas") should contain(outcome)
+                  Set("incremental_executed", "no_pending_deltas", "cdf_net_zero_skip") should contain(outcome)
                   end should be <= start + 1
               }
               sameRows(spark.table(mv), spark.sql(select))
