@@ -13768,6 +13768,17 @@ case class RefreshMaterializedViewCommand(
           }
         else rows
       def keyRows(source: String): DataFrame = netImages(source)(changedRows(source))
+      // Netting reads every change row before it can drop one, and each statement or probe that reads the registered
+      // view would net the whole feed again. The view reads one staged copy instead, which its first reader fills (#600).
+      val stagedImages = scala.collection.mutable.ArrayBuffer.empty[DataFrame]
+      def stagedNetImages(source: String)(rows: DataFrame): DataFrame = {
+        val netted = netImages(source)(rows)
+        if (netted eq rows) rows
+        else {
+          stagedImages += netted
+          netted.persist(org.apache.spark.storage.StorageLevel.MEMORY_AND_DISK)
+        }
+      }
 
       val unionCdfAppend =
         if (spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.CdfUnionEnabledKey, true)) {
@@ -14966,7 +14977,7 @@ case class RefreshMaterializedViewCommand(
                             feedInput(qualTable),
                             inputCut.get(qualTable),
                             tableBatches.collectFirst { case b: CdfChangeBatch => b }.flatMap(preparedChanges),
-                            netImages(qualTable)
+                            stagedNetImages(qualTable)
                           )
                           if (partitionedWindow || strictGroup || projectedLayoutAllowed)
                             coverage.foreach(view => registeredCdfDeltaViews(view.batch) = view)
@@ -19813,6 +19824,10 @@ case class RefreshMaterializedViewCommand(
           sourceSnapshotTempViews.foreach { tempName =>
             try spark.catalog.dropTempView(tempName)
             catch { case _: Throwable => () }
+          }
+          stagedImages.foreach { staged =>
+            try staged.unpersist()
+            catch { case NonFatal(_) => () }
           }
           // A program that fails before its trailing DROP VIEW leaves these snapshots cached.
           runningWindowViews.foreach { view =>
