@@ -1,6 +1,7 @@
 package org.openivm.spark.common.rocksdb
 
-import org.apache.hadoop.fs.{FileSystem, Path => HadoopPath}
+import org.apache.hadoop.conf.Configuration
+import org.apache.hadoop.fs.{FileSystem, FilterFileSystem, Path => HadoopPath}
 import org.apache.spark.sql.SparkSession
 import org.openivm.spark.common.{FeatureGate, OpenIvmStatePaths}
 
@@ -80,7 +81,65 @@ class IncrementalStateSyncSafetySpec extends IncrementalStateSyncFixtures {
   private def objectFile(remote: File, name: String): java.nio.file.Path =
     control(remote).toPath.resolve("objects-v3").resolve(name)
 
+  /** A filesystem whose object deletes are only recorded, as by a writer that stalls once it confirmed its lease. */
+  private def stalling(planned: java.util.List[HadoopPath]): FileSystem =
+    new FilterFileSystem(FileSystem.getLocal(new Configuration())) {
+      override def delete(path: HadoopPath, recursive: Boolean): Boolean =
+        if (path.toUri.getPath.contains("/objects-v3/")) planned.add(path)
+        else super.delete(path, recursive)
+    }
+
+  /** One collection pass that plans its deletes long past every grace period, without the writer lease. */
+  private def plan(remote: File, fs: FileSystem): Unit = {
+    OpenIvmStateSync.setCollectionClockForTesting(() => System.currentTimeMillis() + 24L * 60L * 60L * 1000L)
+    OpenIvmStateSync
+      .pruneGenerations(fs, new HadoopPath(control(remote).toURI), 2, None, 0L, deleteObjects = true)
+      .failure shouldBe empty
+  }
+
+  private def land(planned: java.util.List[HadoopPath]): Unit = {
+    val local = FileSystem.getLocal(new Configuration())
+    planned.asScala.foreach(path => local.delete(path, false))
+    planned.clear()
+  }
+
+  private def nameOf(path: HadoopPath): String = path.toUri.getPath.split("/objects-v3/").last
+
   describe("V3 collection") {
+    it("never lets a delete planned before another writer took over remove an object that writer uses") {
+      val remote = newDir("remote")
+      val spark  = newSpark(remote, FeatureGate.StateSyncRetainGenerationsKey -> "2")
+      val blob   = OpenIvmStatePaths.openIvmRoot(spark).resolve("blobs/shared.bin")
+      val bytes  = new Array[Byte](64 * 1024)
+      new java.util.Random(11L).nextBytes(bytes)
+      val digest = OpenIvmSnapshotObjects.sha256(bytes)
+      write(spark, "a", rows("a", 1))
+      Files.createDirectories(blob.getParent)
+      Files.write(blob, bytes)
+      OpenIvmStateSync.backupNow(spark)
+      Files.delete(blob)
+      (2 to 3).foreach { round =>
+        write(spark, "a", rows("a", round))
+        OpenIvmStateSync.backupNow(spark)
+      }
+      // The writer plans its deletes and confirms its lease, then stalls before they reach storage.
+      val planned = new CopyOnWriteArrayList[HadoopPath]()
+      plan(remote, stalling(planned))
+      val names = planned.asScala.map(nameOf).toSet
+      names.exists(_.endsWith("/" + digest)) shouldBe true
+      // Another application takes the root over, and the same bytes return.
+      newApplication(spark)
+      Files.createDirectories(blob.getParent)
+      Files.write(blob, bytes)
+      OpenIvmStateSync.backupNow(spark)
+      val latest = commits(remote).last
+      referenced(remote, latest).intersect(names) shouldBe empty
+      land(planned)
+      referenced(remote, latest).diff(stored(remote)) shouldBe empty
+      val restored = restoreInto(spark)
+      Files.readAllBytes(restored.resolve("blobs/shared.bin")) shouldBe bytes
+      read(spark, restored, "a") shouldBe rows("a", 3)
+    }
     it("keeps a pruned generation readable for a grace period after collection first finds its objects unused") {
       val remote = newDir("remote")
       val spark  = newSpark(remote, FeatureGate.StateSyncRetainGenerationsKey -> "2", Deletion)
