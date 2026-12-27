@@ -1163,7 +1163,8 @@ view: a seed reloaded in place since is no reason to rebuild it. Another view
 that reads the same table keeps its own change-feed contract. An interval that
 overwrites or replaces the whole table reads as the exact difference of the two
 snapshots. Such an input still needs a change feed when its columns include a
-`MAP`, whose rows Spark cannot compare as bags, and CREATE refuses it.
+`MAP` or a `VARIANT`, whose rows Spark cannot compare as bags, and CREATE
+refuses it.
 
 `EXPLAIN CREATE MATERIALIZED VIEW` reports these choices in `delta_inputs`,
 under the policy its CREATE would get:
@@ -2727,8 +2728,8 @@ under its new one, as a [log input](#inputs-without-annotations) is read, and st
 them with the commit timestamp Delta's reader gives that commit. The other
 commits of the range are still read by Delta's reader, and the refresh stays
 incremental. A replay scans the files the commit rewrote and compares their rows,
-so a table with a `MAP` column, whose rows Spark cannot compare as bags, still
-fails. An interval of appends cannot hold such a commit, so the insert-only path
+so a table with a `MAP` or `VARIANT` column, whose rows Spark cannot compare as
+bags, still fails. An interval of appends cannot hold such a commit, so the insert-only path
 reads Delta's change feed directly. A streaming table that reads a change feed
 natively replays such commits as well (see
 [Native change data feed inputs](STREAMING_TABLES.md#native-change-data-feed-inputs)).

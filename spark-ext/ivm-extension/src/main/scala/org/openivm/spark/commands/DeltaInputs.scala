@@ -18,7 +18,7 @@ import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.functions.{col, lit}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StructType}
+import org.apache.spark.sql.types.{DataType, StructType}
 import org.openivm.spark.common._
 
 import java.io.FileNotFoundException
@@ -1352,14 +1352,7 @@ private[commands] object DeltaInputs extends Logging {
     if (FeatureGate.replacementDiffEnabled(spark) && !snapshot && comparable) "snapshot_diff" else "rebuild"
   }
 
-  // Spark's set operations reject maps and variants at any depth.
-  private[commands] def setComparable(dataType: DataType): Boolean = dataType match {
-    case _: MapType       => false
-    case array: ArrayType => setComparable(array.elementType)
-    case struct: StructType =>
-      struct.fields.forall(field => setComparable(field.dataType))
-    case other => other.typeName != "variant"
-  }
+  private[commands] def setComparable(dataType: DataType): Boolean = SourceVersionDelta.setComparable(dataType)
 
   /** `after` less `before` as change rows in `schema`, with `_change_type` `delete` for each row of `before` that
     * `after` no longer has and `insert` for each row `after` adds, counting duplicates. Only `columns` are compared,
