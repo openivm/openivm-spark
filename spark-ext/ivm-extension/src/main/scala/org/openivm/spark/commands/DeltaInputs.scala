@@ -933,7 +933,11 @@ private[commands] object DeltaInputs extends Logging {
       if (prior.isEmpty && files.isEmpty) return restarted.copy(compensation = None)
       // A write OpenIVM did not make refuses the refresh before it advances, even one that reads none of the rows.
       prior.foreach(SkippedCompensation.verify(spark, _, view))
-      val floor = window.flatMap(_ => (pruned.toSeq ++ prune.toSeq).reduceOption(_ max _))
+      // The rows a compensation dropped stay gone, so it keeps the floor it dropped them under, even through a re-cut
+      // that prunes nothing and after it drops its last row, until a reset restarts it.
+      val floor =
+        if (window.isEmpty) pruned.filter(_ => reset.isEmpty)
+        else (pruned.toSeq ++ prune.toSeq).reduceOption(_ max _)
       val zone  = spark.sessionState.conf.sessionLocalTimeZone
       val bound = for (condition <- window; at <- prune) yield EvaluationClock.bind(condition, zone, at)
       def kept(rows: DataFrame): DataFrame      = bound.fold(rows)(SkippedCompensation.where(rows, _))
