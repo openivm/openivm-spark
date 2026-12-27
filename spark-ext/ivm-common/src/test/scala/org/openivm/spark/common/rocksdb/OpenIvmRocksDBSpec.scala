@@ -500,6 +500,33 @@ class OpenIvmRocksDBSpec extends AnyFunSpec with Matchers {
       }
     }
 
+    it("creates an optional family only in a write batch and discovers it on reopen") {
+      Seq(false, true).foreach { multiProcess =>
+        val dir    = newDbDir("optional-family")
+        val conf   = OpenIvmRocksDBConf.default.copy(multiProcess = multiProcess)
+        def open() = new OpenIvmRocksDB(dir.getAbsolutePath, conf, Seq.empty)
+        val key    = Array[Byte](1)
+        val db     = open()
+        try {
+          db.reader.get("blocks", key) shouldBe None
+          intercept[IllegalArgumentException](db.ensureColumnFamilyInBatch("blocks"))
+          db.hasColumnFamily("blocks") shouldBe false
+          db.withBatch { batch =>
+            db.ensureColumnFamilyInBatch("blocks")
+            db.put(batch, "blocks", key, key)
+          }
+          db.withBatch(_ => db.ensureColumnFamilyInBatch("blocks"))
+          db.close()
+          val reopened = open()
+          try reopened.get("blocks", key).get.toList shouldBe key.toList
+          finally reopened.close()
+        } finally {
+          closeQuietly(db)
+          deleteRecursively(dir)
+        }
+      }
+    }
+
     it("confines bounded prefix reads and releases iterators after limit failures") {
       Seq(false, true).foreach { multiProcess =>
         val dir = newDbDir("bounded-prefix-read")

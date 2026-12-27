@@ -1488,6 +1488,74 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       }
     }
 
+    def guardedSession(incremental: Boolean): (SparkSession, GuardedSnapshotDecisionProbe.LocalStore) = {
+      val remote = newDir("guarded-remote").toPath
+      Files.write(remote.resolve("format"), Seq("guarded-v1").asJava, StandardCharsets.UTF_8)
+      val store = new GuardedSnapshotDecisionProbe.LocalStore(remote)
+      val spark = newSpark(
+        "guarded-incremental",
+        Seq(
+          FeatureGate.StatePathKey                   -> newDir("guarded-local").getAbsolutePath,
+          FeatureGate.GuardedStateSyncUriKey         -> store.canonicalRoot,
+          FeatureGate.GcEnabledKey                   -> "false",
+          FeatureGate.StateSyncAsyncEnabledKey       -> "false",
+          FeatureGate.StateSyncIncrementalEnabledKey -> incremental.toString
+        )
+      )
+      spark -> store
+    }
+
+    it("rejects V3 opt-in before attaching the sealed V2 transport") {
+      val (spark, store) = guardedSession(incremental = true)
+      intercept[java.io.IOException](OpenIvmStateSync.attachGuarded(spark, store)).getMessage should include(
+        "requires V2"
+      )
+    }
+
+    it("does not seal a V3 retained layout inside a guarded V2 archive") {
+      val (spark, store) = guardedSession(incremental = false)
+      OpenIvmStateSync.attachGuarded(spark, store)
+      OpenIvmStateSync.maybeRestore(spark)
+      val path = OpenIvmStatePaths.openIvmRoot(spark).resolve("example/rocksdb")
+      val db   = new OpenIvmRocksDB(path.toString, OpenIvmRocksDBConf.default, Seq(OpenIvmRocksDB.RetainedBlocks))
+      try db.withBatch(batch => db.put(batch, OpenIvmRocksDB.RetainedBlocks, Array[Byte](1), Array[Byte](2)))
+      finally db.close()
+      intercept[java.io.IOException](OpenIvmStateSync.backupNow(spark)).getMessage should include(
+        "cannot publish V3 retained state"
+      )
+      new GuardedSnapshotDecisions(store).latestPublished() shouldBe None
+    }
+
+    it("retries a V3 root write without acknowledging or cleaning up the failed attempt") {
+      val stateRoot = newDir("incremental-async-local")
+      val remote    = newDir("incremental-async-remote")
+      val spark = newSpark(
+        "state-sync-async-incremental",
+        Seq(
+          FeatureGate.StatePathKey                   -> stateRoot.getAbsolutePath,
+          FeatureGate.StateSyncUriKey                -> remote.toURI.toString,
+          FeatureGate.StateSyncIncrementalEnabledKey -> "true",
+          FeatureGate.StateSyncAsyncRetryBackoffKey  -> "10ms"
+        )
+      )
+      val dir = Files.createDirectories(stateRoot.toPath.resolve("_openivm"))
+      Files.write(dir.resolve("stable"), new Array[Byte](16384))
+      val attempts = new AtomicInteger(0)
+      val cleanups = new AtomicInteger(0)
+      OpenIvmStateSync.setCopyLocalFileHookForTesting { (fs, file, path) =>
+        path.getName shouldBe OpenIvmIncrementalSnapshot.ManifestName
+        cleanups.get() shouldBe 0
+        OpenIvmStateSync.incrementalSnapshotCommitted(spark) shouldBe false
+        if (attempts.incrementAndGet() == 1) throw new java.io.IOException("injected first root failure")
+        fs.copyFromLocalFile(false, true, new org.apache.hadoop.fs.Path(file.getAbsolutePath), path)
+      }
+      OpenIvmStateSync.backupForCommand(spark, () => { cleanups.incrementAndGet(); () })
+      waitForStateSyncIdle(spark)
+      attempts.get() shouldBe 2
+      cleanups.get() shouldBe 1
+      OpenIvmStateSync.incrementalSnapshotCommitted(spark) shouldBe true
+    }
+
     it("parks repeatedly failing asynchronous passes without dropping their requests") {
       val spark = newSpark(
         "state-sync-async-park",
@@ -2243,6 +2311,40 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
         val latest = OpenIvmStateSync.latestCommittedSnapshot(fs, remote).get
         fs.exists(new org.apache.hadoop.fs.Path(latest, "snapshot.zip")) shouldBe true
       } finally release.countDown()
+    }
+
+    it("distinguishes captured, transferred, verified and reused bytes on a V3 publication") {
+      val stateRoot = newDir("incremental-local")
+      val spark = newSpark(
+        "state-sync-incremental-counts",
+        Seq(
+          FeatureGate.StatePathKey                   -> stateRoot.getAbsolutePath,
+          FeatureGate.StateSyncUriKey                -> newDir("incremental-remote").toURI.toString,
+          FeatureGate.StateSyncIncrementalEnabledKey -> "true",
+          FeatureGate.OneLakeTelemetryDirKey         -> newDir("incremental-telemetry").toURI.toString
+        )
+      )
+      val evidence = ArrayBuffer.empty[OpenIvmExecutionSpan.StateSyncEvidence]
+      OpenIvmExecutionSpan.setStateSyncEvidenceHookForTesting(value => evidence.synchronized(evidence += value))
+      val dir     = Files.createDirectories(stateRoot.toPath.resolve("_openivm"))
+      val payload = new Array[Byte](32768)
+      new java.util.Random(510L).nextBytes(payload)
+      Files.write(dir.resolve("stable"), payload)
+      OpenIvmStateSync.backupNow(spark)
+      Files.write(dir.resolve("changed"), Array[Byte](1))
+      OpenIvmStateSync.backupNow(spark)
+      val publications = evidence.synchronized(evidence.toVector.flatMap(_.publications))
+      publications should have length 2
+      val first  = publications.head.counts
+      val second = publications.last.counts
+      first("uploaded_bytes").get should be > payload.length.toLong
+      second("snapshot_version") shouldBe Some(3L)
+      second("captured_bytes") shouldBe Some(payload.length + 1L)
+      second("archive_bytes") shouldBe Some(OpenIvmIncrementalSnapshot.RootBytes.toLong)
+      second("reused_bytes") shouldBe Some(payload.length.toLong)
+      second("uploaded_objects") shouldBe Some(1L)
+      second("uploaded_bytes").get should be < payload.length.toLong
+      second("object_read_back_bytes").get should be >= payload.length.toLong
     }
 
     it("ignores unpublished generations and restores the newest committed snapshot") {

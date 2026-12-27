@@ -32,6 +32,8 @@ import org.slf4j.LoggerFactory
 object OpenIvmRocksDB {
   RocksDB.loadLibrary()
 
+  private[common] val RetainedBlocks = "retained_blocks"
+
   final class PrefixReadLimitExceeded
       extends IllegalStateException("RocksDB prefix read exceeded its row or byte limit")
 
@@ -1550,20 +1552,34 @@ final class OpenIvmRocksDB(
     */
   def withSession[A](body: => A): A = withNativeHandle("session")(body)
 
+  private[common] def hasColumnFamily(name: String): Boolean =
+    withNativeHandle("has_family")(columnFamilyHandles.contains(name))
+
+  /** Optional families are created under the batch's mutation barrier and native lock. The family can
+    * survive a rollback empty. Subsequent opens discover it alongside the declared families.
+    */
+  private[common] def ensureColumnFamilyInBatch(name: String): Unit = {
+    require(activeBatchStats.get() != null, "Column family creation requires a write batch")
+    if (!columnFamilyHandles.contains(name)) {
+      val options = new ColumnFamilyOptions()
+      try {
+        val handle = dbHandle.createColumnFamily(new ColumnFamilyDescriptor(RocksDBCodec.utf8(name), options))
+        columnFamilyHandles += name -> handle
+      } finally options.close()
+    }
+  }
+
   /** This store as a [[OpenIvmRocksDB.StateReader]]. Read inside [[withSession]] for one consistent view. */
   private[common] lazy val reader: StateReader = new StateReader {
-    private def has(columnFamily: String): Boolean =
-      withNativeHandle("has_family")(columnFamilyHandles.contains(columnFamily))
-
     override def get(columnFamily: String, key: Array[Byte]): Option[Array[Byte]] =
-      if (has(columnFamily)) OpenIvmRocksDB.this.get(columnFamily, key) else None
+      if (hasColumnFamily(columnFamily)) OpenIvmRocksDB.this.get(columnFamily, key) else None
 
     override def multiGet(columnFamily: String, keys: Seq[Array[Byte]]): Seq[Option[Array[Byte]]] =
-      if (has(columnFamily)) OpenIvmRocksDB.this.multiGet(columnFamily, keys)
+      if (hasColumnFamily(columnFamily)) OpenIvmRocksDB.this.multiGet(columnFamily, keys)
       else keys.map(_ => Option.empty[Array[Byte]])
 
     override def scan(columnFamily: String, prefix: Array[Byte]): Vector[(Array[Byte], Array[Byte])] =
-      if (!has(columnFamily)) Vector.empty
+      if (!hasColumnFamily(columnFamily)) Vector.empty
       else {
         val rows = Vector.newBuilder[(Array[Byte], Array[Byte])]
         foreachPrefix(columnFamily, prefix)((key, value) => rows += key -> value)
@@ -1580,7 +1596,8 @@ final class OpenIvmRocksDB(
         if (!conf.walEnabled) flushDirtyColumnFamilies(dbHandle)
       }
 
-  private[rocksdb] def checkpointTo(destination: java.nio.file.Path): Unit = withNativeHandle("checkpoint") {
+  /** Return the family names under the same native lock as the checkpoint, including on a cold open. */
+  private[rocksdb] def checkpointTo(destination: java.nio.file.Path): Set[String] = withNativeHandle("checkpoint") {
     sealLegacyCommit(OpenIvmStateBarrier.publicationLineage(normalizedDbPath))
     val checkpoint = Checkpoint.create(dbHandle)
     try checkpoint.createCheckpoint(destination.toString)
@@ -1597,6 +1614,7 @@ final class OpenIvmRocksDB(
       }
 
     finally manifests.close()
+    columnFamilyHandles.keySet
   }
 
   private[rocksdb] def withCheckpointIdentity[A](body: OpenIvmCheckpointReuse.Identity => A): Option[A] =
