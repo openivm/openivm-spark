@@ -2,6 +2,7 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{EmptyGroupDelete, FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -99,6 +100,23 @@ class StrictGroupedCountCdfSpec extends IvmParitySpecBase("strict-grouped-count"
       sql(s"DELETE FROM $table WHERE k IS NULL AND v = 1")
       withClue(s"$view: ")(publish(view, query))
     }
+  }
+
+  it("folds a change to a stored NULL group into one commit that keeps deletion vectors") {
+    val (table, view) = ("sgc_nulldv_src", "sgc_nulldv")
+    val query         = s"SELECT k, b, COUNT(*) AS n FROM $table GROUP BY k, b"
+    sql(s"CREATE TABLE $table (k INT, b STRING, v INT) USING DELTA")
+    sql(s"INSERT INTO $table VALUES (NULL,NULL,1),(1,'a',1),(2,'x',1)")
+    val vectors  = "spark.databricks.delta.properties.defaults.enableDeletionVectors"
+    val previous = spark.conf.getOption(vectors)
+    spark.conf.set(vectors, "true")
+    try sql(s"CREATE MATERIALIZED VIEW $view $strict AS $query")
+    finally previous.fold(spark.conf.unset(vectors))(spark.conf.set(vectors, _))
+    sql(s"INSERT INTO $table VALUES (NULL,NULL,2),(1,'a',5)")
+    sql(s"DELETE FROM $table WHERE (k IS NULL AND v = 1) OR k = 2")
+    publish(view, query)
+    DeltaLog.forTable(spark, mvDataLocation(view)).update().allFiles.where("deletionVector IS NOT NULL").count() should
+      be > 0L
   }
 
   it("folds supplementary cleanup for matched, unseen and untouched keys without treating NULL as zero") {

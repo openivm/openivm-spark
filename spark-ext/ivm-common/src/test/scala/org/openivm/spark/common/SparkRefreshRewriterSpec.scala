@@ -2280,6 +2280,11 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
         .getOrElse(fail("expected the native stage replacement to fuse"))
       apply.sql should include(s"FROM `$stage` r")
       apply.sql should include("WHEN MATCHED AND d.__openivm_aggregate_present IS NULL THEN DELETE")
+      apply.sql should include(
+        "WHERE n.__openivm_aggregate_present IS NOT NULL OR NOT (a.region IS NULL) OR " +
+          "EXISTS (SELECT 1 FROM `mydb`.`mv_r` v WHERE v.region IS NULL)\n) d ON"
+      )
+      new SparkSqlParser().parsePlan(apply.sql)
     }
 
     it("keeps the GROUP_RECOMPUTE re-insert that reads a native refresh stage") {

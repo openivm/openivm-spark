@@ -1394,7 +1394,12 @@ object SparkRefreshRewriter {
                   |  CASE WHEN openivm_counted_copy = 0 THEN d.$mult ELSE -1 END AS $mult
                   |FROM openivm_counted d LEFT JOIN openivm_existing m ON d.$mult > 0 AND $membership
                   |LATERAL VIEW EXPLODE(IF(m.openivm_already_present, array(0, 1), array(0))) copies AS openivm_counted_copy""".stripMargin
-    val apply = s"""$mergePrefix
+    // A zero delta changes no count; stale zeros are still removed by NOT MATCHED BY SOURCE. Exclude these
+    // deltas and mark real source rows so neither side can match a NULL-padded row when Delta re-tests ON.
+    val apply = s"""WITH refresh_cte AS (
+                   |SELECT $keyList, SUM($mult * $count) AS $count, TRUE AS openivm_source_row
+                   |FROM $stage GROUP BY $keyList HAVING COALESCE(SUM($mult * $count), 0) != 0)
+                   |MERGE INTO $target v USING refresh_cte d ON d.openivm_source_row AND $matchKeys
                    |WHEN MATCHED AND COALESCE($newCount, 0) = 0 THEN DELETE
                    |$update
                    |WHEN NOT MATCHED AND COALESCE(d.$count, 0) != 0 THEN $valueList
@@ -1465,10 +1470,16 @@ object SparkRefreshRewriter {
     if (columns.exists(_.equalsIgnoreCase(marker))) return None
     val sourceColumns = columns.map(c => if (keys.contains(c)) s"a.$c" else s"n.$c").mkString(", ")
     val scopeJoin     = keys.map(k => s"a.$k <=> n.$k").mkString(" AND ")
+    // A group the recompute lacks is deleted by a row with no marker. When its keys are all NULL and the target holds
+    // no such group, it matches nothing, yet holds against the NULL-padded row Delta re-tests, and then reaches no
+    // clause. It is sent only when the target holds a group whose keys are all NULL.
+    val nullGroup = keys.map(k => s"a.$k IS NULL").mkString(" AND ")
+    val stored    = keys.map(k => s"v.$k IS NULL").mkString(" AND ")
     val sql = s"""MERGE INTO $target v USING (
                  |  SELECT $sourceColumns, n.$marker
                  |  FROM ($affected) a
                  |  LEFT JOIN (SELECT r.*, TRUE AS $marker FROM `$name` r) n ON $scopeJoin
+                 |  WHERE n.$marker IS NOT NULL OR NOT ($nullGroup) OR EXISTS (SELECT 1 FROM $target v WHERE $stored)
                  |) d ON $upsertMatch
                  |WHEN MATCHED AND d.$marker IS NULL THEN DELETE
                  |WHEN MATCHED THEN UPDATE SET $updates
