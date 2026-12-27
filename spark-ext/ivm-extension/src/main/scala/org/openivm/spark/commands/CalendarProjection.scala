@@ -118,7 +118,16 @@ private[commands] object CalendarProjection {
       if (input.insertOnly && unchanged(input.previous))
         Update(
           "calendar_projection_append",
-          () => signed.drop(SignColumn).write.format("delta").mode("append").save(input.meta.location)
+          () => {
+            // The appended rows keep a partition per file, or cached shuffle partition, they were read from.
+            val rows = signed.drop(SignColumn)
+            WriteSizing
+              .sized(rows, rows.queryExecution.optimizedPlan.stats.sizeInBytes, computed = false)
+              .write
+              .format("delta")
+              .mode("append")
+              .save(input.meta.location)
+          }
         )
       else if (slice.isDefined)
         Update(

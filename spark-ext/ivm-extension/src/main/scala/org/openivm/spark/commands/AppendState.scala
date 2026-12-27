@@ -48,7 +48,8 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Union,
   Window
 }
-import org.apache.spark.sql.functions.{col, lit, raise_error, when}
+import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils
+import org.apache.spark.sql.functions.{col, count, lit, raise_error, when}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{ByteType, IntegerType, LongType, ShortType, StringType}
 import org.apache.spark.storage.StorageLevel
@@ -590,15 +591,28 @@ private[commands] object AppendState extends Logging {
         s"VALUES (${columns.map(column("s", _)).mkString(", ")})"
     // With deletion vectors Delta tests the null-safe ON condition again on null-padded rows, where an unmatched
     // all-NULL key would match, as in WindowActiveKeys.replaceKeys. Only a result that holds such a key writes
-    // copy-on-write, which rewrites every file holding a key the MERGE matches, so the result is kept to look.
+    // copy-on-write, which rewrites every file holding a key the MERGE matches, so the result is kept to look. Looking
+    // also counts it, so its files are sized by its rows rather than by its plan's estimate.
     val nullable = shape.keys.forall(k => rows.schema(k).nullable)
     val kept     = if (nullable) rows.persist(StorageLevel.MEMORY_AND_DISK) else rows
     try {
+      val (nullKey, bytes) =
+        if (!nullable) (false, kept.queryExecution.optimizedPlan.stats.sizeInBytes)
+        else {
+          val allNull = shape.keys.map(k => col(quote(k)).isNull).reduce(_ && _)
+          val counted = kept.agg(count(lit(1)), count(when(allNull, lit(1)))).head()
+          val width   = EstimationUtils.getSizePerRow(kept.queryExecution.analyzed.output)
+          (counted.getLong(1) > 0L, BigInt(counted.getLong(0)) * width)
+        }
+      // A MERGE into a view small enough to broadcast streams its source past it and writes a file per source
+      // partition. One into a larger view bins its rows after the join, so its source keeps its parallelism.
+      val merging = WriteSizing.mergeConf(spark.read.format("delta").load(input.meta.location), bytes)
       val overrides =
-        if (nullable && !kept.where(shape.keys.map(k => col(quote(k)).isNull).reduce(_ && _)).isEmpty)
-          Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
-        else Map.empty[String, String]
-      kept.createOrReplaceTempView(source)
+        (if (nullKey) Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
+         else Map.empty[String, String]) ++ merging
+      val written =
+        if (merging.contains(WriteSizing.OptimizedWrite)) kept else WriteSizing.sized(kept, bytes, computed = nullable)
+      written.createOrReplaceTempView(source)
       try MvCommandHelper.withSessionConf(spark, overrides)(spark.sql(sql).collect())
       finally spark.catalog.dropTempView(source)
     } finally if (nullable) kept.unpersist()

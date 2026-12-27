@@ -938,8 +938,20 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     val affected = s"openivm_keys_$suffix"
     val current  = s"openivm_rows_$suffix"
     try {
-      keys.createOrReplaceTempView(affected)
-      rows.createOrReplaceTempView(current)
+      // A MERGE into a view small enough to broadcast writes its source's partitions; into a larger one it is sized
+      // after its join (WriteSizing.mergeConf). A source without an estimate, such as a staged one, replaces part of
+      // the view, so the view's size bounds it.
+      val estimate = rows.queryExecution.optimizedPlan.stats.sizeInBytes
+      val known    = estimate < BigInt(spark.sessionState.conf.defaultSizeInBytes)
+      // Keys the caller cached keep every shuffle partition while AQE may not change a cached plan's partitioning,
+      // and the MERGE reads them with its source.
+      val (changed, keyBytes) = WriteSizing.cachedSized(keys)
+      val sizing = WriteSizing.mergeConf(spark.table(target), (if (known) estimate else BigInt(0)) + keyBytes)
+      val source =
+        if (sizing.contains(WriteSizing.OptimizedWrite) || !known) rows
+        else WriteSizing.sized(rows, estimate, computed = false)
+      changed.createOrReplaceTempView(affected)
+      source.createOrReplaceTempView(current)
       val retained = clock.fold("") { case (column, micros) =>
         s"\nWHEN NOT MATCHED BY SOURCE THEN UPDATE SET ${quote(column)} = timestamp_micros($micros)"
       }
@@ -957,10 +969,10 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       // Rewriting every touched file instead costs as much as a full refresh, so look for such a key.
       val nullKey = keys.schema.forall(_.nullable) &&
         !keys.where(keys.columns.map(c => keys.col(quote(c)).isNull).reduce(_ && _)).isEmpty
-      val overrides =
+      val vectors =
         if (nullKey) Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
         else Map.empty[String, String]
-      MvCommandHelper.withSessionConf(spark, overrides) {
+      MvCommandHelper.withSessionConf(spark, vectors ++ sizing) {
         spark.sql(merge).collect()
       }
     } finally {

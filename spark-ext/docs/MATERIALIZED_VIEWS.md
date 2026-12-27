@@ -3320,6 +3320,38 @@ with `by=merge`:
 Set `spark.openivm.refresh.windowTupleSlice.enabled=false` to replace every
 partition the per-column scope reaches again.
 
+## Refresh file sizing
+
+A refresh sizes its writes by their bytes, on any master, so a small change
+writes one file rather than one per shuffle partition or per file it read. The
+rows a projection or a clock window appends, the `MERGE` of a view over
+append-only inputs and a window view's keyed replacement write about one file
+per `spark.databricks.delta.autoCompact.maxFileSize` (128 MB by default) of
+their rows, and at least one. A small grouped or ranked result writes one file
+per `spark.sql.files.openCostInBytes` of its input, and a small `UNION` or grid
+replacement stays below Delta's auto-compaction trigger.
+
+A `MERGE` that joins its source to the view's files by key in a shuffle, as one
+that copies the files it changes, inserts new keys or reads a view too large to
+broadcast does, would write a file per partition of that join that holds a row
+it writes, however few rows change. While the view and the source fit one
+target file, the `MERGE` shuffles into one partition. Otherwise it turns on
+Delta's optimized write for that `MERGE` only
+(`spark.databricks.delta.optimizeWrite.enabled`), which bins the rows it writes
+by their bytes into files of that target size, unless the session sets
+`spark.databricks.delta.optimizeWrite.binSize`. A small change into a large view
+then writes one file, and the join keeps its parallelism. Both settings apply to
+that `MERGE` alone, on the refresh's own session.
+
+Sizing doesn't rely on AQE. A result a refresh caches or stages keeps every
+shuffle partition when AQE may not change a cached plan's partitioning
+(`spark.sql.optimizer.canChangeCachedPlanOutputPartitioning=false`, as on
+Fabric), and each partition would otherwise become a file. A computed result
+is regrouped onto its writers; one still to compute and larger than
+`spark.sql.files.openCostInBytes` is redistributed instead, so the stage that
+computes it keeps its parallelism. The changed keys a window view's replacement
+caches are counted before its `MERGE` reads them, and regrouped the same way.
+
 ## Refresh timing
 
 With `spark.openivm.profile.refresh=true` and synchronous remote backup enabled,

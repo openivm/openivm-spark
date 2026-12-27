@@ -12144,7 +12144,8 @@ case class RefreshMaterializedViewCommand(
             } else
               CompactCdfWrite(
                 selected,
-                Some((label, bytes) => profile.appendStep(label, s"estimated_bytes=$bytes", 0L))
+                Some((label, bytes) => profile.appendStep(label, s"estimated_bytes=$bytes", 0L)),
+                anyMaster = true
               ) { writers =>
                 singleWriter = writers == 1
                 profile.appendStep("slice_compact_writers", s"writers=$writers", 0L)
@@ -13478,7 +13479,13 @@ case class RefreshMaterializedViewCommand(
       if (directCdfAppend.isDefined) {
         val (batch, rows) = directCdfAppend.get
         return applyBoundedCdf(Seq(batch), "direct_cdf_projection_append", projectionAppend = true) {
-          rows.write.format("delta").mode("append").save(meta.location)
+          // A projection of the appends keeps a partition per file they read.
+          WriteSizing
+            .sized(rows, rows.queryExecution.optimizedPlan.stats.sizeInBytes, computed = false)
+            .write
+            .format("delta")
+            .mode("append")
+            .save(meta.location)
         }
       }
 
@@ -16357,8 +16364,9 @@ case class RefreshMaterializedViewCommand(
                     cascadeProducedChanges = false
                     projectedRows
                   }
+                // The projected rows keep a partition per file they read (WriteSizing).
                 executeSqlAt(
-                  s"INSERT INTO ${sqlIdent(mergeTargetId)} ($columns) $targetRows",
+                  s"INSERT INTO ${sqlIdent(mergeTargetId)} ($columns) ${WriteSizing.sizedSql(spark, targetRows)}",
                   if (stagedInsertOnly) 1 else 0,
                   sourceDispatchRule = if (union) "append-distinct-union@1" else "append-only-projection@1",
                   covers = wholeProgram
