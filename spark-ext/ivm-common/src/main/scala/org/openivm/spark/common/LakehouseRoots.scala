@@ -12,13 +12,18 @@ import org.apache.spark.sql.catalyst.analysis.{NoSuchDatabaseException, NoSuchNa
 import org.apache.spark.sql.connector.catalog.CatalogNotFoundException
 import org.apache.spark.sql.openivm.SparkSessionAccess
 
-import scala.util.{Failure, Try}
+import scala.util.{Failure, Success, Try}
 
 /** A view or streaming table on OneLake whose database is no lakehouse schema the session's catalog can locate, in an
   * application that names no state-sync location: OpenIVM could keep its state nowhere that outlives the session.
   */
 final class LakehouseHomeUnresolvedException(message: String, cause: Throwable)
     extends IllegalStateException(message, cause)
+
+/** A database the catalog now places elsewhere than it did when this Spark application, which names no state-sync
+  * location, first located it. Its views' tables and the application's state follow the place it located first.
+  */
+final class LakehouseDatabaseMovedException(message: String) extends IllegalStateException(message)
 
 /** A setting that puts one of OpenIVM's locations in a lakehouse other than the one a view or streaming table is kept
   * in, where OpenIVM would create its table in another lakehouse's `Tables` folder or keep its files where its own
@@ -77,8 +82,101 @@ object LakehouseRoots {
     * in this lookup ("Failed to decode multipart name") although SQL resolves it, so after any refusal but a missing
     * database the location is the one `DESCRIBE SCHEMA` reports, while the session catalog is the current catalog that
     * SQL resolves the name in.
+    *
+    * On OneLake, an application that names no state-sync location derives where it keeps its views and its state from
+    * this location on every command, and a lakehouse catalog can miss a schema that exists for a moment. There, the
+    * location the application first found for a lakehouse schema serves a failed lookup while that folder exists, and
+    * a failed lookup it can't serve is tried again. A lookup that reports another place than that first one fails with
+    * [[LakehouseDatabaseMovedException]], which this method throws rather than returns, and the first location then
+    * serves no failed lookup.
     */
   def databaseLocation(spark: SparkSession, database: String): Try[String] =
+    if (!derivesLocations(spark)) catalogLocation(spark, database)
+    else located(spark, database)
+
+  /** [[describedLocation]] of the namespace `parts` names. On OneLake, in an application that names no state-sync
+    * location, the location the last successful lookup of the namespace reported serves a failed one while that folder
+    * exists. A failed lookup is not tried again, since a session may name a database one environment lacks.
+    */
+  def namespaceLocation(spark: SparkSession, parts: Seq[String]): Try[String] = {
+    val described = Try(describedLocation(spark, parts))
+    if (!derivesLocations(spark)) described
+    else {
+      val known = memo(lastDescribed, spark.sparkContext)(new Described())
+      val key   = (scope(spark), parts)
+      described match {
+        case Success(location) =>
+          known.put(key, location)
+          described
+        case failed => Option(known.get(key)).filter(present(spark, _)).fold(failed)(Success(_))
+      }
+    }
+  }
+
+  // Whether the application derives where it keeps views and state from their databases' locations.
+  private def derivesLocations(spark: SparkSession): Boolean =
+    !stateSyncNamed(spark) && onOneLake(spark.sparkContext)
+
+  // The catalog and database a name resolves in.
+  private def scope(spark: SparkSession): (String, String) =
+    (Try(spark.catalog.currentCatalog()).getOrElse(""), Try(spark.catalog.currentDatabase).getOrElse(""))
+
+  // The location the application first found for each lakehouse schema, by scope and name, and the schemas the
+  // catalog placed elsewhere since.
+  private final class Pinned {
+    val first    = new java.util.concurrent.ConcurrentHashMap[((String, String), String), String]()
+    val disputed = java.util.concurrent.ConcurrentHashMap.newKeySet[((String, String), String)]()
+  }
+  private val pinned = new java.util.WeakHashMap[SparkContext, Pinned]()
+
+  private type Described = java.util.concurrent.ConcurrentHashMap[((String, String), Seq[String]), String]
+  private val lastDescribed = new java.util.WeakHashMap[SparkContext, Described]()
+
+  // The pauses before each lookup that follows a failed one.
+  private val RetryPauseMillis = Seq(100L, 300L, 900L)
+
+  private def located(spark: SparkSession, database: String): Try[String] = {
+    val pins = memo(pinned, spark.sparkContext)(new Pinned)
+    val key  = (scope(spark), database)
+    // The first location, while the catalog placed the schema nowhere else since and its folder exists.
+    def usable: Option[String] =
+      Option(pins.first.get(key)).filter(present(spark, _)).filterNot(_ => pins.disputed.contains(key))
+    val pauses  = RetryPauseMillis.iterator
+    var attempt = catalogLocation(spark, database)
+    while (attempt.isFailure && pauses.hasNext && usable.isEmpty) {
+      Thread.sleep(pauses.next())
+      attempt = catalogLocation(spark, database)
+    }
+    attempt match {
+      case Success(location) =>
+        val first = Option(pins.first.get(key)).orElse(
+          if (rootOf(location).isEmpty) None else Option(pins.first.putIfAbsent(key, location))
+        )
+        first.filterNot(same(spark, _, location)).foreach { was =>
+          pins.disputed.add(key)
+          throw new LakehouseDatabaseMovedException(
+            s"Database $database is now at $location, but this Spark application first found it at $was. OpenIVM " +
+              "keeps the database's views, and finds the application's state, where it first found the database, so " +
+              "it stops rather than maintain them in two places. Run them from a new Spark application, or set " +
+              s"${FeatureGate.StateSyncUriKey} and $ManagedTablesRootKey."
+          )
+        }
+        attempt
+      case failed => usable.fold(failed)(Success(_))
+    }
+  }
+
+  // Whether the folder at `location` exists. A catalog that misses a schema for a moment leaves its folder in place.
+  private def present(spark: SparkSession, location: String): Boolean =
+    Try {
+      val path = new Path(location)
+      path.getFileSystem(spark.sessionState.newHadoopConf()).getFileStatus(path).isDirectory
+    }.getOrElse(false)
+
+  /** The location one lookup of the session catalog reports for `database`, as [[databaseLocation]] reads it, without
+    * the location an application remembers for it.
+    */
+  def catalogLocation(spark: SparkSession, database: String): Try[String] =
     Try(spark.sessionState.catalog.getDatabaseMetadata(database).locationUri.toString).recoverWith {
       case refused
           if !missingDatabase(refused) && Try(spark.catalog.currentCatalog()).toOption.contains("spark_catalog") =>
@@ -225,7 +323,11 @@ object LakehouseRoots {
   def bind(spark: SparkSession, id: TableIdentifier, kind: String): Unit = {
     val database = Try(id.database.getOrElse(spark.catalog.currentDatabase))
     val location = database.flatMap(databaseLocation(spark, _))
-    val target   = location.toOption.flatMap(rootOf)
+    location.failed.foreach {
+      case elsewhere: LakehouseDatabaseMovedException => throw elsewhere
+      case _                                          => ()
+    }
+    val target = location.toOption.flatMap(rootOf)
     target.foreach(requireTargetRoots(spark, id, kind, _))
     if (stateSyncNamed(spark)) {
       if (target.isEmpty && explicitManagedTablesRoot(spark).isEmpty && onOneLake(spark.sparkContext))

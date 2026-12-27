@@ -333,16 +333,18 @@ private[commands] object DeltaInputs extends Logging {
   private def normalizedLocation(location: Path): String = location.toUri.normalize().toString.stripSuffix("/")
 
   // The location this session's catalog gives a namespace, as `DESCRIBE SCHEMA` resolves it: `dbo` in the current
-  // lakehouse, `other.dbo` in lakehouse `other`.
-  private def describedLocation(spark: SparkSession, parts: Seq[String]): String =
-    normalizedLocation(new Path(LakehouseRoots.describedLocation(spark, parts)))
+  // lakehouse, `other.dbo` in lakehouse `other`. On OneLake the last location found serves while the catalog misses the
+  // namespace for a moment (see [[LakehouseRoots.namespaceLocation]]).
+  private def describedLocation(spark: SparkSession, parts: Seq[String]): Try[String] =
+    LakehouseRoots.namespaceLocation(spark, parts).map(location => normalizedLocation(new Path(location)))
 
   private def namespaceLocation(spark: SparkSession, parts: Seq[String]): Option[String] =
-    Try(describedLocation(spark, parts)).toOption
+    describedLocation(spark, parts).toOption
 
   /** Each entry of [[FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey]] with the location the session's catalog
     * gives it, or None when the catalog reports it missing. An entry that is not a database name, or that the catalog
-    * cannot resolve for any other reason, fails the statement.
+    * cannot resolve for any other reason, fails the statement. On OneLake an entry found before keeps the location last
+    * found while the catalog misses it.
     */
   private def listedEntries(spark: SparkSession): Seq[(String, Option[String])] = {
     val key = FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey
@@ -351,7 +353,7 @@ private[commands] object DeltaInputs extends Logging {
         throw new IllegalArgumentException(s"$key lists '$entry', which is not a database name")
       )
       val location =
-        try Some(describedLocation(spark, parts))
+        try Some(describedLocation(spark, parts).get)
         catch {
           case NonFatal(error) if LakehouseRoots.missingDatabase(error) => None
           case NonFatal(error) =>
@@ -404,11 +406,10 @@ private[commands] object DeltaInputs extends Logging {
     /** Whether the Delta table of `leaf` lies in a listed database: by its catalog database or its folder. */
     def contains(leaf: LogicalPlan, log: DeltaLog): Boolean =
       locations.nonEmpty && {
-        val database = WindowRefreshSources.identifier(leaf).flatMap(_.database).flatMap { db =>
-          LakehouseRoots.databaseLocation(spark, db).map(location => normalizedLocation(new Path(location))).toOption
+        def database = WindowRefreshSources.identifier(leaf).flatMap(_.database).flatMap { db =>
+          LakehouseRoots.catalogLocation(spark, db).map(location => normalizedLocation(new Path(location))).toOption
         }
-        val folder = Option(log.dataPath.getParent).map(normalizedLocation)
-        (database.toSeq ++ folder).exists(locations)
+        Option(log.dataPath.getParent).map(normalizedLocation).exists(locations) || database.exists(locations)
       }
   }
 

@@ -1,6 +1,7 @@
 package org.openivm.spark.commands
 
 import java.lang.reflect.{InvocationHandler, InvocationTargetException, Method, Proxy}
+import java.net.URI
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
@@ -28,7 +29,9 @@ final class InvalidSchemaException(message: String) extends RuntimeException(mes
   * direct lookup (Fabric run 17, #430): one OpenIVM makes in the session catalog, itself or through Spark's catalog
   * API, and one a spec makes in the session catalog. Call [[FabricLakehouseCatalog.alias]] before the schema is
   * created. A schema created in a lakehouse `Tables` folder (#91) also keeps its tables where a lakehouse does: each
-  * one in the schema's folder under its name, as a managed table, whatever LOCATION its statement gives.
+  * one in the schema's folder under its name, as a managed table, whatever LOCATION its statement gives. Where OpenIVM
+  * asks the catalog where a schema is, the catalog can miss the schema for a moment, or place it elsewhere, as a spec
+  * arranges with [[FabricLakehouseCatalog.miss]] and [[FabricLakehouseCatalog.relocate]].
   */
 object FabricLakehouseCatalog {
 
@@ -69,9 +72,25 @@ object FabricLakehouseCatalog {
     )
 
   private final class Aliasing(delegate: ExternalCatalog) extends InvocationHandler {
-    val internal = new ConcurrentHashMap[String, String]()
-    val managed  = ConcurrentHashMap.newKeySet[String]()
-    val refused  = new AtomicLong()
+    val internal  = new ConcurrentHashMap[String, String]()
+    val managed   = ConcurrentHashMap.newKeySet[String]()
+    val refused   = new AtomicLong()
+    val misses    = new ConcurrentHashMap[String, AtomicLong]()
+    val missed    = new ConcurrentHashMap[String, AtomicLong]()
+    val relocated = new ConcurrentHashMap[String, String]()
+
+    // Whether OpenIVM is asking the catalog, through `DESCRIBE SCHEMA`, where a schema is.
+    private def locating: Boolean =
+      Thread.currentThread.getStackTrace.exists { frame =>
+        frame.getClassName == "org.openivm.spark.common.LakehouseRoots$" && frame.getMethodName == "describedLocation"
+      }
+
+    // Whether this check that internal database `database` exists misses it, using up one miss a spec arranged.
+    private def missing(database: String): Boolean =
+      Option(misses.get(database)).exists(left => locating && left.getAndUpdate(n => math.max(n - 1, 0L)) > 0) && {
+        missed.computeIfAbsent(database, _ => new AtomicLong()).incrementAndGet()
+        true
+      }
 
     // SQL hands the catalog a name it resolved, so only a lookup the first caller past the catalog, its relays and
     // Spark's catalog API makes itself is direct: OpenIVM's, or a spec's in the session catalog. A spec may use Spark's
@@ -135,8 +154,22 @@ object FabricLakehouseCatalog {
         )
       }
       val resolved = Option(args).fold(Array.empty[AnyRef])(_.map(resolve))
-      try method.invoke(delegate, (if (method.getName == "createTable") resolved.map(place) else resolved): _*)
-      catch { case e: InvocationTargetException => throw e.getCause }
+      val database = resolved.headOption.collect { case name: String => name }
+      // Spark then reports the schema missing itself, as it does when a lakehouse catalog misses one.
+      if (method.getName == "databaseExists" && database.exists(missing)) java.lang.Boolean.FALSE
+      else {
+        val placed = if (method.getName == "createTable") resolved.map(place) else resolved
+        val result =
+          try method.invoke(delegate, placed: _*)
+          catch { case e: InvocationTargetException => throw e.getCause }
+        result match {
+          case found: CatalogDatabase if method.getName == "getDatabase" =>
+            Option(relocated.get(found.name))
+              .filter(_ => locating)
+              .fold[AnyRef](found)(to => found.copy(locationUri = new URI(to)))
+          case other => other
+        }
+      }
     }
   }
 
@@ -146,6 +179,33 @@ object FabricLakehouseCatalog {
 
   /** How many direct lookups of a relation by a schema's own name the lakehouse refused so far, in every session. */
   def refusedRelationLookups(spark: SparkSession): Long = aliasing(spark).refused.get
+
+  /** Makes the next `times` lookups OpenIVM makes of where `schema` is find it missing, as a lakehouse catalog does for
+    * a moment; zero ends that.
+    */
+  def miss(spark: SparkSession, schema: String, times: Long): Unit = {
+    val handler = aliasing(spark)
+    handler.misses.computeIfAbsent(internalName(handler, schema), _ => new AtomicLong()).set(times)
+  }
+
+  /** How many lookups OpenIVM made of where `schema` is found it missing so far. */
+  def missed(spark: SparkSession, schema: String): Long = {
+    val handler = aliasing(spark)
+    Option(handler.missed.get(internalName(handler, schema))).fold(0L)(_.get)
+  }
+
+  /** Makes the lookups OpenIVM makes of where `schema` is find it at `location`, as after the schema moved there; None
+    * restores its own location.
+    */
+  def relocate(spark: SparkSession, schema: String, location: Option[String]): Unit = {
+    val handler = aliasing(spark)
+    val name    = internalName(handler, schema)
+    location.fold(handler.relocated.remove(name))(handler.relocated.put(name, _))
+    ()
+  }
+
+  private def internalName(handler: Aliasing, schema: String): String =
+    Option(handler.internal.get(schema)).getOrElse(schema)
 
   private def aliasing(spark: SparkSession): Aliasing = synchronized {
     val listener = spark.sharedState.externalCatalog

@@ -104,6 +104,21 @@ fails with `LakehouseHomeUnresolvedException` before it changes anything. Set
 `spark.openivm.stateSync.uri` and `spark.openivm.managedTablesRoot` to maintain
 one there.
 
+A lakehouse catalog can miss a schema that exists for a moment. Such an
+application therefore remembers where it first found each lakehouse schema. A
+later lookup that fails uses that location while its folder exists, so a schema
+that was dropped still fails. A lookup that location can't serve is tried four
+times, over about 1.3 seconds, before the command fails. A lookup that finds a
+schema somewhere else than it first did fails with
+`LakehouseDatabaseMovedException`, and from then on a failed lookup of that
+schema fails too. Maintain that schema's views from a new Spark application, or
+set `spark.openivm.stateSync.uri` and `spark.openivm.managedTablesRoot`. A
+failed lookup of a database that
+`spark.openivm.deltaInputs.skipChangeCommits.databases` lists uses the location
+last found for it while that folder exists, so a miss doesn't make a new view
+read its inputs exactly. A listed database that was never found isn't looked up
+again, since an environment may lack it.
+
 ## Explicit settings stay in the view's lakehouse
 
 A CREATE, REFRESH, ALTER, DROP, EXPLAIN or `SHOW REFRESH SQL` of a view, or a
