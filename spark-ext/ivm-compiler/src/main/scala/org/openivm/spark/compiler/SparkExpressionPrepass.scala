@@ -17,7 +17,10 @@ import org.apache.spark.sql.catalyst.analysis.{
   UnresolvedExtractValue,
   UnresolvedFunction,
   UnresolvedGenerator,
-  UnresolvedStar
+  UnresolvedInlineTable,
+  UnresolvedOrdinal,
+  UnresolvedStar,
+  UnresolvedSubqueryColumnAliases
 }
 import org.apache.spark.sql.catalyst.expressions.{
   Abs,
@@ -46,12 +49,15 @@ import org.apache.spark.sql.catalyst.expressions.{
   Greatest,
   ILike,
   If,
+  In,
   LambdaFunction,
   Least,
   Like,
   Literal,
   Multiply,
   NamePlaceholder,
+  ParseToDate,
+  ParseToTimestamp,
   RaiseError,
   RLike,
   RegExpReplace,
@@ -74,6 +80,7 @@ import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.{NaturalJoin, UsingJoin}
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
+  CTERelationRef,
   Distinct,
   Filter,
   Generate,
@@ -86,8 +93,10 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Project,
   Sort,
   SubqueryAlias,
+  Union,
   UnresolvedWith,
   Window,
+  WithCTE,
   WithWindowDefinition
 }
 import org.apache.spark.sql.catalyst.analysis.{UnresolvedHaving, UnresolvedRelation}
@@ -123,8 +132,7 @@ private[spark] object SparkExpressionPrepass {
       sql: String,
       markers: SparkExpressionMarker,
       supportsNativeCompile: Boolean = true,
-      hasPublicationHaving: Boolean = false,
-      roundedHaving: Boolean = false
+      hasPublicationHaving: Boolean = false
   ) {
     def nativeSql: String =
       if (supportsNativeCompile) sql
@@ -145,21 +153,33 @@ private[spark] object SparkExpressionPrepass {
   private final case class DecimalArithmetic(dataType: DecimalType, overAggregates: Boolean, canonical: Expression)
 
   /** The definition's DECIMAL products and quotients, the argument type of each `AVG` of a DECIMAL and the type of each
-    * other DECIMAL aggregate, by span.
+    * other DECIMAL aggregate, by span. `wrapped` holds Spark's type for each value of the view's own output rows that
+    * computes over a DECIMAL `AVG` without being one, such as `ROUND(AVG(x), 2)`, and `aggregates` the span of every
+    * aggregate call.
     */
   private final case class DecimalAnalysis(
       arithmetic: Map[(Int, Int), DecimalArithmetic],
       averages: Map[(Int, Int), DecimalType],
       aggregates: Map[(Int, Int), DecimalType],
-      roundedHaving: Boolean
+      wrapped: Map[(Int, Int), DataType] = Map.empty,
+      calls: Set[(Int, Int)] = Set.empty
   )
 
-  /** A cast Spark's analysis adds to or from a string, for the operand it converts: written out around the operand,
-    * innermost type first, or, for a constant, as the value Spark computes for it.
+  /** A cast Spark's analysis adds, for the operand it converts: written out around the operand, innermost type first,
+    * or, for a constant, as the value Spark computes for it, keeping a set operation branch's column `name`.
     */
-  private final case class ImplicitCast(types: Seq[String], value: Option[String]) {
-    def render(operand: String): String = types.foldLeft(operand)((text, dataType) => s"CAST($text AS $dataType)")
+  private final case class ImplicitCast(types: Seq[String], value: Option[String], name: Option[String] = None) {
+    private def named(text: String): String = name.fold(text)(n => s"$text AS `${n.replace("`", "``")}`")
+    def render(operand: String): String = named(
+      types.foldLeft(operand)((text, dataType) => s"CAST($text AS $dataType)")
+    )
+    def constant: Option[String] = value.map(named)
   }
+
+  /** A written set operation branch's select list, with the columns the branch uses before it outputs them: those it
+    * deduplicates or groups by, `grouped`, and those another of its columns reads through a lateral alias, `reused`.
+    */
+  private final case class UnionBranch(list: Seq[Expression], grouped: Set[Int], reused: Set[Int])
 
   private val resultTypes: Map[String, ResultType] = Map(
     "regexp_replace"  -> Text,
@@ -178,7 +198,10 @@ private[spark] object SparkExpressionPrepass {
     "substring_index" -> Text,
     "encode"          -> Binary,
     "raise_error"     -> Text,
-    "date_format"     -> Text
+    "date_format"     -> Text,
+    // DuckDB has neither; Spark evaluates each, with any format.
+    "to_unix_timestamp" -> Long,
+    "from_unixtime"     -> Text
   )
 
   private val timestampLiteralType = """(?i)TIMESTAMP(?:_LTZ)?\b""".r
@@ -267,6 +290,17 @@ private[spark] object SparkExpressionPrepass {
     "Concat"
   )
 
+  /** The marker type of a value of `dataType` that computes over a DECIMAL `AVG` (#497). */
+  private def wrappedType(dataType: DataType): Option[ResultType] = dataType match {
+    case decimal: DecimalType => Some(DecimalNumber(decimal.precision, decimal.scale))
+    case IntegerType          => Some(Integer)
+    case LongType             => Some(Long)
+    case BooleanType          => Some(Boolean)
+    case DoubleType           => Some(Float64)
+    case StringType           => Some(Text)
+    case _                    => None
+  }
+
   private def outputPlan(plan: LogicalPlan): LogicalPlan = plan match {
     case withCtes: UnresolvedWith => outputPlan(withCtes.child)
     case other                    => other
@@ -339,9 +373,22 @@ private[spark] object SparkExpressionPrepass {
       stableToken: Option[String] = None,
       analyzedPlan: => Option[LogicalPlan] = None
   ): Prepared = {
-    val originalPlan             = CatalystSqlParser.parsePlan(originalSql)
-    val sql                      = withoutTopLevelLocalSort(originalSql, originalPlan)
-    val parsed                   = if (sql == originalSql) originalPlan else CatalystSqlParser.parsePlan(sql)
+    val originalPlan = CatalystSqlParser.parsePlan(originalSql)
+    val sql          = withoutTopLevelLocalSort(originalSql, originalPlan)
+    val parsed       = if (sql == originalSql) originalPlan else CatalystSqlParser.parsePlan(sql)
+    val keywordNames = duckdbKeywordNames(sql, parsed, caseSensitive).toVector.sortBy(_.start)
+    // The definition's text from `start` to `end`, each name DuckDB would read as a keyword back-quoted.
+    def text(start: Int, end: Int): String = {
+      val output = new StringBuilder
+      var cursor = start
+      keywordNames.filter(name => name.start >= start && name.end <= end).foreach { name =>
+        output ++= sql.substring(cursor, name.start)
+        output ++= "`" + sql.substring(name.start, name.end) + "`"
+        cursor = name.end
+      }
+      output ++= sql.substring(cursor, end)
+      output.toString
+    }
     val markers                  = new SparkExpressionMarker(opaque = true, stableToken = stableToken)
     val targets                  = mutable.ArrayBuffer.empty[(Expression, ResultType, Int)]
     val structuralEdits          = mutable.LinkedHashMap.empty[Span, String]
@@ -464,6 +511,32 @@ private[spark] object SparkExpressionPrepass {
       spans.toSet
     }
 
+    // The type Spark gives each datetime parse of the definition, by span.
+    lazy val parsedDatetimeTypes: Map[(Int, Int), DataType] = {
+      val types   = mutable.Map.empty[(Int, Int), DataType]
+      val visited = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
+      def visitExpression(expr: Expression): Unit = {
+        expr match {
+          case subquery: SubqueryExpression => visitPlan(subquery.plan)
+          case parse @ (_: ParseToTimestamp | _: ParseToDate) =>
+            for (start <- parse.origin.startIndex; stop <- parse.origin.stopIndex)
+              types.update((start, stop), parse.dataType)
+          case _ =>
+        }
+        expr.children.foreach(visitExpression)
+      }
+      def visitPlan(plan: LogicalPlan): Unit = {
+        if (!visited.containsKey(plan)) {
+          visited.put(plan, java.lang.Boolean.TRUE)
+          plan.expressions.foreach(visitExpression)
+          plan.children.foreach(visitPlan)
+          plan.innerChildren.collect { case child: LogicalPlan => child }.foreach(visitPlan)
+        }
+      }
+      analyzedPlan.foreach(visitPlan)
+      types.toMap
+    }
+
     // DuckDB types a DECIMAL product or quotient by its own rules: it widens an operand to the other's width, which
     // can drop fraction digits Spark keeps, and it divides DECIMALs as DOUBLEs. Each one, over rows or over
     // aggregates, therefore reaches it as a marker of the type Spark gives it, and Spark evaluates it as written. An
@@ -522,6 +595,11 @@ private[spark] object SparkExpressionPrepass {
       // DECIMAL(31,10) (#388). Where the common type has fewer digits, Spark computes the same value with more integer
       // digits than the query's type: MAX(e) - MIN(p) as DECIMAL(22,10) where the query keeps DECIMAL(21,10) (#427).
       val analyzed = analyzedPlan
+      // Spark's analysis keeps a CTE as one definition that each reference reads, as a derived table's own plan (#489).
+      val cteDefinitions: Map[Long, LogicalPlan] = analyzed.toSeq
+        .flatMap(_.collectWithSubqueries { case cte: WithCTE => cte.cteDefs.map(d => d.id -> d.child) })
+        .flatten
+        .toMap
       val computed = mutable.Map.empty[ExprId, Expression]
       val recorded = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
       def record(plan: LogicalPlan): Unit =
@@ -643,49 +721,7 @@ private[spark] object SparkExpressionPrepass {
             .exists(e => e.exists(_.isInstanceOf[AggregateExpression]) || readsAggregates(e))
         case _ => false
       }
-      // The native compiler relates a HAVING to an output whose name it reads or whose arithmetic it repeats, and
-      // evaluates the clause over that stored output, so such an output keeps the native arithmetic: one the native
-      // types round keeps the view exact only by recomputing it (#411), and one they only widen keeps the native type.
-      // A HAVING that relates to no such output is evaluated over other aggregates, and the outputs take their markers
-      // as a view's without a HAVING do.
-      def havingConditions(plan: LogicalPlan): Option[(Aggregate, Seq[Expression])] = plan match {
-        case aggregate: Aggregate => Some(aggregate -> Nil)
-        case project: Project     => havingConditions(project.child)
-        case alias: SubqueryAlias => havingConditions(alias.child)
-        case filter: Filter =>
-          havingConditions(filter.child).map { case (output, conditions) => output -> (filter.condition +: conditions) }
-        case sort: Sort         => havingConditions(sort.child)
-        case limit: GlobalLimit => havingConditions(limit.child)
-        case limit: LocalLimit  => havingConditions(limit.child)
-        case _                  => None
-      }
-      // An aggregate a HAVING reads by the name Spark's analysis gives it, as the output computes it.
-      def inlined(expr: Expression): Expression = expr.transform {
-        case attribute: AttributeReference
-            if computed.get(attribute.exprId).exists(_.isInstanceOf[AggregateExpression]) =>
-          computed(attribute.exprId)
-      }
-      // Whether a HAVING reads an output that holds arithmetic `kind` finds, or repeats that arithmetic.
-      def havingRelates(kind: Expression => Boolean): Boolean =
-        analyzed.flatMap(havingConditions).exists { case (output, conditions) =>
-          val related = output.aggregateExpressions.flatMap(_.collect { case expr if kind(expr) => expr.canonicalized })
-          related.nonEmpty && conditions.exists(_.exists {
-            case attribute: AttributeReference => computed.get(attribute.exprId).exists(_.exists(kind))
-            case expr                          => related.contains(inlined(expr).canonicalized)
-          })
-        }
-      def roundedArithmetic(expr: Expression): Boolean = expr match {
-        case _: Add | _: Subtract => expr.resolved && !opaque(expr) && nativelyRounded(expr)
-        case _                    => false
-      }
-      def widenedArithmetic(expr: Expression): Boolean = expr match {
-        case _: Add | _: Subtract => expr.resolved && !opaque(expr) && nativelyWidened(expr)
-        case _                    => false
-      }
-      val having       = analyzed.flatMap(havingConditions).exists(_._2.nonEmpty)
-      val markedHaving = having && !havingRelates(roundedArithmetic) && !havingRelates(widenedArithmetic)
-      val widens       = !having || markedHaving
-      var projecting   = false
+      var projecting = false
       // A condition or an ordering stores no value, so one the native types only widen keeps the native arithmetic.
       var conditional = false
       def visitExpression(expr: Expression): Unit = {
@@ -751,7 +787,7 @@ private[spark] object SparkExpressionPrepass {
             (expr.dataType, span(expr)) match {
               case (decimal: DecimalType, Some(location))
                   if past38(expr.children.map(_.dataType)) ||
-                    ((nativelyRounded(expr) || widens && !conditional && nativelyWidened(expr)) &&
+                    ((nativelyRounded(expr) || !conditional && nativelyWidened(expr)) &&
                       (projecting || !readsAggregates(expr))) =>
                 arithmetic.update(location, DecimalArithmetic(decimal, overAggregates = false, expr.canonicalized))
               case _ =>
@@ -780,19 +816,21 @@ private[spark] object SparkExpressionPrepass {
       // Spark rounds or widens the result. So such a sum or difference among the view's own output rows reaches the
       // native compiler as a marker of Spark's type, like a product, which restores Spark's average and each sum's
       // type.
-      // Under another operator, such as a join, it keeps the native arithmetic. The view applies an ORDER BY and LIMIT
-      // above them to its stored rows, which hold such a value as computed. A HAVING that reads or repeats such a value
-      // keeps the native arithmetic, which the native compiler relates to the same arithmetic in the clause, and one
-      // over other aggregates leaves the outputs the markers of a sum or difference the native types round or widen.
+      // Under another operator, such as a join, it keeps the native arithmetic. The view applies a HAVING, ORDER BY
+      // and LIMIT above them to its stored rows, which hold such a value as computed: Spark evaluates the HAVING over
+      // the stored outputs, reading one whose arithmetic the clause repeats by its name, so the clause filters on the
+      // value Spark computes (#411).
       def outputAggregate(plan: LogicalPlan, applied: Boolean): Option[(Aggregate, Boolean)] = plan match {
-        case aggregate: Aggregate           => Some(aggregate -> applied)
-        case project: Project               => outputAggregate(project.child, applied)
-        case filter: Filter if markedHaving => outputAggregate(filter.child, applied = true)
-        case alias: SubqueryAlias           => outputAggregate(alias.child, applied)
-        case sort: Sort                     => outputAggregate(sort.child, applied = true)
-        case limit: GlobalLimit             => outputAggregate(limit.child, applied = true)
-        case limit: LocalLimit              => outputAggregate(limit.child, applied = true)
-        case _                              => None
+        case aggregate: Aggregate => Some(aggregate -> applied)
+        case project: Project     => outputAggregate(project.child, applied)
+        case filter: Filter       => outputAggregate(filter.child, applied = true)
+        case alias: SubqueryAlias => outputAggregate(alias.child, applied)
+        case cte: WithCTE         => outputAggregate(cte.plan, applied)
+        case ref: CTERelationRef  => cteDefinitions.get(ref.cteId).flatMap(outputAggregate(_, applied))
+        case sort: Sort           => outputAggregate(sort.child, applied = true)
+        case limit: GlobalLimit   => outputAggregate(limit.child, applied = true)
+        case limit: LocalLimit    => outputAggregate(limit.child, applied = true)
+        case _                    => None
       }
       analyzed
         .flatMap(outputAggregate(_, applied = false))
@@ -801,7 +839,7 @@ private[spark] object SparkExpressionPrepass {
             case expr @ (_: Add | _: Subtract)
                 if expr.resolved && !opaque(expr) && ((!applied && averagesDecimal(expr)) ||
                   (expr.exists(_.isInstanceOf[AggregateExpression]) &&
-                    (nativelyRounded(expr) || widens && nativelyWidened(expr)))) =>
+                    (nativelyRounded(expr) || nativelyWidened(expr)))) =>
               (expr.dataType, span(expr)) match {
                 case (decimal: DecimalType, Some(location)) =>
                   arithmetic.update(location, DecimalArithmetic(decimal, overAggregates = true, expr.canonicalized))
@@ -810,14 +848,133 @@ private[spark] object SparkExpressionPrepass {
             case _ =>
           })
         }
-      val roundedHaving = having && !markedHaving && analyzed.flatMap(havingConditions).exists { case (output, _) =>
-        output.aggregateExpressions.exists(_.exists {
-          case expr @ (_: Add | _: Subtract) =>
-            roundedArithmetic(expr) && expr.exists(_.isInstanceOf[AggregateExpression])
-          case _ => false
-        })
+      // Refresh evaluates an aggregate under another operator, such as a join, a union or a window, or in a subquery,
+      // in Spark from its rows. So a sum or difference of its aggregates that the native types round or widen, or one
+      // of a DECIMAL AVG, reaches the native compiler as a marker of Spark's type too (#489). The aggregate the view
+      // outputs keeps the markers above, through any HAVING, whichever its arithmetic takes.
+      def rootAggregate(plan: LogicalPlan): Option[Aggregate] = plan match {
+        case aggregate: Aggregate => Some(aggregate)
+        case project: Project     => rootAggregate(project.child)
+        case filter: Filter       => rootAggregate(filter.child)
+        case alias: SubqueryAlias => rootAggregate(alias.child)
+        case cte: WithCTE         => rootAggregate(cte.plan)
+        case ref: CTERelationRef  => cteDefinitions.get(ref.cteId).flatMap(rootAggregate)
+        case sort: Sort           => rootAggregate(sort.child)
+        case limit: GlobalLimit   => rootAggregate(limit.child)
+        case limit: LocalLimit    => rootAggregate(limit.child)
+        case _                    => None
       }
-      DecimalAnalysis(arithmetic.toMap, averages.toMap, aggregates.toMap, roundedHaving)
+      val outputs    = analyzed.flatMap(rootAggregate).toSeq
+      val recomputed = mutable.Map.empty[(Int, Int), DecimalArithmetic]
+      analyzed.toSeq
+        .flatMap(_.collectWithSubqueries { case aggregate: Aggregate => aggregate })
+        .filterNot(aggregate => outputs.exists(_ eq aggregate))
+        .foreach(_.aggregateExpressions.foreach(_.foreach {
+          case expr @ (_: Add | _: Subtract)
+              if expr.resolved && !opaque(expr) && expr.exists(_.isInstanceOf[AggregateExpression]) &&
+                (averagesDecimal(expr) || nativelyRounded(expr) || nativelyWidened(expr)) =>
+            (expr.dataType, span(expr)) match {
+              case (decimal: DecimalType, Some(location)) if !arithmetic.contains(location) =>
+                recomputed.update(location, DecimalArithmetic(decimal, overAggregates = true, expr.canonicalized))
+              case _ =>
+            }
+          case _ =>
+        }))
+      arithmetic ++= recomputed
+      // Spark reads a HAVING of such an aggregate that repeats one of its outputs as that output, but the native
+      // compiler evaluates the clause as written, so the repeat takes the output's marker and filters Spark's value.
+      def spelled(location: (Int, Int)): String =
+        sql.substring(location._1, location._2 + 1).filterNot(_.isWhitespace).toLowerCase(Locale.ROOT)
+      def within(location: (Int, Int), outer: (Int, Int)): Boolean =
+        location._1 >= outer._1 && location._2 <= outer._2
+      def written(plan: LogicalPlan): Seq[LogicalPlan] =
+        plan +: (plan.children ++ plan.innerChildren.collect { case child: LogicalPlan => child } ++
+          plan.expressions.flatMap(_.collect { case subquery: SubqueryExpression => subquery.plan })).flatMap(written)
+      written(parsed).foreach {
+        case having: UnresolvedHaving =>
+          val block    = having.child.expressions.flatMap(span)
+          val repeated = recomputed.filter { case (location, _) => block.exists(within(location, _)) }
+          having.havingCondition.foreach {
+            case repeat @ (_: Add | _: Subtract) =>
+              span(repeat).filterNot(arithmetic.contains).foreach { location =>
+                repeated
+                  .collectFirst { case (marked, found) if spelled(marked) == spelled(location) => found }
+                  .foreach(found => arithmetic.update(location, found))
+              }
+            case _ =>
+          }
+        case _ =>
+      }
+      // The native compiler applies any other function of a DECIMAL AVG, such as ROUND, CAST, COALESCE or a comparison,
+      // to its DOUBLE derivation of the average, which a boundary rounds the other way than Spark's exact average. So
+      // each value of the view's own output rows that computes over such an average without being one reaches it as a
+      // marker of Spark's type, which evaluates the value over Spark's average of the native sum and count (#497).
+      // Where no marker carries the value's type, such as a SMALLINT or a FLOAT, each outermost operand over such an
+      // average that one carries does, down to the average itself.
+      // The view applies an ORDER BY and LIMIT to its stored rows, so an ordering by output names or positions alone
+      // orders the exact values the view stores. An ordering that computes, which the native compiler relates to the
+      // outputs it repeats, keeps the native evaluation of every such value, and so does a HAVING.
+      val wrapped = mutable.Map.empty[(Int, Int), DataType]
+      def carried(value: Expression): Seq[Expression] =
+        if (wrappedType(value.dataType).isDefined) Seq(value)
+        else value.children.filter(averagesDecimal).flatMap(carried)
+      def location(value: Expression): Option[(Int, Int)] = value match {
+        case aggregate: AggregateExpression => span(aggregate).orElse(span(aggregate.aggregateFunction))
+        case _                              => span(value)
+      }
+      def parsedPlans(plan: LogicalPlan): Seq[LogicalPlan] =
+        plan +: (plan.children ++ plan.innerChildren.collect { case child: LogicalPlan => child } ++
+          plan.expressions.flatMap(_.collect { case subquery: SubqueryExpression => subquery.plan }))
+          .flatMap(parsedPlans)
+      val ordersByName = parsedPlans(parsed).forall {
+        case sort: Sort =>
+          sort.order.forall(_.child match {
+            case _: UnresolvedAttribute  => true
+            case Literal(_, IntegerType) => true
+            case _                       => false
+          })
+        case _ => true
+      }
+      def wrappingAggregate(plan: LogicalPlan): Option[Aggregate] = plan match {
+        case aggregate: Aggregate               => Some(aggregate)
+        case project: Project                   => wrappingAggregate(project.child)
+        case alias: SubqueryAlias               => wrappingAggregate(alias.child)
+        case cte: WithCTE                       => wrappingAggregate(cte.plan)
+        case ref: CTERelationRef                => cteDefinitions.get(ref.cteId).flatMap(wrappingAggregate)
+        case sort: Sort if ordersByName         => wrappingAggregate(sort.child)
+        case limit: GlobalLimit if ordersByName => wrappingAggregate(limit.child)
+        case limit: LocalLimit if ordersByName  => wrappingAggregate(limit.child)
+        case _                                  => None
+      }
+      analyzed
+        .flatMap(wrappingAggregate)
+        .foreach { output =>
+          output.aggregateExpressions.foreach {
+            case alias: Alias =>
+              val value = alias.child
+              val average = value match {
+                case aggregate: AggregateExpression => aggregate.aggregateFunction.isInstanceOf[Average]
+                case _                              => false
+              }
+              val plain = value.collect { case aggregate: AggregateExpression => aggregate }.forall { aggregate =>
+                !aggregate.isDistinct && aggregate.filter.isEmpty
+              }
+              if (!average && plain && value.resolved && !opaque(value) && averagesDecimal(value))
+                carried(value).foreach { operand =>
+                  location(operand).filterNot(arithmetic.contains).foreach(wrapped.update(_, operand.dataType))
+                }
+            case _ =>
+          }
+        }
+      val calls = analyzed.toSeq
+        .flatMap(_.collectWithSubqueries { case plan => plan.expressions })
+        .flatten
+        .flatMap(_.collect { case aggregate: AggregateExpression =>
+          span(aggregate).orElse(span(aggregate.aggregateFunction))
+        })
+        .flatten
+        .toSet
+      DecimalAnalysis(arithmetic.toMap, averages.toMap, aggregates.toMap, wrapped.toMap, calls)
     }
 
     def sourceSpan(expr: Expression): Option[(Int, Int)] =
@@ -1015,6 +1172,49 @@ private[spark] object SparkExpressionPrepass {
           case _                                                   => false
         }
 
+    // A datetime parse that reads its format from each row. The native compiler parses with one constant format, so
+    // Spark evaluates the call at the type it gives it; a TIMESTAMP_NTZ, which no marker carries, still fails.
+    def perRowFormat(expr: Expression): Boolean = expr match {
+      case f: UnresolvedFunction =>
+        f.nameParts.size == 1 && !f.isDistinct && f.filter.isEmpty && !f.ignoreNulls && f.arguments.size == 2 &&
+        Set("to_timestamp", "try_to_timestamp", "to_timestamp_ltz", "to_date").contains(
+          f.nameParts.head.toLowerCase(Locale.ROOT)
+        ) && !isSparkConstant(f.arguments(1))
+      case _ => false
+    }
+
+    def parsedDatetime(f: UnresolvedFunction): Option[ResultType] =
+      sourceSpan(f).flatMap(parsedDatetimeTypes.get).collect {
+        case TimestampType => Timestamp
+        case DateType      => DateValue
+      }
+
+    // Each value of the view's output rows over a DECIMAL AVG reaches the native compiler as a marker of Spark's type
+    // (#497) when Spark can evaluate it over the native aggregates it reads: an aggregate call is an input of the
+    // marker, and each other call stays a Spark call.
+    def aggregateCall(f: UnresolvedFunction): Boolean = sourceSpan(f).exists(decimalAnalysis.calls.contains)
+
+    // Whether a call reads a DECIMAL AVG outside a window: an arithmetic marker evaluates such a call in Spark, over
+    // Spark's average, instead of taking the native compiler's value of the call (#497).
+    def overDecimalAverage(expr: Expression): Boolean = expr match {
+      case _: WindowExpression | _: UnresolvedWindowExpression                              => false
+      case f: UnresolvedFunction if sourceSpan(f).exists(decimalAnalysis.averages.contains) => true
+      case other => other.children.exists(overDecimalAverage)
+    }
+
+    def canTemplateWrapped(expr: Expression): Boolean = expr match {
+      case f: UnresolvedFunction if aggregateCall(f) => true
+      case f: UnresolvedFunction => !f.isDistinct && f.filter.isEmpty && f.children.forall(canTemplateWrapped)
+      case _: UnresolvedAttribute | _: Literal => true
+      case other => allowedNodes.contains(other.getClass.getSimpleName) && other.children.forall(canTemplateWrapped)
+    }
+
+    def wrappedAverage(expr: Expression): Option[ResultType] =
+      sourceSpan(expr)
+        .flatMap(decimalAnalysis.wrapped.get)
+        .filter(_ => canTemplateWrapped(expr))
+        .flatMap(wrappedType)
+
     def targetCandidate(expr: Expression): Option[ResultType] = expr match {
       case arithmetic @ (_: Multiply | _: Divide | _: Add | _: Subtract)
           if (!hasRelationalOperand(arithmetic) || windowArithmetic(arithmetic)) &&
@@ -1044,6 +1244,7 @@ private[spark] object SparkExpressionPrepass {
         else if (name == "trunc" && f.arguments.size == 2) Some(DateValue)
         else if (name == "initcap" && f.arguments.size == 1 && f.arguments.forall(isSparkConstant)) Some(Text)
         else if (Set("date_add", "date_sub").contains(name) && canTemplate(f)) Some(DateValue)
+        else if (perRowFormat(f)) parsedDatetime(f)
         else resultTypes.get(name)
       case _ => None
     }
@@ -1095,7 +1296,7 @@ private[spark] object SparkExpressionPrepass {
     def nativeDateBound(expr: Expression): Option[String] = expr match {
       case a: UnresolvedAttribute if hasOrigin(a) =>
         val span = expressionSpan(sql, a)
-        Some(sql.substring(span.start, span.end))
+        Some(text(span.start, span.end))
       case c: Cast if c.dataType == DateType =>
         val cast = if (c.isTryCast) "TRY_CAST" else "CAST"
         nativeDateBound(c.child).map(arg => s"$cast($arg AS DATE)")
@@ -1150,7 +1351,7 @@ private[spark] object SparkExpressionPrepass {
             val span = expressionSpan(sql, arg)
             val args = mutable.ArrayBuffer.empty[String]
             // Both arguments are attribute leaves; template still validates source spans and case-sensitive names.
-            val body = template(sql, arg, span, args, caseSensitive, e => e.sql)
+            val body = template(sql, arg, span, args, caseSensitive, text, e => e.sql)
             markers.encode(args.toSeq, DateBound)(body)
           }
           s"CAST(UNNEST(GENERATE_SERIES(${bounds.mkString(", ")}, to_days(1))) AS DATE)"
@@ -1228,7 +1429,7 @@ private[spark] object SparkExpressionPrepass {
           val args = mutable.ArrayBuffer.empty[String]
           val bodies = inputs.map {
             case lit: Literal if !hasOrigin(lit) => (_: Seq[String]) => lit.sql
-            case input => template(sql, input, expressionSpan(sql, input), args, caseSensitive, e => e.sql)
+            case input => template(sql, input, expressionSpan(sql, input), args, caseSensitive, text, e => e.sql)
           }
           markers.encode(if (args.isEmpty) Seq("0") else args.toSeq, GeneratorArray(seed)) { emitted =>
             val sparkArray = render(bodies.map(_(emitted)))
@@ -1249,7 +1450,7 @@ private[spark] object SparkExpressionPrepass {
               val nativeArray = input match {
                 case attr: UnresolvedAttribute if !outer =>
                   val span = expressionSpan(sql, attr)
-                  Some(sql.substring(span.start, span.end))
+                  Some(text(span.start, span.end))
                 case _ => marker(Seq(input), array)(_.head)
               }
               nativeArray.map(_ -> Seq.empty[String])
@@ -1410,6 +1611,9 @@ private[spark] object SparkExpressionPrepass {
           case Some(series) => generators.update(originSpan(sql, explode), series)
           case _            => explode.children.foreach(child => expressions(child, scope))
         }
+      case value if wrappedAverage(value).isDefined =>
+        targets += ((value, wrappedAverage(value).get, scope))
+        value.children.foreach(child => expressions(child, scope))
       case conditional if widenedConditional(conditional).isDefined =>
         targets += ((conditional, widenedConditional(conditional).get, scope))
         conditional.children.foreach(child => expressions(child, scope))
@@ -1673,7 +1877,7 @@ private[spark] object SparkExpressionPrepass {
                 if (columns.isEmpty) None else fieldColumns(columns)
               }
             case nested if structArgs(nested).isDefined => fields(structArgs(nested).get)
-            case arg => Some(Seq(sql.substring(originSpan(sql, arg).start, originSpan(sql, arg).end)))
+            case arg => Some(Seq(text(originSpan(sql, arg).start, originSpan(sql, arg).end)))
           }
           if (parts.forall(_.isDefined))
             Some(parts.flatten.flatten.foldLeft(Vector.empty[String]) { (kept, field) =>
@@ -1822,7 +2026,7 @@ private[spark] object SparkExpressionPrepass {
                   stop   <- gen.origin.stopIndex
                   series <- dailySeries(g)
                 } {
-                  val source = sql.substring(from, end + 1)
+                  val source = text(from, end + 1)
                   generators.update(
                     Span(from, stop + 1),
                     s"(SELECT $series AS ${quoted(name)} FROM $source) AS ${quoted(alias)}"
@@ -1966,6 +2170,12 @@ private[spark] object SparkExpressionPrepass {
         case None          =>
       }
       val arguments = mutable.ArrayBuffer.empty[String]
+      val wrapped   = wrappedAverage(expr).isDefined
+      // An average a wrapped value carries alone is Spark's average of its native sum and count, not the call itself.
+      val average = expr match {
+        case f: UnresolvedFunction => aggregateCall(f)
+        case _                     => false
+      }
       val spliced = result match {
         case _: DecimalNumber =>
           template(
@@ -1974,11 +2184,27 @@ private[spark] object SparkExpressionPrepass {
             span,
             arguments,
             caseSensitive,
+            text,
             nativeInput,
             nativeAggregate = exactAggregate,
-            templateRoot = conditionalCall(expr)
+            templateRoot = conditionalCall(expr) || wrapped && !average,
+            sparkCall = f => !aggregateCall(f) && (wrapped || overDecimalAverage(f))
           )
-        case _ => template(sql, expr, span, arguments, caseSensitive, nativeInput)
+        case _ if wrapped =>
+          template(
+            sql,
+            expr,
+            span,
+            arguments,
+            caseSensitive,
+            text,
+            nativeInput,
+            nativeAggregate = exactAggregate,
+            templateRoot = true,
+            sparkCall = f => !aggregateCall(f)
+          )
+        case _ =>
+          template(sql, expr, span, arguments, caseSensitive, text, nativeInput, templateRoot = perRowFormat(expr))
       }
       // An arithmetic body keeps its own precedence inside the native expression that holds it.
       val body: Seq[String] => String =
@@ -1990,7 +2216,7 @@ private[spark] object SparkExpressionPrepass {
       }
       def rowLocal = (result match {
         case _: DecimalNumber => decimalArithmetic(expr).exists(!_.overAggregates) && !hasRelationalOperand(expr)
-        case _                => canTemplate(expr)
+        case _                => canTemplate(expr) || perRowFormat(expr) && expr.children.forall(canTemplate)
       }) && !expr.exists {
         case function: UnresolvedFunction =>
           val name = function.nameParts.head.toLowerCase(Locale.ROOT)
@@ -2015,12 +2241,12 @@ private[spark] object SparkExpressionPrepass {
       var cursor = span.start
       orderedTargets.foreach { case (location, (expr, result, scope)) =>
         if (location.start >= cursor && location.end <= span.end && (includeRoot || location != span)) {
-          output ++= sql.substring(cursor, location.start)
+          output ++= text(cursor, location.start)
           output ++= encode(location, expr, result, scope)
           cursor = location.end
         }
       }
-      output ++= sql.substring(cursor, span.end)
+      output ++= text(cursor, span.end)
       output.toString
     }
 
@@ -2034,15 +2260,17 @@ private[spark] object SparkExpressionPrepass {
     }
     val leafEdits = (replacements ++ structuralEdits ++ generators).toMap
     // Spark converts a string compared, computed or combined with another type, and a value passed where a string is
-    // expected, through casts its analysis adds. The native compiler binds the definition by its own rules: it rejects
-    // most of these mixes and converts the others its own way, parsing a constant itself. So each cast Spark adds to
-    // or from a string reaches it written out at the type Spark gives it, around the edits in its operand, and a
-    // constant operand as the value Spark computes for it. A marker keeps its Spark SQL, which Spark casts itself.
+    // expected, through casts its analysis adds, and widens a DECIMAL compared with, listed with or unioned with an
+    // integer or another DECIMAL to one type, rounding a fraction that no longer fits. The native compiler binds the
+    // definition by its own rules: it rejects most of these string mixes, converts the others its own way, parsing a
+    // constant itself, and widens DECIMALs to its own type. So each such cast reaches it written out at the type Spark
+    // gives it, around the edits in its operand, and a constant operand as the value Spark computes for it. A marker
+    // keeps its Spark SQL, which Spark casts itself.
     val castEdits: Map[Span, String => String] = {
       def overlaps(left: Span, right: Span): Boolean = left.start < right.end && right.start < left.end
       def inside(span: Span, outer: Span): Boolean   = span.start >= outer.start && span.end <= outer.end
       analyzedPlan
-        .flatMap(plan => scala.util.Try(implicitStringCasts(sql, parsed, plan, caseSensitive)).toOption)
+        .flatMap(plan => scala.util.Try(implicitCasts(sql, parsed, plan, caseSensitive)).toOption)
         .getOrElse(Map.empty[Span, ImplicitCast])
         .flatMap { case (span, cast) =>
           val held = leafEdits.keys.filter(overlaps(_, span)).toSeq
@@ -2050,7 +2278,7 @@ private[spark] object SparkExpressionPrepass {
             lateralGenerators.values.forall(edit => !overlaps(edit.span, span) || inside(span, edit.input))
           if (!placed) None
           else
-            cast.value
+            cast.constant
               .filter(_ => held.isEmpty)
               .map(value => span -> ((_: String) => value))
               .orElse(if (cast.types.nonEmpty) Some(span -> ((operand: String) => cast.render(operand))) else None)
@@ -2087,7 +2315,7 @@ private[spark] object SparkExpressionPrepass {
         .foreach { span =>
           if (!owner.exists(held => span.start >= held.start && span.end <= held.end)) {
             if (span.start < cursor) throw new IllegalArgumentException("Overlapping Spark expression spans")
-            output ++= sql.substring(cursor, span.start)
+            output ++= text(cursor, span.start)
             castEdits.get(span).orElse(averageCasts.get(span)).filterNot(_ => operand && span == fragment) match {
               case Some(cast) =>
                 output ++= cast(renderFragment(span, operand = true))
@@ -2105,15 +2333,10 @@ private[spark] object SparkExpressionPrepass {
             cursor = span.end
           }
         }
-      output ++= sql.substring(cursor, fragment.end)
+      output ++= text(cursor, fragment.end)
       output.toString
     }
-    Prepared(
-      renderFragment(Span(0, sql.length)),
-      markers,
-      hasPublicationHaving = publicationHaving.nonEmpty,
-      roundedHaving = decimalAnalysis.roundedHaving
-    )
+    Prepared(renderFragment(Span(0, sql.length)), markers, hasPublicationHaving = publicationHaving.nonEmpty)
   }
 
   private def expressionSpan(sql: String, expr: Expression): Span = {
@@ -2149,15 +2372,17 @@ private[spark] object SparkExpressionPrepass {
       span: Span,
       arguments: mutable.ArrayBuffer[String],
       caseSensitive: Boolean,
+      text: (Int, Int) => String,
       nativeInput: Expression => String,
       initialBindings: Set[String] = Set.empty,
       nativeAggregate: UnresolvedFunction => Option[(Seq[String], Seq[String] => String)] = _ => None,
-      templateRoot: Boolean = false
+      templateRoot: Boolean = false,
+      sparkCall: UnresolvedFunction => Boolean = _ => false
   ): Seq[String] => String = {
     val edits = mutable.ArrayBuffer.empty[Edit]
     def attribute(node: Expression, parts: Seq[String], bound: Set[String]): Unit = {
       val location = originSpan(sql, node)
-      val value    = sql.substring(location.start, location.end)
+      val value    = text(location.start, location.end)
       CatalystSqlParser.parseExpression(value) match {
         case parsed: UnresolvedAttribute if parsed.nameParts == parts =>
         case _ => throw new IllegalArgumentException("Invalid Spark attribute source span")
@@ -2226,7 +2451,18 @@ private[spark] object SparkExpressionPrepass {
             case other        => other
           }
           val valueSpan = expressionSpan(sql, inner)
-          template(sql, inner, valueSpan, arguments, caseSensitive, nativeInput, bound, nativeAggregate)
+          template(
+            sql,
+            inner,
+            valueSpan,
+            arguments,
+            caseSensitive,
+            text,
+            nativeInput,
+            bound,
+            nativeAggregate,
+            sparkCall = sparkCall
+          )
         }
         edits += Edit(
           location,
@@ -2252,6 +2488,9 @@ private[spark] object SparkExpressionPrepass {
           }
         }
         edits += Edit(expressionSpan(sql, f), args => render(indices.map(args)))
+      // A call Spark evaluates inside the marker keeps its Spark SQL, around its own edits.
+      case f: UnresolvedFunction if bound.isEmpty && sparkCall(f) =>
+        f.children.foreach(child => visit(child, bound))
       case f: UnresolvedFunction =>
         if (!isTemplateFunction(f, bound.nonEmpty)) {
           if (bound.nonEmpty) throw new IllegalArgumentException("Unsupported function inside Spark lambda")
@@ -2286,9 +2525,11 @@ private[spark] object SparkExpressionPrepass {
           expressionSpan(sql, negation.child),
           arguments,
           caseSensitive,
+          text,
           nativeInput,
           bound,
-          nativeAggregate
+          nativeAggregate,
+          sparkCall = sparkCall
         )
         edits += Edit(expressionSpan(sql, negation), args => s"(-(${operand(args)}))")
       case other =>
@@ -2449,7 +2690,6 @@ private[spark] object SparkExpressionPrepass {
     * string. A timestamp stays a cast: Spark reads it in the session's time zone.
     */
   private def castValueSql(value: Any, dataType: DataType): Option[String] = (value, dataType) match {
-    case (null, _)                      => castTypeSql(dataType).map(name => s"CAST(NULL AS $name)")
     case (text: UTF8String, StringType) => Some("'" + text.toString.replace("\\", "\\\\").replace("'", "''") + "'")
     case (flag: Boolean, BooleanType)   => Some(if (flag) "TRUE" else "FALSE")
     case (number: Byte, ByteType)       => Some(s"CAST($number AS TINYINT)")
@@ -2469,14 +2709,6 @@ private[spark] object SparkExpressionPrepass {
     case _ => None
   }
 
-  /** The casts Spark's analysis adds to or from a string in `sql`, by the span of the operand each converts.
-    *
-    * The analyzer gives a cast it adds the source span of the expression it adds it to, and a column it resolves the
-    * span of wherever it first resolved that column, so a cast is found by its place in that expression: the written
-    * operand there that is the same column, or has the converted operand's own span. Spark 4 shares an operand some
-    * expressions repeat, such as BETWEEN's, as a common expression, which is found as the expression it shares. A
-    * cast that no single written operand matches is left out.
-    */
   /** The written argument of each aggregate AVG, without DISTINCT, whose argument Spark resolves to an integral type.
     * A DISTINCT average keeps its values as written, since two integers can cast to one DOUBLE. Spark resolves an
     * average in HAVING or ORDER BY that equals one its aggregate computes to that one, so such an average has no place
@@ -2551,7 +2783,19 @@ private[spark] object SparkExpressionPrepass {
       .toSet
   }
 
-  private def implicitStringCasts(
+  /** The casts Spark's analysis adds to or from a string in `sql`, and the DECIMAL widening it adds where its type
+    * rounds or can't hold an operand, by the span of the operand each converts.
+    *
+    * The analyzer gives a cast it adds the source span of the expression it adds it to, and a column it resolves the
+    * span of wherever it first resolved that column, so a cast is found by its place in that expression: the written
+    * operand there that is the same column, or has the converted operand's own span. Spark 4 shares an operand some
+    * expressions repeat, such as BETWEEN's, as a common expression, which is found as the expression it shares. A
+    * cast that no single written operand matches is left out. A set operation's widening is found by the branch's
+    * place in its written set operation and the column's in the branch's select list. Spark casts what a branch
+    * outputs, so a column the branch deduplicates or groups by keeps its written type where the cast would join
+    * distinct values, as does a column another of the branch's columns reads through a lateral alias.
+    */
+  private def implicitCasts(
       sql: String,
       parsed: LogicalPlan,
       analyzed: LogicalPlan,
@@ -2563,6 +2807,7 @@ private[spark] object SparkExpressionPrepass {
 
     val written      = mutable.Map.empty[(Int, Int), mutable.ArrayBuffer[Expression]]
     val writtenPlans = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
+    val unions       = mutable.Map.empty[(Int, Int), Union]
     def indexExpression(expr: Expression): Unit = {
       location(expr).foreach(at => written.getOrElseUpdate(at, mutable.ArrayBuffer.empty) += expr)
       expr match {
@@ -2574,6 +2819,11 @@ private[spark] object SparkExpressionPrepass {
     def indexPlan(plan: LogicalPlan): Unit =
       if (!writtenPlans.containsKey(plan)) {
         writtenPlans.put(plan, java.lang.Boolean.TRUE)
+        plan match {
+          case union: Union =>
+            for (start <- union.origin.startIndex; stop <- union.origin.stopIndex) unions.update((start, stop), union)
+          case _ =>
+        }
         plan.expressions.foreach(indexExpression)
         plan.children.foreach(indexPlan)
         plan.innerChildren.collect { case child: LogicalPlan => child }.foreach(indexPlan)
@@ -2599,6 +2849,34 @@ private[spark] object SparkExpressionPrepass {
       castTypeSql(from).isDefined && castTypeSql(cast.dataType).isDefined &&
       (from == StringType) != (cast.dataType == StringType)
     }
+    // Spark compares, lists or unions a DECIMAL with an integer or another DECIMAL at one type, which can round a
+    // fraction (Spark 4 keeps the integer digits) or hold fewer integer digits than an operand needs (Spark 3.5 keeps
+    // the fraction). The native compiler widens them its own way. A constant narrows only where Spark's cast changes
+    // its value, as a literal with more fraction digits than the column it meets.
+    val integralDigits: Map[DataType, Int] = Map(ByteType -> 3, ShortType -> 5, IntegerType -> 10, LongType -> 19)
+    def widensDecimal(cast: Cast): Boolean =
+      cast.dataType.isInstanceOf[DecimalType] &&
+        (cast.child.dataType.isInstanceOf[DecimalType] || integralDigits.contains(cast.child.dataType))
+    def number(value: Any): Option[java.math.BigDecimal] = value match {
+      case decimal: Decimal           => Some(decimal.toJavaBigDecimal)
+      case integral: java.lang.Number => Some(new java.math.BigDecimal(integral.toString))
+      case _                          => None
+    }
+    def changesConstant(cast: Cast): Boolean =
+      !cast.child.deterministic || readsQueryTime(cast.child) || scala.util
+        .Try((Option(cast.child.eval()), Option(cast.eval())))
+        .toOption
+        .forall {
+          case (Some(before), Some(after)) =>
+            !number(before).zip(number(after)).exists { case (b, a) => b.compareTo(a) == 0 }
+          case (before, after) => before.isDefined != after.isDefined
+        }
+    def narrows(cast: Cast): Boolean = ((cast.child.dataType, cast.dataType) match {
+      case (from: DecimalType, to: DecimalType) =>
+        to.scale < from.scale || to.precision - to.scale < from.precision - from.scale
+      case (from, to: DecimalType) => integralDigits.get(from).exists(_ > to.precision - to.scale)
+      case _                       => false
+    }) && (!cast.child.foldable || changesConstant(cast))
 
     val shared = mutable.Map.empty[Any, Expression]
     def operand(expr: Expression): Expression =
@@ -2626,9 +2904,11 @@ private[spark] object SparkExpressionPrepass {
       found.map(expressionSpan(sql, _)).distinct match {
         case Seq(span) if !conflicts(span) =>
           val outer = chain.head
+          // A constant Spark's type nulls keeps its cast, which Spark evaluates to that NULL: DuckDB folds a typed NULL
+          // comparison into an empty plan, which the native compiler can't maintain.
           val value =
             if (outer.foldable && outer.deterministic && !readsQueryTime(outer))
-              scala.util.Try(outer.eval()).toOption.flatMap(castValueSql(_, outer.dataType))
+              scala.util.Try(outer.eval()).toOption.filter(_ != null).flatMap(castValueSql(_, outer.dataType))
             else None
           val types = chain.reverse.map(cast => castTypeSql(cast.dataType))
           val cast  = ImplicitCast(if (types.forall(_.isDefined)) types.flatten else Nil, value)
@@ -2644,6 +2924,7 @@ private[spark] object SparkExpressionPrepass {
     }
 
     val analyzedPlans = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
+    val widenedUnions = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
     def visitExpression(expr: Expression): Unit = implicitChain(expr) match {
       case Nil =>
         expr match {
@@ -2654,21 +2935,313 @@ private[spark] object SparkExpressionPrepass {
           expr.children.drop(1).filter(_.getClass.getSimpleName == "CommonExpressionDef").foreach { definition =>
             shared.update(definition.productElement(1), definition.children.head)
           }
-        expr.children.zipWithIndex.foreach { case (child, index) =>
-          val chain = implicitChain(child)
-          if (chain.exists(converts)) scala.util.Try(record(expr, index, chain)).getOrElse(())
+        val chains = expr.children.map(implicitChain)
+        val widened = (expr match {
+          case _: BinaryComparison | _: In => true
+          case _                           => false
+        }) && chains.exists(_.exists(narrows))
+        expr.children.zip(chains).zipWithIndex.foreach { case ((child, chain), index) =>
+          if (chain.exists(converts) || widened && chain.exists(widensDecimal))
+            scala.util.Try(record(expr, index, chain)).getOrElse(())
           visitExpression(chain.lastOption.fold(child)(_.child))
         }
       case chain => visitExpression(chain.last.child)
     }
+
+    // A branch's select list, with the columns its GROUP BY names by position, by alias or with ALL, and those another
+    // of its columns reads through a lateral alias.
+    def unionBranch(list: Seq[Expression], grouping: Seq[Expression]): UnionBranch = {
+      val groupingSets = Set("Cube", "Rollup", "GroupingSets")
+      def names(expr: Expression): Seq[String] =
+        expr.collect { case name: UnresolvedAttribute if name.nameParts.size == 1 => name.nameParts.head }
+      def positions(expr: Expression): Seq[Int] = expr match {
+        // Spark 3.5 parses a GROUP BY position as an INT constant, Spark 4 as an ordinal.
+        case Literal(position: Int, IntegerType)                        => Seq(position)
+        case ordinal: UnresolvedOrdinal                                 => Seq(ordinal.ordinal)
+        case sets if groupingSets.contains(sets.getClass.getSimpleName) => sets.children.flatMap(positions)
+        case _                                                          => Nil
+      }
+      val aliases = list.map {
+        case alias: Alias => Some(alias.name)
+        case _            => None
+      }
+      def reads(expr: Expression, k: Int): Boolean = aliases(k).exists(alias => names(expr).exists(same(_, alias)))
+      val all = grouping.exists {
+        case name: UnresolvedAttribute => name.nameParts.size == 1 && name.nameParts.head.equalsIgnoreCase("ALL")
+        case _                         => false
+      }
+      val grouped = grouping.flatMap(positions).toSet
+      UnionBranch(
+        list,
+        list.indices.filter(k => all || grouped(k + 1) || grouping.exists(reads(_, k))).toSet,
+        list.indices.filter(k => list.indices.exists(j => j != k && reads(list(j), k))).toSet
+      )
+    }
+    // The written branches of a set operation, through nested ones. A DISTINCT deduplicates every column below it.
+    def branches(plan: LogicalPlan): Option[Seq[UnionBranch]] = plan match {
+      case union: Union =>
+        val lists = union.children.map(branches)
+        if (lists.forall(_.isDefined)) Some(lists.flatMap(_.get)) else None
+      case project: Project     => Some(Seq(unionBranch(project.projectList, Nil)))
+      case aggregate: Aggregate => Some(Seq(unionBranch(aggregate.aggregateExpressions, aggregate.groupingExpressions)))
+      case distinct: Distinct =>
+        branches(distinct.child).map(_.map(branch => branch.copy(grouped = branch.list.indices.toSet)))
+      case _ => None
+    }
+    // Each written branch of `analyzed`, with the casts Spark adds to each of its columns there and above, `after`.
+    def unionColumns(
+        analyzed: Union,
+        written: Union,
+        after: Seq[List[Cast]]
+    ): Option[Seq[(UnionBranch, Seq[List[Cast]])]] =
+      if (analyzed.children.size != written.children.size) None
+      else {
+        widenedUnions.put(analyzed, java.lang.Boolean.TRUE)
+        val columns = analyzed.children.zip(written.children).map { case (child, branch) =>
+          val (input, own) = child match {
+            case Project(list, input) if list.size == input.output.size =>
+              val own = list.zip(input.output).map {
+                case (attribute: Attribute, column) if attribute.exprId == column.exprId => Some(Nil)
+                case (Alias(cast: Cast, _), column) =>
+                  val chain = implicitChain(cast)
+                  chain.lastOption.map(_.child).collect {
+                    case attribute: Attribute if attribute.exprId == column.exprId => chain.reverse
+                  }
+                case _ => None
+              }
+              if (own.forall(_.isDefined) && own.exists(_.exists(_.nonEmpty))) (input, own.flatten) else (child, Nil)
+            case _ => (child, Nil)
+          }
+          val chains = input.output.indices.map(k => own.lift(k).getOrElse(Nil) ++ after.lift(k).getOrElse(Nil))
+          (input, branch) match {
+            case (inner: Union, nested: Union) => unionColumns(inner, nested, chains)
+            case _                             => branches(branch).map(_.map(_ -> chains))
+          }
+        }
+        if (columns.forall(_.isDefined)) Some(columns.flatMap(_.get)) else None
+      }
+    // A cast that keeps distinct values distinct, so a DISTINCT or GROUP BY compares the values it casts alike.
+    def lossless(cast: Cast): Boolean =
+      cast.child.foldable || ((cast.child.dataType, cast.dataType) match {
+        case (from: DecimalType, to: DecimalType) =>
+          to.scale >= from.scale && to.precision - to.scale >= from.precision - from.scale
+        case (from, to: DecimalType) => integralDigits.get(from).exists(_ <= to.precision - to.scale)
+        case (from, to) => integralDigits.get(from).exists(digits => integralDigits.get(to).exists(digits <= _))
+      })
+    def widenUnion(analyzed: Union): Unit =
+      for {
+        start   <- analyzed.origin.startIndex
+        stop    <- analyzed.origin.stopIndex
+        written <- unions.get((start, stop))
+        columns <- unionColumns(analyzed, written, Nil)
+        width = analyzed.output.size
+        if columns.forall { case (branch, chains) => branch.list.size == width && chains.size == width }
+        k <- 0 until width
+        if columns.exists(_._2(k).exists(narrows))
+        // Spark casts what a branch outputs. Written in the branch's select list, a cast that joins distinct values
+        // joins them for a DISTINCT or GROUP BY there too, and any cast changes what a lateral alias reads. Such a
+        // column is left as written, for the native compiler to widen.
+        if columns.forall { case (branch, chains) =>
+          (!branch.grouped(k) || chains(k).forall(lossless)) && (!branch.reused(k) || chains(k).isEmpty)
+        }
+        targets = columns.zipWithIndex.map { case ((branch, chains), index) =>
+          (branch.list(k) match {
+            case alias: Alias              => Some(alias.child -> None)
+            case name: UnresolvedAttribute => Some(name -> Some(name.nameParts.last))
+            // A later branch's column takes the first branch's name.
+            case unnamed: UnresolvedAlias if index > 0 => Some(unnamed.child -> None)
+            case _                                     => None
+          }) -> chains(k)
+        }
+        if targets.forall(_._1.isDefined)
+        ((operand, name), chain) <- targets.map { case (target, chain) => target.get -> chain }
+        if chain.nonEmpty
+      } {
+        val types = chain.map(cast => castTypeSql(cast.dataType))
+        if (types.forall(_.isDefined)) {
+          val span = expressionSpan(sql, operand)
+          if (!casts.contains(span) && !conflicts(span)) casts.update(span, ImplicitCast(types.flatten, None, name))
+        }
+      }
+
     def visitPlan(plan: LogicalPlan): Unit =
       if (!analyzedPlans.containsKey(plan)) {
         analyzedPlans.put(plan, java.lang.Boolean.TRUE)
+        plan match {
+          case union: Union if !widenedUnions.containsKey(union) => scala.util.Try(widenUnion(union)).getOrElse(())
+          case _                                                 =>
+        }
         plan.expressions.foreach(visitExpression)
         plan.children.foreach(visitPlan)
         plan.innerChildren.collect { case child: LogicalPlan => child }.foreach(visitPlan)
       }
     visitPlan(analyzed)
     casts.toMap
+  }
+
+  /** The names the definition spells bare that DuckDB's parser reads as keywords where Spark reads names: the first
+    * part of a column or star, a relation's name, alias and column list, a CTE's name and column list, and a column
+    * alias without AS, such as `do`, `recursive` or `year`. Each reaches the native compiler back-quoted and stays
+    * quoted there, where the bridge registers a source named with such a word quoted too. DuckDB takes any keyword after
+    * a dot or AS, which keep their spelling, as do function names.
+    */
+  private def duckdbKeywordNames(sql: String, parsed: LogicalPlan, caseSensitive: Boolean): Set[Span] = {
+    val names                            = mutable.Set.empty[Span]
+    val visited                          = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
+    val defined                          = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
+    def normalized(name: String): String = if (caseSensitive) name else name.toLowerCase(Locale.ROOT)
+    def nameChar(at: Int): Boolean       = Character.isLetterOrDigit(sql.charAt(at)) || sql.charAt(at) == '_'
+    def wordEnd(start: Int): Int = {
+      var end = start
+      while (end < sql.length && nameChar(end)) end += 1
+      end
+    }
+    def wordStart(end: Int): Int = {
+      var start = end
+      while (start > 0 && nameChar(start - 1)) start -= 1
+      start
+    }
+    def relation(word: String): Boolean = OpenIvmCompiler.DuckdbUnquotableKeywords(word)
+    def cte(word: String): Boolean      = relation(word) || OpenIvmCompiler.DuckdbCteKeywords(word)
+    def label(word: String): Boolean    = relation(word) || OpenIvmCompiler.DuckdbLabelKeywords(word)
+    def record(start: Int, end: Int, keyword: String => Boolean): Unit =
+      if (start < end && keyword(sql.substring(start, end).toLowerCase(Locale.ROOT))) names += Span(start, end)
+
+    // A name whose first part `first` starts at `start`, as `do` in `do.owner` or `do.*`.
+    def leading(start: Option[Int], first: String): Unit =
+      start.filter(_ < sql.length).foreach { at =>
+        val end = wordEnd(at)
+        if (sql.substring(at, end) == first) record(at, end, relation)
+      }
+
+    // The column list that opens at `open`, as `(k, do)`, when it lists `expected`.
+    def columnList(open: Int, expected: Seq[String]): Unit = {
+      val listed = mutable.ArrayBuffer.empty[(Int, Int, String)]
+      var at     = open + 1
+      var closed = false
+      while (at < sql.length && !closed) {
+        val c = sql.charAt(at)
+        if (c == ')') closed = true
+        else if (c == '`') {
+          val start = at
+          at += 1
+          while (at < sql.length && !(sql.charAt(at) == '`' && (at + 1 >= sql.length || sql.charAt(at + 1) != '`')))
+            at += (if (sql.charAt(at) == '`') 2 else 1)
+          at += 1
+          listed += ((start, start, sql.substring(start + 1, at - 1).replace("``", "`")))
+        } else if (nameChar(at)) {
+          val end = wordEnd(at)
+          listed += ((at, end, sql.substring(at, end)))
+          at = end
+        } else if (c == ',' || Character.isWhitespace(c)) at += 1
+        else at = sql.length
+      }
+      if (closed && listed.map(_._3) == expected) listed.foreach { case (start, end, _) =>
+        record(start, end, relation)
+      }
+    }
+
+    def listedColumns(plan: LogicalPlan): Option[Seq[String]] = plan match {
+      case aliases: UnresolvedSubqueryColumnAliases => Some(aliases.outputColumnNames)
+      case table: UnresolvedInlineTable             => Some(table.names)
+      case _                                        => None
+    }
+
+    // A relation's alias ends its text, before any column list: `t AS do`, `(SELECT ...) do(k, v)`.
+    def relationAlias(alias: SubqueryAlias): Unit =
+      alias.origin.stopIndex.filter(_ < sql.length).foreach { stop =>
+        val list =
+          if (sql.charAt(stop) != ')') None
+          else
+            listedColumns(alias.child).flatMap { expected =>
+              (stop - 1 to 0 by -1)
+                .find(at => "()`'\"".indexOf(sql.charAt(at)) >= 0)
+                .filter(sql.charAt(_) == '(')
+                .map(_ -> expected)
+            }
+        if (sql.charAt(stop) != ')' || list.isDefined) {
+          var end = list.fold(stop + 1)(_._1)
+          while (end > 0 && Character.isWhitespace(sql.charAt(end - 1))) end -= 1
+          val start = wordStart(end)
+          if (sql.substring(start, end) == alias.alias) {
+            record(start, end, relation)
+            list.foreach { case (open, expected) => columnList(open, expected) }
+          }
+        }
+      }
+
+    // A CTE's definition starts with its name and any column list: `do(k, v) AS (...)`.
+    def cteDefinition(name: String, definition: SubqueryAlias): Unit =
+      definition.origin.startIndex.filter(_ < sql.length).foreach { start =>
+        val end = wordEnd(start)
+        if (sql.substring(start, end) == name) {
+          record(start, end, cte)
+          listedColumns(definition.child).foreach { expected =>
+            var open = end
+            while (open < sql.length && Character.isWhitespace(sql.charAt(open))) open += 1
+            if (open < sql.length && sql.charAt(open) == '(') columnList(open, expected)
+          }
+        }
+      }
+
+    // A column alias ends its expression's text.
+    def columnAlias(named: Alias): Unit =
+      for (stop <- named.origin.stopIndex if stop < sql.length; child <- named.child.origin.stopIndex) {
+        val end    = stop + 1
+        val start  = wordStart(end)
+        var before = start
+        while (before > 0 && Character.isWhitespace(sql.charAt(before - 1))) before -= 1
+        val afterAs = before >= 2 && sql.substring(before - 2, before).equalsIgnoreCase("as") &&
+          (before == 2 || !nameChar(before - 3))
+        if (start > child && !afterAs && sql.substring(start, end) == named.name) record(start, end, label)
+      }
+
+    def visitExpression(expr: Expression, bound: Set[String]): Unit = expr match {
+      case lambda: LambdaFunction =>
+        val parameters = lambda.arguments.collect { case v: UnresolvedNamedLambdaVariable =>
+          normalized(v.nameParts.head)
+        }
+        visitExpression(lambda.function, bound ++ parameters)
+      case subquery: SubqueryExpression =>
+        visitPlan(subquery.plan)
+        subquery.children.foreach(visitExpression(_, bound))
+      case other =>
+        other match {
+          // `GROUP BY ALL` parses as a column `ALL`.
+          case attr: UnresolvedAttribute
+              if !(attr.nameParts.size == 1 && attr.nameParts.head.equalsIgnoreCase("all")) =>
+            leading(attr.origin.startIndex, attr.nameParts.head)
+          case star: UnresolvedStar => star.target.flatMap(_.headOption).foreach(leading(star.origin.startIndex, _))
+          case variable: UnresolvedNamedLambdaVariable if !bound(normalized(variable.nameParts.head)) =>
+            leading(variable.origin.startIndex, variable.nameParts.head)
+          case named: Alias => columnAlias(named)
+          case _            =>
+        }
+        other.children.foreach(visitExpression(_, bound))
+    }
+
+    def visitPlan(plan: LogicalPlan): Unit =
+      if (!visited.containsKey(plan)) {
+        visited.put(plan, java.lang.Boolean.TRUE)
+        plan match {
+          case scope: UnresolvedWith =>
+            // Spark 4.1 adds a recursion limit to each CTE.
+            scope.cteRelations.foreach { relation =>
+              defined.put(relation._2, java.lang.Boolean.TRUE)
+              cteDefinition(relation._1, relation._2)
+            }
+          case alias: SubqueryAlias if !defined.containsKey(alias) => relationAlias(alias)
+          // A table or a CTE the definition reads by one bare name, as `do` in `FROM do`.
+          case table: UnresolvedRelation if table.multipartIdentifier.size == 1 =>
+            leading(table.origin.startIndex, table.multipartIdentifier.head)
+          case named: WithWindowDefinition => named.windowDefinitions.values.foreach(visitExpression(_, Set.empty))
+          case _                           =>
+        }
+        plan.expressions.foreach(visitExpression(_, Set.empty))
+        plan.children.foreach(visitPlan)
+        plan.innerChildren.collect { case child: LogicalPlan => child }.foreach(visitPlan)
+      }
+    visitPlan(parsed)
+    names.toSet
   }
 }

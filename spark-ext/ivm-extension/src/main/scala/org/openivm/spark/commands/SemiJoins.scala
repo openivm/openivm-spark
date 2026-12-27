@@ -53,6 +53,7 @@ import org.apache.spark.sql.types.{
   ShortType,
   TimestampType
 }
+import org.openivm.spark.common.StatementSnapshots
 
 /** `IN`, `EXISTS`, `NOT EXISTS`, `NOT IN`, `LEFT SEMI JOIN` and `LEFT ANTI JOIN` written as joins the compiler
   * maintains. Each one filters one table of its query, so that table is replaced by itself joined to the distinct keys
@@ -223,11 +224,13 @@ private[spark] object SemiJoins extends PredicateHelper {
     case _ => false
   }
 
+  // Each text is analyzed once per statement: an analysis resolves every Delta input again, which lists its log, and
+  // CREATE and EXPLAIN analyze the definition and the rewrite they choose themselves.
   private def pass(spark: SparkSession, sql: String): Option[String] =
     Try {
       val parser   = spark.sessionState.sqlParser
       val parsed   = parser.parsePlan(sql)
-      val analyzed = spark.sessionState.executePlan(parsed).analyzed
+      val analyzed = StatementSnapshots.analyzed(spark, sql)
       val written  = occurrences(parsed, sql).map(o => o.position -> o).toMap
       val prefix   = freshPrefix(sql)
       val placed = occurrences(analyzed, sql).zipWithIndex.flatMap { case (occurrence, n) =>
@@ -252,7 +255,7 @@ private[spark] object SemiJoins extends PredicateHelper {
       def verified(chosen: Seq[(Seq[Placed], Seq[Edit])]): Option[String] =
         applied(sql, chosen.flatMap(_._2)).filter { text =>
           Try {
-            val after = spark.sessionState.executePlan(parser.parsePlan(text)).analyzed
+            val after = StatementSnapshots.analyzed(spark, text)
             after.output.map(a => a.name -> a.dataType) == output && exactKeys(after, chosen.flatMap(_._1)) &&
             (antiJoins(after) <= 1 || grouped(after))
           }.getOrElse(false)

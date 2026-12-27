@@ -360,7 +360,7 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     // key after cancelling identical before/after rows. A lookup's key can
     // have few values and make a sparse change rewrite unrelated base rows.
     val compactBase = !typedReplacement && lineage.isEmpty && isCdf &&
-      MvCatalog.lookup(spark, base).exists(_.refreshType == RefreshTypeCode.FullRefresh)
+      MvCatalog.lookupRelation(spark, base).exists(_.refreshType == RefreshTypeCode.FullRefresh)
     def firstLookup(node: LogicalPlan): Option[Join] = node match {
       case join: Join            => firstLookup(join.left).orElse(Some(join))
       case other if unary(other) => firstLookup(other.children.head)

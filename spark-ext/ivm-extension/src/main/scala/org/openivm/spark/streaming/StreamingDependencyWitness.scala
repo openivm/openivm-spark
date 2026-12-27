@@ -443,8 +443,10 @@ private[spark] object StreamingDependencyWitness {
     val managed = catalog.groupBy(meta => StreamingTableMetadata.normalizePath(spark, meta.location))
     val sources = paths.toSeq.sorted
       .flatMap { path =>
-        val normalized = StreamingTableMetadata.normalizePath(spark, path)
-        val snapshot   = StatementSnapshots.latest(DeltaLog.forTable(spark, new Path(path)))
+        // `path` is a normalized Delta path, a URI string: decode it, or a location with a space names no table (#463).
+        val location   = new Path(java.net.URI.create(path))
+        val normalized = StreamingTableMetadata.normalizePath(spark, location)
+        val snapshot   = StatementSnapshots.latest(DeltaLog.forTable(spark, location))
         if (snapshot.version < 0L)
           StreamingTableErrors.invalid(s"Cannot resolve Delta generation at '$path' before MV creation")
         val streaming = snapshot.metadata.configuration

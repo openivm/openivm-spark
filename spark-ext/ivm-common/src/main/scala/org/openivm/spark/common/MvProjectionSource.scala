@@ -75,10 +75,23 @@ object MvProjectionSource {
       resolved: DataFrame,
       cdfEnd: Option[Snapshot] = None
   ): DataFrame = {
-    val frame = cdfEnd.fold(
-      readProjection(spark, resolved, options).getOrElse(spark.read.format("delta").options(options).table(source))
-    )(readCollected(spark, source, options, resolved, _))
-    if (options.get("readChangeFeed").exists(_.equalsIgnoreCase("true"))) ChangeFeedStatistics.sized(spark, frame)
+    val feed = options.get("readChangeFeed").exists(_.equalsIgnoreCase("true"))
+    // A source without a change data feed is read from its Delta log (LogInputs).
+    val logInput = if (feed) LogInputs.logOf(spark, source) else None
+    // The table the statement already resolved names the log, so the check neither analyzes nor lists it again.
+    def table: DataFrame =
+      (if (feed) DeltaTableVersion.deltaLogFromPlan(resolved.queryExecution.analyzed) else None)
+        .fold(spark.read.format("delta").options(options).table(source)) { log =>
+          InlineDeletionVectors.read(spark, log, options, StatementSnapshots.latest(log).version)(read =>
+            spark.read.format("delta").options(read).table(source)
+          )
+        }
+    val frame = logInput.fold(
+      cdfEnd.fold(readProjection(spark, resolved, options).getOrElse(table))(
+        readCollected(spark, source, options, resolved, _)
+      )
+    )(log => LogInputs.changes(spark, log, options, cdfEnd.map(_.version)))
+    if (feed && logInput.isEmpty) ChangeFeedStatistics.sized(spark, frame)
     else frame
   }
 
@@ -117,7 +130,13 @@ object MvProjectionSource {
           s"Public MV projection '${view.desc.identifier}' has no committed Delta backing"
         )
       }
-      val raw = spark.read.format("delta").options(options).load(log.dataPath.toString)
+      val raw =
+        if (!options.get("readChangeFeed").exists(_.equalsIgnoreCase("true")))
+          spark.read.format("delta").options(options).load(log.dataPath.toString)
+        else
+          InlineDeletionVectors.read(spark, log, options, StatementSnapshots.latest(log).version)(read =>
+            spark.read.format("delta").options(read).load(log.dataPath.toString)
+          )
       val metadata =
         if (options.get("readChangeFeed").exists(_.equalsIgnoreCase("true"))) ChangeFeedColumns
         else Nil

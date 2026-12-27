@@ -1,5 +1,6 @@
 package org.openivm.spark.commands
 
+import org.apache.spark.sql.AnalysisException
 import org.openivm.spark.common.FeatureGate
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -109,10 +110,11 @@ class StrictProjectedExistsWindowCdfSpec extends IvmParitySpecBase("strict-proje
     refresh(p, query)
   }
 
-  private def refuses(p: String): Unit = {
-    val start = mvDataVersion(s"${p}_dim")
-    intercept[IllegalArgumentException](refreshMv(s"${p}_dim")).getMessage should include("INCREMENTAL STRICT")
-    mvDataVersion(s"${p}_dim") shouldBe start
+  // The refresh can't trace this probe, so CREATE refuses the view with the reason that refresh would give.
+  private def refusedAtCreate(p: String, query: String, reason: String): Unit = {
+    val error = intercept[AnalysisException](setup(p, query))
+    error.getMessage should (include("OPERATOR_NOT_INCREMENTALIZABLE") and include(reason))
+    spark.catalog.tableExists(s"${p}_dim") shouldBe false
   }
 
   it("labels a partitioned window over a LEFT JOIN with two projected EXISTS probes") {
@@ -127,27 +129,21 @@ class StrictProjectedExistsWindowCdfSpec extends IvmParitySpecBase("strict-proje
     run("spxl", latest("spxl"))
   }
 
-  it("still refuses a projected scalar subquery without changing the view") {
+  it("still refuses a projected scalar subquery, at CREATE") {
     val p = "spxs"
     val q =
       s"""SELECT x.id, x.total,
          |  (SELECT max(f.note) FROM ${p}_flags_c f WHERE f.code = x.code) AS note
          |FROM (SELECT e.id, e.code, SUM(e.v) OVER (PARTITION BY e.k) AS total FROM ${p}_events e) AS x""".stripMargin
-    setup(p, q)
-    sql(s"INSERT INTO ${p}_flags VALUES ('c3','z')")
-    Seq("events", "acct_c", "flags_c", "blocks_c").foreach(n => refreshMv(s"${p}_$n"))
-    refuses(p)
+    refusedAtCreate(p, q, "Unstable window input")
   }
 
-  it("still refuses a projected EXISTS correlated only by inequality") {
+  it("still refuses a projected EXISTS correlated only by inequality, at CREATE") {
     val p = "spxi"
     val q =
       s"""SELECT x.id, x.total,
          |  CASE WHEN EXISTS (SELECT 1 FROM ${p}_flags_c f WHERE f.code > x.code) THEN 1 ELSE 0 END AS later
          |FROM (SELECT e.id, e.code, SUM(e.v) OVER (PARTITION BY e.k) AS total FROM ${p}_events e) AS x""".stripMargin
-    setup(p, q)
-    sql(s"INSERT INTO ${p}_flags VALUES ('c9','z')")
-    Seq("events", "acct_c", "flags_c", "blocks_c").foreach(n => refreshMv(s"${p}_$n"))
-    refuses(p)
+    refusedAtCreate(p, q, "equality anchor")
   }
 }

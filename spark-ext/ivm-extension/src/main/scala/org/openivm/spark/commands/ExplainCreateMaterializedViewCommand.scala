@@ -6,10 +6,15 @@ import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference}
 import org.apache.spark.sql.execution.command.LeafRunnableCommand
 import org.apache.spark.sql.types._
 import org.openivm.spark.common.{
+  ChangeFeedMode,
   ChangePropagationFactory,
   DeltaSourcePolicy,
   FeatureGate,
   LakehouseRoots,
+  LogInputs,
+  NestedDistinctMembership,
+  NestedGroupChanges,
+  PublicOutputNames,
   RefreshPolicy,
   RefreshTypeCode,
   StatementSnapshots
@@ -55,7 +60,8 @@ case class ExplainCreateMaterializedViewCommand(
   private def statement(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Materialized view")
     if (properties.contains(MvColumnContract.UniqueKeyProperty)) MvColumnContract.declaredKey(properties)
-    // An invalid lookup or probe limit fails here as it fails CREATE.
+    // So does an output named as a column of a change data feed, and an invalid lookup or probe limit.
+    PublicOutputNames.requireNoChangeFeedOutputs(spark, MvCommandHelper.sqlIdent(name), queryText)
     if (properties.contains(ClockWindow.LookupLimitProperty)) ClockWindow.lookupLimit(spark, properties)
     if (properties.contains(ClockWindow.ProbeLimitProperty)) ClockWindow.probeLimit(spark, properties)
     // As CREATE does, give a definition that writes no options those the session's defaults declare, so every verdict
@@ -102,14 +108,29 @@ case class ExplainCreateMaterializedViewCommand(
         else if (incremental && !FeatureGate.allowNonDeterministic(spark))
           determinism.filter(_.code == Incrementalization.ExpressionCode)
         else Nil
-      val unscopedWindows = Incrementalization.windowOverWindow(
-        result.analyzed,
-        refreshPolicy,
-        classification.refreshType,
-        ChangePropagationFactory.forSession(spark),
-        ordinaryCut = !result.clocked && sourceOptions.isEmpty,
-        prefix = WindowPartitionKeys.provenPrefix(spark, tieMemo)
-      ) ++ Incrementalization.untracedLookup(
+      val proven = WindowPartitionKeys.provenPrefix(spark, tieMemo)
+      def unscoped(plan: org.apache.spark.sql.catalyst.plans.logical.LogicalPlan): Seq[Finding] =
+        Incrementalization.windowOverWindow(
+          plan,
+          refreshPolicy,
+          classification.refreshType,
+          ChangePropagationFactory.forSession(spark),
+          ordinaryCut = !result.clocked && sourceOptions.isEmpty,
+          prefix = proven
+        )
+      val definitionWindows = unscoped(result.analyzed)
+      // As CREATE does, a view keeps the sort keys its ordinal needs and doesn't output as hidden columns (#374).
+      val carried =
+        if (definitionWindows.isEmpty) None
+        else
+          HiddenOrdinalKeys
+            .carry(
+              spark,
+              HiddenOrdinalKeys.source(spark, result.definitionLoad(), result.physicalLoad(), result.analyzed),
+              proven
+            )
+            .filter(c => unscoped(c.plan).isEmpty)
+      val unscopedWindows = (if (carried.isDefined) Nil else definitionWindows) ++ Incrementalization.untracedLookup(
         result.analyzed,
         refreshPolicy,
         classification.refreshType,
@@ -119,9 +140,74 @@ case class ExplainCreateMaterializedViewCommand(
         result.analyzed,
         refreshPolicy,
         classification.refreshType,
-        ChangePropagationFactory.forSession(spark)
+        ChangePropagationFactory.forSession(spark),
+        Some(NestedDistinctMembership.proof(result.compiled.sql))
+      ) ++ Incrementalization.nestedGroups(
+        result.analyzed,
+        refreshPolicy,
+        classification.refreshType,
+        Some(NestedGroupChanges.proof(result.compiled.sql))
       )
-      val listed     = Incrementalization.inputs(result.analyzed) ++ refused ++ recompute ++ unscopedWindows
+      // As CREATE does, the trace follows the plan a refresh runs: the load a backed view stores, which carries any
+      // hidden keys, and otherwise the definition. A view is backed when that load outputs other columns than the
+      // definition, or its public names differ from the ones its program writes.
+      def refreshed = {
+        val publicOutputs = PublicOutputNames.plan(spark, queryText).fold(PublicOutputNames.Empty)(_.names)
+        val load = carried.map(_.plan).orElse(Try(spark.sql(result.physicalLoad()).queryExecution.analyzed).toOption)
+        val backed = publicOutputs.nonEmpty || load.exists { plan =>
+          plan.output.size != result.analyzed.output.size ||
+          plan.output.zip(result.analyzed.output).exists { case (physical, logical) =>
+            !physical.name.equalsIgnoreCase(logical.name) || physical.dataType != logical.dataType
+          }
+        } || (result.analyzed.output.exists { column =>
+          val public = publicOutputs.publicName(column.name)
+          public != public.toLowerCase(java.util.Locale.ROOT)
+        } && !MvCommandHelper.catalogPreservesColumnCase(spark, name))
+        load.filter(_ => backed).getOrElse(result.analyzed)
+      }
+      val propagation = ChangePropagationFactory.forSession(spark)
+      val ordinaryCut = !result.clocked && sourceOptions.isEmpty
+      val untracedWindows =
+        if (
+          unscopedWindows.nonEmpty ||
+          !Incrementalization.scopedWindowRefresh(refreshPolicy, classification.refreshType, propagation, ordinaryCut)
+        ) Nil
+        else
+          Incrementalization.untracedWindow(
+            spark,
+            refreshed,
+            refreshPolicy,
+            classification.refreshType,
+            propagation,
+            ordinaryCut,
+            name,
+            result.rewrittenStatements,
+            result.sourceTables,
+            result.sourceSchemas,
+            // As CREATE records it, the ordinal's unique prefix comes from the plan it numbers: the carried load, or
+            // else the definition.
+            WindowPartitionKeys.ordinalPrefix(spark, carried.fold(result.analyzed)(_.plan), tieMemo).getOrElse(Nil)
+          )
+      // As CREATE does, refuse a grouped join whose STRICT refresh can't key the groups it recomputes (#498).
+      val untracedGroups =
+        if (unscopedWindows.nonEmpty) Nil
+        else
+          Incrementalization.untracedGroup(
+            spark,
+            result.analyzed,
+            refreshed,
+            refreshPolicy,
+            classification.refreshType,
+            propagation,
+            ordinaryCut,
+            having = MvCommandHelper.extractHavingPredicateSql(result.analyzed).nonEmpty,
+            name,
+            result.rewrittenStatements,
+            result.sourceTables,
+            result.sourceSchemas
+          )
+      val listed = Incrementalization.inputs(result.analyzed) ++ refused ++ recompute ++ unscopedWindows ++
+        untracedWindows ++ untracedGroups
       val maintained = refreshPolicy == RefreshPolicy.Incremental || refreshPolicy == RefreshPolicy.IncrementalStrict
       // As CREATE does, a refused definition that reads the clock also says why CLOCK_WINDOW_RECOMPUTE cannot bound it.
       val blockers =
@@ -195,6 +281,14 @@ case class ExplainCreateMaterializedViewCommand(
           s""""reason":${ExplainCreateMaterializedViewCommand.jsonStr(classification.reason)},""" +
           clockWindow +
           s""""source_tables":${ExplainCreateMaterializedViewCommand.jsonStrArray(result.sourceTables)},""" +
+          // As CREATE does, CDF mode reads an unmaintained Delta input without a change data feed from its log.
+          s""""log_inputs":${LogInputs.encode(
+              if (
+                refreshPolicy == RefreshPolicy.Full || sourceOptions.nonEmpty ||
+                ChangePropagationFactory.forSession(spark).mode != ChangeFeedMode.Cdf
+              ) Nil
+              else Try(LogInputs.eligible(spark, result.sourceTables)).getOrElse(Nil)
+            )},""" +
           s""""delta_inputs":${DeltaInputs.explain(
               spark,
               name,

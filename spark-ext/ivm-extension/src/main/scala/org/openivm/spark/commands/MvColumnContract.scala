@@ -115,6 +115,10 @@ private[commands] object MvColumnContract {
   def verifiedProperties(key: Seq[String]): Map[String, String] =
     if (key.isEmpty) Map.empty else Map(VerifiedUniqueKey -> json.writeValueAsString(key.toArray))
 
+  /** The TBLPROPERTIES entry that declares `key`, as a view's definition writes it. */
+  def declaration(key: Seq[String]): String =
+    s"'$UniqueKeyProperty'='${json.writeValueAsString(key.toArray).replace("'", "\\'")}'"
+
   /** Fails with [[UniqueKeyViolation]] when two rows of the Delta table at `location`, at its latest version, share a
     * value of the key `key` names as `view` outputs it, in the columns `names` maps it to. Values compare as GROUP BY
     * compares them, NULLs as equal. `onViolation` first takes back what the caller wrote, and `outcome` says what the
@@ -176,8 +180,14 @@ private[commands] object MvColumnContract {
     * on the key: views that read this one, or the start of the view's own ROW_NUMBER() ordering that CREATE proved
     * unique by it ([[OrdinalSuffix.UniquePrefixKey]]), which every refresh then trusts without proving it again. A key
     * restated in another order is the same key. It reads only `meta`, so a caller checks before it changes anything.
+    * With `restating` the refusal names the CREATE IF NOT EXISTS that restates the view.
     */
-  def requireKeyKept(spark: SparkSession, meta: MvMetadata, properties: Map[String, String]): Unit = {
+  def requireKeyKept(
+      spark: SparkSession,
+      meta: MvMetadata,
+      properties: Map[String, String],
+      restating: Boolean = false
+  ): Unit = {
     val wanted = properties.get(UniqueKeyProperty)
     // A key an older engine stored without checking it isn't relied on until it is checked.
     val checked = meta.properties.contains(VerifiedUniqueKey)
@@ -185,7 +195,8 @@ private[commands] object MvColumnContract {
     if (checked && MaterializedViewReplacement.readBy(spark, meta))
       MaterializedViewReplacement.reject(
         meta.name,
-        s"$UniqueKeyReliedOn: views that read it may rely on the unique key it declares in $UniqueKeyProperty"
+        s"$UniqueKeyReliedOn: views that read it may rely on the unique key it declares in $UniqueKeyProperty",
+        restating
       )
     val resolver = spark.sessionState.conf.resolver
     val stored =
@@ -203,7 +214,8 @@ private[commands] object MvColumnContract {
         s"$UniqueKeyReliedOn: its refreshes renumber its ROW_NUMBER() from the start of its ordering, " +
           s"(${prefix.map(UniqueKeys.ident).mkString(", ")}), which CREATE proved unique by the key " +
           s"(${stored.map(UniqueKeys.ident).mkString(", ")}) it declares in $UniqueKeyProperty. Keep the key, or " +
-          "DROP MATERIALIZED VIEW and CREATE it again"
+          "DROP MATERIALIZED VIEW and CREATE it again",
+        restating
       )
   }
 
@@ -243,13 +255,19 @@ private[commands] object MvColumnContract {
 
   /** Applies the unique key a same-definition CREATE OR REPLACE declares to `meta`'s view without rebuilding it, as
     * dbt's --full-refresh restates a view: a new key is checked on the view's current rows, then recorded. A key
-    * that something relies on can't change or go ([[requireKeyKept]]).
+    * that something relies on can't change or go ([[requireKeyKept]]), and with `restating` its refusal names the
+    * CREATE IF NOT EXISTS that restates the view.
     */
-  def redeclare(spark: SparkSession, meta: MvMetadata, properties: Map[String, String]): Unit = {
+  def redeclare(
+      spark: SparkSession,
+      meta: MvMetadata,
+      properties: Map[String, String],
+      restating: Boolean = false
+  ): Unit = {
     val wanted  = properties.get(UniqueKeyProperty)
     val checked = meta.properties.contains(VerifiedUniqueKey)
     if (wanted == meta.properties.get(UniqueKeyProperty) && (wanted.isEmpty || checked)) return
-    requireKeyKept(spark, meta, properties)
+    requireKeyKept(spark, meta, properties, restating)
     val view = MvCommandHelper.sqlIdent(meta.name)
     val key = wanted.fold(Seq.empty[String]) { _ =>
       val key = uniqueKey(spark, properties, spark.table(view).schema.fields.map(f => f.name -> f.dataType).toSeq)

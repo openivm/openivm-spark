@@ -208,10 +208,11 @@ private[spark] object MaterializedViewReplacement extends Logging {
     }
   }
 
-  /** Declares the unique key that a CREATE IF NOT EXISTS states on the view it names, when the view exists with the
-    * same definition, under the locks of a same-definition CREATE OR REPLACE: the view's rows must hold the key, and
-    * the view is not rebuilt (see [[MvColumnContract.redeclare]]). A statement that states the view's own key or
-    * another definition leaves the view as it is, as IF NOT EXISTS does. With `approval`, or under
+  /** Declares the unique key that a CREATE IF NOT EXISTS states on the view it names, or removes the view's key when
+    * the statement states none, when the view exists with the same definition, under the locks of a same-definition
+    * CREATE OR REPLACE: a new key must hold on the view's rows, and the view is not rebuilt (see
+    * [[MvColumnContract.redeclare]]). A statement that states the view's own key takes no lock and leaves the view as
+    * it is, as one with another definition does under the locks. With `approval`, or under
     * `spark.openivm.retention.requireScope`, the statement's scope is validated before it touches the view (#429).
     */
   def declare(spark: SparkSession, cmd: CreateMaterializedViewCommand, approval: Option[String]): Unit = {
@@ -237,7 +238,9 @@ private[spark] object MaterializedViewReplacement extends Logging {
               mvLockKeys(spark, cmd.name, Some(live)) != viewKeys
             ) true
             else {
-              MvColumnContract.requireKeyKept(spark, live, cmd.properties)
+              // Only a CREATE IF NOT EXISTS is refused here: a CREATE OR REPLACE of a view with a Delta subscription
+              // runs as one only when it states the key the view declares.
+              MvColumnContract.requireKeyKept(spark, live, cmd.properties, restating = true)
               if (approval.nonEmpty || DeltaInputPlan.required(spark))
                 DeltaInputPlan.validate(spark, approval, DeltaInputPlan.inspect(spark, cmd))
               DeltaInputPlan.within(DeltaInputPlan.mvKey(spark, cmd.name)) {
@@ -247,7 +250,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
                 if (recovering) RefreshMaterializedViewCommand(cmd.name).run(spark)
                 MvCatalog
                   .lookupForRelation(spark, cmd.name)
-                  .foreach(MvColumnContract.redeclare(spark, _, cmd.properties))
+                  .foreach(MvColumnContract.redeclare(spark, _, cmd.properties, restating = true))
               }
               false
             }
@@ -257,14 +260,17 @@ private[spark] object MaterializedViewReplacement extends Logging {
     }
   }
 
-  def reject(name: TableIdentifier, reason: String): Nothing =
+  /** Refuses a CREATE OR REPLACE that would redefine the view `name`, or with `restating` a CREATE IF NOT EXISTS that
+    * would restate it, for `reason`, naming the statement that was run.
+    */
+  def reject(name: TableIdentifier, reason: String, restating: Boolean = false): Nothing = {
+    val statement =
+      if (restating) "CREATE MATERIALIZED VIEW IF NOT EXISTS cannot restate" else "CREATE OR REPLACE cannot redefine"
     throw new AnalysisException(
       "_LEGACY_ERROR_TEMP_2273",
-      Map(
-        "message" ->
-          s"CREATE OR REPLACE cannot redefine materialized view ${sqlIdent(name)}: $reason. The existing view is unchanged."
-      )
+      Map("message" -> s"$statement materialized view ${sqlIdent(name)}: $reason. The existing view is unchanged.")
     )
+  }
 
   /** Admits a redefinition of `meta`, rejecting every view whose state the swap cannot restore. */
   def admit(spark: SparkSession, name: TableIdentifier, meta: MvMetadata, lockedPath: Option[String]): MvMetadata = {
@@ -780,7 +786,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
     * redefinition, before anything changes, rather than switched to AUTO for a refresh that would refuse it.
     */
   private def recomputesInPlace(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Boolean =
-    RecordedProjection.rederived(spark, name, meta).isEmpty || RecordedProjection.rebuildsInPlace(spark, meta)
+    RecordedProjection.rederived(spark, name, meta).forall(RecordedProjection.rebuildsInPlace(spark, meta, _))
 
   /** Whether `cmd` restates `meta`'s definition. With `declaring`, the unique key it declares may differ: that path
     * applies it to the view as it is (see [[MvColumnContract.redeclare]]). With `recomputable`, stored rows or a
@@ -873,14 +879,19 @@ private[spark] object MaterializedViewReplacement extends Logging {
     ) Map.empty
     else
       Try {
-        val receipts = CdfWatermarkCatalog.getAll(spark, MvCommandHelper.metaName(meta.name), meta.sourceTables)
-        // A view that reads another view reads the Delta table that view maintains.
-        val tables = meta.sourceTables.map { source =>
-          source -> Try(
-            MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(source))
+        val receipts       = CdfWatermarkCatalog.getAll(spark, MvCommandHelper.metaName(meta.name), meta.sourceTables)
+        lazy val published = MvCatalog.listReadOnly(spark)
+        def upstream(source: String): Option[MvMetadata] =
+          Try(
+            MvCatalog.lookupRelation(
+              spark,
+              spark.sessionState.sqlParser.parseTableIdentifier(source),
+              MvCatalog.lookup(spark, _),
+              published
+            )
           ).toOption.flatten
-            .fold(source)(_.location)
-        }.toMap
+        // A view that reads another view reads the Delta table that view maintains.
+        val tables = meta.sourceTables.map(source => source -> upstream(source).fold(source)(_.location)).toMap
         val logs = tables.flatMap { case (source, table) =>
           Try(DeltaTableVersion.requireSnapshot(spark, table)).toOption.map(source -> _)
         }
@@ -898,8 +909,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
         def prior(source: String): Boolean =
           meta.properties.contains(ClockedCdf.Property) || meta.queryHasJoin ||
             meta.refreshType == RefreshTypeCode.WindowPartition || meta.refreshType == RefreshTypeCode.GroupRecompute ||
-            Try(MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(source))).toOption.flatten
-              .exists(_.usesBackingDataTable)
+            upstream(source).exists(_.usesBackingDataTable)
         val unavailable = CdfChangeAvailability
           .check(
             spark,
