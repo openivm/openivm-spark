@@ -16161,8 +16161,10 @@ case class RefreshMaterializedViewCommand(
             // A delete and the insert after it publish one MERGE, so no reader sees the
             // target between them. Its source is analyzed before the target changes.
             // With deletion vectors Delta re-tests the ON clause on NULL-padded rows: a
-            // delete marker that holds against a target row of NULLs then reaches no
-            // clause, which Delta 4 rejects. Only such a MERGE is written copy-on-write.
+            // delete marker that holds against a target row of NULLs but matches no stored
+            // row then reaches no clause, which Delta rejects. The fused MERGE sends no such
+            // marker where it can tell; otherwise, when the delete's source holds one, the
+            // delete and the insert run as two statements.
             // Markers read from the rows a delete removes use the version this MERGE replaces.
             def keyedReplacement(
                 delete: String,
@@ -16185,13 +16187,10 @@ case class RefreshMaterializedViewCommand(
               ).toOption
                 .flatMap(pinned => fuse(Some(pinned)))
                 .orElse(fuse(None))
-                .map { fused =>
-                  val nullMarker = Try(spark.sql(scratch(fused.nullMarkers)).head(1).nonEmpty).getOrElse(true)
-                  scratch(fused.sql) -> (
-                    if (nullMarker) Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
-                    else Map.empty[String, String]
-                  )
-                }
+                .filterNot(
+                  _.nullMarkers.exists(markers => Try(spark.sql(scratch(markers)).head(1).nonEmpty).getOrElse(true))
+                )
+                .map(fused => scratch(fused.sql) -> Map.empty[String, String])
             }
             // Delta refuses the MERGE, before writing, when a target row matches more than one
             // delete marker. The delete and the insert then run as two statements.
@@ -21074,6 +21073,9 @@ case class RefreshMaterializedViewCommand(
     val emptyColumns = schema.fields.map(f => s"CAST(NULL AS ${f.dataType.sql}) AS ${quoteCol(f.name)}")
     // Keep the affected key in a separate, source-typed column. Casting it
     // into a target column could change the original NULL-safe comparison.
+    // A NULL key marker is sent only when a stored row's partition is NULL: one
+    // that matches no row holds against the NULL-padded row Delta re-tests with
+    // deletion vectors, and then reaches no clause.
     val sql =
       s"""|MERGE INTO $targetRef AS v
           |USING (
@@ -21084,6 +21086,8 @@ case class RefreshMaterializedViewCommand(
           |  SELECT DISTINCT ${emptyColumns.mkString(", ")}, ${shape.affectedCol} AS $keyName,
           |         true AS $deleteName
           |  FROM ${quoteCol(shape.affectedViewName)}
+          |  WHERE ${shape.affectedCol} IS NOT NULL OR
+          |        EXISTS (SELECT 1 FROM $targetRef AS v WHERE v.${shape.partitionCol} IS NULL)
           |) AS d
           |ON d.$deleteName AND v.${shape.partitionCol} IS NOT DISTINCT FROM d.$keyName
           |WHEN MATCHED THEN DELETE

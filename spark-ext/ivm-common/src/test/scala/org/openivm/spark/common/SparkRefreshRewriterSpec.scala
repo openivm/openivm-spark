@@ -1512,10 +1512,14 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       fused.sql should include("WHEN NOT MATCHED AND NOT d.__openivm_apply_delete THEN")
       fused.sql should include("VALUES (d.`id`, d.`tag`, d.`openivm_left_key`)")
       fused.sql should include("l.tag\n  || '!' AS tag")
-      fused.nullMarkers should endWith(") d WHERE d.openivm_left_key  <=>  NULL LIMIT 1")
+      fused.sql should include(
+        ") __openivm_delete_rows\n" +
+          "WHERE NOT COALESCE((__openivm_delete_rows.openivm_left_key  <=>  NULL), FALSE) OR " +
+          "EXISTS (SELECT 1 FROM `mv_lj__ivm_data` v WHERE NULL  <=>  v.openivm_left_key)\n) AS d"
+      )
+      fused.nullMarkers shouldBe None
       new SparkSqlParser().parsePlan(fused.sql)
       new SparkSqlParser().parsePlan(fused.source)
-      new SparkSqlParser().parsePlan(fused.nullMarkers)
     }
 
     it("fuses full outer keys, positional and listed INSERTs, and relation sources") {
@@ -1528,7 +1532,8 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
         "ON d.__openivm_apply_delete AND " +
           "(d.__openivm_delete_key_0 <=> v.openivm_left_key OR d.__openivm_delete_key_0 <=> v.openivm_right_key)"
       )
-      fullOuter.nullMarkers should endWith("WHERE d._k <=> NULL OR d._k <=> NULL LIMIT 1")
+      fullOuter.nullMarkers.get should endWith("WHERE d._k <=> NULL OR d._k <=> NULL LIMIT 1")
+      new SparkSqlParser().parsePlan(fullOuter.nullMarkers.get)
       val groupPath = "file:/w/_ivm/views/mv_g__ivm_data"
       val group = fuse(
         "MERGE INTO `mv_g__ivm_data` AS v\nUSING openivm_affected_mv_g AS d\nON d.g  <=>  v.g\nWHEN MATCHED THEN DELETE",
@@ -1573,8 +1578,8 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
         "ON d.__openivm_apply_delete AND (v.openivm_left_key <=> d.__openivm_delete_key_0 AND " +
           "v.`openivm_right_key` <=> d.__openivm_delete_key_1)"
       )
-      fused.nullMarkers should endWith("WHERE v.openivm_left_key IS NULL AND v.`openivm_right_key` IS NULL LIMIT 1")
-      Seq(fused.sql, fused.source, fused.nullMarkers).foreach(new SparkSqlParser().parsePlan(_))
+      fused.nullMarkers shouldBe None
+      Seq(fused.sql, fused.source).foreach(new SparkSqlParser().parsePlan(_))
       rows(delete).map(_.sql) shouldBe fuse(delete, insert).map(_.sql)
     }
 

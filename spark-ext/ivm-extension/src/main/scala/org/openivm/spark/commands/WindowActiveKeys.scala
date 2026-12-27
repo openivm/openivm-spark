@@ -963,16 +963,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
         affected,
         keys.columns.toSeq
       ) + retained
-      // With deletion vectors Delta re-tests the null-safe ON condition
-      // on null-padded outer rows. An unmatched all-NULL delete marker
-      // can then appear matched and fail its insert-clause check.
-      // Rewriting every touched file instead costs as much as a full refresh, so look for such a key.
-      val nullKey = keys.schema.forall(_.nullable) &&
-        !keys.where(keys.columns.map(c => keys.col(quote(c)).isNull).reduce(_ && _)).isEmpty
-      val vectors =
-        if (nullKey) Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
-        else Map.empty[String, String]
-      MvCommandHelper.withSessionConf(spark, vectors ++ sizing) {
+      MvCommandHelper.withSessionConf(spark, sizing) {
         spark.sql(merge).collect()
       }
     } finally {
@@ -1004,6 +995,12 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     val keyTypes  = keys.map(k => keySchema(k).dataType.sql)
     val deleteCol = quote("openivm_replace_delete")
     val narrowed  = targetFilter.fold("")(f => s" AND ($f)")
+    // Delta re-tests the ON clause on the NULL-padded row of a marker that matches no stored row. A marker whose keys
+    // are all NULL holds there, and with deletion vectors it then reaches no clause and fails the MERGE. It can only
+    // delete a stored row whose keys are all NULL, so it is sent only when the target holds one.
+    def allNull(alias: String) = keys.map(k => s"$alias.${quote(k)} IS NULL").mkString(" AND ")
+    val nullMarker =
+      s"NOT (${allNull("openivm_changed")}) OR EXISTS (SELECT 1 FROM $targetRef AS v WHERE ${allNull("v")}$narrowed)"
     s"""|MERGE INTO $targetRef AS v
         |USING (
         |  SELECT ${columns.map(c => s"openivm_new.$c").mkString(", ")},
@@ -1020,7 +1017,8 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
          .mkString(", ")},
         |         ${keys.zip(keyCols).map { case (k, c) => s"${quote(k)} AS $c" }.mkString(", ")},
         |         true AS $deleteCol
-        |  FROM ${quote(changedView)}
+        |  FROM ${quote(changedView)} openivm_changed
+        |  WHERE $nullMarker
         |) AS d
         |ON d.$deleteCol AND ${keys
          .zip(keyCols)

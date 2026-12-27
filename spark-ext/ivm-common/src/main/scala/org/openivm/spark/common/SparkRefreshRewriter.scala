@@ -414,10 +414,11 @@ object SparkRefreshRewriter {
     )
   }
 
-  /** One MERGE for a delete-only MERGE and the insert after it, the USING source it reads, and a query that
-    * returns a row when a delete marker satisfies the ON clause against a target row of NULLs.
+  /** One MERGE for a delete-only MERGE and the insert after it, the USING source it reads, and, when a delete marker
+    * could satisfy the ON clause against a target row of NULLs while matching no stored row, a query that returns a row
+    * when the delete's source holds such a marker.
     */
-  private[spark] final case class KeyedReplacement(sql: String, source: String, nullMarkers: String)
+  private[spark] final case class KeyedReplacement(sql: String, source: String, nullMarkers: Option[String])
 
   private final case class MergeParts(
       target: String,
@@ -619,20 +620,35 @@ object SparkRefreshRewriter {
     if (sourceNames.exists(c => generated.exists(resolver(c, _)))) return None
     val (markers, on, nullMarkers) = fromRows match {
       case Some(table) =>
+        // Each marker holds a stored row's columns, so it matches that row.
         val rows =
           s"(SELECT ${stored.mkString(", ")} FROM $table) $v LEFT SEMI JOIN ${delete.source} $d ON ${delete.condition}"
         (
           s"SELECT DISTINCT ${(selected.map(_ => "NULL") ++ stored.map(c => s"$v.$c")).mkString(", ")}, true\nFROM $rows",
           stored.indices.map(i => s"$v.${stored(i)} <=> $d.${key(i)}").mkString(" AND "),
-          s"SELECT 1 FROM $rows WHERE ${stored.map(c => s"$v.$c IS NULL").mkString(" AND ")} LIMIT 1"
+          None
         )
       case None =>
-        (
+        val sourced =
           s"SELECT DISTINCT ${(selected.map(_ => "NULL") ++ keys.map(k => s"$deleteRows.$k")).mkString(", ")}, true\n" +
-            s"FROM ${delete.source} $deleteRows",
-          condition,
-          s"SELECT 1 FROM ${delete.source} $d WHERE $nullTarget LIMIT 1"
+            s"FROM ${delete.source} $deleteRows"
+        def sourceColumns(text: String, column: String => String) = references.replaceAllIn(
+          text,
+          m => java.util.regex.Matcher.quoteReplacement(Option(m.group(1)).fold(m.matched)(column))
         )
+        if (keyed) {
+          // Each conjunct equates a marker column with a stored one, so a marker that holds against a row of NULLs
+          // reads only NULLs and matches exactly the stored rows whose compared columns are NULL. It is sent only
+          // when one exists: an unmatched marker deletes nothing.
+          val nullRow    = sourceColumns(nullTarget, c => s"$deleteRows.$c")
+          val nullStored = sourceColumns(delete.condition, _ => "NULL")
+          (
+            s"$sourced\nWHERE NOT COALESCE(($nullRow), FALSE) OR " +
+              s"EXISTS (SELECT 1 FROM ${delete.target} $v WHERE $nullStored)",
+            condition,
+            None
+          )
+        } else (sourced, condition, Some(s"SELECT 1 FROM ${delete.source} $d WHERE $nullTarget LIMIT 1"))
     }
     // Program text is joined, never margin-stripped: a body line may begin with `||`.
     val source = Seq(
