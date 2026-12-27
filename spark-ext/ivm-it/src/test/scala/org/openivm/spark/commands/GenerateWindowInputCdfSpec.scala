@@ -29,7 +29,9 @@ class GenerateWindowInputCdfSpec extends IvmParitySpecBase("generate-window-inpu
       views.foreach { case (view, query) =>
         withClue(s"$view after $change: ") {
           // A change to a table the view doesn't read leaves it with nothing to refresh.
-          Seq("incremental_executed", "no_pending_deltas") should contain(refresh(view).getAs[String]("outcome"))
+          Seq("incremental_executed", "no_pending_deltas", "cdf_net_zero_skip") should contain(
+            refresh(view).getAs[String]("outcome")
+          )
           assertMvCorrect(view, query)
         }
       }

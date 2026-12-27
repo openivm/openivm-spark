@@ -122,7 +122,8 @@ abstract class AtomicGroupPublishScenarios extends IvmParitySpecBase("atomic-gro
       }
       withClue(s"${view}_child round ${round + 1}: ") {
         val outcome = refresh(s"${view}_child")
-        if (incrementalChild) Set("incremental_executed", "no_pending_deltas") should contain(outcome)
+        if (incrementalChild)
+          Set("incremental_executed", "no_pending_deltas", "cdf_net_zero_skip") should contain(outcome)
         assertMvCorrect(s"${view}_child", child(s"(${over(select)}) AS q"))
       }
     }

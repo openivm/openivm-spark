@@ -6,7 +6,7 @@ import scala.util.control.NonFatal
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.openivm.spark.common._
 import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 import org.openivm.spark.compiler.SparkTimeTravelSql
@@ -85,8 +85,11 @@ private[commands] object UnpublishedRefreshRecovery extends Logging {
     val owner = MaterializedViewLifecycle.liveOwnership(spark, name, meta)
     if (!owner.owned || !owner.dataTableId.contains(tableId.get)) return None
     val label = MvCommandHelper.sqlIdent(name)
-    RefreshCommitEvidence.adoptable(spark, meta, binding, cursors, head).filter(writerAdopts(spark, label, _)).flatMap {
-      proven =>
+    RefreshCommitEvidence
+      .adoptable(spark, meta, binding, cursors, head)
+      .filter(writerAdopts(spark, label, _))
+      .filter(_ => keyHolds(spark, label, meta, head))
+      .flatMap { proven =>
         val published =
           if (intercept) adoptIntercept(spark, label, meta, binding, proven, publishIntercept)
           else {
@@ -111,13 +114,31 @@ private[commands] object UnpublishedRefreshRecovery extends Logging {
               s"recorded_version=${meta.lastVersion} adopted_version=${proven.state.lastVersion}"
           )
         if (published) Some(proven.state -> proven.cursors) else None
-    }
+      }
   }
 
   /** An intercept refresh that stopped after its final write: the state it would have recorded, the staged changes it
     * consumed and its refresh id, which names the changes staged for the views that read this one.
     */
   final case class StoppedIntercept(state: MvMetadata, batches: Seq[ChangeBatch], producer: String)
+
+  /** Whether the rows at `head` keep the unique key `meta`'s view declares, which only its refresh's check proves: a
+    * refresh that stopped after its final write, before that check or before its refusal took the rows back out
+    * (#462), may have written rows that repeat it. Those are restored and replayed instead, and the replay checks.
+    */
+  private def keyHolds(spark: SparkSession, label: String, meta: MvMetadata, head: Snapshot): Boolean =
+    MvColumnContract.verifiedKey(meta.properties).forall { key =>
+      val rows = spark.read.format("delta").option("versionAsOf", head.version).load(head.deltaLog.dataPath.toString)
+      val held = Try(
+        MvColumnContract.requireUniqueRows(spark, label, rows, key, PublicOutputNames.of(meta.properties), "")(_ => ())
+      ).isSuccess
+      if (!held)
+        logWarning(
+          s"[openivm-mv] refresh view='$label' outcome='unpublished_refresh_not_adopted' reason='unique_key' " +
+            s"recorded_version=${meta.lastVersion} live_version=${head.version}"
+        )
+      held
+    }
 
   /** Whether this application may publish a stopped refresh whose final commit `proven` carries: one stamped with a
     * writer lease's fencing token only under that lease or a later one of the same state-sync root, which the
@@ -430,6 +451,7 @@ private[commands] object UnpublishedRefreshRecovery extends Logging {
   private def requirePublished(spark: SparkSession, name: TableIdentifier, key: String, upstream: MvMetadata): Unit =
     lostStages(spark, upstream).orElse(unpublishedRows(spark, upstream).map(upstream.lastVersion -> _)).foreach {
       case (version, detail) =>
+        MvColumnContract.refusedUpstream(spark, MvCommandHelper.sqlIdent(name), upstream).foreach(throw _)
         throw new IllegalStateException(
           s"Upstream materialized view $key has unpublished changes after version $version ($detail); " +
             s"refresh it before ${MvCommandHelper.sqlIdent(name)}"
@@ -454,16 +476,38 @@ private[commands] object UnpublishedRefreshRecovery extends Logging {
     if (tableId.isEmpty || upstream.lastVersion < 0L) return None
     val head = DeltaTableVersion.requireSnapshot(spark, upstream.location)
     if (head.version <= upstream.lastVersion) return None
+    val log = head.deltaLog
     val own =
-      try DeltaCommitClassifier.refreshRowCommits(head.deltaLog, tableId.get, upstream.lastVersion, head.version)
+      try DeltaCommitClassifier.refreshRowCommits(log, tableId.get, upstream.lastVersion, head.version)
       catch { case NonFatal(_) => None }
+    val unchanged =
+      try DeltaCommitClassifier.unchangedSuffixStart(log, upstream.lastVersion, head.version).isDefined
+      catch { case NonFatal(_) => false }
     own match {
-      case Some(versions) => Option(versions).filter(_.nonEmpty).map(_.mkString("versions ", ",", ""))
-      case None =>
-        val unchanged =
-          try DeltaCommitClassifier.rowsUnchangedSince(spark, upstream.location, upstream.lastVersion)
-          catch { case NonFatal(_) => false }
-        if (unchanged) None else Some("unattributed history")
+      // A refresh that took its own commits back out, as one refused for a repeated unique key does (#462), leaves
+      // the published rows, unless changes it staged for the views that read this one remain.
+      case Some(versions)
+          if versions.nonEmpty && !(unchanged && !stagedAfter(spark, upstream, log, tableId.get, head)) =>
+        Some(versions.mkString("versions ", ",", ""))
+      case Some(_) => None
+      case None    => if (unchanged) None else Some("unattributed history")
+    }
+  }
+
+  // Whether a view that reads `meta` has changes pending from it that a refresh after its recorded version may have
+  // staged: one that names such a refresh, or no refresh when it cannot be told apart from them.
+  private def stagedAfter(
+      spark: SparkSession,
+      meta: MvMetadata,
+      log: DeltaLog,
+      tableId: String,
+      head: Snapshot
+  ): Boolean = {
+    lazy val after =
+      try DeltaCommitClassifier.refreshesAfter(log, tableId, meta.lastVersion, head.version)
+      catch { case NonFatal(_) => None }
+    pendingStages(spark, meta).exists { case (_, producer) =>
+      !producer.exists(id => after.exists(found => !found.unattributed && !found.ids.contains(id)))
     }
   }
 
