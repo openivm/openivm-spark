@@ -646,6 +646,72 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       OpenIvmRocksDBRegistry.handleSnapshotForTesting shouldBe NoLiveOrReachableRocksDbHandles
     }
 
+    it("hands a transient store to the threads that already wait for it and closes it after the last") {
+      val spark = newSpark("registry-handover")
+      val path  = newDir("handover-db").getCanonicalPath
+      OpenIvmRocksDBRegistry.withTransient(spark, path, Seq("meta"))(_ => ())
+
+      def put(db: OpenIvmRocksDB, key: String): Unit =
+        db.withBatch(OpenIvmRocksDBBatchOps.put(db, _, "meta", RocksDBCodec.utf8(key), RocksDBCodec.utf8(key)))
+      val used   = java.util.Collections.synchronizedList(new java.util.ArrayList[OpenIvmRocksDB]())
+      val failed = new AtomicInteger(0)
+      val waiters = (0 until 6).map { i =>
+        new Thread(() =>
+          try
+            OpenIvmRocksDBRegistry.withTransient(spark, path, Seq("meta")) { db =>
+              used.add(db)
+              put(db, s"key$i")
+              if (i == 3) throw new IllegalArgumentException("the body failed")
+            }
+          catch { case _: IllegalArgumentException => failed.incrementAndGet(); () }
+        )
+      }
+      var first: OpenIvmRocksDB = null
+      OpenIvmRocksDBRegistry.withTransient(spark, path, Seq("meta")) { db =>
+        first = db
+        waiters.foreach(_.start())
+        waitUntil()(waiters.forall(_.getState == Thread.State.WAITING))
+      }
+      waiters.foreach(_.join(RegistryRaceTimeout.toMillis))
+      failed.get() shouldBe 1
+      used.size() shouldBe 6
+      used.get(0) should be theSameInstanceAs first
+      // Only the failed body closes the store before the queue is empty.
+      used.asScala.map(System.identityHashCode).distinct.size should be <= 2
+      used.asScala.foreach(db => db.isClosed shouldBe true)
+      OpenIvmRocksDBRegistry.handleSnapshotForTesting shouldBe NoLiveOrReachableRocksDbHandles
+      OpenIvmRocksDBRegistry.withTransient(spark, path, Seq("meta")) { db =>
+        (0 until 6).foreach(i => db.get("meta", RocksDBCodec.utf8(s"key$i")).isDefined shouldBe true)
+      }
+    }
+
+    it("keeps every write while transient users, kept handles and closes compete for one store") {
+      val spark = newSpark("registry-handover-race")
+      val path  = newDir("handover-race-db").getCanonicalPath
+      OpenIvmRocksDBRegistry.withTransient(spark, path, Seq("meta"))(_ => ())
+      withPool(8) { pool =>
+        val work = (0 until 8).map { t =>
+          Future {
+            (0 until 15).foreach { i =>
+              if (t == 0) OpenIvmRocksDBRegistry.getOrOpen(spark, path, Seq("meta"))
+              else if (t == 1) OpenIvmRocksDBRegistry.close(path)
+              else
+                OpenIvmRocksDBRegistry.withTransient(spark, path, Seq("meta")) { db =>
+                  val key = RocksDBCodec.utf8(s"$t-$i")
+                  db.withBatch(OpenIvmRocksDBBatchOps.put(db, _, "meta", key, key))
+                }
+            }
+          }(pool)
+        }
+        work.foreach(Await.result(_, 2.minutes))
+      }
+      OpenIvmRocksDBRegistry.close(path)
+      OpenIvmRocksDBRegistry.handleSnapshotForTesting.liveHandleCount shouldBe 0
+      OpenIvmRocksDBRegistry.withTransient(spark, path, Seq("meta")) { db =>
+        for (t <- 2 until 8; i <- 0 until 15) db.get("meta", RocksDBCodec.utf8(s"$t-$i")).isDefined shouldBe true
+      }
+    }
+
     it("closes only the databases associated with the given Spark application id") {
       val spark = newSpark("registry-app-id")
       val appId = spark.sparkContext.applicationId

@@ -35,6 +35,8 @@ object OpenIvmRocksDBRegistry {
       appIds: Set[String]
   )
 
+  private final case class Handover(db: OpenIvmRocksDB, conf: OpenIvmRocksDBConf, columnFamilies: Set[String])
+
   private final class Slot(canonicalPath: String) {
     private val lock = new ReentrantLock()
     // Written under `lock`; read without it to find a live handle, which a reader re-checks before use.
@@ -48,6 +50,16 @@ object OpenIvmRocksDBRegistry {
     // the registry re-fetches the current slot instead.
     // Written under `lock` and never cleared, so a reader may check it without the lock.
     @volatile private var retired: Boolean = false
+    // A store that `transient` left open under `lock` for the next thread already waiting in `transient`, so a queue
+    // of writers opens it once. Every other use of the slot closes it first.
+    private var handedOver: Handover = null
+    private val transientWaiters     = new AtomicInteger(0)
+
+    private def closeHandover(): Unit = {
+      val open = handedOver
+      handedOver = null
+      if (open != null) open.db.close()
+    }
 
     def getOrOpen(spark: SparkSession, appId: String, requestedColumnFamilies: Set[String]): OpenIvmRocksDB = {
       lock.lock()
@@ -63,6 +75,7 @@ object OpenIvmRocksDBRegistry {
           current.db
         } else {
           OpenIvmMetrics.increment("rocksdb.registry.get_or_open.miss")
+          closeHandover()
           val conf = OpenIvmRocksDBConf.fromSpark(spark)
           val db = new OpenIvmRocksDB(
             canonicalPath,
@@ -100,6 +113,7 @@ object OpenIvmRocksDBRegistry {
             OpenIvmCheckpointReuse.Capture("fresh")
           }
         } else {
+          closeHandover()
           val db = new OpenIvmRocksDB(canonicalPath, OpenIvmRocksDBConf.fromSpark(spark), Seq.empty)
           try db.checkpointTo(destination)
           finally db.close()
@@ -111,6 +125,7 @@ object OpenIvmRocksDBRegistry {
     def closeNow(): Boolean = {
       lock.lock()
       try {
+        closeHandover()
         if (entry != null) {
           closeEntry(canonicalPath, entry)
           entry = null
@@ -169,7 +184,7 @@ object OpenIvmRocksDBRegistry {
     def retireIfEmpty(): Boolean =
       !lock.hasQueuedThreads && lock.tryLock() && {
         try {
-          if (entry == null) retired = true
+          if (entry == null && handedOver == null) retired = true
           retired
         } finally lock.unlock()
       }
@@ -192,10 +207,13 @@ object OpenIvmRocksDBRegistry {
     def live: Option[OpenIvmRocksDB] = Option(entry).map(_.db)
 
     /** Runs `body` with this JVM's open handle, or with one opened for `body` alone and closed after it. The slot
-      * stays locked throughout, so no other thread of this JVM opens the store natively meanwhile.
+      * stays locked throughout, so no other thread of this JVM opens the store natively meanwhile. A thread that
+      * already waits here gets the store open; it cannot give up waiting, so the last one closes the store.
       */
     def transient[A](conf: OpenIvmRocksDBConf, requestedColumnFamilies: Set[String])(body: OpenIvmRocksDB => A): A = {
+      transientWaiters.incrementAndGet()
       lock.lock()
+      transientWaiters.decrementAndGet()
       try {
         if (retired) throw SlotRetiredSignal
         val current = entry
@@ -203,25 +221,35 @@ object OpenIvmRocksDBRegistry {
           assertSubset(canonicalPath, current, requestedColumnFamilies)
           body(current.db)
         } else {
-          val db = new OpenIvmRocksDB(
-            canonicalPath,
-            conf,
-            requestedColumnFamilies.toSeq.sorted.filterNot(_ == OpenIvmRocksDB.DefaultColumnFamilyName)
-          )
+          if (handedOver != null && (handedOver.conf != conf || handedOver.columnFamilies != requestedColumnFamilies))
+            closeHandover()
+          val received = handedOver
+          handedOver = null
+          val db =
+            if (received != null) received.db
+            else
+              new OpenIvmRocksDB(
+                canonicalPath,
+                conf,
+                requestedColumnFamilies.toSeq.sorted.filterNot(_ == OpenIvmRocksDB.DefaultColumnFamilyName)
+              )
           var failure: Throwable = null
           try {
-            db.load()
+            if (received == null) db.load()
             body(db)
           } catch {
             case error: Throwable =>
               failure = error
               throw error
           } finally {
-            try db.close()
-            catch {
-              case closeError: Throwable =>
-                if (failure != null) failure.addSuppressed(closeError) else throw closeError
-            }
+            if (failure == null && transientWaiters.get() > 0)
+              handedOver = Handover(db, conf, requestedColumnFamilies)
+            else
+              try db.close()
+              catch {
+                case closeError: Throwable =>
+                  if (failure != null) failure.addSuppressed(closeError) else throw closeError
+              }
           }
         }
       } finally lock.unlock()
@@ -245,6 +273,7 @@ object OpenIvmRocksDBRegistry {
             } catch { case _: OpenIvmStateLockedException => false }
           }
         } else {
+          closeHandover()
           val db = new OpenIvmRocksDB(canonicalPath, conf, Seq.empty, lockWait = 0L)
           try {
             db.load()
@@ -290,6 +319,7 @@ object OpenIvmRocksDBRegistry {
         if (retired) {
           false
         } else {
+          closeHandover()
           if (entry != null) {
             closeEntry(canonicalPath, entry)
             entry = null
