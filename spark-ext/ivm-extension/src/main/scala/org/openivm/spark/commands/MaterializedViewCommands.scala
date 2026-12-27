@@ -3306,6 +3306,27 @@ private[commands] object MvCommandHelper {
       properties: Option[Map[String, String]]
   )
 
+  private val CreateIdentityRetry = RetryPolicy(
+    Array(
+      """\b(SocketTimeoutException|ConnectTimeoutException|ServerBusy|ServiceUnavailable)\b""".r,
+      """(?i)(?:status(?:\s*code)?[ :=]+|HTTP(?:/\d\.\d)?\s+|,\s*)503\b""".r
+    ),
+    maxAttempts = 4,
+    backoffMs = 500L
+  )
+
+  // The load has completed. Retry only the snapshot read, never the CTAS or registration.
+  def committedCreateIdentity(path: String)(
+      read: => org.apache.spark.sql.delta.actions.Metadata
+  ): (String, Map[String, String]) = {
+    val refusal = s"Committed MV Delta path $path has no readable table ID; refusing catalog publication"
+    val metadata =
+      try CreateIdentityRetry.execute(read)
+      catch { case NonFatal(error) => throw new IllegalStateException(refusal, error) }
+    val id = Option(metadata.id).filter(_.nonEmpty).getOrElse(throw new IllegalStateException(refusal))
+    (id, metadata.configuration)
+  }
+
   /** Delta identity (`metadata.id`) and properties at a physical path. */
   def deltaIdentityAt(
       spark: SparkSession,
@@ -7281,21 +7302,17 @@ case class CreateMaterializedViewCommand(
             CdfCreateSnapshots.verifyRecovered(spark, watermarkProps, qualNames, CreateLoadInputs.RetryRemedy)
           groupedInitial.foreach(_.verifySources(spark))
 
-          val (dataTableId, committedProperties) = deltaIdentityAt(spark, dataLocation)
-            .filter(_._1.exists(_.nonEmpty))
-            .getOrElse {
-              throw new IllegalStateException(
-                s"Committed MV Delta path $dataLocation has no readable table ID; refusing catalog publication"
-              )
-            }
-          writtenDataTableId = dataTableId
-          if (recovering.exists { case (id, _) => !dataTableId.contains(id) })
+          val (dataTableId, committedProperties) = committedCreateIdentity(dataLocation) {
+            DeltaTableVersion.requireSnapshot(spark, dataLocation).metadata
+          }
+          if (writtenDataTableId.exists(_ != dataTableId) || recovering.exists(_._1 != dataTableId))
             throw new IllegalStateException("CREATE target changed before registration")
+          writtenDataTableId = Some(dataTableId)
           StreamingDependencyWitness.finishMaterializedCreate(
             spark,
             dataLocation,
             createBinding,
-            dataTableId.get,
+            dataTableId,
             committedProperties
           )
           // Attest and prove a fresh load before anything names it. An interrupted CREATE then leaves either

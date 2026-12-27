@@ -2324,6 +2324,11 @@ a witness from an earlier generation of the name is never accepted. A
 relation-local `cdf` or `log` subscription cannot be recomputed this way and
 keeps failing its refresh; drop and recreate it.
 
+After the initial load, `CREATE` reads the committed Delta table ID before
+publishing the view. For connection or socket timeouts and service-busy
+responses such as HTTP 503, it retries only that read, not the load, after
+0.5, 1 and 1.5 seconds. A missing or unreadable ID still prevents publication.
+
 A managed lakehouse such as Fabric registers every table folder that holds a
 `_delta_log`. A CREATE cancelled before its initial load's first Delta commit
 therefore leaves the view's backing table registered over a log without a commit
