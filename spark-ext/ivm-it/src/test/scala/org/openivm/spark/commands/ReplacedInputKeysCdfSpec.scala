@@ -161,31 +161,37 @@ class ReplacedInputKeysCdfSpec extends IvmParitySpecBase("replaced-input-keys") 
   }
 
   it("spreads the rows a wide key replacement inserts over the shuffle") {
-    sql("CREATE TABLE rik_c_src (k BIGINT, v BIGINT) USING DELTA")
-    sql("INSERT INTO rik_c_src SELECT id, id FROM RANGE(0, 1000)")
-    val view  = "rik_c_arms"
-    val query = arms("rik_c_base")
-    create("rik_c_base", "SELECT k, v FROM rik_c_src")
-    create(view, query)
-    sql("INSERT INTO rik_c_src SELECT id, id FROM RANGE(1000, 1010)")
-    refresh("rik_c_base")
-    refresh(view)
-    // More changed keys than a key predicate holds, so one MERGE deletes the stored row of the deleted key and inserts
-    // the new rows. The delete keeps the batch from being an append, which the view would take without replacing keys.
-    sql("INSERT INTO rik_c_src SELECT id, id FROM RANGE(1010, 151010)")
-    sql("DELETE FROM rik_c_src WHERE k = 5")
-    refresh("rik_c_base")
-    refresh(view, verify = true) should contain("union_projection_keys_merge")
-    latest(view).getAs[String]("operation") shouldBe "MERGE"
-    val largest = spark.read
-      .format("delta")
-      .load(mvDataLocation(view))
-      .groupBy(input_file_name())
-      .count()
-      .agg(max("count"))
-      .head()
-      .getLong(0)
-    largest should be < 75000L
-    assertMvCorrect(view, query)
+    // At the default target this replacement is one file's worth, which byte sizing writes as one file. A 512 KiB
+    // target keeps it several files' worth, so its MERGE keeps the shuffle, and a skewed shuffle still shows as one
+    // oversized file.
+    spark.conf.set("spark.databricks.delta.autoCompact.maxFileSize", "524288")
+    try {
+      sql("CREATE TABLE rik_c_src (k BIGINT, v BIGINT) USING DELTA")
+      sql("INSERT INTO rik_c_src SELECT id, id FROM RANGE(0, 1000)")
+      val view  = "rik_c_arms"
+      val query = arms("rik_c_base")
+      create("rik_c_base", "SELECT k, v FROM rik_c_src")
+      create(view, query)
+      sql("INSERT INTO rik_c_src SELECT id, id FROM RANGE(1000, 1010)")
+      refresh("rik_c_base")
+      refresh(view)
+      // More changed keys than a key predicate holds, so one MERGE deletes the stored row of the deleted key and inserts
+      // the new rows. The delete keeps the batch from being an append, which the view would take without replacing keys.
+      sql("INSERT INTO rik_c_src SELECT id, id FROM RANGE(1010, 151010)")
+      sql("DELETE FROM rik_c_src WHERE k = 5")
+      refresh("rik_c_base")
+      refresh(view, verify = true) should contain("union_projection_keys_merge")
+      latest(view).getAs[String]("operation") shouldBe "MERGE"
+      val largest = spark.read
+        .format("delta")
+        .load(mvDataLocation(view))
+        .groupBy(input_file_name())
+        .count()
+        .agg(max("count"))
+        .head()
+        .getLong(0)
+      largest should be < 75000L
+      assertMvCorrect(view, query)
+    } finally spark.conf.unset("spark.databricks.delta.autoCompact.maxFileSize")
   }
 }
