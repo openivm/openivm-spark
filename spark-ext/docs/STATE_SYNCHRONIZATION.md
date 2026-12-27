@@ -435,6 +435,7 @@ entry, the outcome depends on where the CREATE stopped:
 
 | Stopped after | Next application |
 | --- | --- |
+| Starting the load, before its first commit | CREATE removes what the load left, a Delta log without a commit (which a lakehouse registers as a table) and its data files, and drops that registration, then loads the view. It first takes the writer lease and proves the leftover is the view's: the log holds no file at any depth, including `_staged_commits`, no catalog row uses the location, no view or streaming table reads the view, and the registration is a Delta table at exactly that location. Otherwise it fails with `OPENIVM_UNCOMMITTED_CREATE`, which names what it found, and keeps everything. |
 | Loading, before the proof | CREATE fails with "Missing the original CREATE proof". Drop any table registered at that location, remove the location and run CREATE again. |
 | The proof, before the public view | The original CREATE reuses the stored rows. |
 | The public view, before its receipt | `DROP MATERIALIZED VIEW` cannot prove ownership. Remove the view with `DROP VIEW`, then run the original CREATE again. |
@@ -449,7 +450,12 @@ policy, layout, properties and sync destination. The data is marked
 being taken for an older path-only load. Only the same declaration reuses the
 rows: another definition, or another client query hash (including its
 absence), is refused, and a retry cannot create the proof. Older sealed paths
-without the marker or a named relation keep their source-snapshot checks.
+without the marker or a named relation keep their source-snapshot checks, and
+a load without a proof is reused only for the same client query hash.
+CREATE refuses rows it does not reuse with `OPENIVM_CREATE_NOT_ADOPTED`, an
+`IllegalStateException` that names the mismatch (`query_hash`, `definition`,
+`view_definition`, `proof`, `published`, `inputs` or `watermarks`), and leaves
+them in place.
 
 A proof shows which declaration loaded the rows, not that no view published
 them. Publication records the target's Delta table ID under

@@ -3237,7 +3237,10 @@ private[commands] object MvCommandHelper {
             !owned || certified || CreatePublicationLedger.published(spark, location, deltaId) ||
             !unclaimedCreateData(spark, name, dataIdent, location, own = registered)
           )
-            throw new IllegalStateException(
+            throw new OpenIvmCreateNotAdoptedException(
+              sqlIdent(name),
+              location,
+              "inputs",
               s"CREATE of ${sqlIdent(name)} will not adopt the load an interrupted CREATE left at $location: " +
                 s"${change.describe}, so it reflects inputs the view no longer reads " +
                 s"(reason=${CreateLoadInputs.Reason}). The load is published, certified or used by another " +
@@ -3542,19 +3545,22 @@ private[commands] object MvCommandHelper {
     SessionCatalogLookup.tableMetadata(spark, TableIdentifier(ident.table, database))
   }
 
-  /** Clears what a CREATE cancelled before its first Delta commit left at `location`, the storage of the view's
-    * backing table `dataIdent`.
+  /** Clears what a CREATE cancelled before its first Delta commit left at `location`, the storage of the view `name`:
+    * its own table when `dataIdent` is `name`, its backing table otherwise.
     *
     * A managed lakehouse registers any table folder that holds a `_delta_log`, so a CREATE cancelled before its first
     * commit leaves `dataIdent` registered over a log without a commit, next to whatever the lakehouse derives from it
     * (OneLake writes a failed table format conversion under `metadata/`). Reading that table fails, and so would every
-    * later CREATE of the view. Nothing there was committed, published or readable, so the location is removed, and
-    * the registration is dropped when it is a Delta table at exactly `location`. A log that holds any file (a commit,
-    * a checkpoint or a staged commit), a catalog row that uses the location, another relation registered under
-    * `dataIdent` or the view's own name keeps everything. Call it under the view's CREATE locks, for a CREATE that
+    * later CREATE of the view. Nothing there was committed, published or readable, so the location is removed, and the
+    * registration is dropped, once the leftover is proved to be this view's: its log holds no file at any depth (no
+    * commit, checkpoint or staged commit), no catalog row uses the location, no view or streaming table reads the view,
+    * and anything registered as `dataIdent` is a Delta table at exactly `location`. Otherwise CREATE refuses with
+    * [[OpenIvmUncommittedCreateException]] and keeps everything. The application's writer lease is taken first, so no
+    * other application's CREATE writes `location` meanwhile. Call it under the view's CREATE locks, for a CREATE that
     * found neither a catalog row nor a public relation.
     *
-    * @return the dropped registration, or `location` when nothing was registered there
+    * @return the dropped registration, or `location` when nothing was registered there; None when `location` holds no
+    *   Delta log, or one with a committed version
     */
   def reclaimUncommittedCreate(
       spark: SparkSession,
@@ -3562,27 +3568,58 @@ private[commands] object MvCommandHelper {
       dataIdent: TableIdentifier,
       location: String
   ): Option[String] = {
+    OpenIvmStateSync.requireWriter(spark)
     val conf                             = spark.sessionState.newHadoopConf()
     val path                             = new Path(location)
     val fs                               = path.getFileSystem(conf)
     val log                              = new Path(path, "_delta_log")
     def qualified(p: Path): java.net.URI = p.getFileSystem(conf).makeQualified(p).toUri.normalize()
     // Lists each directory itself: a lakehouse's recursive listing can omit folders.
-    def holdsFile(dir: Path): Boolean =
-      fs.listStatus(dir).exists(status => !status.isDirectory || holdsFile(status.getPath))
-    if (
-      dataIdent == name || !fs.exists(log) || holdsFile(log) ||
-      MvCatalog.list(spark).exists(meta => qualified(new Path(meta.location)) == qualified(path))
-    ) return None
+    def firstFile(dir: Path): Option[Path] =
+      fs.listStatus(dir)
+        .iterator
+        .map(s => if (s.isDirectory) firstFile(s.getPath) else Some(s.getPath))
+        .collectFirst { case Some(file) => file }
+    if (!fs.exists(log) || deltaIdentityAt(spark, location).isDefined) return None
+    def refuse(reason: String): Nothing =
+      throw new OpenIvmUncommittedCreateException(
+        sqlIdent(name),
+        location,
+        s"CREATE of ${sqlIdent(name)} keeps what an interrupted CREATE left at $location, a Delta log without a " +
+          s"committed version, because $reason. If nothing else uses that location, drop the table registered there " +
+          "or remove the location, then run CREATE again"
+      )
+    firstFile(log).foreach(file => refuse(s"its log holds $file, which a catalog may have staged or ratified"))
+    val catalog = Try(MvCatalog.list(spark)).getOrElse(refuse("the OpenIVM catalog cannot be read"))
+    catalog
+      .find(meta => qualified(new Path(meta.location)) == qualified(path))
+      .foreach(meta => refuse(s"${sqlIdent(meta.name)} uses that location"))
+    val names = Seq(MvCatalog.qualifiedName(spark, name), name, TableIdentifier(name.table)).distinct
+    val keys  = names.map(id => metaName(id)).toSet
+    // Each view records the views it reads; one registered before that record names its inputs only by table.
+    val viewReaders = catalog.filterNot(meta => keys.contains(metaName(meta.name))).filter { meta =>
+      readMvDependencyMap(meta.properties) match {
+        case Right(upstreams) => upstreams.exists(upstream => keys.contains(upstream.key))
+        case Left(_)          => meta.sourceTables.exists(_.split("\\.").last.equalsIgnoreCase(name.table))
+      }
+    }
+    val readers = viewReaders.map(meta => sqlIdent(meta.name)) ++
+      Try(names.flatMap { id =>
+        StreamingDependencyCatalog.directChildren(spark, StreamingDependencyCatalog.materializedIdentity(metaName(id)))
+      }).getOrElse(refuse("its streaming readers cannot be read")).map(_.identity)
+    if (readers.nonEmpty) refuse(s"${readers.distinct.mkString(", ")} read the view")
+    if (StreamingDependencyWitness.witnessed(spark, location)) refuse("it records streaming readers")
     // An unreadable catalog drops nothing; removing the folder alone deregisters it in a lakehouse.
     val registered = Try(registeredCatalogEntry(spark, dataIdent)).getOrElse(None)
-    val ours = registered.forall { entry =>
-      entry.tableType != CatalogTableType.VIEW && entry.provider.exists(_.equalsIgnoreCase("delta")) &&
-      qualified(new Path(entry.location)) == qualified(path)
+    registered.foreach { entry =>
+      if (entry.tableType == CatalogTableType.VIEW) refuse(s"${sqlIdent(dataIdent)} is a view")
+      if (!entry.provider.exists(_.equalsIgnoreCase("delta")))
+        refuse(s"${sqlIdent(dataIdent)} is a ${entry.provider.getOrElse("non-Delta")} table")
+      if (qualified(new Path(entry.location)) != qualified(path))
+        refuse(s"${sqlIdent(dataIdent)} is registered at ${entry.location}")
     }
-    if (!ours) return None
     registered.foreach(_ => spark.sql(s"DROP TABLE IF EXISTS ${sqlIdent(dataIdent)}"))
-    if (fs.exists(path) && !(fs.exists(log) && holdsFile(log)) && !fs.delete(path, true) && fs.exists(path))
+    if (fs.exists(path) && !(fs.exists(log) && firstFile(log).nonEmpty) && !fs.delete(path, true) && fs.exists(path))
       throw new java.io.IOException(s"Could not remove $location, which an interrupted CREATE left without a commit")
     DeltaLog.invalidateCache(spark, path)
     Some(registered.fold(location)(_ => sqlIdent(dataIdent)))
@@ -6698,6 +6735,7 @@ case class CreateMaterializedViewCommand(
     if (preexistingDeltaPath && replaced.isEmpty && adopting.isEmpty)
       CreatePublicationLedger.requireUnpublished(
         spark,
+        sqlIdent(name),
         dataLocation,
         DeltaTableVersion.requireSnapshot(spark, dataLocation).metadata.id
       )
@@ -6715,6 +6753,13 @@ case class CreateMaterializedViewCommand(
       proof.verify(target, preexistingCatalogRegistration)
       target.metadata.id -> target.version
     }
+    // Without a proof, the reuse below checks only the load's source watermarks.
+    if (createProof.isEmpty && preexistingDeltaPath && replaced.isEmpty && archived.isEmpty)
+      CreateRecoveryProof.requireQueryHash(
+        this,
+        dataLocation,
+        DeltaTableVersion.requireSnapshot(spark, dataLocation).metadata.configuration
+      )
     val rollbackOwnedArtifactsOnFailure = !preexistingCatalogRegistration && !preexistingDeltaPath
     var dataWriteMs                     = 0L
     var dataWriteDetail                 = ""
@@ -6854,8 +6899,12 @@ case class CreateMaterializedViewCommand(
                   throw new IllegalStateException(s"Existing CREATE data at $dataLocation disappeared")
                 }
                 if (recovered != watermarkProps)
-                  throw new IllegalStateException(
-                    s"Existing CREATE data at $dataLocation has different source watermarks; refusing publication"
+                  throw new OpenIvmCreateNotAdoptedException(
+                    sqlIdent(name),
+                    dataLocation,
+                    "watermarks",
+                    s"Existing CREATE data at $dataLocation has different source watermarks; refusing publication. " +
+                      OpenIvmCreateNotAdoptedException.Remedy
                   )
                 CdfCreateSnapshots.verifyRecovered(spark, recovered, qualNames, CreateLoadInputs.RetryRemedy)
               }

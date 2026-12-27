@@ -1,9 +1,10 @@
 package org.openivm.spark.common.rocksdb
 
 import org.apache.hadoop.fs.Path
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.commands.CommandConcurrencyInjection
-import org.openivm.spark.common.FeatureGate
+import org.openivm.spark.common.{CreatePublicationLedger, FeatureGate, MvCatalog, OpenIvmCreateNotAdoptedException}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 import org.openivm.spark.streaming.StreamingTableMetadata
 
@@ -128,5 +129,37 @@ class InterruptedCreateReclaimSpec extends IvmParitySpecBase("interrupted-create
     intercept[IllegalStateException](sql(create(view, changed(src))).collect()).getMessage should include(unproven)
     sql(s"DROP MATERIALIZED VIEW IF EXISTS $view").collect()
     deltaId(data) shouldBe load
+  }
+
+  it("refuses typed to adopt a lost view's committed load for changed SQL, and leaves the load untouched") {
+    val src                        = source("icr_lost_src")
+    val view                       = "icr_lost_mv"
+    def projection(filter: String) = s"SELECT k, v FROM $src WHERE $filter"
+    def dbt(query: String, hash: String): Unit =
+      sql(
+        s"CREATE MATERIALIZED VIEW IF NOT EXISTS $view " +
+          s"TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash' = '$hash') AS $query"
+      ).collect()
+    def refused(query: String, hash: String): OpenIvmCreateNotAdoptedException =
+      causes(intercept[Exception](dbt(query, hash)))
+        .collectFirst { case refusal: OpenIvmCreateNotAdoptedException => refusal }
+        .getOrElse(fail(s"expected ${OpenIvmCreateNotAdoptedException.Condition}"))
+    dbt(projection("v > 0"), "a" * 32)
+    val meta    = MvCatalog.lookupForRelation(spark, TableIdentifier(view)).get
+    val data    = new Path(meta.location)
+    val load    = deltaId(data)
+    val version = DeltaLog.forTable(spark, data).update().version
+    // A cold restart restores state from before the view's publication: no catalog row and no publication record.
+    MvCatalog.removeStored(spark, meta.name)
+    CreatePublicationLedger.forget(spark, meta.location, load)
+    OpenIvmStateSync.backupNow(spark)
+    OpenIvmRocksDBRegistry.closeAll()
+    deleteDir(new File(warehouseDir, "_openivm"))
+    OpenIvmStateSync.resetForTesting()
+    refused(projection("v > 15"), "b" * 32).mismatch shouldBe "query_hash"
+    refused(projection("v > 15"), "a" * 32).mismatch shouldBe "definition"
+    deltaId(data) shouldBe load
+    DeltaLog.forTable(spark, data).update().version shouldBe version
+    MvCatalog.lookupForRelation(spark, TableIdentifier(view)) shouldBe empty
   }
 }

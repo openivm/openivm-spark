@@ -44,9 +44,12 @@ private[spark] object CreatePublicationLedger {
         .read(spark, dbPath(spark), Set(Cf), cacheKey = None)(_.get(Cf, RocksDBCodec.utf8(targetId)).isDefined)
         .contains(true)
 
-  def requireUnpublished(spark: SparkSession, location: String, targetId: String): Unit =
+  def requireUnpublished(spark: SparkSession, view: String, location: String, targetId: String): Unit =
     if (published(spark, location, targetId))
-      throw new IllegalStateException(
+      throw new OpenIvmCreateNotAdoptedException(
+        view,
+        location,
+        "published",
         s"The Delta data at $location was published by an earlier materialized view, so CREATE will not adopt " +
           "its rows. If no other relation uses that location, remove it and run CREATE again"
       )
