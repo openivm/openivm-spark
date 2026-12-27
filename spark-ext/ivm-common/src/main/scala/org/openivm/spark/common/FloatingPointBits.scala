@@ -50,6 +50,10 @@ private[spark] object FloatingPointBits {
       if (needsKey(field.dataType)) key(value, field.dataType).as(field.name) else value
     }: _*)
 
+  /** `value`, of `dataType`, as [[comparable]] compares it. */
+  def comparable(value: Column, dataType: DataType): Column =
+    if (needsKey(dataType)) key(value, dataType) else value
+
   private def needsKey(dataType: DataType): Boolean = dataType match {
     case DoubleType | FloatType | _: MapType => true
     case ArrayType(element, _)               => needsKey(element)
