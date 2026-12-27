@@ -1255,6 +1255,15 @@ past this change fails closed rather than dropping appends. Its cut entry
 records the `compensation` it reads with its rows and bytes, and the cut's
 `skipped_compensation`, which refresh evidence repeats, counts the view's
 generations on disk and their bytes.
+
+Compensation generation caps bound the generation count, not the number of
+rows or bytes retained. Without an applicable clock predicate, compensation
+can grow with skipped changes: those rows may still affect a later evaluation.
+Clock-window pruning bounds retained history only where a supported clock
+predicate applies; it does not impose a fixed row or byte ceiling. Merging
+generations reduces their count without discarding compensation rows that
+remain relevant.
+
 A compensation table changed only by a rewrite that keeps its rows, such as
 `OPTIMIZE`, is read as before; any other change to it, or its loss, refuses the
 same way. A generation the cut no longer names stays for
