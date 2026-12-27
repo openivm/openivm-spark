@@ -28,6 +28,11 @@ import scala.util.Try
 private[commands] object ClockedCdf {
   val Property = "_ivm_clocked_cdf_v1"
 
+  /** Why a refresh did not run a clocked program: a whole-table replacement rewrote an input in a range the refresh
+    * could not read as the difference of its rows (#574).
+    */
+  val InputReplacedReason = "clocked_input_replaced"
+
   private[commands] final case class MissingPriorInputFile(source: String, cause: Throwable, raced: Boolean = false)
       extends RuntimeException(cause)
 
