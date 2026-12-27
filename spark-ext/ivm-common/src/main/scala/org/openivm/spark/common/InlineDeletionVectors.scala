@@ -23,9 +23,9 @@ import scala.util.Try
 /** Delta's change-feed reader passes the rows by which a commit changed a file's stored deletion vector as an inline
   * deletion vector, encoded with Java's `writeUTF`, which holds at most 65,535 bytes. A commit that changes one file's
   * vector by more than that can't be read (delta-io/delta#5662). A commit whose inline vector could reach the limit is
-  * replayed from its files instead: the rows of each file it removed against those of each file it added, both under
-  * their stored deletion vectors, an exact bag of deletes and inserts, stamped with the commit timestamp Delta's reader
-  * gives the commit.
+  * replayed from its files instead, as the log of a source without a change data feed is (see [[LogInputs]]): the rows
+  * of each file it removed against those of each file it added, both under their stored deletion vectors, an exact bag
+  * of deletes and inserts, stamped with the commit timestamp Delta's reader gives the commit.
   */
 object InlineDeletionVectors extends Logging {
 
@@ -181,16 +181,6 @@ object InlineDeletionVectors extends Logging {
     } else log.getChanges(startExclusive + 1L, failOnDataLoss = false).takeWhile(_._1 <= endInclusive)
   }
 
-  /** The rows by which `version` of `log` changed, read from its files: each file it removed under its stored deletion
-    * vector against each file it added under its own. A commit with a changed file is never a whole-table overwrite.
-    */
-  private def replay(spark: SparkSession, log: DeltaLog, version: Long): DataFrame = {
-    val tableId = StatementSnapshots.at(log, version - 1L).metadata.id
-    val plan    = DeltaSourceChanges.plan(log, tableId, version - 1L, version, "log", skip = false, managed = false)
-    require(plan.overwrites.isEmpty, s"Version $version of ${log.dataPath} overwrites the whole table")
-    plan.read(spark)
-  }
-
   /** `rows`, the replay of `version` of `log`, stamped with the commit timestamp Delta's change-feed reader gives it. */
   private[spark] def stamped(spark: SparkSession, log: DeltaLog, version: Long, rows: DataFrame): DataFrame = {
     val inCommit = commits(log, version - 1L, version).take(1).toList match {
@@ -220,7 +210,7 @@ object InlineDeletionVectors extends Logging {
       var next  = startExclusive + 1L
       replayed.foreach { version =>
         if (version > next) parts += Left(feed(next, version - 1L))
-        parts += Right(stamped(spark, log, version, replay(spark, log, version)))
+        parts += Right(stamped(spark, log, version, LogInputs.changes(spark, log, version - 1L, version)))
         next = version + 1L
       }
       if (next <= endInclusive) parts += Left(feed(next, endInclusive))

@@ -321,13 +321,12 @@ class StrictGroupedCdfSpec extends IvmParitySpecBase("strict-grouped") with CdfM
 
   it("refuses an unanchored lookup rather than rediscovering groups by a whole-result diff") {
     seed("sg_unbound", "sg_unbound")
-    val view = "sg_unanchored"
     val body = query("sg_unbound").replace("f.code=c.k", "f.code>c.k")
-    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
-    val before = state(view)
-    sql("INSERT INTO sg_unbound_codes VALUES ('k0a')")
-    intercept[WindowPartitionKeys.Unproven](guarded(view)).getMessage should include("equality anchor")
-    state(view) shouldBe before
+    // CREATE builds the trace each refresh after a change would, and refuses the view with its reason (#498).
+    val refused = intercept[org.apache.spark.sql.AnalysisException](
+      sql(s"CREATE MATERIALIZED VIEW sg_unanchored $strict AS $body")
+    )
+    refused.getMessage should include("equality anchor")
   }
 
   it("allows opt-in repair for a verified overwrite but not for a change feed gap") {

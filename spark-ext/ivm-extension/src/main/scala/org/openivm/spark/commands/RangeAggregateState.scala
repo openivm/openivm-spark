@@ -41,6 +41,7 @@ import org.openivm.spark.common.{
   DeltaTableVersion,
   InlineDeletionVectors,
   LakehouseRoots,
+  LogInputs,
   MvCatalog,
   MvMetadata,
   MvProjectionSource,
@@ -102,14 +103,19 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
         allowMaintenance = true,
         read = read
       )
+      // A log input is read from its Delta log (LogInputs).
       val raw =
-        InlineDeletionVectors.read(spark, log, batch.startVersionExclusive, batch.endVersionInclusive)((first, last) =>
-          strictReader(spark)
-            .option("readChangeFeed", "true")
-            .option("startingVersion", first)
-            .option("endingVersion", last)
-            .load(source.dataPath)
-        )
+        if (LogInputs.isLogInput(log))
+          LogInputs.changes(spark, log, batch.startVersionExclusive, batch.endVersionInclusive)
+        else
+          InlineDeletionVectors.read(spark, log, batch.startVersionExclusive, batch.endVersionInclusive)(
+            (first, last) =>
+              strictReader(spark)
+                .option("readChangeFeed", "true")
+                .option("startingVersion", first)
+                .option("endingVersion", last)
+                .load(source.dataPath)
+          )
       MvProjectionSource.project(
         raw,
         source.schema,

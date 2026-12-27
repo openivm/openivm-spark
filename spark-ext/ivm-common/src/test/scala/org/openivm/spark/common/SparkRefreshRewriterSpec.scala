@@ -1854,20 +1854,44 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       }
     }
 
-    it("keeps a second AVG of one argument in DOUBLE and refuses a derivation it cannot rewrite") {
-      def derived(argument: String) =
-        s"CASE WHEN (count($argument)) > (0) THEN (CAST(sum($argument) AS DOUBLE) / CAST(count($argument) AS " +
-          "DOUBLE)) ELSE CAST(NULL AS DOUBLE) END"
-      val load = s"SELECT g, ${derived("d18")} AS a18, ${derived("d18")} AS b18, sum(d18) AS openivm_sum_a18, " +
-        "count(d18) AS openivm_count_a18 FROM src GROUP BY g"
+    it("derives a further AVG of one argument exactly where the view stores it so, and refuses what it cannot") {
+      def mean(sum: String, count: String) =
+        s"CASE WHEN ($count) > (0) THEN (CAST($sum AS DOUBLE) / CAST($count AS DOUBLE)) ELSE CAST(NULL AS DOUBLE) END"
+      def exact(sum: String, count: String) = s"openivm_decimal_average($sum, $count, 'DECIMAL(18,2)')"
+      val load = s"SELECT g, ${mean("sum(d18)", "count(d18)")} AS a18, ${mean("sum(d18)", "count(d18)")} AS b18, " +
+        "sum(d18) AS openivm_sum_a18, count(d18) AS openivm_count_a18 FROM src GROUP BY g"
       ExactDecimalAverage.rewriteInitialLoad(
         CatalystSqlParser,
         load,
         Map("a18" -> DecimalType(18, 2), "b18" -> DecimalType(18, 2))
-      ) shouldBe load.replaceFirst(
-        java.util.regex.Pattern.quote(derived("d18")),
-        "openivm_decimal_average(sum(d18), count(d18), 'DECIMAL(18,2)')"
+      ) shouldBe load.replace(mean("sum(d18)", "count(d18)"), exact("sum(d18)", "count(d18)"))
+      val stored = StructType(
+        Seq(
+          StructField("a18", DecimalType(22, 6)),
+          StructField("b18", DecimalType(22, 6)),
+          StructField("c18", DoubleType),
+          StructField("openivm_sum_a18", DecimalType(28, 2)),
+          StructField("openivm_count_a18", LongType)
+        )
       )
+      val shared = ExactDecimalAverage.storedSharedColumns(stored)
+      shared shouldBe Map("b18" -> DecimalType(18, 2))
+      // A common table expression computes each derivation once and renames it into its column.
+      val renamed = "CREATE OR REPLACE TABLE delta.`/vd` USING DELTA AS WITH t1 (g, n_x, s_x) AS (SELECT g, " +
+        s"count(d18), sum(d18) FROM src GROUP BY g), t2 (g, t2_a, t2_b, s_x, n_x) AS (SELECT g, ${mean("s_x", "n_x")}, " +
+        s"${mean("s_x", "n_x")}, s_x, n_x FROM t1) SELECT g, t2_a AS a18, t2_b AS b18, s_x AS openivm_sum_a18, n_x AS " +
+        "openivm_count_a18 FROM t2"
+      val update = s"UPDATE `mv__ivm_data` SET b18 = ${mean("openivm_sum_a18", "openivm_count_a18")}"
+      val stage = "INSERT INTO delta.`/vd` (b18, openivm_multiplicity) SELECT b18, 1 FROM (SELECT CAST(`b18` AS " +
+        "DOUBLE) AS `b18` FROM `mv__ivm_data`) d"
+      ExactDecimalAverage.rewrite(parser, renamed, columns, shared) shouldBe
+        renamed.replace(mean("s_x", "n_x"), exact("s_x", "n_x"))
+      ExactDecimalAverage.rewrite(parser, update, columns, shared) shouldBe
+        s"UPDATE `mv__ivm_data` SET b18 = ${exact("openivm_sum_a18", "openivm_count_a18")}"
+      ExactDecimalAverage.rewrite(parser, stage, columns, shared) shouldBe
+        stage.replace("CAST(`b18` AS DOUBLE)", "CAST(`b18` AS DECIMAL(22,6))")
+      // A view created before stores the further AVG as DOUBLE, and keeps its DOUBLE derivation.
+      ExactDecimalAverage.rewrite(parser, update, columns) shouldBe update
       val unknown = "UPDATE `mv__ivm_data` SET a18 = CAST(openivm_sum_a18 AS DOUBLE) / openivm_count_a18"
       the[IllegalStateException] thrownBy ExactDecimalAverage.rewrite(parser, unknown, columns) should have message
         "Cannot maintain the exact DECIMAL average of a18: a refresh statement derives it in DOUBLE"

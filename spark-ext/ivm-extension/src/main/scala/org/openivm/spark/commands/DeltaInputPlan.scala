@@ -416,12 +416,14 @@ object DeltaInputPlan {
           )
         else None
       }
-    // A policy switch or a source advance is the refresh it runs.
+    // A policy switch, a source advance or a REFRESH ... FULL is the refresh it runs, approved for its own SQL.
     case c: AlterMaterializedViewSetRefreshPolicyCommand =>
       inspect(
         spark,
         RefreshMaterializedViewCommand(c.name, policyChange = Some(c.refreshPolicy), statementHash = c.statementHash)
       )
+    case c: RefreshMaterializedViewFullCommand =>
+      inspect(spark, RefreshMaterializedViewCommand(c.name, statementHash = c.statementHash, full = true))
     case c: AdvanceMaterializedViewSourceVersionsCommand =>
       inspect(
         spark,
