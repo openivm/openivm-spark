@@ -18,7 +18,10 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class CdfSourcePreflightSpec extends IvmParitySpecBase("cdf-source-preflight") with CdfMode {
 
-  override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.ProfileRefreshKey -> "true")
+  override protected def extraSparkConf: Map[String, String] = Map(
+    FeatureGate.NoopFastExitEnabledKey -> "true",
+    FeatureGate.ProfileRefreshKey      -> "true"
+  )
 
   it("does not use an append verdict from a copied Delta log with the same table ID and version") {
     sql("CREATE TABLE cpsp_original (k INT) USING DELTA")
@@ -89,8 +92,13 @@ class CdfSourcePreflightSpec extends IvmParitySpecBase("cdf-source-preflight") w
   it("skips CDF availability reads for classifier-proven maintenance-only cuts") {
     sql("CREATE TABLE cpsp_maintenance (k INT) USING DELTA")
     sql("INSERT INTO cpsp_maintenance VALUES (1)")
+    sql("INSERT INTO cpsp_maintenance VALUES (2)")
     sql("CREATE MATERIALIZED VIEW cpsp_maintenance_mv AS SELECT k FROM cpsp_maintenance")
+    val sourceStart = DeltaCommitClassifier.latestVersion(spark, "cpsp_maintenance")
     sql("OPTIMIZE cpsp_maintenance").collect()
+    val sourceEnd = DeltaCommitClassifier.latestVersion(spark, "cpsp_maintenance")
+    sourceEnd should be > sourceStart
+    DeltaCommitClassifier.classify(spark, "cpsp_maintenance", sourceStart) shouldBe BatchVerdict.Noop
 
     RefreshProfileCatalog.removeAll(spark)
     refreshMv("cpsp_maintenance_mv")
