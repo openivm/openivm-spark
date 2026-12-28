@@ -1293,25 +1293,24 @@ private[commands] object DeltaInputRefresh {
             s"${unprovenCommit(target, meta.lastVersion, snapshot)} is not proven to keep the rows of " +
               s"version ${meta.lastVersion}"
           )
+        lazy val rebuildRefusal =
+          if (skipping && query.exists(_.isInstanceOf[org.apache.spark.sql.catalyst.plans.logical.Aggregate]))
+            Some("a grouped view over skipChangeCommits=true inputs cannot be rebuilt from current snapshots")
+          else
+            DeltaInputs.rebuildRefusal(
+              spark,
+              meta,
+              snapshot,
+              query,
+              pinned,
+              program,
+              winner,
+              checkWinner,
+              legacyExact,
+              superseded
+            )
         if (meta.refreshPolicy != RefreshPolicy.Auto && !resume) {
-          val refusal =
-            if (skipping)
-              Some(
-                "an input uses skipChangeCommits=true, so its accepted rows cannot be reproduced from current snapshots"
-              )
-            else
-              DeltaInputs.rebuildRefusal(
-                spark,
-                meta,
-                snapshot,
-                query,
-                pinned,
-                program,
-                winner,
-                checkWinner,
-                legacyExact,
-                superseded
-              )
+          val refusal = rebuildRefusal
           // The re-baseline keeps the rows its skipping inputs accepted and the view's policy, whether or not AUTO could
           // rebuild it.
           if (ownStopped) throw stoppedRefresh(view, meta, base, s"$StateLag ($detail)", refusal)
@@ -1332,11 +1331,12 @@ private[commands] object DeltaInputRefresh {
           )
         }
         if (meta.refreshPolicy == RefreshPolicy.Auto && !resume && skipping)
-          throw new UnprovenTarget(
-            StateLag,
-            s"AUTO cannot rebuild $view after $StateLag ($detail) because an input uses skipChangeCommits=true, " +
-              "so its accepted rows cannot be reproduced from current snapshots. " +
-              "No source cursor or target rows were advanced."
+          rebuildRefusal.foreach(reason =>
+            throw new UnprovenTarget(
+              StateLag,
+              s"AUTO cannot rebuild $view after $StateLag ($detail) because $reason. " +
+                "No source cursor or target rows were advanced."
+            )
           )
         requireStrictReads()
         val intervals = pinned.sources.flatMap { s =>
