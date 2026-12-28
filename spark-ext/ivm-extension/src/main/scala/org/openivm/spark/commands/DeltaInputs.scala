@@ -2074,7 +2074,11 @@ private[commands] object DeltaInputs extends Logging {
             val point = old.copy(source = source, compensation = None).migrated(spark, location, rows, merge = true)
             Right(Recut(point, Some(kept)))
           case Failure(cause) =>
-            loses(s"$reason; previously accepted rows cannot be reconstructed ($cause)")
+            val detail =
+              if (unknownGap && old.head.isEmpty && old.compensation.isEmpty)
+                s"$reason; no retained input copy is available to reconstruct the accepted rows ($cause)"
+              else s"$reason; previously accepted rows cannot be reconstructed ($cause)"
+            loses(detail)
         }
       }
     }

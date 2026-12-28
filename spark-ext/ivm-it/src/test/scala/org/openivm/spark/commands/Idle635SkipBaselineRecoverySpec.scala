@@ -214,7 +214,8 @@ abstract class Idle635(kind: String, scenario: String)
     }
     def cutFor(name: String) =
       MvCatalog.lookup(spark, TableIdentifier(name)).get.properties(org.openivm.spark.common.DeltaSourcePolicy.Property)
-    def cut = cutFor(view)
+    def cut    = cutFor(view)
+    val oldCut = cut
     def bag(label: String, expected: String, name: String = view): Boolean = {
       val want    = spark.sql(expected)
       val got     = spark.table(name).select(want.columns.head, want.columns.tail.toIndexedSeq: _*)
@@ -231,7 +232,7 @@ abstract class Idle635(kind: String, scenario: String)
         else old
       }
       val expectLeft = prefix + "_expect_l"; val expectRight = prefix + "_expect_r"
-      if (logLoss) {
+      if (logLoss && scenario.contains("copyon")) {
         freezeFrame(mergedCopy(leftSeed, lhs), expectLeft)
         freezeFrame(mergedCopy(rightSeed, b), expectRight)
       } else {
@@ -273,53 +274,71 @@ abstract class Idle635(kind: String, scenario: String)
         )
       }
       val result = Try(sql(s"ALTER MATERIALIZED VIEW $view RESUME INPUTS FROM CURRENT SNAPSHOT").collect())
-      check(bag("RESUME_ACCEPTED", accepted), "explicit resume differs from accepted-input oracle")
-      bag("RESUME_V9", prior); bag("RESUME_PHYSICAL", body)
-      assert(result.isSuccess, result.failed.toOption.map(_.toString).getOrElse(""))
-      check(marks.size == 2 && marks.values.forall(_ == 12L), "RESUME did not move both marks to v12")
-      val sources = new com.fasterxml.jackson.databind.ObjectMapper().readTree(cut).path("sources")
-      check(sources.size() == 2, "missing input entries")
-      (0 until sources.size()).foreach { i =>
-        val entry = sources.get(i); val resumed = entry.path("resumed")
+      if (logLoss && !scenario.contains("copyon")) {
+        val chain =
+          result.failed.toOption.toList.flatMap(e => Iterator.iterate(e)(_.getCause).takeWhile(_ != null).toList)
         check(
-          entry.path("version").asLong(-1) == 12L && resumed.path("from_version").asLong(-1) == 9L,
-          "receipt lacks v9 to v12 cut"
+          chain.exists(_.isInstanceOf[org.openivm.spark.common.OpenIvmInputRebaselineRequiredException]) && chain
+            .exists(e => Option(e.getMessage).exists(_.contains("no retained input copy"))) && chain
+            .exists(e => Option(e.getMessage).exists(_.contains(s"DROP MATERIALIZED VIEW $view"))),
+          "unreadable gap without a retained copy did not name the required recovery"
         )
-        if (logLoss) {
-          val versions = resumed.path("unread_skipped_versions")
-          val unread   = (0 until versions.size()).map(i => versions.get(i).asLong())
-          check(
-            resumed.path("accepted_rows").asText() == "merged_copy" && unread.contains(10L) && unread.contains(
-              11L
-            ) && resumed.path("unread_skipped_commits").asLong() == unread.size.toLong,
-            "incorrect merged_copy history receipt"
-          )
-        } else
-          check(
-            resumed.path("accepted_rows").asText().nonEmpty && resumed.path("unread_skipped_commits").asLong(-1) == 0L,
-            "incorrect readable-gap receipt"
-          )
-      }
-      sql(s"INSERT INTO $lhs VALUES (40,1,27,NULL)").collect()
-      val lNext = prefix + "_next_l"; val rNext = prefix + "_next_r"
-      if (logLoss) {
-        freezeFrame(mergedCopy(leftSeed, lhs), lNext)
-        freezeFrame(mergedCopy(rightSeed, b), rNext)
+        check(
+          result.isFailure && marks == old && mvDataVersion(view) == version && cut == oldCut && bag(
+            "RESUME_REFUSED",
+            prior
+          ),
+          "RESUME without an accepted input copy changed rows or cursors"
+        )
       } else {
-        freeze(s"SELECT * FROM $expectLeft UNION ALL SELECT k,v FROM $lhs WHERE uid=40", lNext)
-        freeze(s"SELECT * FROM $expectRight", rNext)
+        check(bag("RESUME_ACCEPTED", accepted), "explicit resume differs from accepted-input oracle")
+        assert(result.isSuccess, result.failed.toOption.map(_.toString).getOrElse(""))
+        check(marks.size == 2 && marks.values.forall(_ == 12L), "RESUME did not move both marks to v12")
+        val sources = new com.fasterxml.jackson.databind.ObjectMapper().readTree(cut).path("sources")
+        check(sources.size() == 2, "missing input entries")
+        (0 until sources.size()).foreach { i =>
+          val entry = sources.get(i); val resumed = entry.path("resumed")
+          check(
+            entry.path("version").asLong(-1) == 12L && resumed.path("from_version").asLong(-1) == 9L,
+            "receipt lacks v9 to v12 cut"
+          )
+          if (logLoss) {
+            val versions = resumed.path("unread_skipped_versions")
+            val unread   = (0 until versions.size()).map(i => versions.get(i).asLong())
+            check(
+              resumed.path("accepted_rows").asText() == "merged_copy" && unread.contains(10L) && unread.contains(
+                11L
+              ) && resumed.path("unread_skipped_commits").asLong() == unread.size.toLong,
+              "incorrect merged_copy history receipt"
+            )
+          } else
+            check(
+              resumed.path("accepted_rows").asText().nonEmpty && resumed
+                .path("unread_skipped_commits")
+                .asLong(-1) == 0L,
+              "incorrect readable-gap receipt"
+            )
+        }
+        sql(s"INSERT INTO $lhs VALUES (40,1,27,NULL)").collect()
+        val lNext = prefix + "_next_l"; val rNext = prefix + "_next_r"
+        if (logLoss) {
+          freezeFrame(mergedCopy(leftSeed, lhs), lNext)
+          freezeFrame(mergedCopy(rightSeed, b), rNext)
+        } else {
+          freeze(s"SELECT * FROM $expectLeft UNION ALL SELECT k,v FROM $lhs WHERE uid=40", lNext)
+          freeze(s"SELECT * FROM $expectRight", rNext)
+        }
+        val nextQuery      = query(lNext, rNext)
+        val resumedVersion = mvDataVersion(view)
+        val followUp       = Try(refresh("after_rebuild", nextQuery))
+        check(followUp.isSuccess, followUp.failed.toOption.map(_.toString).getOrElse("follow-up refresh failed"))
+        check(
+          bag("NEXT_ACCEPTED", nextQuery) && marks.size == 2 && marks.get(lhs).contains(13L) && marks
+            .get(b)
+            .contains(12L) && mvDataVersion(view) > resumedVersion,
+          "follow-up cut incorrect"
+        )
       }
-      val nextQuery      = query(lNext, rNext)
-      val resumedVersion = mvDataVersion(view)
-      val followUp       = Try(refresh("after_rebuild", nextQuery))
-      check(followUp.isSuccess, followUp.failed.toOption.map(_.toString).getOrElse("follow-up refresh failed"))
-      check(
-        bag("NEXT_ACCEPTED", nextQuery) && marks.size == 2 && marks.get(lhs).contains(13L) && marks
-          .get(b)
-          .contains(12L) &&
-          mvDataVersion(view) > resumedVersion,
-        "follow-up cut incorrect"
-      )
       assert(issues.isEmpty, issues.mkString("; "))
     } else if (skip) {
       val result = Try(refresh("post", prior))
@@ -392,6 +411,18 @@ class Idle635InnerSchemaAppendAutoSpec extends Idle635("inner", "skipschemaappen
 class Idle635InnerSchemaUnreadSpec extends Idle635("inner", "skipschemaunread")
 
 class Idle635InnerSchemaUnreadAutoSpec extends Idle635("inner", "skipschemaunreadauto")
+
+class Idle635GroupSchemaUnreadCopyOnSpec extends Idle635("group", "skipschemaunreadcopyon")
+
+class Idle635GroupSchemaUnreadCopyOnAutoSpec extends Idle635("group", "skipschemaunreadcopyonauto")
+
+class Idle635LeftSchemaUnreadCopyOnSpec extends Idle635("left", "skipschemaunreadcopyon")
+
+class Idle635LeftSchemaUnreadCopyOnAutoSpec extends Idle635("left", "skipschemaunreadcopyonauto")
+
+class Idle635InnerSchemaUnreadCopyOnSpec extends Idle635("inner", "skipschemaunreadcopyon")
+
+class Idle635InnerSchemaUnreadCopyOnAutoSpec extends Idle635("inner", "skipschemaunreadcopyonauto")
 
 class Idle635GroupSchemaCopyOnSpec           extends Idle635("group", "skipschemacopyon")
 class Idle635GroupSchemaAppendCopyOnAutoSpec extends Idle635("group", "skipschemaappendcopyonauto")
