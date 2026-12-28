@@ -101,7 +101,7 @@ private[commands] object DeltaInputs extends Logging {
         s"refuses, DROP MATERIALIZED VIEW $view and CREATE it again."
     else
       s"Input '$source' uses skipChangeCommits=true and its baseline log history was cleaned. DROP MATERIALIZED " +
-        s"VIEW $view and CREATE it again, or use RESUME INPUTS FROM CURRENT SNAPSHOT, to rebaseline explicitly."
+        s"VIEW $view and CREATE it again to accept its current snapshot as a new baseline."
 
   private def skippedHistoryFailure(
       view: String,
@@ -109,8 +109,8 @@ private[commands] object DeltaInputs extends Logging {
   ): OpenIvmInputRebaselineRequiredException = {
     val rebaseline = new OpenIvmInputRebaselineRequiredException(
       view,
-      s"${missing.getMessage} Otherwise ${OpenIvmInputRebaselineRequiredException.remedy(view)} keeps the " +
-        "view's rows and resumes its inputs from their current snapshots. " +
+      s"${missing.getMessage} Restore the missing Delta history and retry. Otherwise, " +
+        s"${OpenIvmInputRebaselineRequiredException.remedy(view)}. " +
         OpenIvmInputRebaselineRequiredException.Restating
     )
     rebaseline.initCause(missing)
@@ -1998,10 +1998,8 @@ private[commands] object DeltaInputs extends Logging {
   /** The skipping input `old` re-cut at `source`, its current snapshot. Its compensation carries forward, with that of
     * every change commit it skipped since `old` whose files remain, so it reads the rows it accepted without reading a
     * file it appended. A copy of the input becomes such a compensation exactly where the files of every append since it
-    * remain. Only a `lossy` resume goes past what cannot carry forward exactly: a skipped commit whose files are gone,
-    * whose change it accepts; a compensation that was modified, which it drops; and a copy whose later appends are gone,
-    * which it merges with the snapshot: every row the copy accepted stays, and every snapshot row it lacks is accepted.
-    * Any other resume refuses those with the re-baseline, before it writes anything.
+    * remain. A resume refuses what cannot carry forward exactly: a skipped commit whose files are gone, a modified
+    * compensation, or a copy whose later appends are gone. It never guesses which rows to accept.
     */
   private def recut(
       spark: SparkSession,
@@ -2011,8 +2009,7 @@ private[commands] object DeltaInputs extends Logging {
       log: DeltaLog,
       source: Source,
       clock: Long,
-      resume: Boolean,
-      lossy: Boolean
+      resume: Boolean
   ): Either[String, Recut] = {
     val name = source.name
     val gap =
@@ -2038,14 +2035,6 @@ private[commands] object DeltaInputs extends Logging {
         val (readable, skipped) = plan.readableSkipped
         val accepted            = plan.accepted.map { case (from, to) => to - from + 1L }.sum
         (Some(readable), skipped, skipped.size.toLong, accepted)
-      case Some(Failure(failure)) if lossy && CdfChangeAvailability.isChangeDataUnavailable(failure) =>
-        // An explicit resume may accept an unread interval; retain only the prior accepted rows and mark it unread.
-        val unreadCount = source.version - old.source.version
-        val versions = Iterator
-          .iterate(old.source.version + 1L)(_ + 1L)
-          .take(math.min(unreadCount, 100L).toInt)
-          .toVector
-        (None: Option[DeltaSourceChanges.Plan], versions, unreadCount, 0L)
       case Some(Failure(failure)) => throw failure
       case None                   => (None: Option[DeltaSourceChanges.Plan], Vector.empty[Long], 0L, 0L)
     }
@@ -2061,14 +2050,13 @@ private[commands] object DeltaInputs extends Logging {
       Right(Recut(point, Some(kept)))
     }
     def loses(reason: String)(lose: => Either[String, Recut]): Either[String, Recut] =
-      if (lossy) lose
-      else if (!resume) Left(reason)
+      if (!resume) Left(reason)
       else
         throw new OpenIvmInputRebaselineRequiredException(
           view,
           s"Materialized view $view cannot resume its inputs from their current snapshots exactly: $reason. Nothing " +
-            s"was modified. ${OpenIvmInputRebaselineRequiredException.remedy(view)} resumes them, accepting that loss. " +
-            OpenIvmInputRebaselineRequiredException.Explicit
+            s"was modified. Restore the missing Delta history and retry, or " +
+            s"${OpenIvmInputRebaselineRequiredException.remedy(view)}."
         )
     if (old.snapshot) {
       val intact = old.compensation.forall(SkippedCompensation.readable(spark, _, view))
@@ -2132,8 +2120,7 @@ private[commands] object DeltaInputs extends Logging {
       checkWinner: Option[Captured => Unit],
       provenExact: Boolean,
       superseded: Option[String] = None,
-      resume: Boolean = false,
-      lossy: Boolean = false
+      resume: Boolean = false
   ): Either[String, Cut] = {
     val view = MvCommandHelper.metaName(meta.name)
     requireHistory(view, meta.properties(Property))
@@ -2187,24 +2174,38 @@ private[commands] object DeltaInputs extends Logging {
             val clock = DateTimeUtils.instantToMicros(program.now)
             // A re-cut carries forward only the rows each skipping input kept, so a clock that could select rows below
             // a floor they rely on refuses before any input is re-cut.
-            captured.sources
-              .filter(source => rules(source.name).policy.skip)
-              .foreach(source => published(source.name).requireCovered(view, clock))
             val recuts = captured.sources.sortBy(_.name).map { source =>
               val rule = rules(source.name)
-              if (!rule.policy.skip) Right(Recut(Point(source, rule, source.version, None), None))
-              else
-                recut(
-                  spark,
-                  view,
-                  meta.location,
-                  published(source.name),
-                  captured.verifiedLog(spark, source),
-                  source,
-                  clock,
-                  resume,
-                  lossy
-                )
+              try {
+                if (rule.policy.skip) published(source.name).requireCovered(view, clock)
+                if (!rule.policy.skip) Right(Recut(Point(source, rule, source.version, None), None))
+                else
+                  recut(
+                    spark,
+                    view,
+                    meta.location,
+                    published(source.name),
+                    captured.verifiedLog(spark, source),
+                    source,
+                    clock,
+                    resume
+                  )
+              } catch {
+                case refusal: OpenIvmInputRebaselineRequiredException => throw refusal
+                case NonFatal(failure) if resume && CdfChangeAvailability.isChangeDataUnavailable(failure) =>
+                  val from = entries
+                    .find(entry => entry.get("name").asText() == source.name)
+                    .map(_.get("version").asLong())
+                    .getOrElse(source.version)
+                  throw new OpenIvmInputRebaselineRequiredException(
+                    view,
+                    s"Materialized view $view cannot resume input ${source.name} from Delta version $from through " +
+                      s"${source.version} because the skipped change history is no longer readable: " +
+                      s"${Option(failure.getMessage).getOrElse(failure.toString)}. No source cursor or target rows " +
+                      s"were advanced. Restore the missing Delta history and retry, or " +
+                      s"${OpenIvmInputRebaselineRequiredException.remedy(view)}."
+                  )
+              }
             }
             recuts.collectFirst { case Left(reason) => reason } match {
               case Some(reason) => Left(reason)
@@ -2296,8 +2297,7 @@ private[commands] object DeltaInputs extends Logging {
       checkWinner: Option[Captured => Unit],
       provenExact: Boolean,
       superseded: Option[String] = None,
-      resume: Boolean = false,
-      lossy: Boolean = false
+      resume: Boolean = false
   ): Either[String, Cut] = {
     val state   = readCut(meta.properties(Property))
     val entries = state.get("sources").elements().asScala.toVector
@@ -2316,8 +2316,7 @@ private[commands] object DeltaInputs extends Logging {
       checkWinner,
       provenExact,
       superseded,
-      resume,
-      lossy
+      resume
     )
   }
 

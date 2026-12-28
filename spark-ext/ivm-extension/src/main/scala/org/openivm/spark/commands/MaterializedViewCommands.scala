@@ -7650,16 +7650,15 @@ case class AlterMaterializedViewSetRefreshPolicyCommand(
 /** ALTER MATERIALIZED VIEW ... RESUME INPUTS FROM CURRENT SNAPSHOT refreshes the view to its Delta inputs' current
   * snapshots under any refresh policy, which it keeps (#518). It refreshes as REFRESH does where that refresh can. Where
   * that refresh refuses because history it reads or its view's own table history is gone or unproven, it rebuilds the
-  * view once from those snapshots instead, and each input that skips change commits keeps the rows it accepted: its
-  * snapshot, compensated for the commits it skipped whose files remain. Unlike the resumption a CREATE IF NOT EXISTS
-  * runs, it also goes past what no re-cut keeps exactly, as [[DeltaInputs]] reports in the re-cut entry.
+  * view once from those snapshots instead, preserving each skip-listed input's accepted rows only when they can be
+  * proven exactly. It refuses before writing if the missing history prevents that proof.
   */
 case class ResumeMaterializedViewInputsCommand(name: TableIdentifier, statementHash: String = "")
     extends LeafRunnableCommand {
   override def run(spark: SparkSession): Seq[Row] =
     ResumeMaterializedViewInputsCommand.resuming(
       spark,
-      RefreshMaterializedViewCommand(name, statementHash = statementHash, lossyResume = true)
+      RefreshMaterializedViewCommand(name, statementHash = statementHash, explicitResume = true)
     )
 }
 
@@ -7679,7 +7678,8 @@ object ResumeMaterializedViewInputsCommand {
     */
   private[commands] def rebaselines(failure: Throwable): Boolean =
     Iterator.iterate(failure)(_.getCause).takeWhile(_ != null).take(32).exists {
-      case _: OpenIvmInputRebaselineRequiredException       => true
+      case missing if CdfChangeAvailability.isChangeDataUnavailable(missing) => true
+      case _: OpenIvmInputRebaselineRequiredException                         => true
       case _: DeltaInputs.MissingDeltaInputHistoryException => true
       case unproven: DeltaInputRefresh.UnprovenTarget       => unproven.reason == DeltaInputRefresh.StateLag
       case _                                                => false
@@ -7701,8 +7701,8 @@ case class RefreshMaterializedViewCommand(
     rebaselined: Map[String, String] = Map.empty,
     // RESUME INPUTS FROM CURRENT SNAPSHOT: rebuild the view from its Delta inputs' current snapshots under any policy.
     resumeInputs: Boolean = false,
-    // Whether that rebuild may go past what no re-cut keeps exactly, as only the ALTER statement does.
-    lossyResume: Boolean = false
+    // ALTER tries an ordinary refresh before its rebuild. Both attempts require retained input history.
+    explicitResume: Boolean = false
 ) extends LeafRunnableCommand {
 
   require(expectedTableId.isEmpty || expectedQueryHash.isDefined, "A table ID pin requires an expected query hash")
@@ -7741,7 +7741,7 @@ case class RefreshMaterializedViewCommand(
     // After a CREATE IF NOT EXISTS that restated the view while refreshes of it were stopped, this refresh publishes,
     // or restores and replays, them where it can, and resumes the view's inputs only where it refuses (#518).
     val resumable =
-      if (resumeInputs || lossyResume || full || reconciled.nonEmpty || policyChange.nonEmpty) None
+      if (resumeInputs || explicitResume || full || reconciled.nonEmpty || policyChange.nonEmpty) None
       else if (sourceVersionAdvance.nonEmpty) None
       else DeltaInputRefresh.resumable(spark, name)
     try StatementSnapshots(LogInputs.scoped(statement(spark)))
@@ -9578,6 +9578,8 @@ case class RefreshMaterializedViewCommand(
             "SNAPSHOT has no input to re-cut. No source cursor or target rows were advanced."
         )
       if (meta.properties.contains(DeltaSourcePolicy.Property)) {
+        if (explicitResume || resumeInputs)
+          DeltaInputs.requireHistory(sqlIdent(name), meta.properties(DeltaSourcePolicy.Property))
         require(
           !forcedFull && clocked && !initializingPolicy && refreshResolvedPins.isEmpty,
           "Delta subscription has no incremental baseline"
@@ -9597,8 +9599,7 @@ case class RefreshMaterializedViewCommand(
               recordFingerprint,
               staging,
               subscriptionDrift,
-              resumeInputs,
-              lossyResume
+              resumeInputs
             )
           catch {
             case refused: DeltaInputRefresh.UnprovenTarget =>

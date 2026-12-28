@@ -738,8 +738,8 @@ private[commands] object DeltaInputRefresh {
         s"version ${meta.lastVersion}, which that state records, through version $head, and that state cannot " +
         s"publish them: $why. A rebuild from its inputs' current snapshots alone would lose the rows that the change " +
         s"commits its inputs skipped removed${rebuild.fold("")(reason => s", and AUTO refuses it because $reason")}. " +
-        s"Nothing was modified. Run ${OpenIvmInputRebaselineRequiredException.remedy(view)}, which keeps the view's " +
-        s"rows and resumes each input from its current snapshot. ${OpenIvmInputRebaselineRequiredException.Restating}"
+        s"Nothing was modified. Restore the missing Delta history and retry, or explicitly " +
+        s"${OpenIvmInputRebaselineRequiredException.remedy(view)}. ${OpenIvmInputRebaselineRequiredException.Restating}"
     )
 
   /** Whether log cleanup removed the first commit that publishing the write `pending` stages must read: the one after
@@ -880,8 +880,7 @@ private[commands] object DeltaInputRefresh {
       recordFingerprint: (TableIdentifier, String, String, Map[String, String]) => Unit,
       staging: AgedCdf,
       schemaDrift: SourceFingerprint.Verdict => Throwable,
-      resume: Boolean = false,
-      lossy: Boolean = false
+      resume: Boolean = false
   ): Result =
     try
       refresh(
@@ -895,8 +894,7 @@ private[commands] object DeltaInputRefresh {
         recordFingerprint,
         staging,
         schemaDrift,
-        resume,
-        lossy
+        resume
       )
     catch {
       case change: DeltaSourceChanges.ReadContractChange if change.subscription.isEmpty =>
@@ -981,11 +979,9 @@ private[commands] object DeltaInputRefresh {
       recordFingerprint: (TableIdentifier, String, String, Map[String, String]) => Unit,
       staging: AgedCdf,
       schemaDrift: SourceFingerprint.Verdict => Throwable,
-      resume: Boolean,
-      lossy: Boolean
+      resume: Boolean
   ): Result = {
     val view = metaName(meta.name)
-    if (resume || lossy) DeltaInputs.requireHistory(view, meta.properties(Property))
     val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(query)
     require(sources == meta.sourceTables, "Delta input lineage changed")
     val inventory  = MvCatalog.list(spark)
@@ -1357,8 +1353,7 @@ private[commands] object DeltaInputRefresh {
             checkWinner,
             legacyExact,
             superseded,
-            resume,
-            lossy
+            resume
           )
         } match {
           case Right(cut) => Some(cut.copy(recoveryReason = Some(if (resume) Resumed else StateLag)))
