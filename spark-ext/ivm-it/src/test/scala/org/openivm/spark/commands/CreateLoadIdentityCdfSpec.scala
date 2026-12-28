@@ -29,12 +29,33 @@ class CreateLoadIdentityCdfSpec extends IvmParitySpecBase("create-load-identity"
     assertMvCorrect("cli_view", body)
   }
 
+  it("refuses a legacy hashless load without a CREATE proof before reusing any rows") {
+    sql("CREATE TABLE cli_old_source (k INT) USING DELTA")
+    sql("INSERT INTO cli_old_source VALUES (1), (2)")
+    val name = TableIdentifier("cli_old")
+    val body = "SELECT k FROM cli_old_source WHERE k > 0"
+    sql(s"CREATE MATERIALIZED VIEW cli_old AS $body")
+    val meta = MvCatalog.lookup(spark, name).get
+    val id = meta.properties(MvMetadata.TargetDeltaTableIdKey)
+    sql("DROP TABLE cli_old")
+    MvCatalog.remove(spark, name)
+    CreatePublicationLedger.forgetUnpublished(spark, name, meta.location, id)
+    val path = new Path(meta.location, "_openivm-direct-create-v1")
+    path.getFileSystem(spark.sessionState.newHadoopConf()).delete(path, false) shouldBe true
+    sql(s"ALTER TABLE delta.`${meta.location}` UNSET TBLPROPERTIES ('${CreateRecoveryProof.RequiredKey}')")
+    val before = DeltaTableVersion.requireSnapshot(spark, meta.location)
+    val error = intercept[IllegalStateException](sql(s"CREATE MATERIALIZED VIEW cli_old AS $body AND k > 1"))
+    error.getMessage should include("OPENIVM_CREATE_NOT_ADOPTED")
+    MvCatalog.lookup(spark, name) shouldBe None
+    DeltaTableVersion.requireSnapshot(spark, meta.location).version shouldBe before.version
+  }
+
   it("keeps a final mark through adaptive compaction but not through a changed binding") {
     sql("CREATE TABLE cli_target (k INT) USING DELTA")
     val base = DeltaTableVersion.requireSnapshot(spark, "cli_target")
     val log = base.deltaLog
     def publish(version: Long, operation: String, action: String, tag: String = ""): Unit = {
-      val info = s"""{"commitInfo":{"operation":"$operation","txnId":"cli","userMetadata":"$tag"}}"""
+      val info = s"""{"commitInfo":{"operation":"$operation","operationParameters":{},"txnId":"cli","userMetadata":"$tag"}}"""
       val path = new Path(log.logPath, f"$version%020d.json")
       log.store.write(path, Iterator(info, action), false, log.newDeltaHadoopConf())
       log.update().version shouldBe version
