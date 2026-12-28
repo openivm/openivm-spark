@@ -221,7 +221,7 @@ private[spark] object SemiJoins extends PredicateHelper {
             }
           case _ => None
         }
-      }.toOption.flatten.flatMap(rewritten => pass(spark, rewritten))
+      }.toOption.flatten
 
   /** Why the semi- and anti-joins of `analyzed` that no join can replace stay as written. */
   def findings(analyzed: LogicalPlan): Seq[Finding] =
