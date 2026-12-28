@@ -81,7 +81,7 @@ class IdleSkipListedGroupedSpec extends IvmParitySpecBase("idle-skip-listed-grou
 
   private def confirmExpiredBaseline(table: String): Unit = {
     val log = DeltaTableVersion.requireSnapshot(spark, table).deltaLog
-    new File(log.logPath.toUri, f"$baseline%020d.json").exists() shouldBe false
+    new File(new File(log.logPath.toUri), f"$baseline%020d.json").exists() shouldBe false
     intercept[Exception](log.getSnapshotAt(baseline))
     log.getChanges(10L, failOnDataLoss = true).map(_._1).toList shouldBe List(10L, 11L, 12L)
   }
