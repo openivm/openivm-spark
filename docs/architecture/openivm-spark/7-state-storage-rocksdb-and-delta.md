@@ -65,24 +65,25 @@ ______________________________________________________________________
 
 All OpenIVM stores in a JVM share one block cache and write-buffer manager.
 Set `spark.openivm.rocksdb.blockCache.size` in the application's Spark
-configuration before its first store opens (default `256m`). Write buffers
-target half that capacity and are charged to the same cache as data, index,
+configuration before its first store opens (default `1g`). Write buffers
+target three quarters of that capacity and are charged to the same cache as data, index,
 and Bloom-filter blocks. Read-only opens and dynamically created column
 families use that cache too. Retained payload reads do not populate it.
 
 Four-KiB allocation arenas avoid reserving large buffers in hundreds of
-mostly idle families. The native shared flush pool is raised to at least four
+mostly idle families. The native shared flush pool is raised to at least sixteen
 workers; OpenIVM does not synchronously flush every store under pressure.
-Write admission retries only RocksDB's pre-write stall status, interruptibly,
-for at most 60 seconds. An exhausted budget fails explicitly instead of
-publishing a partial logical transaction or waiting forever.
+The write-buffer manager requests background flushes without stalling a
+writer on allocations held by unrelated idle stores. RocksDB's ordinary
+per-store compaction backpressure remains unchanged; OpenIVM adds no
+write-admission timeout. Atomic cross-family flush remains enabled.
 
 This is a shared memory target, not a hard process-RSS limit. Concurrent
 writes and pinned blocks can temporarily exceed the cache capacity; native
 allocator retention, open-store metadata, JVM memory, and other native
 libraries require additional driver overhead. Increasing the number of open
 stores does not create another cache budget. Undersizing the shared budget
-can exhaust admission even with idle stores, so size driver overhead and the
+amplifies flush and compaction work, so size driver overhead and the
 cache for the deployment's store count and concurrency.
 
 These options do not change keys, values, transaction decisions, or SST

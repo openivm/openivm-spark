@@ -92,7 +92,7 @@ class OpenIvmRocksDBMemorySpec extends AnyFunSpec with Matchers with Eventually 
     }
   }
 
-  it("flushes the store being written once the write buffers pass half the shared cache") {
+  it("flushes the store being written once the write buffers pass the shared target") {
     withMemory(4L << 20) { memory =>
       val db   = open(newDir("buffers"), memory)
       val rows = (0 until 32).map(i => key(i) -> value(256 << 10, i))
@@ -128,7 +128,7 @@ class OpenIvmRocksDBMemorySpec extends AnyFunSpec with Matchers with Eventually 
   }
 
   it("reclaims aggregate memtable charges across idle stores and dynamically created families") {
-    withMemory(OpenIvmRocksDBMemory.DefaultCapacity) { memory =>
+    withMemory(256L << 20) { memory =>
       val stores = Array.tabulate(854)(i =>
         new OpenIvmRocksDB(
           newDir(s"pressure-$i"),
@@ -169,8 +169,10 @@ class OpenIvmRocksDBMemorySpec extends AnyFunSpec with Matchers with Eventually 
           })
         }
         writes.foreach(_.get(2, TimeUnit.MINUTES))
-        withClue(s"pinned cache bytes: ${memory.cache.getPinnedUsage}; ") {
-          memory.cache.getUsage should be <= memory.capacity
+        eventually(timeout(Span(30, Seconds))) {
+          withClue(s"pinned cache bytes: ${memory.cache.getPinnedUsage}; ") {
+            memory.cache.getUsage should be <= memory.capacity
+          }
         }
         flushes.get() shouldBe 0
       } finally {
@@ -225,27 +227,36 @@ class OpenIvmRocksDBMemorySpec extends AnyFunSpec with Matchers with Eventually 
     }
   }
 
-  it("refuses a write instead of hanging when empty stores exhaust the write-buffer target") {
-    val memory = new OpenIvmRocksDBMemory(64L << 10, writeStallTimeoutMs = 100L)
+  it("commits and cold-reopens a write when unrelated idle stores exhaust the write-buffer target") {
+    val memory = new OpenIvmRocksDBMemory(64L << 10)
     val stores = Array.tabulate(12)(i => open(newDir(s"idle-$i"), memory))
+    val path   = newDir("idle-target")
+    val target = open(path, memory)
+    val rows   = Seq(key(0) -> value(32, 0))
     val pool   = Executors.newSingleThreadExecutor()
     try {
+      val idleBytes = stores.iterator
+        .flatMap(db => All.map(family => db.propertyForTesting(family, "rocksdb.cur-size-all-mem-tables")))
+        .sum
+      idleBytes should be > (memory.capacity - memory.capacity / 4L)
       val write = pool.submit(new Callable[Unit] {
-        override def call(): Unit = {
-          intercept[IOException] {
-            put(stores.head, Seq(key(0) -> value(32, 0)))
-          }.getMessage should include("write admission timed out")
-          stores.head.manifestVersions shouldBe empty
-        }
+        override def call(): Unit = put(target, rows)
       })
-      try write.get(5, TimeUnit.SECONDS)
-      finally stores.tail.foreach(_.close())
-      put(stores.head, Seq(key(0) -> value(32, 0)))
-      assertRows(stores.head, Seq(key(0) -> value(32, 0)))
+      write.get(5, TimeUnit.SECONDS)
+      target.manifestVersions shouldBe Seq(1L)
+      assertRows(target, rows)
+      target.close()
+      val reopened = open(path, memory)
+      try {
+        reopened.manifestVersions shouldBe Seq(1L)
+        assertRows(reopened, rows)
+        reopened.prefixScan("meta", Array.emptyByteArray).size shouldBe rows.size
+      } finally reopened.close()
     } finally {
+      stores.foreach(_.close())
       pool.shutdownNow()
       pool.awaitTermination(5, TimeUnit.SECONDS)
-      stores.foreach(_.close())
+      target.close()
       memory.close()
     }
   }

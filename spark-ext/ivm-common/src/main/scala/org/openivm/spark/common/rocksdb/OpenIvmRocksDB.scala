@@ -12,7 +12,6 @@ import org.rocksdb.{
   ReadOptions,
   RocksDB,
   RocksDBException,
-  Status,
   WriteBatch,
   WriteOptions
 }
@@ -809,32 +808,9 @@ final class OpenIvmRocksDB(
     val writeOptions = new WriteOptions()
       .setSync(conf.walEnabled && syncWalWrite)
       .setDisableWAL(!conf.walEnabled)
-      .setNoSlowdown(true)
     var failed = true
     try {
-      var written = false
-      while (!written) {
-        try {
-          localDb.write(writeOptions, batch)
-          written = true
-        } catch {
-          // This status rejects the write before WAL/memtable mutation. Other native failures are not retryable.
-          case error: RocksDBException
-              if Option(error.getStatus)
-                .exists(s => s.getCode == Status.Code.Incomplete && s.getState == "Write stall") =>
-            if (System.nanoTime() - started >= TimeUnit.MILLISECONDS.toNanos(memory.writeStallTimeoutMs))
-              throw new IOException(
-                s"RocksDB write admission timed out after ${memory.writeStallTimeoutMs} ms at $normalizedDbPath",
-                error
-              )
-            try Thread.sleep(10L)
-            catch {
-              case interrupted: InterruptedException =>
-                Thread.currentThread().interrupt()
-                throw interrupted
-            }
-        }
-      }
+      localDb.write(writeOptions, batch)
       dirtySinceFlush = true
       dirtyColumnFamilies = dirtyColumnFamilies ++ stats.activeColumnFamilies
       failed = false
@@ -1365,7 +1341,7 @@ final class OpenIvmRocksDB(
     val options = new DBOptions()
       .setCreateIfMissing(true)
       .setCreateMissingColumnFamilies(true)
-      .setAtomicFlush(!conf.walEnabled)
+      .setAtomicFlush(true)
       .setAllowFAllocate(false)
       .setKeepLogFileNum(InfoLogFiles)
       .setWriteBufferManager(memory.writeBuffers)

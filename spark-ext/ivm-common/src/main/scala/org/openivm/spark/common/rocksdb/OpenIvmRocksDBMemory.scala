@@ -19,9 +19,9 @@ import org.slf4j.LoggerFactory
   * filter blocks of its open files outside any cache, and writes into its own 64 MiB write buffers, so a driver that
   * keeps hundreds of stores open has no bound on RocksDB's native memory. Every store instead reads through one LRU
   * block cache of `capacity` bytes, which also holds the index and filter blocks, and charges its write buffers to that
-  * cache through one write buffer manager targeting half the capacity. Small allocation arenas keep idle transaction
+  * cache through one write buffer manager targeting three quarters of the capacity. Small arenas keep idle transaction
   * families from reserving megabytes per store; native background flushes handle aggregate write-buffer pressure.
-  * Writes use bounded admission retries instead of blocking indefinitely in the native manager.
+  * The manager requests flushes without stalling a writer on memory held by unrelated idle stores.
   * Concurrent writes can transiently exceed the target; the cache admits a block past its
   * capacity rather than fail a read. This is not a bound on total process RSS or allocations outside the cache.
   *
@@ -32,19 +32,15 @@ import org.slf4j.LoggerFactory
   * Files written from now on also carry a filter block, which RocksDB ignores when it opens a store without these
   * options. A store therefore needs no rebuild, and a rollback still opens it.
   */
-private[common] final class OpenIvmRocksDBMemory(
-    val capacity: Long,
-    private[rocksdb] val writeStallTimeoutMs: Long = 60000L
-) extends AutoCloseable {
+private[common] final class OpenIvmRocksDBMemory(val capacity: Long) extends AutoCloseable {
   require(capacity >= 2L, s"The RocksDB block cache needs at least two bytes, found $capacity")
-  require(writeStallTimeoutMs > 0L, "The RocksDB write-stall timeout must be positive")
 
   // One native flush worker cannot drain hundreds of stores sharing the write-buffer budget promptly.
   Env.getDefault.incBackgroundThreadsIfNeeded(16, Priority.HIGH)
 
   // Pinned reservations must share the whole budget rather than strand capacity in individual cache shards.
   val cache: LRUCache                  = new LRUCache(capacity, 0, false, OpenIvmRocksDBMemory.HighPriorityRatio)
-  val writeBuffers: WriteBufferManager = new WriteBufferManager(capacity / 2L, cache, false)
+  val writeBuffers: WriteBufferManager = new WriteBufferManager(capacity - capacity / 4L, cache, false)
   private val filter                   = new BloomFilter(OpenIvmRocksDBMemory.BloomBitsPerKey)
   private val table = new BlockBasedTableConfig()
     .setBlockCache(cache)
@@ -65,7 +61,7 @@ private[common] final class OpenIvmRocksDBMemory(
 }
 
 private[common] object OpenIvmRocksDBMemory {
-  val DefaultCapacity: Long     = 256L << 20
+  val DefaultCapacity: Long     = 1L << 30
   private val HighPriorityRatio = 0.1
   private val BloomBitsPerKey   = 10.0
   private val log               = LoggerFactory.getLogger(classOf[OpenIvmRocksDBMemory])
