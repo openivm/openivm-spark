@@ -31,7 +31,14 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     s"TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash') REFRESH POLICY INCREMENTAL STRICT"
 
   // A filter on the result can keep CDF sparse while still ranking every input group.
-  private def refresh(view: String, query: String, stable: String, limit: Long = 5L, windows: Int = 1): Unit = {
+  private def refresh(
+      view: String,
+      query: String,
+      stable: String,
+      limit: Long = 5L,
+      windows: Int = 1,
+      netted: Boolean = false
+  ): Unit = {
     val version     = mvDataVersion(view)
     val plans       = mutable.Map.empty[Long, SparkPlanInfo]
     val observed    = mutable.Map.empty[Long, Long]
@@ -94,8 +101,11 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     }
     val counts    = plans.valuesIterator.flatMap(windowRows).toVector
     val refreshId = result.getAs[String]("refresh_id")
-    val steps =
-      RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == refreshId).filter(_.stepName.startsWith("window"))
+    val taken     = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == refreshId)
+    val steps     = taken.filter(_.stepName.startsWith("window"))
+    // The repair nets the feeds itself. Staging their images would plan every feed for a copy nothing reads.
+    taken.map(_.stepName) should not contain "change_images_staged"
+    if (netted) taken.map(_.stepName) should contain("change_images_netted")
     val cdf = spark.read
       .format("delta")
       .option("readChangeFeed", "true")
@@ -235,6 +245,27 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     }
   }
 
+  it("counts serialized key and row bytes before broadcasting a wide text key") {
+    import org.apache.spark.sql.execution.joins.BudgetedHashJoinExec
+    import org.openivm.spark.optimizer.BroadcastBoundedSides
+    val s = spark.newSession()
+    s.conf.set("spark.sql.adaptive.enabled", "false")
+    s.conf.set("spark.sql.autoBroadcastJoinThreshold", "-1")
+    s.conf.set("spark.sql.defaultSizeInBytes", "1")
+    val key  = new scala.util.Random(407L).alphanumeric.take(73728).mkString
+    val data = s.createDataFrame(Seq(Tuple1(key))).toDF("k")
+    val keys = s.createDataFrame(data.rdd, data.schema)
+    Seq(73744L -> 1L, 10485760L -> 0L).foreach { case (budget, fallbacks) =>
+      s.conf.set(BroadcastBoundedSides.BudgetKey, budget.toString)
+      val query = data.join(keys, Seq("k"), "left_semi")
+      val join  = query.queryExecution.executedPlan.collectFirst { case j: BudgetedHashJoinExec => j }.get
+      query.collect().map(_.getString(0)).toList shouldBe List(key)
+      join.metrics("fallback").value shouldBe fallbacks
+      if (fallbacks == 0L) join.metrics("dataSize").value should (be > 73744L and be <= budget)
+      else join.metrics("dataSize").value shouldBe 0L
+    }
+  }
+
   it("shuffles compressed and underreported build sides without replaying a nested join") {
     import org.apache.spark.sql.execution.joins.BudgetedHashJoinExec
     import org.openivm.spark.optimizer.BroadcastBoundedSides
@@ -293,7 +324,7 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     sql("DELETE FROM sw_seen WHERE host=2")
     refresh("sw_first_days", query, "host NOT IN (1,2)")
     sql("UPDATE sw_people SET person='3' WHERE sub='1'")
-    refresh("sw_first_days", query, "host <> 1")
+    refresh("sw_first_days", query, "host <> 1", netted = true)
   }
 
   it("finds historical status keys through the preserved side of ranked lookups") {

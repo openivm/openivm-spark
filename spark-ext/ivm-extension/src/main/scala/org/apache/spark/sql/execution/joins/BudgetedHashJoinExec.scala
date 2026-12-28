@@ -1,8 +1,11 @@
 package org.apache.spark.sql.execution.joins
 
+import com.google.common.io.{ByteStreams, CountingOutputStream}
+
 import org.apache.spark.SparkEnv
 import org.apache.spark.broadcast.Broadcast
-import org.apache.spark.internal.config.MAX_RESULT_SIZE
+import org.apache.spark.internal.config.{BROADCAST_COMPRESS, MAX_RESULT_SIZE}
+import org.apache.spark.io.CompressionCodec
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, BindReferences, Expression, UnsafeProjection, UnsafeRow}
@@ -11,6 +14,7 @@ import org.apache.spark.sql.catalyst.plans.{JoinType, LeftSemi}
 import org.apache.spark.sql.execution.{BinaryExecNode, LeafExecNode, RDDScanExec, SparkPlan}
 import org.apache.spark.sql.execution.exchange.EnsureRequirements
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
+import org.apache.spark.util.Utils
 import org.openivm.spark.optimizer.BroadcastBoundedSides
 
 /** Statistics only nominate a build side. Ship the measured Spark hash table, or that of the rows a few probe rows
@@ -150,11 +154,25 @@ case class BudgetedHashJoinExec(
         input.bytes.max(paged.estimatedSize - SparkEnv.get.memoryManager.pageSizeBytes)
       case other => other.estimatedSize
     }
-    if (size > budget) {
+    // TorrentBroadcast serializes the key and its row separately, even when they contain the same text.
+    // Count its configured stream, including the codec trailer, before publishing any broadcast pieces.
+    val shipped =
+      if (size > budget) size
+      else {
+        val env   = SparkEnv.get
+        val count = new CountingOutputStream(ByteStreams.nullOutputStream())
+        val out =
+          if (env.conf.get(BROADCAST_COMPRESS)) CompressionCodec.createCodec(env.conf).compressedOutputStream(count)
+          else count
+        val stream = env.serializer.newInstance().serializeStream(out)
+        Utils.tryWithSafeFinally(stream.writeObject[HashedRelation](table))(stream.close())
+        count.getCount
+      }
+    if (shipped > budget) {
       table.close()
       None
     } else {
-      longMetric("dataSize") += size
+      longMetric("dataSize") += shipped
       Some(sparkContext.broadcastInternal(table, serializedOnly = true))
     }
   }
