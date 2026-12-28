@@ -1601,7 +1601,9 @@ private[commands] object MvStateLag {
       val marker = DeltaInputRefresh
         .nextMarker("projection", verified)
         .getOrElse(DeltaInputRefresh.TxnMarker(s"openivm.projection.${UUID.randomUUID()}", 0L))
-      DeltaInputRefresh.withTransaction(spark, marker)(body)
+      DeltaWriteTransactions.fenced(verified) {
+        DeltaInputRefresh.withTransaction(spark, marker)(body)
+      }
       verified = prove(Some(marker))
     }
 
@@ -13140,8 +13142,11 @@ case class RefreshMaterializedViewCommand(
       }
       // The diff's prior image and its MERGE must start from one proven target cut, and
       // publication must find only that MERGE after it. A retry proves the cut again.
-      def writeRecomputeDiff(current: DataFrame, target: StructType): Unit = {
-        val output  = new MvStateLag.ProjectionTarget(spark, name, meta)
+      def writeRecomputeDiff(
+          current: DataFrame,
+          target: StructType,
+          output: MvStateLag.ProjectionTarget = new MvStateLag.ProjectionTarget(spark, name, meta)
+      ): Unit = {
         val prior   = spark.read.format("delta").option("versionAsOf", output.readVersion).load(meta.location)
         val changed = RecomputeDiff.changes(current, prior, target).persist()
         try {
@@ -13157,6 +13162,7 @@ case class RefreshMaterializedViewCommand(
           state: Map[String, String]
       ): Seq[Row] =
         try {
+          val output = new MvStateLag.ProjectionTarget(spark, name, meta)
           val result = applyBoundedCdf(
             cdfChangeBatches,
             "range_input_groups_apply",
@@ -13188,18 +13194,21 @@ case class RefreshMaterializedViewCommand(
                     DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.WindowCdfCommit)
                 )
               ) {
-                writeRecomputeDiff(update.rows, target)
+                writeRecomputeDiff(update.rows, target, output)
               }
             } else {
-              update.rows.write
-                .format("delta")
-                .mode("overwrite")
-                .option("replaceWhere", "true")
-                .option(
-                  "userMetadata",
-                  DeltaCommitClassifier.tagged(update.rows.sparkSession, DeltaCommitClassifier.WindowCdfCommit)
-                )
-                .save(meta.location)
+              output.write {
+                update.rows.write
+                  .format("delta")
+                  .mode("overwrite")
+                  .option("replaceWhere", "true")
+                  .option(
+                    "userMetadata",
+                    DeltaCommitClassifier.tagged(update.rows.sparkSession, DeltaCommitClassifier.WindowCdfCommit)
+                  )
+                  .save(meta.location)
+              }
+              projectionOutput = Some(output)
             }
           }
           staleRanges ++= update.committed()
