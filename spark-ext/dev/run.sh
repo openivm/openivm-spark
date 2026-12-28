@@ -323,6 +323,13 @@ cmd_assembly() {
 }
 
 cmd_verify() {
+    local -a test_commands=(test)
+    if [[ -n "${OPENIVM_TEST_SHARD_INDEX:-}${OPENIVM_TEST_SHARD_COUNT:-}" ]]; then
+        [[ "${OPENIVM_TEST_SHARD_INDEX:-}" =~ ^[1-9][0-9]*$ ]] || die "invalid OPENIVM_TEST_SHARD_INDEX"
+        [[ "${OPENIVM_TEST_SHARD_COUNT:-}" =~ ^[1-9][0-9]*$ ]] || die "invalid OPENIVM_TEST_SHARD_COUNT"
+        (( OPENIVM_TEST_SHARD_INDEX <= OPENIVM_TEST_SHARD_COUNT )) || die "test shard index exceeds count"
+        test_commands=()
+    fi
     bash "$SCRIPT_DIR/check-doc-names.sh"
     cmd_pins_sync
     prepare_sbt 1
@@ -337,7 +344,15 @@ cmd_verify() {
         testInventory \
         ivmExtension/assembly \
         ivmExtension/testPackagedAssemblyGuard \
-        test
+        "${test_commands[@]}"
+    if [[ -n "${OPENIVM_TEST_SHARD_INDEX:-}" ]]; then
+        python3 "$SCRIPT_DIR/test-shards.py" plan --target "$OPENIVM_SPARK_TARGET" \
+            --index "$OPENIVM_TEST_SHARD_INDEX" --count "$OPENIVM_TEST_SHARD_COUNT"
+        OPENIVM_TEST_SHARD_FILE="$PROJECT_DIR/target/test-shards/$OPENIVM_SPARK_TARGET/shard-$OPENIVM_TEST_SHARD_INDEX/selected.txt" \
+            run_sbt "$@" test
+        python3 "$SCRIPT_DIR/test-shards.py" record --target "$OPENIVM_SPARK_TARGET" \
+            --index "$OPENIVM_TEST_SHARD_INDEX"
+    fi
 }
 
 cmd_verify_all() {
