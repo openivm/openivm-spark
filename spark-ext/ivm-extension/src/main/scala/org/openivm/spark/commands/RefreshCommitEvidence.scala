@@ -342,7 +342,7 @@ private[commands] object RefreshCommitEvidence extends Logging {
     log
       .getChanges(version + 1L, failOnDataLoss = false)
       .takeWhile(_._1 <= head)
-      .map { case (commit, actions) => commit -> actions.toVector }
+      .map { case (commit, actions) => commit -> DeltaCommitClassifier.evidenceActions(log, commit, actions.toVector) }
       .toVector
       .reverseIterator
       .collectFirst {
@@ -470,8 +470,20 @@ private[commands] object RefreshCommitEvidence extends Logging {
           .map(published(_, run))
       case (None, _) => None
     }
-    if (commits.map(_._1) != (first to through) || tagged.size != commits.size) None
-    else chained.map(Chain(commits, runs, _))
+    val evidenced = tagged.iterator.map(_._1).toSet
+    val normalized = commits.map { case (v, actions) =>
+      v -> DeltaCommitClassifier.evidenceActions(log, v, actions)
+    }
+    if (
+      commits.map(_._1) != (first to through) || commits.zip(normalized).exists { case ((v, raw), (_, checked)) =>
+        !evidenced(v) && (raw == checked || raw.exists {
+          case info: CommitInfo => info.userMetadata.exists(_.nonEmpty)
+          case _                => false
+        })
+      }
+    ) None
+    else if (tagged.isEmpty && commits.nonEmpty) None
+    else chained.map(Chain(normalized, runs, _))
   }
 
   /** Restores `base`'s files and metadata in the commit directly after `head` and returns its version. Delta refuses
