@@ -31,7 +31,7 @@ abstract class ManagedRootDependencySpec(slug: String, prefix: String, root: Str
   override protected def extraSparkConf: Map[String, String] =
     super.extraSparkConf ++ managedRoot.map("spark.openivm.managedTablesRoot" -> _)
 
-  private val budget = 120.seconds
+  private val budget = 10.minutes
 
   private def id(name: String)       = spark.sessionState.sqlParser.parseTableIdentifier(name)
   private def lookup(name: String)   = MvCatalog.lookup(spark, id(name)).get

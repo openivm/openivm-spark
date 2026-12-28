@@ -211,4 +211,21 @@ class DirectCdfProjectionAppendSpec extends IvmParitySpecBase("direct-cdf-projec
     sql(s"CREATE MATERIALIZED VIEW union_bind_mv REFRESH POLICY INCREMENTAL STRICT AS $query")
     refusesRepointedAppend("union_bind_mv", query, source, home, alt)("direct_cdf_union_append")
   }
+
+  it("replaces affected keys when a fact with a NULL key and its lookup view change together") {
+    sql("CREATE TABLE nullkey_events (id BIGINT, k INT) USING DELTA")
+    sql("CREATE TABLE nullkey_labels (k INT, value STRING) USING DELTA")
+    sql("INSERT INTO nullkey_events VALUES (1, 1)")
+    sql("INSERT INTO nullkey_labels VALUES (1, 'a'), (1, 'b')")
+    sql("CREATE MATERIALIZED VIEW nullkey_dim REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM nullkey_labels")
+    val query = "SELECT f.id, d.value FROM nullkey_events f LEFT JOIN nullkey_dim d ON f.k = d.k"
+    sql(s"CREATE MATERIALIZED VIEW nullkey_joined REFRESH POLICY INCREMENTAL STRICT AS $query")
+    sql("INSERT INTO nullkey_events VALUES (2, 1), (3, 2), (4, NULL)")
+    sql("INSERT INTO nullkey_labels VALUES (2, 'new lookup')")
+    refreshMv("nullkey_dim")
+    refreshMv("nullkey_joined")
+    assertMvCorrect("nullkey_joined", query)
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("nullkey_joined")).map(_.stepName)
+    steps should contain("left_join_keyed_replace")
+  }
 }

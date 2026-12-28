@@ -30,6 +30,14 @@ streaming source can carry its own case-insensitive `WITH (...)` reader options;
 duplicate keys and simultaneous `startingVersion` / `startingTimestamp` are
 rejected before Spark receives the native options.
 
+For Delta sources, `startingVersion='latestInclusive'` includes the current final
+commit; native `latest` starts **after** it. `earliest` selects the first retained
+JSON commit, whereas `earliestAvailable` selects the earliest version whose
+snapshot Delta can reconstruct (which may be later after log cleanup).
+OpenIVM records each symbolic start as a numeric version in the new checkpoint.
+Resumes keep their offsets. Rebuilds resolve the strategy again. Changing the
+strategy or switching to a numeric version changes the semantic definition.
+
 For a new or rebuilt `availableNow` table with no explicit
 `spark.databricks.delta.snapshotPartitions`, OpenIVM sizes the initial Delta
 snapshot in the microbatch session: one partition per 5,000 files in the
@@ -905,7 +913,8 @@ list of children cannot prove there are no other dependents.
    metastore. If [startup verification](STATE_SYNCHRONIZATION.md) rejects
    an old local RocksDB store without native transaction proof, preserve it.
    Only if the latest committed snapshot covers the audited deployment,
-   restart with a separate empty `spark.openivm.statePath` to restore it.
+   move the old local root aside and restart with the same
+   `spark.openivm.statePath` to restore it.
    Do not overwrite the old root or bypass startup verification.
    Set `spark.openivm.stateSync.uri`
    to the intended destination and `spark.openivm.stateSync.async.enabled=false`

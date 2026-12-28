@@ -3021,8 +3021,9 @@ object StreamingTableManager {
     inputs.foreach(_.verifyAdmission(spark))
     inputs.foreach(approved => StreamingDeltaLookup.bind(frame.queryExecution.analyzed, target, manifest, approved))
     StreamingCommittedReplayRepair.beforeStart(spark, frame, target, Some(operationId))
+    val bound = DeltaStreamStartingVersion.forCheckpoint(frame, target.checkpointLocation)
     val output =
-      if (spec.partitionColumns.nonEmpty) StreamWinnerOutput.forSink(frame, runtime, manifest.sourcePaths) else frame
+      if (spec.partitionColumns.nonEmpty) StreamWinnerOutput.forSink(bound, runtime, manifest.sourcePaths) else bound
     val resumed    = StreamingCommittedReplayRepair.resumeFrame(output, runtime, target.checkpointLocation)
     val resettable = inputs.flatMap(_ => StreamingDeltaReset.enable(resumed, runtime, target))
     val routed     = StreamingReadColumns.annotate(StreamingChangeFeed.route(resettable.getOrElse(resumed)))

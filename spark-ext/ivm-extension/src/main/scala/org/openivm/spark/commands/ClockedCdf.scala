@@ -3,7 +3,7 @@ package org.openivm.spark.commands
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
-import org.apache.spark.sql.catalyst.expressions.{CurrentDate, CurrentTimestamp, Literal}
+import org.apache.spark.sql.catalyst.expressions.{CurrentDate, CurrentTimestamp, Literal, Now}
 import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, PushDownPredicates}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
@@ -89,7 +89,13 @@ private[commands] object ClockedCdf {
       reconcileOwners: Boolean = false,
       agedPrior: Option[AgedCdf] = None,
       // How the refresh replays each input whose whole read a clock-window view keeps as state, by name.
-      policies: Map[String, MaintainedReads.Policy] = Map.empty
+      policies: Map[String, MaintainedReads.Policy] = Map.empty,
+      // Whether the cut holds each input's accepted rows as the view's last refresh read them plus the changes in
+      // `batches`, so a clock-window refresh may rewrite only the region those changes and the clock reach.
+      regional: Boolean = true,
+      // Whether the view's table holds rows its CREATE loaded or a refresh of this build wrote, so that each stored
+      // row outside such a region is already the definition's (#597).
+      rowsProven: Boolean = false
   ) {
     lazy val before: CdfCreateSnapshots.Captured = pinned.before(batches)
 
@@ -212,7 +218,9 @@ private[commands] object ClockedCdf {
       step: String,
       write: () => Unit,
       uniformClock: Option[String] = None,
-      textWindow: Option[ExactTextCdf.ClockedWindow] = None
+      textWindow: Option[ExactTextCdf.ClockedWindow] = None,
+      // Once `write` ran, the rows it rewrote outside the region it could not prove, removed and appended (#597).
+      repaired: () => Option[(Long, Long)] = () => None
   ) extends Result
   final case class RangeUpdate(pinned: CdfCreateSnapshots.Captured, prepared: RangeAggregateState.Prepared)
       extends Result
@@ -287,7 +295,8 @@ private[commands] object ClockedCdf {
       previous: Instant,
       cut: CdfCreateSnapshots.Captured,
       head: Snapshot,
-      version: Long
+      version: Long,
+      storedProof: Boolean = false
   ): Unit = {
     val conf = spark.sessionState.conf
     require(!conf.ignoreMissingFiles && !conf.ignoreCorruptFiles, "Baseline verification requires strict file reads")
@@ -297,7 +306,14 @@ private[commands] object ClockedCdf {
     val log = head.deltaLog
     val target =
       CdfCreateSnapshots.Source("target", log.dataPath.toString, head.metadata.id, version, head.schema, false)
-    requireComplete(CdfCreateSnapshots.readSnapshot(spark, target), cut.initialRows(spark, bound))
+    val held = CdfCreateSnapshots.readSnapshot(spark, target)
+    if (storedProof) {
+      val changed = FloatingSums.derivation(bound) match {
+        case Some(d) => FloatingSums.differs(held, cut.initialRows(spark, d.plan), d)
+        case None    => differs(held, cut.initialRows(spark, bound))
+      }
+      if (changed) throw new ExactTextCdf.StoredRowsChanged(version)
+    } else requireComplete(held, cut.initialRows(spark, bound))
     cut.verify(spark)
     val after = log.update()
     require(
@@ -314,6 +330,8 @@ private[commands] object ClockedCdf {
       pushedIntoUnions: Boolean = false
   ) {
     def usesRanges: Boolean = plan.isInstanceOf[RangeGroups]
+    def proveGroups: Boolean = plan.readsPriorInputs && !usesRanges &&
+      plan.frozen.exists(_.isInstanceOf[org.apache.spark.sql.catalyst.plans.logical.Aggregate])
 
     def classification: MvCommandHelper.EffectiveClassification =
       MvCommandHelper.EffectiveClassification(
@@ -353,10 +371,22 @@ private[commands] object ClockedCdf {
             .isEmpty)
       def emptyDriver(name: String): Boolean = input.pinned.emptySources(name) ||
         (input.originalTables.nonEmpty && input.pinned.emptyExactInput(input.spark, name))
-      if (input.batches.isEmpty && plan.unchanged(input.previous)) Some(Unchanged)
+      val proven = plan match {
+        case _: ClockWindow.Recompute =>
+          val recorded =
+            if (FeatureGate.clockWindowRegionProofEnabled(input.spark))
+              ExactTextCdf.clockWindowProven(input.spark, input.meta, head)
+            else None
+          recorded.foreach { version =>
+            input.profile.appendStep("stored_rows_proof", s"proof=clock_window;outcome=reused;version=$version", 0L)
+          }
+          recorded.nonEmpty
+        case _ => true
+      }
+      if (proven && input.batches.isEmpty && plan.unchanged(input.previous)) Some(Unchanged)
       else if (plan.drivingTable.exists(emptyDriver) && emptyTarget)
         Some(Update("clocked_empty_driver", () => ()))
-      else plan.changes(input)
+      else plan.changes(input.copy(rowsProven = proven))
     }
 
     def refresh(
@@ -470,16 +500,26 @@ private[commands] object ClockedCdf {
           head.version
         )
       }
-      val textWindow = pinned.sources.exists(plan.textWindow)
+      val textWindow = pinned.sources.exists(plan.textWindow) || proveGroups
       if (textWindow && proofQuery.isEmpty) {
         val prior = pinned.before(batches).withCollectedHistory(spark, agedNames)
         val cut   = new ExactTextCdf.ClockedWindow(meta, prior, meta.properties(Property))
         if (
-          !cut.known && prior.properties
-            .get(CdfCreateSnapshots.Property) != meta.properties.get(CdfCreateSnapshots.Property)
+          !cut.known && (proveGroups || prior.properties
+            .get(CdfCreateSnapshots.Property) != meta.properties.get(CdfCreateSnapshots.Property))
         ) {
           // The head keeps the recorded rows (proven above); log cleanup may have removed their version (#315).
-          verifyBaseline(spark, spark.sql(meta.querySql).queryExecution.analyzed, last, prior, head, head.version)
+          profile.timeStep("stored_rows_proof") {
+            verifyBaseline(
+              spark,
+              spark.sql(meta.querySql).queryExecution.analyzed,
+              last,
+              prior,
+              head,
+              head.version,
+              storedProof = proveGroups
+            )
+          }
           cut.remember(meta.lastVersion)
         }
       }
@@ -656,8 +696,8 @@ private[commands] object ClockedCdf {
     */
   def timed(analyzed: LogicalPlan): Boolean =
     analyzed.exists(_.expressions.exists(_.exists {
-      case _: CurrentTimestamp | _: CurrentDate => true
-      case _                                    => false
+      case _: CurrentTimestamp | _: CurrentDate | _: Now => true
+      case _                                             => false
     }))
 
   def admit(
@@ -786,6 +826,7 @@ private[commands] object ClockedCdf {
           .orElse(ScalarCountProduct.plan(spark, query, sources, now))
           // Range groups open their own physical CDF instead of using the subscription's accepted input.
           .orElse(if (sourceLocal) None else ranges(spark, query, sources, now))
+          .orElse(if (timed) CalendarKeyed.timestampFlag(spark, query, sources, now) else None)
           .filter(valid)
     }
     def valid(p: Plan): Boolean =
