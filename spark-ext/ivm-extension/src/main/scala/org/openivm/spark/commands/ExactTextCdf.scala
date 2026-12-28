@@ -108,7 +108,8 @@ private[commands] object ExactTextCdf {
       sources: Seq[CdfCreateSnapshots.Source],
       sql: String,
       clock: Option[String] = None,
-      subscription: Option[String] = None
+      subscription: Option[String] = None,
+      build: Option[String] = None
   )
   private val verified = ConcurrentHashMap.newKeySet[Key]()
 
@@ -254,6 +255,7 @@ private[commands] object ExactTextCdf {
 
   // The same physical input versions can represent different retained bags or different clock ticks.
   final class ClockedWindow(
+      spark: SparkSession,
       meta: MvMetadata,
       inputs: CdfCreateSnapshots.Captured,
       clock: String,
@@ -266,10 +268,11 @@ private[commands] object ExactTextCdf {
       inputs.sources,
       meta.querySql,
       Some(clock),
-      subscription.map(RewriteLineage.sha256Utf8)
+      subscription.map(RewriteLineage.sha256Utf8),
+      MaintenanceBuild.fingerprint(spark)
     )
-    def known: Boolean                = verified.contains(key)
-    def remember(version: Long): Unit = record(key.copy(version = version))
+    def known: Boolean                = key.build.nonEmpty && verified.contains(key)
+    def remember(version: Long): Unit = if (key.build.nonEmpty) record(key.copy(version = version))
   }
 
   final class Cut(meta: MvMetadata, captured: CdfCreateSnapshots.Captured) {

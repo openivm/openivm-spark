@@ -7181,6 +7181,24 @@ case class CreateMaterializedViewCommand(
             publishedMeta
           }
         }
+        // A fresh single-commit CTAS already evaluated this exact cut. Recovered, reused or lenient loads
+        // must not seed a proof for the first grouped refresh.
+        if (
+          cdfInitialView.nonEmpty && groupedInitial.isEmpty && published.lastVersion == 0L && !reusedDeltaPath && recovering.isEmpty &&
+          !spark.sessionState.conf.ignoreMissingFiles && !spark.sessionState.conf.ignoreCorruptFiles &&
+          clocked.exists(_.proveGroups)
+        ) {
+          for (captured <- cdfCreateSnapshots; clock <- published.properties.get(ClockedCdf.Property)) {
+            new ExactTextCdf.ClockedWindow(
+              spark,
+              published,
+              captured,
+              clock,
+              published.properties.get(DeltaSourcePolicy.Property)
+            )
+              .remember(published.lastVersion)
+          }
+        }
         replaceJournal.foreach { journal =>
           registerData()
           registerView()
