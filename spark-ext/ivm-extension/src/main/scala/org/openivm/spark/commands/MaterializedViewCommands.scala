@@ -9020,6 +9020,7 @@ case class RefreshMaterializedViewCommand(
       }
       // A stopped refresh that marked its final commit is published rather than restored (#389): readers may have
       // read its rows. This refresh then starts from the published state, so its commits carry that state's binding.
+      lazy val admissionTarget = DeltaTableVersion.requireSnapshot(spark, loadedMeta.location)
       val adopted =
         if (
           (advanced ne loadedMeta) || policyChange.nonEmpty || sourceVersionAdvance.nonEmpty ||
@@ -9027,7 +9028,14 @@ case class RefreshMaterializedViewCommand(
         ) None
         else
           profile.timeObservedStep("unpublished_refresh_adoption") {
-            UnpublishedRefreshRecovery.adopt(spark, name, loadedMeta, commitBinding, acknowledgedCursors)(
+            UnpublishedRefreshRecovery.adopt(
+              spark,
+              name,
+              loadedMeta,
+              commitBinding,
+              acknowledgedCursors,
+              admissionTarget
+            )(
               publishStoppedIntercept
             )
           }
@@ -9064,8 +9072,16 @@ case class RefreshMaterializedViewCommand(
           profile,
           interceptCut.filter(_ => interceptReplay).map(InterceptRefreshInput.Replay(_, collected))
         )
-      val recoveredMeta =
-        adopted.map(_._1).getOrElse(if ((advanced ne loadedMeta) || restoreAfterCut) advanced else recoverTarget())
+      // An acknowledged target has no suffix to restore. Share only the immediate admission read;
+      // delayed recovery after collection and the independent state-lag fence still read afresh.
+      lazy val currentAtAdmission = recoverableCdf && !propagation.requiresDmlInterception &&
+        loadedMeta.refreshPolicy == RefreshPolicy.IncrementalStrict && loadedMeta.lastVersion >= 0L &&
+        policyChange.isEmpty && sourceVersionAdvance.isEmpty && !interceptWitnessEnabled(spark) &&
+        !loadedMeta.properties.contains(DeltaSourcePolicy.Property) && targetIdentity.nonEmpty &&
+        admissionTarget.version == loadedMeta.lastVersion && targetIdentity.contains(admissionTarget.metadata.id)
+      val recoveredMeta = adopted.map(_._1).getOrElse {
+        if ((advanced ne loadedMeta) || restoreAfterCut || currentAtAdmission) advanced else recoverTarget()
+      }
       val staleWitness =
         if (!interceptWitnessEnabled(spark)) None
         else
@@ -10891,35 +10907,37 @@ case class RefreshMaterializedViewCommand(
           case Some(end) => DeltaCommitClassifier.classify(end, startVersion)
           case None      => DeltaCommitClassifier.classify(spark, source, startVersion)
         }
-      val skipListedInputs = DeltaInputs.recordedPolicies(meta).values.exists(_.skip)
-      val cdfNoopSources: Set[String] =
-        if (
-          cdfChangeBatches.isEmpty || !readsCdf || stateLag.nonEmpty || forcedFull || initializingPolicy ||
-          recomputesInputs || snapshotPinsByQualified.nonEmpty || executionSnapshotPinsByQualified.nonEmpty ||
-          layoutBatches.nonEmpty || wrapperResets.nonEmpty || connectedReplacements.nonEmpty || replacedSources.nonEmpty ||
-          skipListedInputs || cdfChangeBatches.exists(batch => readsPrior(batch.baseTable)) ||
-          !cdfChangeBatches.forall(_.hasBaseline)
-        ) Set.empty
-        else
-          cdfChangeBatches
-            .groupBy(_.baseTable)
-            .flatMap { case (source, batches) =>
-              val startVersion   = batches.map(_.startVersionExclusive).min
-              val endVersion     = batches.map(_.endVersionInclusive).max
-              val classifiedNoop = Try(classifyCommits(source, startVersion)).toOption.contains(BatchVerdict.Noop)
-              val log = collectedCut
-                .get(source)
-                .map(_.deltaLog)
-                .orElse(resolvedCdf.get(source).map(_.log))
-                .orElse(DeltaTableVersion.deltaLogOption(spark, source))
-              val provenMaintenance = log.exists { deltaLog =>
-                Try(CdfChangeAvailability.safeMaintenanceNoopRange(deltaLog, startVersion, endVersion)).toOption
-                  .contains(true)
-              }
-              if (classifiedNoop && provenMaintenance) Some(source) else None
-            }
-            .toSet
-      val cdfNeedsAvailability = ordinaryCdf.filterNot(batch => cdfNoopSources.contains(batch.baseTable))
+      // Keep at most one raw interval. A changing source passes these same actions to preflight,
+      // rather than reading its log for classification, maintenance proof and availability separately.
+      val candidateRange = cdfChangeBatches match {
+        case Seq(batch)
+            if batch.hasBaseline && readsCdf && stateLag.isEmpty && !forcedFull && !initializingPolicy &&
+              !recomputesInputs && snapshotPinsByQualified.isEmpty && executionSnapshotPinsByQualified.isEmpty &&
+              layoutBatches.isEmpty && wrapperResets.isEmpty && connectedReplacements.isEmpty && replacedSources.isEmpty &&
+              !readsPrior(batch.baseTable) && !DeltaInputs.recordedPolicies(meta).values.exists(_.skip) =>
+          val source = batch.baseTable
+          val log = collectedCut
+            .get(source)
+            .map(_.deltaLog)
+            .orElse(resolvedCdf.get(source).map(_.log))
+            .orElse(DeltaTableVersion.deltaLogOption(spark, source))
+          log.flatMap(deltaLog => Try(CdfChangeAvailability.readCandidate(deltaLog, batch)).toOption)
+        case _ => None
+      }
+      val maintenanceOnly = candidateRange.exists { range =>
+        Try {
+          range.maintenanceOnly { id =>
+            CdfCreateSnapshots.trackedAtCreate(
+              meta.properties,
+              range.batch.baseTable,
+              range.log.dataPath.toString,
+              id,
+              range.batch.startVersionExclusive
+            )
+          }
+        }.getOrElse(false)
+      }
+      val cdfNeedsAvailability = if (maintenanceOnly) Seq.empty else ordinaryCdf
       val checkedCdf =
         if (cdfNeedsAvailability.isEmpty || !readsCdf || stateLag.nonEmpty)
           CdfChangeAvailability.Checked(Map.empty, Map.empty)
@@ -10937,7 +10955,8 @@ case class RefreshMaterializedViewCommand(
                 else resolvedCdf.map { case (s, r) => s -> r.log } ++ appendLogs,
                 columns = readColumns,
                 prior = readsPrior,
-                diffed = connectedReplacements.contains
+                diffed = connectedReplacements.contains,
+                candidate = candidateRange
               )
             }
           }
@@ -11152,7 +11171,7 @@ case class RefreshMaterializedViewCommand(
               else if (layoutBatches.contains(source)) BatchVerdict.Mutating
               else if (diffedReplacements.contains(source))
                 if (diffedReplacements(source)) BatchVerdict.Mutating else BatchVerdict.Noop
-              else if (cdfNoopSources.contains(source)) BatchVerdict.Noop
+              else if (maintenanceOnly) BatchVerdict.Noop
               else
                 try
                   profile.timeObservedStep("cdf_commit_classify", s"source=$source") {

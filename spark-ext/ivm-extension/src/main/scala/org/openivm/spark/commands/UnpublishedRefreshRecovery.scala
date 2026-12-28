@@ -73,13 +73,14 @@ private[commands] object UnpublishedRefreshRecovery extends Logging {
       name: TableIdentifier,
       meta: MvMetadata,
       binding: String,
-      cursors: Map[String, Long]
+      cursors: Map[String, Long],
+      target: => Snapshot
   )(publishIntercept: StoppedIntercept => Boolean): Option[(MvMetadata, Map[String, Long])] = {
     val propagation = ChangePropagationFactory.forSession(spark)
     val tableId     = meta.properties.get(MvMetadata.TargetDeltaTableIdKey).filter(_.nonEmpty)
     val intercept   = propagation.requiresDmlInterception
     if (tableId.isEmpty || meta.lastVersion < 0L) return None
-    val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
+    val head = target
     if (head.version <= meta.lastVersion || head.metadata.id != tableId.get || !adoptable(spark, name, meta))
       return None
     val owner = MaterializedViewLifecycle.liveOwnership(spark, name, meta)
