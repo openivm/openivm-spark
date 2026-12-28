@@ -1970,9 +1970,9 @@ private[commands] object DeltaInputs extends Logging {
           .iterate(old.source.version + 1L)(_ + 1L)
           .take(math.min(unreadCount, 100L).toInt)
           .toVector
-        (None, versions, unreadCount, 0L)
+        (None: Option[DeltaSourceChanges.Plan], versions, unreadCount, 0L)
       case Some(Failure(failure)) => throw failure
-      case None                   => (None, Vector.empty[Long], 0L, 0L)
+      case None                   => (None: Option[DeltaSourceChanges.Plan], Vector.empty[Long], 0L, 0L)
     }
     val kept = json.createObjectNode().put("from_version", old.source.version)
     kept.put("accepted_commits", acceptedCommits)
