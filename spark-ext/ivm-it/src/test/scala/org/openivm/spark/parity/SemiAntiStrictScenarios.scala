@@ -513,7 +513,7 @@ abstract class AntiJoinStrictScenarios extends SemiAntiStrictScenarios("anti-joi
       s"SELECT x.k FROM $a x WHERE x.v = 'q' OR x.k IN (SELECT k FROM $b)"        -> "through OR, NOT or CASE",
       s"SELECT x.k FROM $a x JOIN $b y ON x.k = y.k WHERE EXISTS (SELECT 1 FROM $b z WHERE z.k = x.k AND z.w = y.w)" ->
         "while it can filter only one table",
-      s"SELECT x.k FROM $a x WHERE (x.k, x.k2) NOT IN (SELECT k, k2 FROM $b)" -> "openivm-spark/issues/423",
+      s"SELECT x.v FROM $a x WHERE (x.k, x.k2) NOT IN (SELECT k, k2 FROM $b)" -> "openivm-spark/issues/423",
       s"SELECT x.k FROM $a x WHERE CAST(x.k2 AS DOUBLE) IN (SELECT CAST(w AS BIGINT) FROM $b)" ->
         "which can make two of them equal",
       s"SELECT x.k FROM $a x LEFT ANTI JOIN $b y ON x.k2 <=> y.k" -> "matches NULL to NULL with <=>",
@@ -546,4 +546,32 @@ abstract class AntiJoinStrictScenarios extends SemiAntiStrictScenarios("anti-joi
 class SemiJoinStrictSpec    extends SemiJoinStrictScenarios with InterceptMode
 class SemiJoinStrictCdfSpec extends SemiJoinStrictScenarios with CdfMode
 class AntiJoinStrictSpec    extends AntiJoinStrictScenarios with InterceptMode
-class AntiJoinStrictCdfSpec extends AntiJoinStrictScenarios with CdfMode
+class AntiJoinStrictCdfSpec extends AntiJoinStrictScenarios with CdfMode {
+  it("repairs nullable NOT IN tuples by coordinate without losing duplicate left rows") {
+    val (a, b) = inputs(
+      "sas_tuple",
+      "('a',NULL,'p'),('b',NULL,'q'),('b',NULL,'q'),(NULL,2,'n'),('z',9,'keep')",
+      "('a',1,1),('a',1,2)"
+    )
+    val query = s"SELECT k,k2,v FROM $a WHERE (k,k2) NOT IN (SELECT k,k2 FROM $b)"
+    maintained(
+      (a, b),
+      Seq("sas_tuple_mv" -> query, "sas_tuple_owner" -> query.replace("SELECT k,k2,v", "SELECT k AS owner")),
+      Seq(
+        "DELETE FROM sas_tuple_b WHERE w = 1",
+        "UPDATE sas_tuple_b SET k = NULL WHERE w = 2",
+        "INSERT INTO sas_tuple_a VALUES ('c',2,'new')",
+        "UPDATE sas_tuple_a SET k2 = 1 WHERE k = 'c'",
+        "INSERT INTO sas_tuple_b VALUES (NULL,NULL,3)",
+        "DELETE FROM sas_tuple_b",
+        "INSERT INTO sas_tuple_b VALUES ('a',NULL,4)"
+      )
+    )
+    val feed = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", mvDataVersion("sas_tuple_mv"))
+      .load(mvDataLocation("sas_tuple_mv"))
+    feed.where("k = 'z'").count() shouldBe 0L
+  }
+}
