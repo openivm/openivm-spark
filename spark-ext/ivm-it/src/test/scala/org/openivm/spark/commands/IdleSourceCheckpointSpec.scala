@@ -180,7 +180,7 @@ class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint
     val beforeTarget = mvDataVersion(input.view)
 
     sql(s"ALTER TABLE ${input.source} ADD COLUMNS (unused INT)")
-    assertExpiredBaseline(input)
+    new File(input.sourceLogDir, f"$baselineVersion%020d.json").exists() shouldBe false
     val sourceLog = DeltaTableVersion.requireSnapshot(spark, input.source).deltaLog
     intercept[Exception](sourceLog.getSnapshotAt(baselineVersion))
     val failure = messages(intercept[Exception](refreshMv(input.view)))
