@@ -96,16 +96,17 @@ private[commands] object SlidingClockAggregate extends PredicateHelper {
     if (
       batch.exists(b =>
         !b.hasBaseline || b.endVersionInclusive <= b.startVersionExclusive ||
-          shape.sourceNames != Set(b.baseTable) || input.batches.size != 1
+          !shape.sourceNames(b.baseTable) || input.batches.size != 1
       ) ||
       !input.rowsProven || !input.regional || input.originalTables.nonEmpty || input.reconcileOwners ||
       input.agedPrior.nonEmpty || input.policies.values.exists(_.skip) ||
-      input.pinned.sources.map(_.name).toSet != shape.sourceNames || !input.pinned.sources.forall(s =>
-        s.tracked && batch.forall(_.endVersionInclusive == s.version) &&
+      input.pinned.sources.map(_.name).toSet != shape.sourceNames || !input.pinned.sources.forall { s =>
+        val change = batch.filter(_.baseTable == s.name)
+        s.tracked && change.forall(_.endVersionInclusive == s.version) &&
           input.meta.changeWatermarks
             .get(s.name)
-            .contains(ChangeWatermark.DeltaVersion(batch.fold(s.version)(_.startVersionExclusive)))
-      ) ||
+            .contains(ChangeWatermark.DeltaVersion(change.fold(s.version)(_.startVersionExclusive)))
+      } ||
       DeltaTableVersion.requireLatest(spark, input.meta.location) != input.meta.lastVersion
     ) return None
 

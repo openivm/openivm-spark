@@ -158,7 +158,12 @@ class ClockWindowClockDeltaSpec extends IvmParitySpecBase("clock-window-clock-de
     created("cwcd_jv", query)
     refreshed("cwcd_jv", query, hours(2)).keySet should contain("clock_window_signed_aggregate")
     sql("INSERT INTO cwcd_jm VALUES (3, 11), (2, 9)")
-    refreshed("cwcd_jv", query, hours(3)).keySet should not contain "clock_window_signed_aggregate"
+    refreshed("cwcd_jv", query, hours(3))("clock_window_signed_aggregate") shouldBe "changed_source"
+    sql(s"UPDATE cwcd_jf SET event_time = ${ts(hours(5))}, amount = NULL WHERE id = 2")
+    refreshed("cwcd_jv", query, hours(6))("clock_window_signed_aggregate") shouldBe "changed_source"
+    sql("DELETE FROM cwcd_jm WHERE id = 3")
+    sql("DELETE FROM cwcd_jf WHERE id = 1")
+    refreshed("cwcd_jv", query, hours(7)).keySet should not contain "clock_window_signed_aggregate"
   }
 
   it("drops the rows a rising floor passes and adds those a rising ceiling reaches, from those regions alone") {
