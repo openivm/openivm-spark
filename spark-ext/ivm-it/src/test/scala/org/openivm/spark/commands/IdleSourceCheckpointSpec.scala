@@ -116,7 +116,7 @@ class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint
     assertExpiredBaseline(input)
     log.getChanges(end, failOnDataLoss = true).next()._1 shouldBe end
 
-    refreshOutcome(input.view) shouldBe "incremental_executed"
+    refreshOutcome(input.view) shouldBe "noop_fast_exit"
     assertMvCorrect(input.view, input.body)
     watermarks(input.view).values should contain(end)
   }
