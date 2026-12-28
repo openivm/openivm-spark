@@ -30,6 +30,14 @@ streaming source can carry its own case-insensitive `WITH (...)` reader options;
 duplicate keys and simultaneous `startingVersion` / `startingTimestamp` are
 rejected before Spark receives the native options.
 
+For Delta sources, `startingVersion='latestInclusive'` includes the current final
+commit; native `latest` starts **after** it. `earliest` selects the first retained
+JSON commit, whereas `earliestAvailable` selects the earliest version whose
+snapshot Delta can reconstruct (which may be later after log cleanup).
+OpenIVM records each symbolic start as a numeric version in the new checkpoint.
+Resumes keep their offsets. Rebuilds resolve the strategy again. Changing the
+strategy or switching to a numeric version changes the semantic definition.
+
 For a new or rebuilt `availableNow` table with no explicit
 `spark.databricks.delta.snapshotPartitions`, OpenIVM sizes the initial Delta
 snapshot in the microbatch session: one partition per 5,000 files in the

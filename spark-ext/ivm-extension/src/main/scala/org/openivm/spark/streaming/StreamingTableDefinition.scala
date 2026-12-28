@@ -920,6 +920,10 @@ object StreamingTableDefinition {
           spark,
           if (merged.contains(StreamingRawDelta.Mode)) StreamingRawDelta.native(merged) else merged
         )
+      else
+        DeltaStreamStartingVersion.declared(merged).foreach { case (_, value) =>
+          StreamingTableErrors.invalid(s"startingVersion='$value' requires a Delta streaming source")
+        }
       val operationalKeys = operationalReaderKeys(merged)
       val (operational, semantic) = merged.partition { case (key, _) =>
         operationalKeys.contains(key)
@@ -1150,7 +1154,8 @@ object StreamingTableDefinition {
   }
 
   private def validateDeltaReaderOptions(spark: SparkSession, options: Map[String, String]): Unit = {
-    val deltaOptions = new DeltaOptions(options, spark.sessionState.conf)
+    val native       = DeltaStreamStartingVersion.declared(options).fold(options)(entry => options - entry._1)
+    val deltaOptions = new DeltaOptions(native, spark.sessionState.conf)
     Seq[Any](
       deltaOptions.maxFilesPerTrigger,
       deltaOptions.maxBytesPerTrigger,
