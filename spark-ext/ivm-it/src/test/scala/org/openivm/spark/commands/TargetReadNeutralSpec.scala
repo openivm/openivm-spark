@@ -11,9 +11,10 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** Fabric documents and tunes a view's Delta tables without changing a row (#314): a table comment, a column comment,
   * the V-Order property, and an adaptive auto-compaction that rewrites every file and records
-  * `delta.targetFileSize.adaptive` in the same OPTIMIZE commit. A refresh that applies pending source changes across
-  * one of them keeps every ordinary view shape on its refresh path and exact. The same commit with a schema, change
-  * feed or unknown property change still refuses.
+  * `delta.targetFileSize.adaptive` in the same OPTIMIZE commit. Turning deletion vectors off, a mitigation for
+  * delta-io/delta#5662, and a CHECK constraint every row satisfies change no row either (#452). A refresh that applies
+  * pending source changes across one of them keeps every ordinary view shape on its refresh path and exact. The same
+  * commit with a schema, change feed or unknown property change still refuses.
   */
 trait FabricTableChanges extends IvmParitySpecBase with CdfMode {
 
@@ -140,7 +141,13 @@ abstract class TargetReadNeutralScenarios(family: String)
       "table comment"  -> statement("ALTER TABLE {table} SET TBLPROPERTIES ('comment'='documented by an operator')"),
       "column comment" -> statement("ALTER TABLE {table} CHANGE COLUMN `{column}` COMMENT 'documented by an operator'"),
       "V-Order property" -> statement("ALTER TABLE {table} SET TBLPROPERTIES ('delta.parquet.vorder.enabled'='true')"),
-      "adaptive auto-compaction" -> ((mv: String, _: String) => { compaction(meta(mv).location); () })
+      "adaptive auto-compaction" -> ((mv: String, _: String) => { compaction(meta(mv).location); () }),
+      "deletion vector toggle" -> statement(
+        "ALTER TABLE {table} SET TBLPROPERTIES ('delta.enableDeletionVectors'='false')"
+      ),
+      "CHECK constraint" -> statement(
+        "ALTER TABLE {table} ADD CONSTRAINT trn_checked CHECK (`{column}` IS NULL OR `{column}` IS NOT NULL)"
+      )
     ).zipWithIndex.foreach { case ((label, apply), i) =>
       it(s"keeps $family views on their refresh path across a $label on their own tables") {
         val p     = s"trn_${family}_$i"
