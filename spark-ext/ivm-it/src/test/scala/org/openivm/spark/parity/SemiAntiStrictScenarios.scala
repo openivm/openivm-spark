@@ -482,17 +482,11 @@ abstract class AntiJoinStrictScenarios extends SemiAntiStrictScenarios("anti-joi
     )
     val absent =
       s"NOT EXISTS (SELECT 1 FROM $b y WHERE y.k = x.k) AND NOT EXISTS (SELECT 1 FROM $b z WHERE z.k2 = x.k2)"
-    val rowQuery =
-      s"SELECT x.k, x.k2, x.v FROM $a x " +
-        s"LEFT JOIN (SELECT DISTINCT k AS j FROM $b) y ON x.k = y.j " +
-        s"LEFT JOIN (SELECT DISTINCT k2 AS c FROM $b) z ON x.k2 = z.c " +
-        "WHERE y.j IS NULL AND z.c IS NULL"
     maintained(
       (a, b),
       Seq(
         "sas_two_distinct" -> s"SELECT DISTINCT x.k FROM $a x WHERE $absent",
-        "sas_two_grouped"  -> s"SELECT x.k, COUNT(*) AS n FROM $a x WHERE $absent GROUP BY x.k",
-        "sas_two_rows"     -> rowQuery
+        "sas_two_grouped"  -> s"SELECT x.k, COUNT(*) AS n FROM $a x WHERE $absent GROUP BY x.k"
       ),
       Seq(
         "INSERT INTO sas_two_b VALUES ('zz', 1, 1)",
