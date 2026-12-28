@@ -7525,12 +7525,13 @@ case class RefreshMaterializedViewCommand(
     val dependencyKey = initialMeta.map(meta => metaName(meta.name)).getOrElse(viewMeta)
     val viewLockKeys  = mvLockKeys(spark, name, initialMeta)
     if (expectedQueryHash.isEmpty) OpenIvmExecutionSpan.start(spark, viewMeta, "refresh")
-    val lockT0             = System.nanoTime()
-    var commandCompleted   = false
-    var absent             = false
-    var targetTableId      = Option.empty[String]
-    var completedRefresh   = Option.empty[(String, String, Option[String])]
-    val groupCommitArrival = DeltaGroupCommit.refreshStarted()
+    val lockT0              = System.nanoTime()
+    var commandCompleted    = false
+    var absent              = false
+    var targetTableId       = Option.empty[String]
+    var compensationCleanup = Option.empty[() => Unit]
+    var completedRefresh    = Option.empty[(String, String, Option[String])]
+    val groupCommitArrival  = DeltaGroupCommit.refreshStarted()
     try {
       // Every refresh — ordinary or source-version-advance — deterministically
       // also holds the DIRECT upstream MV keys taken from its AUTHORITATIVE
@@ -7728,6 +7729,7 @@ case class RefreshMaterializedViewCommand(
                         upstreamMvDeps,
                         upstreamCuts,
                         approval,
+                        cleanup => compensationCleanup = cleanup,
                         targetWrites
                       )
                     }
@@ -7752,13 +7754,20 @@ case class RefreshMaterializedViewCommand(
       }
       if (FeatureGate.stateSyncAsyncEnabled(spark)) {
         RefreshProfile.timeActiveStep("state_backup_enqueue") {
-          OpenIvmStateSync.backupForCommand(spark, () => OpenIvmGarbageCollector.collect(spark, garbage))
+          OpenIvmStateSync.backupForCommand(
+            spark,
+            () => {
+              compensationCleanup.foreach(_())
+              OpenIvmGarbageCollector.collect(spark, garbage)
+            }
+          )
         }
       } else {
         RefreshProfile.timeActiveStep("state_backup") {
           OpenIvmStateSync.backupForCommand(spark)
         }
         RefreshProfile.timeObservedActiveStep("gc_collect") {
+          compensationCleanup.foreach(_())
           OpenIvmGarbageCollector.collect(spark, garbage)
         }
       }
@@ -8265,6 +8274,7 @@ case class RefreshMaterializedViewCommand(
       lockedUpstreams: Seq[MvCommandHelper.DirectMvDependency],
       upstreamCuts: Map[MvCommandHelper.DirectMvDependency, Long],
       approval: Option[String],
+      recordCleanup: Option[() => Unit] => Unit,
       targetWrites: DeltaWriteTransactions.Recording
   ): Seq[Row] = {
     import MvCommandHelper._
@@ -8574,7 +8584,9 @@ case class RefreshMaterializedViewCommand(
       val advanced = {
         val recovered = recoverInterruptedSourceVersionAdvance(spark, loadedMeta)
         // A switch pins and journals the latest version of the view's table, which cleanup must not remove (#344).
-        if (policyChange.nonEmpty) RefreshPolicyTransition.anchor(spark, recovered) else recovered
+        if (policyChange.nonEmpty && !recovered.properties.contains(DeltaSourcePolicy.Property))
+          RefreshPolicyTransition.anchor(spark, recovered)
+        else recovered
       }
       // Publishes a stopped intercept refresh as its own finalization would have. The views that read this one read its
       // rows, so they get the change of its public rows from the recorded version to the published one.
@@ -8738,7 +8750,7 @@ case class RefreshMaterializedViewCommand(
       var witnessRestored = false
       // A source advance or a policy change already owns any rollback of the target, the intercept witness
       // recomputes it from the recorded version, and the STRICT proof above restores it.
-      val previous =
+      val candidate =
         if (sourceVersionAdvance.nonEmpty || policyChange.nonEmpty) recorded
         else if (interceptWitnessEnabled(spark))
           profile.timeObservedStep("unpublished_refresh_recovery") {
@@ -8752,13 +8764,13 @@ case class RefreshMaterializedViewCommand(
             UnpublishedRefreshRecovery.recover(spark, name, recorded, commitBinding)
           }
       // The restore is published, so this refresh's later commits start from it.
-      if (previous ne recorded) {
-        commitBinding = RefreshCommitEvidence.binding(previous, acknowledgedCursors, interceptCut)
-        commitToken = startToken(previous)
+      if (candidate ne recorded) {
+        commitBinding = RefreshCommitEvidence.binding(candidate, acknowledgedCursors, interceptCut)
+        commitToken = startToken(candidate)
         RefreshCommitEvidence.tag(
           spark,
           commitBinding,
-          previous.sourceTables,
+          candidate.sourceTables,
           None,
           targetIdentity,
           refreshId,
@@ -8766,33 +8778,38 @@ case class RefreshMaterializedViewCommand(
           commitToken
         )
       }
-      if (previous.properties.contains(DeltaSourcePolicy.Property))
+      if (candidate.properties.contains(DeltaSourcePolicy.Property))
         RefreshPolicyTransition
           .subscriptionRefusal(
             spark,
             viewLabel,
-            previous,
+            candidate,
             if (full) Some(RefreshPolicy.Full) else policyChange,
             sourceVersionAdvance.nonEmpty,
             staleWitness.nonEmpty
           )
           .foreach { case (reason, refusal) =>
             decisionReason = Some(reason)
-            emitEnd("subscription_change_rejected", previous.refreshTypeName, 0)
+            emitEnd("subscription_change_rejected", candidate.refreshTypeName, 0)
             throw refusal
           }
       if (policyChange.nonEmpty) {
-        val ownership = MaterializedViewLifecycle.liveOwnership(spark, name, previous)
+        val ownership = MaterializedViewLifecycle.liveOwnership(spark, name, candidate)
         require(ownership.owned, s"Cannot change policy of $viewLabel: ${ownership.reason}")
         require(
           !MvCommandHelper.hasPinnedOperationGuard(spark, name),
           s"Cannot change policy of $viewLabel during pinned recovery"
         )
       }
-      if (policyChange.contains(previous.refreshPolicy)) {
-        emitEnd("policy_unchanged", previous.refreshTypeName, 0)
+      if (policyChange.contains(candidate.refreshPolicy)) {
+        emitEnd("policy_unchanged", candidate.refreshTypeName, 0)
         return Seq.empty
       }
+      // Anchoring an expiring log commits a Delta version. Refused subscription changes must not do so.
+      val previous =
+        if (policyChange.nonEmpty && candidate.properties.contains(DeltaSourcePolicy.Property))
+          RefreshPolicyTransition.anchor(spark, candidate)
+        else candidate
       var meta = policyChange.map(RefreshPolicyTransition.prepare(spark, previous, _)).getOrElse(previous)
       // An earlier build recorded another CREATE projection for this view, such as a DECIMAL AVG it derives in DOUBLE
       // (#343) or a DECIMAL product its backing table stores at another type than Spark gives it (#353, #375), and its
@@ -9209,6 +9226,7 @@ case class RefreshMaterializedViewCommand(
           }
         if (propagation.requiresDmlInterception && completed.meta.lastVersion > meta.lastVersion)
           DeltaInputRefresh.publishInterceptCascade(spark, meta, completed)
+        recordCleanup(DeltaInputs.compensationCleanup(spark, completed.meta))
         evidenceCapture = Some(completed.inputs)
         decisionReason = completed.reason
         val observed = completed.inputs.sources.map { source =>
