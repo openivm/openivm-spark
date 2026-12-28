@@ -206,8 +206,10 @@ with sum of magnitudes `S`, two sums can differ by up to `2 * g(n - 1) * S`,
 where `g(k) = k * u / (1 - k * u)` and `u = 2^-53`. For averages the bound
 is divided by `n` and includes rounding of both divisions. A change inside
 that bound is indistinguishable from rounding unless another output, such
-as `COUNT`, changes. Keys, row multiplicities and other outputs still have
-to match exactly.
+as `COUNT`, changes. Keys, row multiplicities, other outputs and hidden
+group counts still have to match exactly. When positive and negative inputs
+nearly cancel, a small change to the total alone can fall inside the bound
+even if it is large relative to the result.
 
 A view stores each numeric column that `ROW_NUMBER`, `RANK`, `DENSE_RANK` or
 `NTILE` feeds at the type Spark gives the definition's expression, although

@@ -271,7 +271,7 @@ private[commands] object ExactTextCdf {
       // values whose magnitudes sum to S need only lie within 2 * g(n - 1) * S of the derived one, what two orders of
       // adding them can differ by (see FloatingSums); groups, their number of rows and every other value compare
       // exactly. So this proof cannot tell a missing or extra row, or a changed value, from rounding when its effect on
-      // the group's sum is within that bound, unless it also changes a group or a count the view outputs.
+      // the group's sum is within that bound, unless it also changes a group or a stored count.
       def derived(plan: LogicalPlan): (DataFrame, Option[FloatingSums.Derivation]) =
         FloatingSums.derivation(plan) match {
           case Some(floating) => prior.initialRows(spark, floating.plan) -> Some(floating)
@@ -304,7 +304,25 @@ private[commands] object ExactTextCdf {
           (physical, rows, floating)
         case _ =>
           val (definition, floating) = derived(query)
-          val held = MvProjectionSource.project(rows, query.schema, names = PublicOutputNames.of(meta.properties))
+          val names                  = PublicOutputNames.of(meta.properties)
+          val held                   = MvProjectionSource.project(rows, query.schema, names = names)
+          // Cancellation can hide a lost input inside the rounding bound. Replay the recorded count
+          // expressions by group, without guessing which argument a hidden count belongs to.
+          floating.filter(_ => meta.usesBackingDataTable).foreach { proof =>
+            val counts = rows.columns.toSeq.filter { name =>
+              name.startsWith("openivm_nonnull_sum_count_") || name.startsWith("openivm_count_")
+            }
+            if (counts.nonEmpty) {
+              val sql = meta.properties.getOrElse(
+                SparkExpressionPrepass.RestoredInitialLoadProperty,
+                throw new IllegalArgumentException("Unverifiable historical CDF text cut: missing count state")
+              )
+              val physical = prior.initialRows(spark, spark.sql(sql).queryExecution.analyzed)
+              val columns = (proof.keys.map(names.physical) ++ counts).distinct.map(n => col(DistinctPresence.quote(n)))
+              if (ClockedCdf.differs(rows.select(columns: _*), physical.select(columns: _*)))
+                throw new StoredRowsChanged(targetVersion)
+            }
+          }
           (definition, held, floating)
       }
       val changed = floating.fold(ClockedCdf.differs(stored, expected))(FloatingSums.differs(stored, expected, _))

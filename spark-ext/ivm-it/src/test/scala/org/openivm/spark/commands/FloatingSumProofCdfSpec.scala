@@ -88,4 +88,33 @@ class FloatingSumProofCdfSpec extends IvmParitySpecBase("floating-sum-proof") wi
     append(6)
     intercept[AnalysisException](refresh(view)).getMessage should include("historical CDF text cut")
   }
+
+  it("refuses a lost input even when cancellation hides it inside the floating bound") {
+    sql("CREATE TABLE fsp_cancel_src (k STRING, v DOUBLE) USING DELTA")
+    sql("INSERT INTO fsp_cancel_src VALUES ('a', 1E13), ('a', -1E13), ('a', 0.001), ('a', NULL)")
+    val cases = Seq("sum" -> "openivm_nonnull_sum_count_", "avg" -> "openivm_count_total")
+    cases.foreach { case (fn, _) =>
+      create(s"fsp_cancel_$fn", s"SELECT k, $fn(v) AS total FROM fsp_cancel_src GROUP BY k")
+    }
+    sql("INSERT INTO fsp_cancel_src VALUES ('b', 1.0)")
+    cases.foreach { case (fn, _) => refresh(s"fsp_cancel_$fn") shouldBe "incremental_executed" }
+    ExactTextCdf.forgetProofsForTesting()
+    sql("INSERT INTO fsp_cancel_src VALUES ('b', 1.5)")
+    cases.foreach { case (fn, prefix) =>
+      val view = s"fsp_cancel_$fn"
+      refresh(view) shouldBe "incremental_executed"
+      val location = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get.location
+      val columns  = spark.read.format("delta").load(location).columns.toSeq
+      val count    = columns.find(_.startsWith(prefix)).getOrElse(fail(columns.mkString(", ")))
+      CommandLocalState.withDmlBypass {
+        sql(s"UPDATE delta.`$location` SET total = 0, `$count` = 2 WHERE k = 'a'").collect()
+      }
+      acknowledgeTarget(view)
+    }
+    ExactTextCdf.forgetProofsForTesting()
+    sql("INSERT INTO fsp_cancel_src VALUES ('b', 2.0)")
+    cases.foreach { case (fn, _) =>
+      intercept[AnalysisException](refresh(s"fsp_cancel_$fn")).getMessage should include("historical CDF text cut")
+    }
+  }
 }
