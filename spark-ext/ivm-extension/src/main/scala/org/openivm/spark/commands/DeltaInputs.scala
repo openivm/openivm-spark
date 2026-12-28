@@ -554,50 +554,52 @@ private[commands] object DeltaInputs extends Logging {
     val listing  = FeatureGate.deltaInputsSkipChangeCommitsDatabases(spark).nonEmpty
     val cdfMode  = ChangeFeedMode.fromSession(spark) == ChangeFeedMode.Cdf
     def byPath   = Try(PathInputs.readsByPath(spark.sessionState.sqlParser.parsePlan(queryText))).getOrElse(false)
-    // A definition this path cannot read keeps the usual path, which reports its own errors.
-    lazy val analyzed = Try {
+    lazy val analyzed = {
       val sql   = PublicOutputNames.plan(spark, queryText).fold(queryText)(_.physicalSql)
       val query = StatementSnapshots.analyzed(spark, sql)
-      requireLiveInputs(query)
       sql -> query
-    }.toOption
+    }
     if (recorded.fold(policy == RefreshPolicy.Full || (!listing && !cdfMode && !byPath))(_.isEmpty)) Nil
-    else
-      analyzed.fold(Seq.empty[Declaration]) { case (sql, query) =>
-        val listed          = Some(new Listing(spark, view))
-        val leaves          = occurrences(query).groupBy(_._1).toSeq.sortBy(_._1)
-        lazy val maintained = DeltaSourcePolicy.managedTargets(spark)
-        val inputs = leaves.flatMap { case (name, uses) =>
-          for {
-            log <- DeltaTableVersion.deltaLogOption(spark, name)
-            id  <- WindowRefreshSources.identifier(uses.head._2)
-          } yield {
-            val snapshot = StatementSnapshots.latest(log)
-            val managed  = DeltaSourcePolicy.isManaged(snapshot.metadata, snapshot.metadata.id, maintained)
-            val cdf      = CdfChangePropagation.logHasCdf(log)
-            val chosen = recorded
-              .flatMap(_.get(name))
-              .getOrElse(defaultChoice(managed, cdf, uses.head._2, log, snapshot, listed)._1)
-            (name, id, managed, cdf, chosen)
-          }
-        }
-        val unmanaged = inputs.filterNot(_._3)
-        val declared = inputs.size == leaves.size && unmanaged.nonEmpty &&
-          (recorded.nonEmpty || unmanaged.exists { case (name, _, _, cdf, chosen) =>
-            chosen.skip || (if (cdfMode) !cdf else PathInputs.isName(name))
-          })
-        def servable = signedProgramServes(spark, sql, query, inputs.map(_._1), properties)
-        if (!declared || (recorded.isEmpty && !servable)) Nil
-        else {
-          // Written options annotate each occurrence of an input, so the defaults declare one per occurrence too.
-          val counts = leaves.map { case (name, uses) => name -> uses.size }.toMap
-          unmanaged.flatMap { case (name, id, _, _, inputPolicy) =>
-            Seq.fill(counts(name))(
-              Declaration(id.catalog.toSeq ++ id.database.toSeq :+ id.table, inputPolicy, defaulted = true)
-            )
-          }
+    else {
+      val (sql, query)    = analyzed
+      val listed          = Some(new Listing(spark, view))
+      val leaves          = occurrences(query).groupBy(_._1).toSeq.sortBy(_._1)
+      lazy val maintained = DeltaSourcePolicy.managedTargets(spark)
+      val inputs = leaves.flatMap { case (name, uses) =>
+        for {
+          log <- DeltaTableVersion.deltaLogOption(spark, name)
+          id  <- WindowRefreshSources.identifier(uses.head._2)
+        } yield {
+          val snapshot = StatementSnapshots.latest(log)
+          val managed  = DeltaSourcePolicy.isManaged(snapshot.metadata, snapshot.metadata.id, maintained)
+          val cdf      = CdfChangePropagation.logHasCdf(log)
+          val chosen = recorded
+            .flatMap(_.get(name))
+            .getOrElse(defaultChoice(managed, cdf, uses.head._2, log, snapshot, listed)._1)
+          (name, id, managed, cdf, chosen)
         }
       }
+      val unmanaged = inputs.filterNot(_._3)
+      val declared = inputs.size == leaves.size && unmanaged.nonEmpty &&
+        (recorded.nonEmpty || unmanaged.exists { case (name, _, _, cdf, chosen) =>
+          chosen.skip || (if (cdfMode) !cdf else PathInputs.isName(name))
+        })
+      def servable = signedProgramServes(spark, sql, query, inputs.map(_._1), properties)
+      val skipped  = unmanaged.collect { case (name, _, _, _, chosen) if chosen.skip => name }
+      val live     = Try(requireLiveInputs(query)).isSuccess
+      if (skipped.nonEmpty && (!live || !declared || (recorded.isEmpty && !servable)))
+        throw new SkipPlanRequired(skipped, if (!live) "time-travel input" else "no signed Delta input plan")
+      if (!live || !declared || (recorded.isEmpty && skipped.isEmpty && !servable)) Nil
+      else {
+        // Written options annotate each occurrence of an input, so the defaults declare one per occurrence too.
+        val counts = leaves.map { case (name, uses) => name -> uses.size }.toMap
+        unmanaged.flatMap { case (name, id, _, _, inputPolicy) =>
+          Seq.fill(counts(name))(
+            Declaration(id.catalog.toSeq ++ id.database.toSeq :+ id.table, inputPolicy, defaulted = true)
+          )
+        }
+      }
+    }
   }
 
   def expanded(analyzed: LogicalPlan): LogicalPlan =
@@ -627,6 +629,7 @@ private[commands] object DeltaInputs extends Logging {
     */
   def pinsKeepUsualPath(
       spark: SparkSession,
+      view: TableIdentifier,
       queryText: String,
       policy: RefreshPolicy,
       declarations: Seq[Declaration],
@@ -649,8 +652,16 @@ private[commands] object DeltaInputs extends Logging {
             !DeltaSourcePolicy.isManaged(spark, log.dataPath.toString, snapshot.metadata.id) &&
             (if (cdfMode) CdfChangePropagation.logHasCdf(log) else !PathInputs.isName(name))
           }
-        } && !signedProgramServes(spark, sql, query, inputs, properties)
+        } && !signedProgramServes(spark, sql, query, inputs, properties) &&
+        (inputs.forall(pinned.contains) || !resolve(spark, query, declarations, inputs, Some(view)).values.exists(
+          _.policy.skip
+        ))
       }.getOrElse(false)
+
+  final class SkipPlanRequired(inputs: Seq[String], reason: String)
+      extends IllegalStateException(
+        s"MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE: OPENIVM_SKIP_PLAN_REQUIRED: ${inputs.sorted.mkString(", ")}: $reason"
+      )
 
   /** No signed plan maintains this query over relation-local Delta inputs. */
   final class NoInputPlan
@@ -674,7 +685,12 @@ private[commands] object DeltaInputs extends Logging {
         registered = registered,
         properties = properties
       )
-      .getOrElse(throw new NoInputPlan)
+      .getOrElse {
+        val skipped =
+          registered.toSeq.flatMap(meta => recordedPolicies(meta).collect { case (name, p) if p.skip => name })
+        if (skipped.nonEmpty) throw new SkipPlanRequired(skipped, "no signed Delta input plan")
+        throw new NoInputPlan
+      }
 
   private val WinnerDecoder = "latest_distinct_cdf_decoder"
   private val RawWinner     = "bytes_v1"

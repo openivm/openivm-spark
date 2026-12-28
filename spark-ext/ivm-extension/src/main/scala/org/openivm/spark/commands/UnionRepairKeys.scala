@@ -362,13 +362,15 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
           val pairs    = equiKeys(j, j.right).filter(pair => j.left.outputSet.contains(pair._1))
           val bindings = AttributeMap(pairs.map { case (a, b, _) => a -> b })
           require(key.references.nonEmpty)
-          val foreign = equalities(j, j.right).collectFirst { case (e, right, _) if key.semanticEquals(e) => right }
-            .orElse(Option.when(key.references.forall(bindings.contains)) {
-              key.transformUp { case a: Attribute => bindings(a) }
-            })
+          val foreign = equalities(j, j.right)
+            .collectFirst { case (e, right, _) if key.semanticEquals(e) => right }
+            .orElse {
+              if (key.references.forall(bindings.contains)) Some(key.transformUp { case a: Attribute => bindings(a) })
+              else None
+            }
           val owners = foreign match {
             case Some(id) => trace(j.right, id)
-            case None =>
+            case None     =>
               // A computed equality such as lower(id) cannot recover the original owner spelling. Probe the
               // accepted left cut for every matching owner; disappearing or moved left rows have their own images.
               val (id, fk) = WindowActiveKeys.antiJoinEquality(j).get

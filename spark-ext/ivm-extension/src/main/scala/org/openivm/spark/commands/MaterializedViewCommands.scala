@@ -4710,7 +4710,7 @@ case class CreateMaterializedViewCommand(
     // Exact pins that relation-local inputs cannot serve keep the usual path, which reads every input exactly.
     if (
       replacing.isEmpty &&
-      DeltaInputs.pinsKeepUsualPath(spark, originalQueryText, refreshPolicy, sourceOptions, properties)
+      DeltaInputs.pinsKeepUsualPath(spark, name, originalQueryText, refreshPolicy, sourceOptions, properties)
     ) return copy(sourceOptions = Nil, inputDefaults = false).run(spark)
     require(
       !properties.keys.exists { key =>
@@ -5303,6 +5303,8 @@ case class CreateMaterializedViewCommand(
           try DeltaInputs.program(spark, originalQueryText, analyzed, qualNames, properties = properties)
           catch {
             case _: DeltaInputs.NoInputPlan =>
+              val skipped = sourceRules.collect { case (source, rule) if rule.policy.skip => source }.toSeq
+              if (skipped.nonEmpty) throw new DeltaInputs.SkipPlanRequired(skipped, "no signed Delta input plan")
               val finding = Incrementalization.noInputPlan(analyzed, qualNames)
               throw Incrementalization.refusal(sqlIdent(name), refreshPolicy, finding.code, Seq(finding))
           }
