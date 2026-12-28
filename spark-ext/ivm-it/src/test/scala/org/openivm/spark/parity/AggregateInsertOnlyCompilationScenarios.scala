@@ -158,7 +158,8 @@ abstract class AggregateInsertOnlyCompilationScenarios extends IvmParitySpecBase
 
       sql("UPDATE aio_real_cascade_source SET value = 21 WHERE grp = 2")
       refreshMv("aio_real_cascade_rollup")
-      liveDvFiles shouldBe 1L
+      // A MERGE into a view this small rewrites the files it touches.
+      liveDvFiles shouldBe 0L
       sql(s"CREATE MATERIALIZED VIEW aio_rollup_consumer AS $downstreamBody")
 
       RefreshSqlLogCatalog.removeAll(spark)
