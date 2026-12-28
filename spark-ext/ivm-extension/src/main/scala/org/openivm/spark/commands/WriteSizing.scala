@@ -133,6 +133,10 @@ private[commands] object WriteSizing {
   def sliceConf(spark: SparkSession): Map[String, String] =
     if (spark.sessionState.conf.numShufflePartitions <= 1) Map.empty else optimizedWrite(spark)
 
+  def clockOverwriteConf(spark: SparkSession, properties: Map[String, String]): Map[String, String] =
+    if (properties.keys.exists(_.equalsIgnoreCase("delta.autoOptimize.optimizeWrite"))) Map.empty
+    else sliceConf(spark)
+
   /** Delta's optimized write, binning by bytes to the size auto compaction targets unless the session sets its own
     * bins.
     */
