@@ -268,6 +268,9 @@ object OpenIvmRocksDB {
       inspect: (RocksDB, Map[String, ColumnFamilyHandle]) => A
   ): A = {
     val options       = new Options()
+    val dbOptions = new DBOptions()
+      .setMaxOpenFiles(SnapshotMaxOpenFiles)
+      .setWriteBufferManager(OpenIvmRocksDBMemory.shared.writeBuffers)
     val familyOptions = OpenIvmRocksDBMemory.shared.familyOptions()
     val handles       = new java.util.ArrayList[ColumnFamilyHandle]()
     var db: RocksDB   = null
@@ -282,7 +285,7 @@ object OpenIvmRocksDB {
           throw new IOException(Incomplete)
       }
       val descriptors = families.asScala.map(name => new ColumnFamilyDescriptor(name, familyOptions))
-      db = RocksDB.openReadOnly(path.toString, descriptors.asJava, handles)
+      db = RocksDB.openReadOnly(dbOptions, path.toString, descriptors.asJava, handles)
       inspect(db, names.zip(handles.asScala).toMap)
     } catch {
       case error: RocksDBException => throw new IOException(Incomplete, error)
@@ -290,6 +293,7 @@ object OpenIvmRocksDB {
       handles.asScala.foreach(closeQuietly)
       closeQuietly(db)
       familyOptions.close()
+      dbOptions.close()
       options.close()
     }
   }
@@ -468,7 +472,9 @@ object OpenIvmRocksDB {
     if (absent) return CommittedRead.Absent
     val committed     = committedTransactions(dir.resolve("openivm-manifests"))
     val listOptions   = new Options()
-    val options       = new DBOptions().setMaxOpenFiles(SnapshotMaxOpenFiles)
+    val options = new DBOptions()
+      .setMaxOpenFiles(SnapshotMaxOpenFiles)
+      .setWriteBufferManager(OpenIvmRocksDBMemory.shared.writeBuffers)
     val familyOptions = OpenIvmRocksDBMemory.shared.familyOptions()
     val handles       = new java.util.ArrayList[ColumnFamilyHandle]()
     var db: RocksDB   = null
