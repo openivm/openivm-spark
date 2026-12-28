@@ -2295,6 +2295,26 @@ exactly, and a zero key is matched as the range from `-0.0` to `0.0`: Spark
 puts both zeros in one partition, but a Parquet dictionary filter on an
 equality treats them as different values and would skip rows holding `-0.0`.
 
+### Stored groups and timestamp flags
+
+When a CDF refresh depends on prior groups, a new driver replays the recorded
+cut before applying changes. This includes STRING groups behind CTEs and
+clocked grouped repairs at the previous evaluation instant. A Delta subscription
+uses its accepted rows, not just the physical snapshot. A mismatch refuses
+`INCREMENTAL STRICT` before changing rows or cursors.
+
+For a direct DOUBLE-valued `SUM` or `AVG`, the proof bounds summation roundoff
+by the group's non-null count and sum of absolute inputs. It follows aliases
+and values passed through windows or left-side lookups when the group keys
+remain visible. It does not relax comparisons of ranks, computed expressions,
+row multiplicity, or other columns. Changes inside the bound cannot be
+distinguished from rounding by the sum alone.
+
+A projected boolean flag based on `current_timestamp()` or `now()` can use
+`calendar_flag_repair` when its inputs are stored and its partition keys are
+stable. Each refresh checks for flag changes, including within one day, at
+the recorded instant. Timestamp-based integer ages do not use this fallback.
+
 ## Clock windows (`CLOCK_WINDOW_RECOMPUTE`)
 
 A view that reads `current_timestamp()`, `now()` or `current_date()` anywhere

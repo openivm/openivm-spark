@@ -849,6 +849,33 @@ private[commands] object DeltaInputRefresh {
             None
         }
       } else None
+    // A subscription's committed logical rows include retained deletes. Replaying the
+    // physical source versions instead would report those accepted rows as corruption.
+    val proveGroups = program.proveGroups && !exactText && program.proofQuery.isEmpty
+    if (
+      proveGroups && !replaced && !recovering && !unprovenTarget && !priorWindow.known &&
+      (pinned.versions != positions || EvaluationClock.dependsOn(query))
+    ) {
+      require(committed.versions == positions, "Delta input cursor differs from the committed cut")
+      try {
+        profile.timeStep("stored_rows_proof") {
+          ClockedCdf.verifyBaseline(
+            spark,
+            DeltaInputs.expanded(query),
+            previous,
+            committed,
+            snapshot,
+            stored,
+            storedProof = true
+          )
+        }
+        priorWindow.remember(meta.lastVersion)
+      } catch {
+        case changed: ExactTextCdf.StoredRowsChanged => changedRows = Some(changed)
+        case NonFatal(missing) if CdfChangeAvailability.isChangeDataUnavailable(missing) =>
+          unreadableCut = Some(CdfChangeAvailability.unreadableCut(missing))
+      }
+    }
     val unprovenRows = unprovenTarget || changedRows.nonEmpty || unreadableCut.nonEmpty
     val exactOutput  = exact.nonEmpty || windowSources.nonEmpty || unprovenRows && exactText
     lazy val checkChild = LatestDistinctSnapshot.textOutput(program.plan) &&
@@ -1235,7 +1262,7 @@ private[commands] object DeltaInputRefresh {
         result(meta, cut.pinned, after.version, cut.encoded, clock, outcome, reason, scope)
     }
     exact.foreach(_.remember(completed.meta.lastVersion))
-    if (windowSources.nonEmpty)
+    if (windowSources.nonEmpty || proveGroups)
       windowCut(cut.pinned, clock, cut.encoded).remember(completed.meta.lastVersion)
     completed.copy(exactText = exactOutput)
   }

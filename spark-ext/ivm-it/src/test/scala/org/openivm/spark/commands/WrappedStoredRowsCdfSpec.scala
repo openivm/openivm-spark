@@ -8,7 +8,7 @@ class WrappedStoredRowsCdfSpec extends IvmParitySpecBase("wrapped-stored-rows") 
   override protected def extraSparkConf: Map[String, String] =
     Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
 
-  for (shape <- Seq("cte", "window", "lookup")) {
+  for (shape <- Seq("cte", "window", "lookup", "subscription")) {
     it(s"accepts only summation roundoff in a $shape and rejects a wrong untouched group") {
       val src  = s"wsr_${shape}_src"
       val view = s"wsr_${shape}_mv"
@@ -16,11 +16,13 @@ class WrappedStoredRowsCdfSpec extends IvmParitySpecBase("wrapped-stored-rows") 
       sql(s"CREATE TABLE $src (region STRING, day INT, v DOUBLE) USING DELTA")
       sql(s"INSERT INTO $src VALUES ('a',1,1D),('a',1,2D),('a',1,3D)")
       val query = shape match {
-        case "lookup" =>
+        case "lookup" | "subscription" =>
+          val options =
+            if (shape == "subscription") "WITH ('changeFeedMode'='cdf', 'skipChangeCommits'='false')" else ""
           sql(s"CREATE TABLE $dim (region STRING, label STRING) USING DELTA")
           sql(s"INSERT INTO $dim VALUES ('a','A'),('b','B')")
-          s"""WITH facts AS (SELECT region, SUM(v) AS total, COUNT(*) AS n FROM $src GROUP BY region)
-             |SELECT f.region, d.label, f.total, f.n FROM facts f LEFT JOIN $dim d ON f.region=d.region""".stripMargin
+          s"""WITH facts AS (SELECT region, SUM(v) AS total, COUNT(*) AS n FROM $src $options GROUP BY region)
+             |SELECT f.region, d.label, f.total, f.n FROM facts f LEFT JOIN $dim $options d ON f.region=d.region""".stripMargin
         case "window" =>
           s"""WITH daily AS (SELECT region, day, SUM(v) AS total, COUNT(*) AS n FROM $src GROUP BY region, day)
              |SELECT region, day, total, n, ROW_NUMBER() OVER (PARTITION BY region ORDER BY day DESC, STRUCT(*)) AS rn
@@ -48,7 +50,14 @@ class WrappedStoredRowsCdfSpec extends IvmParitySpecBase("wrapped-stored-rows") 
       refreshMv(view)
       historical("1006D")
       val before = meta
-      intercept[AnalysisException](refreshMv(view))
+      if (shape == "subscription")
+        intercept[DeltaInputRefresh.UnprovenTarget](refreshMv(view)).getMessage should include(
+          "historical CDF text cut"
+        )
+      else {
+        intercept[AnalysisException](refreshMv(view)).getMessage should include("historical CDF text cut")
+        ExactTextCdf.storedRowsChanged(spark, meta) shouldBe true
+      }
       meta shouldBe before
       mvDataVersion(view) shouldBe before.lastVersion
     }
