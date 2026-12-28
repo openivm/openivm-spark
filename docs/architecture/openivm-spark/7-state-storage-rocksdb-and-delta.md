@@ -77,6 +77,8 @@ The write-buffer manager requests background flushes without stalling a
 writer on allocations held by unrelated idle stores. RocksDB's ordinary
 per-store compaction backpressure remains unchanged; OpenIVM adds no
 write-admission timeout. Atomic cross-family flush remains enabled.
+Writable-file buffers are capped at 64 KiB per file: open WALs otherwise
+retain up to 1 MiB each outside the shared write-buffer manager.
 
 This is a shared memory target, not a hard process-RSS limit. Concurrent
 writes and pinned blocks can temporarily exceed the cache capacity; native

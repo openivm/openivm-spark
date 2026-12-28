@@ -1337,12 +1337,14 @@ final class OpenIvmRocksDB(
     // RocksDB reserves 1.1 times the 64 MiB write buffer for each WAL and 4 MiB for each MANIFEST it writes, and an
     // open store keeps both, about 74 MiB for a few KiB of state. Writing without the reservation changes no byte and
     // no sync. Each open also starts a new info log, of which RocksDB keeps 1,000 by default. The write buffers count
+    // An open WAL also retains up to 1 MiB in a file buffer outside the shared write-buffer manager. The write buffers count
     // against the block cache every store shares.
     val options = new DBOptions()
       .setCreateIfMissing(true)
       .setCreateMissingColumnFamilies(true)
       .setAtomicFlush(true)
       .setAllowFAllocate(false)
+      .setWritableFileMaxBufferSize(64L << 10)
       .setKeepLogFileNum(InfoLogFiles)
       .setWriteBufferManager(memory.writeBuffers)
     var openedDb: RocksDB = null
