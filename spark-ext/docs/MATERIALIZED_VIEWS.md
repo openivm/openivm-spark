@@ -2456,7 +2456,18 @@ at that instant and the recorded source versions. STRICT refuses a refresh in
 another session time zone. The refresh recomputes the view over one captured cut
 of its inputs, with each proven bound applied directly above its scan so Delta
 skips files outside the window, and writes only the rows that changed, so
-downstream views keep consuming its change feed incrementally. In CDF and
+downstream views keep consuming its change feed incrementally. A column whose
+value every row takes from the clock alone, such as the first hour of a window
+that a one-row CTE defines and the view keeps through projections, filters,
+inner joins, `GROUP BY` keys and windows, changes every row when that value
+moves: a CDF or log-mode refresh then writes the recomputed rows in one
+overwrite instead of comparing them with the stored rows, and downstream views
+read it as change rows. A clock value that some rows lack, from the side an
+outer join extends with nulls, or that a `UNION ALL` takes from different
+branches keeps the comparison. With `spark.openivm.profile.refresh=true` the
+refresh records `clock_window_diff` with the rows the comparison found changed
+and `clock_window_merged` with those it removed and appended, or
+`clock_window_overwrite` with the column that moved. In CDF and
 log-mode (`WITH (...)`) views, a refresh without input changes whose clock
 expressions all keep their values (such as `DATE_TRUNC('HOUR', now())` within one
 hour) writes nothing. `EXPLAIN CREATE MATERIALIZED VIEW` keeps its default-policy
@@ -2464,6 +2475,72 @@ verdict and reports under `clock_window` how `INCREMENTAL` and
 `INCREMENTAL STRICT` maintain the view: the strategy, each bound, each lookup and
 each maintained input, with a warning for an oversized lookup. A view that fails
 the rule keeps its refusal, which now names the first unbounded input.
+
+A refresh rewrites only the rows the clock's move and its inputs' accepted changes can reach,
+when it can bound them. It looks for each clock value that moved since the last refresh in a
+comparison with a column of the row-local part of the plan (projections, filters, `UNION ALL`
+branches, inner joins and the preserved side of outer and semi joins), such as
+`event_time >= DATE_TRUNC('HOUR', now()) - INTERVAL 197 HOURS`, `event_time <= now()` or
+`CASE WHEN arrival_time < now() - INTERVAL 12 HOURS THEN ...`, whose compared value reaches the
+view's output. Only rows whose value lies between the clock value at the last refresh and now can
+change. The rows a rising floor drops are found in the view, the rows a rising ceiling admits are
+read through the windows, and a comparison that not every row passes compares both. Each changed
+input adds the rows whose value of a column it maps to lies between the smallest and largest
+value its changed rows give that column. The changes are read as the view reads them, so a
+skipping input contributes only its accepted appends. The refresh compares the recompute and the
+stored rows in that region alone and writes the difference in one `MERGE` restricted to it, so
+Delta skips the view's other files.
+
+A window partitioned by a column that output columns hold functions of, which never decrease as
+it grows, such as a day kept as `DATE_FORMAT(day, 'yyyyMMdd')` and `CAST(day AS TIMESTAMP)`,
+keeps the rows of each value apart, so the refresh can treat each value as a slice of the view:
+
+- a clock comparison with that column, such as `day <= TO_DATE(now())`, changes only the slices
+  between the clock's two values;
+- a clock value under the window, such as `event_time <= now()`, changes only the slices of the
+  rows it decides differently, which the refresh finds by running the window's input on those rows
+  alone, through a range read where the value is compared with a column;
+- a changed input read under the window changes only the slices of the rows its changed rows give
+  the window's input.
+
+So a view that ranks, for each resource and day, the events whose expiry covers the day
+(`ROW_NUMBER() OVER (PARTITION BY resource, day ORDER BY event_time DESC)` over each event's
+`EXPLODE(SEQUENCE(TO_DATE(event_time), TO_DATE(event_time + INTERVAL 60 HOURS)))`) rewrites only
+the days its new events and the clock reach, and its recompute reads and expands only the events
+whose days fall in them. A view that derives each event's days from the next event's time with
+`LEAD` over all of a resource's events does not qualify, because a new event changes the days of
+the one before it. A change to an input that a left join only matches, such as a dimension of
+subscription keys, leaves the region as it is when that side holds the same rows after the change
+as before it.
+
+The refresh recomputes the whole view instead when:
+
+- a moved clock value sits elsewhere: inside an aggregate, a window or a generator that no slice
+  partitions, in an age such as `DATEDIFF(current_date(), d)`, or in a column every row holds;
+- the compared column does not reach the output, such as a month bound on a partition column the
+  view drops, which moves at most twice a month;
+- an input read outside the row-local part changed, a lookup a left join matches holds other rows
+  than before, or two changed inputs are joined;
+- the cut was recovered or an input replaced, or the session time zone is not the view's;
+- its table does not hold rows its `CREATE` loaded or a refresh of this build wrote, as on the first
+  refresh after an upgrade or after a commit changed its rows outside OpenIVM's refreshes (#597).
+
+With `spark.openivm.profile.refresh=true` the refresh records `clock_window_region` with the
+values that moved and the ranges it compared, `clock_window_region_generator` with the key range it
+fed a generator of slices, or `clock_window_region_skipped` with the reason.
+Set `spark.openivm.clockWindow.clockDelta.enabled=false` to recompute the whole view at every
+refresh.
+
+A region leaves every other stored row as it was, so a wrong one, left by a defect or a write
+OpenIVM did not make, would stay. `CREATE` and each refresh, a whole recompute included, record, in
+`_ivm_clock_window_rows_proven_v1`, the version of the view's table they wrote, with the instant
+they recorded and their build. A refresh rewrites a region only while that record is its own
+build's and no commit since changed the table's rows. Otherwise it compares every stored row with
+the recompute and rewrites those that differ. The `stored_rows_proof` step reports
+`proof=clock_window` with `outcome=reused`, `proved`, or `repaired` and the rows it removed and
+appended outside the region. A refresh that repaired rows reports
+`outcome=correctness_repair_executed` with `reason=stored_rows_repaired`. Set
+`spark.openivm.clockWindow.regionProof.enabled=false` to compare the whole view rather than trusting rows outside a region. This also applies to Delta subscriptions.
 
 A `skipChangeCommits` input keeps no copy of its rows. `CREATE` and each refresh
 read its snapshot at the captured version through the view's windows, so both

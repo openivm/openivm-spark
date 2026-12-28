@@ -89,7 +89,13 @@ private[commands] object ClockedCdf {
       reconcileOwners: Boolean = false,
       agedPrior: Option[AgedCdf] = None,
       // How the refresh replays each input whose whole read a clock-window view keeps as state, by name.
-      policies: Map[String, MaintainedReads.Policy] = Map.empty
+      policies: Map[String, MaintainedReads.Policy] = Map.empty,
+      // Whether the cut holds each input's accepted rows as the view's last refresh read them plus the changes in
+      // `batches`, so a clock-window refresh may rewrite only the region those changes and the clock reach.
+      regional: Boolean = true,
+      // Whether the view's table holds rows its CREATE loaded or a refresh of this build wrote, so that each stored
+      // row outside such a region is already the definition's (#597).
+      rowsProven: Boolean = false
   ) {
     lazy val before: CdfCreateSnapshots.Captured = pinned.before(batches)
 
@@ -212,7 +218,9 @@ private[commands] object ClockedCdf {
       step: String,
       write: () => Unit,
       uniformClock: Option[String] = None,
-      textWindow: Option[ExactTextCdf.ClockedWindow] = None
+      textWindow: Option[ExactTextCdf.ClockedWindow] = None,
+      // Once `write` ran, the rows it rewrote outside the region it could not prove, removed and appended (#597).
+      repaired: () => Option[(Long, Long)] = () => None
   ) extends Result
   final case class RangeUpdate(pinned: CdfCreateSnapshots.Captured, prepared: RangeAggregateState.Prepared)
       extends Result
@@ -363,10 +371,21 @@ private[commands] object ClockedCdf {
             .isEmpty)
       def emptyDriver(name: String): Boolean = input.pinned.emptySources(name) ||
         (input.originalTables.nonEmpty && input.pinned.emptyExactInput(input.spark, name))
-      if (input.batches.isEmpty && plan.unchanged(input.previous)) Some(Unchanged)
+      val proven = plan match {
+        case _: ClockWindow.Recompute =>
+          val recorded = if (FeatureGate.clockWindowRegionProofEnabled(input.spark))
+            ExactTextCdf.clockWindowProven(input.spark, input.meta, head)
+          else None
+          recorded.foreach { version =>
+            input.profile.appendStep("stored_rows_proof", s"proof=clock_window;outcome=reused;version=$version", 0L)
+          }
+          recorded.nonEmpty
+        case _ => true
+      }
+      if (proven && input.batches.isEmpty && plan.unchanged(input.previous)) Some(Unchanged)
       else if (plan.drivingTable.exists(emptyDriver) && emptyTarget)
         Some(Update("clocked_empty_driver", () => ()))
-      else plan.changes(input)
+      else plan.changes(input.copy(rowsProven = proven))
     }
 
     def refresh(

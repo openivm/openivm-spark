@@ -1157,7 +1157,9 @@ private[commands] object DeltaInputRefresh {
           originalTables = cut.originalTables,
           reconcileOwners = cut.reconcileOwners,
           agedPrior = Option(staging).filter(_.sources.nonEmpty),
-          policies = cut.policies
+          policies = cut.policies,
+          // A recovered or replaced cut reads its inputs anew, so only a whole recompute proves its rows.
+          regional = cut.recoveryReason.isEmpty && cut.replaced.isEmpty
         )
         try
           program
@@ -1256,10 +1258,15 @@ private[commands] object DeltaInputRefresh {
         val (outcome, reason) =
           if (cut.recoveryReason.contains(StateLag)) Full -> Some(StateLag)
           else if (cut.overwrite) Repair -> Some(cut.recoveryReason.getOrElse(Reset))
+          else if (update.repaired().nonEmpty) Repair -> Some(ClockWindow.RepairedReason)
           else if (after.version == base && cut.active.nonEmpty && program.plan.unchanged(previous))
             "cdf_net_zero_skip"       -> None
           else "incremental_executed" -> Some(update.step)
-        result(meta, cut.pinned, after.version, cut.encoded, clock, outcome, reason, scope)
+        val nextMeta =
+          if (program.plan.isInstanceOf[ClockWindow.Recompute] && FeatureGate.clockWindowRegionProofEnabled(spark))
+            meta.copy(properties = meta.properties ++ ExactTextCdf.clockWindowRows(spark, meta, tableId, after.version, clock))
+          else meta
+        result(nextMeta, cut.pinned, after.version, cut.encoded, clock, outcome, reason, scope)
     }
     exact.foreach(_.remember(completed.meta.lastVersion))
     if (windowSources.nonEmpty || proveGroups)
