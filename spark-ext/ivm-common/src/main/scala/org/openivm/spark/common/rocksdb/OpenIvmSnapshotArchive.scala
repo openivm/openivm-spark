@@ -14,10 +14,10 @@ private[rocksdb] object OpenIvmSnapshotArchive {
   val MaxBytes: Long  = 64L * 1024L * 1024L * 1024L
 
   @volatile private var maxEntriesForTesting: Option[Int] = None
-  @volatile private var maxBytesForTesting: Option[Long] = None
+  @volatile private var maxBytesForTesting: Option[Long]  = None
 
   private[rocksdb] def v2MaxEntries: Int = maxEntriesForTesting.getOrElse(MaxEntries)
-  private[rocksdb] def v2MaxBytes: Long = maxBytesForTesting.getOrElse(MaxBytes)
+  private[rocksdb] def v2MaxBytes: Long  = maxBytesForTesting.getOrElse(MaxBytes)
 
   private[rocksdb] def setV2LimitsForTesting(maxBytes: Option[Long], maxEntries: Option[Int]): Unit = {
     require(maxBytes.forall(limit => limit > 0L && limit <= MaxBytes), "invalid V2 test byte limit")
