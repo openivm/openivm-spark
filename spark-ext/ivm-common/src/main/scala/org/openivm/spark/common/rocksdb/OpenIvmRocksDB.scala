@@ -1738,6 +1738,21 @@ final class OpenIvmRocksDB(
   /** The column families open in this store. */
   private[rocksdb] def familyNames: Set[String] = columnFamilyHandles.keySet
 
+  /** Inspect user keys, not payloads: a retained input block can be tens of MiB. */
+  private[common] def onlyUserKeys(allowedFamilies: Set[String])(accept: (String, Array[Byte]) => Boolean): Boolean =
+    withNativeHandle("inspect_keys") {
+      val families = columnFamilyHandles.keySet - InternalTxnColumnFamilyName
+      families.subsetOf(allowedFamilies) && families.forall { family =>
+        val it = dbHandle.newIterator(cf(family))
+        try {
+          it.seekToFirst()
+          while (it.isValid && accept(family, it.key())) it.next()
+          it.status()
+          !it.isValid
+        } finally it.close()
+      }
+    }
+
   /** Compacts one column family's whole key range. */
   private[rocksdb] def compactFamily(name: String): Unit =
     withNativeHandle("compact_family")(dbHandle.compactRange(cf(name)))

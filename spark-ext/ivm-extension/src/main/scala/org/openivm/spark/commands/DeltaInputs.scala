@@ -1555,7 +1555,8 @@ private[commands] object DeltaInputs extends Logging {
       scope: DeltaInputPlan.Scope,
       clock: Option[Instant],
       snapshotInputs: Boolean = false,
-      decoded: Option[String] = None
+      decoded: Option[String] = None,
+      beforeCapture: () => Unit = () => ()
   ): Map[String, String] = {
     require(captured.sources.forall(_.tracked) && captured.versions.keySet == rules.keySet, "Untracked Delta input")
     RetainedDeltaRows.reclaim(spark, view, Set.empty)
@@ -1569,7 +1570,10 @@ private[commands] object DeltaInputs extends Logging {
           projection.copy(floor = for (floor <- projection.floor; micros <- floorMicros) yield floor.at(micros))
         }
         val base = Point(source, rule.copy(projection = frozen), source.version, None)
-        if (rule.policy.skip) base.retain(view, CdfCreateSnapshots.readSnapshot(spark, source), source.version)
+        if (rule.policy.skip) {
+          beforeCapture()
+          base.retain(view, CdfCreateSnapshots.readSnapshot(spark, source), source.version)
+        }
         else base
       }
     }
