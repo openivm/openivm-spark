@@ -13119,6 +13119,19 @@ case class RefreshMaterializedViewCommand(
         }
         Seq.empty
       }
+      // The diff's prior image and its MERGE must start from one proven target cut, and
+      // publication must find only that MERGE after it. A retry proves the cut again.
+      def writeRecomputeDiff(current: DataFrame, target: StructType): Unit = {
+        val output  = new MvStateLag.ProjectionTarget(spark, name, meta)
+        val prior   = spark.read.format("delta").option("versionAsOf", output.readVersion).load(meta.location)
+        val changed = RecomputeDiff.changes(current, prior, target).persist()
+        try {
+          val (shrunk, appended) = RecomputeDiff.write(spark, meta.location, changed, target, Some(output))
+          projectionOutput = Some(output)
+          profile.appendStep("recompute_diff", s"shrunk_rows=$shrunk;appended_rows=$appended", 0L)
+        } finally changed.unpersist()
+      }
+
       def publishRanges(
           pinned: CdfCreateSnapshots.Captured,
           update: RangeAggregateState.Prepared,
@@ -13131,15 +13144,44 @@ case class RefreshMaterializedViewCommand(
             state.updated(RangeAggregateState.Property, update.stamp)
           ) {
             pinned.verify(spark)
-            update.rows.write
-              .format("delta")
-              .mode("overwrite")
-              .option("replaceWhere", "true")
-              .option(
-                "userMetadata",
-                DeltaCommitClassifier.tagged(update.rows.sparkSession, DeltaCommitClassifier.WindowCdfCommit)
+            val target = spark.read.format("delta").load(meta.location).schema
+            val moved = for {
+              program <- clockedProgram
+              before  <- ClockedCdf.recordedInstant(meta)
+              column <- ClockWindow.movedColumn(
+                spark,
+                originalAnalyzed,
+                org.apache.spark.sql.catalyst.util.DateTimeUtils.instantToMicros(before),
+                org.apache.spark.sql.catalyst.util.DateTimeUtils.instantToMicros(program.now)
               )
-              .save(meta.location)
+            } yield column
+            if (
+              moved.isEmpty && RecomputeDiff.supports(target) &&
+              ClockedCdf.sameColumns(
+                target.fields.toSeq.map(f => f.name -> f.dataType),
+                update.rows.schema.fields.toSeq.map(f => f.name -> f.dataType)
+              )
+            ) {
+              withSessionConf(
+                spark,
+                Map(
+                  DeltaCommitClassifier.CommitUserMetadataKey ->
+                    DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.WindowCdfCommit)
+                )
+              ) {
+                writeRecomputeDiff(update.rows, target)
+              }
+            } else {
+              update.rows.write
+                .format("delta")
+                .mode("overwrite")
+                .option("replaceWhere", "true")
+                .option(
+                  "userMetadata",
+                  DeltaCommitClassifier.tagged(update.rows.sparkSession, DeltaCommitClassifier.WindowCdfCommit)
+                )
+                .save(meta.location)
+            }
           }
           staleRanges ++= update.committed()
           result
@@ -14321,18 +14363,6 @@ case class RefreshMaterializedViewCommand(
             !plan.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
           }
           .map(plan => org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, plan) -> target)
-      }
-      // The diff's prior image and its MERGE must start from one proven target cut, and
-      // publication must find only that MERGE after it. A retry proves the cut again.
-      def writeRecomputeDiff(current: DataFrame, target: StructType): Unit = {
-        val output  = new MvStateLag.ProjectionTarget(spark, name, meta)
-        val prior   = spark.read.format("delta").option("versionAsOf", output.readVersion).load(meta.location)
-        val changed = RecomputeDiff.changes(current, prior, target).persist()
-        try {
-          val (shrunk, appended) = RecomputeDiff.write(spark, meta.location, changed, target, Some(output))
-          projectionOutput = Some(output)
-          profile.appendStep("recompute_diff", s"shrunk_rows=$shrunk;appended_rows=$appended", 0L)
-        } finally changed.unpersist()
       }
       // Each choice records its cost: the program's compile and run (or the estimate
       // that ruled it out), and the recompute's write. With both recorded, the next

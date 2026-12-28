@@ -2936,6 +2936,16 @@ verdict and reports under `clock_window` how `INCREMENTAL` and
 each maintained input, with a warning for an oversized lookup. A view that fails
 the rule keeps its refusal, which now names the first unbounded input.
 
+Range sweeps with maintained additive input groups also compare their final
+result with the stored bag and publish only differing tuples, preserving duplicate
+counts. A quiet result writes no data commit, while its clock and source state can
+still advance. The `recompute_diff` profile step reports shrinking tuples and
+appended copies. This still evaluates the whole final result over the maintained
+groups; it does not yet derive a bounded output domain from changed edges.
+A moved uniform clock column, or an output type the exact diff cannot group,
+keeps the existing whole-result writer. Physically stored ages and moving-spine
+prefix totals still require their existing recomputation.
+
 A projection over `UNION ALL` branches of one upstream view replaces the rows of
 the keys its input's changes reach. When the changes remove every file the input
 held, each in a commit whose change feed lists all of their rows, as after such an
