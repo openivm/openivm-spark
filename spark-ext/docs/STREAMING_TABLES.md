@@ -30,6 +30,14 @@ streaming source can carry its own case-insensitive `WITH (...)` reader options;
 duplicate keys and simultaneous `startingVersion` / `startingTimestamp` are
 rejected before Spark receives the native options.
 
+For a new or rebuilt `availableNow` table with no explicit
+`spark.databricks.delta.snapshotPartitions`, OpenIVM sizes the initial Delta
+snapshot in the microbatch session: one partition per 5,000 files in the
+largest source, rounded up, with a minimum of one and a maximum of 50.
+This avoids scheduling many single-task iterator jobs for small snapshots.
+It does not change the caller's session, source offsets, or trigger limits.
+Resuming a checkpoint and `processingTime` queries retain their existing settings.
+
 ## Raw Delta input policies
 
 ```sql
