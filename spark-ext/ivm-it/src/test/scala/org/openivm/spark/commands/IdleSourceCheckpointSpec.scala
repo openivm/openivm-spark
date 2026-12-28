@@ -23,7 +23,13 @@ class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint
 
   private val baselineVersion = 9L
 
-  private final case class Fixture(source: String, lookup: String, view: String, body: String, logDir: File)
+  private final class Fixture(
+      val source: String,
+      val lookup: String,
+      val view: String,
+      val body: String,
+      val logDir: File
+  )
 
   private def watermarks(view: String): Map[String, Long] = {
     val meta = MvCatalog.lookup(spark, TableIdentifier(view)).get
@@ -55,7 +61,7 @@ class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint
     DeltaLog.clearCache()
     refreshMv(view)
     assertMvCorrect(view, body)
-    Fixture(source, lookup, view, body, logDir)
+    new Fixture(source, lookup, view, body, logDir)
   }
 
   private def assertExpiredBaseline(input: Fixture): Unit = {
