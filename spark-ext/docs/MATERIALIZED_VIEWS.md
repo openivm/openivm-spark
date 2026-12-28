@@ -510,6 +510,15 @@ withdraws a NULL-extended row even if the compiler's key probe contains only
 inserts. Spark resolves the optional inputs from the analyzed query, including
 qualified names, aliases and CTEs.
 
+When a refresh changes only inputs that reach the view through deterministic
+projections, filters, `EXPLODE`, `UNION ALL`, inner joins and the preserved side
+of every `LEFT JOIN`, the compiled view delta is each changed row's old and new
+image, joined to lookups that didn't change. Spark applies that delta in one
+MERGE, as it does for a projection without an outer join, instead of replacing
+every stored row of each changed join key. The view's change feed then carries
+only the changed rows. A lookup change, or any other operator over a changed
+input, keeps the keyed replacement.
+
 In intercept mode, a joined lookup can move a row out of one key even if
 its new key has no match. Spark traces both images to find the keys for
 the native replacement, including when the view has no consumer. When
@@ -3293,6 +3302,52 @@ one of its text keys, because Delta picks the files `REPLACE WHERE` replaces
 by those statistics. Set `spark.openivm.optimizer.textScanGuard.enabled=false`
 to push those comparisons into the scan as before.
 
+## Redundant window sort keys
+
+After analysis, OpenIVM can drop trailing order keys when the partition columns
+and an order prefix already cover an exact unique key of the window input.
+For example, filtering `ROW_NUMBER() OVER (PARTITION BY k, t ...)` to `1`
+makes `(k, t)` unique. A subsequent `LAG` partitioned by `k` and ordered by
+`t, STRUCT(*)` then needs only `t`. `RANK` and `DENSE_RANK` filters do not
+establish this key. The rule keeps at least one ordering term and leaves
+nondeterministic plans and inexact keys alone. Set
+`spark.openivm.optimizer.redundantWindowOrder.enabled=false` to retain the
+written order.
+
+## Global ROW_NUMBER
+
+A view that numbers rows over no PARTITION BY, such as the surrogate key
+`ROW_NUMBER() OVER (ORDER BY k, STRUCT(*))` that INCREMENTAL STRICT needs, used
+to run Spark's window operator. It moves every row to one partition, so one
+task sorts and numbers all of them, at CREATE and whenever a refresh recomputes
+the view.
+
+With OpenIVM enabled, every partition numbers its own rows instead. The rows are
+range-partitioned and sorted by the window's ORDER BY, as for a global ORDER BY.
+A first pass counts the rows of each partition, and each partition then numbers
+its rows on from the rows of the partitions before it, so the numbers are those
+of one sort of all rows.
+
+It applies only when rows that tie on the ORDER BY are identical in every column
+the window reads: the ORDER BY ends in `STRUCT(*)`, lists every column, or covers
+a unique key Spark proves, such as a GROUP BY output. Any numbering of such rows
+returns the same rows. Spark ties `0.0` with `-0.0`, and on Spark 4.1 strings
+that a non-binary collation compares as equal, so a FLOAT, DOUBLE or such a
+string column that only the ORDER BY pins keeps Spark's window operator unless a
+unique key separates the rows. So do windows with a PARTITION BY, other ranking
+functions, orderings that leave other ties, and windows over an input Spark
+already reduces to one partition, such as a LIMIT, a top-N filter on the number
+or a global aggregate.
+
+`EXPLAIN` shows the operator as `DistributedRowNumber` above an
+`Exchange rangepartitioning`, whose shuffle files both passes read. If an
+executor that held them is lost between the passes and the window's input
+depends on the order Spark reads rows, such as `first()` without a total
+ordering, Spark can recompute other rows, and the query fails instead of
+returning other numbers. Set
+`spark.openivm.optimizer.distributedRowNumber.enabled=false` to number the rows
+in one task again.
+
 ## CDF window net-change detection
 
 For a downstream-fed window MV that has selected bounded single-pass
@@ -3305,6 +3360,56 @@ refresh finalization still records the consumed source version.
 The probe requires one exact registered CDF range per changed source and a
 matching, unambiguous schema. If it cannot prove the public row bag is
 unchanged, the normal refresh continues. Terminal windows do not run the probe.
+
+## Refresh file sizing
+
+On cluster and local masters, projection appends and staged window replacements
+use estimated or measured bytes to limit the number of writers. The target is
+`spark.databricks.delta.autoCompact.maxFileSize`. This does not require Spark
+to change the partitioning of cached plans. Already computed rows can be
+coalesced; larger inputs that still need computation are redistributed.
+
+For keyed replacements and MERGEs that would otherwise write one file per
+shuffle partition, the refresh can enable Delta optimized write for the
+statement. The session's explicit bin size is preserved. This does not set a
+table property or change the caller's session.
+
+## Window partitions keyed by several columns
+
+The compiled program scopes a window partitioned by several columns, such as a
+latest row per `(entity, day)`, by one key set per column. Their union is every
+row that shares any one value with a change: a change to ten `(entity, day)`
+pairs replaces each of those entities' days and each of those days' entities.
+
+When the view proves it, a refresh replaces only the partitions that hold a
+changed row. That holds when:
+
+- the session uses case-insensitive name resolution;
+- the view reads one relation through projections, filters and one window;
+- each scoped column is one of that window's partition expressions, read from
+  the same changed rows;
+- each key column has the stored column's type: an integer, boolean, date,
+  timestamp, decimal or binary-collation string;
+- no changed partition has NULL in every key column.
+
+One MERGE then deletes those partitions' stored rows and inserts their new rows,
+matching the changed tuples exactly. Each column's key list, where it fits,
+also lets Delta skip the view's files and Spark the other partitions' input
+rows. This also covers an append-only change that falls back from publishing
+its new winners. Every other view keeps the per-column scope.
+
+With `spark.openivm.profile.refresh=true`, such a refresh records a
+`window_tuple_slice` step. Its detail starts with one of the following and ends
+with `by=merge`:
+
+- `write=direct`;
+- `write=cascade`, when the target is written from the view delta that a
+  downstream view reads;
+- `write=append_fallback`, when an append-only change falls back from
+  publishing its new winners.
+
+Set `spark.openivm.refresh.windowTupleSlice.enabled=false` to replace every
+partition the per-column scope reaches again.
 
 ## Refresh timing
 

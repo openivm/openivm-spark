@@ -538,6 +538,12 @@ object FeatureGate {
     */
   val WindowSinglePassReplaceEnabledKey: String = "spark.openivm.refresh.windowSinglePassReplace.enabled"
 
+  /** Replace only the changed partition tuples when the compiled program scopes a window by one key set per PARTITION
+    * BY column and every window of the view is partitioned by all of those columns. Default ON; flip OFF to replace
+    * every partition that shares any one column value with a change.
+    */
+  val WindowTupleSliceEnabledKey: String = "spark.openivm.refresh.windowTupleSlice.enabled"
+
   val GuardResolutionReuseEnabledKey: String = "spark.openivm.refresh.guardResolutionReuse.enabled"
 
   /** Reuse a materialized affected-partition key set plus the persisted signed
@@ -664,6 +670,14 @@ object FeatureGate {
     * query.
     */
   val TextScanGuardScopeKey: String = "spark.openivm.internal.textScanGuard"
+
+  /** Let a ROW_NUMBER over no PARTITION BY whose ORDER BY ties only rows identical in every column number the rows in
+    * every partition of a range-partitioned sort, each from the count of rows before it, instead of sorting all rows
+    * in one task ([[org.openivm.spark.optimizer.DistributedRowNumber]]). Default ON. Off, Spark's window operator
+    * numbers them in one partition, as before.
+    */
+  val DistributedRowNumberEnabledKey: String = "spark.openivm.optimizer.distributedRowNumber.enabled"
+  val RedundantWindowOrderEnabledKey: String = "spark.openivm.optimizer.redundantWindowOrder.enabled"
 
   /** Let CREATE MATERIALIZED VIEW accept an incrementally maintained query that contains a random or
     * time-dependent expression (`rand()`, `uuid()`, `current_date()`, …). Default OFF: incremental
@@ -1165,6 +1179,12 @@ object FeatureGate {
   def windowSinglePassReplaceEnabled(spark: SparkSession): Boolean =
     windowSinglePassReplaceEnabled(spark.sparkContext.getConf)
 
+  def windowTupleSliceEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(WindowTupleSliceEnabledKey)
+      .map(_.toBoolean)
+      .getOrElse(boolConf(spark.sparkContext.getConf, WindowTupleSliceEnabledKey, default = true))
+
   def guardResolutionReuseEnabled(spark: SparkSession): Boolean =
     spark.conf.get(GuardResolutionReuseEnabledKey, "true").toBoolean
 
@@ -1238,6 +1258,18 @@ object FeatureGate {
     spark.conf
       .getOption(TextScanGuardEnabledKey)
       .orElse(spark.sparkContext.getConf.getOption(TextScanGuardEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
+
+  def redundantWindowOrderEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(RedundantWindowOrderEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(RedundantWindowOrderEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
+
+  def distributedRowNumberEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(DistributedRowNumberEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(DistributedRowNumberEnabledKey))
       .forall(!_.trim.equalsIgnoreCase("false"))
 
   def replacementDiffEnabled(spark: SparkSession): Boolean =
