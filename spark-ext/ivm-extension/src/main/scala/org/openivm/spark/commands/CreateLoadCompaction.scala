@@ -1,10 +1,11 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.delta.Snapshot
 import org.apache.spark.sql.delta.actions.{AddFile, RemoveFile}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.stats.AutoCompactPartitionStats
-import org.openivm.spark.common.DeltaTableVersion
+import org.openivm.spark.common.{DeltaTableVersion, LakehouseRoots}
 
 import scala.collection.mutable
 import scala.util.control.NonFatal
@@ -37,6 +38,48 @@ private[commands] object CreateLoadCompaction {
 
   def deferred[A](spark: SparkSession)(load: => A): A =
     MvCommandHelper.withSessionConf(spark, Map(Enabled -> "false"))(load)
+
+  /** OSS Delta exempts a partition from its file threshold until this driver has considered it. A new
+    * driver has counted none of the old files, so its first OPTIMIZE can also remove the entire counter.
+    */
+  def beforeRefresh(spark: SparkSession, snapshot: Snapshot): Unit = {
+    val conf = spark.sessionState.conf
+    if (
+      snapshot.version < 0L || !applies(spark, snapshot.metadata.configuration, "") ||
+      LakehouseRoots.onOneLake(spark.sparkContext) ||
+      !conf.getConf(DeltaSQLConf.DELTA_AUTO_COMPACT_RECORD_PARTITION_STATS_ENABLED)
+    ) return
+
+    val stats = AutoCompactPartitionStats.instance(spark)
+    val id    = snapshot.metadata.id
+    if (stats.maxNumFilesInTable(id) > 0L) return
+
+    // Match OptimisticTransaction's stats collector, not OPTIMIZE's smaller candidate-size default.
+    val limit = conf.getConf(DeltaSQLConf.DELTA_AUTO_COMPACT_MIN_FILE_SIZE)
+    val counts =
+      if (snapshot.metadata.partitionColumns.isEmpty && limit.isEmpty)
+        Array(Map.empty[String, String] -> snapshot.numOfFiles)
+      else {
+        val capacity = conf.getConf(DeltaSQLConf.DELTA_AUTO_COMPACT_MAX_TABLE_PARTITION_STATS)
+        val maxSize  = limit.getOrElse(Long.MaxValue)
+        snapshot.allFiles.rdd
+          .filter(file => file.estLogicalFileSize.getOrElse(file.size) <= maxSize)
+          .map(file => file.partitionValues -> 1L)
+          .reduceByKey(_ + _)
+          .take(capacity)
+      }
+    val files = mutable.LinkedHashMap.empty[Int, Long]
+    counts.foreach { case (partition, n) =>
+      if (n > 0L) files.update(partition.##, files.getOrElse(partition.##, 0L) + n)
+    }
+    // Do not hold Delta's global lock while reading the snapshot or double-count a concurrent seed.
+    stats.synchronized {
+      if (files.nonEmpty && stats.maxNumFilesInTable(id) == 0L) {
+        stats.merge(id, files)
+        stats.markPartitionsAsCompacted(id, counts.iterator.map(_._1).toSet)
+      }
+    }
+  }
 
   /** Make sure Delta's counter holds the load's small files and mark the table as
     * considered. Returns the number of small files, or None when the counter

@@ -3282,6 +3282,15 @@ unchanged, the normal refresh continues. Terminal windows do not run the probe.
 
 ## Refresh file sizing
 
+When a driver has no Delta auto-compaction counts for a view, refresh seeds
+them from the registered target snapshot. This keeps a small first append
+below the file threshold without disabling compaction when the threshold is
+reached. Partitioned views count files per partition, up to Delta's per-table
+statistics limit. Partitions outside that limit retain Delta's own behavior.
+This applies when the table enables auto-compaction, partition statistics are
+enabled and the session has no explicit auto-compaction override. Sessions
+with a OneLake default filesystem or warehouse keep their native behavior.
+
 On cluster and local masters, projection appends and staged window replacements
 use estimated or measured bytes to limit the number of writers. The target is
 `spark.databricks.delta.autoCompact.maxFileSize`. This does not require Spark

@@ -8886,14 +8886,13 @@ case class RefreshMaterializedViewCommand(
         }
       }
       // Interrupted apply and unacknowledged refresh recovery can both write to the registered path.
-      try
-        MaterializedViewLifecycle.requireRegisteredGeneration(
-          spark,
-          name,
-          loadedMeta,
-          DeltaLog.forTable(spark, new Path(loadedMeta.location)).update()
-        )
-      catch { case failure: IllegalStateException => throw RestoredGeneration.releasable(spark, name, failure) }
+      val registeredTarget =
+        try {
+          val snapshot = DeltaLog.forTable(spark, new Path(loadedMeta.location)).update()
+          MaterializedViewLifecycle.requireRegisteredGeneration(spark, name, loadedMeta, snapshot)
+          snapshot
+        } catch { case failure: IllegalStateException => throw RestoredGeneration.releasable(spark, name, failure) }
+      CreateLoadCompaction.beforeRefresh(spark, registeredTarget)
       // With requireScope, a view without relation-local inputs needs its Delta inputs approved too (#429), for the
       // target this refresh claimed them under (#475).
       if (!loadedMeta.properties.contains(DeltaSourcePolicy.Property))
