@@ -30,7 +30,7 @@ class RetainedCreateRegistrationSpec extends AnyFunSpec with Matchers {
       ).redirectErrorStream(true).redirectOutput(log.toFile).start()
       try withClue(s"$phase: $log") {
         process.waitFor(240, TimeUnit.SECONDS) shouldBe true
-        process.exitValue() shouldBe 0
+        process.exitValue() shouldBe (if (phase == "prepare") 73 else 0)
       } finally if (process.isAlive) process.destroyForcibly()
     }
   }
@@ -55,6 +55,7 @@ private[rocksdb] object RetainedCreateRegistrationProbe {
       .config(FeatureGate.StatePathKey, root.resolve(local).toString)
       .config(FeatureGate.StateSyncUriKey, root.resolve("remote").toUri.toString)
       .config(FeatureGate.StateSyncAsyncEnabledKey, "false")
+      .config(FeatureGate.StateSyncWriterLeaseTtlKey, StateSyncWriterLeaseSpec.CrashTtl)
       .getOrCreate()
     try {
       def sql(text: String): Unit = { spark.sql(text).collect(); () }
@@ -97,8 +98,19 @@ private[rocksdb] object RetainedCreateRegistrationProbe {
           }
           RetainedDeltaRows.append(spark.sql(query), "capreg_staged", "unpublished", 0L, None)
           create("capreg_healthy")
+          spark.conf.set(FeatureGate.RetainedCopyEnabledKey, "true")
+          RetainedDeltaRows.afterCaptureOpenForTesting.withValue(() => {
+            require(Files.isRegularFile(store("capreg_killed").resolve("CURRENT")))
+            Runtime.getRuntime.halt(73)
+          }) {
+            sql(s"CREATE MATERIALIZED VIEW capreg_killed REFRESH POLICY INCREMENTAL STRICT AS $query $options")
+          }
         case "local" | "restore" =>
           MvCatalog.ensureTables(spark)
+          if (phase == "local") {
+            require(Files.isRegularFile(store("capreg_killed").resolve("CURRENT")))
+            sql("DROP MATERIALIZED VIEW capreg_killed")
+          }
           val target = if (phase == "local") "capreg_empty" else "capreg_staged"
           require(Files.isRegularFile(store(target).resolve("CURRENT")), target)
           val modifier = if (phase == "local") "" else "IF EXISTS "
@@ -109,7 +121,7 @@ private[rocksdb] object RetainedCreateRegistrationProbe {
           exact("capreg_healthy")
         case "verify" =>
           MvCatalog.ensureTables(spark)
-          (failures.map("capreg_" + _) ++ Seq("capreg_empty", "capreg_staged")).foreach { name =>
+          (failures.map("capreg_" + _) ++ Seq("capreg_empty", "capreg_staged", "capreg_killed")).foreach { name =>
             require(Files.notExists(store(name)), name)
             create(name)
             exact(name)
