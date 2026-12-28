@@ -863,6 +863,30 @@ private[commands] object DeltaInputs extends Logging {
   private val FedSnapshot = "snapshot_feed"
   // The `accepted_source` of a skipping input read from its snapshot, corrected by its compensation, not from a copy.
   private[commands] val SnapshotSources: Set[String] = Set("snapshot", FedSnapshot)
+  private val ViewRows                               = "view_rows"
+
+  final class HistoryInView(view: String)
+      extends IllegalStateException(
+        s"[OPENIVM_HISTORY_IN_VIEW] $view keeps skipped changes only in its rows. " +
+          s"DROP MATERIALIZED VIEW $view and CREATE it again to restart from the current snapshots."
+      )
+
+  def requireHistory(view: String, encoded: String): Unit =
+    if (readCut(encoded).get("sources").elements().asScala.exists(_.path("accepted_source").asText() == ViewRows))
+      throw new HistoryInView(view)
+
+  def markHistory(encoded: String): String = {
+    val state   = readCut(encoded)
+    val entries = state.get("sources").elements().asScala.toVector
+    if (entries.forall(n => SnapshotSources(n.path("accepted_source").asText()) && !n.has("retained_floor"))) {
+      entries.foreach {
+        case n: ObjectNode if !n.has("history_in_view") =>
+          n.putObject("history_in_view").put("since", n.get("version").asLong())
+        case _ =>
+      }
+      cutJson.writeValueAsString(state)
+    } else encoded
+  }
 
   // `legacy` is the source schema a recorded signature hashed whole, comments included, before signatures covered
   // only the columns a view reads. It keeps a retained chain's identity until the chain restarts. `released` holds
@@ -882,7 +906,9 @@ private[commands] object DeltaInputs extends Logging {
       snapshot: Boolean = false,
       compensation: Option[SkippedCompensation.Layers] = None,
       pruned: Option[Long] = None,
-      raisedFrom: Option[(Long, Long)] = None
+      raisedFrom: Option[(Long, Long)] = None,
+      since: Option[Long] = None,
+      held: Boolean = false
   ) {
     val name: String = source.name
     require(
@@ -907,7 +933,8 @@ private[commands] object DeltaInputs extends Logging {
     )
     def identity: String = sha256Utf8(s"$signature:$baseline")
     def proof(view: String): String =
-      if (snapshot)
+      if (held) "openivm_view_v1:" + sha256Utf8(s"$view:$identity:${source.version}:${since.get}")
+      else if (snapshot)
         "openivm_snapshot_v1:" + sha256Utf8(s"$view:$identity:${source.version}:${compensation.fold("")(_.key)}")
       else "openivm_accepted_v1:" + sha256Utf8(s"$view:$identity:${source.version}:${head.get.digest}")
 
@@ -993,7 +1020,8 @@ private[commands] object DeltaInputs extends Logging {
     }
 
     def retained(spark: SparkSession, view: String, prove: Boolean = false): Option[(String, () => DataFrame)] =
-      if (snapshot)
+      if (held) Some(name -> (() => throw new HistoryInView(view)))
+      else if (snapshot)
         compensation.map { layers =>
           val projection = rule.projection.get
           lazy val frame = projection.restore(
@@ -1037,12 +1065,25 @@ private[commands] object DeltaInputs extends Logging {
         clock: Long
     ): Point = {
       val reset = change.flatMap(_.overwrites.lastOption).map(_.version)
+      if (
+        reset.isEmpty && (held || (since.nonEmpty && FeatureGate.appendStateEnabled(spark) &&
+          spark.conf.get(FeatureGate.HistoryInViewKey, "false").toBoolean &&
+          (compensation.nonEmpty || change.exists(_.skipped.nonEmpty))))
+      ) {
+        compensation.foreach(SkippedCompensation.verify(spark, _, view))
+        return copy(held = true, compensation = None)
+      }
       // A reset restarts the accepted rows at its snapshot, so the earlier difference no longer applies.
       val prior      = if (reset.nonEmpty) None else compensation
       val files      = change.toVector.flatMap(_.skippedFiles(spark))
       val projection = rule.projection.get
       val columns    = projection.columns
-      val restarted  = copy(baseline = reset.getOrElse(baseline), legacy = if (reset.isEmpty) legacy else None)
+      val restarted = copy(
+        baseline = reset.getOrElse(baseline),
+        legacy = if (reset.isEmpty) legacy else None,
+        since = since.filter(_ => reset.isEmpty),
+        held = false
+      )
       pruned.filter(_ => window.nonEmpty).foreach(RetainedFloor.requireCovers(view, name, _, clock))
       if (prior.isEmpty && files.isEmpty) return restarted.copy(compensation = None)
       // A write OpenIVM did not make refuses the refresh before it advances, even one that reads none of the rows.
@@ -1181,7 +1222,8 @@ private[commands] object DeltaInputs extends Logging {
       if (rawWinner) node.put(WinnerDecoder, RawWinner)
       node.put("source_signature", if (rawWinner) winnerSignature(view) else signature)
       if (snapshot) {
-        node.put("accepted_source", if (fed) FedSnapshot else "snapshot")
+        node.put("accepted_source", if (held) ViewRows else if (fed) FedSnapshot else "snapshot")
+        since.foreach(v => node.putObject("history_in_view").put("since", v))
         node.put("retained_scan", proof(view))
         val names = node.putArray("retained_columns")
         rule.columns.foreach(names.add(_))
@@ -1289,7 +1331,18 @@ private[commands] object DeltaInputs extends Logging {
       s"Delta input ${source.name} changed identity or lost its cursor"
     )
     val policy   = rule.policy
-    val snapshot = policy.skip && SnapshotSources.contains(node.path("accepted_source").asText())
+    val held     = node.path("accepted_source").asText() == ViewRows
+    val snapshot = policy.skip && (held || SnapshotSources.contains(node.path("accepted_source").asText()))
+    val since = Option(node.get("history_in_view")).map { mark =>
+      val at = mark.path("since")
+      require(
+        snapshot && at.isIntegralNumber && at.canConvertToLong && at
+          .asLong() >= node.get("baseline_version").asLong() &&
+          at.asLong() <= source.version
+      )
+      at.asLong()
+    }
+    require(!held || (since.nonEmpty && !node.has("compensation")))
     val state =
       if (!policy.skip) None
       else if (snapshot) {
@@ -1313,6 +1366,8 @@ private[commands] object DeltaInputs extends Logging {
       state,
       raw,
       snapshot = snapshot,
+      since = since,
+      held = held,
       compensation = if (snapshot) SkippedCompensation.recorded(node) else None,
       pruned =
         Some(node.path("compensation_floor_micros")).filter(_ => snapshot).filter(_.isIntegralNumber).map(_.asLong())
@@ -2080,7 +2135,8 @@ private[commands] object DeltaInputs extends Logging {
       resume: Boolean = false,
       lossy: Boolean = false
   ): Either[String, Cut] = {
-    val view  = MvCommandHelper.metaName(meta.name)
+    val view = MvCommandHelper.metaName(meta.name)
+    requireHistory(view, meta.properties(Property))
     val rules = rulesFor(query, entries, recordedReads(meta, query))
     val unsupported =
       rebuildRefusal(spark, meta, target, query, captured, program, winner, checkWinner, provenExact, superseded)
@@ -2374,6 +2430,7 @@ private[commands] object DeltaInputs extends Logging {
       s.name -> log
     }.toMap
     def recover(missing: MissingHistory): Cut = {
+      requireHistory(view, meta.properties(Property))
       val rebuilt =
         if (meta.refreshPolicy == RefreshPolicy.Auto)
           rebuildFromCurrentSnapshots(
@@ -2504,7 +2561,7 @@ private[commands] object DeltaInputs extends Logging {
       }.getOrElse(false)
     def replaceable(name: String, change: DeltaSourceChanges.Plan): Boolean = {
       val p = old(name)
-      FeatureGate.replacementDiffEnabled(spark) && !p.rule.managed && !(p.snapshot && recomputes) &&
+      FeatureGate.replacementDiffEnabled(spark) && !p.held && !p.rule.managed && !(p.snapshot && recomputes) &&
       !change.agedFeed && change.overwrites.forall(_.replacement) &&
       now.get(name).exists(s => location(s.dataPath) == location(p.source.dataPath)) &&
       comparedColumns(p).forall(c => p.source.schema.find(_.name == c).forall(f => setComparable(f.dataType))) &&
@@ -2514,7 +2571,8 @@ private[commands] object DeltaInputs extends Logging {
     // A table replaced in place, by CREATE OR REPLACE TABLE or REPLACE TABLE, is read as the exact difference between
     // the rows its view last read and the rows it reads now, so the view stays incremental. Any other reset, or a
     // replacement whose earlier rows are no longer readable, rebuilds the view from its inputs' snapshots.
-    val resets       = changes.collect { case (name, change) if change.overwrites.nonEmpty => name }.toSet
+    val resets = changes.collect { case (name, change) if change.overwrites.nonEmpty => name }.toSet
+    if (resets.nonEmpty && points.exists(p => p.held && !resets(p.name))) throw new HistoryInView(view)
     val overwrite    = resets.nonEmpty && !resets.forall(name => replaceable(name, changes(name)))
     val replaced     = if (overwrite) Set.empty[String] else resets
     lazy val reads   = plan.beforeImagePlans
@@ -2813,7 +2871,8 @@ private[commands] object DeltaInputs extends Logging {
         case None if p.snapshot =>
           val change          = changes.get(s.name)
           val (window, prune) = pruning(s.name)
-          try p.compensated(spark, view, meta.location, change, window, prune, clock)
+          val eligible        = if (resets.nonEmpty) p.copy(since = None) else p
+          try eligible.compensated(spark, view, meta.location, change, window, prune, clock)
           catch {
             // A skipped commit's removed files must outlive the refresh that reads them, as appended files must.
             case NonFatal(failure) if CdfChangeAvailability.isChangeDataUnavailable(failure) =>

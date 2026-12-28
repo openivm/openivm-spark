@@ -279,4 +279,114 @@ class ClockWindowMaintainedAggregatesSpec extends IvmParitySpecBase("clock-windo
     sql("DELETE FROM cwma_glob_n")
     outcomes(refreshed("cwma_glob_v", query, days(3))) shouldBe Map("cwma_glob_n" -> "updated")
   }
+
+  it("maintains a scalar count over union branches at their independent source versions") {
+    val left  = "cwma_union_l"
+    val right = "cwma_union_r"
+    val view  = "cwma_union_v"
+    Seq(left, right).foreach(table => sql(s"CREATE TABLE $table (v INT) USING DELTA"))
+    sql(s"INSERT INTO $left VALUES (2), (2), (NULL)")
+    sql(s"INSERT INTO $right VALUES (2), (NULL)")
+    val query = s"""WITH parameters AS (SELECT current_timestamp() AS as_of)
+                   |SELECT c.n, p.as_of FROM (
+                   |  SELECT COUNT(v) AS n FROM (SELECT v FROM $left UNION ALL SELECT v FROM $right) u
+                   |) c CROSS JOIN parameters p""".stripMargin
+    created(view, query)
+    outcomes(refreshed(view, query, days(1))) shouldBe Map(left -> "rebuilt:no_state", right -> "rebuilt:no_state")
+    sql(s"INSERT INTO $right VALUES (7), (7), (NULL)")
+    outcomes(refreshed(view, query, days(2))) shouldBe Map(left -> "reused", right -> "updated")
+    sql(s"DELETE FROM $left")
+    outcomes(refreshed(view, query, days(3))) shouldBe Map(left -> "updated", right -> "reused")
+    sql(s"DELETE FROM $right")
+    outcomes(refreshed(view, query, days(4))) shouldBe Map(left -> "reused", right -> "updated")
+  }
+
+  it("maintains the count and last arrival of joined facts with nonunique mapping keys") {
+    val fact = "cwma_join_fact"
+    val map  = "cwma_join_map"
+    val view = "cwma_join_v"
+    sql(s"CREATE TABLE $fact (id INT, kind STRING, arrival_ts TIMESTAMP) USING DELTA")
+    sql(s"CREATE TABLE $map (id INT, tag STRING) USING DELTA")
+    sql(s"""INSERT INTO $fact VALUES
+           |  (1, 'vm', TIMESTAMP '2026-03-09 01:00:00'), (1, 'vm', TIMESTAMP '2026-03-09 01:00:00'),
+           |  (2, 'vm', TIMESTAMP '2026-03-11 11:00:00'), (1, NULL, NULL), (3, 'disk', NULL),
+           |  (NULL, 'never', TIMESTAMP '2026-03-12 12:00:00')""".stripMargin)
+    sql(s"INSERT INTO $map VALUES (1, 'a'), (1, 'a'), (3, 'c'), (NULL, 'never')")
+    val query = s"""WITH params AS (SELECT current_timestamp() AS as_of),
+                   |core AS (SELECT f.kind, MAX(f.arrival_ts) AS last_arrival, COUNT(*) AS n
+                   |  FROM $fact f JOIN $map m ON f.id = m.id GROUP BY f.kind)
+                   |SELECT c.kind, c.last_arrival, c.n, p.as_of,
+                   |       CASE WHEN c.last_arrival < p.as_of - INTERVAL 12 HOURS THEN 'stale' ELSE 'fresh' END AS status
+                   |FROM core c CROSS JOIN params p""".stripMargin
+    created(view, query)
+    val types = sql(s"SELECT last_arrival, n FROM $view").schema.fields.map(_.dataType.sql).toSeq
+    types shouldBe Seq("TIMESTAMP", "BIGINT")
+    outcomes(refreshed(view, query, days(1))) shouldBe Map(fact -> "rebuilt:no_state", map -> "rebuilt:no_state")
+    sql(s"INSERT INTO $map VALUES (2, 'b'), (2, 'b')")
+    outcomes(refreshed(view, query, days(2))) shouldBe Map(fact -> "reused", map -> "updated")
+    sql(s"INSERT INTO $fact VALUES (1, 'vm', TIMESTAMP '2026-03-13 10:00:00'), (3, 'disk', NULL)")
+    outcomes(refreshed(view, query, days(3))) shouldBe Map(fact -> "updated", map -> "reused")
+    sql(s"DELETE FROM $map WHERE id = 1")
+    outcomes(refreshed(view, query, days(4))) shouldBe Map(fact -> "reused", map -> "updated")
+    sql(s"DELETE FROM $fact WHERE id = 2")
+    outcomes(refreshed(view, query, days(5))) shouldBe Map(fact -> "rebuilt:extremum_deleted", map -> "reused")
+    val refused =
+      Seq(query.replace(" f JOIN ", " f LEFT JOIN "), query.replace("f.id = m.id", "f.id = m.id AND f.kind = m.tag"))
+    refused.foreach { body =>
+      intercept[AnalysisException](create("cwma_join_refused", body)).getMessage should include(
+        "CLOCK_WINDOW_LOOKUP_TOO_LARGE"
+      )
+    }
+  }
+
+  private def groupedJoinInputs(left: String, right: String): Unit = {
+    Seq(left, right).foreach { table =>
+      sql(s"CREATE TABLE $table (id BIGINT, grp STRING, n INT, t TIMESTAMP) USING DELTA")
+    }
+    sql(
+      s"""INSERT INTO $left VALUES (1,'x',7,TIMESTAMP '2026-03-09'), (1,'x',7,TIMESTAMP '2026-03-09'),
+           |(1,'x',NULL,NULL), (1,NULL,NULL,NULL), (2,'x',NULL,TIMESTAMP '2026-03-11'), (NULL,'bad',1,NULL)""".stripMargin
+    )
+    sql(s"""INSERT INTO $right VALUES (1,'a',2,TIMESTAMP '2026-03-01'), (1,'a',2,TIMESTAMP '2026-03-01'),
+           |(1,'a',NULL,NULL), (1,NULL,NULL,NULL), (2,'a',9,TIMESTAMP '2026-03-05'), (NULL,'bad',1,NULL)""".stripMargin)
+  }
+
+  it("maintains a grouped joined core with groups, nullable counts and extrema on both sides") {
+    val left  = "cwma_both_l"
+    val right = "cwma_both_r"
+    val view  = "cwma_both_v"
+    groupedJoinInputs(left, right)
+    val query = s"""WITH p AS (SELECT current_timestamp() AS as_of), g AS (
+                   |  SELECT l.grp AS lg, r.grp AS rg, COUNT(l.n) AS ln, COUNT(r.n) AS rn, COUNT(*) AS pairs,
+                   |         COUNT(l.t) AS times, MAX(l.t) AS last_ts, MIN(r.t) AS first_ts
+                   |  FROM $left l JOIN $right r ON r.id = l.id GROUP BY l.grp, r.grp)
+                   |SELECT g.*, p.as_of FROM g CROSS JOIN p""".stripMargin
+    created(view, query)
+    outcomes(refreshed(view, query, days(1))) shouldBe Map(left -> "rebuilt:no_state", right -> "rebuilt:no_state")
+    sql(s"INSERT INTO $right VALUES (2,'a',NULL,NULL), (1,NULL,17,TIMESTAMP '2026-03-02')")
+    outcomes(refreshed(view, query, days(2))) shouldBe Map(left -> "reused", right -> "updated")
+    sql(s"UPDATE $left SET n = 4 WHERE id = 1 AND grp IS NULL")
+    outcomes(refreshed(view, query, days(3))) shouldBe Map(left -> "updated", right -> "reused")
+    val mixed = query.replace("COUNT(l.n)", "COUNT(l.n + r.n)")
+    intercept[AnalysisException](create("cwma_both_refused", mixed)).getMessage should include(
+      "CLOCK_WINDOW_LOOKUP_TOO_LARGE"
+    )
+  }
+
+  it("maintains a grouped joined core with just a nullable count and a projected join key") {
+    val left  = "cwma_only_l"
+    val right = "cwma_only_r"
+    val view  = "cwma_only_v"
+    groupedJoinInputs(left, right)
+    val query = s"""WITH p AS (SELECT current_timestamp() AS as_of), g AS (
+                   |  SELECT l.id AS k, r.grp AS rg, COUNT(r.n) AS n FROM $left l JOIN $right r ON l.id = r.id
+                   |  GROUP BY l.id, r.grp)
+                   |SELECT g.*, p.as_of FROM g CROSS JOIN p""".stripMargin
+    created(view, query)
+    outcomes(refreshed(view, query, days(1))) shouldBe Map(left -> "rebuilt:no_state", right -> "rebuilt:no_state")
+    sql(s"DELETE FROM $left WHERE n IS NULL")
+    outcomes(refreshed(view, query, days(2))) shouldBe Map(left -> "updated", right -> "reused")
+    sql(s"UPDATE $right SET n = NULL WHERE id = 1")
+    outcomes(refreshed(view, query, days(3))) shouldBe Map(left -> "reused", right -> "updated")
+  }
 }

@@ -1313,6 +1313,77 @@ under the policy its CREATE would get:
 `table_property`, `listed_database`, `default`, `managed`, or `session` for an
 input read the usual way.
 
+#### Views over append-only inputs
+
+When every input of a view skips change commits, a refresh whose inputs only
+appended rows takes the view's new rows from its stored rows and the appended
+rows alone. It reads none of the inputs' history, so its cost follows the
+appended rows and the keys they reach rather than the days since `CREATE`
+(#522). This covers these views over projections, filters and `UNION ALL` of
+those inputs:
+
+- The first row of each partition of `ROW_NUMBER() OVER (PARTITION BY ...
+  ORDER BY ...)`, kept by `= 1` or `<= 1`, such as the latest row per key or
+  one row per content hash. Each partition key must be an output column, and
+  each ordering term an output column or a `struct(...)` of them, such as
+  `struct(*)` over columns the view outputs.
+- A `GROUP BY` that outputs its grouping keys and `COUNT`, `COUNT_IF`, `SUM`
+  of integers, `MIN`, `MAX`, `BOOL_OR` or `BOOL_AND` as is, or no aggregate,
+  without `HAVING`.
+- Aggregates over one key that the view's rows don't hold, such as `MAX_BY`
+  or `MIN_BY` of each key, alone or joined on that key with `LEFT JOIN` or
+  `JOIN`, like the latest attributes of each machine from separately filtered
+  rows, when `spark.openivm.refresh.appendState.summaries.enabled` is `true`.
+  It is `false` by default. Each aggregate takes the aggregates above, `MAX_BY`
+  or `MIN_BY` over projections and filters of one input, and is kept as state
+  next to the view, as [clock windows](#clock-windows-clock_window_recompute)
+  keep the whole reads they aggregate (`maintained_reads` in refresh evidence).
+  The first refresh builds that state from the inputs' whole accepted history.
+  Later refreshes add the appended rows to it and replace the rows of the keys
+  they reach, recomputed from it. Each refresh that changes the state writes it
+  whole, so its cost follows the view's keys rather than the inputs' history,
+  unless `spark.openivm.refresh.maintainedDeltas.enabled` is `true`: a refresh
+  then writes only the groups its appends reach (#529). The usual maintenance
+  reads no history for a key whose appended rows
+  win over its stored winner, so the state pays off only where appended rows
+  often don't.
+
+The view must not read the clock, and CREATE must have found it tie-free, as
+`INCREMENTAL STRICT` requires (`tie_dependent` is `false` in refresh evidence).
+Its keys must have an exact type: not `FLOAT` or `DOUBLE`, a collated string
+or a nested type. For the first two kinds, one `MERGE` inserts each new key,
+replaces a stored winner that an appended row ranks before, and adds the
+appended counts, sums and extremes to a stored group. A key whose row the
+appends don't change keeps it. With deletion vectors, which views use by
+default, it also keeps its file, so the view's change feed holds only rows that
+changed. Without them, or when the appended rows hold a key that is `NULL` in
+every key column, Delta rewrites each file holding a key the appends reach, as
+the usual maintenance does.
+
+A reset, a whole-table replacement and every rebuild recompute the view as
+before. Any other view or refresh keeps its usual maintenance, which reads the
+inputs' accepted rows. Refresh evidence records `append_state`: `applied`, with
+the `shape` (`ranked`, `grouped` or `summarized`) and its `keys`, or the
+`reason` the refresh kept its usual maintenance. `order_not_reconstructible`
+means the comparison cannot be rebuilt from stored columns. For example,
+`struct(*)` may compare an input column omitted from the winner's output.
+Dropping that field can reverse a tie, so the refresh retains the original
+ordering and reads accepted history instead. `summaries_disabled` means a
+per-key aggregate or join needs the summary setting above. Set
+`spark.openivm.refresh.appendState.enabled` to `false` to keep it for every
+view.
+
+`spark.openivm.refresh.appendState.historyInView.enabled` (default `false`)
+lets a ranked or grouped view keep skipped history only in its own rows.
+The first eligible append records `history_in_view.since` per snapshot input.
+On a later skip or when carrying compensation, the cut switches that input to
+`accepted_source: view_rows` instead of retaining compensation. This does not
+apply to maintained summaries. Disabling the setting cannot restore history.
+An input overwrite starts a new baseline; rebuilding while another input
+still needs the view's rows, resuming inputs, or falling back to a history
+scan fails with `[OPENIVM_HISTORY_IN_VIEW]`. If accepted appends are lost,
+`DROP` and `CREATE` restart from current snapshots **without purged rows**.
+
 #### Inputs read by path
 
 A definition can read a Delta table by its folder, as
@@ -2762,6 +2833,18 @@ remain visible. It does not relax comparisons of ranks, computed expressions,
 row multiplicity, or other columns. Changes inside the bound cannot be
 distinguished from rounding by the sum alone.
 
+## Pinning a run's evaluation clock
+
+Set `spark.openivm.evaluationClock.instant` to one ISO-8601 instant (for
+example, the run's UTC start time) in each session before CREATE, EXPLAIN
+CREATE or REFRESH. Clear it after the run. Only clocks OpenIVM binds use
+this instant, at microsecond precision; ordinary Spark SQL is unaffected.
+`evaluation_clock.pinned` in refresh evidence identifies a matching pin.
+The command rejects future pins and pins at least
+`spark.openivm.evaluationClock.maxAgeSeconds` old (default 3600 seconds).
+REFRESH rejects a pin earlier than the view's recorded clock. Without a
+pin, statements use the normal evaluation clock.
+
 ## Clock windows (`CLOCK_WINDOW_RECOMPUTE`)
 
 A view that reads `current_timestamp()`, `now()` or `current_date()` anywhere
@@ -2849,7 +2932,24 @@ every input is bounded:
   and `MIN` Spark runs them as. So does `COUNT(DISTINCT ...)` without `FILTER`,
   once split as Spark's optimizer splits it: the state keeps a row per group and
   distinct argument value, which a delete removes with that value's last input
-  row, and each refresh counts those rows. The state of a
+  row, and each refresh counts those rows. A single scalar `COUNT(column)` over
+  positional `UNION ALL` branches that each read a different input can use one
+  count per branch. Each refresh pins each input independently and adds the
+  counts; duplicate non-null values count once per occurrence. This split
+  does not apply to `COUNT(DISTINCT column)` or `UNION DISTINCT`.
+  A grouped inner equijoin of two distinct direct inputs on matching INT or
+  BIGINT columns can also use independent state. Each side groups by its join
+  key and its own grouping columns (boolean, INT, BIGINT, binary-collated
+  STRING, DATE or TIMESTAMP). The view can project those columns, including
+  aliases, together with `COUNT(*)`, `COUNT(column)` and timestamp `MIN` or
+  `MAX` from either side. For each matching pair of summaries, a column's
+  non-null count is multiplied by the opposite side's row count; its extremum
+  is unchanged by that repetition. A final grouping adds those BIGINT counts
+  and combines the extrema. NULL join keys never match, but NULL grouping
+  columns still form groups. All-null timestamps produce NULL extrema. Outer joins, extra join predicates, distinct counts and
+  expressions mixing both inputs are not admitted by this split. Losing a
+  saved extremum can rebuild just its input's summary.
+  The state of a
   `DISTINCT` read counts the input rows of each of its rows, so a row leaves
   only with the last input row behind it. An
   input is maintained when every read of it whole is such a read; its other
@@ -2903,7 +3003,17 @@ every input is bounded:
   its state rather than reading another read's. It is kept as
   immutable Delta tables under the work root (`_ivm/whole_reads`); a refresh
   keeps the newest two per aggregate, data-preserving maintenance such as
-  `OPTIMIZE` keeps them valid, and `DROP` removes them. Copies of one read, such
+  `OPTIMIZE` keeps them valid, and `DROP` removes them. With
+  `spark.openivm.refresh.maintainedDeltas.enabled` set to `true` (it is `false`
+  by default), a refresh writes the groups it changes in a grouped aggregate's
+  state as a delta table on top of the tables before, rather than every group,
+  and a group no row is left in as a row that counts none (#529). A read takes
+  each group's newest row. The refresh that would take a chain past 8 deltas
+  with rows, 32 deltas, or deltas holding a quarter of its whole table's rows
+  writes a new whole table instead, and a refresh also keeps every table the
+  kept ones read. An engine without the setting lists only the whole tables, so
+  it never reads a delta as a whole state and replays the input's changes since
+  the newest whole table instead. Copies of one read, such
   as those Spark makes of a CTE that the view reads more than once, share one
   state: a refresh writes it once and every copy reads it. Intercept-mode views
   read such inputs whole. Set `spark.openivm.clockWindow.maintainedReads.enabled`
@@ -2935,6 +3045,16 @@ verdict and reports under `clock_window` how `INCREMENTAL` and
 `INCREMENTAL STRICT` maintain the view: the strategy, each bound, each lookup and
 each maintained input, with a warning for an oversized lookup. A view that fails
 the rule keeps its refusal, which now names the first unbounded input.
+
+Range sweeps with maintained additive input groups also compare their final
+result with the stored bag and publish only differing tuples, preserving duplicate
+counts. A quiet result writes no data commit, while its clock and source state can
+still advance. The `recompute_diff` profile step reports shrinking tuples and
+appended copies. This still evaluates the whole final result over the maintained
+groups; it does not yet derive a bounded output domain from changed edges.
+A moved uniform clock column, or an output type the exact diff cannot group,
+keeps the existing whole-result writer. Physically stored ages and moving-spine
+prefix totals still require their existing recomputation.
 
 A projection over `UNION ALL` branches of one upstream view replaces the rows of
 the keys its input's changes reach. When the changes remove every file the input
@@ -2978,15 +3098,18 @@ So a view that ranks, for each resource and day, the events whose expiry covers 
 `EXPLODE(SEQUENCE(TO_DATE(event_time), TO_DATE(event_time + INTERVAL 60 HOURS)))`) rewrites only
 the days its new events and the clock reach, and its recompute reads and expands only the events
 whose days fall in them. A view that derives each event's days from the next event's time with
-`LEAD` over all of a resource's events does not qualify, because a new event changes the days of
-the one before it. A change to an input that a left join only matches, such as a dimension of
+`LEAD` over all of a resource's events can also restrict a **clock-only** tick when it exposes
+its generated day (or a supported monotone function of it). For example, with
+`EXPLODE(SEQUENCE(start_day, LEAST(COALESCE(next_day, current_date()), expiry), INTERVAL 1 DAY))`,
+only days between the previous and current clock dates can gain or lose rows. The partition key
+need not reach the output. A change to the events still needs a different proof: a new event
+can change the validity interval of its predecessor. A change to an input that a left join only matches, such as a dimension of
 subscription keys, leaves the region as it is when that side holds the same rows after the change
 as before it.
 
 The refresh recomputes the whole view instead when:
 
-- a moved clock value sits elsewhere: inside an aggregate, a window or a generator that no slice
-  partitions, in an age such as `DATEDIFF(current_date(), d)`, or in a column every row holds;
+- a moved clock value sits elsewhere: inside an aggregate, a window or a generator without a proven day range, in an age such as `DATEDIFF(current_date(), d)`, or in a column every row holds;
 - the compared column does not reach the output, such as a month bound on a partition column the
   view drops, which moves at most twice a month;
 - an input read outside the row-local part changed, a lookup a left join matches holds other rows
@@ -2995,11 +3118,34 @@ The refresh recomputes the whole view instead when:
 - its table does not hold rows its `CREATE` loaded or a refresh of this build wrote, as on the first
   refresh after an upgrade or after a commit changed its rows outside OpenIVM's refreshes (#597).
 
+On a clock-only tick, a dense departing partition can cost more to subtract than the current window costs to read.
+For a single input with partition filters, refresh compares the selected files.
+If the departing files exceed 16 KiB and the entire new window has fewer file bytes, refresh uses
+the current-window recompute (`clock_window_dense_departure`). These estimates choose work, not results.
+
 With `spark.openivm.profile.refresh=true` the refresh records `clock_window_region` with the
 values that moved and the ranges it compared, `clock_window_region_generator` with the key range it
 fed a generator of slices, or `clock_window_region_skipped` with the reason.
 Set `spark.openivm.clockWindow.clockDelta.enabled=false` to recompute the whole view at every
 refresh.
+
+For a scalar `COUNT(*)` or `COUNT(column)` over an unchanged Delta input or an inner equijoin of two unchanged Delta inputs, a refresh can
+instead subtract the counts of rows that left the clock window and add the counts of rows that
+entered. The window must directly compare date or timestamp columns with clock bounds. The
+`clock_window_signed_aggregate` profile step identifies this path. It also handles `SUM` of a
+`TINYINT`, `SMALLINT`, or `INT` column when the same result includes its `COUNT(column)` and
+the counts bound every possible partial sum within `BIGINT`. When exactly one source has a verified change feed,
+refresh applies its before/after images at the previous clock, then slides the updated input. For an inner equijoin, both the images and the new bands join against the unchanged
+side at its pinned version. Changes to both sides of the join, a skipping policy, or missing proof of the prior target leaves the ordinary clock-window path in charge.
+
+A grouped clock slide (`clock_window_signed_groups`) uses the same signed edges for a direct input or a stable
+inner equijoin when the view projects all its simple grouping keys and `COUNT(*)`. Duplicate
+join matches contribute separately. With a verified change batch for a single direct input, the
+refresh applies pre- and post-images at the old clock before sliding the updated groups. A change
+to either input of a join leaves it to the ordinary clock-window path. `COUNT(*)` determines
+whether a group still exists; a non-empty group can have `COUNT(value) = 0` and `SUM(value) IS NULL`.
+Spark groups the stored and edge aggregates together, including NULL keys; the driver does not
+collect the groups. The same source, target-proof and integral-sum restrictions apply.
 
 A region leaves every other stored row as it was, so a wrong one, left by a defect or a write
 OpenIVM did not make, would stay. `CREATE` and each refresh, a whole recompute included, record, in
@@ -3301,6 +3447,15 @@ matching, unambiguous schema. If it cannot prove the public row bag is
 unchanged, the normal refresh continues. Terminal windows do not run the probe.
 
 ## Refresh file sizing
+
+When a driver has no Delta auto-compaction counts for a view, refresh seeds
+them from the registered target snapshot. This keeps a small first append
+below the file threshold without disabling compaction when the threshold is
+reached. Partitioned views count files per partition, up to Delta's per-table
+statistics limit. Partitions outside that limit retain Delta's own behavior.
+This applies when the table enables auto-compaction, partition statistics are
+enabled and the session has no explicit auto-compaction override. Sessions
+with a OneLake default filesystem or warehouse keep their native behavior.
 
 On cluster and local masters, projection appends and staged window replacements
 use estimated or measured bytes to limit the number of writers. The target is

@@ -4763,7 +4763,9 @@ case class CreateMaterializedViewCommand(
 ) extends LeafRunnableCommand {
 
   override def run(spark: SparkSession): Seq[Row] =
-    LakehouseRoots.command(spark)(StatementSnapshots.scanningLatest(LogInputs.scoped(statement(spark))))
+    EvaluationClock.scoped(spark) {
+      LakehouseRoots.command(spark)(StatementSnapshots.scanningLatest(LogInputs.scoped(statement(spark))))
+    }
 
   private def statement(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Materialized view")
@@ -6423,6 +6425,7 @@ case class CreateMaterializedViewCommand(
       MvMetadata.RefreshPolicyKey,
       DistinctPresence.Property,
       ClockedCdf.Property,
+      EvaluationClock.LastBound,
       RangeAggregateState.Property,
       MvColumnContract.VerifiedUniqueKey
     ) -- WindowPartitionKeys.SettingsKeys
@@ -7237,7 +7240,7 @@ case class CreateMaterializedViewCommand(
             val builtMeta = meta.copy(
               lastVersion = version,
               properties = committed ++ Map(MvMetadata.TargetDeltaTableIdKey -> writtenDataTableId.get) ++
-                clockWindowRows ++
+                clockWindowRows ++ EvaluationClock.recorded(createClock) ++
                 (if (reusedDeltaPath) None
                  else Some(MaterializedViewReplacement.RestatementSettingsKey -> FullSourceSnapshot.settings(spark))) ++
                 Some(RecomputeDiff.LoadMsProperty -> dataWriteMs.toString).filterNot(_ => reusedDeltaPath) ++
@@ -7732,7 +7735,9 @@ case class RefreshMaterializedViewCommand(
 
   // The refresh's shuffle files are deleted when it ends instead of when the driver next collects
   // their dependencies; see RefreshShuffleScope.
-  override def run(spark: SparkSession): Seq[Row] = LakehouseRoots.command(spark) {
+  override def run(spark: SparkSession): Seq[Row] = EvaluationClock.scoped(spark)(refreshStatement(spark))
+
+  private def refreshStatement(spark: SparkSession): Seq[Row] = LakehouseRoots.command(spark) {
     // After a CREATE IF NOT EXISTS that restated the view while refreshes of it were stopped, this refresh publishes,
     // or restores and replays, them where it can, and resumes the view's inputs only where it refuses (#518).
     val resumable =
@@ -7801,7 +7806,9 @@ case class RefreshMaterializedViewCommand(
     val foundMeta =
       try MvCatalog.lookupForRelation(spark, name)
       catch { case failure: IllegalStateException => throw RestoredGeneration.releasable(spark, name, failure) }
+    foundMeta.foreach(EvaluationClock.requireForward)
     val initialMeta = MaterializedViewReplacement.recoverInterrupted(spark, name, foundMeta)
+    initialMeta.foreach(EvaluationClock.requireForward)
     initialMeta match {
       case Some(meta) if metaName(meta.name) != metaName(name) =>
         // A row a notebook published by a bare name has no database to carry the statement's catalog.
@@ -8829,6 +8836,7 @@ case class RefreshMaterializedViewCommand(
             Map("relationName" -> sqlIdent(name))
           )
         }
+      EvaluationClock.requireForward(loadedMeta)
       val propagation    = ChangePropagationFactory.forSession(spark)
       val recoverableCdf = propagation.mode == ChangeFeedMode.Cdf
       val acknowledgedCursors =
@@ -8904,14 +8912,13 @@ case class RefreshMaterializedViewCommand(
         }
       }
       // Interrupted apply and unacknowledged refresh recovery can both write to the registered path.
-      try
-        MaterializedViewLifecycle.requireRegisteredGeneration(
-          spark,
-          name,
-          loadedMeta,
-          DeltaLog.forTable(spark, new Path(loadedMeta.location)).update()
-        )
-      catch { case failure: IllegalStateException => throw RestoredGeneration.releasable(spark, name, failure) }
+      val registeredTarget =
+        try {
+          val snapshot = DeltaLog.forTable(spark, new Path(loadedMeta.location)).update()
+          MaterializedViewLifecycle.requireRegisteredGeneration(spark, name, loadedMeta, snapshot)
+          snapshot
+        } catch { case failure: IllegalStateException => throw RestoredGeneration.releasable(spark, name, failure) }
+      CreateLoadCompaction.beforeRefresh(spark, registeredTarget)
       // With requireScope, a view without relation-local inputs needs its Delta inputs approved too (#429), for the
       // target this refresh claimed them under (#475).
       if (!loadedMeta.properties.contains(DeltaSourcePolicy.Property))
@@ -11390,7 +11397,8 @@ case class RefreshMaterializedViewCommand(
             )(_.contains(key))
         }
         val invalidateSettings = staleSettings.exists(refreshProperties.contains)
-        val cleanupMeta        = meta.copy(properties = refreshProperties -- staleSettings)
+        val cleanupMeta =
+          meta.copy(properties = refreshProperties -- staleSettings ++ EvaluationClock.recorded(evaluationClock))
         // The authoritative pinned-identity gate has already run at the boundary
         // immediately after the final source-consuming MV data mutation (before
         // any cascade/staging write), so by here identity is proven. Consume the
@@ -13138,6 +13146,19 @@ case class RefreshMaterializedViewCommand(
         }
         Seq.empty
       }
+      // The diff's prior image and its MERGE must start from one proven target cut, and
+      // publication must find only that MERGE after it. A retry proves the cut again.
+      def writeRecomputeDiff(current: DataFrame, target: StructType): Unit = {
+        val output  = new MvStateLag.ProjectionTarget(spark, name, meta)
+        val prior   = spark.read.format("delta").option("versionAsOf", output.readVersion).load(meta.location)
+        val changed = RecomputeDiff.changes(current, prior, target).persist()
+        try {
+          val (shrunk, appended) = RecomputeDiff.write(spark, meta.location, changed, target, Some(output))
+          projectionOutput = Some(output)
+          profile.appendStep("recompute_diff", s"shrunk_rows=$shrunk;appended_rows=$appended", 0L)
+        } finally changed.unpersist()
+      }
+
       def publishRanges(
           pinned: CdfCreateSnapshots.Captured,
           update: RangeAggregateState.Prepared,
@@ -13150,15 +13171,44 @@ case class RefreshMaterializedViewCommand(
             state.updated(RangeAggregateState.Property, update.stamp)
           ) {
             pinned.verify(spark)
-            update.rows.write
-              .format("delta")
-              .mode("overwrite")
-              .option("replaceWhere", "true")
-              .option(
-                "userMetadata",
-                DeltaCommitClassifier.tagged(update.rows.sparkSession, DeltaCommitClassifier.WindowCdfCommit)
+            val target = spark.read.format("delta").load(meta.location).schema
+            val moved = for {
+              program <- clockedProgram
+              before  <- ClockedCdf.recordedInstant(meta)
+              column <- ClockWindow.movedColumn(
+                spark,
+                originalAnalyzed,
+                org.apache.spark.sql.catalyst.util.DateTimeUtils.instantToMicros(before),
+                org.apache.spark.sql.catalyst.util.DateTimeUtils.instantToMicros(program.now)
               )
-              .save(meta.location)
+            } yield column
+            if (
+              moved.isEmpty && RecomputeDiff.supports(target) &&
+              ClockedCdf.sameColumns(
+                target.fields.toSeq.map(f => f.name -> f.dataType),
+                update.rows.schema.fields.toSeq.map(f => f.name -> f.dataType)
+              )
+            ) {
+              withSessionConf(
+                spark,
+                Map(
+                  DeltaCommitClassifier.CommitUserMetadataKey ->
+                    DeltaCommitClassifier.tagged(spark, DeltaCommitClassifier.WindowCdfCommit)
+                )
+              ) {
+                writeRecomputeDiff(update.rows, target)
+              }
+            } else {
+              update.rows.write
+                .format("delta")
+                .mode("overwrite")
+                .option("replaceWhere", "true")
+                .option(
+                  "userMetadata",
+                  DeltaCommitClassifier.tagged(update.rows.sparkSession, DeltaCommitClassifier.WindowCdfCommit)
+                )
+                .save(meta.location)
+            }
           }
           staleRanges ++= update.committed()
           result
@@ -14345,18 +14395,6 @@ case class RefreshMaterializedViewCommand(
             !plan.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
           }
           .map(plan => org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, plan) -> target)
-      }
-      // The diff's prior image and its MERGE must start from one proven target cut, and
-      // publication must find only that MERGE after it. A retry proves the cut again.
-      def writeRecomputeDiff(current: DataFrame, target: StructType): Unit = {
-        val output  = new MvStateLag.ProjectionTarget(spark, name, meta)
-        val prior   = spark.read.format("delta").option("versionAsOf", output.readVersion).load(meta.location)
-        val changed = RecomputeDiff.changes(current, prior, target).persist()
-        try {
-          val (shrunk, appended) = RecomputeDiff.write(spark, meta.location, changed, target, Some(output))
-          projectionOutput = Some(output)
-          profile.appendStep("recompute_diff", s"shrunk_rows=$shrunk;appended_rows=$appended", 0L)
-        } finally changed.unpersist()
       }
       // Each choice records its cost: the program's compile and run (or the estimate
       // that ruled it out), and the recompute's write. With both recorded, the next

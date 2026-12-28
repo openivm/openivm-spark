@@ -1,5 +1,6 @@
 package org.openivm.spark.commands
 
+import org.apache.spark.sql.delta.ColdAutoCompactStats
 import org.openivm.spark.common.MvCatalog
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -84,6 +85,42 @@ class CreateLoadCompactionSpec extends IvmParitySpecBase("create-load-compaction
     operations(data) should contain("OPTIMIZE")
     files(data) shouldBe 1L
     assertMvCorrect("once_view", query)
+  }
+
+  Seq(false, true).foreach { partitioned =>
+    it(s"honours the file threshold after losing the driver's compaction counts (partitioned=$partitioned)") {
+      val input = s"cold_input_$partitioned"
+      val view  = s"cold_view_$partitioned"
+      val layout =
+        if (partitioned) "USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true') PARTITIONED BY (k)" else ""
+      val query = s"SELECT k, n FROM $input"
+      sql(s"CREATE TABLE $input(k INT, n INT) USING DELTA")
+      sql(s"INSERT INTO $input VALUES (1, 1), (2, 1)")
+      sql(s"CREATE MATERIALIZED VIEW $view $layout REFRESH POLICY INCREMENTAL STRICT AS $query")
+      val data       = s"delta.`${mvDataLocation(view)}`"
+      val initial    = operations(data).count(_ == "OPTIMIZE")
+      val partitions = if (partitioned) 2L else 1L
+      files(data) shouldBe partitions
+      spark.conf.set(Trigger, "3")
+      try {
+        def append(n: Int): Unit = {
+          sql(s"INSERT INTO $input VALUES (1, $n)")
+          refreshMv(view)
+          assertMvCorrect(view, query)
+        }
+        ColdAutoCompactStats.reset(spark)
+        append(2)
+        operations(data).count(_ == "OPTIMIZE") shouldBe initial
+        files(data) shouldBe partitions + 1L
+        ColdAutoCompactStats.reset(spark)
+        append(3)
+        operations(data).count(_ == "OPTIMIZE") shouldBe initial + 1
+        files(data) shouldBe partitions
+        append(4)
+        operations(data).count(_ == "OPTIMIZE") shouldBe initial + 1
+        files(data) shouldBe partitions + 1L
+      } finally spark.conf.unset(Trigger)
+    }
   }
 
   it("appends a small change as one file, so the load's files stay under the threshold") {
