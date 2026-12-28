@@ -442,7 +442,14 @@ object DeltaInputPlan {
         if (c.sourceOptions.isEmpty) {
           if (c.inputDefaults) DeltaInputs.implicitDeclarations(spark, c) else Nil
         } else if (
-          DeltaInputs.pinsKeepUsualPath(spark, c.originalQueryText, c.refreshPolicy, c.sourceOptions, c.properties)
+          DeltaInputs.pinsKeepUsualPath(
+            spark,
+            c.name,
+            c.originalQueryText,
+            c.refreshPolicy,
+            c.sourceOptions,
+            c.properties
+          )
         ) Nil
         else c.sourceOptions
       if (options.isEmpty) {
