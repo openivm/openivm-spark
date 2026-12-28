@@ -9415,8 +9415,8 @@ case class RefreshMaterializedViewCommand(
             throw e
         }
 
-      // Even a quiet cut can advance an offset. Check provenance before collection, but compare
-      // session settings only when merging rows. FULL -> STRICT establishes a new baseline below.
+      // Even a quiet cut can advance an offset. Check provenance before collection, and check
+      // the session settings before accepting retained rows. FULL -> STRICT establishes a new baseline below.
       if (
         meta.refreshPolicy == RefreshPolicy.IncrementalStrict && meta.refreshType == RefreshTypeCode.WindowPartition &&
         !clocked && !initializingPolicy
@@ -10960,14 +10960,22 @@ case class RefreshMaterializedViewCommand(
             version
           }
 
+      // A quiet source cut does not prove that retained dates still represent the defining query.
+      lazy val settingsDrift = WindowPartitionKeys.driftedSettings(spark, meta.properties, scopeQuery)
+      lazy val zoneRowsChanged = !clocked && preparedSourceAdvance.isEmpty &&
+        settingsDrift.nonEmpty && WindowPartitionKeys.readsSessionZone(scopeQuery)
+      lazy val sqlSettingsChanged = meta.refreshPolicy != RefreshPolicy.IncrementalStrict && zoneRowsChanged
+
       // Defensive backstop: the cheap existence probe above and the full collect
       // can diverge if another refresh consumes the same rows before we collect.
       // A CLOCK_WINDOW_RECOMPUTE view also changes as the clock advances, so it always recomputes.
       if (
         !initializingPolicy && !forcedFull && meta.refreshType != RefreshTypeCode.FullRefresh && changeBatches.isEmpty &&
         stateLag.isEmpty && !staticSettingsChanged && !clocked && storedRowsChanged.isEmpty &&
-        meta.refreshType != RefreshTypeCode.ClockWindowRecompute
+        meta.refreshType != RefreshTypeCode.ClockWindowRecompute && !sqlSettingsChanged
       ) {
+        if (meta.refreshPolicy == RefreshPolicy.IncrementalStrict && zoneRowsChanged)
+          checkSqlSettings(WindowPartitionKeys.requireSettings(spark, meta, scopeQuery))
         // No source-consuming mutation, but the frozen deltas are still consumed
         // here: gate on pinned identity first so a rebound pinned MV never reports
         // a clean no-op or consumes frozen state.
@@ -13590,13 +13598,6 @@ case class RefreshMaterializedViewCommand(
         }
         if (pending.nonEmpty) return publishRanges(pinned, pending.get, Map.empty)
       }
-      // Retained rows of CAST(ts AS DATE) use the recorded session time zone. Rather than merge them
-      // with rows evaluated in another zone, a permissive policy recomputes the view and records the
-      // new baseline. STRICT refuses below.
-      lazy val settingsDrift = WindowPartitionKeys.driftedSettings(spark, meta.properties, scopeQuery)
-      lazy val sqlSettingsChanged =
-        meta.refreshPolicy != RefreshPolicy.IncrementalStrict && !clocked && preparedSourceAdvance.isEmpty &&
-          settingsDrift.nonEmpty && WindowPartitionKeys.readsSessionZone(scopeQuery)
       // An intercept-mode CLOCK_WINDOW_RECOMPUTE view binds its clock in the session time zone CREATE recorded.
       val clockWindowRecompute = meta.refreshType == RefreshTypeCode.ClockWindowRecompute && !clocked
       if (clockWindowRecompute && meta.refreshPolicy == RefreshPolicy.IncrementalStrict)

@@ -453,7 +453,9 @@ changes to a view that reads the session time zone, such as
 from the source snapshot instead of merging rows evaluated in both zones. The
 refresh reports `full_refresh_executed` with reason `sql_settings_changed` and
 records the current settings, so later refreshes under them are incremental
-again. A refresh with nothing to apply keeps the rows and the record. The
+again. This also applies when there are no source changes: a view that reads
+the session time zone rebuilds if its recorded settings differ. Otherwise a
+refresh with nothing to apply keeps the rows and the record. The
 digest cannot tell which setting changed, so any recorded setting change or a
 Spark version change triggers one recompute of such a view. Other views stay
 incremental and drop a record that no longer matches. Views without a record
