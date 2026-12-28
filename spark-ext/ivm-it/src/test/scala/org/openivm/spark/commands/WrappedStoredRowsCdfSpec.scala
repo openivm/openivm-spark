@@ -10,12 +10,12 @@ class WrappedStoredRowsCdfSpec extends IvmParitySpecBase("wrapped-stored-rows") 
 
   for (shape <- Seq("cte", "window", "lookup", "subscription")) {
     it(s"accepts only summation roundoff in a $shape and rejects a wrong untouched group") {
-      val src          = s"wsr_${shape}_src"
-      val view         = s"wsr_${shape}_mv"
-      val dim          = s"wsr_${shape}_dim"
-      val subscription = "WITH ('changeFeedMode'='cdf', 'skipChangeCommits'='false')"
+      val src  = s"wsr_${shape}_src"
+      val view = s"wsr_${shape}_mv"
+      val dim  = s"wsr_${shape}_dim"
       sql(s"CREATE TABLE $src (region STRING, day INT, v DOUBLE) USING DELTA")
       sql(s"INSERT INTO $src VALUES ('a',1,1D),('a',1,2D),('a',1,3D)")
+      val subscription = "WITH ('changeFeedMode'='cdf', 'skipChangeCommits'='false')"
       val query = shape match {
         case "lookup" | "subscription" =>
           val options = if (shape == "subscription") subscription else ""
@@ -41,14 +41,16 @@ class WrappedStoredRowsCdfSpec extends IvmParitySpecBase("wrapped-stored-rows") 
         }
         acknowledgeTarget(view)
         ExactTextCdf.forgetProofsForTesting()
-        advance()
       }
       advance()
       refreshMv(view)
       assertMvCorrect(view, query.replace(subscription, ""))
       historical("6.000000000000001D")
+      advance()
       refreshMv(view)
       historical("1006D")
+      if (shape == "subscription") refreshMv(view)
+      advance()
       val before = meta
       if (shape == "subscription")
         intercept[DeltaInputRefresh.UnprovenTarget](refreshMv(view)).getMessage should include(

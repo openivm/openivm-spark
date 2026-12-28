@@ -144,7 +144,7 @@ object StateSyncWriterException {
       s"The local OpenIVM state at $local does not match the newest state published to $root" +
         generation.fold("")(name => s" (generation $name)") + ": another application published there after this " +
         s"state was last synchronized, or this state is incomplete (${cause.getMessage}). Nothing was changed. " +
-        s"Delete $local, or set spark.openivm.statePath to an empty directory, then restart the application to " +
+        s"Delete $local, or move it aside, then restart the application with the same spark.openivm.statePath to " +
         "restore the newest published state."
     )
     refused.initCause(cause)

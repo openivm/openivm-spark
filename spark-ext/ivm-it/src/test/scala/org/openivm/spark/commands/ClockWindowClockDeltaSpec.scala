@@ -77,11 +77,11 @@ class ClockWindowClockDeltaSpec extends IvmParitySpecBase("clock-window-clock-de
            |  ('f', ${ts(hours(3))}, 'vm', 1), ('g', NULL, 'vm', 1)""".stripMargin)
     val query = s"SELECT id, event_time, kind FROM cwcd_ev WHERE $window"
     created("cwcd_slide", query)
-    val target = mvDataLocation("cwcd_slide")
+    val target    = mvDataLocation("cwcd_slide")
     def dataFiles = spark.read.format("delta").load(target).inputFiles.toSet
-    val before = dataFiles
-    val entered = refreshed("cwcd_slide", query, hours(1))
-    val added = dataFiles -- before
+    val before    = dataFiles
+    val entered   = refreshed("cwcd_slide", query, hours(1))
+    val added     = dataFiles -- before
     added should not be empty
     val written = spark.read.parquet(added.toSeq: _*).count()
     written shouldBe 1L

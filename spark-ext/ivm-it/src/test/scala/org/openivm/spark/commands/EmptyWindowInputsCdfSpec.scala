@@ -1,5 +1,6 @@
 package org.openivm.spark.commands
 
+import org.apache.spark.sql.AnalysisException
 import org.openivm.spark.common.{
   CdfWatermarkCatalog,
   ChangeWatermark,
@@ -102,7 +103,8 @@ class EmptyWindowInputsCdfSpec extends IvmParitySpecBase("empty-window-inputs") 
       def state =
         (meta.changeWatermarks, mvDataVersion(view), CdfWatermarkCatalog.getAll(spark, view, meta.sourceTables))
       val before = state
-      intercept[WindowPartitionKeys.Unproven](refreshMv(view)).getMessage should include("FIRST")
+      intercept[AnalysisException](refreshMv(view)).getMessage should
+        (include("MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE") and include("FIRST"))
       state shouldBe before
     }
     sql("INSERT INTO param_events VALUES ('west',DATE'2026-01-02')")

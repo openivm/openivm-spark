@@ -409,7 +409,13 @@ private[spark] object CdfCreateSnapshots {
         val (observed, actions) = commits.next()
         verify(observed == v, s"Expected Delta version $v, found $observed")
         val maintenance =
-          DeltaSourceChanges.preservesSnapshot(previous, actions, allowProperties = allowMaintenance, read = read)
+          DeltaSourceChanges.preservesSnapshot(
+            previous,
+            actions,
+            allowProperties = allowMaintenance,
+            read = read,
+            priorProtocol = Some(protocol)
+          )
         val changed = actions.filter {
           case m: Metadata => !projectedChange(v, m, actions)
           case _: Protocol => true

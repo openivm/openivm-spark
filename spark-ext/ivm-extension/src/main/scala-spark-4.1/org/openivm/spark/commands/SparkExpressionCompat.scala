@@ -19,6 +19,26 @@ private[commands] object SparkExpressionCompat {
     case _                                                         => false
   }
 
+  /** A With's body, and the definition that each of its references reads. */
+  def commonBinding(expression: Expression): Option[(Expression, Expression => Option[Expression])] =
+    expression match {
+      case binding: With =>
+        val definition: Expression => Option[Expression] = {
+          case ref: CommonExpressionRef => binding.defs.find(_.id == ref.id).map(_.child)
+          case _                        => None
+        }
+        Some(binding.child -> definition)
+      case _ => None
+    }
+
+  /** `expression` with each With's references replaced by the definitions they read, which With numbers apart. */
+  def inlineCommon(expression: Expression): Expression =
+    expression.transformUp { case binding: With =>
+      binding.child.transformUp { case ref: CommonExpressionRef =>
+        binding.defs.find(_.id == ref.id).map(_.child).getOrElse(ref)
+      }
+    }
+
   def normalizeHavingCondition(expression: Expression): Expression =
     expression.transformDown {
       case between: Between =>

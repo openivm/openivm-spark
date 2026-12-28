@@ -380,4 +380,24 @@ class TypedLeftJoinCdfSpec extends IvmParitySpecBase("typed-left-join-cdf") with
       steps should not contain "generate_refresh_sql.compile"
     }
   }
+
+  it("replaces a fact that moves to a NULL key the view does not hold") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE moved_orders_src(id BIGINT, v INT) USING DELTA")
+    sql("CREATE TABLE moved_rates_src(id BIGINT, part STRING, price INT) USING DELTA")
+    sql("INSERT INTO moved_orders_src VALUES (1,1),(2,3)")
+    sql("INSERT INTO moved_rates_src VALUES (1,'a',9),(1,'b',7)")
+    sql(s"CREATE MATERIALIZED VIEW moved_orders $policy AS SELECT * FROM moved_orders_src")
+    sql(s"CREATE MATERIALIZED VIEW moved_rates $policy AS SELECT * FROM moved_rates_src")
+    val query = """SELECT o.id, o.v, r.price, s.price AS alternate FROM moved_orders o
+                  |LEFT JOIN moved_rates r ON r.id = o.id AND r.part = 'a'
+                  |LEFT JOIN moved_rates s ON o.id = s.id AND s.part = 'b'""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW moved_priced $policy AS $query")
+    sql("UPDATE moved_orders_src SET id = NULL WHERE v = 3")
+    sql("UPDATE moved_rates_src SET id = 2 WHERE price = 9")
+    Seq("moved_orders", "moved_rates", "moved_priced").foreach(refreshMv)
+    assertMvCorrect("moved_priced", query)
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("moved_priced")).map(_.stepName)
+    steps should contain("left_join_typed_keyed_replace")
+  }
 }

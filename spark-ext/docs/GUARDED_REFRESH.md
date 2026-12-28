@@ -42,8 +42,9 @@ or `REORG ... APPLY (PURGE)` rewrites (`dataChange=false`), file-free
 protocol alone, such as `SET` / `UNSET TBLPROPERTIES`, `ALTER TABLE ... ADD
 CONSTRAINT` and `DROP CONSTRAINT`. Ordinary labels, the
 [read-neutral](MATERIALIZED_VIEWS.md#relation-local-delta-inputs) retention,
-checkpoint, statistics, auto-optimization, file-size and V-Order settings,
-`CHECK` constraints, which bind only the rows later writes add, and support for
+checkpoint, statistics, auto-optimization, file-size, V-Order and deletion
+vector settings, `CHECK` constraints, which bind only the rows later writes
+add, and support for
 the writer-only `allowColumnDefaults` and `checkConstraints` features are
 permitted. Each commit must preserve schema, partitioning, column
 mapping, change feed, reader features and OpenIVM bindings, even when a later
@@ -58,6 +59,14 @@ This consumes no new input and does not advance the
 evaluation clock. Only after source and target verification can a lagging
 secondary cursor catch up to an already committed input version. Older
 receipts keep their original versions and require those files.
+
+A refresh whose pending input commits change no rows, which reports
+`noop_fast_exit` or `cdf_net_zero_skip`, also advances the catalog and
+`mv_version` past such maintenance, so a view whose inputs stay quiet for
+longer than its table's `delta.logRetentionDuration` keeps every commit after
+the version it records (#593). Where it cannot prove that maintenance, or the
+cut of an input without pending commits, it keeps the recorded version rather
+than refusing.
 
 Automatic and manual `OPTIMIZE` may record a new or repeated
 `delta.targetFileSize.adaptive`, or change another read-neutral property,
@@ -356,7 +365,7 @@ The single row contains `status`, `query_hash`, `target`, `target_table_id`,
 `AUTO` for older registrations), or null when no registration exists. This is
 not the strategy that a future refresh is guaranteed to execute. `eligible` has a verified physical ID and null reason;
 `lifecycle_required` has a null ID and one of `registration_missing`,
-`legacy_identity_missing`, `query_hash_policy`, `public_relation_missing`,
+`state_lost`, `legacy_identity_missing`, `query_hash_policy`, `public_relation_missing`,
 `async_unsupported`, or `projection_changed`, for a view whose rows follow a
 projection an earlier build recorded and that every refresh refuses (#451).
 A client handles every `lifecycle_required` reason the same way; the reason
@@ -470,7 +479,10 @@ checkpoint does not retain rows in input state. Only a skipping MV input or
 static lookup has a non-null per-input RocksDB `state_path`. The local
 `state_root` is the canonical `_openivm` tree; the active sync destination is
 `state_sync_uri` or `guarded_state_sync_uri` when configured. Checkpoint archive
-storage is not the live stream `checkpoint_root`.
+storage is not the live stream `checkpoint_root`. A view's `scope_sha256` holds
+its state paths relative to `state_root`, so the same view keeps one digest on a
+driver with another `spark.openivm.statePath`; a streaming table's digest still
+holds the absolute paths.
 
 For a three-part MV, the approved target retains its explicit catalog.
 The `db.table` owner still addresses the same state shard and can be used

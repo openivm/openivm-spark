@@ -3,7 +3,7 @@ package org.openivm.spark.commands
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
-import org.apache.spark.sql.catalyst.expressions.{CurrentDate, CurrentTimestamp, Literal}
+import org.apache.spark.sql.catalyst.expressions.{CurrentDate, CurrentTimestamp, Literal, Now}
 import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, PushDownPredicates}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
@@ -373,9 +373,10 @@ private[commands] object ClockedCdf {
         (input.originalTables.nonEmpty && input.pinned.emptyExactInput(input.spark, name))
       val proven = plan match {
         case _: ClockWindow.Recompute =>
-          val recorded = if (FeatureGate.clockWindowRegionProofEnabled(input.spark))
-            ExactTextCdf.clockWindowProven(input.spark, input.meta, head)
-          else None
+          val recorded =
+            if (FeatureGate.clockWindowRegionProofEnabled(input.spark))
+              ExactTextCdf.clockWindowProven(input.spark, input.meta, head)
+            else None
           recorded.foreach { version =>
             input.profile.appendStep("stored_rows_proof", s"proof=clock_window;outcome=reused;version=$version", 0L)
           }
@@ -504,8 +505,8 @@ private[commands] object ClockedCdf {
         val prior = pinned.before(batches).withCollectedHistory(spark, agedNames)
         val cut   = new ExactTextCdf.ClockedWindow(meta, prior, meta.properties(Property))
         if (
-          !cut.known && prior.properties
-            .get(CdfCreateSnapshots.Property) != meta.properties.get(CdfCreateSnapshots.Property)
+          !cut.known && (proveGroups || prior.properties
+            .get(CdfCreateSnapshots.Property) != meta.properties.get(CdfCreateSnapshots.Property))
         ) {
           // The head keeps the recorded rows (proven above); log cleanup may have removed their version (#315).
           profile.timeStep("stored_rows_proof") {
@@ -695,8 +696,8 @@ private[commands] object ClockedCdf {
     */
   def timed(analyzed: LogicalPlan): Boolean =
     analyzed.exists(_.expressions.exists(_.exists {
-      case _: CurrentTimestamp | _: CurrentDate => true
-      case _                                    => false
+      case _: CurrentTimestamp | _: CurrentDate | _: Now => true
+      case _                                             => false
     }))
 
   def admit(
@@ -825,6 +826,7 @@ private[commands] object ClockedCdf {
           .orElse(ScalarCountProduct.plan(spark, query, sources, now))
           // Range groups open their own physical CDF instead of using the subscription's accepted input.
           .orElse(if (sourceLocal) None else ranges(spark, query, sources, now))
+          .orElse(if (timed) CalendarKeyed.timestampFlag(spark, query, sources, now) else None)
           .filter(valid)
     }
     def valid(p: Plan): Boolean =

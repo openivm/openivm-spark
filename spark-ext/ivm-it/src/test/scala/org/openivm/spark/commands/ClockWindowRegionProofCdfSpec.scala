@@ -18,7 +18,8 @@ class ClockWindowRegionProofSubscriptionSpec
     extends ClockWindowRegionProofCases("cwrps", "WITH ('changeFeedMode' = 'log', 'skipChangeCommits' = 'true')")
 
 abstract class ClockWindowRegionProofCases(prefix: String, sourceOptions: String)
-    extends IvmParitySpecBase(s"clock-window-region-proof-$prefix") with CdfMode {
+    extends IvmParitySpecBase(s"clock-window-region-proof-$prefix")
+    with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.ProfileRefreshKey        -> "true",
     FeatureGate.StateSyncAsyncEnabledKey -> "false",
