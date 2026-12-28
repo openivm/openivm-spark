@@ -707,7 +707,9 @@ An uncorrelated scalar subquery, such as the latest date in
 follow a change to it row by row. Where the refresh would read such a subquery
 under a window, CREATE, `EXPLAIN` and `ALTER` refuse the view and name the
 spelling the refresh traces: a join to the subquery's one row, such as
-`JOIN (SELECT MAX(dt) AS max_dt FROM s) m ON s.dt = m.max_dt`. A STRICT refresh
+`JOIN (SELECT MAX(dt) AS max_dt FROM s) m ON s.dt = m.max_dt`. Enabling
+`spark.openivm.refresh.groupedWindowState.enabled` does not bypass this check
+unless the view has a grouped-window program. A STRICT refresh
 that refuses a change, such as one of a view an earlier release created, writes
 nothing and fails with `MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE`, the input, the
 reason and `ALTER MATERIALIZED VIEW ... SET REFRESH POLICY AUTO` as the remedy.

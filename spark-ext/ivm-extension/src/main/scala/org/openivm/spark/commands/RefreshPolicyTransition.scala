@@ -692,7 +692,8 @@ private[commands] object RefreshPolicyTransition {
         dry.fold(Seq.empty[String])(_.rewrittenStatements),
         sources,
         schemas,
-        meta.properties.get(OrdinalSuffix.UniquePrefixKey).fold(Seq.empty[String])(OrdinalSuffix.decodePrefix)
+        meta.properties.get(OrdinalSuffix.UniquePrefixKey).fold(Seq.empty[String])(OrdinalSuffix.decodePrefix),
+        groupedPlan = GroupedWindowStatePlan.load(spark, metaName(meta.name), meta, schemas).nonEmpty
       )
       if (untraced.nonEmpty) reject(meta, policy, untraced.head.code + Incrementalization.lines(untraced))
       // So do they a grouped join whose STRICT refresh can't key the groups it recomputes (#498).

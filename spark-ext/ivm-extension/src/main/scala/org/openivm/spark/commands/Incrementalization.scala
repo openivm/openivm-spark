@@ -522,11 +522,12 @@ private[spark] object Incrementalization {
       program: => Seq[String],
       sources: Seq[String],
       schemas: Map[String, StructType],
-      prefix: Seq[String]
+      prefix: Seq[String],
+      groupedPlan: => Boolean
   ): Seq[Finding] =
     if (
       !scopedWindowRefresh(policy, refreshType, propagation, ordinaryCut) ||
-      !WindowPartitionKeys.partitioned(analyzed) || !scopedProgram(spark, view, program)
+      !WindowPartitionKeys.partitioned(analyzed) || !scopedProgram(view, program)
     ) Nil
     else {
       // A joined or unioned window can also be repaired from a keyed change feed, which picks its own owners.
@@ -534,6 +535,8 @@ private[spark] object Incrementalization {
       Try(
         WindowPartitionKeys.untraced(spark, analyzed, refreshType, sources, schemas, prefix, fixedOwners)
       ).toOption.flatten.toSeq
+        // The flag alone does not bypass this trace: REFRESH needs an actual grouped program (#460).
+        .filterNot(_ => FeatureGate.groupedWindowStateEnabled(spark) && groupedPlan)
         .map { case (inputs, reason) =>
           val change =
             if (inputs.size == 1) s"a change to ${inputs.head}" else s"changes to ${inputs.mkString(", ")} together"
@@ -651,7 +654,7 @@ private[spark] object Incrementalization {
 
   // The refresh traces a STRICT window's changed partitions when its program would delete the whole window or diff the
   // whole result, and keeps no running window state of its own, unless grouped window state maintains the view.
-  private def scopedProgram(spark: SparkSession, view: TableIdentifier, program: Seq[String]): Boolean = {
+  private def scopedProgram(view: TableIdentifier, program: Seq[String]): Boolean = {
     // CREATE's dry rewrite materializes the old snapshot that a refresh reads as a view pinned to the target's version.
     val materialized = """(?is)^\s*CREATE\s+TABLE\s+(`?openivm_old_[A-Za-z0-9_]+`?)\s+USING\s+DELTA\s+AS\s+(.*)$""".r
     val statements = program.map(SparkRefreshRewriter.stripExecutionMarker).map {
@@ -660,7 +663,7 @@ private[spark] object Incrementalization {
     }
     val running = """(?is)\s*CREATE\s+OR\s+REPLACE\s+TEMPORARY\s+VIEW\s+`?openivm_run_.*""".r.pattern
     val targets = Seq(view, MvCommandHelper.dataTableId(view)).map(MvCommandHelper.sqlIdent)
-    !FeatureGate.groupedWindowStateEnabled(spark) && !statements.exists(running.matcher(_).matches()) &&
+    !statements.exists(running.matcher(_).matches()) &&
     targets.exists { target =>
       statements.exists(_.trim.stripSuffix(";").trim.equalsIgnoreCase(s"DELETE FROM $target")) ||
       WindowResultDiffProgram.affectedSnapshot(statements, view.table, target).nonEmpty

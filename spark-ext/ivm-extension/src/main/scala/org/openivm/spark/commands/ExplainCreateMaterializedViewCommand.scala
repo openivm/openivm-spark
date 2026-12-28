@@ -190,7 +190,17 @@ case class ExplainCreateMaterializedViewCommand(
             result.sourceSchemas,
             // As CREATE records it, the ordinal's unique prefix comes from the plan it numbers: the carried load, or
             // else the definition.
-            WindowPartitionKeys.ordinalPrefix(spark, carried.fold(result.analyzed)(_.plan), tieMemo).getOrElse(Nil)
+            WindowPartitionKeys.ordinalPrefix(spark, carried.fold(result.analyzed)(_.plan), tieMemo).getOrElse(Nil),
+            groupedPlan = GroupedWindowStatePlan
+              .create(
+                spark,
+                viewName,
+                queryText,
+                result.sourceTables,
+                result.sourceSchemas,
+                OpenIvmCompilers.forSession(spark)
+              )
+              .nonEmpty
           )
       // As CREATE does, refuse a grouped join whose STRICT refresh can't key the groups it recomputes (#498).
       val untracedGroups =

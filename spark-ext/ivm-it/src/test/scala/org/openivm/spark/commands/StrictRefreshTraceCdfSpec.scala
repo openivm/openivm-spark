@@ -171,6 +171,26 @@ class StrictRefreshTraceCdfSpec extends IvmParitySpecBase("strict-refresh-trace"
     }
   }
 
+  it("traces a scalar filter even with grouped state enabled when the window has no grouped plan") {
+    MvCommandHelper.withSessionConf(spark, Map(FeatureGate.GroupedWindowStateEnabledKey -> "true")) {
+      sql("CREATE TABLE srt_f_s(id STRING, dt DATE, t TIMESTAMP, a STRING) USING DELTA")
+      sql("INSERT INTO srt_f_s VALUES ('i1', DATE'2026-12-20', TIMESTAMP'2026-12-20 08:00:00', 'a1')")
+      val query =
+        """WITH r AS (SELECT *, MAX(t) OVER (PARTITION BY id) mt FROM srt_f_s
+          |  WHERE dt = (SELECT MAX(dt) FROM srt_f_s))
+          |SELECT id, dt, t, a FROM r WHERE t = mt""".stripMargin
+      val create = s"CREATE MATERIALIZED VIEW IF NOT EXISTS srt_f_mv REFRESH POLICY INCREMENTAL STRICT AS $query"
+      val remedy = "Join its one row instead"
+      intercept[AnalysisException](sql(create)).getMessage should include(remedy)
+      spark.catalog.tableExists("srt_f_mv") shouldBe false
+      sql(s"EXPLAIN $create").head().getAs[String]("plan") should include(remedy)
+      sql(s"CREATE MATERIALIZED VIEW srt_f_mv REFRESH POLICY AUTO AS $query")
+      intercept[AnalysisException](
+        sql("ALTER MATERIALIZED VIEW srt_f_mv SET REFRESH POLICY INCREMENTAL STRICT")
+      ).getMessage should include(remedy)
+    }
+  }
+
   it("refuses a window over a scalar subquery's latest date, names the join it traces, and types its refresh") {
     sql("CREATE TABLE srt_e_s (id STRING, dt DATE, t TIMESTAMP, a STRING) USING DELTA")
     sql(

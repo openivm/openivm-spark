@@ -5821,6 +5821,17 @@ case class CreateMaterializedViewCommand(
       if (unrecorded.nonEmpty)
         throw Incrementalization.refusal(sqlIdent(name), refreshPolicy, unrecorded.head.code, unrecorded)
     }
+    lazy val groupedWindowPlan =
+      if (
+        clocked.isEmpty && FeatureGate.groupedWindowStateEnabled(spark) &&
+        effectiveRefreshType == RefreshTypeCode.WindowPartition &&
+        propagation.requiresMvCdf && !propagation.requiresDmlInterception && pinBinding.resolvedPins.isEmpty &&
+        topKViewSuffix.isEmpty
+      )
+        profile.timeStep("create_grouped_window_compile") {
+          GroupedWindowStatePlan.create(spark, metaName(name), originalQueryText, qualNames, qualSchemas, compiler)
+        }
+      else None
     // REFRESH traces a change to the partitions it repairs in the plan it runs. CREATE builds the same trace and refuses
     // the view if it can't, so the first refresh after that change doesn't leave the view stale.
     val untraced = Incrementalization.untracedWindow(
@@ -5834,7 +5845,8 @@ case class CreateMaterializedViewCommand(
       refreshProgram,
       qualNames,
       qualSchemas,
-      ordinalProps.get(OrdinalSuffix.UniquePrefixKey).fold(Seq.empty[String])(OrdinalSuffix.decodePrefix)
+      ordinalProps.get(OrdinalSuffix.UniquePrefixKey).fold(Seq.empty[String])(OrdinalSuffix.decodePrefix),
+      groupedPlan = groupedWindowPlan.nonEmpty
     )
     if (untraced.nonEmpty)
       throw Incrementalization.refusal(sqlIdent(name), refreshPolicy, untraced.head.code, untraced)
@@ -6255,18 +6267,6 @@ case class CreateMaterializedViewCommand(
         }
         mvDependencyMapProperties(dependencies)
       }
-    val groupedWindowPlan =
-      if (
-        clocked.isEmpty && FeatureGate.groupedWindowStateEnabled(
-          spark
-        ) && effectiveRefreshType == RefreshTypeCode.WindowPartition &&
-        propagation.requiresMvCdf && !propagation.requiresDmlInterception && pinBinding.resolvedPins.isEmpty &&
-        topKViewSuffix.isEmpty
-      )
-        profile.timeStep("create_grouped_window_compile") {
-          GroupedWindowStatePlan.create(spark, metaName(name), originalQueryText, qualNames, qualSchemas, compiler)
-        }
-      else None
     if (replaced.isDefined && groupedWindowPlan.nonEmpty)
       MaterializedViewReplacement.reject(name, "the new definition maintains grouped-window state")
     val distinctPresenceProps =
