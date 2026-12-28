@@ -27,4 +27,24 @@ class ClockFlagCdfSpec extends IvmParitySpecBase("clock-flag") with CdfMode {
     EvaluationClock.withFixedClock(at)(refreshMv(view))
     assertMvCorrect(view, query.replace("now()", "TIMESTAMP'2026-02-01 10:30:00'"))
   }
+
+  it("leaves hidden flag inputs and continuously changing integer ages out of the timestamp flag repair") {
+    sql("CREATE TABLE cf_limits(k STRING, id INT, seen TIMESTAMP) USING DELTA")
+    val flags = "SELECT k,id,seen,current_timestamp() > seen AS expired FROM cf_limits"
+    val age =
+      "SELECT k,id,seen,CAST(unix_timestamp(current_timestamp()) - unix_timestamp(seen) AS INT) AS age FROM cf_limits"
+    for (
+      query <- Seq(
+        s"SELECT k,id,expired,row_number() OVER (PARTITION BY k ORDER BY expired,id) AS rn FROM ($flags)",
+        s"SELECT *,row_number() OVER (PARTITION BY k ORDER BY age,id) AS rn FROM ($age)"
+      )
+    ) {
+      CalendarKeyed.timestampFlag(
+        spark,
+        sql(query).queryExecution.analyzed,
+        Seq("default.cf_limits"),
+        Instant.parse("2026-02-01T10:30:00Z")
+      ) shouldBe None
+    }
+  }
 }
