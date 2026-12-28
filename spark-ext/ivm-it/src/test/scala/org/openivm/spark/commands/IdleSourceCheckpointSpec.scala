@@ -91,7 +91,7 @@ class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint
     assertExpiredBaseline(input)
     assertUpdateFeed(log, end)
 
-    refreshMv(input.view)
+    sql(s"REFRESH MATERIALIZED VIEW ${input.view}").head().getAs[String]("outcome") shouldBe "incremental_executed"
     assertMvCorrect(input.view, input.body)
     watermarks(input.view).values should contain(end)
     refreshMv(input.view)
@@ -107,7 +107,7 @@ class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint
     assertExpiredBaseline(input)
     log.getChanges(end, failOnDataLoss = true).next()._1 shouldBe end
 
-    refreshMv(input.view)
+    sql(s"REFRESH MATERIALIZED VIEW ${input.view}").head().getAs[String]("outcome") shouldBe "incremental_executed"
     assertMvCorrect(input.view, input.body)
     watermarks(input.view).values should contain(end)
   }
