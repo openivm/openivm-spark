@@ -116,21 +116,24 @@ class SkippingInputResumeSpec extends IvmParitySpecBase("skipping-input-resume")
   it("resumes past a skipped commit whose files VACUUM removed unread, and reports it") {
     val feed                 = new Feed("sir_unread")
     def query(table: String) = s"SELECT k, v FROM $table"
-    create("sir_unread_mv", query(feed.input))
+    MvCommandHelper.withSessionConf(spark, Map(FeatureGate.RetainedCopyEnabledKey -> "true")) {
+      create("sir_unread_mv", query(feed.input))
+    }
     feed.skip("DELETE FROM $input WHERE k = 1")
     val deleted = spark.sql(s"DESCRIBE HISTORY ${feed.input} LIMIT 1").head().getAs[Long]("version")
     feed.append("(3, 30)")
     feed.compactAndVacuum()
     refused("sir_unread_mv")
     resume("sir_unread_mv")
-    // Nothing tells which rows the unread DELETE removed, so the view accepts its change as the snapshot holds it.
-    assertMvCorrect("sir_unread_mv", query(feed.input))
+    // The old accepted row stays, and the current snapshot supplies the append.
+    assertMvCorrect("sir_unread_mv", query(feed.ledger))
+    entry("sir_unread_mv").get("resumed").get("accepted_rows").asText() shouldBe "merged_copy"
     val kept = entry("sir_unread_mv").get("resumed")
     kept.get("unread_skipped_commits").asInt() shouldBe 1
     kept.get("unread_skipped_versions").get(0).asLong() shouldBe deleted
     feed.append("(4, 40)")
     refreshMv("sir_unread_mv")
-    assertMvCorrect("sir_unread_mv", query(feed.input))
+    assertMvCorrect("sir_unread_mv", query(feed.ledger))
   }
 
   it("resumes without a compensation that a foreign write changed") {
@@ -143,9 +146,9 @@ class SkippingInputResumeSpec extends IvmParitySpecBase("skipping-input-resume")
     feed.append("(3, 30)")
     refused("sir_forged_mv")
     resume("sir_forged_mv")
-    // Its accepted rows restart at the snapshot that compensation corrected.
-    assertMvCorrect("sir_forged_mv", query(feed.input))
-    entry("sir_forged_mv").get("resumed").get("accepted_rows").asText() shouldBe "compensation_dropped"
+    // Reconstruct the accepted rows instead of trusting the modified compensation.
+    assertMvCorrect("sir_forged_mv", query(feed.ledger))
+    entry("sir_forged_mv").get("resumed").get("accepted_rows").asText() shouldBe "merged_copy"
   }
 
   it("refuses at a restating CREATE IF NOT EXISTS a resume that would accept an unread skipped commit") {
@@ -156,7 +159,7 @@ class SkippingInputResumeSpec extends IvmParitySpecBase("skipping-input-resume")
         s"CREATE MATERIALIZED VIEW IF NOT EXISTS sir_cine_mv REFRESH POLICY INCREMENTAL STRICT AS ${query(feed.input)}"
       )
         .collect()
-    cine()
+    MvCommandHelper.withSessionConf(spark, Map(FeatureGate.RetainedCopyEnabledKey -> "true"))(cine())
     feed.skip("DELETE FROM $input WHERE k = 1")
     feed.append("(3, 30)")
     feed.compactAndVacuum()
@@ -171,7 +174,8 @@ class SkippingInputResumeSpec extends IvmParitySpecBase("skipping-input-resume")
     (entry("sir_cine_mv").toString, mvDataVersion("sir_cine_mv")) shouldBe before
     // Only the statement goes past what the unread DELETE removed.
     resume("sir_cine_mv")
-    assertMvCorrect("sir_cine_mv", query(feed.input))
+    assertMvCorrect("sir_cine_mv", query(feed.ledger))
+    entry("sir_cine_mv").get("resumed").get("accepted_rows").asText() shouldBe "merged_copy"
     entry("sir_cine_mv").get("resumed").get("unread_skipped_commits").asInt() shouldBe 1
   }
 
