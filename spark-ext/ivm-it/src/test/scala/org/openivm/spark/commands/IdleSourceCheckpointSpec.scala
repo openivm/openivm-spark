@@ -185,17 +185,18 @@ class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint
     intercept[Exception](sourceLog.getSnapshotAt(baselineVersion))
     val failure = messages(intercept[Exception](refreshMv(input.view)))
     failure should include("skipChangeCommits=true")
-    failure should include("same-definition CREATE OR REPLACE MATERIALIZED VIEW")
+    failure should include(s"DROP MATERIALIZED VIEW ${input.view} and CREATE it again")
     failure should not include ("SET REFRESH POLICY AUTO")
     assertMvCorrect(input.view, beforeRows)
     watermarks(input.view) shouldBe beforeCursor
     mvDataVersion(input.view) shouldBe beforeTarget
 
+    sql(s"DROP MATERIALIZED VIEW ${input.view}")
     val key = FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey
     spark.conf.set(key, sourceDatabase)
     try {
       sql(
-        s"CREATE OR REPLACE MATERIALIZED VIEW ${input.view} " +
+        s"CREATE MATERIALIZED VIEW ${input.view} " +
           s"TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$queryHash') " +
           s"REFRESH POLICY INCREMENTAL STRICT AS ${input.body}"
       )

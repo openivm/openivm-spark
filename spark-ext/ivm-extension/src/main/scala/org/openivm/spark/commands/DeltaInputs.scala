@@ -93,7 +93,7 @@ private[commands] object DeltaInputs extends Logging {
 
   private def skipRecoveryAdvice(view: String, source: String): String =
     s"AUTO snapshot recovery cannot rebuild input '$source' while skipChangeCommits=true. " +
-      s"Rebuild the view from current snapshots with the same-definition CREATE OR REPLACE MATERIALIZED VIEW $view under its current input policy."
+      s"DROP MATERIALIZED VIEW $view and CREATE it again with the same definition under its current input policy."
 
   // Name the removed history, not Delta's streaming advice about checkpoint locations and failOnDataLoss.
   private def cleanedHistory(log: DeltaLog, read: Long, cause: Throwable): Throwable =
