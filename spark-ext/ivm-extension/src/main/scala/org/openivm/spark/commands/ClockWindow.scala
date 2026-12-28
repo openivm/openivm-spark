@@ -521,7 +521,8 @@ private[commands] object ClockWindow extends PredicateHelper {
     // The node of each of those reads, in the same order.
     val probed = mutable.ArrayBuffer.empty[LogicalPlan]
     // Each read of a lookup or a windowed view whole, with the node that reads it.
-    val whole = mutable.ArrayBuffer.empty[(String, LogicalPlan)]
+    val whole   = mutable.ArrayBuffer.empty[(String, LogicalPlan)]
+    val bounded = mutable.ArrayBuffer.empty[(String, LogicalPlan)]
     // The window of each read of an input, or None for a read that no window bounds.
     val reads = mutable.LinkedHashMap.empty[String, Vector[Option[Expression]]]
 
@@ -744,6 +745,7 @@ private[commands] object ClockWindow extends PredicateHelper {
               plan
             case Some(condition) =>
               bounds ++= usable.map(bound(input, _))
+              bounded += input -> plan
               Filter(condition, plan)
           }
         case None =>
@@ -969,11 +971,28 @@ private[commands] object ClockWindow extends PredicateHelper {
       else {
         val wholeReads = proof.whole.toSeq
         val keyedReads = proof.probes.map(_._1).zip(proof.probed).toSeq
-        val unsplit    = MaintainedReads.detect(visited, sourceOf, wholeReads, keyedReads)
-        val candidates = MaintainedReads.identities((wholeReads ++ keyedReads).map(_._2))
-        val split      = MaintainedReads.splitDistinct(visited, sourceOf, candidates, unsplit.summarized)
+        val prefixInputs = MaintainedReads.identities(
+          visited
+            .collect {
+              case w: Window if w.windowExpressions.exists(_.exists {
+                    case WindowExpression(
+                          _,
+                          WindowSpecDefinition(_, _, SpecifiedWindowFrame(RowFrame, UnboundedPreceding, CurrentRow))
+                        ) =>
+                      true
+                    case _ => false
+                  }) =>
+                w
+            }
+            .flatMap(_.collect { case p if sourceOf(p).isDefined => p })
+        )
+        val boundedReads = proof.bounded.filter { case (_, leaf) => prefixInputs.contains(leaf) }.toSeq
+        val unsplit      = MaintainedReads.detect(visited, sourceOf, wholeReads, keyedReads, boundedReads)
+        val candidates   = MaintainedReads.identities((wholeReads ++ keyedReads).map(_._2))
+        val split        = MaintainedReads.splitDistinct(visited, sourceOf, candidates, unsplit.summarized)
         val detected =
-          if (split eq visited) unsplit else MaintainedReads.detect(split, sourceOf, wholeReads, keyedReads)
+          if (split eq visited) unsplit
+          else MaintainedReads.detect(split, sourceOf, wholeReads, keyedReads, boundedReads)
         if (unsplit.inputs.subsetOf(detected.inputs) && detected.inputs != unsplit.inputs) split -> detected
         else visited                                                                             -> unsplit
       }

@@ -264,25 +264,28 @@ private[commands] object MaintainedReads extends Logging {
 
   /** The summaries in `plan` of the inputs whose every whole read, among `whole`, a summary covers, with the reads among
     * `whole` and `keyed` that those summaries cover. A summary may also cover a read that keys restrict.
+    * Bounded inputs may seed sliced summaries without changing their clock-window admission.
     */
   def detect(
       plan: LogicalPlan,
       sourceOf: LogicalPlan => Option[String],
       whole: Seq[(String, LogicalPlan)],
-      keyed: Seq[(String, LogicalPlan)]
+      keyed: Seq[(String, LogicalPlan)],
+      bounded: Seq[(String, LogicalPlan)] = Nil
   ): Detection =
-    if (whole.isEmpty && keyed.isEmpty) Detection.Empty
+    if (whole.isEmpty && keyed.isEmpty && bounded.isEmpty) Detection.Empty
     else {
-      val candidates = identities((whole ++ keyed).map(_._2))
-      val found      = mutable.ArrayBuffer.empty[Summary]
+      val candidates       = identities((whole ++ keyed).map(_._2))
+      val slicedCandidates = identities((whole ++ keyed ++ bounded).map(_._2))
+      val found            = mutable.ArrayBuffer.empty[Summary]
       def visit(p: LogicalPlan): Unit = {
         val summary = p match {
           case a: Aggregate =>
             slots(a)
               .flatMap(_ => chain(a.child, sourceOf, candidates))
               .map { case (input, leaf) => Summary(input, a, leaf, a.groupingExpressions.map(render)) }
-              .orElse(SlicedReads.detect(a, sourceOf, candidates).map { slice =>
-                val first = slice.reads.find(r => candidates.contains(r.leaf)).get
+              .orElse(SlicedReads.detect(a, sourceOf, slicedCandidates).map { slice =>
+                val first = slice.reads.find(r => slicedCandidates.contains(r.leaf)).get
                 Summary(first.input, a, first.leaf, a.groupingExpressions.map(render), Some(slice))
               })
           case f: Filter =>
@@ -310,7 +313,7 @@ private[commands] object MaintainedReads extends Logging {
       // The candidate reads each summary covers. A sliced summary also reads bounded inputs, which stay bounds.
       def reads(s: Summary): Seq[(String, LogicalPlan)] =
         s.slice.fold(Seq(s.input -> s.leaf))(_.reads.collect {
-          case r if candidates.contains(r.leaf) => r.input -> r.leaf
+          case r if slicedCandidates.contains(r.leaf) => r.input -> r.leaf
         })
       val covered = identities(found.flatMap(reads).map(_._2).toSeq)
       def whollyCovered(input: String): Boolean = whole.forall { case (read, leaf) =>
