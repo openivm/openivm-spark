@@ -5084,28 +5084,30 @@ case class CreateMaterializedViewCommand(
                   val retry = new ManagedCreateRetry
                   def attempt(): String = {
                     val retained = new RetainedCreateRegistration(isolated, create.name)
-                    retained.guard(create.runCreate(
-                    isolated,
-                    retry,
-                    retained,
-                    profile,
-                    sqlLog,
-                    createUpstreamReadKeys.toSet,
-                    createSourceKeys.toSet,
-                    managedParents,
-                    replacedDataPath,
-                    archived,
-                    approval,
-                    classification => createInsightClassification = Some(classification),
-                    attempted => {
-                      // A failure after metadata publication starts must leave a binding its retry can verify.
-                      if (attempted && publication.binding.isEmpty)
-                        publication.binding = Some(
-                          publication.previousFailure.flatten.getOrElse(OpenIvmStateSync.publicationBinding(spark))
-                        )
-                      publication.metadataPublicationAttempted = attempted
-                    }
-                    ))
+                    retained.guard(
+                      create.runCreate(
+                        isolated,
+                        retry,
+                        retained,
+                        profile,
+                        sqlLog,
+                        createUpstreamReadKeys.toSet,
+                        createSourceKeys.toSet,
+                        managedParents,
+                        replacedDataPath,
+                        archived,
+                        approval,
+                        classification => createInsightClassification = Some(classification),
+                        attempted => {
+                          // A failure after metadata publication starts must leave a binding its retry can verify.
+                          if (attempted && publication.binding.isEmpty)
+                            publication.binding = Some(
+                              publication.previousFailure.flatten.getOrElse(OpenIvmStateSync.publicationBinding(spark))
+                            )
+                          publication.metadataPublicationAttempted = attempted
+                        }
+                      )
+                    )
                   }
                   val outcome = retry.once(underLocks(attempt()))
                   // A view created before gets its extended statistics turned off once, when this CREATE restates it.

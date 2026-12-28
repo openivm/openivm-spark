@@ -25,27 +25,40 @@ class RetainedCreateRegistrationSpec extends AnyFunSpec with Matchers {
     Seq("prepare", "local", "restore", "verify").foreach { phase =>
       val log = root.resolve(s"$phase.log")
       val process = new ProcessBuilder(
-        (Seq(java, "-Xmx2g") ++ modules ++ Seq("-cp", System.getProperty("java.class.path"),
-          "org.openivm.spark.common.rocksdb.RetainedCreateRegistrationProbe", root.toString, phase)): _*
+        (Seq(java, "-Xmx2g") ++ modules ++ Seq(
+          "-cp",
+          System.getProperty("java.class.path"),
+          "org.openivm.spark.common.rocksdb.RetainedCreateRegistrationProbe",
+          root.toString,
+          phase
+        )): _*
       ).redirectErrorStream(true).redirectOutput(log.toFile).start()
-      try withClue(s"$phase: $log") {
-        process.waitFor(240, TimeUnit.SECONDS) shouldBe true
-        process.exitValue() shouldBe (if (phase == "prepare") 73 else 0)
-      } finally if (process.isAlive) process.destroyForcibly()
+      try
+        withClue(s"$phase: $log") {
+          process.waitFor(240, TimeUnit.SECONDS) shouldBe true
+          process.exitValue() shouldBe (if (phase == "prepare") 73 else 0)
+        }
+      finally if (process.isAlive) process.destroyForcibly()
     }
   }
 }
 
 private[rocksdb] object RetainedCreateRegistrationProbe {
   def main(args: Array[String]): Unit = {
-    val root = Paths.get(args(0))
+    val root  = Paths.get(args(0))
     val phase = args(1)
     val local = if (phase == "local" || phase == "prepare") "original" else phase
-    val spark = SparkSession.builder().master("local[1]").appName(s"capture-registration-$phase")
+    val spark = SparkSession
+      .builder()
+      .master("local[1]")
+      .appName(s"capture-registration-$phase")
       .config("spark.ui.enabled", "false")
       .config("spark.driver.host", "localhost")
       .config("spark.sql.shuffle.partitions", "1")
-      .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension,org.openivm.spark.OpenIvmSparkExtensions")
+      .config(
+        "spark.sql.extensions",
+        "io.delta.sql.DeltaSparkSessionExtension,org.openivm.spark.OpenIvmSparkExtensions"
+      )
       .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
       .config("spark.sql.catalogImplementation", "hive")
       .config("spark.hadoop.javax.jdo.option.ConnectionURL", s"jdbc:derby:;databaseName=$root/metastore;create=true")
@@ -58,42 +71,49 @@ private[rocksdb] object RetainedCreateRegistrationProbe {
       .config(FeatureGate.StateSyncWriterLeaseTtlKey, StateSyncWriterLeaseSpec.CrashTtl)
       .getOrCreate()
     try {
-      def sql(text: String): Unit = { spark.sql(text).collect(); () }
-      def store(name: String) = Paths.get(OpenIvmStatePaths.perMvDbPath(spark, name))
-      val src = "capreg_src"
-      val query = s"SELECT id FROM $src"
-      val options = "WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
+      def sql(text: String): Unit    = { spark.sql(text).collect(); () }
+      def store(name: String)        = Paths.get(OpenIvmStatePaths.perMvDbPath(spark, name))
+      val src                        = "capreg_src"
+      val query                      = s"SELECT id FROM $src"
+      val options                    = "WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
       def create(name: String): Unit = sql(s"CREATE MATERIALIZED VIEW $name AS $query")
       def exact(name: String): Unit = {
-        val actual = spark.sql(s"SELECT id FROM $name")
+        val actual   = spark.sql(s"SELECT id FROM $name")
         val expected = spark.sql(query)
         require(actual.exceptAll(expected).count() == 0 && expected.exceptAll(actual).count() == 0, name)
       }
       val failures = Seq("io", "runtime", "internal", "map")
       phase match {
         case "prepare" =>
-          sql(s"CREATE TABLE $src USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true') AS " +
-            "SELECT CAST(id % 2 AS INT) AS id, map('k', id) AS payload FROM range(3)")
+          sql(
+            s"CREATE TABLE $src USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true') AS " +
+              "SELECT CAST(id % 2 AS INT) AS id, map('k', id) AS payload FROM range(3)"
+          )
           failures.foreach { kind =>
             val name = s"capreg_$kind"
             val error = kind match {
-              case "io" => new IOException("capture read failed")
+              case "io"       => new IOException("capture read failed")
               case "internal" => new SparkException("INTERNAL_ERROR", Map("message" -> "capture read failed"), null)
-              case _ => new RuntimeException("capture read failed")
+              case _          => new RuntimeException("capture read failed")
             }
             if (kind == "map") spark.conf.unset(FeatureGate.RetainedCopyEnabledKey)
             else spark.conf.set(FeatureGate.RetainedCopyEnabledKey, "true")
             val projection = if (kind == "map") "id, payload" else "id"
             val failed = RetainedDeltaRows.afterCaptureOpenForTesting.withValue(() => throw error) {
-              Try(sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY INCREMENTAL STRICT AS " +
-                s"SELECT $projection FROM $src $options")).failed.get
+              Try(
+                sql(
+                  s"CREATE MATERIALIZED VIEW $name REFRESH POLICY INCREMENTAL STRICT AS " +
+                    s"SELECT $projection FROM $src $options"
+                )
+              ).failed.get
             }
             require(Iterator.iterate(failed)(_.getCause).takeWhile(_ != null).exists(_ eq error), failed.toString)
             require(Files.notExists(store(name)), name)
           }
           // Residue from older drivers: both the untouched empty store and one with an unpublished input segment.
           Seq("capreg_empty", "capreg_staged").foreach { name =>
-            val db = OpenIvmRocksDBRegistry.getOrOpen(spark, store(name).toString, OpenIvmStatePaths.PerMvColumnFamilies)
+            val db =
+              OpenIvmRocksDBRegistry.getOrOpen(spark, store(name).toString, OpenIvmStatePaths.PerMvColumnFamilies)
             db.withSession(())
           }
           RetainedDeltaRows.append(spark.sql(query), "capreg_staged", "unpublished", 0L, None)
@@ -129,7 +149,8 @@ private[rocksdb] object RetainedCreateRegistrationProbe {
           require(MvCatalog.lookup(spark, TableIdentifier("capreg_healthy")).nonEmpty)
           exact("capreg_healthy")
           val partial = "capreg_partial"
-          val db = OpenIvmRocksDBRegistry.getOrOpen(spark, store(partial).toString, OpenIvmStatePaths.PerMvColumnFamilies)
+          val db =
+            OpenIvmRocksDBRegistry.getOrOpen(spark, store(partial).toString, OpenIvmStatePaths.PerMvColumnFamilies)
           val key = RocksDBCodec.utf8("name")
           db.withBatch(batch => OpenIvmRocksDBBatchOps.put(db, batch, "meta", key, RocksDBCodec.utf8(partial)))
           require(Try(sql(s"DROP MATERIALIZED VIEW IF EXISTS $partial")).isFailure)

@@ -12,7 +12,7 @@ import org.openivm.spark.common.rocksdb.{OpenIvmStateBarrier, OpenIvmStateSync}
   * long before it prepares a registration or writes the target table.
   */
 private[commands] final class RetainedCreateRegistration(spark: SparkSession, name: TableIdentifier) {
-  private var window = Option.empty[OpenIvmStateBarrier.ReplacementWindow]
+  private var window       = Option.empty[OpenIvmStateBarrier.ReplacementWindow]
   private var writingTable = false
 
   def beforeCapture(): Unit = {
@@ -27,10 +27,12 @@ private[commands] final class RetainedCreateRegistration(spark: SparkSession, na
     catch {
       case failure: Throwable =>
         if (window.nonEmpty)
-          try OpenIvmStateBarrier.withMutation(spark) {
-            if (!writingTable || RetainedCreateRegistration.noTarget(spark, name))
-              MvCatalog.discardRetainedCreate(spark, name)
-          } catch { case cleanup: Throwable => failure.addSuppressed(cleanup) }
+          try
+            OpenIvmStateBarrier.withMutation(spark) {
+              if (!writingTable || RetainedCreateRegistration.noTarget(spark, name))
+                MvCatalog.discardRetainedCreate(spark, name)
+            }
+          catch { case cleanup: Throwable => failure.addSuppressed(cleanup) }
         throw failure
     } finally window.foreach(_.close())
 }
@@ -41,7 +43,7 @@ private[commands] object RetainedCreateRegistration {
 
   private def noTarget(spark: SparkSession, name: TableIdentifier): Boolean = {
     val conf = spark.sessionState.newHadoopConf()
-    val ids = Seq(name, MvCommandHelper.dataTableId(name))
+    val ids  = Seq(name, MvCommandHelper.dataTableId(name))
     ids.forall { id =>
       val location = new Path(MvCommandHelper.mvLocation(spark, id))
       !MvCatalog.relationExists(spark, MvCommandHelper.sqlIdent(id)) && !location.getFileSystem(conf).exists(location)
@@ -64,7 +66,7 @@ private[commands] object RetainedCreateRegistration {
           else {
             require(unambiguous && noTarget(spark, name), s"Cannot prove ${name.unquotedString} has no target")
             val (recordRemoval, _) = OpenIvmStateSync.prepareDropBackup(spark)
-            val removed = MvCatalog.discardRetainedCreate(spark, name)
+            val removed            = MvCatalog.discardRetainedCreate(spark, name)
             require(removed, s"Cannot prove ${name.unquotedString} contains only unpublished retained input")
             recordRemoval()
             true

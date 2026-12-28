@@ -107,7 +107,9 @@ private[spark] object RetainedDeltaRows {
     db.withSession {
       db.onlyUserKeys(OpenIvmStatePaths.PerMvColumnFamilies.toSet ++ Payloads) { (family, bytes) =>
         val text = RocksDBCodec.fromUtf8(bytes)
-        (family == Family && text.startsWith("accepted_input:staged:") && staged(text.stripPrefix("accepted_input:staged:"))) ||
+        (family == Family && text.startsWith("accepted_input:staged:") && staged(
+          text.stripPrefix("accepted_input:staged:")
+        )) ||
         (Payloads.contains(family) && text.startsWith("accepted_input:v1:") &&
           staged(text.stripPrefix("accepted_input:v1:").takeWhile(_ != ':')))
       }

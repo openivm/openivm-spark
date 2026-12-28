@@ -1573,8 +1573,7 @@ private[commands] object DeltaInputs extends Logging {
         if (rule.policy.skip) {
           beforeCapture()
           base.retain(view, CdfCreateSnapshots.readSnapshot(spark, source), source.version)
-        }
-        else base
+        } else base
       }
     }
     val state = json.createObjectNode()
