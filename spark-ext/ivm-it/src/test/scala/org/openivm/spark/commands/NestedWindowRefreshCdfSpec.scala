@@ -336,9 +336,26 @@ class NestedWindowRefreshCdfSpec extends IvmParitySpecBase("nested-window-refres
       Seq(
         "INSERT INTO nwr_peer_src VALUES (3,1,'d')",
         "DELETE FROM nwr_peer_src WHERE k = 2",
-        "UPDATE nwr_peer_src SET k = 6 WHERE k IS NULL"
+        "UPDATE nwr_peer_src SET k = 6 WHERE k IS NULL",
+        "INSERT INTO nwr_peer_src VALUES (2,1,'a'), (2,1,'b')",
+        "UPDATE nwr_peer_src SET k=4,t=NULL WHERE k=2 AND v='b'"
       )
     )
+    views.foreach { case (view, _) =>
+        val version = mvDataVersion(view)
+        val path    = mvDataLocation(view)
+        def rows(at: Long) = spark.read.format("delta").option("versionAsOf", at).load(path)
+        val after   = rows(version)
+        val before  = rows(version - 1L)
+        val changes = spark.read.format("delta").option("readChangeFeed", "true").option("startingVersion", version).load(path)
+        Seq("delete" -> before.exceptAll(after), "insert" -> after.exceptAll(before)).foreach { case (kind, expected) =>
+          val actual = changes.where(s"_change_type = '$kind'").selectExpr(after.columns: _*)
+          withClue(s"$view $kind images: ") {
+            actual.exceptAll(expected).count() shouldBe 0L
+            expected.exceptAll(actual).count() shouldBe 0L
+          }
+        }
+    }
     Seq("nwr_peer_lag", "nwr_peer_lead").foreach { view =>
       spark.read
         .format("delta")
