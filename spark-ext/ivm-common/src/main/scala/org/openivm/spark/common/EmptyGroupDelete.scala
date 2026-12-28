@@ -52,14 +52,21 @@ private[spark] object EmptyGroupDelete {
 
   /** A group MERGE that also removes the rows the program's emptied-group cleanup removes.
     *
-    * @param index     statement index of the MERGE
-    * @param deletes   indices of the program's cleanup deletes it absorbs
-    * @param keys      target columns the MERGE matches null-safely
-    * @param merge     the MERGE for a target that holds no row the cleanup removes
-    * @param stale     the MERGE that also deletes such rows of the target
-    * @param staleRows a query that returns a row when the target holds one
-    * @param nullGroup a query that returns a row when the MERGE changes a group whose keys are all NULL
-    * @param repair    the floating-point repair the MERGE also absorbs, if any
+    * A group whose keys are all NULL and that only one side of the MERGE holds matches nothing, yet satisfies the
+    * null-safe ON clause against the other side's NULL-padded row, which Delta re-tests, and must then meet one of
+    * the MERGE's conditional clauses. `unmatchedGroup` and `unmatchedRow` find such a group that would meet none.
+    *
+    * @param index          statement index of the MERGE
+    * @param deletes        indices of the program's cleanup deletes it absorbs
+    * @param keys           target columns the MERGE matches null-safely
+    * @param merge          the MERGE for a target that holds no row the cleanup removes
+    * @param stale          the MERGE that also deletes such rows of the target
+    * @param staleRows      a query that returns a row when the target holds one
+    * @param nullGroup      a query that returns a row when the MERGE changes a group whose keys are all NULL
+    * @param unmatchedGroup a query that returns a row when the MERGE would neither match nor insert such a group
+    * @param unmatchedRow   a query that returns a row when `stale` would neither match nor delete a target row
+    *                       whose keys are all NULL
+    * @param repair         the floating-point repair the MERGE also absorbs, if any
     */
   final case class Fold(
       index: Int,
@@ -69,6 +76,8 @@ private[spark] object EmptyGroupDelete {
       stale: String,
       staleRows: String,
       nullGroup: String,
+      unmatchedGroup: String,
+      unmatchedRow: String,
       repair: Option[Repair] = None
   )
 
@@ -301,7 +310,11 @@ private[spark] object EmptyGroupDelete {
     }
     if (!probed) return None
     // The stale-row probe resolves the table as the MERGE does.
-    val table = relation(m.targetTable).getOrElse(return None).map(quote).mkString(".")
+    val table      = relation(m.targetTable).getOrElse(return None).map(quote).mkString(".")
+    val (tv, sd)   = (quote(v), quote(d))
+    val sourceNull = keys.map { case (_, s) => s"$sd.${quote(s)} IS NULL" }.mkString(" AND ")
+    val storedNull = keys.map { case (k, _) => s"$tv.${quote(k)} IS NULL" }.mkString(" AND ")
+    val ctePrefix  = mergeSql.substring(0, head)
     Some(
       Fold(
         index,
@@ -310,7 +323,11 @@ private[spark] object EmptyGroupDelete {
         merge,
         stale,
         s"SELECT 1 FROM $table WHERE $cleanup LIMIT 1",
-        nullGroup
+        nullGroup,
+        s"${ctePrefix}SELECT 1 FROM $source $sd WHERE $sourceNull AND COALESCE(($inserted), FALSE) AND " +
+          s"NOT EXISTS (SELECT 1 FROM $table $tv WHERE $storedNull) LIMIT 1",
+        s"${ctePrefix}SELECT 1 FROM $table $tv WHERE $storedNull AND NOT COALESCE(($untouched), FALSE) AND " +
+          s"NOT EXISTS (SELECT 1 FROM $source $sd WHERE $sourceNull) LIMIT 1"
       )
     )
   }
@@ -401,13 +418,16 @@ private[spark] object EmptyGroupDelete {
     val changed  = repair.changed.map(quote).mkString(".")
     val affected = repair.keys.map { case (k, c) => s"openivm_changed.${quote(c)} AS ${quote(k)}" }.mkString(", ")
     // Program text is joined, never margin-stripped: a body line may begin with `||`.
-    val merge = Seq(
-      s"MERGE INTO $table $tv USING (",
+    val using = Seq(
       "SELECT " + (targetKeys.map(k => s"a.${quote(k)}") ++
         repair.sets.map { case (c, x) => s"n.${quote(x)} AS ${quote(c)}" } :+ s"n.$marker").mkString(", "),
       s"FROM (SELECT DISTINCT $affected FROM $changed openivm_changed) a",
       s"LEFT JOIN (SELECT r.*, TRUE AS $marker FROM (${repair.rows}) r) n",
-      "ON " + targetKeys.map(k => s"a.${quote(k)} <=> n.${quote(repairedKey(lower(k)))}").mkString(" AND "),
+      "ON " + targetKeys.map(k => s"a.${quote(k)} <=> n.${quote(repairedKey(lower(k)))}").mkString(" AND ")
+    ).mkString("\n")
+    val merge = Seq(
+      s"MERGE INTO $table $tv USING (",
+      using,
       s") $sd ON " + targetKeys.map(k => s"$tv.${quote(k)} <=> $sd.${quote(k)}").mkString(" AND "),
       s"WHEN MATCHED AND ($sd.$marker IS NULL${fresh.fold("")(p => s" OR COALESCE(($p), FALSE)")}) THEN DELETE",
       "WHEN MATCHED THEN UPDATE SET " + repair.sets
@@ -427,6 +447,9 @@ private[spark] object EmptyGroupDelete {
     if (!parses(merge, 0) || !parses(stale, untouched.size)) return None
     val nullGroup = s"SELECT 1 FROM $changed openivm_changed WHERE " +
       repair.keys.map { case (_, c) => s"openivm_changed.${quote(c)} IS NULL" }.mkString(" AND ") + " LIMIT 1"
+    val sourceNull = targetKeys.map(k => s"$sd.${quote(k)} IS NULL").mkString(" AND ")
+    val storedNull = targetKeys.map(k => s"$tv.${quote(k)} IS NULL").mkString(" AND ")
+    val skipped    = s"$sd.$marker IS NULL${fresh.fold("")(p => s" OR COALESCE(($p), FALSE)")}"
     Some(
       Fold(
         index,
@@ -436,6 +459,12 @@ private[spark] object EmptyGroupDelete {
         stale,
         s"SELECT 1 FROM $table WHERE ${cleanup.fold("false")(_.text)} LIMIT 1",
         nullGroup,
+        s"SELECT 1 FROM (\n$using\n) $sd WHERE $sourceNull AND ($skipped) AND " +
+          s"NOT EXISTS (SELECT 1 FROM $table $tv WHERE $storedNull) LIMIT 1",
+        untouched.fold(s"SELECT 1 FROM $table WHERE false LIMIT 1") { p =>
+          s"SELECT 1 FROM $table $tv WHERE $storedNull AND NOT COALESCE(($p), FALSE) AND NOT EXISTS (" +
+            nullGroup.stripSuffix(" LIMIT 1") + ") LIMIT 1"
+        },
         Some(Repair(index + 1 to index + 3, repair.rows, targetKeys.map(k => repairedKey(lower(k)))))
       )
     )

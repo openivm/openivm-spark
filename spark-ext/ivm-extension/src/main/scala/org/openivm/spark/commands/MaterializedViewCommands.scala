@@ -14704,8 +14704,10 @@ case class RefreshMaterializedViewCommand(
             // A delete and the insert after it publish one MERGE, so no reader sees the
             // target between them. Its source is analyzed before the target changes.
             // With deletion vectors Delta re-tests the ON clause on NULL-padded rows: a
-            // delete marker that holds against a target row of NULLs then reaches no
-            // clause, which Delta 4 rejects. Only such a MERGE is written copy-on-write.
+            // delete marker that holds against a target row of NULLs but matches no stored
+            // row then reaches no clause, which Delta rejects. The fused MERGE sends no such
+            // marker where it can tell; otherwise, when the delete's source holds one, the
+            // delete and the insert run as two statements.
             // Markers read from the rows a delete removes use the version this MERGE replaces.
             def keyedReplacement(
                 delete: String,
@@ -14728,13 +14730,10 @@ case class RefreshMaterializedViewCommand(
               ).toOption
                 .flatMap(pinned => fuse(Some(pinned)))
                 .orElse(fuse(None))
-                .map { fused =>
-                  val nullMarker = Try(spark.sql(scratch(fused.nullMarkers)).head(1).nonEmpty).getOrElse(true)
-                  scratch(fused.sql) -> (
-                    if (nullMarker) Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
-                    else Map.empty[String, String]
-                  )
-                }
+                .filterNot(
+                  _.nullMarkers.exists(markers => Try(spark.sql(scratch(markers)).head(1).nonEmpty).getOrElse(true))
+                )
+                .map(fused => scratch(fused.sql) -> Map.empty[String, String])
             }
             // Delta refuses the MERGE, before writing, when a target row matches more than one
             // delete marker. The delete and the insert then run as two statements.
@@ -17165,9 +17164,22 @@ case class RefreshMaterializedViewCommand(
                     }
                   // A fold that absorbs a floating-point repair reads the recomputed groups before its MERGE writes
                   // the target, so they must not read the target, and each must match at most one of its rows.
+                  // A group whose keys are all NULL and that only one side of the fold's MERGE holds would meet none
+                  // of its conditional clauses when Delta re-tests it against the other side's NULL-padded row.
                   // Otherwise the program runs as written.
+                  lazy val countMergeStale =
+                    atomicCountMerge
+                      .filter(_.index == idx)
+                      .exists(plan => executeSqlRowsAt(plan.staleRows, idx).nonEmpty)
                   lazy val countMergeEligible = atomicCountMerge.filter(_.index == idx).forall { plan =>
-                    plan.repair.forall { repair =>
+                    // A probe that cannot run leaves the program as written.
+                    def holds(probe: String) = executeSqlRowsAt(probe, idx).nonEmpty
+                    val oneSided = Try {
+                      (holds(plan.nullGroup) && holds(plan.unmatchedGroup)) ||
+                        (countMergeStale && holds(plan.unmatchedRow))
+                    }.getOrElse(true)
+                    if (oneSided) profile.appendStep("empty_group_fold_eligibility", "rejected=null_group", 0L)
+                    !oneSided && plan.repair.forall { repair =>
                       val rejection = Try {
                         val execution = spark.sql(repair.rows).queryExecution
                         val current   = execution.optimizedPlan
@@ -17371,40 +17383,24 @@ case class RefreshMaterializedViewCommand(
                     // The signed stage was written before the target MERGE.
                     ()
                   } else if (atomicCountMerge.exists(_.index == idx) && countMergeEligible) {
-                    val plan     = atomicCountMerge.get
-                    val schema   = spark.table(sqlIdent(mergeTargetId)).schema
-                    val resolver = spark.sessionState.conf.resolver
-                    // Only a target that already holds a row the cleanup removes needs the arm that joins every
-                    // unmatched target row.
-                    val stale = executeSqlRowsAt(plan.staleRows, idx).nonEmpty
-                    // With deletion vectors Delta re-tests the null-safe ON condition on null-padded
-                    // outer rows. A group whose keys are all NULL and that only one side holds can then
-                    // appear matched, and Delta 4.2 fails the MERGE when none of its clauses applies.
-                    // Only a batch that changes such a group, or removes stale rows, rewrites the touched files.
-                    val copyOnWrite =
-                      if (
-                        plan.keys.forall(key => schema.find(f => resolver(f.name, key)).forall(_.nullable)) &&
-                        (stale || executeSqlRowsAt(plan.nullGroup, idx).nonEmpty)
-                      ) Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
-                      else Map.empty[String, String]
+                    val plan  = atomicCountMerge.get
+                    val stale = countMergeStale
                     // The fold deletes the emptied groups itself, so no cleanup follows it.
                     trailingTargetWrites = false
                     withPlanTimeBroadcastDisabled {
-                      withSessionConf(spark, copyOnWrite) {
-                        executeSqlAt(
-                          if (stale) plan.stale else plan.merge,
-                          idx,
-                          sourceIndex = Some(idx),
-                          sourceDispatchRule =
-                            if (plan.repair.isDefined) "floating-repair-fold@1" else "empty-group-fold@1",
-                          covers = (Seq(idx) ++ plan.deletes ++ plan.repair.toSeq.flatMap(_.statements)).max
-                        )
-                      }
+                      executeSqlAt(
+                        if (stale) plan.stale else plan.merge,
+                        idx,
+                        sourceIndex = Some(idx),
+                        sourceDispatchRule =
+                          if (plan.repair.isDefined) "floating-repair-fold@1" else "empty-group-fold@1",
+                        covers = (Seq(idx) ++ plan.deletes ++ plan.repair.toSeq.flatMap(_.statements)).max
+                      )
                     }
                     appliedCountCleanup = true
                     profile.appendStep(
                       if (plan.repair.isDefined) "floating_repair_fold" else "empty_group_fold",
-                      s"stale=$stale;copy_on_write=${copyOnWrite.nonEmpty}",
+                      s"stale=$stale",
                       0L
                     )
                   } else if (appliedCountCleanup && atomicCountMerge.exists(_.deletes.contains(idx))) {
@@ -17414,32 +17410,17 @@ case class RefreshMaterializedViewCommand(
                   ) {
                     logSkippedStmt(idx, "floating_repair_folded")
                   } else if (atomicApply.isDefined) {
-                    val plan     = atomicApply.get
-                    val schema   = spark.table(sqlIdent(mergeTargetId)).schema
-                    val resolver = spark.sessionState.conf.resolver
-                    // The same null-padded re-test can match a changed group whose keys are all NULL and that
-                    // the target does not hold. Only a batch that changes such a group rewrites the touched files.
-                    val copyOnWrite =
-                      if (
-                        plan.keys.forall(key => schema.find(f => resolver(f.name, key)).forall(_.nullable)) &&
-                        executeSqlRowsAt(
-                          s"SELECT 1 FROM (${plan.affected}) a WHERE ${plan.keys.map(k => s"a.$k IS NULL").mkString(" AND ")} LIMIT 1",
-                          idx
-                        ).nonEmpty
-                      ) Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
-                      else Map.empty[String, String]
+                    val plan = atomicApply.get
                     withPlanTimeBroadcastDisabled {
-                      withSessionConf(spark, copyOnWrite) {
-                        // It replaces each group it touches with that group's recomputed row and leaves no empty
-                        // group, so a cleanup after it can delete only rows that the recorded state already held.
-                        trailingTargetWrites = false
-                        executeSqlAt(
-                          plan.sql,
-                          idx,
-                          sourceDispatchRule = "atomic-group-recompute-apply@1",
-                          covers = idx + 1
-                        )
-                      }
+                      // It replaces each group it touches with that group's recomputed row and leaves no empty
+                      // group, so a cleanup after it can delete only rows that the recorded state already held.
+                      trailingTargetWrites = false
+                      executeSqlAt(
+                        plan.sql,
+                        idx,
+                        sourceDispatchRule = "atomic-group-recompute-apply@1",
+                        covers = idx + 1
+                      )
                     }
                     atomicAggregateApplied = Some(idx + 1)
                     profile.appendStep("atomic_group_apply_eligibility", "eligible", 0L)
@@ -19324,6 +19305,9 @@ case class RefreshMaterializedViewCommand(
     val emptyColumns = schema.fields.map(f => s"CAST(NULL AS ${f.dataType.sql}) AS ${quoteCol(f.name)}")
     // Keep the affected key in a separate, source-typed column. Casting it
     // into a target column could change the original NULL-safe comparison.
+    // A NULL key marker is sent only when a stored row's partition is NULL: one
+    // that matches no row holds against the NULL-padded row Delta re-tests with
+    // deletion vectors, and then reaches no clause.
     val sql =
       s"""|MERGE INTO $targetRef AS v
           |USING (
@@ -19334,6 +19318,8 @@ case class RefreshMaterializedViewCommand(
           |  SELECT DISTINCT ${emptyColumns.mkString(", ")}, ${shape.affectedCol} AS $keyName,
           |         true AS $deleteName
           |  FROM ${quoteCol(shape.affectedViewName)}
+          |  WHERE ${shape.affectedCol} IS NOT NULL OR
+          |        EXISTS (SELECT 1 FROM $targetRef AS v WHERE v.${shape.partitionCol} IS NULL)
           |) AS d
           |ON d.$deleteName AND v.${shape.partitionCol} IS NOT DISTINCT FROM d.$keyName
           |WHEN MATCHED THEN DELETE

@@ -30,6 +30,35 @@ class KeyedLookupCdfSpec extends IvmParitySpecBase("keyed-lookups") with CdfMode
     steps should not contain "execute_full_refresh_writer"
   }
 
+  it("repairs a non-null fact key when a dimension also deletes unmatched NULL keys") {
+    val view = "nkg_lookup_mv"
+    sql("CREATE TABLE nkg_fact (owner_key STRING NOT NULL, item INT) USING DELTA")
+    sql("CREATE TABLE nkg_instance (owner_key STRING, label STRING) USING DELTA")
+    sql("CREATE TABLE nkg_service (owner_key STRING, name STRING) USING DELTA")
+    sql("INSERT INTO nkg_fact VALUES ('a', 1), ('a', 1), ('b', 2), ('c', 3)")
+    sql("INSERT INTO nkg_instance VALUES ('a', 'old'), ('b', 'keep'), (NULL, 'one'), (NULL, 'two')")
+    // Exceed the 1 MiB hashed predicate budget so the repair uses a MERGE, not a slice overwrite.
+    sql("INSERT INTO nkg_instance SELECT concat('unused-', id), 'old' FROM range(131073)")
+    sql("INSERT INTO nkg_service VALUES ('a', 'first'), ('c', 'last')")
+    val query = """SELECT md5(concat(f.owner_key, '-', cast(f.item AS STRING))) AS digest,
+                  |       f.owner_key, f.item, i.label, s.name
+                  |FROM nkg_fact f
+                  |LEFT JOIN nkg_instance i ON f.owner_key = i.owner_key
+                  |LEFT JOIN nkg_service s ON f.owner_key = s.owner_key""".stripMargin
+    val vectors  = "spark.databricks.delta.properties.defaults.enableDeletionVectors"
+    val previous = spark.conf.getOption(vectors)
+    spark.conf.set(vectors, "true")
+    try sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+    finally previous.fold(spark.conf.unset(vectors))(spark.conf.set(vectors, _))
+    sql("DELETE FROM nkg_instance WHERE owner_key IS NULL OR label = 'old'")
+    refreshMv(view)
+    assertMvCorrect(view, query)
+    checkProfile(view, "digest_key_repair", 1)
+    checkProfile(view, "clocked_slice_relational", 1)
+    DeltaLog.forTable(spark, mvDataLocation(view)).update().allFiles.where("deletionVector IS NOT NULL").count() should
+      be > 0L
+  }
+
   it("repairs every matching row in a digest group when chained left lookups change") {
     val view = "digest_lookup_mv"
     sql("CREATE TABLE fact (id STRING, sub STRING, code INT) USING DELTA")

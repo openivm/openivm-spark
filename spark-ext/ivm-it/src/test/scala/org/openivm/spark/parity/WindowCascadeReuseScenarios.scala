@@ -1,6 +1,7 @@
 package org.openivm.spark.parity
 
 import org.apache.spark.sql.Row
+import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.types._
 import org.openivm.spark.common.{
   ChangeFeedMode,
@@ -256,6 +257,35 @@ abstract class WindowCascadeReuseScenarios(compileCacheEnabled: Boolean)
       refreshMv("wcl_mv")
       assertMvCorrect("wcl_mv", query)
       assertAtomicCdfTargetWrite("wcl_mv")
+    }
+
+    itCdf("sends the atomic MERGE a NULL partition marker only when a stored partition is NULL") {
+      sql("CREATE TABLE wcn_events(id BIGINT, seq INT, payload BIGINT) USING DELTA")
+      sql("INSERT INTO wcn_events SELECT id, 1, id FROM range(10001)")
+      val query =
+        "SELECT id, seq, payload, LAG(payload) OVER (PARTITION BY id ORDER BY seq) AS previous_payload FROM wcn_events"
+      val vectors  = "spark.databricks.delta.properties.defaults.enableDeletionVectors"
+      val previous = spark.conf.getOption(vectors)
+      spark.conf.set(vectors, "true")
+      try sql(s"CREATE MATERIALIZED VIEW wcn_mv AS $query")
+      finally previous.fold(spark.conf.unset(vectors))(spark.conf.set(vectors, _))
+      // The first NULL partition arrives in the same batch as a change to every stored partition.
+      Seq(
+        Seq("UPDATE wcn_events SET payload = payload + 1", "INSERT INTO wcn_events VALUES (NULL, 1, -1)"),
+        Seq("UPDATE wcn_events SET payload = payload + 1")
+      ).foreach { batch =>
+        batch.foreach(sql)
+        RefreshSqlLogCatalog.removeAll(spark)
+        refreshMv("wcn_mv")
+        assertMvCorrect("wcn_mv", query)
+        assertAtomicCdfTargetWrite("wcn_mv")
+      }
+      DeltaLog
+        .forTable(spark, mvDataLocation("wcn_mv"))
+        .update()
+        .allFiles
+        .where("deletionVector IS NOT NULL")
+        .count() should be > 0L
     }
 
     it("refreshes existing and new partitions and preserves the downstream feed") {
