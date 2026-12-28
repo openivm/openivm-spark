@@ -14,7 +14,7 @@ import java.util.concurrent.TimeUnit
 import scala.jdk.CollectionConverters._
 
 private[rocksdb] object GcReferencePublicationWitness {
-  def session(warehouse: Path, destination: Path): SparkSession =
+  def session(warehouse: Path, destination: Path, incremental: Boolean = false): SparkSession =
     SparkSession
       .builder()
       .master("local[1]")
@@ -27,6 +27,7 @@ private[rocksdb] object GcReferencePublicationWitness {
       .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
       .config(FeatureGate.StateSyncUriKey, destination.toUri.toString)
       .config(FeatureGate.StateSyncRetainGenerationsKey, "10")
+      .config(FeatureGate.StateSyncIncrementalEnabledKey, incremental.toString)
       .getOrCreate()
 
   def main(args: Array[String]): Unit = {
@@ -106,6 +107,44 @@ class GcReferencePublicationWitnessSpec extends AnyFunSpec with Matchers {
         process.waitFor(10, TimeUnit.SECONDS)
       }
     }
+  }
+
+  it("keeps an aged INSERT registered after the orphan scan and captured by the async V3 publication") {
+    val root        = Files.createTempDirectory(Paths.get("target").toAbsolutePath, "gc-late-insert-")
+    val destination = Files.createDirectory(root.resolve("published"))
+    val warehouse   = root.resolve("writer")
+    val spark       = GcReferencePublicationWitness.session(warehouse, destination, incremental = true)
+    val payload     = warehouse.resolve("_ivm/staging/default_witness_source/INSERT/late")
+    try {
+      OpenIvmStateSync.maybeRestore(spark)
+      spark.range(1).write.format("delta").save(payload.toUri.toString)
+      val old      = java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis() - TimeUnit.DAYS.toMillis(2))
+      val children = Files.list(payload)
+      try children.iterator().asScala.foreach(path => Files.setLastModifiedTime(path, old))
+      finally children.close()
+      Files.setLastModifiedTime(payload, old)
+      val scanned   = OpenIvmGarbageCollector.prepare(spark).get
+      val published = new java.util.concurrent.CountDownLatch(1)
+      OpenIvmStateBarrier.withMutation(spark) {
+        OpenIvmStateSync.backupForCommand(
+          spark,
+          () => {
+            OpenIvmGarbageCollector.sweepNow(spark, scanned, System.currentTimeMillis())
+            published.countDown()
+          }
+        )
+        StagingCatalog.record(
+          spark,
+          StagingDelta("default.witness_source", "INSERT", payload.toUri.toString, new Timestamp(1000L), Nil)
+        )
+      }
+      published.await(60, TimeUnit.SECONDS) shouldBe true
+      Files.exists(payload) shouldBe true
+    } finally {
+      OpenIvmRocksDBRegistry.closeAll()
+      spark.stop()
+    }
+    freshProcess("restore", root, destination, payload.toUri.toString)(())
   }
 
   describe("OneLake collector admission, with no deletion or remote requests") {

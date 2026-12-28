@@ -24,7 +24,7 @@ import scala.util.control.NonFatal
  * referenced, left by a driver that stopped between writing and recording them, are swept in the
  * background once older than [[FeatureGate.GcOrphanGracePeriodKey]], together with mirrored
  * telemetry spans older than [[FeatureGate.TelemetryOneLakeRetentionKey]]. The sweep works from
- * the plan's snapshot of references and touches only the file system.
+ * the plan's snapshot of references only while no new staging records have invalidated it.
  */
 object OpenIvmGarbageCollector {
   private val log = LoggerFactory.getLogger(getClass)
@@ -34,12 +34,14 @@ object OpenIvmGarbageCollector {
     * @param tombstoned locations whose records were pruned
     * @param referenced locations referenced by staging records, MV metadata, or the cached view
     *                   deltas staging records reference
+    * @param stagingUnchanged checks whether the staging scan still covers all registrations at deletion
     * @param scanStartedMs latest safe reference point for aging orphans, even if publication stalls
     */
   final case class Plan(
       tombstoned: Set[String],
       referenced: Set[String],
-      scanStartedMs: Long = System.currentTimeMillis()
+      scanStartedMs: Long = System.currentTimeMillis(),
+      stagingUnchanged: () => Boolean = () => true
   ) {
     private[common] def orphanCutoff(spark: SparkSession, nowMs: Long): Long =
       math.min(scanStartedMs, nowMs) - FeatureGate.gcOrphanGracePeriodMs(spark)
@@ -67,6 +69,7 @@ object OpenIvmGarbageCollector {
       warehouse: Path,
       stateRoot: String,
       protectedPaths: Set[String],
+      stagingUnchanged: () => Boolean,
       cutoffMs: Long,
       telemetry: Option[(Path, Long)],
       gcTelemetry: Option[GcTelemetryContext],
@@ -140,7 +143,8 @@ object OpenIvmGarbageCollector {
       var status    = "success"
       var planned   = Option.empty[Plan]
       try {
-        val scanStartedMs = System.currentTimeMillis()
+        val stagingUnchanged = OpenIvmStateBarrier.stagingScan(spark)
+        val scanStartedMs    = System.currentTimeMillis()
         planned = StagingCatalog.garbageCollectionPaths(spark, sweepDue).map { stagingPaths =>
           catalogScans.incrementAndGet()
           val metadataReferences = MvCatalog
@@ -153,7 +157,8 @@ object OpenIvmGarbageCollector {
           Plan(
             stagingPaths.tombstoned,
             recorded ++ metadataReferences ++ StagingDeltaView.CachedViewDeltaRef.inputsOf(recorded),
-            scanStartedMs
+            scanStartedMs,
+            stagingUnchanged
           )
         }
         if (planned.isEmpty) status = "empty"
@@ -220,7 +225,7 @@ object OpenIvmGarbageCollector {
     var sweepScheduled    = 0L
     try {
       val removed = candidates.tombstoned.filterNot(candidates.referenced.contains).filter { location =>
-        try deleteLocation(spark.sessionState.newHadoopConf(), location)
+        try candidates.stagingUnchanged() && deleteLocation(spark.sessionState.newHadoopConf(), location)
         catch {
           case NonFatal(error) =>
             log.warn(s"openivm gc: cannot delete $location: $error")
@@ -238,6 +243,7 @@ object OpenIvmGarbageCollector {
           new Path(LakehouseRoots.workRoot(spark)),
           OpenIvmStateBarrier.root(spark).toString,
           candidates.referenced ++ candidates.tombstoned,
+          candidates.stagingUnchanged,
           candidates.orphanCutoff(spark, now),
           FeatureGate
             .oneLakeTelemetryDir(spark)
@@ -269,6 +275,7 @@ object OpenIvmGarbageCollector {
       new Path(LakehouseRoots.workRoot(spark)),
       OpenIvmStateBarrier.root(spark).toString,
       plan.referenced ++ plan.tombstoned,
+      plan.stagingUnchanged,
       plan.orphanCutoff(spark, nowMs),
       FeatureGate
         .oneLakeTelemetryDir(spark)
@@ -286,7 +293,9 @@ object OpenIvmGarbageCollector {
     afterSweepDeleteHookForTesting = hook
 
   private def deleteSweepPath(sweep: Sweep, fs: FileSystem, path: Path, recursive: Boolean): Boolean = {
-    val deleted = OpenIvmStateBarrier.withDbMutation(sweep.stateRoot) { fs.delete(path, recursive) }
+    val deleted = OpenIvmStateBarrier.withDbMutation(sweep.stateRoot) {
+      (!recursive || sweep.stagingUnchanged()) && fs.delete(path, recursive)
+    }
     if (deleted) afterSweepDeleteHookForTesting(path)
     deleted
   }
