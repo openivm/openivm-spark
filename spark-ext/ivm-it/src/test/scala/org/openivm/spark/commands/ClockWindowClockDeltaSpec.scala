@@ -106,20 +106,31 @@ class ClockWindowClockDeltaSpec extends IvmParitySpecBase("clock-window-clock-de
       override def onTaskEnd(event: SparkListenerTaskEnd): Unit =
         Option(event.taskMetrics).foreach(m => read.addAndGet(m.inputMetrics.recordsRead))
     }
-    OpenIvmCostCountBus.drain(sc)
-    sc.addSparkListener(listener)
-    try {
-      EvaluationClock.withFixedClock(hours(3)) {
-        sql(s"REFRESH MATERIALIZED VIEW cwcd_counts_v EXPECT QUERY HASH '$hash' IF EXISTS").collect()
-      }
+    def measured(at: Instant): (Long, Set[String]) = {
       OpenIvmCostCountBus.drain(sc)
-    } finally sc.removeSparkListener(listener)
-    assertMvCorrect("cwcd_counts_v", frozen(query, hours(3)))
+      read.set(0L)
+      sc.addSparkListener(listener)
+      val id =
+        try {
+          val refreshId = EvaluationClock.withFixedClock(at) {
+            sql(s"REFRESH MATERIALIZED VIEW cwcd_counts_v EXPECT QUERY HASH '$hash' IF EXISTS").head().getString(4)
+          }
+          OpenIvmCostCountBus.drain(sc)
+          refreshId
+        } finally sc.removeSparkListener(listener)
+      assertMvCorrect("cwcd_counts_v", frozen(query, at))
+      read.get() -> RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == id).map(_.stepName).toSet
+    }
+    val (sparseReads, sparse) = measured(hours(3))
+    sparseReads should be < interior.toLong
+    sparse should contain("clock_window_signed_aggregate")
+    refreshed("cwcd_counts_v", query, hours(20))
+    val (denseReads, dense) = measured(hours(40))
     org.apache.logging.log4j.LogManager
       .getLogger(getClass)
-      .info(s"Sliding scalar aggregate: ${read.get()} records read")
-    read.get() should be < interior.toLong
-    refreshed("cwcd_counts_v", query, hours(40)).keySet should contain("clock_window_signed_aggregate")
+      .info(s"Sliding scalar aggregate: sparse=$sparseReads dense=$denseReads")
+    denseReads should be < interior.toLong
+    dense should contain("clock_window_dense_departure")
     refreshed("cwcd_counts_v", query, hours(72)).keySet should contain("clock_window_signed_aggregate")
     spark.conf.set(FeatureGate.ClockWindowRegionProofEnabledKey, "false")
     try refreshed("cwcd_counts_v", query, hours(72.5)).keySet should not contain "clock_window_signed_aggregate"

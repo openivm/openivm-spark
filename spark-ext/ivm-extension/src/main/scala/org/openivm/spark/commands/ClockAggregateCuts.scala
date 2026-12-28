@@ -21,7 +21,9 @@ private[commands] object ClockAggregateCuts {
     val batch = input.batches.headOption
     val supported = batch.forall(b =>
       b.hasBaseline && b.endVersionInclusive > b.startVersionExclusive &&
-        shape.sourceNames.contains(b.baseTable) && (shape.sourceNames.size == 1 || allowJoinedImages) && input.batches.size == 1
+        shape.sourceNames.contains(
+          b.baseTable
+        ) && (shape.sourceNames.size == 1 || allowJoinedImages) && input.batches.size == 1
     )
     supported && input.rowsProven && input.regional && input.originalTables.isEmpty && !input.reconcileOwners &&
     input.agedPrior.isEmpty && input.policies.values.forall(!_.skip) &&
@@ -33,7 +35,7 @@ private[commands] object ClockAggregateCuts {
     } && DeltaTableVersion.requireLatest(spark, input.meta.location) == input.meta.lastVersion
   }
 
-  def parts(shape: SlidingClockAggregate.Shape, input: ClockedCdf.Inputs, from: Long, to: Long): Parts = {
+  def parts(shape: SlidingClockAggregate.Shape, input: ClockedCdf.Inputs, from: Long, to: Long): Option[Parts] = {
     val spark = input.spark
     val zone  = spark.sessionState.conf.sessionLocalTimeZone
     val edges = shape.bounds.map { b =>
@@ -45,6 +47,7 @@ private[commands] object ClockAggregateCuts {
       val floor = b.isInstanceOf[GreaterThan] || b.isInstanceOf[GreaterThanOrEqual]
       (b.withNewChildren(Seq(b.left, old)), b.withNewChildren(Seq(b.left, now)), if (floor) cmp else -cmp)
     }
+    if (ClockDepartureCost.preferCurrent(input, shape.source, edges)) return None
     def band(entering: Boolean): Option[Expression] = {
       val other = edges.collect {
         case (old, _, direction) if entering && direction < 0  => Not(old): Expression
@@ -63,11 +66,13 @@ private[commands] object ClockAggregateCuts {
         image("delete", "update_preimage") -> image("insert", "update_postimage")
       }
     }
-    Parts(
-      images.map(_._1),
-      images.map(_._2),
-      band(false).map(Read(input.pinned, _)),
-      band(true).map(Read(input.pinned, _))
+    Some(
+      Parts(
+        images.map(_._1),
+        images.map(_._2),
+        band(false).map(Read(input.pinned, _)),
+        band(true).map(Read(input.pinned, _))
+      )
     )
   }
 }

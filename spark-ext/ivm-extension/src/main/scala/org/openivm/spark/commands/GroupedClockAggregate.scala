@@ -69,7 +69,7 @@ private[commands] object GroupedClockAggregate {
     val spark = input.spark
     if (!ClockAggregateCuts.eligible(shape.scalar, input, allowJoinedImages = false)) return None
     Try {
-      val cuts   = ClockAggregateCuts.parts(shape.scalar, input, from, to)
+      val cuts   = ClockAggregateCuts.parts(shape.scalar, input, from, to).getOrElse(return None)
       val prior  = StatementClockProjection.previousRows(spark, input.meta)
       val output = shape.aggregate.output
       require(prior.schema.fields.map(f => f.name -> f.dataType).toSeq == output.map(a => a.name -> a.dataType))

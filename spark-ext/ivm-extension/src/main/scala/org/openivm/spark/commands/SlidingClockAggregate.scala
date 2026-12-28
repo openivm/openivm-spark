@@ -99,7 +99,7 @@ private[commands] object SlidingClockAggregate extends PredicateHelper {
       )
       val old = prior.take(2)
       require(old.length == 1)
-      val cuts = ClockAggregateCuts.parts(shape, input, from, to)
+      val cuts = ClockAggregateCuts.parts(shape, input, from, to).getOrElse(return None)
       def aggregate(read: Option[ClockAggregateCuts.Read]): Seq[Long] =
         read.fold(Seq.fill(shape.aggregate.output.size)(0L)) { r =>
           val result = r.rows(spark, shape.aggregate, shape.source).head()

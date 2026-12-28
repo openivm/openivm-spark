@@ -96,6 +96,14 @@ class GroupedClockAggregateSpec extends IvmParitySpecBase("grouped-clock-aggrega
     RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == id).map(_.stepName) should contain(
       "clock_window_signed_groups"
     )
+    refreshed(view, query, hours(18))
+    val (denseId, denseReads) = measuredRefresh(view, hours(40))
+    assertMvCorrect(view, frozen(query, hours(40)))
+    org.apache.logging.log4j.LogManager.getLogger(getClass).info(s"Grouped clock expiry: $denseReads records read")
+    denseReads should be < interior.toLong
+    RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == denseId).map(_.stepName) should contain(
+      "clock_window_dense_departure"
+    )
     refreshed(view, query, hours(72)).keySet should contain("clock_window_signed_groups")
     sql(s"INSERT INTO $table VALUES (${ts(hours(72))}, NULL, -3)")
     refreshed(view, query, hours(73))("clock_window_signed_groups") shouldBe "changed_source"

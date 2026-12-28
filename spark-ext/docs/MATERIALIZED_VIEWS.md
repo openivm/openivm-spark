@@ -3015,6 +3015,11 @@ The refresh recomputes the whole view instead when:
 - its table does not hold rows its `CREATE` loaded or a refresh of this build wrote, as on the first
   refresh after an upgrade or after a commit changed its rows outside OpenIVM's refreshes (#597).
 
+On a clock-only tick, a dense departing partition can cost more to subtract than the current window costs to read.
+For a single input with partition filters, refresh compares the selected files.
+If the departing files exceed 16 KiB and the entire new window has fewer file bytes, refresh uses
+the current-window recompute (`clock_window_dense_departure`). These estimates choose work, not results.
+
 With `spark.openivm.profile.refresh=true` the refresh records `clock_window_region` with the
 values that moved and the ranges it compared, `clock_window_region_generator` with the key range it
 fed a generator of slices, or `clock_window_region_skipped` with the reason.
