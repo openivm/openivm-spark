@@ -2,6 +2,7 @@ package org.openivm.spark.streaming
 
 import org.apache.hadoop.fs.{FileUtil, Path}
 import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.openivm.spark.commands.CreateStreamingTableCommand
 import org.openivm.spark.common.{FeatureGate, StreamingDependencyCatalog}
 import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
@@ -73,6 +74,8 @@ class StreamingMetadataIsolationSpec extends IvmParitySpecBase("streaming-metada
     try intercept[AnalysisException](resolve()).getMessage should include("Ambiguous DROP archive")
     finally fs.delete(duplicate, true)
     write(olderEvent, "{")
+    val payload = new Path(older, "offsets/retained")
+    write(payload, "historical payload")
     val definition      = new Path(older, s"$OpenIvmDirectory/$DefinitionFile")
     val priorDefinition = readText(fs, definition)
     write(definition, "null")
@@ -83,6 +86,7 @@ class StreamingMetadataIsolationSpec extends IvmParitySpecBase("streaming-metada
     cold.sql(s"DROP STREAMING TABLE IF EXISTS $name").head().getAs[String]("status") shouldBe "dropped"
     readText(fs, olderEvent) shouldBe "{"
     readText(fs, definition) shouldBe priorDefinition
+    readText(fs, payload) shouldBe "historical payload"
     fs.exists(new Path(current.dataPath)) shouldBe false
     StreamingDropRecovery.pendingDrop(cold, current.identity) shouldBe false
     StreamingDependencyCatalog.lookup(cold, current.identity) shouldBe empty

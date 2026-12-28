@@ -911,6 +911,17 @@ archive without reusing an occupied path or archiving the checkpoint again.
 Keep the proof with the original event and definition; a rebuild event by
 itself is not evidence of a completed DROP.
 
+An unreadable live manifest is not treated as an absent manifest during raw
+Delta input-scope preparation: read and parse errors propagate before lifecycle
+writes. A genuinely absent manifest still follows first-creation recovery.
+
+When locating one known streaming generation's archive, a malformed historical
+event can be excluded only if its intact definition proves a different Delta
+and streaming-table generation at the same owned path. The historical archive
+is retained with a warning. Missing or corrupt definitions, corruption of the
+required event, and multiple matching archives still refuse recovery. This
+exclusion does not authorize pruning or apply to unbound archive searches.
+
 Recreate previously analyzed source DataFrames/Datasets after a destructive
 same-path rebuild. OpenIVM rejects a resolved Delta reader whose bound table
 identity differs from the current source generation before creating its target.

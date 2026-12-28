@@ -8,8 +8,6 @@ import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.openivm.spark.commands.{DeltaInputPlan, RetainedProjection}
 import org.openivm.spark.common.DeltaSourcePolicy
 
-import scala.util.Try
-
 /** A command-local binding. Versions are observations, not permission to change the source,
   * checkpoint, storage roots, or retained shape while a writer is running.
   */
@@ -236,7 +234,12 @@ private[streaming] object StreamingInputScope {
       )
     }
     // The scopes the stream's checkpoint recorded, which stay its scopes while this driver proves them (#511).
-    val recorded = existing.flatMap(owned => Try(StreamingTableMetadata.readManifest(spark, owned)).toOption)
+    val recorded = existing.flatMap { owned =>
+      val path = StreamingTableMetadata.definitionPath(owned)
+      if (path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path))
+        Some(StreamingTableMetadata.readManifest(spark, owned))
+      else None
+    }
     val scope = DeltaInputPlan.streaming(
       spark,
       identity,
