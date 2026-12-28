@@ -1,19 +1,20 @@
 package org.openivm.spark.commands
 
 import com.fasterxml.jackson.databind.ObjectMapper
+import org.apache.hadoop.fs.{FileUtil, Path}
 import org.apache.spark.sql.AnalysisException
-import org.openivm.spark.common.FeatureGate
+import org.openivm.spark.common.{FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import java.time.Instant
 
 class ClockWindowJoinedRanksSpec extends IvmParitySpecBase("clock-window-joined-ranks") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
-    FeatureGate.ProfileRefreshKey -> "true",
-    FeatureGate.ClockWindowMaxLookupBytesKey -> "1",
-    FeatureGate.StateSyncAsyncEnabledKey -> "false",
-    "spark.sql.session.timeZone" -> "UTC",
-    "spark.sql.catalogImplementation" -> "hive",
+    FeatureGate.ProfileRefreshKey                 -> "true",
+    FeatureGate.ClockWindowMaxLookupBytesKey      -> "1",
+    FeatureGate.StateSyncAsyncEnabledKey          -> "false",
+    "spark.sql.session.timeZone"                  -> "UTC",
+    "spark.sql.catalogImplementation"             -> "hive",
     "spark.hadoop.javax.jdo.option.ConnectionURL" -> s"jdbc:derby:;databaseName=$warehouseDir/metastore;create=true"
   )
 
@@ -31,8 +32,10 @@ class ClockWindowJoinedRanksSpec extends IvmParitySpecBase("clock-window-joined-
     val hash = "491c491c491c491c491c491c491c491c"
     def create(name: String, body: String): Unit =
       EvaluationClock.withFixedClock(Instant.parse("2026-03-10T00:00:00Z")) {
-        sql(s"CREATE MATERIALIZED VIEW $name TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
-          s"REFRESH POLICY INCREMENTAL STRICT AS $body").collect()
+        sql(
+          s"CREATE MATERIALIZED VIEW $name TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+            s"REFRESH POLICY INCREMENTAL STRICT AS $body"
+        ).collect()
         ()
       }
     create("cwpr_v", query)
@@ -49,6 +52,12 @@ class ClockWindowJoinedRanksSpec extends IvmParitySpecBase("clock-window-joined-
       reads.get(0).path("outcome").asText()
     }
     refresh(11) shouldBe "rebuilt"
+    val location = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier("cwpr_v")).get.location
+    val root     = MaintainedReads.rootOf(spark, location)
+    val conf     = spark.sessionState.newHadoopConf()
+    val fs       = root.getFileSystem(conf)
+    val archive  = new Path(root.getParent, "cwpr_initial_backup")
+    FileUtil.copy(fs, root, fs, archive, false, conf) shouldBe true
     refresh(12) shouldBe "reused"
     sql("UPDATE cwpr_d SET y=7 WHERE y=3")
     refresh(13) shouldBe "updated"
@@ -56,10 +65,15 @@ class ClockWindowJoinedRanksSpec extends IvmParitySpecBase("clock-window-joined-
     refresh(14) shouldBe "reused"
     sql("DELETE FROM cwpr_f WHERE x=7")
     refresh(15) shouldBe "updated"
+    fs.rename(root, new Path(root.getParent, "cwpr_displaced_state")) shouldBe true
+    fs.rename(archive, root) shouldBe true
+    restartSpark(extraSparkConf)
+    refresh(16) shouldBe "updated"
     sql("RESTORE TABLE cwpr_d TO VERSION AS OF 1")
     restartSpark(extraSparkConf)
-    Set("updated", "rebuilt") should contain(refresh(16))
-    intercept[AnalysisException](create("cwpr_refused", query.replace("PARTITION BY owner", "PARTITION BY x")))
-      .getMessage should include("CLOCK_WINDOW_LOOKUP_TOO_LARGE")
+    Set("updated", "rebuilt") should contain(refresh(17))
+    intercept[AnalysisException](
+      create("cwpr_refused", query.replace("PARTITION BY owner", "PARTITION BY x"))
+    ).getMessage should include("CLOCK_WINDOW_LOOKUP_TOO_LARGE")
   }
 }

@@ -971,13 +971,13 @@ private[commands] object ClockWindow extends PredicateHelper {
       else {
         val wholeReads = proof.whole.toSeq
         val keyedReads = proof.probes.map(_._1).zip(proof.probed).toSeq
-        val unsplit    = MaintainedReads.detect(visited, sourceOf, wholeReads, keyedReads)
+        val unsplit    = MaintainedReads.detect(spark, visited, sourceOf, wholeReads, keyedReads)
         val candidates = MaintainedReads.identities((wholeReads ++ keyedReads).map(_._2))
         val distinct   = MaintainedReads.splitDistinct(visited, sourceOf, candidates, unsplit.summarized)
         val union      = MaintainedReads.splitUnionCounts(distinct, sourceOf, candidates)
         val split      = JoinedAggregateReads.split(union, sourceOf, candidates)
         val detected =
-          if (split eq visited) unsplit else MaintainedReads.detect(split, sourceOf, wholeReads, keyedReads)
+          if (split eq visited) unsplit else MaintainedReads.detect(spark, split, sourceOf, wholeReads, keyedReads)
         if (unsplit.inputs.subsetOf(detected.inputs) && detected.inputs != unsplit.inputs) split -> detected
         else visited                                                                             -> unsplit
       }
