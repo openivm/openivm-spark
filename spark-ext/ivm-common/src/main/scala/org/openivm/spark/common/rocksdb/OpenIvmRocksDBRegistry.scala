@@ -92,23 +92,39 @@ object OpenIvmRocksDBRegistry {
       lock.lock()
       try {
         if (retired) throw SlotRetiredSignal
+        // Without other processes, the sequence number shows later captures whether the store changed.
+        val sequenced = !OpenIvmRocksDBConf.fromSpark(spark).multiProcess
         if (entry != null) {
-          if (reuse) OpenIvmCheckpointReuse.checkpoint(entry.db, destination)
-          else {
-            val families = entry.db.checkpointTo(destination)
-            OpenIvmCheckpointReuse.Capture("fresh", families.contains(OpenIvmRocksDB.RetainedBlocks))
-          }
+          val capture =
+            if (reuse) OpenIvmCheckpointReuse.checkpoint(entry.db, destination)
+            else {
+              val families = entry.db.checkpointTo(destination)
+              OpenIvmCheckpointReuse.Capture("fresh", families.contains(OpenIvmRocksDB.RetainedBlocks))
+            }
+          if (sequenced) capture.copy(sequence = Some(entry.db.latestSequenceNumber), families = entry.db.familyNames)
+          else capture
         } else {
           val db = new OpenIvmRocksDB(canonicalPath, OpenIvmRocksDBConf.fromSpark(spark), Seq.empty)
-          val families =
-            try db.checkpointTo(destination)
-            finally db.close()
+          val (families, sequence) =
+            try {
+              val captured = db.checkpointTo(destination)
+              captured -> (if (sequenced) Some(db.latestSequenceNumber) else None)
+            } finally db.close()
           OpenIvmCheckpointReuse.Capture(
             if (reuse) "fallback" else "fresh",
-            families.contains(OpenIvmRocksDB.RetainedBlocks)
+            families.contains(OpenIvmRocksDB.RetainedBlocks),
+            sequence = sequence,
+            families = families
           )
         }
       } finally lock.unlock()
+    }
+
+    /** The open store's sequence number and column families; None when the store is not open. */
+    def openState(): Option[(Long, Set[String])] = {
+      lock.lock()
+      try Option(entry).map(open => (open.db.latestSequenceNumber, open.db.familyNames))
+      finally lock.unlock()
     }
 
     def closeNow(): Boolean = {
@@ -654,6 +670,10 @@ object OpenIvmRocksDBRegistry {
     pruneSlotIfEmpty(canonicalPath)
     outcome
   }
+
+  /** The sequence number and column families of the store at `dbPath` if it is open in this JVM; None otherwise. */
+  private[rocksdb] def openState(dbPath: String): Option[(Long, Set[String])] =
+    Option(entries.get(canonicalLocalPath(dbPath))).flatMap(_.openState())
 
   private def slotFor(canonicalPath: String): Slot = {
     val fresh    = new Slot(canonicalPath)
