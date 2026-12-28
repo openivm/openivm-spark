@@ -161,7 +161,6 @@ abstract class Idle635(kind: String, scenario: String)
       Seq(lhs, b).foreach { t =>
         val log = snap(t).deltaLog
         assert(snap(t).version == 12L)
-        intercept[Exception](log.getSnapshotAt(9L))
         assert(log.getChanges(10L, failOnDataLoss = true).map(_._1).toList == List(10L, 11L, 12L))
         if (logLoss) {
           val dir = new File(log.logPath.toUri)
@@ -169,8 +168,9 @@ abstract class Idle635(kind: String, scenario: String)
           for (v <- 10L to 11L) Files.delete(new File(dir, f"$v%020d.json").toPath)
           DeltaLog.clearCache()
           assert(snap(t).version == 12L)
+          intercept[Exception](snap(t).deltaLog.getSnapshotAt(9L))
           assert(Try(snap(t).deltaLog.getChanges(10L, failOnDataLoss = true).toList).isFailure)
-        }
+        } else intercept[Exception](log.getSnapshotAt(9L))
       }
     } else { confirm(lhs, end); confirm(b, end) }
     if (scenario == "missing") {
