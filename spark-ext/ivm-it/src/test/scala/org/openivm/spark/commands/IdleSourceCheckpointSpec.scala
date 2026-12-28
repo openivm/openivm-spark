@@ -198,8 +198,8 @@ class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint
     intercept[Exception](sourceLog.getSnapshotAt(baselineVersion))
     val failure = messages(intercept[Exception](refreshMv(input.view)))
     failure should include("skipChangeCommits=true")
-    failure should include(s"DROP MATERIALIZED VIEW ${input.view}")
-    failure should not include ("SET REFRESH POLICY AUTO")
+    failure should include(OpenIvmInputRebaselineRequiredException.remedy(input.view))
+    failure should not include ("DROP MATERIALIZED VIEW")
     assertMvCorrect(input.view, beforeRows)
     watermarks(input.view) shouldBe beforeCursor
     mvDataVersion(input.view) shouldBe beforeTarget
