@@ -10,6 +10,19 @@ import scala.jdk.CollectionConverters._
 /** What a V3 publication costs: it reads, checks and uploads only what changed, and its objects are collected. */
 class IncrementalStateSyncCostSpec extends IncrementalStateSyncFixtures {
   describe("V3 publication cost") {
+    it("automatically publishes V3 when a requested V2 capture exceeds its byte limit") {
+      val remote = newDir("remote")
+      val spark  = newSpark(remote, FeatureGate.StateSyncIncrementalEnabledKey -> "false")
+      write(spark, "a", rows("a", 1))
+      OpenIvmSnapshotArchive.setV2LimitsForTesting(Some(1L), None)
+      OpenIvmStateSync.backupNow(spark)
+
+      val commit = new File(new File(control(remote), "commits"), s"${commits(remote).last}.commit")
+      new String(java.nio.file.Files.readAllBytes(commit.toPath), "UTF-8")
+        .startsWith("OPENIVM_STATE_SNAPSHOT_V3\n") shouldBe true
+      read(spark, restoreInto(spark), "a") shouldBe rows("a", 1)
+    }
+
     it("publishes an unchanged root without a status call, a read-back or an upload") {
       val remote = newDir("remote")
       val spark  = newSpark(remote)
