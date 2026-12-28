@@ -1,15 +1,11 @@
 package org.openivm.spark.commands
 
-import com.fasterxml.jackson.databind.ObjectMapper
-import com.fasterxml.jackson.databind.node.ObjectNode
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.functions.lit
-import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
+import org.openivm.spark.common.FeatureGate
 import org.openivm.spark.parity.base.CdfMode
 
 class VerifyMaterializedViewCdfSpec extends VerifyMaterializedViewSpecBase("verify-mv-cdf") with CdfMode {
-
-  private val json = new ObjectMapper()
 
   /** Appends a copy of the view's stored rows matching `where`, with `v` set to `value`, as the view's own commit. */
   private def corrupt(mv: String, where: String, value: Int): Unit = {
@@ -24,19 +20,6 @@ class VerifyMaterializedViewCdfSpec extends VerifyMaterializedViewSpecBase("veri
       .mode("append")
       .save(location)
     acknowledgeTarget(mv)
-  }
-
-  /** Records a copy of the evidence of refresh `refreshId`, changed by `edit`, as refresh `<refreshId>_<suffix>`. */
-  private def rerecord(refreshId: String, suffix: String)(edit: ObjectNode => Unit): String = {
-    val evidence = RefreshProfileCatalog
-      .scanAll(spark)
-      .find(row => row.refreshId == refreshId && row.stepName == RefreshEvidence.StepName)
-      .getOrElse(fail(s"No evidence of refresh $refreshId"))
-    val copied = s"${refreshId}_$suffix"
-    val node   = json.readTree(evidence.detail).asInstanceOf[ObjectNode].put("refresh_id", copied)
-    edit(node)
-    RefreshProfileCatalog.record(spark, Seq(evidence.copy(refreshId = copied, detail = json.writeValueAsString(node))))
-    copied
   }
 
   /** Retypes `column` of the view's public schema to BIGINT, as a later change to its public view would. */

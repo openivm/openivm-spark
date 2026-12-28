@@ -171,11 +171,13 @@ Verify a refresh before its versions age out of the table's
 
 In CDF mode every refresh records its input versions.
 
-In intercept mode, CREATE and ordinary REFRESH record no input versions (#358),
-so VERIFY returns `UNAVAILABLE` with `INPUT_NOT_PINNED` for them. A refresh that
-initializes a maintained policy is the exception: for example,
-`ALTER MATERIALIZED VIEW ... SET REFRESH POLICY INCREMENTAL STRICT` from
-`FULL` records a pinned cut, and VERIFY can pass it.
+In intercept mode, a refresh records the version each input's staged changes
+reach, as that input's source change ledger records it under the input's
+mutation lock (#358). CREATE and a FULL recompute read their inputs at those
+versions. An incremental refresh records the versions it consumed. An input
+whose ledger can't place its latest commit, such as an upstream view that has
+staged no change for this view yet, leaves that refresh's versions unrecorded,
+and VERIFY returns `UNAVAILABLE` with `INPUT_NOT_PINNED`.
 
 ## skipChangeCommits inputs
 

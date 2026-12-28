@@ -38,6 +38,8 @@ object PublicationCostFileSystem {
   val deleted                = new AtomicLong()
   val deletes                = new AtomicLong()
   val commits                = new AtomicLong()
+  val statuses               = new AtomicLong()
+  val lists                  = new AtomicLong()
   def opMs: Long             = sys.env.getOrElse("SSCOST_OP_MS", "40").toLong
   def bytesPerSecond: Double = sys.env.getOrElse("SSCOST_MBPS", "250").toDouble * 1000000d
 
@@ -135,8 +137,16 @@ class PublicationCostFileSystem extends RawLocalFileSystem {
     }
     gone
   }
-  override def getFileStatus(f: Path): FileStatus     = { pause(opMs / 2); super.getFileStatus(f) }
-  override def listStatus(f: Path): Array[FileStatus] = { pause(opMs / 2); super.listStatus(f) }
+  override def getFileStatus(f: Path): FileStatus = {
+    statuses.incrementAndGet()
+    pause(opMs / 2)
+    super.getFileStatus(f)
+  }
+  override def listStatus(f: Path): Array[FileStatus] = {
+    lists.incrementAndGet()
+    pause(opMs / 2)
+    super.listStatus(f)
+  }
   override def open(f: Path, bufferSize: Int): FSDataInputStream = {
     pause(opMs / 2)
     new FSDataInputStream(new CostedInput(super.open(f, bufferSize)))
@@ -179,8 +189,6 @@ class StateSyncPublicationCostHarness extends IvmParitySpecBase("ss-cost") with 
       finally files.close()
     }
 
-  private def view(level: Int, index: Int): String = s"ssc_l${level}_v$index"
-
   /** A consumed staging location that a view's metadata still names, so every GC plan has to read the catalog. */
   private def referencedTombstone(): Unit = {
     val warehouse = spark.sessionState.conf.warehousePath
@@ -212,6 +220,16 @@ class StateSyncPublicationCostHarness extends IvmParitySpecBase("ss-cost") with 
 
   private def stepMs(step: String): Long =
     RefreshProfileCatalog.scanAll(spark).iterator.filter(_.stepName == step).map(_.durationMs).sum
+
+  private def count(dir: File): Long =
+    if (!dir.exists()) 0L
+    else {
+      val files = Files.walk(dir.toPath)
+      try files.iterator().asScala.count(Files.isRegularFile(_)).toLong
+      finally files.close()
+    }
+
+  private def view(level: Int, index: Int): String = s"ssc_l${level}_v$index"
 
   private def ballast(): Unit = {
     val db = OpenIvmRocksDBRegistry.getOrOpen(
@@ -253,27 +271,43 @@ class StateSyncPublicationCostHarness extends IvmParitySpecBase("ss-cost") with 
     val pool                          = Executors.newFixedThreadPool(width)
     implicit val ec: ExecutionContext = ExecutionContext.fromExecutor(pool)
     val results                       = scala.collection.mutable.ArrayBuffer.empty[String]
-    def cycle(kind: String, number: Int): Unit = {
-      val bytes0   = PublicationCostFileSystem.written.get()
-      val creates0 = PublicationCostFileSystem.creates.get()
-      val deleted0 = PublicationCostFileSystem.deleted.get()
-      val deletes0 = PublicationCostFileSystem.deletes.get()
-      val commits0 = PublicationCostFileSystem.commits.get()
-      val gc0      = stepMs("gc_prepare")
-      val backup0  = stepMs("state_backup")
-      val started  = System.nanoTime()
+    // Local bytes publication reads and hashes: every captured file it does not carry or reuse.
+    val hashed = new java.util.concurrent.atomic.AtomicLong()
+    OpenIvmStateSync.setBeforeLocalFileCopyHookForTesting(file => { hashed.addAndGet(file.length()); () })
+    def measured(kind: String, number: Int, refreshes: Int)(body: => Unit): Unit = {
+      val gc0       = stepMs("gc_prepare")
+      val backup0   = stepMs("state_backup")
+      val hashed0   = hashed.get()
+      val bytes0    = PublicationCostFileSystem.written.get()
+      val read0     = PublicationCostFileSystem.read.get()
+      val creates0  = PublicationCostFileSystem.creates.get()
+      val deleted0  = PublicationCostFileSystem.deleted.get()
+      val deletes0  = PublicationCostFileSystem.deletes.get()
+      val commits0  = PublicationCostFileSystem.commits.get()
+      val statuses0 = PublicationCostFileSystem.statuses.get()
+      val lists0    = PublicationCostFileSystem.lists.get()
+      val started   = System.nanoTime()
+      body
+      val wallMs  = (System.nanoTime() - started) / 1000000L
+      val objects = new File(remote, ".openivm-state-sync/objects-v3")
+      results += s"""{"label":"$label","kind":"$kind","cycle":$number,"refreshes":$refreshes,""" +
+        s""""wall_ms":$wallMs,"hashed_bytes":${hashed.get() - hashed0},""" +
+        s""""uploaded_bytes":${PublicationCostFileSystem.written.get() - bytes0},""" +
+        s""""read_bytes":${PublicationCostFileSystem.read.get() - read0},""" +
+        s""""remote_creates":${PublicationCostFileSystem.creates.get() - creates0},""" +
+        s""""status_calls":${PublicationCostFileSystem.statuses.get() - statuses0},""" +
+        s""""list_calls":${PublicationCostFileSystem.lists.get() - lists0},""" +
+        s""""deleted_bytes":${PublicationCostFileSystem.deleted.get() - deleted0},""" +
+        s""""remote_deletes":${PublicationCostFileSystem.deletes.get() - deletes0},""" +
+        s""""publications":${PublicationCostFileSystem.commits.get() - commits0},"remote_bytes":${size(remote)},""" +
+        s""""gc_prepare_ms":${stepMs("gc_prepare") - gc0},"state_backup_ms":${stepMs("state_backup") - backup0},""" +
+        s""""object_bytes":${size(objects)},"objects":${count(objects)}}"""
+    }
+    def cycle(kind: String, number: Int): Unit = measured(kind, number, depth * width) {
       (1 to depth).foreach { level =>
         val refreshes = (0 until width).map(index => Future(sql(s"REFRESH MATERIALIZED VIEW ${view(level, index)}")))
         Await.result(Future.sequence(refreshes), 30.minutes)
       }
-      val wallMs = (System.nanoTime() - started) / 1000000L
-      results += s"""{"label":"$label","kind":"$kind","cycle":$number,"refreshes":${depth * width},""" +
-        s""""wall_ms":$wallMs,"uploaded_bytes":${PublicationCostFileSystem.written.get() - bytes0},""" +
-        s""""remote_creates":${PublicationCostFileSystem.creates.get() - creates0},""" +
-        s""""deleted_bytes":${PublicationCostFileSystem.deleted.get() - deleted0},""" +
-        s""""remote_deletes":${PublicationCostFileSystem.deletes.get() - deletes0},""" +
-        s""""publications":${PublicationCostFileSystem.commits.get() - commits0},"remote_bytes":${size(remote)},""" +
-        s""""gc_prepare_ms":${stepMs("gc_prepare") - gc0},"state_backup_ms":${stepMs("state_backup") - backup0}}"""
     }
     try {
       (1 to noOps).foreach(number => cycle("noop", number))
@@ -285,20 +319,24 @@ class StateSyncPublicationCostHarness extends IvmParitySpecBase("ss-cost") with 
     OpenIvmRocksDBRegistry.closeAll()
     deleteDir(new File(state, "_openivm"))
     OpenIvmStateSync.resetForTesting()
+    OpenIvmStateSync.setBeforeLocalFileCopyHookForTesting(file => { hashed.addAndGet(file.length()); () })
     val read0   = PublicationCostFileSystem.read.get()
     val started = System.nanoTime()
     OpenIvmStateSync.maybeRestore(spark)
     val restore =
       s"""{"label":"$label","kind":"restore","wall_ms":${(System.nanoTime() - started) / 1000000L},""" +
         s""""read_bytes":${PublicationCostFileSystem.read.get() - read0}}"""
+    // A new application's first publication, after the restore above.
+    measured("first_after_restore", 1, 1)(sql(s"REFRESH MATERIALIZED VIEW ${view(1, 0)}"))
     val summary =
       s"""{"label":"$label","ballast_mb":$ballastMb,"text_ballast":$textBallast,"depth":$depth,"width":$width,""" +
         s""""state_root_bytes":${size(new File(state, "_openivm"))},"remote_bytes":${size(remote)},""" +
         s""""op_ms":${PublicationCostFileSystem.opMs},"mbps":${PublicationCostFileSystem.bytesPerSecond / 1000000d}}"""
     Files.write(
       new File(s"target/ss-cost-$label.json").toPath,
-      (summary +: results :+ restore).mkString("", "\n", "\n").getBytes(StandardCharsets.UTF_8)
+      (summary +: restore +: results).mkString("", "\n", "\n").getBytes(StandardCharsets.UTF_8)
     )
+    OpenIvmStateSync.setBeforeLocalFileCopyHookForTesting(null)
     (0 until width).foreach(index => assertMvCorrect(view(depth, index), s"SELECT * FROM ${view(depth - 1, index)}"))
   }
 }

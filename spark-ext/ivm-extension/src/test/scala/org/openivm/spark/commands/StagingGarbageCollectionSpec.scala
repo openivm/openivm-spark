@@ -210,6 +210,22 @@ class StagingGarbageCollectionSpec extends AnyFunSpec with BeforeAndAfterAll wit
       plan.tombstoned should not contain activePath
     }
 
+    it("does not act on a tombstone after another record claims the same location") {
+      val location = s"${warehouse.getAbsolutePath}/_ivm/staging/gc_reclaimed/INSERT/${UUID.randomUUID()}"
+      writeLocation(location, 2 * DayMs)
+      val delta = StagingDelta("default.gc_reclaimed", "INSERT", location, new java.sql.Timestamp(1000L), Nil)
+      StagingCatalog.record(spark, delta)
+      StagingCatalog.pruneUnconsumed(spark, delta.baseTable)
+      val plan = OpenIvmGarbageCollector.prepare(spark).get
+      plan.tombstoned should contain(location)
+      StagingCatalog.record(spark, delta)
+      OpenIvmGarbageCollector.collect(spark, Some(plan))
+      localPath(location).exists() shouldBe true
+      StagingCatalog.pruneUnconsumed(spark, delta.baseTable)
+      OpenIvmGarbageCollector.collect(spark, OpenIvmGarbageCollector.prepare(spark))
+      localPath(location).exists() shouldBe false
+    }
+
     it("sweeps unreferenced staging locations only after the grace period") {
       val root       = s"${warehouse.getAbsolutePath}/_ivm/staging/default_gc_orphan/INSERT"
       val abandoned  = s"$root/abandoned-${UUID.randomUUID()}"

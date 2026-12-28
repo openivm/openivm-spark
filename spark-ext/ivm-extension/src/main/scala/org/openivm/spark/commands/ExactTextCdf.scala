@@ -1,9 +1,10 @@
 package org.openivm.spark.commands
 
-import org.apache.spark.sql.{AnalysisException, SparkSession}
+import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Expression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Max, Min}
+import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter}
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
@@ -17,6 +18,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Window
 }
 import org.apache.spark.sql.functions.{col, count, lit}
+import org.apache.spark.sql.delta.Snapshot
 import org.apache.spark.sql.types.StringType
 import org.openivm.spark.common._
 import org.openivm.spark.compiler.{SparkExpressionPrepass, SparkTimeTravelSql}
@@ -49,31 +51,40 @@ private[commands] object ExactTextCdf {
       case _      => false
     }
     def source(plan: LogicalPlan): Boolean = plan match {
-      case a: SubqueryAlias                                             => source(a.child)
-      case f: Filter                                                    => source(f.child)
-      case Join(left, right, Inner | LeftOuter, Some(_), _) if multiple => source(left) && source(right)
+      case a: SubqueryAlias                                                  => source(a.child)
+      case p: Project if p.projectList.forall(AppendOnlyProjection.rowLocal) => source(p.child)
+      case f: Filter                                                         => source(f.child)
+      case Join(left, right, Inner | LeftOuter, Some(_), _) if multiple      => source(left) && source(right)
       case other => WindowRefreshSources.identifier(other).nonEmpty
+    }
+    def filtersText(plan: LogicalPlan): Boolean = plan.exists {
+      case f: Filter           => f.condition.references.exists(text)
+      case j: Join if multiple => j.condition.exists(_.references.exists(text))
+      case _                   => false
     }
     def projection(plan: LogicalPlan): Boolean = plan match {
       case p: Project =>
-        source(p.child) && (p.projectList.exists(e => text(e) || readsText(e)) || p.child.exists {
-          case f: Filter           => f.condition.references.exists(text)
-          case j: Join if multiple => j.condition.exists(_.references.exists(text))
-          case _                   => false
-        })
+        source(p.child) && (p.projectList.exists(e => text(e) || readsText(e)) || filtersText(p.child))
       case u: Union if multiple && !u.byName && !u.allowMissingCol => u.children.forall(projection)
       case _                                                       => false
     }
+    lazy val expanded = InlineCTE(alwaysInline = true)(query)
+    def grouped(plan: LogicalPlan): Boolean = plan match {
+      case p: Project       => grouped(p.child)
+      case a: SubqueryAlias => grouped(a.child)
+      case a: Aggregate =>
+        source(a.child) && a.groupingExpressions.nonEmpty &&
+        (a.groupingExpressions.exists(e => text(e) || readsText(e)) || a.aggregateExpressions.exists(extrema) ||
+          filtersText(a.child))
+      case _ => false
+    }
     val candidate = meta.refreshType match {
-      case RefreshTypeCode.SimpleProjection           => projection(query)
+      case RefreshTypeCode.SimpleProjection           => projection(expanded)
       case RefreshTypeCode.GroupRecompute if multiple => false
       case RefreshTypeCode.AggregateGroup | RefreshTypeCode.GroupRecompute =>
-        query match {
+        expanded match {
           case Distinct(p: Project) if !multiple => projection(p)
-          case a: Aggregate =>
-            source(a.child) && a.groupingExpressions.nonEmpty &&
-            (a.groupingExpressions.exists(e => text(e) || readsText(e)) || a.aggregateExpressions.exists(extrema))
-          case _ => false
+          case other                             => grouped(other)
         }
       case _ => false
     }
@@ -138,11 +149,19 @@ private[commands] object ExactTextCdf {
   def storedRowsChanged(spark: SparkSession, meta: MvMetadata): Boolean =
     ChangePropagationFactory.forSession(spark).mode == ChangeFeedMode.Cdf && meta.lastVersion >= 0L &&
       meta.refreshPolicy != RefreshPolicy.Full && meta.timeTravelPins.isEmpty &&
-      !meta.properties.contains(ClockedCdf.Property) && !meta.properties.contains(DeltaSourcePolicy.Property) &&
+      !meta.properties.contains(DeltaSourcePolicy.Property) &&
       !SparkTimeTravelSql.hasSnapshotPin(meta.querySql) &&
       (try {
-        val query = spark.sql(meta.querySql).queryExecution.analyzed
-        (applies(meta, query) || window(meta, query) || ExactDecimalSums.unproven(meta, query)) && {
+        val query   = spark.sql(meta.querySql).queryExecution.analyzed
+        val clocked = meta.properties.contains(ClockedCdf.Property)
+        val program =
+          if (clocked)
+            ClockedCdf
+              .prepare(spark, meta.querySql, query, meta.sourceTables, registered = Some(meta))
+              .filter(_.proveGroups)
+          else None
+        (if (clocked) program.nonEmpty
+         else applies(meta, query) || window(meta, query) || ExactDecimalSums.unproven(meta, query)) && {
           val schemas  = MvCommandHelper.collectSourceSchemas(query)._2
           val captured = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, query)
           // The cursor a refresh starts from: the later of the recorded watermark and its receipt.
@@ -151,8 +170,27 @@ private[commands] object ExactTextCdf {
             val saved = meta.changeWatermarks.get(source).collect { case ChangeWatermark.DeltaVersion(v) => v }
             source -> (receipts.get(source).toSeq ++ saved).max
           }.toMap
-          val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
-          new Cut(meta, captured).verify(spark, query, MvStateLag.readVersion(meta, head), versions)
+          val head    = DeltaTableVersion.requireSnapshot(spark, meta.location)
+          val version = MvStateLag.readVersion(meta, head)
+          program match {
+            case Some(p) =>
+              val prior = captured.atVersions(versions)
+              require(
+                prior.sources.forall(s =>
+                  CdfCreateSnapshots.trackedAtCreate(meta.properties, s.name, s.dataPath, s.tableId, s.version)
+                )
+              )
+              ClockedCdf.verifyBaseline(
+                spark,
+                query,
+                p.previous(meta.properties),
+                prior,
+                head,
+                version,
+                storedProof = true
+              )
+            case None => new Cut(meta, captured).verify(spark, query, version, versions)
+          }
           false
         }
       } catch {
@@ -188,6 +226,49 @@ private[commands] object ExactTextCdf {
     MvCatalog.lookupStored(spark, name).foreach { meta =>
       if (!meta.properties.get(proven._1).contains(proven._2))
         MvCatalog.updateProperties(spark, meta.name, meta.properties + proven)
+    }
+
+  /** The property in which CREATE and each refresh of a clock-window view record that a version of its table holds the
+    * rows its definition gives at the instant its clocked state records, as `<table id>@<version>:<digest>` (#597). The
+    * digest covers the view's table and definition, that state, whose instant only the write that recorded it has, and
+    * the build. While its table still holds that version's rows, a refresh of the same build may rewrite only the
+    * region its clock's move and its inputs' changes reach; any other refresh compares the whole view.
+    */
+  val ClockWindowRowsProperty = "_ivm_clock_window_rows_proven_v1"
+
+  private def clockWindowDigest(spark: SparkSession, meta: MvMetadata, id: String, clock: String): Option[String] =
+    MaintenanceBuild.fingerprint(spark).map { build =>
+      MaintenanceBuild.sha256(Seq("clock-window-rows-v1", build, meta.location, id, meta.querySql, clock))
+    }
+
+  /** The record, for [[ClockWindowRowsProperty]], of a write that left `version` of `meta`'s table `id` with the rows
+    * its definition gives at `clock`, the clocked state it records. `None` when this build cannot be identified.
+    */
+  def clockWindowRows(
+      spark: SparkSession,
+      meta: MvMetadata,
+      id: String,
+      version: Long,
+      clock: String
+  ): Option[(String, String)] =
+    clockWindowDigest(spark, meta, id, clock).map(d => ClockWindowRowsProperty -> s"$id@$version:$d")
+
+  /** The version `meta` records for its clock-window rows, when this build recorded it at the clocked state `meta`
+    * holds and `head` of its table still holds that version's rows: no commit since changed rows, but a RESTORE back to
+    * rows proven equal, and the schema is the same.
+    */
+  def clockWindowProven(spark: SparkSession, meta: MvMetadata, head: Snapshot): Option[Long] =
+    (meta.properties.get(ClockWindowRowsProperty), meta.properties.get(ClockedCdf.Property)) match {
+      case (Some(Proven(id, version, digested)), Some(clock))
+          if id == head.metadata.id && meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(id) &&
+            version.toLong <= head.version && clockWindowDigest(spark, meta, id, clock).contains(digested) =>
+        Some(version.toLong).filter { recorded =>
+          Try {
+            DeltaCommitClassifier.unchangedSuffixStart(head.deltaLog, recorded, head.version).isDefined &&
+            DeltaCommitClassifier.stateAt(head.deltaLog, recorded, head).exists(_.schema == head.schema)
+          }.getOrElse(false)
+        }
+      case _ => None
     }
 
   // The same physical input versions can represent different retained bags or different clock ticks.
@@ -350,9 +431,20 @@ private[commands] object ExactTextCdf {
         case None => ()
       }
       val rows = StatementClockProjection.previousRows(spark, meta.copy(lastVersion = targetVersion))
+      // Spark adds the values of a FLOAT or DOUBLE SUM or AVG in no fixed order, so CREATE, a refresh that sums a
+      // changed group again and this derivation can each store other last digits (#563). Such a value of a group of n
+      // values whose magnitudes sum to S need only lie within 2 * g(n - 1) * S of the derived one, what two orders of
+      // adding them can differ by (see FloatingSums); groups, their number of rows and every other value compare
+      // exactly. So this proof cannot tell a missing or extra row, or a changed value, from rounding when its effect on
+      // the group's sum is within that bound, unless it also changes a group or a stored count.
+      def derived(plan: LogicalPlan): (DataFrame, Option[FloatingSums.Derivation]) =
+        FloatingSums.derivation(plan) match {
+          case Some(floating) => prior.initialRows(spark, floating.plan) -> Some(floating)
+          case None           => prior.initialRows(spark, plan)          -> None
+        }
       // A legacy retraction can shift a count between two still-present keys. Presence-only
       // views recheck membership against the source and do not consume the backing count.
-      val (expected, stored) = query match {
+      val (expected, stored, floating) = InlineCTE(alwaysInline = true)(query) match {
         case Distinct(input: Project)
             if inputs.size == 1 && meta.refreshType == RefreshTypeCode.AggregateGroup &&
               !meta.properties.get(DistinctPresence.Property).contains("true") =>
@@ -360,27 +452,47 @@ private[commands] object ExactTextCdf {
           val counts = keys
             .groupBy(keys.columns.toSeq.map(k => col(DistinctPresence.quote(k))): _*)
             .agg(count(lit(1)).as(DistinctPresence.CountColumn))
-          counts -> MvProjectionSource.project(
+          val held = MvProjectionSource.project(
             rows,
             query.schema,
             Seq(DistinctPresence.CountColumn),
             PublicOutputNames.of(meta.properties)
           )
+          (counts, held, None)
         case a: Aggregate if inputs.size == 1 && meta.usesBackingDataTable && !a.groupingExpressions.exists(text) =>
           // Public rows can hide a derived group key or its count. Replay CREATE's physical projection.
           val sql = meta.properties.getOrElse(
             SparkExpressionPrepass.RestoredInitialLoadProperty,
             throw new IllegalArgumentException("Unverifiable historical CDF text cut: missing grouping state")
           )
-          prior.initialRows(spark, spark.sql(sql).queryExecution.analyzed) -> rows
+          val (physical, floating) = derived(spark.sql(sql).queryExecution.analyzed)
+          (physical, rows, floating)
         case _ =>
-          prior.initialRows(spark, query) -> MvProjectionSource.project(
-            rows,
-            query.schema,
-            names = PublicOutputNames.of(meta.properties)
-          )
+          val (definition, floating) = derived(query)
+          val names                  = PublicOutputNames.of(meta.properties)
+          val held                   = MvProjectionSource.project(rows, query.schema, names = names)
+          // Cancellation can hide a lost input inside the rounding bound. Replay the recorded count
+          // expressions by group, without guessing which argument a hidden count belongs to.
+          floating.filter(_ => meta.usesBackingDataTable).foreach { proof =>
+            val counts = rows.columns.toSeq.filter { name =>
+              name.startsWith("openivm_nonnull_sum_count_") || name.startsWith("openivm_count_")
+            }
+            if (counts.nonEmpty) {
+              val sql = meta.properties.getOrElse(
+                SparkExpressionPrepass.RestoredInitialLoadProperty,
+                throw new IllegalArgumentException("Unverifiable historical CDF text cut: missing count state")
+              )
+              val physical = prior.initialRows(spark, spark.sql(sql).queryExecution.analyzed)
+              val columns = (proof.keys.map(k => names.physical(k.name)) ++ counts).distinct
+                .map(n => col(DistinctPresence.quote(n)))
+              if (ClockedCdf.differs(rows.select(columns: _*), physical.select(columns: _*)))
+                throw new StoredRowsChanged(targetVersion)
+            }
+          }
+          (definition, held, floating)
       }
-      if (ClockedCdf.differs(stored, expected)) throw new StoredRowsChanged(targetVersion)
+      val changed = floating.fold(ClockedCdf.differs(stored, expected))(FloatingSums.differs(stored, expected, _))
+      if (changed) throw new StoredRowsChanged(targetVersion)
       record(proof)
       s"outcome=proved;version=$targetVersion"
     }

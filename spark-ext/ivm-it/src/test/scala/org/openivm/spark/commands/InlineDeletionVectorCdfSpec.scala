@@ -226,4 +226,27 @@ class InlineDeletionVectorCdfSpec extends IvmParitySpecBase("inline-dv") with Cd
     inlineSize(log, dense) should be < 65535L
     assertMvCorrect("idv_mapfit_agg", query)
   }
+
+  it("refreshes past a RESTORE that swaps a file's deletion vector for one marking other rows") {
+    load("idv_restore", deletionVectors = true)
+    val log   = tableLog("idv_restore")
+    val start = version(log)
+    val query = "SELECT g, COUNT(*) AS n, SUM(v) AS s FROM idv_restore GROUP BY g"
+    cine("idv_restore_agg", query)
+    sql("DELETE FROM idv_restore WHERE id % 16 = 0")
+    val deleted = version(log)
+    refresh("idv_restore_agg") shouldBe "incremental_executed"
+    sql(s"RESTORE TABLE idv_restore TO VERSION AS OF $start")
+    refresh("idv_restore_agg") shouldBe "incremental_executed"
+    sql("DELETE FROM idv_restore WHERE id % 16 = 1")
+    refresh("idv_restore_agg") shouldBe "incremental_executed"
+    val other = version(log)
+    // The file goes from the rows of id % 16 = 1 marked to those of id % 16 = 0: two disjoint 65,536-row vectors.
+    sql(s"RESTORE TABLE idv_restore TO VERSION AS OF $deleted")
+    val restored = version(log)
+    InlineDeletionVectors.versions(log, other, restored, 62000L) shouldBe Vector(restored)
+    inlineSize(log, restored) should be > 65535L
+    refresh("idv_restore_agg") shouldBe "incremental_executed"
+    assertMvCorrect("idv_restore_agg", query)
+  }
 }

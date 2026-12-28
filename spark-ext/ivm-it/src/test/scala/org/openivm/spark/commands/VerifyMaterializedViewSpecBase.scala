@@ -1,5 +1,7 @@
 package org.openivm.spark.commands
 
+import com.fasterxml.jackson.databind.ObjectMapper
+import com.fasterxml.jackson.databind.node.ObjectNode
 import org.apache.spark.sql.Row
 import org.openivm.spark.common.{DeltaCommitClassifier, FeatureGate, MvCatalog, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{IvmParityMode, IvmParitySpecBase}
@@ -14,6 +16,20 @@ abstract class VerifyMaterializedViewSpecBase(slug: String) extends IvmParitySpe
     FeatureGate.StateSyncAsyncEnabledKey -> "false",
     FeatureGate.ProfileRefreshKey        -> "true"
   )
+
+  /** Records a copy of the evidence of refresh `refreshId`, changed by `edit`, as refresh `<refreshId>_<suffix>`. */
+  protected def rerecord(refreshId: String, suffix: String)(edit: ObjectNode => Unit): String = {
+    val json = new ObjectMapper()
+    val evidence = RefreshProfileCatalog
+      .scanAll(spark)
+      .find(row => row.refreshId == refreshId && row.stepName == RefreshEvidence.StepName)
+      .getOrElse(fail(s"No evidence of refresh $refreshId"))
+    val copied = s"${refreshId}_$suffix"
+    val node   = json.readTree(evidence.detail).asInstanceOf[ObjectNode].put("refresh_id", copied)
+    edit(node)
+    RefreshProfileCatalog.record(spark, Seq(evidence.copy(refreshId = copied, detail = json.writeValueAsString(node))))
+    copied
+  }
 
   protected def verify(mv: String, refreshId: Option[String] = None): Row = {
     val before = untouched(mv)

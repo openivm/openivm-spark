@@ -307,7 +307,6 @@ private[commands] object SkippedCompensation {
       limit: Int,
       columns: Seq[String],
       kept: DataFrame => DataFrame,
-      seed: String,
       fresh: Set[String],
       view: String
   ): Vector[Generation] = {
@@ -315,12 +314,10 @@ private[commands] object SkippedCompensation {
     var current = generations
     var written = fresh
     while (current.size > math.max(1, limit)) {
-      val at   = (0 until current.size - 1).maxBy(i => (-(current(i).rows + current(i + 1).rows), i))
-      val pair = current.slice(at, at + 2)
-      val id =
-        UUID.nameUUIDFromBytes(s"$seed\nmerged\n${pair.map(_.key).mkString("+")}".getBytes(StandardCharsets.UTF_8))
+      val at     = (0 until current.size - 1).maxBy(i => (-(current(i).rows + current(i + 1).rows), i))
+      val pair   = current.slice(at, at + 2)
       val rows   = pair.map(g => kept(side(read(spark, g, view), 1, columns))).reduce(_.unionByName(_))
-      val merged = writeNonEmpty(spark, location, id, rows.withColumn(Sign, lit(1)))
+      val merged = writeNonEmpty(spark, location, rows.withColumn(Sign, lit(1)))
       pair.filter(g => written.contains(g.path)).foreach(discard(spark, _))
       written ++= merged.map(_.path)
       current = current.take(at) ++ merged.toVector ++ current.drop(at + 2)
@@ -356,12 +353,9 @@ private[commands] object SkippedCompensation {
     }
   }
 
-  /** Writes `rows` as the generation `id` of the view at `location`, replacing what a failed attempt left there. */
-  def write(spark: SparkSession, location: String, id: UUID, rows: DataFrame): Generation = {
-    val path = new Path(root(spark, location), id.toString)
-    val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
-    if (fs.exists(path)) fs.delete(path, true)
-    DeltaLog.invalidateCache(spark, path)
+  /** Never reuse a path: an earlier publication's deferred cleanup may still own it. */
+  def write(spark: SparkSession, location: String, rows: DataFrame): Generation = {
+    val path = new Path(root(spark, location), UUID.randomUUID().toString)
     rows.write.format("delta").save(path.toString)
     val snapshot = DeltaLog.forTable(spark, path).update()
     require(snapshot.version == 0L, s"Skipped-change compensation at $path has more than one version")
@@ -376,8 +370,8 @@ private[commands] object SkippedCompensation {
   }
 
   /** [[write]], keeping no table for `rows` that are empty. */
-  def writeNonEmpty(spark: SparkSession, location: String, id: UUID, rows: DataFrame): Option[Generation] = {
-    val written = write(spark, location, id, rows)
+  def writeNonEmpty(spark: SparkSession, location: String, rows: DataFrame): Option[Generation] = {
+    val written = write(spark, location, rows)
     if (written.rows > 0L) Some(written)
     else {
       discard(spark, written)

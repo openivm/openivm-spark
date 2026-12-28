@@ -68,7 +68,8 @@ private[spark] final class SimulatedReplaceCrash extends RuntimeException("simul
 private[spark] object MaterializedViewReplacement extends Logging {
   import MvCommandHelper._
 
-  val JournalKey: String = "_ivm_replace_journal_v1"
+  val RestatementSettingsKey = "_ivm_restatement_settings"
+  val JournalKey: String     = "_ivm_replace_journal_v1"
 
   /** Data of generations that replacements of the view retired and that is not deleted yet, as each path's Delta
     * table ID. The replacement's metadata row publishes it, so neither a failed delete nor a stop after publication
@@ -112,7 +113,15 @@ private[spark] object MaterializedViewReplacement extends Logging {
   def run(spark: SparkSession, cmd: CreateMaterializedViewCommand): Seq[Row] = {
     MvCatalog.ensureTables(spark)
     recoverInterrupted(spark, cmd.name, MvCatalog.lookupForRelation(spark, cmd.name)) match {
-      case None       => cmd.copy(orReplace = false).run(spark)
+      case None =>
+        // What an earlier driver left of a view whose state it kept is released, and the view created again (#486).
+        LostViewState.leftover(spark, cmd.name).foreach { left =>
+          LostViewState.requireUnread(spark, left, "CREATE OR REPLACE MATERIALIZED VIEW")
+          RefreshMutex.withLocks(Nil, mvLockKeys(spark, cmd.name, None)) {
+            MvCatalog.withLifecycle(spark, cmd.name)(LostViewState.release(spark, left))
+          }
+        }
+        cmd.copy(orReplace = false).run(spark)
       case Some(meta) =>
         // An unchanged definition refreshes under these locks, and that refresh takes this view's keys and its
         // upstream keys again. Requesting one it does not hold while it holds the view inverts the global lock order,
@@ -223,16 +232,22 @@ private[spark] object MaterializedViewReplacement extends Logging {
     * names, and keeps its policy and the views that read it. A view no refresh can rebuild in place is refused before
     * anything changes, naming the DROP after which the next CREATE creates it.
     */
-  def declare(spark: SparkSession, cmd: CreateMaterializedViewCommand, approval: Option[String]): Unit = {
+  def declare(spark: SparkSession, cmd: CreateMaterializedViewCommand, approval: Option[String]): Option[MvMetadata] = {
     // An older engine stored a key without checking it, so restating that key checks it too.
     def stated(meta: MvMetadata): Boolean = {
       val key = cmd.properties.get(MvColumnContract.UniqueKeyProperty)
       key != meta.properties.get(MvColumnContract.UniqueKeyProperty) ||
       key.nonEmpty && !meta.properties.contains(MvColumnContract.VerifiedUniqueKey)
     }
-    Try(MvCatalog.lookupReadOnly(spark, cmd.name)).toOption.flatten
-      .filter(meta => stated(meta) || reconciliation(spark, cmd, meta).nonEmpty)
-      .foreach { meta =>
+    Try(MvCatalog.lookupReadOnly(spark, cmd.name)).toOption.flatten.flatMap { meta =>
+      if (!stated(meta) && reconciliation(spark, cmd, meta).isEmpty)
+        Some(meta).filter { _ =>
+          cmd.refreshPolicy == meta.refreshPolicy && cmd.sourceOptions.isEmpty &&
+          !meta.properties.contains(DeltaSourcePolicy.Property) &&
+          meta.properties.get(RestatementSettingsKey).exists(FullSourceSnapshot.settingsCandidates(spark).contains) &&
+          sameDefinition(spark, cmd, meta, declaring = true, recomputable = true)
+        }
+      else {
         val upstream = Try(resolveUpstreamMvDependencyLockKeys(spark, cmd.name)._1)
         val viewKeys = mvLockKeys(spark, cmd.name, Some(meta))
         val changed = RefreshMutex.withLocks(upstream.getOrElse(Nil), viewKeys) {
@@ -290,8 +305,9 @@ private[spark] object MaterializedViewReplacement extends Logging {
               }
           }
         }
-        if (changed) declare(spark, cmd, approval)
+        if (changed) declare(spark, cmd, approval) else None
       }
+    }
   }
 
   /** What restating `meta`'s view with `cmd` does about a view that every refresh refuses for a reason only a rebuild

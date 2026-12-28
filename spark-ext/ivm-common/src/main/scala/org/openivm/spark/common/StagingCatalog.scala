@@ -353,7 +353,7 @@ object StagingCatalog {
         floor = math.max(delta.txnTs.getTime, Math.addExact(floor, 1L))
         delta.copy(txnTs = new Timestamp(floor))
       }
-      baseDb.withBatch { batch =>
+      def publishBatch(): Long = baseDb.withBatch { batch =>
         stamped.foreach { delta =>
           OpenIvmRocksDBBatchOps.put(baseDb, batch, StagingCf, stagingKey(delta), stagingValue(delta))
         }
@@ -361,6 +361,8 @@ object StagingCatalog {
           OpenIvmRocksDBBatchOps.put(baseDb, batch, LedgerCf, StampFloorKey, RocksDBCodec.encodeLongBE(floor))
         also(baseDb, batch)
       }
+      if (stamped.isEmpty) publishBatch()
+      else OpenIvmStateBarrier.withStagingRegistration(spark)(publishBatch())
       stamped
     }
   }

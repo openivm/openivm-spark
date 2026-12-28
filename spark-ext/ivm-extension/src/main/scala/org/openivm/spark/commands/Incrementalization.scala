@@ -493,12 +493,13 @@ private[spark] object Incrementalization {
           Finding(
             OperatorCode,
             s"The query keeps the rows that the distinct values of $column from $tables don't match, as NOT EXISTS, " +
-              "LEFT ANTI JOIN or a LEFT JOIN tested for NULL do. In intercept mode a refresh misses the rows a " +
-              s"change to the lookup moves when the lookup computes the column it is compared on ($ComputedLookupIssue)" +
-              ", so INCREMENTAL STRICT would refuse every refresh after the lookup changes " +
-              s"(${MvCommandHelper.ComputedLookupReason}). Compute $column as a column of a materialized view that " +
-              "this one reads and compare that column, or use REFRESH POLICY AUTO, which recomputes the view after " +
-              "the lookup changes, or FULL."
+              "LEFT ANTI JOIN or a LEFT JOIN tested for NULL do. In intercept mode a refresh finds the rows a change " +
+              "to a lookup that computes the column it is compared on moves only when the query LEFT JOINs one table " +
+              "or view to lookups on the right, each reading one table or view row by row, by equalities only, the " +
+              s"first comparing a column the query outputs as it is ($ComputedLookupIssue), so INCREMENTAL STRICT " +
+              s"would refuse every refresh after the lookup changes (${MvCommandHelper.ComputedLookupReason}). Write " +
+              s"it that way, compute $column as a column of a materialized view that this one reads and compare " +
+              "that column, or use REFRESH POLICY AUTO, which recomputes the view after the lookup changes, or FULL."
           )
         }
       }
@@ -583,11 +584,12 @@ private[spark] object Incrementalization {
       program: => Seq[String],
       sources: Seq[String],
       schemas: Map[String, StructType],
-      prefix: Seq[String]
+      prefix: Seq[String],
+      groupedPlan: => Boolean
   ): Seq[Finding] =
     if (
       !scopedWindowRefresh(policy, refreshType, propagation, ordinaryCut) ||
-      !WindowPartitionKeys.partitioned(analyzed) || !scopedProgram(spark, view, program)
+      !WindowPartitionKeys.partitioned(analyzed) || !scopedProgram(view, program)
     ) Nil
     else {
       // A joined or unioned window can also be repaired from a keyed change feed, which picks its own owners.
@@ -595,6 +597,8 @@ private[spark] object Incrementalization {
       Try(
         WindowPartitionKeys.untraced(spark, analyzed, refreshType, sources, schemas, prefix, fixedOwners)
       ).toOption.flatten.toSeq
+        // The flag alone does not bypass this trace: REFRESH needs an actual grouped program (#460).
+        .filterNot(_ => FeatureGate.groupedWindowStateEnabled(spark) && groupedPlan)
         .map { case (inputs, reason) =>
           val change =
             if (inputs.size == 1) s"a change to ${inputs.head}" else s"changes to ${inputs.mkString(", ")} together"
@@ -668,9 +672,51 @@ private[spark] object Incrementalization {
       .nonEmpty
   }
 
+  /** The error of a STRICT refresh, of type `refreshType`, that refuses the changes to `inputs`, such as a change an
+    * earlier release's CREATE accepted although the refresh can't trace it. `refusal` is the planner's own error, with
+    * `reason`. The refresh writes nothing (#460).
+    */
+  def refusedRefresh(
+      view: String,
+      refreshType: Int,
+      inputs: Seq[String],
+      reason: String,
+      refusal: Throwable
+  ): AnalysisException = {
+    val repaired = refreshType match {
+      case RefreshTypeCode.GroupRecompute   => "groups"
+      case RefreshTypeCode.SimpleProjection => "rows"
+      case _                                => "window partitions"
+    }
+    val changes = inputs match {
+      case Seq()      => "this refresh"
+      case Seq(input) => s"the change to $input"
+      case _          => s"the changes to ${inputs.mkString(", ")}"
+    }
+    new AnalysisException(
+      "_LEGACY_ERROR_TEMP_2273",
+      Map(
+        "message" ->
+          (s"MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE: $view cannot refresh under INCREMENTAL STRICT: $OperatorCode" +
+            lines(
+              Seq(
+                Finding(
+                  OperatorCode,
+                  s"INCREMENTAL STRICT refreshes this view by the $repaired a change reaches, and refused $changes: " +
+                    s"$reason. This refresh wrote nothing, and the view keeps its last refreshed rows. Rewrite that " +
+                    s"part of the query, or run ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO, which " +
+                    "recomputes what it can't trace."
+                )
+              )
+            ))
+      ),
+      Some(refusal)
+    )
+  }
+
   // The refresh traces a STRICT window's changed partitions when its program would delete the whole window or diff the
   // whole result, and keeps no running window state of its own, unless grouped window state maintains the view.
-  private def scopedProgram(spark: SparkSession, view: TableIdentifier, program: Seq[String]): Boolean = {
+  private def scopedProgram(view: TableIdentifier, program: Seq[String]): Boolean = {
     // CREATE's dry rewrite materializes the old snapshot that a refresh reads as a view pinned to the target's version.
     val materialized = """(?is)^\s*CREATE\s+TABLE\s+(`?openivm_old_[A-Za-z0-9_]+`?)\s+USING\s+DELTA\s+AS\s+(.*)$""".r
     val statements = program.map(SparkRefreshRewriter.stripExecutionMarker).map {
@@ -679,7 +725,7 @@ private[spark] object Incrementalization {
     }
     val running = """(?is)\s*CREATE\s+OR\s+REPLACE\s+TEMPORARY\s+VIEW\s+`?openivm_run_.*""".r.pattern
     val targets = Seq(view, MvCommandHelper.dataTableId(view)).map(MvCommandHelper.sqlIdent)
-    !FeatureGate.groupedWindowStateEnabled(spark) && !statements.exists(running.matcher(_).matches()) &&
+    !statements.exists(running.matcher(_).matches()) &&
     targets.exists { target =>
       statements.exists(_.trim.stripSuffix(";").trim.equalsIgnoreCase(s"DELETE FROM $target")) ||
       WindowResultDiffProgram.affectedSnapshot(statements, view.table, target).nonEmpty

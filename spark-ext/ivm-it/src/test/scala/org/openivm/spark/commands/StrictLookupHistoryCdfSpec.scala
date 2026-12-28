@@ -90,7 +90,7 @@ class StrictLookupHistoryCdfSpec extends IvmParitySpecBase("strict-lookup-histor
     assertMvCorrect(view, lookup.query())
   }
 
-  it("keeps auto-optimize and retention property changes on a lookup incremental") {
+  it("keeps auto-optimize, retention and deletion vector property changes on a lookup incremental") {
     val lookup = new Lookup("autoopt", deletionVectors = true)
     val view   = lookup.view("mv")
     sql(s"UPDATE ${lookup.dim} SET label = 'B2' WHERE g = 'b'")
@@ -102,16 +102,19 @@ class StrictLookupHistoryCdfSpec extends IvmParitySpecBase("strict-lookup-histor
     sql(s"INSERT INTO ${lookup.src} VALUES (15, 'c', 150)")
     guarded(view) shouldBe keyed
     assertMvCorrect(view, lookup.query())
-    sql(s"ALTER TABLE ${lookup.dim} SET TBLPROPERTIES ('delta.deletedFileRetentionDuration'='interval 8 days')")
+    sql(
+      s"ALTER TABLE ${lookup.dim} SET TBLPROPERTIES " +
+        "('delta.deletedFileRetentionDuration'='interval 8 days', 'delta.enableDeletionVectors'='false')"
+    )
     sql(s"UPDATE ${lookup.dim} SET label = 'A3' WHERE g = 'a'")
     guarded(view) shouldBe keyed
     assertMvCorrect(view, lookup.query())
   }
 
-  it("refuses a lookup RESTORE that changes how the lookup is read until AUTO applies it") {
+  it("refuses a lookup RESTORE across a property change it cannot classify until AUTO applies it") {
     val lookup = new Lookup("contract", deletionVectors = true)
     val first  = latest(lookup.dim)
-    sql(s"ALTER TABLE ${lookup.dim} SET TBLPROPERTIES ('delta.enableDeletionVectors'='false')")
+    sql(s"ALTER TABLE ${lookup.dim} SET TBLPROPERTIES ('delta.randomPrefixLength'='3')")
     val view = lookup.view("mv")
     sql(s"UPDATE ${lookup.dim} SET label = 'B2' WHERE g = 'b'")
     sql(s"RESTORE TABLE ${lookup.dim} TO VERSION AS OF $first")
@@ -131,7 +134,7 @@ class StrictLookupHistoryCdfSpec extends IvmParitySpecBase("strict-lookup-histor
       val refusal = intercept[IllegalStateException](guarded(view)).getMessage
       refusal should startWith(s"INCREMENTAL STRICT refuses a full refresh of ")
       refusal should include("unverified_input_history")
-      refusal.toLowerCase(java.util.Locale.ROOT) should include("delta.enabledeletionvectors: false -> true")
+      refusal.toLowerCase(java.util.Locale.ROOT) should include("delta.randomprefixlength: 3 -> unset")
       refusal should include(s"SET REFRESH POLICY AUTO")
       state shouldBe before
     }
