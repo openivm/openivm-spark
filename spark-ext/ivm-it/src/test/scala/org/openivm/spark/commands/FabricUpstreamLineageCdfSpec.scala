@@ -4,7 +4,8 @@ import java.io.File
 
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.delta.DeltaLog
-import org.openivm.spark.common.{FeatureGate, MvCatalog, MvMetadata}
+import org.apache.spark.sql.delta.actions.AddCDCFile
+import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog, MvMetadata}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** A view records each view it reads under the database that view's relation reports, which in a Fabric lakehouse is
@@ -107,7 +108,8 @@ class FabricUpstreamLineageCdfSpec extends IvmParitySpecBase("fabric-upstream-li
     sql(s"VACUUM delta.`${meta(sums).location}` RETAIN 168 HOURS")
     commits(sums).head shouldBe read + 1L
 
-    val log = DeltaLog.forTable(spark, new Path(meta(sums).location)).update()
+    val log = DeltaLog.forTable(spark, new Path(meta(sums).location))
+    log.update()
     val cdfPath = log
       .getChanges(end, failOnDataLoss = true)
       .next()
