@@ -74,12 +74,12 @@ case class DistributedRowNumberExec(
 
   override protected def withNewChildInternal(newChild: SparkPlan): DistributedRowNumberExec = copy(child = newChild)
 
-  @transient private var cached: Option[RDD[InternalRow]] = None
+  @transient private var cached: RDD[InternalRow] = null
 
   override def cleanupResources(): Unit = {
     try {
-      cached.foreach(_.unpersist(blocking = false))
-      cached = None
+      Option(cached).foreach(_.unpersist(blocking = false))
+      cached = null
     } finally super.cleanupResources()
   }
 
@@ -92,7 +92,7 @@ case class DistributedRowNumberExec(
       if (last <= 0 || DistributedRowNumberExec.replayable(child)) produced
       else {
         val saved = produced.map(_.copy()).persist(StorageLevel.MEMORY_AND_DISK_SER)
-        cached = Some(saved)
+        cached = saved
         saved
       }
     val counts =

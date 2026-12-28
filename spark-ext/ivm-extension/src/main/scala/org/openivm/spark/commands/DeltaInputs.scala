@@ -94,6 +94,29 @@ private[commands] object DeltaInputs extends Logging {
     initCause(cause)
   }
 
+  private def skipRecoveryAdvice(view: String, source: String, autoMayProve: Boolean): String =
+    if (autoMayProve)
+      s"Input '$source' uses skipChangeCommits=true. Try ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO; " +
+        s"snapshot recovery proceeds only when its current rows and compensation prove the accepted input. If AUTO " +
+        s"refuses, DROP MATERIALIZED VIEW $view and CREATE it again."
+    else
+      s"Input '$source' uses skipChangeCommits=true and its baseline log history was cleaned. DROP MATERIALIZED " +
+        s"VIEW $view and CREATE it again, or use RESUME INPUTS FROM CURRENT SNAPSHOT, to rebaseline explicitly."
+
+  private def skippedHistoryFailure(
+      view: String,
+      missing: MissingDeltaInputHistoryException
+  ): OpenIvmInputRebaselineRequiredException = {
+    val rebaseline = new OpenIvmInputRebaselineRequiredException(
+      view,
+      s"${missing.getMessage} Otherwise ${OpenIvmInputRebaselineRequiredException.remedy(view)} keeps the " +
+        "view's rows and resumes its inputs from their current snapshots. " +
+        OpenIvmInputRebaselineRequiredException.Restating
+    )
+    rebaseline.initCause(missing)
+    rebaseline
+  }
+
   // Name the removed history, not Delta's streaming advice about checkpoint locations and failOnDataLoss.
   private def cleanedHistory(log: DeltaLog, read: Long, cause: Throwable): Throwable =
     Try(log.getChanges(0L, failOnDataLoss = false).map(_._1).take(1).toList).toOption.flatMap(_.headOption) match {
@@ -112,7 +135,8 @@ private[commands] object DeltaInputs extends Logging {
   ) extends RuntimeException(cause) {
     private val detail = Option(cause.getMessage).getOrElse(cause.toString)
     private val remedy =
-      if (cause.isInstanceOf[ChangeFeedGap])
+      if (skip) ""
+      else if (cause.isInstanceOf[ChangeFeedGap])
         s"Where AUTO cannot rebuild it, DROP MATERIALIZED VIEW $view and CREATE it again."
       else if (CdfChangeAvailability.isRetentionRefusal(detail))
         "Raise the input's delta.deletedFileRetentionDuration above the interval between refreshes and retry."
@@ -121,24 +145,17 @@ private[commands] object DeltaInputs extends Logging {
           "keeps the history a refresh reads."
       else "Restore the required Delta history and retry."
     def failure(recovery: String): Exception = {
+      val advice =
+        if (skip && cause.isInstanceOf[CleanedInputHistory]) skipRecoveryAdvice(view, source, autoMayProve = false)
+        else if (skip) s"$recovery ${skipRecoveryAdvice(view, source, autoMayProve = true)}"
+        else s"$recovery $remedy"
       val missing = new MissingDeltaInputHistoryException(
         s"Delta input history is unavailable for materialized view '$view', input '$source', mode '$mode', " +
-          s"range ($start,$end]: ${detail.stripSuffix(".")}. $recovery " +
-          s"No source cursor or target rows were advanced. $remedy",
+          s"range ($start,$end]: ${detail.stripSuffix(".")}. $advice " +
+          "No source cursor or target rows were advanced.",
         cause
       )
-      // A skipping input's accepted rows exist nowhere else, so no rebuild from the inputs can restore them.
-      if (!skip) missing
-      else {
-        val rebaseline = new OpenIvmInputRebaselineRequiredException(
-          view,
-          s"${missing.getMessage} Otherwise ${OpenIvmInputRebaselineRequiredException.remedy(view)} keeps the " +
-            "view's rows and resumes its inputs from their current snapshots. " +
-            OpenIvmInputRebaselineRequiredException.Restating
-        )
-        rebaseline.initCause(missing)
-        rebaseline
-      }
+      if (!skip) missing else skippedHistoryFailure(view, missing)
     }
   }
 
@@ -751,6 +768,17 @@ private[commands] object DeltaInputs extends Logging {
         cause.isInstanceOf[NoSuchTableException] ||
         Option(cause.getMessage).exists(_.contains("[TABLE_OR_VIEW_NOT_FOUND]"))
       }
+
+  /** Resolves the options CREATE gives the inputs that the written options leave unannotated, before OR REPLACE
+    * releases what an earlier driver left of the view.
+    */
+  def requireListedInputs(spark: SparkSession, create: CreateMaterializedViewCommand): Unit =
+    if (create.sourceOptions.nonEmpty && FeatureGate.deltaInputsSkipChangeCommitsDatabases(spark).nonEmpty) {
+      val text  = create.originalQueryText
+      val query = StatementSnapshots.analyzed(spark, PublicOutputNames.plan(spark, text).fold(text)(_.physicalSql))
+      resolve(spark, query, create.sourceOptions, occurrences(query).map(_._1).distinct, Some(create.name))
+      ()
+    }
 
   def expanded(analyzed: LogicalPlan): LogicalPlan =
     analyzed.transformDownWithSubqueries {
@@ -1990,25 +2018,39 @@ private[commands] object DeltaInputs extends Logging {
       if (old.source.version == source.version) None
       else
         Some(
-          DeltaSourceChanges.plan(
-            log,
-            old.source.tableId,
-            old.source.version,
-            source.version,
-            old.rule.policy.mode,
-            skip = true,
-            managed = false,
-            old.rule.read,
-            verify = false
+          Try(
+            DeltaSourceChanges.plan(
+              log,
+              old.source.tableId,
+              old.source.version,
+              source.version,
+              old.rule.policy.mode,
+              skip = true,
+              managed = false,
+              old.rule.read,
+              verify = false
+            )
           )
         )
-    val (readable, unread) = gap.map(_.readableSkipped) match {
-      case Some((plan, skipped)) => Some(plan) -> skipped
-      case None                  => None       -> Vector.empty[Long]
+    val (readable, unread, unreadCount, acceptedCommits) = gap match {
+      case Some(Success(plan)) =>
+        val (readable, skipped) = plan.readableSkipped
+        val accepted            = plan.accepted.map { case (from, to) => to - from + 1L }.sum
+        (Some(readable), skipped, skipped.size.toLong, accepted)
+      case Some(Failure(failure)) if lossy && CdfChangeAvailability.isChangeDataUnavailable(failure) =>
+        // An explicit resume may accept an unread interval; retain only the prior accepted rows and mark it unread.
+        val unreadCount = source.version - old.source.version
+        val versions = Iterator
+          .iterate(old.source.version + 1L)(_ + 1L)
+          .take(math.min(unreadCount, 100L).toInt)
+          .toVector
+        (None: Option[DeltaSourceChanges.Plan], versions, unreadCount, 0L)
+      case Some(Failure(failure)) => throw failure
+      case None                   => (None: Option[DeltaSourceChanges.Plan], Vector.empty[Long], 0L, 0L)
     }
     val kept = json.createObjectNode().put("from_version", old.source.version)
-    kept.put("accepted_commits", gap.fold(0L)(_.accepted.map { case (from, to) => to - from + 1L }.sum))
-    kept.put("unread_skipped_commits", unread.size)
+    kept.put("accepted_commits", acceptedCommits)
+    kept.put("unread_skipped_commits", unreadCount)
     val unreadVersions = kept.putArray("unread_skipped_versions")
     unread.take(100).foreach(v => unreadVersions.add(v))
     def carried(base: Point, accepted: String): Either[String, Recut] = {
@@ -2225,13 +2267,18 @@ private[commands] object DeltaInputs extends Logging {
           entry.path("skip_change_commits").asBoolean(false)
         ).failure(recovery)
       case None =>
-        new MissingDeltaInputHistoryException(
+        val skip = entry.path("skip_change_commits").asBoolean(false)
+        val advice =
+          if (skip) skipRecoveryAdvice(view, source, autoMayProve = false)
+          else s"$recovery Restore the required Delta history and retry."
+        val missing = new MissingDeltaInputHistoryException(
           s"Delta input baseline snapshot is unavailable for materialized view '$view', input '$source', " +
             s"mode '${entry.path("change_feed_mode").asText()}', version ${entry.path("version").asLong()}: " +
-            s"${Option(cause.getMessage).getOrElse(cause.toString)}. $recovery " +
-            "No source cursor or target rows were advanced. Restore the required Delta history and retry.",
+            s"${Option(cause.getMessage).getOrElse(cause.toString)}. $advice " +
+            "No source cursor or target rows were advanced.",
           cause
         )
+        if (!skip) missing else skippedHistoryFailure(view, missing)
     }
   }
 
@@ -2828,8 +2875,18 @@ private[commands] object DeltaInputs extends Logging {
           catch {
             // A skipped commit's removed files must outlive the refresh that reads them, as appended files must.
             case NonFatal(failure) if CdfChangeAvailability.isChangeDataUnavailable(failure) =>
-              throw MissingHistory(view, s.name, p.rule.policy.mode, versions(s.name), s.version, failure, skip = true)
-                .failure("The view reads the rows its input's skipped commits removed, which it still accepts.")
+              throw MissingHistory(
+                view,
+                s.name,
+                p.rule.policy.mode,
+                versions(s.name),
+                s.version,
+                failure,
+                p.rule.policy.skip
+              ).failure(
+                "The view reads the rows its input's skipped commits removed while its clock window can still select " +
+                  "them."
+              )
           }
         case None =>
           val reset = changes.get(s.name).flatMap(_.overwrites.lastOption)

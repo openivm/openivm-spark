@@ -1057,7 +1057,7 @@ private[commands] object DeltaInputRefresh {
     val legacyExact   = DeltaInputs.unmarkedExact(meta.properties(Property), winner)
     val windowSources = pinned.sources.filter(program.plan.textWindow).map(_.name).toSet
     def windowCut(inputs: CdfCreateSnapshots.Captured, clock: String, encoded: String) =
-      new ExactTextCdf.ClockedWindow(meta, inputs, clock, Some(encoded))
+      new ExactTextCdf.ClockedWindow(spark, meta, inputs, clock, Some(encoded))
     lazy val priorWindow =
       windowCut(pinned.atVersions(positions), meta.properties(ClockedCdf.Property), meta.properties(Property))
     val proveWindow = !replaced && program.proofQuery.isEmpty &&
@@ -1143,7 +1143,8 @@ private[commands] object DeltaInputRefresh {
       } else None
     // A subscription's committed logical rows include retained deletes. Replaying the
     // physical source versions instead would report those accepted rows as corruption.
-    val proveGroups = program.proveGroups && !exactText && program.proofQuery.isEmpty
+    // Current source snapshots do not represent rows a skip-listed subscription accepted.
+    val proveGroups = program.proveGroups && !exactText && program.proofQuery.isEmpty && !skipping
     if (
       proveGroups && !replaced && !recovering && !unprovenTarget && !priorWindow.known &&
       (pinned.versions != positions || EvaluationClock.dependsOn(query))
@@ -1292,8 +1293,10 @@ private[commands] object DeltaInputRefresh {
             s"${unprovenCommit(target, meta.lastVersion, snapshot)} is not proven to keep the rows of " +
               s"version ${meta.lastVersion}"
           )
-        if (meta.refreshPolicy != RefreshPolicy.Auto && !resume) {
-          val refusal =
+        lazy val rebuildRefusal =
+          if (skipping && query.exists(_.isInstanceOf[org.apache.spark.sql.catalyst.plans.logical.Aggregate]))
+            Some("a grouped view over skipChangeCommits=true inputs cannot be rebuilt from current snapshots")
+          else
             DeltaInputs.rebuildRefusal(
               spark,
               meta,
@@ -1306,6 +1309,8 @@ private[commands] object DeltaInputRefresh {
               legacyExact,
               superseded
             )
+        if (meta.refreshPolicy != RefreshPolicy.Auto && !resume) {
+          val refusal = rebuildRefusal
           // The re-baseline keeps the rows its skipping inputs accepted and the view's policy, whether or not AUTO could
           // rebuild it.
           if (ownStopped) throw stoppedRefresh(view, meta, base, s"$StateLag ($detail)", refusal)
@@ -1313,8 +1318,9 @@ private[commands] object DeltaInputRefresh {
             case Some(reason) =>
               s"AUTO cannot rebuild it because $reason; DROP MATERIALIZED VIEW $view and CREATE it again"
             case None =>
+              val compensation = if (skipping) ", compensating for skipped commits" else ""
               s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO lets the next refresh rebuild it once from its " +
-                s"inputs' current snapshots, and ALTER MATERIALIZED VIEW $view SET REFRESH POLICY " +
+                s"inputs' current snapshots$compensation, and ALTER MATERIALIZED VIEW $view SET REFRESH POLICY " +
                 s"${meta.refreshPolicy.sql} after that refresh restores its policy; DROP MATERIALIZED VIEW $view and " +
                 s"CREATE it again also keeps ${meta.refreshPolicy.sql}"
           }
@@ -1324,6 +1330,14 @@ private[commands] object DeltaInputRefresh {
               "No source cursor or target rows were advanced."
           )
         }
+        if (meta.refreshPolicy == RefreshPolicy.Auto && !resume && skipping)
+          rebuildRefusal.foreach(reason =>
+            throw new UnprovenTarget(
+              StateLag,
+              s"AUTO cannot rebuild $view after $StateLag ($detail) because $reason. " +
+                "No source cursor or target rows were advanced."
+            )
+          )
         requireStrictReads()
         val intervals = pinned.sources.flatMap { s =>
           val start = positions(s.name)

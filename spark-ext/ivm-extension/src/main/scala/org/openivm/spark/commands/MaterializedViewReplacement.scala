@@ -115,6 +115,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
     recoverInterrupted(spark, cmd.name, MvCatalog.lookupForRelation(spark, cmd.name)) match {
       case None =>
         LostViewState.leftover(spark, cmd.name).foreach { left =>
+          DeltaInputs.requireListedInputs(spark, cmd)
           if (StreamingDependencyWitness.configured(spark)) {
             if (left.refreshed)
               LostViewState.removeProven(spark, cmd.name, left, "CREATE OR REPLACE MATERIALIZED VIEW")

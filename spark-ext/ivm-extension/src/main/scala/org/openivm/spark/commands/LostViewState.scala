@@ -57,26 +57,28 @@ private[commands] object LostViewState {
     * a location that a DROP under state sync archived is left to the recovery of that generation.
     */
   def leftover(spark: SparkSession, name: TableIdentifier): Option[Leftover] =
-    if (holdsRegistration(spark, name)) None
-    else
-      Try(find(spark, name)).toOption.flatten.flatMap { case (found, readers) =>
-        Try(MvCatalog.listReadOnly(spark)).toOption.flatMap { registered =>
-          val conf     = spark.sessionState.newHadoopConf()
-          val resolver = spark.sessionState.conf.resolver
-          def qualified(location: String) = {
-            val path = new Path(location)
-            path.getFileSystem(conf).makeQualified(path).toUri.normalize()
-          }
-          val at = qualified(found.location)
-          if (
-            registered.exists { meta =>
-              qualified(meta.location) == at || resolver(meta.name.table, found.name.table) &&
-              meta.name.database.forall(db => found.name.database.forall(resolver(db, _)))
-            } || archived(spark, found.location)
-          ) None
-          else Some(found.copy(readers = registered.filter(meta => meta.sourceTables.exists(readers)).map(_.name)))
+    if (holdsRegistration(spark, name)) None else unregistered(spark, name)
+
+  /** The caller established that the view has no registration. */
+  def unregistered(spark: SparkSession, name: TableIdentifier): Option[Leftover] =
+    Try(find(spark, name)).toOption.flatten.flatMap { case (found, readers) =>
+      Try(MvCatalog.listReadOnly(spark)).toOption.flatMap { registered =>
+        val conf     = spark.sessionState.newHadoopConf()
+        val resolver = spark.sessionState.conf.resolver
+        def qualified(location: String) = {
+          val path = new Path(location)
+          path.getFileSystem(conf).makeQualified(path).toUri.normalize()
         }
+        val at = qualified(found.location)
+        if (
+          registered.exists { meta =>
+            qualified(meta.location) == at || resolver(meta.name.table, found.name.table) &&
+            meta.name.database.forall(db => found.name.database.forall(resolver(db, _)))
+          } || archived(spark, found.location)
+        ) None
+        else Some(found.copy(readers = registered.filter(meta => meta.sourceTables.exists(readers)).map(_.name)))
       }
+    }
 
   /** [[leftover]] for a statement that maintains or checks the view, once a refresh committed to it. A table whose
     * CREATE sealed its registration at this state-sync location, and that no restored row registers, keeps the refusal
