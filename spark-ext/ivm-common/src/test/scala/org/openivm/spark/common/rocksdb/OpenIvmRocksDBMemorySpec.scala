@@ -131,14 +131,12 @@ class OpenIvmRocksDBMemorySpec extends AnyFunSpec with Matchers with Eventually 
       val stores = Array.tabulate(854)(i =>
         new OpenIvmRocksDB(newDir(s"pressure-$i"), OpenIvmRocksDBConf.default, Seq("meta"), memory = memory)
       )
-      val pool = Executors.newFixedThreadPool(32)
+      val pool   = Executors.newFixedThreadPool(32)
       try {
         stores
-          .map(db =>
-            pool.submit(new Callable[Unit] {
-              override def call(): Unit = { db.load(); () }
-            })
-          )
+          .map(db => pool.submit(new Callable[Unit] {
+            override def call(): Unit = { db.load(); () }
+          }))
           .foreach(_.get(2, TimeUnit.MINUTES))
         val writes = stores.zipWithIndex.map { case (db, i) =>
           pool.submit(new Callable[Unit] {
@@ -194,37 +192,37 @@ class OpenIvmRocksDBMemorySpec extends AnyFunSpec with Matchers with Eventually 
       files.map(file => Option(file.getFilterPolicyName).exists(_.nonEmpty)).sorted shouldBe Seq(false, true)
       files.map(_.getFormatVersion).distinct should have size 1
     }
+  }
 
-    it("rolls back an interrupted logical transaction after memory pressure flushes its physical writes") {
-      withMemory(4L << 20) { memory =>
-        val path = newDir("pressure-rollback")
-        val db = new OpenIvmRocksDB(
-          path,
-          OpenIvmRocksDBConf.default.copy(maxWriteBatchBytes = 64L << 10),
-          Families,
-          memory = memory
-        )
-        db.load()
-        val original = Seq(key(0) -> value(1024, 0))
-        var flushes  = 0
-        try {
-          put(db, original)
-          db.setBeforeFlushHookForTesting(_ => flushes += 1)
-          intercept[IOException] {
-            db.withBatch { batch =>
-              (0 until 64).foreach(i => db.put(batch, "meta", key(i), value(64 << 10, i + 1)))
-              throw new IOException("interrupted before the logical manifest")
-            }
-          }.getMessage shouldBe "interrupted before the logical manifest"
-          flushes should be > 0
-          db.manifestVersions shouldBe Seq(1L)
-        } finally db.close()
-        val reopened = open(path, memory)
-        try {
-          assertRows(reopened, original)
-          reopened.prefixScan("meta", Array.emptyByteArray).size shouldBe 1
-        } finally reopened.close()
-      }
+  it("rolls back an interrupted logical transaction after memory pressure flushes its physical writes") {
+    withMemory(4L << 20) { memory =>
+      val path = newDir("pressure-rollback")
+      val db = new OpenIvmRocksDB(
+        path,
+        OpenIvmRocksDBConf.default.copy(maxWriteBatchBytes = 64L << 10),
+        Families,
+        memory = memory
+      )
+      db.load()
+      val original = Seq(key(0) -> value(1024, 0))
+      var flushes  = 0
+      try {
+        put(db, original)
+        db.setBeforeFlushHookForTesting(_ => flushes += 1)
+        intercept[IOException] {
+          db.withBatch { batch =>
+            (0 until 64).foreach(i => db.put(batch, "meta", key(i), value(64 << 10, i + 1)))
+            throw new IOException("interrupted before the logical manifest")
+          }
+        }.getMessage shouldBe "interrupted before the logical manifest"
+        flushes should be > 0
+        db.manifestVersions shouldBe Seq(1L)
+      } finally db.close()
+      val reopened = open(path, memory)
+      try {
+        assertRows(reopened, original)
+        reopened.prefixScan("meta", Array.emptyByteArray).size shouldBe 1
+      } finally reopened.close()
     }
   }
 }
