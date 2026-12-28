@@ -229,4 +229,95 @@ class TieOrderSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
       keyed(query) should contain(Set("k"))
     }
   }
+
+  it("keeps in a key what tells apart DOUBLE values that grouping, joins and sorting tie (#561)") {
+    // Grouping puts 0.0 and -0.0 of w together, and CAST(w AS STRING) keeps them apart.
+    val texts = "SELECT w, CAST(w AS STRING) AS s FROM tie_src GROUP BY w, CAST(w AS STRING)"
+    keyed(texts) shouldBe Seq(Set("w", "s"))
+    keyed("SELECT DISTINCT w, CAST(w AS STRING) AS s FROM tie_src") shouldBe Seq(Set("w", "s"))
+    keyed(
+      "SELECT p, CAST(p.w AS STRING) AS s FROM (SELECT struct(w) AS p FROM tie_src) GROUP BY p, CAST(p.w AS STRING)"
+    ) shouldBe Seq(Set("p", "s"))
+    // Arithmetic, rounding and numeric casts give equal values equal results, as any function does over an INT.
+    keyed(
+      "SELECT w, w * 2 AS x, ROUND(w, 1) AS r, CAST(w AS INT) AS i FROM tie_src " +
+        "GROUP BY w, w * 2, ROUND(w, 1), CAST(w AS INT)"
+    ) shouldBe Seq(Set("w"))
+    keyed("SELECT k, CAST(k AS STRING) AS s FROM tie_src GROUP BY k, CAST(k AS STRING)") shouldBe Seq(Set("k"))
+    val tied = findings(s"SELECT ROW_NUMBER() OVER (ORDER BY w) AS rn, w, s FROM ($texts)")
+    tied.map(_.code) shouldBe Seq(TieOrder.WindowCode)
+    tied.head.message should include("ORDER BY w, s.")
+    codes(s"SELECT ROW_NUMBER() OVER (ORDER BY w, s) AS rn, w, s FROM ($texts)") shouldBe Nil
+    // A join to those groups on w can match a row twice.
+    codes(
+      "SELECT a.k, b.s, ROW_NUMBER() OVER (ORDER BY a.k) AS rn FROM " +
+        s"(SELECT k, MAX(w) AS w FROM tie_src GROUP BY k) a JOIN ($texts) b ON a.w = b.w"
+    ) shouldBe Seq(TieOrder.WindowCode)
+    // Where the window's own SELECT computes the text, only ordering by it breaks the tie.
+    val beside = "SELECT w, CAST(w AS STRING) AS s, ROW_NUMBER() OVER (ORDER BY w) AS rn FROM tie_src"
+    findings(beside).map(_.message).mkString should include("ORDER BY w, CAST(w AS STRING).")
+    codes(beside.replace("ORDER BY w)", "ORDER BY w, CAST(w AS STRING))")) shouldBe Nil
+    codes(beside.replace("CAST(w AS STRING)", "w * 2")) shouldBe Nil
+    // On Spark 4, a case-insensitive collation ties strings that their bytes keep apart.
+    if (spark.version.startsWith("4."))
+      keyed(
+        "SELECT c, CAST(c AS BINARY) AS b FROM (SELECT v COLLATE UTF8_LCASE AS c FROM tie_src) " +
+          "GROUP BY c, CAST(c AS BINARY)"
+      ) shouldBe Seq(Set("c", "b"))
+  }
+
+  it("orders a value that tells apart tied DOUBLEs only by itself, and accepts the ones its ties fix (#561)") {
+    val window    = Seq(TieOrder.WindowCode)
+    val aggregate = Seq(TieOrder.AggregateCode)
+    Seq(
+      // LEAST returns the first of its inputs that compare equal, so the same row can sort by '0.0' and show '-0.0'.
+      "SELECT CAST(LEAST(w, 0D) AS STRING) AS s, ROW_NUMBER() OVER (ORDER BY CAST(LEAST(0D, w) AS STRING)) AS rn " +
+        "FROM tie_src" -> window,
+      // The constants 0.0 and -0.0 compare equal, and floating-point sums regrouped can differ.
+      "SELECT CAST(IF(w > 0D, -0D, w) AS STRING) AS s, " +
+        "ROW_NUMBER() OVER (ORDER BY CAST(IF(w > 0D, 0D, w) AS STRING)) AS rn FROM tie_src" -> window,
+      "SELECT CAST(CASE WHEN w > 0D THEN -0D ELSE w END AS STRING) AS s, " +
+        "ROW_NUMBER() OVER (ORDER BY CAST(CASE WHEN w > 0D THEN 0D ELSE w END AS STRING)) AS rn FROM tie_src" -> window,
+      "SELECT CAST(w + (1E20D + -1E20D) AS STRING) AS s, " +
+        "ROW_NUMBER() OVER (ORDER BY CAST((w + 1E20D) + -1E20D AS STRING)) AS rn FROM tie_src" -> window,
+      "SELECT w, named_struct('s', CAST(w AS STRING)) AS p, " +
+        "ROW_NUMBER() OVER (ORDER BY w, named_struct('s', CAST(w AS STRING))) AS rn FROM tie_src" -> Nil,
+      // Every tie reads the one row of b that its key k identifies.
+      "SELECT a.k, a.t, CAST(b.w AS STRING) AS s, ROW_NUMBER() OVER (PARTITION BY a.k ORDER BY a.t) AS rn " +
+        "FROM tie_src a JOIN (SELECT k, CAST(MIN(t) AS DOUBLE) AS w FROM tie_src GROUP BY k) b ON a.k = b.k" -> Nil,
+      "SELECT w, EXP(w) AS e, w IN (0D, 1D) AS z, ROW_NUMBER() OVER (ORDER BY w) AS rn FROM tie_src"         -> Nil,
+      "SELECT k, max_by(CAST(w AS STRING), w) AS f FROM tie_src GROUP BY k" -> aggregate,
+      "SELECT k, max_by(CAST(LEAST(w, 0D) AS STRING), CAST(LEAST(0D, w) AS STRING)) AS f FROM tie_src " +
+        "GROUP BY k"                                                                   -> aggregate,
+      "SELECT k, max_by(w * 2, w) AS f FROM tie_src GROUP BY k"                        -> Nil,
+      "SELECT k, max_by(concat(lower(v), '!'), lower(v)) AS f FROM tie_src GROUP BY k" -> Nil,
+      // Spark 4 reads NULLIF's argument through a reference to it, which the argument's own value fixes.
+      "SELECT k, COALESCE(NULLIF(v, ''), 'Unknown') || ' (' || k || ')' AS label, " +
+        "ROW_NUMBER() OVER (ORDER BY k, struct(*)) AS rn FROM tie_src" -> Nil,
+      // A lambda's variable takes the array's elements: an INT's are fixed, a DOUBLE's only compare equal.
+      "SELECT k, TRANSFORM(ARRAY(k), x -> x + 1) AS a, ROW_NUMBER() OVER (ORDER BY k) AS rn FROM tie_src" -> Nil,
+      "SELECT w, TRANSFORM(ARRAY(w), x -> CAST(x AS STRING)) AS a, ROW_NUMBER() OVER (ORDER BY w) AS rn " +
+        "FROM tie_src" -> window,
+      "SELECT w, TRANSFORM(ARRAY(1), i -> TRANSFORM(ARRAY(w), x -> CAST(x AS STRING))) AS a, " +
+        "ROW_NUMBER() OVER (ORDER BY w) AS rn FROM tie_src" -> window,
+      // An accumulator or a map key can take a value that only compares equal after its start.
+      "SELECT w, AGGREGATE(ARRAY(1), 0D, (a, x) -> w, a -> CAST(a AS STRING)) AS g, " +
+        "ROW_NUMBER() OVER (ORDER BY w) AS rn FROM tie_src" -> window,
+      "SELECT w, TRANSFORM_KEYS(MAP(1, 'a', 2, 'b'), (k, v) -> IF(k = 1, w, 0D)) AS m, " +
+        "ROW_NUMBER() OVER (ORDER BY w) AS rn FROM tie_src"                                      -> window,
+      "SELECT NULLIF(v, '') AS n, ROW_NUMBER() OVER (ORDER BY NULLIF(v, '')) AS rn FROM tie_src" -> Nil
+    ).foreach { case (query, expected) => withClue(query)(codes(query) shouldBe expected) }
+    findings("SELECT k, max_by(CAST(w AS STRING), w) AS f FROM tie_src GROUP BY k").head.message should
+      include("Rank by struct(w, CAST(w AS STRING)) instead of w")
+    findings(
+      "SELECT a.w, CAST(a.w AS STRING) AS s, ROW_NUMBER() OVER (ORDER BY a.w) AS rn " +
+        "FROM tie_src a JOIN tie_src b ON a.k = b.k"
+    ).head.message should include("Append CAST(a.w AS STRING) to its ORDER BY")
+    // A collated constant's bytes match, so ordering by the same bytes fixes them.
+    if (spark.version.startsWith("4."))
+      codes(
+        "SELECT CAST(CONCAT(c, 'a') AS BINARY) AS b, ROW_NUMBER() OVER (ORDER BY CAST(CONCAT(c, 'a') AS BINARY)) " +
+          "AS rn FROM (SELECT v COLLATE UTF8_LCASE AS c FROM tie_src)"
+      ) shouldBe Nil
+  }
 }
