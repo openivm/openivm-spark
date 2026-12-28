@@ -3008,7 +3008,16 @@ every input is bounded:
     removed a row recomputes the slices it touched from the input, or, with no
     slice, rebuilds the state for the reason `rows_deleted`.
 
-  Either kind rebuilds for the reason `too_many_slices` when changes touch more
+  A `joined_rank` read keeps the winning **joined row** rather than choosing
+  a winner from each input separately. It admits a clock-free inner join of
+  two distinct inputs on one equality key, with that key exposed in the result
+  and in the `ROW_NUMBER()` partition. The filter must select row number 1,
+  and the ordering must decide the winner. Order terms may then depend on
+  both inputs, for example `ORDER BY ABS(f.x - d.y), STRUCT(*)`. A clock tick
+  reuses the winners; changes on either side recompute the affected keys.
+  A restored generation is checked against **both** pinned input versions.
+
+  These reads rebuild for the reason `too_many_slices` when changes touch more
   than 10,000 slices. The state at an input version is a function of
   that version and of the view's definition and own table, so a refresh that
   stops after writing it leaves nothing to repair, and a view created again
