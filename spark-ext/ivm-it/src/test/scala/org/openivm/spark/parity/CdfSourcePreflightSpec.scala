@@ -86,6 +86,22 @@ class CdfSourcePreflightSpec extends IvmParitySpecBase("cdf-source-preflight") w
     bounded.appends shouldBe empty
   }
 
+  it("skips CDF availability reads for classifier-proven maintenance-only cuts") {
+    sql("CREATE TABLE cpsp_maintenance (k INT) USING DELTA")
+    sql("INSERT INTO cpsp_maintenance VALUES (1)")
+    sql("CREATE MATERIALIZED VIEW cpsp_maintenance_mv AS SELECT k FROM cpsp_maintenance")
+    sql("OPTIMIZE cpsp_maintenance").collect()
+
+    RefreshProfileCatalog.removeAll(spark)
+    refreshMv("cpsp_maintenance_mv")
+
+    val profile = RefreshProfileCatalog.scanAll(spark)
+    profile.map(_.detail).mkString("\n") should include("outcome=noop_fast_exit")
+    profile.filter(row => row.stepName == "metadata_pre_sql" && row.detail.contains("cdf_change_availability")) shouldBe
+      empty
+    assertMvCorrect("cpsp_maintenance_mv", "SELECT k FROM cpsp_maintenance")
+  }
+
   it("keeps multi-source refresh incremental and bag-equivalent after the availability preflight") {
     sql("CREATE TABLE cpsp_join_a (k INT, v INT) USING DELTA")
     sql("CREATE TABLE cpsp_join_b (k INT, v INT) USING DELTA")
