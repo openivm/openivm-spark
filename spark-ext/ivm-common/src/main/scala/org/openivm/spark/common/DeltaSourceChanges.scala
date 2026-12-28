@@ -497,7 +497,7 @@ object DeltaSourceChanges {
       else None
     val missingSkipBaseline =
       skipBaseline.exists(_.failed.toOption.exists(CdfChangeAvailability.isChangeDataUnavailable))
-    if (missingSkipBaseline && !allowMissingSkipBaseline)
+    if (missingSkipBaseline && !allowMissingSkipBaseline && (changesMetadata || needCoverage))
       throw new java.io.FileNotFoundException(
         s"The baseline snapshot at version $start of skip-listed Delta input ${log.dataPath} is unavailable; " +
           "use ALTER MATERIALIZED VIEW ... RESUME INPUTS FROM CURRENT SNAPSHOT to acknowledge the gap"
