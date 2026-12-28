@@ -9962,7 +9962,10 @@ case class RefreshMaterializedViewCommand(
           }
         else None
       if (profile.recordsEvidence)
-        evidenceQuery = lockedDefinition.orElse(RefreshEvidence.analyzedQuery(spark, profile, meta))
+        // A locked file read can lose the catalog that resolved the table name.
+        evidenceQuery = lockedDefinition
+          .filterNot(_ => SqlSettingsDigestInput.hasCatalogOptions(spark))
+          .orElse(RefreshEvidence.analyzedQuery(spark, profile, meta))
       // Keep unlocked handles local to this refresh and separate from resolvedCdf.
       // The schema check resolves the name again. A proven append still
       // requires both the original path and the table identity to match.
@@ -9972,9 +9975,8 @@ case class RefreshMaterializedViewCommand(
       lazy val collectUnion = canBindCdf && !forcedFull && changeFeedSources.size > 1 && appendUnion
       // Evidence the query log records without profiling leaves the planner's analysis as it was.
       lazy val scopeQuery =
-        evidenceQuery
-          .filter(_ => profile.isActive)
-          .orElse(lockedDefinition)
+        lockedDefinition
+          .orElse(evidenceQuery.filter(_ => profile.isActive))
           .getOrElse(StatementSnapshots.frame(spark, meta.querySql).queryExecution.analyzed)
       // The columns of a source the view reads: only their physical identity decides whether its change feed applies.
       def readColumns(source: String): Option[Set[String]] =
