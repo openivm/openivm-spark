@@ -5,6 +5,7 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.{Files, LinkOption}
 import java.security.{DigestOutputStream, MessageDigest}
 import java.util.zip.{CRC32, Deflater, ZipEntry, ZipFile, ZipOutputStream}
+import org.openivm.spark.common.DirectZlib
 import scala.jdk.CollectionConverters._
 
 /** Bounded immutable state archives, verified before recovery is published. */
@@ -49,17 +50,34 @@ private[rocksdb] object OpenIvmSnapshotArchive {
     Inventory(files.size.toLong, total)
   }
 
-  private final class AdaptiveZip(sink: java.io.OutputStream) extends ZipOutputStream(sink) {
+  /** RocksDB table and blob files, whose blocks RocksDB has already compressed. */
+  private def tableFile(name: String): Boolean = name.endsWith(".sst") || name.endsWith(".blob")
+
+  // ZipOutputStream's own deflater pins its arrays for each native call; this one never does (see DirectZlib).
+  private class DirectZip(sink: java.io.OutputStream) extends ZipOutputStream(sink) {
+    `def`.end()
+    `def` = new DirectZlib.Compressor(Deflater.DEFAULT_COMPRESSION, true)
+
+    /** Whether the next entry is written without compression. */
+    def storing(stored: Boolean): Unit = ()
+  }
+
+  // Every entry stays DEFLATE, which every archive reader inflates; only the level changes. Compressing already
+  // compressed table files costs far more time than uploading the few bytes it saves, so their blocks are stored.
+  private final class AdaptiveZip(sink: java.io.OutputStream) extends DirectZip(sink) {
     // Drain a whole block on a level change, rather than feeding zlib in 512-byte slices.
     buf = new Array[Byte](2 * BlockBytes)
-    private val probe      = new Deflater(Deflater.BEST_SPEED, true)
+    private val probe      = new DirectZlib.Compressor(Deflater.BEST_SPEED, true)
     private val sample     = new Array[Byte](4096)
     private val compressor = new CompressionProbe(probe, sample)
     private var level      = Deflater.DEFAULT_COMPRESSION
+    private var stored     = false
+
+    override def storing(stored: Boolean): Unit = this.stored = stored
 
     override def write(bytes: Array[Byte], offset: Int, length: Int): Unit = {
       val next =
-        if (length == BlockBytes && !compressor.compressible(bytes, offset, length)) Deflater.NO_COMPRESSION
+        if (stored || (length == BlockBytes && !compressor.compressible(bytes, offset, length))) Deflater.NO_COMPRESSION
         else Deflater.DEFAULT_COMPRESSION
       if (next != level) {
         setLevel(next)
@@ -112,7 +130,7 @@ private[rocksdb] object OpenIvmSnapshotArchive {
     val adaptive = sizes.compressionHeadroom
     val digest   = MessageDigest.getInstance("SHA-256")
     val sink     = new BufferedOutputStream(new DigestOutputStream(new FileOutputStream(archive), digest))
-    val output   = if (adaptive) new AdaptiveZip(sink) else new ZipOutputStream(sink)
+    val output   = if (adaptive) new AdaptiveZip(sink) else new DirectZip(sink)
     val buffer   = new Array[Byte](BlockBytes)
     var total    = 0L
     try
@@ -122,6 +140,7 @@ private[rocksdb] object OpenIvmSnapshotArchive {
         if (Files.isSymbolicLink(file.toPath)) throw new IOException("openivm state-sync: symbolic state file")
         val name = root.toPath.relativize(file.toPath).iterator().asScala.map(_.toString).mkString("/")
         safeName(name)
+        output.storing(tableFile(name))
         output.putNextEntry(new ZipEntry(name))
         val input = new BufferedInputStream(new FileInputStream(file))
         try {

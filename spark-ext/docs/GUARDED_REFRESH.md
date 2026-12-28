@@ -37,13 +37,17 @@ the capability and clients must retain their normal fallback.
 When an incremental refresh has no pending deltas, the catalog and new
 `mv_version` evidence can still advance past target-only maintenance. The
 same Delta table must have a continuous log of row-preserving `OPTIMIZE`
-or `REORG ... APPLY (PURGE)` rewrites (`dataChange=false`), file-free
+or `REORG ... APPLY (PURGE)` rewrites (`dataChange=false`, with as many live
+rows added as removed wherever every file records its row count), file-free
 `VACUUM START` / `VACUUM END` entries, or file-free commits of metadata and
 protocol alone, such as `SET` / `UNSET TBLPROPERTIES`, `ALTER TABLE ... ADD
-CONSTRAINT` and `DROP CONSTRAINT`. Ordinary labels, the
+CONSTRAINT` and `DROP CONSTRAINT`. Fabric's `OPTIMIZE_*` commits, such as the
+`OPTIMIZE_VORDER_FAST_REWRITE` its V-Order compaction and auto-compaction write,
+count as `OPTIMIZE`. Ordinary labels, the
 [read-neutral](MATERIALIZED_VIEWS.md#relation-local-delta-inputs) retention,
-checkpoint, statistics, auto-optimization, file-size and V-Order settings,
-`CHECK` constraints, which bind only the rows later writes add, and support for
+checkpoint, statistics, auto-optimization, file-size, V-Order and deletion
+vector settings, `CHECK` constraints, which bind only the rows later writes
+add, and support for
 the writer-only `allowColumnDefaults` and `checkConstraints` features are
 permitted. Each commit must preserve schema, partitioning, column
 mapping, change feed, reader features and OpenIVM bindings, even when a later
@@ -58,6 +62,14 @@ This consumes no new input and does not advance the
 evaluation clock. Only after source and target verification can a lagging
 secondary cursor catch up to an already committed input version. Older
 receipts keep their original versions and require those files.
+
+A refresh whose pending input commits change no rows, which reports
+`noop_fast_exit` or `cdf_net_zero_skip`, also advances the catalog and
+`mv_version` past such maintenance, so a view whose inputs stay quiet for
+longer than its table's `delta.logRetentionDuration` keeps every commit after
+the version it records (#593). Where it cannot prove that maintenance, or the
+cut of an input without pending commits, it keeps the recorded version rather
+than refusing.
 
 Automatic and manual `OPTIMIZE` may record a new or repeated
 `delta.targetFileSize.adaptive`, or change another read-neutral property,
@@ -245,6 +257,10 @@ A lookup remap can remove one group key and add another for the same fact.
 A query that keeps a subquery predicate, which that scope can't replay row by
 row, refreshes through its compiled program instead.
 
+A `CLOCK_WINDOW_RECOMPUTE` refresh that found and rewrote stored rows outside
+the region it could rewrite reports `outcome=correctness_repair_executed` with
+`reason=stored_rows_repaired` (#597).
+
 For a [relation-local Delta input](MATERIALIZED_VIEWS.md#relation-local-delta-inputs),
 the seven columns stay unchanged. A whole-source reset has exactly
 `outcome=correctness_repair_executed` and `reason=whole_source_overwrite`,
@@ -261,10 +277,17 @@ When Delta automatically compacts an MV after its write, `mv_version`
 includes the compaction. Both normal completion and interrupted publication
 require a contiguous target log with exactly one transaction for the staged
 refresh. Only proven `OPTIMIZE` or `REORG ... APPLY (PURGE)` commits and
-file-free `VACUUM` entries can accompany it. A missing or duplicate
-transaction, another logical write, a protocol action or any metadata change
-other than a read-neutral property on `OPTIMIZE` fails the refresh without
-advancing the input cursors.
+file-free `VACUUM` entries can accompany it. The refresh's own write, like
+`OPTIMIZE`, may also record a read-neutral property, as Fabric's adaptive
+file sizing records `delta.targetFileSize.adaptive` in a write to a table that
+has none. A missing or duplicate transaction, another logical write, a
+protocol action or any other metadata change fails the refresh without
+advancing the input cursors. When a projection's own write or a commit after
+it fails that proof, the error starts with
+`MATERIALIZED_VIEW_TARGET_UNPROVEN`, its decision reason is
+`projection_output_unproven`, and it names the commit, what it changed and how
+to recover. The write stays committed, and the view keeps the version its last
+refresh recorded.
 
 Delta keeps each transaction's app ID for the life of the table. Projection
 writes and relation-local inputs therefore reuse one app ID per view,
@@ -287,7 +310,8 @@ from that verified cut, never advance the cut from an ahead watermark.
 An intercept-mode child receives only the signed changes not already staged,
 even when compaction advances the parent between attempts.
 
-With `spark.openivm.profile.refresh=true`, `RefreshEvidence.evidence` records
+With `spark.openivm.profile.refresh=true` or `spark.openivm.queryLog.enabled=true`,
+`RefreshEvidence.evidence` records
 the previous clock in `previous_clock_micros` when applicable, the evaluated
 clock, and a `snapshot_bound` source vector. For each source the inclusive
 `accepted_ranges`, `skipped_ranges`, `maintenance_ranges` and individual
@@ -297,8 +321,13 @@ When a skipping input ignored data-changing commits in that interval, its
 entry also gives their count in `skipped_commits` and the version and
 operation of the first one in `first_skipped`.
 `baseline_version` identifies the initial or most recent reset snapshot.
-Use `RefreshEvidence.expected` for comparison: a `logical` input reads the
-recorded retained history, **not** the raw snapshot at the end version.
+Use `RefreshEvidence.expected` for comparison: a `logical` input reads the rows
+it accepted as recorded, its snapshot at the recorded version corrected by its
+recorded compensation or the history its copy retained, **not** the raw
+snapshot at the end version. A snapshot input's replay needs its files at that
+version and the compensation generation the refresh named, which a later
+refresh removes once the view's cut names another; once either is gone, that
+refresh's replay is unavailable.
 `tie_dependent` is `true` when the view's result depends on how rows that tie
 on a window, aggregate or limit ordering are ordered (see
 [deterministic definitions](MATERIALIZED_VIEWS.md#deterministic-definitions-under-incremental-strict)).
@@ -308,8 +337,9 @@ CREATE recorded it. Two correct evaluations of such a
 view can return different rows, so a row-for-row comparison with a recompute
 can fail without a defect. `nondeterministic` doesn't cover ties.
 `RefreshEvidence.verifyRetainedInput(spark, view, refreshId, source, rdd)`
-checks a replay scan against its evidence. A plan that only names an RDD
-like the recorded `retained_scan` does not pass this check. Each of these
+checks a replay scan of an input's retained copy against its evidence. A plan
+that only names an RDD like the recorded `retained_scan` does not pass this
+check. Each of these
 refuses a session whose Spark version or SQL settings differ from the
 refresh's. A fresh session or JVM can replay evidence before running any
 query, including evidence recorded before Spark registered a lazily declared
@@ -352,9 +382,12 @@ The single row contains `status`, `query_hash`, `target`, `target_table_id`,
 `AUTO` for older registrations), or null when no registration exists. This is
 not the strategy that a future refresh is guaranteed to execute. `eligible` has a verified physical ID and null reason;
 `lifecycle_required` has a null ID and one of `registration_missing`,
-`legacy_identity_missing`, `query_hash_policy`, `public_relation_missing`,
+`state_lost`, `legacy_identity_missing`, `query_hash_policy`, `public_relation_missing`,
 `async_unsupported`, or `projection_changed`, for a view whose rows follow a
 projection an earlier build recorded and that every refresh refuses (#451).
+`projection_changed` comes before `async_unsupported`: it holds in every
+session, while asynchronous state synchronization only keeps this session's
+guard from running.
 A client handles every `lifecycle_required` reason the same way; the reason
 only explains it.
 The command does not refresh or publish state. Unsafe
@@ -466,7 +499,10 @@ checkpoint does not retain rows in input state. Only a skipping MV input or
 static lookup has a non-null per-input RocksDB `state_path`. The local
 `state_root` is the canonical `_openivm` tree; the active sync destination is
 `state_sync_uri` or `guarded_state_sync_uri` when configured. Checkpoint archive
-storage is not the live stream `checkpoint_root`.
+storage is not the live stream `checkpoint_root`. A view's `scope_sha256` holds
+its state paths relative to `state_root`, so the same view keeps one digest on a
+driver with another `spark.openivm.statePath`; a streaming table's digest still
+holds the absolute paths.
 
 For a three-part MV, the approved target retains its explicit catalog.
 The `db.table` owner still addresses the same state shard and can be used

@@ -145,6 +145,8 @@ private[streaming] object StreamingDeltaLookup {
       durable.foreach { cut =>
         if (cut.head.version < base || cut.head.version > cut.consumed || cut.consumed > through)
           StreamingTableErrors.invalid(s"Invalid retained lookup version for ${lookup.path}")
+        if (!RetainedDeltaRows.holds(spark, view, cut.head))
+          StreamingTableErrors.stateLost(target.sqlIdentifier, lookup.path)
         RetainedDeltaRows.verify(spark, view, cut.head, identity)
       }
       reclaim(durable)

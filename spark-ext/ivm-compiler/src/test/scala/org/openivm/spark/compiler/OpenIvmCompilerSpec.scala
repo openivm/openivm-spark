@@ -816,7 +816,7 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
 
   // ── Test 7: Unsupported type ──────────────────────────────────────────────
 
-  it should "throw NotImplementedError for a schema containing a UserDefinedType" in {
+  it should "name a column of a type DuckDB cannot hold that the definition reads by name" in {
     // Minimal concrete UserDefinedType subclass used only in tests.
     val udt = new UserDefinedType[String] {
       override def sqlType: DataType               = StringType
@@ -831,8 +831,35 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
       viewSql = "SELECT x FROM src_udt",
       sources = Map("src_udt" -> schema)
     )
-    val ex = the[NotImplementedError] thrownBy sharedCompiler.compile(req)
-    ex.getMessage should include("Unsupported Spark DataType")
+    val ex = the[OpenIvmCompileException] thrownBy sharedCompiler.compile(req)
+    ex.getMessage should include("src_udt.x (test_udt)")
+  }
+
+  private val ntzSchema = StructType(
+    Seq(StructField("id", IntegerType), StructField("region", StringType), StructField("seen_at", TimestampNTZType))
+  )
+
+  it should "compile a definition that doesn't read a column of a type DuckDB cannot hold, without that column" in {
+    val req = CompileRequest(
+      viewName = "mv_ntz_unread",
+      viewSql = "SELECT id, region FROM ntz_src WHERE id > 0",
+      sources = Map("ntz_src" -> ntzSchema)
+    )
+    val result = sharedCompiler.compile(req)
+    result.refreshTypeName shouldBe "SIMPLE_PROJECTION"
+    (Seq(result.sql, result.initialLoadSql) ++ result.nativeSql)
+      .foreach(_ should not include "__openivm_unregistrable_")
+  }
+
+  it should "name a column of a type DuckDB cannot hold that the definition reads through *" in {
+    val req = CompileRequest(
+      viewName = "mv_ntz_star",
+      viewSql = "SELECT * FROM ntz_src WHERE id > 0",
+      sources = Map("ntz_src" -> ntzSchema)
+    )
+    val ex = the[OpenIvmCompileException] thrownBy sharedCompiler.compile(req)
+    ex.getMessage should include("ntz_src.seen_at (timestamp_ntz)")
+    ex.getMessage should not include "__openivm_unregistrable_"
   }
 
   // ── Test 7b: DB-qualified source references in viewSql (Hive/dbt path) ────

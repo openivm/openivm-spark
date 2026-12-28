@@ -1,6 +1,13 @@
 package org.openivm.spark.common
 
-import java.io.{ByteArrayInputStream, ByteArrayOutputStream, DataInputStream, DataOutputStream}
+import java.io.{
+  BufferedInputStream,
+  BufferedOutputStream,
+  ByteArrayInputStream,
+  ByteArrayOutputStream,
+  DataInputStream,
+  DataOutputStream
+}
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.zip.{DeflaterOutputStream, InflaterInputStream}
@@ -31,6 +38,9 @@ private[spark] object RetainedDeltaRows {
   private val Blocks  = OpenIvmRocksDB.RetainedBlocks
   private val Pending = RocksDBCodec.utf8("accepted_input:pending")
   private val Staged  = RocksDBCodec.utf8("accepted_input:staged:")
+  // A segment's seal stays in the default family. The V3 snapshot layout keeps the blocks and checksums of segments
+  // written after it in a family of their own, which a store that never used it lacks.
+  private val Payloads = Seq(Family, "retained_blocks")
 
   final case class Head(id: String, version: Long, digest: String)
 
@@ -145,6 +155,46 @@ private[spark] object RetainedDeltaRows {
       if (staged.nonEmpty) db.withBatch(batch => committed(db, batch))
     }
 
+  /** Removes every committed segment of `view` that no chain from `heads` reaches, as after an input stops keeping a
+    * copy of its rows, then compacts the ranges it removed so the files it synchronizes shrink. `heads` holds each head
+    * of the view's recorded cut with its subscription identity, and is read only after proving there was no
+    * unfinalized target write. Returns whether it removed any segment.
+    */
+  def retireUnreachable(spark: SparkSession, view: String, heads: Seq[(Head, String)]): Boolean =
+    if (isStream(view) || !OpenIvmStatePaths.isExistingDb(statePath(spark, view))) false
+    else {
+      val db = open(spark, view)
+      db.withSession {
+        val kept = heads
+          .flatMap { case (head, identity) =>
+            Iterator
+              .iterate(Option(head))(_.flatMap(current => stamp(db, current, identity)._3))
+              .takeWhile(_.nonEmpty)
+              .map(_.get.id)
+          }
+          .distinct
+          .sorted
+        // Segment keys sort by their fixed-length ids, so the gaps between kept segments hold all the others.
+        def at(suffix: String) = RocksDBCodec.utf8(s"accepted_input:v1:$suffix")
+        val starts             = at("") +: kept.map(id => at(s"$id;"))
+        val ends               = kept.map(id => at(s"$id:")) :+ RocksDBCodec.utf8("accepted_input:v1;")
+        val gaps = Payloads.map(family =>
+          family -> starts.zip(ends).filter { case (from, until) => db.anyKeyInRange(family, from, until) }
+        )
+        if (gaps.exists(_._2.nonEmpty)) {
+          db.withBatch { batch =>
+            gaps.foreach { case (family, ranges) =>
+              ranges.foreach { case (from, until) =>
+                OpenIvmRocksDBBatchOps.deleteRange(db, batch, family, from, until)
+              }
+            }
+          }
+          gaps.foreach { case (family, ranges) => db.reclaimRanges(family, ranges) }
+        }
+        gaps.exists(_._2.nonEmpty)
+      }
+    }
+
   def committedLookup(spark: SparkSession, view: String, identity: String, head: Head): Unit = {
     require(isStream(view), "Expected a retained lookup owner")
     val db     = open(spark, view)
@@ -215,13 +265,19 @@ private[spark] object RetainedDeltaRows {
     }
   }
 
+  // Rows reach zlib in 64 KB slices through DirectZlib, which never pins them in a JNI critical region.
   private def encode(records: Iterator[InternalRow], schema: StructType): Iterator[Array[Byte]] = {
     val project = UnsafeProjection.create(schema)
     new Iterator[Array[Byte]] {
       override def hasNext: Boolean = records.hasNext
-      override def next(): Array[Byte] = {
+      override def next(): Array[Byte] = DirectZlib.compressing { deflater =>
         val buffer = new ByteArrayOutputStream()
-        val output = new DataOutputStream(new DeflaterOutputStream(buffer))
+        val output = new DataOutputStream(
+          new BufferedOutputStream(
+            new DeflaterOutputStream(buffer, deflater, DirectZlib.SliceBytes),
+            DirectZlib.SliceBytes
+          )
+        )
         try {
           while (records.hasNext && output.size() < 1024 * 1024) {
             val bytes = project(records.next()).getBytes
@@ -235,8 +291,13 @@ private[spark] object RetainedDeltaRows {
     }
   }
 
-  private def decode(block: Array[Byte], width: Int): Iterator[InternalRow] = {
-    val stream = new DataInputStream(new InflaterInputStream(new ByteArrayInputStream(block)))
+  private def decode(block: Array[Byte], width: Int): Iterator[InternalRow] = DirectZlib.decompressing { inflater =>
+    val stream = new DataInputStream(
+      new BufferedInputStream(
+        new InflaterInputStream(new ByteArrayInputStream(block), inflater, DirectZlib.SliceBytes),
+        DirectZlib.SliceBytes
+      )
+    )
     try {
       val rows   = Vector.newBuilder[InternalRow]
       var length = stream.readInt()
@@ -368,8 +429,16 @@ private[spark] object RetainedDeltaRows {
     val schema = rows.schema
     val db     = open(rows.sparkSession, view)
     // Keep recovery markers and seals in their original location. Only a committed V3 snapshot
-    // fences older applications before they can open a root containing the new segment layout.
-    val layout = if (OpenIvmStateSync.incrementalSnapshotCommitted(rows.sparkSession)) OrderedBlocks else Legacy
+    // fences older applications before they can open a root containing the new segment layout, and
+    // only the operator's one-way commitment gives up the root's way back to V2. A request to go back
+    // wins over that commitment, so no append creates the state that would keep the root on V3.
+    val layout =
+      if (
+        FeatureGate.stateSyncIncrementalOneWay(rows.sparkSession) &&
+        !FeatureGate.stateSyncIncrementalDisabled(rows.sparkSession) &&
+        OpenIvmStateSync.incrementalSnapshotCommitted(rows.sparkSession)
+      ) OrderedBlocks
+      else Legacy
     val blocks = rows.queryExecution.toRdd.mapPartitions(encode(_, schema)).persist(StorageLevel.DISK_ONLY)
     val id     = segmentId()
     val marker = stage ++ RocksDBCodec.utf8(id)
@@ -457,6 +526,15 @@ private[spark] object RetainedDeltaRows {
     stamp(open(spark, view), head, identity)
     ()
   }
+
+  /** The subscription identity that the newest segment of the chain at `head` records, unless that segment is gone. */
+  def recordedIdentity(spark: SparkSession, view: String, head: Head): Option[String] =
+    if (!OpenIvmStatePaths.isExistingDb(statePath(spark, view))) None
+    else
+      open(spark, view).get(Family, key(head.id, -1L)).map(bytes => RocksDBCodec.fromUtf8(bytes).split("\n", 2).head)
+
+  def holds(spark: SparkSession, view: String, head: Head): Boolean =
+    new java.io.File(statePath(spark, view)).isDirectory && open(spark, view).get(Family, key(head.id, -1)).nonEmpty
 
   private def verifiedParent(db: OpenIvmRocksDB, head: Head, identity: String)(
       visit: (String, Array[Byte], Array[Byte]) => Unit

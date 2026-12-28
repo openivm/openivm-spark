@@ -1,11 +1,19 @@
 package org.openivm.spark.common
 
+import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.SparkSession
-import org.openivm.spark.common.rocksdb.{OpenIvmRocksDB, OpenIvmRocksDBBatchOps, OpenIvmRocksDBRegistry, RocksDBCodec}
+import org.openivm.spark.common.rocksdb.{
+  OpenIvmRocksDB,
+  OpenIvmRocksDBBatchOps,
+  OpenIvmRocksDBRegistry,
+  OpenIvmStateBarrier,
+  RocksDBCodec
+}
 
 import java.io.File
 import java.nio.file.{Path, Paths}
 import java.sql.Timestamp
+import scala.util.Try
 
 /** One persisted refresh-profile row, mirroring DuckDB-OpenIVM's
   * `openivm_refresh_profile` table 1:1.
@@ -37,15 +45,27 @@ final case class RefreshProfileRow(
   * read-hot index DB so write-hot profile commits don't contend with
   * MV/staging-index reads.
   *
-  * Cumulative by default: `scanAll` returns every row ever written since the
-  * last `removeAll`. The `SHOW OPENIVM REFRESH PROFILE` statement reads via
-  * `scanAll`; bench-side exporters tag exported rows with their batch number
-  * at SELECT time, so no on-engine drain is needed.
+  * Rows older than [[FeatureGate.ProfileRetentionKey]] go as the query log's do. The `refresh_evidence` row of each
+  * view's latest command is also kept by view in the column family `refresh_evidence_latest`, so it outlives that
+  * retention and `VERIFY MATERIALIZED VIEW` reads it without scanning the profile. `scanAll` returns every row within
+  * the retention and each view's latest evidence. Bench-side exporters tag exported rows with their batch number at
+  * SELECT time, so no on-engine drain is needed.
   */
 object RefreshProfileCatalog {
 
-  private[common] val CfName: String              = "refresh_profile"
-  private[common] val ColumnFamilies: Seq[String] = Seq(CfName)
+  private[common] val CfName: String = "refresh_profile"
+
+  /** The `refresh_evidence` row that each view's latest command recorded, by view. */
+  private[common] val LatestEvidenceCfName: String = "refresh_evidence_latest"
+  private[common] val ColumnFamilies: Seq[String]  = Seq(CfName, LatestEvidenceCfName)
+
+  /** Step name of the rows that record a command's refresh evidence. */
+  val EvidenceStep: String = "refresh_evidence"
+
+  // Marks a store whose earlier evidence is indexed by view. No view name is a NUL byte.
+  private val IndexedKey = Array[Byte](0)
+
+  private val json = new ObjectMapper()
 
   private def warehouseRoot(spark: SparkSession): Path =
     Paths.get(
@@ -63,7 +83,7 @@ object RefreshProfileCatalog {
   private def withStore[A](spark: SparkSession)(body: OpenIvmRocksDB => A): A =
     OpenIvmRocksDBRegistry.withTransient(spark, dbPath(spark), ColumnFamilies)(body)
 
-  /** Idempotent — creates the DB and its column family if absent, without keeping it open. */
+  /** Idempotent — creates the DB and its column families if absent, without keeping it open. */
   def ensureTables(spark: SparkSession): Unit =
     if (!new File(dbPath(spark), "CURRENT").isFile) withStore(spark)(_ => ())
 
@@ -114,61 +134,183 @@ object RefreshProfileCatalog {
     (viewName, stepName, durMs, detail)
   }
 
+  private def keyOf(row: RefreshProfileRow): Array[Byte] =
+    encodeKey(row.refreshId, tsToMicros(row.profileTimestamp), row.stepOrder)
+
+  private def decodeRow(key: Array[Byte], value: Array[Byte]): RefreshProfileRow = {
+    val (tsMicros, refreshId, stepOrder)         = decodeKey(key)
+    val (viewName, stepName, durationMs, detail) = decodeValue(value)
+    RefreshProfileRow(refreshId, viewName, microsToTs(tsMicros), stepOrder, stepName, durationMs, detail)
+  }
+
+  // The order `SHOW OPENIVM REFRESH PROFILE` lists rows in, which the composite keys also sort in.
+  private val order: Ordering[RefreshProfileRow] =
+    Ordering.by((row: RefreshProfileRow) => (row.profileTimestamp.getTime, row.refreshId, row.stepOrder))
+
+  private def rowId(row: RefreshProfileRow): (Long, String, Int) =
+    (tsToMicros(row.profileTimestamp), row.refreshId, row.stepOrder)
+
+  // The view a refresh evidence row names, as `VERIFY MATERIALIZED VIEW` matches it.
+  private def evidenceView(row: RefreshProfileRow): Option[String] =
+    if (row.stepName != EvidenceStep) None
+    else Try(json.readTree(row.detail).path("view")).toOption.filter(_.isTextual).map(_.asText())
+
+  private def latestKey(view: String): Array[Byte] = RocksDBCodec.utf8(view)
+
+  private def encodeLatest(row: RefreshProfileRow): Array[Byte] =
+    RocksDBCodec.compositeKey(Seq(keyOf(row), encodeValue(row)))
+
+  private def decodeLatest(value: Array[Byte]): RefreshProfileRow = {
+    val parts = RocksDBCodec.splitComposite(value, maxParts = 2)
+    require(parts.length == 2, s"Malformed refresh_evidence_latest value (expected 2 parts, found ${parts.length})")
+    decodeRow(parts(0), parts(1))
+  }
+
+  private def latestRows(reader: OpenIvmRocksDB.StateReader): Vector[RefreshProfileRow] =
+    reader.scan(LatestEvidenceCfName, Array.emptyByteArray).collect {
+      case (key, value) if !java.util.Arrays.equals(key, IndexedKey) => decodeLatest(value)
+    }
+
   /** Write all profile rows for a single refresh / create lifecycle as one batch.
     *
     * Profiles are diagnostics: they are written after the refresh committed and
     * never read back to maintain a view. They skip the WAL fsync that a catalog
     * commit pays, which under disk writeback costs up to hundreds of
     * milliseconds per refresh on the command's critical path.
+    *
+    * A `refresh_evidence` row among them becomes its view's latest evidence, whatever its timestamp: a later
+    * driver's clock can run behind an earlier one's.
     */
   def record(spark: SparkSession, rows: Seq[RefreshProfileRow]): Unit = {
     if (rows.isEmpty) return
-    withStore(spark)(
-      _.appendUnsynced(
-        CfName,
-        rows.map(row => encodeKey(row.refreshId, tsToMicros(row.profileTimestamp), row.stepOrder) -> encodeValue(row))
-      )
-    )
+    withStore(spark) { db =>
+      expire(spark, db)
+      val evidence = rows.flatMap(row => evidenceView(row).map(view => latestKey(view) -> encodeLatest(row)))
+      // Ahead of the profile rows, so a write stopped in between still leaves the evidence readable.
+      db.appendUnsynced(LatestEvidenceCfName, evidence)
+      db.appendUnsynced(CfName, rows.map(row => keyOf(row) -> encodeValue(row)))
+      // Under the barrier this write holds, so a publication's capture counts exactly the evidence it holds.
+      if (evidence.nonEmpty) OpenIvmStateBarrier.evidenceRecorded(spark)
+    }
   }
 
-  /** Scan every row in the catalog, ordered by
+  // When this application last dropped expired rows, by store.
+  private val expiredAt        = new java.util.concurrent.ConcurrentHashMap[String, java.lang.Long]()
+  private val ExpiryIntervalMs = 60L * 60L * 1000L
+
+  /** Drops rows older than [[FeatureGate.ProfileRetentionKey]], at most hourly per store and application. A store
+    * written before views' latest evidence was kept by view first keeps the newest evidence of each view, and commits
+    * it before any row goes.
+    */
+  private def expire(spark: SparkSession, db: OpenIvmRocksDB): Unit = {
+    val retention = FeatureGate.profileRetentionMs(spark)
+    val now       = System.currentTimeMillis()
+    val store     = dbPath(spark)
+    if (retention > 0L && now - Option(expiredAt.get(store)).fold(0L)(_.longValue) >= ExpiryIntervalMs) {
+      expiredAt.put(store, now)
+      if (db.get(LatestEvidenceCfName, IndexedKey).isEmpty) indexEarlierEvidence(db)
+      val cutoffMicros = math.max(0L, now - retention) * 1000L
+      db.expireUnsynced(CfName, RocksDBCodec.compositeKey(Seq(RocksDBCodec.encodeLongBE(cutoffMicros))))
+      ()
+    }
+  }
+
+  // Keeps the newest evidence row of each view that has no latest evidence yet. Those rows are synced, unlike the
+  // profile writes: no expiry may remove a row they replace before they are durable. A lost marker only repeats this.
+  private def indexEarlierEvidence(db: OpenIvmRocksDB): Unit = {
+    val newest = db.reader
+      .scan(CfName, Array.emptyByteArray)
+      .iterator
+      .map { case (key, value) => decodeRow(key, value) }
+      .flatMap(row => evidenceView(row).map(_ -> row))
+      .toVector
+      .groupBy(_._1)
+      .collect {
+        case (view, rows) if db.get(LatestEvidenceCfName, latestKey(view)).isEmpty => view -> rows.map(_._2).max(order)
+      }
+    if (newest.isEmpty) db.appendUnsynced(LatestEvidenceCfName, Seq(IndexedKey -> Array.emptyByteArray))
+    else {
+      db.withBatch { batch =>
+        newest.foreach { case (view, row) =>
+          OpenIvmRocksDBBatchOps.put(db, batch, LatestEvidenceCfName, latestKey(view), encodeLatest(row))
+        }
+        OpenIvmRocksDBBatchOps.put(db, batch, LatestEvidenceCfName, IndexedKey, Array.emptyByteArray)
+      }
+      ()
+    }
+  }
+
+  /** Every row within [[FeatureGate.ProfileRetentionKey]] and each view's latest evidence, ordered by
     * `(profile_timestamp, refresh_id, step_order)` to match DuckDB's
     * `SELECT * FROM openivm_refresh_profile ORDER BY ...`.
     */
   def scanAll(spark: SparkSession): Seq[RefreshProfileRow] =
     OpenIvmRocksDBRegistry
-      .read(spark, dbPath(spark), Set(CfName), cacheKey = None)(_.scan(CfName, Array.emptyByteArray))
-      .getOrElse(Vector.empty)
-      .map { case (k, v) =>
-        val (tsMicros, refreshId, stepOrder)         = decodeKey(k)
-        val (viewName, stepName, durationMs, detail) = decodeValue(v)
-        RefreshProfileRow(
-          refreshId = refreshId,
-          viewName = viewName,
-          profileTimestamp = microsToTs(tsMicros),
-          stepOrder = stepOrder,
-          stepName = stepName,
-          durationMs = durationMs,
-          detail = detail
-        )
+      .read(spark, dbPath(spark), ColumnFamilies.toSet, cacheKey = None) { reader =>
+        val rows = reader.scan(CfName, Array.emptyByteArray).map { case (key, value) => decodeRow(key, value) }
+        val kept = rows.iterator.map(rowId).toSet
+        rows ++ latestRows(reader).filterNot(row => kept(rowId(row)))
       }
-      // Composite key encoding preserves the natural ordering of the BE-Long
-      // timestamp prefix, so the scan already yields rows in
-      // (ts, refresh_id, step_order) order. Make the contract explicit with a
-      // defensive sort here — it is cheap (≤ thousands of rows in the bench).
-      .sortBy(r => (r.profileTimestamp.getTime, r.refreshId, r.stepOrder))
+      .getOrElse(Vector.empty)
+      .sorted(order)
 
-  /** Test helper — purge every row in the column family. */
+  /** The refresh evidence rows of `view`, oldest first: those within [[FeatureGate.ProfileRetentionKey]] and its latest.
+    * Of the latest evidence it reads only that of `view`.
+    */
+  def evidence(spark: SparkSession, view: String): Seq[RefreshProfileRow] =
+    OpenIvmRocksDBRegistry
+      .read(spark, dbPath(spark), ColumnFamilies.toSet, cacheKey = None) { reader =>
+        val rows = reader
+          .scan(CfName, Array.emptyByteArray)
+          .iterator
+          .map { case (key, value) => decodeRow(key, value) }
+          .filter(row => evidenceView(row).contains(view))
+          .toVector
+        val kept = rows.iterator.map(rowId).toSet
+        rows ++ reader.get(LatestEvidenceCfName, latestKey(view)).map(decodeLatest).filterNot(row => kept(rowId(row)))
+      }
+      .getOrElse(Vector.empty)
+      .sorted(order)
+
+  /** The refresh evidence row that the latest command on `view` recorded, read by itself. */
+  def latestEvidence(spark: SparkSession, view: String): Option[RefreshProfileRow] =
+    OpenIvmRocksDBRegistry
+      .read(spark, dbPath(spark), Set(LatestEvidenceCfName), cacheKey = None)(
+        _.get(LatestEvidenceCfName, latestKey(view))
+      )
+      .flatten
+      .map(decodeLatest)
+
+  /** Forgets the latest evidence of `view`, as `DROP MATERIALIZED VIEW` does. Its profile rows age out as before. A
+    * store that has not yet kept the newest evidence of each view does so first: that would otherwise find `view`
+    * without latest evidence later and keep its newest row again, past the retention of every profile row.
+    */
+  def forgetView(spark: SparkSession, view: String): Unit =
+    if (new File(dbPath(spark), "CURRENT").isFile)
+      withStore(spark) { db =>
+        if (db.get(LatestEvidenceCfName, IndexedKey).isEmpty) indexEarlierEvidence(db)
+        if (db.get(LatestEvidenceCfName, latestKey(view)).nonEmpty) {
+          db.withBatch(batch => OpenIvmRocksDBBatchOps.delete(db, batch, LatestEvidenceCfName, latestKey(view)))
+          ()
+        }
+      }
+
+  /** Lets the next write of each store drop expired rows again, as it would an hour later. */
+  private[common] def resetExpiryForTesting(): Unit = expiredAt.clear()
+
+  /** Test helper — purge every row in the column families. */
   def removeAll(spark: SparkSession): Unit =
     withStore(spark) { db =>
       db.withBatch { batch =>
-        OpenIvmRocksDBBatchOps.deleteRange(
-          db,
-          batch,
-          CfName,
-          Array.emptyByteArray,
-          Array.fill(128)(0xff.toByte)
-        )
+        ColumnFamilies.foreach { columnFamily =>
+          OpenIvmRocksDBBatchOps.deleteRange(
+            db,
+            batch,
+            columnFamily,
+            Array.emptyByteArray,
+            Array.fill(128)(0xff.toByte)
+          )
+        }
       }
       ()
     }

@@ -8,10 +8,10 @@ import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations}
 import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog, MvMetadata}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
-/** Retention, checkpoint, statistics, auto-optimize, file-size and V-Order properties cannot change the rows a
-  * relation-local Delta input reads, so its view keeps refreshing incrementally across them. Any other change to
-  * the read contract stops the refresh before it writes, naming the view, the input and the change. The same
-  * properties are maintenance on a view's own target.
+/** Retention, checkpoint, statistics, auto-optimize, file-size, V-Order and deletion vector properties, and CHECK
+  * constraints, cannot change the rows a relation-local Delta input reads, so its view keeps refreshing incrementally
+  * across them. Any other change to the read contract stops the refresh before it writes, naming the view, the input
+  * and the change. The same properties are maintenance on a view's own target.
   */
 class DeltaInputPropertySpec extends IvmParitySpecBase("delta-input-property") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
@@ -55,10 +55,10 @@ class DeltaInputPropertySpec extends IvmParitySpecBase("delta-input-property") w
     ).collect()
   }
 
-  private def subscribe(p: String, mode: String, policy: String = ""): Unit = {
+  private def subscribe(p: String, mode: String, policy: String = "", lookupProperties: String = ""): Unit = {
     sql(s"CREATE TABLE ${p}_driver (id INT, n INT, owner STRING) USING DELTA")
     sql(s"INSERT INTO ${p}_driver VALUES (1, 1, 'x'), (2, 2, 'y')")
-    sql(s"CREATE TABLE ${p}_lookup (id STRING, tag STRING) USING DELTA")
+    sql(s"CREATE TABLE ${p}_lookup (id STRING, tag STRING) USING DELTA $lookupProperties")
     sql(s"INSERT INTO ${p}_lookup VALUES ('x', 'A'), ('y', 'B')")
     createView(p, mode, policy)
   }
@@ -89,7 +89,7 @@ class DeltaInputPropertySpec extends IvmParitySpecBase("delta-input-property") w
 
   Seq(("dip_cdf", "cdf", ""), ("dip_log", "log", ""), ("dip_strict", "cdf", "REFRESH POLICY INCREMENTAL STRICT"))
     .foreach { case (p, mode, policy) =>
-      it(s"refreshes a $mode input incrementally across SQL maintenance properties ($p)") {
+      it(s"refreshes a $mode input incrementally across SQL maintenance properties and a CHECK constraint ($p)") {
         subscribe(p, mode, policy)
         sql(s"UPDATE ${p}_lookup SET tag = 'C' WHERE id = 'x'")
         sql(
@@ -102,8 +102,26 @@ class DeltaInputPropertySpec extends IvmParitySpecBase("delta-input-property") w
         sql(s"ALTER TABLE ${p}_lookup UNSET TBLPROPERTIES ('delta.autoOptimize.optimizeWrite')")
         sql(s"UPDATE ${p}_lookup SET tag = 'D' WHERE id = 'y'")
         assertIncremental(p)
+        sql(s"ALTER TABLE ${p}_lookup ADD CONSTRAINT dip_tagged CHECK (tag IS NOT NULL)")
+        sql(s"UPDATE ${p}_lookup SET tag = 'E' WHERE id = 'x'")
+        assertIncremental(p)
       }
     }
+
+  Seq(("dip_vectors_cdf", "cdf", "REFRESH POLICY INCREMENTAL STRICT"), ("dip_vectors_log", "log", "")).foreach {
+    case (p, mode, policy) =>
+      it(s"refreshes a $mode input incrementally across turning its deletion vectors off and back on ($p)") {
+        subscribe(p, mode, policy, "TBLPROPERTIES ('delta.enableDeletionVectors'='true')")
+        sql(s"UPDATE ${p}_lookup SET tag = 'C' WHERE id = 'x'")
+        sql(s"ALTER TABLE ${p}_lookup SET TBLPROPERTIES ('delta.enableDeletionVectors'='false')")
+        sql(s"UPDATE ${p}_lookup SET tag = 'D' WHERE id = 'y'")
+        sql(s"INSERT INTO ${p}_driver VALUES (3, 3, 'x')")
+        assertIncremental(p)
+        sql(s"ALTER TABLE ${p}_lookup SET TBLPROPERTIES ('delta.enableDeletionVectors'='true')")
+        sql(s"DELETE FROM ${p}_lookup WHERE id = 'x'")
+        assertIncremental(p)
+      }
+  }
 
   it("refreshes a STRICT cdf input incrementally across Fabric file-size and V-Order properties") {
     val p = "dip_fabric"

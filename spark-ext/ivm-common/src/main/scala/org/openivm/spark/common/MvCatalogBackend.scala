@@ -20,7 +20,8 @@ private[common] trait MvCatalogBackend {
       spark: SparkSession,
       name: TableIdentifier,
       newVersion: Long,
-      watermarks: Map[String, Long]
+      watermarks: Map[String, Long],
+      properties: Map[String, String]
   ): Unit
   def updateProperties(spark: SparkSession, name: TableIdentifier, properties: Map[String, String]): Unit
   def replaceSchemaFingerprint(

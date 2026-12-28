@@ -13,6 +13,7 @@ import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Sample, View}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.apache.spark.sql.delta.Snapshot
 import org.openivm.spark.common.{
   CdfWatermarkCatalog,
   ChangeFeedMode,
@@ -20,6 +21,8 @@ import org.openivm.spark.common.{
   ChangeWatermark,
   DeltaSourcePolicy,
   DeltaTableVersion,
+  FeatureGate,
+  LakehouseRoots,
   LogInputs,
   MvCatalog,
   MvMetadata,
@@ -32,12 +35,16 @@ import org.openivm.spark.common.{
   * reproduce the view's committed rows: the source snapshot vector and the statement clock.
   *
   * Rows are stored as step `refresh_evidence` of the refresh profile, so state sync mirrors them
-  * with the rest of the view state and `SHOW OPENIVM REFRESH PROFILE` lists them. Like every
-  * profile step, they are recorded only while `spark.openivm.profile.refresh` is enabled.
+  * with the rest of the view state and `SHOW OPENIVM REFRESH PROFILE` lists them. They are recorded
+  * while either `spark.openivm.profile.refresh` or `spark.openivm.queryLog.enabled` is enabled, with
+  * the same detail under both. With the query log alone they are the only profile rows.
   */
 object RefreshEvidence extends Logging {
-  val StepName = "refresh_evidence"
-  val Format   = 1
+  val StepName: String = RefreshProfileCatalog.EvidenceStep
+  val Format           = 1
+
+  /** The profile steps whose details the evidence carries, which a profile keeps even when it records no others. */
+  private[commands] val CarriedSteps: Set[String] = Set(MaintainedReads.Step)
 
   /** Rows were written from one captured snapshot of every source. */
   val SnapshotBound = "snapshot_bound"
@@ -83,6 +90,7 @@ object RefreshEvidence extends Logging {
     val SessionDependent      = "SESSION_DEPENDENT_QUERY"
     val TargetReplaced        = "TARGET_REPLACED"
     val PublicWrapperChanged  = "PUBLIC_WRAPPER_CHANGED"
+    val RetainedInputPruned   = "RETAINED_INPUT_PRUNED"
   }
 
   private def refuse(condition: Boolean, code: String, reason: => String): Unit =
@@ -136,7 +144,7 @@ object RefreshEvidence extends Logging {
       profile: RefreshProfile,
       meta: MvMetadata
   ): Option[LogicalPlan] =
-    if (profile.isActive) Try(spark.sql(meta.querySql).queryExecution.analyzed).toOption else None
+    if (profile.recordsEvidence) Try(spark.sql(meta.querySql).queryExecution.analyzed).toOption else None
 
   /** Whether every view definition `written` reads is one `recorded` also read. */
   private[commands] def readsRecordedViews(recorded: LogicalPlan, written: LogicalPlan): Boolean =
@@ -155,13 +163,14 @@ object RefreshEvidence extends Logging {
       clock: EvaluationClock,
       liveRead: Boolean,
       query: Option[LogicalPlan],
-      reason: Option[String] = None
+      reason: Option[String] = None,
+      stagedCut: Map[String, Snapshot] = Map.empty
   ): Unit = safely(profile) {
     meta.foreach { m =>
       val (basis, sources) = capture match {
         case Some(snapshot)   => SnapshotBound     -> exact(snapshot)
         case None if liveRead => LiveRead          -> unbound(spark, m)
-        case None             => ConsumedWatermark -> consumed(spark, profile.viewName, m)
+        case None             => ConsumedWatermark -> consumed(spark, profile.viewName, m, stagedCut)
       }
       write(spark, profile, "refresh", outcome, refreshType, m, basis, sources, clock, query, reason)
     }
@@ -173,29 +182,35 @@ object RefreshEvidence extends Logging {
       refreshType: String,
       meta: => Option[MvMetadata],
       clock: EvaluationClock,
-      query: LogicalPlan
+      query: LogicalPlan,
+      capture: Option[CdfCreateSnapshots.Captured] = None
   ): Unit = safely(profile) {
     meta.foreach { m =>
       val recorded = createSnapshot(m)
       val (basis, sources) =
         if (m.properties.contains(CdfCreateSnapshots.Property)) SnapshotBound -> recorded
-        else LiveRead                                                         -> unbound(spark, m)
+        else capture.fold(LiveRead -> unbound(spark, m))(snapshot => SnapshotBound -> exact(snapshot))
       write(spark, profile, "create", "create_executed", refreshType, m, basis, sources, clock, Some(query), None)
     }
   }
 
-  /** The recorded evidence of `refreshId` for `view`, as JSON. */
+  /** The recorded evidence of `refreshId` for `view`, as JSON: the view's latest, read by itself, or one that the
+    * refresh profile keeps for it.
+    */
   def evidence(spark: SparkSession, view: String, refreshId: String): String = {
-    val meta = lookup(spark, view)
-    val rows = RefreshProfileCatalog
-      .scanAll(spark)
-      .filter(row => row.refreshId == refreshId && row.stepName == StepName)
-      .map(_.detail)
-      .filter(detail => text(json.readTree(detail), "view").contains(MvCommandHelper.metaName(meta.name)))
+    val named  = MvCommandHelper.metaName(lookup(spark, view).name)
+    val latest = RefreshProfileCatalog.latestEvidence(spark, named).filter(_.refreshId == refreshId).toSeq
+    val rows =
+      (if (latest.nonEmpty) latest else RefreshProfileCatalog.evidence(spark, named).filter(_.refreshId == refreshId))
+        .map(_.detail)
     rows match {
       case Seq(row) => row
-      case Seq()    => throw new IllegalStateException(s"No refresh evidence for $view refresh $refreshId")
-      case _        => throw new IllegalStateException(s"Duplicate refresh evidence for $view refresh $refreshId")
+      case Seq() =>
+        throw new IllegalStateException(
+          s"No refresh evidence for $view refresh $refreshId; ${FeatureGate.ProfileRetentionKey} keeps older " +
+            "evidence only for a view's latest refresh"
+        )
+      case _ => throw new IllegalStateException(s"Duplicate refresh evidence for $view refresh $refreshId")
     }
   }
 
@@ -394,6 +409,8 @@ object RefreshEvidence extends Logging {
       case Seq(catalog, database, table) => TableIdentifier(table, Some(database), Some(catalog))
       case _                             => parser.parseTableIdentifier(view)
     }
+    // A later application's first read restores the state the view's lakehouse publishes, as a command on it does.
+    LakehouseRoots.bindForRead(spark, id, "Materialized view")
     MvCatalog
       .lookupReadOnly(spark, id)
       .getOrElse(throw new IllegalArgumentException(s"$view is not a materialized view"))
@@ -428,25 +445,42 @@ object RefreshEvidence extends Logging {
       Source(name, path, tableId, None, tracked = true, "unbound")
     }
 
-  private def consumed(spark: SparkSession, viewKey: String, meta: MvMetadata): Seq[Source] = {
+  /** The version each source's consumed changes reach. Under CDF it is the change feed version the view consumed. An
+    * intercept refresh names the version each source's ledger recorded while the refresh collected its staged changes
+    * under the source's lock, `stagedCut`, all of which it consumed (#358).
+    */
+  private def consumed(
+      spark: SparkSession,
+      viewKey: String,
+      meta: MvMetadata,
+      stagedCut: Map[String, Snapshot]
+  ): Seq[Source] = {
     val sources = meta.sourceTables.distinct
-    val live =
-      if (ChangePropagationFactory.forSession(spark).mode == ChangeFeedMode.Cdf)
-        CdfWatermarkCatalog.getAll(spark, viewKey, sources)
-      else Map.empty[String, Long]
-    val persisted = meta.changeWatermarks.collect { case (source, ChangeWatermark.DeltaVersion(v)) => source -> v }
-    val recorded =
-      createSnapshot(meta).filter(_.tracked).map(s => s.name.toLowerCase(java.util.Locale.ROOT) -> s).toMap
-    val tracked = sources.map { name =>
-      val version = (live.get(name) ++ persisted.get(name)).reduceOption(_ max _)
-      recorded.get(name.toLowerCase(java.util.Locale.ROOT)).filter(_ => version.isDefined) match {
-        case Some(source) => source.copy(name = name, version = version, binding = "consumed")
-        case None =>
-          val (path, tableId) = identity(spark, name)
-          Source(name, path, tableId, None, tracked = true, "unbound")
-      }
+    def unboundSource(name: String): Source = {
+      val (path, tableId) = identity(spark, name)
+      Source(name, path, tableId, None, tracked = true, "unbound")
     }
-    tracked ++ createSnapshot(meta).filterNot(_.tracked).map(_.copy(version = None, binding = "unbound"))
+    if (ChangePropagationFactory.forSession(spark).mode != ChangeFeedMode.Cdf)
+      sources.map { name =>
+        stagedCut.get(name).fold(unboundSource(name)) { end =>
+          val path = Some(end.deltaLog.dataPath.toString)
+          Source(name, path, Some(end.metadata.id), Some(end.version), tracked = true, "consumed")
+        }
+      }
+    else {
+      val live      = CdfWatermarkCatalog.getAll(spark, viewKey, sources)
+      val persisted = meta.changeWatermarks.collect { case (source, ChangeWatermark.DeltaVersion(v)) => source -> v }
+      val recorded =
+        createSnapshot(meta).filter(_.tracked).map(s => s.name.toLowerCase(java.util.Locale.ROOT) -> s).toMap
+      val tracked = sources.map { name =>
+        val version = (live.get(name) ++ persisted.get(name)).reduceOption(_ max _)
+        recorded.get(name.toLowerCase(java.util.Locale.ROOT)).filter(_ => version.isDefined) match {
+          case Some(source) => source.copy(name = name, version = version, binding = "consumed")
+          case None         => unboundSource(name)
+        }
+      }
+      tracked ++ createSnapshot(meta).filterNot(_.tracked).map(_.copy(version = None, binding = "unbound"))
+    }
   }
 
   private def write(
@@ -526,6 +560,8 @@ object RefreshEvidence extends Logging {
         node.put("source_policy_sha256", cut.get("definition").asText())
         node.set[JsonNode]("previous_clock_micros", cut.get("previous_clock_micros"))
         node.set[JsonNode]("sources", cut.get("sources"))
+        // The compensation tables the view keeps for its skipping inputs, outside the synchronized state root.
+        Option(cut.get("skipped_compensation")).foreach(node.set[JsonNode]("skipped_compensation", _))
       case None =>
         val array = node.putArray("sources")
         sources.sortBy(source => (!source.tracked, source.name)).foreach { source =>
@@ -556,7 +592,7 @@ object RefreshEvidence extends Logging {
     plan.collectWithSubqueries { case sample: Sample => sample }.nonEmpty
 
   private def safely(profile: RefreshProfile)(body: => Unit): Unit =
-    if (profile.isActive)
+    if (profile.recordsEvidence)
       try body
       catch {
         case NonFatal(e) =>

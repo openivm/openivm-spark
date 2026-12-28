@@ -42,7 +42,8 @@ private[commands] object CalendarKeyed extends PredicateHelper {
   private def instant(e: Expression): Boolean = e.exists(_.isInstanceOf[CurrentTimestamp])
   private def dayFlag(
       root: LogicalPlan,
-      today: Int,
+      micros: Long,
+      timestampFlags: Boolean,
       zone: String,
       clockLabel: Expression => Boolean
   ): Option[DayFlag] = {
@@ -69,11 +70,14 @@ private[commands] object CalendarKeyed extends PredicateHelper {
                       .collect { case c: CurrentDate => c }
                       .forall(_.timeZoneId.forall(_ == zone)) =>
                 guard.transformUp { case col: Attribute => inputs(col) }
-              case a: Alias if !instant(a) && (a.dataType == BooleanType || a.dataType == IntegerType) =>
+              case a: Alias
+                  if (a.dataType == BooleanType && (timestampFlags || !instant(
+                    a
+                  ))) || (a.dataType == IntegerType && !instant(a)) =>
                 require(
                   a.references.nonEmpty && a.collect { case c: CurrentDate => c }.forall(_.timeZoneId.forall(_ == zone))
                 )
-                val now = at(a.child, today).transformUp { case col: Attribute => inputs(col) }
+                val now = EvaluationClock.bind(a.child, zone, micros).transformUp { case col: Attribute => inputs(col) }
                 Not(EqualNullSafe(visible(a.toAttribute), now)): Expression
             }
             require(changes.size == labels.size)
@@ -295,6 +299,11 @@ private[commands] object CalendarKeyed extends PredicateHelper {
   def plan(spark: SparkSession, query: LogicalPlan, sources: Seq[String], now: Instant): Option[Plan] =
     build(spark, query, sources, now, staticKeys = false)
 
+  def timestampFlag(spark: SparkSession, query: LogicalPlan, sources: Seq[String], now: Instant): Option[Plan] =
+    build(spark, query, sources, now, staticKeys = false, timestampFlags = true).collect {
+      case p: Keyed if p.flag.exists(_.perRefresh) => p
+    }
+
   def sourceKeys(spark: SparkSession, query: LogicalPlan, sources: Seq[String], now: Instant): Option[Plan] =
     build(spark, query, sources, now, staticKeys = true).map { plan =>
       if (sources.size == 1) WindowPartitionKeys.groupedInput(plan.frozen).getOrElse(plan)
@@ -307,9 +316,12 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       sources: Seq[String],
       now: Instant,
       staticKeys: Boolean,
-      globalRank: Boolean = false
+      globalRank: Boolean = false,
+      timestampFlags: Boolean = false
   ): Option[Plan] = Try {
-    val inlined = InlineCTE(alwaysInline = true)(query)
+    val normalized = if (timestampFlags) query.transformAllExpressions { case _: Now => CurrentTimestamp() }
+    else query
+    val inlined = InlineCTE(alwaysInline = true)(normalized)
     // Expose an anti-join's inputs to both the source snapshot and the key
     // tracer. Leaving a correlated source inside an expression would miss it.
     val original = WindowActiveKeys.decorrelateLookup(inlined).transformAllExpressions {
@@ -408,7 +420,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
     val flag =
       if (flags.isEmpty || extrema.nonEmpty) None
       else {
-        val proof = dayFlag(root, today, zone, clockLabel)
+        val proof = dayFlag(root, micros, timestampFlags, zone, clockLabel)
         require(flags.size == 1 && proof.isDefined)
         proof
       }
@@ -583,7 +595,18 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         name -> StreamingDatasetAccess.ofRows(spark, p)
       }.toMap
       val previous = day(input.previous)
-      val cdf      = input.batches.map(b => b.baseTable -> input.read(b).drop("_change_type"))
+      // An input read as an empty relation, kept or with every image cancelled, changed no row the view reads.
+      // Counted as changed, it would key the repair on the columns it shares with the other inputs: every day of a
+      // fact key that changed on one day.
+      def emptyRelation(rows: DataFrame): Boolean = rows.queryExecution.analyzed match {
+        case relation: LocalRelation => relation.data.isEmpty
+        case _                       => false
+      }
+      val signed  = input.batches.map(b => b.baseTable -> input.read(b))
+      val changed = signed.filterNot { case (_, rows) => emptyRelation(rows) }
+      val cdf = (if (changed.isEmpty) signed else changed).map { case (name, rows) =>
+        name -> rows.drop("_change_type")
+      }
       // A deleted or moved row is already covered by its old CDF image.
       // For retained rows, compare membership at the two instants on the
       // pinned end snapshot. Both false and unknown exclude a row.

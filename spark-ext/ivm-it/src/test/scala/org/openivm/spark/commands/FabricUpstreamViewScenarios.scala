@@ -84,16 +84,16 @@ abstract class FabricUpstreamViewScenarios extends IvmParitySpecBase("fabric-ups
     exact("fuv_b")
   }
 
-  it("rebuilds a view over another view by schema names, as dbt's full refresh and rebuild do, then drops both") {
+  it("rebuilds a view over another view by schema names with CREATE OR REPLACE, then DROP and CREATE, and drops both") {
     internal
     chain("fuv_c")
     change("fuv_c")
     refreshMv("dbo.fuv_c_sum")
-    // dbt's --full-refresh: a CREATE OR REPLACE of the same definition keeps the view, and a refresh catches it up.
+    // A CREATE OR REPLACE of the same definition keeps the view, and a refresh catches it up.
     sql(s"CREATE OR REPLACE MATERIALIZED VIEW dbo.fuv_c_big $props AS ${large("dbo.fuv_c_sum")}")
     refreshMv("dbo.fuv_c_big")
     exact("fuv_c")
-    // dbt's rebuild of a changed definition: DROP, then CREATE.
+    // A changed definition rebuilds with DROP, then CREATE.
     sql("DROP MATERIALIZED VIEW dbo.fuv_c_big").collect()
     sql(s"CREATE MATERIALIZED VIEW dbo.fuv_c_big $props AS ${large("dbo.fuv_c_sum", 25)}")
     sql("INSERT INTO dbo.fuv_c_src VALUES (7, 'e', 50)")

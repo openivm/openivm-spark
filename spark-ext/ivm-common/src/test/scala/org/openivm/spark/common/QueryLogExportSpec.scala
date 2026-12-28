@@ -44,6 +44,8 @@ abstract class QueryLogExportTestBase(slug: String)
       .config("spark.ui.enabled", "false")
       .config(FeatureGate.QueryLogEnabledKey, "true")
       .config(FeatureGate.ProfileRefreshKey, "false")
+      // The fixture rows carry a fixed past timestamp.
+      .config(FeatureGate.QueryLogRetentionKey, "0")
     (extraConf ++ overrides).foreach { case (key, value) => builder.config(key, value) }
     spark = builder.getOrCreate()
   }
