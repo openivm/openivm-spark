@@ -3023,6 +3023,14 @@ private[commands] object MvCommandHelper {
     case _                        => None
   }
 
+  private val AffectedKeysCache = "(?is)\\s*CACHE\\s+TABLE\\s+`?(openivm_(?:affected|new)_[^`]+)`?\\s*".r
+
+  /** The view of a window's changed keys, or of the rows recomputed for them, that `sql` caches. */
+  def affectedKeysCache(sql: String): Option[String] = sql match {
+    case AffectedKeysCache(view) => Some(view.trim)
+    case _                       => None
+  }
+
   def createCatalogRegistrationSql(dataIdent: TableIdentifier, location: String): String =
     s"CREATE TABLE IF NOT EXISTS ${sqlIdent(dataIdent)} USING DELTA " +
       s"LOCATION '${location.replace("'", "\\'")}'"
@@ -14735,6 +14743,12 @@ case class RefreshMaterializedViewCommand(
                             if (SparkRefreshRewriter.isMergeStatement(sql) && writesTarget(sql))
                               smallTargetWriteConf(spark, meta.location, "merge")
                             else Map.empty[String, String]
+                          // The changed keys and their rows are few. Cached with one block per shuffle
+                          // partition, every later read of them would run a task per block. The statement
+                          // fills the entry registered here.
+                          MvCommandHelper
+                            .affectedKeysCache(sql)
+                            .foreach(view => NetProjection.cacheWithAdaptivePartitioning(spark.table(quoteCol(view))))
                           def execute() =
                             withSessionConf(spark, targetMerge) {
                               ClusteredReplaceAll
@@ -19258,7 +19272,7 @@ case class RefreshMaterializedViewCommand(
                   s"SELECT DISTINCT $keyExpression AS openivm_nterm_key FROM $deltaView " +
                     s"WHERE $quotedColumn IS NOT NULL LIMIT ${RegularNtermMaxLiteralKeys + 1}"
                 )
-                keys.persist()
+                NetProjection.cacheWithAdaptivePartitioning(keys)
                 try
                   // A floating-point IN list would be pushed into the scan, where Parquet
                   // dictionaries separate -0.0 from 0.0. Leave those joins unpruned.
@@ -19703,7 +19717,7 @@ case class RefreshMaterializedViewCommand(
          |) __openivm_window_replace_keys
          |LIMIT ${WindowReplaceMaxLiteralKeys + 1}""".stripMargin
     val df = spark.sql(probeSql)
-    df.persist()
+    NetProjection.cacheWithAdaptivePartitioning(df)
     try collectWindowReplaceKeySet(df, parsed.targetCol)
     finally df.unpersist()
   }
