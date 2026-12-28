@@ -6,7 +6,14 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.AddCDCFile
-import org.openivm.spark.common.{CdfChangeAvailability, CdfWatermarkCatalog, DeltaTableVersion, FeatureGate, MvCatalog}
+import org.openivm.spark.common.{
+  CdfChangeAvailability,
+  CdfWatermarkCatalog,
+  DeltaTableVersion,
+  FeatureGate,
+  MvCatalog,
+  OpenIvmInputRebaselineRequiredException
+}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint") with CdfMode {
@@ -198,8 +205,8 @@ class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint
     intercept[Exception](sourceLog.getSnapshotAt(baselineVersion))
     val failure = messages(intercept[Exception](refreshMv(input.view)))
     failure should include("skipChangeCommits=true")
-    failure should include(s"DROP MATERIALIZED VIEW ${input.view}")
-    failure should not include ("SET REFRESH POLICY AUTO")
+    failure should include(OpenIvmInputRebaselineRequiredException.remedy(input.view))
+    failure should not include ("DROP MATERIALIZED VIEW")
     assertMvCorrect(input.view, beforeRows)
     watermarks(input.view) shouldBe beforeCursor
     mvDataVersion(input.view) shouldBe beforeTarget

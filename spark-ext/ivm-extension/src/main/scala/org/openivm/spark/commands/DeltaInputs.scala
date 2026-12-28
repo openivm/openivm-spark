@@ -94,14 +94,14 @@ private[commands] object DeltaInputs extends Logging {
     initCause(cause)
   }
 
-  private def skipRecoveryAdvice(view: String, source: String, autoMayProve: Boolean): String =
-    if (autoMayProve)
-      s"Input '$source' uses skipChangeCommits=true. Try ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO; " +
-        s"snapshot recovery proceeds only when its current rows and compensation prove the accepted input. If AUTO " +
-        s"refuses, DROP MATERIALIZED VIEW $view and CREATE it again."
-    else
-      s"Input '$source' uses skipChangeCommits=true and its baseline log history was cleaned. DROP MATERIALIZED " +
-        s"VIEW $view and CREATE it again to accept its current snapshot as a new baseline."
+  private def skipRecoveryAdvice(view: String, source: String, autoMayProve: Boolean): String = {
+    val history =
+      if (autoMayProve) "the snapshot may no longer prove which skipped changes the view accepted"
+      else "the baseline log history was cleaned"
+    s"Input '$source' uses skipChangeCommits=true and $history. The explicit recovery is " +
+      s"${OpenIvmInputRebaselineRequiredException.remedy(view)}; it preserves accepted rows when they can be " +
+      "reconstructed and otherwise refuses with a named recovery action."
+  }
 
   private def skippedHistoryFailure(
       view: String,
@@ -110,7 +110,7 @@ private[commands] object DeltaInputs extends Logging {
     val rebaseline = new OpenIvmInputRebaselineRequiredException(
       view,
       s"${missing.getMessage} Restore the missing Delta history and retry. Otherwise, " +
-        s"${OpenIvmInputRebaselineRequiredException.rebaselineRemedy(view)}. " +
+        s"${OpenIvmInputRebaselineRequiredException.remedy(view)}. " +
         OpenIvmInputRebaselineRequiredException.Restating
     )
     rebaseline.initCause(missing)
@@ -2061,7 +2061,7 @@ private[commands] object DeltaInputs extends Logging {
         throw new OpenIvmInputRebaselineRequiredException(
           view,
           s"Materialized view $view cannot resume its inputs from their current snapshots exactly: $reason. Nothing " +
-            s"was modified. Restore the missing Delta history and retry, or " +
+            s"was modified. No source cursor or target rows were advanced. Restore the missing Delta history and retry, or " +
             s"${OpenIvmInputRebaselineRequiredException.rebaselineRemedy(view)}."
         )
     def mergedCopy(reason: String, useRetained: Boolean = true): Either[String, Recut] = {
@@ -2089,8 +2089,10 @@ private[commands] object DeltaInputs extends Logging {
       if (!intact || mergeSnapshot) {
         val reason =
           if (!intact) s"the compensation of input $name was modified"
-          else if (unknownGap) s"input $name has an unreadable source-history gap"
-          else s"input $name skipped change commits whose files are gone: ${unread.mkString(", ")}"
+          else if (unknownGap)
+            s"input $name has an unreadable Delta version range (${old.source.version},${source.version}]"
+          else
+            s"input $name skipped change commits whose files are gone in Delta versions ${unread.mkString(", ")}"
         mergedCopy(reason, useRetained = intact)
       } else carried(old, "compensated_snapshot")
     } else {

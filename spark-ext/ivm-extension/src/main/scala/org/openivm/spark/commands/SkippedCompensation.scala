@@ -146,7 +146,7 @@ private[commands] object SkippedCompensation {
       view,
       s"The skipped-change compensation of materialized view $view at ${generation.path} $detail, so the view " +
         s"cannot tell which rows its skipping input accepted. Restore the missing history or " +
-        s"${OpenIvmInputRebaselineRequiredException.rebaselineRemedy(view)}. No source cursor or target rows were advanced."
+        s"${OpenIvmInputRebaselineRequiredException.remedy(view)}. No source cursor or target rows were advanced."
     )
 
   // A commit after the generation's own that only rewrites its files, as OPTIMIZE does, keeps its rows.

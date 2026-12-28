@@ -309,7 +309,7 @@ class SkippingInputSnapshotSpec extends IvmParitySpecBase("skipping-input-snapsh
     val before  = (cut("sis_foreign_mv").toString, mvDataVersion("sis_foreign_mv"))
     val failure = intercept[Exception](refresh("sis_foreign_mv"))
     messages(failure) should include(OpenIvmInputRebaselineRequiredException.Condition)
-    messages(failure) should include(OpenIvmInputRebaselineRequiredException.rebaselineRemedy("sis_foreign_mv"))
+    messages(failure) should include(OpenIvmInputRebaselineRequiredException.remedy("sis_foreign_mv"))
     (cut("sis_foreign_mv").toString, mvDataVersion("sis_foreign_mv")) shouldBe before
   }
 
