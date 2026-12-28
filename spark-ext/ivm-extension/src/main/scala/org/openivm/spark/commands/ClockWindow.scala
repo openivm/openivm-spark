@@ -231,7 +231,8 @@ private[commands] object ClockWindow extends PredicateHelper {
       probeLimit: Long = FeatureGate.ClockWindowMaxProbeBytesDefault,
       probeLimitSetting: String = FeatureGate.ClockWindowMaxProbeBytesKey,
       maintained: Seq[MaintainedReads.Summary] = Nil,
-      delta: Either[String, ClockDelta.Shape] = scala.util.Left("not analyzed")
+      delta: Either[String, ClockDelta.Shape] = scala.util.Left("not analyzed"),
+      slidingAggregate: Option[SlidingClockAggregate.Shape] = None
   ) {
     def oversized: Seq[Lookup]      = lookups.filter(_.bytes > limit)
     def oversizedProbes: Seq[Probe] = probes.filter(_.bytes > probeLimit)
@@ -1020,7 +1021,8 @@ private[commands] object ClockWindow extends PredicateHelper {
       keyedLimit,
       keyedSetting,
       detection.summaries,
-      ClockDelta.analyze(inlined, sourceOf, clockConstants(inlined, nullExtended = false))
+      ClockDelta.analyze(inlined, sourceOf, clockConstants(inlined, nullExtended = false)),
+      SlidingClockAggregate.analyze(inlined, sourceOf)
     )
     oversizedRefusal(admission).filter(_ => refuseOversized) match {
       case Some(refused) => scala.util.Left(refused)
@@ -1086,7 +1088,7 @@ private[commands] object ClockWindow extends PredicateHelper {
       Some(
         ClockedCdf.Update(
           Reason,
-          () => {
+          signedOrCompare(input) {
             val from       = DateTimeUtils.instantToMicros(input.previous)
             val moved      = movedColumn(spark, admission.plan, from, micros)
             val recomputed = rows(input)
@@ -1097,7 +1099,8 @@ private[commands] object ClockWindow extends PredicateHelper {
             // head, so it stays exact after a region attempt that failed past its commit.
             val written = area.filterOrElse(_ => input.rowsProven, Unproven).flatMap { bounded =>
               try
-                if (ClockDelta.write(input.spark, input.meta, recomputed, bounded, input.profile)) scala.util.Right(())
+                if (ClockDelta.write(input.spark, input.meta, recomputed, bounded, input.profile))
+                  scala.util.Right(())
                 else scala.util.Left("the stored rows cannot be compared exactly")
               catch {
                 case NonFatal(failure) =>
@@ -1122,6 +1125,22 @@ private[commands] object ClockWindow extends PredicateHelper {
           repaired = () => repaired
         )
       )
+    }
+
+    private def signedOrCompare(input: ClockedCdf.Inputs)(compare: => Unit): () => Unit = () => {
+      val from = DateTimeUtils.instantToMicros(input.previous)
+      val signed = admission.slidingAggregate
+        .filter(_ =>
+          FeatureGate.clockWindowClockDeltaEnabled(spark) &&
+            recordedZone(input.meta.properties).contains(spark.sessionState.conf.sessionLocalTimeZone)
+        )
+        .flatMap(SlidingClockAggregate.rows(_, input, from, micros))
+      signed match {
+        case Some(rows) =>
+          write(spark, input.meta, rows, input.profile)
+          input.profile.appendStep("clock_window_signed_aggregate", "unchanged_source", 0L)
+        case None => compare
+      }
     }
 
     /** The region of the view this refresh can rewrite instead of the whole view (ClockDelta), or why it cannot. */

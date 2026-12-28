@@ -3004,6 +3004,14 @@ fed a generator of slices, or `clock_window_region_skipped` with the reason.
 Set `spark.openivm.clockWindow.clockDelta.enabled=false` to recompute the whole view at every
 refresh.
 
+For a scalar `COUNT(*)` or `COUNT(column)` over a single unchanged Delta input, a refresh can
+instead subtract the counts of rows that left the clock window and add the counts of rows that
+entered. The window must directly compare date or timestamp columns with clock bounds. The
+`clock_window_signed_aggregate` profile step identifies this path. It also handles `SUM` of a
+`TINYINT`, `SMALLINT`, or `INT` column when the same result includes its `COUNT(column)` and
+the counts bound every possible partial sum within `BIGINT`. A changed input, a skipping
+policy, or missing proof of the prior target leaves the ordinary clock-window path in charge.
+
 A region leaves every other stored row as it was, so a wrong one, left by a defect or a write
 OpenIVM did not make, would stay. `CREATE` and each refresh, a whole recompute included, record, in
 `_ivm_clock_window_rows_proven_v1`, the version of the view's table they wrote, with the instant
