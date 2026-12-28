@@ -546,6 +546,17 @@ private[commands] object DeltaInputs extends Logging {
         .toMap
     }
 
+  private[commands] def hasGroupedSkipChangeInput(meta: MvMetadata, query: LogicalPlan): Boolean = {
+    val skipped = recordedPolicies(meta).collect { case (source, policy) if policy.skip => source }.toSet
+    skipped.nonEmpty && query
+      .collectWithSubqueries {
+        case aggregate: org.apache.spark.sql.catalyst.plans.logical.Aggregate
+            if occurrences(aggregate).exists { case (source, _) => skipped.contains(source) } =>
+          true
+      }
+      .contains(true)
+  }
+
   /** The existing view whose recorded options `create` keeps: the view `IF NOT EXISTS` finds, which it never
     * redefines, or the view `OR REPLACE` finds with the same definition. `OR REPLACE` with another definition takes
     * the current defaults, as a new view does. A registration an interrupted CREATE left without metadata keeps

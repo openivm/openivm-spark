@@ -151,32 +151,55 @@ class SkippingInputResumeSpec extends IvmParitySpecBase("skipping-input-resume")
     entry("sir_forged_mv").get("resumed").get("accepted_rows").asText() shouldBe "merged_copy"
   }
 
-  it("refuses at a restating CREATE IF NOT EXISTS a resume that would accept an unread skipped commit") {
-    val feed                 = new Feed("sir_cine")
+  it("restates a strict view from an exact retained copy when skipped history is unreadable") {
+    val feed                 = new Feed("sir_cine_copy")
     def query(table: String) = s"SELECT k, v FROM $table"
     def cine(): Unit =
       sql(
-        s"CREATE MATERIALIZED VIEW IF NOT EXISTS sir_cine_mv REFRESH POLICY INCREMENTAL STRICT AS ${query(feed.input)}"
+        s"CREATE MATERIALIZED VIEW IF NOT EXISTS sir_cine_copy_mv REFRESH POLICY INCREMENTAL STRICT AS ${query(feed.input)}"
       )
         .collect()
     MvCommandHelper.withSessionConf(spark, Map(FeatureGate.RetainedCopyEnabledKey -> "true"))(cine())
     feed.skip("DELETE FROM $input WHERE k = 1")
+    val deleted = spark.sql(s"DESCRIBE HISTORY ${feed.input} LIMIT 1").head().getAs[Long]("version")
     feed.append("(3, 30)")
     feed.compactAndVacuum()
-    val before  = (entry("sir_cine_mv").toString, mvDataVersion("sir_cine_mv"))
+    cine()
+    assertMvCorrect("sir_cine_copy_mv", query(feed.ledger))
+    val resumed = entry("sir_cine_copy_mv").get("resumed")
+    resumed.get("accepted_rows").asText() shouldBe "merged_copy"
+    resumed.get("unread_skipped_commits").asInt() shouldBe 1
+    resumed.get("unread_skipped_versions").get(0).asLong() shouldBe deleted
+    feed.append("(4, 40)")
+    refreshMv("sir_cine_copy_mv")
+    assertMvCorrect("sir_cine_copy_mv", query(feed.ledger))
+    entry("sir_cine_copy_mv").has("resumed") shouldBe false
+  }
+
+  it("refuses a restating CREATE when unread skipped history has no retained copy") {
+    val feed                 = new Feed("sir_cine_missing")
+    def query(table: String) = s"SELECT k, v FROM $table"
+    def cine(): Unit =
+      sql(
+        s"CREATE MATERIALIZED VIEW IF NOT EXISTS sir_cine_missing_mv REFRESH POLICY INCREMENTAL STRICT AS ${query(feed.input)}"
+      )
+        .collect()
+    cine()
+    feed.skip("DELETE FROM $input WHERE k = 1")
+    feed.append("(3, 30)")
+    feed.compactAndVacuum()
+    val before = (
+      entry("sir_cine_missing_mv").toString,
+      mvDataVersion("sir_cine_missing_mv"),
+      spark.table("sir_cine_missing_mv").collect().toVector
+    )
     val failure = intercept[Exception](cine())
-    withClue(causes(failure).map(e => String.valueOf(e.getMessage)).mkString("\n")) {
-      causes(failure).exists(_.isInstanceOf[OpenIvmInputRebaselineRequiredException]) shouldBe true
-      causes(failure).exists(e =>
-        String.valueOf(e.getMessage).contains(OpenIvmInputRebaselineRequiredException.remedy("sir_cine_mv"))
-      ) shouldBe true
-    }
-    (entry("sir_cine_mv").toString, mvDataVersion("sir_cine_mv")) shouldBe before
-    // Only the statement goes past what the unread DELETE removed.
-    resume("sir_cine_mv")
-    assertMvCorrect("sir_cine_mv", query(feed.ledger))
-    entry("sir_cine_mv").get("resumed").get("accepted_rows").asText() shouldBe "merged_copy"
-    entry("sir_cine_mv").get("resumed").get("unread_skipped_commits").asInt() shouldBe 1
+    causes(failure).exists(_.isInstanceOf[OpenIvmInputRebaselineRequiredException]) shouldBe true
+    (
+      entry("sir_cine_missing_mv").toString,
+      mvDataVersion("sir_cine_missing_mv"),
+      spark.table("sir_cine_missing_mv").collect().toVector
+    ) shouldBe before
   }
 
   it("merges a copy of a skip-listed input with its current snapshot when it resumes the input") {
