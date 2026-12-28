@@ -1,10 +1,13 @@
 package org.openivm.spark.commands
 
+import org.apache.spark.OpenIvmCostCountBus
+import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
 import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshProfileCatalog, RefreshTypeCode}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import java.time.{Instant, ZoneOffset}
 import java.time.format.DateTimeFormatter
+import java.util.concurrent.atomic.AtomicLong
 
 /** A clock-window refresh rewrites only the rows its clock's move and its inputs' changes can reach (#506): those a
   * rising floor drops, read from the view, those a rising ceiling admits, read through the windows, and those of changed
@@ -68,6 +71,45 @@ class ClockWindowClockDeltaSpec extends IvmParitySpecBase("clock-window-clock-de
 
   private val window =
     "event_time >= current_timestamp() - INTERVAL 48 HOURS AND event_time <= current_timestamp()"
+
+  it("slides scalar counts and integral sums by subtracting expired rows and adding newly admitted rows") {
+    sql("CREATE TABLE cwcd_counts (event_time TIMESTAMP, value INT) USING DELTA PARTITIONED BY (event_time)")
+    sql(s"""INSERT INTO cwcd_counts VALUES
+           |(${ts(hours(-47))}, 1), (${ts(hours(-47))}, 1), (${ts(hours(-47))}, NULL),
+           |(${ts(hours(-10))}, 2), (${ts(hours(2))}, NULL), (NULL, 9)""".stripMargin)
+    val interior = 32768
+    sql(
+      s"INSERT INTO cwcd_counts SELECT ${ts(hours(-12))}, IF(id % 2 = 0, CAST(id AS INT), NULL) FROM range($interior)"
+    )
+    val query = s"SELECT COUNT(*) AS n, COUNT(value) AS present, SUM(value) AS total FROM cwcd_counts WHERE $window"
+    created("cwcd_counts_v", query)
+    val sc   = spark.sparkContext
+    val read = new AtomicLong()
+    val listener = new SparkListener {
+      override def onTaskEnd(event: SparkListenerTaskEnd): Unit =
+        Option(event.taskMetrics).foreach(m => read.addAndGet(m.inputMetrics.recordsRead))
+    }
+    OpenIvmCostCountBus.drain(sc)
+    sc.addSparkListener(listener)
+    try {
+      EvaluationClock.withFixedClock(hours(3)) {
+        sql(s"REFRESH MATERIALIZED VIEW cwcd_counts_v EXPECT QUERY HASH '$hash' IF EXISTS").collect()
+      }
+      OpenIvmCostCountBus.drain(sc)
+    } finally sc.removeSparkListener(listener)
+    assertMvCorrect("cwcd_counts_v", frozen(query, hours(3)))
+    org.apache.logging.log4j.LogManager
+      .getLogger(getClass)
+      .info(s"Sliding scalar aggregate: ${read.get()} records read")
+    read.get() should be < interior.toLong
+    refreshed("cwcd_counts_v", query, hours(40)).keySet should contain("clock_window_signed_aggregate")
+    refreshed("cwcd_counts_v", query, hours(72)).keySet should contain("clock_window_signed_aggregate")
+    spark.conf.set(FeatureGate.ClockWindowRegionProofEnabledKey, "false")
+    try refreshed("cwcd_counts_v", query, hours(72.5)).keySet should not contain "clock_window_signed_aggregate"
+    finally spark.conf.unset(FeatureGate.ClockWindowRegionProofEnabledKey)
+    sql(s"INSERT INTO cwcd_counts VALUES (${ts(hours(72))}, -3)")
+    refreshed("cwcd_counts_v", query, hours(73)).keySet should not contain "clock_window_signed_aggregate"
+  }
 
   it("drops the rows a rising floor passes and adds those a rising ceiling reaches, from those regions alone") {
     sql("CREATE TABLE cwcd_ev (id STRING, event_time TIMESTAMP, kind STRING, seq INT) USING DELTA")
