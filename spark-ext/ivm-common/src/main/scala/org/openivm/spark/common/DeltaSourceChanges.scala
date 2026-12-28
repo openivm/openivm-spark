@@ -453,10 +453,23 @@ object DeltaSourceChanges {
       case info: CommitInfo => isOverwrite(info)
       case _                => false
     })
+    // A skipped interval only needs its end snapshot when the old file inventory has expired: those rows are
+    // deliberately not read. Schema, protocol, reset and commit continuity checks below remain mandatory.
+    val skipBaseline =
+      if (skip && end > start && start >= 0L && !changesMetadata && !needCoverage) Some(Try(log.getSnapshotAt(start)))
+      else None
+    val missingSkipBaseline =
+      skipBaseline.exists(_.failed.toOption.exists(CdfChangeAvailability.isChangeDataUnavailable))
     // An append with no intervening metadata change has exactly the end snapshot's schema and protocol.
     // The predecessor JSON may already have expired while the entire unconsumed interval is still present.
-    val anchor = if (changesMetadata || needsOldFiles || needCoverage) math.max(start, 0L) else end
-    val base   = if (anchor == live.version) live else log.getSnapshotAt(anchor)
+    val anchor =
+      if (missingSkipBaseline) end
+      else if (changesMetadata || needsOldFiles || needCoverage) math.max(start, 0L)
+      else end
+    val base =
+      if (anchor == start) skipBaseline.map(_.get).getOrElse(log.getSnapshotAt(anchor))
+      else if (anchor == live.version) live
+      else log.getSnapshotAt(anchor)
     require(base.version == anchor, s"Delta table $tableId at ${log.dataPath} no longer contains version $anchor")
     if (base.metadata.id != tableId) throw new RecreatedTable(log.dataPath.toString, anchor, tableId, base.metadata.id)
     require(
@@ -501,7 +514,7 @@ object DeltaSourceChanges {
       )
       target
     } else base
-    if (start >= 0 && needsOldFiles) {
+    if (start >= 0 && needsOldFiles && !missingSkipBaseline) {
       val paths = actions.collect { case f: RemoveFile => f.path; case f: AddFile => f.path }.distinct
       base.allFiles.filter(col("path").isin(paths: _*)).collect().foreach { file =>
         require(active.put(file.path, file).isEmpty, s"Ambiguous active Delta file ${file.path}")
@@ -538,18 +551,22 @@ object DeltaSourceChanges {
       val files      = entries.collect { case f: AddFile => f }
       // A DV update can add and remove the same path, in either order in the commit.
       val removed = tombstones.flatMap { r =>
-        val old = active
-          .remove(r.path)
-          .filter(_.deletionVector == r.deletionVector)
-          .getOrElse(throw new IllegalStateException(s"Unknown Delta file or deletion vector at $version: ${r.path}"))
-        if (r.dataChange) Some(old) else None
+        val old = active.remove(r.path) match {
+          case Some(file) if file.deletionVector == r.deletionVector => Some(file)
+          case Some(_) =>
+            throw new IllegalStateException(s"Unknown Delta file or deletion vector at $version: ${r.path}")
+          case None if missingSkipBaseline => None
+          case None =>
+            throw new IllegalStateException(s"Unknown Delta file or deletion vector at $version: ${r.path}")
+        }
+        if (r.dataChange) old else None
       }
       files.foreach(f => require(active.put(f.path, f).isEmpty, s"Duplicate Delta file at $version: ${f.path}"))
       fileCount += files.size.toLong - tombstones.size
       val added  = files.filter(_.dataChange)
       val cdc    = entries.collect { case f: AddCDCFile => f }
       val info   = entries.collectFirst { case i: CommitInfo => i }
-      val noRows = added.isEmpty && removed.isEmpty
+      val noRows = added.isEmpty && !tombstones.exists(_.dataChange)
       require(!noRows || cdc.isEmpty, s"Delta CDC without a data change at $version")
       def reset(operation: String, previousFiles: Long, replacement: Boolean = false): Unit = {
         overwrites += Overwrite(version, operation, previousFiles, removed.size.toLong, added.size.toLong, replacement)
@@ -574,6 +591,10 @@ object DeltaSourceChanges {
             // An exact input reads any commit as its files' rows. A skipping one cannot tell whether a commit it
             // cannot classify appends, so it restarts at the snapshot that commit leaves, as at a reset.
             case None if skip =>
+              if (missingSkipBaseline)
+                throw new IllegalStateException(
+                  s"Cannot classify Delta operation '$operation' without expired baseline at $start"
+                )
               reset(operation, if (needCoverage) before else log.getSnapshotAt(version - 1L).numOfFiles)
             case kind =>
               val append = kind.contains(true)

@@ -3989,6 +3989,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             layout = layout,
             read = read.get(s.name),
             keepContract = true,
+            startUnread = aged.keysIterator.exists(_.baseTable == s.name),
             observe = (_, actions) => if (DeltaSourceChanges.mayRetract(actions)) retracting += s.name
           )
         catch { case history: CdfCreateSnapshots.UnverifiedHistory => throw new UnverifiedInput(s.name, history) }
