@@ -307,7 +307,7 @@ private[commands] object RecomputeDiff {
             s"VALUES (${names.map("d." + _).mkString(", ")})"
         else ""
       source.createOrReplaceTempView(view)
-      val scoped = targetScope.fold("")(scope => s"($scope) AND ")
+      val scoped      = targetScope.fold("")(scope => s"($scope) AND ")
       val sourceBytes = (BigInt(deleted) + count) * EstimationUtils.getSizePerRow(source.queryExecution.analyzed.output)
       try
         commit {
