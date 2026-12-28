@@ -714,10 +714,19 @@ private[openivm] object OpenIvmStateBarrier {
               while (index < jobs.size && !stop.get()) {
                 val job = jobs(index)
                 checkpointWorkerPath.set(job._1)
+                var captureError: Throwable = null
                 try capture(index)
-                finally {
+                catch {
+                  case error: Throwable =>
+                    captureError = error
+                    throw error
+                } finally {
                   try memory.releaseCheckpointHandle(job._1)
-                  finally checkpointWorkerPath.remove()
+                  catch {
+                    case cleanupError: Throwable =>
+                      if (captureError == null) throw cleanupError
+                      else captureError.addSuppressed(cleanupError)
+                  } finally checkpointWorkerPath.remove()
                 }
                 index = next.getAndIncrement()
               }

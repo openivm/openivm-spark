@@ -44,7 +44,7 @@ private[common] final class OpenIvmRocksDBMemory(val capacity: Long, nativeStore
 
   val maxOpenStores: Int =
     if (nativeStoreLimit > 0) nativeStoreLimit
-    else math.max(32L, math.min(Int.MaxValue.toLong, capacity >> 20)).toInt
+    else math.max(32L, math.min(Int.MaxValue.toLong, capacity >> 21)).toInt
 
   private val nativeStores = mutable.LinkedHashSet.empty[OpenIvmRocksDB]
 

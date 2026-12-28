@@ -1,13 +1,31 @@
 package org.openivm.spark.common.rocksdb
 
 import java.io.{File, IOException}
+import java.nio.file.{Files, Paths}
 import java.util.UUID
+import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
 
 import scala.collection.mutable.ArrayBuffer
+
+object OpenIvmHandleEvictionCrashWriter {
+  def main(args: Array[String]): Unit = {
+    val memory = new OpenIvmRocksDBMemory(64L << 20, 1)
+    val conf   = OpenIvmRocksDBConf.default.copy(walEnabled = args(1).toBoolean)
+    val stores = (0 until 4).map { index =>
+      val store = new OpenIvmRocksDB(Paths.get(args(0), s"store-$index").toString, conf, Seq("meta"), memory = memory)
+      store.load()
+      store.withBatch(batch => store.put(batch, "meta", RocksDBCodec.utf8("key"), RocksDBCodec.utf8(s"value-$index")))
+      store
+    }
+    stores.head.setAfterRawOpenHookForTesting(() => Runtime.getRuntime.halt(73))
+    stores.head.get("meta", RocksDBCodec.utf8("key"))
+    sys.error("evicted store did not reopen")
+  }
+}
 
 class OpenIvmRocksDBHandleCacheSpec extends AnyFunSpec with Matchers {
   private val Families = Seq("meta", "properties")
@@ -108,6 +126,83 @@ class OpenIvmRocksDBHandleCacheSpec extends AnyFunSpec with Matchers {
       write(next, "next")
       rows(first) shouldBe Vector("key" -> "original")
       memory.openStoreCount shouldBe 1
+    }
+  }
+
+  it("does not evict a handle while another thread is using its native session") {
+    withStores(1) { (_, create) =>
+      val first = create()
+      write(first, "original")
+      val entered = new CountDownLatch(1)
+      val release = new CountDownLatch(1)
+      val pool    = Executors.newSingleThreadExecutor()
+      val active = pool.submit(new Runnable {
+        override def run(): Unit = first.withSession {
+          entered.countDown()
+          assert(release.await(30, TimeUnit.SECONDS))
+        }
+      })
+      try {
+        entered.await(30, TimeUnit.SECONDS) shouldBe true
+        intercept[IOException](create())
+      } finally {
+        release.countDown()
+        try active.get(30, TimeUnit.SECONDS)
+        finally pool.shutdownNow()
+      }
+      write(create(), "next")
+      rows(first) shouldBe Vector("key" -> "original")
+    }
+  }
+
+  it("releases a failed native-open reservation so another store can make progress") {
+    withStores(1) { (memory, create) =>
+      val first = create()
+      write(first, "original")
+      write(create(), "next")
+      first.setAfterRawOpenHookForTesting(() => throw new IOException("injected reopen failure"))
+      try {
+        intercept[IOException](rows(first)).getMessage shouldBe "injected reopen failure"
+        write(create(), "after-failure")
+        memory.openStoreCount shouldBe 1
+      } finally first.setAfterRawOpenHookForTesting(() => ())
+      rows(first) shouldBe Vector("key" -> "original")
+    }
+  }
+
+  Seq(true, false).foreach { wal =>
+    it(s"recovers evicted stores after a process dies during reopen when WAL is $wal") {
+      val root = Paths.get(path())
+      Files.createDirectories(root)
+      val process = new ProcessBuilder(
+        Paths.get(System.getProperty("java.home"), "bin", "java").toString,
+        "-cp",
+        System.getProperty("java.class.path"),
+        "org.openivm.spark.common.rocksdb.OpenIvmHandleEvictionCrashWriter",
+        root.toString,
+        wal.toString
+      ).redirectErrorStream(true).redirectOutput(root.resolve("crash.log").toFile).start()
+      try {
+        process.waitFor(120, TimeUnit.SECONDS) shouldBe true
+        process.exitValue() shouldBe 73
+      } finally if (process.isAlive) process.destroyForcibly()
+      val memory = new OpenIvmRocksDBMemory(64L << 20, 1)
+      try {
+        (0 until 4).foreach { index =>
+          val store = new OpenIvmRocksDB(
+            root.resolve(s"store-$index").toString,
+            OpenIvmRocksDBConf.default.copy(walEnabled = wal),
+            Seq("meta"),
+            memory = memory
+          )
+          try {
+            store.load() shouldBe 1L
+            rows(store) shouldBe Vector("key" -> s"value-$index")
+            store.manifestVersions shouldBe Seq(1L)
+            write(store, "recovered") shouldBe 2L
+          } finally store.close()
+        }
+      } finally memory.close()
     }
   }
 

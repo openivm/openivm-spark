@@ -1105,7 +1105,8 @@ final class OpenIvmRocksDB(
     try rocksIterator.seek(prefix)
     catch {
       case error: Throwable =>
-        close()
+        try close()
+        catch { case cleanupError: Throwable => error.addSuppressed(cleanupError) }
         throw error
     }
 

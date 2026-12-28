@@ -81,7 +81,7 @@ Writable-file buffers are capped at 64 KiB per file: open WALs otherwise
 retain up to 1 MiB each outside the shared write-buffer manager.
 
 Writable native handles also share a process-wide limit: by default one per
-MiB of configured cache capacity, with a minimum of 32 (1,024 at the default
+2 MiB of configured cache capacity, with a minimum of 32 (512 at the default
 cache size). Set `spark.openivm.rocksdb.nativeStores.maxOpen` before the first
 store opens to override it; zero selects the automatic limit. Admission
 evicts the least recently used idle handle, not the logical store. Its next
