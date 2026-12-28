@@ -396,9 +396,6 @@ abstract class AntiJoinStrictScenarios extends SemiAntiStrictScenarios("anti-joi
       "('a', 1, 1), (NULL, 2, 1), ('z', 9, 1)"
     )
     val refused = Seq(
-      "sas_tested_column" ->
-        (s"SELECT x.k, x.k2 FROM $a x LEFT JOIN (SELECT DISTINCT k AS key, 1 AS seen FROM $b) y ON x.k = y.key " +
-          "WHERE y.seen IS NULL", "y.seen IS NULL tests a column that the LEFT JOIN to y doesn't compare"),
       "sas_tested_twice" ->
         (s"SELECT x.k, x.v FROM $a x LEFT JOIN (SELECT DISTINCT k FROM $b) y ON x.k = y.k " +
           s"LEFT JOIN (SELECT DISTINCT k FROM $b) z ON x.v = z.k WHERE y.k IS NULL AND z.k IS NULL",
@@ -450,9 +447,12 @@ abstract class AntiJoinStrictScenarios extends SemiAntiStrictScenarios("anti-joi
       s"SELECT x.k, x.v FROM $a x LEFT JOIN " +
         s"(SELECT DISTINCT k2 AS lookup_key, 1 AS matched FROM $b) d ON x.k2 = d.lookup_key " +
         "WHERE d.matched IS NULL"
+    val nonKeyMarker =
+      s"SELECT x.k, x.k2 FROM $a x LEFT JOIN (SELECT DISTINCT k AS key, 1 AS seen FROM $b) y ON x.k = y.key " +
+        "WHERE y.seen IS NULL"
     maintained(
       (a, b),
-      Seq("sas_marker_view" -> query),
+      Seq("sas_marker_view" -> query, "sas_tested_column" -> nonKeyMarker),
       Seq(
         "UPDATE sas_marker_b SET k2 = 40 WHERE k = 'r'",
         "UPDATE sas_marker_b SET k2 = 99 WHERE k = 'r'",
