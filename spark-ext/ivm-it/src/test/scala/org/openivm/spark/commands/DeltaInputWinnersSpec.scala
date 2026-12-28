@@ -80,6 +80,9 @@ class DeltaInputWinnersSpec extends IvmParitySpecBase("delta-input-winners") wit
     val joins   = mutable.Set.empty[Long]
     val stacks  = mutable.Set.empty[Long]
     val rows    = mutable.Map.empty[Long, Long].withDefaultValue(0L)
+    // Delta's own MERGE writes run as executions described "Delta: Writing …". They are not the view's work, and with
+    // the deletion vectors a keyed replace keeps (#559) they add left outer joins of their own.
+    val writes = mutable.Set.empty[Long]
     val listener = new SparkListener {
       def output(p: SparkPlanInfo): Option[Long] =
         p.metrics.find(_.name == "number of output rows").map(_.accumulatorId)
@@ -99,9 +102,10 @@ class DeltaInputWinnersSpec extends IvmParitySpecBase("delta-input-winners") wit
         p.children.foreach(visit)
       }
       override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
-        case s: SparkListenerSQLExecutionStart          => visit(s.sparkPlanInfo)
-        case s: SparkListenerSQLAdaptiveExecutionUpdate => visit(s.sparkPlanInfo)
-        case _                                          => ()
+        case s: SparkListenerSQLExecutionStart if s.description.startsWith("Delta: Writing") => writes += s.executionId
+        case s: SparkListenerSQLExecutionStart                                               => visit(s.sparkPlanInfo)
+        case s: SparkListenerSQLAdaptiveExecutionUpdate if !writes(s.executionId)            => visit(s.sparkPlanInfo)
+        case _                                                                               => ()
       }
       override def onTaskEnd(e: SparkListenerTaskEnd): Unit =
         if (e.taskInfo.successful)

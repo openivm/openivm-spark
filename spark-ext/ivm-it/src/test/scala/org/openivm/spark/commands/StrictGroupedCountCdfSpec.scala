@@ -2,6 +2,7 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{EmptyGroupDelete, FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -101,6 +102,23 @@ class StrictGroupedCountCdfSpec extends IvmParitySpecBase("strict-grouped-count"
     }
   }
 
+  it("folds a change to a stored NULL group into one commit that keeps deletion vectors") {
+    val (table, view) = ("sgc_nulldv_src", "sgc_nulldv")
+    val query         = s"SELECT k, b, COUNT(*) AS n FROM $table GROUP BY k, b"
+    sql(s"CREATE TABLE $table (k INT, b STRING, v INT) USING DELTA")
+    sql(s"INSERT INTO $table VALUES (NULL,NULL,1),(1,'a',1),(2,'x',1)")
+    val vectors  = "spark.databricks.delta.properties.defaults.enableDeletionVectors"
+    val previous = spark.conf.getOption(vectors)
+    spark.conf.set(vectors, "true")
+    try sql(s"CREATE MATERIALIZED VIEW $view $strict AS $query")
+    finally previous.fold(spark.conf.unset(vectors))(spark.conf.set(vectors, _))
+    sql(s"INSERT INTO $table VALUES (NULL,NULL,2),(1,'a',5)")
+    sql(s"DELETE FROM $table WHERE (k IS NULL AND v = 1) OR k = 2")
+    publish(view, query)
+    DeltaLog.forTable(spark, mvDataLocation(view)).update().allFiles.where("deletionVector IS NOT NULL").count() should
+      be > 0L
+  }
+
   it("folds supplementary cleanup for matched, unseen and untouched keys without treating NULL as zero") {
     val target = "`sgc_fallback`"
     val path   = s"$warehouseDir/sgc_stage"
@@ -124,5 +142,13 @@ class StrictGroupedCountCdfSpec extends IvmParitySpecBase("strict-grouped-count"
     sql(s"DESCRIBE HISTORY $target").where(s"version > $start").select("operation").collect().toList shouldBe
       List(Row("MERGE"))
     assertMvCorrect(target, "SELECT * FROM VALUES (3,2L),(5,1L),(6,NULL) AS expected(k,n)")
+
+    sql(s"INSERT INTO $target VALUES (NULL, 2)")
+    sql(fold.unmatchedRow).count() shouldBe 1L
+    sql(s"INSERT INTO delta.`$path` VALUES (NULL, 1L, 1), (NULL, 1L, -1)")
+    sql(fold.unmatchedRow).count() shouldBe 0L
+    sql(fold.unmatchedGroup).count() shouldBe 0L
+    sql(s"DELETE FROM $target WHERE k IS NULL")
+    sql(fold.unmatchedGroup).count() shouldBe 1L
   }
 }

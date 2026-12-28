@@ -1,8 +1,11 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.{Join, Window}
+import org.apache.spark.sql.delta.DeltaLog
+import org.openivm.spark.common.SparkRefreshRewriter
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -197,6 +200,9 @@ class WindowActiveKeysSpec extends AnyFunSpec with Matchers {
 
   private def multiset(df: DataFrame): Map[Row, Int] =
     df.collect().toSeq.groupBy(identity).map { case (row, rows) => row -> rows.size }
+
+  private def deletionVectorFiles(spark: SparkSession, table: String): Long =
+    DeltaLog.forTable(spark, TableIdentifier(table)).update().allFiles.where("deletionVector IS NOT NULL").count()
 
   private def fixture(spark: SparkSession): Fixture = {
     val s = UUID.randomUUID().toString.replace("-", "").take(8)
@@ -466,6 +472,57 @@ class WindowActiveKeysSpec extends AnyFunSpec with Matchers {
         spark.sql(s"DESCRIBE HISTORY ${f.target}").count() shouldBe before + 1
         multiset(spark.table(f.target)) shouldBe multiset(spark.sql(f.query))
       }
+    }
+  }
+
+  it("sends an all-NULL key marker through deletion vectors only when a stored row's keys are all NULL") {
+    withSpark { spark =>
+      Seq(None, Some("v.k = 1 OR v.k IS NULL")).zipWithIndex.foreach { case (among, index) =>
+        val target = s"nk_view_$index"
+        spark.sql(
+          s"CREATE TABLE $target (k INT, s STRING, v INT) USING DELTA TBLPROPERTIES ('delta.enableDeletionVectors' = true)"
+        )
+        spark.sql(s"INSERT INTO $target VALUES (1, 'a', 10), (2, 'b', 20), (NULL, 'p', 30)")
+        val keys = spark.sql("SELECT * FROM VALUES (1, 'a'), (NULL, 'p'), (NULL, NULL) AS t(k, s)")
+        def replace(values: String, expected: String): Unit = {
+          val rows = spark.sql(s"SELECT * FROM VALUES $values AS t(k, s, v)")
+          WindowActiveKeys.replaceKeys(target, keys, rows, among = among)
+          val actual = spark.table(target)
+          val wanted = spark.sql(s"SELECT * FROM VALUES $expected AS t(k, s, v)")
+          actual.exceptAll(wanted).count() shouldBe 0L
+          wanted.exceptAll(actual).count() shouldBe 0L
+        }
+        replace("(1, 'a', 11), (NULL, NULL, 40), (NULL, NULL, 40)", "(2, 'b', 20), (1, 'a', 11), (NULL, NULL, 40), (NULL, NULL, 40)")
+        deletionVectorFiles(spark, target) should be > 0L
+        replace("(1, 'a', 12), (NULL, NULL, 41)", "(2, 'b', 20), (1, 'a', 12), (NULL, NULL, 41)")
+        replace("(1, 'a', 13)", "(2, 'b', 20), (1, 'a', 13)")
+      }
+    }
+  }
+
+  it("fuses a keyed replacement whose delete source holds an all-NULL key no stored row has") {
+    withSpark { spark =>
+      spark.sql(
+        "CREATE TABLE nf_view (id INT, k STRING) USING DELTA TBLPROPERTIES ('delta.enableDeletionVectors' = true)"
+      )
+      spark.sql("INSERT INTO nf_view VALUES (1, 'a'), (2, 'b')")
+      spark.sql("CREATE TEMP VIEW nf_affected AS SELECT * FROM VALUES ('a'), (CAST(NULL AS STRING)) AS t(k)")
+      spark.sql("CREATE TEMP VIEW nf_new AS SELECT * FROM VALUES (3, 'a') AS t(id, k)")
+      val fused = SparkRefreshRewriter
+        .fuseKeyedReplacement(
+          "MERGE INTO nf_view AS v\nUSING nf_affected AS d\nON d.k <=> v.k\nWHEN MATCHED THEN DELETE",
+          "INSERT INTO nf_view\nSELECT * FROM nf_new",
+          Seq("nf_view"),
+          Seq("id", "k"),
+          spark.sessionState.conf.resolver
+        )
+        .getOrElse(fail("the keyed replacement was not fused"))
+      fused.nullMarkers shouldBe None
+      spark.sql(fused.sql).collect()
+      multiset(spark.table("nf_view")) shouldBe multiset(
+        spark.sql("SELECT * FROM VALUES (2, 'b'), (3, 'a') AS t(id, k)")
+      )
+      deletionVectorFiles(spark, "nf_view") should be > 0L
     }
   }
 

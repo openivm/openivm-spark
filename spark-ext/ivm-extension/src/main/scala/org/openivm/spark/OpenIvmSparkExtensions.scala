@@ -57,6 +57,8 @@ class OpenIvmSparkExtensions extends (SparkSessionExtensions => Unit) {
     ext.injectOptimizerRule(session => new optimizer.ReuseStreamProjection(session))
     ext.injectOptimizerRule(session => new optimizer.BroadcastBoundedSides(session))
     ext.injectPlannerStrategy(session => new optimizer.BroadcastBoundedJoins(session))
+    // Text that OpenIVM's own plans compare with a column stays exact when a scan is narrowed (#562).
+    ext.injectOptimizerRule(session => new optimizer.TextScanGuard(session))
     // Delta's planner lists a table's files for every scan of it; settle each table version once instead.
     ext.injectPreCBORule(session => new optimizer.DeletionVectorScans(session))
     // A view whose stopped refresh policy change pinned files that VACUUM removed refuses typed (#379).
