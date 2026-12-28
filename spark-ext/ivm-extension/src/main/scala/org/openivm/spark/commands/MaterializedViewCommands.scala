@@ -10881,11 +10881,14 @@ case class RefreshMaterializedViewCommand(
           !cdfChangeBatches.forall(_.hasBaseline)
         ) Map.empty
         else
-          cdfChangeBatches.groupBy(_.baseTable).flatMap { case (source, batches) =>
-            val startVersion = batches.map(_.startVersionExclusive).min
-            Try(classifyCommits(source, startVersion)).toOption.map(source -> _)
-          }.toMap
-      val cdfNoopSources = earlyCdfVerdicts.collect { case (source, BatchVerdict.Noop) => source }.toSet
+          cdfChangeBatches
+            .groupBy(_.baseTable)
+            .flatMap { case (source, batches) =>
+              val startVersion = batches.map(_.startVersionExclusive).min
+              Try(classifyCommits(source, startVersion)).toOption.map(source -> _)
+            }
+            .toMap
+      val cdfNoopSources       = earlyCdfVerdicts.collect { case (source, BatchVerdict.Noop) => source }.toSet
       val cdfNeedsAvailability = ordinaryCdf.filterNot(batch => cdfNoopSources.contains(batch.baseTable))
       val checkedCdf =
         if (cdfNeedsAvailability.isEmpty || !readsCdf || stateLag.nonEmpty)
