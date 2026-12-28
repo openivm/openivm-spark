@@ -118,8 +118,8 @@ object CdfChangeAvailability {
     check(spark, batches, proveAppend = false, columns = columns).reasons
 
   /** @param columns lower-case names of the columns of a source the caller reads, or `None` for all of them
-    * @param prior   whether the caller reads a source's rows at the start of its range, which log cleanup can
-    *                leave unreadable while every later commit remains
+    * @param prior   whether the caller reads a source's rows at the start of its range; log inputs need that snapshot,
+    *                while a CDF input can use the fully checked change range
     */
   private[spark] def check(
       spark: SparkSession,
@@ -235,7 +235,8 @@ object CdfChangeAvailability {
   ): () => Either[Gap, Option[ProvenAppend]] = {
     val first    = startVersionExclusive + 1L
     val snapshot = StatementSnapshots.latest(deltaLog)
-    if (prior && startVersionExclusive >= 0L)
+    val logRead  = LogInputs.isLogInput(deltaLog)
+    if (prior && logRead && startVersionExclusive >= 0L)
       try StatementSnapshots.at(deltaLog, startVersionExclusive)
       catch {
         case NonFatal(failure) if isChangeDataUnavailable(failure) =>
@@ -271,7 +272,6 @@ object CdfChangeAvailability {
     val startMetadata =
       if (metadataChanges.isEmpty) snapshot.metadata else StatementSnapshots.at(deltaLog, first).metadata
     // A log input is read from its data files and deletion vectors, never from a change data feed (LogInputs).
-    val logRead = LogInputs.isLogInput(deltaLog)
     val disabledAt =
       if (logRead) None
       else if (!changeDataFeedEnabled(startMetadata)) Some(first)
