@@ -4,7 +4,8 @@ import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import com.fasterxml.jackson.databind.node.ObjectNode
 import org.apache.hadoop.fs.{FileSystem, Path}
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.{QueryPlanningTracker, TableIdentifier}
+import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.actions.{Metadata, Protocol}
 import org.apache.spark.sql.delta.clustering.ClusteringMetadataDomain
@@ -503,9 +504,11 @@ object StreamingTableMetadata {
   ): StreamingTableTarget = {
     val sqlIdentifier = quoteMultipart(name)
     val resolvedLog =
-      if (preserveResolutionFailure)
-        DeltaTableVersion.analyzedDeltaLogOption(spark, sqlIdentifier).filter(_.tableExists)
-      else DeltaTableVersion.deltaLogOption(spark, sqlIdentifier)
+      if (preserveResolutionFailure) {
+        // Spark 4 reports failed Dataset analysis as a SQL execution, even for a missing status target.
+        val plan = spark.sessionState.analyzer.executeAndCheck(UnresolvedRelation(name), new QueryPlanningTracker)
+        DeltaTableVersion.deltaLogFromPlan(plan).filter(_.tableExists)
+      } else DeltaTableVersion.deltaLogOption(spark, sqlIdentifier)
     val log = resolvedLog
       .getOrElse(
         StreamingTableErrors.invalid(

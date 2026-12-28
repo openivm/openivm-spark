@@ -9,15 +9,12 @@ import org.openivm.spark.commands.EvaluationClock
 import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshTypeCode}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
-/** A clock-window view over skip-listed feeds keeps the net of their skipped commits as compensation generations
-  * under the work root, outside the state that state sync publishes. A refresh removes every generation its local cut
-  * does not name. After a lost publication the local cut is ahead of the published one, so dbt's retry of the REFRESH
-  * in the same application can remove the generation that the published cut still names.
-  */
-class CompensationRetryReclaimSpec extends IvmParitySpecBase("compensation-retry-reclaim") with CdfMode {
+class LostRefreshRetrySpec extends IvmParitySpecBase("lost-refresh-retry") with CdfMode {
   private val Land = "crr_land"
 
   override protected def extraSparkConf: Map[String, String] = Map(
+    // Force the second skipped delete to replace the published generation rather than append another layer.
+    FeatureGate.CompensationGenerationsKey               -> "1",
     FeatureGate.StateSyncUriKey                          -> new File(warehouseDir, "remote").toURI.toString,
     FeatureGate.StateSyncAsyncEnabledKey                 -> "false",
     FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey -> Land,
@@ -133,7 +130,9 @@ class CompensationRetryReclaimSpec extends IvmParitySpecBase("compensation-retry
   // The compensation generations under the work root, as view/generation name prefixes.
   private def generations(): Set[String] =
     Option(new File(warehouseDir, "_ivm/skipped_changes").listFiles()).toSeq.flatten.flatMap { view =>
-      Option(view.listFiles()).toSeq.flatten.map(g => s"${view.getName.take(8)}/${g.getName.take(8)}")
+      Option(view.listFiles()).toSeq.flatten
+        .filter(_.isDirectory)
+        .map(g => s"${view.getName.take(8)}/${g.getName.take(8)}")
     }.toSet
 
   it("refreshes the next application exactly after dbt retried a stopped compensation-only refresh") {
@@ -142,12 +141,22 @@ class CompensationRetryReclaimSpec extends IvmParitySpecBase("compensation-retry
     val published = stopAfterCompensation(f, view)
     // dbt retries the model in the same application after another skipped commit; its publication is lost as well.
     f.skippedDelete(1, "b1")
-    at(600)(unpublished(view))
+    at(600)(unpublished(view)) shouldBe true
     val retried = generations()
+    published should have size 1
+    retried should contain allElementsOf published
     coldStart()
     withClue(s"compensation generations published $published, after the retry $retried: ") {
       at(86400)(f.run(view))
       assertMvCorrect(view, f.body(f.ledgers, "TIMESTAMP'2027-01-11 02:00:00'"))
+      // Each scan reads the incoming cut. First mark the recovered cut's predecessor, then collect it.
+      spark.conf.set(FeatureGate.CompensationRetentionKey, "0")
+      try {
+        at(86401)(f.run(view))
+        generations() should contain allElementsOf published
+        at(86402)(f.run(view))
+        generations().intersect(retried) shouldBe empty
+      } finally spark.conf.unset(FeatureGate.CompensationRetentionKey)
     }
   }
 
@@ -159,5 +168,34 @@ class CompensationRetryReclaimSpec extends IvmParitySpecBase("compensation-retry
     coldStart()
     at(86400)(f.run(view))
     assertMvCorrect(view, f.body(f.ledgers, "TIMESTAMP'2027-01-11 02:00:00'"))
+  }
+
+  it("refuses a subscription policy switch without anchoring an unpublished target") {
+    val src  = s"$Land.crr_policy_src"
+    val view = "crr_policy_mv"
+    val body = s"SELECT id FROM $src"
+    sql(s"CREATE DATABASE IF NOT EXISTS $Land")
+    sql(s"CREATE TABLE $src (id INT) USING DELTA")
+    sql(s"INSERT INTO $src VALUES (1)")
+    val retention = "spark.databricks.delta.properties.defaults.logRetentionDuration"
+    spark.conf.set(retention, "interval 1 day")
+    try sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $body").collect()
+    finally spark.conf.unset(retention)
+    refreshMv(view)
+    sql(s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY AUTO").collect()
+    sql(s"INSERT INTO $src VALUES (2)")
+    unpublished(view) shouldBe true
+    val before  = mvDataVersion(view)
+    val written = MvCatalog.lookup(spark, TableIdentifier(view)).get
+    before shouldBe written.lastVersion
+    coldStart()
+    intercept[org.apache.spark.sql.AnalysisException] {
+      sql(s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY INCREMENTAL STRICT").collect()
+    }.getMessage should include("MATERIALIZED_VIEW_SUBSCRIPTION_CHANGE_REFUSED")
+    mvDataVersion(view) shouldBe before
+    val restored = MvCatalog.lookup(spark, TableIdentifier(view)).get
+    restored.lastVersion should be < before
+    restored.refreshPolicy shouldBe written.refreshPolicy
+    assertMvCorrect(view, body)
   }
 }

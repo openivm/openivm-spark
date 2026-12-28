@@ -146,8 +146,8 @@ class DefaultMemberWindowCdfSpec extends IvmParitySpecBase("default-member-windo
       (mvDataVersion(view), meta.changeWatermarks, CdfWatermarkCatalog.getAll(spark, view, meta.sourceTables))
     val before = state
     val rows   = spark.table(view).collect().toSeq
-    intercept[WindowPartitionKeys.Unproven](refresh(view)).getMessage shouldBe
-      "INCREMENTAL STRICT: No stored window owner"
+    intercept[AnalysisException](refresh(view)).getMessage should
+      (include("MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE") and include("No stored window owner"))
     state shouldBe before
     spark.table(view).collect().toSeq should contain theSameElementsAs rows
   }

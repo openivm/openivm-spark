@@ -10,7 +10,7 @@
       "cache": false,
       "options": {
         "cwd": "spark-ext",
-        "command": "bash dev/tests/run-test.sh"
+        "command": "bash dev/tests/run-test.sh && python3 -m unittest discover -s dev/tests -p 'test_shards.py'"
       }
     },
     "fmt": {
@@ -118,6 +118,15 @@
       "options": {
         "cwd": "spark-ext",
         "command": "./dev/run.sh compare-test-inventory",
+        "forwardAllArgs": true
+      }
+    },
+    "verify-shard-inventory": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "options": {
+        "cwd": "spark-ext",
+        "command": "python3 dev/test-shards.py aggregate",
         "forwardAllArgs": true
       }
     },

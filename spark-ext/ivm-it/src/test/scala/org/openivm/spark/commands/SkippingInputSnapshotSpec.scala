@@ -16,7 +16,6 @@ import org.openivm.spark.common.{
 import org.openivm.spark.common.rocksdb.{OpenIvmRocksDBRegistry, RocksDBCodec}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
-import java.util.UUID
 import scala.jdk.CollectionConverters._
 
 /** Views over skip-listed inputs keep no copy of those inputs in their synchronized state (#510, #515): each input is
@@ -374,7 +373,7 @@ class SkippingInputSnapshotSpec extends IvmParitySpecBase("skipping-input-snapsh
   it("keeps a superseded generation through a publication requested before it was superseded") {
     val location = s"$warehouseDir/sis_requested_mv"
     def generation(rows: Int) =
-      SkippedCompensation.write(spark, location, UUID.randomUUID(), spark.range(rows.toLong).toDF("k"))
+      SkippedCompensation.write(spark, location, spark.range(rows.toLong).toDF("k"))
     val (old, current) = (generation(2), generation(3))
     val fs             = new Path(old.path).getFileSystem(spark.sessionState.newHadoopConf())
     // An asynchronous publication requested while the cut still named the old generation completes after a refresh

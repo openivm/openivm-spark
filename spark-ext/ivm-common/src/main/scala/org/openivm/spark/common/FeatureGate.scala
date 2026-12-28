@@ -654,6 +654,17 @@ object FeatureGate {
     */
   val DeletionVectorScansEnabledKey: String = "spark.openivm.optimizer.deletionVectorScans.enabled"
 
+  /** Let OpenIVM's own plans compare text with a column on its bytes wherever a Parquet pushdown or Delta's file
+    * statistics could narrow the scan inexactly ([[org.openivm.spark.optimizer.TextScanGuard]], #562). Default ON.
+    * Off, those comparisons are pushed into the scan as before.
+    */
+  val TextScanGuardEnabledKey: String = "spark.openivm.optimizer.textScanGuard.enabled"
+
+  /** Set only on the session clones OpenIVM runs its own work on, so the text scan guard never rewrites a user's
+    * query.
+    */
+  val TextScanGuardScopeKey: String = "spark.openivm.internal.textScanGuard"
+
   /** Let CREATE MATERIALIZED VIEW accept an incrementally maintained query that contains a random or
     * time-dependent expression (`rand()`, `uuid()`, `current_date()`, …). Default OFF: incremental
     * maintenance evaluates such an expression only for changed rows, so the view diverges from a
@@ -703,6 +714,19 @@ object FeatureGate {
     * Read from the session conf. Default true.
     */
   val ClockWindowMaintainedReadsEnabledKey: String = "spark.openivm.clockWindow.maintainedReads.enabled"
+
+  /** Whether a CLOCK_WINDOW_RECOMPUTE refresh in CDF or Delta-input mode rewrites only the region of the view that the
+    * clock's move and the input changes can reach, such as the rows a rising window floor drops and those a rising
+    * ceiling admits, instead of recomputing the whole view and comparing it with the stored rows. A refresh whose
+    * region it cannot prove recomputes the whole view. Read from the session conf. Default true.
+    */
+  val ClockWindowClockDeltaEnabledKey: String = "spark.openivm.clockWindow.clockDelta.enabled"
+
+  /** Whether such a refresh rewrites a region only while the view's table holds rows its CREATE loaded or a refresh of
+    * this build wrote, and otherwise compares every stored row with the recompute and rewrites those that differ
+    * (#597). Off, refreshes compare the whole view instead. Default true.
+    */
+  val ClockWindowRegionProofEnabledKey: String = "spark.openivm.clockWindow.regionProof.enabled"
 
   /** Compile-time cost model observability. Default OFF: when opted in, REFRESH
     * records the deterministic WorkloadFacts-derived cost hint in MV metadata.
@@ -1189,6 +1213,12 @@ object FeatureGate {
       .orElse(spark.sparkContext.getConf.getOption(DeletionVectorScansEnabledKey))
       .forall(!_.trim.equalsIgnoreCase("false"))
 
+  def textScanGuardEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(TextScanGuardEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(TextScanGuardEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
+
   def replacementDiffEnabled(spark: SparkSession): Boolean =
     spark.conf
       .getOption(ReplacementDiffEnabledKey)
@@ -1246,6 +1276,18 @@ object FeatureGate {
     spark.conf
       .getOption(ClockWindowMaintainedReadsEnabledKey)
       .orElse(spark.sparkContext.getConf.getOption(ClockWindowMaintainedReadsEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
+
+  def clockWindowClockDeltaEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(ClockWindowClockDeltaEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(ClockWindowClockDeltaEnabledKey))
+      .forall(!_.trim.equalsIgnoreCase("false"))
+
+  def clockWindowRegionProofEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(ClockWindowRegionProofEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(ClockWindowRegionProofEnabledKey))
       .forall(!_.trim.equalsIgnoreCase("false"))
 
   def clockWindowMaxProbeBytes(spark: SparkSession): Long =

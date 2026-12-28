@@ -1,9 +1,10 @@
 package org.openivm.spark.common.rocksdb
 
-import java.io.File
+import java.io.{File, FileFilter}
 import java.util.concurrent.atomic.AtomicBoolean
 
 import com.fasterxml.jackson.databind.ObjectMapper
+import org.apache.commons.io.FileUtils
 import org.apache.hadoop.fs.{FileUtil, Path}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations}
@@ -442,18 +443,17 @@ class RetainedDeltaRecoverySpec extends IvmParitySpecBase("retained-delta-recove
         (prior -- initial).size shouldBe 1
         spark.sql(s"INSERT OVERWRITE TABLE $labels VALUES (3, 'reset')")
         val captured = new AtomicBoolean(false)
-        val conf     = spark.sessionState.newHadoopConf()
-        val source   = new Path(remote.toURI)
-        val fs       = source.getFileSystem(conf)
+        val lease    = new File(remote, ".openivm-state-sync/writer")
         // Save the actual committed archive while the lookup still has its previous checkpoint.
         OpenIvmStateSync.setAfterSnapshotCommitHookForTesting { () =>
           val inBatch = spark.sparkContext.getLocalProperty("sql.streaming.queryId") == first.id.toString
           if (inBatch && captured.compareAndSet(false, true))
-            require(FileUtil.copy(fs, source, fs, new Path(image.toURI), false, conf), "Could not save lookup backup")
+            FileUtils.copyDirectory(remote, image, ((entry: File) => entry != lease): FileFilter)
         }
         spark.sql(s"INSERT INTO $events VALUES (3)")
         first.processAllAvailable()
         captured.get() shouldBe true
+        new File(image, ".openivm-state-sync/writer").exists() shouldBe false
         prior -> (prior -- initial).head
       } finally {
         OpenIvmStateSync.setAfterSnapshotCommitHookForTesting(null)

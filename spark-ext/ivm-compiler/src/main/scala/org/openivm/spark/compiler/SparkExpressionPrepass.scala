@@ -103,6 +103,7 @@ import org.apache.spark.sql.catalyst.analysis.{UnresolvedHaving, UnresolvedRelat
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.types.{
   ArrayType,
+  BinaryType,
   BooleanType,
   ByteType,
   DataType,
@@ -1585,7 +1586,19 @@ private[spark] object SparkExpressionPrepass {
         }
       }).contains(true)
 
+    // DuckDB renders non-printable BLOB bytes as the characters \xHH. Let Spark evaluate the original
+    // constant cast instead, including when its input is a foldable binary expression (#626).
+    def binaryText(expr: Expression): Boolean = expr match {
+      case Cast(child, StringType, _, _) => bindSparkConstant(child).exists(_.dataType == BinaryType)
+      case f: UnresolvedFunction if f.nameParts.size == 1 && f.nameParts.head.equalsIgnoreCase("string") =>
+        f.arguments.size == 1 && !f.isDistinct && f.filter.isEmpty && !f.ignoreNulls &&
+        bindSparkConstant(f.arguments.head).exists(_.dataType == BinaryType)
+      case _ => false
+    }
+
     def expressions(expr: Expression, scope: Int): Unit = expr match {
+      case cast if binaryText(cast) =>
+        targets += ((cast, Text, scope))
       case literal: Literal if hasExplicitOffset(literal) =>
         targets += ((literal, Timestamp, scope))
       case alias: Alias if safeKeyAliases.contains(normalized(alias.name)) && canTemplate(alias.child) =>
@@ -2148,6 +2161,9 @@ private[spark] object SparkExpressionPrepass {
       }
 
       expr match {
+        case _ if result == Text && expr.exists(binaryText) && isSparkConstant(expr) =>
+          val cast = sql.substring(span.start, span.end)
+          return share(cast, Seq("0"), rowLocal = true)(_ => cast)
         case Literal(micros: Long, TimestampType) if result == Timestamp =>
           // DuckDB serializes its TIMESTAMP without a zone. Keep the Spark-parsed instant
           // so the restored comparison does not interpret it again in the session zone.
@@ -2690,12 +2706,14 @@ private[spark] object SparkExpressionPrepass {
     * string. A timestamp stays a cast: Spark reads it in the session's time zone.
     */
   private def castValueSql(value: Any, dataType: DataType): Option[String] = (value, dataType) match {
-    case (text: UTF8String, StringType) => Some("'" + text.toString.replace("\\", "\\\\").replace("'", "''") + "'")
-    case (flag: Boolean, BooleanType)   => Some(if (flag) "TRUE" else "FALSE")
-    case (number: Byte, ByteType)       => Some(s"CAST($number AS TINYINT)")
-    case (number: Short, ShortType)     => Some(s"CAST($number AS SMALLINT)")
-    case (number: Int, IntegerType)     => Some(s"CAST($number AS INTEGER)")
-    case (number: Long, LongType)       => Some(s"CAST($number AS BIGINT)")
+    // Text that isn't valid UTF-8 would reach both compilers as U+FFFD, so such a constant keeps its cast (#562).
+    case (text: UTF8String, StringType) if validUtf8(text) =>
+      Some("'" + text.toString.replace("\\", "\\\\").replace("'", "''") + "'")
+    case (flag: Boolean, BooleanType) => Some(if (flag) "TRUE" else "FALSE")
+    case (number: Byte, ByteType)     => Some(s"CAST($number AS TINYINT)")
+    case (number: Short, ShortType)   => Some(s"CAST($number AS SMALLINT)")
+    case (number: Int, IntegerType)   => Some(s"CAST($number AS INTEGER)")
+    case (number: Long, LongType)     => Some(s"CAST($number AS BIGINT)")
     case (number: Float, FloatType) if !number.isNaN && !number.isInfinite =>
       Some(s"CAST('$number' AS FLOAT)")
     case (number: Double, DoubleType) if !number.isNaN && !number.isInfinite =>
@@ -2708,6 +2726,12 @@ private[spark] object SparkExpressionPrepass {
       }
     case _ => None
   }
+
+  private def validUtf8(text: UTF8String): Boolean =
+    try {
+      java.nio.charset.StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(text.getBytes))
+      true
+    } catch { case _: java.nio.charset.CharacterCodingException => false }
 
   /** The written argument of each aggregate AVG, without DISTINCT, whose argument Spark resolves to an integral type.
     * A DISTINCT average keeps its values as written, since two integers can cast to one DOUBLE. Spark resolves an

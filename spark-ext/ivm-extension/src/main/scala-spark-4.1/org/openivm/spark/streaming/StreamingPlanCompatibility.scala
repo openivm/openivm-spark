@@ -9,7 +9,7 @@ import org.apache.spark.sql.delta.sources.DeltaSource
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.streaming.operators.stateful.{StateStoreRestoreExec, StateStoreSaveExec}
 import org.apache.spark.sql.streaming.OutputMode
-import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
+import org.apache.spark.sql.execution.datasources.{DataSource, HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.v2.StreamingDataSourceV2Relation
 import org.apache.spark.sql.execution.streaming.runtime.StreamingRelation
 
@@ -45,6 +45,9 @@ private[streaming] object StreamingPlanCompatibility {
           validatedDuringStreamStart
         )
     }
+
+  def mapStreamingSources(plan: LogicalPlan)(f: DataSource => DataSource): LogicalPlan =
+    plan.transformUp { case r: StreamingRelation => r.copy(dataSource = f(r.dataSource)) }
 
   def replayFromCommit(plan: LogicalPlan, version: Long): LogicalPlan = plan.transformUp { case r: StreamingRelation =>
     r.copy(dataSource = r.dataSource.copy(options = r.dataSource.options + ("startingVersion" -> version.toString)))

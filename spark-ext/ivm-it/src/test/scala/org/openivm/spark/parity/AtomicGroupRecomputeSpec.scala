@@ -1,5 +1,6 @@
 package org.openivm.spark.parity
 
+import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
 
 class AtomicGroupRecomputeSpec extends IvmParitySpecBase("atomic-group-recompute") with InterceptMode {
@@ -60,5 +61,33 @@ class AtomicGroupRecomputeSpec extends IvmParitySpecBase("atomic-group-recompute
     refreshMv("measure_minimum")
     assertMvCorrect("measure_groups", query)
     assertMvCorrect("measure_minimum", expectedChild)
+  }
+
+  it("keeps deletion vectors when a NULL group the view never held arrives and leaves in one batch") {
+    sql("CREATE TABLE null_group_events (code STRING, score INT) USING DELTA")
+    sql("INSERT INTO null_group_events VALUES ('kept', 2), ('removed', 7)")
+    val query    = "SELECT code, MAX(score) AS score, COUNT(*) AS hits FROM null_group_events GROUP BY code"
+    val vectors  = "spark.databricks.delta.properties.defaults.enableDeletionVectors"
+    val previous = spark.conf.getOption(vectors)
+    spark.conf.set(vectors, "true")
+    try sql(s"CREATE MATERIALIZED VIEW null_group_issues REFRESH POLICY INCREMENTAL STRICT AS $query")
+    finally previous.fold(spark.conf.unset(vectors))(spark.conf.set(vectors, _))
+    sql("INSERT INTO null_group_events VALUES (NULL, 5), ('kept', 9)")
+    sql("DELETE FROM null_group_events WHERE code IS NULL OR code = 'removed'")
+    refreshMv("null_group_issues")
+    assertMvCorrect("null_group_issues", query)
+    val merges = sql("SHOW OPENIVM QUERY LOG").collect().filter { row =>
+      row.getAs[String]("view_name").endsWith("null_group_issues") &&
+      row.getAs[String]("category") == "rewritten_stmt" &&
+      row.getAs[String]("stmt_kind") == "merge"
+    }
+    merges should have size 1
+    merges.head.getAs[String]("sql_text") should include("__openivm_aggregate_present")
+    DeltaLog
+      .forTable(spark, mvDataLocation("null_group_issues"))
+      .update()
+      .allFiles
+      .where("deletionVector IS NOT NULL")
+      .count() should be > 0L
   }
 }

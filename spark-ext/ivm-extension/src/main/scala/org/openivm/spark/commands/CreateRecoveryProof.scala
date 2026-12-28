@@ -14,6 +14,7 @@ import org.openivm.spark.common.{
   LakehouseRoots,
   MvCatalog,
   MvProjectionSource,
+  OpenIvmCreateNotAdoptedException,
   RewriteLineage,
   SessionCatalogLookup,
   StreamingDependencyCatalog
@@ -80,18 +81,20 @@ private[commands] final class CreateRecoveryProof(
     }
 
   def verify(target: Snapshot, registered: Boolean): Unit = {
-    def hashes(props: Map[String, String]) =
-      props.filter(_._1.equalsIgnoreCase(MaterializedViewLifecycle.QueryHashKey))
-    if (hashes(target.metadata.configuration) != hashes(command.properties))
-      throw new IllegalStateException("CREATE query hash differs from the committed data")
+    def refuse(mismatch: String, message: String): Nothing =
+      throw new OpenIvmCreateNotAdoptedException(MvCommandHelper.sqlIdent(command.name), location, mismatch, message)
+    CreateRecoveryProof.requireQueryHash(command, location, target.metadata.configuration)
 
     if (!fs.exists(path)) {
-      // Only an unmarked load from before CREATE proofs keeps the legacy sealed, source-verified path-only contract.
+      // An unmarked legacy load can identify its declaration only through a matching client hash.
       if (
-        !target.metadata.configuration.contains(CreateRecoveryProof.RequiredKey) && !registered &&
+        command.properties.exists { case (key, value) =>
+          key.equalsIgnoreCase(MaterializedViewLifecycle.QueryHashKey) && value.trim.nonEmpty
+        } && !target.metadata.configuration.contains(CreateRecoveryProof.RequiredKey) && !registered &&
         !MvCatalog.relationExists(spark, MvCommandHelper.sqlIdent(command.name))
       ) return
-      throw new IllegalStateException(
+      refuse(
+        "proof",
         s"Missing the original CREATE proof for the Delta data at $location. If no other relation uses that " +
           "location, drop any table registered there, remove the location and run CREATE again"
       )
@@ -99,10 +102,14 @@ private[commands] final class CreateRecoveryProof(
     val views = RefreshEvidence
       .viewDefinitions(plan)
       .getOrElse(
-        throw new IllegalStateException("Unverifiable CREATE view definition")
+        refuse("view_definition", s"Unverifiable CREATE view definition. ${OpenIvmCreateNotAdoptedException.Remedy}")
       )
     if (!CreateRecoveryProof.matches(spark, path, digest(target, views)))
-      throw new IllegalStateException("CREATE definition or target differs from the original load")
+      refuse(
+        "definition",
+        s"CREATE definition or target differs from the original load at $location. " +
+          OpenIvmCreateNotAdoptedException.Remedy
+      )
   }
 }
 
@@ -118,6 +125,30 @@ private[commands] object CreateRecoveryProof {
     val out = path.getFileSystem(spark.sessionState.newHadoopConf()).create(path, overwrite)
     try out.write(bytes)
     finally out.close()
+  }
+
+  /** Committed CREATE data whose client query hash differs from the statement's, or that records none for a
+    * statement that carries one, is not the statement's: a client hashes its exact compiled SQL. It is refused,
+    * whatever else matches, before anything is written.
+    */
+  def requireQueryHash(
+      command: CreateMaterializedViewCommand,
+      location: String,
+      committed: Map[String, String]
+  ): Unit = {
+    def hashes(props: Map[String, String]) =
+      props.filter(_._1.equalsIgnoreCase(MaterializedViewLifecycle.QueryHashKey))
+    if (hashes(committed) != hashes(command.properties)) {
+      def show(props: Map[String, String]) =
+        if (props.isEmpty) "no query hash" else s"query hash ${props.values.mkString(", ")}"
+      throw new OpenIvmCreateNotAdoptedException(
+        sqlIdent(command.name),
+        location,
+        "query_hash",
+        s"CREATE query hash differs from the committed data at $location: it records ${show(hashes(committed))}, " +
+          s"the statement ${show(hashes(command.properties))}. ${OpenIvmCreateNotAdoptedException.Remedy}"
+      )
+    }
   }
 
   private def matches(spark: SparkSession, path: Path, expected: Array[Byte]): Boolean = {
