@@ -128,6 +128,11 @@ object Settings {
   )
 
   val commonSettings: Seq[Def.Setting[_]] = Seq(
+    Test / testOptions ++= sys.env.get("OPENIVM_TEST_SHARD_FILE").toSeq.map { path =>
+      val selected = IO.readLines(file(path))
+      require(selected.nonEmpty && selected.distinct.size == selected.size, s"Invalid test shard: $path")
+      Tests.Filter(selected.toSet.contains)
+    },
     scalacOptions ++= {
       val common = Seq("-deprecation", "-feature", "-unchecked", "-Xfatal-warnings")
       if (scalaBinaryVersion.value == "2.13")
