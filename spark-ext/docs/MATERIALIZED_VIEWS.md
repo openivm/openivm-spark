@@ -1217,6 +1217,61 @@ under the policy its CREATE would get:
 `table_property`, `listed_database`, `default`, `managed`, or `session` for an
 input read the usual way.
 
+#### Views over append-only inputs
+
+When every input of a view skips change commits, a refresh whose inputs only
+appended rows takes the view's new rows from its stored rows and the appended
+rows alone. It reads none of the inputs' history, so its cost follows the
+appended rows and the keys they reach rather than the days since `CREATE`
+(#522). This covers these views over projections, filters and `UNION ALL` of
+those inputs:
+
+- The first row of each partition of `ROW_NUMBER() OVER (PARTITION BY ...
+  ORDER BY ...)`, kept by `= 1` or `<= 1`, such as the latest row per key or
+  one row per content hash. Each partition key must be an output column, and
+  each ordering term an output column or a `struct(...)` of them, such as
+  `struct(*)` over columns the view outputs.
+- A `GROUP BY` that outputs its grouping keys and `COUNT`, `COUNT_IF`, `SUM`
+  of integers, `MIN`, `MAX`, `BOOL_OR` or `BOOL_AND` as is, or no aggregate,
+  without `HAVING`.
+- Aggregates over one key that the view's rows don't hold, such as `MAX_BY`
+  or `MIN_BY` of each key, alone or joined on that key with `LEFT JOIN` or
+  `JOIN`, like the latest attributes of each machine from separately filtered
+  rows, when `spark.openivm.refresh.appendState.summaries.enabled` is `true`.
+  It is `false` by default. Each aggregate takes the aggregates above, `MAX_BY`
+  or `MIN_BY` over projections and filters of one input, and is kept as state
+  next to the view, as [clock windows](#clock-windows-clock_window_recompute)
+  keep the whole reads they aggregate (`maintained_reads` in refresh evidence).
+  The first refresh builds that state from the inputs' whole accepted history.
+  Later refreshes add the appended rows to it and replace the rows of the keys
+  they reach, recomputed from it. Each refresh that changes the state writes it
+  whole, so its cost follows the view's keys rather than the inputs' history,
+  unless `spark.openivm.refresh.maintainedDeltas.enabled` is `true`: a refresh
+  then writes only the groups its appends reach (#529). The usual maintenance
+  reads no history for a key whose appended rows
+  win over its stored winner, so the state pays off only where appended rows
+  often don't.
+
+The view must not read the clock, and CREATE must have found it tie-free, as
+`INCREMENTAL STRICT` requires (`tie_dependent` is `false` in refresh evidence).
+Its keys must have an exact type: not `FLOAT` or `DOUBLE`, a collated string
+or a nested type. For the first two kinds, one `MERGE` inserts each new key,
+replaces a stored winner that an appended row ranks before, and adds the
+appended counts, sums and extremes to a stored group. A key whose row the
+appends don't change keeps it. With deletion vectors, which views use by
+default, it also keeps its file, so the view's change feed holds only rows that
+changed. Without them, or when the appended rows hold a key that is `NULL` in
+every key column, Delta rewrites each file holding a key the appends reach, as
+the usual maintenance does.
+
+A reset, a whole-table replacement and every rebuild recompute the view as
+before. Any other view or refresh keeps its usual maintenance, which reads the
+inputs' accepted rows. Refresh evidence records `append_state`: `applied`, with
+the `shape` (`ranked`, `grouped` or `summarized`) and its `keys`, or the
+`reason` the refresh kept its usual maintenance. Set
+`spark.openivm.refresh.appendState.enabled` to `false` to keep it for every
+view.
+
 #### Inputs read by path
 
 A definition can read a Delta table by its folder, as
@@ -2757,7 +2812,17 @@ every input is bounded:
   its state rather than reading another read's. It is kept as
   immutable Delta tables under the work root (`_ivm/whole_reads`); a refresh
   keeps the newest two per aggregate, data-preserving maintenance such as
-  `OPTIMIZE` keeps them valid, and `DROP` removes them. Copies of one read, such
+  `OPTIMIZE` keeps them valid, and `DROP` removes them. With
+  `spark.openivm.refresh.maintainedDeltas.enabled` set to `true` (it is `false`
+  by default), a refresh writes the groups it changes in a grouped aggregate's
+  state as a delta table on top of the tables before, rather than every group,
+  and a group no row is left in as a row that counts none (#529). A read takes
+  each group's newest row. The refresh that would take a chain past 8 deltas
+  with rows, 32 deltas, or deltas holding a quarter of its whole table's rows
+  writes a new whole table instead, and a refresh also keeps every table the
+  kept ones read. An engine without the setting lists only the whole tables, so
+  it never reads a delta as a whole state and replays the input's changes since
+  the newest whole table instead. Copies of one read, such
   as those Spark makes of a CTE that the view reads more than once, share one
   state: a refresh writes it once and every copy reads it. Intercept-mode views
   read such inputs whole. Set `spark.openivm.clockWindow.maintainedReads.enabled`
