@@ -14743,7 +14743,11 @@ case class RefreshMaterializedViewCommand(
             }
           }
 
-          if (FeatureGate.runtimeEmptyDeltaSkipEnabled(spark) || nettedImages.nonEmpty) {
+          val cancelledInputSkip = nettedImages.nonEmpty && !initializingPolicy && !forcedFull && !clocked &&
+            stateLag.isEmpty && layoutBatches.isEmpty && wrapperResets.isEmpty && preparedSourceAdvance.isEmpty &&
+            cdfRebaselineReasons.isEmpty && executionSnapshotPinsByQualified.isEmpty &&
+            MvDeterminism.varyingExpressions(originalAnalyzed).isEmpty
+          if (FeatureGate.runtimeEmptyDeltaSkipEnabled(spark) || cancelledInputSkip) {
             val projectedUnionUnchanged =
               if (
                 spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.UnionNetZeroEnabledKey, false) &&
