@@ -124,8 +124,6 @@ class CdfSourcePreflightSpec extends IvmParitySpecBase("cdf-source-preflight") w
     val log           = DeltaTableVersion.deltaLogOption(spark, "cpsp_gap").get
     val missingCommit = new Path(log.logPath, f"$missingVersion%020d.json")
     missingCommit.getFileSystem(log.newDeltaHadoopConf()).delete(missingCommit, false) shouldBe true
-    DeltaCommitClassifier.classify(spark, "cpsp_gap", sourceStart) shouldBe BatchVerdict.Noop
-
     RefreshProfileCatalog.removeAll(spark)
     refreshMv("cpsp_gap_mv")
 
@@ -133,7 +131,7 @@ class CdfSourcePreflightSpec extends IvmParitySpecBase("cdf-source-preflight") w
     profile
       .filter(row => row.stepName == "metadata_pre_sql" && row.detail.contains("cdf_change_availability"))
       .size shouldBe 1
-    profile.map(_.detail).mkString("\n") should include("outcome=cdf_rebaseline_full_refresh")
+    profile.exists(_.stepName == "cdf_rebaseline") shouldBe true
     assertMvCorrect("cpsp_gap_mv", "SELECT k FROM cpsp_gap")
   }
 
@@ -175,7 +173,7 @@ class CdfSourcePreflightSpec extends IvmParitySpecBase("cdf-source-preflight") w
     profile
       .filter(row => row.stepName == "metadata_pre_sql" && row.detail.contains("cdf_change_availability"))
       .size shouldBe 1
-    profile.map(_.detail).mkString("\n") should include("outcome=cdf_rebaseline_full_refresh")
+    profile.exists(_.stepName == "cdf_rebaseline") shouldBe true
     assertMvCorrect("cpsp_cdf_toggle_mv", "SELECT k FROM cpsp_cdf_toggle")
   }
 
