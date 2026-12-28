@@ -9,7 +9,7 @@ from ivm_bench.adapters.github import GitHubApi
 from ivm_bench.cli import CommandRegistry, comparison_option, log, main_option, scale_option
 from ivm_bench.context import RunLayout, Workspace
 from ivm_bench.domain.comparison import SOURCE_REPO, Comparison, is_sha, parse_comparison_id
-from ivm_bench.domain.errors import IvmBenchError, require
+from ivm_bench.domain.errors import BUSY, IvmBenchError, require
 from ivm_bench.services import engine
 from ivm_bench.services.delivery import CommentDelivery
 from ivm_bench.services.harness import PairedHarness, RunMetadata
@@ -82,8 +82,10 @@ def measure(workspace: Workspace, comparison: Comparison) -> RunLayout:
     docker = Docker()
     harness = PairedHarness(docker, workspace.work_dir)
     # In CI, a harness whose job already finished is stopped rather than blocking this engine until it ends.
-    finished = partial(attempt_finished, workspace.github()) if workspace.actions else None
-    with engine.exclusive(docker):
+    api = workspace.github() if workspace.actions else None
+    finished = partial(attempt_finished, api) if api else None
+    with engine.exclusive(docker, labels=harness.lease_labels(comparison.id) if api else (),
+                          on_contention=partial(harness.release_orphan, api) if api else None):
         harness.admit(finished)
         layout = workspace.save_comparison(comparison)
         if workspace.actions:
@@ -157,12 +159,18 @@ class Cleanup:
         harness = PairedHarness(docker, workspace.work_dir)
         if workspace.actions:
             # This job's measure step has ended, so a harness it started outlived a cancelled controller.
-            harness.stop(f"{run_id}.{attempt}")
+            if (workspace.env.get("GITHUB_JOB") != "measure"
+                    or (run_id, attempt) != (workspace.actions.run_id, workspace.actions.attempt)):
+                raise IvmBenchError("Only the owning measurement job can release this attempt", BUSY)
+            harness.require_owner(cid)
+            harness.stop(cid)
         # A cancelled controller keeps the engine until its own cleanup ends; CI waits for it rather than fail.
         with engine.exclusive(docker, CLEANUP_WAIT_S if workspace.actions else 0.0):
             # Any other live harness belongs to a controller that may still run: leave it alone.
             engine.require_idle(docker, (engine.HARNESS,))
-            harness.cleanup(f"{run_id}.{attempt}")
+            if workspace.actions:
+                harness.require_owner(cid)
+            harness.cleanup(cid)
         log(f"released {run_id}.{attempt}")
         return 0
 

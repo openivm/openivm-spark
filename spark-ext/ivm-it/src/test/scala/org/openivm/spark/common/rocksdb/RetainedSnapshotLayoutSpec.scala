@@ -11,7 +11,8 @@ class RetainedSnapshotLayoutSpec extends IvmParitySpecBase("retained-snapshot-la
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.StateSyncUriKey                -> new File(warehouseDir, "remote").toURI.toString,
     FeatureGate.StateSyncAsyncEnabledKey       -> "false",
-    FeatureGate.StateSyncIncrementalEnabledKey -> "true"
+    FeatureGate.StateSyncIncrementalEnabledKey -> "true",
+    FeatureGate.StateSyncIncrementalOneWayKey  -> "true"
   )
 
   it("restores a mixed retained chain and reclaims unsealed blocks without moving recovery markers") {
@@ -96,6 +97,7 @@ class RetainedSegmentFlushSpec extends IvmParitySpecBase("retained-segment-flush
     FeatureGate.StateSyncUriKey                -> new File(warehouseDir, "remote").toURI.toString,
     FeatureGate.StateSyncAsyncEnabledKey       -> "false",
     FeatureGate.StateSyncIncrementalEnabledKey -> "true",
+    FeatureGate.StateSyncIncrementalOneWayKey  -> "true",
     OpenIvmRocksDBConf.WalEnabledKey           -> "false",
     OpenIvmRocksDBConf.MultiProcessKey         -> "false"
   )
