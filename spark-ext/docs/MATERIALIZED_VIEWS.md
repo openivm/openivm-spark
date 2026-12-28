@@ -1138,6 +1138,15 @@ rows, including inserts in the same commit. Appended business events (even
 ones called deletes) and proven insert-only MERGEs still count. Maintenance
 with `dataChange=false` contributes no signed rows.
 
+For a projection such as `SELECT id, event_date ... WHERE event_date >=
+date_sub(current_date(), 90)` over one skipping input, a forward day change can
+expire rows from the committed view instead of reading the source history to
+find them. The `calendar_projection_expiry` step filters accepted appends at
+the new date and subtracts every expired copy. It requires the unchanged DATE
+column in the output and a lower bound that did not decrease. A backward clock
+or an unproven predicate keeps its existing boundary read. Preparing the
+accepted input for a skipped change commit can still require file reads.
+
 For exact inputs, including managed lookups, refresh can read the before
 image from newer files only when the Delta log proves every intervening
 commit preserved the snapshot and the comparison is independent of scan
