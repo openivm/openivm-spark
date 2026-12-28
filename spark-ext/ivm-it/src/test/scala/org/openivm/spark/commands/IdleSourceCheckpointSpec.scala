@@ -108,9 +108,26 @@ class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint
         "ON target.id = updates.id WHEN MATCHED THEN UPDATE SET v = updates.v"
     )
     sql(s"ALTER TABLE ${input.source} ADD COLUMNS (unused INT)")
+    removeExpiredHistory(input.source)
+  }
+
+  private def removeExpiredHistory(table: String): Unit = {
+    val snapshot = DeltaTableVersion.requireSnapshot(spark, table)
+    if (snapshot.version > baselineVersion) {
+      val dir = new File(snapshot.deltaLog.logPath.toUri)
+      dir.listFiles().exists(_.getName.startsWith(f"${baselineVersion + 1}%020d.checkpoint")) shouldBe true
+      for (version <- 0L to baselineVersion) {
+        val entry = new File(dir, f"$version%020d.json")
+        if (entry.exists()) entry.delete() shouldBe true
+      }
+      DeltaLog.clearCache()
+      DeltaTableVersion.requireSnapshot(spark, table).version shouldBe snapshot.version
+    }
   }
 
   private def assertExpiredBaseline(input: Fixture): Unit = {
+    removeExpiredHistory(input.lookup)
+    removeExpiredHistory(input.source)
     new File(input.logDir, f"$baselineVersion%020d.json").exists() shouldBe false
     val log = DeltaTableVersion.requireSnapshot(spark, input.lookup).deltaLog
     intercept[Exception](log.getSnapshotAt(baselineVersion))

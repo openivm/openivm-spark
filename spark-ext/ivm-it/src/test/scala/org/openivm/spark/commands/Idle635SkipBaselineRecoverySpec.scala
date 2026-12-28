@@ -165,7 +165,7 @@ abstract class Idle635(kind: String, scenario: String)
         if (logLoss) {
           val dir = new File(log.logPath.toUri)
           assert(dir.listFiles().exists(_.getName.startsWith("00000000000000000012.checkpoint")))
-          for (v <- 10L to 11L) Files.delete(new File(dir, f"$v%020d.json").toPath)
+          for (v <- 0L to 11L) Files.deleteIfExists(new File(dir, f"$v%020d.json").toPath)
           DeltaLog.clearCache()
           assert(snap(t).version == 12L)
           intercept[Exception](snap(t).deltaLog.getSnapshotAt(9L))
