@@ -238,6 +238,12 @@ staged tree only after verification. A warm check currently also reads all
 objects. Provision the driver for the full live state, capture files,
 recovery work and normal RocksDB compaction.
 
+A V3 publication overlaps at most 16 object transfers per pass (up to 128 MiB
+of encoded payload in flight, plus the block being encoded). Restore reads up
+to eight non-inline files concurrently, in block order within each file. The
+manifest is written only after every upload or reuse check succeeds. Restore
+drains all readers before installing or discarding its private staging tree.
+
 With `spark.openivm.stateSync.incremental.oneWay.enabled=true`, after the first
 V3 commit, new retained-input segments use the
 `retained_blocks` column family. Markers and segment seals remain in the
@@ -312,7 +318,10 @@ For V3, `archive_bytes` and the receipt SHA-256 describe the root manifest.
 `uploaded_bytes` includes new objects and the root. `uploaded_objects`,
 `reused_objects`, `reused_bytes`, `object_read_back_bytes`,
 `object_status_calls` and `object_io_nanos` describe object traffic during
-packing. `object_status_calls` counts every status read: one for each object
+packing. Reuse counts each distinct object once at its encoded length, including
+file indexes and their children, even when several files share them.
+Object I/O time is summed across transfers and can exceed elapsed
+time. `object_status_calls` counts every status read: one for each object
 publication checks before it keeps it, and two for each object it uploads. The
 separate upload phase transfers the root. Lease traffic and the commit marker
 are excluded. The span also reports `pruned_paths` and `deleted_objects`, and,

@@ -131,6 +131,24 @@ class OpenIvmIncrementalSnapshotSpec extends AnyFunSpec with Matchers {
     }
   }
 
+  it("counts distinct encoded objects across carried and repacked copies of a multi-block file") {
+    fixture { f =>
+      val bytes     = Array.fill[Byte](BlockBytes + 1024 * 1024)(1)
+      val a         = f.write("a", bytes)
+      val b         = f.write("b", bytes)
+      val initial   = f.writer()
+      val inventory = packInventory(f.source, Seq(a, b), f.dir.resolve("initial").toFile, initial, _ => ())._2
+      initial.committed()
+      Seq(Seq.empty[File], Seq(a), Seq(b)).zipWithIndex.foreach { case (files, i) =>
+        val writer = new Writer(fs, f.control, namespace(), f.receipts, inventory.objects, trusted = true)
+        packInventory(f.source, files, f.dir.resolve(s"repeat-$i").toFile, writer, _ => (), inventory.files)
+        writer.uploadedObjects shouldBe 0L
+        writer.reusedObjects shouldBe initial.uploadedObjects
+        writer.reusedBytes shouldBe initial.uploadedBytes
+      }
+    }
+  }
+
   it("round trips a multi-block file, changes just its tail and reuses an identical capture") {
     fixture { f =>
       val bytes = new Array[Byte](BlockBytes + 100)
@@ -360,6 +378,69 @@ class OpenIvmIncrementalSnapshotSpec extends AnyFunSpec with Matchers {
         val failure = intercept[IOException](promote())
         if (throwOnRename) failure shouldBe lost
       }
+    }
+  }
+
+  it("overlaps independent uploads and drains a failed transfer before exposing a manifest") {
+    fixture { f =>
+      val entered = new java.util.concurrent.CountDownLatch(2)
+      val active  = new java.util.concurrent.atomic.AtomicInteger()
+      val failure = new IOException("injected V3 failure")
+      val remote = new FilterFileSystem(fs) {
+        override def getFileStatus(path: RemotePath): FileStatus = {
+          if (path.getName.length == DigestChars) {
+            active.incrementAndGet()
+            try {
+              entered.countDown()
+              if (!entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                throw new IOException("serialized V3 writes")
+              throw failure
+            } finally active.decrementAndGet()
+          }
+          super.getFileStatus(path)
+        }
+      }
+      f.write("one", Array.fill[Byte](10000)(1))
+      f.write("two", Array.fill[Byte](10000)(2))
+      val manifest = f.dir.resolve("failed").toFile
+      val writer   = new Writer(remote, f.control, namespace(), f.receipts)
+      intercept[IOException](pack(f.source, f.files.toVector, manifest, writer, _ => ())) shouldBe failure
+      active.get() shouldBe 0
+      manifest.exists() shouldBe false
+      f.publish("retry")
+      Files.readAllBytes(f.restore("retry").toPath.resolve("two")) shouldBe Array.fill[Byte](10000)(2)
+    }
+  }
+
+  it("overlaps verified file reads while checking excluded objects before restore returns") {
+    fixture { f =>
+      f.write("one", Array.fill[Byte](10000)(1))
+      f.write("two", Array.fill[Byte](10000)(2))
+      f.publish("snapshot")
+      val entered = new java.util.concurrent.CountDownLatch(2)
+      val reads   = new java.util.concurrent.atomic.AtomicInteger()
+      val remote = new FilterFileSystem(fs) {
+        override def open(path: RemotePath, size: Int): org.apache.hadoop.fs.FSDataInputStream = {
+          if (path.getName.length == DigestChars && reads.incrementAndGet() > 1) {
+            entered.countDown()
+            if (!entered.await(5, java.util.concurrent.TimeUnit.SECONDS)) throw new IOException("serialized V3 reads")
+          }
+          super.open(path, size)
+        }
+      }
+      val manifest = f.dir.resolve("snapshot").resolve(ManifestName).toFile
+      val local    = f.dir.resolve("copy")
+      extract(
+        remote,
+        f.control,
+        new RemotePath(manifest.getParentFile.toURI),
+        OpenIvmSnapshotArchive.sha256(manifest),
+        local.toFile,
+        full = false
+      )(_ == "two")
+      entered.getCount shouldBe 0L
+      Files.exists(local.resolve("one")) shouldBe false
+      Files.readAllBytes(local.resolve("two")) shouldBe Array.fill[Byte](10000)(2)
     }
   }
 

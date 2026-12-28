@@ -3,6 +3,7 @@ package org.openivm.spark.common.rocksdb
 import java.io.{DataInputStream, DataOutputStream, FileNotFoundException, IOException}
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.{Callable, ExecutionException, ExecutorCompletionService, Executors, TimeUnit}
 
 import org.apache.hadoop.fs.{EtagSource, FileStatus, FileSystem, Path}
 
@@ -116,6 +117,54 @@ private[rocksdb] object OpenIvmSnapshotObjects {
     case _                  => None
   }
 
+  /** Backpressure includes completed work until the caller has observed its result. Workers never
+    * enqueue children or wait for each other. Do not release the staging tree while I/O is live.
+    */
+  final class Transfers private (width: Int) {
+    private val pool      = Executors.newFixedThreadPool(width)
+    private val completed = new ExecutorCompletionService[Unit](pool)
+    private var pending   = 0
+
+    private def awaitOne(): Unit =
+      try {
+        completed.take().get()
+        pending -= 1
+      } catch {
+        case error: ExecutionException => throw error.getCause
+        case _: InterruptedException =>
+          Thread.currentThread().interrupt()
+          throw new java.io.InterruptedIOException("openivm state-sync: interrupted V3 transfer")
+      }
+
+    def submit(work: => Unit): Unit = {
+      OpenIvmSnapshotArchive.checkInterrupted()
+      if (pending == width) awaitOne()
+      completed.submit(new Callable[Unit] {
+        override def call(): Unit = work
+      })
+      pending += 1
+    }
+  }
+
+  object Transfers {
+    def run[A](width: Int)(body: Transfers => A): A = {
+      val transfers = new Transfers(width)
+      try {
+        val result = body(transfers)
+        while (transfers.pending > 0) transfers.awaitOne()
+        OpenIvmSnapshotArchive.checkInterrupted()
+        result
+      } finally {
+        transfers.pool.shutdownNow()
+        var interrupted = false
+        while (!transfers.pool.isTerminated)
+          try transfers.pool.awaitTermination(Long.MaxValue, TimeUnit.NANOSECONDS)
+          catch { case _: InterruptedException => interrupted = true }
+        if (interrupted) Thread.currentThread().interrupt()
+      }
+    }
+  }
+
   /** Writes the objects of one publication into `namespace`, its generation, which no earlier publication used. With
     * None it writes the shared namespace of builds before namespaces, as only tests do.
     *
@@ -164,55 +213,65 @@ private[rocksdb] object OpenIvmSnapshotObjects {
     }
 
     /** Records objects an unchanged file keeps from the generation this publication descends from. */
-    def carried(ref: Ref, bytes: Long, nested: Iterable[Ref]): Unit = {
+    def carried(ref: Ref, nested: Iterable[Ref]): Unit = {
       require(!sealedWriter)
-      referenced += ref
-      referenced ++= nested
-      reused += bytes
-      hits += 1
+      countReuse(ref)
+      nested.foreach(countReuse)
     }
+
+    private def countReuse(ref: Ref): Unit =
+      if (referenced.add(ref)) {
+        reused += ref.length
+        hits += 1
+      }
 
     def put(data: Array[Byte]): Ref = put(data, shared = true)
 
     /** [[put]]; with `shared` false, an object of the shared namespace is uploaded into this one instead of reused, so
       * that builds before namespaces cannot read a root that references it.
       */
-    def put(data: Array[Byte], shared: Boolean): Ref = {
+    def put(data: Array[Byte], shared: Boolean, transfers: Option[Transfers] = None): Ref = {
       OpenIvmSnapshotArchive.checkInterrupted()
       require(!sealedWriter && data.nonEmpty && data.length <= BlockBytes)
       val key                       = data.length -> sha256(data)
       def usable(ref: Ref): Boolean = shared || ref.namespace.isDefined || namespace.isEmpty
-      val ref = chosen.get(key).filter(usable) match {
+      chosen.get(key).filter(usable) match {
         case Some(known) => known
         case None =>
-          val started = System.nanoTime()
           val ref = kept.get(key).filter(usable) match {
             case Some(existing) if trusted => reuse(existing, None)
-            case Some(existing)            => intact(existing, data).fold(upload(key, data))(reuse(existing, _))
-            case None                      => upload(key, data)
+            case Some(existing) => timed(intact(existing, data)).fold(upload(key, data, transfers))(reuse(existing, _))
+            case None           => upload(key, data, transfers)
           }
-          nanos += System.nanoTime() - started
           chosen.put(key, ref)
           ref
       }
-      referenced += ref
-      ref
     }
 
     private def reuse(ref: Ref, tag: Option[String]): Ref = {
-      reused += ref.length
-      hits += 1
+      countReuse(ref)
       remember(ref, tag)
       ref
     }
 
-    private def upload(key: (Int, String), data: Array[Byte]): Ref = {
+    private def upload(key: (Int, String), data: Array[Byte], transfers: Option[Transfers]): Ref = {
       val ref = Ref(key._1, key._2, namespace)
-      remember(ref, install(ref.path(control), ref, data))
+      referenced += ref
+      def transfer(): Unit = remember(ref, timed(install(ref.path(control), ref, data)))
+      transfers match {
+        case Some(pool) => pool.submit(transfer())
+        case None       => transfer()
+      }
       ref
     }
 
-    private def remember(ref: Ref, tag: Option[String]): Unit = {
+    private def timed[A](work: => A): A = {
+      val started = System.nanoTime()
+      try work
+      finally synchronized { nanos += System.nanoTime() - started }
+    }
+
+    private def remember(ref: Ref, tag: Option[String]): Unit = synchronized {
       if (seen.size >= receipts.capacity) seen.remove(seen.head._1)
       seen.put(ref, tag)
     }
@@ -222,7 +281,7 @@ private[rocksdb] object OpenIvmSnapshotObjects {
       */
     private def intact(ref: Ref, data: Array[Byte]): Option[Option[String]] = {
       val path = ref.path(control)
-      statusCalls += 1
+      synchronized { statusCalls += 1 }
       val existing =
         try Some(fs.getFileStatus(path))
         catch { case _: FileNotFoundException => None }
@@ -236,9 +295,9 @@ private[rocksdb] object OpenIvmSnapshotObjects {
 
     // The writer already has the authenticated bytes. Compare them directly in bounded slices
     // instead of allocating and hashing a second full copy of every block on a cache miss.
-    private lazy val buffer = new Array[Byte](64 * 1024)
     private def sameBytes(path: Path, expected: Array[Byte]): Boolean = {
-      val in = fs.open(path)
+      val buffer = new Array[Byte](64 * 1024)
+      val in     = fs.open(path)
       try {
         var offset = 0
         var same   = true
@@ -250,7 +309,7 @@ private[rocksdb] object OpenIvmSnapshotObjects {
           offset += n
         }
         same = same && in.read() == -1
-        if (same) verifiedBytes += expected.length
+        if (same) synchronized { verifiedBytes += expected.length }
         same
       } finally in.close()
     }
@@ -267,7 +326,7 @@ private[rocksdb] object OpenIvmSnapshotObjects {
         val output = fs.create(temp, false)
         try output.write(data)
         finally output.close()
-        statusCalls += 1
+        synchronized { statusCalls += 1 }
         val pending = fs.getFileStatus(temp)
         if (!pending.isFile || pending.getLen != ref.length)
           throw new IOException("openivm state-sync: V3 temporary upload length mismatch at " + temp)
@@ -275,7 +334,7 @@ private[rocksdb] object OpenIvmSnapshotObjects {
         // name. A tag observed only after rename cannot prove the identity of those bytes.
         readBack(temp, data)
         installed = fs.rename(temp, path)
-        statusCalls += 1
+        synchronized { statusCalls += 1 }
         val value = fs.getFileStatus(path)
         if (!value.isFile || value.getLen != ref.length)
           throw new IOException("openivm state-sync: V3 upload length mismatch at " + path)
@@ -285,8 +344,7 @@ private[rocksdb] object OpenIvmSnapshotObjects {
           // matching strong versions, verify the installed bytes before committing the root.
           readBack(path, data)
         }
-        uploaded += ref.length
-        created += 1
+        synchronized { uploaded += ref.length; created += 1 }
         tag
       } finally
         if (!installed) {
