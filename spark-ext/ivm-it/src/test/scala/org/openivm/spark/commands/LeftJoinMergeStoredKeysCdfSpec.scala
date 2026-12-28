@@ -18,8 +18,9 @@ class LeftJoinMergeStoredKeysCdfSpec extends IvmParitySpecBase("left-join-merge-
     Map(
       FeatureGate.StateSyncAsyncEnabledKey -> "false",
       FeatureGate.ProfileRefreshKey        -> "true",
-      // The keys of a small change fit this budget. The stored rows do not.
-      "spark.sql.autoBroadcastJoinThreshold" -> "4096"
+      // Allow Spark's 1 MiB hash page plus the changed keys and index. The stored rows do not.
+      "spark.buffer.pageSize"                -> "1m",
+      "spark.sql.autoBroadcastJoinThreshold" -> "2097152"
     )
 
   private val hash = "0123456789abcdef0123456789abcdef"

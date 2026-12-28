@@ -6,7 +6,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, BindReferences, Expression, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildSide}
 import org.apache.spark.sql.catalyst.plans.JoinType
-import org.apache.spark.sql.execution.{BinaryExecNode, LeafExecNode, SparkPlan}
+import org.apache.spark.sql.execution.{BinaryExecNode, LeafExecNode, RDDScanExec, SparkPlan}
 import org.apache.spark.sql.execution.exchange.EnsureRequirements
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.openivm.spark.optimizer.BroadcastBoundedSides
@@ -32,29 +32,31 @@ case class BudgetedHashJoinExec(
     val budget = BroadcastBoundedSides.budget(session.sessionState.conf).min((8L << 30) - 1)
     val plan   = if (buildSide == BuildLeft) left else right
     val keys   = if (buildSide == BuildLeft) leftKeys else rightKeys
+    // Keep nested joins and their shuffle dependencies if the parent falls back.
+    lazy val buildRows = plan.execute()
     def fallback(): RDD[InternalRow] = {
       longMetric("fallback") += 1L
-      EnsureRequirements().apply(shuffled).execute()
+      val reused =
+        RDDScanExec(plan.output, buildRows, "measured build side", plan.outputPartitioning, plan.outputOrdering)
+      val join = if (buildSide == BuildLeft) shuffled.copy(left = reused) else shuffled.copy(right = reused)
+      EnsureRequirements().apply(join).execute()
     }
     if (budget <= 0L) return fallback()
 
     // A compressed scan can expand far beyond its estimate in a single partition. Bound each partition's reply
     // before it crosses the executor/driver boundary, and stop reading partitions as soon as the budget is spent.
     val attrs = plan.output
-    val batches = plan
-      .execute()
-      .mapPartitions { it =>
-        val project = UnsafeProjection.create(attrs, attrs)
-        val rows    = Array.newBuilder[UnsafeRow]
-        var bytes   = 0L
-        while (it.hasNext && bytes <= budget) {
-          val row = project(it.next())
-          bytes += math.max(16L, row.getSizeInBytes.toLong)
-          if (bytes <= budget) rows += row.copy()
-        }
-        Iterator.single((bytes, if (bytes <= budget) rows.result() else Array.empty[UnsafeRow]))
+    val batches = buildRows.mapPartitions { it =>
+      val project = UnsafeProjection.create(attrs, attrs)
+      val rows    = Array.newBuilder[UnsafeRow]
+      var bytes   = 0L
+      while (it.hasNext && bytes <= budget) {
+        val row = project(it.next())
+        bytes += math.max(16L, row.getSizeInBytes.toLong)
+        if (bytes <= budget) rows += row.copy()
       }
-      .toLocalIterator
+      Iterator.single((bytes, if (bytes <= budget) rows.result() else Array.empty[UnsafeRow]))
+    }.toLocalIterator
     var bytes = 0L
     val rows  = Array.newBuilder[InternalRow]
     while (batches.hasNext) {

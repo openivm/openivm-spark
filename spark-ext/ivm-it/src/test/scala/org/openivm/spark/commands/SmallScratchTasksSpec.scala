@@ -15,6 +15,7 @@ class SmallScratchTasksSpec extends IvmParitySpecBase("small-scratch-tasks") wit
   private val Partitions = 16
 
   override protected def extraSparkConf: Map[String, String] = Map(
+    "spark.buffer.pageSize"                -> "1m",
     "spark.sql.session.timeZone"           -> "UTC",
     "spark.sql.shuffle.partitions"         -> Partitions.toString,
     "spark.sql.adaptive.enabled"           -> "true",

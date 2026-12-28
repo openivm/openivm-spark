@@ -12,8 +12,9 @@ class WindowStagedKeysCdfSpec extends IvmParitySpecBase("window-staged-keys") wi
   override protected def extraSparkConf: Map[String, String] =
     Map(
       FeatureGate.StateSyncAsyncEnabledKey -> "false",
-      // The registry and its keys fit this budget. The lookup, of 40001 rows, does not.
-      "spark.sql.autoBroadcastJoinThreshold" -> "16384"
+      // The registry and its keys fit even with Spark's 1 MiB hash page. The lookup, of 400001 rows, does not.
+      "spark.buffer.pageSize"                -> "1m",
+      "spark.sql.autoBroadcastJoinThreshold" -> "2097152"
     )
 
   private val hash = "0123456789abcdef0123456789abcdef"
@@ -52,10 +53,10 @@ class WindowStagedKeysCdfSpec extends IvmParitySpecBase("window-staged-keys") wi
     sql("CREATE TABLE wsk_households (household INT, hkey INT) USING DELTA")
     sql("INSERT INTO wsk_events VALUES (1,10),(1,11),(2,12),(3,13),(4,14)")
     // Registry 3 has no household, and no household row exists for the one of registry 4.
-    sql("INSERT INTO wsk_registry VALUES (1,'a',5),(2,'b',6),(3,'c',NULL),(4,'d',90000)")
+    sql("INSERT INTO wsk_registry VALUES (1,'a',5),(2,'b',6),(3,'c',NULL),(4,'d',900000)")
     // Household -1 is the member an entry without a household defaults to.
     sql(
-      "INSERT INTO wsk_households SELECT CAST(id AS INT), CAST(id + 100 AS INT) FROM range(40000) UNION ALL SELECT -1, 7"
+      "INSERT INTO wsk_households SELECT CAST(id AS INT), CAST(id + 100 AS INT) FROM range(400000) UNION ALL SELECT -1, 7"
     )
     sql(
       s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
@@ -77,7 +78,7 @@ class WindowStagedKeysCdfSpec extends IvmParitySpecBase("window-staged-keys") wi
     // Lookup rows change, leave, repeat and arrive, the default member among them.
     sql("UPDATE wsk_households SET hkey = 999 WHERE household IN (-1, 7)")
     sql("DELETE FROM wsk_households WHERE household = 6")
-    sql("INSERT INTO wsk_households VALUES (8, 1), (90000, 2)")
+    sql("INSERT INTO wsk_households VALUES (8, 1), (900000, 2)")
     refresh()
 
     // An entry loses its household, and another its latest event.

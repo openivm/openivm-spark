@@ -148,6 +148,37 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     }
   }
 
+  it("shuffles compressed and underreported build sides without replaying a nested join") {
+    import org.apache.spark.sql.execution.joins.BudgetedHashJoinExec
+    import org.openivm.spark.optimizer.BroadcastBoundedSides
+
+    val s = spark.newSession()
+    s.conf.set("spark.sql.adaptive.enabled", "false")
+    s.conf.set("spark.sql.autoBroadcastJoinThreshold", "-1")
+    s.conf.set("spark.sql.defaultSizeInBytes", "1024")
+    val wide = s.range(8192).selectExpr("id % 1024 AS k", "repeat('a', 1024) AS payload")
+    wide.coalesce(1).write.format("parquet").saveAsTable("sw_compressed_lookup")
+    val compressed = s.table("sw_compressed_lookup")
+    val unknown    = s.createDataFrame(wide.rdd, wide.schema)
+    val nested     = unknown.join(unknown.select("k"), Seq("k"), "left_semi")
+    val source     = s.range(2048).selectExpr("id AS k")
+    Seq(compressed -> 1, nested -> 2).foreach { case (lookup, count) =>
+      s.conf.set(BroadcastBoundedSides.BudgetKey, "65536")
+      val query = source.join(lookup, Seq("k"), "left_outer")
+      val joins = query.queryExecution.executedPlan.collect { case j: BudgetedHashJoinExec => j }
+      joins.size shouldBe count
+      val actual = s.createDataFrame(s.sparkContext.parallelize(query.collect().toIndexedSeq), query.schema)
+      joins.foreach { j =>
+        j.metrics("fallback").value shouldBe 1L
+        j.metrics("dataSize").value shouldBe 0L
+      }
+      s.conf.set(BroadcastBoundedSides.BudgetKey, "-1")
+      val expected = source.join(lookup, Seq("k"), "left_outer")
+      actual.exceptAll(expected).count() shouldBe 0L
+      expected.exceptAll(actual).count() shouldBe 0L
+    }
+  }
+
   it("finds historical owners through grouped period keys and a nullable customer lookup") {
     sql(
       "CREATE TABLE sw_seen (sku INT, host INT, sub STRING, yr INT, plan STRING, day_id INT, person STRING) USING DELTA"

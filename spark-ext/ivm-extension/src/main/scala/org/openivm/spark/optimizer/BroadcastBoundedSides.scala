@@ -6,7 +6,8 @@ import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.execution.{LogicalRDD, SparkPlan}
-import org.apache.spark.sql.execution.adaptive.LogicalQueryStage
+import org.apache.spark.sql.execution.adaptive.{AQEShuffleReadRule, CoalesceShufflePartitions, LogicalQueryStage}
+import org.apache.spark.sql.execution.exchange.ShuffleOrigin
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.joins.BudgetedHashJoinExec
@@ -40,6 +41,23 @@ final class BroadcastBoundedJoins(session: SparkSession) extends SparkStrategyCo
       side.toSeq.map(BudgetedHashJoinExec(lk, rk, t, _, condition, planLater(l), planLater(r)))
     case _ => Nil
   }
+}
+
+// Spark knows its own broadcast joins have independent inputs. The measured join has that property
+// too: only its shuffle fallback requires matching partitions, and it enforces them at execution.
+final class CoalesceBoundedJoinInputs(session: SparkSession) extends AQEShuffleReadRule {
+  private val coalesce                                               = CoalesceShufflePartitions(session)
+  override protected def supportedShuffleOrigins: Seq[ShuffleOrigin] = coalesce.supportedShuffleOrigins
+  override def apply(plan: SparkPlan): SparkPlan =
+    if (
+      session.conf
+        .getOption("spark.sql.adaptive.optimizer.excludedRules")
+        .exists(_.split(",").map(_.trim).contains(coalesce.ruleName))
+    ) plan
+    else
+      plan.transformUp { case j: BudgetedHashJoinExec =>
+        j.copy(left = coalesce(j.left), right = coalesce(j.right))
+      }
 }
 
 object BroadcastBoundedSides {

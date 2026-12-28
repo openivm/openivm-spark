@@ -8447,7 +8447,7 @@ case class RefreshMaterializedViewCommand(
       // multiplicity and would auto-broadcast a relation that explodes past the
       // 8 GiB build cap at execution.
       overrides += (key -> "-1")
-      // A side whose size is measured or bounded by its base scans is still safe to broadcast.
+      // Input statistics nominate candidates; only a built hash table within this threshold is shipped.
       val threshold = spark.sessionState.conf.autoBroadcastJoinThreshold
       if (threshold > 0L) overrides += (BroadcastBoundedSides.BudgetKey -> threshold.toString)
       // (2) But let AQE convert the small-side SCD2 dimension sort-merge joins

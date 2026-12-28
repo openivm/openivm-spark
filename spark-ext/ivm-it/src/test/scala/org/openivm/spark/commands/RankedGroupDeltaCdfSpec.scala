@@ -15,6 +15,7 @@ class RankedGroupDeltaCdfSpec extends IvmParitySpecBase("ranked-group-delta") wi
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.ProfileRefreshKey                               -> "true",
     "spark.openivm.refresh.groupProjectionAffectedKeys.enabled" -> "true",
+    "spark.buffer.pageSize"                                     -> "1m",
     "spark.sql.autoBroadcastJoinThreshold"                      -> "10485760"
   )
 

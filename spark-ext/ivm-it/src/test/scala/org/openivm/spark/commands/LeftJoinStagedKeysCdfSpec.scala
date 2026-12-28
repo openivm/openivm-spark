@@ -18,8 +18,9 @@ class LeftJoinStagedKeysCdfSpec extends IvmParitySpecBase("left-join-staged-keys
     Map(
       FeatureGate.StateSyncAsyncEnabledKey -> "false",
       FeatureGate.ProfileRefreshKey        -> "true",
-      // Staged keys fit this budget. The two lookups, of 20000 rows each, do not.
-      "spark.sql.autoBroadcastJoinThreshold" -> "4096"
+      // Staged keys fit this budget including Spark's hash page. The two lookups, of 650001 rows each, do not.
+      "spark.buffer.pageSize"                -> "1m",
+      "spark.sql.autoBroadcastJoinThreshold" -> "2097152"
     )
 
   private val hash = "0123456789abcdef0123456789abcdef"
@@ -107,16 +108,18 @@ class LeftJoinStagedKeysCdfSpec extends IvmParitySpecBase("left-join-staged-keys
     sql("CREATE TABLE ljk_matches (account INT, household INT) USING DELTA")
     sql("CREATE TABLE ljk_households (household INT, hkey INT) USING DELTA")
     sql("INSERT INTO ljk_events VALUES (10,1),(11,1),(12,2),(13,3),(14,4),(15,5),(16,6)")
-    // Account 30000 has no match, and registry 6 is filtered out.
+    // Account 900000 has no match, and registry 6 is filtered out.
     sql(
       """INSERT INTO ljk_registry VALUES
-          |(1,'a',1,true),(2,'b',2,true),(3,'c',3,true),(4,'d',4,true),(5,'e',30000,true),(6,'f',6,false)""".stripMargin
+          |(1,'a',1,true),(2,'b',2,true),(3,'c',3,true),(4,'d',4,true),(5,'e',900000,true),(6,'f',6,false)""".stripMargin
     )
     // Account 2 matches twice.
-    sql("INSERT INTO ljk_matches SELECT CAST(id AS INT), CAST(id % 97 AS INT) FROM range(20000) UNION ALL SELECT 2, 60")
+    sql(
+      "INSERT INTO ljk_matches SELECT CAST(id AS INT), CAST(id % 97 AS INT) FROM range(650000) UNION ALL SELECT 2, 60"
+    )
     // Household -1 is the member an owner without a match defaults to.
     sql(
-      "INSERT INTO ljk_households SELECT CAST(id AS INT), CAST(id + 100 AS INT) FROM range(20000) UNION ALL SELECT -1, 7"
+      "INSERT INTO ljk_households SELECT CAST(id AS INT), CAST(id + 100 AS INT) FROM range(650000) UNION ALL SELECT -1, 7"
     )
     sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
     assertMvCorrect(view, body)
@@ -136,7 +139,7 @@ class LeftJoinStagedKeysCdfSpec extends IvmParitySpecBase("left-join-staged-keys
     // Each large lookup is probed with the keys of the selected rows before it is joined to them.
     appended.selected.map(lookups(_, "ljk_matches")) shouldBe Seq(Seq(true))
     appended.selected.map(lookups(_, "ljk_households")) shouldBe Seq(Seq(true))
-    // Nothing the refresh runs sorts a whole lookup, of 20001 rows, against those few keys.
+    // Nothing the refresh runs sorts a whole lookup, of 650001 rows, against those few keys.
     appended.shuffled should be < 20000L
 
     // A changed lookup still reaches its owners: through a moved match, a withdrawn match and a changed member.
@@ -153,7 +156,7 @@ class LeftJoinStagedKeysCdfSpec extends IvmParitySpecBase("left-join-staged-keys
     sql("DELETE FROM ljk_events WHERE ts = 20")
     sql("UPDATE ljk_registry SET account = 4 WHERE reg = 1")
     sql("DELETE FROM ljk_registry WHERE reg = 4")
-    sql("INSERT INTO ljk_matches VALUES (30000, 5), (3, NULL)")
+    sql("INSERT INTO ljk_matches VALUES (900000, 5), (3, NULL)")
     refresh()
 
     sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS")
