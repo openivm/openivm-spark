@@ -72,17 +72,27 @@ object CdfChangeAvailability {
   ): Boolean = {
     if (startVersionExclusive < 0L || endVersionInclusive <= startVersionExclusive) return false
 
-    val first            = startVersionExclusive + 1L
-    val expectedVersions = endVersionInclusive - startVersionExclusive
-    val before           = StatementSnapshots.at(deltaLog, startVersionExclusive)
-    val after            = StatementSnapshots.at(deltaLog, endVersionInclusive)
+    val first  = startVersionExclusive + 1L
+    val before = StatementSnapshots.at(deltaLog, startVersionExclusive)
+    val after  = StatementSnapshots.at(deltaLog, endVersionInclusive)
     if (before.metadata.id != after.metadata.id || !changeDataFeedEnabled(before.metadata)) return false
 
     val commits = deltaLog
       .getChanges(first, failOnDataLoss = true)
       .takeWhile(_._1 <= endVersionInclusive)
       .toVector
-    commits.size.toLong == expectedVersions && commits.zipWithIndex.forall { case ((version, actions), offset) =>
+    safeMaintenanceNoopCommits(startVersionExclusive, endVersionInclusive, commits)
+  }
+
+  private[spark] def safeMaintenanceNoopCommits(
+      startVersionExclusive: Long,
+      endVersionInclusive: Long,
+      commits: Seq[(Long, Seq[Action])]
+  ): Boolean = {
+    if (startVersionExclusive < 0L || endVersionInclusive <= startVersionExclusive) return false
+    val first = startVersionExclusive + 1L
+    commits.size.toLong == endVersionInclusive - startVersionExclusive &&
+    commits.zipWithIndex.forall { case ((version, actions), offset) =>
       version == first + offset.toLong && maintenanceNoopCommit(actions)
     }
   }

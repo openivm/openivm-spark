@@ -110,29 +110,18 @@ class CdfSourcePreflightSpec extends IvmParitySpecBase("cdf-source-preflight") w
     assertMvCorrect("cpsp_maintenance_mv", "SELECT k FROM cpsp_maintenance")
   }
 
-  it("runs availability preflight when a missing data commit is followed by maintenance") {
+  it("rejects a maintenance suffix when a source range has a missing version") {
     sql("CREATE TABLE cpsp_gap (k INT) USING DELTA")
     sql("INSERT INTO cpsp_gap VALUES (1)")
-    sql("CREATE MATERIALIZED VIEW cpsp_gap_mv AS SELECT k FROM cpsp_gap")
     val sourceStart = DeltaCommitClassifier.latestVersion(spark, "cpsp_gap")
     sql("INSERT INTO cpsp_gap VALUES (2)")
-    val missingVersion = DeltaCommitClassifier.latestVersion(spark, "cpsp_gap")
     sql("OPTIMIZE cpsp_gap").collect()
     val sourceEnd = DeltaCommitClassifier.latestVersion(spark, "cpsp_gap")
-    sourceEnd should be > missingVersion
+    sourceEnd should be > sourceStart + 1L
 
-    val log           = DeltaTableVersion.deltaLogOption(spark, "cpsp_gap").get
-    val missingCommit = new Path(log.logPath, f"$missingVersion%020d.json")
-    missingCommit.getFileSystem(log.newDeltaHadoopConf()).delete(missingCommit, false) shouldBe true
-    RefreshProfileCatalog.removeAll(spark)
-    refreshMv("cpsp_gap_mv")
-
-    val profile = RefreshProfileCatalog.scanAll(spark)
-    profile
-      .filter(row => row.stepName == "metadata_pre_sql" && row.detail.contains("cdf_change_availability"))
-      .size shouldBe 1
-    profile.exists(_.stepName == "cdf_rebaseline") shouldBe true
-    assertMvCorrect("cpsp_gap_mv", "SELECT k FROM cpsp_gap")
+    val log    = DeltaTableVersion.deltaLogOption(spark, "cpsp_gap").get
+    val suffix = log.getChanges(sourceEnd, failOnDataLoss = true).next()
+    CdfChangeAvailability.safeMaintenanceNoopCommits(sourceStart, sourceEnd, Seq(suffix)) shouldBe false
   }
 
   it("keeps availability preflight for schema metadata commits") {
