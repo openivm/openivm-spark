@@ -3866,7 +3866,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             allowMaintenance = true,
             layout = layout,
             read = read.get(s.name),
-            keepContract = true
+            keepContract = true,
+            startUnread = aged.keysIterator.exists(_.baseTable == s.name)
           )
         catch { case history: CdfCreateSnapshots.UnverifiedHistory => throw new UnverifiedInput(s.name, history) }
       s.name -> (prior, end)
