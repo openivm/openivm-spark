@@ -977,6 +977,8 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     * carries its own key there, or NULL where it does not fit the key's type, though only a delete marker can match,
     * so the MERGE shuffles the inserts by key rather than sending every one to the task of a NULL key.
     * `targetFilter`, over the target's columns as `v`, holds for every row a marker matches and lets Delta skip files.
+    * Only delete markers are distinct: repeated matches invoke Delta's CDF delete deduplication,
+    * which can conflate retained and inserted rows. Replacement rows must preserve multiplicity.
     */
   def keyedReplaceMerge(
       targetRef: String,
@@ -1013,7 +1015,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
          .mkString(", ")},
         |         ${keys.zip(keyCols).map { case (k, c) => s"${quote(k)} AS $c" }.mkString(", ")},
         |         true AS $deleteCol
-        |  FROM ${quote(changedView)} openivm_changed
+        |  FROM (SELECT DISTINCT ${keys.map(quote).mkString(", ")} FROM ${quote(changedView)}) openivm_changed
         |  WHERE NOT (${allNull("openivm_changed")}) OR EXISTS (SELECT 1 FROM $targetRef AS v WHERE ${allNull("v")})
         |) AS d
         |ON d.$deleteCol AND ${keys
