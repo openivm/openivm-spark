@@ -7082,6 +7082,8 @@ case class CreateMaterializedViewCommand(
             val builtMeta = meta.copy(
               lastVersion = version,
               properties = committed ++ Map(MvMetadata.TargetDeltaTableIdKey -> writtenDataTableId.get) ++
+                (if (reusedDeltaPath) None
+                 else Some(MaterializedViewReplacement.RestatementSettingsKey -> FullSourceSnapshot.settings(spark))) ++
                 Some(RecomputeDiff.LoadMsProperty -> dataWriteMs.toString).filterNot(_ => reusedDeltaPath) ++
                 rangeBaseline.map(r => RangeAggregateState.Property -> r.stamp) ++
                 initialSet

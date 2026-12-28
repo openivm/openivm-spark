@@ -167,6 +167,24 @@ class OwnLogCleanupSpec extends OwnLogCleanupScenarios("own-log-cleanup") {
     refreshed(views)
   }
 
+  it("acknowledges quiet CHECK changes and target maintenance without another write") {
+    val src   = source("olc_check")
+    val mv    = "olc_check_agg"
+    val query = aggregate(src)
+    create(mv, query)
+    Seq("ADD CONSTRAINT positive CHECK (v > 0)", "DROP CONSTRAINT positive").zipWithIndex.foreach { case (ddl, index) =>
+      sql(s"ALTER TABLE $src $ddl")
+      refresh(mv)._1 shouldBe "noop_fast_exit"
+      sql(s"ALTER TABLE delta.`${meta(mv).location}` SET TBLPROPERTIES ('delta.checkpointInterval'='${5 + index}')")
+      val head = mvDataVersion(mv)
+      head should be > meta(mv).lastVersion
+      refresh(mv)._1 shouldBe "no_pending_deltas"
+      meta(mv).lastVersion shouldBe head
+      mvDataVersion(mv) shouldBe head
+      assertMvCorrect(mv, query)
+    }
+  }
+
   it("acknowledges target maintenance on a quiet STRICT refresh without writing another version") {
     val src   = source("olc_quiet")
     val mv    = "olc_quiet_agg"

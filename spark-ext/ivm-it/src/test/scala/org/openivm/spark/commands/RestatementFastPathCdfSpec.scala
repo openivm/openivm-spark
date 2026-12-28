@@ -6,7 +6,7 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** A CREATE MATERIALIZED VIEW IF NOT EXISTS that restates a view exactly as it is registered, as each dbt run does
   * before its REFRESH, returns once its reconciliation leaves the view as it is: without the discovery, locks,
-  * analyses and dry compile of a CREATE that writes (#545). One that states another definition, query hash, policy or
+  * dry compile of a CREATE that writes (#545). One that states another definition, query hash, policy or
   * unique key, or whose reconciliation rebuilds the view, takes that path as before.
   */
 class RestatementFastPathCdfSpec extends IvmParitySpecBase("restatement-fast-path") with CdfMode {
@@ -55,6 +55,33 @@ class RestatementFastPathCdfSpec extends IvmParitySpecBase("restatement-fast-pat
       .flatMap(_.getAs[String]("detail").split(';').find(_.startsWith("outcome=")))
       .map(_.stripPrefix("outcome="))
     (statement.map(_.getAs[String]("step_name")).toSet, outcome.headOption.getOrElse(""))
+  }
+
+  it("takes the full restatement path after a session time zone change") {
+    val key   = "spark.sql.session.timeZone"
+    val saved = spark.conf.get(key)
+    try {
+      spark.conf.set(key, "UTC")
+      sql("CREATE TABLE rfp_zone_src (k STRING, ts TIMESTAMP) USING DELTA")
+      sql("INSERT INTO rfp_zone_src VALUES ('a', TIMESTAMP '2020-01-01 12:00:00')")
+      val query = "SELECT k, SUM(hour(ts)) AS s, COUNT(*) AS n FROM rfp_zone_src GROUP BY k"
+      restate("rfp_zone", query)
+      spark.conf.set(key, "America/Los_Angeles")
+      val (steps, _) = created(profiled("rfp_zone")(restate("rfp_zone", query)))
+      steps should contain(discovery)
+      steps should not contain fast
+    } finally spark.conf.set(key, saved)
+  }
+
+  it("takes the full restatement path after a read column changes type") {
+    sql("CREATE TABLE rfp_type_src (k STRING, v INT) USING DELTA")
+    sql("INSERT INTO rfp_type_src VALUES ('a', 1)")
+    val query = summed("rfp_type_src")
+    restate("rfp_type", query)
+    sql("CREATE OR REPLACE TABLE rfp_type_src USING DELTA AS SELECT 'a' AS k, CAST(1 AS DOUBLE) AS v")
+    val (steps, _) = created(profiled("rfp_type")(restate("rfp_type", query)))
+    steps should contain(discovery)
+    steps should not contain fast
   }
 
   it("returns an unchanged restatement without discovery or locks, and the view keeps refreshing exactly") {

@@ -65,7 +65,8 @@ private[spark] final class SimulatedReplaceCrash extends RuntimeException("simul
 private[spark] object MaterializedViewReplacement extends Logging {
   import MvCommandHelper._
 
-  val JournalKey: String = "_ivm_replace_journal_v1"
+  val RestatementSettingsKey = "_ivm_restatement_settings"
+  val JournalKey: String     = "_ivm_replace_journal_v1"
 
   /** Data of generations that replacements of the view retired and that is not deleted yet, as each path's Delta
     * table ID. The replacement's metadata row publishes it, so neither a failed delete nor a stop after publication
@@ -235,7 +236,8 @@ private[spark] object MaterializedViewReplacement extends Logging {
         Some(meta).filter { _ =>
           cmd.refreshPolicy == meta.refreshPolicy && cmd.sourceOptions.isEmpty &&
           !meta.properties.contains(DeltaSourcePolicy.Property) &&
-          Try(sameStatement(spark, cmd, meta, declaring = true)).getOrElse(false)
+          meta.properties.get(RestatementSettingsKey).exists(FullSourceSnapshot.settingsCandidates(spark).contains) &&
+          sameDefinition(spark, cmd, meta, declaring = true, recomputable = true)
         }
       else {
         val upstream = Try(resolveUpstreamMvDependencyLockKeys(spark, cmd.name)._1)
