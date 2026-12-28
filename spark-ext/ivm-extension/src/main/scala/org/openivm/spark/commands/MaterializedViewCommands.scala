@@ -13928,7 +13928,7 @@ case class RefreshMaterializedViewCommand(
               // keys used to select these rows. Keep composite or wide sets relational.
               val fields = keys.schema.fields
               // Rows appended beside the replaced keys lie outside any test of those keys. One MERGE writes both.
-              val predicate =
+              def predicate =
                 // A view of at most one row has no key: its row is replaced whole (#498).
                 if (fields.isEmpty && !appended) Some("true")
                 else if (
@@ -13937,7 +13937,9 @@ case class RefreshMaterializedViewCommand(
                 )
                   boundedKeyPredicate(keys, fields, "")
                 else None
-              predicate match {
+              // The refresh read the replaced rows with their positions, so removing them needs no scan of the view.
+              val placed = fields.nonEmpty && profile.timeStep(s"${kind}_located_write")(located(rows))
+              if (!placed) predicate match {
                 case Some(filter) =>
                   profile.timeStep(strategy.getOrElse(s"${kind}_slice_replace")) {
                     overwriteKeySlice(rows, filter, stagedSingleWriter = singleWriter)
@@ -13961,7 +13963,7 @@ case class RefreshMaterializedViewCommand(
                         val columns = hashed.map(f => keys.col(quoteCol(f.name))).toSeq
                         hashedKeyPredicate(keys.select(columns: _*), qualifier = "v.", pruning = true)
                       }
-                    if (!located(rows)) WindowActiveKeys.replaceKeys(target, keys, rows, among = among)
+                    WindowActiveKeys.replaceKeys(target, keys, rows, among = among)
                   }
               }
             }

@@ -174,6 +174,32 @@ class LocatedReplaceCdfSpec extends IvmParitySpecBase("located-replace") with Cd
     log(view).update().allFiles.collect().map(_.path).toSet.intersect(held) shouldBe empty
   }
 
+  it("reads the stored rows of a few changed text keys once") {
+    val view = "lrk_totals"
+    val body =
+      "SELECT LOWER(TRIM(owner)) AS owner, ts, SUM(ts) OVER (PARTITION BY LOWER(TRIM(owner))) AS total FROM lrk_events"
+    sql("CREATE TABLE lrk_events (owner STRING, ts INT) USING DELTA")
+    sql(
+      "INSERT INTO lrk_events SELECT IF(id % 50 = 7, NULL, concat(IF(id % 2 = 0, 'P', ' p'), id % 50)), CAST(id AS INT) FROM range(1000)"
+    )
+    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
+    Seq(
+      "INSERT INTO lrk_events VALUES ('p3', 5000), ('new', 1)",
+      "UPDATE lrk_events SET ts = ts + 1 WHERE owner IS NULL",
+      "DELETE FROM lrk_events WHERE owner = 'P4'"
+    ).foreach { change =>
+      withClue(s"$change: ") {
+        val stored = spark.table(view).count()
+        sql(change)
+        val written = refresh(view, body)
+        written.ran("window_located_replace") shouldBe true
+        written.ran("window_slice_replace") shouldBe false
+        // One scan, which also counts the rows that a deletion vector hides.
+        written.storedRead should be < 2 * stored
+      }
+    }
+  }
+
   it("leaves a view that writes no deletion vectors to the MERGE") {
     val (view, body) = ("lrp_status", joined("lrp"))
     tables("lrp")
