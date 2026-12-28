@@ -547,6 +547,31 @@ class SemiJoinStrictSpec    extends SemiJoinStrictScenarios with InterceptMode
 class SemiJoinStrictCdfSpec extends SemiJoinStrictScenarios with CdfMode
 class AntiJoinStrictSpec    extends AntiJoinStrictScenarios with InterceptMode
 class AntiJoinStrictCdfSpec extends AntiJoinStrictScenarios with CdfMode {
+  it("removes duplicate projected rows when a right coordinate becomes a wildcard") {
+    sql("CREATE TABLE sas_wild_l (a STRING, b INT, payload STRING) USING DELTA")
+    sql("CREATE TABLE sas_wild_r (i STRING, j INT, w INT) USING DELTA")
+    sql(
+      """INSERT INTO sas_wild_l VALUES ('a',NULL,'blocked'),('a',1,'same-owner-untouched'),
+        |('a',4,'same-owner-other'),('b',NULL,'duplicate'),('b',NULL,'duplicate'),
+        |(NULL,2,'null-left'),(NULL,NULL,'all-null'),('z',9,'untouched')""".stripMargin
+    )
+    sql("INSERT INTO sas_wild_r VALUES ('a',2,1),('a',2,2)")
+    val query =
+      """SELECT x.a AS owner,x.payload AS p FROM sas_wild_l x
+        |WHERE (x.a,x.b) NOT IN (SELECT y.i AS m,y.j AS n FROM sas_wild_r y)""".stripMargin
+    val view = "sas_wild_projected"
+    create(view, query)
+    assertMvCorrect(view, query)
+    Seq("DELETE FROM sas_wild_r WHERE w=1", "UPDATE sas_wild_r SET i=NULL WHERE w=2").foreach { change =>
+      sql(change)
+      val result = refresh(view)
+      withClue(s"after $change ($result): ") {
+        incremental should contain(result)
+        assertMvCorrect(view, query)
+      }
+    }
+  }
+
   it("repairs nullable NOT IN tuples by coordinate without losing duplicate left rows") {
     val (a, b) = inputs(
       "sas_tuple",
