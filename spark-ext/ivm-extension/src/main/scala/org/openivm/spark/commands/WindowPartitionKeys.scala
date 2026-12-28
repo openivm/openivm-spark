@@ -2459,10 +2459,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             )
             None
           } else {
-            val broadcast = JoinHint(None, Some(HintInfo(strategy = Some(BROADCAST))))
-            val marks     = domains.map(_ => AttributeReference("openivm_touched", BooleanType, nullable = false)())
+            val marks = domains.map(_ => AttributeReference("openivm_touched", BooleanType, nullable = false)())
             val marked = domains.zip(marks).foldLeft(input) { case (rows, (d, mark)) =>
-              Join(rows, d.keys, ExistenceJoin(mark), Some(d.condition), broadcast)
+              Join(rows, d.keys, ExistenceJoin(mark), Some(d.condition), JoinHint.NONE)
             }
             val current = marks.reduceOption[Expression](Or(_, _)).map { any =>
               Project(columns ++ Seq(Literal(1L), Literal(0L)).map(Alias(_, "openivm_count")()), Filter(any, marked))

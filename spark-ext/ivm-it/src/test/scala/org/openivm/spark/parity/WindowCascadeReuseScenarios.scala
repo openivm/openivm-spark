@@ -271,7 +271,10 @@ abstract class WindowCascadeReuseScenarios(compileCacheEnabled: Boolean)
       finally previous.fold(spark.conf.unset(vectors))(spark.conf.set(vectors, _))
       // The first NULL partition arrives in the same batch as changes to more than the bounded-key limit; one stored row stays in its file.
       Seq(
-        Seq("UPDATE wcn_events SET payload = payload + 1 WHERE id IS NULL OR id < 10001", "INSERT INTO wcn_events VALUES (NULL, 1, -1)"),
+        Seq(
+          "UPDATE wcn_events SET payload = payload + 1 WHERE id IS NULL OR id < 10001",
+          "INSERT INTO wcn_events VALUES (NULL, 1, -1)"
+        ),
         Seq("UPDATE wcn_events SET payload = payload + 1 WHERE id IS NULL OR id < 10001")
       ).foreach { batch =>
         batch.foreach(sql)

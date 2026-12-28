@@ -128,40 +128,24 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     WindowPartitionKeys.measuredKeys(keys, 5L, 0L, 0L) should be theSameInstanceAs keys
   }
 
-  it("broadcasts only a join side whose size does not depend on a join estimate") {
-    import org.apache.spark.sql.catalyst.plans.logical.{BROADCAST, HintInfo, Join, JoinHint}
+  it("ships the built hash table only if it fits the execution-time budget") {
+    import org.apache.spark.sql.execution.joins.BudgetedHashJoinExec
     import org.openivm.spark.optimizer.BroadcastBoundedSides
-    val source               = spark.range(1000).selectExpr("id k")
-    val keys                 = spark.createDataFrame(Seq(Tuple1(1L), Tuple1(2L))).toDF("k")
-    val right                = JoinHint(None, Some(HintInfo(strategy = Some(BROADCAST))))
-    def hints(df: DataFrame) = df.queryExecution.optimizedPlan.collect { case j: Join => j.hint }
-    hints(source.join(keys, "k")) shouldBe Seq(JoinHint.NONE)
-    spark.conf.set(BroadcastBoundedSides.BudgetKey, "1048576")
-    try {
-      hints(source.join(keys, "k")) shouldBe Seq(right)
-      // A semi-join returns no more than its left input. Any other join can multiply its inputs.
-      hints(source.join(keys.join(keys, Seq("k"), "left_semi"), "k")) shouldBe Seq(right, right)
-      hints(source.join(keys.join(keys, Seq("k"), "left_outer"), "k")) shouldBe Seq(JoinHint.NONE, right)
-      // Catalyst turns an EXISTS into a join after its operator rules. Only a loaded cache has counted its bytes.
-      val cached = spark.range(3).selectExpr("id k").cache()
-      try {
-        source.createOrReplaceTempView("bbs_source")
-        cached.createOrReplaceTempView("bbs_keys")
-        def semiJoins = spark
-          .sql("SELECT * FROM bbs_source s WHERE EXISTS (SELECT 1 FROM bbs_keys c WHERE c.k = s.k)")
-          .queryExecution
-          .sparkPlan
-          .collect { case j: org.apache.spark.sql.execution.joins.BroadcastHashJoinExec => j.joinType.sql }
-        semiJoins shouldBe empty
-        cached.count()
-        semiJoins shouldBe Seq("LEFT SEMI")
-      } finally {
-        cached.unpersist()
-        Seq("bbs_source", "bbs_keys").foreach(spark.catalog.dropTempView)
-      }
-      spark.conf.set(BroadcastBoundedSides.BudgetKey, "1")
-      hints(source.join(keys, "k")) shouldBe Seq(JoinHint.NONE)
-    } finally spark.conf.unset(BroadcastBoundedSides.BudgetKey)
+    val session = spark.newSession()
+    session.conf.set("spark.sql.adaptive.enabled", "false")
+    session.conf.set("spark.sql.autoBroadcastJoinThreshold", "-1")
+    val source = session.range(100).selectExpr("id AS k")
+    val keys   = session.createDataFrame(Seq(Tuple1(1L), Tuple1(1L), Tuple1(2L))).toDF("k")
+    Seq(10485760L, 128L, 1L).foreach { limit =>
+      session.conf.set(BroadcastBoundedSides.BudgetKey, "10485760")
+      val query = source.join(keys, Seq("k"), "left_outer")
+      val join  = query.queryExecution.executedPlan.collectFirst { case j: BudgetedHashJoinExec => j }.get
+      session.conf.set(BroadcastBoundedSides.BudgetKey, limit.toString)
+      query.collect().length shouldBe 101
+      join.metrics("fallback").value shouldBe (if (limit == 10485760L) 0L else 1L)
+      join.metrics("dataSize").value should be <= limit
+      if (limit == 10485760L) join.metrics("dataSize").value should be > 0L
+    }
   }
 
   it("finds historical owners through grouped period keys and a nullable customer lookup") {

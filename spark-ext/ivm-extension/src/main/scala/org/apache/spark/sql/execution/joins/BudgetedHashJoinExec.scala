@@ -1,0 +1,90 @@
+package org.apache.spark.sql.execution.joins
+
+import org.apache.spark.broadcast.Broadcast
+import org.apache.spark.rdd.RDD
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.{Attribute, BindReferences, Expression, UnsafeProjection, UnsafeRow}
+import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildSide}
+import org.apache.spark.sql.catalyst.plans.JoinType
+import org.apache.spark.sql.execution.{BinaryExecNode, LeafExecNode, SparkPlan}
+import org.apache.spark.sql.execution.exchange.EnsureRequirements
+import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
+import org.openivm.spark.optimizer.BroadcastBoundedSides
+
+/** Statistics only nominate a build side. Ship the measured Spark hash table or execute a shuffle join. */
+case class BudgetedHashJoinExec(
+    leftKeys: Seq[Expression],
+    rightKeys: Seq[Expression],
+    joinType: JoinType,
+    buildSide: BuildSide,
+    condition: Option[Expression],
+    left: SparkPlan,
+    right: SparkPlan
+) extends BinaryExecNode {
+  private def shuffled                = SortMergeJoinExec(leftKeys, rightKeys, joinType, condition, left, right)
+  override def output: Seq[Attribute] = shuffled.output
+  override lazy val metrics: Map[String, SQLMetric] = Map(
+    "dataSize" -> SQLMetrics.createSizeMetric(sparkContext, "built relation bytes broadcast"),
+    "fallback" -> SQLMetrics.createMetric(sparkContext, "shuffle fallbacks")
+  )
+
+  override protected def doExecute(): RDD[InternalRow] = {
+    val budget = BroadcastBoundedSides.budget(session.sessionState.conf).min((8L << 30) - 1)
+    val plan   = if (buildSide == BuildLeft) left else right
+    val keys   = if (buildSide == BuildLeft) leftKeys else rightKeys
+    def fallback(): RDD[InternalRow] = {
+      longMetric("fallback") += 1L
+      EnsureRequirements().apply(shuffled).execute()
+    }
+    if (budget <= 0L) return fallback()
+
+    // A compressed scan can expand far beyond its estimate in a single partition. Bound each partition's reply
+    // before it crosses the executor/driver boundary, and stop reading partitions as soon as the budget is spent.
+    val attrs = plan.output
+    val batches = plan
+      .execute()
+      .mapPartitions { it =>
+        val project = UnsafeProjection.create(attrs, attrs)
+        val rows    = Array.newBuilder[UnsafeRow]
+        var bytes   = 0L
+        while (it.hasNext && bytes <= budget) {
+          val row = project(it.next())
+          bytes += math.max(16L, row.getSizeInBytes.toLong)
+          if (bytes <= budget) rows += row.copy()
+        }
+        Iterator.single((bytes, if (bytes <= budget) rows.result() else Array.empty[UnsafeRow]))
+      }
+      .toLocalIterator
+    var bytes = 0L
+    val rows  = Array.newBuilder[InternalRow]
+    while (batches.hasNext) {
+      val (n, batch) = batches.next()
+      if (n > budget - bytes) return fallback()
+      bytes += n
+      rows ++= batch
+    }
+    val bound = BindReferences.bindReferences(HashJoin.rewriteKeyExpr(keys), attrs)
+    val table = HashedRelationBroadcastMode(bound).transform(rows.result())
+    val size  = table.estimatedSize
+    if (size > budget) {
+      table.close()
+      fallback()
+    } else {
+      val sent = sparkContext.broadcastInternal(table, serializedOnly = true)
+      longMetric("dataSize") += size
+      val held = BudgetedBroadcastInput(attrs, sent)
+      val l    = if (buildSide == BuildLeft) held else left
+      val r    = if (buildSide == BuildLeft) right else held
+      BroadcastHashJoinExec(leftKeys, rightKeys, joinType, buildSide, condition, l, r).execute()
+    }
+  }
+
+  override protected def withNewChildrenInternal(l: SparkPlan, r: SparkPlan): BudgetedHashJoinExec =
+    copy(left = l, right = r)
+}
+
+private case class BudgetedBroadcastInput(output: Seq[Attribute], relation: Broadcast[HashedRelation])
+    extends LeafExecNode {
+  override protected[sql] def doExecuteBroadcast[T](): Broadcast[T] = relation.asInstanceOf[Broadcast[T]]
+  override protected def doExecute(): RDD[InternalRow] = throw new UnsupportedOperationException("broadcast-only input")
+}

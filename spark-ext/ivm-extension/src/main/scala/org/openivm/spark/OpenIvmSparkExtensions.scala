@@ -55,7 +55,6 @@ class OpenIvmSparkExtensions extends (SparkSessionExtensions => Unit) {
     ext.injectOptimizerRule(session => new optimizer.DistinctJoinReductionRule(session))
     ext.injectOptimizerRule(session => new optimizer.DeltaFirstOuterJoinRule(session))
     ext.injectOptimizerRule(session => new optimizer.ReuseStreamProjection(session))
-    ext.injectOptimizerRule(session => new optimizer.BroadcastBoundedSides(session))
     ext.injectPlannerStrategy(session => new optimizer.BroadcastBoundedJoins(session))
     // Text that OpenIVM's own plans compare with a column stays exact when a scan is narrowed (#562).
     ext.injectOptimizerRule(session => new optimizer.TextScanGuard(session))
