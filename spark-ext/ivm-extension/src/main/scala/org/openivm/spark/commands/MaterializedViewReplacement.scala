@@ -37,7 +37,8 @@ import org.openivm.spark.common.{
   RefreshPolicy,
   RefreshTypeCode,
   SessionCatalogLookup,
-  SourceColumnIdentity
+  SourceColumnIdentity,
+  StatementSnapshots
 }
 import org.openivm.spark.common.rocksdb.OpenIvmStateBarrier
 import org.openivm.spark.compiler.SparkTimeTravelSql
@@ -952,13 +953,16 @@ private[spark] object MaterializedViewReplacement extends Logging {
       RecomputeDiff
         .withoutInterimCosts(meta.properties, userProps.keySet)
         .filterNot(_._1.startsWith("_ivm")) -- declared
+    lazy val target = {
+      val log = DeltaLog.forTable(spark, new Path(meta.location))
+      if (declaring) StatementSnapshots.latest(log) else log.update()
+    }
     names.properties == meta.properties.filter(_._1 == PublicOutputNames.CatalogProperty) &&
     sameQueryText(querySql, meta.querySql) &&
     cmd.provider.forall(_.equalsIgnoreCase("delta")) &&
     cmd.clusterColumns.map(names.physical) == meta.clusterColumns &&
-    cmd.partitionColumns.map(names.physical) ==
-      DeltaLog.forTable(spark, new Path(meta.location)).update().metadata.partitionColumns &&
-      userProps == storedUserProps
+    userProps == storedUserProps &&
+    cmd.partitionColumns.map(names.physical) == target.metadata.partitionColumns
   }
 
   /** Whether `cmd` restates `meta`'s definition. With `declaring`, the unique key it declares may differ: that path
