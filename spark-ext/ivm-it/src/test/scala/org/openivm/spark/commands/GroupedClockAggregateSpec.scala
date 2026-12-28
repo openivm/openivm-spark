@@ -55,6 +55,26 @@ class GroupedClockAggregateSpec extends IvmParitySpecBase("grouped-clock-aggrega
   private val window =
     "event_time >= current_timestamp() - INTERVAL 48 HOURS AND event_time <= current_timestamp()"
 
+  private def measuredRefresh(view: String, at: Instant): (String, Long) = {
+    val sc   = spark.sparkContext
+    val read = new AtomicLong()
+    val listener = new SparkListener {
+      override def onTaskEnd(event: SparkListenerTaskEnd): Unit =
+        Option(event.taskMetrics).foreach(m => read.addAndGet(m.inputMetrics.recordsRead))
+    }
+    OpenIvmCostCountBus.drain(sc)
+    sc.addSparkListener(listener)
+    val id =
+      try {
+        val refreshId = EvaluationClock.withFixedClock(at) {
+          sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head().getString(4)
+        }
+        OpenIvmCostCountBus.drain(sc)
+        refreshId
+      } finally sc.removeSparkListener(listener)
+    id -> read.get()
+  }
+
   it("slides grouped counts and sums without scanning the unchanged interior") {
     val table = "cwgcs_events"
     val view  = "cwgcs_view"
@@ -69,31 +89,16 @@ class GroupedClockAggregateSpec extends IvmParitySpecBase("grouped-clock-aggrega
     val query =
       s"SELECT SUM(v) AS total, grp AS g, COUNT(v) AS present, COUNT(*) AS n FROM $table WHERE $window GROUP BY grp"
     created(view, query)
-    val sc   = spark.sparkContext
-    val read = new AtomicLong()
-    val listener = new SparkListener {
-      override def onTaskEnd(event: SparkListenerTaskEnd): Unit =
-        Option(event.taskMetrics).foreach(m => read.addAndGet(m.inputMetrics.recordsRead))
-    }
-    OpenIvmCostCountBus.drain(sc)
-    sc.addSparkListener(listener)
-    val id =
-      try {
-        val refreshId = EvaluationClock.withFixedClock(hours(3)) {
-          sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head().getString(4)
-        }
-        OpenIvmCostCountBus.drain(sc)
-        refreshId
-      } finally sc.removeSparkListener(listener)
+    val (id, records) = measuredRefresh(view, hours(3))
     assertMvCorrect(view, frozen(query, hours(3)))
-    org.apache.logging.log4j.LogManager.getLogger(getClass).info(s"Grouped clock slide: ${read.get()} records read")
-    read.get() should be < interior.toLong
+    org.apache.logging.log4j.LogManager.getLogger(getClass).info(s"Grouped clock slide: $records records read")
+    records should be < interior.toLong
     RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == id).map(_.stepName) should contain(
       "clock_window_signed_groups"
     )
     refreshed(view, query, hours(72)).keySet should contain("clock_window_signed_groups")
     sql(s"INSERT INTO $table VALUES (${ts(hours(72))}, NULL, -3)")
-    refreshed(view, query, hours(73)).keySet should not contain "clock_window_signed_groups"
+    refreshed(view, query, hours(73))("clock_window_signed_groups") shouldBe "changed_source"
   }
 
   it("does not sign a nullable count as support or reuse a group without target proof") {
@@ -110,6 +115,55 @@ class GroupedClockAggregateSpec extends IvmParitySpecBase("grouped-clock-aggrega
     spark.conf.set(FeatureGate.ClockWindowRegionProofEnabledKey, "false")
     try refreshed("cwgcs_no_proof", supported, hours(3)).keySet should not contain "clock_window_signed_groups"
     finally spark.conf.unset(FeatureGate.ClockWindowRegionProofEnabledKey)
+  }
+
+  it("slides a stable grouped join without reading the interior or collapsing lookup matches") {
+    val fact   = "cwgcs_join_fact"
+    val lookup = "cwgcs_join_dim"
+    val view   = "cwgcs_join_v"
+    sql(s"CREATE TABLE $fact (event_time TIMESTAMP, id INT, v INT) USING DELTA PARTITIONED BY (event_time)")
+    sql(s"CREATE TABLE $lookup (k INT, grp INT, weight INT) USING DELTA")
+    sql(s"INSERT INTO $lookup VALUES (1, 2, 10), (1, 2, 10), (1, NULL, -7), (2, NULL, 3), (3, 5, NULL), (NULL, 50, 99)")
+    sql(s"INSERT INTO $fact VALUES (${ts(hours(-47))}, 3, 5), (${ts(hours(-47))}, 2, 4), (${ts(hours(1))}, 1, 7), (${ts(
+        hours(1)
+      )}, 1, 7), (${ts(hours(1))}, NULL, 10)")
+    val interior = 32768
+    sql(s"INSERT INTO $fact SELECT ${ts(hours(-12))}, 2, IF(id % 2 = 0, CAST(id AS INT), NULL) FROM range($interior)")
+    val query =
+      s"SELECT grp, COUNT(*) AS n, COUNT(v) AS nn, SUM(v) AS total, COUNT(weight) AS weights, SUM(weight) AS weighted FROM $fact JOIN $lookup ON id = k WHERE $window GROUP BY grp"
+    created(view, query)
+    val (id, records) = measuredRefresh(view, hours(3))
+    assertMvCorrect(view, frozen(query, hours(3)))
+    org.apache.logging.log4j.LogManager.getLogger(getClass).info(s"Grouped join slide: $records records read")
+    records should be < interior.toLong
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .filter(_.refreshId == id)
+      .map(r => r.stepName -> r.detail)
+      .toMap
+      .apply("clock_window_signed_groups") shouldBe "unchanged_source"
+    sql(s"INSERT INTO $lookup VALUES (2, 6, 1)")
+    sql(s"INSERT INTO $fact VALUES (${ts(hours(3))}, 2, 4)")
+    refreshed(view, query, hours(4)).keySet should not contain "clock_window_signed_groups"
+  }
+
+  it("applies grouped source images at the old clock before adding and removing boundary groups") {
+    val table = "cwgcs_images"
+    val view  = "cwgcs_images_v"
+    sql(s"CREATE TABLE $table (id INT, event_time TIMESTAMP, grp INT, v INT) USING DELTA")
+    sql(
+      s"INSERT INTO $table VALUES (1, ${ts(hours(-46))}, NULL, 3), (2, ${ts(hours(-1))}, 1, -5), (3, ${ts(hours(1))}, 2, NULL)"
+    )
+    val query = s"SELECT grp, COUNT(*) AS n, COUNT(v) AS nn, SUM(v) AS total FROM $table WHERE $window GROUP BY grp"
+    created(view, query)
+    sql(
+      s"INSERT INTO $table VALUES (4, ${ts(hours(-1))}, 7, 4), (4, ${ts(hours(-1))}, 7, 4), (5, ${ts(hours(-47))}, 9, 20)"
+    )
+    sql(s"DELETE FROM $table WHERE id = 4")
+    sql(s"UPDATE $table SET grp = NULL, v = NULL, event_time = ${ts(hours(2))} WHERE id = 2")
+    refreshed(view, query, hours(3))("clock_window_signed_groups") shouldBe "changed_source"
+    sql(s"DELETE FROM $table WHERE id IN (2, 3)")
+    refreshed(view, query, hours(4))("clock_window_signed_groups") shouldBe "changed_source"
   }
 
 }

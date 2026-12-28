@@ -3030,8 +3030,11 @@ the counts bound every possible partial sum within `BIGINT`. When exactly one so
 refresh applies its before/after images at the previous clock, then slides the updated input. For an inner equijoin, both the images and the new bands join against the unchanged
 side at its pinned version. Changes to both sides of the join, a skipping policy, or missing proof of the prior target leaves the ordinary clock-window path in charge.
 
-A grouped clock slide (`clock_window_signed_groups`) uses the same signed edges for one stable
-input when the view projects all its simple grouping keys and `COUNT(*)`. That count determines
+A grouped clock slide (`clock_window_signed_groups`) uses the same signed edges for a direct input or a stable
+inner equijoin when the view projects all its simple grouping keys and `COUNT(*)`. Duplicate
+join matches contribute separately. With a verified change batch for a single direct input, the
+refresh applies pre- and post-images at the old clock before sliding the updated groups. A change
+to either input of a join leaves it to the ordinary clock-window path. `COUNT(*)` determines
 whether a group still exists; a non-empty group can have `COUNT(value) = 0` and `SUM(value) IS NULL`.
 Spark groups the stored and edge aggregates together, including NULL keys; the driver does not
 collect the groups. The same source, target-proof and integral-sum restrictions apply.
