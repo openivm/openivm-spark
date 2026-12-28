@@ -130,9 +130,9 @@ abstract class Idle635(kind: String, scenario: String)
     create(view)
     val refreshProbe = view + "_r"; val cineProbe = view + "_c"
     if (schemaCut) { create(refreshProbe); create(cineProbe) }
-    def freeze(df: DataFrame, name: String): Unit =
+    def freezeFrame(df: DataFrame, name: String): Unit =
       spark.createDataFrame(spark.sparkContext.parallelize(df.collect().toSeq), df.schema).createOrReplaceTempView(name)
-    def freeze(expected: String, name: String): Unit = freeze(spark.sql(expected), name)
+    def freeze(expected: String, name: String): Unit = freezeFrame(spark.sql(expected), name)
     def mergedCopy(seed: String, current: String): DataFrame = {
       val accepted = spark
         .sql(s"SELECT k,v FROM $seed")
@@ -232,8 +232,8 @@ abstract class Idle635(kind: String, scenario: String)
       }
       val expectLeft = prefix + "_expect_l"; val expectRight = prefix + "_expect_r"
       if (logLoss) {
-        freeze(mergedCopy(leftSeed, lhs), expectLeft)
-        freeze(mergedCopy(rightSeed, b), expectRight)
+        freezeFrame(mergedCopy(leftSeed, lhs), expectLeft)
+        freezeFrame(mergedCopy(rightSeed, b), expectRight)
       } else {
         freeze(expected(leftSeed, lhs), expectLeft)
         freeze(expected(rightSeed, b), expectRight)
@@ -303,8 +303,8 @@ abstract class Idle635(kind: String, scenario: String)
       sql(s"INSERT INTO $lhs VALUES (40,1,27,NULL)").collect()
       val lNext = prefix + "_next_l"; val rNext = prefix + "_next_r"
       if (logLoss) {
-        freeze(mergedCopy(leftSeed, lhs), lNext)
-        freeze(mergedCopy(rightSeed, b), rNext)
+        freezeFrame(mergedCopy(leftSeed, lhs), lNext)
+        freezeFrame(mergedCopy(rightSeed, b), rNext)
       } else {
         freeze(s"SELECT * FROM $expectLeft UNION ALL SELECT k,v FROM $lhs WHERE uid=40", lNext)
         freeze(s"SELECT * FROM $expectRight", rNext)
