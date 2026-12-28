@@ -227,6 +227,28 @@ abstract class Idle635(kind: String, scenario: String)
       val (missing, extra) = bagDiff(expected, name)
       missing.isEmpty && extra.isEmpty
     }
+    def compensationRows(name: String): String = {
+      val mapper  = new com.fasterxml.jackson.databind.ObjectMapper()
+      val sources = mapper.readTree(cutFor(name)).path("sources")
+      (0 until sources.size()).flatMap { i =>
+        val entry = sources.get(i)
+        if (entry.path("name").asText() != b || entry.path("compensation").isMissingNode) None
+        else {
+          val saved       = entry.path("compensation")
+          val generations = saved.path("generations")
+          val items =
+            if (generations.isArray) (0 until generations.size()).map(generations.get)
+            else Seq(saved)
+          Some(
+            items
+              .flatMap { item =>
+                spark.read.format("delta").load(item.path("path").asText()).toJSON.collect().toVector.sorted
+              }
+              .mkString("[", ",", "]")
+          )
+        }
+      }.mkString
+    }
     if (schemaCut) {
       val issues                                  = scala.collection.mutable.ArrayBuffer.empty[String]
       def check(ok: Boolean, label: String): Unit = if (!ok) { issues += label; () }
@@ -299,7 +321,7 @@ abstract class Idle635(kind: String, scenario: String)
         check(
           missingResume.isEmpty && extraResume.isEmpty,
           s"explicit resume differs from accepted-input oracle: missing=${missingResume.mkString(",")} " +
-            s"extra=${extraResume.mkString(",")}"
+            s"extra=${extraResume.mkString(",")} compensation=${compensationRows(view)}"
         )
         assert(result.isSuccess, result.failed.toOption.map(_.toString).getOrElse(""))
         check(marks.size == 2 && marks.values.forall(_ == 12L), "RESUME did not move both marks to v12")
