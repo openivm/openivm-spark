@@ -78,6 +78,11 @@ class ClockWindowClockDeltaSpec extends IvmParitySpecBase("clock-window-clock-de
     val query = s"SELECT id, event_time, kind FROM cwcd_ev WHERE $window"
     created("cwcd_slide", query)
     val entered = refreshed("cwcd_slide", query, hours(1))
+    val location = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier("cwcd_slide")).get.location
+    val history = sql(s"DESCRIBE HISTORY delta.`$location`").orderBy(org.apache.spark.sql.functions.desc("version"))
+    val written = history.selectExpr("operationMetrics['numOutputRows'] AS rows").head().getString(0).toLong
+    written shouldBe 1L
+    written should be < spark.table("cwcd_slide").count()
     regional(entered)
     entered("clock_window_merged") shouldBe "removed_rows=0;appended_rows=1"
     val both = refreshed("cwcd_slide", query, hours(4))
