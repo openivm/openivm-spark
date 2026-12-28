@@ -40,4 +40,27 @@ class SkippedAntiLookupSpec extends IvmParitySpecBase("skipped-anti-lookup") wit
       assertMvCorrect(mv, query(ledger))
     }
   }
+
+  it("evaluates raw correlated anti membership against accepted lookup rows, not an outer reference in storage") {
+    sql("CREATE DATABASE IF NOT EXISTS ska_inputs")
+    val facts  = "ska_inputs.raw_e"
+    val lookup = "ska_inputs.raw_d"
+    val ledger = "ska_raw_ledger"
+    val mv     = "ska_raw_mv"
+    sql(s"CREATE TABLE $facts (id STRING, t INT) USING DELTA")
+    sql(s"INSERT INTO $facts VALUES ('BLOCKED',1), ('untouched',2), ('untouched',2), (NULL,3)")
+    Seq(lookup, ledger).foreach { d =>
+      sql(s"CREATE TABLE $d (id STRING) USING DELTA")
+      sql(s"INSERT INTO $d VALUES ('BLOCKED'), (NULL)")
+    }
+    def query(d: String): String =
+      s"SELECT e.id,e.t FROM $facts e WHERE NOT EXISTS (SELECT 1 FROM $d l WHERE l.id=e.id)"
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS ${query(lookup)}")
+    sql(s"UPDATE $lookup SET id='untouched' WHERE id='BLOCKED'")
+    refreshMv(mv)
+    assertMvCorrect(mv, query(ledger))
+    Seq(lookup, ledger).foreach(d => sql(s"INSERT INTO $d VALUES ('untouched')"))
+    refreshMv(mv)
+    assertMvCorrect(mv, query(ledger))
+  }
 }
