@@ -3058,8 +3058,20 @@ file that reads as an insert, and the view refreshes. A view
 whose query reads the clock still refreshes. The check
 costs one aggregate of the change rows. Set
 `spark.openivm.refresh.netZeroReloadSkip.enabled=false` to turn it off.
-Inputs that `UPDATE` or `MERGE` changed are checked only with
+The whole-source probe for inputs that `UPDATE` or `MERGE` changed runs only with
 `spark.openivm.refresh.runtimeEmptyDeltaSkip.enabled=true`.
+
+Independently, refreshes cancel balanced change images on the columns each
+consumer reads, including filter and ordering columns, when the query is
+value-determined and those columns can be compared exactly. This also applies
+to signed intercept-mode cascades. An upstream timestamp restamp therefore
+does not rewrite a downstream view that never reads that timestamp. If all
+registered inputs become empty after this cancellation, refresh verifies and
+consumes the input cut without a target write, even with the optional
+whole-source probe disabled. This default skip does not apply to clocked
+queries, recovery or source-rebaselining work. Mixed batches keep their real changes and signed
+multiplicities; floating-point bit patterns and malformed-text safeguards
+remain in force.
 
 ## Opt-in running-window refresh
 
