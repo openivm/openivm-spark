@@ -566,6 +566,11 @@ That publication waits while a command holds or waits for the root, uses the
 application's writer lease but never takes one, so it publishes nothing once
 the lease is released, lost or taken over, and never runs alongside the
 application end's publication.
+V3 counts only the evidence captured by a trusted generation. If collection
+finds a missing object and the full repair fails, that evidence stays pending
+for the next command or the application-end drain. Evidence written after
+capture also stays pending, even when the publication succeeds.
+
 Whenever state sync has a destination, `spark.openivm.stateSync.uri`
 or the home lakehouse's `Files/_openivm-state-sync`, the application's end
 publishes once more if refresh evidence is still unpublished, with the query

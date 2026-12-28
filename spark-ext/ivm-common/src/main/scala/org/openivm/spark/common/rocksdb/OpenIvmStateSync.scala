@@ -2569,6 +2569,7 @@ object OpenIvmStateSync {
       checksum: String,
       archiveBytes: Long,
       mutationGeneration: Option[Long],
+      evidenceGeneration: Long,
       inventory: OpenIvmSnapshotArchive.Inventory,
       objects: Option[OpenIvmSnapshotObjects.Writer],
       contents: Option[OpenIvmIncrementalSnapshot.Inventory] = None,
@@ -2710,16 +2711,19 @@ object OpenIvmStateSync {
             namedUnder,
             publishStarted
           )
+          val trusted = packed.contents.isEmpty ||
+            confirmedGeneration(OpenIvmStateBarrier.root(spark), uri).exists(c =>
+              c.generation == generation && c.trusted
+            )
+          if (packed.contents.isDefined && trusted)
+            OpenIvmStateBarrier.publishedEvidence(spark, packed.evidenceGeneration)
           publication = Some(
             SnapshotPublication(
               generation,
               packed.mutationGeneration,
               packed.checksum,
               packed.archiveBytes,
-              trusted = packed.contents.isEmpty ||
-                confirmedGeneration(OpenIvmStateBarrier.root(spark), uri).exists(c =>
-                  c.generation == generation && c.trusted
-                ),
+              trusted = trusted,
               objectDestination = packed.contents.map(_ => destination)
             )
           )
@@ -2937,6 +2941,7 @@ object OpenIvmStateSync {
             checksum,
             archive.length(),
             capturedMutationGeneration,
+            capturedEvidence,
             inventory,
             objects,
             Some(contents),
@@ -2962,7 +2967,7 @@ object OpenIvmStateSync {
           } else
             try {
               val checksum = OpenIvmSnapshotArchive.pack(capture, files, archive, beforeCopy, Some(inventory))
-              PackedArchive(checksum, archive.length(), capturedMutationGeneration, inventory, None)
+              PackedArchive(checksum, archive.length(), capturedMutationGeneration, capturedEvidence, inventory, None)
             } catch {
               // Even when the expanded inventory fits, incompressible bytes plus ZIP framing can cross the cap.
               case _: OpenIvmSnapshotArchive.ArchiveTooLarge if objects.isDefined =>
@@ -2975,7 +2980,8 @@ object OpenIvmStateSync {
       }
       val onCommitted = () => {
         published = true
-        OpenIvmStateBarrier.publishedEvidence(spark, capturedEvidence)
+        // V3 collection can still invalidate this generation before publishOnce returns.
+        if (packed.contents.isEmpty) OpenIvmStateBarrier.publishedEvidence(spark, packed.evidenceGeneration)
         lastPublicationNanos.put(canonicalLocalRoot(spark), System.nanoTime() - publicationStarted)
         coveredLegacyDrop.foreach { case (state, ticket) => legacyDrops.remove(state, ticket) }
         coveredGuardedDrop.foreach { case (state, ticket) => state.pendingDrop.compareAndSet(ticket, null) }
