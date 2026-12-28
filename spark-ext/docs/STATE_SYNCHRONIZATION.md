@@ -133,14 +133,14 @@ starts writing a newer format.
 
 ### Incremental snapshots (V3)
 
-Set `spark.openivm.stateSync.incremental.enabled=true` at Spark startup to
-use V3 on the first ordinary backup. With the default `false`, a small root
-stays on V2 until the captured tree exceeds 100,000 files or 64 GiB expanded,
-or its ZIP exceeds 64 GiB encoded. Either overflow selects V3 for **the same
-capture**. Once a V3 generation is committed, restarts keep publishing V3
-while the flag is unset. An application started with the flag set to `false`
-publishes V2 again, so that a build without V3 can read the root, unless the
-root holds V3-only state or outgrows V2. Its driver log then says why it still
+Ordinary state-sync publications use V3 from the first backup by default.
+Set `spark.openivm.stateSync.incremental.enabled=false` at Spark startup to
+prefer V2 for roots within its limits. A root that exceeds 100,000 files or
+64 GiB expanded, or whose ZIP exceeds 64 GiB encoded, always uses V3 for **the
+same capture**. Once a V3 generation is committed, restarts keep publishing V3
+unless the application explicitly starts with the flag set to `false`; that
+publishes V2 again so a build without V3 can read the root, unless the root
+holds V3-only state or outgrows V2. Its driver log then says why it still
 publishes V3. See
 [Rolling back to a build without V3](#rolling-back-to-a-build-without-v3).
 
