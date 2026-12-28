@@ -3,7 +3,6 @@ package org.openivm.spark.commands
 import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Expression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Max, Min}
-import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter}
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
@@ -49,10 +48,9 @@ private[commands] object ExactTextCdf {
       case _      => false
     }
     def source(plan: LogicalPlan): Boolean = plan match {
-      case a: SubqueryAlias                                                  => source(a.child)
-      case p: Project if p.projectList.forall(AppendOnlyProjection.rowLocal) => source(p.child)
-      case f: Filter                                                         => source(f.child)
-      case Join(left, right, Inner | LeftOuter, Some(_), _) if multiple      => source(left) && source(right)
+      case a: SubqueryAlias                                             => source(a.child)
+      case f: Filter                                                    => source(f.child)
+      case Join(left, right, Inner | LeftOuter, Some(_), _) if multiple => source(left) && source(right)
       case other => WindowRefreshSources.identifier(other).nonEmpty
     }
     def projection(plan: LogicalPlan): Boolean = plan match {
@@ -65,22 +63,16 @@ private[commands] object ExactTextCdf {
       case u: Union if multiple && !u.byName && !u.allowMissingCol => u.children.forall(projection)
       case _                                                       => false
     }
-    lazy val expanded = InlineCTE(alwaysInline = true)(query)
-    def grouped(plan: LogicalPlan): Boolean = plan match {
-      case p: Project       => grouped(p.child)
-      case a: SubqueryAlias => grouped(a.child)
-      case a: Aggregate =>
-        source(a.child) && a.groupingExpressions.nonEmpty &&
-        (a.groupingExpressions.exists(e => text(e) || readsText(e)) || a.aggregateExpressions.exists(extrema))
-      case _ => false
-    }
     val candidate = meta.refreshType match {
-      case RefreshTypeCode.SimpleProjection           => projection(expanded)
+      case RefreshTypeCode.SimpleProjection           => projection(query)
       case RefreshTypeCode.GroupRecompute if multiple => false
       case RefreshTypeCode.AggregateGroup | RefreshTypeCode.GroupRecompute =>
-        expanded match {
+        query match {
           case Distinct(p: Project) if !multiple => projection(p)
-          case other                             => grouped(other)
+          case a: Aggregate =>
+            source(a.child) && a.groupingExpressions.nonEmpty &&
+            (a.groupingExpressions.exists(e => text(e) || readsText(e)) || a.aggregateExpressions.exists(extrema))
+          case _ => false
         }
       case _ => false
     }
@@ -145,19 +137,11 @@ private[commands] object ExactTextCdf {
   def storedRowsChanged(spark: SparkSession, meta: MvMetadata): Boolean =
     ChangePropagationFactory.forSession(spark).mode == ChangeFeedMode.Cdf && meta.lastVersion >= 0L &&
       meta.refreshPolicy != RefreshPolicy.Full && meta.timeTravelPins.isEmpty &&
-      !meta.properties.contains(DeltaSourcePolicy.Property) &&
+      !meta.properties.contains(ClockedCdf.Property) && !meta.properties.contains(DeltaSourcePolicy.Property) &&
       !SparkTimeTravelSql.hasSnapshotPin(meta.querySql) &&
       (try {
-        val query   = spark.sql(meta.querySql).queryExecution.analyzed
-        val clocked = meta.properties.contains(ClockedCdf.Property)
-        val program =
-          if (clocked)
-            ClockedCdf
-              .prepare(spark, meta.querySql, query, meta.sourceTables, registered = Some(meta))
-              .filter(_.proveGroups)
-          else None
-        (if (clocked) program.nonEmpty
-         else applies(meta, query) || window(meta, query) || ExactDecimalSums.unproven(meta, query)) && {
+        val query = spark.sql(meta.querySql).queryExecution.analyzed
+        (applies(meta, query) || window(meta, query) || ExactDecimalSums.unproven(meta, query)) && {
           val schemas  = MvCommandHelper.collectSourceSchemas(query)._2
           val captured = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, query)
           // The cursor a refresh starts from: the later of the recorded watermark and its receipt.
@@ -166,27 +150,8 @@ private[commands] object ExactTextCdf {
             val saved = meta.changeWatermarks.get(source).collect { case ChangeWatermark.DeltaVersion(v) => v }
             source -> (receipts.get(source).toSeq ++ saved).max
           }.toMap
-          val head    = DeltaTableVersion.requireSnapshot(spark, meta.location)
-          val version = MvStateLag.readVersion(meta, head)
-          program match {
-            case Some(p) =>
-              val prior = captured.atVersions(versions)
-              require(
-                prior.sources.forall(s =>
-                  CdfCreateSnapshots.trackedAtCreate(meta.properties, s.name, s.dataPath, s.tableId, s.version)
-                )
-              )
-              ClockedCdf.verifyBaseline(
-                spark,
-                query,
-                p.previous(meta.properties),
-                prior,
-                head,
-                version,
-                storedProof = true
-              )
-            case None => new Cut(meta, captured).verify(spark, query, version, versions)
-          }
+          val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
+          new Cut(meta, captured).verify(spark, query, MvStateLag.readVersion(meta, head), versions)
           false
         }
       } catch {
@@ -314,7 +279,7 @@ private[commands] object ExactTextCdf {
         }
       // A legacy retraction can shift a count between two still-present keys. Presence-only
       // views recheck membership against the source and do not consume the backing count.
-      val (expected, stored, floating) = InlineCTE(alwaysInline = true)(query) match {
+      val (expected, stored, floating) = query match {
         case Distinct(input: Project)
             if inputs.size == 1 && meta.refreshType == RefreshTypeCode.AggregateGroup &&
               !meta.properties.get(DistinctPresence.Property).contains("true") =>
@@ -353,8 +318,7 @@ private[commands] object ExactTextCdf {
                 throw new IllegalArgumentException("Unverifiable historical CDF text cut: missing count state")
               )
               val physical = prior.initialRows(spark, spark.sql(sql).queryExecution.analyzed)
-              val columns = (proof.keys.map(k => names.physical(k.name)) ++ counts).distinct
-                .map(n => col(DistinctPresence.quote(n)))
+              val columns = (proof.keys.map(names.physical) ++ counts).distinct.map(n => col(DistinctPresence.quote(n)))
               if (ClockedCdf.differs(rows.select(columns: _*), physical.select(columns: _*)))
                 throw new StoredRowsChanged(targetVersion)
             }

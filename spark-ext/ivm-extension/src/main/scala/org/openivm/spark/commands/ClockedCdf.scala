@@ -287,8 +287,7 @@ private[commands] object ClockedCdf {
       previous: Instant,
       cut: CdfCreateSnapshots.Captured,
       head: Snapshot,
-      version: Long,
-      storedProof: Boolean = false
+      version: Long
   ): Unit = {
     val conf = spark.sessionState.conf
     require(!conf.ignoreMissingFiles && !conf.ignoreCorruptFiles, "Baseline verification requires strict file reads")
@@ -298,14 +297,7 @@ private[commands] object ClockedCdf {
     val log = head.deltaLog
     val target =
       CdfCreateSnapshots.Source("target", log.dataPath.toString, head.metadata.id, version, head.schema, false)
-    val held = CdfCreateSnapshots.readSnapshot(spark, target)
-    if (storedProof) {
-      val changed = FloatingSums.derivation(bound) match {
-        case Some(d) => FloatingSums.differs(held, cut.initialRows(spark, d.plan), d)
-        case None    => differs(held, cut.initialRows(spark, bound))
-      }
-      if (changed) throw new ExactTextCdf.StoredRowsChanged(version)
-    } else requireComplete(held, cut.initialRows(spark, bound))
+    requireComplete(CdfCreateSnapshots.readSnapshot(spark, target), cut.initialRows(spark, bound))
     cut.verify(spark)
     val after = log.update()
     require(
@@ -322,8 +314,6 @@ private[commands] object ClockedCdf {
       pushedIntoUnions: Boolean = false
   ) {
     def usesRanges: Boolean = plan.isInstanceOf[RangeGroups]
-    def proveGroups: Boolean = plan.readsPriorInputs && !usesRanges &&
-      plan.frozen.exists(_.isInstanceOf[org.apache.spark.sql.catalyst.plans.logical.Aggregate])
 
     def classification: MvCommandHelper.EffectiveClassification =
       MvCommandHelper.EffectiveClassification(
@@ -480,26 +470,16 @@ private[commands] object ClockedCdf {
           head.version
         )
       }
-      val textWindow = pinned.sources.exists(plan.textWindow) || proveGroups
+      val textWindow = pinned.sources.exists(plan.textWindow)
       if (textWindow && proofQuery.isEmpty) {
         val prior = pinned.before(batches).withCollectedHistory(spark, agedNames)
         val cut   = new ExactTextCdf.ClockedWindow(meta, prior, meta.properties(Property))
         if (
-          !cut.known && (proveGroups || prior.properties
-            .get(CdfCreateSnapshots.Property) != meta.properties.get(CdfCreateSnapshots.Property))
+          !cut.known && prior.properties
+            .get(CdfCreateSnapshots.Property) != meta.properties.get(CdfCreateSnapshots.Property)
         ) {
           // The head keeps the recorded rows (proven above); log cleanup may have removed their version (#315).
-          profile.timeStep("stored_rows_proof") {
-            verifyBaseline(
-              spark,
-              spark.sql(meta.querySql).queryExecution.analyzed,
-              last,
-              prior,
-              head,
-              head.version,
-              storedProof = proveGroups
-            )
-          }
+          verifyBaseline(spark, spark.sql(meta.querySql).queryExecution.analyzed, last, prior, head, head.version)
           cut.remember(meta.lastVersion)
         }
       }

@@ -2405,21 +2405,6 @@ A projected boolean flag based on `current_timestamp()` or `now()` can use
 stable. Each refresh checks for flag changes, including within one day, at
 the recorded instant. Timestamp-based integer ages do not use this fallback.
 
-### Stored groups
-
-When a CDF refresh depends on prior groups, a new driver replays the recorded
-cut before applying changes. This includes STRING groups behind CTEs and
-clocked grouped repairs at the previous evaluation instant. A Delta subscription
-uses its accepted rows, not just the physical snapshot. A mismatch refuses
-`INCREMENTAL STRICT` before changing rows or cursors.
-
-For a direct DOUBLE-valued `SUM` or `AVG`, the proof bounds summation roundoff
-by the group's non-null count and sum of absolute inputs. It follows aliases
-and values passed through windows or left-side lookups when the group keys
-remain visible. It does not relax comparisons of ranks, computed expressions,
-row multiplicity, or other columns. Changes inside the bound cannot be
-distinguished from rounding by the sum alone.
-
 ## Clock windows (`CLOCK_WINDOW_RECOMPUTE`)
 
 A view that reads `current_timestamp()`, `now()` or `current_date()` anywhere
