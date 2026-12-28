@@ -61,6 +61,34 @@ ______________________________________________________________________
 
 ## 7.2 On-disk layout
 
+### Driver-wide native memory
+
+All OpenIVM stores in a JVM share one block cache and write-buffer manager.
+Set `spark.openivm.rocksdb.blockCache.size` in the application's Spark
+configuration before its first store opens (default `128m`). Write buffers
+target half that capacity and are charged to the same cache as data, index,
+and Bloom-filter blocks. Read-only opens and dynamically created column
+families use that cache too. Retained payload reads do not populate it.
+
+Four-KiB allocation arenas avoid reserving large buffers in hundreds of
+mostly idle families. The native shared flush pool is raised to at least four
+workers; OpenIVM does not synchronously flush every store under pressure.
+Write admission retries only RocksDB's pre-write stall status, interruptibly,
+for at most 60 seconds. An exhausted budget fails explicitly instead of
+publishing a partial logical transaction or waiting forever.
+
+This is a shared memory target, not a hard process-RSS limit. Concurrent
+writes and pinned blocks can temporarily exceed the cache capacity; native
+allocator retention, open-store metadata, JVM memory, and other native
+libraries require additional driver overhead. Increasing the number of open
+stores does not create another cache budget. Undersizing the shared budget
+can exhaust admission even with idle stores, so size driver overhead and the
+cache for the deployment's store count and concurrency.
+
+These options do not change keys, values, transaction decisions, or SST
+format. Existing stores open without rebuilding, and an older build can
+still read newly written SSTs.
+
 The warehouse root is Spark's `spark.sql.warehouse.dir`, normalized to a local
 filesystem path before RocksDB opens it.  The current implementation requires
 RocksDB paths to be local: `RocksDBCodec.requireLocalPath` rejects remote URI
