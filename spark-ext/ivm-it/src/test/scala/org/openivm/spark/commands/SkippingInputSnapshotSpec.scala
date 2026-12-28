@@ -119,7 +119,7 @@ class SkippingInputSnapshotSpec extends IvmParitySpecBase("skipping-input-snapsh
     def verify(): Unit = {
       checked(view, query, Map(feed.input -> feed.ledger))
       val replay = sql(s"VERIFY MATERIALIZED VIEW $view").head()
-      withClue(replay.getAs[String]("message")) { replay.getAs[String]("status") shouldBe "PASS" }
+      withClue(replay.toString) { replay.getAs[String]("status") shouldBe "PASS" }
     }
     verify()
     // Undo one update: opposite signs at the same key must cancel without rewriting the other three.
