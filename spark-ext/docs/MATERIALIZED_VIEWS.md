@@ -199,6 +199,16 @@ rebuild, `SET REFRESH POLICY` restores its earlier policy (see
 [Policy switches of a subscription](#policy-switches-of-a-subscription)), and
 `DROP` and `CREATE` keeps its policy.
 
+For a grouped view that outputs every grouping key, the proof allows for
+Spark adding the same values in different orders in a direct `DOUBLE`-valued
+`SUM` or `AVG` (without `DISTINCT` or `FILTER`). For `n` non-null inputs
+with sum of magnitudes `S`, two sums can differ by up to `2 * g(n - 1) * S`,
+where `g(k) = k * u / (1 - k * u)` and `u = 2^-53`. For averages the bound
+is divided by `n` and includes rounding of both divisions. A change inside
+that bound is indistinguishable from rounding unless another output, such
+as `COUNT`, changes. Keys, row multiplicities and other outputs still have
+to match exactly.
+
 A view stores each numeric column that `ROW_NUMBER`, `RANK`, `DENSE_RANK` or
 `NTILE` feeds at the type Spark gives the definition's expression, although
 OpenIVM's compiler types those functions `BIGINT`: a cast of one to `BIGINT` as
@@ -642,7 +652,9 @@ where they can differ between tied rows. Aggregates over the whole partition
 or a `RANGE` frame, and the `RANK` family, give rows with the same partition
 and order values the same value, so `MAX(t) OVER (PARTITION BY id)` beside
 `ROW_NUMBER() OVER (PARTITION BY id ORDER BY t DESC, struct(*))` needs nothing
-more. A `ROW_NUMBER`, `LAG` or `LEAD` with another `OVER` clause can number or
+more. This also holds when Spark projects `struct(*)` below a sibling
+window and a field appears in the output only through an expression such
+as `COALESCE(f.x, c.x)` over a left join. A `ROW_NUMBER`, `LAG` or `LEAD` with another `OVER` clause can number or
 offset identical rows either way: compute it in a subquery, then append it to
 the outer window's `ORDER BY`.
 

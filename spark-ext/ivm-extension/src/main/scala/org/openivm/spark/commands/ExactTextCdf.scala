@@ -1,6 +1,6 @@
 package org.openivm.spark.commands
 
-import org.apache.spark.sql.{AnalysisException, SparkSession}
+import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Expression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Max, Min}
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter}
@@ -266,9 +266,20 @@ private[commands] object ExactTextCdf {
         return
       }
       val rows = StatementClockProjection.previousRows(spark, meta.copy(lastVersion = targetVersion))
+      // Spark adds the values of a FLOAT or DOUBLE SUM or AVG in no fixed order, so CREATE, a refresh that sums a
+      // changed group again and this derivation can each store other last digits (#563). Such a value of a group of n
+      // values whose magnitudes sum to S need only lie within 2 * g(n - 1) * S of the derived one, what two orders of
+      // adding them can differ by (see FloatingSums); groups, their number of rows and every other value compare
+      // exactly. So this proof cannot tell a missing or extra row, or a changed value, from rounding when its effect on
+      // the group's sum is within that bound, unless it also changes a group or a count the view outputs.
+      def derived(plan: LogicalPlan): (DataFrame, Option[FloatingSums.Derivation]) =
+        FloatingSums.derivation(plan) match {
+          case Some(floating) => prior.initialRows(spark, floating.plan) -> Some(floating)
+          case None           => prior.initialRows(spark, plan)          -> None
+        }
       // A legacy retraction can shift a count between two still-present keys. Presence-only
       // views recheck membership against the source and do not consume the backing count.
-      val (expected, stored) = query match {
+      val (expected, stored, floating) = query match {
         case Distinct(input: Project)
             if inputs.size == 1 && meta.refreshType == RefreshTypeCode.AggregateGroup &&
               !meta.properties.get(DistinctPresence.Property).contains("true") =>
@@ -276,27 +287,28 @@ private[commands] object ExactTextCdf {
           val counts = keys
             .groupBy(keys.columns.toSeq.map(k => col(DistinctPresence.quote(k))): _*)
             .agg(count(lit(1)).as(DistinctPresence.CountColumn))
-          counts -> MvProjectionSource.project(
+          val held = MvProjectionSource.project(
             rows,
             query.schema,
             Seq(DistinctPresence.CountColumn),
             PublicOutputNames.of(meta.properties)
           )
+          (counts, held, None)
         case a: Aggregate if inputs.size == 1 && meta.usesBackingDataTable && !a.groupingExpressions.exists(text) =>
           // Public rows can hide a derived group key or its count. Replay CREATE's physical projection.
           val sql = meta.properties.getOrElse(
             SparkExpressionPrepass.RestoredInitialLoadProperty,
             throw new IllegalArgumentException("Unverifiable historical CDF text cut: missing grouping state")
           )
-          prior.initialRows(spark, spark.sql(sql).queryExecution.analyzed) -> rows
+          val (physical, floating) = derived(spark.sql(sql).queryExecution.analyzed)
+          (physical, rows, floating)
         case _ =>
-          prior.initialRows(spark, query) -> MvProjectionSource.project(
-            rows,
-            query.schema,
-            names = PublicOutputNames.of(meta.properties)
-          )
+          val (definition, floating) = derived(query)
+          val held = MvProjectionSource.project(rows, query.schema, names = PublicOutputNames.of(meta.properties))
+          (definition, held, floating)
       }
-      if (ClockedCdf.differs(stored, expected)) throw new StoredRowsChanged(targetVersion)
+      val changed = floating.fold(ClockedCdf.differs(stored, expected))(FloatingSums.differs(stored, expected, _))
+      if (changed) throw new StoredRowsChanged(targetVersion)
       record(proof)
     }
 
