@@ -2974,15 +2974,18 @@ So a view that ranks, for each resource and day, the events whose expiry covers 
 `EXPLODE(SEQUENCE(TO_DATE(event_time), TO_DATE(event_time + INTERVAL 60 HOURS)))`) rewrites only
 the days its new events and the clock reach, and its recompute reads and expands only the events
 whose days fall in them. A view that derives each event's days from the next event's time with
-`LEAD` over all of a resource's events does not qualify, because a new event changes the days of
-the one before it. A change to an input that a left join only matches, such as a dimension of
+`LEAD` over all of a resource's events can also restrict a **clock-only** tick when it exposes
+its generated day (or a supported monotone function of it). For example, with
+`EXPLODE(SEQUENCE(start_day, LEAST(COALESCE(next_day, current_date()), expiry), INTERVAL 1 DAY))`,
+only days between the previous and current clock dates can gain or lose rows. The partition key
+need not reach the output. A change to the events still needs a different proof: a new event
+can change the validity interval of its predecessor. A change to an input that a left join only matches, such as a dimension of
 subscription keys, leaves the region as it is when that side holds the same rows after the change
 as before it.
 
 The refresh recomputes the whole view instead when:
 
-- a moved clock value sits elsewhere: inside an aggregate, a window or a generator that no slice
-  partitions, in an age such as `DATEDIFF(current_date(), d)`, or in a column every row holds;
+- a moved clock value sits elsewhere: inside an aggregate, a window or a generator without a proven day range, in an age such as `DATEDIFF(current_date(), d)`, or in a column every row holds;
 - the compared column does not reach the output, such as a month bound on a partition column the
   view drops, which moves at most twice a month;
 - an input read outside the row-local part changed, a lookup a left join matches holds other rows

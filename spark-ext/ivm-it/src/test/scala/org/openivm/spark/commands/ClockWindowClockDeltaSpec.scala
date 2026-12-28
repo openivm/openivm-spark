@@ -66,6 +66,23 @@ class ClockWindowClockDeltaSpec extends IvmParitySpecBase("clock-window-clock-de
     steps("clock_window_region_skipped")
   }
 
+  it("bounds a daily validity spine by its moving ceiling even when the LEAD key is hidden") {
+    sql("CREATE TABLE cwcd_valid (owner STRING, start_day DATE, expiry DATE) USING DELTA")
+    sql("""INSERT INTO cwcd_valid VALUES ('a', DATE '2026-03-01', DATE '2026-03-20'),
+          |('a', DATE '2026-03-08', DATE '2026-03-20'), ('b', DATE '2026-03-05', DATE '2026-03-10'),
+          |('c', DATE '2026-03-08', DATE '2026-03-20')""".stripMargin)
+    val query =
+      """WITH spans AS (SELECT start_day, expiry,
+        |  LEAD(start_day) OVER (PARTITION BY owner ORDER BY start_day, expiry) AS next_day FROM cwcd_valid)
+        |SELECT EXPLODE(SEQUENCE(start_day,
+        |  LEAST(COALESCE(DATE_SUB(next_day, 1), current_date()), expiry), INTERVAL 1 DAY)) AS snapshot_day
+        |FROM spans""".stripMargin
+    created("cwcd_valid_mv", query)
+    val step = refreshed("cwcd_valid_mv", query, hours(24))
+    regional(step)
+    step("clock_window_merged") shouldBe "removed_rows=0;appended_rows=2"
+  }
+
   private val window =
     "event_time >= current_timestamp() - INTERVAL 48 HOURS AND event_time <= current_timestamp()"
 
