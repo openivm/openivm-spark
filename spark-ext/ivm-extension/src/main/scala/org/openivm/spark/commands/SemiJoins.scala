@@ -230,13 +230,11 @@ private[spark] object SemiJoins extends PredicateHelper {
         val found   = occurrences(analyzed, sql)
         val shapes  = found.map(o => shape(o, sql))
         val refused = shapes.flatMap(_.left.toOption).distinct
-        val anti    = shapes.count(_.exists(_.kind != Semi)) + antiJoins(analyzed)
         val cast = found.collectFirst {
           case t: Term if t.cast.isDefined =>
             refusal(describeTerm(t, sql), s"compares its values as ${t.cast.get.sql} through an implicit cast", CastFix)
         }
         if (refused.nonEmpty || shapes.isEmpty) refused
-        else if (anti > 1) Seq(refusal("The query", AntiJoinsWhy, AntiJoinsFix))
         else cast.toSeq ++ nullTestedOuterColumn(analyzed).map(Incrementalization.outerJoinNullTest)
       case None => Nil
     }
