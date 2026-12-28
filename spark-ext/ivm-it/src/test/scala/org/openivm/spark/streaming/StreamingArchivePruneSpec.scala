@@ -1,0 +1,127 @@
+package org.openivm.spark.streaming
+
+import java.io.File
+import java.net.URI
+
+import com.fasterxml.jackson.databind.ObjectMapper
+import org.apache.hadoop.fs.{FileUtil, Path}
+import org.openivm.spark.common.FeatureGate
+import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
+
+import scala.jdk.CollectionConverters._
+
+/** A rebuild or DROP of a streaming table archives its checkpoint. The archive keeps only OpenIVM's records, which
+  * later operations read, and records the Spark checkpoint data it deleted, the state store included (#513).
+  */
+class StreamingArchivePruneSpec extends IvmParitySpecBase("streaming-archive-prune") with InterceptMode {
+  private val archive = FeatureGate.StreamingCheckpointArchiveUriKey
+
+  override protected def extraSparkConf: Map[String, String] =
+    Map(archive -> new File(warehouseDir, "archive").toURI.toString)
+
+  private val Records = Set(
+    StreamingTableMetadata.ArchiveEventFile,
+    "_openivm",
+    "_openivm-archive-pruned-v1.json"
+  )
+
+  private def target(name: String) =
+    StreamingTableMetadata.resolveDeltaTarget(spark, Seq(name), requireTableIdMarker = true)
+
+  private def declaration(name: String, filter: String) =
+    s"CREATE STREAMING TABLE $name OPTIONS ('outputMode' = 'complete', 'onQueryChange' = 'rebuild') AS " +
+      s"SELECT part, COUNT(*) AS n FROM STREAM ${name}_src WHERE $filter GROUP BY part"
+
+  private def run(statement: String): Unit = {
+    val id     = sql(statement).head().getAs[String]("query_id")
+    val writer = Option(spark.streams.get(id)).getOrElse(fail("No streaming writer"))
+    writer.processAllAvailable()
+    writer.stop()
+  }
+
+  private def fs(path: Path) = path.getFileSystem(spark.sessionState.newHadoopConf())
+
+  // Each archived checkpoint of `t`, with the names it holds apart from checksum files and a DROP's retirement proof.
+  private def archived(t: StreamingTableTarget): Map[Path, Set[String]] = {
+    val dir = StreamingTableMetadata.archivePath(spark, t, spark.conf.get(archive))
+    if (!fs(dir).exists(dir)) Map.empty
+    else
+      fs(dir)
+        .listStatus(dir)
+        .iterator
+        .filter(_.getPath.getName.startsWith(s"${StreamingTableMetadata.CheckpointDirectory}-"))
+        .map(s =>
+          s.getPath -> fs(s.getPath)
+            .listStatus(s.getPath)
+            .map(_.getPath.getName)
+            .filterNot(name => name.startsWith(".") || name.startsWith("_openivm-drop-retirement"))
+            .toSet
+        )
+        .toMap
+  }
+
+  // The entries each pass of an archive's record deleted, apart from checksum files, with their bytes.
+  private def passes(dir: Path): Seq[Map[String, Long]] = {
+    val record = new File(new URI(new Path(dir, "_openivm-archive-pruned-v1.json").toUri.toString))
+    new ObjectMapper().readTree(record).get("passes").elements().asScala.toSeq.map { pass =>
+      pass
+        .get("removed")
+        .elements()
+        .asScala
+        .map(entry => entry.get("name").asText() -> entry.get("bytes").asLong())
+        .filterNot(_._1.startsWith("."))
+        .toMap
+    }
+  }
+
+  private def setUp(name: String): StreamingTableTarget = {
+    sql(s"CREATE TABLE ${name}_src (id INT, part STRING) USING DELTA")
+    sql(s"INSERT INTO ${name}_src VALUES (1, 'a'), (2, 'b'), (3, 'a')")
+    run(declaration(name, "id > 0"))
+    val live  = target(name)
+    val state = new Path(live.checkpointLocation, "state")
+    fs(state).exists(state) shouldBe true
+    live
+  }
+
+  it("keeps only OpenIVM's records in the archive of a rebuilt stateful stream, and records the state it deleted") {
+    val old = setUp("sap_rb")
+    sql("INSERT INTO sap_rb_src VALUES (4, 'b')")
+    run(declaration("sap_rb", "id > 1"))
+    val archives = archived(old)
+    archives should have size 1
+    archives.values.head shouldBe Records
+    val pass = passes(archives.keys.head)
+    pass should have size 1
+    pass.head.keySet should contain allOf ("state", "offsets", "commits", "metadata")
+    pass.head("state") should be > 0L
+    val live = target("sap_rb")
+    fs(new Path(live.checkpointLocation, "state")).exists(new Path(live.checkpointLocation, "state")) shouldBe true
+    assertMvCorrect("sap_rb", "SELECT part, COUNT(*) AS n FROM sap_rb_src WHERE id > 1 GROUP BY part")
+  }
+
+  it("prunes a dropped stream's archive and archives kept whole before, and the DROP still finishes") {
+    val old = setUp("sap_dr")
+    run(declaration("sap_dr", "id > 1"))
+    val earlier = archived(old).keys.head
+    // An archive an earlier build kept whole still holds the stream's state store.
+    val live = target("sap_dr")
+    FileUtil.copy(
+      fs(earlier),
+      new Path(live.checkpointLocation, "state"),
+      fs(earlier),
+      new Path(earlier, "state"),
+      false,
+      spark.sessionState.newHadoopConf()
+    ) shouldBe true
+    sql("DROP STREAMING TABLE sap_dr").head().getAs[String]("status") shouldBe "dropped"
+    spark.catalog.tableExists("sap_dr") shouldBe false
+    val archives = archived(live)
+    archives should have size 2
+    archives.values.foreach(_ shouldBe Records)
+    passes(earlier).map(_.keySet) should have size 2
+    passes(earlier)(1).keySet shouldBe Set("state")
+    passes(earlier)(1)("state") should be > 0L
+    sql("DROP STREAMING TABLE IF EXISTS sap_dr").head().getAs[String]("status") shouldBe "not_found"
+  }
+}
