@@ -338,4 +338,55 @@ class ClockWindowMaintainedAggregatesSpec extends IvmParitySpecBase("clock-windo
       )
     }
   }
+
+  private def groupedJoinInputs(left: String, right: String): Unit = {
+    Seq(left, right).foreach { table =>
+      sql(s"CREATE TABLE $table (id BIGINT, grp STRING, n INT, t TIMESTAMP) USING DELTA")
+    }
+    sql(
+      s"""INSERT INTO $left VALUES (1,'x',7,TIMESTAMP '2026-03-09'), (1,'x',7,TIMESTAMP '2026-03-09'),
+           |(1,'x',NULL,NULL), (1,NULL,NULL,NULL), (2,'x',NULL,TIMESTAMP '2026-03-11'), (NULL,'bad',1,NULL)""".stripMargin
+    )
+    sql(s"""INSERT INTO $right VALUES (1,'a',2,TIMESTAMP '2026-03-01'), (1,'a',2,TIMESTAMP '2026-03-01'),
+           |(1,'a',NULL,NULL), (1,NULL,NULL,NULL), (2,'a',9,TIMESTAMP '2026-03-05'), (NULL,'bad',1,NULL)""".stripMargin)
+  }
+
+  it("maintains a grouped joined core with groups, nullable counts and extrema on both sides") {
+    val left  = "cwma_both_l"
+    val right = "cwma_both_r"
+    val view  = "cwma_both_v"
+    groupedJoinInputs(left, right)
+    val query = s"""WITH p AS (SELECT current_timestamp() AS as_of), g AS (
+                   |  SELECT l.grp AS lg, r.grp AS rg, COUNT(l.n) AS ln, COUNT(r.n) AS rn, COUNT(*) AS pairs,
+                   |         COUNT(l.t) AS times, MAX(l.t) AS last_ts, MIN(r.t) AS first_ts
+                   |  FROM $left l JOIN $right r ON r.id = l.id GROUP BY l.grp, r.grp)
+                   |SELECT g.*, p.as_of FROM g CROSS JOIN p""".stripMargin
+    created(view, query)
+    outcomes(refreshed(view, query, days(1))) shouldBe Map(left -> "rebuilt:no_state", right -> "rebuilt:no_state")
+    sql(s"INSERT INTO $right VALUES (2,'a',NULL,NULL), (1,NULL,17,TIMESTAMP '2026-03-02')")
+    outcomes(refreshed(view, query, days(2))) shouldBe Map(left -> "reused", right -> "updated")
+    sql(s"UPDATE $left SET n = 4 WHERE id = 1 AND grp IS NULL")
+    outcomes(refreshed(view, query, days(3))) shouldBe Map(left -> "updated", right -> "reused")
+    val mixed = query.replace("COUNT(l.n)", "COUNT(l.n + r.n)")
+    intercept[AnalysisException](create("cwma_both_refused", mixed)).getMessage should include(
+      "CLOCK_WINDOW_LOOKUP_TOO_LARGE"
+    )
+  }
+
+  it("maintains a grouped joined core with just a nullable count and a projected join key") {
+    val left  = "cwma_only_l"
+    val right = "cwma_only_r"
+    val view  = "cwma_only_v"
+    groupedJoinInputs(left, right)
+    val query = s"""WITH p AS (SELECT current_timestamp() AS as_of), g AS (
+                   |  SELECT l.id AS k, r.grp AS rg, COUNT(r.n) AS n FROM $left l JOIN $right r ON l.id = r.id
+                   |  GROUP BY l.id, r.grp)
+                   |SELECT g.*, p.as_of FROM g CROSS JOIN p""".stripMargin
+    created(view, query)
+    outcomes(refreshed(view, query, days(1))) shouldBe Map(left -> "rebuilt:no_state", right -> "rebuilt:no_state")
+    sql(s"DELETE FROM $left WHERE n IS NULL")
+    outcomes(refreshed(view, query, days(2))) shouldBe Map(left -> "updated", right -> "reused")
+    sql(s"UPDATE $right SET n = NULL WHERE id = 1")
+    outcomes(refreshed(view, query, days(3))) shouldBe Map(left -> "reused", right -> "updated")
+  }
 }
