@@ -2731,6 +2731,12 @@ scan, when:
 - its text isn't ASCII and the scanned Delta version's statistics for the
   column hold U+FFFD, which a table version is checked for once per column.
 
+When a filter casts a binary constant to text, as in
+`k IN (CAST(X'E7958C' AS STRING), CAST(X'F09F9881' AS STRING))`, Spark evaluates
+the original cast in the refresh program. The native compiler's printable
+representation of those bytes is not the key. A grouped change feed keeps
+the original bytes even when only the filter or join reads the text (#626).
+
 Text that OpenIVM collects from rows to build such a comparison, such as the
 slices of a ranked read, is taken as its bytes, and a folded text constant that
 isn't valid UTF-8 keeps its cast. The opt-in active-keys rewrite leaves a

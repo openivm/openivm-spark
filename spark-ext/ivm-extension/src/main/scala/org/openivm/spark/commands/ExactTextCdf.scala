@@ -53,13 +53,14 @@ private[commands] object ExactTextCdf {
       case Join(left, right, Inner | LeftOuter, Some(_), _) if multiple => source(left) && source(right)
       case other => WindowRefreshSources.identifier(other).nonEmpty
     }
+    def filtersText(plan: LogicalPlan): Boolean = plan.exists {
+      case f: Filter           => f.condition.references.exists(text)
+      case j: Join if multiple => j.condition.exists(_.references.exists(text))
+      case _                   => false
+    }
     def projection(plan: LogicalPlan): Boolean = plan match {
       case p: Project =>
-        source(p.child) && (p.projectList.exists(e => text(e) || readsText(e)) || p.child.exists {
-          case f: Filter           => f.condition.references.exists(text)
-          case j: Join if multiple => j.condition.exists(_.references.exists(text))
-          case _                   => false
-        })
+        source(p.child) && (p.projectList.exists(e => text(e) || readsText(e)) || filtersText(p.child))
       case u: Union if multiple && !u.byName && !u.allowMissingCol => u.children.forall(projection)
       case _                                                       => false
     }
@@ -71,7 +72,8 @@ private[commands] object ExactTextCdf {
           case Distinct(p: Project) if !multiple => projection(p)
           case a: Aggregate =>
             source(a.child) && a.groupingExpressions.nonEmpty &&
-            (a.groupingExpressions.exists(e => text(e) || readsText(e)) || a.aggregateExpressions.exists(extrema))
+            (a.groupingExpressions.exists(e => text(e) || readsText(e)) || a.aggregateExpressions.exists(extrema) ||
+              filtersText(a.child))
           case _ => false
         }
       case _ => false
