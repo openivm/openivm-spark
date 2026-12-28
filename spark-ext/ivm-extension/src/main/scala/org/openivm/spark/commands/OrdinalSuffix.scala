@@ -151,7 +151,7 @@ private[commands] final case class OrdinalSuffix(
           }
         val next =
           last.flatMap(v => old.where(after(v.get(0))).orderBy(sorted(key, 0)).select(leading).take(1).headOption)
-        val region  = next.fold(tail)(v => tail.where(!after(v.get(0))))
+        val region  = next.fold(tail)(v => old.where(!before && !after(v.get(0))))
         val reverse = order.zipWithIndex.map { case (k, i) => sorted(col(quote(k)), i, reverse = true) }
         val seed    = old.where(before).orderBy(reverse: _*).limit(1)
         val saved   = UnionRepairKeys.restrict(region, keys, exclude = true).unionByName(seed)
@@ -320,6 +320,11 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
     require(
       call.isInstanceOf[RowNumber] ||
         (scopedInputs && prefix.nonEmpty && clock.isEmpty && extra.isEmpty && defaultMember.isEmpty &&
+          root.output.forall(a =>
+            CdfNetChangeGrouping.supports(a.dataType) &&
+              !a.name.equalsIgnoreCase(DistinctPresence.SignColumn) &&
+              !a.name.toLowerCase(java.util.Locale.ROOT).startsWith("openivm_float_bits_")
+          ) &&
           win.child.exists {
             case w: Window => w.partitionSpec.nonEmpty; case _ => false
           } &&
