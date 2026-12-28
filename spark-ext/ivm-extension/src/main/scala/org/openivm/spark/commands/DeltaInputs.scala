@@ -1953,6 +1953,12 @@ private[commands] object DeltaInputs extends Logging {
       if (reasons.hasNext) Some(reasons.next()) else None
     }.toOption.flatten
 
+  def canImplicitlyRebaseline(meta: MvMetadata): Boolean = {
+    val entries = readCut(meta.properties(Property)).path("sources").elements().asScala.toVector
+    val skipped = entries.filter(_.path("skip_change_commits").asBoolean(false))
+    skipped.isEmpty || skipped.forall(_.path("accepted_source").asText() == "retained")
+  }
+
   /** Whether a skipping input can be read from its snapshot and a compensation for the commits it skipped. */
   private def recuttable(rule: Rule, schema: StructType): Boolean =
     !rule.managed && rule.projection.exists(p => SkippedCompensation.supports(p.schema(schema)))
@@ -2347,6 +2353,14 @@ private[commands] object DeltaInputs extends Logging {
       else
         throw new DeltaSourceChanges.RecreatedTable(source.dataPath, start, recorded, source.tableId)
           .named(view, source.name)
+    }
+    if (intervals.nonEmpty && entries.exists(_.path("resumed").path("accepted_rows").asText() == "target_state")) {
+      throw new OpenIvmInputRebaselineRequiredException(
+        view,
+        s"Materialized view $view cannot apply new Delta input changes after RESUME preserved its target without " +
+          "a provable accepted-input cut. No source cursor or target rows were advanced. Restore the missing Delta " +
+          "history and retry, or recreate the materialized view from current snapshots with CREATE OR REPLACE."
+      )
     }
     val prior = captured.before(intervals).withTableIds(ids)
     val clock = DateTimeUtils.instantToMicros(program.now)

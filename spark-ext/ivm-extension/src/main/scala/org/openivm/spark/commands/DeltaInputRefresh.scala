@@ -1183,9 +1183,10 @@ private[commands] object DeltaInputRefresh {
     var superseded = Option.empty[String]
     // RESUME INPUTS replaces every row of the view from its inputs' current snapshots, so it needs no proof of the history
     // before it, and supersedes a staged write, including one its write's evidence recorded.
+    val inputResumeReason = if (resume && skipping) DeltaInputs.resumeReason(spark, meta) else None
     val unproven = if (resume) {
       superseded = staged.map(_._1)
-      if (skipping) staged.nonEmpty || unprovenRows else true
+      if (skipping) staged.nonEmpty || unprovenRows || inputResumeReason.nonEmpty else true
     } else
       staged match {
         // Nothing proves the rows a staged write started from once log cleanup removed that history (#327). A rebuild
