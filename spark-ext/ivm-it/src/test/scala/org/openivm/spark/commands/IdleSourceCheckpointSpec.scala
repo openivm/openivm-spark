@@ -31,6 +31,7 @@ class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint
       val lookup: String,
       val view: String,
       val body: String,
+      val sourceLogDir: File,
       val logDir: File
   )
 
@@ -42,35 +43,51 @@ class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint
     CdfWatermarkCatalog.getAll(spark, MvCommandHelper.metaName(meta.name), meta.sourceTables)
   }
 
-  private def fixture(tag: String): Fixture = {
-    val source = s"default.iscp_${tag}_source"
-    val lookup = s"default.iscp_${tag}_lookup"
+  private def fixture(
+      tag: String,
+      projectLookup: Boolean = false,
+      seedSourceToBaseline: Boolean = false,
+      skipListed: Boolean = false,
+      sourceDatabase: String = "default"
+  ): Fixture = {
+    if (sourceDatabase != "default") sql(s"CREATE DATABASE IF NOT EXISTS $sourceDatabase")
+    val source = s"$sourceDatabase.iscp_${tag}_source"
+    val lookup = s"$sourceDatabase.iscp_${tag}_lookup"
     val view   = s"iscp_${tag}_view"
-    val body   = s"SELECT s.id,s.v,l.label FROM $source s LEFT JOIN $lookup l ON s.id=l.id"
+    val body =
+      if (projectLookup) s"SELECT id,label FROM $lookup"
+      else s"SELECT s.id,s.v,l.label FROM $source s LEFT JOIN $lookup l ON s.id=l.id"
     sql(s"CREATE TABLE $source(id INT, v INT) USING DELTA")
     sql(s"INSERT INTO $source VALUES (1,10),(1,10),(2,20)")
+    if (seedSourceToBaseline) for (seed <- 2L to baselineVersion) sql(s"ALTER TABLE $source SET TBLPROPERTIES ('probe.seed'='$seed')")
     sql(s"CREATE TABLE $lookup(id INT, label INT) USING DELTA")
     sql(s"INSERT INTO $lookup VALUES (1,100)")
     sql(s"INSERT INTO $lookup VALUES (2,200)")
     for (seed <- 3L to baselineVersion) sql(s"ALTER TABLE $lookup SET TBLPROPERTIES ('probe.seed'='$seed')")
-    sql(
+    val create =
       s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$queryHash') " +
         s"REFRESH POLICY INCREMENTAL STRICT AS $body"
-    )
+    if (skipListed) {
+      val key = FeatureGate.DeltaInputsSkipChangeCommitsDatabasesKey
+      spark.conf.set(key, sourceDatabase)
+      try sql(create)
+      finally spark.conf.unset(key)
+    } else sql(create)
 
     val previous = DeltaTableVersion.requireSnapshot(spark, lookup)
     previous.version shouldBe baselineVersion
     previous.metadata.configuration.contains("delta.checkpointInterval") shouldBe false
+    val sourceSnapshot = DeltaTableVersion.requireSnapshot(spark, source)
+    if (seedSourceToBaseline) sourceSnapshot.version shouldBe baselineVersion
+    val sourceLogDir = new File(sourceSnapshot.deltaLog.logPath.toUri)
     val logDir = new File(previous.deltaLog.logPath.toUri)
     val aged   = System.currentTimeMillis() - 31L * 24 * 60 * 60 * 1000
-    logDir
-      .listFiles()
-      .filter(file => file.isFile && !file.getName.startsWith("."))
-      .foreach(file => file.setLastModified(aged) shouldBe true)
+    Seq(sourceLogDir, logDir).foreach(_.listFiles().filter(file => file.isFile && !file.getName.startsWith("."))
+      .foreach(file => file.setLastModified(aged) shouldBe true))
     DeltaLog.clearCache()
     refreshMv(view)
     assertMvCorrect(view, body)
-    new Fixture(source, lookup, view, body, logDir)
+    new Fixture(source, lookup, view, body, sourceLogDir, logDir)
   }
 
   private def assertExpiredBaseline(input: Fixture): Unit = {
@@ -105,6 +122,48 @@ class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint
     watermarks(input.view).values should contain(end)
     refreshMv(input.view)
     assertMvCorrect(input.view, input.body)
+  }
+
+  it("refreshes an incremental projection after its source baseline snapshot expires") {
+    val input = fixture("projection", projectLookup = true)
+    sql(s"UPDATE ${input.lookup} SET label=101 WHERE id=1")
+    val end = DeltaTableVersion.requireLatest(spark, input.lookup)
+    end shouldBe baselineVersion + 1L
+    val log = DeltaTableVersion.requireSnapshot(spark, input.lookup).deltaLog
+    assertExpiredBaseline(input)
+    assertUpdateFeed(log, end)
+
+    refreshOutcome(input.view) shouldBe "incremental_executed"
+    assertMvCorrect(input.view, input.body)
+    watermarks(input.view).values should contain(end)
+  }
+
+  it("keeps skip-listed rows while advancing over expired update and delete commits") {
+    val input = fixture(
+      "skiplisted",
+      seedSourceToBaseline = true,
+      skipListed = true,
+      sourceDatabase = "iscp_skiplisted_db"
+    )
+    val policies = DeltaInputs.recordedPolicies(MvCatalog.lookup(spark, TableIdentifier(input.view)).get)
+    policies.values.map(_.skip).toSet shouldBe Set(true)
+
+    sql(s"UPDATE ${input.source} SET v=11 WHERE id=1")
+    sql(s"UPDATE ${input.lookup} SET label=101 WHERE id=1")
+    sql(s"INSERT INTO ${input.source} VALUES (3,30)")
+    sql(s"INSERT INTO ${input.lookup} VALUES (3,300)")
+    sql(s"DELETE FROM ${input.source} WHERE id=2")
+    sql(s"DELETE FROM ${input.lookup} WHERE id=2")
+    val end = DeltaTableVersion.requireLatest(spark, input.lookup)
+    end shouldBe baselineVersion + 3L
+    assertExpiredBaseline(input)
+    val sourceLog = DeltaTableVersion.requireSnapshot(spark, input.source).deltaLog
+    intercept[Exception](sourceLog.getSnapshotAt(baselineVersion))
+
+    refreshOutcome(input.view) shouldBe "incremental_executed"
+    val expected = "SELECT * FROM VALUES (1,10,100),(1,10,100),(2,20,200),(3,30,300) AS t(id,v,label)"
+    assertMvCorrect(input.view, expected)
+    watermarks(input.view).values.toSet shouldBe Set(end)
   }
 
   it("refreshes incrementally after maintenance-only OPTIMIZE checkpoints v10") {
