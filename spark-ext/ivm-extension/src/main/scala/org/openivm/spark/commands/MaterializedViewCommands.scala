@@ -12391,6 +12391,13 @@ case class RefreshMaterializedViewCommand(
                 )
               }
             catch {
+              case changed: ExactTextCdf.StoredRowsChanged =>
+                decisionReason = Some(ExactTextCdf.StoredRowsChanged.Reason)
+                if (meta.refreshPolicy == RefreshPolicy.IncrementalStrict) {
+                  emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
+                  throw ExactTextCdf.StoredRowsChanged.refusal(viewLabel, changed)
+                }
+                return executeFull(ExactTextCdf.StoredRowsChanged.Reason)
               case missing: ClockedCdf.MissingPriorInputFile if missing.raced =>
                 refuseLostHistory(s"prior image of '${missing.source}'", missing.cause)
               case _: ClockedCdf.MissingPriorInputFile => return executeFull("cdf_rebaseline")
