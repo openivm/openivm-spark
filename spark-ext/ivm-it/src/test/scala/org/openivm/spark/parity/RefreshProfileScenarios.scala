@@ -76,6 +76,11 @@ abstract class RefreshProfileScenarios extends IvmParitySpecBase("refresh-profil
       span should include("outcome=")
       clearProfile()
       sql("CREATE MATERIALIZED VIEW IF NOT EXISTS profile_mv1 AS SELECT k, SUM(v) AS s FROM profile_t1 GROUP BY k")
+      val restated = detailsForStep(showProfile(), "create_guard_restated")
+      restated should have size 1
+      restated.head should include("start_monotonic_ns=")
+      clearProfile()
+      sql("CREATE MATERIALIZED VIEW IF NOT EXISTS profile_mv1 AS SELECT k, MAX(v) AS s FROM profile_t1 GROUP BY k")
       val details = detailsForStep(showProfile(), "create_guard_discovery")
       details should have size 1
       details.head should include("start_monotonic_ns=")
