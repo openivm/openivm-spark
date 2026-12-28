@@ -2,8 +2,11 @@ package org.openivm.spark.streaming
 
 import java.io.File
 import java.net.URI
+import java.nio.charset.StandardCharsets
+import java.util.UUID
 
 import com.fasterxml.jackson.databind.ObjectMapper
+import com.fasterxml.jackson.databind.node.ObjectNode
 import org.apache.hadoop.fs.{FileUtil, Path}
 import org.openivm.spark.common.FeatureGate
 import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
@@ -44,6 +47,18 @@ class StreamingArchivePruneSpec extends IvmParitySpecBase("streaming-archive-pru
   }
 
   private def fs(path: Path) = path.getFileSystem(spark.sessionState.newHadoopConf())
+
+  private def readBytes(path: Path): Array[Byte] = {
+    val in = fs(path).open(path)
+    try in.readAllBytes()
+    finally in.close()
+  }
+
+  private def writeBytes(path: Path, bytes: Array[Byte]): Unit = {
+    val out = fs(path).create(path, true)
+    try out.write(bytes)
+    finally out.close()
+  }
 
   // Each archived checkpoint of `t`, with the names it holds apart from checksum files and a DROP's retirement proof.
   private def archived(t: StreamingTableTarget): Map[Path, Set[String]] = {
@@ -168,4 +183,56 @@ class StreamingArchivePruneSpec extends IvmParitySpecBase("streaming-archive-pru
     passes(earlier)(1)("state") should be > 0L
     sql("DROP STREAMING TABLE IF EXISTS sap_dr").head().getAs[String]("status") shouldBe "not_found"
   }
+
+  for (corruption <- Seq("unparseable", "mismatch", "definition_tail", "definition_root", "event_tail", "event_root"))
+    it(s"does not prune an older archive with unproven ownership ($corruption)") {
+      val name = s"sap_bad_$corruption"
+      val old  = setUp(name)
+      run(declaration(name, "id > 1"))
+      val earlier = archived(old).keys.head
+      val live    = target(name)
+      for (entry <- Seq("state", "offsets"))
+        FileUtil.copy(
+          fs(earlier),
+          new Path(live.checkpointLocation, entry),
+          fs(earlier),
+          new Path(earlier, entry),
+          false,
+          spark.sessionState.newHadoopConf()
+        ) shouldBe true
+      val file = new Path(
+        earlier,
+        if (corruption.startsWith("event")) StreamingTableMetadata.ArchiveEventFile
+        else s"${StreamingTableMetadata.OpenIvmDirectory}/${StreamingTableMetadata.DefinitionFile}"
+      )
+      val invalid = corruption match {
+        case "unparseable" => "{".getBytes(StandardCharsets.UTF_8)
+        case "mismatch" =>
+          val mapper   = new ObjectMapper()
+          val manifest = mapper.readTree(readBytes(file))
+          manifest.get("target").asInstanceOf[ObjectNode].put("tableId", UUID.randomUUID().toString)
+          mapper.writeValueAsBytes(manifest)
+        case value =>
+          val suffix = if (value.endsWith("_tail")) "\n{trailing-invalid-json" else "\n{}"
+          readBytes(file) ++ suffix.getBytes(StandardCharsets.UTF_8)
+      }
+      writeBytes(file, invalid)
+      val receipt = new Path(earlier, StreamingTableMetadata.ArchivePrunedFile)
+      if (corruption.contains("_")) fs(receipt).delete(receipt, false) shouldBe true
+      def inventory(): Map[String, Seq[Byte]] = {
+        val files  = fs(earlier).listFiles(earlier, true)
+        val result = Map.newBuilder[String, Seq[Byte]]
+        while (files.hasNext) {
+          val path = files.next().getPath
+          result += path.toString -> readBytes(path).toSeq
+        }
+        result.result()
+      }
+      val before = inventory()
+      sql(s"DROP STREAMING TABLE $name").head().getAs[String]("status") shouldBe "dropped"
+      inventory() shouldBe before
+      val fresh = archived(live) - earlier
+      fresh should have size 1
+      fresh.values.head shouldBe Records
+    }
 }

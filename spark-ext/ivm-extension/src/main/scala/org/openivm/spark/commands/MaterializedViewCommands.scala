@@ -4768,15 +4768,6 @@ case class CreateMaterializedViewCommand(
   private def statement(spark: SparkSession): Seq[Row] = {
     LakehouseRoots.bind(spark, name, "Materialized view")
     OpenIvmStateSync.checkWriter(spark)
-    // A view whose state an earlier driver kept is refused before anything changes; CREATE OR REPLACE releases it (#486).
-    if (!orReplace && replacing.isEmpty)
-      LostViewState.leftover(spark, name).filter(_.refreshed).foreach { left =>
-        throw LostViewState.refusal(
-          spark,
-          left,
-          if (ifNotExists) "CREATE MATERIALIZED VIEW IF NOT EXISTS" else "CREATE MATERIALIZED VIEW"
-        )
-      }
     // A statement may name a view the way a managed lakehouse reports it; act on the name its row was published with.
     val published = MvCatalog.publishedName(spark, name)
     if (published != name) return copy(name = published).run(spark)
@@ -5253,6 +5244,15 @@ case class CreateMaterializedViewCommand(
           Map("relationName" -> sqlIdent(name))
         )
       case None =>
+        // A pending CREATE can have reverse edges but no row. Only the locked lookup distinguishes it from a live view.
+        if (replacing.isEmpty)
+          LostViewState.unregistered(spark, name).filter(_.refreshed).foreach { left =>
+            throw LostViewState.refusal(
+              spark,
+              left,
+              if (ifNotExists) "CREATE MATERIALIZED VIEW IF NOT EXISTS" else "CREATE MATERIALIZED VIEW"
+            )
+          }
         // An async DROP may have removed the row only locally. Publish it before the name gets a new generation.
         if (CommandConcurrencyInjection.nameReuseFenced)
           Seq(MvCatalog.qualifiedName(spark, name), TableIdentifier(name.table))
@@ -7290,6 +7290,24 @@ case class CreateMaterializedViewCommand(
                   logWarning(s"[openivm] ${metaName(name)} is registered but its edges keep the load proof: $error")
               }
             publishedMeta
+          }
+        }
+        // A fresh single-commit CTAS already evaluated this exact cut. Recovered, reused or lenient loads
+        // must not seed a proof for the first grouped refresh.
+        if (
+          cdfInitialView.nonEmpty && groupedInitial.isEmpty && published.lastVersion == 0L && !reusedDeltaPath && recovering.isEmpty &&
+          !spark.sessionState.conf.ignoreMissingFiles && !spark.sessionState.conf.ignoreCorruptFiles &&
+          clocked.exists(_.proveGroups)
+        ) {
+          for (captured <- cdfCreateSnapshots; clock <- published.properties.get(ClockedCdf.Property)) {
+            new ExactTextCdf.ClockedWindow(
+              spark,
+              published,
+              captured,
+              clock,
+              published.properties.get(DeltaSourcePolicy.Property)
+            )
+              .remember(published.lastVersion)
           }
         }
         replaceJournal.foreach { journal =>
