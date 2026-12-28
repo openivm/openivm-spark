@@ -116,6 +116,7 @@ private[spark] object MaterializedViewReplacement extends Logging {
       case None =>
         // What an earlier driver left of a view whose state it kept is released, and the view created again (#486).
         LostViewState.leftover(spark, cmd.name).foreach { left =>
+          DeltaInputs.requireListedInputs(spark, cmd)
           LostViewState.requireUnread(spark, left, "CREATE OR REPLACE MATERIALIZED VIEW")
           RefreshMutex.withLocks(Nil, mvLockKeys(spark, cmd.name, None)) {
             MvCatalog.withLifecycle(spark, cmd.name)(LostViewState.release(spark, left))
