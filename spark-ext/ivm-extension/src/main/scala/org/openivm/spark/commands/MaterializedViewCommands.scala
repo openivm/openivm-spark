@@ -5028,8 +5028,10 @@ case class CreateMaterializedViewCommand(
                   .fold(named)(definition => named.copy(originalQueryText = definition))
                 // Held from before the first reverse-index write until publication or rollback cleans up.
                 MvCatalog.withLifecycle(isolated, create.name) {
-                  val outcome = create.runCreate(
+                  val retry = new ManagedCreateRetry
+                  def attempt(): String = create.runCreate(
                     isolated,
+                    retry,
                     profile,
                     sqlLog,
                     createUpstreamReadKeys.toSet,
@@ -5048,6 +5050,7 @@ case class CreateMaterializedViewCommand(
                       publication.metadataPublicationAttempted = attempted
                     }
                   )
+                  val outcome = retry.once(attempt())
                   // A view created before gets its extended statistics turned off once, when this CREATE restates it.
                   MvCatalog
                     .lookupForRelation(isolated, create.name)
@@ -5150,6 +5153,7 @@ case class CreateMaterializedViewCommand(
 
   private def runCreate(
       spark: SparkSession,
+      retry: ManagedCreateRetry,
       profile: RefreshProfile,
       sqlLog: RefreshSqlLog,
       expectedUpstreamMvLockKeys: Set[String],
@@ -6644,6 +6648,7 @@ case class CreateMaterializedViewCommand(
       target.metadata.id -> target.version
     }
     val rollbackOwnedArtifactsOnFailure = !preexistingCatalogRegistration && !preexistingDeltaPath
+    var failedManagedLoad               = Option.empty[Throwable]
     var dataWriteMs                     = 0L
     var dataWriteDetail                 = ""
     var catalogPublicationMs            = 0L
@@ -6990,7 +6995,13 @@ case class CreateMaterializedViewCommand(
                             Thread.currentThread().interrupt()
                             throw t
                         }
-                      case Left(t) => throw t
+                      case Left(t) =>
+                        if (
+                          managedDataTarget.isDefined && requiredColumns.isEmpty && cdf && !usesBackingDataTable &&
+                          !orReplace && replacing.isEmpty && archived.isEmpty && recovery.isEmpty
+                        )
+                          failedManagedLoad = Some(t)
+                        throw t
                     }
                   } finally {
                     val ms = (System.nanoTime() - attemptT0) / 1000000L
@@ -7345,6 +7356,13 @@ case class CreateMaterializedViewCommand(
                 cleanupFailedCreateArtifacts(spark, name, dataIdent, dataLocation, writtenDataTableId)
                 try discardIfRolledBack()
                 catch { case NonFatal(cleanupFailure) => t.addSuppressed(cleanupFailure) }
+                if (failedManagedLoad.exists(_ eq t) && !reusedDeltaPath && !publicationRecorded)
+                  retry.afterRollback(t) {
+                    val path = new Path(dataLocation)
+                    !SessionCatalogLookup.tableExists(spark, dataIdent) &&
+                    MvCatalog.lookupStored(spark, name).isEmpty &&
+                    !path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path)
+                  }
               }
             }
           catch { case NonFatal(rollbackFailure) => t.addSuppressed(rollbackFailure) }
