@@ -13146,8 +13146,18 @@ case class RefreshMaterializedViewCommand(
           ) {
             pinned.verify(spark)
             val target = spark.read.format("delta").load(meta.location).schema
+            val moved = for {
+              program <- clockedProgram
+              before  <- ClockedCdf.recordedInstant(meta)
+              column <- ClockWindow.movedColumn(
+                spark,
+                originalAnalyzed,
+                org.apache.spark.sql.catalyst.util.DateTimeUtils.instantToMicros(before),
+                org.apache.spark.sql.catalyst.util.DateTimeUtils.instantToMicros(program.now)
+              )
+            } yield column
             if (
-              RecomputeDiff.supports(target) &&
+              moved.isEmpty && RecomputeDiff.supports(target) &&
               ClockedCdf.sameColumns(
                 target.fields.toSeq.map(f => f.name -> f.dataType),
                 update.rows.schema.fields.toSeq.map(f => f.name -> f.dataType)
