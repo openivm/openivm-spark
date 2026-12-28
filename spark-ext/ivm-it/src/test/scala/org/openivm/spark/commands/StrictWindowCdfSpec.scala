@@ -18,6 +18,7 @@ import org.openivm.spark.common.{
   RefreshPolicy,
   RefreshProfileCatalog
 }
+import org.openivm.spark.executor.DistributedRowNumberExec
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import scala.collection.mutable
@@ -82,8 +83,9 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
         case _ => fail(s"No input row metric for ${n.simpleString} in $view")
       }
     def windowRows(n: SparkPlanInfo): Vector[Long] = {
-      val below = n.children.toVector.flatMap(windowRows)
-      if (n.nodeName != "Window") below
+      val below   = n.children.toVector.flatMap(windowRows)
+      val ranking = n.nodeName == "Window" || n.nodeName == DistributedRowNumberExec.NodeName
+      if (!ranking) below
       else {
         n.children.size shouldBe 1
         inputRows(n.children.head) +: below
