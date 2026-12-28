@@ -302,7 +302,9 @@ abstract class Idle635(kind: String, scenario: String)
         freeze(s"SELECT * FROM $expectRight", rNext)
         refresh("after_rebuild", query(lNext, rNext))
         check(
-          bag("NEXT_ACCEPTED", query(lNext, rNext)) && marks.size == 2 && marks.values.forall(_ == 13L),
+          bag("NEXT_ACCEPTED", query(lNext, rNext)) && marks.size == 2 && marks.get(lhs).contains(13L) && marks
+            .get(b)
+            .contains(12L),
           "follow-up cut incorrect"
         )
       }

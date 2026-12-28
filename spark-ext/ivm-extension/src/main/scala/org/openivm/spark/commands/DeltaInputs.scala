@@ -1956,7 +1956,7 @@ private[commands] object DeltaInputs extends Logging {
   def canImplicitlyRebaseline(meta: MvMetadata): Boolean = {
     val entries = readCut(meta.properties(Property)).path("sources").elements().asScala.toVector
     val skipped = entries.filter(_.path("skip_change_commits").asBoolean(false))
-    skipped.isEmpty || skipped.forall(_.path("accepted_source").asText() == "retained")
+    skipped.isEmpty || skipped.forall(_.path("history_id").asText().nonEmpty)
   }
 
   /** Whether a skipping input can be read from its snapshot and a compensation for the commits it skipped. */
