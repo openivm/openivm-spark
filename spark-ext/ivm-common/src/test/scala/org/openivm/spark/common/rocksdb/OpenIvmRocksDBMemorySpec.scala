@@ -130,7 +130,12 @@ class OpenIvmRocksDBMemorySpec extends AnyFunSpec with Matchers with Eventually 
   it("reclaims aggregate memtable charges across idle stores and dynamically created families") {
     withMemory(OpenIvmRocksDBMemory.DefaultCapacity) { memory =>
       val stores = Array.tabulate(854)(i =>
-        new OpenIvmRocksDB(newDir(s"pressure-$i"), OpenIvmRocksDBConf.default, Seq("meta"), memory = memory)
+        new OpenIvmRocksDB(
+          newDir(s"pressure-$i"),
+          OpenIvmRocksDBConf.default,
+          Seq("meta", "properties", "consumed", "cdf_watermarks"),
+          memory = memory
+        )
       )
       val pool    = Executors.newFixedThreadPool(32)
       val flushes = new AtomicInteger()
