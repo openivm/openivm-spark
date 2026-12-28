@@ -1962,7 +1962,7 @@ private[commands] object DeltaInputs extends Logging {
       case Some(Success(plan)) =>
         val (readable, skipped) = plan.readableSkipped
         val accepted            = plan.accepted.map { case (from, to) => to - from + 1L }.sum
-        (readable, skipped, skipped.size.toLong, accepted)
+        (Some(readable), skipped, skipped.size.toLong, accepted)
       case Some(Failure(failure)) if lossy && CdfChangeAvailability.isChangeDataUnavailable(failure) =>
         // An explicit resume may accept an unread interval; retain only the prior accepted rows and mark it unread.
         val unreadCount = source.version - old.source.version
