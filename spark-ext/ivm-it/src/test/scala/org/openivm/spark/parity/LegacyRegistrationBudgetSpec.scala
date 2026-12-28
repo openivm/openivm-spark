@@ -18,7 +18,8 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
   * A view created by its bare name, as dbt creates every model, is looked up through `MvCatalog.legacyMatches`, which
   * reads the session catalog and analyzes the relation. Every one of those metastore reads runs inside Spark's
   * globally synchronized Hive client (`HiveExternalCatalog.withClient`), so concurrent refreshes pay them one after
-  * another. A refresh holds the refresh lock of each upstream it looks up, and verifies its relation once.
+  * another. A refresh holds the refresh lock of each upstream it looks up, and verifies those stored as tables together,
+  * over one reading of their catalog entries.
   *
   * The reads are counted against a real (Derby-backed) Hive metastore because only the Hive path emits the audit
   * records that make them observable.
@@ -96,7 +97,7 @@ class LegacyRegistrationBudgetSpec extends IvmParitySpecBase("legacy-registratio
   }
 
   describe("a refresh over upstream views stored under bare names") {
-    it("verifies the relation of each upstream once") {
+    it("verifies the relations of its upstreams without looking each of them up") {
       sql("""INSERT INTO lrb_src_events
             |SELECT id, concat('path-', id % 20), CAST(id % 7 AS INT) FROM range(1000, 1012)""".stripMargin)
       sql("UPDATE lrb_src_capacity SET customer = 'cust-9' WHERE path IN ('path-3', 'path-4')")
@@ -115,7 +116,9 @@ class LegacyRegistrationBudgetSpec extends IvmParitySpecBase("legacy-registratio
       val (_, read) = verifications(refreshMv("lrb_star"))
       val inRefresh = upstreams.map(upstream => upstream -> read.count(_.startsWith(upstream))).toMap
       info(s"get_table reads to verify a relation: $perLookup; in the refresh: $inRefresh")
-      withClue(s"verifications in the refresh, ${read.mkString(", ")}: ")(inRefresh shouldBe perLookup)
+      withClue(s"verifications in the refresh, ${read.mkString(", ")}: ")(
+        inRefresh shouldBe upstreams.map(_ -> 0).toMap
+      )
       assertMvCorrect("lrb_star", star)
     }
 

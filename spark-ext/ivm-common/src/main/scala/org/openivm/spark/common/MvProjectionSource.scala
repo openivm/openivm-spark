@@ -23,10 +23,15 @@ object MvProjectionSource {
 
   def projectionView(spark: SparkSession, source: String): Option[View] =
     // A path or a catalog table is no view; analyzing it would list its log only to find that out.
-    if (PathInputs.pathOf(source).isDefined || DeltaTableVersion.catalogTable(spark, source).isDefined) None
+    if (PathInputs.pathOf(source).isDefined) None
     else
-      try projection(spark.table(source).queryExecution.analyzed)
-      catch { case _: AnalysisException => None }
+      StatementRelations.registered(spark, Seq(source)).get(source) match {
+        case Some(plan)                                                      => projection(plan)
+        case None if DeltaTableVersion.catalogTable(spark, source).isDefined => None
+        case None =>
+          try projection(StatementRelations.table(spark, source).queryExecution.analyzed)
+          catch { case _: AnalysisException => None }
+      }
 
   def isProjection(spark: SparkSession, source: String): Boolean = projectionView(spark, source).nonEmpty
 

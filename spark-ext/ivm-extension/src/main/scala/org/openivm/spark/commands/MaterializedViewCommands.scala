@@ -2709,8 +2709,13 @@ private[commands] object MvCommandHelper {
       sources: Seq[String]
   ): Map[DirectMvDependency, Long] = {
     val viewMeta = metaName(view)
-    deps.map { dep =>
-      val upstreamKey = spark.sessionState.sqlParser.parseTableIdentifier(dep.key)
+    val keys     = deps.map(dep => dep -> spark.sessionState.sqlParser.parseTableIdentifier(dep.key))
+    // One reading of the catalog, under the locks, verifies the upstreams stored as tables and that each is registered.
+    val registered = MvCatalog.registeredTogether(
+      spark,
+      keys.flatMap { case (_, key) => key +: MaterializedViewLifecycle.upstreamNames(spark, key, sources) }
+    )
+    keys.map { case (dep, upstreamKey) =>
       val upstreamMeta =
         try MvCatalog.lookup(spark, upstreamKey)
         catch {
@@ -2723,7 +2728,7 @@ private[commands] object MvCommandHelper {
       upstreamMeta match {
         case None =>
           mvDependencyMapFailClosed(viewMeta, s"upstream managed materialized view '${dep.key}' no longer exists")
-        case Some(meta) if MaterializedViewLifecycle.detachedUpstream(spark, upstreamKey, meta, sources) =>
+        case Some(meta) if MaterializedViewLifecycle.detachedUpstream(spark, upstreamKey, meta, sources, registered) =>
           throw MaterializedViewLifecycle.orphanedUpstream(viewMeta, upstreamKey)
         case Some(meta) =>
           mvBackingIdentity(spark, meta) match {
@@ -8414,6 +8419,10 @@ case class RefreshMaterializedViewCommand(
         }
     }
 
+    // What a view's definition looks like now, over the relations this refresh has already analyzed.
+    def currentDefinition(meta: MvMetadata): LogicalPlan =
+      AppendOnlyProjection.analyzeByName(spark, meta.querySql, meta.sourceTables)
+
     val refreshT0  = System.nanoTime()
     val viewLabel  = sqlIdent(name)
     val viewMeta   = metaName(name)
@@ -9307,7 +9316,7 @@ case class RefreshMaterializedViewCommand(
         !changeFeedSources.forall(source => lockedKeys.contains(qualifiedSourceKey(spark, source))) &&
         meta.sourceTables.map(_.split("\\.").last.toLowerCase(java.util.Locale.ROOT)).distinct.size ==
         meta.sourceTables.distinct.size &&
-        JoinedCdfCut.rereadsInputs(meta.refreshType, Try(spark.sql(meta.querySql).queryExecution.analyzed).toOption)
+        JoinedCdfCut.rereadsInputs(meta.refreshType, Try(currentDefinition(meta)).toOption)
       // Retain the snapshots that determined the change ranges, including quiet
       // inputs. A later lookup can observe a commit outside this refresh, or a
       // name that now resolves to another physical table.
@@ -9331,10 +9340,11 @@ case class RefreshMaterializedViewCommand(
       val collectCut     = collectInputs || collectClocked
       lazy val resolvedCdf = if (canBindCdf && lockedUpstreams.nonEmpty && (!forcedFull || plainFull)) {
         val locked = lockedUpstreams.map(dep => qualifiedSourceKey(spark, dep.key) -> dep).toMap
+        val read   = StatementRelations.tables(spark, changeFeedSources)
         changeFeedSources.distinct.flatMap { source =>
           locked.get(qualifiedSourceKey(spark, source)).flatMap { dep =>
             Try {
-              val rows = spark.table(source)
+              val rows = read(source)
               val plan = rows.queryExecution.analyzed
               for {
                 _   <- WindowRefreshSources.identifier(plan)
@@ -9954,9 +9964,9 @@ case class RefreshMaterializedViewCommand(
           }
         } else Map.empty[String, Snapshot]
       // A substitute whose inputs changed under it can fail analysis in any way, none of which proves it.
-      def boundRows(source: String): DataFrame =
+      def boundRows(source: String, read: String => DataFrame = spark.table(_)): DataFrame =
         try {
-          val rows = spark.table(source)
+          val rows = read(source)
           rows.queryExecution.analyzed
           rows
         } catch { case e: AnalysisException => throw unboundSource(source, e) }
@@ -9974,7 +9984,8 @@ case class RefreshMaterializedViewCommand(
         }
       def verifyProjectionBinding(): Unit = {
         if (!collectJoin && inputCut.nonEmpty) CdfCreateSnapshots.verifyCollected(spark, inputCut)
-        projectionFeeds.foreach { case (source, end) => projectionSource(source, end, boundRows(source)) }
+        val read = StatementRelations.tables(spark, projectionFeeds.keys.toSeq)
+        projectionFeeds.foreach { case (source, end) => projectionSource(source, end, boundRows(source, read)) }
         verifyQuietWrappers()
       }
 
@@ -10948,7 +10959,7 @@ case class RefreshMaterializedViewCommand(
         meta,
         freshSchemas,
         freshIdentities,
-        () => spark.sql(meta.querySql).queryExecution.analyzed
+        () => currentDefinition(meta)
       ) match {
         case SourceFingerprint.Changed(freshFingerprint) =>
           emitEnd("schema_drift", meta.refreshTypeName, changeBatches.size)
@@ -20934,7 +20945,21 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
     * a bare-name CREATE of the upstream records it, names the upstream in the database the reader's SQL read it from:
     * the database of each of the reader's `sources` that names the upstream, or its backing table.
     */
-  def detachedUpstream(spark: SparkSession, key: TableIdentifier, meta: MvMetadata, sources: Seq[String]): Boolean = {
+  def detachedUpstream(
+      spark: SparkSession,
+      key: TableIdentifier,
+      meta: MvMetadata,
+      sources: Seq[String],
+      registered: Set[TableIdentifier] = Set.empty
+  ): Boolean =
+    upstreamNames(spark, key, sources).forall(name => !registered(name) && detached(spark, name, meta))
+
+  /** The names under which a reader of `sources` reads the upstream its dependency `key` names. */
+  private[commands] def upstreamNames(
+      spark: SparkSession,
+      key: TableIdentifier,
+      sources: Seq[String]
+  ): Seq[TableIdentifier] = {
     val resolver = spark.sessionState.conf.resolver
     val names    = Seq(key.table, MvCommandHelper.dataTableId(key).table)
     val read =
@@ -20948,7 +20973,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
               key.copy(database = Some(database), catalog = Some(catalog))
           }
           .distinct
-    if (read.isEmpty) detached(spark, key, meta) else read.forall(detached(spark, _, meta))
+    if (read.isEmpty) Seq(key) else read
   }
 
   /** Refuses a statement on a [[detached]] registration before it changes anything. */

@@ -24,7 +24,7 @@ private final case class RefreshMetastoreCall(command: String, table: String, wi
   * its bare-name row once before it takes its locks and once under them. Where it resolves all of its sources by
   * name at one point (the streaming-source check under its locks, the check that the collected inputs are still
   * the tables their names resolve to, and the constraint facts of a compile) it reads their catalog entries in one
-  * call, and resolves a source that is a view through the analyzer alone.
+  * call, which also tells it whether a relation it analyzed before is still the one it analyzed.
   *
   * The reads are counted against a real (Derby-backed) Hive metastore because only the Hive path emits the audit
   * records that make them observable.
@@ -125,12 +125,6 @@ class RefreshCatalogBudgetSpec extends IvmParitySpecBase("refresh-catalog-budget
     Seq("rcb_events", "rcb_customer", "rcb_tier").foreach(refreshMv)
   }
 
-  /** What analyzing each of `relations` reads, on this Spark version. */
-  private def analysisReads(relations: Seq[String]): Map[String, Int] =
-    relations.map { relation =>
-      relation -> tableReads(metastoreCalls(spark.table(s"default.$relation").queryExecution.analyzed), relation)
-    }.toMap
-
   private lazy val refreshCalls = metastoreCalls(sql("REFRESH MATERIALIZED VIEW rcb_star"))
 
   describe("a REFRESH of a view stored under a bare name over upstream views and a table") {
@@ -151,20 +145,21 @@ class RefreshCatalogBudgetSpec extends IvmParitySpecBase("refresh-catalog-budget
       val commands = refreshCalls.groupBy(_.command).map { case (command, made) => command -> made.size }
       info(s"metastore calls of the REFRESH: ${refreshCalls.size} $commands")
       info(s"get_table by source: ${sources.map(source => source -> tableReads(refreshCalls, source)).toMap}")
-      withClue("verifications of the view's own relation: ") {
-        tableReads(refreshCalls.filter(_.within(bareName)), "rcb_star") shouldBe perLookup * 2
-      }
+      val verified = refreshCalls.filter(_.within(bareName))
+      withClue("analyses of the view's own relation: ")(tableReads(verified, "rcb_star") shouldBe perLookup)
+      // Under the locks one call reads the entries that analysis was built from again.
+      withClue("readings of its entries: ")(verified.count(_.command == "get_multi_table") shouldBe 1)
       assertMvCorrect("rcb_star", star)
     }
 
-    it("reads the catalog entries of its sources in one call where it resolves them all by name") {
-      val analysis = analysisReads(Seq(viewed))(viewed)
-      // A source registered as a table is answered by the one call; the view is resolved by the analyzer alone.
-      val expected = tables.map(_ -> 0).toMap + (viewed -> analysis)
+    it("reads the catalog entries of its sources together where it resolves them all by name") {
+      // One call reads again the entries of the sources the refresh has analyzed, another those of the rest.
       Seq(locked, bound).foreach { method =>
-        withClue(s"get_table reads in $method: ")(readsWithin(refreshCalls, method) shouldBe expected)
+        withClue(s"get_table reads in $method: ") {
+          readsWithin(refreshCalls, method) shouldBe sources.map(_ -> 0).toMap
+        }
         withClue(s"catalog calls for all sources in $method: ") {
-          refreshCalls.count(call => call.within(method) && call.command == "get_multi_table") shouldBe 1
+          refreshCalls.count(call => call.within(method) && call.command == "get_multi_table") shouldBe 2
         }
       }
     }

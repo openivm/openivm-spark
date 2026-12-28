@@ -4378,7 +4378,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       lookupInserts: Boolean = false
   )(replace: Replace): Unit = {
     val spark = planner.spark
-    val table = spark.table(target)
+    val table = StatementRelations.table(spark, target)
     val log = DeltaTableVersion
       .deltaLogFromPlan(table.queryExecution.analyzed)
       .getOrElse(throw new Unproven("Missing Delta window target"))

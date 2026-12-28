@@ -1601,7 +1601,7 @@ object MvCatalog {
     val backingId = TableIdentifier(s"${name.table}__ivm_data", name.database, name.catalog)
     val backing   = tableSql(backingId)
     // A relation that analyzes exists, and its plan names the Delta log. Any other answer is found as before.
-    val analyzed     = Try(spark.table(target).queryExecution.analyzed).toOption
+    val analyzed     = Try(StatementRelations.table(spark, target).queryExecution.analyzed).toOption
     val publicExists = analyzed.isDefined || relationExists(spark, target)
     if (!publicExists && !(meta.usesBackingDataTable && relationExists(spark, backing))) return None
     // A stopped DROP's registration has nothing to analyze, but it still names this view's location.
@@ -1684,14 +1684,7 @@ object MvCatalog {
     */
   private[spark] def legacyMatchesHeld(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Option[Boolean] =
     Option(heldLegacyRegistrations.get()).fold(legacyMatches(spark, name, meta)) { held =>
-      // A plan names a relation with its catalog and a statement mostly without: both are one registration.
-      val registration = LegacyRegistration(
-        name.catalog.getOrElse(spark.catalog.currentCatalog()),
-        tableSql(name.copy(catalog = None)),
-        meta.location,
-        meta.usesBackingDataTable,
-        meta.properties.get(MvMetadata.TargetDeltaTableIdKey)
-      )
+      val registration = legacyRegistration(spark, name, meta)
       if (held(registration)) Some(true)
       else {
         val matches = legacyMatches(spark, name, meta)
@@ -1699,6 +1692,47 @@ object MvCatalog {
         matches
       }
     }
+
+  // A plan names a relation with its catalog and a statement mostly without: both are one registration.
+  private def legacyRegistration(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): LegacyRegistration =
+    LegacyRegistration(
+      name.catalog.getOrElse(spark.catalog.currentCatalog()),
+      tableSql(name.copy(catalog = None)),
+      meta.location,
+      meta.usesBackingDataTable,
+      meta.properties.get(MvMetadata.TargetDeltaTableIdKey)
+    )
+
+  /** Those of `names` that the session catalog registers, over one reading of their entries.
+    *
+    * Inside [[verifyingLegacyRegistrationsOnce]] the reading also verifies each legacy row whose view is stored as a
+    * table: an entry that is a Delta table at the row's location, with the Delta table ID the row records, is what
+    * [[legacyMatches]] would find by analyzing the name. A public view over a backing table, and a name that does not
+    * match, are left to that lookup, which reports what is wrong. A name this does not return may still be registered,
+    * as one a managed lakehouse refuses in a direct lookup is.
+    */
+  private[spark] def registeredTogether(spark: SparkSession, names: Seq[TableIdentifier]): Set[TableIdentifier] = {
+    val local = names.distinct.map(name => name -> qualifiedName(spark, name)).filter { case (_, qualified) =>
+      qualified.catalog.fold(spark.catalog.currentCatalog() == "spark_catalog")(_.equalsIgnoreCase("spark_catalog"))
+    }
+    val entries   = DeltaTableVersion.catalogTables(spark, local.map(name => tableSql(name._2.copy(catalog = None))))
+    lazy val read = storedReader(spark)
+    local.flatMap { case (name, qualified) =>
+      entries.get(tableSql(qualified.copy(catalog = None))).map { entry =>
+        for {
+          held <- Option(heldLegacyRegistrations.get())
+          if entry.tableType != CatalogTableType.VIEW && read(qualified).isEmpty
+          meta <- read(TableIdentifier(name.table))
+          if !meta.usesBackingDataTable
+          log <- DeltaTableVersion.registeredLog(spark, entry)
+          if sameBackingPath(spark, meta, log)
+          id = StatementSnapshots.latest(log).metadata.id
+          if meta.properties.get(MvMetadata.TargetDeltaTableIdKey).forall(_ == id)
+        } held += legacyRegistration(spark, qualified, meta)
+        name
+      }
+    }.toSet
+  }
 
   private def resolveLookup(
       spark: SparkSession,

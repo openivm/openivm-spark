@@ -618,12 +618,17 @@ private[spark] object CdfCreateSnapshots {
     // An absence of data files is a proof for this exact version only.
     // Recovered snapshots and before-images deliberately start without it.
     val empty = Set.newBuilder[String]
+    // Every name is resolved over one reading of their catalog entries.
+    val resolved = DeltaTableVersion.deltaLogOptions(
+      spark,
+      sourceNames.filterNot(locked.contains).map(name => paths.getOrElse(name, name))
+    )
     val trackedSources = sourceNames.distinct.map { name =>
       // A refresh may already hold the upstream MV lock and the exact
       // physical log. Check its current version before binding the read.
       val held = locked.get(name)
       // A source read at a recorded path keeps that table even if its name now resolves to another one.
-      val log = held.map(_.log).orElse(DeltaTableVersion.deltaLogOption(spark, paths.getOrElse(name, name))).getOrElse {
+      val log = held.map(_.log).orElse(resolved.get(paths.getOrElse(name, name))).getOrElse {
         throw new IllegalStateException(s"CREATE source '$name' has no readable Delta log")
       }
       val head = StatementSnapshots.latest(log)

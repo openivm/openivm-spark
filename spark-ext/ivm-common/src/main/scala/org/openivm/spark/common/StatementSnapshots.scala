@@ -1,6 +1,7 @@
 package org.openivm.spark.common
 
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 
@@ -19,6 +20,9 @@ object StatementSnapshots {
   private final class Scope(var since: Long, val scansLatest: Boolean) {
     val plans    = mutable.ArrayBuffer.empty[(SparkSession, String, LogicalPlan)]
     val versions = mutable.Map.empty[(String, Long), Snapshot]
+    // Per session, the analyses [[StatementRelations]] keeps. It checks each against the catalog before every use, so
+    // they outlast a lock.
+    val relations = mutable.Map.empty[SparkSession, mutable.Map[TableIdentifier, LogicalPlan]]
   }
 
   private val scope = new ThreadLocal[Scope]
@@ -50,6 +54,10 @@ object StatementSnapshots {
     current.since = System.currentTimeMillis() + 1L
     current.plans.clear()
   }
+
+  /** The analyses of relations the running statement keeps for `spark`, or None outside a statement. */
+  private[common] def relations(spark: SparkSession): Option[mutable.Map[TableIdentifier, LogicalPlan]] =
+    Option(scope.get).map(_.relations.getOrElseUpdate(spark, mutable.Map.empty))
 
   /** `log`'s latest snapshot, as the running statement sees it. */
   def latest(log: DeltaLog): Snapshot = {

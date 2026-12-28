@@ -4,6 +4,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{AnalysisException, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.types.{
   ByteType,
@@ -22,7 +23,8 @@ import org.openivm.spark.common.{
   PublicOutputNames,
   RefreshPolicy,
   RefreshTypeCode,
-  SparkRefreshRewriter
+  SparkRefreshRewriter,
+  StatementRelations
 }
 import org.openivm.spark.compiler.SparkExpressionPrepass
 
@@ -69,11 +71,11 @@ private[commands] object RecordedProjection {
     * and the projection it recorded derives an average in DOUBLE: a build before #497 applied such a function to its
     * DOUBLE derivation of the average, at whatever type, and so stored a value a boundary rounds the other way.
     */
-  private def wrapsDoubleAverage(spark: SparkSession, meta: MvMetadata): Boolean =
+  private def wrapsDoubleAverage(meta: MvMetadata, definition: => LogicalPlan): Boolean =
     meta.properties
       .get(SparkExpressionPrepass.RestoredInitialLoadProperty)
       .exists(DoubleWord.findFirstIn(_).nonEmpty) &&
-      Try(ExactDecimalAverage.wrapsAverage(spark.sql(meta.querySql).queryExecution.analyzed)).getOrElse(false)
+      Try(ExactDecimalAverage.wrapsAverage(definition)).getOrElse(false)
 
   // Backing tables whose column types this build's projection keeps, by location, definition, recorded projection
   // and stored columns: recompiling such a definition again changes nothing.
@@ -82,19 +84,21 @@ private[commands] object RecordedProjection {
   /** This build's recording of the definition of the view `name`, when it differs from the one `meta` recorded. */
   def rederived(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Option[Rederived] =
     if (meta.refreshType == RefreshTypeCode.FullRefresh || meta.refreshType == RefreshTypeCode.Static) None
-    else averaged(spark, meta).orElse(retyped(spark, name, meta))
+    else {
+      lazy val definition = AppendOnlyProjection.analyzeByName(spark, meta.querySql, meta.sourceTables)
+      averaged(meta, definition).orElse(retyped(spark, name, meta, definition))
+    }
 
-  private def averaged(spark: SparkSession, meta: MvMetadata): Option[Rederived] =
+  private def averaged(meta: MvMetadata, definition: => LogicalPlan): Option[Rederived] =
     meta.properties
       .get(SparkExpressionPrepass.RestoredInitialLoadProperty)
       .filter(DoubleWord.findFirstIn(_).nonEmpty)
       .flatMap { recorded =>
         Try {
-          val plan = spark.sql(meta.querySql).queryExecution.analyzed
           ExactDecimalAverage.rewriteInitialLoad(
             CatalystSqlParser,
             recorded,
-            ExactDecimalAverage.definitionColumns(plan)
+            ExactDecimalAverage.definitionColumns(definition)
           )
         }.toOption.filter(_ != recorded)
       }
@@ -133,7 +137,7 @@ private[commands] object RecordedProjection {
     * numeric column of the public view other than a DECIMAL at another type, as a build before #480 stored them.
     */
   private def rankedColumns(
-      spark: SparkSession,
+      definition: => LogicalPlan,
       meta: MvMetadata,
       visible: StructType,
       stored: StructType
@@ -146,7 +150,7 @@ private[commands] object RecordedProjection {
         .get(names.physical(field.name).toLowerCase(Locale.ROOT))
         .exists(!DataType.equalsIgnoreNullability(_, field.dataType))
     }
-    if (drifts) RankingCasts.definitionColumns(spark.sql(meta.querySql).queryExecution.analyzed)
+    if (drifts) RankingCasts.definitionColumns(definition)
     else Map.empty[String, DataType]
   }
 
@@ -173,18 +177,23 @@ private[commands] object RecordedProjection {
     * stores the public view's types. It recompiles the definition as a switch from FULL does, at most once a session
     * for a table it would not change.
     */
-  private def retyped(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Option[Rederived] =
+  private def retyped(
+      spark: SparkSession,
+      name: TableIdentifier,
+      meta: MvMetadata,
+      definition: => LogicalPlan
+  ): Option[Rederived] =
     if (!meta.usesBackingDataTable) None
     else
       Try {
         val stored     = DeltaLog.forTable(spark, new Path(meta.location)).update().metadata.schema
-        val visible    = spark.table(MvCommandHelper.sqlIdent(name)).schema
-        val ranked     = rankedColumns(spark, meta, visible, stored)
+        val visible    = StatementRelations.table(spark, MvCommandHelper.sqlIdent(name)).schema
+        val ranked     = rankedColumns(definition, meta, visible, stored)
         val drifted    = retypedColumns(meta, visible, stored, ranked.keySet)
         val summed     = integralSums(stored)
         val recorded   = meta.properties.getOrElse(SparkExpressionPrepass.RestoredInitialLoadProperty, "")
         val key        = Seq(meta.location, meta.querySql, recorded, stored.json)
-        lazy val wraps = wrapsDoubleAverage(spark, meta)
+        lazy val wraps = wrapsDoubleAverage(meta, definition)
         if ((drifted.isEmpty && summed.isEmpty && !wraps) || kept.contains(key)) None
         else {
           val rebuilt = Try {

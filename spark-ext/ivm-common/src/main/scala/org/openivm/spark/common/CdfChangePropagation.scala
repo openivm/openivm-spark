@@ -1,7 +1,7 @@
 package org.openivm.spark.common
 
 import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
-import org.apache.spark.sql.catalyst.plans.logical.View
+import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, View}
 import org.apache.spark.sql.delta.Snapshot
 import org.apache.spark.sql.types.StructType
 import org.slf4j.LoggerFactory
@@ -253,6 +253,9 @@ object CdfChangePropagation {
    * upstream).
    */
   def tableHasCdf(spark: SparkSession, name: String): Boolean =
+    StatementRelations.registered(spark, Seq(name)).get(name).fold(namedTableHasCdf(spark, name))(planHasCdf)
+
+  private def namedTableHasCdf(spark: SparkSession, name: String): Boolean =
     DeltaTableVersion.catalogTable(spark, name).filter(_.provider.exists(_.equalsIgnoreCase("delta"))) match {
       // A Delta table of the session catalog needs no analysis, which would list its log once more.
       case Some(table) =>
@@ -261,14 +264,15 @@ object CdfChangePropagation {
           .toOption
           .exists(log => log.tableExists && logHasCdf(log))
       case None =>
-        val plan =
-          try spark.table(name).queryExecution.analyzed
-          catch { case _: AnalysisException => return false }
-        // Only the persisted row-local MV projection contract allows CDF through a
-        // VIEW. Other views may filter/join rows and cannot expose the backing feed.
-        if (plan.exists(_.isInstanceOf[View]) && MvProjectionSource.projection(plan).isEmpty) false
-        else DeltaTableVersion.deltaLogFromPlan(plan).exists(logHasCdf)
+        try planHasCdf(StatementRelations.table(spark, name).queryExecution.analyzed)
+        catch { case _: AnalysisException => false }
     }
+
+  // Only the persisted row-local MV projection contract allows CDF through a
+  // VIEW. Other views may filter/join rows and cannot expose the backing feed.
+  private def planHasCdf(plan: LogicalPlan): Boolean =
+    if (plan.exists(_.isInstanceOf[View]) && MvProjectionSource.projection(plan).isEmpty) false
+    else DeltaTableVersion.deltaLogFromPlan(plan).exists(logHasCdf)
 
   private[spark] def logHasCdf(log: org.apache.spark.sql.delta.DeltaLog): Boolean =
     StatementSnapshots

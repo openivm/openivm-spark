@@ -33,13 +33,22 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 import org.apache.spark.sql.functions.{col, count, lit, sum}
 import org.apache.spark.sql.types.DecimalType
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.openivm.spark.common.{ChangeBatch, MvProjectionSource, StagingChangeBatch, StagingDelta, StagingDeltaView}
+import org.openivm.spark.common.{
+  ChangeBatch,
+  MvProjectionSource,
+  StagingChangeBatch,
+  StagingDelta,
+  StagingDeltaView,
+  StatementRelations
+}
+import org.openivm.spark.compiler.SparkTimeTravelSql
 import org.openivm.spark.parser.SparkParserCompat
 
 import java.time.{LocalDate, ZoneId}
 import org.apache.spark.sql.types.DateType
 import org.apache.spark.sql.types.StringType
 
+import scala.util.Try
 import scala.util.control.NonFatal
 
 private[commands] object AppendOnlyProjection {
@@ -557,6 +566,21 @@ private[commands] object AppendOnlyProjection {
     else Some(StreamingDatasetAccess.ofRows(spark, plan).queryExecution.analyzed)
   } catch {
     case NonFatal(_) => None
+  }
+
+  /** `sql` as Spark analyzes it now, reading those of `sources` it names from the relations this statement already
+    * analyzed where they are still current (see [[StatementRelations]]). For a look at the definition only: two plans
+    * this returns share the attributes of the relations they read.
+    */
+  def analyzeByName(spark: SparkSession, sql: String, sources: Seq[String]): LogicalPlan = {
+    val known =
+      if (SparkTimeTravelSql.hasSnapshotPin(sql)) None
+      else
+        Try {
+          val read = StatementRelations.tables(spark, sources)
+          sources.distinct.map(source => source -> read(source)).toMap
+        }.toOption
+    known.flatMap(analyzeWithResolvedSources(spark, sql, _)).getOrElse(spark.sql(sql).queryExecution.analyzed)
   }
 
   /** UNION ALL, projections, filters and joins to unchanged right-hand lookups
