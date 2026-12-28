@@ -178,15 +178,15 @@ class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint
     val beforeRows   = input.body
     val beforeCursor = watermarks(input.view)
     val beforeTarget = mvDataVersion(input.view)
+
+    sql(s"ALTER TABLE ${input.source} ADD COLUMNS (unused INT)")
     assertExpiredBaseline(input)
     val sourceLog = DeltaTableVersion.requireSnapshot(spark, input.source).deltaLog
     intercept[Exception](sourceLog.getSnapshotAt(baselineVersion))
-
-    sql(s"ALTER TABLE ${input.source} ADD COLUMNS (unused INT)")
     val failure = messages(intercept[Exception](refreshMv(input.view)))
     failure should include("skipChangeCommits=true")
     failure should include("same-definition CREATE OR REPLACE MATERIALIZED VIEW")
-    failure should not include("SET REFRESH POLICY AUTO")
+    failure should not include ("SET REFRESH POLICY AUTO")
     assertMvCorrect(input.view, beforeRows)
     watermarks(input.view) shouldBe beforeCursor
     mvDataVersion(input.view) shouldBe beforeTarget
@@ -206,7 +206,8 @@ class IdleSourceCheckpointSpec extends IvmParitySpecBase("idle-source-checkpoint
       DeltaTableVersion.requireLatest(spark, input.lookup)
     )
     watermarks(input.view).values.toSet shouldBe expectedVersions
-    DeltaInputs.recordedPolicies(MvCatalog.lookup(spark, TableIdentifier(input.view)).get)
+    DeltaInputs
+      .recordedPolicies(MvCatalog.lookup(spark, TableIdentifier(input.view)).get)
       .values
       .map(_.skip)
       .toSet shouldBe Set(true)

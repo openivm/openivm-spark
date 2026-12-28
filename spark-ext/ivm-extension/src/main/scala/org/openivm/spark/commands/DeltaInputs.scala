@@ -1505,7 +1505,7 @@ private[commands] object DeltaInputs extends Logging {
           entry.path("skip_change_commits").asBoolean()
         ).failure(recovery)
       case None =>
-        val skip   = entry.path("skip_change_commits").asBoolean()
+        val skip = entry.path("skip_change_commits").asBoolean()
         val advice =
           if (skip) skipRecoveryAdvice(view, source)
           else s"$recovery Restore the required Delta history and retry."
